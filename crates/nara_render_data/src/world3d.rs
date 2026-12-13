@@ -4,7 +4,10 @@ use bytemuck::{Pod, Zeroable};
 use nara_core::{Affine3A, Color, Vec2, Vec3};
 use nara_ecs::{Component, Entity, Resource};
 use nara_reflect::{Schema, SchemaValue};
-use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_scene::{
+    WorldOriginOffset3d,
+    spatial::{GlobalTransform3d, Transform3d},
+};
 use std::{
     collections::HashMap,
     f32::consts::{PI, TAU},
@@ -323,6 +326,8 @@ pub struct WorldInteractorState3d {
     entities: Vec<Entity>,
     rows: Vec<GpuWorldInteractor3d>,
     generation: u64,
+    origin: [f64; 3],
+    layers: Option<HashMap<Entity, RenderLayers>>,
 }
 
 impl WorldInteractorState3d {
@@ -340,15 +345,91 @@ impl WorldInteractorState3d {
     pub fn extract<'a>(
         &mut self,
         dt: f32,
+        origin: WorldOriginOffset3d,
         interactors: impl Iterator<Item = (Entity, &'a WorldInteractor3d, &'a GlobalTransform3d)>,
     ) {
+        self.layers = None;
+        self.sample(
+            dt,
+            origin,
+            interactors.map(|(entity, data, pose)| (entity, data, pose, None)),
+        );
+    }
+
+    /// Captures each interactor's layer membership together with its transform.
+    pub fn extract_layered<'a>(
+        &mut self,
+        dt: f32,
+        origin: WorldOriginOffset3d,
+        interactors: impl Iterator<
+            Item = (
+                Entity,
+                &'a WorldInteractor3d,
+                &'a GlobalTransform3d,
+                Option<&'a RenderLayers>,
+            ),
+        >,
+    ) {
+        self.layers.get_or_insert_default().clear();
+        self.sample(dt, origin, interactors);
+    }
+
+    /// Resolves a sample's layers. Callers can supply current ECS layers for manual samples.
+    pub fn sample_layers(
+        &self,
+        entity: Entity,
+        fallback: impl FnOnce() -> Option<RenderLayers>,
+    ) -> Option<RenderLayers> {
+        match &self.layers {
+            Some(layers) => layers.get(&entity).copied(),
+            None => fallback(),
+        }
+    }
+
+    /// Shifts the current snapshot and the finite-difference baseline into the new origin basis.
+    pub fn rebase(&mut self, origin: [f64; 3]) {
+        if self.origin == origin {
+            return;
+        }
+        let shift: [f64; 3] = std::array::from_fn(|axis| origin[axis] - self.origin[axis]);
+        let translate = |position: &mut [f32]| {
+            for axis in 0..3 {
+                position[axis] = (f64::from(position[axis]) - shift[axis]) as f32;
+            }
+        };
+        for row in &mut self.rows {
+            translate(&mut row.position_radius);
+        }
+        for (position, _) in self.previous.values_mut() {
+            translate(position.as_mut());
+        }
+        self.origin = origin;
+    }
+
+    fn sample<'a>(
+        &mut self,
+        dt: f32,
+        origin: WorldOriginOffset3d,
+        interactors: impl Iterator<
+            Item = (
+                Entity,
+                &'a WorldInteractor3d,
+                &'a GlobalTransform3d,
+                Option<&'a RenderLayers>,
+            ),
+        >,
+    ) {
+        self.rebase(origin.accumulated_offset);
         self.generation = self.generation.wrapping_add(1);
         self.entities.clear();
         self.rows.clear();
-        for (entity, interactor, transform) in interactors {
+        for (entity, interactor, transform, layers) in interactors {
             let position = transform.translation();
             if !interactor.enabled || !transform.affine().is_finite() {
                 continue;
+            }
+            if let Some((snapshot, &layers)) = self.layers.as_mut().zip(layers) {
+                snapshot.insert(entity, layers);
             }
             let previous = self.previous.insert(entity, (position, self.generation));
             let velocity = interactor.velocity_override.unwrap_or_else(|| {
@@ -872,7 +953,6 @@ impl Water3d {
             end_size: 0.09,
             start_color: Color::rgba(0.85, 0.97, 0.95, 0.8),
             end_color: Color::rgba(0.75, 0.92, 0.91, 0.0),
-            depth_collision: true,
             restitution: 0.08,
             soft_depth: 0.12,
             ..Default::default()
@@ -1109,6 +1189,7 @@ mod tests {
         let mut interactor = WorldInteractor3d::default();
         state.extract(
             1.0,
+            Default::default(),
             [(entity, &interactor, &GlobalTransform3d::IDENTITY)].into_iter(),
         );
         assert_eq!(state.rows()[0].axis_half_height, [0., 1., 0., 0.]);
@@ -1122,18 +1203,30 @@ mod tests {
             scale: Vec3::splat(2.0),
             ..Default::default()
         });
-        state.extract(0.5, [(entity, &interactor, &transform)].into_iter());
+        state.extract(
+            0.5,
+            Default::default(),
+            [(entity, &interactor, &transform)].into_iter(),
+        );
         let row = state.rows()[0];
         assert_eq!(row.position_radius, [1., 0., 0., 1.]);
         assert_eq!(row.axis_half_height, [1., 0., 0., 4.]);
         assert_eq!(row.velocity_strength, [2., 0., 0., 1.]);
         let teleported = GlobalTransform3d::from_transform(Transform3d::from_xyz(100.0, 0.0, 0.0));
         interactor.reset_velocity = true;
-        state.extract(0.5, [(entity, &interactor, &teleported)].into_iter());
+        state.extract(
+            0.5,
+            Default::default(),
+            [(entity, &interactor, &teleported)].into_iter(),
+        );
         assert_eq!(state.rows()[0].velocity_strength, [0., 0., 0., 1.]);
         assert!(interactor.reset_velocity);
         interactor.velocity_override = Some(Vec3::Y);
-        state.extract(0.5, [(entity, &interactor, &transform)].into_iter());
+        state.extract(
+            0.5,
+            Default::default(),
+            [(entity, &interactor, &transform)].into_iter(),
+        );
         assert_eq!(state.rows()[0].velocity_strength, [0., 1., 0., 1.]);
     }
 
@@ -1152,6 +1245,7 @@ mod tests {
             .collect();
         state.extract(
             1.0,
+            Default::default(),
             samples
                 .iter()
                 .map(|(entity, interactor, transform)| (*entity, interactor, transform)),
@@ -1164,7 +1258,7 @@ mod tests {
                 transform.translation()
             );
         }
-        state.extract(1.0, std::iter::empty());
+        state.extract(1.0, Default::default(), std::iter::empty());
         assert!(state.previous.is_empty() && state.rows().is_empty());
     }
 }

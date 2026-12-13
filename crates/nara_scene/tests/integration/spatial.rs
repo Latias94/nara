@@ -39,7 +39,9 @@ fn looking_at_aims_local_negative_z_and_rejects_degenerate_bases() {
 
     let eye = Vec3::new(5.0, 3.8, 5.8);
     let target = Vec3::new(0.0, 0.35, 0.0);
-    let camera = nara_scene::spatial::Transform3d::looking_at(eye, target, 2.0 * Vec3::Y).unwrap();
+    let camera = nara_scene::spatial::Transform3d::from_translation(eye)
+        .try_looking_at(target, 2.0 * Vec3::Y)
+        .unwrap();
     assert_eq!(camera.translation, eye);
     assert_eq!(camera.scale, Vec3::ONE);
     assert!(camera.rotation.is_normalized());
@@ -51,17 +53,15 @@ fn looking_at_aims_local_negative_z_and_rejects_degenerate_bases() {
         (Vec3::new(4.5e-23, 0.0, 0.0), Vec3::X),
         (Vec3::new(1.0e20, 0.0, 0.0), Vec3::X),
     ] {
-        let pose = nara_scene::spatial::Transform3d::looking_at(Vec3::ZERO, tiny_or_huge, Vec3::Y)
+        let pose = nara_scene::spatial::Transform3d::from_translation(Vec3::ZERO)
+            .try_looking_at(tiny_or_huge, Vec3::Y)
             .unwrap();
         assert!(pose.rotation.is_normalized());
         assert!((pose.rotation * Vec3::NEG_Z).abs_diff_eq(expected_dir, 1e-6));
     }
-    let tiny_up = nara_scene::spatial::Transform3d::looking_at(
-        Vec3::ZERO,
-        Vec3::NEG_Z,
-        Vec3::new(0.0, 4.5e-23, 0.0),
-    )
-    .unwrap();
+    let tiny_up = nara_scene::spatial::Transform3d::from_translation(Vec3::ZERO)
+        .try_looking_at(Vec3::NEG_Z, Vec3::new(0.0, 4.5e-23, 0.0))
+        .unwrap();
     assert!(tiny_up.rotation.is_normalized());
     assert!((tiny_up.rotation * Vec3::NEG_Z).abs_diff_eq(Vec3::NEG_Z, 1e-6));
 
@@ -75,7 +75,11 @@ fn looking_at_aims_local_negative_z_and_rejects_degenerate_bases() {
         (eye, Vec3::INFINITY, Vec3::Y),
         (eye, target, Vec3::NEG_INFINITY),
     ] {
-        assert!(nara_scene::spatial::Transform3d::looking_at(origin, target, up).is_none());
+        assert!(
+            nara_scene::spatial::Transform3d::from_translation(origin)
+                .try_looking_at(target, up)
+                .is_none()
+        );
     }
 }
 

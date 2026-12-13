@@ -1009,8 +1009,18 @@ mod gpu_tests {
             assert_eq!(probe.samples.len(), 2);
             for (sample, (sky, intensity)) in probe.samples.iter().zip([(noon, 0.5), (dusk, 1.0)]) {
                 let (horizon, zenith) = sky.sample_horizon_zenith();
-                assert!(sample.sky_horizon.abs_diff_eq(horizon * intensity, 1e-6));
-                assert!(sample.sky_zenith.abs_diff_eq(zenith * intensity, 1e-6));
+                assert!(
+                    sample
+                        .sky_horizon
+                        .to_vec3()
+                        .abs_diff_eq(horizon * intensity, 1e-6)
+                );
+                assert!(
+                    sample
+                        .sky_zenith
+                        .to_vec3()
+                        .abs_diff_eq(zenith * intensity, 1e-6)
+                );
             }
         }
         drop(output);
@@ -1027,8 +1037,8 @@ mod gpu_tests {
         assert!(bright[2] > blue[2], "{bright:?} versus {blue:?}");
         assert_eq!(center(&pixels, 2 * SIDE, 1), [0, 0, 0, 255]);
         let probe = probe.lock().unwrap();
-        assert_eq!(probe.samples[3].sky_horizon, Vec3::ZERO);
-        assert_eq!(probe.samples[3].sky_zenith, Vec3::ZERO);
+        assert_eq!(probe.samples[3].sky_horizon, nara_core::LinearRgb::BLACK);
+        assert_eq!(probe.samples[3].sky_zenith, nara_core::LinearRgb::BLACK);
     }
 
     #[test]
@@ -1302,7 +1312,7 @@ mod gpu_tests {
                 AddressMode, ImageAsset, ImageColorSpace, ImageExtent, ImageFormat,
                 SamplerDescriptor,
             },
-            model::MaterialTexture,
+            model::TextureBinding3d,
         };
         use nara_render_3d::Material3d;
         use nara_scene::spatial::GlobalTransform3d;
@@ -1338,8 +1348,8 @@ mod gpu_tests {
             world
                 .get_resource_or_init::<Assets<ImageAsset>>()
                 .insert(handle, asset);
-            MaterialTexture {
-                image,
+            TextureBinding3d {
+                texture: image.into(),
                 sampler: SamplerDescriptor {
                     address_mode_u: AddressMode::Repeat,
                     address_mode_v: AddressMode::Repeat,
@@ -1394,9 +1404,9 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
             ..Transform3d::from_translation(Vec3::NEG_Z * 3.0)
         };
         world.spawn((
-            Mesh3d(geometry::plane(nara_core::Vec2::splat(3.0)).unwrap()),
+            Mesh3d::from_mesh(geometry::plane(nara_core::Vec2::splat(3.0)).unwrap()),
             GlobalTransform3d::from_transform(pose),
-            StandardMaterial(Arc::new(material)),
+            StandardMaterial::from_asset(Arc::new(material)),
             shader,
         ));
         let first_camera = world.spawn(Camera3d::default()).id();
@@ -1545,8 +1555,8 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         })
         .unwrap();
         world.spawn((
-            Mesh3d(geometry::sphere(1.0, 64, 32).unwrap()),
-            StandardMaterial(Arc::new(material)),
+            Mesh3d::from_mesh(geometry::sphere(1.0, 64, 32).unwrap()),
+            StandardMaterial::from_asset(Arc::new(material)),
             GlobalTransform3d::IDENTITY,
             InheritedVisibility::VISIBLE,
         ));
@@ -1582,8 +1592,8 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         })
         .unwrap();
         world.spawn((
-            Mesh3d(geometry::sphere(1.0, 64, 32).unwrap()),
-            StandardMaterial(Arc::new(material)),
+            Mesh3d::from_mesh(geometry::sphere(1.0, 64, 32).unwrap()),
+            StandardMaterial::from_asset(Arc::new(material)),
             GlobalTransform3d::IDENTITY,
             InheritedVisibility::VISIBLE,
         ));

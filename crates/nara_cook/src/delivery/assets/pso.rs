@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nara_asset::{
     AssetProductRef,
-    model::{Material3dDescriptor, MaterialAlphaMode, MeshTopology, ShadingModel3d},
+    model::{AlphaMode, Material3dDescriptor, MeshTopology, ShadingModel3d},
 };
 use nara_pbr_shader::{
     CompiledMaterial3d, MAX_PSO_MANIFEST_BYTES, MaterialLayoutTier, PsoAlphaMode, PsoManifest,
@@ -43,9 +43,9 @@ impl From<&Material3dDescriptor> for Surface {
     fn from(material: &Material3dDescriptor) -> Self {
         Self {
             alpha: match material.alpha_mode {
-                MaterialAlphaMode::Opaque => PsoAlphaMode::Opaque,
-                MaterialAlphaMode::Mask { .. } => PsoAlphaMode::Mask,
-                MaterialAlphaMode::Blend => PsoAlphaMode::Blend,
+                AlphaMode::Opaque => PsoAlphaMode::Opaque,
+                AlphaMode::Mask { .. } => PsoAlphaMode::Mask,
+                AlphaMode::Blend(mode) => PsoAlphaMode::Blend(mode),
             },
             double_sided: material.double_sided,
             transmission: material.shading_model == ShadingModel3d::Pbr
@@ -178,7 +178,7 @@ fn variant(
     let uses_scene_color =
         shader.uses_scene_color || (custom_shader.is_none() && surface.transmission);
     let mut passes = PsoPassMask::MESH | PsoPassMask::OUTLINE | PsoPassMask::WIREFRAME;
-    if surface.alpha != PsoAlphaMode::Blend {
+    if !matches!(surface.alpha, PsoAlphaMode::Blend(_)) {
         if !uses_scene_color {
             passes = passes | PsoPassMask::DEPTH;
         }

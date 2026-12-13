@@ -73,15 +73,15 @@ fn nara_motion_previous(base: Vertex, vertex_index: u32, current: Varyings, draw
     let normal = (mat3x3f(a, b, c) * vertex.normal) * skin_sign;
     let tangent = (model * pose * vec4f(vertex.tangent.xyz, 0.0)).xyz;
     let local_tangent = (pose * vec4f(vertex.tangent.xyz, 0.0)).xyz;
-    let wind_motion = nara_motion_view.previous_wind_motion;
+    let wind_motion = nara_motion_view.previous_globals.wind_motion;
     let displaced = vertex_displace(VertexDisplaceInput(
         local.xyz, unit(normal, vec3f(0.0)), vec4f(unit(local_tangent, vec3f(0.0)), vertex.tangent.w * skin_sign),
         relative + material_origin,
         unit((draw.local_from_world_rows * normal).xyz, vec3f(0.0)),
         vec4f(unit(tangent, vec3f(0.0)), vertex.tangent.w * model_sign * skin_sign),
         vertex.uv0, vertex.uv1, vertex.color, vertex_index, draw.morph.w,
-        draw.custom, wind_motion.z, nara_motion_view.previous_wind, wind_motion,
-        nara_motion_view.previous_wind_uv.xy + relative.xz / max(wind_motion.y, 0.001),
+        draw.custom, wind_motion.z, nara_motion_view.previous_globals.wind, wind_motion,
+        nara_motion_view.previous_globals.wind_tile.xy + relative.xz / max(wind_motion.y, 0.001),
     ));
     return nara_motion_view.previous_clip * vec4f(relative + displaced.world_offset, 1.0);
 }

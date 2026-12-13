@@ -5,10 +5,8 @@ use std::{
 };
 
 use nara_asset::model::MeshAsset;
-use nara_core::{
-    Vec2, Vec3,
-    spline::{Spline3d, SplineFrame3d},
-};
+use nara_core::{Vec2, Vec3};
+use nara_scene::spline::{Spline3d, SplineFrame3d};
 
 use super::{MAX_PRIMITIVE_VERTICES, MeshBuilder, PrimitiveMeshError, validate_radius};
 

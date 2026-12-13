@@ -68,6 +68,7 @@ pub(crate) struct WgpuViewUniform {
     pub(crate) virtual_frame: [u32; 2],
     pub(crate) fixed_steps: u32,
     pub(crate) _reserved2: u32,
+    pub(crate) globals: nara_render_data::GlobalShaderParams,
 }
 
 const _: () = assert!(std::mem::size_of::<WgpuViewUniform>() as u64 == VIEW_UNIFORM_BYTES);

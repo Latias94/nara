@@ -415,7 +415,7 @@ fn directed_local(parent: Affine3A, shot: Affine3A) -> Option<Transform3d> {
     // ECS TRS retains the eye position and a rigid orientation when the local affine shears.
     Transform3d::try_from_affine(affine).or_else(|| {
         Transform3d::IDENTITY
-            .with_looking_at(
+            .try_looking_at(
                 -Vec3::from(affine.matrix3.z_axis),
                 affine.matrix3.y_axis.into(),
             )

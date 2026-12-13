@@ -1,9 +1,5 @@
 use std::{collections::HashMap, sync::Arc};
 
-use nara_asset::{
-    Asset, AssetProductRef, AssetServer, AssetSlotRevision, Assets, Handle,
-    model::{Material3dAsset, MeshAsset},
-};
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
 use nara_render_data::MultiMesh3d;
 
@@ -40,8 +36,6 @@ type Query = (
 pub(super) struct MultiExtractor {
     query: CachedQuery<Query>,
     revisions: HashMap<Entity, (Affine3A, u64)>,
-    meshes: Snapshots<MeshAsset>,
-    materials: Snapshots<Material3dAsset>,
 }
 
 impl MultiExtractor {
@@ -52,34 +46,29 @@ impl MultiExtractor {
     ) -> Result<(), &'static str> {
         self.revisions
             .retain(|entity, _| world.get::<MultiMesh3d>(*entity).is_some());
-        let server = world.get_resource::<AssetServer>();
-        let meshes = world.get_resource::<Assets<MeshAsset>>();
-        let materials = world.get_resource::<Assets<Material3dAsset>>();
         for (entity, multi, transform, visibility) in self.query.iter(world) {
             let records = multi.visible_instances();
             if !visibility.get() || records.is_empty() {
                 continue;
             }
-            let Some(mesh) = multi.shared_mesh.as_ref().or_else(|| {
-                self.meshes
-                    .resolve(meshes, server, multi.mesh, multi.mesh_source)
-            }) else {
+            let Some(mesh) = table.mesh_snapshots.resolve(world, &multi.mesh) else {
                 continue;
             };
-            let material =
-                self.materials
-                    .resolve(materials, server, multi.material, multi.material_source);
+            let material = multi
+                .material
+                .as_ref()
+                .and_then(|slot| table.material_snapshots.resolve(world, slot));
             let layers = entity
                 .get::<RenderLayers>()
                 .copied()
                 .unwrap_or(RenderLayers(multi.layers));
             let world_from_host = transform.affine();
             // Each record places the same completed host-local pose.
-            let deformation = if has_deformation(mesh) {
+            let deformation = if has_deformation(&mesh) {
                 Some(table.prepare_deformation(
                     world,
                     entity,
-                    &MeshKey(Arc::clone(mesh)),
+                    &MeshKey(Arc::clone(&mesh)),
                     world_from_host,
                 )?)
             } else {
@@ -128,7 +117,7 @@ impl MultiExtractor {
                     world,
                     DrawSource {
                         entity,
-                        mesh,
+                        mesh: &mesh,
                         transform,
                         layers,
                         request: DrawRequest {
@@ -136,7 +125,7 @@ impl MultiExtractor {
                             ..DrawRequest::AUTHORED
                         },
                         lod_group: false,
-                        override_material: material,
+                        override_material: material.as_ref(),
                         multi: Some(MultiSource {
                             draw: MultiDraw {
                                 ordinal,
@@ -152,43 +141,6 @@ impl MultiExtractor {
                 )?;
             }
         }
-        self.meshes.prune();
-        self.materials.prune();
         Ok(())
-    }
-}
-
-struct Snapshots<T: Asset>(HashMap<Handle<T>, (AssetSlotRevision, Arc<T>)>);
-
-impl<T: Asset> Default for Snapshots<T> {
-    fn default() -> Self {
-        Self(HashMap::new())
-    }
-}
-
-impl<T: Asset + Clone> Snapshots<T> {
-    fn resolve(
-        &mut self,
-        assets: Option<&Assets<T>>,
-        server: Option<&AssetServer>,
-        handle: Option<Handle<T>>,
-        source: Option<AssetProductRef>,
-    ) -> Option<&Arc<T>> {
-        let assets = assets?;
-        let handle = handle.or_else(|| server?.get_product_handle(source?))?;
-        let value = assets.get(handle)?;
-        let revision = assets.slot_revision(handle);
-        let entry = self
-            .0
-            .entry(handle)
-            .or_insert_with(|| (revision.clone(), Arc::new(value.clone())));
-        if entry.0 != revision {
-            *entry = (revision, Arc::new(value.clone()));
-        }
-        Some(&entry.1)
-    }
-
-    fn prune(&mut self) {
-        self.0.retain(|_, (_, asset)| Arc::strong_count(asset) > 1);
     }
 }

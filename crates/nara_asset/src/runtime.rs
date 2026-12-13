@@ -368,6 +368,7 @@ struct Request {
     handle: AssetHandleId,
     asset_type: TypeId,
     requested_at: u64,
+    retry_failed: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

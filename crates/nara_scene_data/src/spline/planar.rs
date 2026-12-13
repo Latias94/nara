@@ -1,9 +1,13 @@
 use glam::{DVec3, Vec2};
+use nara_ecs::Component;
+
+use crate::spatial::Transform2d;
 
 use super::{CatmullRomKind, SplineError, curve::Curve, impl_sampling};
 
 /// A knot with absolute control points for the incoming and outgoing cubic segments.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "schema", derive(nara_reflect::SchemaValue))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BezierKnot2d {
     pub position: Vec2,
@@ -12,8 +16,10 @@ pub struct BezierKnot2d {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "schema", derive(nara_reflect::SchemaValue))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SplineDef2d {
+    #[cfg_attr(feature = "schema", schema(discriminant = 0))]
     CatmullRom {
         points: Vec<Vec2>,
         #[cfg_attr(feature = "serde", serde(default))]
@@ -21,6 +27,7 @@ pub enum SplineDef2d {
         #[cfg_attr(feature = "serde", serde(default))]
         closed: bool,
     },
+    #[cfg_attr(feature = "schema", schema(discriminant = 1))]
     Bezier {
         knots: Vec<BezierKnot2d>,
         #[cfg_attr(feature = "serde", serde(default))]
@@ -50,7 +57,8 @@ pub struct ClosestSplinePoint2d {
 }
 
 /// A validated piecewise cubic curve in the plane.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Component)]
+#[require(Transform2d)]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Deserialize),
@@ -61,9 +69,22 @@ pub struct Spline2d {
     curve: Curve,
 }
 
+impl Default for Spline2d {
+    fn default() -> Self {
+        Self::try_catmull_rom([Vec2::ZERO, Vec2::X], CatmullRomKind::default(), false)
+            .expect("the default spline is a unit line")
+    }
+}
+
+impl PartialEq for Spline2d {
+    fn eq(&self, other: &Self) -> bool {
+        self.definition == other.definition
+    }
+}
+
 impl Spline2d {
     /// Builds a Catmull–Rom spline. Open endpoints use the tangent of their adjacent chord.
-    pub fn catmull_rom(
+    pub fn try_catmull_rom(
         points: impl AsRef<[Vec2]>,
         kind: CatmullRomKind,
         closed: bool,
@@ -76,7 +97,10 @@ impl Spline2d {
     }
 
     /// Joins each knot to the next, adding a final segment back to the first knot when closed.
-    pub fn bezier(knots: impl AsRef<[BezierKnot2d]>, closed: bool) -> Result<Self, SplineError> {
+    pub fn try_bezier(
+        knots: impl AsRef<[BezierKnot2d]>,
+        closed: bool,
+    ) -> Result<Self, SplineError> {
         Self::try_from(SplineDef2d::Bezier {
             knots: knots.as_ref().to_vec(),
             closed,

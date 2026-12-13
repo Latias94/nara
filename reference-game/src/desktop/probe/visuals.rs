@@ -9,7 +9,7 @@ use nara::{
     },
     render2d::{
         camera::CameraShake2dState,
-        material::AlphaMode2d,
+        material::AlphaMode,
         sprite_render::batching::{QueuedSpriteItems, SpriteBatchKind},
     },
     scene::TilemapAsset,
@@ -267,7 +267,7 @@ pub(super) fn observe(
                     .get(sprite.entity)
                     .is_ok_and(|tween| tween.is_finished() && tween.error().is_none());
         }
-        if sprite.material.alpha_mode == AlphaMode2d::Additive && sprite.instance.color.a > 0.0 {
+        if sprite.material.alpha_mode == AlphaMode::Blend(nara::asset::BlendMode::Additive) && sprite.instance.color.a > 0.0 {
             tail |= Some(sprite.entity) == effects.tail;
             sparks |= effects.cells.contains(&Some(sprite.entity));
         }

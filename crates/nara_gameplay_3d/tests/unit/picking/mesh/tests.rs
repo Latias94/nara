@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use nara_asset::model::{
-    Indices, Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes,
+    AlphaMode, Indices, Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes,
     MeshTopology, SubMeshRange,
 };
 use nara_asset::{Assets, allocate_anonymous_handle};
@@ -20,7 +20,7 @@ use nara_render_data::{Mesh3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInst
 use crate::picking::{RayPick3d, RayPickQuery3d};
 
 fn triangle(positions: [Vec3; 3]) -> Mesh3d {
-    Mesh3d(Arc::new(
+    Mesh3d::from_mesh(Arc::new(
         MeshAsset::new(positions.to_vec(), vec![0, 1, 2], MeshAttributes::default()).unwrap(),
     ))
 }
@@ -93,7 +93,7 @@ fn world_ray_picks_the_visible_multimesh_instances_in_host_space() {
     let mut world = World::new();
     let mesh = allocate_anonymous_handle().unwrap();
     let mut assets = Assets::default();
-    assets.insert(mesh, (*plane().0).clone());
+    assets.insert(mesh, plane().0.inline_asset().unwrap().as_ref().clone());
     world.insert_resource(assets);
     let instances = MultiMesh3dInstances::new([3.0, 5.0, 1.0].map(|z| MultiMesh3dInstance {
         transform: Affine3A::from_translation(Vec3::new(1.0, 0.0, z)),
@@ -246,7 +246,7 @@ fn bounds_are_local_and_pick_the_exit_from_inside() {
 fn triangles_are_not_an_aabb_fallback_for_empty_space_or_lines() {
     let mut world = World::new();
     let triangle = place(&mut world, &plane(), Pickable3d::Triangles, 2.0);
-    let line = Mesh3d(Arc::new(
+    let line = Mesh3d::from_mesh(Arc::new(
         MeshAsset::from_streams(
             vec![Vec3::new(-1.0, -1.0, 0.0), Vec3::new(1.0, 1.0, 0.0)],
             Indices::U16(vec![0, 1]),
@@ -281,7 +281,7 @@ fn triangles_skip_undrawn_indices_and_degeneracy_without_requiring_a_box_exit() 
         })
         .collect();
     positions.extend([Vec3::NEG_Z, Vec3::Z * 10.0]);
-    let mesh = Mesh3d(Arc::new(
+    let mesh = Mesh3d::from_mesh(Arc::new(
         MeshAsset::from_streams(
             positions,
             Indices::U16(vec![0, 1, 2, 3, 3, 3, 3, 4, 5]),
@@ -359,17 +359,17 @@ fn rejects_nonfinite_limits_and_invalid_models_without_losing_small_finite_model
 #[test]
 fn panel_occlusion_skips_blended_masked_hidden_and_uncovered_geometry() {
     let mut world = World::new();
-    let cube = Mesh3d(test_cuboid(Vec3::splat(2.0)));
+    let cube = Mesh3d::from_mesh(test_cuboid(Vec3::splat(2.0)));
     world.spawn((cube.clone(), Transform3d::from_translation(Vec3::NEG_Z)));
     let bounds = place(&mut world, &plane(), Pickable3d::Bounds, 1.0);
     for alpha_mode in [
-        MaterialAlphaMode::Blend,
-        MaterialAlphaMode::Mask { cutoff: 0.5 },
+        AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
+        AlphaMode::Mask { cutoff: 0.5 },
     ] {
         world.spawn((
             cube.clone(),
             Transform3d::from_translation(Vec3::Z),
-            StandardMaterial(Arc::new(
+            StandardMaterial::from_asset(Arc::new(
                 Material3dAsset::new(Material3dDescriptor {
                     alpha_mode,
                     ..Default::default()
@@ -428,13 +428,15 @@ fn opaque_triangle_backfaces_follow_the_material_even_on_a_reflected_mesh() {
         Some(1.0)
     );
 
-    world.entity_mut(entity).insert(StandardMaterial(Arc::new(
-        Material3dAsset::new(Material3dDescriptor {
-            double_sided: true,
-            ..Default::default()
-        })
-        .unwrap(),
-    )));
+    world
+        .entity_mut(entity)
+        .insert(StandardMaterial::from_asset(Arc::new(
+            Material3dAsset::new(Material3dDescriptor {
+                double_sided: true,
+                ..Default::default()
+            })
+            .unwrap(),
+        )));
     assert_eq!(
         state
             .get(&world)

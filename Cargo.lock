@@ -2653,6 +2653,7 @@ dependencies = [
  "nara_app",
  "nara_core",
  "nara_ecs",
+ "nara_reflect",
  "notify",
  "postcard",
  "ron",
@@ -3240,6 +3241,7 @@ dependencies = [
 name = "nara_render_settings"
 version = "0.1.0"
 dependencies = [
+ "nara_asset",
  "nara_core",
  "nara_ecs",
  "nara_reflect",
@@ -3286,6 +3288,7 @@ dependencies = [
 name = "nara_scene_data"
 version = "0.1.0"
 dependencies = [
+ "glam 0.34.3",
  "nara_app",
  "nara_asset",
  "nara_core",

@@ -109,19 +109,19 @@ fn scene_color_snapshot_is_physical_and_reads_opaque_at_both_sample_counts() {
         &mut world,
         Vec2::splat(0.95),
         Vec3::NEG_Z * 5.0,
-        unlit(Color::rgb(0.0, 1.0, 0.0), MaterialAlphaMode::Opaque),
+        unlit(Color::rgb(0.0, 1.0, 0.0), AlphaMode::Opaque),
     );
     let refractor = spawn_quad(
         &mut world,
         Vec2::splat(0.7),
         Vec3::NEG_Z * 4.0,
-        unlit(Color::WHITE, MaterialAlphaMode::Opaque),
+        unlit(Color::WHITE, AlphaMode::Opaque),
     );
     spawn_quad(
         &mut world,
         Vec2::splat(0.15),
         Vec3::NEG_Z * 3.0,
-        unlit(Color::rgb(0.0, 0.0, 1.0), MaterialAlphaMode::Opaque),
+        unlit(Color::rgb(0.0, 0.0, 1.0), AlphaMode::Opaque),
     );
     let camera = world.spawn(Camera3d::default()).id();
     propagate_scene(&mut world);
@@ -135,12 +135,12 @@ fn scene_color_snapshot_is_physical_and_reads_opaque_at_both_sample_counts() {
     )
     .unwrap();
     let passes = [
-        (MaterialLayoutTier::FullPbr, MaterialAlphaMode::Opaque),
+        (MaterialLayoutTier::FullPbr, AlphaMode::Opaque),
+        (MaterialLayoutTier::LeanPbr, AlphaMode::Mask { cutoff: 0.5 }),
         (
-            MaterialLayoutTier::LeanPbr,
-            MaterialAlphaMode::Mask { cutoff: 0.5 },
+            MaterialLayoutTier::UnlitCustom,
+            AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
         ),
-        (MaterialLayoutTier::UnlitCustom, MaterialAlphaMode::Blend),
     ];
     for samples in SAMPLE_MODES {
         world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;

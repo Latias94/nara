@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use nara_asset::model::{
-    Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes,
+    Material3dAsset, Material3dDescriptor, AlphaMode, MeshAsset, MeshAttributes,
     ShadingModel3d,
 };
 use nara_core::{Color, Mat4, Quat, Vec2, Vec3};
@@ -21,7 +21,7 @@ use nara_render_core::{
 use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
 
 use nara_render_3d::{
-    BaseColorRenderImage, Camera3d, CameraShading3d, Gpu3dPass, Mesh3d, MsaaSamples, Outline3d,
+    Camera3d, CameraShading3d, Gpu3dPass, Mesh3d, MsaaSamples, Outline3d,
     Projection3d, Render3dShared, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage,
     StandardMaterial, vfx::Billboard3d,
 };
@@ -98,8 +98,8 @@ fn single_target(
     .unwrap()
 }
 
-fn unlit(base_color: Color, alpha_mode: MaterialAlphaMode) -> StandardMaterial {
-    StandardMaterial(Arc::new(
+fn unlit(base_color: Color, alpha_mode: AlphaMode) -> StandardMaterial {
+    StandardMaterial::from_asset(Arc::new(
         Material3dAsset::new(Material3dDescriptor {
             base_color,
             alpha_mode,
@@ -117,7 +117,7 @@ fn quad(half: Vec2) -> Mesh3d {
         half,
         Vec2::new(-half.x, half.y),
     ];
-    Mesh3d(Arc::new(
+    Mesh3d::from_mesh(Arc::new(
         MeshAsset::new(
             positions.map(|position| position.extend(0.0)).to_vec(),
             vec![0, 1, 2, 0, 2, 3],

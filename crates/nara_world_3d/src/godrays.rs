@@ -180,7 +180,8 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
             view.lighting.sun_radiance
         } else {
             cascades.light_radiance
-        };
+        }
+        .to_vec3();
         // The CSM supplies the ray direction and occlusion. Use the closer celestial body's
         // illumination to bound the caster radiance when cameras have different skies.
         let incident = self.atmospheres.get(view).map_or(direct, |sky| {

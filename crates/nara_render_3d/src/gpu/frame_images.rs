@@ -5,7 +5,15 @@ use nara_scene::spatial::Frustum;
 
 use crate::CameraShading3d;
 
-use super::{ViewDraws, material::Alpha, scene::Scene, shadows};
+use super::{ViewDraws, instances::Material, material::Alpha, scene::Scene, shadows};
+
+fn custom_targets(material: &Material) -> impl Iterator<Item = Handle<RenderImage2d>> {
+    material
+        .custom
+        .iter()
+        .flat_map(crate::Material3d::textures)
+        .filter_map(nara_asset::TextureRef::target)
+}
 
 pub(super) fn declare(
     scene: &Scene,
@@ -21,11 +29,10 @@ pub(super) fn declare(
                 .instances
                 .materials
                 .get(scene.instances.draws[batch.draw].material);
-            if let Some(image) = material.images.render_image
-                && (!wireframe || material.alpha == Alpha::Mask)
-            {
-                read(image);
+            if !wireframe || material.alpha == Alpha::Mask {
+                material.images.targets().for_each(&mut *read);
             }
+            custom_targets(material).for_each(&mut *read);
         }
         if wireframe {
             for batch in &view.outlines {
@@ -33,10 +40,8 @@ pub(super) fn declare(
                     .instances
                     .materials
                     .get(scene.instances.draws[batch.draw].material);
-                if let Some(image) = material.images.render_image
-                    && material.alpha == Alpha::Blend
-                {
-                    read(image);
+                if material.alpha.blend().is_some() {
+                    material.images.targets().for_each(&mut *read);
                 }
             }
         }
@@ -50,7 +55,10 @@ pub(super) fn declare(
             .entries
             .iter()
             .flatten()
-            .any(|material| material.alpha == Alpha::Mask && material.images.render_image.is_some())
+            .any(|material| {
+                (material.alpha == Alpha::Mask && material.images.targets().next().is_some())
+                    || custom_targets(material).next().is_some()
+            })
     {
         return Ok(());
     }
@@ -70,8 +78,12 @@ pub(super) fn declare(
     }
     for draw in &scene.instances.draws {
         let material = scene.instances.materials.get(draw.material);
-        if let Some(image) = material.images.render_image
-            && material.alpha == Alpha::Mask
+        let targets = material
+            .images
+            .targets()
+            .filter(|_| material.alpha == Alpha::Mask);
+        let custom = custom_targets(material);
+        if (targets.clone().next().is_some() || custom_targets(material).next().is_some())
             && shadows::casts_shadow(scene, draw)
             && frusta.iter().any(|(layers, frustum, origin)| {
                 layers.intersects(draw.layers)
@@ -81,7 +93,7 @@ pub(super) fn declare(
                         .is_none_or(|bounds| frustum.intersects_aabb(bounds))
             })
         {
-            read(image);
+            targets.chain(custom).for_each(&mut *read);
         }
     }
     Ok(())

@@ -1,12 +1,11 @@
+import package::core::global_shader_params::GlobalShaderParams;
 struct nara_motion_view_data {
     current_clip: mat4x4f,
     previous_clip: mat4x4f,
     sky_from_clip: mat4x4f,
     surface_from_clip: mat4x4f,
     previous_material_origin: vec4f,
-    previous_wind: vec4f,
-    previous_wind_motion: vec4f,
-    previous_wind_uv: vec4f,
+    previous_globals: GlobalShaderParams,
     previous_clip_to_view_depth: vec4f,
     jitter: vec4f,
     first_instance_and_reset: vec4u,

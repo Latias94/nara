@@ -11,6 +11,21 @@ use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::{Data, DeriveInput, Error, Fields, LitStr, Path, Result, parse_macro_input, parse_quote};
 
+mod bindings;
+
+/// Assigns texture slots in field order and exposes the marked parameter uniform.
+///
+/// Mark one field `#[material(parameters)]` and use `TextureRef` for the remaining
+/// fields. The field name is the WGSL variable name. Use `#[material(id = "stable-id")]`
+/// to give a texture a semantic identity independent of its shader name.
+#[proc_macro_derive(MaterialBindings, attributes(material))]
+pub fn derive_material_bindings(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    bindings::expand(input)
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
 /// Implements material values, reconstruction and encase's complete `ShaderType`.
 ///
 /// The Rust field name is the shader member name and the default semantic ID.
@@ -55,27 +70,7 @@ fn expand(input: DeriveInput) -> Result<TokenStream2> {
             ));
         }
     };
-    let mut explicit = None;
-    for attribute in &input.attrs {
-        if !attribute.path().is_ident("material") {
-            continue;
-        }
-        attribute.parse_nested_meta(|meta| {
-            if !meta.path.is_ident("crate") {
-                return Err(meta.error("expected #[material(crate = \"path\")] on the struct"));
-            }
-            if explicit.is_some() {
-                return Err(meta.error("duplicate material crate override"));
-            }
-            let value = meta.value()?;
-            explicit = Some(if value.peek(LitStr) {
-                value.parse::<LitStr>()?.parse::<Path>()?
-            } else {
-                value.parse::<Path>()?
-            });
-            Ok(())
-        })?;
-    }
+    let explicit = crate_override(&input.attrs)?;
     let mut ids = BTreeSet::new();
     let mut declarations = Vec::new();
     let mut encoders = Vec::new();
@@ -246,6 +241,31 @@ fn uniform_implementation(
     })
 }
 
+fn crate_override(attributes: &[syn::Attribute]) -> Result<Option<Path>> {
+    let mut explicit = None;
+    for attribute in attributes
+        .iter()
+        .filter(|attr| attr.path().is_ident("material"))
+    {
+        attribute.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("crate") {
+                return Err(meta.error("expected #[material(crate = \"path\")] on the struct"));
+            }
+            if explicit.is_some() {
+                return Err(meta.error("duplicate material crate override"));
+            }
+            let value = meta.value()?;
+            explicit = Some(if value.peek(LitStr) {
+                value.parse::<LitStr>()?.parse::<Path>()?
+            } else {
+                value.parse::<Path>()?
+            });
+            Ok(())
+        })?;
+    }
+    Ok(explicit)
+}
+
 fn support_path(explicit: Option<Path>) -> Result<Path> {
     if let Some(path) = explicit {
         return Ok(parse_quote!(#path::__macro_support));
@@ -281,7 +301,7 @@ fn support_path(explicit: Option<Path>) -> Result<Path> {
     }
     Err(Error::new(
         Span::call_site(),
-        "MaterialParameters requires a direct dependency on a Nara renderer or the nara facade; use #[material(crate = \"path\")] to override it",
+        "material derives require a direct dependency on a Nara renderer or the nara facade; use #[material(crate = \"path\")] to override it",
     ))
 }
 

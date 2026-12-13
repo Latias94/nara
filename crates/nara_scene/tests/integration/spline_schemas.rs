@@ -2,10 +2,11 @@ use nara_core::{Vec2, Vec3};
 use nara_ecs::{Component, World};
 use nara_reflect::{ComponentSchemaCatalog, Schema, validate_component_value};
 use nara_scene::{
-    Spline2d, Spline3d, SplineCurve2d, SplineCurve3d, SplineKind, SplineKnot2d,
+    Spline2d, Spline3d,
     authoring::{SceneDocument, SceneEntity, builtin_component_schemas},
     cook::cook_scene,
     cooked::{CookedRegistry, CookedScene},
+    spline::{BezierKnot2d, CatmullRomKind},
 };
 
 fn round_trip<T: Component + Schema + Default>(edited: T) {
@@ -92,36 +93,33 @@ fn scene_plugin_registers_both_splines_for_reflection() {
 }
 #[test]
 fn spline2d_round_trips_bezier() {
-    let spline = Spline2d {
-        curve: SplineCurve2d::Bezier {
-            knots: vec![
-                SplineKnot2d {
-                    position: Vec2::ZERO,
-                    handle_in: Vec2::NEG_X,
-                    handle_out: Vec2::Y,
-                },
-                SplineKnot2d {
-                    position: Vec2::X,
-                    handle_in: Vec2::ONE,
-                    handle_out: Vec2::X * 2.0,
-                },
-            ],
-        },
-        closed: false,
-    };
-    assert!(spline.build().is_ok());
+    let spline = Spline2d::try_bezier(
+        [
+            BezierKnot2d {
+                position: Vec2::ZERO,
+                handle_in: Vec2::NEG_X,
+                handle_out: Vec2::Y,
+            },
+            BezierKnot2d {
+                position: Vec2::X,
+                handle_in: Vec2::ONE,
+                handle_out: Vec2::X * 2.0,
+            },
+        ],
+        false,
+    )
+    .unwrap();
     round_trip(spline);
 }
 #[test]
 fn spline3d_round_trips_closed_path_and_frame_hint() {
-    let spline = Spline3d {
-        curve: SplineCurve3d::CatmullRom {
-            points: vec![Vec3::ZERO, Vec3::X, Vec3::ONE],
-            kind: SplineKind::Chordal,
-        },
-        closed: true,
-        up_hint: Some(Vec3::Z),
-    };
-    assert!(spline.build().is_ok());
+    let spline = Spline3d::try_catmull_rom(
+        [Vec3::ZERO, Vec3::X, Vec3::ONE],
+        CatmullRomKind::Chordal,
+        true,
+    )
+    .unwrap()
+    .try_with_up_hint(Vec3::Z)
+    .unwrap();
     round_trip(spline);
 }

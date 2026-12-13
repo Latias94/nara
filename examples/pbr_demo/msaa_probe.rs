@@ -86,7 +86,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     let [left, _, _] = [-0.46, 0.46, 5.0].map(|offset| {
         world
             .spawn((
-                Mesh3d(Arc::clone(&triangle)),
+                Mesh3d::from_mesh(Arc::clone(&triangle)),
                 material.clone(),
                 custom.clone(),
                 Transform3d::from_translation(Vec3::X * offset),

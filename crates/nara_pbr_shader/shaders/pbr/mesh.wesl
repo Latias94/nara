@@ -5,7 +5,7 @@
 @if(PBR_FULL) import package::pbr::reflections::ibl_sampler;
 import package::core::math::unit;
 import package::pbr::bindings::{
-    SHADING_AMBIENT_OCCLUSION, SHADING_NORMALS, SHADING_UNLIT, SurfaceData, USES_SCENE_COLOR, Vertex,
+    SHADING_AMBIENT_OCCLUSION, SHADING_NORMALS, SHADING_UNLIT, STRAIGHT_BLEND_OUTPUT, SurfaceData, USES_SCENE_COLOR, Vertex,
     draws, instance_draws, shadow_camera, surfaces, view,
 };
 @if(PBR_LIT) import package::pbr::bindings::{MATERIAL_UNLIT, NO_SHADOW_RECEIVER, lights};
@@ -102,7 +102,7 @@ fn shade(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOve
     @if(MATERIAL_HOOKS) shaded = lighting_custom(LightingCustomInput(
         input.world, surface.world_normal, v, raw_uv.xy, raw_uv.zw, surface.base_color.rgb,
         surface.base_color.a, shaded, surface.roughness, surface.metallic, surface.ao, surface.emissive, uv,
-        view.wind_motion.z, draws[input.draw_index].custom,
+        view.globals.wind_motion.z, draws[input.draw_index].custom,
     ));
     return apply_fog(shaded, input.relative);
 }
@@ -293,6 +293,14 @@ fn blended_color(input: Varyings, front: bool) -> vec4f {
     return vec4(shade(mapped, input.uv, stock, surface, g, front, false) * alpha, alpha);
 }
 
+fn nara_blend_output(input: Varyings, color: vec4f) -> vec4f {
+    let surface = surfaces[draws[input.draw_index].surface_index];
+    if (surface.flags.w & STRAIGHT_BLEND_OUTPUT) != 0u && color.a > 0.0 {
+        return vec4f(color.rgb / color.a, color.a);
+    }
+    return color;
+}
+
 @fragment
 fn fs_opaque(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     return opaque_color(input, front);
@@ -305,7 +313,7 @@ fn fs_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) 
 
 @fragment
 fn fs_blend(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    return blended_color(input, front);
+    return nara_blend_output(input, blended_color(input, front));
 }
 
 fn coverage_threshold(pixel: vec2f) -> f32 {
@@ -338,7 +346,7 @@ fn fs_mask_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location
 fn fs_blend_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let color = blended_color(input, front);
     clip_lod(input);
-    return color;
+    return nara_blend_output(input, color);
 }
 
 fn clip_alpha(surface: SurfaceOverrideOutput) {

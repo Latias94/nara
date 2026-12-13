@@ -416,8 +416,8 @@ fn cook_synthesizes_canonical_pso_manifests_from_model_draws_and_shader_products
     use nara_asset::{
         ImportedProduct,
         model::{
-            Indices, Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset,
-            MeshTopology, ModelAsset, ModelNode, ModelPrimitive,
+            AlphaMode, Indices, Material3dAsset, Material3dDescriptor, MeshAsset, MeshTopology,
+            ModelAsset, ModelNode, ModelPrimitive,
         },
     };
     use nara_core::{Affine3A, Vec3};
@@ -495,11 +495,16 @@ fn cook_synthesizes_canonical_pso_manifests_from_model_draws_and_shader_products
             for (reference, alpha_mode, double_sided, dependencies) in [
                 (
                     mask,
-                    MaterialAlphaMode::Mask { cutoff: 0.5 },
+                    AlphaMode::Mask { cutoff: 0.5 },
                     true,
                     vec![shader_ref],
                 ),
-                (blend, MaterialAlphaMode::Blend, false, Vec::new()),
+                (
+                    blend,
+                    AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
+                    false,
+                    Vec::new(),
+                ),
             ] {
                 let material = Material3dAsset::new(Material3dDescriptor {
                     alpha_mode,
@@ -603,7 +608,7 @@ fn cook_synthesizes_canonical_pso_manifests_from_model_draws_and_shader_products
                 ..stock
             },
             PsoManifestEntry {
-                alpha: PsoAlphaMode::Blend,
+                alpha: PsoAlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
                 topology: MeshTopology::LineList,
                 passes: color,
                 ..stock

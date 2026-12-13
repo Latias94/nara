@@ -1,20 +1,7 @@
 use nara_asset::Handle;
+pub use nara_asset::RenderImage2d;
 pub use nara_core::{Extent2d, ViewportRect};
 use nara_window::{PresentMode, WindowId, WindowResolution};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct RenderImage2d {
-    pub width: u32,
-    pub height: u32,
-}
-
-impl RenderImage2d {
-    /// Allocates the logical identity of one image target. Retain it across frame and extent changes.
-    pub fn allocate_handle() -> Result<Handle<Self>, nara_asset::AssetError> {
-        nara_asset::allocate_anonymous_handle()
-    }
-}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RenderTarget {

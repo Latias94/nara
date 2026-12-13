@@ -24,6 +24,7 @@ mod source_boundaries;
 mod spatial;
 #[cfg(feature = "authoring")]
 mod spatial_snapshot;
+mod spline_sampling;
 #[cfg(feature = "cook")]
 mod spline_schemas;
 mod world_origin;

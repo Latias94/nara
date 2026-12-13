@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
+use nara_asset::Handle;
 use nara_core::{Affine2, Vec2};
 use nara_ecs::{Entity, World};
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, ViewMapping2d,
+    ExtractedView, RenderFramePacket, RenderImage2d, ViewMapping2d,
     gpu::{RenderPassContext, WgpuRenderError},
 };
 use nara_scene::spatial::GlobalTransform2d;
@@ -15,7 +16,7 @@ use crate::{
     picking::hierarchy_root,
     sprite::{PainterOrder, Sprite, sanitize_normal_scale},
     sprite_render::{
-        NormalMapState,
+        NormalMapState, PreparedTexture2d,
         batching::{QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches},
         painter_order,
         presentation::PickMesh2d,
@@ -24,7 +25,7 @@ use crate::{
     tilemap::Tilemap,
 };
 
-use nara_render_data::{AlphaMode2d, RenderLayers};
+use nara_render_data::{AlphaMode, RenderLayers};
 
 use super::{
     Draw, DrawPosition, NativeScene, ViewLighting, append_uniform,
@@ -58,7 +59,7 @@ pub(super) struct QueuedGeometry {
     pub(super) order: PainterOrder,
     pub(super) entity: Entity,
     pub(super) unlit: bool,
-    pub(super) alpha_mode: AlphaMode2d,
+    pub(super) alpha_mode: AlphaMode,
     pub(super) normal_candidate: bool,
     pub(super) before: DrawPosition,
     uniform_offset: Option<u32>,
@@ -84,6 +85,48 @@ pub(super) struct GeometryQueue {
 }
 
 impl GeometryQueue {
+    fn extracted(world: &World) -> (&[ExtractedMesh2d], &[ExtractedMultiMesh2d]) {
+        let meshes = world
+            .get_resource::<ExtractedMeshes2d>()
+            .map_or(&[][..], |meshes| meshes.0.as_slice());
+        let multi_meshes = world
+            .get_resource::<ExtractedSubtrees>()
+            .map_or(&[][..], |extracted| extracted.multi_meshes.as_slice());
+        (meshes, multi_meshes)
+    }
+
+    pub(super) fn read_frame_images(
+        world: &World,
+        frame: &RenderFramePacket,
+        sprites: &SpriteBatches,
+        canvas: &mut CanvasViews,
+        read: &mut dyn FnMut(Handle<RenderImage2d>),
+    ) {
+        let (meshes, multi_meshes) = Self::extracted(world);
+        if !meshes
+            .iter()
+            .filter_map(|mesh| mesh.image.as_ref())
+            .chain(multi_meshes.iter().filter_map(|mesh| mesh.texture.as_ref()))
+            .any(|texture| texture.target().is_some())
+        {
+            return;
+        }
+        let mut draws = Self::default();
+        draws.capture(world, frame, sprites, canvas, &[]);
+        draws
+            .mesh_sources
+            .iter()
+            .filter_map(|mesh| mesh.image.as_ref())
+            .chain(
+                draws
+                    .multi_mesh_sources
+                    .iter()
+                    .filter_map(|mesh| mesh.texture.as_ref()),
+            )
+            .filter_map(PreparedTexture2d::target)
+            .for_each(read);
+    }
+
     pub(super) fn clear(&mut self) {
         for view in &mut self.views {
             view.draws.clear();
@@ -134,12 +177,7 @@ impl GeometryQueue {
     ) {
         self.clear();
         self.particles.extend_from_slice(particles);
-        let meshes = world
-            .get_resource::<ExtractedMeshes2d>()
-            .map_or(&[][..], |meshes| meshes.0.as_slice());
-        let multi_meshes = world
-            .get_resource::<ExtractedSubtrees>()
-            .map_or(&[][..], |extracted| extracted.multi_meshes.as_slice());
+        let (meshes, multi_meshes) = Self::extracted(world);
         if meshes.is_empty() && multi_meshes.is_empty() && particles.is_empty() {
             return;
         }

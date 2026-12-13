@@ -4,8 +4,8 @@ use nara_asset::{
     AssetProductRef, AssetServer, Assets,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
     model::{
-        Indices, Material3dAsset, Material3dDescriptor, MaterialTexture, MeshAsset, MeshAttributes,
-        MeshMorphTarget, MeshTopology, MorphDelta3d, TextureUvSet, UvTransform2d, VertexSkin,
+        Indices, Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, MeshMorphTarget,
+        MeshTopology, MorphDelta3d, TextureBinding3d, TextureUvSet, UvTransform2d, VertexSkin,
     },
 };
 use nara_core::{Color, Mat4, Quat, Vec2, Vec3, camera::rh::view::look_to_mat4};
@@ -43,8 +43,8 @@ fn shading_overrides_lighting_fog_and_decals_per_camera() {
     let base = Vec3::new(0.8, 0.2, 0.04);
     let fog = Vec3::new(0.02, 0.15, 0.75);
     world.spawn((
-        Mesh3d(geometry::plane(Vec2::new(8.0, 6.0)).unwrap()),
-        StandardMaterial(Arc::new(
+        Mesh3d::from_mesh(geometry::plane(Vec2::new(8.0, 6.0)).unwrap()),
+        StandardMaterial::from_asset(Arc::new(
             Material3dAsset::new(Material3dDescriptor {
                 base_color: Color::rgb(base.x, base.y, base.z),
                 normal_texture: Some(normal),
@@ -57,7 +57,7 @@ fn shading_overrides_lighting_fog_and_decals_per_camera() {
         )),
     ));
     world.spawn((
-        Mesh3d(geometry::cuboid(Vec3::new(6.0, 2.0, 0.25)).unwrap()),
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::new(6.0, 2.0, 0.25)).unwrap()),
         Transform3d::from_translation(Vec3::new(0.0, 1.0, -1.125)),
     ));
     let directional = world
@@ -281,7 +281,7 @@ fn wireframe_draws_deformed_edges_and_preserves_outline_and_view_depth() {
     )
     .unwrap();
     world.spawn((
-        Mesh3d(Arc::new(deformed)),
+        Mesh3d::from_mesh(Arc::new(deformed)),
         SkinnedMesh::new(vec![Mat4::from_translation(Vec3::X * 2.7)]).unwrap(),
         MorphWeights3d { weights: vec![1.0] },
         Outline3d::VISIBLE.with_color(Color::rgb(1.0, 0.0, 0.0)),
@@ -420,7 +420,7 @@ fn wireframe_renders_sloped_triangles_without_depth_fighting() {
         ..Default::default()
     };
     world.spawn((
-        Mesh3d(geometry::plane(Vec2::new(4.0, 4.0)).unwrap()),
+        Mesh3d::from_mesh(geometry::plane(Vec2::new(4.0, 4.0)).unwrap()),
         transform,
     ));
     let camera = world
@@ -507,7 +507,7 @@ fn propagate_scene(world: &mut World) {
 }
 
 fn mesh(positions: Vec<Vec3>, indices: Vec<u16>, topology: MeshTopology) -> Mesh3d {
-    Mesh3d(Arc::new(
+    Mesh3d::from_mesh(Arc::new(
         MeshAsset::from_streams(
             positions,
             Indices::U16(indices),
@@ -519,7 +519,7 @@ fn mesh(positions: Vec<Vec3>, indices: Vec<u16>, topology: MeshTopology) -> Mesh
     ))
 }
 
-fn material_texel(world: &mut World, id: u8, pixel: [u8; 4]) -> MaterialTexture {
+fn material_texel(world: &mut World, id: u8, pixel: [u8; 4]) -> TextureBinding3d {
     let image = AssetProductRef::from_bytes([id; 32]).unwrap();
     let handle = world
         .get_resource_or_init::<AssetServer>()
@@ -535,8 +535,8 @@ fn material_texel(world: &mut World, id: u8, pixel: [u8; 4]) -> MaterialTexture 
         )
         .unwrap(),
     );
-    MaterialTexture {
-        image,
+    TextureBinding3d {
+        texture: image.into(),
         sampler: SamplerDescriptor::NEAREST_CLAMP,
         uv_set: TextureUvSet::Uv0,
         uv_transform: UvTransform2d::IDENTITY,

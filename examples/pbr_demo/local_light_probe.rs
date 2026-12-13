@@ -24,9 +24,12 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
         },
     ));
     let matte = StandardMaterial::matte(Color::rgb(0.65, 0.65, 0.65), 1.0);
-    world.spawn((Mesh3d(geometry::plane(Vec2::splat(10.0))?), matte.clone()));
     world.spawn((
-        Mesh3d(geometry::cuboid(Vec3::new(0.9, 1.6, 0.9))?),
+        Mesh3d::from_mesh(geometry::plane(Vec2::splat(10.0))?),
+        matte.clone(),
+    ));
+    world.spawn((
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::new(0.9, 1.6, 0.9))?),
         matte,
         Transform3d::from_translation(Vec3::Y * 0.8),
     ));

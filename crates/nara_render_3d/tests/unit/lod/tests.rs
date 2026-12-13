@@ -15,7 +15,7 @@ fn removing_a_group_retires_its_handles_before_adding_authored_levels() {
     let entity = world
         .spawn(LodGroup3dHandles(vec![LodLevel3dHandles {
             max_distance: 2.0,
-            mesh: nara_asset::allocate_anonymous_handle().unwrap(),
+            mesh: nara_asset::allocate_anonymous_handle().unwrap().into(),
             material: None,
         }]))
         .id();
@@ -27,7 +27,8 @@ fn removing_a_group_retires_its_handles_before_adding_authored_levels() {
     let authored = LodGroup3d {
         levels: vec![LodLevel3d {
             max_distance: None,
-            mesh: AssetProductRef::primary("d88675b4-cfe8-43fa-86e6-b37035ea5541".parse().unwrap()),
+            mesh: AssetProductRef::primary("d88675b4-cfe8-43fa-86e6-b37035ea5541".parse().unwrap())
+                .into(),
             material: None,
         }],
         ..Default::default()
@@ -46,7 +47,7 @@ fn unordered_bands_use_the_first_tie_and_keep_hysteresis_through_culling() {
         [20.0, 10.0, f32::NAN, 20.0, -1.0]
             .map(|max_distance| LodLevel3dHandles {
                 max_distance,
-                mesh,
+                mesh: mesh.into(),
                 material: None,
             })
             .into(),
@@ -83,7 +84,7 @@ fn unbounded_authored_band_and_optional_transition_cover_the_distance_range() {
         levels: [Some(10.0), Some(12.0), None]
             .map(|max_distance| LodLevel3d {
                 max_distance,
-                mesh,
+                mesh: mesh.into(),
                 material: None,
             })
             .into(),

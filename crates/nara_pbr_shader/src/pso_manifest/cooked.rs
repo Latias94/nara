@@ -2,8 +2,8 @@
 //! Row flags identify two booleans and the presence of each optional 32-byte field.
 
 use super::{
-    AssetProductRef, MAX_ENTRIES, MaterialLayoutTier, MeshTopology, PsoAlphaMode, PsoManifest,
-    PsoManifestEntry, PsoManifestError, PsoPassMask, VERSION,
+    AssetProductRef, BlendMode, MAX_ENTRIES, MaterialLayoutTier, MeshTopology, PsoAlphaMode,
+    PsoManifest, PsoManifestEntry, PsoManifestError, PsoPassMask, VERSION,
 };
 
 const HEADER_BYTES: usize = 12;
@@ -34,7 +34,13 @@ impl PsoManifest {
                 | (u8::from(entry.shader_digest.is_some()) * SHADER_DIGEST);
             bytes.extend_from_slice(&[
                 entry.tier as u8,
-                entry.alpha as u8,
+                match entry.alpha {
+                    PsoAlphaMode::Opaque => 0,
+                    PsoAlphaMode::Mask => 1,
+                    PsoAlphaMode::Blend(BlendMode::Premultiplied) => 2,
+                    PsoAlphaMode::Blend(BlendMode::Straight) => 3,
+                    PsoAlphaMode::Blend(BlendMode::Additive) => 4,
+                },
                 entry.topology as u8,
                 flags,
                 entry.passes.0,
@@ -110,7 +116,9 @@ fn read_entry(row: &[u8; ROW_BYTES]) -> Result<PsoManifestEntry, PsoManifestErro
     let alpha = match alpha {
         0 => PsoAlphaMode::Opaque,
         1 => PsoAlphaMode::Mask,
-        2 => PsoAlphaMode::Blend,
+        2 => PsoAlphaMode::Blend(BlendMode::Premultiplied),
+        3 => PsoAlphaMode::Blend(BlendMode::Straight),
+        4 => PsoAlphaMode::Blend(BlendMode::Additive),
         _ => return Err(Format("alpha mode")),
     };
     let topology = match topology {

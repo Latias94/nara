@@ -145,7 +145,7 @@ fn observe_scene(
         origin.generation,
         &origin.accumulated_offset,
         &origin.last_delta.to_array(),
-        glass.0.descriptor().ior,
+        glass.0.inline_asset().unwrap().descriptor().ior,
         &spinner.rotation.to_array(),
     );
     Ok(())

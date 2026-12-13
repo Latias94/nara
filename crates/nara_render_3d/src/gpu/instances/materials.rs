@@ -3,15 +3,14 @@ use std::{
     sync::Arc,
 };
 
-use nara_asset::{AssetServer, Assets, Handle, image::ImageAsset, model::Material3dAsset};
+use nara_asset::{AssetServer, Assets, image::ImageAsset, model::Material3dAsset};
 use nara_ecs::{
-    EntityRef, World,
+    World,
     bevy_ecs::change_detection::{DetectChanges, Tick},
 };
-use nara_render_core::RenderImage2d;
 
 use crate::{
-    BaseColorRenderImage, Material3d, Material3dOptions, MaterialLayoutTier, StandardMaterial,
+    Material3d, Material3dOptions, MaterialLayoutTier,
     gpu::material::{Alpha, MaterialImages, SurfaceData, uses_stock_transmission},
 };
 
@@ -51,7 +50,6 @@ impl MaterialRoute {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct MaterialKey {
     base: Option<usize>,
-    image: Option<Handle<RenderImage2d>>,
     shader: Option<ShaderKey>,
 }
 
@@ -65,22 +63,15 @@ struct ShaderKey {
 
 pub(super) struct MaterialInputs<'a> {
     base: Option<&'a Arc<Material3dAsset>>,
-    image: Option<Handle<RenderImage2d>>,
     shader: Option<&'a Material3d>,
 }
 
 impl<'a> MaterialInputs<'a> {
-    pub(super) fn get(
-        entity: EntityRef<'a>,
-        override_material: Option<&'a Arc<Material3dAsset>>,
+    pub(super) fn new(
+        base: Option<&'a Arc<Material3dAsset>>,
         shader: Option<&'a Material3d>,
     ) -> Self {
-        Self {
-            base: override_material
-                .or_else(|| entity.get::<StandardMaterial>().map(|material| &material.0)),
-            image: entity.get::<BaseColorRenderImage>().map(|image| image.0),
-            shader,
-        }
+        Self { base, shader }
     }
 
     fn base_key(&self) -> Option<usize> {
@@ -90,7 +81,6 @@ impl<'a> MaterialInputs<'a> {
     fn key(&self) -> MaterialKey {
         MaterialKey {
             base: self.base_key(),
-            image: self.image,
             shader: self.shader.map(|shader| ShaderKey {
                 generation: shader.material_gen(),
                 digest: shader.digest(),
@@ -102,7 +92,6 @@ impl<'a> MaterialInputs<'a> {
 
     pub(super) fn matches(&self, key: &MaterialKey) -> bool {
         self.base_key() == key.base
-            && self.image == key.image
             && match (self.shader, &key.shader) {
                 (None, None) => true,
                 (Some(shader), Some(key)) => {
@@ -137,8 +126,8 @@ pub(in crate::gpu) struct MaterialTable {
 }
 
 impl Material {
-    pub(in crate::gpu) fn surface_binding(&self) -> (Option<usize>, Option<Handle<RenderImage2d>>) {
-        (self.key.base, self.key.image)
+    pub(in crate::gpu) fn surface_binding(&self) -> Option<usize> {
+        self.key.base
     }
 
     pub(in crate::gpu) fn tier(&self) -> MaterialLayoutTier {
@@ -149,10 +138,10 @@ impl Material {
             })
     }
 
-    pub(in crate::gpu) fn alpha_mode(&self) -> nara_asset::model::MaterialAlphaMode {
+    pub(in crate::gpu) fn alpha_mode(&self) -> nara_asset::model::AlphaMode {
         self.source
             .as_ref()
-            .map_or(nara_asset::model::MaterialAlphaMode::Opaque, |asset| {
+            .map_or(nara_asset::model::AlphaMode::Opaque, |asset| {
                 asset.descriptor().alpha_mode
             })
     }
@@ -179,14 +168,17 @@ impl MaterialTable {
         }
         let source = inputs.base.cloned();
         let descriptor = source.as_deref().unwrap_or(&self.default).descriptor();
-        let images =
-            MaterialImages::capture(world, descriptor, inputs.image, inputs.shader.is_some());
+        let images = MaterialImages::capture(world, descriptor, inputs.shader.is_some());
         let surface = images.surface_data(descriptor);
+        let custom = inputs.shader.cloned().map(|mut material| {
+            material.capture_textures(world);
+            material
+        });
         let material = Some(Material {
             alpha: descriptor.alpha_mode.into(),
             double_sided: descriptor.double_sided,
             images,
-            custom: inputs.shader.cloned(),
+            custom,
             source,
             key: key.clone(),
             references: 1,
@@ -257,14 +249,18 @@ impl MaterialTable {
         for (entry, surface) in self.entries.iter_mut().zip(&mut self.surfaces) {
             let Some(material) = entry else { continue };
             let asset = material.source.as_deref().unwrap_or(&self.default);
-            if asset.dependencies().next().is_some() {
-                material.images = MaterialImages::capture(
-                    world,
-                    asset.descriptor(),
-                    material.key.image,
-                    material.custom.is_some(),
-                );
+            if asset
+                .descriptor()
+                .texture_slots()
+                .iter()
+                .any(|(_, texture)| texture.is_some())
+            {
+                material.images =
+                    MaterialImages::capture(world, asset.descriptor(), material.custom.is_some());
                 *surface = material.images.surface_data(asset.descriptor());
+            }
+            if let Some(custom) = &mut material.custom {
+                custom.capture_textures(world);
             }
         }
     }

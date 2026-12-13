@@ -63,17 +63,17 @@ fn parameterless_extensions_keep_the_stock_interface() {
     assert!(material.parameter_values().is_none());
     assert!(matches!(
         material.set_parameters(&parameters(1.0)),
-        Err(Material3dShaderError::MissingParameters)
+        Err(MaterialBindingError::MissingParameters)
     ));
     let unresolved =
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.unknown; }";
     assert!(matches!(
         Material3d::from_wgsl(unresolved),
-        Err(Material3dShaderError::Shader(CompileError::Invalid(_)))
+        Err(ShaderCompileError::Invalid(_))
     ));
     assert!(matches!(
         Material3d::from_wgsl(&" ".repeat(64 * 1024 + 1)),
-        Err(Material3dShaderError::Shader(CompileError::TooLarge))
+        Err(ShaderCompileError::TooLarge)
     ));
     let hook = format!("fn fullscreen_position() -> vec2f {{ return vec2f(0.0); }}\n{PLAIN}");
     Material3d::from_wgsl(&hook).unwrap();
@@ -100,7 +100,7 @@ fn cooked_material_instantiates_typed_and_reflected_parameter_values() {
     assert_eq!(typed.uniform_data(), reflected.uniform_data());
     assert!(matches!(
         Material3d::from_cooked_parameters(&shader, &DifferentLayout { strength: 1.0 }),
-        Err(Material3dShaderError::ParameterLayout)
+        Err(MaterialBindingError::ParameterLayout)
     ));
 
     let different_ids = DifferentIds {
@@ -110,7 +110,7 @@ fn cooked_material_instantiates_typed_and_reflected_parameter_values() {
     };
     assert!(matches!(
         Material3d::from_cooked_parameters(&shader, &different_ids),
-        Err(Material3dShaderError::ParameterLayout)
+        Err(MaterialBindingError::ParameterLayout)
     ));
     let source = format!(
         "struct MaterialParameters {{ strength: f32, tint: vec3f, channel: u32 }};\n\
@@ -159,7 +159,7 @@ fn cooked_material_accepts_raw_matrix_bytes_without_a_typed_layout() {
     material.validate_resources().unwrap();
     assert!(matches!(
         Material3d::from_cooked_with_values(&shader, MaterialParameterValues::default()),
-        Err(Material3dShaderError::MissingParameters)
+        Err(MaterialBindingError::MissingParameters)
     ));
 }
 
@@ -268,21 +268,21 @@ fn failed_value_updates_leave_the_admitted_uniform_intact() {
     let before = material.uniform_data().unwrap().clone();
     assert!(matches!(
         material.set_parameters(&DifferentLayout { strength: 1.0 }),
-        Err(Material3dShaderError::ParameterLayout)
+        Err(MaterialBindingError::ParameterLayout)
     ));
     assert!(matches!(
         material.read_parameters::<DifferentLayout>(),
-        Err(Material3dShaderError::ParameterLayout)
+        Err(MaterialBindingError::ParameterLayout)
     ));
     assert!(matches!(
         material.set_parameters(&parameters(f32::NAN)),
-        Err(Material3dShaderError::Parameters(
+        Err(MaterialBindingError::Parameters(
             MaterialDeclarationError::NonFiniteParameter(_)
         ))
     ));
     assert!(matches!(
         material.set_parameter_values(MaterialParameterValues::new()),
-        Err(Material3dShaderError::Parameters(
+        Err(MaterialBindingError::Parameters(
             MaterialDeclarationError::MissingParameter(_)
         ))
     ));
@@ -297,7 +297,7 @@ fn rejects_a_layout_inconsistent_with_the_naga_uniform() {
         MaterialParameterLayout::new(layout.fields().to_vec(), layout.byte_size() + 16).unwrap();
     assert!(matches!(
         compile_material_3d(TYPED, Some(&wrong), Material3dOptions::default()),
-        Err(CompileError::Invalid(message)) if message.contains("span")
+        Err(ShaderCompileError::Invalid(message)) if message.contains("span")
     ));
 }
 
@@ -356,9 +356,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f { return color(input); }
     ] {
         assert!(matches!(
             Material3d::from_wgsl(hook),
-            Err(Material3dShaderError::Shader(
-                CompileError::FragmentDiscard { .. }
-            ))
+            Err(ShaderCompileError::FragmentDiscard { .. })
         ));
     }
 }
@@ -396,11 +394,11 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
     let initial_gen = material.material_gen();
     assert!(matches!(
         material.validate_resources(),
-        Err(Material3dResourceError::Missing { binding: 0, .. })
+        Err(MaterialBindingError::Missing { binding: 0, .. })
     ));
     assert!(matches!(
         material.set_uniform_bytes(vec![0; 12]),
-        Err(Material3dResourceError::UniformSize {
+        Err(MaterialBindingError::UniformSize {
             expected: 16,
             actual: 12
         })
@@ -409,23 +407,23 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
     material.set_uniform_bytes(vec![0; 16]).unwrap();
     assert!(matches!(
         material.validate_resources(),
-        Err(Material3dResourceError::Missing { binding: 1, .. })
+        Err(MaterialBindingError::Missing { binding: 1, .. })
     ));
     assert!(matches!(
         material.set_storage_bytes(vec![0; 12]),
-        Err(Material3dResourceError::StorageSize {
+        Err(MaterialBindingError::StorageSize {
             min_size: 16,
             actual: 12
         })
     ));
     material.set_storage_bytes(vec![0; 16]).unwrap();
     assert!(matches!(
-        material.set_custom_image(4, pixel.clone()),
-        Err(Material3dResourceError::Kind { binding: 4, .. })
+        material.set_custom_texture(4, pixel.clone()),
+        Err(MaterialBindingError::Kind { binding: 4, .. })
     ));
     assert!(matches!(
         material.set_custom_image_array(4, vec![pixel.clone(), other_size]),
-        Err(Material3dResourceError::ArrayLayers { binding: 4 })
+        Err(MaterialBindingError::ArrayLayers { binding: 4 })
     ));
     material.set_custom_image_array(4, vec![pixel]).unwrap();
     material

@@ -218,7 +218,10 @@ fn sliced_borders_clamp_in_source_and_destination_without_gaps() {
 #[test]
 fn additive_sprite_keeps_its_custom_material_and_splits_the_blend_batch() {
     let (mut app, texture) = visual_app(ImageExtent::new(2, 2));
-    let materials = palette_materials("test.visuals", AlphaMode2d::Blend);
+    let materials = palette_materials(
+        "test.visuals",
+        AlphaMode::Blend(nara_asset::BlendMode::Straight),
+    );
     let binding = materials
         .current("test.visuals")
         .unwrap()
@@ -229,11 +232,17 @@ fn additive_sprite_keeps_its_custom_material_and_splits_the_blend_batch() {
                 z: 0.0,
                 w: 0.0,
             },
-            BTreeMap::from([("palette".to_owned(), texture)]),
+            BTreeMap::from([(
+                "palette".to_owned(),
+                nara_asset::TextureRef::handle(texture),
+            )]),
         )
         .unwrap();
     let world = app.world_mut().unwrap();
-    for alpha_mode in [AlphaMode2d::Blend, AlphaMode2d::Additive] {
+    for alpha_mode in [
+        AlphaMode::Blend(nara_asset::BlendMode::Straight),
+        AlphaMode::Blend(nara_asset::BlendMode::Additive),
+    ] {
         world.spawn((
             Sprite::from_image(texture, Vec2::ONE).with_alpha_mode(alpha_mode),
             Transform2d::default(),
@@ -245,8 +254,14 @@ fn additive_sprite_keeps_its_custom_material_and_splits_the_blend_batch() {
     runtime.drive(Duration::ZERO).unwrap();
     let batches = runtime.world().resource::<SpriteBatches>().as_slice();
     assert_eq!(batches.len(), 2);
-    assert_eq!(batches[0].material.alpha_mode, AlphaMode2d::Blend);
-    assert_eq!(batches[1].material.alpha_mode, AlphaMode2d::Additive);
+    assert_eq!(
+        batches[0].material.alpha_mode,
+        AlphaMode::Blend(nara_asset::BlendMode::Straight)
+    );
+    assert_eq!(
+        batches[1].material.alpha_mode,
+        AlphaMode::Blend(nara_asset::BlendMode::Additive)
+    );
     for batch in batches {
         assert_eq!(batch.material_extension.as_ref().unwrap().binding, binding);
     }
@@ -261,7 +276,7 @@ fn particles_use_sprite_batches_and_follow_inherited_visibility() {
         max_particles: 2,
         burst: 2,
         size_over_life: [2.0; 2].into(),
-        alpha_mode: AlphaMode2d::Additive,
+        alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Additive),
         layer: 3,
         sort_key: 8,
         local_space: true,
@@ -288,7 +303,7 @@ fn particles_use_sprite_batches_and_follow_inherited_visibility() {
     ));
     world.spawn((
         Sprite::from_image(texture, Vec2::ONE)
-            .with_alpha_mode(AlphaMode2d::Additive)
+            .with_alpha_mode(AlphaMode::Blend(nara_asset::BlendMode::Additive))
             .with_layer(3)
             .with_sort_key(8),
         Transform2d::default(),
@@ -304,7 +319,10 @@ fn particles_use_sprite_batches_and_follow_inherited_visibility() {
     assert_eq!(quads.len(), 3);
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].instances.len(), 3);
-    assert_eq!(batches[0].material.alpha_mode, AlphaMode2d::Additive);
+    assert_eq!(
+        batches[0].material.alpha_mode,
+        AlphaMode::Blend(nara_asset::BlendMode::Additive)
+    );
     for quad in &quads[..2] {
         assert_eq!(quad.entity, emitter);
         assert_eq!(quad.world_center, Vec2::new(5.0, -3.0));

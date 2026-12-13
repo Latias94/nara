@@ -221,7 +221,7 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
             [inverse(1), inverse(4), inverse(2), 0]
         })
         .collect::<Vec<_>>();
-    let mut lut = ColorGradingLut::new(2, lut).unwrap();
+    let mut lut = ColorGradingLut::try_new(2, lut).unwrap();
     lut.domain = LutDomain::Linear;
     world.entity_mut(camera).insert(ColorGradingSettings {
         lut: Some(lut),
@@ -1487,7 +1487,7 @@ fn srgb_identity_lut_preserves_dark_tones_and_reuses_texture_on_edit() {
         .unwrap();
     let baseline = target.draw_with_world(&mut renderer, &world, &input).0;
     world.entity_mut(camera).insert(ColorGradingSettings {
-        lut: Some(ColorGradingLut::new(16, identity).unwrap()),
+        lut: Some(ColorGradingLut::try_new(16, identity).unwrap()),
         ..Default::default()
     });
     let (graded, report) = target.draw_with_world(&mut renderer, &world, &input);
@@ -1520,7 +1520,7 @@ fn srgb_identity_lut_preserves_dark_tones_and_reuses_texture_on_edit() {
             .all(|pair| pair[0][0] <= pair[1][0] + 1)
     );
     world.get_mut::<ColorGradingSettings>(camera).unwrap().lut =
-        Some(ColorGradingLut::new(16, vec![[0, 0, 0, 255]; 4096]).unwrap());
+        Some(ColorGradingLut::try_new(16, vec![[0, 0, 0, 255]; 4096]).unwrap());
     let (changed, report) = target.draw_with_world(&mut renderer, &world, &input);
     assert_no_native_creates(report.work);
     assert_eq!(report.work.issued_texture_write_calls, 1);
@@ -1674,7 +1674,7 @@ fn outline_reads_a_declared_mask_image_in_the_same_submission() {
         })
         .collect::<Vec<_>>();
     world.entity_mut(camera).insert(ColorGradingSettings {
-        lut: Some(ColorGradingLut::new(2, lut).unwrap()),
+        lut: Some(ColorGradingLut::try_new(2, lut).unwrap()),
         ..Default::default()
     });
     #[cfg(feature = "shader-wesl")]

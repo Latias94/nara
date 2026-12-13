@@ -228,7 +228,7 @@ fn revalidates_uniformity_and_the_tier_budget_after_digest_verification() {
     let bytes = replace_authored(&shader, &divergent);
     assert!(matches!(
         Material3dShaderAsset::from_cooked(&bytes),
-        Err(Material3dShaderAssetError::Shader(Material3dShaderError::Invalid(message)))
+        Err(Material3dShaderAssetError::Shader(ShaderCompileError::Invalid(message)))
             if message.contains("dpdx")
     ));
 
@@ -241,7 +241,7 @@ fn revalidates_uniformity_and_the_tier_budget_after_digest_verification() {
     assert!(matches!(
         Material3dShaderAsset::from_cooked(&bytes),
         Err(Material3dShaderAssetError::Shader(
-            Material3dShaderError::BindingBudget { .. }
+            ShaderCompileError::BindingBudget { .. }
         ))
     ));
 }

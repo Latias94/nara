@@ -27,9 +27,9 @@ pub struct Gallery {
 }
 
 pub fn material(descriptor: Material3dDescriptor) -> Result<StandardMaterial, Box<dyn Error>> {
-    Ok(StandardMaterial(Arc::new(Material3dAsset::new(
-        descriptor,
-    )?)))
+    Ok(StandardMaterial::from_asset(Arc::new(
+        Material3dAsset::new(descriptor)?,
+    )))
 }
 
 pub fn jade() -> Result<StandardMaterial, Box<dyn Error>> {
@@ -37,7 +37,7 @@ pub fn jade() -> Result<StandardMaterial, Box<dyn Error>> {
         base_color: Color::rgb(0.065, 0.29, 0.17),
         roughness: 0.26,
         subsurface_factor: 0.92,
-        subsurface_color: Vec3::new(0.25, 0.91, 0.44),
+        subsurface_color: nara::core::LinearRgb::new(0.25, 0.91, 0.44),
         subsurface_radius: 0.48,
         ..Default::default()
     })
@@ -78,8 +78,8 @@ pub fn spawn(
                 base_density: 0.007,
                 base_height: 1.3,
                 height_falloff: 0.32,
-                albedo: Vec3::new(0.70, 0.79, 0.88),
-                ambient_inscatter: Vec3::splat(0.014),
+                albedo: nara::core::LinearRgb::new(0.70, 0.79, 0.88),
+                ambient_inscatter: nara::core::LinearRgb::splat(0.014),
                 anisotropy: 0.35,
                 max_distance: 25.0,
                 grid_dimensions: FogGridDimensions([128, 72, 64]),
@@ -91,7 +91,9 @@ pub fn spawn(
 
     let lamp = Vec3::new(-5.05, 5.8, 0.70);
     let landing = Vec3::new(-1.45, 0.0, 2.95);
-    let gobo_pose = Transform3d::looking_at(lamp, landing, Vec3::Y).ok_or("invalid gobo pose")?;
+    let gobo_pose = Transform3d::from_translation(lamp)
+        .try_looking_at(landing, Vec3::Y)
+        .ok_or("invalid gobo pose")?;
     let shaft = world
         .spawn((
             Name::new("Light shaft through west clerestory"),
@@ -99,7 +101,7 @@ pub fn spawn(
                 shape: FogVolumeShape3d::Ellipsoid,
                 half_extents: Vec3::new(1.28, 1.05, 3.40),
                 density: 0.09,
-                albedo: Vec3::new(0.93, 0.96, 1.0),
+                albedo: nara::core::LinearRgb::new(0.93, 0.96, 1.0),
                 edge_falloff: 0.70,
                 anisotropy_override: Some(0.35),
                 ..Default::default()
@@ -124,12 +126,9 @@ pub fn spawn(
             gobo_pose,
         ))
         .id();
-    let softbox = Transform3d::looking_at(
-        Vec3::new(3.75, 4.25, 4.7),
-        Vec3::new(2.65, 0.85, 2.65),
-        Vec3::Y,
-    )
-    .ok_or("invalid studio light pose")?;
+    let softbox = Transform3d::from_translation(Vec3::new(3.75, 4.25, 4.7))
+        .try_looking_at(Vec3::new(2.65, 0.85, 2.65), Vec3::Y)
+        .ok_or("invalid studio light pose")?;
     let softbox = world
         .spawn((
             Name::new("Rectangular specimen softbox"),
@@ -191,14 +190,14 @@ fn spawn_crystal(world: &mut World, chassis: &StandardMaterial) -> Result<Entity
         transmission_factor: 0.98,
         ior: 1.51,
         thickness_factor: 0.87,
-        attenuation_color: Vec3::new(0.36, 0.89, 0.64),
+        attenuation_color: nara::core::LinearRgb::new(0.36, 0.89, 0.64),
         attenuation_distance: 1.15,
         ..Default::default()
     })?;
     let crystal = world
         .spawn((
             Name::new("Emerald transmission specimen"),
-            Mesh3d(crystal_mesh()?),
+            Mesh3d::from_mesh(crystal_mesh()?),
             emerald,
             Transform3d::from_translation(center)
                 .with_rotation(Quat::from_rotation_y(-0.46))
@@ -212,7 +211,7 @@ fn spawn_crystal(world: &mut World, chassis: &StandardMaterial) -> Result<Entity
     ] {
         world.spawn((
             Name::new("Crystal plinth"),
-            Mesh3d(geometry::cylinder(radius, thickness, 32)?),
+            Mesh3d::from_mesh(geometry::cylinder(radius, thickness, 32)?),
             finish,
             Transform3d::from_xyz(center.x, height, center.z),
         ));
@@ -231,7 +230,7 @@ fn spawn_crystal(world: &mut World, chassis: &StandardMaterial) -> Result<Entity
     ] {
         world.spawn((
             Name::new("Crystal backlight fin"),
-            Mesh3d(bar.clone()),
+            Mesh3d::from_mesh(bar.clone()),
             copper_glow.clone(),
             NotShadowCaster,
             Transform3d::from_xyz(center.x + offset, 0.48 + height * 0.5, center.z - 0.58)

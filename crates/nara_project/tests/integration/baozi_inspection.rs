@@ -155,8 +155,11 @@ fn cook_follows_material_and_texture_remaps_and_rekeys_nic1_after_a_sidecar_edit
         .unwrap()
         .descriptor()
         .base_color_texture
+        .as_ref()
         .unwrap()
-        .image
+        .texture
+        .product_ref()
+        .unwrap()
     };
     assert_eq!(glass_texture(&archive), image);
 

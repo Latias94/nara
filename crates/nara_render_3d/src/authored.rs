@@ -1,25 +1,27 @@
-use std::{marker::PhantomData, sync::Arc};
+use std::{collections::BTreeSet, marker::PhantomData};
 
 use nara_app::{App, PluginError};
 use nara_asset::{
-    Asset, AssetProductRef, AssetServer, AssetStates, Assets, Handle, LoadState, image::ImageAsset,
+    Asset, AssetProductRef, AssetResolver, AssetSlot, Handle,
+    image::ImageAsset,
+    model::{Material3dAsset, MeshAsset},
 };
 use nara_ecs::{
     Component, Entity, World,
-    bevy_ecs::query::{Or, With, Without},
+    bevy_ecs::query::{Or, With},
 };
 use nara_scene::{
     components::{
-        Billboard3dSource, Camera3dSource, EnvironmentMapSource, Fog3dSource, Mesh3dSource,
-        ModelScene3dSource, ParticleEmitter3dSource, Projection3dSource, ReflectionProbe3dSource,
-        SceneAssetLinks, SkyboxSource, StandardMaterialSource, Trail3dSource,
+        Billboard3dSource, Camera3dSource, EnvironmentMapSource, Fog3dSource, ModelScene3dSource,
+        ParticleEmitter3dSource, Projection3dSource, ReflectionProbe3dSource, SceneAssetLinks,
+        SkyboxSource, Trail3dSource,
     },
     register_scene_dependency_kinds,
 };
 
 use crate::{
-    Camera3d, Fog3d, LightCookie3d, Mesh3d, MsaaSamples, MultiMesh3d, ProceduralSky, Projection3d,
-    Skybox, StandardMaterial, model_scene::share,
+    Camera3d, EnvironmentMap, Fog3d, LightCookie3d, Mesh3d, MsaaSamples, MultiMesh3d,
+    ProceduralSky, Projection3d, ReflectionProbe3d, Skybox, StandardMaterial, model_scene::share,
 };
 
 mod effects;
@@ -28,8 +30,8 @@ pub(super) fn register_dependency_kinds(app: &mut App) -> Result<(), PluginError
     register_scene_dependency_kinds(app, SkyboxSource::visit_asset_links)?;
     register_scene_dependency_kinds(app, EnvironmentMapSource::visit_asset_links)?;
     register_scene_dependency_kinds(app, ReflectionProbe3dSource::visit_asset_links)?;
-    register_scene_dependency_kinds(app, Mesh3dSource::visit_asset_links)?;
-    register_scene_dependency_kinds(app, StandardMaterialSource::visit_asset_links)?;
+    register_scene_dependency_kinds(app, Mesh3d::visit_asset_links)?;
+    register_scene_dependency_kinds(app, StandardMaterial::visit_asset_links)?;
     register_scene_dependency_kinds(app, ModelScene3dSource::visit_asset_links)?;
     register_scene_dependency_kinds(app, Billboard3dSource::visit_asset_links)?;
     register_scene_dependency_kinds(app, ParticleEmitter3dSource::visit_asset_links)?;
@@ -37,17 +39,17 @@ pub(super) fn register_dependency_kinds(app: &mut App) -> Result<(), PluginError
 }
 
 #[derive(Component)]
-struct FromScene<T: Component>(PhantomData<T>);
+struct Hydrated<S: Component>(PhantomData<S>);
 
 pub(crate) fn hydrate(world: &mut World) {
     effects::hydrate(world);
     hydrate_cameras(world);
     sync_source(world, |world, entity, source: Fog3dSource| {
         let fog = Fog3d::from_source(&source);
-        if fog.is_none() && world.get::<FromScene<Fog3d>>(entity).is_some() {
+        if fog.is_none() && world.get::<Hydrated<Fog3dSource>>(entity).is_some() {
             world
                 .entity_mut(entity)
-                .remove::<(Fog3d, FromScene<Fog3d>)>();
+                .remove::<(Fog3d, Hydrated<Fog3dSource>)>();
         }
         fog
     });
@@ -80,65 +82,77 @@ pub(crate) fn hydrate(world: &mut World) {
         world
             .query::<&LightCookie3d>()
             .iter(world)
-            .filter_map(|cookie| cookie.image),
+            .filter_map(|cookie| cookie.texture.as_ref()?.product_ref()),
+    );
+    let product = |map: &EnvironmentMap| map.image_slot()?.product_ref();
+    environments.extend(
+        world
+            .query::<&EnvironmentMap>()
+            .iter(world)
+            .filter_map(product),
+    );
+    environments.extend(
+        world
+            .query::<&ReflectionProbe3d>()
+            .iter(world)
+            .filter_map(|probe| probe.environment.as_ref().and_then(product)),
+    );
+    environments.extend(
+        world
+            .query::<&Skybox>()
+            .iter(world)
+            .filter_map(|sky| sky.image.as_ref()?.product_ref()),
+    );
+    environments.extend(
+        world
+            .query::<&crate::Material3d>()
+            .iter(world)
+            .flat_map(crate::Material3d::textures)
+            .filter_map(nara_asset::TextureRef::product_ref),
     );
     for image in environments {
         resident_handle::<ImageAsset>(world, image);
     }
-    hydrate_asset(
-        world,
-        |source: &Mesh3dSource| source.mesh,
-        |mesh: &Mesh3d| &mesh.0,
-        |_, mesh| Mesh3d(mesh),
-    );
-    hydrate_asset(
-        world,
-        |source: &StandardMaterialSource| source.material,
-        |material: &StandardMaterial| &material.0,
-        |world, material| {
-            for (reference, _) in material.dependencies() {
-                resident_handle::<ImageAsset>(world, reference);
-            }
-            StandardMaterial(material)
-        },
-    );
-    request_multimesh_products(world);
+    request_mesh_products(world);
 }
 
-fn request_multimesh_products(world: &mut World) {
-    use nara_asset::model::{Material3dAsset, MeshAsset};
+fn request_mesh_products(world: &mut World) {
+    let mut meshes = BTreeSet::new();
+    let mut materials = Vec::new();
+    {
+        let mut query = world.query::<&Mesh3d>();
+        for mesh in query.iter(world) {
+            meshes.extend(mesh.0.product_ref());
+        }
+    }
+    let mut query = world.query::<&StandardMaterial>();
+    for material in query.iter(world) {
+        materials.push(material.0.clone());
+    }
+    let mut query = world.query::<&MultiMesh3d>();
+    for batch in query.iter(world) {
+        meshes.extend(batch.mesh.product_ref());
+        materials.extend(batch.material.clone());
+    }
+    for mesh in meshes {
+        resident_handle::<MeshAsset>(world, mesh);
+    }
+    request_material_products(world, materials);
+}
 
-    let products: Vec<_> = world
-        .query::<&MultiMesh3d>()
-        .iter(world)
-        .map(|mesh| {
-            (
-                mesh.mesh,
-                mesh.mesh_source,
-                mesh.material,
-                mesh.material_source,
-            )
-        })
-        .collect();
-    for (mesh, mesh_source, material, material_source) in products {
-        if mesh.is_none()
-            && let Some(source) = mesh_source
-        {
-            resident_handle::<MeshAsset>(world, source);
+pub(crate) fn request_material_products(
+    world: &mut World,
+    materials: impl IntoIterator<Item = AssetSlot<Material3dAsset>>,
+) {
+    let mut images = BTreeSet::new();
+    for material in materials {
+        let _ = AssetResolver::request(world, &material);
+        if let Some(material) = AssetResolver::resolve(world, Some(&material)).value {
+            images.extend(material.dependencies().map(|(image, _)| image));
         }
-        let material =
-            material.or_else(|| resident_handle::<Material3dAsset>(world, material_source?));
-        if let Some(material) =
-            material.and_then(|handle| world.get_resource::<Assets<Material3dAsset>>()?.get(handle))
-        {
-            let images: Vec<_> = material
-                .dependencies()
-                .map(|(reference, _)| reference)
-                .collect();
-            for image in images {
-                resident_handle::<ImageAsset>(world, image);
-            }
-        }
+    }
+    for image in images {
+        resident_handle::<ImageAsset>(world, image);
     }
 }
 
@@ -183,7 +197,7 @@ fn sync_source<S: Component + Clone, T: Component + PartialEq>(
     bind: impl Fn(&mut World, Entity, S) -> Option<T>,
 ) {
     let mut query =
-        world.query_filtered::<(Entity, Option<&S>), Or<(With<S>, With<FromScene<T>>)>>();
+        world.query_filtered::<(Entity, Option<&S>), Or<(With<S>, With<Hydrated<S>>)>>();
     let sources: Vec<_> = query
         .iter(world)
         .map(|(entity, source)| (entity, source.cloned()))
@@ -194,53 +208,22 @@ fn sync_source<S: Component + Clone, T: Component + PartialEq>(
                 if let Some(value) = bind(world, entity, source)
                     && world.get::<T>(entity) != Some(&value)
                 {
-                    publish(world, entity, value);
+                    publish::<S, T>(world, entity, value);
                 }
             }
             None => {
-                world.entity_mut(entity).remove::<(T, FromScene<T>)>();
+                world.entity_mut(entity).remove::<(T, Hydrated<S>)>();
             }
         }
     }
 }
 
-fn publish<T: Component>(world: &mut World, entity: Entity, value: T) {
+fn publish<S: Component, T: Component>(world: &mut World, entity: Entity, value: T) {
     if let Ok(mut entity) = world.get_entity_mut(entity) {
         if !entity.contains::<T>() {
-            entity.insert(FromScene::<T>(PhantomData));
+            entity.insert(Hydrated::<S>(PhantomData));
         }
         entity.insert(value);
-    }
-}
-
-fn hydrate_asset<S: Component, A: Asset + Clone, T: Component>(
-    world: &mut World,
-    select: impl Fn(&S) -> AssetProductRef,
-    asset: impl Fn(&T) -> &Arc<A>,
-    wrap: impl Fn(&mut World, Arc<A>) -> T,
-) {
-    let obsolete: Vec<_> = world
-        .query_filtered::<Entity, (With<FromScene<T>>, Without<S>)>()
-        .iter(world)
-        .collect();
-    for entity in obsolete {
-        world.entity_mut(entity).remove::<(T, FromScene<T>)>();
-    }
-    let sources: Vec<_> = world
-        .query::<(Entity, &S)>()
-        .iter(world)
-        .map(|(entity, source)| (entity, select(source)))
-        .collect();
-    for (entity, reference) in sources {
-        if let Some(handle) = resident_handle(world, reference)
-            && let Ok(value) = share(world, handle)
-            && !world
-                .get::<T>(entity)
-                .is_some_and(|current| Arc::ptr_eq(asset(current), &value))
-        {
-            let component = wrap(world, value);
-            publish(world, entity, component);
-        }
     }
 }
 
@@ -248,25 +231,11 @@ pub(crate) fn resident_handle<T: Asset>(
     world: &mut World,
     reference: AssetProductRef,
 ) -> Option<Handle<T>> {
-    let server = world.get_resource::<AssetServer>()?;
-    if let Some(handle) = server.get_product_handle(reference) {
-        if world
-            .get_resource::<Assets<T>>()
-            .is_some_and(|assets| assets.get(handle).is_some())
-        {
-            return Some(handle);
-        }
-        if world
-            .get_resource::<AssetStates>()
-            .and_then(|states| states.state(handle.id()))
-            .is_some_and(|state| !matches!(state.load_state(), LoadState::Removed))
-        {
-            return None;
-        }
+    let slot = AssetSlot::product(reference);
+    let resolved = AssetResolver::resolve(world, Some(&slot));
+    if resolved.value.is_some() {
+        return resolved.handle;
     }
-    world
-        .get_resource_mut::<AssetServer>()?
-        .load_product::<T>(reference)
-        .ok()?;
+    let _ = AssetResolver::<T>::request(world, &slot);
     None
 }

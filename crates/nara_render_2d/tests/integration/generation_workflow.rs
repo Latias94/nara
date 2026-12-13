@@ -3,9 +3,10 @@ use std::{collections::BTreeMap, sync::Arc};
 use glam::{Vec2, Vec3, Vec4};
 use nara_asset::{AssetPath, Handle, allocate_anonymous_handle};
 use nara_render_2d::material::{
-    AlphaMode2d, Material2dDeclaration, Material2dLibrary, MaterialDeclarationError,
-    MaterialParameterKind, MaterialParameterValue, MaterialParameterValues, MaterialParameters,
-    MaterialShaderError, MaterialTextureDeclaration, MaterialUpdateError,
+    AlphaMode, Material2dDeclaration, Material2dLibrary, MaterialBindingError,
+    MaterialDeclarationError, MaterialParameterKind, MaterialParameterValue,
+    MaterialParameterValues, MaterialParameters, MaterialTextureDeclaration, MaterialUpdateError,
+    ShaderCompileError,
 };
 use nara_render_core::image::ImageAsset;
 
@@ -115,7 +116,7 @@ fn palette_declaration(id: &str) -> Material2dDeclaration {
     Material2dDeclaration::from_parameters::<PaletteParameters>(
         id,
         1,
-        AlphaMode2d::Blend,
+        AlphaMode::Blend(nara_asset::BlendMode::Straight),
         vec![MaterialTextureDeclaration::new("image.palette", "palette_texture", 1).unwrap()],
     )
     .unwrap()
@@ -125,7 +126,7 @@ fn surface_declaration(id: &str) -> Material2dDeclaration {
     Material2dDeclaration::from_parameters::<SurfaceParameters>(
         id,
         3,
-        AlphaMode2d::Blend,
+        AlphaMode::Blend(nara_asset::BlendMode::Straight),
         vec![
             MaterialTextureDeclaration::new("image.noise", "noise_texture", 1).unwrap(),
             MaterialTextureDeclaration::new("image.mask", "mask_texture", 2).unwrap(),
@@ -184,7 +185,10 @@ fn retained_palette_survives_newer_publication_failed_shader_and_library_drop() 
         MaterialParameterValue::Vec4([0.125, 0.25, 0.5, 1.0]),
     )]);
     let image_a: Handle<ImageAsset> = allocate_anonymous_handle().unwrap();
-    let textures_a = BTreeMap::from([("image.palette".to_owned(), image_a)]);
+    let textures_a = BTreeMap::from([(
+        "image.palette".to_owned(),
+        nara_asset::TextureRef::handle(image_a),
+    )]);
     let typed_a = captured_a.bind(&parameters, textures_a.clone()).unwrap();
     let dynamic_a = captured_a
         .bind_values(original_values.clone(), textures_a.clone())
@@ -265,7 +269,10 @@ fn retained_palette_survives_newer_publication_failed_shader_and_library_drop() 
 
     parameters.colors = Vec4::new(0.75, 0.5, 0.25, 0.125);
     let image_b: Handle<ImageAsset> = allocate_anonymous_handle().unwrap();
-    let textures_b = BTreeMap::from([("image.palette".to_owned(), image_b)]);
+    let textures_b = BTreeMap::from([(
+        "image.palette".to_owned(),
+        nara_asset::TextureRef::handle(image_b),
+    )]);
     let updated_b = published_b.bind(&parameters, textures_b.clone()).unwrap();
     assert_eq!(updated_b.generation(), &published_b);
     assert_eq!(updated_b.generation().shader(), &shader_b);
@@ -375,8 +382,14 @@ fn mixed_layout_round_trips_exact_bytes_and_images_without_republishing() {
     let noise: Handle<ImageAsset> = allocate_anonymous_handle().unwrap();
     let mask: Handle<ImageAsset> = allocate_anonymous_handle().unwrap();
     let textures = BTreeMap::from([
-        ("image.noise".to_owned(), noise),
-        ("image.mask".to_owned(), mask),
+        (
+            "image.noise".to_owned(),
+            nara_asset::TextureRef::handle(noise),
+        ),
+        (
+            "image.mask".to_owned(),
+            nara_asset::TextureRef::handle(mask),
+        ),
     ]);
     let typed = generation.bind(&parameters, textures.clone()).unwrap();
     let dynamic = generation
@@ -409,12 +422,15 @@ fn mixed_layout_round_trips_exact_bytes_and_images_without_republishing() {
     assert_eq!(reconstructed.encode_uniform().unwrap(), expected_bytes);
     assert_eq!(
         generation.bind(&PaletteParameters { colors: Vec4::ONE }, textures.clone()),
-        Err(MaterialUpdateError::ParameterLayout)
+        Err(MaterialBindingError::ParameterLayout)
     );
 
     let replacement_noise: Handle<ImageAsset> = allocate_anonymous_handle().unwrap();
     let mut updated_textures = textures.clone();
-    updated_textures.insert("image.noise".to_owned(), replacement_noise);
+    updated_textures.insert(
+        "image.noise".to_owned(),
+        nara_asset::TextureRef::handle(replacement_noise),
+    );
     let updated_parameters = SurfaceParameters {
         strength: 2.5,
         ..parameters.clone()
@@ -426,7 +442,10 @@ fn mixed_layout_round_trips_exact_bytes_and_images_without_republishing() {
     assert_eq!(updated.generation().shader(), typed.generation().shader());
     assert_ne!(updated.uniform_bytes(), typed.uniform_bytes());
     assert_eq!(updated.textures(), &updated_textures);
-    assert_eq!(typed.textures().get("image.noise"), Some(&noise));
+    assert_eq!(
+        typed.textures().get("image.noise"),
+        Some(&nara_asset::TextureRef::handle(noise))
+    );
     assert_eq!(typed.uniform_bytes(), expected_bytes.as_slice());
 
     let non_finite = SurfaceParameters {
@@ -435,7 +454,7 @@ fn mixed_layout_round_trips_exact_bytes_and_images_without_republishing() {
     };
     assert_eq!(
         generation.bind(&non_finite, textures.clone()),
-        Err(MaterialUpdateError::Declaration(
+        Err(MaterialBindingError::Parameters(
             MaterialDeclarationError::NonFiniteParameter("surface.strength".to_owned())
         ))
     );
@@ -446,7 +465,7 @@ fn mixed_layout_round_trips_exact_bytes_and_images_without_republishing() {
     );
     assert_eq!(
         generation.bind_values(non_finite_values, textures.clone()),
-        Err(MaterialUpdateError::Declaration(
+        Err(MaterialBindingError::Parameters(
             MaterialDeclarationError::NonFiniteParameter("surface.bias".to_owned())
         ))
     );
@@ -717,8 +736,14 @@ fn refused_source_manifests_and_wrong_binding_fields_preserve_current_material()
     let noise: Handle<ImageAsset> = allocate_anonymous_handle().unwrap();
     let mask: Handle<ImageAsset> = allocate_anonymous_handle().unwrap();
     let textures = BTreeMap::from([
-        ("image.noise".to_owned(), noise),
-        ("image.mask".to_owned(), mask),
+        (
+            "image.noise".to_owned(),
+            nara_asset::TextureRef::handle(noise),
+        ),
+        (
+            "image.mask".to_owned(),
+            nara_asset::TextureRef::handle(mask),
+        ),
     ]);
     let original_binding = current.bind(&parameters, textures.clone()).unwrap();
     assert_eq!(
@@ -759,9 +784,7 @@ fn refused_source_manifests_and_wrong_binding_fields_preserve_current_material()
     sources.insert(empty_path.clone(), Arc::<str>::from(""));
     assert!(matches!(
         library.prepare_update(id, &[empty_path], |path| read_source(&sources, path)),
-        Err(MaterialUpdateError::Shader(
-            MaterialShaderError::EmptySource
-        ))
+        Err(MaterialUpdateError::Shader(ShaderCompileError::EmptySource))
     ));
     assert_eq!(library.current(id), Some(&current));
 
@@ -796,7 +819,7 @@ fn refused_source_manifests_and_wrong_binding_fields_preserve_current_material()
     missing.remove("surface.strength");
     assert_eq!(
         current.bind_values(missing, textures.clone()),
-        Err(MaterialUpdateError::Declaration(
+        Err(MaterialBindingError::Parameters(
             MaterialDeclarationError::MissingParameter("surface.strength".to_owned())
         ))
     );
@@ -804,7 +827,7 @@ fn refused_source_manifests_and_wrong_binding_fields_preserve_current_material()
     unknown.insert("strength".to_owned(), MaterialParameterValue::F32(1.0));
     assert_eq!(
         current.bind_values(unknown, textures.clone()),
-        Err(MaterialUpdateError::Declaration(
+        Err(MaterialBindingError::Parameters(
             MaterialDeclarationError::UnknownParameter("strength".to_owned())
         ))
     );
@@ -815,7 +838,7 @@ fn refused_source_manifests_and_wrong_binding_fields_preserve_current_material()
     );
     assert_eq!(
         current.bind_values(wrong_kind, textures.clone()),
-        Err(MaterialUpdateError::Declaration(
+        Err(MaterialBindingError::Parameters(
             MaterialDeclarationError::ParameterKindMismatch {
                 id: "surface.bias".to_owned(),
                 expected: MaterialParameterKind::Vec3,
@@ -824,12 +847,18 @@ fn refused_source_manifests_and_wrong_binding_fields_preserve_current_material()
         ))
     );
     let shader_names_instead_of_ids = BTreeMap::from([
-        ("noise_texture".to_owned(), noise),
-        ("image.mask".to_owned(), mask),
+        (
+            "noise_texture".to_owned(),
+            nara_asset::TextureRef::handle(noise),
+        ),
+        (
+            "image.mask".to_owned(),
+            nara_asset::TextureRef::handle(mask),
+        ),
     ]);
     assert_eq!(
         current.bind_values(values, shader_names_instead_of_ids),
-        Err(MaterialUpdateError::TextureFields)
+        Err(MaterialBindingError::TextureFields)
     );
     assert_eq!(library.current(id), Some(&current));
     assert_eq!(

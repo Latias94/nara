@@ -5,7 +5,7 @@ use nara_asset::{
     image::{AddressMode, FilterMode, ImageAsset, ImageColorSpace},
     model::{Material3dAsset, MeshAsset, ModelAsset, ModelPrimitive, TextureUvSet},
 };
-use nara_core::{Vec2, Vec3, Vec4};
+use nara_core::{Vec2, Vec4};
 use nara_import_baozi::{ModelImportReport, import_with_report};
 
 const DISPLACEMENT: &str = "KHR_materials_displacement";
@@ -119,15 +119,25 @@ fn gltf_subsurface_factors_and_linear_red_mask_round_trip_through_nmat() {
     let material = material(&report.bundle, reference);
     let descriptor = material.descriptor();
     assert_eq!(descriptor.subsurface_factor, 0.625);
-    assert_eq!(descriptor.subsurface_color, Vec3::new(0.75, 0.5, 0.25));
+    assert_eq!(
+        descriptor.subsurface_color,
+        nara_core::LinearRgb::new(0.75, 0.5, 0.25)
+    );
     assert_eq!(descriptor.subsurface_radius, 0.125);
     assert_eq!(descriptor.height_scale, 0.25);
-    let mask = descriptor.subsurface_texture.unwrap();
+    let mask = descriptor.subsurface_texture.as_ref().unwrap();
     assert_eq!(mask.uv_set, TextureUvSet::Uv1);
     assert_eq!(mask.uv_transform.offset, Vec2::new(0.25, 0.5));
     assert_eq!(mask.sampler.mag_filter, FilterMode::Nearest);
     assert_eq!(mask.sampler.address_mode_u, AddressMode::ClampToEdge);
-    let image = ImageAsset::from_cooked(&report.bundle.get(mask.image).unwrap().bytes).unwrap();
+    let image = ImageAsset::from_cooked(
+        &report
+            .bundle
+            .get(mask.texture.product_ref().unwrap())
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
     assert_eq!(image.color_space(), ImageColorSpace::Linear);
     assert_eq!(image.pixels(), PIXEL);
     assert!(
@@ -136,7 +146,7 @@ fn gltf_subsurface_factors_and_linear_red_mask_round_trip_through_nmat() {
             .get(reference)
             .unwrap()
             .dependencies
-            .contains(&mask.image)
+            .contains(&mask.texture.product_ref().unwrap())
     );
 }
 

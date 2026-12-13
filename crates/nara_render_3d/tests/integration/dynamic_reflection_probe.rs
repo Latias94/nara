@@ -10,8 +10,8 @@ use nara_asset::{
     AssetPlugin, AssetProductRef, AssetServer, Assets, allocate_anonymous_handle,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
     model::{
-        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, MeshAsset,
-        ShadingModel3d, TextureUvSet, UvTransform2d,
+        AlphaMode, Material3dAsset, Material3dDescriptor, MeshAsset, ShadingModel3d,
+        TextureBinding3d, TextureUvSet, UvTransform2d,
     },
 };
 use nara_core::{Affine3A, Color, Vec2, Vec3};
@@ -128,21 +128,21 @@ fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
     }
     let chrome = StandardMaterial::metal(Color::WHITE, 0.055);
     world.spawn((
-        Mesh3d(geometry::quad(Vec2::new(3.8, 0.75)).unwrap()),
+        Mesh3d::from_mesh(geometry::quad(Vec2::new(3.8, 0.75)).unwrap()),
         Transform3d::from_translation(base),
         chrome.clone(),
     ));
     // The sphere center projects to (80.5, 25.5). Two pixels below it, the
     // front normal reflects toward the same emitter as the flat receiver.
     world.spawn((
-        Mesh3d(geometry::icosphere(0.55, 3).unwrap()),
+        Mesh3d::from_mesh(geometry::icosphere(0.55, 3).unwrap()),
         Transform3d::from_translation(base + Vec3::new(65.0 / 48.0, 0.9375, 0.35)),
         chrome,
     ));
     let mesh = geometry::cuboid(Vec3::new(0.7, 1.0, 0.35)).unwrap();
     let emitter = world
         .spawn((
-            Mesh3d(mesh.clone()),
+            Mesh3d::from_mesh(mesh.clone()),
             Transform3d::from_translation(base + Vec3::new(0.95, 0.0, 3.0)),
             CAPTURE_LAYER,
             emissive(Vec3::X),
@@ -150,7 +150,7 @@ fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
         .id();
     // This occluder matches the reflected direction but belongs to a different layer.
     world.spawn((
-        Mesh3d(mesh),
+        Mesh3d::from_mesh(mesh),
         Transform3d::from_translation(base + Vec3::new(0.55, 0.0, 2.0)),
         RenderLayers::layer(6),
         emissive(Vec3::Y),
@@ -167,7 +167,7 @@ fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
             capture_settings,
             Transform3d::from_translation(base + Vec3::Z * 0.75),
             CAPTURE_LAYER,
-            Mesh3d(geometry::cuboid(Vec3::splat(0.8)).unwrap()),
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.8)).unwrap()),
             emissive(Vec3::Y).double_sided(true),
             // Capture radiance must bypass camera effects even if the probe carries them.
             ScreenFadeSettings {
@@ -333,7 +333,7 @@ fn moving_capture_publishes_across_eviction_and_retains_the_completed_origin() {
         RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), EXTENT).unwrap(),
     ];
     let cube = |color: Vec3| {
-        EnvironmentMap::cubemap(1, std::array::from_fn(|_| vec![color.to_array()])).unwrap()
+        EnvironmentMap::try_cubemap(1, std::array::from_fn(|_| vec![color.to_array()])).unwrap()
     };
     for (index, image) in images.into_iter().enumerate() {
         world.resource_mut::<RenderImageTargets>().insert(image);
@@ -359,7 +359,7 @@ fn moving_capture_publishes_across_eviction_and_retains_the_completed_origin() {
     }
     for x in [0.0, 20.0] {
         world.spawn((
-            Mesh3d(geometry::quad(Vec2::new(3.8, 1.0)).unwrap()),
+            Mesh3d::from_mesh(geometry::quad(Vec2::new(3.8, 1.0)).unwrap()),
             Transform3d::from_translation(Vec3::X * x),
             StandardMaterial::metal(Color::WHITE, 0.045),
         ));
@@ -382,7 +382,7 @@ fn moving_capture_publishes_across_eviction_and_retains_the_completed_origin() {
         .id();
     let emitter = world
         .spawn((
-            Mesh3d(geometry::cuboid(Vec3::new(0.38, 1.0, 0.25)).unwrap()),
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::new(0.38, 1.0, 0.25)).unwrap()),
             Transform3d::from_translation(Vec3::new(0.95, 0.0, 3.0)),
             CAPTURE_LAYER,
             emissive(Vec3::X),
@@ -457,13 +457,13 @@ fn capture_selects_probe_only_lod_and_batches_visible_multimeshes() {
         },
         Transform3d::from_translation(Vec3::Z * 5.0),
     ));
-    let mirror = Mesh3d(geometry::quad(Vec2::splat(3.8)).unwrap());
+    let mirror = Mesh3d::from_mesh(geometry::quad(Vec2::splat(3.8)).unwrap());
     world.spawn((
         mirror,
         StandardMaterial::metal(Color::WHITE, 0.045),
         Transform3d::default(),
     ));
-    let sky = EnvironmentMap::cubemap(1, std::array::from_fn(|_| vec![[0.0; 3]])).unwrap();
+    let sky = EnvironmentMap::try_cubemap(1, std::array::from_fn(|_| vec![[0.0; 3]])).unwrap();
     let mut probe = ReflectionCapture3d::new(ReflectionCaptureMode::OnDemand);
     probe.resolution = 64;
     probe.capture_layers = CAPTURE_LAYER;
@@ -479,14 +479,11 @@ fn capture_selects_probe_only_lod_and_batches_visible_multimeshes() {
     world
         .resource_mut::<Assets<MeshAsset>>()
         .insert(mesh, (*box_mesh).clone());
-    let lod_material = allocate_anonymous_handle().unwrap();
-    world
-        .resource_mut::<Assets<StandardMaterial>>()
-        .insert(lod_material, emissive(Vec3::X));
+    let lod_material = emissive(Vec3::X).0;
     world.spawn((
         LodGroup3dHandles(vec![LodLevel3dHandles {
             max_distance: 3.25,
-            mesh,
+            mesh: mesh.into(),
             material: Some(lod_material),
         }]),
         CAPTURE_LAYER,
@@ -598,14 +595,14 @@ fn capture_sorts_blend_by_face_depth_and_skips_offscreen_bc_uploads() {
         },
         Transform3d::from_translation(Vec3::Z * 5.0),
     ));
-    let quad = |size| Mesh3d(geometry::quad(size).unwrap());
+    let quad = |size| Mesh3d::from_mesh(geometry::quad(size).unwrap());
     world.spawn((
         quad(Vec2::splat(3.8)),
         StandardMaterial::metal(Color::WHITE, 0.045),
         Transform3d::default(),
     ));
     let origin = Vec3::Z * 0.75;
-    let sky = EnvironmentMap::cubemap(1, std::array::from_fn(|_| vec![[0.0; 3]])).unwrap();
+    let sky = EnvironmentMap::try_cubemap(1, std::array::from_fn(|_| vec![[0.0; 3]])).unwrap();
     let mut probe = ReflectionCapture3d::new(ReflectionCaptureMode::OnDemand);
     probe.resolution = 64;
     probe.capture_layers = CAPTURE_LAYER;
@@ -617,8 +614,9 @@ fn capture_sorts_blend_by_face_depth_and_skips_offscreen_bc_uploads() {
         Transform3d::from_translation(origin),
     ));
 
-    let material =
-        |descriptor| StandardMaterial(Arc::new(Material3dAsset::new(descriptor).unwrap()));
+    let material = |descriptor| {
+        StandardMaterial::from_asset(Arc::new(Material3dAsset::new(descriptor).unwrap()))
+    };
     // Red is nearer along +Z but its off-axis center has a greater radial distance.
     for (position, center_color) in [
         (Vec3::new(3.0, 0.0, 4.0), Color::rgba(1.0, 0.0, 0.0, 0.5)),
@@ -631,7 +629,7 @@ fn capture_sorts_blend_by_face_depth_and_skips_offscreen_bc_uploads() {
             material(Material3dDescriptor {
                 shading_model: ShadingModel3d::Unlit,
                 base_color: center_color,
-                alpha_mode: MaterialAlphaMode::Blend,
+                alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
                 double_sided: true,
                 ..Default::default()
             }),
@@ -657,8 +655,8 @@ fn capture_sorts_blend_by_face_depth_and_skips_offscreen_bc_uploads() {
         CAPTURE_LAYER,
         Transform3d::from_translation(Vec3::Z * 20.0),
         material(Material3dDescriptor {
-            base_color_texture: Some(MaterialTexture {
-                image: product,
+            base_color_texture: Some(TextureBinding3d {
+                texture: (product).into(),
                 sampler: SamplerDescriptor::LINEAR_CLAMP,
                 uv_set: TextureUvSet::Uv0,
                 uv_transform: UvTransform2d::IDENTITY,

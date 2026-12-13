@@ -10,15 +10,16 @@ fn blended_rtt_color_and_bindings_survive_reuse_resize_and_eviction() {
     let producer = image_target(20, 32).with_post_process_mode(PostProcessMode::Disabled);
     let readback = ImageReadback::new(&gpu, consumer.extent());
     let mut world = scene_world();
-    let screen = spawn_quad(
+    spawn_quad(
         &mut world,
         Vec2::ONE,
         Vec3::NEG_Z * 3.0,
-        unlit(Color::WHITE, MaterialAlphaMode::Blend),
+        unlit(
+            Color::WHITE,
+            AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
+        )
+        .base_color_texture(nara_asset::TextureRef::render_target(producer.image())),
     );
-    world
-        .entity_mut(screen)
-        .insert(BaseColorRenderImage(producer.image()));
     let camera = world
         .spawn((Camera3d::default(), HdrSettings::linear()))
         .id();

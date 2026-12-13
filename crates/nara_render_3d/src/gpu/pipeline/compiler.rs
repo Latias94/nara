@@ -1,3 +1,4 @@
+use nara_asset::BlendMode;
 use nara_render_core::gpu::mesh_asset::Vertex;
 use std::borrow::Cow;
 
@@ -51,10 +52,10 @@ impl PipelineCompiler {
                 Some(match (key.alpha, key.dithered) {
                     (Alpha::Opaque, false) => "fs_opaque",
                     (Alpha::Mask, false) => "fs_mask",
-                    (Alpha::Blend, false) => "fs_blend",
+                    (Alpha::Blend(_), false) => "fs_blend",
                     (Alpha::Opaque, true) => "fs_opaque_lod",
                     (Alpha::Mask, true) => "fs_mask_lod",
-                    (Alpha::Blend, true) => "fs_blend_lod",
+                    (Alpha::Blend(_), true) => "fs_blend_lod",
                 }),
                 key.primitive(),
                 layer == DrawLayer::SceneColorOpaque,
@@ -63,7 +64,7 @@ impl PipelineCompiler {
                 } else {
                     wgpu::CompareFunction::GreaterEqual
                 },
-                Some(color_target(format, key.alpha == Alpha::Blend)),
+                Some(color_target(format, key.alpha.blend())),
             ),
             PassPipeline::Wireframe(key, format, _) => (
                 view_layout,
@@ -77,7 +78,7 @@ impl PipelineCompiler {
                 key.primitive(),
                 false,
                 wgpu::CompareFunction::GreaterEqual,
-                Some(color_target(format, false)),
+                Some(color_target(format, None)),
             ),
             PassPipeline::Sky(format, _, atmosphere) => (
                 if atmosphere {
@@ -91,7 +92,10 @@ impl PipelineCompiler {
                 wgpu::PrimitiveState::default(),
                 false,
                 wgpu::CompareFunction::Always,
-                Some(color_target(format, !atmosphere)),
+                Some(color_target(
+                    format,
+                    (!atmosphere).then_some(BlendMode::Premultiplied),
+                )),
             ),
             PassPipeline::Depth(key, _, _) => (
                 view_layout,
@@ -125,7 +129,7 @@ impl PipelineCompiler {
                 } else {
                     wgpu::CompareFunction::Equal
                 },
-                Some(color_target(motion::FORMAT, false)),
+                Some(color_target(motion::FORMAT, None)),
             ),
             PassPipeline::SurfaceReplay(key, _, output, _) => (
                 view_layout,
@@ -144,7 +148,7 @@ impl PipelineCompiler {
                 key.primitive(),
                 false,
                 wgpu::CompareFunction::Equal,
-                Some(color_target(reflectance::FORMAT, false)),
+                Some(color_target(reflectance::FORMAT, None)),
             ),
             PassPipeline::Outline(key, _, occluded) => (
                 view_layout,
@@ -153,10 +157,10 @@ impl PipelineCompiler {
                 Some(match (key.alpha, key.dithered) {
                     (Alpha::Opaque, false) => "fs_outline",
                     (Alpha::Mask, false) => "fs_outline_mask",
-                    (Alpha::Blend, false) => "fs_outline_blend",
+                    (Alpha::Blend(_), false) => "fs_outline_blend",
                     (Alpha::Opaque, true) => "fs_outline_lod",
                     (Alpha::Mask, true) => "fs_outline_mask_lod",
-                    (Alpha::Blend, true) => "fs_outline_blend_lod",
+                    (Alpha::Blend(_), true) => "fs_outline_blend_lod",
                 }),
                 key.primitive(),
                 false,
@@ -325,7 +329,7 @@ impl ReplayShaders {
                     ReplayShader::append(device, source, "nara_surface_", extension)
                 }))
             }
-            PassPipeline::Mesh(key, ..) if key.alpha == Alpha::Blend => {
+            PassPipeline::Mesh(key, ..) if key.alpha.blend().is_some() => {
                 Some(self.transparent.get_or_insert_with(|| {
                     ReplayShader::append(device, source, "nara_surface_", TRANSPARENT_REPLAY)
                 }))
@@ -384,10 +388,10 @@ impl ReplayShader {
     }
 }
 
-fn color_target(format: wgpu::TextureFormat, blend: bool) -> wgpu::ColorTargetState {
+fn color_target(format: wgpu::TextureFormat, blend: Option<BlendMode>) -> wgpu::ColorTargetState {
     wgpu::ColorTargetState {
         format,
-        blend: blend.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        blend: blend.map(nara_render_core::gpu::material_blend_state),
         write_mask: wgpu::ColorWrites::ALL,
     }
 }

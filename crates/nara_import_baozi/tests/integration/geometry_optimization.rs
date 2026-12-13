@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use nara_asset::model::{Indices, Material3dAsset, MaterialAlphaMode, MeshAsset, ModelAsset};
+use nara_asset::model::{AlphaMode, Indices, Material3dAsset, MeshAsset, ModelAsset};
 use nara_asset::{AssetMeta, AssetSourcePath, ImportContext, ImportedBundle};
 use nara_core::Vec3;
 use nara_import_baozi::{import_with_report, optimize};
@@ -35,7 +35,10 @@ fn blend_and_external_materials_keep_the_cooked_triangle_order() {
     let model = ModelAsset::from_cooked(&blended.primary().bytes).unwrap();
     let material = model.nodes()[0].primitives[0].material.unwrap();
     let material = Material3dAsset::from_cooked(&blended.get(material).unwrap().bytes).unwrap();
-    assert_eq!(material.descriptor().alpha_mode, MaterialAlphaMode::Blend);
+    assert_eq!(
+        material.descriptor().alpha_mode,
+        AlphaMode::Blend(nara_asset::BlendMode::Premultiplied)
+    );
 
     let remapped = import_model(
         &opaque,

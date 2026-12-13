@@ -1,3 +1,4 @@
+import package::core::global_shader_params::GlobalShaderParams;
 import package::render2d::vertex_output::VertexOutput;
 @if(NORMAL_LIGHTING || FORWARD_LIGHTING) import package::render2d::illumination::nara_2d_illumination;
 @if(NORMAL_LIGHTING) import package::core::color::linear_to_srgb;
@@ -11,6 +12,8 @@ var sprite_texture: texture_2d<f32>;
 var sprite_sampler: sampler;
 
 @if(NORMAL_LIGHTING) @group(3) @binding(6) var nara_normal_map: texture_2d<f32>;
+
+override nara_alpha_cutoff: f32 = -1.0;
 
 const NARA_TIME_PERIOD_SECONDS: f32 = 3600.0;
 
@@ -39,6 +42,7 @@ struct NaraView {
     virtual_frame: vec2<u32>,
     fixed_steps: u32,
     _reserved2: u32,
+    globals: GlobalShaderParams,
 };
 
 @group(2) @binding(0)
@@ -188,13 +192,23 @@ fn fs_opaque(input: VertexOutput) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    @if(NORMAL_LIGHTING) return nara_normal_lit_color(input, false);
+    @if(NORMAL_LIGHTING) return nara_apply_coverage(nara_normal_lit_color(input, false));
     @if(!NORMAL_LIGHTING) {
         let sampled = textureSample(sprite_texture, sprite_sampler, input.uv);
         let color = material_fragment(sampled, input.color, input.uv);
-        @if(FORWARD_LIGHTING) return vec4(clamp(color.rgb * nara_2d_illumination(input.position.xy), vec3(-65504.0), vec3(65504.0)), color.a);
-        @else return color;
+        @if(FORWARD_LIGHTING) return nara_apply_coverage(vec4(clamp(color.rgb * nara_2d_illumination(input.position.xy), vec3(-65504.0), vec3(65504.0)), color.a));
+        @else return nara_apply_coverage(color);
     }
+}
+
+fn nara_apply_coverage(color: vec4<f32>) -> vec4<f32> {
+    if nara_alpha_cutoff >= 0.0 {
+        if color.a < nara_alpha_cutoff {
+            discard;
+        }
+        return vec4(color.rgb, 1.0);
+    }
+    return color;
 }
 
 @if(NORMAL_LIGHTING) @fragment
@@ -204,7 +218,7 @@ fn fs_coverage_opaque(input: VertexOutput) -> @location(0) vec4<f32> {
 
 @if(NORMAL_LIGHTING) @fragment
 fn fs_coverage_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    return nara_normal_material_color(input);
+    return nara_apply_coverage(nara_normal_material_color(input));
 }
 
 fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4<f32> {

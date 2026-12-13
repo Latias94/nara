@@ -6,7 +6,11 @@ impl ImageBindings {
         view: &wgpu::TextureView,
     ) -> Option<&wgpu::BindGroup> {
         self.materials.iter().find_map(|(key, binding)| {
-            (key.frame_view.as_ref() == Some(view)).then_some(&binding.group)
+            key.frame_views
+                .iter()
+                .flatten()
+                .any(|target| target == view)
+                .then_some(&binding.group)
         })
     }
 }

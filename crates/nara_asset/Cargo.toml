@@ -13,6 +13,7 @@ lz4_flex = { version = "0.14", default-features = false, features = ["std", "saf
 nara_app = { workspace = true, optional = true }
 nara_core.workspace = true
 nara_ecs = { workspace = true, optional = true }
+nara_reflect = { workspace = true, optional = true }
 ron = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
@@ -64,5 +65,6 @@ hot-reload = ["image-import", "dep:notify"]
 image-import = ["runtime", "dep:image"]
 mip-bake = ["dep:block_compression"]
 runtime = ["dep:nara_app", "dep:nara_ecs"]
+reflect = ["dep:nara_reflect"]
 serde = ["dep:serde", "nara_core/serde"]
 tasks = ["runtime", "nara_app/tasks"]

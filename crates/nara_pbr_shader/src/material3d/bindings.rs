@@ -5,7 +5,7 @@ use naga::{
     TypeInner,
 };
 
-use super::{Material3dOptions, Material3dShaderError, MaterialLayoutTier};
+use super::{Material3dOptions, MaterialLayoutTier, ShaderCompileError};
 use nara_render_core::material::{
     MAX_MATERIAL_PARAMETERS, MAX_MATERIAL_UNIFORM_BYTES, MaterialParameterLayout,
     MaterialUniformField,
@@ -56,7 +56,7 @@ pub(super) fn reflect(
     base_len: usize,
     options: Material3dOptions,
     layout: Option<&MaterialParameterLayout>,
-) -> Result<(Material3dResourceLayout, Option<MaterialParameterLayout>), Material3dShaderError> {
+) -> Result<(Material3dResourceLayout, Option<MaterialParameterLayout>), ShaderCompileError> {
     let mut bindings = BTreeMap::new();
     let mut parameters = None;
     for (handle, global) in module.global_variables.iter() {
@@ -72,10 +72,10 @@ pub(super) fn reflect(
             if global.space == AddressSpace::Private {
                 continue;
             }
-            return Err(Material3dShaderError::Interface);
+            return Err(ShaderCompileError::Interface);
         };
         if binding.group != 3 {
-            return Err(Material3dShaderError::BindingGroup {
+            return Err(ShaderCompileError::BindingGroup {
                 group: binding.group,
                 binding: binding.binding,
             });
@@ -97,7 +97,7 @@ pub(super) fn reflect(
         if slot == 0 {
             if let Some(layout) = layout {
                 validate_parameter_uniform(layout, module, global.ty)
-                    .map_err(Material3dShaderError::Invalid)?;
+                    .map_err(ShaderCompileError::Invalid)?;
                 parameters = Some(layout.clone());
             } else {
                 parameters = reflect_parameters(module, global);
@@ -151,7 +151,7 @@ fn binding_kind(
     global: &GlobalVariable,
     binding: u32,
     scene_color: bool,
-) -> Result<Material3dBindingKind, Material3dShaderError> {
+) -> Result<Material3dBindingKind, ShaderCompileError> {
     use Material3dBindingKind as Kind;
 
     let name = global.name.as_deref();
@@ -236,7 +236,7 @@ fn binding_kind(
 fn check_texture_sampler_budgets(
     tier: MaterialLayoutTier,
     bindings: impl Iterator<Item = Material3dBindingKind>,
-) -> Result<(), Material3dShaderError> {
+) -> Result<(), ShaderCompileError> {
     let (stock_textures, stock_samplers) = match tier {
         MaterialLayoutTier::FullPbr => (14, 9),
         MaterialLayoutTier::LeanPbr => (10, 7),
@@ -269,7 +269,7 @@ fn check_texture_sampler_budgets(
         ("samplers", MAX_SAMPLERS - stock_samplers, samplers),
     ] {
         if count > max {
-            return Err(Material3dShaderError::BindingBudget {
+            return Err(ShaderCompileError::BindingBudget {
                 tier,
                 resource,
                 max,
@@ -280,6 +280,6 @@ fn check_texture_sampler_budgets(
     Ok(())
 }
 
-fn invalid_binding(binding: u32, reason: &'static str) -> Material3dShaderError {
-    Material3dShaderError::InvalidBinding { binding, reason }
+fn invalid_binding(binding: u32, reason: &'static str) -> ShaderCompileError {
+    ShaderCompileError::InvalidBinding { binding, reason }
 }

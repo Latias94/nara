@@ -25,7 +25,7 @@ pub(super) fn setup(world: &mut World, target: RenderTarget) -> Result<(), Box<d
             let center = Vec3::new(x, y, 0.0);
             world.spawn((
                 Name::new(format!("Metallic {metallic}, roughness {roughness}")),
-                Mesh3d(Arc::clone(&sphere)),
+                Mesh3d::from_mesh(Arc::clone(&sphere)),
                 StandardMaterial::from_color(Color::rgb(0.85, 0.49, 0.19))
                     .roughness(roughness)
                     .metallic(metallic),
@@ -71,7 +71,7 @@ pub(super) fn studio_camera(
                 ..Default::default()
             },
             transform,
-            EnvironmentMap::cubemap(SIDE as u32, faces)?,
+            EnvironmentMap::try_cubemap(SIDE as u32, faces)?,
         ))
         .id();
     Ok(camera)

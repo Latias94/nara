@@ -10,6 +10,8 @@ use nara_window::{Window, WindowResolution};
 use crate::{LodLevel3dHandles, Projection3d};
 
 use super::*;
+use nara_asset::{Assets, Handle, model::MeshAsset};
+use std::sync::Arc;
 
 const VIEWPORT: ViewportRect = match ViewportRect::new(0, 0, 8, 8) {
     Some(viewport) => viewport,
@@ -55,7 +57,7 @@ fn group(world: &mut World, meshes: [Handle<MeshAsset>; 2]) -> Entity {
                     .into_iter()
                     .zip(meshes)
                     .map(|(max_distance, mesh)| LodLevel3dHandles {
-                        mesh,
+                        mesh: mesh.into(),
                         max_distance,
                         material: None,
                     })
@@ -160,7 +162,7 @@ fn single_target_submissions_preserve_other_windows_and_retire_absent_views() {
     lods.begin();
     lods.finish(&views);
     assert!(lods.selections.is_empty());
-    assert!(lods.mesh_snapshots.is_empty());
+    assert!(lods.snapshots.is_empty());
 }
 
 #[test]
@@ -205,8 +207,9 @@ fn instance_history_keeps_lod_selection_without_retaining_mesh_assets() {
     views.capture(&world, &[&packet], false);
     let mut instances = crate::gpu::instances::InstanceTable::default();
     prepare(&mut instances.lods, &world, entity, &views);
+    let mesh = Arc::downgrade(&instances.lods.draw(Variant::Level(0)).unwrap().mesh);
     instances.lods.finish(&views);
-    let mesh = Arc::downgrade(&instances.lods.mesh_snapshots[&handle].mesh);
+    assert!(mesh.upgrade().is_some());
     world.resource_mut::<Assets<MeshAsset>>().remove(handle);
 
     let history = instances.take_history();

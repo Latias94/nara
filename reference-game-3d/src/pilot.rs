@@ -11,7 +11,7 @@ use nara::{
     },
     app::{App, CoreStage, FixedSimSet, FixedUpdateSet},
     asset::{
-        Assets, Handle, add_asset,
+        AssetResolver, Assets, Handle, add_asset,
         image::{AnisotropyClamp, ImageFormat},
         load_asset_sync,
         model::ModelAsset,
@@ -24,7 +24,6 @@ use nara::{
     },
     render3d::{
         MeshSkin3d, ModelAnimations, ModelInstance3d, ModelScene3d, StandardMaterial,
-        resolve_image_product,
     },
     scene::{
         Name,
@@ -260,10 +259,12 @@ fn validate_pilot(world: &World, root: Entity) -> GameResult<(Vec<Entity>, Entit
                 }
             }
         }
-        if let Some(StandardMaterial(material)) = world.get::<StandardMaterial>(child) {
-            materials.insert(std::sync::Arc::as_ptr(material));
+        if let Some(StandardMaterial(slot)) = world.get::<StandardMaterial>(child)
+            && let Some(material) = AssetResolver::resolve(world, Some(slot)).value
+        {
+            materials.insert(std::ptr::from_ref(material));
             if let Some(base) = material.descriptor().base_color_texture.as_ref()
-                && let Some(image) = resolve_image_product(world, base.image)
+                && let Some(image) = base.texture.resolve(world)
             {
                 compressed_albedo |= image.format() == ImageFormat::Bc7
                     && image.mip_level_count() > 1

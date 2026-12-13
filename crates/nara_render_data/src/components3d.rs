@@ -1,4 +1,7 @@
-use nara_asset::AssetProductRef;
+use nara_asset::{
+    AssetSlot,
+    model::{Material3dAsset, MeshAsset},
+};
 use nara_core::{Color, InputSeatId, Vec3, Vec4};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
@@ -165,13 +168,13 @@ impl Default for EnvironmentSettings3d {
 }
 
 /// One distance band in a [`LodGroup3d`].
-#[derive(Debug, Clone, Copy, PartialEq, SchemaValue)]
+#[derive(Debug, Clone, PartialEq, SchemaValue)]
 pub struct LodLevel3d {
     /// A finite nonnegative cutoff. `None` leaves the band unbounded.
     pub max_distance: Option<f32>,
-    pub mesh: AssetProductRef,
+    pub mesh: AssetSlot<MeshAsset>,
     /// `None` uses the entity's authored material.
-    pub material: Option<AssetProductRef>,
+    pub material: Option<AssetSlot<Material3dAsset>>,
 }
 
 /// Determines one caster mesh for all shadow views in a submission.
@@ -540,9 +543,10 @@ mod lod_tests {
         let group = |max_distance| LodGroup3d {
             levels: vec![LodLevel3d {
                 max_distance,
-                mesh: AssetProductRef::primary(
+                mesh: nara_asset::AssetProductRef::primary(
                     "d88675b4-cfe8-43fa-86e6-b37035ea5541".parse().unwrap(),
-                ),
+                )
+                .into(),
                 material: None,
             }],
             ..Default::default()

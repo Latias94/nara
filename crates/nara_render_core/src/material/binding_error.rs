@@ -1,7 +1,23 @@
-/// A custom 3D material's resource payload does not match its reflected binding.
+use nara_asset::AssetHandleId;
+
+use super::MaterialDeclarationError;
+
+/// Material parameters or resources do not match an admitted shader.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
-pub enum Material3dResourceError {
+pub enum MaterialBindingError {
+    #[error("the material shader asset {0:?} is not resident")]
+    ShaderNotResident(AssetHandleId),
+    #[error("the material shader has no parameter uniform")]
+    MissingParameters,
+    #[error("the Rust parameter layout differs from the admitted material layout")]
+    ParameterLayout,
+    #[error("typed and dynamic material parameter encoding disagree")]
+    ParameterEncoding,
+    #[error(transparent)]
+    Parameters(#[from] MaterialDeclarationError),
+    #[error("material textures do not match the complete declared field set")]
+    TextureFields,
     #[error("group 3 binding {0} is absent from the shader")]
     UnknownBinding(u32),
     #[error("group 3 binding {binding} expects {expected}, received {actual}")]
@@ -37,8 +53,9 @@ pub enum Material3dResourceError {
     TypedUniform,
 }
 
-impl From<Material3dResourceError> for nara_render_core::gpu::WgpuRenderError {
-    fn from(error: Material3dResourceError) -> Self {
+#[cfg(feature = "wgpu")]
+impl From<MaterialBindingError> for crate::gpu::WgpuRenderError {
+    fn from(error: MaterialBindingError) -> Self {
         Self::Pass(std::sync::Arc::new(error))
     }
 }

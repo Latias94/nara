@@ -54,7 +54,7 @@ impl Fixture {
         world.spawn(window.clone());
         let mesh = world
             .spawn((
-                Mesh3d(test_cuboid(Vec3::splat(0.5))),
+                Mesh3d::from_mesh(test_cuboid(Vec3::splat(0.5))),
                 Pickable3d::Triangles,
                 Transform3d::from_translation(Vec3::Z * 0.5),
             ))
@@ -308,7 +308,7 @@ fn captured_drag_and_hover_exit_report_current_coordinates_after_a_fixed_rebase(
 
 #[test]
 fn submitted_mesh_uses_the_frozen_ray_but_reports_the_current_world_basis() {
-    use nara_asset::model::MaterialAlphaMode;
+    use nara_asset::model::AlphaMode;
     use nara_core::Affine3A;
     use nara_ecs::bevy_ecs::system::RunSystemOnce;
     use nara_render_3d::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes};
@@ -331,7 +331,7 @@ fn submitted_mesh_uses_the_frozen_ray_but_reports_the_current_world_basis() {
         test_cuboid(Vec3::splat(0.5)),
         Affine3A::from_translation(Vec3::new(base, 0.0, 0.5)),
         RenderLayers::DEFAULT,
-        MaterialAlphaMode::Opaque,
+        AlphaMode::Opaque,
         false,
         0.0,
     );
@@ -730,7 +730,8 @@ fn presented_picking_never_falls_back_to_the_authored_mesh_of_a_culled_lod() {
                 max_distance: Some(0.1),
                 mesh: nara_asset::AssetProductRef::primary(
                     "d88675b4-cfe8-43fa-86e6-b37035ea5541".parse().unwrap(),
-                ),
+                )
+                .into(),
                 material: None,
             }],
             ..Default::default()

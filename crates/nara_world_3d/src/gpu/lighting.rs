@@ -78,7 +78,7 @@ impl ViewUniform {
                     (-csm.light_direction)
                         .extend(if csm.is_dominant { 2.0 } else { 1.0 })
                         .to_array(),
-                    csm.light_radiance.extend(0.0).to_array(),
+                    csm.light_radiance.to_vec3().extend(0.0).to_array(),
                 )
             },
         );
@@ -87,10 +87,10 @@ impl ViewUniform {
             eye: view.eye.to_array(),
             forward: view.forward.extend(0.0).to_array(),
             sun_direction: (-lighting.sun_direction).extend(0.0).to_array(),
-            sun_radiance: lighting.sun_radiance.extend(0.0).to_array(),
-            ambient: lighting.ambient_color.extend(0.0).to_array(),
-            sky_horizon: lighting.sky_horizon.extend(0.0).to_array(),
-            sky_zenith: lighting.sky_zenith.extend(0.0).to_array(),
+            sun_radiance: lighting.sun_radiance.to_vec3().extend(0.0).to_array(),
+            ambient: lighting.ambient_color.to_vec3().extend(0.0).to_array(),
+            sky_horizon: lighting.sky_horizon.to_vec3().extend(0.0).to_array(),
+            sky_zenith: lighting.sky_zenith.to_vec3().extend(0.0).to_array(),
             fog: view.fog_uniform,
             csm,
             caster_direction,

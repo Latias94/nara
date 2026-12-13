@@ -74,6 +74,10 @@ impl Plugin for RenderPlugin {
         {
             app.init_resource::<crate::gpu::GpuDeviceRequirements>()?;
             crate::gpu::telemetry::init_resources(app)?;
+            app.add_systems(
+                CoreStage::Extract,
+                request_color_grading_luts.in_set(RenderExtractSet::Views),
+            )?;
         }
         app.init_resource::<ClearColor>()?
             .init_resource::<AdditionalViews>()?
@@ -115,6 +119,28 @@ fn register_post_process_shader_loader(app: &mut App) -> Result<(), PluginError>
         app.register_asset_loader(PostProcessShaderLoader)?;
     }
     Ok(())
+}
+
+#[cfg(feature = "wgpu")]
+fn request_color_grading_luts(
+    settings: nara_ecs::Query<&nara_render_settings::ColorGradingSettings>,
+    mut commands: nara_ecs::Commands,
+) {
+    use nara_asset::{AssetResolver, AssetSlot, image::ImageAsset};
+    use nara_render_settings::ColorGradingSettings;
+
+    let products: std::collections::BTreeSet<_> = settings
+        .iter()
+        .filter(|settings| settings.enabled)
+        .filter_map(ColorGradingSettings::lut_product)
+        .collect();
+    if !products.is_empty() {
+        commands.queue(move |world: &mut nara_ecs::World| {
+            for product in products {
+                let _ = AssetResolver::<ImageAsset>::request(world, &AssetSlot::product(product));
+            }
+        });
+    }
 }
 
 #[derive(SystemParam)]

@@ -38,7 +38,7 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 #[test]
 fn cooked_geometry_round_trips_and_rejects_invalid_values() {
-    let mesh = Mesh2dAsset::quad(Vec2::new(4.0, 2.0), WHITE).unwrap();
+    let mesh = Mesh2dAsset::try_rect(Vec2::new(4.0, 2.0), WHITE).unwrap();
     assert_eq!(mesh.bounds_min(), Vec2::new(-2.0, -1.0));
     assert_eq!(mesh.bounds_max(), Vec2::new(2.0, 1.0));
     let cooked = mesh.encode_cooked().unwrap();
@@ -86,7 +86,7 @@ fn cooked_geometry_round_trips_and_rejects_invalid_values() {
 
 #[test]
 fn cooked_geometry_rejects_the_first_invalid_vertex_or_index_before_allocating() {
-    let mesh = Mesh2dAsset::quad(Vec2::ONE, WHITE).unwrap();
+    let mesh = Mesh2dAsset::try_rect(Vec2::ONE, WHITE).unwrap();
     let cooked = mesh.encode_cooked().unwrap();
     let reject = |cooked: &[u8]| {
         let (result, count) = DECODE_ALLOCATIONS.with(|allocations| {
@@ -117,7 +117,7 @@ fn cooked_geometry_rejects_the_first_invalid_vertex_or_index_before_allocating()
 
 #[test]
 fn weighted_nms2_round_trips_and_validates_before_allocating() {
-    let quad = Mesh2dAsset::quad(Vec2::ONE, WHITE).unwrap();
+    let quad = Mesh2dAsset::try_rect(Vec2::ONE, WHITE).unwrap();
     let unskinned = quad.encode_cooked().unwrap();
     let weights = vec![
         SkinWeight2d::rigid(0),
@@ -184,7 +184,7 @@ fn procedural_geometry_has_expected_topology_and_rejects_degeneracy() {
         [0, 2, 4, 1, 3].map(|step| Vec2::from_angle(std::f32::consts::TAU * step as f32 / 5.0));
     assert!(Mesh2dAsset::convex_polygon(&star, WHITE).is_err());
     assert!(Mesh2dAsset::convex_polygon(&[Vec2::ZERO, Vec2::X, Vec2::X * 2.0], WHITE).is_err());
-    assert!(Mesh2dAsset::quad(Vec2::new(f32::NAN, 1.0), WHITE).is_err());
+    assert!(Mesh2dAsset::try_rect(Vec2::new(f32::NAN, 1.0), WHITE).is_err());
 
     let ring = Mesh2dAsset::ring(1.0, 2.0, 8, WHITE).unwrap();
     assert_eq!(ring.vertices().len(), 16);
@@ -286,7 +286,7 @@ fn runtime_loader_reads_cooked_products() {
     use nara_render_data::mesh2d::Mesh2dLoader;
 
     let id = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
-    let asset = Mesh2dAsset::quad(Vec2::ONE, WHITE).unwrap();
+    let asset = Mesh2dAsset::try_rect(Vec2::ONE, WHITE).unwrap();
     let mut files = MemoryAssetSource::new();
     files
         .insert(&asset_id_path(id), asset.encode_cooked().unwrap())

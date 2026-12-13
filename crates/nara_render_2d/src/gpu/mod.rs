@@ -8,7 +8,7 @@ mod sprite_tile;
 pub use lighting::LightPass2d;
 #[cfg(feature = "sprite-render")]
 pub use sprite_tile::{
-    GpuParticleEmitterState2d, MAX_CANVAS_GROUP_DEPTH, MaterialDrawDiagnostic2d,
+    GpuParticlePlayback, MAX_CANVAS_GROUP_DEPTH, MaterialDrawDiagnostic2d,
     MaterialDrawDiagnostics2d, MaterialDrawStage2d, SpriteTilePass,
 };
 #[cfg(feature = "sprite-render")]

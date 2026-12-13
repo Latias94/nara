@@ -12,13 +12,13 @@ const OPAQUE_TEXTURES: usize = OPAQUE_SHADING_TAG + 1;
 const TEXTURE_SAMPLER: usize = 1 + 32 + 1;
 const TEXTURE_PREFIX: usize = TEXTURE_SAMPLER + 6;
 
-fn texture(slot: u8) -> MaterialTexture {
+fn texture(slot: u8) -> TextureBinding3d {
     let mut product = [0; 32];
     product[15] = 1;
     product[31] = slot;
     let value = f32::from(slot);
-    MaterialTexture {
-        image: AssetProductRef::from_bytes(product).unwrap(),
+    TextureBinding3d {
+        texture: AssetProductRef::from_bytes(product).unwrap().into(),
         sampler: SamplerDescriptor {
             min_filter: FilterMode::Nearest,
             mag_filter: FilterMode::Linear,
@@ -47,23 +47,23 @@ fn nmat_v1_preserves_factors_and_all_fifteen_texture_slots() {
         base_color: Color::rgba(0.25, 0.5, 0.75, 0.875),
         metallic: 0.375,
         roughness: 0.625,
-        emissive: Vec3::new(2.0, 0.125, 0.5),
+        emissive: nara_core::LinearRgb::new(2.0, 0.125, 0.5),
         normal_scale: 1.25,
         occlusion_strength: 0.5,
-        alpha_mode: MaterialAlphaMode::Mask { cutoff: 0.25 },
+        alpha_mode: AlphaMode::Mask { cutoff: 0.25 },
         double_sided: true,
         clearcoat_factor: 0.75,
         clearcoat_roughness: 0.25,
         clearcoat_normal_scale: -0.5,
-        sheen_color: Vec3::new(0.125, 0.375, 0.875),
+        sheen_color: nara_core::LinearRgb::new(0.125, 0.375, 0.875),
         sheen_roughness: 0.625,
         transmission_factor: 0.375,
         ior: 1.75,
         thickness_factor: 0.625,
         attenuation_distance: 12.0,
-        attenuation_color: Vec3::new(0.2, 0.4, 0.8),
+        attenuation_color: nara_core::LinearRgb::new(0.2, 0.4, 0.8),
         subsurface_factor: 0.25,
-        subsurface_color: Vec3::new(0.3, 0.5, 0.7),
+        subsurface_color: nara_core::LinearRgb::new(0.3, 0.5, 0.7),
         subsurface_radius: 0.75,
         anisotropy_strength: 0.5,
         anisotropy_rotation: -0.75,
@@ -121,11 +121,10 @@ fn nmat_v1_preserves_factors_and_all_fifteen_texture_slots() {
     let decoded = Material3dAsset::from_cooked(&bytes).unwrap();
     assert_eq!(decoded.descriptor(), &descriptor);
     assert_eq!(decoded.encode_cooked().unwrap(), bytes);
-    assert!(
-        decoded
-            .dependencies()
-            .eq((1..=15).map(|slot| (texture(slot).image, NpakEntryKind::Image)))
-    );
+    assert!(decoded.dependencies().eq((1..=15).map(|slot| (
+        texture(slot).texture.product_ref().unwrap(),
+        NpakEntryKind::Image
+    ))));
 }
 
 #[test]
@@ -139,11 +138,11 @@ fn nmat_preserves_unlit_with_identity_uvs_and_neutral_layer_defaults() {
     assert_eq!(defaults.clearcoat_normal_scale, 1.0);
     assert_eq!(
         (defaults.sheen_color, defaults.sheen_roughness),
-        (Vec3::ZERO, 0.0)
+        (LinearRgb::BLACK, 0.0)
     );
     assert_eq!(defaults.ior, 1.5);
     assert_eq!(defaults.attenuation_distance, f32::INFINITY);
-    assert_eq!(defaults.attenuation_color, Vec3::ONE);
+    assert_eq!(defaults.attenuation_color, LinearRgb::WHITE);
     assert!(!defaults.use_vertex_colors);
     let uv_transform = UvTransform2d::default();
     assert_eq!(uv_transform.offset, Vec2::ZERO);
@@ -152,7 +151,7 @@ fn nmat_preserves_unlit_with_identity_uvs_and_neutral_layer_defaults() {
 
     let asset = Material3dAsset::new(Material3dDescriptor {
         shading_model: ShadingModel3d::Unlit,
-        base_color_texture: Some(MaterialTexture {
+        base_color_texture: Some(TextureBinding3d {
             uv_transform,
             ..texture(1)
         }),
@@ -162,11 +161,10 @@ fn nmat_preserves_unlit_with_identity_uvs_and_neutral_layer_defaults() {
     let bytes = asset.encode_cooked().unwrap();
     assert_eq!(bytes[OPAQUE_SHADING_TAG], 1);
     assert_eq!(Material3dAsset::from_cooked(&bytes).unwrap(), asset);
-    assert!(
-        asset
-            .dependencies()
-            .eq([(texture(1).image, NpakEntryKind::Image)])
-    );
+    assert!(asset.dependencies().eq([(
+        texture(1).texture.product_ref().unwrap(),
+        NpakEntryKind::Image
+    )]));
 }
 
 #[test]
@@ -206,7 +204,7 @@ fn nmat_rejects_unsupported_versions_bad_magic_truncation_and_trailing_data() {
 #[test]
 fn nmat_rejects_invalid_alpha_sampler_tags_and_nonfinite_base_values() {
     let bytes = Material3dAsset::new(Material3dDescriptor {
-        alpha_mode: MaterialAlphaMode::Mask { cutoff: 0.5 },
+        alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
         base_color_texture: Some(texture(1)),
         ..Default::default()
     })
@@ -215,7 +213,7 @@ fn nmat_rejects_invalid_alpha_sampler_tags_and_nonfinite_base_values() {
     .unwrap();
     let sampler = OPAQUE_TEXTURES + size_of::<f32>() + TEXTURE_SAMPLER;
     for (offset, tag, reason) in [
-        (ALPHA_TAG, 3, "unknown alpha mode"),
+        (ALPHA_TAG, 5, "unknown alpha mode"),
         (sampler, 2, "unknown sampler filter"),
         (sampler + 1, 2, "unknown sampler filter"),
         (sampler + 2, 3, "unknown mipmap filter"),
@@ -356,28 +354,28 @@ fn layered_material_validates_texture_transforms_and_accepts_factor_boundaries()
         (
             "transmission",
             Material3dDescriptor {
-                transmission_texture: Some(bad),
+                transmission_texture: Some(bad.clone()),
                 ..Default::default()
             },
         ),
         (
             "thickness",
             Material3dDescriptor {
-                thickness_texture: Some(bad),
+                thickness_texture: Some(bad.clone()),
                 ..Default::default()
             },
         ),
         (
             "subsurface",
             Material3dDescriptor {
-                subsurface_texture: Some(bad),
+                subsurface_texture: Some(bad.clone()),
                 ..Default::default()
             },
         ),
         (
             "anisotropy",
             Material3dDescriptor {
-                anisotropy_texture: Some(bad),
+                anisotropy_texture: Some(bad.clone()),
                 ..Default::default()
             },
         ),
@@ -393,7 +391,7 @@ fn layered_material_validates_texture_transforms_and_accepts_factor_boundaries()
             Err(Material3dAssetError::InvalidUvTransform { slot: found }) if found == slot));
     }
     let defaults = Material3dDescriptor::default();
-    assert_eq!(defaults.subsurface_color, Vec3::ONE);
+    assert_eq!(defaults.subsurface_color, LinearRgb::WHITE);
     assert_eq!(
         [
             defaults.transmission_factor,
@@ -417,9 +415,9 @@ fn layered_material_validates_texture_transforms_and_accepts_factor_boundaries()
             ior,
             thickness_factor: 0.0,
             attenuation_distance: f32::MIN_POSITIVE,
-            attenuation_color: Vec3::new(1.0, 0.0, 0.5),
+            attenuation_color: nara_core::LinearRgb::new(1.0, 0.0, 0.5),
             subsurface_factor: 1.0,
-            subsurface_color: Vec3::new(0.0, 1.0, 0.5),
+            subsurface_color: nara_core::LinearRgb::new(0.0, 1.0, 0.5),
             subsurface_radius: 0.0,
             anisotropy_strength: 1.0,
             anisotropy_rotation: -10.0,

@@ -1,10 +1,10 @@
 use nara_app::App;
 use nara_asset::AssetPlugin;
-use nara_render_3d::{Render3dCorePlugin, WorldWind3d, WorldWindState3d};
+use nara_render_3d::{Render3dCorePlugin, WorldWind3d};
 use nara_scene::spatial::Spatial3dPlugin;
 
 #[test]
-fn scene_wind_overrides_and_restores_the_runtime_resource() {
+fn active_wind_follows_scene_entity_order_and_live_edits() {
     let mut app = App::new();
     app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dCorePlugin))
         .unwrap();
@@ -12,9 +12,6 @@ fn scene_wind_overrides_and_restores_the_runtime_resource() {
         speed: 2.0,
         ..Default::default()
     };
-    app.world_mut()
-        .unwrap()
-        .insert_resource(WorldWindState3d(baseline));
     let authored = [
         WorldWind3d {
             speed: 8.0,
@@ -45,5 +42,5 @@ fn scene_wind_overrides_and_restores_the_runtime_resource() {
     );
     app.world_mut().unwrap().despawn(entities[1]);
     app.update().unwrap();
-    assert_eq!(WorldWind3d::from_world(app.world()), Some(baseline));
+    assert_eq!(WorldWind3d::from_world(app.world()), None);
 }

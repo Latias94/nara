@@ -1,5 +1,5 @@
 use nara_asset::{
-    AssetProductRef, Handle,
+    AssetProductRef, Handle, TextureRef,
     image::{ImageAsset, ImageContentHash, ImageExtent, ImageFlags, ImageFormat},
 };
 use nara_core::{Color, Vec2, Vec3};
@@ -23,7 +23,7 @@ use crate::{RenderLayers, lightmap3d::positive_half};
 pub struct LightCookie3d {
     /// An uncompressed RGBA8 color image product. An unavailable product leaves the light unfiltered.
     #[schema(default)]
-    pub image: Option<AssetProductRef>,
+    pub texture: Option<TextureRef>,
     /// Directional projection repeats over this many world units along the light's local X and Y.
     /// The light position anchors the center of a tile.
     #[schema(default = Vec2::ONE)]
@@ -36,24 +36,16 @@ pub struct LightCookie3d {
     /// Blend from unfiltered light at zero to the full RGB filter at one.
     #[schema(default = 1.0, range(min_inclusive = 0.0, max_inclusive = 1.0))]
     pub intensity: f32,
-    /// A resident color image handle with precedence over the authored product.
-    #[schema(skip)]
-    pub image_handle: Option<Handle<ImageAsset>>,
-    /// A procedural color image with precedence over both asset references.
-    #[schema(skip)]
-    pub texture: Option<ImageAsset>,
 }
 
 impl Default for LightCookie3d {
     fn default() -> Self {
         Self {
-            image: None,
+            texture: None,
             directional_tile_size: Vec2::ONE,
             uv_scale: Vec2::ONE,
             uv_offset: Vec2::ZERO,
             intensity: 1.0,
-            image_handle: None,
-            texture: None,
         }
     }
 }
@@ -62,7 +54,7 @@ impl LightCookie3d {
     #[must_use]
     pub fn from_asset(image: AssetProductRef) -> Self {
         Self {
-            image: Some(image),
+            texture: Some(TextureRef::product(image)),
             ..Self::default()
         }
     }
@@ -70,7 +62,7 @@ impl LightCookie3d {
     #[must_use]
     pub fn from_image(texture: ImageAsset) -> Self {
         Self {
-            texture: Some(texture),
+            texture: Some(TextureRef::inline(texture)),
             ..Self::default()
         }
     }
@@ -78,7 +70,7 @@ impl LightCookie3d {
     #[must_use]
     pub fn from_handle(image_handle: Handle<ImageAsset>) -> Self {
         Self {
-            image_handle: Some(image_handle),
+            texture: Some(TextureRef::handle(image_handle)),
             ..Self::default()
         }
     }
@@ -117,29 +109,16 @@ impl LightCookie3d {
     #[cfg(feature = "runtime")]
     #[must_use]
     pub fn resolve<'a>(&'a self, world: &'a nara_ecs::World) -> Option<&'a ImageAsset> {
-        use nara_asset::Assets;
-
         if !(self.intensity > 0.0 && self.intensity <= 1.0)
             || !self.uv_scale.is_finite()
             || !self.uv_offset.is_finite()
         {
             return None;
         }
-        let supported = |image: &&ImageAsset| is_cookie_image(image);
         self.texture
-            .as_ref()
-            .filter(supported)
-            .or_else(|| {
-                world
-                    .get_resource::<Assets<ImageAsset>>()?
-                    .get(self.image_handle?)
-                    .filter(supported)
-            })
-            .or_else(|| {
-                self.image
-                    .and_then(|reference| crate::resolve_image_product(world, reference))
-                    .filter(supported)
-            })
+            .as_ref()?
+            .resolve(world)
+            .filter(|image| is_cookie_image(image))
     }
 
     /// Returns an orthonormal projection frame with the light's roll and local `-Z` forward.

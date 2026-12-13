@@ -5,8 +5,8 @@ use nara_asset::{
     cooked::NpakArchive,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
     model::{
-        Material3dAsset, Material3dDescriptor, MaterialTexture, MeshAsset, MeshAttributes,
-        ModelAsset, ModelNode, ModelPrimitive, TextureUvSet,
+        Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, ModelAsset, ModelNode,
+        ModelPrimitive, TextureBinding3d, TextureUvSet,
     },
 };
 use nara_cook::{
@@ -33,8 +33,8 @@ fn delivery_validates_image_kind_presence_and_uvs_for_each_tier2_slot() {
     .into_iter()
     .enumerate()
     {
-        let texture = Some(MaterialTexture {
-            image,
+        let texture = Some(TextureBinding3d {
+            texture: image.into(),
             sampler: SamplerDescriptor::LINEAR_CLAMP,
             uv_set: TextureUvSet::Uv1,
             uv_transform: Default::default(),

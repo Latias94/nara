@@ -17,7 +17,8 @@ use nara_render_core::{
 };
 
 use crate::{
-    AtmosphericSky3d, EnvironmentMap,
+    AtmosphericSky3d,
+    environment_map::RadianceMap,
     sky::{AtmosphereParams, DEFAULT_IBL_SUN_ANGLE},
 };
 
@@ -159,7 +160,7 @@ struct BakedAtmosphere {
 
 #[derive(Clone, Copy)]
 pub(super) enum IblSource<'a> {
-    Hdr(&'a EnvironmentMap),
+    Hdr(&'a RadianceMap),
     Ldr(&'a ImageAsset),
     Atmospheric(&'a AtmosphericEnvironment),
 }

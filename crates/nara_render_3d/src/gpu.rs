@@ -1,7 +1,7 @@
 use std::{cell::RefCell, collections::HashMap, task::Waker};
 
 use crate::{
-    BaseColorRenderImage, MsaaSamples, RenderFeature3d, RenderFeature3dView, ViewJitters3d,
+    MsaaSamples, RenderFeature3d, RenderFeature3dView, ViewJitters3d,
     vfx::{Billboard3d, ParticleEmitter3d, Trail3d, VfxScene},
 };
 use nara_asset::AssetProductRef;
@@ -135,7 +135,6 @@ pub struct Gpu3dPass {
     wind_authored: bool,
     wind_noise: Option<crate::wind::WindNoise>,
     extraction_started: bool,
-    frame_images: CachedQuery<(EntityRef<'static>, &'static BaseColorRenderImage)>,
     lod_views: LodViews,
     lightmap_views: RefCell<LightmapViews>,
     view_jitters: ViewJitters3d,

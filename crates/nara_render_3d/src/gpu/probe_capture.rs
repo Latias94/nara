@@ -238,11 +238,11 @@ fn captures_draw(scene: &Scene, index: usize, request: CaptureRequest) -> bool {
         && request.settings.capture_layers.intersects(draw.layers)
         && scene.instances.shows_probe(request.key.1, draw)
         && !draw.route.scene_color
-        && material.images.render_image.is_none()
-        && material
-            .custom
-            .as_ref()
-            .is_none_or(|custom| !custom.options().uses_scene_color)
+        && material.images.targets().next().is_none()
+        && material.custom.as_ref().is_none_or(|custom| {
+            !custom.options().uses_scene_color
+                && custom.textures().all(|texture| texture.target().is_none())
+        })
 }
 
 fn face_sees(scene: &Scene, index: usize, origin: Vec3, frustum: &Frustum) -> bool {
@@ -492,20 +492,11 @@ fn capture_face(
         lights.directional_count as u32,
     ];
     data.set_scene_color_viewport(viewport, extent);
-    let (params, time) = (wind.params, wind.time_seconds);
-    data.wind_params = [
-        params.direction.x,
-        params.direction.y,
-        params.speed,
-        params.gust_strength,
-    ];
-    data.wind_motion = [
-        params.gust_frequency,
-        params.noise_scale,
-        time,
-        params.turbulence,
-    ];
-    data.wind_uv_origin = crate::wind::vertex_wind_phase(request.absolute_origin, params, time);
+    data.globals = nara_render_data::GlobalShaderParams::new(
+        wind.params,
+        wind.time_seconds,
+        request.absolute_origin,
+    );
     let local = &lights.data[lights.directional_count..];
     let grid = ClusterGrid::new(camera, viewport, Default::default());
     data.cluster = grid.view;

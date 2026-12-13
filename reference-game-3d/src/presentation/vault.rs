@@ -84,7 +84,7 @@ impl Parts {
     fn new() -> Result<Self, Box<dyn Error>> {
         let diffuse = Vec3::ZERO;
         Ok(Self {
-            cube: Mesh3d(geometry::cuboid(Vec3::ONE)?),
+            cube: Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE)?),
             deck: material([0.105, 0.143, 0.176], 0.18, 0.83, diffuse)?,
             frame: material([0.034, 0.053, 0.072], 0.42, 0.62, diffuse)?,
             steel: material([0.23, 0.30, 0.35], 0.64, 0.43, diffuse)?,
@@ -95,7 +95,7 @@ impl Parts {
                 Vec3::new(0.16, 0.055, 0.004),
             )?,
             signals: SignalMaterials {
-                orb: Mesh3d(geometry::sphere(0.5, 16, 8)?),
+                orb: Mesh3d::from_mesh(geometry::sphere(0.5, 16, 8)?),
                 standby: material(
                     [0.026, 0.13, 0.18],
                     0.14,
@@ -129,12 +129,12 @@ fn material(
     roughness: f32,
     emissive: Vec3,
 ) -> Result<StandardMaterial, nara::asset::model::Material3dAssetError> {
-    Ok(StandardMaterial(Arc::new(Material3dAsset::new(
+    Ok(StandardMaterial::from_asset(Arc::new(Material3dAsset::new(
         Material3dDescriptor {
             base_color: Color::rgb(red, green, blue),
             metallic,
             roughness,
-            emissive,
+            emissive: emissive.into(),
             ..Default::default()
         },
     )?)))
@@ -258,7 +258,7 @@ fn spawn_station(world: &mut World, station: Entity, parts: &Parts) -> Result<()
         return Err("the maintenance station has no cuboid collider".into());
     };
     world.entity_mut(station).insert((
-        Mesh3d(geometry::cuboid(half_extents * 2.0)?),
+        Mesh3d::from_mesh(geometry::cuboid(half_extents * 2.0)?),
         parts.frame.clone(),
         OutlineGeometry::Occluder,
     ));
@@ -323,7 +323,7 @@ fn spawn_cell(
         world.entity_mut(slab).insert(Visibility::Inherited);
     }
     world.entity_mut(cell).insert((
-        Mesh3d(geometry::sphere(radius, 16, 8)?),
+        Mesh3d::from_mesh(geometry::sphere(radius, 16, 8)?),
         signals.amber.clone(),
         OutlineGeometry::Objective(Phase::FindCell),
         Pickable3d::Triangles,
@@ -460,7 +460,7 @@ fn update_signals(
             (Signal::Relay, Phase::ChargeGate) => &materials.cyan,
             _ => &materials.standby,
         };
-        if !Arc::ptr_eq(&material.0, &next.0) {
+        if *material != *next {
             *material = next.clone();
         }
     }

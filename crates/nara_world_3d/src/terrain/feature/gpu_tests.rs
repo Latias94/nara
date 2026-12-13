@@ -143,7 +143,9 @@ fn distant_terrain_uploads_the_native_camera_relative_cascade_projection() {
         shadow_distance: 40.0,
         ..Default::default()
     });
-    let sun = Transform3d::looking_at(Vec3::new(-8.0, 11.0, 3.0), Vec3::ZERO, Vec3::Y).unwrap();
+    let sun = Transform3d::from_translation(Vec3::new(-8.0, 11.0, 3.0))
+        .try_looking_at(Vec3::ZERO, Vec3::Y)
+        .unwrap();
     world.spawn((
         DirectionalLight {
             color: Color::WHITE,
@@ -161,7 +163,9 @@ fn distant_terrain_uploads_the_native_camera_relative_cascade_projection() {
         terrain,
         GlobalTransform3d::from_transform(terrain),
     ));
-    let eye = Transform3d::looking_at(base + Vec3::new(0.0, 10.0, 9.0), base, Vec3::Y).unwrap();
+    let eye = Transform3d::from_translation(base + Vec3::new(0.0, 10.0, 9.0))
+        .try_looking_at(base, Vec3::Y)
+        .unwrap();
     let camera = world.spawn(Camera3d::default()).id();
     let extent = Extent2d::new(32, 32).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();
@@ -250,7 +254,9 @@ fn terrain_draws_after_a_device_epoch_change_and_releases_the_last_draw() {
         near: 0.1,
         far: 20.0,
     };
-    let pose = Transform3d::looking_at(Vec3::Y * 10.0, Vec3::ZERO, Vec3::NEG_Z).unwrap();
+    let pose = Transform3d::from_translation(Vec3::Y * 10.0)
+        .try_looking_at(Vec3::ZERO, Vec3::NEG_Z)
+        .unwrap();
     let camera_entity = world
         .spawn(Camera3d::default().with_projection(projection))
         .id();

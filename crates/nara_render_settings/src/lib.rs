@@ -1,6 +1,9 @@
 //! GPU-free camera components shared by scene authoring and fullscreen rendering.
 
-use std::sync::Arc;
+use nara_asset::{
+    AssetSlot,
+    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFlags, ImageFormat},
+};
 
 use nara_core::Color;
 use nara_ecs::Component;
@@ -276,25 +279,27 @@ impl Default for FxaaSettings {
 }
 
 /// Transfer function of the LUT coordinates and texel values.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, SchemaValue)]
 pub enum LutDomain {
     /// Interpolates sRGB-encoded texels in sRGB, then decodes the result to linear light.
     #[default]
+    #[schema(discriminant = 0)]
     Srgb,
     /// Interpolates linear texels in linear light.
+    #[schema(discriminant = 1)]
     Linear,
 }
 
-/// Validated 3D color lookup table with red varying fastest, then green, then blue.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 3D color lookup table with red varying fastest, then green, then blue.
+#[derive(Clone, Debug, PartialEq, Eq, SchemaValue)]
 pub struct ColorGradingLut {
     size: u32,
-    texels: Arc<[[u8; 4]]>,
+    image: AssetSlot<ImageAsset>,
     pub domain: LutDomain,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("color grading LUT must contain all texels of a cube with side length at least two")]
+#[error("color grading LUT must contain an RGBA8 cube with side length at least two")]
 pub struct ColorGradingLutError;
 
 impl ColorGradingLut {
@@ -302,20 +307,57 @@ impl ColorGradingLut {
         self.size
     }
 
-    pub fn texels(&self) -> &Arc<[[u8; 4]]> {
-        &self.texels
+    pub fn image(&self) -> &AssetSlot<ImageAsset> {
+        &self.image
     }
 
-    pub fn new(size: u32, texels: impl Into<Arc<[[u8; 4]]>>) -> Result<Self, ColorGradingLutError> {
-        let texels = texels.into();
+    /// Uses an image strip with width `size` and height `size * size`. Blue slices run top to bottom.
+    pub fn try_from_image(
+        size: u32,
+        image: impl Into<AssetSlot<ImageAsset>>,
+    ) -> Result<Self, ColorGradingLutError> {
+        if size < 2 || size.checked_pow(2).is_none() {
+            return Err(ColorGradingLutError);
+        }
+        let lut = Self {
+            size,
+            image: image.into(),
+            domain: LutDomain::Srgb,
+        };
+        if lut
+            .image
+            .inline_asset()
+            .is_some_and(|image| !lut.accepts(image))
+        {
+            return Err(ColorGradingLutError);
+        }
+        Ok(lut)
+    }
+
+    /// Packs cube texels as an inline image. Red varies fastest, followed by green and blue.
+    pub fn try_new(size: u32, texels: impl AsRef<[[u8; 4]]>) -> Result<Self, ColorGradingLutError> {
+        let texels = texels.as_ref();
+        let height = size.checked_pow(2).ok_or(ColorGradingLutError)?;
         if size < 2 || (size as usize).checked_pow(3) != Some(texels.len()) {
             return Err(ColorGradingLutError);
         }
-        Ok(Self {
-            size,
-            texels,
-            domain: LutDomain::Srgb,
-        })
+        let image = ImageAsset::new(
+            ImageExtent::new(size, height),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            texels.iter().flatten().copied().collect(),
+        )
+        .map_err(|_| ColorGradingLutError)?;
+        Self::try_from_image(size, image)
+    }
+
+    pub fn accepts(&self, image: &ImageAsset) -> bool {
+        let extent = image.extent();
+        self.size >= 2
+            && extent.width == self.size
+            && self.size.checked_pow(2) == Some(extent.height)
+            && image.format() == ImageFormat::Rgba8
+            && !image.flags().contains(ImageFlags::NORMAL_MAP)
     }
 }
 
@@ -343,7 +385,7 @@ pub struct ColorGradingSettings {
     pub temperature: f32,
     /// Tint in `-1..=1`, from green to magenta.
     pub tint: f32,
-    #[schema(skip)]
+    #[schema(default)]
     #[cfg_attr(feature = "serde", serde(skip))]
     pub lut: Option<ColorGradingLut>,
 }
@@ -359,6 +401,13 @@ impl Default for ColorGradingSettings {
             tint: 0.0,
             lut: None,
         }
+    }
+}
+
+impl ColorGradingSettings {
+    /// Returns the authored LUT image product, if one is configured.
+    pub fn lut_product(&self) -> Option<nara_asset::AssetProductRef> {
+        self.lut.as_ref()?.image().product_ref()
     }
 }
 

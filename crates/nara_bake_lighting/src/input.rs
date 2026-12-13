@@ -9,8 +9,8 @@ use nara_asset::{
     cooked::NpakArchive,
     image::{ImageAsset, ImageFlags, ImageFormat},
     model::{
-        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, MeshAsset,
-        MeshTopology, ShadingModel3d,
+        Material3dAsset, Material3dDescriptor, MeshAsset, MeshTopology, ShadingModel3d,
+        TextureBinding3d,
     },
 };
 #[cfg(feature = "baozi-importer")]
@@ -26,8 +26,8 @@ use nara_render_data::{
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity},
     components::{
-        AmbientLight, AnimationSource, DirectionalLight, Mesh3dSource, PointLight, RigidBody3d,
-        SpotLight, StandardMaterialSource,
+        AmbientLight, AnimationSource, DirectionalLight, Mesh3d, PointLight, RigidBody3d,
+        SpotLight, StandardMaterial,
     },
     spatial::{MorphWeights3d, Transform3d, Visibility},
 };
@@ -171,7 +171,12 @@ impl<'a> Products<'a> {
         component: &LightCookie3d,
         world: Affine3A,
     ) -> Result<Option<Cookie>, BakeError> {
-        let Some(reference) = component.image.filter(|_| component.intensity > 0.0) else {
+        let Some(reference) = component
+            .texture
+            .as_ref()
+            .and_then(nara_asset::TextureRef::product_ref)
+            .filter(|_| component.intensity > 0.0)
+        else {
             return Ok(None);
         };
         let image = if let Some(image) = self.cookie_images.get(&reference) {
@@ -254,22 +259,22 @@ impl LightingInput {
                 });
             }
             input.lights(row, *frame, products)?;
-            let mesh = row.typed::<Mesh3dSource>()?;
+            let mesh = row.typed::<Mesh3d>()?;
             let multi = row.typed::<MultiMesh3d>()?;
             let multi = multi
                 .as_ref()
                 .filter(|multi| !multi.visible_instances().is_empty())
-                .and_then(|multi| multi.mesh_source.map(|source| (source, multi)));
+                .and_then(|multi| multi.mesh.product_ref().map(|source| (source, multi)));
             if mesh.is_none() && multi.is_none() {
                 continue;
             }
             let material_source = row
-                .typed::<StandardMaterialSource>()?
-                .map(|source| source.material);
+                .typed::<StandardMaterial>()?
+                .and_then(|source| source.0.product_ref());
             let casts_shadows = row.typed::<NotShadowCaster>()?.is_none();
             let receives_shadows = row.typed::<NotShadowReceiver>()?.is_none();
-            if let Some(source) = mesh {
-                let mesh = products.mesh(source.mesh)?;
+            if let Some(source) = mesh.and_then(|mesh| mesh.0.product_ref()) {
+                let mesh = products.mesh(source)?;
                 let material = material_source
                     .map(|source| products.material(source))
                     .transpose()?;
@@ -306,14 +311,16 @@ impl LightingInput {
                 }
                 let mesh = products.mesh(source)?;
                 let material = multi
-                    .material_source
+                    .material
+                    .as_ref()
+                    .and_then(nara_asset::AssetSlot::product_ref)
                     .or(material_source)
                     .map(|source| products.material(source))
                     .transpose()?;
                 let material = material
                     .as_deref()
                     .map_or(&material_default, Material3dAsset::descriptor);
-                if !static_triangles(&mesh) || material.alpha_mode == MaterialAlphaMode::Blend {
+                if !static_triangles(&mesh) || material.alpha_mode.is_blended() {
                     continue;
                 }
                 for instance in multi.visible_instances() {
@@ -435,7 +442,7 @@ impl LightingInput {
         products: &mut Products<'_>,
     ) -> Result<(), BakeError> {
         let attrs = mesh.attributes();
-        if !static_triangles(mesh) || material.alpha_mode == MaterialAlphaMode::Blend {
+        if !static_triangles(mesh) || material.alpha_mode.is_blended() {
             return Ok(());
         }
         let MeshPlacement {
@@ -466,10 +473,12 @@ impl LightingInput {
         let mut charts = Vec::new();
         let base_texture = material
             .base_color_texture
+            .as_ref()
             .map(|texture| load_texture(products, texture))
             .transpose()?;
         let emissive_texture = material
             .emissive_texture
+            .as_ref()
             .map(|texture| load_texture(products, texture))
             .transpose()?;
         for [a, b, c] in mesh.draw_triangles() {
@@ -505,7 +514,7 @@ impl LightingInput {
                 normals,
                 normal,
                 albedo: diffuse,
-                emissive: material.emissive,
+                emissive: material.emissive.to_vec3(),
                 alpha_mode: material.alpha_mode,
                 double_sided: material.double_sided,
                 layers: frame.layers,
@@ -587,10 +596,15 @@ pub(super) fn receiver_uvs(mesh: &MeshAsset, source: Lightmap3dSource) -> Option
 
 fn load_texture(
     products: &mut Products<'_>,
-    texture: MaterialTexture,
+    texture: &TextureBinding3d,
 ) -> Result<TextureSample, BakeError> {
     Ok(TextureSample {
-        image: products.image(texture.image)?,
+        image: products.image(
+            texture
+                .texture
+                .product_ref()
+                .ok_or_else(|| invalid("baked materials require a texture product"))?,
+        )?,
         sampler: texture.sampler,
         uv_set: texture.uv_set,
         transform: texture.uv_transform,

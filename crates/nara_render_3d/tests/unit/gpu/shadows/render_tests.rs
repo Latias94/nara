@@ -241,7 +241,7 @@ fn diagonal_shadow_receiver_stays_lit_with_a_graded_caster_edge() {
         .map(|(x, y)| Vec3::new(x, y, FRAC_1_SQRT_2 * (x + y)));
     let normal = Vec3::new(-0.5, -0.5, FRAC_1_SQRT_2);
     let receiver = world
-        .spawn(Mesh3d(Arc::new(
+        .spawn(Mesh3d::from_mesh(Arc::new(
             MeshAsset::new(
                 positions.to_vec(),
                 vec![0, 1, 2, 0, 2, 3],
@@ -253,12 +253,15 @@ fn diagonal_shadow_receiver_stays_lit_with_a_graded_caster_edge() {
             .unwrap(),
         )))
         .id();
-    let blocker_mesh = Mesh3d(geometry::cuboid(Vec3::new(0.8, 0.8, 0.2)).unwrap());
+    let blocker_mesh = Mesh3d::from_mesh(geometry::cuboid(Vec3::new(0.8, 0.8, 0.2)).unwrap());
     let handle = nara_asset::allocate_anonymous_handle().unwrap();
     world
         .get_resource_or_init::<nara_asset::Assets<MeshAsset>>()
-        .insert(handle, (*blocker_mesh.0).clone());
-    let blocker_material = StandardMaterial(Arc::new(
+        .insert(
+            handle,
+            blocker_mesh.0.inline_asset().unwrap().as_ref().clone(),
+        );
+    let blocker_material = StandardMaterial::from_asset(Arc::new(
         Material3dAsset::new(Material3dDescriptor {
             shading_model: ShadingModel3d::Unlit,
             base_color: Color::rgb(0.0, 0.0, 1.0),
@@ -469,7 +472,7 @@ fn camera_layers_isolate_geometry_and_lights_with_overflowing_shadow_atlases() {
             .id();
         let receiver = world
             .spawn((
-                Mesh3d(Arc::clone(&mesh)),
+                Mesh3d::from_mesh(Arc::clone(&mesh)),
                 Transform3d::from_translation(Vec3::X * x),
             ))
             .id();

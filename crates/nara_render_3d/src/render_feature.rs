@@ -7,7 +7,7 @@ use std::{
 
 use nara_app::{App, PluginError};
 use nara_asset::{image::ImageAsset, model::MeshAsset};
-use nara_core::{Aabb3d, Mat4, Vec2, Vec3, Vec4};
+use nara_core::{Aabb3d, LinearRgb, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::World;
 use nara_render_core::{
     ExtractedView, RenderFramePacket, ViewPipelineId,
@@ -387,13 +387,13 @@ pub struct RenderFeature3dLighting {
     /// World-space unit direction of light travel from the dominant directional light.
     pub sun_direction: Vec3,
     /// Linear HDR sun radiance (`color * intensity`); zero when no directional light is active.
-    pub sun_radiance: Vec3,
+    pub sun_radiance: LinearRgb,
     /// Linear ambient illumination for the active camera layers.
-    pub ambient_color: Vec3,
+    pub ambient_color: LinearRgb,
     /// Linear sky horizon color for reflection/atmosphere fallback.
-    pub sky_horizon: Vec3,
+    pub sky_horizon: LinearRgb,
     /// Linear sky zenith color for reflection/atmosphere fallback.
-    pub sky_zenith: Vec3,
+    pub sky_zenith: LinearRgb,
     /// Optional fog profile authored on the active camera.
     pub fog: Option<Fog3d>,
 }
@@ -402,10 +402,10 @@ impl Default for RenderFeature3dLighting {
     fn default() -> Self {
         Self {
             sun_direction: Vec3::new(0.35, -0.85, -0.40).normalize(),
-            sun_radiance: Vec3::ZERO,
-            ambient_color: Vec3::ZERO,
-            sky_horizon: Vec3::ZERO,
-            sky_zenith: Vec3::ZERO,
+            sun_radiance: LinearRgb::BLACK,
+            ambient_color: LinearRgb::BLACK,
+            sky_horizon: LinearRgb::BLACK,
+            sky_zenith: LinearRgb::BLACK,
             fog: None,
         }
     }
@@ -433,7 +433,7 @@ pub struct RenderFeature3dCascades<'a> {
     pub matrices: [Mat4; 3],
     /// World-space unit direction of light travel.
     pub light_direction: Vec3,
-    pub light_radiance: Vec3,
+    pub light_radiance: LinearRgb,
     /// Whether this caster is also the dominant directional light.
     pub is_dominant: bool,
     /// Depth bias, normal bias, and filtering radius in texels.

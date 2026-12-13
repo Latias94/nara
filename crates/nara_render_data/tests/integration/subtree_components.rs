@@ -3,7 +3,7 @@ use std::{f32::consts::FRAC_PI_2, sync::Arc};
 use nara_core::{Color, Vec2, Vec4};
 use nara_reflect::{ComponentValue, Schema};
 use nara_render_data::{
-    Aabb2d, AlphaMode2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d,
+    Aabb2d, AlphaMode, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d,
     LightOccluder2d, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances,
     MultiMesh2dInstancesError, TextureRegion, Trail2d, builtin_render_data_schemas,
 };
@@ -82,10 +82,12 @@ fn subtree_schemas_round_trip_authored_settings_in_the_builtin_catalog() {
             custom_data: Vec4::new(3.0, 4.0, 5.0, 6.0),
         }])
         .unwrap(),
-        texture_source: Some(nara_asset::AssetProductRef::primary(
-            "0193f990-1111-7000-8001-000000000001".parse().unwrap(),
+        texture: Some(nara_asset::TextureRef::product(
+            nara_asset::AssetProductRef::primary(
+                "0193f990-1111-7000-8001-000000000001".parse().unwrap(),
+            ),
         )),
-        alpha_mode: AlphaMode2d::Additive,
+        alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Additive),
         ..Default::default()
     };
     round_trip(&mesh);

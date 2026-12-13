@@ -13,7 +13,7 @@ fn switching_worlds_rebuilds_the_resident_draw_buffer() {
             &mut world,
             Vec2::splat(0.2),
             Vec3::new(x, 0.0, -3.0),
-            unlit(color, MaterialAlphaMode::Opaque),
+            unlit(color, AlphaMode::Opaque),
         );
         let camera = world
             .spawn((Camera3d::default(), HdrSettings::linear()))
@@ -64,7 +64,7 @@ fn retained_draws_render_and_update_at_sixty_thousand_instances() {
         Color::rgb(0.12, 0.80, 0.38),
         Color::rgb(0.68, 0.24, 0.85),
     ]
-    .map(|color| unlit(color, MaterialAlphaMode::Opaque));
+    .map(|color| unlit(color, AlphaMode::Opaque));
     let mut edits = Vec::new();
     for row in 0..ROWS {
         for column in 0..COLUMNS {

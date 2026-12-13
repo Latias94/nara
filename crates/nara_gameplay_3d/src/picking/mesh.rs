@@ -1,6 +1,6 @@
 use nara_asset::{
-    Asset, AssetProductRef, AssetServer, Assets, Handle,
-    model::{Indices, Material3dAsset, MaterialAlphaMode, MeshAsset, MeshTopology},
+    Asset, AssetResolver, AssetServer, AssetSlot, AssetStates, Assets,
+    model::{AlphaMode, Indices, Material3dAsset, MeshAsset, MeshTopology},
 };
 use nara_core::{Aabb3d, Affine3A, Mat3, Ray3d, Vec3};
 use nara_ecs::{Component, Entity, Has, Query, Res, SystemParam, bevy_ecs::entity::Entities};
@@ -9,8 +9,7 @@ use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use super::RayPickHit3d;
-use nara_render_3d::StandardMaterial;
-use nara_render_data::{LodGroup3d, Mesh3d, MultiMesh3d};
+use nara_render_data::{LodGroup3d, Mesh3d, MultiMesh3d, StandardMaterial};
 
 /// Opts a visible mesh into ray picking. Submitted views use their recorded draw geometry.
 /// Direct world rays use the authored mesh and its propagated world transform.
@@ -53,6 +52,7 @@ pub(super) struct MeshPicker<'w, 's> {
     mesh_assets: Option<Res<'w, Assets<MeshAsset>>>,
     material_assets: Option<Res<'w, Assets<Material3dAsset>>>,
     asset_server: Option<Res<'w, AssetServer>>,
+    asset_states: Option<Res<'w, AssetStates>>,
     pickable: Query<'w, 's, (Entity, &'static Pickable3d)>,
     entities: &'w Entities,
     presented: Option<Res<'w, PresentedMeshes3d>>,
@@ -161,16 +161,22 @@ impl MeshPicker<'_, '_> {
                 {
                     return None;
                 }
-                let material = material.map(|material| material.0.descriptor());
+                let mesh = self.resident_asset(self.mesh_assets.as_deref(), Some(&mesh.0))?;
+                let material = self
+                    .resident_asset(
+                        self.material_assets.as_deref(),
+                        material.map(|material| &material.0),
+                    )
+                    .map(Material3dAsset::descriptor);
                 let surface = self.surface(
                     entity,
                     depth,
-                    material.map_or(MaterialAlphaMode::Opaque, |material| material.alpha_mode),
+                    material.map_or(AlphaMode::Opaque, |material| material.alpha_mode),
                     material.is_some_and(|material| material.double_sided),
                 )?;
                 Some(Candidate {
                     entity,
-                    mesh: &mesh.0,
+                    mesh,
                     transform: global.affine(),
                     surface,
                 })
@@ -199,25 +205,21 @@ impl MeshPicker<'_, '_> {
                     {
                         return None;
                     }
-                    let mesh = multi.shared_mesh.as_deref().or_else(|| {
-                        self.resident_asset(
-                            self.mesh_assets.as_deref(),
-                            multi.mesh,
-                            multi.mesh_source,
-                        )
-                    })?;
+                    let mesh =
+                        self.resident_asset(self.mesh_assets.as_deref(), Some(&multi.mesh))?;
                     let material = self
-                        .resident_asset(
-                            self.material_assets.as_deref(),
-                            multi.material,
-                            multi.material_source,
-                        )
-                        .or_else(|| standard.map(|material| material.0.as_ref()))
+                        .resident_asset(self.material_assets.as_deref(), multi.material.as_ref())
+                        .or_else(|| {
+                            self.resident_asset(
+                                self.material_assets.as_deref(),
+                                standard.map(|material| &material.0),
+                            )
+                        })
                         .map(Material3dAsset::descriptor);
                     let surface = self.surface(
                         entity,
                         depth,
-                        material.map_or(MaterialAlphaMode::Opaque, |material| material.alpha_mode),
+                        material.map_or(AlphaMode::Opaque, |material| material.alpha_mode),
                         material.is_some_and(|material| material.double_sided),
                     )?;
                     let parent = global.affine();
@@ -235,24 +237,26 @@ impl MeshPicker<'_, '_> {
     fn resident_asset<'a, T: Asset>(
         &self,
         assets: Option<&'a Assets<T>>,
-        handle: Option<Handle<T>>,
-        source: Option<AssetProductRef>,
+        slot: Option<&'a AssetSlot<T>>,
     ) -> Option<&'a T> {
-        let assets = assets?;
-        let handle = handle.or_else(|| self.asset_server.as_ref()?.get_product_handle(source?))?;
-        assets.get(handle)
+        AssetResolver::resolve_from(
+            slot,
+            self.asset_server.as_deref(),
+            self.asset_states.as_deref(),
+            assets,
+        )
+        .value
     }
 
     fn surface(
         &self,
         entity: Entity,
         depth: bool,
-        alpha: MaterialAlphaMode,
+        alpha: AlphaMode,
         double_sided: bool,
     ) -> Option<Surface> {
         if depth {
-            return (alpha == MaterialAlphaMode::Opaque)
-                .then_some(Surface::Triangles { double_sided });
+            return (alpha == AlphaMode::Opaque).then_some(Surface::Triangles { double_sided });
         }
         let (_, precision) = self.pickable.get(entity).ok()?;
         Some(match precision {

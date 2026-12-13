@@ -1,17 +1,14 @@
-use std::{collections::HashMap, ops::Deref};
-
 use nara_app::{App, CoreStage, PluginError, VirtualTime};
-use nara_core::Vec3;
-use nara_ecs::{Entity, IntoScheduleConfigs, IntoSystem, Query, Res, ResMut, Resource, SystemSet};
+use nara_ecs::{Entity, IntoScheduleConfigs, IntoSystem, Query, Res, ResMut, SystemSet};
 use nara_render_data::RenderLayers;
-use nara_render_data::world3d::WorldInteractorState3d as PackedInteractors;
 use nara_scene::{
     WorldOriginOffset3d, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
-    spatial::{GlobalTransform3d, SpatialSet, Transform3d},
+    spatial::{GlobalTransform3d, SpatialSet},
 };
 
 pub use nara_render_data::world3d::{
     GpuWorldInteractor3d, InteractorShape3d, MAX_WORLD_INTERACTORS, WorldInteractor3d,
+    WorldInteractorState3d,
 };
 
 #[cfg(feature = "render")]
@@ -34,156 +31,22 @@ pub struct WorldInteractorSample {
     pub render_layers: Option<RenderLayers>,
 }
 
-/// Sampled interactors and the origin basis of their velocity history.
-#[derive(Default, Resource)]
-pub struct WorldInteractorState3d {
-    snapshot: PackedInteractors,
-    previous: HashMap<Entity, Vec3>,
-    sample_origin: [f64; 3],
-    layers: Option<HashMap<Entity, RenderLayers>>,
-    staging: Vec<(Entity, WorldInteractor3d, GlobalTransform3d)>,
-}
-
-impl Deref for WorldInteractorState3d {
-    type Target = PackedInteractors;
-
-    fn deref(&self) -> &Self::Target {
-        &self.snapshot
-    }
-}
-
-impl WorldInteractorState3d {
-    /// Samples an independent state. `origin` is the basis of the supplied global transforms.
-    /// The caller retains ownership of any velocity reset flags.
-    pub fn extract<'a>(
-        &mut self,
-        dt: f32,
-        origin: WorldOriginOffset3d,
-        interactors: impl Iterator<Item = (Entity, &'a WorldInteractor3d, &'a GlobalTransform3d)>,
-    ) {
-        self.layers = None;
-        self.sample(
-            dt,
-            origin,
-            interactors.map(|(entity, interactor, pose)| (entity, interactor, pose, None)),
-        );
-    }
-
-    fn sample<'a>(
-        &mut self,
-        dt: f32,
-        origin: WorldOriginOffset3d,
-        interactors: impl Iterator<
-            Item = (
-                Entity,
-                &'a WorldInteractor3d,
-                &'a GlobalTransform3d,
-                Option<&'a RenderLayers>,
-            ),
-        >,
-    ) {
-        self.staging.clear();
-        let shift = origin_shift(self.sample_origin, origin.accumulated_offset);
-        for (entity, &interactor, &pose, mask) in interactors {
-            if !interactor.enabled || !pose.affine().is_finite() {
-                continue;
-            }
-            if let Some((layers, &mask)) = self.layers.as_mut().zip(mask) {
-                layers.insert(entity, mask);
-            }
-            let velocity = interactor.velocity_override.unwrap_or_else(|| {
-                if interactor.reset_velocity || dt <= 0.0 {
-                    return Vec3::ZERO;
-                }
-                self.previous.get(&entity).map_or(Vec3::ZERO, |last| {
-                    (pose.translation() - shift_position(*last, shift)) / dt
-                })
-            });
-            self.staging.push((
-                entity,
-                WorldInteractor3d {
-                    shape: world_shape(interactor.shape, pose),
-                    velocity_override: Some(velocity),
-                    ..interactor
-                },
-                GlobalTransform3d::from_transform(Transform3d::from_translation(
-                    pose.translation(),
-                )),
-            ));
-        }
-        self.previous.clear();
-        self.previous.extend(
-            self.staging
-                .iter()
-                .map(|(entity, _, pose)| (*entity, pose.translation())),
-        );
-        self.sample_origin = origin.accumulated_offset;
-        self.pack_snapshot();
-    }
-
-    fn pack_snapshot(&mut self) {
-        self.snapshot.extract(
-            0.0,
-            self.staging
-                .iter()
-                .map(|(entity, interactor, pose)| (*entity, interactor, pose)),
-        );
-    }
-}
-
-fn origin_shift(from: [f64; 3], to: [f64; 3]) -> [f64; 3] {
-    std::array::from_fn(|axis| to[axis] - from[axis])
-}
-
-fn shift_position(position: Vec3, shift: [f64; 3]) -> Vec3 {
-    Vec3::from_array(std::array::from_fn(|axis| {
-        (f64::from(position[axis]) - shift[axis]) as f32
-    }))
-}
-
-fn world_shape(shape: InteractorShape3d, pose: GlobalTransform3d) -> InteractorShape3d {
-    // Resolve the sample's shape once, including shear. Its pose now only carries a center,
-    // so rebuilding the packed snapshot during an origin shift preserves every other field.
-    let scale = pose.scale().abs().max_element();
-    match shape {
-        InteractorShape3d::Sphere { radius } => InteractorShape3d::Sphere {
-            radius: radius * scale,
-        },
-        InteractorShape3d::Capsule {
-            half_height,
-            radius,
-            axis,
-        } => {
-            let half_height = if half_height.is_finite() {
-                half_height.max(0.0)
-            } else {
-                0.0
-            };
-            let segment = pose.affine().transform_vector3(axis.normalize_or(Vec3::Y)) * half_height;
-            InteractorShape3d::Capsule {
-                half_height: segment.length(),
-                radius: radius * scale,
-                axis: segment,
-            }
-        }
-    }
-}
-
 #[cfg(any(feature = "render", test))]
 pub(crate) fn world_interactor_samples(
     world: &nara_ecs::World,
 ) -> impl Iterator<Item = WorldInteractorSample> + '_ {
-    let state = world.get_resource::<WorldInteractorState3d>();
-    state
+    world
+        .get_resource::<WorldInteractorState3d>()
         .into_iter()
-        .flat_map(|state| state.samples())
-        .map(move |(entity, row)| WorldInteractorSample {
-            entity,
-            row,
-            render_layers: state.and_then(|state| state.layers.as_ref()).map_or_else(
-                || world.get::<RenderLayers>(entity).copied(),
-                |layers| layers.get(&entity).copied(),
-            ),
+        .flat_map(move |state| {
+            state
+                .samples()
+                .map(move |(entity, row)| WorldInteractorSample {
+                    entity,
+                    row,
+                    render_layers: state
+                        .sample_layers(entity, || world.get::<RenderLayers>(entity).copied()),
+                })
         })
 }
 
@@ -218,8 +81,7 @@ pub fn extract_world_interactors(
     )>,
     mut state: ResMut<WorldInteractorState3d>,
 ) {
-    state.layers.get_or_insert_default().clear();
-    state.sample(
+    state.extract_layered(
         time.delta_seconds(),
         origin.as_deref().copied().unwrap_or_default(),
         interactors.iter(),
@@ -230,15 +92,7 @@ fn rebase_interactors(
     event: Res<WorldOriginRebaseEvent>,
     mut state: ResMut<WorldInteractorState3d>,
 ) {
-    let state = &mut *state;
-    let shift = origin_shift(state.sample_origin, event.accumulated_offset);
-    for (entity, _, pose) in &mut state.staging {
-        let position = shift_position(pose.translation(), shift);
-        *pose = GlobalTransform3d::from_transform(Transform3d::from_translation(position));
-        state.previous.insert(*entity, position);
-    }
-    state.sample_origin = event.accumulated_offset;
-    state.pack_snapshot();
+    state.rebase(event.accumulated_offset);
 }
 
 fn clear_velocity_resets(mut interactors: Query<(&mut WorldInteractor3d, &GlobalTransform3d)>) {

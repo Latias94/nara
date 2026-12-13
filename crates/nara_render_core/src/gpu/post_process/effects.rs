@@ -1,6 +1,9 @@
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
-use nara_asset::Handle;
+use nara_asset::{
+    AssetResolver, Handle,
+    image::{ImageAsset, ImageContentHash},
+};
 use nara_ecs::World;
 
 use crate::{
@@ -109,6 +112,7 @@ impl PostProcessPass for Fxaa {
 #[derive(Default)]
 pub(in crate::gpu) struct ColorGrading {
     settings: ColorGradingSettings,
+    image: Option<ImageAsset>,
     luts: HashMap<Option<RenderViewId>, (GradingLut, u64)>,
     effect: EffectState,
 }
@@ -116,7 +120,7 @@ pub(in crate::gpu) struct ColorGrading {
 struct GradingLut {
     device: wgpu::Device,
     view: wgpu::TextureView,
-    uploaded: Option<Arc<[[u8; 4]]>>,
+    uploaded: Option<ImageContentHash>,
 }
 
 impl GradingLut {
@@ -145,19 +149,16 @@ impl GradingLut {
         }
     }
 
-    fn upload(&mut self, context: &mut RenderPassContext<'_>, texels: &Arc<[[u8; 4]]>) {
-        if self
-            .uploaded
-            .as_ref()
-            .is_some_and(|previous| Arc::ptr_eq(previous, texels) || previous == texels)
-        {
+    fn upload(&mut self, context: &mut RenderPassContext<'_>, image: &ImageAsset) {
+        let hash = image.content_hash();
+        if self.uploaded == Some(hash) {
             return;
         }
         let texture = self.view.texture();
         let side = texture.width();
         context.write_texture(
             texture.as_image_copy(),
-            bytemuck::cast_slice(texels),
+            image.pixels(),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(side * 4),
@@ -165,7 +166,7 @@ impl GradingLut {
             },
             texture.size(),
         );
-        self.uploaded = Some(Arc::clone(texels));
+        self.uploaded = Some(hash);
     }
 }
 
@@ -186,24 +187,6 @@ impl PostProcessPass for ColorGrading {
         })
     }
 
-    fn plan_view_with_gpu(
-        &self,
-        world: &World,
-        _: &RenderFramePacket,
-        _: PooledTextureDescriptor,
-        gpu: &super::GpuContext,
-        invocation: PostProcessInvocation<'_>,
-    ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
-        let lut = invocation
-            .view
-            .and_then(|view| world.get::<ColorGradingSettings>(view.camera_entity))
-            .and_then(|settings| settings.lut.as_ref());
-        if lut.is_some_and(|lut| lut.size() > gpu.device().limits().max_texture_dimension_3d) {
-            return Err(WgpuRenderError::Capacity("color grading LUT cube"));
-        }
-        Ok(Some(Vec::new()))
-    }
-
     fn begin_frame(&mut self) {
         self.effect.begin_frame();
         self.luts
@@ -221,6 +204,12 @@ impl PostProcessPass for ColorGrading {
             .and_then(|view| world.get::<ColorGradingSettings>(view.camera_entity))
             .cloned()
             .unwrap_or_default();
+        self.image = self.settings.lut.as_ref().and_then(|lut| {
+            AssetResolver::resolve(world, Some(lut.image()))
+                .value
+                .filter(|image| lut.accepts(image))
+                .cloned()
+        });
     }
 
     fn record(
@@ -229,7 +218,10 @@ impl PostProcessPass for ColorGrading {
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
         let source = stock_source(context, pass)?;
-        let configured_lut = self.settings.lut.as_ref();
+        let image = self.image.as_ref().filter(|image| {
+            image.extent().width <= context.device.limits().max_texture_dimension_3d
+        });
+        let configured_lut = self.settings.lut.as_ref().filter(|_| image.is_some());
         let extent = configured_lut.map_or(1, |lut| lut.size());
         let key = configured_lut.and_then(|_| context.active_view_id());
         let (lut, used) = self
@@ -240,8 +232,8 @@ impl PostProcessPass for ColorGrading {
             *lut = GradingLut::new(context, extent);
         }
         *used = self.effect.frame;
-        if let Some(configured) = configured_lut {
-            lut.upload(context, configured.texels());
+        if let Some(image) = image {
+            lut.upload(context, image);
         }
         let settings = &self.settings;
         self.effect.record(

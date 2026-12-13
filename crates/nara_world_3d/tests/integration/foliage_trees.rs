@@ -1,7 +1,7 @@
 use nara_asset::{
     AssetServer, Assets,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
-    model::{MaterialAlphaMode, MeshAsset},
+    model::{AlphaMode, MeshAsset},
 };
 use nara_core::Color;
 use nara_world_3d::{ProceduralTree3d, TreeGenerationError, TreeParams, TreePreset};
@@ -51,8 +51,13 @@ fn prepared_grove_shares_products_and_keeps_per_tree_settings() {
         .unwrap();
     for (base, variant) in [(first.bark, second.bark), (first.canopy, second.canopy)] {
         assert!(Arc::ptr_eq(
-            &world.get::<Mesh3d>(base).unwrap().0,
-            &world.get::<Mesh3d>(variant).unwrap().0
+            world.get::<Mesh3d>(base).unwrap().0.inline_asset().unwrap(),
+            world
+                .get::<Mesh3d>(variant)
+                .unwrap()
+                .0
+                .inline_asset()
+                .unwrap()
         ));
         assert_eq!(world.get::<MaterialInstanceData3d>(base).unwrap().0.x, 0.0);
         let wind = world.get::<MaterialInstanceData3d>(variant).unwrap().0;
@@ -195,7 +200,7 @@ fn every_preset_generates_deterministic_bark_and_canopy_at_three_resolutions() {
         }
         let descriptor = first.canopy_material_asset().descriptor();
         assert!(descriptor.double_sided);
-        let MaterialAlphaMode::Mask { cutoff } = descriptor.alpha_mode else {
+        let AlphaMode::Mask { cutoff } = descriptor.alpha_mode else {
             panic!("{preset:?} canopy must use alpha masking");
         };
         let coverage = |bytes: &[u8]| {
@@ -439,8 +444,13 @@ fn tree_glb_round_trips_textured_pbr_materials_through_baozi() {
                 (Some(actual), Some(expected), Some(image)) => {
                     assert_eq!(actual.sampler, expected.sampler, "{name}");
                     assert_eq!(actual.uv_set, expected.uv_set, "{name}");
-                    let imported =
-                        ImageAsset::from_cooked(&bundle.get(actual.image).unwrap().bytes).unwrap();
+                    let imported = ImageAsset::from_cooked(
+                        &bundle
+                            .get(actual.texture.product_ref().unwrap())
+                            .unwrap()
+                            .bytes,
+                    )
+                    .unwrap();
                     assert_eq!(imported.extent(), image.extent());
                     assert_eq!(imported.color_space(), image.color_space());
                     assert_eq!(imported.mip_level_count(), image.mip_level_count());
@@ -467,7 +477,9 @@ fn lod_groups_resolve_their_generated_meshes_through_the_asset_server() {
         assert!(group.levels[0].max_distance.unwrap() < group.levels[1].max_distance.unwrap());
         assert_eq!(group.levels[2].max_distance, None);
         for (level, mesh) in group.levels.iter().zip(source) {
-            let handle = server.resolve_product(level.mesh).unwrap();
+            let handle = server
+                .resolve_product(level.mesh.product_ref().unwrap())
+                .unwrap();
             assert_eq!(meshes.get(handle), Some(mesh.as_ref()));
         }
     }
@@ -482,11 +494,15 @@ fn lod_groups_resolve_their_generated_meshes_through_the_asset_server() {
     let bark_descriptor = tree.bark_material_asset().descriptor();
     let canopy_descriptor = tree.canopy_material_asset().descriptor();
     let products = [
-        bark_descriptor.base_color_texture,
-        bark_descriptor.normal_texture,
-        canopy_descriptor.base_color_texture,
+        bark_descriptor.base_color_texture.as_ref(),
+        bark_descriptor.normal_texture.as_ref(),
+        canopy_descriptor.base_color_texture.as_ref(),
     ];
-    let handles = products.map(|texture| server.resolve_product(texture.unwrap().image).unwrap());
+    let handles = products.map(|texture| {
+        server
+            .resolve_product(texture.unwrap().texture.product_ref().unwrap())
+            .unwrap()
+    });
     for (handle, image) in
         handles
             .into_iter()
@@ -571,16 +587,14 @@ mod gpu {
     use nara_asset::{
         AssetPlugin, AssetProductRef, AssetServer, Assets,
         image::ImageAsset,
-        model::{
-            Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes,
-        },
+        model::{AlphaMode, Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes},
     };
     use nara_core::{Color, Vec2, Vec3};
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
         AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, Material3d, Mesh3d, MsaaSamples,
         NotShadowCaster, ProjectedLightMask, Projection3d, Render3dCorePlugin, RenderFeature3d,
-        RenderFeature3dPrepare, ShadowConfig3d, StandardMaterial, WorldWind3d, WorldWindState3d,
+        RenderFeature3dPrepare, ShadowConfig3d, StandardMaterial, WorldWind3d,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration,
@@ -771,7 +785,9 @@ mod gpu {
                 shadows_enabled: false,
             },
             GlobalTransform3d::from_transform(
-                Transform3d::looking_at(SUN_POSITION, Vec3::ZERO, Vec3::Y).unwrap(),
+                Transform3d::from_translation(SUN_POSITION)
+                    .try_looking_at(Vec3::ZERO, Vec3::Y)
+                    .unwrap(),
             ),
             RenderLayers::ALL,
         ));
@@ -785,7 +801,9 @@ mod gpu {
         focus: Vec3,
         projection: Projection3d,
     ) -> ExtractedView {
-        let pose = Transform3d::looking_at(eye, focus, Vec3::Y).unwrap();
+        let pose = Transform3d::from_translation(eye)
+            .try_looking_at(focus, Vec3::Y)
+            .unwrap();
         ExtractedView {
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: camera,
@@ -1370,11 +1388,12 @@ mod gpu {
         let mut capture = Capture::new(384, 256);
         let mut world = scene();
         register_tree_assets(&mut world, &tree);
-        let canopy_mesh = Mesh3d(Arc::clone(&tree.canopy()[0]));
-        world.spawn((Mesh3d(Arc::clone(&tree.bark()[0])), tree.bark_material));
-        let canopy = world
-            .spawn((canopy_mesh, tree.canopy_material.clone()))
-            .id();
+        let canopy_mesh = Mesh3d::from_mesh(Arc::clone(&tree.canopy()[0]));
+        world.spawn((
+            Mesh3d::from_mesh(Arc::clone(&tree.bark()[0])),
+            tree.bark_material(),
+        ));
+        let canopy = world.spawn((canopy_mesh, tree.canopy_material())).id();
         let camera = world
             .spawn((
                 Camera3d {
@@ -1414,11 +1433,13 @@ mod gpu {
             foliage > 3_000 && trunk > 300,
             "canopy pixels={foliage}, bark pixels={trunk}"
         );
-        let mut opaque = tree.canopy_material.0.descriptor().clone();
-        opaque.alpha_mode = MaterialAlphaMode::Opaque;
-        world.entity_mut(canopy).insert(StandardMaterial(Arc::new(
-            Material3dAsset::new(opaque).unwrap(),
-        )));
+        let mut opaque = tree.canopy_material_asset().descriptor().clone();
+        opaque.alpha_mode = AlphaMode::Opaque;
+        world
+            .entity_mut(canopy)
+            .insert(StandardMaterial::from_asset(Arc::new(
+                Material3dAsset::new(opaque).unwrap(),
+            )));
         let (solid, _) = capture.draw(&world, &[image], &[view]);
         let holes = images[0]
             .iter()
@@ -1470,7 +1491,7 @@ mod gpu {
             noise_scale: 8.0,
             turbulence: 0.7,
         };
-        world.insert_resource(WorldWindState3d(WorldWind3d { speed: 0.0, ..wind }));
+        let wind_entity = world.spawn(WorldWind3d { speed: 0.0, ..wind }).id();
         let (still, _) = capture.draw(&world, &[image], &[view]);
         save_capture("grass-world-wind-rest", capture.extent, &still[0]);
         let centerline = |pixels: &[[u8; 4]], center: f32, height: f32| {
@@ -1501,7 +1522,7 @@ mod gpu {
         let height = 2.0_f32 / 3.0;
         let roots = patches.map(|x| centerline(&still[0], x, 0.03));
         let rest = patches.map(|x| centerline(&still[0], x, height));
-        world.insert_resource(WorldWindState3d(wind));
+        *world.get_mut::<WorldWind3d>(wind_entity).unwrap() = wind;
         let mut snapshots = Vec::new();
         for time in [0.0, 0.41, 2.0] {
             world.resource_mut::<VirtualTime>().elapsed = Duration::from_secs_f32(time);
@@ -1718,7 +1739,9 @@ mod gpu {
             .spawn((
                 HdrSettings::linear(),
                 Camera3d::default(),
-                Transform3d::looking_at(eye, focus, Vec3::Y).unwrap(),
+                Transform3d::from_translation(eye)
+                    .try_looking_at(focus, Vec3::Y)
+                    .unwrap(),
             ))
             .id();
         let shapes = [
@@ -1978,7 +2001,9 @@ mod gpu {
                 shadows_enabled: true,
             },
             GlobalTransform3d::from_transform(
-                Transform3d::looking_at(Vec3::new(-2.1, 9.0, -8.0), Vec3::ZERO, Vec3::Y).unwrap(),
+                Transform3d::from_translation(Vec3::new(-2.1, 9.0, -8.0))
+                    .try_looking_at(Vec3::ZERO, Vec3::Y)
+                    .unwrap(),
             ),
         ));
         world.insert_resource(ShadowConfig3d {
@@ -1995,7 +2020,7 @@ mod gpu {
             turbulence: 0.45,
             ..Default::default()
         };
-        world.insert_resource(WorldWindState3d(wind));
+        world.spawn(wind);
         let tree = ProceduralTree3d::generate(&TreeParams {
             height: 6.4,
             branch_levels: 2,
@@ -2013,8 +2038,8 @@ mod gpu {
             [
                 world
                     .spawn((
-                        Mesh3d(Arc::clone(&tree.bark()[0])),
-                        tree.bark_material.clone(),
+                        Mesh3d::from_mesh(Arc::clone(&tree.bark()[0])),
+                        tree.bark_material(),
                         bark_sway.clone(),
                         data[i],
                         pose,
@@ -2022,8 +2047,8 @@ mod gpu {
                     .id(),
                 world
                     .spawn((
-                        Mesh3d(Arc::clone(&tree.canopy()[0])),
-                        tree.canopy_material.clone(),
+                        Mesh3d::from_mesh(Arc::clone(&tree.canopy()[0])),
+                        tree.canopy_material(),
                         canopy_sway.clone(),
                         data[i],
                         pose,
@@ -2046,8 +2071,8 @@ mod gpu {
         )
         .unwrap();
         world.spawn((
-            Mesh3d(Arc::new(ground)),
-            StandardMaterial(Arc::new(
+            Mesh3d::from_mesh(Arc::new(ground)),
+            StandardMaterial::from_asset(Arc::new(
                 Material3dAsset::new(Material3dDescriptor {
                     base_color: Color::rgb(0.27, 0.27, 0.27),
                     ..Default::default()
@@ -2240,7 +2265,7 @@ mod gpu {
             normals.push((n - Vec3::Y * (slope.dot(n) / (1.0 + slope.y))).normalize());
             tangents.push((t.truncate() + slope * t.y).normalize().extend(t.w));
         }
-        Mesh3d(Arc::new(
+        Mesh3d::from_mesh(Arc::new(
             MeshAsset::new(
                 displaced,
                 mesh.indices().iter().collect(),

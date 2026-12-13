@@ -4,21 +4,20 @@ use std::sync::{
 };
 
 use nara_asset::{
-    AssetHandleId,
+    TextureRef,
     image::{ImageAsset, SamplerDescriptor},
 };
 use nara_ecs::Component;
 #[cfg(feature = "shader-wesl")]
 use nara_pbr_shader::compile_material_3d_wesl;
-use nara_pbr_shader::{
-    CompiledMaterial3d, Material3dShaderError as CompileError, compile_material_3d,
-};
+use nara_pbr_shader::{CompiledMaterial3d, compile_material_3d};
 #[cfg(feature = "shader-wesl")]
 use nara_render_core::shader::WeslSource;
 
+mod extension;
 mod live;
-mod resource_error;
 mod resources;
+pub use extension::MaterialExtension;
 pub(crate) use live::LiveMaterialSnapshots;
 use live::LiveShader;
 use resources::MaterialResources;
@@ -26,16 +25,15 @@ pub(crate) use resources::{CustomResource, binding_kind_name};
 
 pub use nara_pbr_shader::{
     MATERIAL_3D_HOOK_ABI_VERSION, Material3dBindingKind, Material3dOptions,
-    Material3dResourceLayout, Material3dShaderAsset, MaterialLayoutTier,
+    Material3dResourceLayout, Material3dShaderAsset, MaterialLayoutTier, ShaderCompileError,
 };
 #[doc(hidden)]
 pub use nara_render_core::material::__macro_support;
 pub use nara_render_core::material::{
-    MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout,
-    MaterialParameterValue, MaterialParameterValues, MaterialParameters, MaterialUniformField,
-    Vec2, Vec3, Vec4,
+    MaterialBindingError, MaterialBindings, MaterialDeclarationError, MaterialParameterKind,
+    MaterialParameterLayout, MaterialParameterValue, MaterialParameterValues, MaterialParameters,
+    MaterialUniformField, Vec2, Vec3, Vec4,
 };
-pub use resource_error::Material3dResourceError;
 
 pub(crate) const MATERIAL_BIND_GROUP: u32 = 3;
 const PARAMETERS_BINDING: u32 = 0;
@@ -56,7 +54,7 @@ pub struct Material3d {
 impl Material3d {
     /// Compiles WGSL containing at least one of `vertex_displace`, `surface_override`,
     /// and `lighting_custom`. The default tier is [`MaterialLayoutTier::FullPbr`].
-    pub fn from_wgsl(source: &str) -> Result<Self, Material3dShaderError> {
+    pub fn from_wgsl(source: &str) -> Result<Self, ShaderCompileError> {
         Self::from_wgsl_with_options(source, Material3dOptions::default())
     }
 
@@ -64,7 +62,7 @@ impl Material3d {
     pub fn from_wgsl_with_options(
         source: &str,
         options: Material3dOptions,
-    ) -> Result<Self, Material3dShaderError> {
+    ) -> Result<Self, ShaderCompileError> {
         Ok(Self::new(compile_material_3d(source, None, options)?, None))
     }
 
@@ -72,7 +70,7 @@ impl Material3d {
     pub fn from_parameters<T: MaterialParameters>(
         source: &str,
         parameters: &T,
-    ) -> Result<Self, Material3dShaderError> {
+    ) -> Result<Self, MaterialBuildError> {
         Self::from_parameters_with_options(source, parameters, Material3dOptions::default())
     }
 
@@ -81,7 +79,7 @@ impl Material3d {
         source: &str,
         parameters: &T,
         options: Material3dOptions,
-    ) -> Result<Self, Material3dShaderError> {
+    ) -> Result<Self, MaterialBuildError> {
         Self::from_parameters_with(parameters, |layout| {
             compile_material_3d(source, Some(layout), options)
         })
@@ -93,7 +91,7 @@ impl Material3d {
     pub fn from_wesl(
         source: WeslSource<'_>,
         read_import: impl FnMut(&str, usize) -> Result<String, String>,
-    ) -> Result<Self, Material3dShaderError> {
+    ) -> Result<Self, ShaderCompileError> {
         Self::from_wesl_with_options(source, Material3dOptions::default(), read_import)
     }
 
@@ -103,7 +101,7 @@ impl Material3d {
         source: WeslSource<'_>,
         options: Material3dOptions,
         read_import: impl FnMut(&str, usize) -> Result<String, String>,
-    ) -> Result<Self, Material3dShaderError> {
+    ) -> Result<Self, ShaderCompileError> {
         Ok(Self::new(
             compile_material_3d_wesl(source, None, options, read_import)?,
             None,
@@ -116,7 +114,7 @@ impl Material3d {
         source: WeslSource<'_>,
         parameters: &T,
         read_import: impl FnMut(&str, usize) -> Result<String, String>,
-    ) -> Result<Self, Material3dShaderError> {
+    ) -> Result<Self, MaterialBuildError> {
         Self::from_wesl_parameters_with_options(
             source,
             parameters,
@@ -132,7 +130,7 @@ impl Material3d {
         parameters: &T,
         options: Material3dOptions,
         read_import: impl FnMut(&str, usize) -> Result<String, String>,
-    ) -> Result<Self, Material3dShaderError> {
+    ) -> Result<Self, MaterialBuildError> {
         Self::from_parameters_with(parameters, |layout| {
             compile_material_3d_wesl(source, Some(layout), options, read_import)
         })
@@ -148,11 +146,11 @@ impl Material3d {
     pub fn from_cooked_parameters<T: MaterialParameters>(
         asset: &Material3dShaderAsset,
         parameters: &T,
-    ) -> Result<Self, Material3dShaderError> {
+    ) -> Result<Self, MaterialBindingError> {
         let reflected = Self::cooked_layout(asset)?;
         let layout = Arc::new(T::parameter_layout()?);
         if !matching_parameters(asset.compiled(), &reflected, &layout) {
-            return Err(Material3dShaderError::ParameterLayout);
+            return Err(MaterialBindingError::ParameterLayout);
         }
         let uniform = MaterialUniform::from_typed(layout, parameters)?;
         Ok(Self::new(asset.compiled().clone(), Some(Arc::new(uniform))))
@@ -162,27 +160,27 @@ impl Material3d {
     pub fn from_cooked_with_values(
         asset: &Material3dShaderAsset,
         values: MaterialParameterValues,
-    ) -> Result<Self, Material3dShaderError> {
+    ) -> Result<Self, MaterialBindingError> {
         let uniform = MaterialUniform::new(Self::cooked_layout(asset)?, values)?;
         Ok(Self::new(asset.compiled().clone(), Some(Arc::new(uniform))))
     }
 
     fn cooked_layout(
         asset: &Material3dShaderAsset,
-    ) -> Result<Arc<MaterialParameterLayout>, Material3dShaderError> {
+    ) -> Result<Arc<MaterialParameterLayout>, MaterialBindingError> {
         asset
             .compiled()
             .parameter_layout()
             .cloned()
             .map(Arc::new)
-            .ok_or(Material3dShaderError::MissingParameters)
+            .ok_or(MaterialBindingError::MissingParameters)
     }
 
     fn from_parameters_with<T: MaterialParameters>(
         parameters: &T,
-        compile: impl FnOnce(&MaterialParameterLayout) -> Result<CompiledMaterial3d, CompileError>,
-    ) -> Result<Self, Material3dShaderError> {
-        let layout = Arc::new(T::parameter_layout()?);
+        compile: impl FnOnce(&MaterialParameterLayout) -> Result<CompiledMaterial3d, ShaderCompileError>,
+    ) -> Result<Self, MaterialBuildError> {
+        let layout = Arc::new(T::parameter_layout().map_err(MaterialBindingError::from)?);
         let shader = compile(&layout)?;
         let uniform = Arc::new(MaterialUniform::from_typed(layout, parameters)?);
         Ok(Self::new(shader, Some(uniform)))
@@ -205,7 +203,7 @@ impl Material3d {
     }
 
     /// Reconstructs the supplied parameter layout as a typed Rust value.
-    pub fn read_parameters<T: MaterialParameters>(&self) -> Result<T, Material3dShaderError> {
+    pub fn read_parameters<T: MaterialParameters>(&self) -> Result<T, MaterialBindingError> {
         let uniform = self.uniform()?;
         uniform.check_layout::<T>()?;
         Ok(T::from_parameter_values(&uniform.values)?)
@@ -215,7 +213,7 @@ impl Material3d {
     pub fn set_parameters<T: MaterialParameters>(
         &mut self,
         parameters: &T,
-    ) -> Result<(), Material3dShaderError> {
+    ) -> Result<(), MaterialBindingError> {
         let uniform = self.uniform()?;
         uniform.check_layout::<T>()?;
         let replacement = MaterialUniform::from_typed(uniform.layout.clone(), parameters)?;
@@ -228,7 +226,7 @@ impl Material3d {
     pub fn set_parameter_values(
         &mut self,
         values: MaterialParameterValues,
-    ) -> Result<(), Material3dShaderError> {
+    ) -> Result<(), MaterialBindingError> {
         let replacement = MaterialUniform::new(self.uniform()?.layout.clone(), values)?;
         self.uniform = Some(Arc::new(replacement));
         self.material_gen = next_material_gen();
@@ -239,9 +237,9 @@ impl Material3d {
     pub fn set_uniform_bytes(
         &mut self,
         bytes: impl Into<Arc<[u8]>>,
-    ) -> Result<(), Material3dResourceError> {
+    ) -> Result<(), MaterialBindingError> {
         if self.uniform.is_some() {
-            return Err(Material3dResourceError::TypedUniform);
+            return Err(MaterialBindingError::TypedUniform);
         }
         self.set_resource(PARAMETERS_BINDING, CustomResource::Uniform(bytes.into()))
     }
@@ -250,19 +248,26 @@ impl Material3d {
     pub fn set_storage_bytes(
         &mut self,
         bytes: impl Into<Arc<[u8]>>,
-    ) -> Result<(), Material3dResourceError> {
+    ) -> Result<(), MaterialBindingError> {
         let bytes = bytes.into();
         let digest = blake3::hash(&bytes);
         self.set_resource(STORAGE_BINDING, CustomResource::Storage { bytes, digest })
     }
 
     /// Binds a sampled 2D image to the specified custom binding in group 3.
-    pub fn set_custom_image(
+    pub fn set_custom_texture(
         &mut self,
         binding: u32,
-        image: ImageAsset,
-    ) -> Result<(), Material3dResourceError> {
-        self.set_resource(binding, CustomResource::Image(image))
+        texture: impl Into<TextureRef>,
+    ) -> Result<(), MaterialBindingError> {
+        let source = texture.into();
+        self.set_resource(
+            binding,
+            CustomResource::Texture {
+                source,
+                resident: None,
+            },
+        )
     }
 
     /// Binds a sampled 2D array. All layers share dimensions, format, color space, and mip count.
@@ -270,7 +275,7 @@ impl Material3d {
         &mut self,
         binding: u32,
         layers: Vec<ImageAsset>,
-    ) -> Result<(), Material3dResourceError> {
+    ) -> Result<(), MaterialBindingError> {
         self.set_resource(binding, CustomResource::ImageArray(layers.into()))
     }
 
@@ -279,12 +284,12 @@ impl Material3d {
         &mut self,
         binding: u32,
         sampler: SamplerDescriptor,
-    ) -> Result<(), Material3dResourceError> {
+    ) -> Result<(), MaterialBindingError> {
         self.set_resource(binding, CustomResource::Sampler(sampler))
     }
 
     /// Checks that all required authored resources have been supplied.
-    pub fn validate_resources(&self) -> Result<(), Material3dResourceError> {
+    pub fn validate_resources(&self) -> Result<(), MaterialBindingError> {
         self.resources
             .validate(self.resource_layout(), self.uniform.is_some())
     }
@@ -293,13 +298,13 @@ impl Material3d {
         &mut self,
         binding: u32,
         resource: CustomResource,
-    ) -> Result<(), Material3dResourceError> {
+    ) -> Result<(), MaterialBindingError> {
         let entry = self
             .resource_layout()
             .bindings()
             .iter()
             .find(|entry| entry.binding == binding)
-            .ok_or(Material3dResourceError::UnknownBinding(binding))?;
+            .ok_or(MaterialBindingError::UnknownBinding(binding))?;
         resource.validate(binding, entry.kind)?;
         Arc::make_mut(&mut self.resources).insert(binding, resource);
         self.material_gen = next_material_gen();
@@ -350,6 +355,21 @@ impl Material3d {
         self.resources.digest()
     }
 
+    pub(crate) fn textures(&self) -> impl Iterator<Item = &TextureRef> {
+        self.resources.textures()
+    }
+
+    pub(crate) fn capture_textures(&mut self, world: &nara_ecs::World) {
+        if self.resources.needs_capture() {
+            let resources = Arc::make_mut(&mut self.resources);
+            let previous = resources.digest();
+            resources.capture_textures(world);
+            if resources.digest() != previous {
+                self.material_gen = next_material_gen();
+            }
+        }
+    }
+
     pub(crate) fn with_resources_from(&self, source: &Self) -> Self {
         if Arc::ptr_eq(&self.shader, &source.shader) {
             return source.clone();
@@ -363,10 +383,10 @@ impl Material3d {
         }
     }
 
-    fn uniform(&self) -> Result<&MaterialUniform, Material3dShaderError> {
+    fn uniform(&self) -> Result<&MaterialUniform, MaterialBindingError> {
         self.uniform
             .as_deref()
-            .ok_or(Material3dShaderError::MissingParameters)
+            .ok_or(MaterialBindingError::MissingParameters)
     }
 }
 
@@ -416,38 +436,30 @@ impl MaterialUniform {
     fn from_typed<T: MaterialParameters>(
         layout: Arc<MaterialParameterLayout>,
         parameters: &T,
-    ) -> Result<Self, Material3dShaderError> {
+    ) -> Result<Self, MaterialBindingError> {
         let uniform = Self::new(layout, parameters.parameter_values()?)?;
         if parameters.encode_uniform()?.as_slice() != uniform.data.as_ref() {
-            return Err(Material3dShaderError::ParameterEncoding);
+            return Err(MaterialBindingError::ParameterEncoding);
         }
         Ok(uniform)
     }
 
-    fn check_layout<T: MaterialParameters>(&self) -> Result<(), Material3dShaderError> {
+    fn check_layout<T: MaterialParameters>(&self) -> Result<(), MaterialBindingError> {
         if T::parameter_layout()? != *self.layout {
-            return Err(Material3dShaderError::ParameterLayout);
+            return Err(MaterialBindingError::ParameterLayout);
         }
         Ok(())
     }
 }
 
-/// Failure to admit a custom 3D shader or read or update its typed parameters.
+/// Failure to compile a shader or bind its Rust parameters and textures.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum Material3dShaderError {
+pub enum MaterialBuildError {
     #[error(transparent)]
-    Shader(#[from] CompileError),
-    #[error("the material shader asset {0:?} is not resident")]
-    ShaderNotResident(AssetHandleId),
-    #[error("the material shader has no parameter uniform")]
-    MissingParameters,
-    #[error("the Rust parameter layout differs from the admitted material layout")]
-    ParameterLayout,
-    #[error("the Rust uniform encoding differs from the encoded semantic values")]
-    ParameterEncoding,
+    Shader(#[from] ShaderCompileError),
     #[error(transparent)]
-    Parameters(#[from] MaterialDeclarationError),
+    Bindings(#[from] MaterialBindingError),
 }
 
 #[cfg(test)]

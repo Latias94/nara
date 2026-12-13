@@ -8,7 +8,7 @@ use nara_ecs::{
 use nara_physics3d::{
     MassProperties3d, Physics3dSet, PhysicsWorld3d, RigidBody3d, StepForce3d, Velocity3d,
 };
-use nara_render_data::{WorldWind3d, WorldWindState3d};
+use nara_render_data::WorldWind3d;
 use nara_scene::spatial::{GlobalTransform3d, propagate_spatial_3d};
 
 use crate::{WORLD_3D_SIMULATION_PLUGIN_ID, Water3d, WaterFloater3d, WaterSurfaceSample};
@@ -41,14 +41,12 @@ struct FloaterBody {
 fn apply_water_forces(
     mut commands: Commands,
     time: Res<FixedTime>,
-    wind: Option<Res<WorldWindState3d>>,
     authored_wind: Query<(Entity, &WorldWind3d)>,
     waters: Query<(Entity, &Water3d, &GlobalTransform3d)>,
     mut hulls: Query<FloaterBody>,
 ) {
     let seconds = time.elapsed().as_secs_f64();
-    let world_wind =
-        WorldWind3d::select(authored_wind.iter()).or_else(|| wind.map(|state| state.0));
+    let world_wind = WorldWind3d::select(authored_wind.iter());
     for hull in &mut hulls {
         let floater = hull.floater;
         let mut force = Vec3::ZERO;

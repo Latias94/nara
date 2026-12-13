@@ -15,7 +15,7 @@ use nara_scene::{
     spatial::{Frustum, GlobalTransform3d},
 };
 
-use crate::{EnvironmentMap, ReflectionProbe3d, resolve_image_product};
+use crate::{ReflectionProbe3d, environment_map::RadianceMap, resolve_image_product};
 
 use super::{
     CachedQuery,
@@ -357,7 +357,7 @@ pub(super) struct Probe {
 mod tests;
 
 enum ProbeImage {
-    Hdr(EnvironmentMap),
+    Hdr(RadianceMap),
     Ldr(ImageAsset),
     Capture(CaptureRequest),
 }
@@ -432,7 +432,13 @@ impl ReflectionExtractor {
                             entity.get::<ReflectionCapture3d>(),
                         )
                         .map(ProbeImage::Capture)
-                        .or_else(|| probe.environment.clone().map(ProbeImage::Hdr))
+                        .or_else(|| {
+                            let map = probe.environment.as_ref()?;
+                            map.radiance()
+                                .cloned()
+                                .map(ProbeImage::Hdr)
+                                .or_else(|| map.image(world).cloned().map(ProbeImage::Ldr))
+                        })
                     },
                 )
                 && frusta

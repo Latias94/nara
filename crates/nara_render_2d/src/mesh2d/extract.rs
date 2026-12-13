@@ -5,11 +5,11 @@ use nara_ecs::{
     Entity, Has, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource,
     bevy_ecs::entity::EntityHashMap,
 };
-use nara_render_core::{image::PreparedImageSnapshot, runtime_integration::RenderExtractSet};
+use nara_render_core::runtime_integration::RenderExtractSet;
 use nara_render_data::{MeshSkin2d, Pickable2d, RenderLayers, Unlit2d};
 use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
 
-use crate::sprite_render::{NormalMapState, subtrees::SubtreeAssets};
+use crate::sprite_render::{NormalMapState, PreparedTexture2d, subtrees::SubtreeAssets};
 
 use super::{
     Mesh2d, Mesh2dAsset,
@@ -25,7 +25,7 @@ pub(crate) struct ExtractedMesh2d {
     pub(crate) instance: Mesh2d,
     pub(crate) geometry: Mesh2dAsset,
     pub(crate) revision: AssetSlotRevision,
-    pub(crate) image: Option<PreparedImageSnapshot>,
+    pub(crate) image: Option<PreparedTexture2d>,
     pub(crate) affine: Affine2,
     pub(crate) z: f32,
     pub(crate) layers: RenderLayers,
@@ -83,7 +83,7 @@ fn extract(
             if !affine.is_finite() {
                 return None;
             }
-            let image = images.image(mesh.texture, None)?;
+            let image = images.texture(mesh.texture.as_ref())?;
             let (normal, normal_scale) = skin.filter(|_| palette.is_some() && !unlit).map_or(
                 (NormalMapState::Absent, 1.0),
                 |skin| {
@@ -95,7 +95,7 @@ fn extract(
             );
             Some(ExtractedMesh2d {
                 entity,
-                instance: *mesh,
+                instance: mesh.clone(),
                 geometry,
                 revision: meshes.slot_revision(mesh.mesh),
                 image,

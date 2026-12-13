@@ -123,7 +123,7 @@ fn dual_pipelines_publish_one_snapshot_in_view_order_and_discard_only_pending_dr
             world
                 .spawn((
                     layers,
-                    Mesh3d(geometry::quad(Vec2::ONE).unwrap()),
+                    Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
                     InheritedVisibility::VISIBLE,
                     GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, 0.0, -3.0)),
                 ))

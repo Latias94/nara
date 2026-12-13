@@ -11,14 +11,14 @@ pub mod cooked;
 use nara_scene_data::prefab_identity;
 #[cfg(feature = "runtime")]
 mod runtime;
-#[cfg(any(feature = "authoring", feature = "cooked"))]
-pub use components::{
-    Spline2d, Spline3d, SplineCurve2d, SplineCurve3d, SplineKind, SplineKnot2d, SplineKnot3d,
-};
 #[cfg(feature = "authoring")]
 pub use nara_scene_data::authoring;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub use nara_scene_data::components;
+#[cfg(feature = "schema")]
+pub use nara_scene_data::render_assets;
+pub use nara_scene_data::spline;
+pub use spline::{Spline2d, Spline3d};
 pub mod spatial {
     pub use nara_scene_data::spatial::*;
 }

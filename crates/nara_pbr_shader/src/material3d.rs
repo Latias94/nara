@@ -233,7 +233,7 @@ impl CompiledMaterial3d {
 /// A material failed source, hook, or resource layout admission.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum Material3dShaderError {
+pub enum ShaderCompileError {
     #[error("the material extension exceeds 64 KiB")]
     TooLarge,
     #[error(
@@ -297,7 +297,7 @@ pub fn compile_material_3d(
     source: &str,
     layout: Option<&MaterialParameterLayout>,
     options: Material3dOptions,
-) -> Result<CompiledMaterial3d, Material3dShaderError> {
+) -> Result<CompiledMaterial3d, ShaderCompileError> {
     compile(source, layout, options, |_| None)
 }
 
@@ -308,12 +308,12 @@ pub fn compile_material_3d_wesl(
     layout: Option<&MaterialParameterLayout>,
     options: Material3dOptions,
     read_import: impl FnMut(&str, usize) -> Result<String, String>,
-) -> Result<CompiledMaterial3d, Material3dShaderError> {
+) -> Result<CompiledMaterial3d, ShaderCompileError> {
     let lowered =
         lower_wesl(source.with_modules(crate::NARA_MODULES), read_import).map_err(|error| {
             match error {
-                WeslError::SourceLimit => Material3dShaderError::TooLarge,
-                error => Material3dShaderError::Invalid(error.to_string()),
+                WeslError::SourceLimit => ShaderCompileError::TooLarge,
+                error => ShaderCompileError::Invalid(error.to_string()),
             }
         })?;
     compile_material_3d_lowered(&lowered, layout, options)
@@ -325,9 +325,9 @@ pub fn compile_material_3d_lowered(
     lowered: &LoweredWesl,
     layout: Option<&MaterialParameterLayout>,
     options: Material3dOptions,
-) -> Result<CompiledMaterial3d, Material3dShaderError> {
+) -> Result<CompiledMaterial3d, ShaderCompileError> {
     if lowered.has_module_directives() {
-        return Err(Material3dShaderError::Invalid(
+        return Err(ShaderCompileError::Invalid(
             "material hooks cannot add module-wide shader directives".to_owned(),
         ));
     }
@@ -341,12 +341,12 @@ fn compile(
     layout: Option<&MaterialParameterLayout>,
     options: Material3dOptions,
     origin: impl Fn(usize) -> Option<String>,
-) -> Result<CompiledMaterial3d, Material3dShaderError> {
+) -> Result<CompiledMaterial3d, ShaderCompileError> {
     if !options.vertex_bounds_padding.is_finite() || options.vertex_bounds_padding < 0.0 {
-        return Err(Material3dShaderError::InvalidVertexBoundsPadding);
+        return Err(ShaderCompileError::InvalidVertexBoundsPadding);
     }
     if authored.len() > MAX_MATERIAL_3D_SOURCE_BYTES {
-        return Err(Material3dShaderError::TooLarge);
+        return Err(ShaderCompileError::TooLarge);
     }
     let authored_location = |offset: usize| {
         origin(offset).unwrap_or_else(|| {
@@ -358,7 +358,7 @@ fn compile(
     for (declaration, name, offset) in tokens::declarations(authored) {
         // Preserve the stock sampling name across the switch to explicit POM gradients.
         if name == "textureSample" || options.tier.reserved_names().binary_search(&name).is_ok() {
-            return Err(Material3dShaderError::ReservedName {
+            return Err(ShaderCompileError::ReservedName {
                 name: name.to_owned(),
                 location: authored_location(offset),
             });
@@ -378,7 +378,7 @@ fn compile(
         options.uses_scene_color,
         hooks,
     )
-    .map_err(|_| Material3dShaderError::TooLarge)?;
+    .map_err(|_| ShaderCompileError::TooLarge)?;
     let mut source = String::with_capacity(count.bytes());
     write_shader(
         &mut source,
@@ -388,7 +388,7 @@ fn compile(
         options.uses_scene_color,
         hooks,
     )
-    .map_err(|_| Material3dShaderError::TooLarge)?;
+    .map_err(|_| ShaderCompileError::TooLarge)?;
 
     let offset = source.len() - authored.len();
     let assembled_origin = |position: usize| origin(position.checked_sub(offset)?);
@@ -397,12 +397,12 @@ fn compile(
             .and_then(|range| range.start.checked_sub(offset))
             .map_or_else(|| wgsl_location(&source, span), &authored_location)
     };
-    let module = wgsl::parse(&source, assembled_origin).map_err(Material3dShaderError::Invalid)?;
+    let module = wgsl::parse(&source, assembled_origin).map_err(ShaderCompileError::Invalid)?;
     let expected = MATERIAL_ENTRY_POINTS
         .as_ref()
-        .map_err(|error| Material3dShaderError::Invalid(error.clone()))?;
+        .map_err(|error| ShaderCompileError::Invalid(error.clone()))?;
     if !has_exact_entry_points(&module, expected) || !module.overrides.is_empty() {
-        return Err(Material3dShaderError::Interface);
+        return Err(ShaderCompileError::Interface);
     }
     let derivative_uniformity =
         FilterableTriggeringRule::Standard(StandardFilterableTriggeringRule::DerivativeUniformity);
@@ -410,7 +410,7 @@ fn compile(
         if filter.inner.triggering_rule == derivative_uniformity
             && filter.inner.new_severity != Severity::Error
         {
-            return Err(Material3dShaderError::Invalid(format!(
+            return Err(ShaderCompileError::Invalid(format!(
                 "material hooks require error-level derivative_uniformity at {}",
                 location(module.diagnostic_filters.get_span(handle))
             )));
@@ -430,10 +430,10 @@ fn compile(
         actual_hooks.record(name);
     }
     if hooks != actual_hooks {
-        return Err(Material3dShaderError::Interface);
+        return Err(ShaderCompileError::Interface);
     }
     if hooks == Material3dHooks::default() {
-        return Err(Material3dShaderError::Invalid(
+        return Err(ShaderCompileError::Invalid(
             "material must define at least one of vertex_displace, surface_override, or lighting_custom"
                 .to_owned(),
         ));
@@ -446,7 +446,7 @@ fn compile(
         if let Some(span) = find_statement_span(&function.body, |statement| {
             matches!(statement, Statement::Kill)
         }) {
-            return Err(Material3dShaderError::FragmentDiscard {
+            return Err(ShaderCompileError::FragmentDiscard {
                 location: location(span),
             });
         }
@@ -457,21 +457,21 @@ fn compile(
         if hook == Hook::Vertex
             && let Some(span) = invalid_vertex_sample(&module, handle)
         {
-            return Err(Material3dShaderError::VertexSampling {
+            return Err(ShaderCompileError::VertexSampling {
                 location: location(span),
             });
         }
         checked_hooks.push((hook, handle));
     }
-    let info = wgsl::validate(&module, &source, assembled_origin)
-        .map_err(Material3dShaderError::Invalid)?;
+    let info =
+        wgsl::validate(&module, &source, assembled_origin).map_err(ShaderCompileError::Invalid)?;
     if let Some((handle, function)) =
         authored_functions().find(|(handle, _)| info[*handle].may_kill)
     {
         let span = find_statement_span(&function.body, |statement| {
             matches!(statement, Statement::Call { function, .. } if info[*function].may_kill)
         }).unwrap_or_else(|| module.functions.get_span(handle));
-        return Err(Material3dShaderError::FragmentDiscard {
+        return Err(ShaderCompileError::FragmentDiscard {
             location: location(span),
         });
     }
@@ -567,7 +567,7 @@ impl Hook {
         }
     }
 
-    fn check_signature(self, module: &Module) -> Result<Handle<Function>, Material3dShaderError> {
+    fn check_signature(self, module: &Module) -> Result<Handle<Function>, ShaderCompileError> {
         let (input_name, output_name) = match self {
             Self::Vertex => ("VertexDisplaceInput", "VertexDisplacement"),
             Self::Surface => ("SurfaceOverrideInput", "SurfaceOverrideOutput"),
@@ -598,7 +598,7 @@ impl Hook {
         {
             return Ok(handle);
         }
-        Err(Material3dShaderError::Invalid(format!(
+        Err(ShaderCompileError::Invalid(format!(
             "expected fn {}(input: {input_name}) -> {output_name}",
             self.name(),
         )))
@@ -608,13 +608,13 @@ impl Hook {
         self,
         module: &Module,
         info: &naga::valid::FunctionInfo,
-    ) -> Result<(), Material3dShaderError> {
+    ) -> Result<(), ShaderCompileError> {
         for (handle, global) in module.global_variables.iter() {
             if let Some(binding) = &global.binding
                 && !info[handle].is_empty()
                 && !self.allows_binding(binding.group, binding.binding)
             {
-                return Err(Material3dShaderError::HookResource {
+                return Err(ShaderCompileError::HookResource {
                     hook: self.name(),
                     name: global.name.clone().unwrap_or_default(),
                     group: binding.group,

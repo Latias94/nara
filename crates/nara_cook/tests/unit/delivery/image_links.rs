@@ -98,12 +98,12 @@ fn cook_rejects_audio_subproducts_in_both_multimesh_image_slots() {
         let project = tempfile::tempdir().unwrap();
         for mesh in [
             MultiMesh2d {
-                texture_source: Some(audio),
+                texture: Some(audio.into()),
                 normal_map_source: Some(subproduct(MULTI_NORMAL)),
                 ..Default::default()
             },
             MultiMesh2d {
-                texture_source: Some(subproduct(MULTI_TEXTURE)),
+                texture: Some(subproduct(MULTI_TEXTURE).into()),
                 normal_map_source: Some(audio),
                 ..Default::default()
             },
@@ -136,7 +136,7 @@ fn cook_packs_exact_terrain_sprite_and_multimesh_image_subproducts() {
         ..Default::default()
     };
     let mesh = MultiMesh2d {
-        texture_source: Some(subproduct(MULTI_TEXTURE)),
+        texture: Some(subproduct(MULTI_TEXTURE).into()),
         normal_map_source: Some(subproduct(MULTI_NORMAL)),
         ..Default::default()
     };

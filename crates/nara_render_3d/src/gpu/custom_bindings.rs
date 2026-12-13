@@ -3,12 +3,12 @@ use std::{
     sync::Arc,
 };
 
-use nara_asset::image::SamplerDescriptor;
+use nara_asset::{Handle, RenderImage2d, image::SamplerDescriptor};
 use nara_pbr_shader::{Material3dBindingKind, Material3dResourceLayout};
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
 
 use crate::{
-    Material3d, Material3dResourceError,
+    Material3d, MaterialBindingError,
     material::{CustomResource, binding_kind_name},
 };
 
@@ -59,7 +59,7 @@ impl DeviceData {
             .zip(prepared.layout.as_ref())
             .map(|(resources, layout)| {
                 self.custom_bindings
-                    .group(context.device, layout, resources, snapshot, frame)
+                    .group(context, layout, resources, snapshot, frame)
             });
         Ok((prepared, group))
     }
@@ -88,6 +88,7 @@ pub(super) struct PreparedResources {
     key: Arc<PreparedResourceKey>,
     entries: Vec<(u32, BoundResource)>,
     scene_color_slot: Option<usize>,
+    frame_images: Vec<(usize, Handle<RenderImage2d>)>,
 }
 
 impl PreparedResources {
@@ -112,9 +113,10 @@ impl PreparedResources {
         let limits = context.device.limits();
         let mut entries = Vec::with_capacity(material.resource_layout().bindings().len());
         let mut scene_color_slot = None;
+        let mut frame_images = Vec::new();
         for entry in material.resource_layout().bindings() {
             let binding = entry.binding;
-            let missing = || Material3dResourceError::Missing {
+            let missing = || MaterialBindingError::Missing {
                 binding,
                 kind: binding_kind_name(entry.kind),
             };
@@ -126,7 +128,7 @@ impl PreparedResources {
                         .max_uniform_buffer_binding_size
                         .min(limits.max_buffer_size);
                     if size > limit {
-                        return Err(Material3dResourceError::BufferLimit {
+                        return Err(MaterialBindingError::BufferLimit {
                             binding,
                             size,
                             limit,
@@ -154,19 +156,30 @@ impl PreparedResources {
                     CustomResource::Storage { bytes, digest } => BoundResource::Buffer(
                         images.custom_storage(context, (bytes, *digest), frame)?,
                     ),
-                    CustomResource::Image(image) => {
-                        let extent = image.extent();
-                        if extent.width.max(extent.height) > limits.max_texture_dimension_2d {
-                            return Err(Material3dResourceError::TextureLimit {
-                                binding,
-                                width: extent.width,
-                                height: extent.height,
-                                layers: 1,
-                            }
-                            .into());
+                    CustomResource::Texture { source, resident } => match source {
+                        nara_asset::TextureRef::RenderTarget(target) => {
+                            frame_images.push((entries.len(), *target));
+                            BoundResource::Texture(context.white_image()?)
                         }
-                        BoundResource::Texture(images.view(context, Some(image))?)
-                    }
+                        nara_asset::TextureRef::Image(slot) => {
+                            let image = slot
+                                .inline_asset()
+                                .map(Arc::as_ref)
+                                .or(resident.as_ref())
+                                .ok_or_else(missing)?;
+                            let extent = image.extent();
+                            if extent.width.max(extent.height) > limits.max_texture_dimension_2d {
+                                return Err(MaterialBindingError::TextureLimit {
+                                    binding,
+                                    width: extent.width,
+                                    height: extent.height,
+                                    layers: 1,
+                                }
+                                .into());
+                            }
+                            BoundResource::Texture(images.view(context, Some(image))?)
+                        }
+                    },
                     CustomResource::ImageArray(layers) => {
                         BoundResource::Texture(context.sampled_image_array(layers)?)
                     }
@@ -182,6 +195,7 @@ impl PreparedResources {
             key,
             entries,
             scene_color_slot,
+            frame_images,
         })
     }
 }
@@ -225,7 +239,7 @@ impl CustomBindings {
 
     pub(super) fn group(
         &mut self,
-        device: &wgpu::Device,
+        context: &RenderPassContext<'_>,
         layout: &wgpu::BindGroupLayout,
         resources: &PreparedResources,
         scene_color: Option<&wgpu::TextureView>,
@@ -235,7 +249,15 @@ impl CustomBindings {
         if let (Some(slot), Some(view)) = (resources.scene_color_slot, scene_color) {
             entries[slot].1 = BoundResource::Texture(view.clone());
         }
-        self.cached_group(device, layout, entries, frame)
+        for &(slot, image) in &resources.frame_images {
+            if let Some(view) = context
+                .frame_image_output(image)
+                .and_then(|output| output.native_view())
+            {
+                entries[slot].1 = BoundResource::Texture(view.clone());
+            }
+        }
+        self.cached_group(context.device, layout, entries, frame)
     }
 
     fn cached_group(

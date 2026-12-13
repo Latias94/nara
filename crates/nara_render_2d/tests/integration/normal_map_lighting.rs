@@ -16,7 +16,7 @@ use nara_render_2d::{
         LightOccluder2d, LightShadow2d, Lighting2d, LightingDefaults2d, PointLight2d, SpotLight2d,
     },
     material::{
-        AlphaMode2d, Material2dDeclaration, Material2dGeneration, MaterialParameters,
+        AlphaMode, Material2dDeclaration, Material2dGeneration, MaterialParameters,
         MaterialTextureDeclaration, Vec4,
     },
     sprite::{Sprite, TextureRegion},
@@ -500,7 +500,7 @@ fn normal_lighting_keeps_custom_texture_slots_discard_and_blending() {
         let name = format!("tex_{slot}");
         samples.push(format!("textureSample({name}, sprite_sampler, uv)"));
         textures.push(MaterialTextureDeclaration::new(&id, name, slot).unwrap());
-        bindings.insert(id, red_texture);
+        bindings.insert(id, nara_asset::TextureRef::handle(red_texture));
     }
     let source = format!(
         "fn material_fragment(sampled: vec4f, tint: vec4f, uv: vec2f) -> vec4f {{
@@ -513,7 +513,7 @@ fn normal_lighting_keeps_custom_texture_slots_discard_and_blending() {
     let declaration = Material2dDeclaration::from_parameters::<OverlayParameters>(
         "test.normal-overlay",
         1,
-        AlphaMode2d::Blend,
+        AlphaMode::Blend(nara_asset::BlendMode::Straight),
         textures,
     )
     .unwrap();
@@ -567,7 +567,7 @@ fn normal_lighting_keeps_custom_texture_slots_discard_and_blending() {
         world.spawn(
             Sprite::from_color(Vec2::splat(5.0), Color::rgba(0.45, 0.0, 0.0, 0.5))
                 .with_layer(2)
-                .with_alpha_mode(AlphaMode2d::Additive)
+                .with_alpha_mode(AlphaMode::Blend(nara_asset::BlendMode::Additive))
                 .with_normal_map(normal),
         );
     });

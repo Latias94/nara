@@ -25,7 +25,7 @@ fn target_only_planning_extracts_material_edits_at_the_same_world_tick() {
         &mut world,
         Vec2::ONE,
         Vec3::NEG_Z * 3.0,
-        unlit(Color::WHITE, MaterialAlphaMode::Opaque),
+        unlit(Color::WHITE, AlphaMode::Opaque),
     );
     propagate_scene(&mut world);
     let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
@@ -42,7 +42,7 @@ fn target_only_planning_extracts_material_edits_at_the_same_world_tick() {
     let tick = world.read_change_tick();
     world
         .entity_mut(entity)
-        .insert(unlit(Color::WHITE, MaterialAlphaMode::Mask { cutoff: 0.5 }));
+        .insert(unlit(Color::WHITE, AlphaMode::Mask { cutoff: 0.5 }));
     assert_eq!(world.read_change_tick(), tick);
     pass.finish_frame_extraction(false);
     pass.begin_frame(&world, &[&packet]);
@@ -152,16 +152,16 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
         LodGroup3dHandles(vec![
             LodLevel3dHandles {
                 max_distance: 6.0,
-                mesh: close_handle,
+                mesh: close_handle.into(),
                 material: None,
             },
             LodLevel3dHandles {
                 max_distance: 50.0,
-                mesh: far_handle,
+                mesh: far_handle.into(),
                 material: None,
             },
         ]),
-        unlit(Color::WHITE, MaterialAlphaMode::Opaque),
+        unlit(Color::WHITE, AlphaMode::Opaque),
         green_hook,
         Transform3d::IDENTITY,
     ));

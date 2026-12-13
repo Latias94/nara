@@ -10,8 +10,8 @@ use nara_asset::{
         AddressMode, ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor,
     },
     model::{
-        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, MeshAsset,
-        MeshAttributes, ShadingModel3d, TextureUvSet, UvTransform2d,
+        AlphaMode, Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes,
+        ShadingModel3d, TextureBinding3d, TextureUvSet, UvTransform2d,
     },
 };
 use nara_core::{Color, Mat4, Quat, Vec2, Vec3, Vec4};
@@ -180,7 +180,7 @@ impl Fixture {
         .unwrap();
         self.world
             .spawn((
-                Mesh3d(Arc::new(mesh)),
+                Mesh3d::from_mesh(Arc::new(mesh)),
                 pose(center, angle),
                 InheritedVisibility::VISIBLE,
                 material(descriptor),
@@ -188,7 +188,7 @@ impl Fixture {
             .id()
     }
 
-    fn map(&mut self, id: u8, texels: &[[u8; 4]]) -> MaterialTexture {
+    fn map(&mut self, id: u8, texels: &[[u8; 4]]) -> TextureBinding3d {
         let image = AssetProductRef::from_bytes([id; 32]).unwrap();
         let handle = self
             .world
@@ -205,8 +205,8 @@ impl Fixture {
         self.world
             .get_resource_or_init::<Assets<ImageAsset>>()
             .insert(handle, asset);
-        MaterialTexture {
-            image,
+        TextureBinding3d {
+            texture: image.into(),
             sampler: SamplerDescriptor::NEAREST_CLAMP,
             uv_set: TextureUvSet::Uv0,
             uv_transform: UvTransform2d::IDENTITY,
@@ -226,7 +226,7 @@ fn pose(center: Vec3, angle: f32) -> GlobalTransform3d {
 }
 
 fn material(descriptor: Material3dDescriptor) -> StandardMaterial {
-    StandardMaterial(Arc::new(Material3dAsset::new(descriptor).unwrap()))
+    StandardMaterial::from_asset(Arc::new(Material3dAsset::new(descriptor).unwrap()))
 }
 
 fn unlit(base_color: Color) -> Material3dDescriptor {
@@ -249,14 +249,14 @@ fn neutral_transmission_preserves_fog_exposure_and_sorted_blend_layers() {
             0.0,
             Material3dDescriptor {
                 base_color: Color::BLACK,
-                emissive: color,
+                emissive: color.into(),
                 ..Default::default()
             },
         );
         backgrounds.push((backdrop, color));
     }
     let blend = |color: Color| Material3dDescriptor {
-        alpha_mode: MaterialAlphaMode::Blend,
+        alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
         ..unlit(color)
     };
     fixture.mesh(
@@ -305,7 +305,10 @@ fn neutral_transmission_preserves_fog_exposure_and_sorted_blend_layers() {
         fixture.world.entity_mut(glass).remove::<Mesh3d>();
         let baseline = fixture.render(samples, "transmission-fog-without-glass", false);
         let mesh = nara_render_3d::geometry::quad(Vec2::splat(1.88)).unwrap();
-        fixture.world.entity_mut(glass).insert(Mesh3d(mesh));
+        fixture
+            .world
+            .entity_mut(glass)
+            .insert(Mesh3d::from_mesh(mesh));
         fixture.update(glass, neutral.clone());
         let transmitted = fixture.render(samples, "transmission-fog-with-glass", true);
         assert_matching(&fixture, &baseline, &transmitted);
@@ -321,7 +324,7 @@ fn neutral_transmission_preserves_fog_exposure_and_sorted_blend_layers() {
             backdrop,
             Material3dDescriptor {
                 base_color: Color::BLACK,
-                emissive: color * 16_777_216.0,
+                emissive: (color * 16_777_216.0).into(),
                 ..Default::default()
             },
         );
@@ -355,7 +358,7 @@ fn neutral_transmission_preserves_fog_exposure_and_sorted_blend_layers() {
 #[ignore = "requires a native Vulkan adapter"]
 fn anisotropic_reflection_rotates_in_the_environment_and_local_probe() {
     let mut fixture = Fixture::new(false, 14);
-    let environment = EnvironmentMap::cubemap(
+    let environment = EnvironmentMap::try_cubemap(
         16,
         [Vec3::X, Vec3::X, Vec3::Z, Vec3::Z, Vec3::ZERO, Vec3::ZERO]
             .map(|color| vec![(color * 2.0).to_array(); 16 * 16]),
@@ -422,7 +425,7 @@ fn transmission_absorption_uses_the_geometric_interface_under_nonuniform_scale()
         ior: 1.0,
         thickness_factor: 1.0,
         attenuation_distance: 1.0,
-        attenuation_color: Vec3::new(0.5, 0.7, 0.9),
+        attenuation_color: nara_core::LinearRgb::new(0.5, 0.7, 0.9),
         ..Default::default()
     };
     let entity = fixture.mesh(Vec2::new(0.09, 0.9), Vec3::NEG_Z * 3.0, 0.0, glass.clone());
@@ -502,7 +505,7 @@ fn stock_transmission_refracts_absorbs_and_blurs_a_view_local_snapshot() {
             glass,
             Material3dDescriptor {
                 ior: 1.5,
-                attenuation_color: Vec3::new(1.0, 0.25, 1.0),
+                attenuation_color: nara_core::LinearRgb::new(1.0, 0.25, 1.0),
                 attenuation_distance: 0.65,
                 ..reference.clone()
             },
@@ -514,7 +517,7 @@ fn stock_transmission_refracts_absorbs_and_blurs_a_view_local_snapshot() {
                 ior: 1.5,
                 roughness: 1.0,
                 base_color: Color::rgba(1.0, 1.0, 1.0, 0.75),
-                alpha_mode: MaterialAlphaMode::Blend,
+                alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
                 ..reference.clone()
             },
         );
@@ -578,7 +581,7 @@ fn parallax_moves_mask_coverage_and_vertex_color_is_opt_in_at_fourteen_textures(
     let height = fixture.map(4, &[[64, 255, 255, 255]]);
     let reference = Material3dDescriptor {
         base_color_texture: Some(base),
-        alpha_mode: MaterialAlphaMode::Mask { cutoff: 0.5 },
+        alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
         height_texture: Some(height),
         ..Default::default()
     };
@@ -614,7 +617,7 @@ fn parallax_moves_mask_coverage_and_vertex_color_is_opt_in_at_fourteen_textures(
         plane,
         Material3dDescriptor {
             transmission_factor: 1.0,
-            emissive: Vec3::X,
+            emissive: nara_core::LinearRgb::new(1.0, 0.0, 0.0),
             ..reference
         },
     );
@@ -650,7 +653,7 @@ fn subsurface_red_mask_and_anisotropy_rgb_drive_distinct_lobes() {
             subsurface_factor: 1.0,
             subsurface_texture: Some(scattering),
             subsurface_radius: 1.0,
-            subsurface_color: Vec3::X,
+            subsurface_color: nara_core::LinearRgb::new(1.0, 0.0, 0.0),
             ..Default::default()
         },
     );

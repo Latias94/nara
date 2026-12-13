@@ -317,7 +317,10 @@ impl PoseProof {
                     .map_or(distance, |old| old.min(distance)),
             );
         }
-        let mesh = &world.get::<Mesh3d>(rig.ribbon).unwrap().0;
+        let slot = &world.get::<Mesh3d>(rig.ribbon).unwrap().0;
+        let mesh = nara::asset::AssetResolver::resolve(world, Some(slot))
+            .value
+            .ok_or("scarf mesh is not resident")?;
         let skin = world.get::<MeshSkin3d>(rig.ribbon).unwrap();
         skin.write_palette(world, Mat4::IDENTITY, &mut self.palette);
         self.deformed.clear();

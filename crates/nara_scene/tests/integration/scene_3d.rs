@@ -7,9 +7,9 @@ use nara_scene::{
     authoring::SceneDocument,
     components::{
         AmbientLight, AudioListener3d, Camera3dSource, Collider3dSource, DirectionalLight,
-        EnvironmentMapSource, Fog3dSource, Mesh3dSource, ModelScene3dSource, PointLight,
+        EnvironmentMapSource, Fog3dSource, Mesh3d, ModelScene3dSource, PointLight,
         Projection3dSource, ReflectionProbe3dSource, RigidBody3d, Sensor3d, SkyboxSource,
-        SpatialAudio3d, SpotLight, StandardMaterialSource, Transform3d,
+        SpatialAudio3d, SpotLight, StandardMaterial, Transform3d,
     },
     cook::{CookSceneError, cook_scene},
     cooked::{CookedRegistry, CookedScene},
@@ -58,8 +58,8 @@ const SCENE: &str = r#"Scene(
         (
             id: "0193f990-1111-7000-8000-000000000012", name: "Geometry",
             components: {
-                "nara.Mesh3dSource": (mesh: "product:@robot/0193f990-1111-7000-8000-000000000020"),
-                "nara.StandardMaterialSource": (material: "product:@robot/0193f990-1111-7000-8000-000000000021"),
+                "nara.Mesh3d": "product:@robot/0193f990-1111-7000-8000-000000000020",
+                "nara.StandardMaterial": "product:@robot/0193f990-1111-7000-8000-000000000021",
                 "nara.RigidBody3d": (mode: {"KinematicPosition": ()}),
                 "nara.Collider3dSource": (half_extents: (0.5, 1.0, 2.0)),
                 "nara.Sensor3d": (),
@@ -96,12 +96,20 @@ fn authored_3d_scene_prefab_and_exact_products_round_trip_through_nscn() {
         scene
     );
     let geometry = &scene.entities[2];
-    let mesh = geometry.typed::<Mesh3dSource>().unwrap().unwrap().mesh;
+    let mesh = geometry
+        .typed::<Mesh3d>()
+        .unwrap()
+        .unwrap()
+        .0
+        .product_ref()
+        .unwrap();
     let material = geometry
-        .typed::<StandardMaterialSource>()
+        .typed::<StandardMaterial>()
         .unwrap()
         .unwrap()
-        .material;
+        .0
+        .product_ref()
+        .unwrap();
     assert!(!mesh.is_primary() && !material.is_primary());
     assert_eq!(
         geometry.asset_links_3d().unwrap().collect::<Vec<_>>(),
@@ -155,9 +163,17 @@ fn authored_3d_scene_prefab_and_exact_products_round_trip_through_nscn() {
     assert_eq!(camera.get::<Fog3dSource>().unwrap().end, 25.0);
     assert!(camera.contains::<AudioListener3d>());
     let geometry = world.entity(entities[&entity(12)]);
-    assert_eq!(geometry.get::<Mesh3dSource>().unwrap().mesh, mesh);
     assert_eq!(
-        geometry.get::<StandardMaterialSource>().unwrap().material,
+        geometry.get::<Mesh3d>().unwrap().0.product_ref().unwrap(),
+        mesh
+    );
+    assert_eq!(
+        geometry
+            .get::<StandardMaterial>()
+            .unwrap()
+            .0
+            .product_ref()
+            .unwrap(),
         material
     );
     assert_eq!(

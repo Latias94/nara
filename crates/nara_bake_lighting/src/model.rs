@@ -14,8 +14,8 @@ use nara_render_data::{
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity},
     components::{
-        Camera3dSource, Collider3dSource, DirectionalLight, Mesh3dSource, ModelScene3dSource,
-        PointLight, Projection3dSource, SpotLight, StandardMaterialSource,
+        Camera3dSource, Collider3dSource, DirectionalLight, Mesh3d, ModelScene3dSource, PointLight,
+        Projection3dSource, SpotLight, StandardMaterial,
     },
     spatial::{MorphWeights3d, Transform3d},
 };
@@ -100,11 +100,9 @@ pub(super) fn expand(
                     "Mesh",
                     frame.layers,
                 )?;
-                draw.set(&Mesh3dSource {
-                    mesh: primitive.mesh,
-                })?;
+                draw.set(&Mesh3d::product(primitive.mesh))?;
                 if let Some(material) = source.material.or(primitive.material) {
-                    draw.set(&StandardMaterialSource { material })?;
+                    draw.set(&StandardMaterial::product(material))?;
                 }
                 let mesh = products.mesh(primitive.mesh)?;
                 if !mesh.morph_targets().is_empty() {

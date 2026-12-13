@@ -6,8 +6,8 @@ use std::{
 
 use nara::{
     asset::{
-        Assets, Handle,
-        model::{Indices, MaterialAlphaMode, MeshAsset, MeshTopology, ModelAsset},
+        AssetResolver, AssetSnapshots, Assets, Handle,
+        model::{AlphaMode, Indices, MeshAsset, MeshTopology, ModelAsset},
     },
     core::{Aabb3d, Affine3A, EntityUuid, Vec3},
     ecs::{Entity, EntityRef, Or, With, World},
@@ -20,8 +20,8 @@ use nara::{
         ViewPassResources, ViewStepId, WgpuRenderError, wgpu,
     },
     render3d::{
-        Camera3d, CameraShading3d, Gpu3dPass, LodGroup3d, Material3d, Material3dResourceError,
-        Mesh3d, ModelInstance3d, ModelScene3d, RenderLayers, StandardMaterial,
+        Camera3d, CameraShading3d, Gpu3dPass, LodGroup3d, Material3d, MaterialBindingError, Mesh3d,
+        ModelInstance3d, ModelScene3d, RenderLayers, StandardMaterial,
     },
     scene::{
         SceneManager,
@@ -49,7 +49,7 @@ pub struct SceneMesh {
     bounds: Option<Aabb3d>,
     layers: RenderLayers,
     pub unsupported_geometry: bool,
-    pub alpha_mode: MaterialAlphaMode,
+    pub alpha_mode: AlphaMode,
     pub cull_back: bool,
     unassigned_material: bool,
     custom_material: bool,
@@ -60,6 +60,7 @@ impl SceneMeshes {
         let mut query = world.query_filtered::<EntityRef, Or<(With<Mesh3d>, With<LodGroup3d>)>>();
         let unassigned = model_primitives_using_default(world);
         let manager = world.resource::<SceneManager>();
+        let mut snapshots = AssetSnapshots::default();
         let mut meshes: Vec<_> = query
             .iter(world)
             .filter_map(|entity| {
@@ -75,10 +76,11 @@ impl SceneMeshes {
                 let mesh = (!lod)
                     .then(|| entity.get::<Mesh3d>())
                     .flatten()
-                    .map(|mesh| Arc::clone(&mesh.0));
+                    .and_then(|mesh| snapshots.resolve(world, &mesh.0));
                 let base = entity
                     .get::<StandardMaterial>()
-                    .map(|material| material.0.descriptor());
+                    .and_then(|material| AssetResolver::resolve(world, Some(&material.0)).value)
+                    .map(|material| material.descriptor());
                 let custom = entity.get::<Material3d>();
                 let uuid = std::iter::successors(Some(entity.id()), |&child| {
                     world.get::<ChildOf>(child).map(ChildOf::parent)
@@ -114,8 +116,7 @@ impl SceneMeshes {
                     bounds,
                     layers: entity.get::<RenderLayers>().copied().unwrap_or_default(),
                     unsupported_geometry,
-                    alpha_mode: base
-                        .map_or(MaterialAlphaMode::Opaque, |material| material.alpha_mode),
+                    alpha_mode: base.map_or(AlphaMode::Opaque, |material| material.alpha_mode),
                     cull_back: base.is_none_or(|material| !material.double_sided),
                     unassigned_material: custom.is_none()
                         && (base.is_none() || unassigned.contains(&entity.id())),
@@ -407,8 +408,8 @@ impl RenderViewPass for MaterialProbePass {
 
 fn material_rejection(error: &WgpuRenderError) -> CaptureMissingMaterialReason {
     match error {
-        WgpuRenderError::Pass(error) => match error.downcast_ref::<Material3dResourceError>() {
-            Some(Material3dResourceError::Missing { .. }) => {
+        WgpuRenderError::Pass(error) => match error.downcast_ref::<MaterialBindingError>() {
+            Some(MaterialBindingError::Missing { .. }) => {
                 CaptureMissingMaterialReason::MissingResource
             }
             Some(_) => CaptureMissingMaterialReason::InvalidResource,
@@ -496,7 +497,7 @@ mod tests {
 
     #[test]
     fn distinguishes_missing_material_resources_from_rejected_pipelines() {
-        let missing = Material3dResourceError::Missing {
+        let missing = MaterialBindingError::Missing {
             binding: 4,
             kind: "texture",
         }
@@ -505,7 +506,7 @@ mod tests {
             material_rejection(&missing),
             CaptureMissingMaterialReason::MissingResource
         ));
-        let too_large = Material3dResourceError::BufferLimit {
+        let too_large = MaterialBindingError::BufferLimit {
             binding: 0,
             size: 32,
             limit: 16,

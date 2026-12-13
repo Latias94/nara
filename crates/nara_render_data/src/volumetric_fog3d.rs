@@ -1,4 +1,4 @@
-use nara_core::Vec3;
+use nara_core::{LinearRgb, Vec3};
 use nara_ecs::Component;
 use nara_reflect::{
     ComponentCodecError, ComponentValue, ComponentValueRef, ComponentValueShape, Schema,
@@ -28,8 +28,8 @@ pub struct VolumetricFog3d {
     pub height_falloff: f32,
     pub base_height: f32,
     /// Linear scattering tint.
-    pub albedo: Vec3,
-    pub ambient_inscatter: Vec3,
+    pub albedo: LinearRgb,
+    pub ambient_inscatter: LinearRgb,
     /// Henyey–Greenstein asymmetry. Positive values favor forward scattering.
     pub anisotropy: f32,
     pub max_distance: f32,
@@ -39,7 +39,7 @@ pub struct VolumetricFog3d {
     pub temporal_blend: f32,
     pub grid_dimensions: FogGridDimensions,
     pub extinction_scale: f32,
-    pub emissive_color: Vec3,
+    pub emissive_color: LinearRgb,
     /// Contribution of the camera's sky hemisphere to ambient in-scattering.
     pub sky_coupling: f32,
 }
@@ -51,8 +51,8 @@ impl Default for VolumetricFog3d {
             base_density: 0.025,
             height_falloff: 0.12,
             base_height: 0.0,
-            albedo: Vec3::new(0.85, 0.9, 1.0),
-            ambient_inscatter: Vec3::splat(0.025),
+            albedo: LinearRgb::new(0.85, 0.9, 1.0),
+            ambient_inscatter: LinearRgb::splat(0.025),
             anisotropy: 0.2,
             max_distance: 160.0,
             near_plane: 0.25,
@@ -60,7 +60,7 @@ impl Default for VolumetricFog3d {
             temporal_blend: 0.88,
             grid_dimensions: FogGridDimensions([128, 72, 64]),
             extinction_scale: 1.0,
-            emissive_color: Vec3::ZERO,
+            emissive_color: LinearRgb::BLACK,
             sky_coupling: 0.25,
         }
     }
@@ -81,8 +81,8 @@ impl VolumetricFog3d {
             base_density: finite(self.base_density, defaults.base_density).clamp(0.0, 64.0),
             height_falloff: finite(self.height_falloff, defaults.height_falloff).clamp(0.0, 16.0),
             base_height: finite(self.base_height, defaults.base_height),
-            albedo: map_finite(self.albedo, defaults.albedo).clamp(Vec3::ZERO, Vec3::ONE),
-            ambient_inscatter: tint(self.ambient_inscatter, defaults.ambient_inscatter),
+            albedo: rgb(self.albedo, defaults.albedo, 1.0),
+            ambient_inscatter: rgb(self.ambient_inscatter, defaults.ambient_inscatter, 65_504.0),
             anisotropy: finite(self.anisotropy, defaults.anisotropy).clamp(-0.9, 0.9),
             max_distance: finite(self.max_distance, defaults.max_distance)
                 .clamp(near_plane + 0.01, 20_000.0),
@@ -93,7 +93,7 @@ impl VolumetricFog3d {
             grid_dimensions: FogGridDimensions([width, height, slices]),
             extinction_scale: finite(self.extinction_scale, defaults.extinction_scale)
                 .clamp(0.0, 64.0),
-            emissive_color: tint(self.emissive_color, defaults.emissive_color),
+            emissive_color: rgb(self.emissive_color, defaults.emissive_color, 65_504.0),
             sky_coupling: finite(self.sky_coupling, defaults.sky_coupling).clamp(0.0, 1.0),
         }
     }
@@ -137,8 +137,8 @@ pub struct FogVolume3d {
     pub shape: FogVolumeShape3d,
     pub half_extents: Vec3,
     pub density: f32,
-    pub albedo: Vec3,
-    pub emissive: Vec3,
+    pub albedo: LinearRgb,
+    pub emissive: LinearRgb,
     /// Fraction of the normalized radius over which density falls to zero at the boundary.
     pub edge_falloff: f32,
     pub blend_mode: FogVolumeBlend3d,
@@ -151,8 +151,8 @@ impl Default for FogVolume3d {
             shape: FogVolumeShape3d::Box,
             half_extents: Vec3::splat(4.0),
             density: 0.12,
-            albedo: Vec3::ONE,
-            emissive: Vec3::ZERO,
+            albedo: LinearRgb::WHITE,
+            emissive: LinearRgb::BLACK,
             edge_falloff: 0.2,
             blend_mode: FogVolumeBlend3d::Additive,
             anisotropy_override: None,
@@ -169,8 +169,8 @@ impl FogVolume3d {
             half_extents: map_finite(self.half_extents.abs(), defaults.half_extents)
                 .clamp(Vec3::ZERO, Vec3::splat(20_000.0)),
             density: finite(self.density, defaults.density).clamp(0.0, 64.0),
-            albedo: map_finite(self.albedo, defaults.albedo).clamp(Vec3::ZERO, Vec3::ONE),
-            emissive: tint(self.emissive, defaults.emissive),
+            albedo: rgb(self.albedo, defaults.albedo, 1.0),
+            emissive: rgb(self.emissive, defaults.emissive, 65_504.0),
             edge_falloff: finite(self.edge_falloff, defaults.edge_falloff).clamp(0.0, 1.0),
             anisotropy_override: self
                 .anisotropy_override
@@ -189,8 +189,10 @@ fn map_finite(value: Vec3, fallback: Vec3) -> Vec3 {
     }))
 }
 
-fn tint(value: Vec3, fallback: Vec3) -> Vec3 {
-    map_finite(value, fallback).clamp(Vec3::ZERO, Vec3::splat(65_504.0))
+fn rgb(value: LinearRgb, fallback: LinearRgb, max: f32) -> LinearRgb {
+    map_finite(value.to_vec3(), fallback.to_vec3())
+        .clamp(Vec3::ZERO, Vec3::splat(max))
+        .into()
 }
 
 /// Width, height, and depth slices of a froxel grid, serialized as a list of three integers.

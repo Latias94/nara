@@ -1,4 +1,4 @@
-use nara_core::{Mat4, Vec2, Vec3, Vec4};
+use nara_core::{LinearRgb, Mat4, Vec2, Vec3, Vec4};
 
 use crate::{Extent2d, ViewportRect};
 
@@ -27,11 +27,11 @@ pub struct ViewFrameContext3d {
     /// World-space direction of light travel from the dominant directional light.
     pub sun_direction: Vec3,
     /// Linear HDR radiance. Zero when there is no dominant directional light.
-    pub sun_radiance: Vec3,
-    pub ambient_color: Vec3,
-    pub sky_horizon: Vec3,
-    pub sky_zenith: Vec3,
-    pub fog_color: Vec3,
+    pub sun_radiance: LinearRgb,
+    pub ambient_color: LinearRgb,
+    pub sky_horizon: LinearRgb,
+    pub sky_zenith: LinearRgb,
+    pub fog_color: LinearRgb,
     /// Base height, height falloff, and either linear start/end or exponential density/start.
     pub fog_params: Vec4,
     /// 0 for disabled, 1 for linear, 2 for exponential, and 3 for exponential squared.

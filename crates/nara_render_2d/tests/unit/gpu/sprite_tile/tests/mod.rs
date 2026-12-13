@@ -3,8 +3,8 @@ use std::{collections::BTreeMap, sync::Arc};
 use nara_core::{Color, Mat3, Vec2};
 
 use crate::material::{
-    AlphaMode2d, Material2dDeclaration, Material2dGeneration, MaterialParameters,
-    SamplerDescriptor, Vec4,
+    AlphaMode, Material2dDeclaration, Material2dGeneration, MaterialParameters, SamplerDescriptor,
+    Vec4,
 };
 use crate::sprite_render::SpriteTileChunk;
 use crate::sprite_render::batching::{
@@ -157,7 +157,7 @@ fn material_uniform_upload_shares_exact_parameters_but_preserves_each_view() {
     let declaration = Material2dDeclaration::from_parameters::<Tint>(
         "test.gpu-tint",
         1,
-        AlphaMode2d::Blend,
+        AlphaMode::Blend(nara_asset::BlendMode::Straight),
         vec![],
     )
     .unwrap();
@@ -207,7 +207,7 @@ fn material_uniform_upload_shares_exact_parameters_but_preserves_each_view() {
         &mut bytes,
         &mut geometry,
         &views,
-        None,
+        (None, Default::default()),
         Projection::TileImmediate,
         256,
     )
@@ -216,13 +216,13 @@ fn material_uniform_upload_shares_exact_parameters_but_preserves_each_view() {
         panic!("two test views")
     };
     assert_eq!(first.uniform_offset, Some(0));
-    assert_eq!(first.batches[0].uniform_offset, Some(256));
-    assert_eq!(second.uniform_offset, Some(512));
-    assert_eq!(second.batches[0].uniform_offset, Some(256));
+    assert_eq!(first.batches[0].uniform_offset, Some(512));
+    assert_eq!(second.uniform_offset, Some(768));
+    assert_eq!(second.batches[0].uniform_offset, Some(512));
     let uniform_bytes = material.binding.uniform_bytes();
-    assert_eq!(&bytes[256..256 + uniform_bytes.len()], uniform_bytes);
+    assert_eq!(&bytes[512..512 + uniform_bytes.len()], uniform_bytes);
     assert_eq!(
-        &bytes[512..],
+        &bytes[768..],
         bytemuck::bytes_of(&WgpuViewUniform::capture(&views[1], None).unwrap()),
     );
 }
@@ -294,7 +294,7 @@ fn batch(
         sort_key: 0,
         material: SpriteMaterialKey {
             sampler: SamplerDescriptor::NEAREST_CLAMP,
-            alpha_mode: AlphaMode2d::Blend,
+            alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Straight),
         },
         image: None,
         normal_map: NormalMapState::Absent,

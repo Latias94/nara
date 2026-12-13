@@ -28,7 +28,7 @@ fn custom() -> PsoManifestEntry {
     let source = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
     PsoManifestEntry {
         tier: MaterialLayoutTier::UnlitCustom,
-        alpha: PsoAlphaMode::Blend,
+        alpha: PsoAlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
         topology: MeshTopology::LineList,
         double_sided: true,
         uses_scene_color: true,
@@ -101,7 +101,7 @@ fn cooked_rejects_corrupt_and_noncanonical_records() {
         (4, 2),
         (8, 3),
         (HEADER_BYTES, 3),
-        (HEADER_BYTES + 1, 3),
+        (HEADER_BYTES + 1, 5),
         (HEADER_BYTES + 2, 3),
         (HEADER_BYTES + 3, 4),
         (HEADER_BYTES + 3, 128),

@@ -2,15 +2,14 @@
 
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
-use nara_asset::{AssetPath, Handle};
+use nara_asset::{AssetPath, TextureRef};
 use nara_ecs::{Component, Resource};
-use nara_render_core::image::ImageAsset;
 #[cfg(feature = "shader-wesl")]
 use nara_render_core::shader::{LoweredWesl, WeslSource, lower_wesl};
 
 use crate::material::{
-    Material2dDeclaration, MaterialDeclarationError, MaterialParameterValues, MaterialParameters,
-    MaterialShaderArtifact, MaterialShaderError,
+    Material2dDeclaration, MaterialBindingError, MaterialBindings, MaterialParameterValues,
+    MaterialParameters, MaterialShaderArtifact, ShaderCompileError,
 };
 
 const MAX_DECLARATIONS: usize = 64;
@@ -136,7 +135,7 @@ impl Material2dGeneration {
     pub fn from_shader_source(
         declaration: Material2dDeclaration,
         body: &str,
-    ) -> Result<Self, MaterialUpdateError> {
+    ) -> Result<Self, ShaderCompileError> {
         let shader = MaterialShaderArtifact::compile(&declaration, body)?;
         Ok(Self::standalone(declaration, shader))
     }
@@ -155,9 +154,9 @@ impl Material2dGeneration {
         declaration: Material2dDeclaration,
         source: WeslSource<'_>,
         read_import: impl FnMut(&str, usize) -> Result<String, String>,
-    ) -> Result<Self, MaterialUpdateError> {
+    ) -> Result<Self, ShaderCompileError> {
         let lowered = lower_wesl(source, read_import)
-            .map_err(|error| MaterialShaderError::Wesl(error.to_string()))?;
+            .map_err(|error| ShaderCompileError::Wesl(error.to_string()))?;
         Self::from_lowered_wesl(declaration, &lowered)
     }
 
@@ -165,7 +164,7 @@ impl Material2dGeneration {
     pub(crate) fn from_lowered_wesl(
         declaration: Material2dDeclaration,
         lowered: &LoweredWesl,
-    ) -> Result<Self, MaterialUpdateError> {
+    ) -> Result<Self, ShaderCompileError> {
         let shader = MaterialShaderArtifact::compile_lowered_wesl(&declaration, lowered)?;
         Ok(Self::standalone(declaration, shader))
     }
@@ -205,24 +204,41 @@ impl Material2dGeneration {
     pub fn bind<T: MaterialParameters>(
         &self,
         parameters: &T,
-        textures: BTreeMap<String, Handle<ImageAsset>>,
-    ) -> Result<Material2dBinding, MaterialUpdateError> {
+        textures: BTreeMap<String, TextureRef>,
+    ) -> Result<Material2dBinding, MaterialBindingError> {
         if T::parameter_layout()? != *self.declaration().parameters() {
-            return Err(MaterialUpdateError::ParameterLayout);
+            return Err(MaterialBindingError::ParameterLayout);
         }
         let binding = self.bind_values(parameters.parameter_values()?, textures)?;
         if parameters.encode_uniform()? != binding.uniform_bytes() {
-            return Err(MaterialUpdateError::ParameterEncoding);
+            return Err(MaterialBindingError::ParameterEncoding);
         }
         Ok(binding)
+    }
+
+    /// Binds the uniform and textures of a derived material to this shader generation.
+    pub fn bind_material<B: MaterialBindings>(
+        &self,
+        material: &B,
+    ) -> Result<Material2dBinding, MaterialBindingError> {
+        let textures = material.textures();
+        if textures.len() != B::TEXTURES.len() {
+            return Err(MaterialBindingError::TextureFields);
+        }
+        let textures = B::TEXTURES
+            .iter()
+            .zip(textures)
+            .map(|(field, texture)| (field.id.to_owned(), texture))
+            .collect();
+        self.bind(material.parameters(), textures)
     }
 
     /// Resolves stable semantic field IDs without consulting the current library generation.
     pub fn bind_values(
         &self,
         parameters: MaterialParameterValues,
-        textures: BTreeMap<String, Handle<ImageAsset>>,
-    ) -> Result<Material2dBinding, MaterialUpdateError> {
+        textures: BTreeMap<String, TextureRef>,
+    ) -> Result<Material2dBinding, MaterialBindingError> {
         let declaration = self.declaration();
         if textures.len() != declaration.textures().len()
             || declaration
@@ -230,7 +246,7 @@ impl Material2dGeneration {
                 .iter()
                 .any(|field| !textures.contains_key(field.id()))
         {
-            return Err(MaterialUpdateError::TextureFields);
+            return Err(MaterialBindingError::TextureFields);
         }
         let uniform = declaration.parameters().encode(&parameters)?;
         Ok(Material2dBinding {
@@ -258,7 +274,7 @@ pub struct Material2dBinding {
 struct BindingValues {
     parameters: MaterialParameterValues,
     uniform: Box<[u8]>,
-    textures: BTreeMap<String, Handle<ImageAsset>>,
+    textures: BTreeMap<String, TextureRef>,
 }
 
 impl Material2dBinding {
@@ -278,7 +294,7 @@ impl Material2dBinding {
     }
 
     #[must_use]
-    pub fn textures(&self) -> &BTreeMap<String, Handle<ImageAsset>> {
+    pub fn textures(&self) -> &BTreeMap<String, TextureRef> {
         &self.values.textures
     }
 }
@@ -556,9 +572,7 @@ fn compile_inputs(
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MaterialUpdateError {
     #[error(transparent)]
-    Declaration(#[from] MaterialDeclarationError),
-    #[error(transparent)]
-    Shader(#[from] MaterialShaderError),
+    Shader(#[from] ShaderCompileError),
     #[error("material declaration {0} already exists")]
     DuplicateDeclaration(String),
     #[error("material declaration {0} is unknown")]
@@ -579,10 +593,4 @@ pub enum MaterialUpdateError {
     ForeignUpdate,
     #[error("material update no longer matches its original publication baseline")]
     StaleUpdate,
-    #[error("typed parameters do not match the captured material layout")]
-    ParameterLayout,
-    #[error("typed and dynamic parameter encoding disagree")]
-    ParameterEncoding,
-    #[error("material textures do not match the complete declared field set")]
-    TextureFields,
 }

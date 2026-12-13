@@ -1,11 +1,13 @@
+use crate::GpuParticlePlayback;
 use nara_core::{Color, Vec2, Vec3};
-use nara_ecs::Component;
+use nara_ecs::{Component, Entity};
 use nara_reflect::{Schema, SchemaValue};
 use nara_scene::spatial::Transform3d;
 #[cfg(feature = "runtime")]
 use {
     nara_app::VirtualTime,
     nara_ecs::{Query, Res},
+    std::sync::{Arc, Weak},
 };
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, SchemaValue)]
 pub enum VfxBlendMode {
@@ -46,11 +48,14 @@ pub enum GpuParticleSpawnShape3d {
     default,
     authoring_initial
 )]
-#[require(Transform3d, GpuParticleSpawnClock)]
+#[require(Transform3d, GpuParticleSpawnClock, GpuParticlePlayback)]
 pub struct GpuParticleEmitter3d {
     pub max_particles: u32,
     pub spawn_rate: f32,
-    pub burst_queue: u32,
+    /// Number emitted at the beginning of each playback stream.
+    pub initial_burst: u32,
+    /// After the initial burst, only explicit burst requests emit new particles.
+    pub one_shot: bool,
     pub lifetime_range: Vec2,
     pub spawn_shape: GpuParticleSpawnShape3d,
     pub initial_velocity: Vec3,
@@ -64,14 +69,14 @@ pub struct GpuParticleEmitter3d {
     pub start_color: Color,
     pub end_color: Color,
     pub blend: VfxBlendMode,
-    /// Collide with surfaces visible to the first rendered camera that sees this emitter.
-    pub depth_collision: bool,
+    /// The camera whose opaque depth drives collisions. An unavailable camera disables collisions.
+    #[schema(skip)]
+    pub collision_camera: Option<Entity>,
     pub restitution: f32,
     /// Tangential velocity lost on collision, in `0..=1`.
     pub collision_friction: f32,
     /// Fade distance in world units at intersections with opaque surfaces.
     pub soft_depth: f32,
-    pub enabled: bool,
 }
 
 impl Default for GpuParticleEmitter3d {
@@ -79,7 +84,8 @@ impl Default for GpuParticleEmitter3d {
         Self {
             max_particles: 16_384,
             spawn_rate: 1000.0,
-            burst_queue: 0,
+            initial_burst: 0,
+            one_shot: false,
             lifetime_range: Vec2::new(1.0, 2.0),
             spawn_shape: GpuParticleSpawnShape3d::Point,
             initial_velocity: Vec3::Y,
@@ -92,64 +98,78 @@ impl Default for GpuParticleEmitter3d {
             start_color: Color::WHITE,
             end_color: Color::rgba(1.0, 1.0, 1.0, 0.0),
             blend: VfxBlendMode::Alpha,
-            depth_collision: false,
+            collision_camera: None,
             restitution: 0.35,
             collision_friction: 0.2,
             soft_depth: 0.1,
-            enabled: true,
         }
     }
 }
 
 impl GpuParticleEmitter3d {
-    pub fn burst(&mut self, count: u32) {
-        self.burst_queue = self
-            .burst_queue
-            .saturating_add(count)
-            .min(MAX_GPU_PARTICLES_PER_EMITTER);
-    }
-
     pub fn capacity(self) -> u32 {
         self.max_particles.min(MAX_GPU_PARTICLES_PER_EMITTER)
     }
 }
 
-#[derive(Clone, Copy, Default, Component)]
+#[derive(Clone, Default, Component)]
+#[component(clone_behavior = Ignore)]
 pub struct GpuParticleSpawnClock {
     #[cfg(feature = "runtime")]
+    identity: Weak<()>,
+    #[cfg(feature = "runtime")]
     remainder: f64,
+    #[cfg(feature = "runtime")]
+    started: bool,
     pub total: u32,
     pub current: u32,
+    pub elapsed_seconds: f64,
+    pub delta_seconds: f32,
 }
 
 #[cfg(feature = "runtime")]
 pub fn advance(
     time: Res<VirtualTime>,
-    mut emitters: Query<(&mut GpuParticleEmitter3d, &mut GpuParticleSpawnClock)>,
+    mut emitters: Query<(
+        &GpuParticleEmitter3d,
+        &mut GpuParticlePlayback,
+        &mut GpuParticleSpawnClock,
+    )>,
 ) {
-    for (mut emitter, mut clock) in &mut emitters {
-        if !emitter.enabled {
-            clock.current = 0;
+    for (emitter, mut playback, mut clock) in &mut emitters {
+        if clock.identity.as_ptr() != Arc::as_ptr(playback.generation()) {
+            *clock = GpuParticleSpawnClock {
+                identity: Arc::downgrade(playback.generation()),
+                ..Default::default()
+            };
+        }
+        clock.current = 0;
+        clock.delta_seconds = 0.0;
+        let capacity = emitter.capacity();
+        if !playback.is_playing() || capacity == 0 || time.delta.is_zero() {
             continue;
         }
-        let capacity = emitter.capacity();
-        let rate = f64::from(
-            (if emitter.spawn_rate.is_finite() {
-                emitter.spawn_rate.max(0.0)
-            } else {
-                0.0
-            })
-            .min(MAX_GPU_PARTICLES_PER_EMITTER as f32 * 1024.0),
-        );
-        let emissions = time.delta.as_secs_f64() * rate + clock.remainder;
-        clock.remainder = emissions.fract();
-        let burst = if emitter.burst_queue > 0 {
-            std::mem::take(&mut emitter.burst_queue)
+        let delta = time.delta.as_secs_f64();
+        clock.elapsed_seconds += delta;
+        clock.delta_seconds = delta as f32;
+        let rate = if emitter.one_shot || !emitter.spawn_rate.is_finite() {
+            0.0
         } else {
-            0
+            emitter
+                .spawn_rate
+                .clamp(0.0, MAX_GPU_PARTICLES_PER_EMITTER as f32 * 1024.0)
         };
+        let emissions = delta * f64::from(rate) + clock.remainder;
+        clock.remainder = emissions.fract();
+        let initial = if clock.started {
+            0
+        } else {
+            emitter.initial_burst
+        };
+        clock.started = true;
         clock.current = (emissions.floor() as u32)
-            .saturating_add(burst)
+            .saturating_add(initial)
+            .saturating_add(playback.take_burst())
             .min(capacity);
         clock.total = clock.total.wrapping_add(clock.current);
     }

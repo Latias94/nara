@@ -60,7 +60,7 @@ fn selection_outline_requires_an_explicit_mask_dependency_per_target() {
         &mut world,
         Vec2::new(0.5, 1.0),
         mask_position + Vec3::new(0.5, 0.0, -3.0),
-        unlit(Color::rgb(1.0, 0.0, 0.0), MaterialAlphaMode::Opaque),
+        unlit(Color::rgb(1.0, 0.0, 0.0), AlphaMode::Opaque),
     );
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
     renderer
@@ -78,8 +78,8 @@ fn selection_outline_requires_an_explicit_mask_dependency_per_target() {
             .spawn((
                 quad(Vec2::new(width as f32 / 32.0, 1.0)),
                 Transform3d::from_translation(Vec3::NEG_Z * 3.0),
-                unlit(Color::WHITE, MaterialAlphaMode::Opaque)
-                    .with_base_color_render_image(mask.image()),
+                unlit(Color::WHITE, AlphaMode::Opaque)
+                    .base_color_texture(nara_asset::TextureRef::render_target(mask.image())),
             ))
             .id();
         propagate_scene(&mut world);
@@ -140,7 +140,7 @@ fn after_opaque_depth_occludes_visible_outlines() {
         &mut world,
         Vec2::splat(0.55),
         Vec3::NEG_Z * 4.0,
-        unlit(Color::rgb(0.0, 0.0, 1.0), MaterialAlphaMode::Opaque),
+        unlit(Color::rgb(0.0, 0.0, 1.0), AlphaMode::Opaque),
     );
     world
         .entity_mut(mesh)
@@ -263,7 +263,7 @@ fn skipped_post_process_does_not_request_depth_or_normals() {
         &mut world,
         Vec2::splat(0.9),
         Vec3::NEG_Z * 3.0,
-        unlit(Color::WHITE, MaterialAlphaMode::Opaque),
+        unlit(Color::WHITE, AlphaMode::Opaque),
     );
     let camera = world
         .spawn((
@@ -335,7 +335,7 @@ fn view_normals_use_inverse_transpose_for_a_scaled_camera() {
     let plane_center = Vec3::NEG_Z * 3.0;
     world.spawn((
         quad(Vec2::splat(1.5)),
-        unlit(Color::WHITE, MaterialAlphaMode::Opaque),
+        unlit(Color::WHITE, AlphaMode::Opaque),
         Transform3d {
             rotation: Quat::from_rotation_y(FRAC_PI_4),
             translation: plane_center,
@@ -443,7 +443,7 @@ struct PostProcessView {
         if material_time > 0.0 {
             world.spawn((
                 quad(Vec2::splat(0.9)),
-                unlit(Color::BLACK, MaterialAlphaMode::Opaque),
+                unlit(Color::BLACK, AlphaMode::Opaque),
                 nara_render_3d::Material3d::from_wgsl(
                     r"
 fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {

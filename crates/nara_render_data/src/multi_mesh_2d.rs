@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc, Weak,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    ops::Range,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use nara_asset::{AssetProductRef, Handle, image::ImageAsset};
@@ -12,7 +15,7 @@ use nara_reflect::{
 };
 use nara_scene::spatial::Transform2d;
 
-use crate::{AlphaMode2d, TextureRegion};
+use crate::{AlphaMode, TextureRef, TextureRegion};
 
 /// One quad in a [`MultiMesh2d`], in the owning entity's local space.
 #[derive(Debug, Clone, Copy, PartialEq, SchemaValue)]
@@ -58,6 +61,7 @@ pub struct MultiMesh2dInstances {
     instances: Arc<[MultiMesh2dInstance]>,
     revision: Arc<u64>,
     bounds: Option<InstanceBounds>,
+    edit: Option<(u64, Range<usize>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -79,6 +83,8 @@ impl PartialEq for MultiMesh2dInstances {
 pub enum MultiMesh2dInstancesError {
     #[error("2D mesh instance {0} has a non-finite value or an invalid UV region")]
     InvalidInstance(usize),
+    #[error("2D mesh instance edit is out of range")]
+    OutOfRange,
     #[error("2D mesh instance revisions are exhausted")]
     RevisionExhausted,
 }
@@ -87,8 +93,20 @@ impl MultiMesh2dInstances {
     pub fn new(
         instances: impl Into<Arc<[MultiMesh2dInstance]>>,
     ) -> Result<Self, MultiMesh2dInstancesError> {
-        static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
         let instances = instances.into();
+        let bounds = Self::bounds(&instances, 0)?;
+        Ok(Self {
+            instances,
+            revision: next_revision()?,
+            bounds,
+            edit: None,
+        })
+    }
+
+    fn bounds(
+        instances: &[MultiMesh2dInstance],
+        first: usize,
+    ) -> Result<Option<InstanceBounds>, MultiMesh2dInstancesError> {
         let mut bounds: Option<InstanceBounds> = None;
         for (index, instance) in instances.iter().enumerate() {
             let center = instance.translation;
@@ -104,7 +122,7 @@ impl MultiMesh2dInstances {
                 || !Vec4::new(color.r, color.g, color.b, color.a).is_finite()
                 || !instance.uv_rect.is_valid_uv()
             {
-                return Err(MultiMesh2dInstancesError::InvalidInstance(index));
+                return Err(MultiMesh2dInstancesError::InvalidInstance(first + index));
             }
             if let Some(bounds) = &mut bounds {
                 bounds.unit.min = bounds.unit.min.min(min);
@@ -125,16 +143,51 @@ impl MultiMesh2dInstances {
                 });
             }
         }
-        let revision = NEXT_REVISION
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                next.checked_add(1)
-            })
-            .map_err(|_| MultiMesh2dInstancesError::RevisionExhausted)?;
-        Ok(Self {
-            instances,
-            revision: Arc::new(revision),
-            bounds,
-        })
+        Ok(bounds)
+    }
+
+    /// Edits a contiguous range, preserving the count and every instance ordinal.
+    pub fn set_range(
+        &mut self,
+        first: usize,
+        instances: &[MultiMesh2dInstance],
+    ) -> Result<(), MultiMesh2dInstancesError> {
+        let end = first
+            .checked_add(instances.len())
+            .ok_or(MultiMesh2dInstancesError::OutOfRange)?;
+        let range = first..end;
+        let old = self
+            .instances
+            .get(range.clone())
+            .ok_or(MultiMesh2dInstancesError::OutOfRange)?;
+        if old != instances {
+            let bounds = [
+                Self::bounds(&self.instances[..first], 0)?,
+                Self::bounds(instances, first)?,
+                Self::bounds(&self.instances[end..], end)?,
+            ]
+            .into_iter()
+            .flatten()
+            .reduce(InstanceBounds::union);
+            let revision = next_revision()?;
+            Arc::make_mut(&mut self.instances)[range.clone()].copy_from_slice(instances);
+            self.edit = Some((self.revision(), range));
+            self.revision = revision;
+            self.bounds = bounds;
+        }
+        Ok(())
+    }
+
+    /// Returns a contiguous upload range relative to the given resident revision.
+    #[must_use]
+    pub fn dirty_range_since(&self, revision: u64) -> Range<usize> {
+        if self.revision() == revision {
+            return 0..0;
+        }
+        match &self.edit {
+            Some((prior, range)) if *prior == revision => range.clone(),
+            _ => 0..self.instances.len(),
+        }
     }
 
     #[must_use]
@@ -166,6 +219,32 @@ impl MultiMesh2dInstances {
             max: (bounds.centers.max + extent).min(bounds.unit.max + padding),
         })
     }
+}
+
+impl InstanceBounds {
+    fn union(self, other: Self) -> Self {
+        Self {
+            unit: Aabb2d {
+                min: self.unit.min.min(other.unit.min),
+                max: self.unit.max.max(other.unit.max),
+            },
+            centers: Aabb2d {
+                min: self.centers.min.min(other.centers.min),
+                max: self.centers.max.max(other.centers.max),
+            },
+            max_x_axis: self.max_x_axis.max(other.max_x_axis),
+            max_y_axis: self.max_y_axis.max(other.max_y_axis),
+        }
+    }
+}
+
+fn next_revision() -> Result<Arc<u64>, MultiMesh2dInstancesError> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        value.checked_add(1)
+    })
+    .map(Arc::new)
+    .map_err(|_| MultiMesh2dInstancesError::RevisionExhausted)
 }
 
 impl SchemaValue for MultiMesh2dInstances {
@@ -212,16 +291,16 @@ nara_reflect::__schema_postcard_methods! {
 pub struct MultiMesh2d {
     #[schema(default)]
     pub instances: MultiMesh2dInstances,
+    /// Limits drawing to a prefix, preserving the resident instance buffer.
+    #[schema(default)]
+    pub visible_count: Option<u32>,
     /// Base quad extent, scaled and rotated by each instance.
     #[schema(default = Vec2::splat(32.0))]
     pub size: Vec2,
-    #[schema(skip)]
-    pub texture: Option<Handle<ImageAsset>>,
+    #[schema(default)]
+    pub texture: Option<TextureRef>,
     #[schema(skip)]
     pub normal_map: Option<Handle<ImageAsset>>,
-    /// Durable scene reference used when there is no explicit texture handle.
-    #[schema(default)]
-    pub texture_source: Option<AssetProductRef>,
     /// Durable scene reference used when there is no explicit normal map handle.
     #[schema(default)]
     pub normal_map_source: Option<AssetProductRef>,
@@ -233,7 +312,7 @@ pub struct MultiMesh2d {
     #[schema(default)]
     pub z_order: f32,
     #[schema(default)]
-    pub alpha_mode: AlphaMode2d,
+    pub alpha_mode: AlphaMode,
     #[schema(default = true)]
     pub lit: bool,
 }
@@ -242,16 +321,34 @@ impl Default for MultiMesh2d {
     fn default() -> Self {
         Self {
             instances: MultiMesh2dInstances::default(),
+            visible_count: None,
             size: Vec2::splat(32.0),
             texture: None,
             normal_map: None,
-            texture_source: None,
             normal_map_source: None,
             normal_scale: 1.0,
             layer: 0,
             z_order: 0.0,
-            alpha_mode: AlphaMode2d::default(),
+            alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Straight),
             lit: true,
         }
+    }
+}
+
+impl MultiMesh2d {
+    #[must_use]
+    pub fn visible_instances(&self) -> &[MultiMesh2dInstance] {
+        let all = self.instances.as_slice();
+        let count = self
+            .visible_count
+            .map_or(all.len(), |count| (count as usize).min(all.len()));
+        &all[..count]
+    }
+
+    /// Sets the full quad size in local scene units.
+    #[must_use]
+    pub const fn rect(mut self, size: Vec2) -> Self {
+        self.size = size;
+        self
     }
 }

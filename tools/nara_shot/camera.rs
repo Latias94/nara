@@ -135,8 +135,9 @@ fn spawn_override(
             fov_deg,
         } => world
             .spawn((
-                Transform3d::looking_at(eye, aim, Vec3::Y)
-                    .or_else(|| Transform3d::looking_at(eye, aim, Vec3::X))
+                Transform3d::from_translation(eye)
+                    .try_looking_at(aim, Vec3::Y)
+                    .or_else(|| Transform3d::from_translation(eye).try_looking_at(aim, Vec3::X))
                     .ok_or("invalid 3D camera pose")?,
                 Camera3d {
                     target,
@@ -241,7 +242,8 @@ pub fn apply_default_light(world: &mut World, bindings: &[CameraBinding]) -> boo
     if !is_3d || has_effective_light(world) {
         return false;
     }
-    let angle = Transform3d::looking_at(Vec3::ZERO, Vec3::new(-0.5, -1.0, -0.4), Vec3::Y)
+    let angle = Transform3d::from_translation(Vec3::ZERO)
+        .try_looking_at(Vec3::new(-0.5, -1.0, -0.4), Vec3::Y)
         .unwrap_or_default();
     world.spawn((
         angle,

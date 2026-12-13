@@ -18,8 +18,11 @@ fn all_declared_textures_are_captured_in_binding_order_and_missing_draws_are_ski
         .bind(
             &parameters,
             BTreeMap::from([
-                ("accent".to_owned(), accent),
-                ("palette".to_owned(), palette),
+                ("accent".to_owned(), nara_asset::TextureRef::handle(accent)),
+                (
+                    "palette".to_owned(),
+                    nara_asset::TextureRef::handle(palette),
+                ),
             ]),
         )
         .unwrap();
@@ -27,8 +30,11 @@ fn all_declared_textures_are_captured_in_binding_order_and_missing_draws_are_ski
         .bind(
             &parameters,
             BTreeMap::from([
-                ("accent".to_owned(), accent),
-                ("palette".to_owned(), missing),
+                ("accent".to_owned(), nara_asset::TextureRef::handle(accent)),
+                (
+                    "palette".to_owned(),
+                    nara_asset::TextureRef::handle(missing),
+                ),
             ]),
         )
         .unwrap();
@@ -99,12 +105,15 @@ fn all_declared_textures_are_captured_in_binding_order_and_missing_draws_are_ski
     let queued = world.resource::<QueuedSpriteItems>().as_slice();
     assert_eq!(queued.len(), 2);
     assert!(queued[0].material_extension.is_none());
-    assert_eq!(queued[1].material.alpha_mode, AlphaMode2d::Opaque);
+    assert_eq!(queued[1].material.alpha_mode, AlphaMode::Opaque);
     let captured = queued[1].material_extension.as_ref().unwrap();
     assert_eq!(captured.binding, binding);
     assert_eq!(
         captured.textures,
-        vec![(1, palette_snapshot), (3, accent_snapshot)]
+        vec![
+            (1, PreparedTexture2d::Image(palette_snapshot)),
+            (3, PreparedTexture2d::Image(accent_snapshot))
+        ]
     );
     assert!(Arc::ptr_eq(
         extracted[1].material_extension.as_ref().unwrap(),
@@ -145,8 +154,11 @@ fn two_visible_views_retain_exact_multitexture_captures_after_successor_and_owne
     let palette = nara_asset::allocate_anonymous_handle().unwrap();
     let accent = nara_asset::allocate_anonymous_handle().unwrap();
     let textures = BTreeMap::from([
-        ("accent".to_owned(), accent),
-        ("palette".to_owned(), palette),
+        ("accent".to_owned(), nara_asset::TextureRef::handle(accent)),
+        (
+            "palette".to_owned(),
+            nara_asset::TextureRef::handle(palette),
+        ),
     ]);
     let mut views = ExtractedViews::default();
     let mut excluded = test_view();
@@ -235,7 +247,10 @@ fn two_visible_views_retain_exact_multitexture_captures_after_successor_and_owne
         let mut sprite = placeholder_extracted_sprite();
         let capture = Arc::new(PreparedMaterial2d {
             binding: binding.clone(),
-            textures: vec![(1, palette_snapshot.clone()), (3, accent_snapshot.clone())],
+            textures: vec![
+                (1, PreparedTexture2d::Image(palette_snapshot.clone())),
+                (3, PreparedTexture2d::Image(accent_snapshot.clone())),
+            ],
         });
         sprite.material_extension = Some(Arc::clone(&capture));
         extracted.push(sprite);
@@ -274,7 +289,10 @@ fn two_visible_views_retain_exact_multitexture_captures_after_successor_and_owne
             assert_eq!(captured.binding, binding);
             assert_eq!(
                 captured.textures,
-                vec![(1, palette_snapshot.clone()), (3, accent_snapshot.clone())]
+                vec![
+                    (1, PreparedTexture2d::Image(palette_snapshot.clone())),
+                    (3, PreparedTexture2d::Image(accent_snapshot.clone()))
+                ]
             );
             assert_eq!(batch.material_extension.as_ref().unwrap(), captured);
             assert!(Arc::ptr_eq(
@@ -282,7 +300,7 @@ fn two_visible_views_retain_exact_multitexture_captures_after_successor_and_owne
                 captured
             ));
             assert_eq!(batch.instances, vec![item.instance]);
-            assert_eq!(item.material.alpha_mode, AlphaMode2d::Opaque);
+            assert_eq!(item.material.alpha_mode, AlphaMode::Opaque);
             assert_eq!(batch.material, item.material);
         }
         let stats = world.resource::<SpriteRenderStats>();
@@ -338,8 +356,8 @@ fn two_visible_views_retain_exact_multitexture_captures_after_successor_and_owne
                     captured.textures.iter().zip(snapshots)
                 {
                     assert_eq!(binding, expected_binding);
-                    assert_eq!(snapshot.identity(), identity);
-                    assert_eq!(snapshot.resource().pixels(), pixels);
+                    assert_eq!(snapshot.asset().unwrap().identity(), identity);
+                    assert_eq!(snapshot.asset().unwrap().resource().pixels(), pixels);
                 }
             }
         }
@@ -348,7 +366,7 @@ fn two_visible_views_retain_exact_multitexture_captures_after_successor_and_owne
 
 #[test]
 fn retained_generations_values_and_image_versions_remain_distinct_batch_inputs() {
-    let mut materials = palette_materials("test.palette", AlphaMode2d::Opaque);
+    let mut materials = palette_materials("test.palette", AlphaMode::Opaque);
     let original_generation = materials.current("test.palette").unwrap().clone();
     let texture = nara_asset::allocate_anonymous_handle().unwrap();
     let parameters = PaletteParameters {
@@ -357,7 +375,10 @@ fn retained_generations_values_and_image_versions_remain_distinct_batch_inputs()
         z: 0.0,
         w: 0.0,
     };
-    let textures = BTreeMap::from([("palette".to_owned(), texture)]);
+    let textures = BTreeMap::from([(
+        "palette".to_owned(),
+        nara_asset::TextureRef::handle(texture),
+    )]);
     let original = original_generation
         .bind(&parameters, textures.clone())
         .unwrap();
@@ -377,7 +398,7 @@ fn retained_generations_values_and_image_versions_remain_distinct_batch_inputs()
     );
     sprite.material_extension = Some(Arc::new(PreparedMaterial2d {
         binding: original.clone(),
-        textures: vec![(1, old_snapshot.clone())],
+        textures: vec![(1, PreparedTexture2d::Image(old_snapshot.clone()))],
     }));
     extracted.push(sprite.clone());
     let mut prepared_images = PreparedImages::default();
@@ -454,7 +475,7 @@ fn retained_generations_values_and_image_versions_remain_distinct_batch_inputs()
         current.source_order = order as u64;
         current.material_extension = Some(Arc::new(PreparedMaterial2d {
             binding,
-            textures: vec![(1, new_snapshot.clone())],
+            textures: vec![(1, PreparedTexture2d::Image(new_snapshot.clone()))],
         }));
         extracted.push(current);
     }
@@ -485,8 +506,11 @@ fn retained_generations_values_and_image_versions_remain_distinct_batch_inputs()
     {
         let captured = batch.material_extension.as_ref().unwrap();
         assert_eq!(&captured.binding, binding);
-        assert_eq!(captured.textures, vec![(1, new_snapshot.clone())]);
-        assert_eq!(batch.material.alpha_mode, AlphaMode2d::Opaque);
+        assert_eq!(
+            captured.textures,
+            vec![(1, PreparedTexture2d::Image(new_snapshot.clone()))]
+        );
+        assert_eq!(batch.material.alpha_mode, AlphaMode::Opaque);
     }
     let captured = retained.as_slice()[0].material_extension.as_ref().unwrap();
     assert_eq!(captured.binding, original);
@@ -495,8 +519,14 @@ fn retained_generations_values_and_image_versions_remain_distinct_batch_inputs()
         captured.binding.uniform_bytes(),
         parameters.encode_uniform().unwrap()
     );
-    assert_eq!(captured.textures, vec![(1, old_snapshot)]);
-    assert_eq!(captured.textures[0].1.resource().pixels(), &[255; 16]);
+    assert_eq!(
+        captured.textures,
+        vec![(1, PreparedTexture2d::Image(old_snapshot))]
+    );
+    assert_eq!(
+        captured.textures[0].1.asset().unwrap().resource().pixels(),
+        &[255; 16]
+    );
     assert_eq!(world.resource::<SpriteRenderStats>().unprepared_textures, 0);
 }
 
@@ -507,7 +537,7 @@ fn multitexture_materials(id: &str) -> Material2dLibrary {
             Material2dDeclaration::from_parameters::<PaletteParameters>(
                 id,
                 1,
-                AlphaMode2d::Opaque,
+                AlphaMode::Opaque,
                 vec![
                     MaterialTextureDeclaration::new("accent", "accent_texture", 3).unwrap(),
                     MaterialTextureDeclaration::new("palette", "material_texture", 1).unwrap(),

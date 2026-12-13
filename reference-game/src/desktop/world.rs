@@ -9,7 +9,7 @@ use nara::{
         lighting::{
             LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d, PointLight2d,
         },
-        material::{AlphaMode2d, SamplerDescriptor},
+        material::{AlphaMode, SamplerDescriptor},
         particles::{ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterState2d},
     },
     scene::components::{Camera2dSource, ColliderSource, SpriteSource},
@@ -393,7 +393,7 @@ fn spawn_tail(world: &mut World, owner: SceneMember, pilot: Entity) -> SystemRes
             Color::rgba(0.03, 0.45, 0.72, 0.0),
         ]
         .into(),
-        alpha_mode: AlphaMode2d::Additive,
+        alpha_mode: AlphaMode::Blend(nara::asset::BlendMode::Additive),
         seed: 971,
         layer: 4,
         ..Default::default()
@@ -424,7 +424,7 @@ fn spawn_cell_sparks(
             Color::rgba(0.96, 0.26, 0.07, 0.0),
         ]
         .into(),
-        alpha_mode: AlphaMode2d::Additive,
+        alpha_mode: AlphaMode::Blend(nara::asset::BlendMode::Additive),
         seed: 4831 + index as u64,
         layer: 3,
         ..Default::default()

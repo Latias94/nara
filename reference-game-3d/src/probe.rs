@@ -16,6 +16,7 @@ use nara::{
     render_wgpu::{
         OffscreenRunner, OffscreenRunnerConfig,
         desktop::{DesktopPresentation, DesktopPresentedFrame},
+        wgpu,
     },
     scene::spatial::MorphWeights3d,
 };
@@ -30,7 +31,8 @@ use crate::{
 };
 
 const STEP: Duration = Duration::from_millis(17);
-const GPU_TIMEOUT: Duration = Duration::from_secs(10);
+const GPU_TIMEOUT: Duration = Duration::from_secs(30);
+const SOFTWARE_GPU_TIMEOUT: Duration = Duration::from_secs(60);
 const MIN_WARM_FRAMES: usize = 8;
 
 mod terminal;
@@ -107,9 +109,16 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
         .add_plugins(RenderPlugin::default())?;
     let extent = Extent2d::new(320, 208).ok_or("invalid Relay Vault probe extent")?;
     let gpu = OffscreenRunner::request_gpu(None, None)?;
-    let backend = gpu.adapter().get_info().backend;
+    let adapter_info = gpu.adapter().get_info();
+    let backend = adapter_info.backend;
+    let timeout = if adapter_info.device_type == wgpu::DeviceType::Cpu {
+        SOFTWARE_GPU_TIMEOUT
+    } else {
+        GPU_TIMEOUT
+    };
     let config = OffscreenRunnerConfig {
-        gpu_timeout: GPU_TIMEOUT,
+        gpu_timeout: timeout,
+        readback_timeout: timeout,
         ..Default::default()
     };
     let mut builder = OffscreenRunner::builder(gpu, app, extent, config)?;

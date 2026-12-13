@@ -48,7 +48,7 @@ pub(super) fn populate(world: &mut World) -> Result<(Entity, Entity), Box<dyn Er
         ssr_strength: 0.7,
         ..Default::default()
     });
-    let emitter = props(world)?;
+    let emitter = props(world, left)?;
     Ok((left, emitter))
 }
 
@@ -195,7 +195,7 @@ fn material(
     roughness: f32,
     emissive: Vec3,
 ) -> Result<StandardMaterial, Box<dyn Error>> {
-    Ok(StandardMaterial(Arc::new(Material3dAsset::new(
+    Ok(StandardMaterial::from_asset(Arc::new(Material3dAsset::new(
         Material3dDescriptor {
             base_color: color,
             roughness,
@@ -213,7 +213,7 @@ fn prop(
     scale: Vec3,
 ) {
     world.spawn((
-        Mesh3d(Arc::clone(shape)),
+        Mesh3d::from_mesh(Arc::clone(shape)),
         material.clone(),
         Transform3d {
             scale,
@@ -222,7 +222,7 @@ fn prop(
     ));
 }
 
-fn props(world: &mut World) -> Result<Entity, Box<dyn Error>> {
+fn props(world: &mut World, camera: Entity) -> Result<Entity, Box<dyn Error>> {
     let block = geometry::cuboid(Vec3::ONE)?;
     let sphere = geometry::sphere(0.5, 24, 16)?;
     let plaster = material(Color::rgb(0.76, 0.79, 0.75), 0.84, Vec3::ZERO)?;
@@ -291,12 +291,12 @@ fn props(world: &mut World) -> Result<Entity, Box<dyn Error>> {
             shadows_enabled: true,
             ..Default::default()
         },
-        Transform3d::looking_at(base + Vec3::Y * 6.2, Vec3::new(7.0, 0.0, 5.0), Vec3::Y).unwrap(),
+        Transform3d::from_translation(base + Vec3::Y * 6.2).try_looking_at(Vec3::new(7.0, 0.0, 5.0), Vec3::Y).unwrap(),
     ));
 
     world.spawn((
         Boat,
-        Mesh3d(Arc::clone(&sphere)),
+        Mesh3d::from_mesh(Arc::clone(&sphere)),
         lacquer,
         Transform3d {
             scale: Vec3::new(3.9, 1.18, 1.45),
@@ -314,7 +314,7 @@ fn props(world: &mut World) -> Result<Entity, Box<dyn Error>> {
             GpuParticleEmitter3d {
                 max_particles: 4096,
                 spawn_rate: 360.0,
-                burst_queue: 300,
+                initial_burst: 300,
                 lifetime_range: Vec2::new(0.7, 1.8),
                 spawn_shape: GpuParticleSpawnShape3d::Sphere { radius: 0.68 },
                 initial_velocity: Vec3::new(0.25, 2.2, 0.6),
@@ -325,7 +325,7 @@ fn props(world: &mut World) -> Result<Entity, Box<dyn Error>> {
                 start_color: Color::rgba(0.56, 1.2, 1.6, 0.65),
                 end_color: Color::rgba(0.35, 0.59, 0.74, 0.0),
                 blend: VfxBlendMode::Alpha,
-                depth_collision: true,
+                collision_camera: Some(camera),
                 soft_depth: 0.4,
                 wind_influence: 0.12,
                 ..Default::default()

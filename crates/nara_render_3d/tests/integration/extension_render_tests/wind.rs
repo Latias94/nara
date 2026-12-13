@@ -1,4 +1,4 @@
-use nara_render_3d::{WorldWind3d, WorldWindState3d};
+use nara_render_3d::WorldWind3d;
 use nara_render_core::gpu::GpuAllocationId;
 
 use super::*;
@@ -13,10 +13,10 @@ fn custom_vertex_displacement_samples_periodic_world_wind() {
     let extent = image.extent();
     let readback = ImageReadback::new(&gpu, extent);
     let mut world = scene_world();
-    world.insert_resource(WorldWindState3d(WorldWind3d {
+    world.spawn(WorldWind3d {
         noise_scale: 2.0,
         ..Default::default()
-    }));
+    });
     let camera = world
         .spawn((Camera3d::default(), HdrSettings::linear()))
         .id();
@@ -38,7 +38,7 @@ fn custom_vertex_displacement_samples_periodic_world_wind() {
         world.spawn((
             quad(Vec2::splat(0.12)),
             Transform3d::from_translation(Vec3::new(x, 0.0, -3.25)),
-            unlit(Color::WHITE, MaterialAlphaMode::Opaque),
+            unlit(Color::WHITE, AlphaMode::Opaque),
             shader.clone(),
         ));
     }
@@ -94,11 +94,12 @@ fn world_wind_texture_repeats_and_keeps_residency_on_parameter_update() {
     pass.register_feature(WindProbe::default());
     let mut renderer = renderer(&gpu, pass);
     let mut samples = Vec::new();
+    let wind_entity = world.spawn(WorldWind3d::default()).id();
     for speed in [0.0, 4.0] {
-        world.insert_resource(WorldWindState3d(WorldWind3d {
+        *world.get_mut::<WorldWind3d>(wind_entity).unwrap() = WorldWind3d {
             speed,
             ..Default::default()
-        }));
+        };
         let input = RenderInput::capture(&world, packet.clone());
         let (output, _) = renderer.render_to_image(&world, &input).unwrap();
         let pixels = readback.read(&gpu, &output);

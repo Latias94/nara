@@ -3,13 +3,13 @@ use nara_core::Vec2;
 use super::{Mesh2dAsset, Mesh2dColor, Mesh2dError, Mesh2dVertex, validate_counts};
 
 impl Mesh2dAsset {
-    /// Creates a centered quad with top-left texture origin.
-    pub fn quad(size: Vec2, color: impl Into<Mesh2dColor>) -> Result<Self, Mesh2dError> {
+    /// Creates a centered rectangle of the given full size, with top-left texture origin.
+    pub fn try_rect(size: Vec2, color: impl Into<Mesh2dColor>) -> Result<Self, Mesh2dError> {
         let Mesh2dColor(color) = color.into();
         let half = size * 0.5;
         if !half.is_finite() || half.min_element() <= 0.0 {
             return Err(Mesh2dError::InvalidGeometry(
-                "quad size must be finite and positive",
+                "rectangle size must be finite and positive",
             ));
         }
         let vertices = [

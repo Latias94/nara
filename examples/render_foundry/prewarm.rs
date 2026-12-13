@@ -50,7 +50,7 @@ impl FoundryPrewarm {
                 ..stock
             },
             PsoManifestEntry {
-                alpha: PsoAlphaMode::Blend,
+                alpha: PsoAlphaMode::Blend(nara::asset::BlendMode::Premultiplied),
                 double_sided: true,
                 passes: mesh,
                 ..stock

@@ -11,10 +11,10 @@ use nara_asset::{
     cooked::{NpakArchive, NpakCompression, NpakInput, encode_npak},
     image::{ImageAsset, ImageAssetLoader, ImageColorSpace, ImageExtent, ImageFormat},
     model::{
-        Material3dAsset, Material3dDescriptor, MaterialTexture, MeshAsset, MeshAttributes,
-        MeshMorphTarget, ModelCamera, ModelCameraProjection, ModelLight, ModelLightKind,
-        ModelLocalAxes, ModelNode, ModelPrimitive, ModelSkin, MorphDelta3d, SkeletonAsset,
-        SkeletonJoint, VertexSkin, named_animation_product,
+        Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, MeshMorphTarget,
+        ModelCamera, ModelCameraProjection, ModelLight, ModelLightKind, ModelLocalAxes, ModelNode,
+        ModelPrimitive, ModelSkin, MorphDelta3d, SkeletonAsset, SkeletonJoint, TextureBinding3d,
+        VertexSkin, named_animation_product,
     },
 };
 use nara_core::{Affine3A, AssetId, Color, Mat4, Vec3, vfs::MemoryAssetSource};
@@ -96,7 +96,7 @@ fn test_model() -> (AssetProductRef, RuntimeAssetSource) {
                 light: Some(ModelLight {
                     name: None,
                     local_axes: axes,
-                    color: Vec3::ONE,
+                    color: nara_core::LinearRgb::WHITE,
                     intensity: 4.0,
                     kind: ModelLightKind::Point { range: Some(8.0) },
                 }),
@@ -291,8 +291,11 @@ fn model_scene_loads_named_clips_and_shares_meshes_while_scoping_joints_to_each_
             assert_eq!(skin.joints(), [parent, draw]);
             let collision = world.get::<MeshCollider3d>(mesh).unwrap();
             let geometry = &world.get::<Mesh3d>(mesh).unwrap().0;
-            assert!(Arc::ptr_eq(&collision.mesh, geometry));
-            cache.push(Arc::clone(geometry));
+            assert!(Arc::ptr_eq(
+                &collision.mesh,
+                geometry.inline_asset().unwrap()
+            ));
+            cache.push(Arc::clone(geometry.inline_asset().unwrap()));
         }
         let camera = children
             .iter()
@@ -654,7 +657,7 @@ fn pending_override_waits_and_recovers_from_failure_and_direct_asset_edits() {
             .unwrap()
             .iter()
             .filter_map(|&child| world.get::<StandardMaterial>(child))
-            .map(|material| material.0.descriptor().base_color)
+            .map(|material| material.0.inline_asset().unwrap().descriptor().base_color)
             .collect::<Vec<_>>()
     };
     assert_eq!(read_materials(world), [Color::BLACK; 2]);
@@ -674,8 +677,8 @@ fn textured_override(world: &mut World, image: AssetProductRef) -> Handle<Materi
     world.resource_mut::<Assets<Material3dAsset>>().insert(
         material,
         Material3dAsset::new(Material3dDescriptor {
-            base_color_texture: Some(MaterialTexture {
-                image,
+            base_color_texture: Some(TextureBinding3d {
+                texture: image.into(),
                 sampler: Default::default(),
                 uv_set: Default::default(),
                 uv_transform: Default::default(),

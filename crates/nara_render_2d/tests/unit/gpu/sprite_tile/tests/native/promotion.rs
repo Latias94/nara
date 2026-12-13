@@ -80,7 +80,7 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
             Material2dDeclaration::from_parameters::<Tint>(
                 id,
                 1,
-                AlphaMode2d::Blend,
+                AlphaMode::Blend(nara_asset::BlendMode::Straight),
                 vec![MaterialTextureDeclaration::new("palette", "palette_image", 1).unwrap()],
             )
             .unwrap(),
@@ -90,7 +90,7 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
         generation
             .bind(
                 &Tint { rgba },
-                BTreeMap::from([("palette".into(), palette)]),
+                BTreeMap::from([("palette".into(), nara_asset::TextureRef::handle(palette))]),
             )
             .unwrap()
     };

@@ -30,7 +30,7 @@ fn trail_ages_shared_joins_and_breaks_when_emission_restarts() {
         width_start: 2.0,
         color_start: Color::rgb(0.0, 1.0, 0.0),
         color_end: Color::TRANSPARENT,
-        alpha_mode: AlphaMode2d::Additive,
+        alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Additive),
         layer: 3,
         ..Trail2d::default()
     };
@@ -74,7 +74,10 @@ fn trail_ages_shared_joins_and_breaks_when_emission_restarts() {
     assert_eq!(tail.color.a, 0.625);
     assert_eq!(head.trail.unwrap()[1].color, Color::rgb(0.0, 1.0, 0.0));
     assert_eq!(head.layer, 3);
-    assert_eq!(head.material.alpha_mode, AlphaMode2d::Additive);
+    assert_eq!(
+        head.material.alpha_mode,
+        AlphaMode::Blend(nara_asset::BlendMode::Additive)
+    );
 
     move_trail(&mut runtime, Vec2::new(4.0, 3.0), false);
     move_trail(&mut runtime, Vec2::new(6.0, 5.0), true);

@@ -27,7 +27,7 @@ use super::ReflectionExtractor;
 fn probe_capture_orders_by_priority_size_and_entity_and_skips_singular_boxes() {
     let mut world = World::new();
     register_spatial_3d(&mut world);
-    let environment = EnvironmentMap::equirectangular(2, 1, vec![[1.0; 3]; 2]).unwrap();
+    let environment = EnvironmentMap::try_equirectangular(2, 1, vec![[1.0; 3]; 2]).unwrap();
     for (x, extent, priority, scale) in [
         (-2.0, 1.5, 0, Vec3::ONE),
         (-1.0, 1.0, 0, Vec3::ONE),
@@ -73,9 +73,10 @@ fn probe_capture_orders_by_priority_size_and_entity_and_skips_singular_boxes() {
 #[ignore = "requires a native WGPU adapter"]
 fn local_reflection_projects_the_box_and_blends_into_the_camera_environment() {
     let mut world = World::new();
-    let blue = EnvironmentMap::cubemap(1, std::array::from_fn(|_| vec![[0.0, 0.0, 1.0]])).unwrap();
+    let blue =
+        EnvironmentMap::try_cubemap(1, std::array::from_fn(|_| vec![[0.0, 0.0, 1.0]])).unwrap();
     let camera = world.spawn((blue.clone(), HdrSettings::linear())).id();
-    let mirror = Mesh3d(Arc::new(
+    let mirror = Mesh3d::from_mesh(Arc::new(
         MeshAsset::new(
             [(-3.9, -1.55), (3.9, -1.55), (3.9, 1.55), (-3.9, 1.55)]
                 .map(|(x, y)| Vec3::new(x, y, 0.0))
@@ -90,7 +91,7 @@ fn local_reflection_projects_the_box_and_blends_into_the_camera_environment() {
     ));
     world.spawn((
         mirror,
-        StandardMaterial(Arc::new(
+        StandardMaterial::from_asset(Arc::new(
             Material3dAsset::new(Material3dDescriptor {
                 base_color: Color::WHITE,
                 metallic: 1.0,
@@ -163,7 +164,7 @@ fn local_reflection_projects_the_box_and_blends_into_the_camera_environment() {
 
     let center = Vec3::new(-1.0, 0.0, 0.0);
     let rotation = Quat::from_rotation_z(0.35);
-    let environment = EnvironmentMap::cubemap(
+    let environment = EnvironmentMap::try_cubemap(
         1,
         std::array::from_fn(|face| {
             vec![match face {
@@ -205,7 +206,7 @@ fn local_reflection_projects_the_box_and_blends_into_the_camera_environment() {
     assert_eq!(no_global[at(center)], red);
     assert_eq!(no_global[outside], [0, 0, 0, 255]);
 
-    let yellow = EnvironmentMap::equirectangular(2, 1, vec![[1.0, 1.0, 0.0]; 2]).unwrap();
+    let yellow = EnvironmentMap::try_equirectangular(2, 1, vec![[1.0, 1.0, 0.0]; 2]).unwrap();
     let mut inner = ReflectionProbe3d::new(yellow, Vec3::splat(0.45));
     inner.priority = 1;
     let inner = world
@@ -316,7 +317,7 @@ fn full_cube_array_recovers_cache_hits_across_targets_and_rejected_frames() {
     let [red, green, blue] = [Vec3::X, Vec3::Y, Vec3::Z].map(|color| {
         world
             .spawn((
-                EnvironmentMap::equirectangular(2, 1, vec![color.to_array(); 2]).unwrap(),
+                EnvironmentMap::try_equirectangular(2, 1, vec![color.to_array(); 2]).unwrap(),
                 HdrSettings::linear(),
             ))
             .id()

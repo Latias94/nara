@@ -154,5 +154,5 @@ fn vault_environment() -> Result<EnvironmentMap, nara::render3d::EnvironmentMapE
         }
     }
     // The renderer bakes this immutable panorama to irradiance and prefiltered reflections.
-    EnvironmentMap::equirectangular(WIDTH, HEIGHT, pixels)
+    EnvironmentMap::try_equirectangular(WIDTH, HEIGHT, pixels)
 }

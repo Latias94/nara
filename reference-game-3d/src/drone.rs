@@ -67,12 +67,12 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
         Name::new("Patrolling maintenance drone"),
         routes.start(),
         OutlineGeometry::Occluder,
-        Mesh3d(geometry::sphere(0.24, 20, 12)?),
-        StandardMaterial(Arc::new(Material3dAsset::new(Material3dDescriptor {
+        Mesh3d::from_mesh(geometry::sphere(0.24, 20, 12)?),
+        StandardMaterial::from_asset(Arc::new(Material3dAsset::new(Material3dDescriptor {
             base_color: Color::rgb(0.18, 0.50, 0.60),
             metallic: 0.38,
             roughness: 0.33,
-            emissive: Vec3::new(0.04, 0.70, 0.93),
+            emissive: nara::core::LinearRgb::new(0.04, 0.70, 0.93),
             ..Default::default()
         })?)),
     ));

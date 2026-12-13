@@ -17,7 +17,7 @@ use nara_window::WindowId;
 
 use crate::{
     lighting::LightingSources,
-    material::AlphaMode2d,
+    material::AlphaMode,
     sprite_render::{
         batching::SpriteBatches,
         presentation::{PresentedPick2d, PresentedSpritePicks2d, PresentedTarget2d},
@@ -148,6 +148,11 @@ impl RenderViewPass for SpriteTilePass {
             .map(|captured| captured.virtual_time())
             .or_else(|| world.get_resource::<VirtualTime>().copied())
             .unwrap_or_default();
+        self.globals = nara_render_data::GlobalShaderParams::new(
+            nara_render_data::WorldWind3d::from_world(world).unwrap_or_default(),
+            self.particle_time.elapsed_seconds() as f32,
+            [0.0; 3],
+        );
         {
             let particles = self.particle_device.prepared();
             self.particle_error = particles
@@ -192,7 +197,8 @@ impl RenderViewPass for SpriteTilePass {
                     lighting.has_lit |= !batch.unlit;
                     lighting.has_unlit |= batch.unlit;
                     lighting.has_normal_maps |= batch.normal_candidate();
-                    lighting.has_additive |= batch.material.alpha_mode == AlphaMode2d::Additive;
+                    lighting.has_additive |= batch.material.alpha_mode
+                        == AlphaMode::Blend(nara_asset::BlendMode::Additive);
                 }
                 if batch.material_extension.is_some() {
                     self.custom_batches[view].push(index);
@@ -204,7 +210,8 @@ impl RenderViewPass for SpriteTilePass {
                 for mesh in self.auxiliary.for_view(index) {
                     lighting.has_lit |= !mesh.unlit;
                     lighting.has_unlit |= mesh.unlit;
-                    lighting.has_additive |= mesh.alpha_mode == AlphaMode2d::Additive;
+                    lighting.has_additive |=
+                        mesh.alpha_mode == AlphaMode::Blend(nara_asset::BlendMode::Additive);
                     lighting.has_normal_maps |= mesh.normal_candidate;
                 }
             }
@@ -244,6 +251,40 @@ impl RenderViewPass for SpriteTilePass {
 
     fn requires_linear_scene(&self) -> bool {
         self.needs_hdr() || self.canvas.has_groups()
+    }
+
+    fn frame_image_reads(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        _: &wgpu::Device,
+        _: &dyn Fn(&'static str) -> bool,
+        read: &mut dyn FnMut(Handle<RenderImage2d>),
+    ) -> Result<(), WgpuRenderError> {
+        let batches = world
+            .get_resource::<SpriteBatches>()
+            .map_or_else(SpriteBatches::default, |batches| {
+                batches.for_packet(world, frame)
+            });
+        let mut canvas = super::CanvasViews::default();
+        canvas.capture(world, frame, &batches);
+        for (index, batch) in batches.as_slice().iter().enumerate() {
+            if let Some(view) = frame.local_view_index(batch.view_index)
+                && canvas
+                    .sprite_runs(
+                        view,
+                        &batches,
+                        DrawPosition(index, 0),
+                        batch.instances.len(),
+                    )
+                    .next()
+                    .is_some()
+            {
+                batch.frame_images().for_each(&mut *read);
+            }
+        }
+        GeometryQueue::read_frame_images(world, frame, &batches, &mut canvas, read);
+        Ok(())
     }
 
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {

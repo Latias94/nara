@@ -4,8 +4,7 @@ use nara_asset::{
     Assets, allocate_anonymous_handle,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
     model::{
-        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes,
-        ShadingModel3d,
+        AlphaMode, Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, ShadingModel3d,
     },
 };
 use nara_core::{Color, Mat4, Quat, Vec2, Vec3, camera::rh::view::look_at_mat4};
@@ -48,10 +47,10 @@ fn decals_project_onto_visible_opaque_depth_before_translucency() {
         .spawn((
             rect(Vec2::new(0.25, -0.16), Vec2::new(0.55, 0.16), 0.25),
             color("0.0, 0.0, 1.0"),
-            StandardMaterial(Arc::new(
+            StandardMaterial::from_asset(Arc::new(
                 Material3dAsset::new(Material3dDescriptor {
                     base_color: Color::rgba(1.0, 1.0, 1.0, 0.5),
-                    alpha_mode: MaterialAlphaMode::Blend,
+                    alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
                     ..Default::default()
                 })
                 .unwrap(),
@@ -424,7 +423,7 @@ fn prepare_world(world: &mut World) {
 }
 
 fn unlit(base_color: Color) -> StandardMaterial {
-    StandardMaterial(Arc::new(
+    StandardMaterial::from_asset(Arc::new(
         Material3dAsset::new(Material3dDescriptor {
             base_color,
             shading_model: ShadingModel3d::Unlit,
@@ -509,7 +508,7 @@ impl Probe {
 }
 
 fn rect(min: Vec2, max: Vec2, z: f32) -> Mesh3d {
-    Mesh3d(Arc::new(
+    Mesh3d::from_mesh(Arc::new(
         MeshAsset::new(
             [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)]
                 .map(|point| point.extend(z))

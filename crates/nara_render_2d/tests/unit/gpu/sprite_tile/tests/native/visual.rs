@@ -45,7 +45,7 @@ fn native_sliced_sprites_mirror_borders_and_add_alpha_weighted_color() {
     world.spawn((
         sprite
             .with_flip(true, true)
-            .with_alpha_mode(AlphaMode2d::Additive),
+            .with_alpha_mode(AlphaMode::Blend(nara_asset::BlendMode::Additive)),
         Transform2d::from_xy(2.0, 0.0),
     ));
 
@@ -107,7 +107,7 @@ fn native_particles_extract_after_fixed_step_and_add_to_the_target() {
         burst: 1,
         size_over_life: [2.0; 2].into(),
         color_over_life: [Color::rgba(1.0, 0.5, 0.0, 0.5); 2].into(),
-        alpha_mode: AlphaMode2d::Additive,
+        alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Additive),
         ..ParticleEmitterConfig::default()
     })
     .unwrap();

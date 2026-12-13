@@ -14,7 +14,7 @@ use nara_render_core::material::shader::{
 use nara_render_core::shader::LoweredWesl;
 
 use super::{
-    AlphaMode2d,
+    AlphaMode,
     declaration::{MATERIAL_BIND_GROUP, MATERIAL_UNIFORM_BINDING, Material2dDeclaration},
     hash_string,
 };
@@ -24,7 +24,7 @@ use crate::shader::builtin::SPRITE_QUAD_NORMAL_MATERIAL;
 #[doc(hidden)]
 pub use crate::shader::builtin::SPRITE_QUAD_MATERIAL as __STOCK_QUAD_SHADER_SOURCE;
 #[doc(hidden)]
-pub const __STOCK_VIEW_UNIFORM_BYTES: u32 = 224;
+pub const __STOCK_VIEW_UNIFORM_BYTES: u32 = 272;
 const MAX_SOURCE_BYTES: usize = 1_048_576;
 const STOCK_ENTRY_POINTS: [(&str, ShaderStage); 3] = [
     ("vs_main", ShaderStage::Vertex),
@@ -82,7 +82,7 @@ impl MaterialShaderArtifact {
     /// declared float-sampled, non-arrayed, non-multisampled 2D textures at group
     /// 1 bindings 1 through 8. Group 0 retains the stock sprite texture/sampler.
     /// The engine supplies `nara_view: NaraView` at group 2 binding 0 with an exact
-    /// 224-byte uniform layout. Additional bound resources and entry points reject.
+    /// 272-byte uniform layout. Additional bound resources and entry points reject.
     /// Resource-free private globals are permitted. Naga owns ordinary WGSL name
     /// scope, including local shadowing. Duplicate stock global declarations reject.
     /// Opaque hooks preserve raster coverage. Blended and additive hooks can discard fragments.
@@ -125,11 +125,10 @@ impl MaterialShaderArtifact {
     pub fn compile(
         declaration: &Material2dDeclaration,
         source: &str,
-    ) -> Result<Self, MaterialShaderError> {
+    ) -> Result<Self, ShaderCompileError> {
         Self::compile_with(declaration, source, |assembled| {
-            let module = parse_wgsl(assembled).map_err(MaterialShaderError::Parse)?;
-            let info =
-                validate_wgsl(&module, assembled).map_err(MaterialShaderError::Validation)?;
+            let module = parse_wgsl(assembled).map_err(ShaderCompileError::Parse)?;
+            let info = validate_wgsl(&module, assembled).map_err(ShaderCompileError::Validation)?;
             Ok((module, info))
         })
     }
@@ -138,9 +137,9 @@ impl MaterialShaderArtifact {
     pub(super) fn compile_lowered_wesl(
         declaration: &Material2dDeclaration,
         lowered: &LoweredWesl,
-    ) -> Result<Self, MaterialShaderError> {
+    ) -> Result<Self, ShaderCompileError> {
         if lowered.has_module_directives() {
-            return Err(MaterialShaderError::Interface(
+            return Err(ShaderCompileError::Interface(
                 "material hooks cannot add module-wide shader directives".to_owned(),
             ));
         }
@@ -150,10 +149,10 @@ impl MaterialShaderArtifact {
             let hook_offset = assembled.len() - source.len() - 1;
             let module = lowered
                 .parse_assembled(assembled, hook_offset)
-                .map_err(MaterialShaderError::Parse)?;
+                .map_err(ShaderCompileError::Parse)?;
             let info = lowered
                 .validate_assembled(&module, assembled, hook_offset)
-                .map_err(MaterialShaderError::Validation)?;
+                .map_err(ShaderCompileError::Validation)?;
             Ok((module, info))
         })
     }
@@ -161,15 +160,15 @@ impl MaterialShaderArtifact {
     fn compile_with(
         declaration: &Material2dDeclaration,
         source: &str,
-        compile_module: impl Fn(&str) -> Result<(naga::Module, ModuleInfo), MaterialShaderError>,
-    ) -> Result<Self, MaterialShaderError> {
+        compile_module: impl Fn(&str) -> Result<(naga::Module, ModuleInfo), ShaderCompileError>,
+    ) -> Result<Self, ShaderCompileError> {
         if source.len() > MAX_SOURCE_BYTES {
-            return Err(MaterialShaderError::SourceLimit(format!(
+            return Err(ShaderCompileError::SourceLimit(format!(
                 "material WGSL exceeds {MAX_SOURCE_BYTES} bytes"
             )));
         }
         if source.trim().is_empty() {
-            return Err(MaterialShaderError::EmptySource);
+            return Err(ShaderCompileError::EmptySource);
         }
         let assembled = assemble_shader(__STOCK_QUAD_SHADER_SOURCE, declaration, source)?;
         let normal_source = assemble_shader(SPRITE_QUAD_NORMAL_MATERIAL, declaration, source)?;
@@ -240,7 +239,7 @@ impl MaterialShaderArtifact {
 
 /// A bounded, inspectable failure to compile a stock 2D material artifact.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum MaterialShaderError {
+pub enum ShaderCompileError {
     /// WESL could not resolve, parse or lower the authored source.
     #[cfg(feature = "shader-wesl")]
     #[error("material WESL lowering failed: {0}")]
@@ -292,17 +291,16 @@ fn assemble_shader(
     stock: &str,
     declaration: &Material2dDeclaration,
     source: &str,
-) -> Result<String, MaterialShaderError> {
+) -> Result<String, ShaderCompileError> {
     let mut counter = SourceByteCount::new(MAX_SOURCE_BYTES);
     write_shader(&mut counter, stock, declaration, source).map_err(|_| {
-        MaterialShaderError::SourceLimit(format!(
+        ShaderCompileError::SourceLimit(format!(
             "assembled material WGSL exceeds {MAX_SOURCE_BYTES} bytes"
         ))
     })?;
     let mut assembled = String::with_capacity(counter.bytes());
-    write_shader(&mut assembled, stock, declaration, source).map_err(|_| {
-        MaterialShaderError::SourceLimit("material WGSL assembly failed".to_owned())
-    })?;
+    write_shader(&mut assembled, stock, declaration, source)
+        .map_err(|_| ShaderCompileError::SourceLimit("material WGSL assembly failed".to_owned()))?;
     Ok(assembled)
 }
 
@@ -310,8 +308,8 @@ fn validate_opaque_coverage(
     declaration: &Material2dDeclaration,
     module: &naga::Module,
     info: &ModuleInfo,
-) -> Result<(), MaterialShaderError> {
-    if declaration.alpha_mode() == AlphaMode2d::Opaque
+) -> Result<(), ShaderCompileError> {
+    if declaration.alpha_mode() == AlphaMode::Opaque
         && module
             .entry_points
             .iter()
@@ -321,7 +319,7 @@ fn validate_opaque_coverage(
                     && info.get_entry_point(index).may_kill
             })
     {
-        return Err(MaterialShaderError::Interface(
+        return Err(ShaderCompileError::Interface(
             "an opaque material fragment must preserve raster coverage".to_owned(),
         ));
     }
@@ -331,14 +329,18 @@ fn validate_opaque_coverage(
 fn validate_interface(
     declaration: &Material2dDeclaration,
     module: &naga::Module,
-) -> Result<(), MaterialShaderError> {
+) -> Result<(), ShaderCompileError> {
     if !has_exact_entry_points(module, &STOCK_ENTRY_POINTS) {
-        return Err(MaterialShaderError::Interface(
+        return Err(ShaderCompileError::Interface(
             "only the stock vs_main, fs_main and fs_opaque entry points are permitted".to_owned(),
         ));
     }
-    if !module.overrides.is_empty() {
-        return Err(MaterialShaderError::Interface(
+    if module
+        .overrides
+        .iter()
+        .any(|(_, value)| value.name.as_deref() != Some("nara_alpha_cutoff") || value.id.is_some())
+    {
+        return Err(ShaderCompileError::Interface(
             "pipeline override constants are not declared material inputs".to_owned(),
         ));
     }
@@ -349,7 +351,7 @@ fn validate_interface(
             (function.name.as_deref() == Some("material_fragment")).then_some(function)
         })
         .ok_or_else(|| {
-            MaterialShaderError::Interface(
+            ShaderCompileError::Interface(
                 "material_fragment must be an ordinary function".to_owned(),
             )
         })?;
@@ -373,7 +375,7 @@ fn validate_interface(
                     != Some(MaterialParameterKind::Vec4)
         })
     {
-        return Err(MaterialShaderError::Interface(
+        return Err(ShaderCompileError::Interface(
             "material_fragment must have signature (vec4<f32>, vec4<f32>, vec2<f32>) -> vec4<f32>"
                 .to_owned(),
         ));
@@ -386,7 +388,7 @@ fn validate_interface(
     for (_, variable) in module.global_variables.iter() {
         let Some(binding) = &variable.binding else {
             if variable.space != AddressSpace::Private {
-                return Err(MaterialShaderError::Interface(
+                return Err(ShaderCompileError::Interface(
                     "only resource-free private globals may be added to the material".to_owned(),
                 ));
             }
@@ -405,7 +407,7 @@ fn validate_interface(
                         TypeInner::Sampler { comparison: false }
                     )
                 {
-                    return Err(MaterialShaderError::Interface(
+                    return Err(ShaderCompileError::Interface(
                         "group 0 binding 1 must be the stock non-comparison sprite_sampler"
                             .to_owned(),
                     ));
@@ -416,12 +418,12 @@ fn validate_interface(
                 if variable.name.as_deref() != Some("material_parameters")
                     || variable.space != AddressSpace::Uniform
                 {
-                    return Err(MaterialShaderError::Interface(
+                    return Err(ShaderCompileError::Interface(
                         "group 1 binding 0 must be the material_parameters uniform".to_owned(),
                     ));
                 }
                 validate_parameter_uniform(declaration.parameters(), module, variable.ty)
-                    .map_err(MaterialShaderError::Interface)?;
+                    .map_err(ShaderCompileError::Interface)?;
                 2
             }
             (2, 0) => {
@@ -441,14 +443,14 @@ fn validate_interface(
         };
         let bit = 1_u16 << slot;
         if seen_bindings & bit != 0 {
-            return Err(MaterialShaderError::Interface(
+            return Err(ShaderCompileError::Interface(
                 "compiled resource bindings must be unique even when unused".to_owned(),
             ));
         }
         seen_bindings |= bit;
     }
     if seen_bindings != expected_bindings {
-        return Err(MaterialShaderError::Interface(
+        return Err(ShaderCompileError::Interface(
             "compiled shader must contain every stock and declared resource binding".to_owned(),
         ));
     }
@@ -458,17 +460,17 @@ fn validate_interface(
 fn validate_view_uniform(
     module: &naga::Module,
     variable: &naga::GlobalVariable,
-) -> Result<(), MaterialShaderError> {
+) -> Result<(), ShaderCompileError> {
     use naga::{Scalar, VectorSize};
 
     if variable.name.as_deref() != Some("nara_view") || variable.space != AddressSpace::Uniform {
-        return Err(MaterialShaderError::Interface(
+        return Err(ShaderCompileError::Interface(
             "group 2 binding 0 must be the engine-owned nara_view uniform".to_owned(),
         ));
     }
     let uniform = &module.types[variable.ty];
     let TypeInner::Struct { members, span } = &uniform.inner else {
-        return Err(MaterialShaderError::Interface(
+        return Err(ShaderCompileError::Interface(
             "nara_view must have struct type NaraView".to_owned(),
         ));
     };
@@ -523,10 +525,10 @@ fn validate_view_uniform(
     ];
     if uniform.name.as_deref() != Some("NaraView")
         || *span != __STOCK_VIEW_UNIFORM_BYTES
-        || members.len() != expected.len()
+        || members.len() != expected.len() + 1
     {
-        return Err(MaterialShaderError::Interface(
-            "NaraView must match the engine-owned name, member count and 224-byte span".to_owned(),
+        return Err(ShaderCompileError::Interface(
+            "NaraView must match the engine-owned name, member count and 272-byte span".to_owned(),
         ));
     }
     for (member, (name, offset, inner)) in members.iter().zip(expected) {
@@ -535,16 +537,41 @@ fn validate_view_uniform(
             || member.offset != offset
             || &module.types[member.ty].inner != inner
         {
-            return Err(MaterialShaderError::Interface(format!(
+            return Err(ShaderCompileError::Interface(format!(
                 "NaraView member {name} must match the engine-owned name, type and offset {offset}"
             )));
         }
     }
+    let globals = &members[expected.len()];
+    let TypeInner::Struct { members, span: 48 } = &module.types[globals.ty].inner else {
+        return Err(ShaderCompileError::Interface(
+            "invalid GlobalShaderParams layout".into(),
+        ));
+    };
+    if globals.name.as_deref() != Some("globals")
+        || globals.offset != 224
+        || globals.binding.is_some()
+        || members.len() != 3
+        || members
+            .iter()
+            .zip(["wind", "wind_motion", "wind_tile"])
+            .enumerate()
+            .any(|(index, (member, name))| {
+                member.name.as_deref() != Some(name)
+                    || member.offset != (index as u32) * 16
+                    || member.binding.is_some()
+                    || module.types[member.ty].inner != viewport
+            })
+    {
+        return Err(ShaderCompileError::Interface(
+            "invalid GlobalShaderParams layout".into(),
+        ));
+    }
     Ok(())
 }
 
-fn unauthorized_binding(binding: &naga::ResourceBinding) -> MaterialShaderError {
-    MaterialShaderError::Interface(format!(
+fn unauthorized_binding(binding: &naga::ResourceBinding) -> ShaderCompileError {
+    ShaderCompileError::Interface(format!(
         "undeclared resource at group {} binding {}",
         binding.group, binding.binding
     ))
@@ -554,12 +581,12 @@ fn validate_texture(
     module: &naga::Module,
     variable: &naga::GlobalVariable,
     name: &str,
-) -> Result<(), MaterialShaderError> {
+) -> Result<(), ShaderCompileError> {
     if variable.name.as_deref() != Some(name)
         || variable.space != AddressSpace::Handle
         || !is_sampled_texture(&module.types[variable.ty].inner)
     {
-        return Err(MaterialShaderError::Interface(
+        return Err(ShaderCompileError::Interface(
             "texture binding must match its declared name and float-sampled, non-arrayed, non-multisampled 2D type"
                 .to_owned(),
         ));
@@ -584,7 +611,7 @@ fn is_sampled_texture(inner: &TypeInner) -> bool {
 fn interface_digest(
     declaration: &Material2dDeclaration,
     module: &naga::Module,
-) -> Result<[u8; 32], MaterialShaderError> {
+) -> Result<[u8; 32], ShaderCompileError> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"nara.material.shader-interface.v1\0");
     let mut resources: Vec<_> = module
@@ -607,7 +634,7 @@ fn interface_digest(
             AddressSpace::Handle => hasher.update(&[0]),
             AddressSpace::Uniform => hasher.update(&[1]),
             _ => {
-                return Err(MaterialShaderError::Interface(
+                return Err(ShaderCompileError::Interface(
                     "unsupported resource address space".to_owned(),
                 ));
             }
@@ -624,9 +651,7 @@ fn interface_digest(
                     .iter()
                     .find(|texture| texture.binding() == binding)
                     .ok_or_else(|| {
-                        MaterialShaderError::Interface(
-                            "missing declared texture mapping".to_owned(),
-                        )
+                        ShaderCompileError::Interface("missing declared texture mapping".to_owned())
                     })?;
                 hash_string(&mut hasher, texture.id());
             }
@@ -639,7 +664,7 @@ fn interface_digest(
             (function.name.as_deref() == Some("material_fragment")).then_some(function)
         })
         .ok_or_else(|| {
-            MaterialShaderError::Interface("missing material_fragment interface".to_owned())
+            ShaderCompileError::Interface("missing material_fragment interface".to_owned())
         })?;
     hash_string(&mut hasher, "material_fragment");
     hash_function(&mut hasher, module, fragment)?;
@@ -649,7 +674,7 @@ fn interface_digest(
             .iter()
             .find(|entry| entry.name == name && entry.stage == stage)
             .ok_or_else(|| {
-                MaterialShaderError::Interface("missing stock entry-point interface".to_owned())
+                ShaderCompileError::Interface("missing stock entry-point interface".to_owned())
             })?;
         hash_string(&mut hasher, name);
         hasher.update(&[if stage == ShaderStage::Vertex { 0 } else { 1 }]);
@@ -662,7 +687,7 @@ fn hash_function(
     hasher: &mut blake3::Hasher,
     module: &naga::Module,
     function: &naga::Function,
-) -> Result<(), MaterialShaderError> {
+) -> Result<(), ShaderCompileError> {
     hasher.update(&(function.arguments.len() as u32).to_le_bytes());
     for argument in &function.arguments {
         hash_binding(hasher, argument.binding.as_ref())?;
@@ -682,7 +707,7 @@ fn hash_type(
     hasher: &mut blake3::Hasher,
     module: &naga::Module,
     handle: naga::Handle<naga::Type>,
-) -> Result<(), MaterialShaderError> {
+) -> Result<(), ShaderCompileError> {
     let ty = &module.types[handle];
     if let Some(kind) = parameter_kind(&ty.inner) {
         hasher.update(&[0]);
@@ -734,7 +759,7 @@ fn hash_type(
             hash_string(hasher, "u32");
         }
         _ => {
-            return Err(MaterialShaderError::Interface(
+            return Err(ShaderCompileError::Interface(
                 "unsupported type in the stock shader interface".to_owned(),
             ));
         }
@@ -745,7 +770,7 @@ fn hash_type(
 fn hash_binding(
     hasher: &mut blake3::Hasher,
     binding: Option<&naga::Binding>,
-) -> Result<(), MaterialShaderError> {
+) -> Result<(), ShaderCompileError> {
     use naga::{Binding, BuiltIn, Interpolation, Sampling};
 
     match binding {
@@ -791,7 +816,7 @@ fn hash_binding(
             hasher.update(&[u8::from(*per_primitive)]);
         }
         Some(_) => {
-            return Err(MaterialShaderError::Interface(
+            return Err(ShaderCompileError::Interface(
                 "unsupported builtin in the stock shader interface".to_owned(),
             ));
         }

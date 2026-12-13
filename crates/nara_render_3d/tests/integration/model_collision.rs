@@ -81,7 +81,7 @@ fn test_model() -> (AssetProductRef, RuntimeAssetSource) {
                 light: Some(ModelLight {
                     name: None,
                     local_axes: axes,
-                    color: Vec3::ONE,
+                    color: nara_core::LinearRgb::WHITE,
                     intensity: 4.0,
                     kind: ModelLightKind::Point { range: Some(8.0) },
                 }),

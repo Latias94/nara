@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use nara_render_3d::{
     DirectionalLight, IrradianceProbe3d, Material3d, Material3dOptions, PointLight,
-    ProjectedLightMask, WorldWind3d, WorldWindState3d,
+    ProjectedLightMask, WorldWind3d,
 };
 use nara_render_core::gpu::PooledTextureDescriptor;
 use nara_render_data::RenderLayers;
@@ -149,7 +149,7 @@ fn full_material_samples_wind_and_cloud_with_or_without_a_cloud_producer() {
     let image = image_target(64, 64).with_post_process_mode(PostProcessMode::Disabled);
     let readback = ImageReadback::new(&gpu, image.extent());
     let mut world = scene_world();
-    world.insert_resource(WorldWindState3d(WorldWind3d::default()));
+    world.spawn(WorldWind3d::default());
     let mesh = spawn_quad(
         &mut world,
         Vec2::splat(1.1),

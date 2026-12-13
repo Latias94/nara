@@ -45,11 +45,51 @@ pub(super) struct MotionFrame {
 #[derive(Default)]
 pub(super) struct Snapshot {
     poses: HashMap<(Entity, MeshKey, Option<usize>), Pose>,
-    joints: Vec<Matrix>,
+    skin: SkinUniforms,
     morph_weights: Vec<u32>,
-    wind: (WorldWind3d, f32),
+    globals: nara_render_data::GlobalShaderParams,
     material_origin: Vec3,
-    material_wind_phase: [f32; 4],
+}
+
+/// Packed palettes for one submitted view. `ViewHistory` stages this alongside the previous
+/// view and publishes it only after submission. GPU bytes use the completion-aware upload ring.
+#[derive(Default)]
+struct SkinUniforms {
+    matrices: Vec<Matrix>,
+    offsets: HashMap<(u32, u32), u32>,
+}
+
+impl SkinUniforms {
+    fn clear(&mut self) {
+        self.matrices.clear();
+        self.offsets.clear();
+    }
+
+    fn capture(&mut self, joints: &[Matrix], draw: &mut DrawData) -> Result<(), WgpuRenderError> {
+        if draw.skin_count == 0 {
+            draw.skin_offset = 0;
+            return Ok(());
+        }
+        let key = (draw.skin_offset, draw.skin_count);
+        if let Some(&offset) = self.offsets.get(&key) {
+            draw.skin_offset = offset;
+            return Ok(());
+        }
+        let first = draw.skin_offset as usize;
+        let palette = &joints[first..first + draw.skin_count as usize];
+        let offset = u32::try_from(self.matrices.len()).map_err(|_| HISTORY_CAPACITY)?;
+        offset
+            .checked_add(draw.skin_count)
+            .ok_or(HISTORY_CAPACITY)?;
+        self.matrices
+            .try_reserve(palette.len())
+            .map_err(|_| HISTORY_CAPACITY)?;
+        self.offsets.try_reserve(1).map_err(|_| HISTORY_CAPACITY)?;
+        self.matrices.extend_from_slice(palette);
+        self.offsets.insert(key, offset);
+        draw.skin_offset = offset;
+        Ok(())
+    }
 }
 
 struct Pose {
@@ -95,9 +135,7 @@ pub(super) struct MotionUniform {
     sky_from_clip: Matrix,
     surface_from_clip: Matrix,
     previous_material_origin: [f32; 4],
-    previous_wind: [f32; 4],
-    previous_wind_motion: [f32; 4],
-    previous_wind_uv: [f32; 4],
+    previous_globals: nara_render_data::GlobalShaderParams,
     previous_clip_to_view_depth: [f32; 4],
     jitter: [f32; 4],
     first_instance_and_reset: [u32; 4],
@@ -137,13 +175,6 @@ impl MotionUniform {
                 translation,
             ) * clip_to_relative
         };
-        let (wind, time) = previous.map_or(
-            (
-                inputs.wind.0,
-                (temporal.time_seconds - temporal.delta_seconds).max(0.0),
-            ),
-            |previous| previous.wind,
-        );
         Self {
             current_clip: clip.to_cols_array_2d(),
             previous_clip: previous_clip.to_cols_array_2d(),
@@ -153,14 +184,16 @@ impl MotionUniform {
                 .map_or(inputs.origin, |previous| previous.material_origin)
                 .extend(0.0)
                 .to_array(),
-            previous_wind: [
-                wind.direction.x,
-                wind.direction.y,
-                wind.speed,
-                wind.gust_strength,
-            ],
-            previous_wind_motion: [wind.gust_frequency, wind.noise_scale, time, wind.turbulence],
-            previous_wind_uv: previous.map_or([0.0; 4], |sample| sample.material_wind_phase),
+            previous_globals: previous.map_or_else(
+                || {
+                    nara_render_data::GlobalShaderParams::new(
+                        inputs.wind.0,
+                        (temporal.time_seconds - temporal.delta_seconds).max(0.0),
+                        temporal.world_position_f64(inputs.origin).to_array(),
+                    )
+                },
+                |sample| sample.globals,
+            ),
             previous_clip_to_view_depth: previous_clip_to_view_depth.to_array(),
             jitter: inputs.jitter.current_ndc.extend(0.0).extend(0.0).to_array(),
             first_instance_and_reset: [
@@ -255,14 +288,13 @@ impl MotionFrame {
     ) -> Result<MotionUpload, WgpuRenderError> {
         let mut next = self.history.take_recycled(view.id).unwrap_or_default();
         next.poses.clear();
-        next.joints.clear();
+        next.skin.clear();
         next.morph_weights.clear();
-        next.wind = inputs.wind;
         next.material_origin = inputs.origin;
-        next.material_wind_phase = crate::wind::vertex_wind_phase(
-            inputs.temporal.world_position_f64(inputs.origin).to_array(),
+        next.globals = nara_render_data::GlobalShaderParams::new(
             inputs.wind.0,
             inputs.wind.1,
+            inputs.temporal.world_position_f64(inputs.origin).to_array(),
         );
         let previous = self.history.previous(context.frame, view, inputs.temporal);
         self.previous_poses.clear();
@@ -281,14 +313,7 @@ impl MotionFrame {
                 let key = (draw.entity, draw.mesh.clone(), draw.instance_ordinal());
                 let multi_history = draw.multi.map(|multi| multi.history);
                 let mut data = table.data[index as usize];
-                let first = data.skin_offset as usize;
-                let joints = &table.joints[first..first + data.skin_count as usize];
-                data.skin_offset =
-                    u32::try_from(next.joints.len()).map_err(|_| HISTORY_CAPACITY)?;
-                next.joints
-                    .try_reserve(joints.len())
-                    .map_err(|_| HISTORY_CAPACITY)?;
-                next.joints.extend_from_slice(joints);
+                next.skin.capture(&table.joints, &mut data)?;
                 let material = pipelines.motion_material(draw.entity);
                 if !inputs.temporal.reset_geometry {
                     // Replay uses the submitted pose and camera origin in their original basis.
@@ -347,7 +372,7 @@ impl MotionFrame {
                     append_storage(
                         &mut self.bytes,
                         nonempty(
-                            previous.map_or(&[], |frame| frame.joints.as_slice()),
+                            previous.map_or(&[], |frame| frame.skin.matrices.as_slice()),
                             &Matrix::zeroed(),
                         ),
                         &limits,

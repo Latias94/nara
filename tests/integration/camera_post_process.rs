@@ -62,7 +62,7 @@ fn desktop_default_plugins_render_camera_components_without_pass_setup() {
             TaaSettings::default(),
         ));
         world.spawn((
-            Mesh3d(nara::render3d::geometry::cuboid(Vec3::ONE).unwrap()),
+            Mesh3d::from_mesh(nara::render3d::geometry::cuboid(Vec3::ONE).unwrap()),
             Transform3d::from_xyz(0.0, 0.0, -3.0),
             StandardMaterial::unlit(Color::WHITE),
         ));

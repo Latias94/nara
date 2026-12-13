@@ -190,7 +190,9 @@ fn water_body_reflectance_follows_day_night_cycle() {
     world.spawn((DayNightSunLight, DirectionalLight::default()));
     world.spawn((DayNightMoonLight, DirectionalLight::default()));
     world.spawn(AmbientLight::default());
-    let pose = Transform3d::looking_at(Vec3::new(0.0, 6.0, 8.0), Vec3::ZERO, Vec3::Y).unwrap();
+    let pose = Transform3d::from_translation(Vec3::new(0.0, 6.0, 8.0))
+        .try_looking_at(Vec3::ZERO, Vec3::Y)
+        .unwrap();
     let camera = world
         .spawn((
             Camera3d::default(),
@@ -233,10 +235,10 @@ fn unlit_box(world: &mut World, center: Vec3, size: Vec3, color: Color) -> Entit
     let pose = Transform3d::from_translation(center);
     world
         .spawn((
-            Mesh3d(geometry::cuboid(size).unwrap()),
+            Mesh3d::from_mesh(geometry::cuboid(size).unwrap()),
             pose,
             GlobalTransform3d::from_transform(pose),
-            StandardMaterial(std::sync::Arc::new(
+            StandardMaterial::from_asset(std::sync::Arc::new(
                 Material3dAsset::new(Material3dDescriptor {
                     shading_model: ShadingModel3d::Unlit,
                     base_color: color,
@@ -271,15 +273,17 @@ fn flat_water() -> Water3d {
 }
 
 fn overhead_camera() -> Transform3d {
-    Transform3d::looking_at(Vec3::Y * 8.0, Vec3::ZERO, Vec3::NEG_Z).unwrap()
+    Transform3d::from_translation(Vec3::Y * 8.0)
+        .try_looking_at(Vec3::ZERO, Vec3::NEG_Z)
+        .unwrap()
 }
 
 fn homogeneous_fog() -> VolumetricFog3d {
     VolumetricFog3d {
         base_density: 0.3,
         height_falloff: 0.0,
-        albedo: Vec3::ONE,
-        ambient_inscatter: Vec3::ZERO,
+        albedo: nara_core::LinearRgb::WHITE,
+        ambient_inscatter: nara_core::LinearRgb::BLACK,
         anisotropy: 0.0,
         max_distance: 16.0,
         temporal_blend: 0.0,
@@ -319,7 +323,9 @@ fn directional_cookie_projection_matches_mesh_water_froxel_terrain_and_grass() {
         .id();
     let field =
         std::sync::Arc::new(Heightfield3dAsset::flat(17, 17, Vec2::splat(10.0), 0.0).unwrap());
-    let pose = Transform3d::looking_at(Vec3::new(0.0, 6.0, 5.0), Vec3::ZERO, Vec3::Y).unwrap();
+    let pose = Transform3d::from_translation(Vec3::new(0.0, 6.0, 5.0))
+        .try_looking_at(Vec3::ZERO, Vec3::Y)
+        .unwrap();
     let projection = Projection3d::Orthographic {
         viewport_height: 6.0,
         near: 0.1,
@@ -330,7 +336,7 @@ fn directional_cookie_projection_matches_mesh_water_froxel_terrain_and_grass() {
         // Render each receiver alone so the feature-only views must admit the cookie themselves.
         let receiver = match surface {
             "mesh" => world.spawn((
-                Mesh3d(geometry::cuboid(Vec3::new(10.0, 0.1, 10.0)).unwrap()),
+                Mesh3d::from_mesh(geometry::cuboid(Vec3::new(10.0, 0.1, 10.0)).unwrap()),
                 GlobalTransform3d::IDENTITY,
                 StandardMaterial::default(),
             )),
@@ -414,7 +420,7 @@ fn black_spot_cookie_blocks_light_on_mesh_water_and_froxel() {
     for surface in ["mesh", "water", "froxel"] {
         let receiver = match surface {
             "mesh" => world.spawn((
-                Mesh3d(geometry::cuboid(Vec3::new(10.0, 0.1, 10.0)).unwrap()),
+                Mesh3d::from_mesh(geometry::cuboid(Vec3::new(10.0, 0.1, 10.0)).unwrap()),
                 GlobalTransform3d::IDENTITY,
                 StandardMaterial::default(),
             )),
@@ -445,7 +451,9 @@ fn distant_water_keeps_its_cluster_light_after_64_nearby_lights() {
     let mut world = World::new();
     let camera = world.spawn(Camera3d::default()).id();
     let target = Vec3::new(0.0, 0.0, -45.0);
-    let pose = Transform3d::looking_at(Vec3::new(0.0, 20.0, 30.0), target, Vec3::Y).unwrap();
+    let pose = Transform3d::from_translation(Vec3::new(0.0, 20.0, 30.0))
+        .try_looking_at(target, Vec3::Y)
+        .unwrap();
     world.spawn((
         flat_water(),
         GlobalTransform3d::from_transform(Transform3d::from_translation(target)),
@@ -498,9 +506,12 @@ fn a_wall_shadows_the_water_specular_highlight_of_a_spotlight() {
         ..Default::default()
     });
     let camera = world.spawn(Camera3d::default()).id();
-    let pose = Transform3d::looking_at(Vec3::new(0.0, 4.0, 7.0), Vec3::ZERO, Vec3::Y).unwrap();
-    let spotlight =
-        Transform3d::looking_at(Vec3::new(0.0, 4.0, -7.0), Vec3::ZERO, Vec3::Y).unwrap();
+    let pose = Transform3d::from_translation(Vec3::new(0.0, 4.0, 7.0))
+        .try_looking_at(Vec3::ZERO, Vec3::Y)
+        .unwrap();
+    let spotlight = Transform3d::from_translation(Vec3::new(0.0, 4.0, -7.0))
+        .try_looking_at(Vec3::ZERO, Vec3::Y)
+        .unwrap();
     world.spawn((
         Water3d {
             shallow_color: Color::BLACK,
@@ -561,7 +572,7 @@ fn hdr_environment_colors_water_diffuse_and_reflection_independently() {
     let projection = Projection3d::default();
     let mut render = Offscreen::new(80, 80).without_post_processing();
     let maps = [[1.6, 0.0, 0.0], [0.0, 0.0, 1.6]]
-        .map(|rgb| EnvironmentMap::equirectangular(2, 1, vec![rgb; 2]).unwrap());
+        .map(|rgb| EnvironmentMap::try_equirectangular(2, 1, vec![rgb; 2]).unwrap());
     for (component, f0, tint) in [
         ("diffuse", 0.0, Color::WHITE),
         ("reflection", 0.4, Color::BLACK),
@@ -701,9 +712,9 @@ fn local_light_highlights_and_ssr_use_opaque_geometry_without_steady_allocations
         intensity: 0.10,
     });
     let camera = world.spawn(Camera3d::default()).id();
-    let pose =
-        Transform3d::looking_at(Vec3::new(0.0, 4.0, 8.0), Vec3::new(0.0, 0.5, -2.0), Vec3::Y)
-            .unwrap();
+    let pose = Transform3d::from_translation(Vec3::new(0.0, 4.0, 8.0))
+        .try_looking_at(Vec3::new(0.0, 0.5, -2.0), Vec3::Y)
+        .unwrap();
     let projection = Projection3d::Perspective {
         fov_y: 0.92,
         near: 0.1,
@@ -781,9 +792,9 @@ fn local_light_highlights_and_ssr_use_opaque_geometry_without_steady_allocations
     }
     let (baseline, _) = render.render(&world, camera, pose, projection);
 
-    let spot_pose =
-        Transform3d::looking_at(Vec3::new(3.5, 3.0, -3.5), Vec3::new(2.0, 0.0, 1.4), Vec3::Y)
-            .unwrap();
+    let spot_pose = Transform3d::from_translation(Vec3::new(3.5, 3.0, -3.5))
+        .try_looking_at(Vec3::new(2.0, 0.0, 1.4), Vec3::Y)
+        .unwrap();
     let spot = world
         .spawn((
             SpotLight {
@@ -865,12 +876,9 @@ fn wake_water(render_layers: RenderLayers) -> Water3d {
 }
 
 fn wake_camera(rotation: Quat) -> Transform3d {
-    Transform3d::looking_at(
-        rotation * Vec3::new(0.0, 8.0, 15.0),
-        rotation * Vec3::new(0.0, 0.0, -3.0),
-        rotation * Vec3::Y,
-    )
-    .unwrap()
+    Transform3d::from_translation(rotation * Vec3::new(0.0, 8.0, 15.0))
+        .try_looking_at(rotation * Vec3::new(0.0, 0.0, -3.0), rotation * Vec3::Y)
+        .unwrap()
 }
 
 const WAKE_PROJECTION: Projection3d = Projection3d::Perspective {
@@ -900,9 +908,9 @@ fn water_optics_and_wakes_preserve_detail_at_large_coordinates() {
         let mut world = World::new();
         wake_lighting(&mut world);
         let camera = world.spawn(Camera3d::default()).id();
-        let mut pose =
-            Transform3d::looking_at(Vec3::new(0.0, 4.0, 8.0), Vec3::new(0.0, 0.5, -2.0), Vec3::Y)
-                .unwrap();
+        let mut pose = Transform3d::from_translation(Vec3::new(0.0, 4.0, 8.0))
+            .try_looking_at(Vec3::new(0.0, 0.5, -2.0), Vec3::Y)
+            .unwrap();
         pose.translation += offset;
         let at = |translation| {
             GlobalTransform3d::from_transform(Transform3d::from_translation(offset + translation))
@@ -1294,12 +1302,9 @@ fn textured_cliff_reflects_in_physically_lit_water() {
             GlobalTransform3d::IDENTITY,
         ))
         .id();
-    let pose = Transform3d::looking_at(
-        Vec3::new(4.0, 4.8, 14.0),
-        Vec3::new(0.0, 1.7, -9.0),
-        Vec3::Y,
-    )
-    .unwrap();
+    let pose = Transform3d::from_translation(Vec3::new(4.0, 4.8, 14.0))
+        .try_looking_at(Vec3::new(0.0, 1.7, -9.0), Vec3::Y)
+        .unwrap();
     let projection = Projection3d::Perspective {
         fov_y: 0.77,
         near: 0.1,

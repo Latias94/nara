@@ -2,7 +2,7 @@ use std::str;
 
 use super::{
     CompiledMaterial3d, MATERIAL_3D_HOOK_ABI_VERSION, Material3dBinding, Material3dBindingKind,
-    Material3dHooks, Material3dOptions, Material3dShaderError, MaterialLayoutTier,
+    Material3dHooks, Material3dOptions, MaterialLayoutTier, ShaderCompileError,
     bindings::MAX_CUSTOM_BINDINGS, compile_material_3d,
 };
 use nara_render_core::material::{
@@ -193,7 +193,7 @@ pub enum Material3dShaderAssetError {
     #[error("invalid NM3S parameter layout: {0}")]
     Parameters(#[from] MaterialDeclarationError),
     #[error(transparent)]
-    Shader(#[from] Material3dShaderError),
+    Shader(#[from] ShaderCompileError),
     #[error("load material shaders from a cooked archive or a project import mount")]
     SourceUnsupported,
 }

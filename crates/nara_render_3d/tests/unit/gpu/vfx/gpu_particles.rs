@@ -195,15 +195,15 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
             .unwrap(),
         );
         world.spawn((
-            Mesh3d(wall),
-            StandardMaterial(wall_material),
+            Mesh3d::from_mesh(wall),
+            StandardMaterial::from_asset(wall_material),
             Transform3d::from_translation(base),
             RenderLayers::layer(1),
         ));
         let settings = GpuParticleEmitter3d {
             max_particles: 16_384,
             spawn_rate: 0.0,
-            burst_queue: 1,
+            initial_burst: 1,
             lifetime_range: nara_core::Vec2::splat(3.0),
             initial_velocity: -Vec3::Z * 3.0,
             velocity_spread: Vec3::ZERO,
@@ -213,7 +213,7 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
             end_size: 0.45,
             start_color: Color::rgb(1.0, 0.0, 0.0),
             end_color: Color::rgb(1.0, 0.0, 0.0),
-            depth_collision: true,
+            collision_camera: Some(camera),
             restitution: 1.0,
             soft_depth: 0.0,
             ..Default::default()
@@ -227,7 +227,7 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
         let through = world
             .spawn((
                 GpuParticleEmitter3d {
-                    depth_collision: false,
+                    collision_camera: None,
                     start_color: Color::rgb(0.0, 1.0, 0.0),
                     end_color: Color::rgb(0.0, 1.0, 0.0),
                     ..settings
@@ -391,8 +391,8 @@ fn small_cpu_and_gpu_particles_move_and_fade_against_opaque_depth_across_rebases
     })
     .unwrap();
     world.spawn((
-        Mesh3d(Arc::new(wall)),
-        StandardMaterial(Arc::new(wall_material)),
+        Mesh3d::from_mesh(Arc::new(wall)),
+        StandardMaterial::from_asset(Arc::new(wall_material)),
         Transform3d::from_translation(base),
     ));
     let red = Color::rgb(1.0, 0.0, 0.0);
@@ -417,7 +417,7 @@ fn small_cpu_and_gpu_particles_move_and_fade_against_opaque_depth_across_rebases
         GpuParticleEmitter3d {
             max_particles: 8,
             spawn_rate: 0.0,
-            burst_queue: 1,
+            initial_burst: 1,
             lifetime_range: Vec2::splat(3.0),
             initial_velocity: velocity,
             velocity_spread: Vec3::ZERO,

@@ -1,5 +1,3 @@
-use std::marker::PhantomData;
-
 use nara_asset::{
     AssetProductRef, AssetSlotRevision, Assets, Handle, image::ImageAsset, model::MeshAsset,
 };
@@ -11,7 +9,7 @@ use nara_scene::components::{
     Billboard3dSource, Decal3dSource, ParticleEmitter3dSource, Trail3dSource,
 };
 
-use super::{FromScene, resident_handle, share};
+use super::{resident_handle, share};
 use crate::vfx::{
     Billboard3d, BillboardAlignment3d, Decal3d, DecalCoverage3d, LifetimeCurve, ParticleEmitter3d,
     ParticleSettings3d, ParticleShape3d, Trail3d, TrailSettings3d,
@@ -131,6 +129,7 @@ fn request_texture(world: &mut World, texture: Option<AssetProductRef>) -> Optio
 struct Applied<S: Component, R: Send + Sync + 'static> {
     source: S,
     revision: R,
+    owns_component: bool,
 }
 
 fn sync_effect<S, T, R>(
@@ -151,11 +150,12 @@ fn sync_effect<S, T, R>(
         .collect();
     for (entity, source) in sources {
         let Some(source) = source else {
-            if let Ok(mut entity) = world.get_entity_mut(entity) {
-                entity.remove::<Applied<S, R>>();
-                if entity.contains::<FromScene<T>>() {
-                    entity.remove::<(T, FromScene<T>)>();
-                }
+            if let Ok(mut entity) = world.get_entity_mut(entity)
+                && entity
+                    .take::<Applied<S, R>>()
+                    .is_some_and(|applied| applied.owns_component)
+            {
+                entity.remove::<T>();
             }
             continue;
         };
@@ -172,12 +172,20 @@ fn sync_effect<S, T, R>(
         if let Some(effect) = convert(world, source, &revision)
             && let Ok(mut entity) = world.get_entity_mut(entity)
         {
+            let owns_component = !entity.contains::<T>()
+                || entity
+                    .get::<Applied<S, R>>()
+                    .is_some_and(|applied| applied.owns_component);
             if let Some(mut live) = entity.get_mut::<T>() {
                 update(&mut live, effect);
             } else {
-                entity.insert((effect, FromScene::<T>(PhantomData)));
+                entity.insert(effect);
             }
-            entity.insert(Applied { source, revision });
+            entity.insert(Applied {
+                source,
+                revision,
+                owns_component,
+            });
         }
     }
 }

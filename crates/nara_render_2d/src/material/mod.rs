@@ -29,11 +29,11 @@ pub use library::{
 pub use nara_asset::image::{AddressMode, FilterMode, SamplerDescriptor};
 #[cfg(feature = "material")]
 pub use nara_render_core::material::{
-    MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout,
-    MaterialParameterValue, MaterialParameterValues, MaterialParameters, MaterialUniformField,
-    Vec2, Vec3, Vec4,
+    MaterialBindingError, MaterialBindings, MaterialDeclarationError, MaterialParameterKind,
+    MaterialParameterLayout, MaterialParameterValue, MaterialParameterValues, MaterialParameters,
+    MaterialUniformField, Vec2, Vec3, Vec4,
 };
-pub use nara_render_data::AlphaMode2d;
+pub use nara_render_data::{AlphaMode, BlendMode};
 #[cfg(any(feature = "sprite-render", feature = "sprite-source-hydration"))]
 pub(crate) use runtime_loader::register_sprite_material_loader;
 #[cfg(feature = "runtime")]
@@ -43,7 +43,7 @@ pub use runtime_loader::{
 #[cfg(feature = "material")]
 pub use shader::{
     __STOCK_QUAD_SHADER_SOURCE, __STOCK_VIEW_UNIFORM_BYTES, MaterialShaderArtifact,
-    MaterialShaderError,
+    ShaderCompileError,
 };
 #[cfg(all(
     feature = "material-authoring",
@@ -70,14 +70,14 @@ pub mod __macro_support {
 }
 
 pub mod prelude {
-    pub use crate::material::{AddressMode, AlphaMode2d, FilterMode, SamplerDescriptor};
+    pub use crate::material::{AddressMode, AlphaMode, BlendMode, FilterMode, SamplerDescriptor};
     #[cfg(feature = "material")]
     pub use crate::material::{
         Material2dBinding, Material2dDeclaration, Material2dGeneration, Material2dLibrary,
-        MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout,
-        MaterialParameterValue, MaterialParameterValues, MaterialParameters,
-        MaterialShaderArtifact, MaterialShaderError, MaterialTextureDeclaration,
-        MaterialUniformField, MaterialUpdateError, PreparedMaterial2dUpdate,
+        MaterialBindingError, MaterialBindings, MaterialDeclarationError, MaterialParameterKind,
+        MaterialParameterLayout, MaterialParameterValue, MaterialParameterValues,
+        MaterialParameters, MaterialShaderArtifact, MaterialTextureDeclaration,
+        MaterialUniformField, MaterialUpdateError, PreparedMaterial2dUpdate, ShaderCompileError,
     };
 }
 

@@ -159,9 +159,9 @@ fn product(source: u128, auxiliary: u128) -> AssetProductRef {
     }
 }
 
-fn texture(image: AssetProductRef) -> MaterialTexture {
-    MaterialTexture {
-        image,
+fn texture(image: AssetProductRef) -> TextureBinding3d {
+    TextureBinding3d {
+        texture: image.into(),
         uv_set: TextureUvSet::Uv1,
         uv_transform: UvTransform2d::IDENTITY,
         sampler: SamplerDescriptor {
@@ -178,10 +178,10 @@ fn material() -> Material3dAsset {
         base_color: Color::rgba(0.2, 0.4, 0.6, 1.0),
         metallic: 0.2,
         roughness: 0.8,
-        emissive: Vec3::new(2.0, 0.25, 0.0),
+        emissive: nara_core::LinearRgb::new(2.0, 0.25, 0.0),
         normal_scale: 0.75,
         occlusion_strength: 0.5,
-        alpha_mode: MaterialAlphaMode::Mask { cutoff: 0.25 },
+        alpha_mode: AlphaMode::Mask { cutoff: 0.25 },
         double_sided: true,
         base_color_texture: Some(texture(product(30, 0))),
         metallic_roughness_texture: Some(texture(product(10, 4))),
@@ -320,7 +320,7 @@ fn spot_light() -> ModelLight {
     ModelLight {
         name: None,
         local_axes: local_axes(),
-        color: Vec3::new(0.125, 0.5, 2.0),
+        color: nara_core::LinearRgb::new(0.125, 0.5, 2.0),
         intensity: 180.0,
         kind: ModelLightKind::Spot {
             range: Some(40.0),
@@ -603,7 +603,7 @@ fn material_validates_procedural_inputs_and_reports_texture_products() {
     );
     assert!(matches!(
         Material3dAsset::new(Material3dDescriptor {
-            alpha_mode: MaterialAlphaMode::Mask { cutoff: -0.05 },
+            alpha_mode: AlphaMode::Mask { cutoff: -0.05 },
             ..Material3dDescriptor::default()
         }),
         Err(Material3dAssetError::InvalidFactor("alpha cutoff"))

@@ -31,6 +31,35 @@ const BLACK: [u8; 4] = [0, 0, 0, 255];
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn native_alpha_mask_discards_fragments_and_writes_opaque_coverage() {
+    let mut harness = NativeSceneTest::new();
+    let view = view(
+        harness.logical_target(),
+        0,
+        0,
+        ViewLoadOp::Clear(Color::BLUE),
+    );
+    let mut sprite = batch(&view, 0, Color::WHITE, None);
+    sprite.material.alpha_mode = AlphaMode::Mask { cutoff: 0.5 };
+    sprite.instances = vec![
+        SpriteInstance::axis_aligned(
+            Vec2::new(-0.5, 0.0),
+            Vec2::new(0.5, 1.0),
+            Color::rgba(1.0, 0.0, 0.0, 0.25),
+        ),
+        SpriteInstance::axis_aligned(
+            Vec2::new(0.5, 0.0),
+            Vec2::new(0.5, 1.0),
+            Color::rgba(0.0, 1.0, 0.0, 0.75),
+        ),
+    ];
+    let frame = harness.input(&[view], vec![sprite]);
+    let (pixels, _) = harness.draw(&frame);
+    assert_eq!(pixels[0], [BLUE, BLUE, GREEN, GREEN]);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn native_immediate_tile_can_be_followed_by_an_ordinary_sprite() {
     let mut harness = NativeSceneTest::with_optional_immediates(TILE_VIEW_BYTES);
     let first = view(
@@ -128,7 +157,7 @@ fn native_sprite_tile_pass_draws_ordered_views_and_reuses_static_gpu_resources()
         ImageColorSpace::Srgb,
         [0, 0, 128, 0],
     ));
-    texture_draw.material.alpha_mode = AlphaMode2d::Opaque;
+    texture_draw.material.alpha_mode = AlphaMode::Opaque;
 
     let start = harness.input(
         &[first, second],
@@ -227,7 +256,7 @@ fn native_dirty_tiles_and_custom_materials_follow_frozen_geometry_and_resource_g
             Material2dDeclaration::from_parameters::<Tint>(
                 id,
                 1,
-                AlphaMode2d::Blend,
+                AlphaMode::Blend(nara_asset::BlendMode::Straight),
                 vec![MaterialTextureDeclaration::new("palette", "palette_image", 1).unwrap()],
             )
             .unwrap(),
@@ -242,7 +271,10 @@ fn native_dirty_tiles_and_custom_materials_follow_frozen_geometry_and_resource_g
     let prepared = |generation: &Material2dGeneration, snapshot| {
         Arc::new(PreparedMaterial2d {
             binding: generation
-                .bind(&rgba, BTreeMap::from([("palette".into(), image)]))
+                .bind(
+                    &rgba,
+                    BTreeMap::from([("palette".into(), nara_asset::TextureRef::handle(image))]),
+                )
                 .unwrap(),
             textures: vec![(1, snapshot)],
         })
@@ -329,7 +361,7 @@ fn publish_pixel(
     handle: Handle<ImageAsset>,
     color_space: ImageColorSpace,
     color: [u8; 4],
-) -> PreparedImageSnapshot {
+) -> crate::sprite_render::PreparedTexture2d {
     let image = ImageAsset::new(
         ImageExtent::new(1, 1),
         ImageFormat::Rgba8,
@@ -340,7 +372,9 @@ fn publish_pixel(
     images
         .commit_loaded(handle, image, states, &mut AssetEvents::default())
         .unwrap();
-    PreparedImageSnapshot::capture(handle, images, states).unwrap()
+    crate::sprite_render::PreparedTexture2d::Image(
+        PreparedImageSnapshot::capture(handle, images, states).unwrap(),
+    )
 }
 
 struct NativeSceneTest {

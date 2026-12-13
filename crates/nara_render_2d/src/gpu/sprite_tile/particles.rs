@@ -10,7 +10,7 @@ use bytemuck::{Pod, Zeroable};
 use nara_app::{App, CoreStage, PluginError, VirtualTime};
 use nara_core::{Affine2, Color, Vec2};
 use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, NonSendMut, Query, Res, World, bevy_ecs::world::WorldId,
+    Entity, IntoScheduleConfigs, Local, NonSendMut, Query, Res, World, bevy_ecs::world::WorldId,
 };
 use nara_render_core::{
     RenderFramePacket, RenderPresentationStamp, RenderTarget, ViewMapping2d,
@@ -18,7 +18,8 @@ use nara_render_core::{
     image::PreparedImageSnapshot,
     runtime_integration::RenderExtractSet,
 };
-use nara_render_data::{GpuParticleEmitter2d, RenderLayers};
+pub use nara_render_data::GpuParticlePlayback;
+use nara_render_data::{GpuParticleEmitter2d, GpuParticlePlaybackMode, RenderLayers};
 use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
 
 use crate::{
@@ -36,19 +37,8 @@ mod playback;
 
 use playback::{Playback, RecordedSteps};
 
-/// Live playback state installed with `SpriteRenderPlugin` on each GPU emitter.
-#[derive(Default, Component)]
-pub struct GpuParticleEmitterState2d(Arc<()>);
-
-impl GpuParticleEmitterState2d {
-    /// Discards the active particles and restarts the seeded stream on the next running step.
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
-}
-
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
-    crate::register_resetting_state::<GpuParticleEmitter2d, GpuParticleEmitterState2d>(
+    crate::register_resetting_state::<GpuParticleEmitter2d, GpuParticlePlayback>(
         app,
         SPRITE_RENDER_PLUGIN_ID,
     )?;
@@ -117,8 +107,8 @@ struct EmitterSlot<T> {
 }
 
 impl<T> EmitterSlot<T> {
-    fn matches(&self, value: &GpuParticleEmitter2d, state: &GpuParticleEmitterState2d) -> bool {
-        self.reset.as_ptr() == Arc::as_ptr(&state.0)
+    fn matches(&self, value: &GpuParticleEmitter2d, state: &GpuParticlePlayback) -> bool {
+        self.reset.as_ptr() == Arc::as_ptr(state.generation())
             && self.capacity == value.capacity()
             && self.local_space == value.local_space
     }
@@ -127,14 +117,14 @@ impl<T> EmitterSlot<T> {
         slots: &'slots mut EmitterSlots<T>,
         entity: Entity,
         settings: &GpuParticleEmitter2d,
-        state: &GpuParticleEmitterState2d,
+        state: &GpuParticlePlayback,
         create: impl FnOnce() -> T,
     ) -> &'slots mut T {
         let slot = match slots.entry(entity) {
             Entry::Occupied(entry) if entry.get().matches(settings, state) => entry.into_mut(),
             entry => entry
                 .insert_entry(Self {
-                    reset: Arc::downgrade(&state.0),
+                    reset: Arc::downgrade(state.generation()),
                     capacity: settings.capacity(),
                     local_space: settings.local_space,
                     value: create(),
@@ -155,6 +145,7 @@ struct Resident {
 pub(super) struct ExtractedEmitter {
     pub(super) entity: Entity,
     pub(super) settings: GpuParticleEmitter2d,
+    playing: bool,
     pub(super) affine: Affine2,
     pub(super) z: f32,
     pub(super) layers: RenderLayers,
@@ -170,7 +161,7 @@ type Emitters<'w, 's> = Query<
     (
         Entity,
         &'static GpuParticleEmitter2d,
-        &'static GpuParticleEmitterState2d,
+        &'static mut GpuParticlePlayback,
         &'static GlobalTransform2d,
         Option<&'static RenderLayers>,
         Option<&'static InheritedVisibility>,
@@ -180,8 +171,9 @@ type Emitters<'w, 's> = Query<
 fn prepare_emitters(
     mut extraction: NonSendMut<ParticleExtraction>,
     time: Res<VirtualTime>,
-    emitters: Emitters,
+    mut emitters: Emitters,
     assets: SubtreeAssets,
+    mut bursts: Local<HashMap<Entity, u32>>,
 ) {
     let ParticleExtraction {
         devices,
@@ -194,24 +186,40 @@ fn prepare_emitters(
     } else {
         None
     };
+    bursts.clear();
+    if step.is_some() {
+        for (entity, settings, mut state, global, ..) in &mut emitters {
+            if state.is_playing() && settings.capacity() != 0 && global.affine().is_finite() {
+                let count = state.take_burst();
+                if count != 0 {
+                    bursts.insert(entity, count);
+                }
+            }
+        }
+    }
     let devices = devices.get_mut();
     devices.retain(|owner| owner.strong_count() != 0);
     startup.retain(|_, slot| slot.reset.strong_count() != 0);
     if devices.is_empty() {
-        for (entity, settings, state, global, ..) in &emitters {
+        for (entity, settings, state, global, ..) in emitters.iter() {
             let affine = global.affine();
-            if settings.capacity() == 0 {
+            if settings.capacity() == 0 || state.mode() == GpuParticlePlaybackMode::Stopped {
                 startup.remove(&entity);
-            } else if let Some(time) = step.filter(|_| settings.playing && affine.is_finite()) {
+            } else if let Some(time) = step.filter(|_| state.is_playing() && affine.is_finite()) {
                 EmitterSlot::get_or_insert(startup, entity, settings, state, Playback::default)
-                    .enqueue(time, *settings, affine);
+                    .enqueue(
+                        time,
+                        *settings,
+                        affine,
+                        bursts.get(&entity).copied().unwrap_or(0),
+                    );
             }
         }
     } else {
         for owner in devices.iter().filter_map(OwnerRef::upgrade) {
             owner
                 .borrow_mut()
-                .prepare(&emitters, &assets, startup, step);
+                .prepare(&emitters, &assets, startup, step, &bursts);
         }
         startup.clear();
     }
@@ -224,6 +232,7 @@ impl DeviceParticles {
         assets: &SubtreeAssets<'_>,
         startup: &EmitterSlots<Playback>,
         step: Option<VirtualTime>,
+        bursts: &HashMap<Entity, u32>,
     ) {
         self.emitters.clear();
         self.error = None;
@@ -265,9 +274,9 @@ impl DeviceParticles {
             }
             None => None,
         };
-        for (entity, settings, state, global, layers, visibility) in emitters {
+        for (entity, settings, state, global, layers, visibility) in emitters.iter() {
             let capacity = settings.capacity();
-            if capacity == 0 {
+            if capacity == 0 || state.mode() == GpuParticlePlaybackMode::Stopped {
                 self.residents.remove(&entity);
                 continue;
             }
@@ -282,8 +291,13 @@ impl DeviceParticles {
             if !affine.is_finite() {
                 continue;
             }
-            if let Some(time) = step.filter(|_| settings.playing) {
-                slot.playback.borrow_mut().enqueue(time, *settings, affine);
+            if let Some(time) = step.filter(|_| state.is_playing()) {
+                slot.playback.borrow_mut().enqueue(
+                    time,
+                    *settings,
+                    affine,
+                    bursts.get(&entity).copied().unwrap_or(0),
+                );
             }
             let Some(shaders) = &shaders else { continue };
             let ready = slot
@@ -317,6 +331,7 @@ impl DeviceParticles {
             self.emitters.push(ExtractedEmitter {
                 entity,
                 settings: *settings,
+                playing: state.is_playing(),
                 affine,
                 z,
                 layers: layers.copied().unwrap_or_else(|| settings.layers.into()),
@@ -372,7 +387,7 @@ impl SimulationFrame {
             return Ok(());
         }
         let gpu = ctx.gpu_context();
-        for emitter in emitters.iter().filter(|emitter| emitter.settings.playing) {
+        for emitter in emitters.iter().filter(|emitter| emitter.playing) {
             let resident = &emitter.gpu;
             self.uniforms.clear();
             let recorded = emitter

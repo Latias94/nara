@@ -1,6 +1,7 @@
 use nara_render_2d::material::{
-    AlphaMode2d, Material2dDeclaration, MaterialDeclarationError, MaterialParameterKind,
-    MaterialParameterLayout, MaterialParameters, MaterialTextureDeclaration, MaterialUniformField,
+    AlphaMode, Material2dDeclaration, MaterialBindings, MaterialDeclarationError,
+    MaterialParameterKind, MaterialParameterLayout, MaterialParameters, MaterialTextureDeclaration,
+    MaterialUniformField,
 };
 
 #[derive(MaterialParameters)]
@@ -8,6 +9,39 @@ use nara_render_2d::material::{
 struct Palette {
     #[material(id = "palette.tint")]
     tint: glam::Vec4,
+}
+
+#[derive(MaterialBindings)]
+#[material(crate = nara_render_2d::material)]
+struct PaletteBindings {
+    #[material(parameters)]
+    palette: Palette,
+    #[material(id = "palette.lut")]
+    lookup: nara_asset::TextureRef,
+    noise: nara_asset::TextureRef,
+}
+
+#[test]
+fn derived_texture_fields_assign_slots_in_declaration_order() {
+    let declaration = Material2dDeclaration::try_from_bindings::<PaletteBindings>(
+        "example.derived-palette",
+        1,
+        AlphaMode::Mask { cutoff: 0.5 },
+    )
+    .unwrap();
+    let fields: Vec<_> = declaration
+        .textures()
+        .iter()
+        .map(|texture| (texture.id(), texture.name(), texture.binding()))
+        .collect();
+    assert_eq!(
+        fields,
+        [("palette.lut", "lookup", 1), ("noise", "noise", 2)]
+    );
+    assert_eq!(
+        declaration.parameters(),
+        &Palette::parameter_layout().unwrap()
+    );
 }
 
 fn field(id: &str, name: &str, kind: MaterialParameterKind, offset: u32) -> MaterialUniformField {
@@ -22,7 +56,7 @@ fn palette(textures: Vec<MaterialTextureDeclaration>) -> Material2dDeclaration {
     Material2dDeclaration::from_parameters::<Palette>(
         "example.palette",
         1,
-        AlphaMode2d::Blend,
+        AlphaMode::Blend(nara_asset::BlendMode::Straight),
         textures,
     )
     .unwrap()
@@ -64,7 +98,7 @@ fn typed_and_dynamic_authors_construct_the_same_family() {
     let dynamic = Material2dDeclaration::new(
         "example.palette",
         1,
-        AlphaMode2d::Blend,
+        AlphaMode::Blend(nara_asset::BlendMode::Straight),
         MaterialParameterLayout::new(
             vec![field(
                 "palette.tint",
@@ -81,7 +115,10 @@ fn typed_and_dynamic_authors_construct_the_same_family() {
     assert_eq!(typed, dynamic);
     assert_eq!(typed.id(), "example.palette");
     assert_eq!(typed.version(), 1);
-    assert_eq!(typed.alpha_mode(), AlphaMode2d::Blend);
+    assert_eq!(
+        typed.alpha_mode(),
+        AlphaMode::Blend(nara_asset::BlendMode::Straight)
+    );
     assert_eq!(typed.textures()[0].id(), "palette.lookup");
     assert_eq!(typed.textures()[0].name(), "lookup_texture");
     assert_eq!(typed.textures()[0].binding(), 1);
@@ -156,9 +193,17 @@ fn value_type_and_stable_ids_affect_semantics_independently_of_abi() {
 fn family_version_alpha_and_texture_identity_have_explicit_digest_roles() {
     let original = palette(vec![texture("palette.lookup", "lookup_texture", 1)]);
     for (id, version, alpha) in [
-        ("other.palette", 1, AlphaMode2d::Blend),
-        ("example.palette", 2, AlphaMode2d::Blend),
-        ("example.palette", 1, AlphaMode2d::Opaque),
+        (
+            "other.palette",
+            1,
+            AlphaMode::Blend(nara_asset::BlendMode::Straight),
+        ),
+        (
+            "example.palette",
+            2,
+            AlphaMode::Blend(nara_asset::BlendMode::Straight),
+        ),
+        ("example.palette", 1, AlphaMode::Opaque),
     ] {
         let changed = Material2dDeclaration::new(
             id,
@@ -195,7 +240,7 @@ fn digests_ignore_input_order_but_binding_tracks_field_placement() {
     let original = Material2dDeclaration::new(
         "example.surface",
         3,
-        AlphaMode2d::Opaque,
+        AlphaMode::Opaque,
         MaterialParameterLayout::new(fields.clone(), 32).unwrap(),
         textures.clone(),
     )
@@ -271,7 +316,7 @@ fn material_rejects_duplicate_texture_ids_names_and_bindings() {
             Material2dDeclaration::from_parameters::<Palette>(
                 "example.palette",
                 1,
-                AlphaMode2d::Blend,
+                AlphaMode::Blend(nara_asset::BlendMode::Straight),
                 textures,
             ),
             Err(expected)
@@ -297,13 +342,18 @@ fn material_accepts_eight_textures_and_rejects_nine_before_binding_use() {
         Material2dDeclaration::from_parameters::<Palette>(
             "example.palette",
             1,
-            AlphaMode2d::Blend,
+            AlphaMode::Blend(nara_asset::BlendMode::Straight),
             excess,
         ),
         Err(MaterialDeclarationError::TooManyTextures { count: 9, max: 8 })
     );
     assert!(matches!(
-        Material2dDeclaration::from_parameters::<Palette>(" \t", 1, AlphaMode2d::Blend, Vec::new(),),
+        Material2dDeclaration::from_parameters::<Palette>(
+            " \t",
+            1,
+            AlphaMode::Blend(nara_asset::BlendMode::Straight),
+            Vec::new(),
+        ),
         Err(MaterialDeclarationError::EmptyId { target: "material" })
     ));
 }
@@ -314,7 +364,7 @@ fn zero_version_is_rejected_for_typed_and_dynamic_declarations() {
         Material2dDeclaration::from_parameters::<Palette>(
             "example.palette",
             0,
-            AlphaMode2d::Blend,
+            AlphaMode::Blend(nara_asset::BlendMode::Straight),
             Vec::new(),
         ),
         Err(MaterialDeclarationError::InvalidVersion(0))
@@ -323,7 +373,7 @@ fn zero_version_is_rejected_for_typed_and_dynamic_declarations() {
         Material2dDeclaration::new(
             "example.palette",
             0,
-            AlphaMode2d::Blend,
+            AlphaMode::Blend(nara_asset::BlendMode::Straight),
             Palette::parameter_layout().unwrap(),
             Vec::new(),
         ),

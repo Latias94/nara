@@ -1,3 +1,4 @@
+import package::core::global_shader_params::GlobalShaderParams;
 import package::core::math::{PI, unit};
 import package::world3d::light_cookies::{world_cookie_view, world_directional_radiance};
 import package::world3d::lighting::{
@@ -25,8 +26,7 @@ struct Foliage {
     limits: vec4f, // Minimum up cosine, minimum splat weight, view and LOD distances.
     blade: vec4f, // Width, minimum and maximum height, capacity.
     wind: vec4f,
-    world_wind: vec4f,
-    wind_tile: vec4f,
+    globals: GlobalShaderParams,
     interactors: vec4u,
     phases: vec4f, // Rolling wind and gust phases, then NDC units per viewport pixel.
     colors: array<vec4f, 4>, // Root, tip, dry tip, and subsurface colors in linear RGB.
@@ -78,15 +78,15 @@ fn wind_bend(blade: Blade) -> vec2f {
     if grass.wind.z == 0.0 {
         return vec2f(0.0);
     }
-    if grass.wind_tile.z > 0.0 {
-        if grass.world_wind.z == 0.0 {
+    if grass.globals.wind_tile.z > 0.0 {
+        if grass.globals.wind.z == 0.0 {
             return vec2f(0.0);
         }
-        let uv = grass.wind_tile.xy + blade.position_from_eye.xz * grass.wind_tile.z;
+        let uv = grass.globals.wind_tile.xy + blade.position_from_eye.xz * grass.globals.wind_tile.z;
         let noise = textureSampleLevel(wind_noise, wind_repeat, uv, 0.0) * 2.0 - 1.0;
-        let gust = (0.75 * noise.x + 0.25 * noise.y) * grass.wind_tile.w;
-        let velocity = (grass.world_wind.xy * (1.0 + gust) + noise.zw * grass.world_wind.w)
-            * grass.world_wind.z;
+        let gust = (0.75 * noise.x + 0.25 * noise.y) * grass.globals.wind_tile.w;
+        let velocity = (grass.globals.wind.xy * (1.0 + gust) + noise.zw * grass.globals.wind_motion.w)
+            * grass.globals.wind.z;
         return grass.wind.z * velocity / (2.0 + length(velocity));
     }
     let breeze = grass.wind.xy;

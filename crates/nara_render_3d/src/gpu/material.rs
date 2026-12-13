@@ -10,13 +10,13 @@ mod tests;
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::{
-    Handle,
+    BlendMode, Handle,
     image::{
         AddressMode, FilterMode, ImageAsset, ImageContentHash, ImageFormat, MipmapFilterMode,
         SamplerDescriptor,
     },
     model::{
-        Material3dDescriptor, MaterialAlphaMode, MaterialTexture, ShadingModel3d, TextureUvSet,
+        AlphaMode, Material3dDescriptor, ShadingModel3d, TextureBinding3d, TextureUvSet,
         UvTransform2d,
     },
 };
@@ -26,7 +26,7 @@ use nara_render_core::{
     gpu::{RenderPassContext, WgpuRenderError, bind_group, binding, texture_binding},
 };
 
-use crate::{MaterialLayoutTier, resolve_image_product};
+use crate::MaterialLayoutTier;
 
 use nara_render_core::gpu::dispatch_compute;
 
@@ -122,6 +122,7 @@ impl ScalarSource {
 const MATERIAL_UNLIT: u32 = 1 << 0;
 const BASE_COLOR_PREMULTIPLIED: u32 = 1 << 1;
 const USE_VERTEX_COLORS: u32 = 1 << 2;
+const STRAIGHT_BLEND_OUTPUT: u32 = 1 << 3;
 const MAX_MATERIAL_BINDINGS: usize = 1024;
 
 /// Shared by every draw of the material. Texture slot order matches the WESL bind group.
@@ -146,15 +147,24 @@ pub(super) struct SurfaceData {
 pub(super) enum Alpha {
     Opaque,
     Mask,
-    Blend,
+    Blend(BlendMode),
 }
 
-impl From<MaterialAlphaMode> for Alpha {
-    fn from(mode: MaterialAlphaMode) -> Self {
+impl Alpha {
+    pub(super) const fn blend(self) -> Option<BlendMode> {
+        match self {
+            Self::Blend(mode) => Some(mode),
+            _ => None,
+        }
+    }
+}
+
+impl From<AlphaMode> for Alpha {
+    fn from(mode: AlphaMode) -> Self {
         match mode {
-            MaterialAlphaMode::Opaque => Self::Opaque,
-            MaterialAlphaMode::Mask { .. } => Self::Mask,
-            MaterialAlphaMode::Blend => Self::Blend,
+            AlphaMode::Opaque => Self::Opaque,
+            AlphaMode::Mask { .. } => Self::Mask,
+            AlphaMode::Blend(mode) => Self::Blend(mode),
         }
     }
 }
@@ -162,28 +172,31 @@ impl From<MaterialAlphaMode> for Alpha {
 #[derive(Default)]
 pub(super) struct MaterialImages {
     slots: [SampledSlot; MATERIAL_MAPS],
-    pub(super) render_image: Option<Handle<RenderImage2d>>,
 }
 
 #[derive(Default)]
 struct SampledSlot {
     image: Option<ImageAsset>,
+    target: Option<Handle<RenderImage2d>>,
     sampler: SamplerDescriptor,
     uv1: bool,
     transform: UvTransform2d,
 }
 
 impl MaterialImages {
+    pub(super) fn targets(&self) -> impl Iterator<Item = Handle<RenderImage2d>> + Clone + '_ {
+        self.slots.iter().filter_map(|slot| slot.target)
+    }
+
     pub(super) fn capture(
         world: &World,
         material: &Material3dDescriptor,
-        render_image: Option<Handle<RenderImage2d>>,
         preserve_all_slots: bool,
     ) -> Self {
         let maps = material.texture_slots();
         let active = |index| match index {
             5..=7 => material.clearcoat_factor > 0.0,
-            8 | 9 => material.sheen_color.max_element() > 0.0,
+            8 | 9 => material.sheen_color.to_vec3().max_element() > 0.0,
             10 => uses_stock_transmission(material),
             11 => uses_stock_transmission(material) && material.thickness_factor > 0.0,
             12 => material.subsurface_factor > 0.0 && material.subsurface_radius > 0.0,
@@ -194,31 +207,24 @@ impl MaterialImages {
         let slots = std::array::from_fn(|index| {
             match maps[index]
                 .1
-                .copied()
                 .filter(|_| preserve_all_slots || active(index))
             {
-                Some(MaterialTexture {
-                    image,
+                Some(TextureBinding3d {
+                    texture,
                     sampler,
                     uv_set,
                     uv_transform,
                 }) => SampledSlot {
-                    image: if index == 0 && render_image.is_some() {
-                        None
-                    } else {
-                        resolve_image_product(world, image).cloned()
-                    },
-                    sampler,
-                    uv1: uv_set == TextureUvSet::Uv1,
-                    transform: uv_transform,
+                    image: texture.resolve(world).cloned(),
+                    target: texture.target(),
+                    sampler: *sampler,
+                    uv1: *uv_set == TextureUvSet::Uv1,
+                    transform: *uv_transform,
                 },
                 None => SampledSlot::default(),
             }
         });
-        Self {
-            slots,
-            render_image,
-        }
+        Self { slots }
     }
 
     pub(super) fn surface_data(&self, material: &Material3dDescriptor) -> SurfaceData {
@@ -234,11 +240,14 @@ impl MaterialImages {
             {
                 flags[1] |= bit;
             }
-            if matches!(index, 2 | 7 | 13 | 14)
-                && let Some(image) = &slot.image
-            {
+            if matches!(index, 2 | 7 | 13 | 14) && (slot.image.is_some() || slot.target.is_some()) {
                 flags[2] |= bit;
-                if matches!(index, 2 | 7) && image.format() == ImageFormat::Bc5 {
+                if matches!(index, 2 | 7)
+                    && slot
+                        .image
+                        .as_ref()
+                        .is_some_and(|image| image.format() == ImageFormat::Bc5)
+                {
                     flags[2] |= bit << 16;
                 }
             }
@@ -246,20 +255,26 @@ impl MaterialImages {
         if material.shading_model == ShadingModel3d::Unlit {
             flags[3] |= MATERIAL_UNLIT;
         }
-        if self.render_image.is_some() {
+        if self.slots[0].target.is_some() {
             flags[3] |= BASE_COLOR_PREMULTIPLIED;
         }
         if material.use_vertex_colors {
             flags[3] |= USE_VERTEX_COLORS;
         }
+        if matches!(
+            material.alpha_mode,
+            AlphaMode::Blend(BlendMode::Straight | BlendMode::Additive)
+        ) {
+            flags[3] |= STRAIGHT_BLEND_OUTPUT;
+        }
         let cutoff = match material.alpha_mode {
-            MaterialAlphaMode::Mask { cutoff } => cutoff,
+            AlphaMode::Mask { cutoff } => cutoff,
             _ => 0.0,
         };
         let color = material.base_color;
         SurfaceData {
             base_color: [color.r, color.g, color.b, color.a],
-            emissive_cutoff: material.emissive.extend(cutoff).to_array(),
+            emissive_cutoff: material.emissive.to_vec3().extend(cutoff).to_array(),
             surface: [
                 material.metallic,
                 material.roughness,
@@ -274,6 +289,7 @@ impl MaterialImages {
             ],
             sheen: material
                 .sheen_color
+                .to_vec3()
                 .extend(material.sheen_roughness)
                 .to_array(),
             flags,
@@ -283,9 +299,10 @@ impl MaterialImages {
                 material.thickness_factor,
                 material.attenuation_distance.recip(),
             ],
-            attenuation: material.attenuation_color.extend(0.0).to_array(),
+            attenuation: material.attenuation_color.to_vec3().extend(0.0).to_array(),
             subsurface: material
                 .subsurface_color
+                .to_vec3()
                 .extend(material.subsurface_factor)
                 .to_array(),
             anisotropy_height: [
@@ -334,14 +351,14 @@ pub(super) struct ImageBindings {
 struct MaterialKey {
     tier: MaterialLayoutTier,
     slots: [(Option<ImageContentHash>, SamplerDescriptor); TEXTURE_SLOTS],
-    frame_view: Option<wgpu::TextureView>,
+    frame_views: [Option<wgpu::TextureView>; TEXTURE_SLOTS],
     packed_view: Option<wgpu::TextureView>,
 }
 
 struct MaterialBinding {
     group: wgpu::BindGroup,
     used: u64,
-    residency: Option<GpuAllocationId>,
+    residency: [Option<GpuAllocationId>; TEXTURE_SLOTS],
     packed: Option<GpuAllocationId>,
 }
 
@@ -373,7 +390,9 @@ impl ImageBindings {
                 && binding
                     .residency
                     .as_ref()
-                    .is_none_or(|residency| residency.is_live())
+                    .iter()
+                    .flatten()
+                    .all(|residency| residency.is_live())
         });
     }
 
@@ -432,18 +451,21 @@ impl ImageBindings {
         images: &MaterialImages,
         frame: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        let (frame_output, frame_view) = if let Some(image) = images.render_image {
-            let output = context.frame_image_output(image);
-            let (output, view) = output
-                .and_then(|output| output.native_view().map(|view| (output, view)))
-                .ok_or(WgpuRenderError::InvalidTarget(
-                    "3D material base-color image was not produced in the frame",
-                ))?;
-            (Some(output), Some(view))
-        } else {
-            (None, None)
-        };
         let slot_count = tier.material_texture_slots();
+        let mut frame_views = std::array::from_fn(|_| None);
+        let mut residency = std::array::from_fn(|_| None);
+        for (index, slot) in images.slots[..slot_count].iter().enumerate() {
+            if let Some(target) = slot.target {
+                let (output, view) = context
+                    .frame_image_output(target)
+                    .and_then(|output| output.native_view().map(|view| (output, view)))
+                    .ok_or(WgpuRenderError::InvalidTarget(
+                        "3D material image was not produced in the frame",
+                    ))?;
+                frame_views[index] = Some(view.clone());
+                residency[index] = Some(output.allocation_id());
+            }
+        }
         let slots = std::array::from_fn(|index| {
             if index >= slot_count {
                 return (None, SamplerDescriptor::default());
@@ -496,7 +518,7 @@ impl ImageBindings {
         let key = MaterialKey {
             tier,
             slots,
-            frame_view: frame_view.cloned(),
+            frame_views,
             packed_view: packed.as_ref().map(|entry| entry.view.clone()),
         };
         let cached = self.materials.get_mut(&key);
@@ -507,7 +529,7 @@ impl ImageBindings {
         }
         // Touch the shared images used directly by the draw, including on a bind group hit.
         for (index, slot) in images.slots[..slot_count].iter().enumerate() {
-            if (index != 0 || frame_view.is_none())
+            if key.frame_views[index].is_none()
                 && (tier != MaterialLayoutTier::FullPbr || !matches!(index, 5 | 6 | 9))
             {
                 Self::cache_view(
@@ -531,8 +553,8 @@ impl ImageBindings {
             .map(|index| {
                 let slot = index / 2;
                 let resource = if index.is_multiple_of(2) {
-                    let view = match (slot, frame_view, &packed) {
-                        (0, Some(view), _) => view,
+                    let view = match (slot, &key.frame_views[slot], &packed) {
+                        (_, Some(view), _) => view,
                         (slot, _, Some(packed)) if slot as u32 * 2 == SCALAR_ATLAS_BINDING => {
                             &packed.view
                         }
@@ -563,7 +585,7 @@ impl ImageBindings {
                 MaterialBinding {
                     group: group.clone(),
                     used: frame,
-                    residency: frame_output.map(|output| output.allocation_id()),
+                    residency,
                     packed: packed.map(|packed| packed.residency.id()),
                 },
             );
@@ -587,7 +609,7 @@ impl ImageBindings {
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
         if size > limit {
-            return Err(crate::Material3dResourceError::BufferLimit {
+            return Err(crate::MaterialBindingError::BufferLimit {
                 binding: 1,
                 size,
                 limit,

@@ -3,15 +3,17 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use crate::material::{AlphaMode2d, Material2dBinding, SamplerDescriptor};
+use crate::material::{AlphaMode, Material2dBinding, SamplerDescriptor};
 use crate::sprite::{SpriteMaterial, TextureRegion};
 use crate::tilemap::{DirtyTileChunk, TileCoord, TileIndex};
 use crate::trail::{ProjectedTrailEnd, TrailVertex};
-use nara_asset::{AssetHandleId, Handle};
+use nara_asset::{AssetHandleId, AssetProductRef, AssetServer, AssetSlot, Handle, TextureRef};
 use nara_core::{Color, Vec2};
 use nara_ecs::{Entity, Resource};
-use nara_render_core::image::{ImageAsset, PreparedImageSnapshot};
-use nara_render_core::{RenderTarget, RenderViewId};
+use nara_render_core::image::{
+    ImageAsset, ImageExtent, PreparedImageResource, PreparedImageSnapshot,
+};
+use nara_render_core::{RenderImage2d, RenderTarget, RenderViewId};
 use nara_render_data::RenderLayers;
 
 use super::tile_chunks::ExtractedTilemap;
@@ -134,6 +136,7 @@ pub struct ExtractedSprites {
     tilemaps: Vec<ExtractedTilemap>,
     tile_cells: usize,
     images: BTreeMap<AssetHandleId, Option<PreparedImageSnapshot>>,
+    products: BTreeMap<AssetProductRef, Option<Handle<ImageAsset>>>,
     flattened: OnceLock<Arc<[ExtractedSprite]>>,
 }
 
@@ -142,6 +145,7 @@ impl PartialEq for ExtractedSprites {
         self.sprites == other.sprites
             && self.tilemaps == other.tilemaps
             && self.images == other.images
+            && self.products == other.products
     }
 }
 
@@ -164,6 +168,7 @@ impl ExtractedSprites {
         self.tilemaps.clear();
         self.tile_cells = 0;
         self.images.clear();
+        self.products.clear();
         self.flattened.take();
     }
 
@@ -180,6 +185,42 @@ impl ExtractedSprites {
 
     pub(super) fn image(&self, handle: Handle<ImageAsset>) -> Option<&PreparedImageSnapshot> {
         self.images.get(&handle.id())?.as_ref()
+    }
+
+    pub(super) fn pin_texture(
+        &mut self,
+        texture: &TextureRef,
+        server: Option<&AssetServer>,
+        capture: impl FnOnce(Handle<ImageAsset>) -> Option<PreparedImageSnapshot>,
+    ) -> Option<PreparedTexture2d> {
+        let handle = match texture {
+            TextureRef::Image(AssetSlot::Handle(handle)) => *handle,
+            TextureRef::Image(AssetSlot::Product(product)) => {
+                (*self
+                    .products
+                    .entry(*product)
+                    .or_insert_with(|| server?.get_product_handle(*product)))?
+            }
+            _ => return self.texture(texture),
+        };
+        self.pin_image(handle, capture);
+        self.texture(texture)
+    }
+
+    pub(super) fn texture(&self, texture: &TextureRef) -> Option<PreparedTexture2d> {
+        Some(match texture {
+            TextureRef::Image(AssetSlot::Inline(image)) => {
+                PreparedTexture2d::Inline(PreparedImageResource::from_image(image))
+            }
+            TextureRef::Image(AssetSlot::Handle(handle)) => {
+                PreparedTexture2d::Image(self.image(*handle)?.clone())
+            }
+            TextureRef::Image(AssetSlot::Product(product)) => PreparedTexture2d::Product(
+                *product,
+                self.image((*self.products.get(product)?)?)?.clone(),
+            ),
+            TextureRef::RenderTarget(target) => PreparedTexture2d::RenderTarget(*target),
+        })
     }
 
     pub(super) fn sprites(&self) -> &[ExtractedSprite] {
@@ -312,7 +353,7 @@ pub struct QueuedSpriteItem {
     pub sort_key: i32,
     pub world_sort_y: f32,
     pub material: SpriteMaterialKey,
-    pub image: Option<PreparedImageSnapshot>,
+    pub image: Option<PreparedTexture2d>,
     pub normal_map: NormalMapState,
     pub material_extension: Option<Arc<PreparedMaterial2d>>,
     pub source_order: u64,
@@ -351,18 +392,75 @@ impl SpriteTileChunk {
 pub struct PreparedMaterial2d {
     pub binding: Material2dBinding,
     /// Additional textures sorted by their declared shader binding.
-    pub textures: Vec<(u32, PreparedImageSnapshot)>,
+    pub textures: Vec<(u32, PreparedTexture2d)>,
+}
+
+/// An immutable sampled image or a dependency on a producer in the same frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreparedTexture2d {
+    Image(PreparedImageSnapshot),
+    Product(AssetProductRef, PreparedImageSnapshot),
+    Inline(PreparedImageResource),
+    RenderTarget(Handle<RenderImage2d>),
+}
+
+impl PreparedTexture2d {
+    pub fn asset(&self) -> Option<&PreparedImageSnapshot> {
+        match self {
+            Self::Image(image) | Self::Product(_, image) => Some(image),
+            Self::Inline(_) | Self::RenderTarget(_) => None,
+        }
+    }
+
+    pub(crate) fn extent(&self) -> Option<ImageExtent> {
+        match self {
+            Self::Image(image) | Self::Product(_, image) => Some(image.resource().extent()),
+            Self::Inline(image) => Some(image.extent()),
+            Self::RenderTarget(_) => None,
+        }
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn matches_ref(&self, source: &TextureRef) -> bool {
+        match (self, source) {
+            (Self::Image(image), TextureRef::Image(AssetSlot::Handle(handle))) => {
+                image.identity().key() == nara_render_core::image::image_resource_key(*handle)
+            }
+            (Self::Product(product, _), TextureRef::Image(AssetSlot::Product(expected))) => {
+                product == expected
+            }
+            (Self::Inline(image), TextureRef::Image(AssetSlot::Inline(expected))) => {
+                image.content_hash() == expected.content_hash()
+            }
+            (Self::RenderTarget(target), TextureRef::RenderTarget(expected)) => target == expected,
+            _ => false,
+        }
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn target(&self) -> Option<Handle<RenderImage2d>> {
+        match self {
+            Self::RenderTarget(target) => Some(*target),
+            Self::Image(_) | Self::Product(..) | Self::Inline(_) => None,
+        }
+    }
+}
+
+impl From<PreparedImageSnapshot> for PreparedTexture2d {
+    fn from(image: PreparedImageSnapshot) -> Self {
+        Self::Image(image)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SpriteMaterialKey {
     pub sampler: SamplerDescriptor,
-    pub alpha_mode: AlphaMode2d,
+    pub alpha_mode: AlphaMode,
 }
 
 impl SpriteMaterialKey {
     #[must_use]
-    pub fn from_material(material: SpriteMaterial) -> Self {
+    pub fn from_material(material: &SpriteMaterial) -> Self {
         Self {
             sampler: material.sampler,
             alpha_mode: material.alpha_mode,
@@ -426,12 +524,27 @@ pub struct SpriteBatch {
     pub layer: i32,
     pub sort_key: i32,
     pub material: SpriteMaterialKey,
-    pub image: Option<PreparedImageSnapshot>,
+    pub image: Option<PreparedTexture2d>,
     pub normal_map: NormalMapState,
     pub material_extension: Option<Arc<PreparedMaterial2d>>,
     /// Visible clip-space quads. Resident tiles reference their world-space geometry separately.
     pub instances: Vec<SpriteInstance>,
     pub tile_chunk: Option<SpriteTileChunk>,
+}
+
+#[cfg(feature = "wgpu")]
+impl SpriteBatch {
+    pub(crate) fn frame_images(&self) -> impl Iterator<Item = Handle<RenderImage2d>> + '_ {
+        self.image
+            .iter()
+            .filter_map(PreparedTexture2d::target)
+            .chain(
+                self.material_extension
+                    .iter()
+                    .flat_map(|material| material.textures.iter())
+                    .filter_map(|(_, texture)| texture.target()),
+            )
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Resource)]

@@ -5,7 +5,9 @@ mod math;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nara_core::source::{AssetProductRef, AssetRef};
-use nara_core::{AssetId, CollisionLayerMask, Color, EntityUuid, InputSeatId, RenderLayerMask};
+use nara_core::{
+    AssetId, CollisionLayerMask, Color, EntityUuid, InputSeatId, LinearRgb, RenderLayerMask,
+};
 
 use crate::{
     AssetReferenceDemand, Bytes, ComponentCodecError, ComponentFieldEditorHint, ComponentFieldPath,
@@ -722,6 +724,37 @@ impl SchemaValue for Color {
             ("g", self.g.encode()?),
             ("b", self.b.encode()?),
             ("a", self.a.encode()?),
+        ]))
+    }
+}
+
+impl SchemaValue for LinearRgb {
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        let channel = f32::value_shape()?;
+        Ok(ComponentValueShape::record(
+            ["r", "g", "b"].map(|name| (name.to_owned(), channel.clone())),
+        ))
+    }
+
+    fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
+        if value.as_map().is_none_or(|members| members.len() != 3) {
+            return Err(ComponentCodecError::invalid_field(
+                field,
+                "a linear RGB record",
+            ));
+        }
+        Ok(Self::new(
+            decode_f32_component(value, field, "r")?,
+            decode_f32_component(value, field, "g")?,
+            decode_f32_component(value, field, "b")?,
+        ))
+    }
+
+    fn encode(&self) -> Result<ComponentValue, ComponentCodecError> {
+        Ok(ComponentValue::map([
+            ("r", self.r.encode()?),
+            ("g", self.g.encode()?),
+            ("b", self.b.encode()?),
         ]))
     }
 }

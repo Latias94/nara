@@ -26,7 +26,7 @@ pub(super) fn run(app: App) -> Result<(), Box<dyn Error>> {
             let y = 0.0;
             let z = (row as f32 - 15.5) * 0.13;
             world.spawn((
-                Mesh3d(Arc::clone(&mesh)),
+                Mesh3d::from_mesh(Arc::clone(&mesh)),
                 Transform3d::from_translation(Vec3::new(x, y, z)),
             ));
             let color = Color::rgba(0.4, 0.7, 1.0, 0.18);

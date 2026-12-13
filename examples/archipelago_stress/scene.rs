@@ -205,12 +205,6 @@ pub fn setup(
         heightfield: Arc::clone(&field),
         world_position: [0.0; 3],
     })?
-    .insert_resource(WorldWindState3d(WorldWind3d {
-        direction: Vec2::new(0.84, 0.54).normalize(),
-        speed: 11.0,
-        gust_strength: 0.42,
-        ..Default::default()
-    }))?
     .insert_resource(ShadowConfig3d {
         shadow_distance: 210.0,
         cascade_resolution: 2048,
@@ -219,6 +213,12 @@ pub fn setup(
     })?;
 
     let world = app.world_mut()?;
+    world.spawn(WorldWind3d {
+        direction: Vec2::new(0.84, 0.54).normalize(),
+        speed: 11.0,
+        gust_strength: 0.42,
+        ..Default::default()
+    });
     let camera = spawn_atmosphere(world, target, preset, interactive)?;
     let terrain = spawn_terrain(world, &field);
     spawn_trees(world, &field)?;
@@ -334,7 +334,8 @@ fn spawn_atmosphere(
     let mut eye = Transform3d::IDENTITY;
     for shot in [Shot::Cove, Shot::Lagoon, Shot::Lighthouse, Shot::Stars] {
         let (name, position, subject, fov) = shot.lens();
-        let pose = Transform3d::looking_at(position, subject, Vec3::Y)
+        let pose = Transform3d::from_translation(position)
+            .try_looking_at(subject, Vec3::Y)
             .ok_or("invalid archipelago camera pose")?;
         if shot == active {
             eye = pose;
@@ -781,7 +782,7 @@ fn part(
     world
         .spawn((
             ChildOf(parent),
-            Mesh3d(Arc::clone(mesh)),
+            Mesh3d::from_mesh(Arc::clone(mesh)),
             material.clone(),
             Transform3d {
                 scale: size,
@@ -803,7 +804,7 @@ fn rod(
     let delta = b - a;
     world.spawn((
         ChildOf(parent),
-        Mesh3d(Arc::clone(mesh)),
+        Mesh3d::from_mesh(Arc::clone(mesh)),
         material.clone(),
         Transform3d {
             translation: (a + b) * 0.5,
@@ -1574,7 +1575,7 @@ fn spawn_boats(
     world.spawn((
         Name::new("Skiff mooring line"),
         MooringLine(skiff),
-        Mesh3d(Arc::clone(&props.post)),
+        Mesh3d::from_mesh(Arc::clone(&props.post)),
         matte([0.58, 0.45, 0.26], 0.95),
         Transform3d::IDENTITY,
     ));
@@ -1699,13 +1700,18 @@ fn follow_boats(
 }
 
 fn update_spray(
-    wind: Res<WorldWindState3d>,
+    wind: Query<(Entity, &WorldWind3d)>,
     interactors: Res<WorldInteractorState3d>,
     ocean: Query<&Water3d>,
     mut spray: Query<(&GlobalTransform3d, &mut GpuParticleEmitter3d), nara::ecs::With<SprayAnchor>>,
 ) {
     if let (Ok(ocean), Ok((anchor, mut emitter))) = (ocean.single(), spray.single_mut()) {
-        ocean.sync_spray_emitter(anchor, &wind.0, &interactors, &mut emitter);
+        ocean.sync_spray_emitter(
+            anchor,
+            &WorldWind3d::select(wind.iter()).unwrap_or_default(),
+            &interactors,
+            &mut emitter,
+        );
         // Keep the stock wind and speed response, concentrating it in the stern wash.
         emitter.spawn_shape = GpuParticleSpawnShape3d::Box {
             half_extents: Vec3::new(0.70, 0.13, 1.05),
@@ -1879,11 +1885,13 @@ fn spawn_sails(
 
 fn billow_sails(
     time: Res<VirtualTime>,
-    wind: Res<WorldWindState3d>,
+    wind: Query<(Entity, &WorldWind3d)>,
     mut rigs: Query<&mut Transform3d, nara::ecs::With<SailRig>>,
 ) {
     let seconds = time.elapsed_seconds() as f32;
-    let breeze = wind.0.sample_wind(Vec2::ZERO, seconds);
+    let breeze = WorldWind3d::select(wind.iter())
+        .unwrap_or_default()
+        .sample_wind(Vec2::ZERO, seconds);
     for mut pose in &mut rigs {
         pose.rotation = Quat::from_rotation_y(-0.15 + 0.11 * (seconds * 2.2).sin());
         pose.scale.x = 0.90 + 0.018 * breeze.length();

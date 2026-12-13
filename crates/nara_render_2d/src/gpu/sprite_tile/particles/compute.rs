@@ -177,7 +177,12 @@ pub(super) struct SimulationParams {
 }
 
 impl SimulationParams {
-    pub(super) fn new(value: GpuParticleEmitter2d, transform: Affine2, dt: f32) -> Self {
+    pub(super) fn new(
+        value: GpuParticleEmitter2d,
+        transform: Affine2,
+        dt: f32,
+        burst: u32,
+    ) -> Self {
         let transform = if value.local_space {
             Affine2::IDENTITY
         } else {
@@ -225,9 +230,9 @@ impl SimulationParams {
                 capacity,
                 dispatch_workgroups_1d(capacity, GPU_PARTICLES_2D_CS_ADVANCE_WORKGROUP_SIZE)[0],
                 value.seed,
-                value.burst_count.min(capacity),
+                value.initial_burst.min(capacity),
             ],
-            modes: [shape, u32::from(value.one_shot), 0, 0],
+            modes: [shape, u32::from(value.one_shot), burst.min(capacity), 0],
         }
     }
 
@@ -237,6 +242,14 @@ impl SimulationParams {
 
     pub(super) fn bursts(&self) -> bool {
         self.counts[3] != 0
+    }
+
+    pub(super) fn immediate_burst(&self) -> u32 {
+        self.modes[2]
+    }
+
+    pub(super) fn add_burst(&mut self, count: u32) {
+        self.modes[2] = self.modes[2].saturating_add(count).min(self.counts[0]);
     }
 
     pub(super) fn emits_continuously(&self) -> bool {

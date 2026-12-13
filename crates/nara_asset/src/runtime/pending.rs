@@ -62,7 +62,14 @@ impl AssetServer {
         &mut self,
         reference: AssetProductRef,
     ) -> Result<Handle<T>, AssetError> {
-        self.enqueue_product(reference, true)
+        self.enqueue_product(reference, true, false)
+    }
+
+    pub(crate) fn retry_failed_product<T: Asset>(
+        &mut self,
+        reference: AssetProductRef,
+    ) -> Result<Handle<T>, AssetError> {
+        self.enqueue_product(reference, true, true)
     }
 
     /// Gets the product handle, requesting it when the handle is only reserved or was removed.
@@ -91,7 +98,7 @@ impl AssetServer {
         &mut self,
         reference: AssetProductRef,
     ) -> Result<Handle<T>, AssetError> {
-        self.enqueue_product(reference, false)
+        self.enqueue_product(reference, false, false)
     }
 
     /// Preflights a link using any available kind index and its Rust type claim.
@@ -130,6 +137,7 @@ impl AssetServer {
         &mut self,
         reference: AssetProductRef,
         check_kind: bool,
+        retry_failed: bool,
     ) -> Result<Handle<T>, AssetError> {
         let source = self
             .runtime
@@ -150,6 +158,12 @@ impl AssetServer {
                 .validate_product_kind(reference, expected)?;
         }
         let handle = self.reserve_product(reference)?;
+        let retry_failed = retry_failed
+            || self
+                .runtime
+                .requests
+                .get(&handle.id())
+                .is_some_and(|request| request.retry_failed);
         self.runtime.requests.insert(
             handle.id(),
             Request {
@@ -157,6 +171,7 @@ impl AssetServer {
                 handle: handle.id(),
                 asset_type: TypeId::of::<T>(),
                 requested_at: AssetStates::removal_epoch(),
+                retry_failed,
             },
         );
         Ok(handle)
@@ -279,6 +294,9 @@ pub(super) fn already_settled(
     let Some(state) = world.resource::<AssetStates>().state(request.handle) else {
         return Ok(false);
     };
+    if request.retry_failed && matches!(state.load_state(), LoadState::Failed { .. }) {
+        return Ok(false);
+    }
     if state.usable_version().is_some() {
         return Ok(loader.0.is_resident(world, request.handle));
     }

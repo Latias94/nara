@@ -1,6 +1,6 @@
-use nara_core::{Color, Vec2, Vec3};
+use nara_core::{Color, LinearRgb, Vec2};
 
-use crate::{AssetProductRef, NpakEntryKind, image::SamplerDescriptor};
+use crate::{AlphaMode, AssetProductRef, NpakEntryKind, TextureRef, image::SamplerDescriptor};
 
 use super::in_unit_interval;
 
@@ -10,17 +10,6 @@ pub enum ShadingModel3d {
     #[default]
     Pbr,
     Unlit,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub enum MaterialAlphaMode {
-    #[default]
-    Opaque,
-    /// Discard fragments whose alpha is below the cutoff.
-    Mask {
-        cutoff: f32,
-    },
-    Blend,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -76,14 +65,31 @@ impl Default for UvTransform2d {
     }
 }
 
-/// A sampled image product and its mesh UV mapping.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MaterialTexture {
-    pub image: AssetProductRef,
+/// A texture binding and its sampling parameters for a mesh UV stream.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextureBinding3d {
+    pub texture: TextureRef,
     pub sampler: SamplerDescriptor,
     /// The effective mesh UV stream, including any authored UV set override.
     pub uv_set: TextureUvSet,
     pub uv_transform: UvTransform2d,
+}
+
+impl From<TextureRef> for TextureBinding3d {
+    fn from(texture: TextureRef) -> Self {
+        Self {
+            texture,
+            sampler: SamplerDescriptor::default(),
+            uv_set: TextureUvSet::default(),
+            uv_transform: UvTransform2d::IDENTITY,
+        }
+    }
+}
+
+impl From<TextureRef> for Option<TextureBinding3d> {
+    fn from(texture: TextureRef) -> Self {
+        Some(texture.into())
+    }
 }
 
 /// The shading model, factors, and texture inputs of a 3D material.
@@ -94,16 +100,16 @@ pub struct Material3dDescriptor {
     pub metallic: f32,
     pub roughness: f32,
     /// Linear RGB emission. Values above one support high dynamic range.
-    pub emissive: Vec3,
+    pub emissive: LinearRgb,
     pub normal_scale: f32,
     pub occlusion_strength: f32,
-    pub alpha_mode: MaterialAlphaMode,
+    pub alpha_mode: AlphaMode,
     pub double_sided: bool,
     pub clearcoat_factor: f32,
     pub clearcoat_roughness: f32,
     pub clearcoat_normal_scale: f32,
     /// Linear RGB color of the sheen layer.
-    pub sheen_color: Vec3,
+    pub sheen_color: LinearRgb,
     pub sheen_roughness: f32,
     pub transmission_factor: f32,
     pub ior: f32,
@@ -111,40 +117,40 @@ pub struct Material3dDescriptor {
     pub thickness_factor: f32,
     /// Distance in world units for light to reach `attenuation_color`. Infinity disables absorption.
     pub attenuation_distance: f32,
-    pub attenuation_color: Vec3,
+    pub attenuation_color: LinearRgb,
     pub subsurface_factor: f32,
-    pub subsurface_color: Vec3,
+    pub subsurface_color: LinearRgb,
     pub subsurface_radius: f32,
     pub anisotropy_strength: f32,
     /// Rotation in radians around the surface normal.
     pub anisotropy_rotation: f32,
     pub height_scale: f32,
     pub use_vertex_colors: bool,
-    pub base_color_texture: Option<MaterialTexture>,
+    pub base_color_texture: Option<TextureBinding3d>,
     /// Roughness uses the green channel and metallic uses the blue channel.
-    pub metallic_roughness_texture: Option<MaterialTexture>,
-    pub normal_texture: Option<MaterialTexture>,
+    pub metallic_roughness_texture: Option<TextureBinding3d>,
+    pub normal_texture: Option<TextureBinding3d>,
     /// Occlusion uses the red channel.
-    pub occlusion_texture: Option<MaterialTexture>,
-    pub emissive_texture: Option<MaterialTexture>,
+    pub occlusion_texture: Option<TextureBinding3d>,
+    pub emissive_texture: Option<TextureBinding3d>,
     /// Clearcoat intensity uses the red channel.
-    pub clearcoat_texture: Option<MaterialTexture>,
+    pub clearcoat_texture: Option<TextureBinding3d>,
     /// Clearcoat roughness uses the green channel.
-    pub clearcoat_roughness_texture: Option<MaterialTexture>,
-    pub clearcoat_normal_texture: Option<MaterialTexture>,
+    pub clearcoat_roughness_texture: Option<TextureBinding3d>,
+    pub clearcoat_normal_texture: Option<TextureBinding3d>,
     /// Sheen color uses sRGB from the red, green, and blue channels.
-    pub sheen_color_texture: Option<MaterialTexture>,
+    pub sheen_color_texture: Option<TextureBinding3d>,
     /// Sheen roughness uses the alpha channel.
-    pub sheen_roughness_texture: Option<MaterialTexture>,
+    pub sheen_roughness_texture: Option<TextureBinding3d>,
     /// Transmission uses the red channel.
-    pub transmission_texture: Option<MaterialTexture>,
+    pub transmission_texture: Option<TextureBinding3d>,
     /// Thickness uses the green channel.
-    pub thickness_texture: Option<MaterialTexture>,
-    pub subsurface_texture: Option<MaterialTexture>,
+    pub thickness_texture: Option<TextureBinding3d>,
+    pub subsurface_texture: Option<TextureBinding3d>,
     /// Anisotropy uses red and green for direction and blue for strength.
-    pub anisotropy_texture: Option<MaterialTexture>,
+    pub anisotropy_texture: Option<TextureBinding3d>,
     /// Height uses the red channel.
-    pub height_texture: Option<MaterialTexture>,
+    pub height_texture: Option<TextureBinding3d>,
 }
 
 impl Default for Material3dDescriptor {
@@ -154,23 +160,23 @@ impl Default for Material3dDescriptor {
             base_color: Color::WHITE,
             metallic: 0.0,
             roughness: 1.0,
-            emissive: Vec3::ZERO,
+            emissive: LinearRgb::BLACK,
             normal_scale: 1.0,
             occlusion_strength: 1.0,
-            alpha_mode: MaterialAlphaMode::Opaque,
+            alpha_mode: AlphaMode::Opaque,
             double_sided: false,
             clearcoat_factor: 0.0,
             clearcoat_roughness: 0.0,
             clearcoat_normal_scale: 1.0,
-            sheen_color: Vec3::ZERO,
+            sheen_color: LinearRgb::BLACK,
             sheen_roughness: 0.0,
             transmission_factor: 0.0,
             ior: 1.5,
             thickness_factor: 0.0,
             attenuation_distance: f32::INFINITY,
-            attenuation_color: Vec3::ONE,
+            attenuation_color: LinearRgb::WHITE,
             subsurface_factor: 0.0,
-            subsurface_color: Vec3::ONE,
+            subsurface_color: LinearRgb::WHITE,
             subsurface_radius: 0.0,
             anisotropy_strength: 0.0,
             anisotropy_rotation: 0.0,
@@ -198,7 +204,7 @@ impl Default for Material3dDescriptor {
 impl Material3dDescriptor {
     /// The named texture slots in NMAT order, including absent bindings.
     #[must_use]
-    pub fn texture_slots(&self) -> [(&'static str, Option<&MaterialTexture>); 15] {
+    pub fn texture_slots(&self) -> [(&'static str, Option<&TextureBinding3d>); 15] {
         [
             ("base color", self.base_color_texture.as_ref()),
             (
@@ -240,7 +246,8 @@ impl Material3dAsset {
             ("roughness", in_unit_interval(descriptor.roughness)),
             (
                 "emissive",
-                descriptor.emissive.is_finite() && descriptor.emissive.min_element() >= 0.0,
+                descriptor.emissive.is_finite()
+                    && descriptor.emissive.to_vec3().min_element() >= 0.0,
             ),
             ("normal scale", descriptor.normal_scale.is_finite()),
             (
@@ -328,16 +335,19 @@ impl Material3dAsset {
                 return Err(Material3dAssetError::InvalidFactor(factor));
             }
         }
-        if let MaterialAlphaMode::Mask { cutoff } = descriptor.alpha_mode
+        if let AlphaMode::Mask { cutoff } = descriptor.alpha_mode
             && (!cutoff.is_finite() || cutoff < 0.0)
         {
             return Err(Material3dAssetError::InvalidFactor("alpha cutoff"));
         }
-        for (slot, texture) in descriptor.texture_slots() {
-            if let Some(texture) = texture
-                && !texture.uv_transform.is_finite()
-            {
+        for (index, (slot, texture)) in descriptor.texture_slots().into_iter().enumerate() {
+            let Some(texture) = texture else { continue };
+            if !texture.uv_transform.is_finite() {
                 return Err(Material3dAssetError::InvalidUvTransform { slot });
+            }
+            // These slots are packed from image mip chains into the scalar atlas.
+            if matches!(index, 5 | 6 | 9..=14) && texture.texture.target().is_some() {
+                return Err(Material3dAssetError::ScalarAtlasRenderTarget { slot });
             }
         }
         Ok(Self { descriptor })
@@ -353,16 +363,20 @@ impl Material3dAsset {
         self.descriptor
             .texture_slots()
             .into_iter()
-            .filter_map(|(_, texture)| texture)
-            .map(|texture| (texture.image, NpakEntryKind::Image))
+            .filter_map(|(_, binding)| binding?.texture.product_ref())
+            .map(|product| (product, NpakEntryKind::Image))
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Material3dAssetError {
+    #[error("material descriptor edits require an inline material")]
+    ReferencedMaterial,
     #[error("invalid 3D material factor: {0}")]
     InvalidFactor(&'static str),
     #[error("3D material texture slot '{slot}' has a nonfinite UV transform")]
     InvalidUvTransform { slot: &'static str },
+    #[error("3D material texture slot '{slot}' requires an image for the scalar atlas")]
+    ScalarAtlasRenderTarget { slot: &'static str },
 }

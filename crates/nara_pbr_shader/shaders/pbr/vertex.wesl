@@ -50,8 +50,8 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
     let displaced = vertex_displace(VertexDisplaceInput(
         local.xyz, unit(local_normal, vec3f(0.0)), vec4f(local_tangent, vertex.tangent.w * skin_sign),
         world, world_normal, world_tangent, vertex.uv0, vertex.uv1, vertex.color, vertex_index, draw_index,
-        draw.custom, view.wind_motion.z, view.wind_params, view.wind_motion,
-        view.wind_uv_origin.xy + camera_relative.xz / max(view.wind_motion.y, 0.001),
+        draw.custom, view.globals.wind_motion.z, view.globals.wind, view.globals.wind_motion,
+        view.globals.wind_tile.xy + camera_relative.xz / max(view.globals.wind_motion.y, 0.001),
     ));
     let displaced_relative = relative + displaced.world_offset;
     return Varyings(

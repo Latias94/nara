@@ -1,10 +1,11 @@
-use nara_core::{Color, Vec2, Vec3};
+use nara_core::{Color, LinearRgb, Vec2};
 
 use crate::{
+    AlphaMode, BlendMode, TextureRef,
     image::{AddressMode, AnisotropyClamp, FilterMode, MipmapFilterMode, SamplerDescriptor},
     model::material::{
-        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, ShadingModel3d,
-        TextureUvSet, UvTransform2d,
+        Material3dAsset, Material3dDescriptor, ShadingModel3d, TextureBinding3d, TextureUvSet,
+        UvTransform2d,
     },
 };
 
@@ -76,12 +77,14 @@ impl Material3dAsset {
         );
         bytes.push(u8::from(descriptor.use_vertex_colors));
         match descriptor.alpha_mode {
-            MaterialAlphaMode::Opaque => bytes.push(0),
-            MaterialAlphaMode::Mask { cutoff } => {
+            AlphaMode::Opaque => bytes.push(0),
+            AlphaMode::Mask { cutoff } => {
                 bytes.push(1);
                 write_floats(&mut bytes, [cutoff]);
             }
-            MaterialAlphaMode::Blend => bytes.push(2),
+            AlphaMode::Blend(BlendMode::Premultiplied) => bytes.push(2),
+            AlphaMode::Blend(BlendMode::Straight) => bytes.push(3),
+            AlphaMode::Blend(BlendMode::Additive) => bytes.push(4),
         }
         bytes.push(u8::from(descriptor.double_sided));
         bytes.push(match descriptor.shading_model {
@@ -91,7 +94,7 @@ impl Material3dAsset {
         for (_, texture) in descriptor.texture_slots() {
             bytes.push(u8::from(texture.is_some()));
             if let Some(texture) = texture {
-                write_texture(&mut bytes, texture);
+                write_texture(&mut bytes, texture)?;
             }
         }
         Ok(bytes)
@@ -102,14 +105,14 @@ impl Material3dAsset {
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, CookedModelAssetError> {
         let mut reader = Reader::open_version(bytes, MAGIC, VERSION)?;
         let [r, g, b, a, metallic, roughness] = reader.floats()?;
-        let emissive = Vec3::from_array(reader.floats()?);
+        let emissive = LinearRgb::from(reader.floats()?);
         let [normal_scale, occlusion_strength] = reader.floats()?;
         let [
             clearcoat_factor,
             clearcoat_roughness,
             clearcoat_normal_scale,
         ] = reader.floats()?;
-        let sheen_color = Vec3::from_array(reader.floats()?);
+        let sheen_color = LinearRgb::from(reader.floats()?);
         let [sheen_roughness] = reader.floats()?;
         let [
             transmission_factor,
@@ -117,9 +120,9 @@ impl Material3dAsset {
             thickness_factor,
             attenuation_distance,
         ] = reader.floats()?;
-        let attenuation_color = Vec3::from_array(reader.floats()?);
+        let attenuation_color = LinearRgb::from(reader.floats()?);
         let [subsurface_factor] = reader.floats()?;
-        let subsurface_color = Vec3::from_array(reader.floats()?);
+        let subsurface_color = LinearRgb::from(reader.floats()?);
         let [
             subsurface_radius,
             anisotropy_strength,
@@ -128,11 +131,13 @@ impl Material3dAsset {
         ] = reader.floats()?;
         let use_vertex_colors = reader.boolean()?;
         let alpha_mode = match reader.array()? {
-            [0] => MaterialAlphaMode::Opaque,
-            [1] => MaterialAlphaMode::Mask {
+            [0] => AlphaMode::Opaque,
+            [1] => AlphaMode::Mask {
                 cutoff: f32::from_le_bytes(reader.array()?),
             },
-            [2] => MaterialAlphaMode::Blend,
+            [2] => AlphaMode::Blend(BlendMode::Premultiplied),
+            [3] => AlphaMode::Blend(BlendMode::Straight),
+            [4] => AlphaMode::Blend(BlendMode::Additive),
             _ => return Err(InvalidCooked("unknown alpha mode")),
         };
         let double_sided = reader.boolean()?;
@@ -189,9 +194,15 @@ impl Material3dAsset {
     }
 }
 
-fn write_texture(bytes: &mut Vec<u8>, texture: &MaterialTexture) {
+fn write_texture(
+    bytes: &mut Vec<u8>,
+    texture: &TextureBinding3d,
+) -> Result<(), CookedModelAssetError> {
     let sampler = texture.sampler;
-    bytes.extend_from_slice(&texture.image.to_bytes());
+    let product = texture.texture.product_ref().ok_or(InvalidCooked(
+        "material textures must reference image products",
+    ))?;
+    bytes.extend_from_slice(&product.to_bytes());
     bytes.extend_from_slice(&[
         u8::from(texture.uv_set == TextureUvSet::Uv1),
         u8::from(sampler.min_filter == FilterMode::Linear),
@@ -204,9 +215,10 @@ fn write_texture(bytes: &mut Vec<u8>, texture: &MaterialTexture) {
     write_floats(bytes, texture.uv_transform.offset.to_array());
     write_floats(bytes, texture.uv_transform.scale.to_array());
     write_floats(bytes, [texture.uv_transform.rotation]);
+    Ok(())
 }
 
-fn read_texture(reader: &mut Reader<'_>) -> Result<MaterialTexture, CookedModelAssetError> {
+fn read_texture(reader: &mut Reader<'_>) -> Result<TextureBinding3d, CookedModelAssetError> {
     let image = reader.product()?;
     let [uv, min, mag, mip, u, v, anisotropy] = reader.array()?;
     let uv_set = match uv {
@@ -214,8 +226,8 @@ fn read_texture(reader: &mut Reader<'_>) -> Result<MaterialTexture, CookedModelA
         1 => TextureUvSet::Uv1,
         _ => return Err(InvalidCooked("unknown texture UV set")),
     };
-    Ok(MaterialTexture {
-        image,
+    Ok(TextureBinding3d {
+        texture: TextureRef::product(image),
         uv_set,
         sampler: SamplerDescriptor {
             min_filter: read_filter(min)?,

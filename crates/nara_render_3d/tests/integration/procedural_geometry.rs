@@ -1,11 +1,9 @@
 use std::collections::BTreeMap;
 
 use nara_asset::model::{MeshAsset, MeshTopology};
-use nara_core::{
-    Vec2, Vec3,
-    spline::{BezierKnot3d, CatmullRomKind, Spline3d},
-};
+use nara_core::{Vec2, Vec3};
 use nara_render_3d::geometry::{PrimitiveMeshError, extrude, lathe, tube_along_spline};
+use nara_scene::spline::{BezierKnot3d, CatmullRomKind, Spline3d};
 
 const EPSILON: f32 = 2e-5;
 
@@ -100,7 +98,7 @@ fn assert_ring_wrap(mesh: &MeshAsset, first: usize, last: usize) {
 }
 
 fn uneven_straight_spline() -> Spline3d {
-    Spline3d::bezier(
+    Spline3d::try_bezier(
         [
             BezierKnot3d {
                 position: Vec3::ZERO,
@@ -119,7 +117,7 @@ fn uneven_straight_spline() -> Spline3d {
 }
 
 fn nonplanar_loop() -> Spline3d {
-    Spline3d::catmull_rom(
+    Spline3d::try_catmull_rom(
         [
             Vec3::new(4.0, 0.0, 0.0),
             Vec3::new(1.0, 1.0, 3.0),
@@ -258,7 +256,7 @@ fn tube_reports_invalid_dimensions_segments_and_unrepresentable_geometry() {
         Err(PrimitiveMeshError::TessellationLimit)
     ));
 
-    let translated = Spline3d::catmull_rom(
+    let translated = Spline3d::try_catmull_rom(
         [Vec3::splat(100_000.0), Vec3::splat(100_000.0) + Vec3::X],
         CatmullRomKind::Centripetal,
         false,
@@ -750,7 +748,7 @@ fn vulkan_renders_all_procedural_meshes() {
         },
         Transform3d::from_translation(4.0 * Vec3::Z),
     ));
-    let spline = Spline3d::catmull_rom(
+    let spline = Spline3d::try_catmull_rom(
         [
             Vec3::new(-0.44, -0.32, 0.0),
             Vec3::new(0.0, 0.35, 0.1),
@@ -792,7 +790,7 @@ fn vulkan_renders_all_procedural_meshes() {
         (plate, 1.65, Color::rgb(0.06, 0.10, 1.0)),
     ] {
         world.spawn((
-            Mesh3d(mesh),
+            Mesh3d::from_mesh(mesh),
             StandardMaterial::unlit(color),
             Transform3d::from_translation(Vec3::X * x),
         ));

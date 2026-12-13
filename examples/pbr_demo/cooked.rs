@@ -58,7 +58,7 @@ pub(super) fn load(app: &mut App, path: &Path) -> Result<DemoMesh, Box<dyn Error
     Ok(DemoMesh {
         name: node.name.clone(),
         mesh,
-        material: StandardMaterial(material),
+        material: StandardMaterial::from_asset(material),
         skeleton,
         animation: Some(animation),
     })

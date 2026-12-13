@@ -28,7 +28,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
 }
 ";
 
-fn material(source: &str) -> Result<CompiledMaterial3d, Material3dShaderError> {
+fn material(source: &str) -> Result<CompiledMaterial3d, ShaderCompileError> {
     compile_material_3d(source, None, Material3dOptions::default())
 }
 
@@ -41,7 +41,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> vec3f {
 }
 ",
     );
-    assert!(matches!(result, Err(Material3dShaderError::Invalid(_))));
+    assert!(matches!(result, Err(ShaderCompileError::Invalid(_))));
 }
 
 #[test]
@@ -115,7 +115,7 @@ fn requires_a_recognized_hook_and_ignores_names_in_comments() {
     let missing =
         material("// fn lighting_custom()\n/* /* fn vertex_displace() */ fn surface_override() */");
     assert!(
-        matches!(missing, Err(Material3dShaderError::Invalid(message)) if message.contains("at least one"))
+        matches!(missing, Err(ShaderCompileError::Invalid(message)) if message.contains("at least one"))
     );
     let with_comments = format!(
         "/* fn vertex_displace */ // fn surface_override\u{2028}{}",
@@ -171,7 +171,7 @@ fn reject(uv: vec2f) -> vec3f {
         VERTEX.replace("return VertexDisplacement", "if input.uv0.x > 0.5 { discard; }\nreturn VertexDisplacement"),
         LIGHTING.replace("return input.shaded_color", "clip_lod(Varyings(vec4f(0.0), vec3f(0.0), vec3f(0.0), vec4f(0.0), vec4f(0.0), vec4f(0.0), 0u, vec3f(0.0)));\nreturn input.shaded_color"),
     ] {
-        assert!(matches!(material(&source), Err(Material3dShaderError::FragmentDiscard { .. })));
+        assert!(matches!(material(&source), Err(ShaderCompileError::FragmentDiscard { .. })));
     }
 }
 
@@ -187,7 +187,7 @@ fn validates_padding_and_partitions_compiled_identity() {
                     ..Default::default()
                 }
             ),
-            Err(Material3dShaderError::InvalidVertexBoundsPadding)
+            Err(ShaderCompileError::InvalidVertexBoundsPadding)
         ));
     }
     let normal = material(VERTEX).unwrap();
@@ -249,7 +249,7 @@ fn layout_tiers_accept_exact_texture_sampler_and_storage_budgets() {
             ] {
                 assert!(matches!(
                     compile_material_3d(&over, None, options),
-                    Err(Material3dShaderError::BindingBudget { tier: got, resource, max: limit, count })
+                    Err(ShaderCompileError::BindingBudget { tier: got, resource, max: limit, count })
                         if got == tier && resource == kind && limit == max && count == max + 1
                 ));
             }
@@ -329,7 +329,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
                 .replace("textureSampleLevel", "textureSampleGrad")
                 .replace("material_parameters.amount", "1.0")
         ),
-        Err(Material3dShaderError::VertexSampling { .. })
+        Err(ShaderCompileError::VertexSampling { .. })
     ));
 }
 
@@ -354,8 +354,8 @@ fn rejects_unbindable_extra_resource_declarations_even_when_unused() {
         assert!(
             matches!(
                 result,
-                Err(Material3dShaderError::BindingGroup { .. }
-                    | Material3dShaderError::InvalidBinding { .. })
+                Err(ShaderCompileError::BindingGroup { .. }
+                    | ShaderCompileError::InvalidBinding { .. })
             ),
             "{declaration}: {result:?}"
         );
@@ -366,7 +366,7 @@ fn rejects_unbindable_extra_resource_declarations_even_when_unused() {
     );
     assert!(matches!(
         material(&duplicate),
-        Err(Material3dShaderError::InvalidBinding { binding: 4, .. })
+        Err(ShaderCompileError::InvalidBinding { binding: 4, .. })
     ));
 }
 
@@ -385,7 +385,7 @@ fn stage_access_matches_depth_shadow_and_main_layouts() {
         assert!(
             matches!(
                 compile_material_3d(&source, None, options),
-                Err(Material3dShaderError::HookResource {
+                Err(ShaderCompileError::HookResource {
                     hook: "vertex_displace",
                     ..
                 })
@@ -407,7 +407,7 @@ fn stage_access_matches_depth_shadow_and_main_layouts() {
     };
     assert!(matches!(
         compile_material_3d(&sampler, None, lean_scene_color),
-        Err(Material3dShaderError::HookResource {
+        Err(ShaderCompileError::HookResource {
             hook: "vertex_displace",
             binding: 3,
             ..
@@ -416,7 +416,7 @@ fn stage_access_matches_depth_shadow_and_main_layouts() {
     let unavailable_to_surface = SURFACE.replace("input.base_color.rgb", "view.eye.xyz");
     assert!(matches!(
         material(&unavailable_to_surface),
-        Err(Material3dShaderError::HookResource {
+        Err(ShaderCompileError::HookResource {
             hook: "surface_override",
             ..
         })
@@ -427,7 +427,7 @@ fn stage_access_matches_depth_shadow_and_main_layouts() {
     );
     assert!(matches!(
         compile_material_3d(&reads_scene_color, None, options),
-        Err(Material3dShaderError::HookResource {
+        Err(ShaderCompileError::HookResource {
             hook: "surface_override",
             binding: 2,
             ..
@@ -439,7 +439,7 @@ fn stage_access_matches_depth_shadow_and_main_layouts() {
     );
     assert!(matches!(
         compile_material_3d(&uses_scene_color_sampler, None, options),
-        Err(Material3dShaderError::HookResource {
+        Err(ShaderCompileError::HookResource {
             hook: "surface_override",
             binding: 3,
             ..
@@ -491,7 +491,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
     material(source).unwrap();
     let divergent = source.replace("view.eye.w > 0.0", "input.uv0.x > 0.0");
     assert!(
-        matches!(material(&divergent), Err(Material3dShaderError::Invalid(diagnostic)) if diagnostic.contains("textureSample"))
+        matches!(material(&divergent), Err(ShaderCompileError::Invalid(diagnostic)) if diagnostic.contains("textureSample"))
     );
 }
 

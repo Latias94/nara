@@ -45,7 +45,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     )?);
     for (x, metallic, roughness) in [(-0.8, 0.0, 1.0), (0.0, 1.0, 0.07), (0.8, 1.0, 1.0)] {
         world.spawn((
-            Mesh3d(Arc::clone(&quad)),
+            Mesh3d::from_mesh(Arc::clone(&quad)),
             StandardMaterial::from_color(Color::WHITE)
                 .roughness(roughness)
                 .metallic(metallic),
@@ -70,7 +70,7 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
         return Err(format!("unexpected cubemap IBL: sky {sky:?}, diffuse {matte:?}, polished {polished:?}, rough {rough:?}").into());
     }
 
-    let panorama = EnvironmentMap::equirectangular(64, 32, vec![[0.03, 0.65, 3.0]; 64 * 32])?;
+    let panorama = EnvironmentMap::try_equirectangular(64, 32, vec![[0.03, 0.65, 3.0]; 64 * 32])?;
     // The restore capture checks texture reuse separately.
     runner.warm_up_again(2);
     runner.runtime_mut().with_driver_scope(|scope| {
@@ -120,5 +120,5 @@ fn fixture_cube() -> Result<EnvironmentMap, nara::render3d::EnvironmentMapError>
             faces[4][y * SIDE + x] = [6.0, 0.05, 0.05];
         }
     }
-    EnvironmentMap::cubemap(SIDE as u32, faces)
+    EnvironmentMap::try_cubemap(SIDE as u32, faces)
 }

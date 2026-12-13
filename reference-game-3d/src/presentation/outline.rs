@@ -1,5 +1,5 @@
 use nara::{
-    asset::model::MeshTopology,
+    asset::{AssetResolver, model::MeshTopology},
     core::Mat4,
     ecs::schedule::IntoScheduleConfigs,
     prelude::*,
@@ -162,7 +162,7 @@ impl RenderPass for MaskPass {
                 .filter(visible)
                 .filter(|(.., role)| !selected(role))
             {
-                append(&mut self.vertices, mesh, clip * pose.matrix());
+                append(world, &mut self.vertices, mesh, clip * pose.matrix());
             }
             self.occluders = self.vertices.len() as u32;
             for (mesh, pose, _, _) in geometry
@@ -170,7 +170,7 @@ impl RenderPass for MaskPass {
                 .filter(visible)
                 .filter(|(.., role)| selected(role))
             {
-                append(&mut self.vertices, mesh, clip * pose.matrix());
+                append(world, &mut self.vertices, mesh, clip * pose.matrix());
             }
         }
     }
@@ -244,13 +244,14 @@ impl RenderPass for MaskPass {
     }
 }
 
-fn append(vertices: &mut Vec<[f32; 4]>, mesh: &Mesh3d, clip: Mat4) {
-    if mesh.0.topology() == MeshTopology::TriangleList {
+fn append(world: &World, vertices: &mut Vec<[f32; 4]>, mesh: &Mesh3d, clip: Mat4) {
+    if let Some(mesh) = AssetResolver::resolve(world, Some(&mesh.0)).value
+        && mesh.topology() == MeshTopology::TriangleList
+    {
         vertices.extend(
-            mesh.0
-                .indices()
+            mesh.indices()
                 .iter()
-                .map(|index| (clip * mesh.0.positions()[index as usize].extend(1.0)).to_array()),
+                .map(|index| (clip * mesh.positions()[index as usize].extend(1.0)).to_array()),
         );
     }
 }

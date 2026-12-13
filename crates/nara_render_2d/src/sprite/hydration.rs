@@ -18,7 +18,7 @@ use nara_render_core::image::{IMAGE_PLUGIN_ID, ImageAsset};
 
 use crate::{
     material::{
-        AlphaMode2d, Material2dBinding, SpriteMaterialBindingAsset, register_sprite_material_loader,
+        AlphaMode, Material2dBinding, SpriteMaterialBindingAsset, register_sprite_material_loader,
     },
     sprite::{NineSlice, Sprite, SpriteScaleMode},
 };
@@ -155,9 +155,9 @@ impl HydratedSprite {
             authored.material.alpha_mode,
         );
         merge_source_field(
-            material.map_unchanged(|material| &mut material.image),
-            &mut self.applied.material.image,
-            image,
+            material.map_unchanged(|material| &mut material.texture),
+            &mut self.applied.material.texture,
+            image.map(nara_asset::TextureRef::handle),
         );
     }
 
@@ -194,8 +194,8 @@ impl HydratedSprite {
     }
 }
 
-fn merge_source_field<T: Copy + PartialEq>(mut current: Mut<'_, T>, applied: &mut T, next: T) {
-    if *current == *applied && current.set_if_neq(next) {
+fn merge_source_field<T: Clone + PartialEq>(mut current: Mut<'_, T>, applied: &mut T, next: T) {
+    if *current == *applied && current.set_if_neq(next.clone()) {
         *applied = next;
     }
 }
@@ -205,9 +205,9 @@ fn authored_sprite(source: &SpriteSource) -> Sprite {
         SpriteScaleMode::Sliced(NineSlice::new(slice.x, slice.y, slice.z, slice.w))
     });
     let alpha_mode = if source.additive {
-        AlphaMode2d::Additive
+        AlphaMode::Blend(nara_asset::BlendMode::Additive)
     } else {
-        AlphaMode2d::Blend
+        AlphaMode::Blend(nara_asset::BlendMode::Straight)
     };
     Sprite::from_color(source.size, source.tint)
         .with_layer(source.layer)
@@ -249,10 +249,10 @@ fn hydrate_sprite_sources(
                     if tracked.created_sprite && !overridden_binding && *sprite == tracked.applied {
                         remove_if_unchanged(&mut commands, tracked.applied.clone());
                     } else {
-                        if sprite.material.image.is_some()
-                            && sprite.material.image == tracked.applied.material.image
+                        if sprite.material.texture.is_some()
+                            && sprite.material.texture == tracked.applied.material.texture
                         {
-                            sprite.material.image = None;
+                            sprite.material.texture = None;
                         }
                         if sprite.normal_map.is_some()
                             && sprite.normal_map == tracked.applied.normal_map
@@ -274,7 +274,17 @@ fn hydrate_sprite_sources(
         let image = ready_asset(
             &mut hydrated.image_request,
             source.image.map(AssetProductRef::primary),
-            hydrated.applied.material.image,
+            hydrated
+                .applied
+                .material
+                .texture
+                .as_ref()
+                .and_then(|texture| match texture {
+                    nara_asset::TextureRef::Image(nara_asset::AssetSlot::Handle(handle)) => {
+                        Some(*handle)
+                    }
+                    _ => None,
+                }),
             &mut server,
             &states,
             &images,
@@ -306,7 +316,7 @@ fn hydrate_sprite_sources(
         } else {
             hydrated.created_sprite = true;
             hydrated.applied = authored_sprite(source);
-            hydrated.applied.material.image = image;
+            hydrated.applied.material.texture = image.map(nara_asset::TextureRef::handle);
             hydrated.applied.normal_map = normal_map;
             commands.try_insert_if_new((hydrated.applied.clone(), Transform2d::default()));
         }

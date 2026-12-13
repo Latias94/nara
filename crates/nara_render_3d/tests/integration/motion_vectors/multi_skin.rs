@@ -1,5 +1,5 @@
 use nara_asset::{Assets, allocate_anonymous_handle};
-use nara_render_3d::{DirectionalLight, NotShadowCaster, WorldWind3d, WorldWindState3d};
+use nara_render_3d::{DirectionalLight, NotShadowCaster, WorldWind3d};
 use nara_scene::{FloatingOrigin3d, FloatingOriginSettings3d, spatial::ChildOf};
 
 use super::*;
@@ -208,7 +208,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     .unwrap();
     let position = Vec3::NEG_Z * 4.0;
     world.spawn((
-        Mesh3d(geometry::quad(Vec2::splat(0.5)).unwrap()),
+        Mesh3d::from_mesh(geometry::quad(Vec2::splat(0.5)).unwrap()),
         Transform3d::from_translation(base + position),
         material,
     ));
@@ -253,11 +253,11 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
         FloatingOrigin3d,
         Transform3d::from_translation(origin_delta),
     ));
-    world.insert_resource(WorldWindState3d(WorldWind3d {
+    world.spawn(WorldWind3d {
         speed: 0.0,
         noise_scale: 1.0,
         ..Default::default()
-    }));
+    });
     let material = Material3d::from_wgsl_with_options(
         SHADER,
         Material3dOptions {
@@ -268,7 +268,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     .unwrap();
     let position = eye + Vec3::NEG_Z * 4.0;
     world.spawn((
-        Mesh3d(geometry::quad(Vec2::splat(0.5)).unwrap()),
+        Mesh3d::from_mesh(geometry::quad(Vec2::splat(0.5)).unwrap()),
         Transform3d::from_translation(position),
         material,
     ));

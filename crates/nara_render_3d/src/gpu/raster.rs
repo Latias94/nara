@@ -18,7 +18,6 @@ use super::{
     custom_bindings::SceneColorViews,
     frame::{PbrLightingBindings, PbrViewGroups},
     ibl::IblBindings,
-    material::Alpha,
     pipeline::{DEPTH_FORMAT, PbrViewLayoutKey, Pipelines},
     reflections::ProbeBinding,
     scene::Background,
@@ -370,8 +369,14 @@ impl DeviceData {
                     record.view.viewport,
                 )?;
                 let draw = &record.scene.instances.draws[glass[0].draw];
-                let depth_write =
-                    record.scene.instances.materials.get(draw.material).alpha != Alpha::Blend;
+                let depth_write = record
+                    .scene
+                    .instances
+                    .materials
+                    .get(draw.material)
+                    .alpha
+                    .blend()
+                    .is_none();
                 self.record_color(
                     context,
                     record,

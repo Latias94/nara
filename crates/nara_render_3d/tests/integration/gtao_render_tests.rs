@@ -22,9 +22,11 @@ fn gtao_darkens_concave_corners_with_reverse_z_and_msaa() {
         intensity: 0.65,
         ..Default::default()
     });
-    world.spawn(Mesh3d(geometry::plane(Vec2::new(8.0, 6.0)).unwrap()));
+    world.spawn(Mesh3d::from_mesh(
+        geometry::plane(Vec2::new(8.0, 6.0)).unwrap(),
+    ));
     world.spawn((
-        Mesh3d(geometry::cuboid(Vec3::new(6.0, 2.0, 0.25)).unwrap()),
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::new(6.0, 2.0, 0.25)).unwrap()),
         Transform3d::from_translation(Vec3::new(0.0, 1.0, -1.125)),
     ));
     register_spatial_3d(&mut world);

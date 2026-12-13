@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn sampler_and_alpha_changes_keep_geometry_but_hidden_stale_maps_are_evicted() {
     let entity = Entity::PLACEHOLDER;
-    let image = nara_asset::allocate_anonymous_handle().unwrap();
+    let image = nara_asset::allocate_anonymous_handle::<nara_asset::image::ImageAsset>().unwrap();
     let layout = TileAtlasLayout::grid(Vec2::ONE, 1, 1);
     let tileset = TileSet::from_image(image, layout);
     let mut map = Tilemap::new(Vec2::ONE);
@@ -13,7 +13,9 @@ fn sampler_and_alpha_changes_keep_geometry_but_hidden_stale_maps_are_evicted() {
     let geometry = cache.capture(entity, &map, Affine2::IDENTITY, Some(&tileset));
     let updated = tileset
         .with_sampler(crate::material::SamplerDescriptor::LINEAR_CLAMP)
-        .with_alpha_mode(crate::material::AlphaMode2d::Additive);
+        .with_alpha_mode(crate::material::AlphaMode::Blend(
+            nara_asset::BlendMode::Additive,
+        ));
     let same = cache.capture(entity, &map, Affine2::IDENTITY, Some(&updated));
     assert!(Arc::ptr_eq(&geometry, &same));
 

@@ -85,25 +85,30 @@ impl Transform3d {
         self
     }
 
-    /// Rotates local `-Z` toward `target`, preserving translation and scale.
-    /// Returns `None` when [`Self::looking_at`] cannot construct an orientation.
+    /// Rotates local `-Z` toward `target`, preserving translation and scale. Uses a perpendicular
+    /// reference axis when `up` is invalid or nearly parallel. Coincident or nonfinite positions
+    /// retain the current rotation.
     #[must_use]
-    pub fn with_looking_at(self, target: Vec3, up: Vec3) -> Option<Self> {
-        Self::looking_at(self.translation, target, up).map(|pose| pose.with_scale(self.scale))
+    pub fn looking_at(self, target: Vec3, up: Vec3) -> Self {
+        self.try_looking_at(target, up).unwrap_or_else(|| {
+            let direction = target - self.translation;
+            let fallback = if direction.x.abs() <= direction.y.abs()
+                && direction.x.abs() <= direction.z.abs()
+            {
+                Vec3::X
+            } else if direction.y.abs() <= direction.z.abs() {
+                Vec3::Y
+            } else {
+                Vec3::Z
+            };
+            self.try_looking_at(target, fallback).unwrap_or(self)
+        })
     }
 
-    /// Rotates local `-Z` toward `target` or returns the current pose for degenerate inputs.
+    /// Rotates local `-Z` toward `target`, returning `None` for a degenerate direction or up axis.
     #[must_use]
-    pub fn looking_at_target(self, target: Vec3, up: Vec3) -> Self {
-        self.with_looking_at(target, up).unwrap_or(self)
-    }
-
-    /// Builds a unit-scale pose with local `-Z` facing `target`, using `up` to set the roll.
-    /// Returns `None` for non-finite inputs, a degenerate direction, or an invalid or nearly
-    /// parallel up vector.
-    #[must_use]
-    pub fn looking_at(translation: Vec3, target: Vec3, up: Vec3) -> Option<Self> {
-        Self::looking_to(translation, target - translation, up)
+    pub fn try_looking_at(mut self, target: Vec3, up: Vec3) -> Option<Self> {
+        self.look_at(target, up).then_some(self)
     }
 
     /// Builds a unit-scale pose with local `-Z` aligned to `direction`, using `up` to set roll.
@@ -418,24 +423,26 @@ mod tests {
     fn fluent_look_preserves_translation_and_scale() {
         let original = Transform3d::from_xyz(2.0, 1.0, 3.0).with_scale(Vec3::new(2.0, 0.5, -3.0));
         let target = original.translation + Vec3::X;
-        let oriented = original.with_looking_at(target, Vec3::Y).unwrap();
+        let oriented = original.try_looking_at(target, Vec3::Y).unwrap();
         assert_eq!(oriented.translation, original.translation);
         assert_eq!(oriented.scale, original.scale);
         assert!(oriented.forward().abs_diff_eq(Vec3::X, 1e-6));
-        assert_eq!(original.looking_at_target(target, Vec3::Y), oriented);
+        assert_eq!(original.looking_at(target, Vec3::Y), oriented);
     }
 
     #[test]
     fn fluent_look_preserves_the_previous_pose_for_invalid_inputs() {
         let original =
             Transform3d::from_rotation(Quat::from_rotation_z(0.5)).with_translation(Vec3::X);
-        for target in [
-            original.translation,
-            original.translation + Vec3::Y,
-            Vec3::NAN,
-        ] {
-            assert_eq!(original.with_looking_at(target, Vec3::Y), None);
-            assert_eq!(original.looking_at_target(target, Vec3::Y), original);
+        for target in [original.translation, Vec3::NAN] {
+            assert_eq!(original.try_looking_at(target, Vec3::Y), None);
+            assert_eq!(original.looking_at(target, Vec3::Y), original);
         }
+        let vertical = original.translation + Vec3::Y;
+        assert_eq!(original.try_looking_at(vertical, Vec3::Y), None);
+        let fallback = original.looking_at(vertical, Vec3::Y);
+        assert!(fallback.forward().abs_diff_eq(Vec3::Y, 1e-6));
+        assert_eq!(fallback.translation, original.translation);
+        assert_eq!(fallback.scale, original.scale);
     }
 }

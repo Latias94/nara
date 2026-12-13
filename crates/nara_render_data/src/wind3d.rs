@@ -1,5 +1,5 @@
 use nara_core::Vec2;
-use nara_ecs::{Component, Entity, Resource, World};
+use nara_ecs::{Component, Entity, World};
 use nara_reflect::Schema;
 use std::f32::consts::TAU;
 /// Global horizontal wind in world-space XZ coordinates.
@@ -36,29 +36,19 @@ impl Default for WorldWind3d {
     }
 }
 
-/// Code-first wind settings used when the world has no authored wind component.
-#[derive(Clone, Copy, Debug, Default, Resource)]
-pub struct WorldWindState3d(pub WorldWind3d);
-
 impl WorldWind3d {
-    /// Chooses the scene wind with the lowest entity ID, when one is present.
+    /// Chooses the active wind with the lowest entity ID, when one is present.
     pub fn select<'a>(authored: impl Iterator<Item = (Entity, &'a Self)>) -> Option<Self> {
         authored
             .min_by_key(|(entity, _)| *entity)
             .map(|(_, wind)| *wind)
     }
 
-    /// Resolves authored wind and the optional global fallback in any world, including offscreen
-    /// rendering worlds that do not run an application schedule.
+    /// Reads the active wind, including in offscreen worlds without an application schedule.
     pub fn from_world(world: &World) -> Option<Self> {
         world
             .try_query::<(Entity, &Self)>()
             .and_then(|mut authored| Self::select(authored.iter(world)))
-            .or_else(|| {
-                world
-                    .get_resource::<WorldWindState3d>()
-                    .map(|state| state.0)
-            })
     }
 
     pub fn sanitized(self) -> Self {

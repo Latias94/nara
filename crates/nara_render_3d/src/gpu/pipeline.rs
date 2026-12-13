@@ -144,7 +144,7 @@ impl PassPipeline {
                 },
                 wgpu::TextureFormat::Rgba16Float,
                 MsaaSamples::Off,
-                if key.alpha == Alpha::Blend {
+                if key.alpha.blend().is_some() {
                     DrawLayer::Transparent
                 } else {
                     DrawLayer::SceneColorOpaque

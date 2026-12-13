@@ -10,6 +10,7 @@ use nara_reflect::{
 };
 use thiserror::Error;
 
+pub use crate::render_assets::{Mesh3d, StandardMaterial};
 use crate::spatial::MorphWeights3d;
 pub use crate::spatial::{
     AudioListener3d, AudioReverbZone3d, AudioVelocity3d, SpatialAudio3d, Transform2d, Transform3d,
@@ -19,10 +20,9 @@ mod asset_links;
 mod camera;
 mod physics3d;
 mod render3d;
-mod spline;
 #[cfg(feature = "cook")]
 mod validate;
-pub use spline::*;
+pub use crate::spline::{Spline2d, Spline3d};
 mod vfx3d;
 pub use asset_links::{Links3d, SceneAssetLinkVisitor, SceneAssetLinks};
 pub use camera::Camera2dSource;
@@ -360,8 +360,8 @@ macro_rules! builtin_components {
             AmbientLight => initial,
             Fog3dSource => initial,
             ReflectionProbe3dSource => native,
-            Mesh3dSource => native,
-            StandardMaterialSource => native,
+            Mesh3d => native,
+            StandardMaterial => native,
             ModelScene3dSource => native,
             Billboard3dSource => initial,
             Decal3dSource => initial,

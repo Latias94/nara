@@ -5,7 +5,7 @@ use nara_core::{Color, Vec2, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
     AtmosphericSky3d, Camera3d, DirectionalLight, Gpu3dPass, Mesh3d, Projection3d, ShadowConfig3d,
-    StandardMaterial, WorldWind3d, WorldWindState3d, geometry,
+    StandardMaterial, WorldWind3d, geometry,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
@@ -158,7 +158,9 @@ impl Frame {
 }
 
 fn sun(world: &mut World, toward_light: Vec3) -> Entity {
-    let pose = Transform3d::looking_at(toward_light, Vec3::ZERO, Vec3::Z).unwrap();
+    let pose = Transform3d::from_translation(toward_light)
+        .try_looking_at(Vec3::ZERO, Vec3::Z)
+        .unwrap();
     let light = world
         .spawn((
             DirectionalLight {
@@ -181,7 +183,7 @@ fn sun(world: &mut World, toward_light: Vec3) -> Entity {
 fn cuboid(world: &mut World, center: Vec3, size: Vec3) {
     let pose = Transform3d::from_translation(center);
     world.spawn((
-        Mesh3d(geometry::cuboid(size).unwrap()),
+        Mesh3d::from_mesh(geometry::cuboid(size).unwrap()),
         StandardMaterial::default(),
         pose,
         GlobalTransform3d::from_transform(pose),
@@ -285,7 +287,7 @@ fn spatial_wind_warps_clouds_cloud_shadows_and_dust_at_fixed_mean_flow() {
         turbulence: 0.0,
         ..Default::default()
     };
-    world.insert_resource(WorldWindState3d(mean));
+    let wind_entity = world.spawn(mean).id();
     sun(&mut world, Vec3::new(0.2, 0.9, -0.8));
     cuboid(
         &mut world,
@@ -317,7 +319,10 @@ fn spatial_wind_warps_clouds_cloud_shadows_and_dust_at_fixed_mean_flow() {
         })
         .id();
     let uniform = render.draw(&world);
-    world.resource_mut::<WorldWindState3d>().0.turbulence = 1.0;
+    world
+        .get_mut::<WorldWind3d>(wind_entity)
+        .unwrap()
+        .turbulence = 1.0;
     let spatial = render.draw(&world);
     uniform.capture("clouds-and-shadow-mean-wind");
     spatial.capture("clouds-and-shadow-spatial-wind");
@@ -346,7 +351,7 @@ fn spatial_wind_warps_clouds_cloud_shadows_and_dust_at_fixed_mean_flow() {
         ..Default::default()
     });
     let spatial_dust = render.draw(&world);
-    world.resource_mut::<WorldWindState3d>().0 = mean;
+    *world.get_mut::<WorldWind3d>(wind_entity).unwrap() = mean;
     let uniform_dust = render.draw(&world);
     spatial_dust.capture("godrays-spatial-wind");
     uniform_dust.capture("godrays-mean-wind");
@@ -378,8 +383,11 @@ fn spatial_wind_warps_clouds_cloud_shadows_and_dust_at_fixed_mean_flow() {
         .unwrap()
         .enabled = false;
     let layer_drift = render.draw(&world);
-    world.resource_mut::<WorldWindState3d>().0.turbulence = 1.0;
-    world.resource_mut::<WorldWindState3d>().0.direction = Vec2::Y;
+    world
+        .get_mut::<WorldWind3d>(wind_entity)
+        .unwrap()
+        .turbulence = 1.0;
+    world.get_mut::<WorldWind3d>(wind_entity).unwrap().direction = Vec2::Y;
     let different_world_wind = render.draw(&world);
     assert!(
         layer_drift.0 == different_world_wind.0,
@@ -408,12 +416,12 @@ fn world_features_preserve_surface_and_volume_history_at_fifty_kilometres() {
     let world = app.world_mut().unwrap();
     world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
     world.spawn((FloatingOrigin3d, Transform3d::from_translation(base)));
-    world.insert_resource(WorldWindState3d(WorldWind3d {
+    world.spawn(WorldWind3d {
         direction: Vec2::new(0.6, 0.8),
         speed: 9.0,
         turbulence: 0.65,
         ..Default::default()
-    }));
+    });
     let toward_sun = Vec3::new(0.36, 0.9, -0.34).normalize();
     let day = AtmosphericSky3d {
         sun_direction: toward_sun,

@@ -11,7 +11,7 @@ fn inactive_or_empty_3d_releases_instance_residency() {
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
     let mut world = scene_world();
     let mesh = quad(Vec2::splat(0.25));
-    let mesh_lifetime = Arc::downgrade(&mesh.0);
+    let mesh_lifetime = Arc::downgrade(mesh.0.inline_asset().unwrap());
     let transform = Transform3d::from_translation(Vec3::NEG_Z * 3.0);
     let draws: Vec<_> = world
         .spawn_batch((0..128).map(|_| (mesh.clone(), transform)))

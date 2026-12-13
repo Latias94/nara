@@ -35,7 +35,7 @@ pub mod trail;
 #[cfg(feature = "runtime")]
 pub use camera::{CAMERA_2D_PLUGIN_ID, Camera2d, Camera2dPlugin};
 #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
-pub use gpu::GpuParticleEmitterState2d;
+pub use gpu::GpuParticlePlayback;
 pub use nara_render_data::{
     Aabb2d, Bone2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d,
     GpuParticleSpawnShape2d, MAX_GPU_PARTICLES_PER_EMITTER_2D, MeshSkin2d, MultiMesh2d,
@@ -52,7 +52,7 @@ pub use trail::Trail2dState;
 /// Cameras, drawing components, assets, and plugins for ordinary 2D rendering.
 pub mod prelude {
     #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
-    pub use crate::GpuParticleEmitterState2d;
+    pub use crate::GpuParticlePlayback;
     #[cfg(feature = "picking-input")]
     pub use crate::RayPick2dPlugin;
     #[cfg(feature = "animation")]
@@ -109,7 +109,7 @@ pub mod prelude {
     };
     #[cfg(feature = "image")]
     pub use nara_render_core::image::ImageAsset;
-    pub use nara_render_data::{AlphaMode2d, SpriteAnchor, TextureRegion};
+    pub use nara_render_data::{AlphaMode, SpriteAnchor, TextureRegion};
 }
 
 #[cfg(feature = "runtime")]

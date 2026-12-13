@@ -3,11 +3,11 @@
 use std::collections::BTreeSet;
 
 use nara_render_core::material::{
-    MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout, MaterialParameters,
-    validate_id, validate_name,
+    MaterialBindings, MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout,
+    MaterialParameters, validate_id, validate_name,
 };
 
-use super::{AlphaMode2d, hash_string};
+use super::{AlphaMode, hash_string};
 
 /// The bind group reserved for a material's uniform and additional textures.
 pub const MATERIAL_BIND_GROUP: u32 = 1;
@@ -73,7 +73,7 @@ impl MaterialTextureDeclaration {
 pub struct Material2dDeclaration {
     id: String,
     version: u32,
-    alpha_mode: AlphaMode2d,
+    alpha_mode: AlphaMode,
     parameters: MaterialParameterLayout,
     textures: Vec<MaterialTextureDeclaration>,
     semantic_digest: [u8; 32],
@@ -85,7 +85,7 @@ impl Material2dDeclaration {
     pub fn new(
         id: impl Into<String>,
         version: u32,
-        alpha_mode: AlphaMode2d,
+        alpha_mode: AlphaMode,
         parameters: MaterialParameterLayout,
         textures: Vec<MaterialTextureDeclaration>,
     ) -> Result<Self, MaterialDeclarationError> {
@@ -138,10 +138,32 @@ impl Material2dDeclaration {
     pub fn from_parameters<T: MaterialParameters>(
         id: impl Into<String>,
         version: u32,
-        alpha_mode: AlphaMode2d,
+        alpha_mode: AlphaMode,
         textures: Vec<MaterialTextureDeclaration>,
     ) -> Result<Self, MaterialDeclarationError> {
         Self::new(id, version, alpha_mode, T::parameter_layout()?, textures)
+    }
+
+    /// Assigns consecutive texture slots after the parameter uniform.
+    pub fn try_from_bindings<B: MaterialBindings>(
+        id: impl Into<String>,
+        version: u32,
+        alpha_mode: AlphaMode,
+    ) -> Result<Self, MaterialDeclarationError> {
+        if B::TEXTURES.len() > MAX_MATERIAL_TEXTURES {
+            return Err(MaterialDeclarationError::TooManyTextures {
+                count: B::TEXTURES.len(),
+                max: MAX_MATERIAL_TEXTURES,
+            });
+        }
+        let textures = B::TEXTURES
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                MaterialTextureDeclaration::new(field.id, field.name, 1 + index as u32)
+            })
+            .collect::<Result<_, _>>()?;
+        Self::from_parameters::<B::Parameters>(id, version, alpha_mode, textures)
     }
 
     /// Returns the persistent material family identity.
@@ -158,7 +180,7 @@ impl Material2dDeclaration {
 
     /// Returns the draw's alpha behavior.
     #[must_use]
-    pub const fn alpha_mode(&self) -> AlphaMode2d {
+    pub const fn alpha_mode(&self) -> AlphaMode {
         self.alpha_mode
     }
 
@@ -203,11 +225,9 @@ impl Material2dDeclaration {
         hasher.update(b"nara.material.semantic.v1\0");
         hash_string(&mut hasher, &self.id);
         hasher.update(&self.version.to_le_bytes());
-        hasher.update(&[match self.alpha_mode {
-            AlphaMode2d::Opaque => 0,
-            AlphaMode2d::Blend => 1,
-            AlphaMode2d::Additive => 2,
-        }]);
+        let (coverage, blend_or_cutoff) = self.alpha_mode.key();
+        hasher.update(&[coverage]);
+        hasher.update(&blend_or_cutoff.to_le_bytes());
         let mut fields: Vec<_> = self.parameters.fields().iter().collect();
         fields.sort_unstable_by(|left, right| left.id().cmp(right.id()));
         hasher.update(&(fields.len() as u32).to_le_bytes());

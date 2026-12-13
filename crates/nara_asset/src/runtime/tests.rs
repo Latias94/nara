@@ -193,6 +193,8 @@ fn path_independent_uncached_import_reads_by_id_and_refreshes_unchanged_source()
 
 #[test]
 fn compound_reload_preserves_both_values_on_decode_failure_and_recovers() {
+    use crate::{AssetResolutionState, AssetResolver, AssetSlot};
+
     let (_directory, entry, source) = project(compound_registry(), b"main-v1|aux-v1");
     let mut app = manual_reload_app(&source, BytesLoader);
     let world = app.world_mut().unwrap();
@@ -215,6 +217,11 @@ fn compound_reload_preserves_both_values_on_decode_failure_and_recovers() {
     let assets = world.resource::<Assets<Vec<u8>>>();
     assert_eq!(assets.get(primary).unwrap(), b"main-v1");
     assert_eq!(assets.get(auxiliary).unwrap(), b"aux-v1");
+    let slot = AssetSlot::product(AssetProductRef::primary(id));
+    let resolved = AssetResolver::<Vec<u8>>::resolve(world, Some(&slot));
+    assert_eq!(resolved.state, AssetResolutionState::Stale);
+    assert_eq!(resolved.handle, Some(primary));
+    assert_eq!(resolved.value.unwrap(), b"main-v1");
     for (handle, before) in handles.into_iter().zip(before) {
         let states = world.resource::<AssetStates>();
         let after = states.state(handle.id()).unwrap();
@@ -244,11 +251,71 @@ fn compound_reload_preserves_both_values_on_decode_failure_and_recovers() {
     let assets = world.resource::<Assets<Vec<u8>>>();
     assert_eq!(assets.get(primary).unwrap(), b"main-v3");
     assert_eq!(assets.get(auxiliary).unwrap(), b"aux-v3");
+    let resolved = AssetResolver::<Vec<u8>>::resolve(world, Some(&slot));
+    assert_eq!(resolved.state, AssetResolutionState::Ready);
+    assert_eq!(resolved.handle, Some(primary));
+    assert_eq!(resolved.value.unwrap(), b"main-v3");
     for handle in handles {
         let state = world.resource::<AssetStates>().state(handle.id()).unwrap();
         assert_eq!(state.load_state(), &LoadState::Loaded);
         assert_eq!(state.version(), AssetVersion::from_raw(2));
     }
+}
+
+#[test]
+fn resolver_retries_a_failed_load_and_refreshes_the_same_handle() {
+    use std::time::{Duration, Instant};
+
+    use crate::{AssetResolutionState, AssetResolver, AssetSlot};
+    type Resolver = AssetResolver<Vec<u8>>;
+
+    let (_directory, entry, source) = project(compound_registry(), b"broken");
+    let mut app = manual_reload_app(&source, BytesLoader);
+    let id = ENTRY.parse().unwrap();
+    let product = AssetProductRef::primary(id);
+    let slot = AssetSlot::product(product);
+    let world = app.world_mut().unwrap();
+    assert_eq!(
+        Resolver::resolve(world, Some(&slot)).state,
+        AssetResolutionState::Pending
+    );
+    let error = load_asset_product_sync::<Vec<u8>>(world, product).unwrap_err();
+    assert!(matches!(error, AssetLoadError::Decode { .. }));
+    let failed = Resolver::resolve(world, Some(&slot));
+    let handle = failed.handle.unwrap();
+    assert_eq!(failed.state, AssetResolutionState::Failed);
+    assert!(failed.value.is_none());
+
+    let recover = |app: &mut App, bytes: &[u8]| {
+        fs::write(&entry, bytes).unwrap();
+        let world = app.world_mut().unwrap();
+        assert_eq!(Resolver::retry(world, &slot).unwrap(), Some(handle));
+        assert_eq!(
+            Resolver::retry(world, &AssetSlot::handle(handle)).unwrap(),
+            Some(handle)
+        );
+        assert_eq!(Resolver::request(world, &slot).unwrap(), Some(handle));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.update_with_delta(Duration::ZERO).unwrap();
+            let resolved = Resolver::resolve(app.world(), Some(&slot));
+            if resolved.state == AssetResolutionState::Ready {
+                assert_eq!(resolved.handle, Some(handle));
+                assert_eq!(resolved.value.unwrap(), bytes);
+                break;
+            }
+            assert!(Instant::now() < deadline, "asset retry did not publish");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    recover(&mut app, b"first");
+    fs::write(&entry, b"broken").unwrap();
+    let world = app.world_mut().unwrap();
+    assert!(refresh_project_import(world, &source, id).is_err());
+    let stale = Resolver::resolve(world, Some(&slot));
+    assert_eq!(stale.state, AssetResolutionState::Stale);
+    assert_eq!(stale.value.unwrap(), b"first");
+    recover(&mut app, b"second");
 }
 
 #[test]

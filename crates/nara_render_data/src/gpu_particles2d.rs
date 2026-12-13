@@ -4,7 +4,7 @@ use nara_ecs::Component;
 use nara_reflect::{Schema, SchemaValue};
 use nara_scene::spatial::Transform2d;
 
-use crate::{AlphaMode2d, TextureRegion};
+use crate::{AlphaMode, TextureRegion};
 
 pub const MAX_GPU_PARTICLES_PER_EMITTER_2D: u32 = 131_072;
 
@@ -36,9 +36,7 @@ pub struct GpuParticleEmitter2d {
     pub max_particles: u32,
     pub emission_rate: f32,
     /// Number emitted on the first running step after creation or reset.
-    pub burst_count: u32,
-    /// False freezes particle ages, positions, and the emission clock until playback resumes.
-    pub playing: bool,
+    pub initial_burst: u32,
     /// Emit the initial burst once, then let it finish its lifetime.
     pub one_shot: bool,
     pub lifetime_min: f32,
@@ -62,7 +60,7 @@ pub struct GpuParticleEmitter2d {
     #[schema(skip)]
     pub texture: Option<Handle<ImageAsset>>,
     pub uv_rect: TextureRegion,
-    pub alpha_mode: AlphaMode2d,
+    pub alpha_mode: AlphaMode,
     /// Primary painter order before the world Z and `z_order` offset.
     pub layer: i32,
     /// Added to the entity's world Z for painter ordering.
@@ -81,8 +79,7 @@ impl Default for GpuParticleEmitter2d {
         Self {
             max_particles: 16_384,
             emission_rate: 256.0,
-            burst_count: 0,
-            playing: true,
+            initial_burst: 0,
             one_shot: false,
             lifetime_min: 0.5,
             lifetime_max: 1.5,
@@ -102,7 +99,7 @@ impl Default for GpuParticleEmitter2d {
             texture_source: None,
             texture: None,
             uv_rect: TextureRegion::FULL,
-            alpha_mode: AlphaMode2d::Blend,
+            alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Straight),
             layer: 0,
             z_order: 0.0,
             layers: RenderLayerMask::DEFAULT,

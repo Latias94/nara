@@ -21,7 +21,7 @@ fn static_groups_batch_across_gaps_and_other_draws_keep_their_order() {
     let key = |mesh| {
         Some(BatchKey {
             mesh,
-            surface: (None, None),
+            surface: None,
             material: FrameMaterial::Stock,
             layer: DrawLayer::Opaque,
             double_sided: false,
@@ -64,10 +64,10 @@ fn steady_state_does_not_rebatch_for_a_frustum_culled_custom_material() {
     )
     .unwrap();
     let visible = world
-        .spawn((Mesh3d(Arc::clone(&mesh)), material.clone()))
+        .spawn((Mesh3d::from_mesh(Arc::clone(&mesh)), material.clone()))
         .id();
     world.spawn((
-        Mesh3d(mesh),
+        Mesh3d::from_mesh(mesh),
         material,
         GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::X * 50.0)),
     ));
@@ -124,9 +124,13 @@ fn steady_state_does_not_rebatch_for_a_frustum_culled_custom_material() {
 fn camera_layers_filter_draws_and_shadow_casters_before_batching() {
     let mut world = World::new();
     let mesh = geometry::quad(Vec2::ONE).unwrap();
-    let first = world.spawn(Mesh3d(Arc::clone(&mesh))).id();
+    let first = world.spawn(Mesh3d::from_mesh(Arc::clone(&mesh))).id();
     let second = world
-        .spawn((Mesh3d(mesh), RenderLayers::layer(2), NotShadowCaster))
+        .spawn((
+            Mesh3d::from_mesh(mesh),
+            RenderLayers::layer(2),
+            NotShadowCaster,
+        ))
         .id();
     let mut views = ExtractedViews::default();
     let extent = Extent2d::new(16, 16).unwrap();

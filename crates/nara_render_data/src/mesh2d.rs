@@ -8,7 +8,7 @@ use nara_ecs::Component;
 use nara_reflect::Schema;
 use nara_scene::spatial::Transform2d;
 
-use crate::AlphaMode2d;
+use crate::AlphaMode;
 pub use crate::SkinWeight2d;
 
 mod cooked;
@@ -195,7 +195,7 @@ pub struct Mesh2dSource {
     #[schema(default = Color::WHITE)]
     pub tint: Color,
     #[schema(default)]
-    pub alpha_mode: AlphaMode2d,
+    pub alpha_mode: AlphaMode,
     /// Added to the entity's world Z for painter ordering.
     #[schema(default)]
     pub z_order: f32,

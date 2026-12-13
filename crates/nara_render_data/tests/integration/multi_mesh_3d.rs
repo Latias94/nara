@@ -61,7 +61,11 @@ fn signed_zero_custom_edits_change_the_revision_and_preserve_bits() {
 
 #[test]
 fn schema_preserves_bounds_tints_and_layer_masks() {
-    let mut multi = MultiMesh3d::default();
+    let product = "7eccb479-9efa-4285-a831-b0e980e6bac8".parse().unwrap();
+    let mut multi = MultiMesh3d::new(
+        nara_asset::AssetProductRef::primary(product),
+        Default::default(),
+    );
     let instance = MultiMesh3dInstance {
         transform: Affine3A::from_translation(Vec3::X * 2.0),
         color: Vec4::new(0.8, 0.55, 0.2, 1.0),

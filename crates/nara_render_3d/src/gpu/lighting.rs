@@ -5,16 +5,13 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 use nara_app::diagnostics::emit_diagnostic_to_tracing;
-use nara_asset::{
-    Assets,
-    image::{ImageAsset, ImageFlags, ImageFormat},
-};
+use nara_asset::image::{ImageAsset, ImageFlags, ImageFormat};
 use nara_core::{Color, Diagnostic, DiagnosticSeverity, Vec3, Vec4};
 use nara_ecs::{
     Entity, EntityRef, World,
     bevy_ecs::{entity::EntityHashSet, world::WorldId},
 };
-use nara_render_data::{AreaLight3d, LightCookie3d, RenderLayers, resolve_image_product};
+use nara_render_data::{AreaLight3d, LightCookie3d, RenderLayers};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::{AmbientLight, DirectionalLight, PointLight, ShadowBias3d, ShadowConfig3d, SpotLight};
@@ -158,19 +155,11 @@ impl CookieWarnings {
         {
             return None;
         }
-        // Report incompatible inputs at each step of the image fallback chain.
-        let mut supported = |image: &&ImageAsset| self.accepts(world.id(), entity, image);
         cookie
             .texture
-            .as_ref()
-            .filter(&mut supported)
-            .or_else(|| {
-                world
-                    .get_resource::<Assets<ImageAsset>>()?
-                    .get(cookie.image_handle?)
-                    .filter(&mut supported)
-            })
-            .or_else(|| resolve_image_product(world, cookie.image?).filter(supported))
+            .as_ref()?
+            .resolve(world)
+            .filter(|image| self.accepts(world.id(), entity, image))
     }
 
     fn accepts(&mut self, world: WorldId, entity: Entity, image: &ImageAsset) -> bool {

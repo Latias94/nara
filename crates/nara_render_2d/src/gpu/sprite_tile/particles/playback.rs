@@ -36,12 +36,18 @@ pub(super) struct RecordedSteps {
 
 impl Simulated {
     fn needs_dispatch(self, params: &SimulationParams) -> bool {
-        !self.started || self.youngest_age < self.lifetime_bound || params.emits_continuously()
+        !self.started
+            || self.youngest_age < self.lifetime_bound
+            || params.emits_continuously()
+            || params.immediate_burst() != 0
     }
 
     fn dispatch(&mut self, params: &SimulationParams) {
         self.youngest_age += params.dt();
-        if params.emits_continuously() || (!self.started && params.bursts()) {
+        if params.emits_continuously()
+            || params.immediate_burst() != 0
+            || (!self.started && params.bursts())
+        {
             let surviving_bound = if self.youngest_age < self.lifetime_bound {
                 self.lifetime_bound
             } else {
@@ -60,12 +66,14 @@ impl Playback {
         time: VirtualTime,
         settings: GpuParticleEmitter2d,
         affine: Affine2,
+        burst: u32,
     ) {
-        let params = SimulationParams::new(settings, affine, time.delta_seconds());
+        let params = SimulationParams::new(settings, affine, time.delta_seconds(), burst);
         if self.pending.is_empty() && !self.simulated.needs_dispatch(&params) {
             return;
         }
         if let Some(run) = self.pending.back_mut()
+            && burst == 0
             && run.first_frame.checked_add(run.steps) == Some(time.frame)
             && bytemuck::bytes_of(&run.params) == bytemuck::bytes_of(&params)
         {
@@ -101,6 +109,7 @@ impl Playback {
             self.pending.insert(1, remainder);
         }
 
+        let mut bursts = 0_u32;
         while pending_steps > MAX_PENDING_STEPS {
             let index = usize::from(preserve_burst);
             let Some(run) = self.pending.get_mut(index) else {
@@ -108,11 +117,26 @@ impl Playback {
             };
             let excess = pending_steps - MAX_PENDING_STEPS;
             let removed = excess.min(run.steps);
+            bursts = bursts.saturating_add(run.params.immediate_burst());
             run.first_frame += removed;
             run.steps -= removed;
             pending_steps -= removed;
             if run.steps == 0 {
                 self.pending.remove(index);
+            }
+        }
+        if let Some(run) = self.pending.get_mut(usize::from(preserve_burst))
+            && bursts != 0
+        {
+            let mut first = run.clone();
+            first.steps = 1;
+            first.params.add_burst(bursts);
+            if run.steps == 1 {
+                *run = first;
+            } else {
+                run.first_frame += 1;
+                run.steps -= 1;
+                self.pending.insert(usize::from(preserve_burst), first);
             }
         }
     }

@@ -19,8 +19,8 @@ use nara_render_data::{IrradianceProbe3d, Lightmap3dSource, LightmapAtlas3d, Lig
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity, builtin_component_schemas},
     components::{
-        AmbientLight, Camera3dSource, DirectionalLight, EnvironmentMapSource, Mesh3dSource,
-        PointLight, SpotLight, StandardMaterialSource,
+        AmbientLight, Camera3dSource, DirectionalLight, EnvironmentMapSource, Mesh3d, PointLight,
+        SpotLight, StandardMaterial,
     },
     cooked::{CookedRegistry, CookedScene},
     spatial::Transform3d,
@@ -449,7 +449,7 @@ fn fixture(root: &Path) {
         .unwrap();
         let material = Material3dAsset::new(Material3dDescriptor {
             base_color: color,
-            emissive,
+            emissive: emissive.into(),
             ..Default::default()
         })
         .unwrap();
@@ -462,14 +462,9 @@ fn fixture(root: &Path) {
         );
         let mut row = SceneEntity::new(entity(mesh_key), format!("Mesh {i}"));
         row.set(&Transform3d::default()).unwrap();
-        row.set(&Mesh3dSource {
-            mesh: primary(mesh_key),
-        })
-        .unwrap();
-        row.set(&StandardMaterialSource {
-            material: primary(material_key),
-        })
-        .unwrap();
+        row.set(&Mesh3d::product(primary(mesh_key))).unwrap();
+        row.set(&StandardMaterial::product(primary(material_key)))
+            .unwrap();
         if i == 0 {
             row.set(&Lightmap3dSource {
                 uv_rect: LightmapUvRect::new(Vec2::splat(0.125), Vec2::splat(0.75)).unwrap(),
@@ -480,8 +475,12 @@ fn fixture(root: &Path) {
         scene.entities.push(row);
     }
     let mut sun = SceneEntity::new(entity(6), "Sun");
-    sun.set(&Transform3d::looking_at(Vec3::new(0.22, 1.0, 0.02), Vec3::ZERO, Vec3::Z).unwrap())
-        .unwrap();
+    sun.set(
+        &Transform3d::from_translation(Vec3::new(0.22, 1.0, 0.02))
+            .try_looking_at(Vec3::ZERO, Vec3::Z)
+            .unwrap(),
+    )
+    .unwrap();
     sun.set(&DirectionalLight {
         intensity: 100.0,
         shadows_enabled: true,
@@ -491,12 +490,9 @@ fn fixture(root: &Path) {
     scene.entities.push(sun);
     let mut spot = SceneEntity::new(entity(7), "Spot");
     spot.set(
-        &Transform3d::looking_at(
-            Vec3::new(-0.1, 2.0, 0.5),
-            Vec3::new(-2.0, 1.0, 0.5),
-            Vec3::Y,
-        )
-        .unwrap(),
+        &Transform3d::from_translation(Vec3::new(-0.1, 2.0, 0.5))
+            .try_looking_at(Vec3::new(-2.0, 1.0, 0.5), Vec3::Y)
+            .unwrap(),
     )
     .unwrap();
     spot.set(&SpotLight {

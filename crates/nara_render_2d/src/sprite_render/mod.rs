@@ -39,8 +39,8 @@ pub use crate::sprite_render::types::SpriteRenderStats;
 pub use crate::sprite_render::types::SpriteTileChunk;
 pub(crate) use crate::sprite_render::types::{
     ExtractedSprite, ExtractedSpriteKind, ExtractedSprites, NormalMapState, PreparedMaterial2d,
-    QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches,
-    SpriteInstance, SpriteMaterialKey, TextureUvRect,
+    PreparedTexture2d, QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind,
+    SpriteBatches, SpriteInstance, SpriteMaterialKey, TextureUvRect,
 };
 use crate::{picking::PointerPickEvent2d, trail::record_trails};
 
@@ -50,8 +50,8 @@ pub mod batching {
     pub use crate::sprite::SpriteMaterial as ExtractedSpriteMaterial;
     pub use crate::sprite_render::types::{
         ExtractedSprite, ExtractedSpriteKind, ExtractedSprites, NormalMapState, PreparedMaterial2d,
-        QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches,
-        SpriteInstance, SpriteMaterialKey, TextureUvRect,
+        PreparedTexture2d, QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind,
+        SpriteBatches, SpriteInstance, SpriteMaterialKey, TextureUvRect,
     };
 }
 
@@ -87,7 +87,7 @@ impl Plugin for SpriteRenderPlugin {
         app.add_message::<PointerPickEvent2d>()?;
         app.add_systems(
             CoreStage::Extract,
-            (record_trails, extract_sprites)
+            (extract::request_textures, record_trails, extract_sprites)
                 .chain()
                 .after(RenderExtractSet::Views),
         )?;

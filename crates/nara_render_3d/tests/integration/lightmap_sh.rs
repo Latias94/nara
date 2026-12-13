@@ -129,7 +129,7 @@ mod gpu_tests {
     use std::time::Duration;
 
     use nara_asset::model::{
-        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes,
+        AlphaMode, Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes,
     };
     use nara_core::Mat4;
     use nara_ecs::World;
@@ -174,7 +174,7 @@ mod gpu_tests {
             tex_coords_1: Some(uvs),
             ..Default::default()
         };
-        Mesh3d(Arc::new(MeshAsset::new(positions, indices, attrs).unwrap()))
+        Mesh3d::from_mesh(Arc::new(MeshAsset::new(positions, indices, attrs).unwrap()))
     }
 
     fn white_diffuse_material() -> StandardMaterial {
@@ -182,10 +182,10 @@ mod gpu_tests {
             base_color: Color::WHITE,
             metallic: 0.0,
             roughness: 1.0,
-            alpha_mode: MaterialAlphaMode::Opaque,
+            alpha_mode: AlphaMode::Opaque,
             ..Default::default()
         };
-        StandardMaterial(Arc::new(Material3dAsset::new(desc).unwrap()))
+        StandardMaterial::from_asset(Arc::new(Material3dAsset::new(desc).unwrap()))
     }
 
     struct FrameReq {
@@ -394,7 +394,7 @@ mod gpu_tests {
             },
             GlobalTransform3d::IDENTITY,
         ));
-        let env = EnvironmentMap::equirectangular(2, 1, vec![[0.6, 0.6, 0.6]; 2]).unwrap();
+        let env = EnvironmentMap::try_equirectangular(2, 1, vec![[0.6, 0.6, 0.6]; 2]).unwrap();
         let camera = world
             .spawn((HdrSettings::linear(), Camera3d::default(), env))
             .id();

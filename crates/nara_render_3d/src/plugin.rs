@@ -1,7 +1,6 @@
 use crate::{
     DayNightCycle3d, Gpu3dPass, GpuDrivenConfig, Material3dShaderAsset, Outline3d,
-    OutlineSettings3d, ShadowConfig3d, ViewJitters3d, WorldWindState3d, authored, lod, model_scene,
-    sky, vfx,
+    OutlineSettings3d, ShadowConfig3d, ViewJitters3d, authored, lod, model_scene, sky, vfx,
 };
 
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError};
@@ -80,7 +79,6 @@ impl Plugin for Render3dCorePlugin {
                 .before(RenderExtractSet::AdditionalViews),
         )?;
         app.init_resource::<ShadowConfig3d>()?;
-        app.init_resource::<WorldWindState3d>()?;
         app.init_resource::<GpuDrivenConfig>()?;
         app.init_resource::<ViewJitters3d>()?;
         let world = app.world_mut()?;

@@ -101,7 +101,7 @@ fn stock_scene_color_manifest_prewarms_the_first_transmissive_draw() {
         &mut world,
         Vec2::ONE,
         Vec3::NEG_Z * 3.0,
-        StandardMaterial(Arc::new(
+        StandardMaterial::from_asset(Arc::new(
             Material3dAsset::new(Material3dDescriptor {
                 transmission_factor: 1.0,
                 ..Default::default()
@@ -614,15 +614,22 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
         &mut world,
         Vec2::splat(0.9),
         Vec3::NEG_Z * 5.0,
-        unlit(Color::rgb(1.0, 0.0, 0.0), MaterialAlphaMode::Opaque),
+        unlit(Color::rgb(1.0, 0.0, 0.0), AlphaMode::Opaque),
     );
     let foreground = spawn_quad(
         &mut world,
         Vec2::splat(0.5),
         Vec3::NEG_Z * 3.0,
-        unlit(Color::WHITE, MaterialAlphaMode::Opaque),
+        unlit(Color::WHITE, AlphaMode::Opaque),
     );
-    let mesh = world.get::<Mesh3d>(foreground).unwrap().0.as_ref().clone();
+    let mesh = world
+        .get::<Mesh3d>(foreground)
+        .unwrap()
+        .0
+        .inline_asset()
+        .unwrap()
+        .as_ref()
+        .clone();
     let handle = allocate_anonymous_handle().unwrap();
     world.init_resource::<Assets<MeshAsset>>();
     world
@@ -639,7 +646,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
             [3.0, f32::INFINITY]
                 .map(|max_distance| LodLevel3dHandles {
                     max_distance,
-                    mesh: handle,
+                    mesh: handle.into(),
                     material: None,
                 })
                 .to_vec(),
@@ -812,7 +819,7 @@ fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
         &mut world,
         Vec2::splat(0.6),
         Vec3::NEG_Z * 3.0,
-        unlit(Color::WHITE, MaterialAlphaMode::Mask { cutoff: 0.5 }),
+        unlit(Color::WHITE, AlphaMode::Mask { cutoff: 0.5 }),
     );
     propagate_scene(&mut world);
     let valid = |color: [f32; 4]| {
@@ -1077,7 +1084,7 @@ fn new_live_material_entities_wait_for_reloaded_pass_variants() {
             &mut world,
             Vec2::splat(0.3),
             Vec3::new(translation, 0.0, -3.0),
-            unlit(Color::WHITE, MaterialAlphaMode::Opaque),
+            unlit(Color::WHITE, AlphaMode::Opaque),
         );
         world.entity_mut(entity).insert(after.clone());
         world.get_mut::<Transform3d>(entity).unwrap().scale.x = scale;
@@ -1128,7 +1135,7 @@ fn live_material_math_reload_reuses_the_prepared_uniform_without_gpu_buffer_work
         &mut world,
         Vec2::splat(0.6),
         Vec3::NEG_Z * 3.0,
-        unlit(Color::WHITE, MaterialAlphaMode::Opaque),
+        unlit(Color::WHITE, AlphaMode::Opaque),
     );
     let handle = allocate_anonymous_handle().unwrap();
     let options = Material3dOptions {
