@@ -149,7 +149,7 @@ fn host_web_host_delivery_keeps_release_catalogs_and_cached_bundles_separate() {
             (3, hits, 2 - hits)
         );
         let mut archive = Cursor::new(Vec::new());
-        pack.write(&mut archive, &[]).unwrap();
+        pack.write(&mut archive, None, &[]).unwrap();
         let archive = NpakArchive::from_bytes(archive.into_inner()).unwrap();
         let product = AssetProductRef::named(UNUSED.parse().unwrap(), "platform").unwrap();
         assert_eq!(

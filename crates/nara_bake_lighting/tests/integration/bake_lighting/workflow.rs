@@ -170,6 +170,70 @@ fn direct_and_ambient_are_opt_in_and_probe_matches_the_surface() {
 }
 
 #[test]
+fn direct_bake_rejects_a_light_with_an_uncovered_render_layer() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture(root);
+    let scene_path = root.join("assets/box.scene.ron");
+    edit_scene(&scene_path, |scene| {
+        let sun = scene
+            .entities
+            .iter_mut()
+            .find(|row| row.id == entity(6))
+            .unwrap();
+        sun.set(&RenderLayers::DEFAULT.union(RenderLayers::layer(3)))
+            .unwrap();
+        let unbaked_mesh = scene
+            .entities
+            .iter_mut()
+            .find(|row| row.id == entity(2))
+            .unwrap();
+        unbaked_mesh.set(&RenderLayers::layer(3)).unwrap();
+    });
+    cook(root);
+    let original = fs::read(&scene_path).unwrap();
+    let options = BakeLightingOptions {
+        samples: 1,
+        bounces: 0,
+        atlas_size: 64,
+        ..Default::default()
+    };
+    for dry_run in [true, false] {
+        let report = run(
+            root,
+            BakeLightingOptions {
+                include_direct: true,
+                dry_run,
+                ..options.clone()
+            },
+        );
+        assert!(!report.ok, "{report:?}");
+        let diagnostic = report
+            .diagnostics
+            .iter()
+            .find(|entry| entry.code == "nara.bake_lighting.uncovered_light_layers")
+            .unwrap();
+        assert_eq!(diagnostic.entity_id, Some(entity(6)));
+        assert!(diagnostic.message.contains("Sun"));
+        assert!(diagnostic.message.contains("uncovered render layers: [3]"));
+        assert!(!root.join("assets/baked-lighting").exists());
+        assert_eq!(fs::read(&scene_path).unwrap(), original);
+    }
+    let report = json(run(root, options));
+    let bytes = read_output(root, &report);
+    let registry = registry();
+    let artifact = CookedScene::parse(&bytes).unwrap();
+    let cooked = artifact.prepare(&registry).unwrap();
+    assert!(
+        cooked
+            .row(entity(6))
+            .unwrap()
+            .get::<DirectionalLight>()
+            .is_some()
+    );
+}
+
+#[test]
 fn unsupported_environment_keeps_runtime_diffuse_ibl() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();

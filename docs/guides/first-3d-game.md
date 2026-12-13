@@ -27,6 +27,7 @@ nara = { path = "../nara", default-features = false, features = ["full-3d"] }
 `3d` includes physics, rendering, input, and `scene-cooked`. `DefaultPlugins::new` installs
 `ScenePlugin` for loading packaged scenes. Add `desktop-winit` for a minimal native windowed game.
 `full-3d` adds the window host, world features, navigation, audio, UI, and save support.
+On Linux it uses ALSA through `audio-device`. Enable `audio-pipewire` for native PipeWire.
 `dev-3d` enables source asset import, WESL compilation, navigation baking, and GPU diagnostics
 for development. Use the shipping profile when distributing cooked assets.
 
@@ -78,9 +79,12 @@ AssetMeta(id: "90c89863-4739-4c7b-b84d-36028a063298", importer: "nara.baozi", se
 
 Cook and export from the game directory. The standard CLI and the starter's `nara_cook` source
 preview both enable Baozi. Use `--trusted` to let Cargo run the project's schema exporter.
+Cook and Export read source assets and sidecars. Use `nara check --fix-sidecars` to create missing
+sidecars. Commit `Cargo.lock` for locked export. `--unlocked` allows Cargo to update it.
 
 ```text
 nara inspect --asset model.glb --json
+cargo generate-lockfile
 nara cook --trusted
 nara export --out ../beacon-desktop --trusted
 ```
@@ -91,12 +95,13 @@ Load the primary `ModelAsset` by UUID and attach `ModelScene3d` to spawn its mes
 The spawned model exposes its cooked clips through `ModelAnimations::named`. Relay Vault's
 [pilot setup](../../reference-game-3d/src/pilot.rs) shows the skinned hierarchy and its graph.
 
-Keep `game.npak` alongside the exported executable. The archive holds runtime products and their
+Keep `game.npak` alongside the exported executable. The 3D starter uses `[delivery].scenes[0]` as
+its entry scene in development and in both exports. The archive holds runtime products and their
 dependencies. Cook keys the import cache by host platform and lets an importer use that platform
 when generating a product. Stock model products include a CPU upload fallback for GPUs without
-BC texture support. Add `--target web` to export a static WebGPU bundle. Use `[delivery].boot_assets`
-for music, menus, and other assets you load during startup. Relay Vault cooks and preloads Vorbis
-and Opus from the boot pack. [Relay Vault](../../reference-game-3d/README.md)
+BC texture support. Add `--target web` to build a static WebGPU bundle. Use `[delivery].boot_assets`
+for music, menus, and other assets you load during startup.
+Relay Vault cooks and preloads Vorbis and Opus from the boot pack. [Relay Vault](../../reference-game-3d/README.md)
 
 To bake a 3D navigation surface, place a `.nav3d.ron` recipe in the asset directory and list it in
 `[delivery].assets` or `boot_assets`. Cook emits the NNAV product. With `nav-3d`, load it as

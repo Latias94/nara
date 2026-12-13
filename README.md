@@ -64,7 +64,7 @@ platforms for testing jump and landing. [First 2D game guide](docs/guides/first-
 
 ```text
 cargo run --locked --example first_game --no-default-features --features full-2d
-cargo run --locked --example platformer_demo --no-default-features --features full-2d
+cargo run --locked --example platformer_demo --no-default-features --features scene-cooked,physics-2d,render-2d,desktop-winit
 ```
 
 ## Why Nara
@@ -131,7 +131,7 @@ Choose a tier with `--no-default-features --features <profile>`.
 
 | Tier | Profiles | Use |
 | --- | --- | --- |
-| Development | `dev-2d`, `dev-3d` | Desktop iteration builds with Winit, device audio, gamepads, cooked scenes, replay, hostless UI, PNG import (`ImageAsset::from_png`), WESL, live metrics (`F3`/`F12`), and GPU timestamps. `dev-3d` adds world rendering and `nav-bake-3d`. |
+| Development | `dev-2d`, `dev-3d` | Desktop iteration with Winit, audio, gamepads, cooked scenes, replay, hostless UI, `load_image`, WESL, live metrics (`F3`/`F12`), and GPU timestamps. `dev-2d` includes `nav-bake-2d`. `dev-3d` includes world rendering and `nav-bake-3d`. |
 | Full runtime | `full-2d`, `full-3d` | Lean shipping builds (desktop and WebGPU) with cooked scenes, Winit, hostless UI, saves, replay, audio, gamepads, and navigation—free of PNG/WESL/authoring compilers. `full-3d` also includes terrain, foliage, trees, ocean, clouds, and godrays. |
 | Minimal rendering | `2d`, `3d` | Headless WGPU rendering, input, and Rapier for the selected dimension (no window or audio device; use `dev-*`/`full-*` or add `desktop-winit` to open a window). `3d` includes cooked scene loading. |
 | Simulation | `headless` | App, ECS, assets, and spatial state for tests and servers. Add `physics-2d` for Rapier 2D or `replay` for fixed input recording and playback. |
@@ -200,12 +200,17 @@ asset-root-relative path. The default build includes Baozi for inspecting and co
 
 `new`, `inspect`, `check`, `schema`, `cook`, `export`, `bake-lighting`, `verify`, `shot`, and `replay`
 accept `--json` and write one versioned payload to stdout. Progress and build logs go to stderr.
-Inspection findings appear in `diagnostics` alongside the report. `nara inspect` exits `0` when no
-error-level diagnostics are reported, `1` when error-level diagnostics or check failures occur, and `2`
-on invalid CLI arguments. Failed commands return a nonzero exit status with `ok: false` and structured
-diagnostics.
+`nara schema` prints the raw catalog by default. `--json` includes it under `catalog` alongside
+`schema_version`, `ok`, and `diagnostics`.
 
-Build the optional GPU helper with `cargo build --locked -p nara_shot --bin nara-shot`.
+| Exit code | Result | JSON `failure_kind` on error |
+| --- | --- | --- |
+| `0` | Success | |
+| `1` | Project, check, budget, or replay failure | `domain` |
+| `2` | Invalid CLI arguments or usage | `usage` |
+| `3` | Tool or environment failure, including interruption | `tool` |
+
+Install the optional GPU helper with `cargo install --locked --path tools/nara_shot --bin nara-shot`.
 Use `nara shot <project> --out shot.png --json` to capture the first delivery scene from
 `.nara/game.npak`. Select another scene by path or UUID with `--scene`. Use `--archive` for a
 specific archive or `--cook` to bake one. `--cook --trusted` permits the project schema exporter to run.
@@ -216,9 +221,15 @@ PNG output uses sRGB with straight alpha by default (`srgb-straight`). Use `srgb
 composite over black and save opaque sRGB. The capture timeout defaults to 120 seconds and can
 be changed with `--timeout-secs`.
 Captures render cooked components. Geometry and effects created by game code require a game-owned probe.
-From a cooked project, run `nara-shot --budget --json --frames 60 > budget.json` to sample offscreen
-runtime metrics. Run `nara verify --budget --budget-report budget.json --max-entities 250` to apply a
-limit, or use `nara verify --budget --trusted --helper <path-to-nara-shot>` to measure during verification.
+From the cooked Night Relay project, run
+`nara-shot --budget --scene night-relay.scene.ron --json --frames 60 > budget.json` to
+sample offscreen runtime metrics. The report identifies the scene UUID, archive BLAKE3 hash, GPU
+adapter, and skipped component and dependency counts. Use
+`nara verify --budget --budget-report budget.json --max-entities 250` to verify the report.
+Use `nara verify --budget --scene night-relay.scene.ron --trusted` to capture and verify in one
+command. Add `--strict` to require zero skipped components and dependencies. Night Relay has
+game-owned components, so strict mode requires a game-owned probe that loads them and reports
+the skip counts.
 Put repeatable limits in `[verify.budget]` in `nara.toml`.
 
 Use `nara replay compare <expected.json> <actual.json> --json` to locate the first differing tick.
@@ -240,16 +251,22 @@ python -m http.server --directory ./night-relay-web
 Open `http://localhost:8000` in a WebGPU browser. A click or key press enables audio. Serve the entire
 output directory, including the bootstrap, stylesheet, and any `snippets/` generated by wasm-bindgen.
 Use HTTPS for remote hosting. `[delivery].scenes`, `assets`, and `boot_assets` accept asset paths or
-UUIDs. The first scene, explicit boot assets, and their immediate dependencies are available at
-startup. Other web scenes fetch their packs on demand. Desktop packages include the same assets in
-`game.npak`, where the runtime can look up sources by asset-root-relative path. Set
+UUIDs. Both starters use `[delivery].scenes[0]` as the entry scene. Cook records its product key in
+the desktop archive and the Web boot pack. Other web scenes fetch their packs on demand. Set
 `delivery.web_features` to override the extra Cargo features used for web export.
+
+Cook and Export read source assets and sidecars. Use `nara check --fix-sidecars` to register
+missing sidecars and report their UUIDs. Commit the game's `Cargo.lock` before export. Export uses
+Cargo `--locked` for dependency resolution and builds. Use `--unlocked` to let Cargo create or
+update the lockfile. The JSON report includes the Rust toolchain, lockfile BLAKE3 hash, active game
+features, and `wasm-opt` version when used. Web export checks for `nara_segmented_start` before
+publishing the bundle.
 
 Cook and run [Relay Vault](reference-game-3d/README.md), the 3D reference game.
 
 ```text
 nara cook reference-game-3d --trusted
-cargo run --locked --manifest-path reference-game-3d/Cargo.toml
+cargo run --locked --manifest-path reference-game-3d/Cargo.toml -- --project reference-game-3d
 ```
 
 Run the [game UI example](examples/game_ui/main.rs) for a Fret menu with gamepad navigation,
@@ -263,12 +280,25 @@ cargo run --locked --example game_ui --features desktop-winit,debug-hud,audio-de
 Follow the [native editor guide](docs/guides/native-editor.md) to edit Night Relay and play the
 current edit using a sibling Open-GPUI checkout.
 
+### Cook features
+
+`nara_cook` enables `2d`, `3d`, and `baozi-importer` by default. Source-only desktop tooling can
+select the features that match the project.
+
+| `nara_cook` feature | Capabilities |
+| --- | --- |
+| `2d` | 2D delivery, sprite shaders, and `.nav2d.ron` baking |
+| `3d` | 3D delivery, PBR shaders, pipeline manifests, and `.nav3d.ron` baking |
+| `baozi-importer` | 3D delivery with glTF, GLB, OBJ, PLY, and STL import |
+| `source-preview` | Mounts authored assets in desktop development builds and enables hot reload support |
+| `schema-2d`, `schema-3d` | Adds physics schemas for the selected dimension |
+| `delivery` | Shared Cook and Export infrastructure included by `2d`, `3d`, and `source-preview` |
+
 ### Linux dependencies
 
-Install `libasound2-dev` and `pkg-config` on Debian or Ubuntu for `audio-device`. For
-`audio-pipewire` and the two full profiles, also install `libpipewire-0.3-dev` and `libclang-dev`.
-CPAL prefers an available native PipeWire service and falls back to ALSA. Games built with only
-`audio-device` can use the system's `pipewire-alsa` plugin and have no native PipeWire linkage.
+Install `libasound2-dev` and `pkg-config` on Debian or Ubuntu for `audio-device`, which the full
+profiles enable. ALSA can use the system's `pipewire-alsa` plugin. To link native PipeWire with
+ALSA fallback, enable `audio-pipewire` and install `libpipewire-0.3-dev` and `libclang-dev`.
 Optional evdev gamepad support requires `libudev-dev`.
 
 ## Examples, 3D PBR & Verification
@@ -278,7 +308,7 @@ platforms. Move with **A/D** or the **arrow keys**, and jump with **Space**. Add
 replay a slope climb and one-way landing and exit after the window presents the result.
 
 ```text
-cargo run --locked --example platformer_demo --features scene-cooked,physics-2d,presentation-2d,desktop-winit,render-wgpu
+cargo run --locked --example platformer_demo --no-default-features --features scene-cooked,physics-2d,render-2d,desktop-winit
 ```
 
 The [PBR demo](examples/pbr_demo.rs) compares six spheres under the same HDR studio lighting.

@@ -111,7 +111,7 @@ fn shader_fixture(project: &Path) {
 
 fn read_shaders(bytes: Vec<u8>) -> [String; 2] {
     let archive = NpakArchive::from_bytes(bytes).unwrap();
-    assert_eq!(archive.entries().len(), 5);
+    assert_eq!(archive.entries().len(), 6);
     assert!(archive.entry(SHARED_MODULE.parse().unwrap()).is_none());
     let [sprite, post] = [
         (SHADER, NpakEntryKind::Shader),
@@ -936,6 +936,13 @@ fn wesl_type_errors_keep_the_last_archive_and_abort_export_before_building() {
     fs::write(
         project.join("Cargo.toml"),
         "[package]\nname = 'fixture'\nversion = '0.1.0'\nautobins = false\n",
+    )
+    .unwrap();
+    fs::create_dir(project.join("src")).unwrap();
+    fs::write(project.join("src/lib.rs"), "").unwrap();
+    fs::write(
+        project.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = 'fixture'\nversion = '0.1.0'\n",
     )
     .unwrap();
     fs::write(

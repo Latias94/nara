@@ -12,7 +12,10 @@ use serde::{
 };
 use serde_json::{Map, Value};
 
-use super::{BudgetError, BudgetReport, Diagnostic, MAX_REPORT_BYTES};
+use super::{
+    AssetId, BudgetError, BudgetProvenance, BudgetReport, CaptureAdapter, Diagnostic, FailureKind,
+    MAX_REPORT_BYTES, diagnostics_ok,
+};
 
 const SCHEMA_VERSION: u32 = 1;
 const BUDGET_CATEGORY: &str = "budget";
@@ -110,10 +113,16 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
 struct SnapshotSeries {
     schema_version: Option<u32>,
     ok: Option<bool>,
+    failure_kind: Option<FailureKind>,
     #[serde(default)]
     diagnostics: Vec<Diagnostic>,
     #[serde(rename = "vram_bytes_source")]
     _vram_bytes_source: Option<String>,
+    scene_id: Option<AssetId>,
+    archive_blake3: Option<String>,
+    adapter: Option<CaptureAdapter>,
+    skipped_component_count: Option<usize>,
+    skipped_dependency_count: Option<usize>,
     #[serde(rename = "snapshots")]
     _snapshots: IgnoredAny,
 }
@@ -121,6 +130,7 @@ struct SnapshotSeries {
 pub(super) struct BudgetEvidence {
     pub(super) samples: Samples,
     pub(super) diagnostics: Vec<Diagnostic>,
+    pub(super) capture: Option<BudgetProvenance>,
     bytes: Vec<u8>,
     format: EvidenceFormat,
 }
@@ -181,6 +191,7 @@ impl BudgetEvidence {
             .map_err(|error| report_invalid(error.to_string()))?;
         let mut samples = Samples::default();
         let mut diagnostics = Vec::new();
+        let mut capture = None;
         let format = if keys.trace {
             if keys.snapshots {
                 return Err(report_invalid(
@@ -195,10 +206,25 @@ impl BudgetEvidence {
                     serde_json::from_slice::<JsonObject<SnapshotSeries>>(&bytes)
                         .map_err(|error| report_invalid(error.to_string()))?;
                 check_version(series.schema_version).map_err(report_invalid)?;
-                if series.ok == Some(false)
-                    || !crate::workflow::diagnostics::diagnostics_ok(&series.diagnostics)
+                let ok = diagnostics_ok(&series.diagnostics);
+                if series.ok.unwrap_or(true) != ok
+                    || (!ok && series.failure_kind != Some(FailureKind::Domain))
                 {
                     return Err(report_invalid("the probe reported a failed capture".into()));
+                }
+                if series.scene_id.is_some()
+                    || series.archive_blake3.is_some()
+                    || series.adapter.is_some()
+                    || series.skipped_component_count.is_some()
+                    || series.skipped_dependency_count.is_some()
+                {
+                    capture = Some(BudgetProvenance {
+                        scene_id: series.scene_id,
+                        archive_blake3: series.archive_blake3,
+                        adapter: series.adapter,
+                        skipped_component_count: series.skipped_component_count,
+                        skipped_dependency_count: series.skipped_dependency_count,
+                    });
                 }
                 diagnostics = series.diagnostics;
                 Some(bytes.len() - field(&bytes, "snapshots").map_err(report_invalid)?.len())
@@ -215,6 +241,7 @@ impl BudgetEvidence {
         Ok(Self {
             samples,
             diagnostics,
+            capture,
             bytes,
             format,
         })

@@ -24,8 +24,8 @@ For a hand-written Cargo project, choose the Nara profile that matches how you p
 
 | Nara feature | Use |
 | --- | --- |
-| `dev-2d` | Desktop prototyping with PNG import, WESL shaders, GPU timestamps, and a debug HUD. |
-| `full-2d` | Desktop or browser shipping with cooked assets. PNG decoding is kept out of the runtime. |
+| `dev-2d` | Desktop prototyping with `load_image`, WESL shaders, 2D navigation baking, GPU timestamps, and a debug HUD. |
+| `full-2d` | Desktop or browser shipping with cooked assets and device audio. Linux uses ALSA by default. |
 | `2d` | Headless 2D runtime slice with physics and rendering APIs. It does not install a desktop window host. |
 
 Set `default-features = false` on the `nara` dependency when selecting a runtime profile. When
@@ -44,7 +44,8 @@ Open `assets/main.scene.ron` and change the `game.Spin` component's `radians_per
 Run the game again. The scene mounts `assets/sprite.prefab.ron`, which defines the sprite's size,
 tint, starting transform, and PNG. Edit the prefab to change those defaults across its instances.
 Keep a source file and its `.meta` sidecar together when renaming or moving it. The sidecar UUID
-is the identity used by scene and prefab components.
+is the identity used by scene and prefab components. Update `[delivery].scenes` if an entry uses
+the old path.
 
 ```text
 nara inspect --scene main.scene.ron --json
@@ -97,13 +98,18 @@ ticks, only the first receives those edges. All ticks see the current held movem
 For buffered jumps, insert `ActionBuffer::default().with_window("jump", Duration::from_millis(120))`
 and call `consume("jump")` once the character can jump. The window advances in simulation time.
 
-Use the Rapier character and collider APIs when adding walls or platforms. [Fixed-step example](../../examples/first_game.rs) ·
+Use the Rapier character and collider APIs when adding walls or platforms. Run the platformer
+from the engine checkout. [Fixed-step example](../../examples/first_game.rs) ·
 [Platformer example](../../examples/platformer_demo.rs)
+
+```text
+cargo run --locked --example platformer_demo --no-default-features --features scene-cooked,physics-2d,render-2d,desktop-winit
+```
 
 ## Choose startup assets and export
 
-`nara.toml` identifies the entry scene and additional delivery assets by path or UUID. The first
-scene and its immediate dependencies are loaded at startup. Use `boot_assets` for dependencies the
+`nara.toml` identifies delivery assets by path or UUID. Development, desktop export, and Web
+export all start at `[delivery].scenes[0]`. Use `boot_assets` for dependencies the
 game resolves in code during startup, such as a HUD or a music stream. Other roots in `assets` are
 included in delivery and can load on demand in the browser.
 
@@ -118,15 +124,18 @@ scenes = ["main.scene.ron"]
 project root in ignore rules. Move the sidecar with its source if you reorganize the asset tree.
 
 ```text
-nara check
+nara check --fix-sidecars
+cargo generate-lockfile
 nara cook --trusted
 nara export --out ../my-game-desktop --trusted
 ```
 
-Cook expands prefabs and writes `.nara/game.npak` with its path index and the segmented delivery
-files. Export builds with Cargo defaults disabled and enables the game binary's required
-features. Place `game.npak` next to the exported `game.exe` or `game` when distributing on desktop.
-Use `--force` on export to bypass the incremental import cache.
+Cook expands prefabs and writes `.nara/game.npak` and the segmented delivery files. Cook and Export
+read source assets and sidecars. `nara check --fix-sidecars` creates missing sidecars for supported
+files and reports their UUIDs. Export builds with Cargo defaults disabled, the game binary's required
+features, and `--locked`. Commit `Cargo.lock` and update it when you change dependencies. Use
+`--unlocked` to let Cargo update the lockfile or `--force` to bypass the incremental import cache.
+Place `game.npak` next to the exported executable when distributing on desktop.
 
 For WebGPU, install `wasm32-unknown-unknown` with `rustup target add` and install the
 `wasm-bindgen-cli` version reported by Export. Serve the entire output directory on localhost or
@@ -139,13 +148,22 @@ python -m http.server --directory ../my-game-web
 
 ## Check a cooked build
 
-Use `nara verify --suite static` to check scene structure and delivery references. With the
-`nara-shot` helper installed, capture the first scene and check its runtime entity budget.
+Use `nara verify --suite static` to check scene structure and delivery references. Install the GPU
+helper from the engine checkout to capture the cooked scene and verify its runtime entity budget.
+
+```text
+cargo install --locked --path tools/nara_shot --bin nara-shot
+```
+
+From the game directory, run
 
 ```text
 nara shot --out first-frame.png --json
-nara verify --budget --trusted --helper <path-to-nara-shot> --max-entities 250
+nara verify --budget --scene main.scene.ron --trusted --max-entities 250
 ```
+
+Use `--strict` when the probe loads every component and dependency in the scene. The standard
+preview reports a skipped row for the starter's `game.Spin` component.
 
 Night Relay demonstrates authored rounds, camera follow, input rebinding, and checkpoint saves.
 [2D showcase](../../README.md#2d-showcase) · [Night Relay](../../reference-game/README.md)

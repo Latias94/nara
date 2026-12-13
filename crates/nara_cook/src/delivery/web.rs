@@ -1,6 +1,5 @@
 use std::{
     collections::BTreeSet,
-    env,
     ffi::{OsStr, OsString},
     fs, io,
     path::{Path, PathBuf},
@@ -15,7 +14,7 @@ use nara_manifest::ProjectDelivery;
 use crate::{
     cargo::{
         BuildDiagnostic, BuildEvent, BuildRequest, build_interruptible_in_profile,
-        cargo_executable, program_path,
+        cargo_executable, program_path, rustc_executable,
     },
     process::{ProjectTrust, capture_stdout, run_tool},
 };
@@ -37,35 +36,11 @@ fn web_cargo_profile(manifest: &toml::Value) -> Option<&'static str> {
 }
 
 fn build_profile(
-    request: &BuildRequest<'_>,
-    stop: &mut impl FnMut() -> bool,
+    workspace: &Path,
+    package: &str,
     emit: &mut impl FnMut(BuildEvent),
 ) -> Result<Option<&'static str>, DeliveryError> {
-    #[derive(serde::Deserialize)]
-    struct Workspace {
-        workspace_root: PathBuf,
-    }
-
-    let project = request.project_dir;
-    let manifest = request.canonical_manifest(project)?;
-    let cargo = cargo_executable()?;
-    let output = capture_tool(
-        "cargo metadata",
-        project,
-        &cargo,
-        &[
-            "metadata".into(),
-            "--format-version=1".into(),
-            "--no-deps".into(),
-            "--manifest-path".into(),
-            manifest.into_os_string(),
-        ],
-        stop,
-        emit,
-    )?;
-    let workspace: Workspace =
-        serde_json::from_slice(&output).map_err(crate::cargo::BuildError::Metadata)?;
-    let manifest_path = workspace.workspace_root.join("Cargo.toml");
+    let manifest_path = workspace.join("Cargo.toml");
     let manifest: toml::Value =
         toml::from_str(&fs::read_to_string(&manifest_path)?).map_err(|error| {
             io::Error::new(
@@ -76,7 +51,7 @@ fn build_profile(
     let profile = web_cargo_profile(&manifest);
     if profile.is_none() {
         emit(BuildEvent::Diagnostic {
-            package_id: request.package.to_owned(),
+            package_id: package.to_owned(),
             diagnostic: BuildDiagnostic {
                 level: "warning".into(),
                 message: "The Cargo workspace has no [profile.wasm-release]. Using the release profile for web export.".into(),
@@ -93,6 +68,7 @@ fn build_profile(
 pub(super) const TARGET: &str = "wasm32-unknown-unknown";
 pub(super) const GAME_WASM: &str = "game_bg.wasm";
 const GAME_JS: &str = "game.js";
+const STARTUP: &str = "nara_segmented_start";
 const RESERVED: &[&str] = &[
     "index.html",
     "boot.js",
@@ -157,12 +133,13 @@ pub(super) fn stage(
     request: &BuildRequest<'_>,
     staging: &Path,
     bindgen: &Path,
+    workspace: &Path,
     trust: ProjectTrust,
     stop: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(BuildEvent),
-) -> Result<wasm::StagedWasm, DeliveryError> {
+) -> Result<(wasm::StagedWasm, Vec<String>), DeliveryError> {
     let project = request.project_dir;
-    let profile = build_profile(request, stop, emit)?;
+    let profile = build_profile(workspace, request.package, emit)?;
     let artifact = build_interruptible_in_profile(
         request,
         profile,
@@ -196,14 +173,63 @@ pub(super) fn stage(
     for name in [GAME_JS, GAME_WASM] {
         wasm::artifact_size(&staging.join(name))?;
     }
-    wasm::stage(
+    let staged = wasm::stage(
         project,
         staging,
         request.package,
         artifact.opt_level.as_deref(),
         stop,
         emit,
-    )
+    )?;
+    Ok((staged, artifact.features))
+}
+
+fn validate_startup(staging: &Path) -> Result<(), DeliveryError> {
+    use wasmparser::{ExternalKind, Parser, Payload, Validator};
+
+    let path = staging.join(GAME_JS);
+    let js = fs::read_to_string(&path)?;
+    // wasm-bindgen's --target web emits a top-level wrapper and a default initializer.
+    let declaration = format!("export function {STARTUP}(");
+    if !js.lines().any(|line| line.starts_with(&declaration)) {
+        return Err(DeliveryError::MissingWebEntryPoint {
+            path,
+            entry: STARTUP,
+        });
+    }
+    if !js.lines().any(|line| {
+        matches!(
+            line.trim_end(),
+            "export { initSync, __wbg_init as default };" | "export default __wbg_init;"
+        )
+    }) {
+        return Err(DeliveryError::MissingWebEntryPoint {
+            path,
+            entry: "the default wasm-bindgen initializer",
+        });
+    }
+
+    let path = staging.join(GAME_WASM);
+    let bytes = fs::read(&path)?;
+    let invalid = |error: wasmparser::BinaryReaderError| DeliveryError::InvalidWebBundle {
+        path: path.clone(),
+        message: error.to_string(),
+    };
+    Validator::new().validate_all(&bytes).map_err(invalid)?;
+    for payload in Parser::new(0).parse_all(&bytes) {
+        if let Payload::ExportSection(exports) = payload.map_err(invalid)? {
+            for export in exports {
+                let export = export.map_err(invalid)?;
+                if export.name == STARTUP && export.kind == ExternalKind::Func {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err(DeliveryError::MissingWebEntryPoint {
+        path,
+        entry: STARTUP,
+    })
 }
 
 pub(super) fn stage_page(
@@ -336,18 +362,6 @@ fn check_target(
     Ok(())
 }
 
-fn rustc_executable() -> io::Result<PathBuf> {
-    if let Some(rustc) = env::var_os("RUSTC").or_else(|| env::var_os("CARGO_BUILD_RUSTC")) {
-        return program_path(&rustc);
-    }
-    let sibling = cargo_executable()
-        .ok()
-        .map(|cargo| cargo.with_file_name(if cfg!(windows) { "rustc.exe" } else { "rustc" }));
-    sibling
-        .filter(|path| path.is_file())
-        .map_or_else(|| program_path(OsStr::new("rustc")), Ok)
-}
-
 fn dependency_version(
     request: &BuildRequest<'_>,
     stop: &mut impl FnMut() -> bool,
@@ -372,7 +386,7 @@ fn dependency_version(
     arguments.push(manifest.into_os_string());
     arguments.push(format!("--package={}", request.package).into());
     arguments.push(format!("--target={TARGET}").into());
-    request.append_feature_arguments(&mut arguments);
+    request.append_resolution_arguments(&mut arguments);
     let output = capture_tool("cargo tree", project, &cargo, &arguments, stop, emit)?;
     resolved_bindgen_version(&String::from_utf8_lossy(&output)).map(str::to_owned)
 }

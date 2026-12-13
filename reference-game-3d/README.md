@@ -21,13 +21,13 @@ navigation, audio, and the Fret HUD and terminal before running the game.
 
 ```text
 cargo run --locked -p nara_cli --bin nara -- cook reference-game-3d --trusted
-cargo run --locked --manifest-path reference-game-3d/Cargo.toml
+cargo run --locked --manifest-path reference-game-3d/Cargo.toml -- --project reference-game-3d
 ```
 
-On Linux, install the [desktop audio build dependencies](../README.md#linux-dependencies). Use
-`-- --archive <game.npak>` to select a cooked archive explicitly. Otherwise, the game prefers
-the project's `.nara/game.npak` when launched from the checkout and uses the archive beside
-the binary in an export directory.
+`--project <dir>` opens `<dir>/.nara/game.npak`. `--archive <game.npak>` opens an explicit
+archive. By default the executable opens `game.npak` beside itself, regardless of the working
+directory. Builds with `source` enabled can fall back to the development project. On Linux,
+install the [desktop audio build dependencies](../README.md#linux-dependencies).
 
 ### Snapshot Play
 
@@ -36,7 +36,8 @@ Snapshot Play cooks the edited scene, expands project prefabs, and bakes navigat
 snapshot. Models, textures, audio, and Fret UI load through the importers from `assets/`, so new files with sidecars
 are available on the next launch without an archive.
 
-The game searches for a project in `NARA_PROJECT_ROOT`, the snapshot's parent directories,
+Use `--project <dir>` to select the project explicitly. Otherwise the game searches
+`NARA_PROJECT_ROOT`, the snapshot's parent directories,
 the working directory, and its `reference-game-3d` subdirectory, in that order. When supplied,
 `--archive <game.npak>` also provides a last-resort project location via its parent directories.
 The snapshot scene and baked navigation take priority, then the project owns all products of
@@ -49,8 +50,8 @@ from the project.
 cargo run --locked -p nara_cli --bin nara -- export reference-game-3d --out relay-vault-dist --trusted
 ```
 
-Run `relay-vault` (`relay-vault.exe` on Windows) from the export directory. The binary loads
-`game.npak` beside itself. The export uses cooked products and the standalone runtime.
+Run the exported `relay-vault` (`relay-vault.exe` on Windows) from any working directory. The
+verification modes print the opened archive's absolute path and BLAKE3 hash.
 
 For WebGPU, add `--target web` to the export command and serve the output over HTTPS or localhost.
 The browser fetches `assets.manifest` (`NMAN` v1), then streams the content-addressed boot pack

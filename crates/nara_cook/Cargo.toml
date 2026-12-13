@@ -23,6 +23,7 @@ delivery = [
     "dep:nara_ui",
     "dep:rustix",
     "dep:tempfile",
+    "dep:wasmparser",
     "nara_asset/cook",
     "nara_content/cook",
     "nara_render_data/cooked",
@@ -56,6 +57,7 @@ serde_json.workspace = true
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 toml.workspace = true
+wasmparser = { version = "0.245", default-features = false, features = ["std", "validate", "features", "prefer-btree-collections", "simd"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

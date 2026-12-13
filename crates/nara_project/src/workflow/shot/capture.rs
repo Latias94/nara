@@ -25,7 +25,9 @@ use serde::Serialize;
 use super::find_helper;
 use crate::play::{BuildEvent, OutputLine, ProjectTrust};
 use crate::workflow::{
-    diagnostics::{Diagnostic, DiagnosticSeverity, collect_build_diagnostics, diagnostics_ok},
+    diagnostics::{
+        Diagnostic, DiagnosticSeverity, FailureKind, collect_build_diagnostics, diagnostics_ok,
+    },
     inspect::resolve_shot_scene,
     read_manifest_config,
 };
@@ -234,10 +236,10 @@ pub fn capture_project(
                 "nara-shot report schema or result disagrees with the helper contract",
             )]);
         }
-        Ok(report)
+        Ok((report, status))
     })();
     match result {
-        Ok(report) => {
+        Ok((report, status)) => {
             diagnostics.extend(report.diagnostics.into_iter().map(|entry| {
                 let severity = match entry.severity {
                     CaptureSeverity::Error => DiagnosticSeverity::Error,
@@ -248,6 +250,19 @@ pub fn capture_project(
                 diagnostic.asset_id = entry.asset_id.and_then(|id| id.parse().ok());
                 diagnostic
             }));
+            let kind = FailureKind::from_diagnostics(&diagnostics);
+            let recognized = match status.code() {
+                Some(0 | 1) => true,
+                Some(2) => kind == Some(FailureKind::Usage),
+                Some(3) => kind == Some(FailureKind::Tool),
+                _ => false,
+            };
+            if !recognized {
+                diagnostics.push(failure(
+                    "helper_failed",
+                    format!("nara-shot exited with {status}"),
+                ));
+            }
             ShotReport {
                 schema_version: SCHEMA_VERSION,
                 ok: diagnostics_ok(&diagnostics),

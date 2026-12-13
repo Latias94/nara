@@ -13,8 +13,8 @@ use nara_scene::{
 
 mod mount;
 pub use mount::{
-    PreviewMountError, mount_project_source, mount_scene_snapshot, snapshot_argument,
-    snapshot_project_root,
+    PreviewMountError, mount_project_entry_scene, mount_project_source, mount_scene_snapshot,
+    snapshot_argument, snapshot_project_root,
 };
 
 #[path = "delivery/document_links.rs"]

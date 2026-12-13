@@ -29,10 +29,8 @@ fn cargo_config_override_controls_wasm_opt_arguments() {
     let package = "wasm-opt-profile-fixture";
     let request = BuildRequest::new(&project, package, package);
     let mut output = Vec::new();
-    let profile = super::super::build_profile(&request, &mut || false, &mut |event| {
-        output.push(event);
-    })
-    .unwrap();
+    let profile =
+        super::super::build_profile(&project, package, &mut |event| output.push(event)).unwrap();
     let artifact = build_interruptible_in_profile(
         &request,
         profile,

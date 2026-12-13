@@ -13,6 +13,7 @@ use std::{
 
 use nara_cook::process::capture_stdout_with_timeout;
 use nara_core::AssetId;
+use nara_dev_protocol::visual_verification::CaptureAdapter;
 use nara_manifest::BudgetLimits;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -26,7 +27,7 @@ pub use evidence::BudgetSnapshot;
 use evidence::{BudgetEvidence, JsonObject};
 use files::{TraceDestination, read_limited};
 
-use super::{Diagnostic, OutputLine, VerifyOptions, VerifyReport};
+use super::{Diagnostic, FailureKind, OutputLine, VerifyOptions, VerifyReport, diagnostics_ok};
 
 const MAX_CONFIG_BYTES: usize = 256 * 1024;
 const MAX_REPORT_BYTES: usize = 64 * 1024 * 1024;
@@ -43,6 +44,8 @@ pub struct BudgetOptions {
     /// When omitted, the trusted helper supplies the report via stdout.
     /// The helper runs in the project directory with `--budget --json` and optional `--scene`.
     pub report_file: Option<PathBuf>,
+    /// Require evidence that the preview skipped no components or dependencies.
+    pub strict: bool,
     /// Destination for the capture with a budget summary counter appended.
     /// The annotated trace must fit the same byte and event limits as an input report.
     pub trace_out: Option<PathBuf>,
@@ -54,6 +57,17 @@ pub struct BudgetReport {
     pub snapshot_count: usize,
     pub frame_sample_count: usize,
     pub checks: Vec<BudgetCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture: Option<BudgetProvenance>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BudgetProvenance {
+    pub scene_id: Option<AssetId>,
+    pub archive_blake3: Option<String>,
+    pub adapter: Option<CaptureAdapter>,
+    pub skipped_component_count: Option<usize>,
+    pub skipped_dependency_count: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -114,6 +128,8 @@ pub(super) enum BudgetError {
     HelperIo(#[source] io::Error),
     #[error("budget probe exited with {status}{detail}")]
     HelperFailed { status: ExitStatus, detail: String },
+    #[error("budget capture failed{detail}")]
+    CaptureFailed { detail: String },
     #[error("budget probe exceeded its {} second time limit", PROBE_TIMEOUT.as_secs())]
     HelperTimeout,
     #[error("Verification was interrupted")]
@@ -123,7 +139,7 @@ pub(super) enum BudgetError {
 }
 
 impl BudgetError {
-    fn diagnostic(&self, path: Option<&Path>) -> Diagnostic {
+    pub(super) fn diagnostic(&self, path: Option<&Path>) -> Diagnostic {
         let code = match self {
             Self::ConfigRead(_) => "nara.verify.budget_config_read",
             Self::ConfigInvalid(_) => "nara.verify.budget_config_invalid",
@@ -134,6 +150,7 @@ impl BudgetError {
             Self::HelperUntrusted => "nara.verify.helper_untrusted",
             Self::HelperMissing(_) | Self::HelperIo(_) => "nara.verify.budget_helper_io",
             Self::HelperFailed { .. } => "nara.verify.budget_helper_failed",
+            Self::CaptureFailed { .. } => "nara.verify.budget_capture_failed",
             Self::HelperTimeout => "nara.verify.budget_helper_timeout",
             Self::Interrupted => "nara.verify.interrupted",
             Self::TraceWrite(_) => "nara.verify.budget_trace_write",
@@ -223,7 +240,7 @@ pub(super) fn run(
             None
         }
         Err(error) => {
-            report.tool_failure(Diagnostic::from(&error));
+            report.diagnostics.push(Diagnostic::from(&error));
             return;
         }
     };
@@ -235,23 +252,27 @@ pub(super) fn run(
     let limits = match resolve_limits(defaults, budget) {
         Ok(limits) => limits,
         Err(error) => {
-            report.tool_failure(error.diagnostic(budget.config_file.as_deref()));
+            report
+                .diagnostics
+                .push(error.diagnostic(budget.config_file.as_deref()));
             return;
         }
     };
     let trace = match inputs.trace {
         Ok(trace) => trace,
         Err(error) => {
-            report.tool_failure(
-                BudgetError::TraceWrite(error).diagnostic(budget.trace_out.as_deref()),
-            );
+            report
+                .diagnostics
+                .push(BudgetError::TraceWrite(error).diagnostic(budget.trace_out.as_deref()));
             return;
         }
     };
     let source = match inputs.source {
         Ok(source) => source,
         Err(error) => {
-            report.tool_failure(error.diagnostic(options.helper.as_deref()));
+            report
+                .diagnostics
+                .push(error.diagnostic(options.helper.as_deref()));
             return;
         }
     };
@@ -269,12 +290,8 @@ pub(super) fn run(
         report.diagnostics.extend(diagnostics);
         match selection {
             Ok(scene) if valid => Some(scene),
-            Ok(_) => {
-                report.tool_error = true;
-                return;
-            }
+            Ok(_) => return,
             Err(error) => {
-                report.tool_error = true;
                 report.diagnostics.extend_from_slice(error.diagnostics());
                 return;
             }
@@ -286,7 +303,9 @@ pub(super) fn run(
         EvidenceSource::Report(path) => {
             read_limited(path, MAX_REPORT_BYTES).map_err(BudgetError::ReportRead)
         }
-        EvidenceSource::Probe(helper) => run_probe(project, helper, scene, stop, output),
+        EvidenceSource::Probe(helper) => {
+            run_probe(project, helper, scene, budget.strict, stop, output)
+        }
     };
     let mut evidence = match bytes.and_then(BudgetEvidence::parse) {
         Ok(evidence) => evidence,
@@ -296,12 +315,38 @@ pub(super) fn run(
             } else {
                 Some(source.path())
             };
-            report.tool_failure(error.diagnostic(path));
+            report.diagnostics.push(error.diagnostic(path));
             return;
         }
     };
-    report.diagnostics.append(&mut evidence.diagnostics);
+    if budget.strict {
+        let counts = evidence.capture.as_ref().and_then(|capture| {
+            capture
+                .skipped_component_count
+                .zip(capture.skipped_dependency_count)
+        });
+        let issue = match counts {
+            Some((0, 0)) => None,
+            Some((components, dependencies)) => Some((
+                "nara.verify.budget_skipped_content",
+                format!(
+                    "Strict budget verification requires a complete preview. The capture skipped {components} component rows and {dependencies} dependencies"
+                ),
+            )),
+            None => Some((
+                "nara.verify.budget_skip_counts_missing",
+                "Strict budget verification requires skipped component and dependency counts"
+                    .into(),
+            )),
+        };
+        if let Some((code, message)) = issue {
+            evidence
+                .diagnostics
+                .push(Diagnostic::error(code, "verify", message));
+        }
+    }
     let result = evaluate(&mut evidence, &limits);
+    report.diagnostics.append(&mut evidence.diagnostics);
     for check in result.checks.iter().filter(|check| !check.ok) {
         let mut diagnostic = match check.observed {
             Some(observed) => Diagnostic::error(
@@ -322,7 +367,6 @@ pub(super) fn run(
             ),
         };
         diagnostic.slot = Some(check.metric.into());
-        report.tool_error |= check.observed.is_none();
         report.diagnostics.push(diagnostic);
     }
     if let Some(trace) = trace
@@ -332,7 +376,7 @@ pub(super) fn run(
             .trace_out
             .as_deref()
             .filter(|_| !matches!(error, BudgetError::Interrupted));
-        report.tool_failure(error.diagnostic(path));
+        report.diagnostics.push(error.diagnostic(path));
     }
     report.budget = Some(result);
 }
@@ -390,11 +434,15 @@ fn run_probe(
     project: &Path,
     helper: &Path,
     scene: Option<AssetId>,
+    strict: bool,
     stop: &mut impl FnMut() -> bool,
     output: &mut impl FnMut(OutputLine),
 ) -> Result<Vec<u8>, BudgetError> {
     let project = path::absolute(project).map_err(BudgetError::HelperIo)?;
     let mut arguments: Vec<OsString> = vec!["--budget".into(), "--json".into()];
+    if strict {
+        arguments.push("--strict".into());
+    }
     if let Some(scene) = scene {
         arguments.extend(["--scene".into(), scene.to_string().into()]);
     }
@@ -424,12 +472,29 @@ fn run_probe(
             schema_version: u32,
             ok: bool,
             diagnostics: Vec<Diagnostic>,
+            failure_kind: Option<FailureKind>,
+            snapshots: Option<serde::de::IgnoredAny>,
         }
-        let detail = serde_json::from_slice::<FailureReport>(&bytes)
+        let failed = serde_json::from_slice::<FailureReport>(&bytes)
             .ok()
-            .filter(|report| report.schema_version == 1 && !report.ok)
+            .filter(|report| report.schema_version == 1 && !report.ok);
+        let domain = status.code() == Some(1)
+            && failed
+                .as_ref()
+                .is_some_and(|report| report.failure_kind == Some(FailureKind::Domain));
+        if domain
+            && failed
+                .as_ref()
+                .is_some_and(|report| report.snapshots.is_some())
+        {
+            return Ok(bytes);
+        }
+        let detail = failed
             .and_then(|report| report.diagnostics.into_iter().next())
             .map_or_else(String::new, |entry| format!(": {}", entry.message));
+        if domain {
+            return Err(BudgetError::CaptureFailed { detail });
+        }
         return Err(BudgetError::HelperFailed { status, detail });
     }
     Ok(bytes)
@@ -469,10 +534,11 @@ fn evaluate(evidence: &mut BudgetEvidence, limits: &BudgetLimits) -> BudgetRepor
         limits.max_resident_assets,
     );
     BudgetReport {
-        ok: checks.iter().all(|check| check.ok),
+        ok: diagnostics_ok(&evidence.diagnostics) && checks.iter().all(|check| check.ok),
         snapshot_count: samples.count,
         frame_sample_count,
         checks,
+        capture: evidence.capture.take(),
     }
 }
 

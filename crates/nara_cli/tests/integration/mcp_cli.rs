@@ -244,7 +244,7 @@ fn lifecycle_advertises_tools_and_enforces_stdio_trust() {
                 .any(|note| note["code"] == "nara.assets.missing_sidecar")
         );
     }
-    assert_eq!(structured(&replies[6])["exit_code"], 2);
+    assert_eq!(structured(&replies[6])["exit_code"], 1);
     for reply in &replies[7..] {
         assert_eq!(
             structured(reply)["diagnostics"][0]["code"],
@@ -272,7 +272,7 @@ fn lifecycle_advertises_tools_and_enforces_stdio_trust() {
         "nara.mcp.editor_ipc_disabled"
     );
     assert!(structured(&replies[2])["badges"].is_object());
-    assert_eq!(structured(&replies[2])["exit_code"], 2);
+    assert_eq!(structured(&replies[2])["exit_code"], 1);
 }
 
 #[test]

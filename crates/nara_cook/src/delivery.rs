@@ -21,7 +21,7 @@ use std::{
 };
 
 use nara_asset::{
-    AssetProductRef, AssetScanError, AssetScanMode, ImportError, ImporterRegistry,
+    AssetProductRef, AssetScanError, ImportError, ImporterRegistry,
     cooked::{ASSET_BUILD_MANIFEST, AssetBuildManifestError, NpakArchive, NpakError},
 };
 use nara_core::AssetId;
@@ -36,7 +36,10 @@ use self::freshness::CookInputs;
 use nara_manifest::{BitmaskLabelError, DeliveryAsset, ProjectDelivery, ProjectManifest};
 
 use crate::{
-    cargo::{BuildError, BuildEvent, BuildRequest, build_interruptible},
+    cargo::{
+        BuildError, BuildEvent, BuildRequest, LockfilePolicy, build_interruptible_in_profile,
+        cargo_executable, rustc_version, workspace_metadata,
+    },
     process::ProjectTrust,
     project::{CargoPackage, ProjectCheckError, read_manifest_config},
     schema::{
@@ -81,7 +84,7 @@ pub fn verify_bake_archive(
 #[derive(Clone, Copy)]
 struct CookPolicy {
     trust: ProjectTrust,
-    scan: AssetScanMode,
+    lockfile: LockfilePolicy,
     use_import_cache: bool,
     schema_publication: SchemaPublication,
 }
@@ -95,13 +98,9 @@ enum SchemaPublication {
 
 impl From<ProjectTrust> for CookPolicy {
     fn from(trust: ProjectTrust) -> Self {
-        let scan = match trust {
-            ProjectTrust::Trusted => AssetScanMode::Discover,
-            ProjectTrust::Untrusted => AssetScanMode::ReadOnly,
-        };
         Self {
             trust,
-            scan,
+            lockfile: LockfilePolicy::Unlocked,
             use_import_cache: true,
             schema_publication: SchemaPublication::DeliveryAndAuthoring,
         }
@@ -121,6 +120,7 @@ pub struct ExportOptions {
     pub target: ExportTarget,
     /// Reimport every source without reading or updating the incremental import cache.
     pub force: bool,
+    pub lockfile: LockfilePolicy,
 }
 
 impl ExportTarget {
@@ -155,11 +155,21 @@ pub struct DeliveryReport {
     pub executable: Option<PathBuf>,
     /// Transfer sizes and precompressed variants of the web executable.
     pub web_wasm: Option<WebWasmReport>,
+    /// Cargo inputs observed during export.
+    pub build: Option<ExportBuildReport>,
     /// Size of the desktop archive, or the combined manifest and packs for a Web export.
     pub bytes: u64,
     pub assets: usize,
     pub cache_hits: usize,
     pub cache_misses: usize,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct ExportBuildReport {
+    pub toolchain: String,
+    pub lockfile_policy: LockfilePolicy,
+    pub lockfile_blake3: String,
+    pub features: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -173,6 +183,7 @@ pub struct SegmentedDeliveryReport {
 pub struct WebWasmReport {
     pub bytes: u64,
     pub optimized: bool,
+    pub wasm_opt_version: Option<String>,
     pub brotli: PrecompressedWasm,
     pub gzip: PrecompressedWasm,
 }
@@ -266,6 +277,14 @@ pub enum DeliveryError {
     InvalidWasmArtifact(PathBuf),
     #[error("wasm-bindgen did not produce a nonempty file at {}", .0.display())]
     IncompleteWebBundle(PathBuf),
+    #[error("Web startup requires {entry} in {}", .path.display())]
+    MissingWebEntryPoint { path: PathBuf, entry: &'static str },
+    #[error("invalid WebAssembly bundle {}: {message}", .path.display())]
+    InvalidWebBundle { path: PathBuf, message: String },
+    #[error("locked export requires {}. Generate and commit Cargo.lock, or pass --unlocked", .0.display())]
+    MissingLockfile(PathBuf),
+    #[error("Cargo.lock changed during locked export: {}", .0.display())]
+    LockfileChanged(PathBuf),
     #[error("could not stage web_static_dir entry '{}': {source}", path.display())]
     WebStatic {
         path: PathBuf,
@@ -382,7 +401,8 @@ impl DeliveryError {
 
 /// Bakes entry scenes and dependencies into `.nara/game.npak`, `.nara/assets.manifest`, packs,
 /// `.nara/pso_manifest.json`, and `.nara/pso_manifest.npso`.
-/// Untrusted Cook reads existing sidecars and Schema caches and only writes project state.
+/// Cook reads existing sidecars and writes derived project state. Trusted Cook may also
+/// build and run the project's Schema exporter.
 pub fn cook_project(
     project: &Path,
     trust: ProjectTrust,
@@ -423,7 +443,7 @@ pub fn cook_capture_archive(
         ExportTarget::Host,
         CookPolicy {
             trust,
-            scan: AssetScanMode::ReadOnly,
+            lockfile: LockfilePolicy::Unlocked,
             use_import_cache: false,
             schema_publication: SchemaPublication::None,
         },
@@ -442,7 +462,12 @@ pub fn cook_capture_archive(
         .prefix("nara-shot-")
         .suffix(".npak")
         .tempfile()?;
-    write_archive(&pack, &[], archive.as_file())?;
+    write_archive(
+        &pack,
+        Some(AssetProductRef::primary(scene)),
+        &[],
+        archive.as_file(),
+    )?;
     Ok(archive.into_temp_path())
 }
 
@@ -523,7 +548,11 @@ pub fn export_project_for_target_with_importers(
     mut stop: impl FnMut() -> bool,
     mut emit: impl FnMut(BuildEvent),
 ) -> Result<DeliveryReport, DeliveryError> {
-    let ExportOptions { target, force } = options;
+    let ExportOptions {
+        target,
+        force,
+        lockfile,
+    } = options;
     if trust != ProjectTrust::Trusted {
         return Err(DeliveryError::UntrustedProject);
     }
@@ -551,6 +580,7 @@ pub fn export_project_for_target_with_importers(
     let features = build_features(&package, binary, target.features(profile));
     let request = BuildRequest {
         features: &features,
+        lockfile,
         release: true,
         no_default_features: true,
         target: (target == ExportTarget::Web).then_some(web::TARGET),
@@ -558,24 +588,41 @@ pub fn export_project_for_target_with_importers(
     };
     let temporary = match target {
         ExportTarget::Host => static_files::desktop_staging_directory(&parent)?,
-        ExportTarget::Web => web::staging_directory(&parent)?,
+        ExportTarget::Web => {
+            let staging = web::staging_directory(&parent)?;
+            let title = manifest
+                .window
+                .as_ref()
+                .and_then(|window| window.title.as_deref())
+                .unwrap_or(&manifest.project.name);
+            web::stage_page(&project, staging.path(), profile, title, &mut stop)?;
+            staging
+        }
     };
-    let bindgen = if target == ExportTarget::Web {
-        let title = manifest
-            .window
-            .as_ref()
-            .and_then(|window| window.title.as_deref())
-            .unwrap_or(&manifest.project.name);
-        web::stage_page(&project, temporary.path(), profile, title, &mut stop)?;
-        Some(web::preflight(&request, &mut stop, &mut emit)?)
-    } else {
-        None
-    };
+    let cargo = cargo_executable().map_err(BuildError::Io)?;
+    let package_manifest = request.canonical_manifest(&project)?;
+    let workspace = workspace_metadata(
+        &project,
+        &package_manifest,
+        &cargo,
+        lockfile,
+        &mut stop,
+        &mut emit,
+    )?;
+    let lockfile_path = workspace.workspace_root.join("Cargo.lock");
+    let locked_hash = (lockfile == LockfilePolicy::Locked)
+        .then(|| lockfile_hash(&lockfile_path))
+        .transpose()?;
+    let toolchain = rustc_version(&project, &mut stop, &mut emit)?;
+    let bindgen = (target == ExportTarget::Web)
+        .then(|| web::preflight(&request, &mut stop, &mut emit))
+        .transpose()?;
     let mut cooker = prepare(
         &project,
         &manifest,
         target,
         CookPolicy {
+            lockfile,
             use_import_cache: !force,
             schema_publication: SchemaPublication::Delivery,
             ..trust.into()
@@ -602,9 +649,11 @@ pub fn export_project_for_target_with_importers(
         artifact_directory: Some(artifacts.path()),
         ..request
     };
-    let (executable_name, web_wasm) = match bindgen {
+    let (executable_name, web_wasm, active_features) = match bindgen {
         None => {
-            let executable = build_interruptible(&request, trust, &mut stop, &mut emit)?;
+            let artifact =
+                build_interruptible_in_profile(&request, None, &[], trust, &mut stop, &mut emit)?;
+            let executable = artifact.executable;
             let name = executable
                 .file_name()
                 .filter(|name| {
@@ -625,20 +674,25 @@ pub fn export_project_for_target_with_importers(
                 name,
                 &mut stop,
             )?;
-            (name.to_owned(), None)
+            (name.to_owned(), None, artifact.features)
         }
         Some(bindgen) => {
-            let wasm = web::stage(
+            let (wasm, features) = web::stage(
                 &request,
                 temporary.path(),
                 &bindgen,
+                &workspace.workspace_root,
                 trust,
                 &mut stop,
                 &mut emit,
             )?;
-            (web::GAME_WASM.into(), Some(wasm.report(&output)))
+            (web::GAME_WASM.into(), Some(wasm.report(&output)), features)
         }
     };
+    let lockfile_blake3 = lockfile_hash(&lockfile_path)?;
+    if locked_hash.is_some_and(|expected| expected != lockfile_blake3) {
+        return Err(DeliveryError::LockfileChanged(lockfile_path));
+    }
     let (asset_file, bytes, segmented) = match target {
         ExportTarget::Host => {
             let archive = fs::File::create_new(temporary.path().join(GAME_ARCHIVE))?;
@@ -648,7 +702,12 @@ pub fn export_project_for_target_with_importers(
                 file.sync_all()?;
             }
             let boot = segments::boot_products(&pack, &roots.boot_assets);
-            (GAME_ARCHIVE, write_archive(&pack, &boot, &archive)?, None)
+            let entry = segments::entry_scene(&roots.scenes);
+            (
+                GAME_ARCHIVE,
+                write_archive(&pack, entry, &boot, &archive)?,
+                None,
+            )
         }
         ExportTarget::Web => {
             let segmented = web_packs.expect("staged Web packs").report(&output);
@@ -680,7 +739,23 @@ pub fn export_project_for_target_with_importers(
     );
     report.segmented = segmented;
     report.web_wasm = web_wasm;
+    report.build = Some(ExportBuildReport {
+        toolchain,
+        lockfile_policy: lockfile,
+        lockfile_blake3: lockfile_blake3.to_hex().to_string(),
+        features: active_features,
+    });
     Ok(report)
+}
+
+fn lockfile_hash(path: &Path) -> Result<blake3::Hash, DeliveryError> {
+    match fs::File::open(path) {
+        Ok(file) => Ok(blake3::Hasher::new().update_reader(file)?.finalize()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(DeliveryError::MissingLockfile(path.to_owned()))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn prepare(
@@ -750,6 +825,7 @@ fn load_schemas(
         // Run nara_schema on the host with the delivery target's features.
         let request = BuildRequest {
             features: &features,
+            lockfile: policy.lockfile,
             release: true,
             no_default_features: true,
             artifact_directory: Some(artifacts.path()),
@@ -813,10 +889,11 @@ fn build_features<'a>(
 
 fn write_archive(
     pack: &assets::Pack,
+    entry_scene: Option<AssetProductRef>,
     boot: &[AssetProductRef],
     mut file: &fs::File,
 ) -> Result<u64, DeliveryError> {
-    pack.write(&mut file, boot)?;
+    pack.write(&mut file, entry_scene, boot)?;
     file.flush()?;
     file.sync_all()?;
     Ok(file.metadata()?.len())

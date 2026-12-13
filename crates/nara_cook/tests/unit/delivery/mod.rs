@@ -1264,7 +1264,11 @@ fn packages_only_flattened_dependencies_and_caches_each_input_cut() {
     );
     let first_bytes = fs::read(&first.archive).unwrap();
     let pack = NpakArchive::from_bytes(first_bytes.clone()).unwrap();
-    assert_eq!(pack.entries().len(), 4);
+    assert_eq!(pack.entries().len(), 5);
+    assert!(
+        pack.entry_product(nara_scene::cooked::boot::BOOT_INDEX_PRODUCT)
+            .is_some()
+    );
     assert!(pack.entry(PREFAB.parse().unwrap()).is_none());
     assert!(pack.entry(UNUSED.parse().unwrap()).is_none());
     let bytes = pack
@@ -1706,7 +1710,7 @@ fn cook_requires_the_prefab_importer_for_instance_sources() {
 }
 
 #[test]
-fn untrusted_cook_leaves_missing_sidecars_for_explicit_discovery() {
+fn cook_admits_unused_files_without_writing_sidecars() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path();
     fixture(project);
@@ -1716,25 +1720,27 @@ fn untrusted_cook_leaves_missing_sidecars_for_explicit_discovery() {
     fs::remove_file(&sidecar).unwrap();
     let cook = |trust| cook_project(project, trust, || false, |_| panic!("unexpected build"));
 
+    for trust in [ProjectTrust::Trusted, ProjectTrust::Untrusted] {
+        let report = cook(trust).unwrap();
+        assert_eq!(report.assets, 4);
+        assert!(!sidecar.exists());
+        assert_eq!(fs::read(&source).unwrap(), b"unused");
+    }
+
+    let manifest = project.join("nara.toml");
+    let delivery = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        manifest,
+        format!("{delivery}boot_assets = ['unused.txt']\n"),
+    )
+    .unwrap();
     assert!(matches!(
-        cook(ProjectTrust::Untrusted),
-        Err(DeliveryError::AssetScan(AssetScanError::MissingSidecar { path }))
-            if path.as_str() == "assets/unused.txt"
+        cook(ProjectTrust::Trusted),
+        Err(DeliveryError::Project(
+            ProjectCheckError::UnknownDeliveryAsset { .. }
+        ))
     ));
     assert!(!sidecar.exists());
-    assert_eq!(fs::read(&source).unwrap(), b"unused");
-    assert!(!project.join(PROJECT_STATE).exists());
-
-    let trusted = cook(ProjectTrust::Trusted).unwrap();
-    let discovered = fs::read(&sidecar).unwrap();
-    assert_eq!(
-        trusted.archive,
-        project.canonicalize().unwrap().join(".nara/game.npak")
-    );
-    let offline = cook(ProjectTrust::Untrusted).unwrap();
-    assert_eq!((offline.assets, offline.cache_hits), (4, 4));
-    assert_eq!(fs::read(sidecar).unwrap(), discovered);
-    assert_eq!(fs::read(source).unwrap(), b"unused");
 }
 
 #[test]

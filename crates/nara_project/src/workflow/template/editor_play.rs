@@ -8,13 +8,13 @@ use nara::{
 };
 use nara_cook::preview::{mount_scene_snapshot, snapshot_project_root};
 
-use super::{ENTRY_SCENE, build_app};
+use super::build_app;
 
 pub(super) fn run(snapshot: &Path) -> Result<(), Box<dyn Error>> {
     let project = snapshot_project_root(snapshot)?;
-    let source = mount_scene_snapshot(&project, snapshot, ENTRY_SCENE, &game_component_schemas()?)?;
+    let (source, entry) = mount_scene_snapshot(&project, snapshot, &game_component_schemas()?)?;
     run_supervised_play(
-        build_app(source)?,
+        build_app(source, entry)?,
         Box::new(DesktopPresentationDriver::default()),
         Presented,
     )

@@ -144,7 +144,8 @@ fn starters_generate_fresh_ids_and_resolve_their_own_assets() {
             "main.scene.ron"
         );
         let main = fs::read_to_string(project.join("src/main.rs")).unwrap();
-        assert!(main.contains("const ENTRY_SCENE: &str = \"main.scene.ron\";"));
+        assert!(!main.contains("main.scene.ron"));
+        assert_eq!(main.matches("boot::entry_scene(&source)").count(), 2);
         assert!(
             fs::read(project.join("assets/white.png"))
                 .unwrap()
@@ -261,7 +262,7 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     for expected in [
         "open_web_scene_archive",
         "Turntable",
-        "switch_scene_path_sync",
+        "switch_scene_sync",
         "editor_play::run",
     ] {
         assert!(main.contains(expected), "missing {expected}");
@@ -340,7 +341,8 @@ fn starter_3d_generates_fresh_ids_and_cooks_cleanly() {
             "main.scene.ron"
         );
         let main = fs::read_to_string(project.join("src/main.rs")).unwrap();
-        assert!(main.contains("const ENTRY_SCENE: &str = \"main.scene.ron\";"));
+        assert!(!main.contains("main.scene.ron"));
+        assert_eq!(main.matches("boot::entry_scene(&source)").count(), 2);
 
         let mut scene = SceneDocument::read(project.join("assets/main.scene.ron")).unwrap();
         let mut prefab = SceneDocument::read(project.join("assets/beacon.prefab.ron")).unwrap();

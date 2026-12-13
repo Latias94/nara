@@ -26,7 +26,7 @@ fn new_infers_a_package_and_the_generated_project_is_the_default_operand() {
     let root = directory.path();
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let target = fixture_target("workflow-new");
-    nara(
+    let created: Value = serde_json::from_str(&nara(
         root,
         &target,
         &[
@@ -34,8 +34,16 @@ fn new_infers_a_package_and_the_generated_project_is_the_default_operand() {
             "Beacon Relay",
             "--nara-checkout",
             checkout.to_str().unwrap(),
+            "--json",
         ],
-    );
+    ))
+    .unwrap();
+    assert_eq!(created["schema_version"], 1);
+    assert_eq!(created["ok"], true);
+    assert_eq!(created["diagnostics"], serde_json::json!([]));
+    assert_eq!(created["template"], "2d");
+    assert_eq!(created["package"], "beacon-relay");
+    assert_eq!(created["destination"], "Beacon Relay");
     let project = root.join("Beacon Relay");
     let check: Value =
         serde_json::from_str(&nara(&project, &target, &["check", "--json"])).unwrap();
@@ -47,6 +55,7 @@ fn new_infers_a_package_and_the_generated_project_is_the_default_operand() {
         "new",
         "check",
         "inspect",
+        "schema",
         "dev",
         "verify",
         "mcp",
@@ -55,6 +64,186 @@ fn new_infers_a_package_and_the_generated_project_is_the_default_operand() {
     ] {
         assert!(nara(root, &target, &[command, "--help"]).contains("Example: nara"));
     }
+}
+
+#[test]
+fn locked_export_requires_a_lockfile_and_only_unlocked_creates_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    fs::create_dir(root.join("assets")).unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = 'lock-fixture'\nversion = '0.1.0'\nedition = '2024'\ndefault-run = 'lock-fixture'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("nara.toml"),
+        "[project]\nname = 'Lock Fixture'\nversion = '0.1.0'\n[delivery]\n",
+    )
+    .unwrap();
+    let target = fixture_target("workflow-locked-export");
+    let export = |out, flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_nara"))
+            .current_dir(root)
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_NET_OFFLINE", "true")
+            .args(["export", "--out", out, "--trusted", "--json"])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let locked = export("locked", &[]);
+    let report: Value = serde_json::from_slice(&locked.stdout).unwrap();
+    assert_eq!(locked.status.code(), Some(1), "{report}");
+    assert_eq!(
+        report["diagnostics"][0]["code"],
+        "nara.delivery.missing_lockfile"
+    );
+    assert_eq!(report["failure_kind"], "domain");
+    assert!(!root.join("Cargo.lock").exists());
+    assert!(!root.join("locked").exists());
+
+    let unlocked = export("unlocked", &["--unlocked"]);
+    assert!(
+        unlocked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unlocked.stderr)
+    );
+    let report: Value = serde_json::from_slice(&unlocked.stdout).unwrap();
+    assert_eq!(report["build"]["lockfile_policy"], "unlocked");
+    assert!(root.join("Cargo.lock").is_file());
+
+    // A stale lockfile must be rejected as well, before a schema producer can execute.
+    let lockfile = fs::read(root.join("Cargo.lock")).unwrap();
+    let manifest = root.join("Cargo.toml");
+    let spec = fs::read_to_string(&manifest).unwrap();
+    fs::write(manifest, spec.replace("0.1.0", "0.1.1")).unwrap();
+    let stale = export("stale", &[]);
+    let report: Value = serde_json::from_slice(&stale.stdout).unwrap();
+    assert_eq!(stale.status.code(), Some(1), "{report}");
+    assert_eq!(report["failure_kind"], "domain");
+    assert_eq!(fs::read(root.join("Cargo.lock")).unwrap(), lockfile);
+    assert!(!root.join("stale").exists());
+}
+
+#[test]
+fn web_export_rejects_missing_startup_before_publishing() {
+    const VERSION: &str = "wasm-bindgen 0.2.130";
+    const TARGET: &str = "wasm32-unknown-unknown";
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let target_ready = Command::new(rustc)
+        .args(["--print", "target-libdir", "--target", TARGET])
+        .output()
+        .is_ok_and(|output| {
+            output.status.success()
+                && fs::read_dir(String::from_utf8_lossy(&output.stdout).trim()).is_ok_and(
+                    |mut entries| {
+                        entries.any(|entry| {
+                            entry.is_ok_and(|entry| {
+                                entry.file_name().to_string_lossy().starts_with("libstd-")
+                            })
+                        })
+                    },
+                )
+        });
+    let bindgen_ready = Command::new("wasm-bindgen")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| {
+            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == VERSION
+        });
+    if !target_ready || !bindgen_ready {
+        eprintln!("Web export fixture requires {TARGET} and {VERSION}");
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let target = fixture_target("workflow-web-export");
+    fs::create_dir(root.join("assets")).unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("Cargo.toml"), "[package]\nname = 'web-fixture'\nversion = '0.1.0'\nedition = '2024'\ndefault-run = 'web-fixture'\n[dependencies]\nwasm-bindgen = '=0.2.130'\n").unwrap();
+    fs::write(
+        root.join("nara.toml"),
+        "[project]\nname = 'Web Fixture'\nversion = '0.1.0'\n[delivery]\n",
+    )
+    .unwrap();
+    let main = root.join("src/main.rs");
+    let write_main = |name| {
+        fs::write(
+            &main,
+            format!(
+                "#[wasm_bindgen::prelude::wasm_bindgen]\npub fn {name}() {{}}\nfn main() {{}}\n"
+            ),
+        )
+        .unwrap()
+    };
+    write_main("different_start");
+    let lock = Command::new(env!("CARGO"))
+        .current_dir(root)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(
+        lock.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lock.stderr)
+    );
+    let export = || {
+        Command::new(env!("CARGO_BIN_EXE_nara"))
+            .current_dir(root)
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_NET_OFFLINE", "true")
+            .args([
+                "export",
+                "--target",
+                "web",
+                "--out",
+                "site",
+                "--trusted",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    };
+
+    let failed = export();
+    let report: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(
+        failed.status.code(),
+        Some(1),
+        "{report}\n{}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    assert_eq!(report["failure_kind"], "domain");
+    assert_eq!(
+        report["diagnostics"][0]["code"],
+        "nara.delivery.missing_web_entry_point",
+        "{report}\n{}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    assert!(
+        report["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("nara_segmented_start")
+    );
+    assert!(!root.join("site").exists());
+
+    write_main("nara_segmented_start");
+    let success = export();
+    let report: Value = serde_json::from_slice(&success.stdout).unwrap();
+    assert!(
+        success.status.success(),
+        "{report}\n{}",
+        String::from_utf8_lossy(&success.stderr)
+    );
+    assert!(root.join("site/game.js").is_file());
+    let wasm = &report["web_wasm"];
+    assert_eq!(wasm["optimized"], wasm["wasm_opt_version"].is_string());
+    assert!(wasm.get("wasm_opt_version").is_some());
 }
 
 #[test]

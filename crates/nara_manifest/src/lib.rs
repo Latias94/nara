@@ -304,7 +304,7 @@ pub enum EditorPlayMode {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectDelivery<A = DeliveryAsset> {
-    /// Entry scenes, in startup order.
+    /// Scenes to deliver. The first scene is the entry point.
     pub scenes: Vec<A>,
     /// Additional assets to cook even when no scene refers to them.
     pub assets: Vec<A>,
@@ -325,6 +325,12 @@ pub struct ProjectDelivery<A = DeliveryAsset> {
     /// Web exports use `web_static_dir` for static content.
     #[serde(default, deserialize_with = "desktop_extra_files")]
     pub extra_files: Vec<String>,
+}
+
+impl<A> ProjectDelivery<A> {
+    pub fn entry_scene(&self) -> Option<&A> {
+        self.scenes.first()
+    }
 }
 
 impl<A> Default for ProjectDelivery<A> {

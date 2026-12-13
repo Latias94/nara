@@ -15,6 +15,29 @@ use crate::{project::ProjectCheckError, schema::SchemaCacheError};
 
 pub const DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
 
+/// CLI failure classes in increasing exit-code order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum FailureKind {
+    Domain = 1,
+    Usage = 2,
+    Tool = 3,
+}
+
+impl FailureKind {
+    pub const fn exit_code(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_diagnostics(diagnostics: &[Diagnostic]) -> Option<Self> {
+        diagnostics
+            .iter()
+            .filter_map(Diagnostic::failure_kind)
+            .max()
+    }
+}
+
 pub fn import_tool_error(error: &nara_asset::ImportError) -> bool {
     use nara_asset::ImportError;
     use std::{error::Error, io};
@@ -122,6 +145,83 @@ impl Diagnostic {
     pub fn at_path(mut self, path: impl Into<String>) -> Self {
         self.path = Some(path.into());
         self
+    }
+
+    fn failure_kind(&self) -> Option<FailureKind> {
+        if self.severity != DiagnosticSeverity::Error {
+            return None;
+        }
+        Some(match self.code.as_str() {
+            "nara.cli.invalid_arguments"
+            | "nara.verify.invalid_arguments"
+            | "nara.verify.gameplay_untrusted"
+            | "nara.verify.helper_untrusted"
+            | "nara.shot.invalid_arguments"
+            | "nara.replay.untrusted_project" => FailureKind::Usage,
+            "nara.manifest.read"
+            | "nara.assets.io"
+            | "nara.scene.read"
+            | "nara.spatial.navmesh_read"
+            | "nara.spatial.navmesh_dependency_read"
+            | "nara.spatial.collision_asset_read"
+            | "nara.spatial.query_read"
+            | "nara.inspect.baozi_unavailable"
+            | "nara.import.baozi_unavailable"
+            | "nara.import.unknown_importer"
+            | "nara.import.dependency_unavailable"
+            | "nara.import.dependency_io"
+            | "nara.import.read_dependency"
+            | "nara.import.read_source"
+            | "nara.build.io"
+            | "nara.build.interrupted"
+            | "nara.build.incomplete"
+            | "nara.build.missing_executable"
+            | "nara.build.ambiguous_executable"
+            | "nara.build.relative_executable"
+            | "nara.build.metadata"
+            | "nara.build.rustc_version"
+            | "nara.build.artifact_outside_directory"
+            | "nara.schema.producer_io"
+            | "nara.schema.producer_failed"
+            | "nara.schema.cache_io"
+            | "nara.schema.interrupted"
+            | "nara.delivery.interrupted"
+            | "nara.delivery.io"
+            | "nara.delivery.missing_web_target"
+            | "nara.delivery.missing_wasm_bindgen"
+            | "nara.delivery.wasm_bindgen_version"
+            | "nara.delivery.web_tool_io"
+            | "nara.delivery.web_tool_failed"
+            | "nara.delivery.invalid_wasm_artifact"
+            | "nara.delivery.incomplete_web_bundle"
+            | "nara.delivery.invalid_web_bundle"
+            | "nara.bake_lighting.interrupted"
+            | "nara.replay.interrupted"
+            | "nara.replay.log_read"
+            | "nara.replay.invalid_report"
+            | "nara.replay.probe_failed"
+            | "nara.replay.wasm_runner_failed"
+            | "nara.shot.helper_missing"
+            | "nara.shot.helper_failed"
+            | "nara.shot.helper_version_mismatch"
+            | "nara.shot.helper_timeout"
+            | "nara.shot.invalid_helper_report"
+            | "nara.shot.library_search_failed"
+            | "nara.shot.gpu_failed"
+            | "nara.shot.interrupted"
+            | "nara.verify.archive_read"
+            | "nara.verify.budget_config_read"
+            | "nara.verify.budget_report_read"
+            | "nara.verify.budget_helper_io"
+            | "nara.verify.budget_helper_failed"
+            | "nara.verify.budget_helper_timeout"
+            | "nara.verify.budget_trace_write"
+            | "nara.verify.capture_output"
+            | "nara.verify.capture_unavailable"
+            | "nara.verify.metric_unavailable"
+            | "nara.verify.interrupted" => FailureKind::Tool,
+            _ => FailureKind::Domain,
+        })
     }
 }
 
@@ -327,6 +427,7 @@ impl From<&BuildError> for Diagnostic {
             BuildError::AmbiguousExecutable(_) => ("ambiguous_executable", None),
             BuildError::RelativeExecutable(path) => ("relative_executable", Some(path)),
             BuildError::MetadataFailed(_) | BuildError::Metadata(_) => ("metadata", None),
+            BuildError::RustcVersionFailed(_) => ("rustc_version", None),
             BuildError::ArtifactOutsideDirectory(path) => {
                 ("artifact_outside_directory", Some(path))
             }

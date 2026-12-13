@@ -6,10 +6,10 @@ use std::{
 
 use nara_animation::PropertyAnimationClip;
 use nara_asset::{
-    AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetReferenceDemand, AssetSourcePath,
-    BAKED_SCENE_IMPORTER, ImportContext, ImportedBundle, ImportedProduct, ImporterRegistry,
-    PREFAB_IMPORTER, ProductCompression, ProjectAssetDatabase, RAW_IMPORTER, SCENE_IMPORTER,
-    SHADER_LIB_IMPORTER,
+    AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetReferenceDemand, AssetScanError,
+    AssetSourcePath, BAKED_SCENE_IMPORTER, ImportContext, ImportedBundle, ImportedProduct,
+    ImporterRegistry, PREFAB_IMPORTER, ProductCompression, ProjectAssetDatabase, RAW_IMPORTER,
+    SCENE_IMPORTER, SHADER_LIB_IMPORTER,
     convex_hull::{ConvexHullSetAsset, convex_collision_kind},
     cook::{
         ImportCache, ImportCacheError, ImportCacheGcPolicy, ImportCacheKey, ImportCacheOptions,
@@ -203,13 +203,23 @@ impl Cooker {
         let root = AssetSourcePath::new(paths.assets.as_str())
             .map_err(|_| super::ProjectCheckError::AssetDirectory(paths.assets.clone()))?;
         let source = DirAssetSource::new(project)?;
-        let database = ProjectAssetDatabase::scan_with_options_and_importers(
-            source.root(),
+        let scan = ProjectAssetDatabase::scan_read_only_with_options(
+            &source,
             std::slice::from_ref(&root),
-            policy.scan,
             &asset_scan_options(paths),
-            &importers,
         )?;
+        // Unindexed files outside the delivery closure need no sidecars. A referenced source
+        // must still resolve through the asset database. Collisions and bad sidecars are errors.
+        for error in scan.errors {
+            if !matches!(
+                error,
+                AssetScanError::MissingSidecar { .. }
+                    | AssetScanError::AmbiguousImporter { .. }
+                    | AssetScanError::UnsupportedDiscovery { .. }
+            ) {
+                return Err(error.into());
+            }
+        }
         let catalog = ComponentSchemaCatalog::from_components(scene_schemas(&project_schemas)?)?;
         let cache = policy
             .use_import_cache
@@ -218,7 +228,7 @@ impl Cooker {
             .map(ImportCache::best_effort);
         Ok(Self {
             source,
-            database,
+            database: scan.database,
             scope: AssetPathScope::under(root),
             catalog,
             cache,
@@ -600,6 +610,7 @@ impl Cooker {
             segmented: None,
             executable,
             web_wasm: None,
+            build: None,
             assets,
             bytes,
             cache_hits: self.cache_hits,
@@ -1481,10 +1492,11 @@ impl Pack {
     pub(super) fn write(
         &self,
         output: &mut (impl Seek + Write),
+        entry_scene: Option<AssetProductRef>,
         boot: &[AssetProductRef],
     ) -> Result<(), NpakError> {
         use nara_scene::cooked::boot::{
-            MAX_BOOT_PRODUCT_BYTES, boot_index_entry, encode_boot_products, uses_boot_index_id,
+            MAX_BOOT_PRODUCT_BYTES, boot_index_entry, encode_boot_index, uses_boot_index_id,
         };
 
         if self.products.keys().copied().any(uses_boot_index_id) {
@@ -1501,7 +1513,7 @@ impl Pack {
                 "scene boot products exceed the residency budget",
             ));
         }
-        let index = encode_boot_products(boot)?;
+        let index = encode_boot_index(entry_scene, boot)?;
         let mut entries = self
             .products
             .iter()
@@ -1509,7 +1521,7 @@ impl Pack {
                 NpakInput::for_product(reference, payload.kind, &payload.bytes, payload.compression)
             })
             .collect::<Vec<_>>();
-        if !boot.is_empty() {
+        if entry_scene.is_some() || !boot.is_empty() {
             entries.push(boot_index_entry(&index));
         }
         let paths = self

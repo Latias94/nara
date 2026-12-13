@@ -16,6 +16,7 @@ use nara_asset::{
     source::{SourceDirectory, StagedSourceFile},
 };
 use nara_core::AssetId;
+use nara_scene::cooked::boot::{BOOT_INDEX_PRODUCT, boot_index_entry, encode_boot_index};
 
 use super::{
     DeliveryError, GAME_ARCHIVE, PSO_MANIFEST, PSO_MANIFEST_COOKED, SegmentedDeliveryReport,
@@ -27,6 +28,7 @@ use super::{
 
 struct Grouping<'a> {
     pack: &'a Pack,
+    entry_scene: Option<AssetProductRef>,
     sources: BTreeMap<AssetId, Vec<AssetProductRef>>,
     index: BTreeMap<AssetProductRef, SegmentId>,
     groups: Vec<Vec<AssetProductRef>>,
@@ -36,6 +38,7 @@ impl<'a> Grouping<'a> {
     fn boot(pack: &'a Pack, scenes: &[AssetId], boot_assets: &[AssetId]) -> Self {
         let mut groups = Self {
             pack,
+            entry_scene: entry_scene(scenes),
             sources: BTreeMap::new(),
             index: BTreeMap::new(),
             groups: Vec::new(),
@@ -45,7 +48,7 @@ impl<'a> Grouping<'a> {
             .copied()
             .map(AssetProductRef::primary)
             .collect::<Vec<_>>();
-        boot.extend(scenes.first().copied().map(AssetProductRef::primary));
+        boot.extend(groups.entry_scene);
         groups.group(boot, true);
         groups
     }
@@ -84,6 +87,10 @@ impl<'a> Grouping<'a> {
             self.groups.push(members);
         }
     }
+}
+
+pub(super) fn entry_scene(scenes: &[AssetId]) -> Option<AssetProductRef> {
+    scenes.first().copied().map(AssetProductRef::primary)
 }
 
 pub(super) fn boot_products(pack: &Pack, boot_assets: &[AssetId]) -> Vec<AssetProductRef> {
@@ -175,7 +182,9 @@ fn validate_web_boot(
     budget: SegmentBudgetConfig,
 ) -> Result<(), DeliveryError> {
     let pack = grouping.pack;
-    let mut products = grouping.groups[0]
+    let members = &grouping.groups[0];
+    let index = encode_boot_index(grouping.entry_scene, members)?;
+    let mut products = members
         .iter()
         .map(|key| {
             (
@@ -186,6 +195,12 @@ fn validate_web_boot(
             )
         })
         .collect::<Vec<_>>();
+    if grouping.entry_scene.is_some() || !members.is_empty() {
+        products.push((
+            SegmentBudgetConfig::web_resident_product_bytes(index.len() as u64),
+            &BOOT_INDEX_PRODUCT,
+        ));
+    }
     let bytes = products.iter().map(|(cost, _)| cost).sum::<u64>();
     let limit = budget.resident_output_bytes as u64;
     if bytes <= limit {
@@ -232,7 +247,12 @@ pub(super) fn cook(
     recover(&state)?;
     let directory = state.ensure_dir("packs")?;
     let mut archive = state.stage_file(false)?;
-    let bytes = write_archive(pack, &boot_products(pack, boot_assets), archive.file())?;
+    let bytes = write_archive(
+        pack,
+        entry_scene(scenes),
+        &boot_products(pack, boot_assets),
+        archive.file(),
+    )?;
     archive.file().rewind()?;
     let archive_hash = hash(archive.file())?;
     let receipt = receipt.stage(&state, bytes, archive_hash)?;
@@ -538,17 +558,21 @@ fn publish_packs(
 ) -> Result<PublishedPacks, DeliveryError> {
     let Grouping {
         pack,
+        entry_scene,
         index,
         groups,
         ..
     } = grouping;
+    let boot_index = (!groups[0].is_empty() || entry_scene.is_some())
+        .then(|| encode_boot_index(entry_scene, &groups[0]))
+        .transpose()?;
     let mut descriptors = Vec::new();
     let mut bytes = 0;
     for (position, members) in groups.iter().enumerate() {
         check_stop(stop)?;
         let this = SegmentId(position as u32);
         let mut links = BTreeSet::new();
-        let entries = members
+        let mut entries = members
             .iter()
             .map(|key| {
                 let payload = &pack.products[key];
@@ -562,6 +586,11 @@ fn publish_packs(
                 NpakInput::for_product(*key, payload.kind, &payload.bytes, payload.compression)
             })
             .collect::<Vec<_>>();
+        if this == SegmentId::BOOT
+            && let Some(index) = &boot_index
+        {
+            entries.push(boot_index_entry(index));
+        }
         let mut file = directory.stage_file(public)?;
         let paths = members
             .iter()
@@ -578,7 +607,7 @@ fn publish_packs(
         let descriptor = AssetSegmentDescriptor {
             byte_len: file.file().metadata()?.len(),
             digest: hash(file.file())?,
-            product_count: members.len() as u32,
+            product_count: entries.len() as u32,
             dependencies: links.into_iter().collect(),
         };
         let name = format!("{}.npak", descriptor.digest.to_hex());
@@ -606,7 +635,7 @@ fn publish_packs(
         .next()
         .ok_or(io::Error::other("missing boot pack"))?;
     directory.sync_entries()?;
-    let index = index
+    let mut index: BTreeMap<_, _> = index
         .into_iter()
         .map(|(key, segment)| {
             (
@@ -618,6 +647,15 @@ fn publish_packs(
             )
         })
         .collect();
+    if boot_index.is_some() {
+        index.insert(
+            BOOT_INDEX_PRODUCT,
+            AssetSegmentProduct {
+                segment: SegmentId::BOOT,
+                kind: nara_asset::NpakEntryKind::Raw,
+            },
+        );
+    }
     let manifest = AssetBuildManifest::new(boot, descriptors.collect(), index)?;
     Ok(PublishedPacks { manifest, bytes })
 }

@@ -35,6 +35,7 @@ pub(super) enum Command {
         package: String,
         checkout: PathBuf,
         template: StarterTemplate,
+        json: bool,
     },
     Check {
         project: PathBuf,
@@ -49,6 +50,7 @@ pub(super) enum Command {
     Schema {
         project: PathBuf,
         refresh: bool,
+        json: bool,
     },
     Play {
         project: PathBuf,
@@ -123,9 +125,11 @@ pub(super) struct PlayOptions {
 }
 
 fn supports_json(command: &str) -> bool {
-    matches!(command, "check" | "inspect" | "replay" | "verify")
-        || cfg!(feature = "delivery")
-            && matches!(command, "bake-lighting" | "cook" | "export" | "shot")
+    matches!(
+        command,
+        "new" | "check" | "inspect" | "schema" | "replay" | "verify"
+    ) || cfg!(feature = "delivery")
+        && matches!(command, "bake-lighting" | "cook" | "export" | "shot")
 }
 
 pub(super) fn requests_json(arguments: &[OsString]) -> bool {
@@ -186,10 +190,7 @@ pub(super) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Com
     match command {
         "check" => parse_check(path, arguments),
         "inspect" => parse_inspect(path, arguments),
-        "schema" => Ok(Command::Schema {
-            project: path,
-            refresh: optional_flag(arguments, "--trusted")?,
-        }),
+        "schema" => parse_schema(path, arguments),
         "play" | "dev" => parse_play(path, arguments, command == "dev"),
         "verify" => verify::parse_verify(path, arguments),
         #[cfg(feature = "delivery")]
@@ -215,18 +216,23 @@ fn project_arg(arguments: &mut std::iter::Peekable<impl Iterator<Item = OsString
     }
 }
 
-fn optional_flag(
-    mut arguments: impl Iterator<Item = OsString>,
-    flag: &str,
-) -> Result<bool, String> {
-    match arguments.next() {
-        None => Ok(false),
-        Some(option) if option == flag => {
-            require_end(arguments)?;
-            Ok(true)
+fn parse_schema(
+    project: PathBuf,
+    arguments: impl Iterator<Item = OsString>,
+) -> Result<Command, String> {
+    let (mut refresh, mut json) = (false, false);
+    for option in arguments {
+        match option.to_str() {
+            Some("--trusted") if !refresh => refresh = true,
+            Some("--json") if !json => json = true,
+            _ => return Err(unknown_option(&option)),
         }
-        Some(option) => Err(unknown_option(&option)),
     }
+    Ok(Command::Schema {
+        project,
+        refresh,
+        json,
+    })
 }
 
 fn parse_check(
@@ -320,15 +326,21 @@ fn parse_export(
     project: PathBuf,
     mut arguments: impl Iterator<Item = OsString>,
 ) -> Result<Command, String> {
+    use nara_cook::cargo::LockfilePolicy;
+
     let mut trusted = false;
     let mut output = None;
     let mut target = None;
     let mut force = false;
+    let mut lockfile = LockfilePolicy::Locked;
     let mut json = false;
     while let Some(option) = arguments.next() {
         match option.to_str() {
             Some("--trusted") if !trusted => trusted = true,
             Some("--force") if !force => force = true,
+            Some("--unlocked") if lockfile == LockfilePolicy::Locked => {
+                lockfile = LockfilePolicy::Unlocked
+            }
             Some("--json") if !json => json = true,
             Some("--out") if output.is_none() => {
                 let path = path_arg(&mut arguments, "--out")?;
@@ -358,6 +370,7 @@ fn parse_export(
         options: ExportOptions {
             target: target.unwrap_or_default(),
             force,
+            lockfile,
         },
         json,
     })
@@ -370,8 +383,10 @@ fn parse_new(
     let mut package = None;
     let mut checkout = None;
     let mut template = None;
+    let mut json = false;
     while let Some(option) = arguments.next() {
         match option.to_str() {
+            Some("--json") if !json => json = true,
             Some("--package") if package.is_none() => {
                 package = Some(text_arg(&mut arguments, "--package")?)
             }
@@ -396,6 +411,7 @@ fn parse_new(
         package,
         checkout: checkout.ok_or("new requires --nara-checkout <path>")?,
         template: template.unwrap_or_default(),
+        json,
     })
 }
 
@@ -476,12 +492,6 @@ fn push_features(
         features.push(feature.to_owned());
     }
     Ok(())
-}
-
-fn require_end(mut arguments: impl Iterator<Item = OsString>) -> Result<(), String> {
-    arguments
-        .next()
-        .map_or(Ok(()), |option| Err(unknown_option(&option)))
 }
 
 fn path_arg(

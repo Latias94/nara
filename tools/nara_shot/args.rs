@@ -6,9 +6,10 @@ pub const HELP: &str = "\
 Capture a cooked Nara scene to PNG without opening a window.
 
 Usage: nara-shot --archive <path.npak> --out <image.png> [options]
-       nara-shot --budget --json [--archive <path.npak>] [--scene <path|uuid>] [options]
+       nara-shot --budget --json [--strict] [--archive <path.npak>] [--scene <path|uuid>] [options]
   --budget                          Sample offscreen runtime budgets after warmup.
                                     Uses .nara/game.npak and 20 samples by default. --frames overrides.
+  --strict                          Fail the budget capture if components or dependencies are skipped.
   --scene <uuid|archive-path>       Select a scene. Omit for a single-scene archive.
   --width <px> --height <px>        Target dimensions (default 1280 x 720).
   --steps <n> --frames <n>          Fixed steps and render frames (default 1 each).
@@ -37,7 +38,7 @@ pub enum Command {
     Help,
     Version,
     Capture(Box<Options>, PathBuf),
-    Budget(Box<Options>),
+    Budget(Box<Options>, bool),
 }
 
 #[derive(Debug)]
@@ -82,7 +83,7 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
             return Err(format!("repeated option {flag}"));
         }
         match flag.as_str() {
-            "--json" => continue,
+            "--json" | "--strict" => continue,
             "--budget" => budget = true,
             "--archive" | "--out" | "--scene" => {
                 let value = arguments
@@ -110,6 +111,10 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
         settings.frames = 20;
     }
     settings.validate()?;
+    let strict = seen.contains("--strict");
+    if strict && !budget {
+        return Err("--strict requires --budget".into());
+    }
     if budget {
         if !seen.contains("--json") {
             return Err("--budget requires --json".into());
@@ -124,11 +129,14 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
                     .into(),
             );
         }
-        return Ok(Command::Budget(Box::new(Options {
-            archive: archive.unwrap_or_else(|| PathBuf::from(".nara/game.npak")),
-            scene,
-            settings,
-        })));
+        return Ok(Command::Budget(
+            Box::new(Options {
+                archive: archive.unwrap_or_else(|| PathBuf::from(".nara/game.npak")),
+                scene,
+                settings,
+            }),
+            strict,
+        ));
     }
     Ok(Command::Capture(
         Box::new(Options {

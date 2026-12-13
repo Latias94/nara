@@ -120,24 +120,24 @@ fn instrument_runner(
 ) -> Result<(), Box<dyn Error>> {
     let main = project.join("src/main.rs");
     let build = match template {
-        StarterTemplate::TwoD => "build_app(source)?",
-        StarterTemplate::ThreeD => "build_app(source, manifest)?",
+        StarterTemplate::TwoD => "build_app(source, entry)?",
+        StarterTemplate::ThreeD => "build_app(source, entry, manifest)?",
     };
     insert_probe(
         &main,
         &format!("{build}.run()?;"),
-        &format!("generated_play_probe::run({build}, false)"),
+        &format!("generated_play_probe::run({build}, entry, false)"),
         "\nmod generated_play_probe;\n",
     )?;
     if snapshot {
         let build = match template {
-            StarterTemplate::TwoD => "build_app(source)?",
-            StarterTemplate::ThreeD => "build_app(source, None)?",
+            StarterTemplate::TwoD => "build_app(source, entry)?",
+            StarterTemplate::ThreeD => "build_app(source, entry, None)?",
         };
         insert_probe(
             &project.join("src/editor_play.rs"),
             "run_supervised_play(",
-            &format!("super::generated_play_probe::run({build}, true)"),
+            &format!("super::generated_play_probe::run({build}, entry, true)"),
             "",
         )?;
     }
