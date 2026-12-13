@@ -4,7 +4,7 @@ use nara_app::{App, PluginError};
 use nara_core::Vec3;
 use nara_physics::ContactPair;
 
-/// Solid colliders began or ended touching. Pairs use entity order, and stopped pairs can
+/// Solid colliders began or ended touching. Pairs use identity order, and stopped pairs can
 /// refer to a despawned collider.
 #[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CollisionEvent3d {
@@ -22,7 +22,7 @@ impl CollisionEvent3d {
 }
 
 /// Colliders began or ended overlapping with at least one sensor in the pair.
-/// Pairs use entity order, and an exit can refer to a despawned collider.
+/// Pairs use identity order, and an exit can refer to a despawned collider.
 #[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SensorEvent3d {
     Entered { a: Entity, b: Entity },
@@ -61,7 +61,7 @@ pub struct ContactEvent3d {
     pub started: bool,
 }
 
-/// Solver forces on a fixed tick. Vectors point from `a` toward `b` in entity order.
+/// Solver forces on a fixed tick. Vectors point from `a` toward `b` in identity order.
 #[derive(Message, Clone, Copy, Debug, PartialEq)]
 pub struct ContactForceEvent3d {
     pub a: Entity,
@@ -82,11 +82,11 @@ pub enum PhysicsAreaEvent3d {
 }
 
 pub(crate) fn install_messages(app: &mut App) -> Result<(), PluginError> {
-    app.add_fixed_message::<CollisionEvent3d>()?
-        .add_fixed_message::<SensorEvent3d>()?
-        .add_fixed_message::<ContactEvent3d>()?
-        .add_fixed_message::<ContactForceEvent3d>()?
-        .add_fixed_message::<PhysicsAreaEvent3d>()?;
+    app.add_rollback_message::<CollisionEvent3d>()?
+        .add_rollback_message::<SensorEvent3d>()?
+        .add_rollback_message::<ContactEvent3d>()?
+        .add_rollback_message::<ContactForceEvent3d>()?
+        .add_rollback_message::<PhysicsAreaEvent3d>()?;
     Ok(())
 }
 

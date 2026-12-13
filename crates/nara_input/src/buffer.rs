@@ -14,7 +14,29 @@ pub struct ActionBuffer {
     pending: BTreeMap<InputSeatId, BTreeMap<Box<str>, Duration>>,
 }
 
+/// Pending buffered presses at a fixed checkpoint. Window definitions belong to the live buffer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActionBufferSnapshot(BTreeMap<InputSeatId, BTreeMap<Box<str>, Duration>>);
+
+impl ActionBufferSnapshot {
+    pub fn presses(&self) -> impl Iterator<Item = (InputSeatId, &str, Duration)> {
+        self.0.iter().flat_map(|(&seat, actions)| {
+            actions
+                .iter()
+                .map(move |(action, &remaining)| (seat, action.as_ref(), remaining))
+        })
+    }
+}
+
 impl ActionBuffer {
+    pub fn snapshot(&self) -> ActionBufferSnapshot {
+        ActionBufferSnapshot(self.pending.clone())
+    }
+
+    pub fn restore(&mut self, snapshot: &ActionBufferSnapshot) {
+        self.pending.clone_from(&snapshot.0);
+    }
+
     /// Automatically records presses of a gameplay action independently for each input seat.
     /// A zero lifetime disables automatic recording for that action.
     #[must_use]

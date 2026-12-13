@@ -39,6 +39,8 @@ pub use nara_content as content;
 pub use nara_input as input;
 #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
 pub use nara_nav as nav;
+#[cfg(feature = "net")]
+pub use nara_net as net;
 #[cfg(feature = "render-3d")]
 pub use nara_pbr_shader as pbr_shader;
 #[cfg(feature = "physics-2d")]

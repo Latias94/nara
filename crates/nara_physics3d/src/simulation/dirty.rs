@@ -9,7 +9,7 @@ use bevy_ecs::{
     system::{SystemChangeTick, SystemParam, SystemState},
 };
 use nara_scene::{
-    EntityIdentity,
+    EntityIdentity, EntityOrderKey,
     components::MeshCollider3d,
     spatial::{ChildOf, Children, GlobalTransform3d, Transform3d},
 };
@@ -21,7 +21,7 @@ use crate::{
     RigidBody3d, Sensor3d, Sleeping3d, StepForce3d, Teleport3d, Velocity3d,
 };
 
-use super::{PhysicsWorld3d, bodies::BodyFilter};
+use super::{PhysicsWorld3d, bodies::BodyFilter, registration_order};
 
 #[derive(Default, Resource)]
 pub(super) struct StructuralEdits {
@@ -182,6 +182,7 @@ pub(crate) struct BodyEdits<'w, 's> {
     gravity: Edits<'w, 's, GravityScale3d>,
     locked_axes: Edits<'w, 's, LockedAxes3d>,
     structural: ResMut<'w, StructuralEdits>,
+    identities: Query<'w, 's, &'static EntityIdentity>,
     children: Query<'w, 's, &'static Children>,
     bodies: Query<'w, 's, Entity, BodyFilter>,
     ticks: SystemChangeTick,
@@ -327,15 +328,21 @@ impl BodyEdits<'_, '_> {
         }
         work.visited.clear();
 
-        if !physics.initialized || missed {
+        if !physics.initialized || physics.reconcile_ecs || missed {
             dirty.extend(bodies.iter());
             dirty.extend(physics.bodies.keys().copied());
             dirty.extend(physics.errors.keys().copied());
         }
         work.ordered.clear();
         work.ordered.extend(dirty.drain());
-        work.ordered
-            .sort_unstable_by_key(|entity| (entity.index_u32(), entity.to_bits()));
+        work.ordered.sort_unstable_by_key(|&entity| {
+            let key = if bodies.contains(entity) {
+                EntityOrderKey::new(entity, self.identities.get(entity).ok())
+            } else {
+                physics.entity_order(entity)
+            };
+            registration_order(key)
+        });
         #[cfg(test)]
         {
             work.scanned_rows = scans.rows;

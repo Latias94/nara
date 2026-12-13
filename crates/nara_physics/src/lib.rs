@@ -26,13 +26,22 @@ use nara_ecs::{Component, Entity, IntoScheduleConfigs, Resource, SystemSet};
 /// from `a` to `b`. A zero normal indicates that geometry was unavailable for the overlap.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContactPair<V> {
-    /// First collider in entity order.
+    /// First collider in stable identity order where available.
     pub a: Entity,
     pub b: Entity,
     pub point: V,
     pub normal: V,
     pub penetration: f32,
     pub is_sensor: bool,
+}
+
+/// Solver output for a committed rigid body at a fixed boundary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhysicsBodySample<P, V> {
+    pub entity: Entity,
+    pub pose: P,
+    pub velocity: V,
+    pub sleeping: bool,
 }
 
 /// Per-entity visual transform interpolation mode between fixed physics steps.

@@ -182,7 +182,7 @@ pub fn run_app_replay(
             let outcome = if resuming {
                 app.resume_fixed_frame(delta, steps)?
             } else {
-                app.step_fixed_simulation_batch(delta, steps)?
+                app.replay_fixed_frame(delta, steps)?
             };
             if outcome.exit.is_some() {
                 return Ok(true);

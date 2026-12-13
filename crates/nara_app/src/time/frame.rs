@@ -1,0 +1,184 @@
+use super::*;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Resource)]
+pub struct RuntimeFrameStatus {
+    pub frame: u64,
+    pub real_delta: Duration,
+    pub virtual_delta: Duration,
+    pub real_delta_clamped: bool,
+    pub simulation_paused: bool,
+    pub fixed_steps: u32,
+    pub fixed_steps_capped: bool,
+    pub fixed_tick: u64,
+    pub fixed_elapsed: Duration,
+    pub fixed_remainder: Duration,
+    pub fixed_debt: Duration,
+    pub fixed_discarded: Duration,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum FrameDrive {
+    Elapsed { paused: bool },
+    Exact { step: Duration, count: NonZeroU32 },
+    DisplayBoundary { paused: bool },
+}
+
+pub(crate) struct FrameTime {
+    pub(super) real: RealTime,
+    pub(super) virtual_time: VirtualTime,
+    pub(super) fixed: FixedTime,
+    pub(crate) steps: u32,
+    pub(crate) paused: bool,
+    pub(crate) resuming: bool,
+    pub(super) clamped: bool,
+    pub(super) exact_step: Option<Duration>,
+}
+
+impl FrameTime {
+    pub(crate) fn plan(
+        world: &World,
+        real_delta: Duration,
+        drive: FrameDrive,
+    ) -> Result<Self, TimeFrameError> {
+        let settings = get::<RuntimeTimeSettings>(world)?;
+        let mut fixed = *get::<FixedTime>(world)?;
+        let clamped = real_delta.min(settings.max_delta);
+        let (virtual_delta, steps, paused, exact_step) = match drive {
+            FrameDrive::Exact { step, count } => {
+                if step.is_zero() {
+                    return Err(FixedTimeError::ZeroStep.into());
+                }
+                let duration = fixed.check_advance(step, count.get())?;
+                fixed.reset_frame(FixedFrame::Exact { step, count });
+                (duration, count.get(), false, Some(step))
+            }
+            FrameDrive::DisplayBoundary { paused } => {
+                fixed.reset_frame(FixedFrame::Elapsed);
+                (Duration::ZERO, 0, paused, None)
+            }
+            FrameDrive::Elapsed { paused } if paused || settings.paused => {
+                fixed.reset_frame(FixedFrame::Elapsed);
+                (Duration::ZERO, 0, true, None)
+            }
+            FrameDrive::Elapsed { .. } => {
+                let (delta, remainder) = fixed
+                    .scaled_remainder
+                    .advance(clamped, settings.time_scale)
+                    .ok_or(TimeFrameError::VirtualDeltaOverflow {
+                        clamped_real_delta: clamped,
+                        time_scale: settings.time_scale,
+                    })?;
+                fixed.scaled_remainder = remainder;
+                (
+                    delta,
+                    fixed.start_frame(delta, settings.time_scale > 0.0)?,
+                    false,
+                    None,
+                )
+            }
+        };
+        let real_delta = if exact_step.is_some() && steps > 1 {
+            virtual_delta
+        } else {
+            real_delta
+        };
+        let mut real = get::<RealTime>(world)?.advance(real_delta)?;
+        let mut virtual_time = get::<VirtualTime>(world)?.advance(virtual_delta)?;
+        // Validate the whole batch above, but only publish the first step for intent.
+        // Further elapsed time is published as the driver enters each fixed tick.
+        if let Some(step) = exact_step
+            && steps > 1
+        {
+            let remaining = step * (steps - 1);
+            real.delta -= remaining;
+            real.elapsed -= remaining;
+            virtual_time.delta -= remaining;
+            virtual_time.elapsed -= remaining;
+        }
+        get::<RenderTime>(world)?;
+        get::<RuntimeFrameStatus>(world)?;
+        get::<crate::AppExitRequests>(world)?;
+        Ok(Self {
+            real,
+            virtual_time,
+            fixed,
+            steps,
+            clamped: exact_step.is_none() && clamped != real_delta,
+            paused,
+            exact_step,
+            resuming: false,
+        })
+    }
+
+    pub(crate) const fn is_exact(&self) -> bool {
+        self.exact_step.is_some()
+    }
+
+    pub(crate) fn start(&self, world: &mut World, started_at: Instant) {
+        if self.resuming {
+            return;
+        }
+        *world.resource_mut::<RealTime>() = self.real;
+        *world.resource_mut::<VirtualTime>() = self.virtual_time;
+        *world.resource_mut::<FixedTime>() = self.fixed;
+        if self.exact_step.is_none() {
+            world.insert_resource(FrameExecutionStart {
+                frame: self.real.frame,
+                started_at,
+            });
+        }
+    }
+
+    pub(crate) fn advance_fixed(&mut self, world: &mut World) -> Result<(), TimeFrameError> {
+        if let Some(step) = self.exact_step {
+            if self.fixed.steps_this_frame() > 0 {
+                self.real.delta += step;
+                self.real.elapsed += step;
+                self.virtual_time.delta += step;
+                self.virtual_time.elapsed += step;
+                *get_mut::<RealTime>(world)? = self.real;
+                *get_mut::<VirtualTime>(world)? = self.virtual_time;
+            }
+            self.fixed.advance_tick(step);
+        } else {
+            self.fixed.consume_tick();
+        }
+        *get_mut::<FixedTime>(world)? = self.fixed;
+        Ok(())
+    }
+
+    pub(crate) fn settle(
+        &mut self,
+        world: &mut World,
+    ) -> Result<RuntimeFrameStatus, TimeFrameError> {
+        if self.exact_step.is_some() && self.fixed.steps_this_frame() == 0 {
+            self.real.elapsed -= self.real.delta;
+            self.virtual_time.elapsed -= self.virtual_time.delta;
+            self.real.delta = Duration::ZERO;
+            self.virtual_time.delta = Duration::ZERO;
+            *get_mut::<RealTime>(world)? = self.real;
+            *get_mut::<VirtualTime>(world)? = self.virtual_time;
+        }
+        self.fixed.finish_frame(self.exact_step.is_some());
+        *get_mut::<FixedTime>(world)? = self.fixed;
+        if self.exact_step.is_none() {
+            get_mut::<RenderTime>(world)?.update_from_fixed(&self.fixed);
+        }
+        let status = RuntimeFrameStatus {
+            frame: self.real.frame,
+            real_delta: self.real.delta,
+            virtual_delta: self.virtual_time.delta,
+            real_delta_clamped: self.clamped,
+            simulation_paused: self.paused,
+            fixed_steps: self.fixed.steps_this_frame(),
+            fixed_steps_capped: self.fixed.capped_this_frame(),
+            fixed_tick: self.fixed.tick(),
+            fixed_elapsed: self.fixed.elapsed(),
+            fixed_remainder: self.fixed.remainder(),
+            fixed_debt: self.fixed.debt(),
+            fixed_discarded: self.fixed.discarded_this_frame(),
+        };
+        *get_mut::<RuntimeFrameStatus>(world)? = status;
+        Ok(status)
+    }
+}

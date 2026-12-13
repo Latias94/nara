@@ -1,0 +1,95 @@
+use thiserror::Error;
+
+use crate::{NetComponentId, NetEntityId, NetGeneration, NetSessionId, NetTick};
+
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum NetError {
+    #[error("protocol version {received} does not match version {expected}")]
+    ProtocolMismatch { received: u16, expected: u16 },
+    #[error(
+        "the peer's replication schema hash differs (expected {expected:02x?}, got {received:02x?})"
+    )]
+    SchemaHashMismatch {
+        expected: [u8; 32],
+        received: [u8; 32],
+    },
+    #[error("session {received:?} does not match {expected:?}")]
+    SessionMismatch {
+        received: NetSessionId,
+        expected: NetSessionId,
+    },
+    #[error("the peer must complete the handshake before exchanging replication state")]
+    HandshakeRequired,
+    #[error("{kind} count or size {actual} exceeds limit {limit}")]
+    BudgetExceeded {
+        kind: &'static str,
+        actual: usize,
+        limit: usize,
+    },
+    #[error("invalid or conflicting network entity {id:?}")]
+    InvalidEntity { id: NetEntityId },
+    #[error("invalid generation {generation:?} for network entity {id:?}")]
+    InvalidGeneration {
+        id: NetEntityId,
+        generation: NetGeneration,
+    },
+    #[error("unregistered network component {0:?}")]
+    UnknownComponent(NetComponentId),
+    #[error("network component {0:?} occurs more than once for one entity")]
+    DuplicateComponent(NetComponentId),
+    #[error("component schema identifier already belongs to another type: {0}")]
+    ComponentIdConflict(&'static str),
+    #[error("baseline tick {0:?} is unavailable")]
+    MissingBaseline(NetTick),
+    #[error("stale or out-of-order packet {received:?} with current tick {current:?}")]
+    StalePacket { received: NetTick, current: NetTick },
+    #[error("tick {tick:?} is outside the rollback window starting at {oldest:?}")]
+    RollbackWindowExceeded { tick: NetTick, oldest: NetTick },
+    #[cfg(feature = "rollback")]
+    #[error("input tick {tick:?} is beyond the receive window ending at {newest:?}")]
+    FutureInput { tick: NetTick, newest: NetTick },
+    #[cfg(feature = "rollback")]
+    #[error("unknown rollback input seat {0:?}")]
+    InvalidSeat(nara_input::InputSeatId),
+    #[cfg(feature = "rollback")]
+    #[error("conflicting confirmed input for seat {seat:?} at {tick:?}")]
+    ConflictingInput {
+        seat: nara_input::InputSeatId,
+        tick: NetTick,
+    },
+    #[cfg(feature = "rollback")]
+    #[error("checkpoint entity {0:?} is no longer alive in the simulation world")]
+    MissingCheckpointEntity(nara_ecs::Entity),
+    #[cfg(feature = "rollback")]
+    #[error(transparent)]
+    PendingInput(#[from] nara_input::PendingInputLimitExceeded),
+    #[cfg(feature = "rollback")]
+    #[error(transparent)]
+    App(#[from] nara_app::PluginError),
+    #[cfg(feature = "rollback")]
+    #[error(transparent)]
+    Digest(#[from] nara_input::replay::CanonicalDigestError),
+    #[cfg(feature = "rollback")]
+    #[error(transparent)]
+    DesyncDetected(#[from] crate::rollback::DesyncReport),
+    #[error("Postcard codec error: {0}")]
+    Codec(#[from] postcard::Error),
+    #[error(transparent)]
+    Schema(#[from] nara_reflect::ComponentCodecError),
+    #[error("invalid network data: {0}")]
+    Malformed(&'static str),
+    #[error("network values must be finite")]
+    NonFinite,
+    #[error("invalid network configuration: {0}")]
+    InvalidConfig(&'static str),
+    #[cfg(feature = "rollback")]
+    #[error(transparent)]
+    Input(#[from] nara_input::RecordedActionsError),
+    #[cfg(feature = "rollback")]
+    #[error("fixed simulation error: {0}")]
+    Simulation(#[from] Box<nara_app::AppRunError>),
+    #[cfg(feature = "rollback")]
+    #[error(transparent)]
+    Checkpoint(#[from] nara_app::FixedCheckpointError),
+}

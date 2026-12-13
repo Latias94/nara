@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use bevy_ecs::{
     change_detection::{DetectChanges, Ref},
     entity::EntityHashSet,
@@ -168,10 +170,11 @@ impl PhysicsWorld3d {
         let has_collider =
             input.collider.is_some() || input.compound.is_some() || generated.is_some();
         let replacement = if let Some(spec) = input.collider.as_ref() {
+            let unchanged = !self.reconcile_ecs && !spec.is_changed();
             if prior_collider.is_some_and(|entry| {
-                matches!(entry.spec, ColliderSpec::Primitive(_)) && entry.mesh_residual.is_none()
-            }) && !spec.is_changed()
-            {
+                entry.mesh_residual.is_none()
+                    && matches!(&entry.spec, ColliderSpec::Primitive(previous) if unchanged || previous == &**spec)
+            }) {
                 None
             } else {
                 Some((
@@ -182,9 +185,10 @@ impl PhysicsWorld3d {
                 ))
             }
         } else if let Some(spec) = input.compound.as_ref() {
-            if prior_collider.is_some_and(|entry| matches!(entry.spec, ColliderSpec::Compound(_)))
-                && !spec.is_changed()
-            {
+            let unchanged = !self.reconcile_ecs && !spec.is_changed();
+            if prior_collider.is_some_and(|entry| {
+                matches!(&entry.spec, ColliderSpec::Compound(previous) if unchanged || previous == &**spec)
+            }) {
                 None
             } else {
                 Some((
@@ -198,10 +202,15 @@ impl PhysicsWorld3d {
             let pose_rotation = PhysicsPose3d::from_native(&pose).rotation;
             let residual = Mat3::from_quat(pose_rotation.conjugate())
                 * Mat3::from(input.global.affine().matrix3);
-            let unchanged = prior_collider
-                .and_then(|collider| collider.mesh_residual)
-                .is_some_and(|previous| previous.abs_diff_eq(residual, 1.0e-6));
-            if unchanged && !mesh.is_changed() {
+            let unchanged = prior_collider.is_some_and(|collider| {
+                collider
+                    .mesh_residual
+                    .is_some_and(|previous| previous.abs_diff_eq(residual, 1.0e-6))
+                    && collider.mesh_source.as_ref().is_some_and(|previous| {
+                        previous.mode == mesh.mode && Arc::ptr_eq(&previous.mesh, &mesh.mesh)
+                    })
+            });
+            if unchanged {
                 None
             } else {
                 let (spec, base_offset) = collider_from_mesh(mesh, residual)?;
@@ -293,6 +302,7 @@ impl PhysicsWorld3d {
                 spec,
                 handle,
                 mesh_residual,
+                mesh_source: generated.map(|mesh| (**mesh).clone()),
                 base_offset,
                 mass: None,
             });

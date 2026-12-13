@@ -42,6 +42,11 @@ impl<S: States> Default for NextState<S> {
 }
 
 impl<S: States> NextState<S> {
+    /// The requested value, if a transition is pending.
+    pub const fn get(&self) -> Option<&S> {
+        self.0.as_ref()
+    }
+
     /// Replaces the pending state change.
     pub fn set(&mut self, next: S) {
         self.0 = Some(next);
@@ -96,6 +101,12 @@ impl StateDriver {
 }
 
 impl App {
+    pub(super) fn has_fixed_state<S: States>(&self) -> bool {
+        self.state_drivers.iter().any(|driver| {
+            driver.state_type == TypeId::of::<S>() && driver.cadence == StateCadence::Fixed
+        })
+    }
+
     pub(crate) fn is_state_schedule(&self, label: InternedScheduleLabel) -> bool {
         self.state_drivers
             .iter()
@@ -161,6 +172,13 @@ impl App {
                 }
             }
             self.state_drivers.push(driver);
+            if cadence == StateCadence::Fixed {
+                self.fixed_resource_checkpoints.extend([
+                    crate::fixed_checkpoint::capture_resource::<State<S>>
+                        as crate::fixed_checkpoint::CaptureResource,
+                    crate::fixed_checkpoint::capture_resource::<NextState<S>>,
+                ]);
+            }
         }
         self.world.insert_resource(State(initial));
         self.world.insert_resource(NextState::<S>::default());

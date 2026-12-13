@@ -70,6 +70,10 @@ pub struct RecordedTick {
     pub digest: [u8; 32],
     #[cfg_attr(feature = "serde", serde(default))]
     pub sample: Option<ReplaySample>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(deserialize_with = "log::deserialize_tick_input")
+    )]
     actions: RecordedActions,
     /// True when this tick shared an elapsed frame or exact batch with the previous tick,
     /// including when that tick is in the checkpoint that precedes this log.

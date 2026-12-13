@@ -4,7 +4,10 @@ use nara_ecs::{
     Component, Entity, Has, Local, Query, Res, ResMut, With,
     bevy_ecs::{self, entity::EntityHashMap, query::QueryData},
 };
-use nara_scene::spatial::{ChildOf, Transform2d};
+use nara_scene::{
+    EntityIdentity, EntityOrderKey,
+    spatial::{ChildOf, Transform2d},
+};
 
 use crate::{
     CharacterMovement, Collider2d, CollisionGroups2d, OneWayPassThrough2d, PhysicsError2d,
@@ -150,17 +153,21 @@ impl DerivedController {
 pub(super) fn drive_characters(
     time: Res<FixedTime>,
     mut physics: ResMut<PhysicsWorld2d>,
-    entities: Query<Entity, With<CharacterMotor2d>>,
+    entities: Query<(Entity, Option<&EntityIdentity>), With<CharacterMotor2d>>,
     mut characters: Query<MotorInput>,
-    mut ordered: Local<Vec<Entity>>,
+    mut ordered: Local<Vec<(EntityOrderKey, Entity)>>,
     mut warnings: Local<RejectionWarnings>,
     mut derived: Local<EntityHashMap<DerivedController>>,
 ) {
     warnings.0.retain(|entity| entities.contains(*entity));
     derived.retain(|&entity, _| entities.contains(entity));
-    ordered.extend(entities.iter());
+    ordered.extend(
+        entities
+            .iter()
+            .map(|(entity, identity)| (EntityOrderKey::new(entity, identity), entity)),
+    );
     ordered.sort_unstable();
-    for entity in ordered.drain(..) {
+    for (_, entity) in ordered.drain(..) {
         let Ok(mut input) = characters.get_mut(entity) else {
             warnings.report(entity, "character", PhysicsError2d::InvalidCharacterBody);
             continue;

@@ -72,16 +72,19 @@ impl<T: Add<Output = T> + Copy> AreaProperty<T> {
 }
 
 /// The last sampled area/body intersections, used to publish ordered transitions.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct AreaOverlaps(BTreeSet<(Entity, Entity)>);
 
 impl AreaOverlaps {
-    pub fn update(
+    pub fn update<K: Ord>(
         &mut self,
         next: BTreeSet<(Entity, Entity)>,
+        order: impl Fn(Entity, Entity) -> K,
         mut transition: impl FnMut(Entity, Entity, bool),
     ) {
-        for &(area, body) in self.0.symmetric_difference(&next) {
+        let mut changed: Vec<_> = self.0.symmetric_difference(&next).copied().collect();
+        changed.sort_by_key(|&(area, body)| order(area, body));
+        for (area, body) in changed {
             transition(area, body, next.contains(&(area, body)));
         }
         self.0 = next;

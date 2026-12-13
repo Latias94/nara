@@ -37,6 +37,7 @@ SHIPPING_ASSET_BANS = re.compile(
 )
 RUNTIME_WESL = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
 PHYSICS_3D_PACKAGES = r"^(?:nara_physics3d|(?:rapier|parry)3d.*|rerecast)$"
+NET_HOST_PACKAGES = r"^(?:wgpu(?:-.*)?|winit|nara_window|nara_render_.*|nara_ui|nara_audio)$"
 TOOL_COMMAND_DOCS = (
     "README.md",
     "docs/guides/first-2d-game.md",
@@ -109,6 +110,35 @@ def check_renderer_boundaries():
         ("nara_world_3d", "nara_ui|nara_render_2d|winit"),
     ):
         check_dependencies(renderer, re.compile(rf"^(?:{banned})$"), "--all-features", "--target", "all")
+
+
+def check_network_boundaries():
+    configurations = (
+        ((), (), r"|^(?:nara_input|nara_physics.*)$"),
+        (("--features", "rollback"), ("nara_app", "nara_input"), r"|^nara_physics.*$"),
+        (("--features", "rollback,physics-2d"), ("nara_app", "nara_input", "nara_physics2d"),
+         r"|^(?:nara_physics3d|rapier3d|parry3d)$"),
+        (("--features", "rollback,physics-3d"), ("nara_app", "nara_input", "nara_physics3d"),
+         r"|^(?:nara_physics2d|rapier2d|parry2d)$"),
+    )
+    for target in ("all", "wasm32-unknown-unknown"):
+        for features, required, extra_bans in configurations:
+            check_dependencies(
+                "nara_net", re.compile(NET_HOST_PACKAGES + extra_bans),
+                "--no-default-features", *features, "--target", target,
+                edges="normal,build,dev", required=required,
+            )
+        check_dependencies(
+            "nara_net", re.compile(NET_HOST_PACKAGES), "--all-features", "--target", target,
+            edges="normal,build,dev", required=("nara_physics2d", "nara_physics3d"),
+        )
+        for features in ((), ("--no-default-features", "--features", "headless")):
+            check_dependencies("nara", re.compile(r"^nara_net$"), *features, "--target", target)
+        check_dependencies(
+            "nara", re.compile(NET_HOST_PACKAGES), "--no-default-features",
+            "--features", "headless,net,net-rollback", "--target", target,
+            required=("nara_net", "nara_app", "nara_input"),
+        )
 
 
 def check_vfx_3d_runtime():
@@ -678,6 +708,7 @@ def check_linux_audio():
 
 if __name__ == "__main__":
     check_core_dependency_boundaries()
+    check_network_boundaries()
     check_tooling_boundaries()
     check_navigation_boundaries()
     check_headless_physics_2d()

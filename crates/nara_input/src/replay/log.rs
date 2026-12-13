@@ -1,7 +1,9 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use std::{collections::BTreeMap, time::Duration};
+
+#[cfg(feature = "serde")]
+use crate::{RecordedActionProgress, RecordedHeldAction};
+#[cfg(feature = "serde")]
+use std::borrow::Cow;
 
 use crate::{
     ActionContext, ActionEdge, ActionId, ActionState, ActionValue, InputSeatId,
@@ -25,22 +27,7 @@ impl RecordedActions {
         actions: impl IntoIterator<Item = (InputSeatId, ActionId, ActionContext, ActionValue)>,
         edges: impl IntoIterator<Item = ActionEdge>,
     ) -> Result<Self, ReplayError> {
-        let held = actions
-            .into_iter()
-            .take(ReplayLog::MAX_HELD_ACTIONS_PER_TICK + 1)
-            .collect();
-        let snapshot = Self {
-            held,
-            edges: edges
-                .into_iter()
-                .take(ReplayLog::MAX_EDGES_PER_TICK + 1)
-                .collect(),
-            ..Self::default()
-        };
-        if !snapshot.is_valid() {
-            return Err(ReplayError::InvalidLog);
-        }
-        Ok(snapshot)
+        Self::from_parts(actions, edges, []).map_err(|_| ReplayError::InvalidLog)
     }
 
     #[must_use]
@@ -60,39 +47,7 @@ impl RecordedActions {
     }
 
     fn is_valid(&self) -> bool {
-        self.within_limits()
-            && self.has_unique_held_keys()
-            && self.valid_progress()
-            && self
-                .held
-                .iter()
-                .map(|entry| entry.3)
-                .chain(self.edges.iter().map(|edge| edge.value))
-                .all(|value| match value {
-                    ActionValue::Axis2d(value) => {
-                        value.is_finite() && value.length_squared() <= 1.0 + 4.0 * f32::EPSILON
-                    }
-                    _ => true,
-                })
-    }
-    fn within_limits(&self) -> bool {
-        self.held.len() <= ReplayLog::MAX_HELD_ACTIONS_PER_TICK
-            && self.edges.len() <= ReplayLog::MAX_EDGES_PER_TICK
-            && self.progress.len() <= ReplayLog::MAX_HELD_ACTIONS_PER_TICK
-    }
-
-    fn valid_progress(&self) -> bool {
-        let mut progress = BTreeSet::new();
-        self.progress.iter().all(|(seat, action, context, value)| {
-            (0.0..=1.0).contains(value) && progress.insert((*seat, action, context))
-        })
-    }
-
-    fn has_unique_held_keys(&self) -> bool {
-        let mut keys = BTreeSet::new();
-        self.held
-            .iter()
-            .all(|(seat, action, context, _)| keys.insert((*seat, action, context)))
+        self.validate().is_ok()
     }
 }
 
@@ -140,6 +95,46 @@ impl RecordedTick {
     }
 }
 
+/// Replay records the input applied on the tick. The continuous baseline belongs to prediction.
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename = "RecordedActions")]
+struct ReplayTickInput<'a> {
+    #[serde(deserialize_with = "decode_tick_values::<_, _, MAX_FIXED_HELD_ACTIONS>")]
+    held: Cow<'a, [RecordedHeldAction]>,
+    #[serde(deserialize_with = "decode_tick_values::<_, _, MAX_FIXED_EDGES>")]
+    edges: Cow<'a, [ActionEdge]>,
+    #[serde(
+        default,
+        deserialize_with = "decode_tick_values::<_, _, MAX_FIXED_HELD_ACTIONS>"
+    )]
+    progress: Cow<'a, [RecordedActionProgress]>,
+}
+
+#[cfg(feature = "serde")]
+fn decode_tick_values<'a, 'de, D, T, const MAX: usize>(
+    deserializer: D,
+) -> Result<Cow<'a, [T]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Clone,
+{
+    super::bounded::vec::<_, _, MAX>(deserializer).map(Cow::Owned)
+}
+
+#[cfg(feature = "serde")]
+pub(super) fn deserialize_tick_input<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<RecordedActions, D::Error> {
+    let input: ReplayTickInput<'_> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(RecordedActions {
+        held: input.held.into_owned(),
+        edges: input.edges.into_owned(),
+        progress: input.progress.into_owned(),
+        continuous: None,
+    })
+}
+
 #[cfg(feature = "serde")]
 impl serde::Serialize for RecordedTick {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -153,7 +148,14 @@ impl serde::Serialize for RecordedTick {
         tick.serialize_field("delta", &self.delta)?;
         tick.serialize_field("digest", &self.digest)?;
         tick.serialize_field("sample", &self.sample)?;
-        tick.serialize_field("actions", &self.actions)?;
+        tick.serialize_field(
+            "actions",
+            &ReplayTickInput {
+                held: Cow::Borrowed(self.actions.held()),
+                edges: Cow::Borrowed(self.actions.edges()),
+                progress: Cow::Borrowed(self.actions.progress()),
+            },
+        )?;
         tick.serialize_field("same_frame_continuation", &self.same_frame_continuation)?;
         if include_empty_frames {
             tick.serialize_field("preceding_empty_frames", &self.preceding_empty_frames)?;
@@ -256,7 +258,10 @@ impl ReplayLog {
             delta,
             digest: observation.digest,
             sample: observation.sample,
-            actions,
+            actions: RecordedActions {
+                continuous: None,
+                ..actions
+            },
             same_frame_continuation,
             preceding_empty_frames,
         });

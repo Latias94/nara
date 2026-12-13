@@ -8,6 +8,7 @@ use nara_ecs::{Entity, Messages, Query};
 use nara_physics::{
     AreaOverlaps, AreaProperty, FluidEffects, point_acceleration, submerged_fraction,
 };
+use nara_scene::EntityOrderKey;
 use rapier2d::{
     math::Pose,
     parry::query::intersection_test,
@@ -24,7 +25,7 @@ use crate::{PhysicsArea2d, PhysicsAreaEvent2d, PhysicsError2d, native_vector, sc
 
 pub(super) type AreaInputs<'w, 's> = Query<'w, 's, (Entity, &'static PhysicsArea2d)>;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct AreaState {
     overlaps: AreaOverlaps,
     applied: BTreeMap<Entity, BodyForces>,
@@ -39,7 +40,8 @@ pub(super) struct ActiveArea<'a> {
     settings: &'a PhysicsArea2d,
 }
 
-type BodyAreas<'a> = BTreeMap<Entity, (Aabb, ColliderHandle, Vec<&'a ActiveArea<'a>>)>;
+type BodyAreas<'a> =
+    BTreeMap<(EntityOrderKey, Entity), (Aabb, ColliderHandle, Vec<&'a ActiveArea<'a>>)>;
 
 impl PhysicsWorld2d {
     pub(super) fn active_areas<'a>(&mut self, inputs: &'a AreaInputs) -> Vec<ActiveArea<'a>> {
@@ -93,7 +95,7 @@ impl PhysicsWorld2d {
         }
         let overlapping = self.sample_areas(active, messages);
         let mut applied = BTreeMap::new();
-        for (entity, (bounds, collider, areas)) in overlapping {
+        for ((_, entity), (bounds, collider, areas)) in overlapping {
             let entry = &self.bodies[&entity];
             let collider = &self.native.colliders[collider];
             let body = &self.native.bodies[entry.handle];
@@ -116,17 +118,18 @@ impl PhysicsWorld2d {
                 applied.insert(entity, effect);
             }
         }
-        for entity in self
+        let mut exited: Vec<_> = self
             .areas
             .applied
             .keys()
             .filter(|entity| !applied.contains_key(entity))
-        {
-            if let Some(entry) = self.bodies.get(entity) {
-                let body = &mut self.native.bodies[entry.handle];
-                if body.is_dynamic() && body.is_sleeping() {
-                    body.wake_up(true);
-                }
+            .filter_map(|entity| self.bodies.get(entity))
+            .collect();
+        exited.sort_unstable_by_key(|entry| entry.order);
+        for entry in exited {
+            let body = &mut self.native.bodies[entry.handle];
+            if body.is_dynamic() && body.is_sleeping() {
+                body.wake_up(true);
             }
         }
         self.areas.applied = applied;
@@ -179,19 +182,29 @@ impl PhysicsWorld2d {
                 let body = Entity::from_bits(collider.user_data as u64);
                 present.insert((area.entity, body));
                 overlapping
-                    .entry(body)
+                    .entry((self.entity_order(body), body))
                     .or_insert_with(|| (collider.shape().compute_aabb(&pose), handle, Vec::new()))
                     .2
                     .push(area);
             }
         }
-        self.areas.overlaps.update(present, |area, body, entered| {
-            messages.write(if entered {
-                PhysicsAreaEvent2d::Entered { area, body }
-            } else {
-                PhysicsAreaEvent2d::Exited { area, body }
-            });
-        });
+        let entries = &self.bodies;
+        let order = |entity| {
+            entries
+                .get(&entity)
+                .map_or(EntityOrderKey::Runtime(entity), |entry| entry.order)
+        };
+        self.areas.overlaps.update(
+            present,
+            |area, body| (order(area), order(body)),
+            |area, body, entered| {
+                messages.write(if entered {
+                    PhysicsAreaEvent2d::Entered { area, body }
+                } else {
+                    PhysicsAreaEvent2d::Exited { area, body }
+                });
+            },
+        );
         overlapping
     }
 }

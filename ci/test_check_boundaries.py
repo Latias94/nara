@@ -72,6 +72,70 @@ class FretAuthoringTests(unittest.TestCase):
                         check_boundaries.check_fret_authoring()
 
 
+class NetworkBoundaryTests(unittest.TestCase):
+    @staticmethod
+    def graph(*args, edges):
+        if args[1] == "nara":
+            if "headless,net,net-rollback" in args:
+                return {"nara", "nara_net", "nara_app", "nara_input"}
+            return {"nara"}
+        if "--all-features" in args:
+            return {"nara_net", "nara_app", "nara_input", "nara_physics2d", "nara_physics3d"}
+        if "--features" not in args:
+            return {"nara_net", "nara_reflect"}
+        features = args[args.index("--features") + 1]
+        dependencies = {"nara_net", "nara_app", "nara_input"}
+        if "physics-2d" in features:
+            dependencies.add("nara_physics2d")
+        if "physics-3d" in features:
+            dependencies.add("nara_physics3d")
+        return dependencies
+
+    def test_checks_every_network_feature_selection_and_target(self):
+        with patch.object(check_boundaries, "packages", side_effect=self.graph) as graph:
+            check_boundaries.check_network_boundaries()
+        net_calls = {call.args[2:]: call.kwargs["edges"] for call in graph.call_args_list
+                     if call.args[1] == "nara_net"}
+        expected = {}
+        for target in ("all", "wasm32-unknown-unknown"):
+            for selection in ((), ("--features", "rollback"), ("--features", "rollback,physics-2d"),
+                              ("--features", "rollback,physics-3d")):
+                expected[("--no-default-features", *selection, "--target", target)] = "normal,build,dev"
+            expected[("--all-features", "--target", target)] = "normal,build,dev"
+        self.assertEqual(net_calls, expected)
+
+    def test_rejects_host_dependencies_from_every_network_configuration(self):
+        with patch.object(check_boundaries, "packages", side_effect=self.graph) as graph:
+            check_boundaries.check_network_boundaries()
+        for call in graph.call_args_list:
+            if call.args[1] != "nara_net" and "headless,net,net-rollback" not in call.args:
+                continue
+            for dependency in ("wgpu", "winit", "nara_window", "nara_render_core", "nara_render_2d",
+                               "nara_render_3d", "nara_ui", "nara_audio"):
+                with self.subTest(args=call.args, dependency=dependency):
+                    def graph_with_leak(*args, edges):
+                        base = self.graph(*args, edges=edges)
+                        return base | {dependency} if args == call.args else base
+
+                    with patch.object(check_boundaries, "packages", side_effect=graph_with_leak):
+                        with self.assertRaisesRegex(SystemExit, f"includes forbidden packages: {dependency}$"):
+                            check_boundaries.check_network_boundaries()
+
+    def test_network_remains_opt_in_for_default_and_headless(self):
+        for headless in (False, True):
+            with self.subTest(headless=headless):
+                def leaking_facade(*args, edges):
+                    graph = self.graph(*args, edges=edges)
+                    if args[1] == "nara" and "headless,net,net-rollback" not in args:
+                        if ("headless" in args) == headless:
+                            graph.add("nara_net")
+                    return graph
+
+                with patch.object(check_boundaries, "packages", side_effect=leaking_facade):
+                    with self.assertRaisesRegex(SystemExit, "includes forbidden packages: nara_net$"):
+                        check_boundaries.check_network_boundaries()
+
+
 class CoreDependencyTests(unittest.TestCase):
     nav_profiles = {
         "2d": {"nara_nav": {"2d"}},

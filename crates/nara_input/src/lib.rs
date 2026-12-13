@@ -43,7 +43,7 @@ pub use actions::{ActionEdge, ActionSeat, ActionState};
 pub use active_device::{ActiveInputDevice, InputDeviceKind};
 pub use axis::{AxisDeadZone, AxisValue, AxisValueError, RadialDeadZone};
 pub use binding::{ActionBinding, ActionTransform, ActionValueKind, Axis2dBinding, AxisDirection};
-pub use buffer::ActionBuffer;
+pub use buffer::{ActionBuffer, ActionBufferSnapshot};
 pub use calibration::pipeline::CalibratedInput;
 pub use calibration::{
     CalibrationError, DeadZoneShape, DeviceCalibrationKey, DeviceCalibrationProfile,
@@ -64,7 +64,10 @@ pub use events::{
     ButtonTransitionPhase, InputEdge, InputEdgeKind, InputFrame, InputPointerId, InputSeatId,
     InputWindowEvent, InputWindowId, KeyboardContext, MouseButton,
 };
-pub use fixed::FixedActionState;
+pub use fixed::{
+    FixedActionState, FixedInputOverride, PendingInputLimitExceeded, RecordedActionProgress,
+    RecordedActions, RecordedActionsError, RecordedHeldAction, predict_next_tick_input,
+};
 pub use gamepad::{GamepadAxis, GamepadButton, GamepadInput, GamepadInputKind, GamepadLayout};
 pub use keys::KeyCode;
 #[cfg(all(

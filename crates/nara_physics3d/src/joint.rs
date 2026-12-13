@@ -1,3 +1,5 @@
+use nara_scene::{EntityIdentity, EntityOrderKey};
+
 use bevy_ecs::{
     component::Component,
     entity::EntityHashMap,
@@ -10,7 +12,10 @@ use rapier3d::prelude::{
     RigidBodyHandle, SpringJoint,
 };
 
-use crate::{PhysicsError3d, PhysicsPose3d, nonnegative_finite, positive_finite, unit_vector};
+use crate::{
+    PhysicsError3d, PhysicsPose3d, nonnegative_finite, positive_finite,
+    simulation::registration_order, unit_vector,
+};
 
 /// The degrees of freedom allowed between two joint frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -194,21 +199,31 @@ impl JointMotor3d {
     }
 }
 
-pub(super) type JointInputs<'w, 's> =
-    Query<'w, 's, (Entity, &'static Joint3d, Option<&'static JointMotor3d>)>;
+pub(super) type JointInputs<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Joint3d,
+        Option<&'static JointMotor3d>,
+        Option<&'static EntityIdentity>,
+    ),
+>;
 
+#[derive(Clone)]
 struct JointEntry {
+    order: EntityOrderKey,
     handle: ImpulseJointHandle,
     spec: Joint3d,
     motor: Option<JointMotor3d>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct JointState {
     entries: EntityHashMap<JointEntry>,
     errors: EntityHashMap<PhysicsError3d>,
     retired: Vec<Entity>,
-    pending: Vec<(Entity, Joint3d, Option<JointMotor3d>)>,
+    pending: Vec<(EntityOrderKey, Entity, Joint3d, Option<JointMotor3d>)>,
 }
 
 impl JointState {
@@ -233,30 +248,32 @@ impl JointState {
                 .copied()
                 .filter(|&entity| !joints.contains(entity)),
         );
-        for (entity, &joint, motor) in joints {
+        for (entity, &joint, motor, identity) in joints {
+            let order = EntityOrderKey::new(entity, identity);
             let motor = motor.copied();
-            if let Some(entry) = self.entries.get(&entity) {
+            if let Some(entry) = self.entries.get_mut(&entity) {
                 if entry.spec == joint
                     && entry.motor == motor
                     && native.impulse_joints.contains(entry.handle)
                 {
+                    entry.order = order;
                     continue;
                 }
                 self.retired.push(entity);
             }
-            self.pending.push((entity, joint, motor));
+            self.pending.push((order, entity, joint, motor));
         }
-        let order = |entity: Entity| (entity.index_u32(), entity.to_bits());
-        self.retired.sort_unstable_by_key(|&entity| order(entity));
+        self.retired
+            .sort_unstable_by_key(|entity| registration_order(self.entries[entity].order));
         for entity in self.retired.drain(..) {
             if let Some(entry) = self.entries.remove(&entity) {
                 remove_joint(native, entry.handle);
             }
         }
         self.pending
-            .sort_unstable_by_key(|&(entity, _, _)| order(entity));
-        for (entity, joint, motor) in self.pending.drain(..) {
-            match insert_joint(native, joint, motor, &body_handle) {
+            .sort_unstable_by_key(|&(order, _, _, _)| registration_order(order));
+        for (order, entity, joint, motor) in self.pending.drain(..) {
+            match insert_joint(native, order, joint, motor, &body_handle) {
                 Ok(entry) => {
                     self.entries.insert(entity, entry);
                 }
@@ -275,6 +292,7 @@ impl JointState {
 
 fn insert_joint(
     native: &mut PhysicsWorld,
+    order: EntityOrderKey,
     spec: Joint3d,
     motor: Option<JointMotor3d>,
     body_handle: impl Fn(Entity) -> Option<RigidBodyHandle>,
@@ -290,6 +308,7 @@ fn insert_joint(
         refresh_contacts(native, first);
     }
     Ok(JointEntry {
+        order,
         handle,
         spec,
         motor,

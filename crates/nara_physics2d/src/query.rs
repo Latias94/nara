@@ -300,7 +300,7 @@ impl PhysicsWorld2d {
             .then_with(|| self.entity_order(a).cmp(&self.entity_order(b)))
     }
 
-    /// Returns intersecting collider entities in entity order.
+    /// Returns intersecting collider entities in identity order.
     pub fn overlap_shape(
         &self,
         shape: impl Into<ColliderShape2d>,
@@ -315,11 +315,11 @@ impl PhysicsWorld2d {
             .intersect_shape(pose, shape.as_ref())
             .filter_map(|(handle, _)| self.collider_entity(handle))
             .collect();
-        entities.sort_unstable();
+        entities.sort_unstable_by_key(|&entity| self.entity_order(entity));
         Ok(entities)
     }
 
-    /// Returns collider entities intersecting a world-space circle, in entity order.
+    /// Returns collider entities intersecting a world-space circle, in identity order.
     pub fn overlap_circle(
         &self,
         center: Vec2,

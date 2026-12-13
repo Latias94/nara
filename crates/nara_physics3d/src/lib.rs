@@ -68,7 +68,9 @@ pub use nara_physics::{
 };
 pub use nara_scene::components::{RigidBody3d, Sensor3d};
 pub use query::{PhysicsQueryFilter3d, PointProjection3d, RayHit3d, ShapeHit3d};
-pub use simulation::{ColliderGeometry3d, CompoundColliderGeometry3d, PhysicsWorld3d};
+pub use simulation::{
+    ColliderGeometry3d, CompoundColliderGeometry3d, PhysicsCheckpoint3d, PhysicsWorld3d,
+};
 pub use vehicle::{RaycastVehicle3d, VehicleInput3d, VehicleWheel3d, VehicleWheelState3d};
 
 /// Common components, queries, and events for fixed-step 3D physics.
