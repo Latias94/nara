@@ -1,7 +1,7 @@
-use std::{num::NonZeroU32, time::Duration};
+use std::{any::type_name, num::NonZeroU32, sync::Arc, time::Duration};
 
 use nara_ecs::{
-    Res, ResMut, Resource, World,
+    Component, DetectChangesMut, Res, ResMut, Resource, World,
     bevy_ecs::{
         message::{Message, Messages},
         world::WorldId,
@@ -11,8 +11,8 @@ use thiserror::Error;
 
 use crate::{
     App, AppExitRequests, AppFrameOutcome, AppRunError, FixedClockSnapshot, FixedMessageCleanup,
-    FixedMessageCommit, FixedTime, NextState, PluginError, RealTime, RuntimeFault, State, States,
-    time,
+    FixedMessageCommit, FixedTime, FixedTimeError, NextState, PluginError, RealTime, RuntimeFault,
+    State, States, time,
 };
 use nara_ecs::IntoScheduleConfigs;
 
@@ -24,7 +24,14 @@ pub enum FixedCheckpointError {
     ActiveFrame,
     #[error("the fixed timeline checkpoint belongs to another world")]
     WrongWorld,
+    #[error("the rollback message buffer for {message} is missing")]
+    MissingMessageBuffer { message: &'static str },
 }
+
+/// Attach to a simulation resource with `#[require(...)]` when a rollback driver must provide
+/// explicit checkpoint support for that resource.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct FixedCheckpointRequirement(pub &'static str);
 
 /// Both the published fixed state and the transition scheduled for its next boundary.
 #[derive(Clone, Debug)]
@@ -49,7 +56,7 @@ impl<S: States> FixedStateSnapshot<S> {
 #[derive(Resource, Clone, Debug)]
 pub struct FixedEventLog<M: Message> {
     tick: Option<u64>,
-    events: Vec<M>,
+    events: Arc<[M]>,
 }
 
 impl<M: Message> FixedEventLog<M> {
@@ -64,20 +71,55 @@ impl<M: Message> FixedEventLog<M> {
 
 type RestoreResource = Box<dyn Fn(&mut World) + Send + Sync>;
 pub(super) type CaptureResource = fn(&World) -> RestoreResource;
+pub(super) type ValidateMessageBuffer = fn(&World) -> Result<(), FixedCheckpointError>;
 
-pub(super) fn capture_resource<R: Resource + Clone>(world: &World) -> RestoreResource {
+pub(super) fn capture_resource<R: Resource + Clone + PartialEq>(world: &World) -> RestoreResource {
     let saved = world.get_resource::<R>().cloned();
+    Box::new(move |world| restore_resource(world, saved.as_ref()))
+}
+
+fn restore_resource<R: Resource + Clone + PartialEq>(world: &mut World, saved: Option<&R>) {
+    if world.get_resource::<R>() == saved {
+        return;
+    }
+    if let Some(value) = saved {
+        world.insert_resource(value.clone());
+    } else {
+        world.remove_resource::<R>();
+    }
+}
+
+fn capture_rollback_messages<M: Message + Clone>(world: &World) -> RestoreResource {
+    let log = world.get_resource::<FixedEventLog<M>>().cloned();
+    let pending: Vec<_> = world
+        .get_resource::<Messages<M>>()
+        .into_iter()
+        .flat_map(Messages::iter_current_update_messages)
+        .cloned()
+        .collect();
     Box::new(move |world| {
-        if let Some(value) = &saved {
-            world.insert_resource(value.clone());
+        if let Some(log) = &log {
+            let unchanged = world
+                .get_resource::<FixedEventLog<M>>()
+                .is_some_and(|current| {
+                    current.tick == log.tick && Arc::ptr_eq(&current.events, &log.events)
+                });
+            if !unchanged {
+                world.insert_resource(log.clone());
+            }
         } else {
-            world.remove_resource::<R>();
+            world.remove_resource::<FixedEventLog<M>>();
+        }
+        if !pending.is_empty() {
+            world
+                .resource_mut::<Messages<M>>()
+                .write_batch(pending.iter().cloned());
         }
     })
 }
 
 /// Same-world checkpoint of the fixed clock, all installed fixed states, and registered
-/// tick-keyed event logs. Capture it after the fixed schedule and message commit complete.
+/// tick-keyed event logs and pending messages. Capture it at a completed fixed boundary.
 pub struct FixedTimelineSnapshot {
     world: WorldId,
     clock: FixedClockSnapshot,
@@ -103,7 +145,9 @@ impl App {
         snapshot: FixedClockSnapshot,
     ) -> Result<(), FixedCheckpointError> {
         self.capture_fixed_clock()?;
-        *self.world.resource_mut::<FixedTime>() = *snapshot.time();
+        self.world
+            .resource_mut::<FixedTime>()
+            .set_if_neq(*snapshot.time());
         Ok(())
     }
 
@@ -124,8 +168,8 @@ impl App {
         if !self.has_fixed_state::<S>() || self.capture_fixed_clock().is_err() {
             return false;
         }
-        self.world.insert_resource(snapshot.current.clone());
-        self.world.insert_resource(snapshot.pending.clone());
+        restore_resource(&mut self.world, Some(&snapshot.current));
+        restore_resource(&mut self.world, Some(&snapshot.pending));
         true
     }
 
@@ -137,19 +181,25 @@ impl App {
         if !self.world.contains_resource::<FixedEventLog<M>>() {
             self.world.insert_resource(FixedEventLog::<M> {
                 tick: None,
-                events: Vec::new(),
+                events: Arc::default(),
             });
             self.fixed_resource_checkpoints
-                .push(capture_resource::<FixedEventLog<M>>);
+                .push(capture_rollback_messages::<M>);
+            self.validate_rollback_message_buffers.push(|world| {
+                world
+                    .contains_resource::<Messages<M>>()
+                    .then_some(())
+                    .ok_or(FixedCheckpointError::MissingMessageBuffer {
+                        message: type_name::<M>(),
+                    })
+            });
             self.add_systems(
                 FixedMessageCleanup,
                 (|time: Res<FixedTime>,
                   messages: Res<Messages<M>>,
                   mut log: ResMut<FixedEventLog<M>>| {
                     log.tick = Some(time.tick());
-                    log.events.clear();
-                    log.events
-                        .extend(messages.iter_current_update_messages().cloned());
+                    log.events = messages.iter_current_update_messages().cloned().collect();
                 })
                 .in_set(FixedMessageCommit::Capture),
             )?;
@@ -158,6 +208,7 @@ impl App {
     }
 
     pub fn capture_fixed_timeline(&self) -> Result<FixedTimelineSnapshot, FixedCheckpointError> {
+        self.check_rollback_message_buffers()?;
         Ok(FixedTimelineSnapshot {
             world: self.world.id(),
             clock: self.capture_fixed_clock()?,
@@ -169,8 +220,12 @@ impl App {
         })
     }
 
-    /// Rewinds the fixed timeline and discards messages from the abandoned execution. Fixed
-    /// message IDs stay monotonic and restorable gameplay reads from [`FixedEventLog`] by tick.
+    /// Rewinds the fixed timeline and discards messages from the abandoned execution. Pending
+    /// messages are published with fresh, monotonic IDs. Rollback gameplay reads the restored
+    /// [`FixedEventLog`] by tick. The system-local cursors of ordinary `MessageReader`s keep
+    /// their forward-only semantics, including when a message is produced again on replay.
+    /// State resources equal to the checkpoint keep their Bevy change ticks. Missing
+    /// registered rollback message buffers are reported before any changes are made.
     pub fn restore_fixed_timeline(
         &mut self,
         snapshot: &FixedTimelineSnapshot,
@@ -178,6 +233,7 @@ impl App {
         if snapshot.world != self.world.id() {
             return Err(FixedCheckpointError::WrongWorld);
         }
+        self.check_rollback_message_buffers()?;
         self.restore_fixed_clock(snapshot.clock)?;
         for clear in &self.clear_fixed_messages {
             clear(&mut self.world);
@@ -186,6 +242,12 @@ impl App {
             restore(&mut self.world);
         }
         Ok(())
+    }
+
+    fn check_rollback_message_buffers(&self) -> Result<(), FixedCheckpointError> {
+        self.validate_rollback_message_buffers
+            .iter()
+            .try_for_each(|validate| validate(&self.world))
     }
 
     /// Drives one tick through fixed input, fixed state transitions, simulation, and message
@@ -204,6 +266,9 @@ impl App {
         delta: Duration,
         steps: NonZeroU32,
     ) -> Result<AppFrameOutcome, AppRunError> {
+        if delta.is_zero() {
+            return Err(FixedTimeError::ZeroStep.into());
+        }
         self.start()?;
         let result = self.drive_simulation_ticks(delta, steps);
         result.map_err(|error| {

@@ -46,7 +46,8 @@ mod time;
 
 pub use execution::{ExecutionProfile, ExecutionProfileError, IntoAppObserver};
 pub use fixed_checkpoint::{
-    FixedCheckpointError, FixedEventLog, FixedStateSnapshot, FixedTimelineSnapshot,
+    FixedCheckpointError, FixedCheckpointRequirement, FixedEventLog, FixedStateSnapshot,
+    FixedTimelineSnapshot,
 };
 pub use plugin::{
     AddPluginsError, Plugin, PluginCategory, PluginCommitError, PluginDeclaration,
@@ -426,6 +427,7 @@ pub struct App {
     message_types: HashSet<TypeId>,
     fixed_message_types: HashSet<TypeId>,
     fixed_resource_checkpoints: Vec<fixed_checkpoint::CaptureResource>,
+    validate_rollback_message_buffers: Vec<fixed_checkpoint::ValidateMessageBuffer>,
     clear_fixed_messages: Vec<fn(&mut World)>,
     state_drivers: Vec<states::StateDriver>,
     validators: Vec<(PluginId, Arc<RuntimeValidator>)>,
@@ -562,6 +564,7 @@ impl App {
             message_types: HashSet::new(),
             fixed_message_types: HashSet::new(),
             fixed_resource_checkpoints: Vec::new(),
+            validate_rollback_message_buffers: Vec::new(),
             clear_fixed_messages: Vec::new(),
             state_drivers: Vec::new(),
             validators: Vec::new(),

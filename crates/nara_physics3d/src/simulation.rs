@@ -54,10 +54,12 @@ pub(super) fn registration_order(key: EntityOrderKey) -> (Option<u32>, EntityOrd
 /// ECS changes become queryable when the next [`crate::Physics3dSet::Step`] completes. Queries
 /// before the first step see an empty world.
 #[derive(Resource, Default)]
+#[require(nara_app::FixedCheckpointRequirement("PhysicsWorld3d (nara_net/physics-3d)"))]
 pub struct PhysicsWorld3d {
     pub(super) native: PhysicsWorld,
     areas: AreaState,
     bodies: EntityHashMap<BodyEntry>,
+    retired_order: EntityHashMap<EntityOrderKey>,
     collider_entities: HashMap<ColliderHandle, Entity>,
     active_contacts: HashMap<(Entity, Entity, bool), ContactPair<Vec3>>,
     pending_rebase_contacts: Vec<(ContactPair<Vec3>, bool)>,
@@ -249,9 +251,7 @@ impl PhysicsWorld3d {
     }
 
     pub(super) fn entity_order(&self, entity: Entity) -> EntityOrderKey {
-        self.bodies
-            .get(&entity)
-            .map_or(EntityOrderKey::Runtime(entity), |entry| entry.order)
+        entity_order(&self.bodies, &self.retired_order, entity)
     }
 
     pub(super) fn body_handle(&self, entity: Entity) -> Option<RigidBodyHandle> {
@@ -270,6 +270,18 @@ impl PhysicsWorld3d {
             entry.pose.character_target = Some(target);
         }
     }
+}
+
+fn entity_order(
+    bodies: &EntityHashMap<BodyEntry>,
+    retired: &EntityHashMap<EntityOrderKey>,
+    entity: Entity,
+) -> EntityOrderKey {
+    bodies
+        .get(&entity)
+        .map(|entry| entry.order)
+        .or_else(|| retired.get(&entity).copied())
+        .unwrap_or(EntityOrderKey::Runtime(entity))
 }
 
 #[derive(Clone)]

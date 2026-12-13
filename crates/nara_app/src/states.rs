@@ -16,7 +16,7 @@ pub trait States: Clone + Debug + Eq + Hash + Send + Sync + 'static {}
 impl<S: Clone + Debug + Eq + Hash + Send + Sync + 'static> States for S {}
 
 /// The published state for one state type.
-#[derive(Debug, Clone, Resource)]
+#[derive(Debug, Clone, PartialEq, Eq, Resource)]
 pub struct State<S: States>(S);
 
 impl<S: States> State<S> {
@@ -32,7 +32,7 @@ pub fn in_state<S: States>(state: S) -> impl Fn(Option<Res<State<S>>>) -> bool +
 }
 
 /// A pending change applied at the next state transition boundary.
-#[derive(Debug, Clone, Resource)]
+#[derive(Debug, Clone, PartialEq, Eq, Resource)]
 pub struct NextState<S: States>(Option<S>);
 
 impl<S: States> Default for NextState<S> {

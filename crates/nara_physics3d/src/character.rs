@@ -79,6 +79,22 @@ pub struct CharacterController3d {
     margin: f32,
 }
 
+impl PartialEq for CharacterController3d {
+    fn eq(&self, other: &Self) -> bool {
+        self.margin == other.margin
+            && self.push_mass == other.push_mass
+            && std::sync::Arc::ptr_eq(&self.shape.0, &other.shape.0)
+            && self.native.up == other.native.up
+            && self.native.offset == other.native.offset
+            && self.native.slide == other.native.slide
+            && self.native.autostep == other.native.autostep
+            && self.native.max_slope_climb_angle == other.native.max_slope_climb_angle
+            && self.native.min_slope_slide_angle == other.native.min_slope_slide_angle
+            && self.native.snap_to_ground == other.native.snap_to_ground
+            && self.native.normal_nudge_factor == other.native.normal_nudge_factor
+    }
+}
+
 impl CharacterController3d {
     /// Validates the shape and config and prepares a reusable controller.
     pub fn new(shape: &Collider3d, config: CharacterConfig3d) -> Result<Self, PhysicsError3d> {

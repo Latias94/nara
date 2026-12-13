@@ -1,8 +1,8 @@
 use super::*;
 
 // Keep the solver's runtime fallback in ECS index order, including slot reuse.
-pub(super) fn registration_order(key: EntityOrderKey) -> (Option<u32>, EntityOrderKey) {
-    let index = match key {
+pub(super) fn registration_order(key: BodyOrder) -> (Option<u32>, BodyOrder) {
+    let index = match key.0 {
         EntityOrderKey::Authored(_) => None,
         EntityOrderKey::Runtime(entity) => Some(entity.index_u32()),
     };
@@ -35,16 +35,18 @@ pub(crate) fn step_physics(
             .keys()
             .filter(|&&entity| !bodies.contains(entity)),
     );
-    ordered.sort_unstable_by_key(|&entity| registration_order(physics.entity_order(entity)));
+    ordered.sort_unstable_by_key(|&entity| registration_order(physics.body_order_key(entity)));
     for entity in ordered.drain(..) {
         physics.retire_body(entity);
     }
     ordered.extend(bodies.iter().map(|input| input.entity));
     ordered.sort_unstable_by_key(|&entity| {
-        registration_order(EntityOrderKey::new(
-            entity,
-            bodies.get(entity).ok().and_then(|input| input.identity),
-        ))
+        registration_order(
+            bodies
+                .get(entity)
+                .expect("collected body input")
+                .order_key(),
+        )
     });
     for entity in ordered.drain(..) {
         let Ok(input) = bodies.get(entity) else {
@@ -80,7 +82,7 @@ pub(crate) fn step_physics(
         .collect();
     if physics.one_way.has_surfaces() {
         ordered.extend(passes.keys().copied());
-        ordered.sort_unstable_by_key(|&entity| physics.entity_order(entity));
+        ordered.sort_unstable_by_key(|&entity| physics.body_order_key(entity));
         for entity in ordered.drain(..) {
             if let Some(handle) = physics.body_handle(entity) {
                 let body = &mut physics.native.bodies[handle];

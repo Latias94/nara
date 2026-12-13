@@ -72,6 +72,13 @@ pub struct TopDownCharacter {
     pub(super) margin: f32,
 }
 
+impl PartialEq for TopDownCharacter {
+    fn eq(&self, other: &Self) -> bool {
+        // The controller is derived from the separation margin at construction.
+        self.margin == other.margin && std::sync::Arc::ptr_eq(&self.shape.0, &other.shape.0)
+    }
+}
+
 impl TopDownCharacter {
     /// Builds the shape and validates its separation margin once.
     pub fn new(shape: impl Into<ColliderShape2d>, margin: f32) -> Result<Self, PhysicsError2d> {
@@ -297,7 +304,7 @@ impl PhysicsWorld2d {
     ) -> std::cmp::Ordering {
         (a_distance + 0.0)
             .total_cmp(&(b_distance + 0.0))
-            .then_with(|| self.entity_order(a).cmp(&self.entity_order(b)))
+            .then_with(|| self.body_order_key(a).cmp(&self.body_order_key(b)))
     }
 
     /// Returns intersecting collider entities in identity order.
@@ -315,7 +322,7 @@ impl PhysicsWorld2d {
             .intersect_shape(pose, shape.as_ref())
             .filter_map(|(handle, _)| self.collider_entity(handle))
             .collect();
-        entities.sort_unstable_by_key(|&entity| self.entity_order(entity));
+        entities.sort_unstable_by_key(|&entity| self.body_order_key(entity));
         Ok(entities)
     }
 

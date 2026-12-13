@@ -73,11 +73,20 @@ class FretAuthoringTests(unittest.TestCase):
 
 
 class NetworkBoundaryTests(unittest.TestCase):
+    facade_features = {
+        "headless,net": set(),
+        "net-ecs": {"ecs"},
+        "headless,net-ecs": {"ecs"},
+        "headless,net,net-rollback": {"ecs", "rollback"},
+        "physics-2d,net": {"physics-2d"},
+        "physics-3d,net": {"physics-3d"},
+        "physics-2d,net-rollback": {"ecs", "rollback", "physics-2d"},
+        "physics-3d,net-rollback": {"ecs", "rollback", "physics-3d"},
+    }
+
     @staticmethod
     def graph(*args, edges):
         if args[1] == "nara":
-            if "headless,net,net-rollback" in args:
-                return {"nara", "nara_net", "nara_app", "nara_input"}
             return {"nara"}
         if "--all-features" in args:
             return {"nara_net", "nara_app", "nara_input", "nara_physics2d", "nara_physics3d"}
@@ -91,8 +100,16 @@ class NetworkBoundaryTests(unittest.TestCase):
             dependencies.add("nara_physics3d")
         return dependencies
 
+    def facade_graph(self, *args):
+        selection = args[args.index("--features") + 1]
+        return dict.fromkeys(("nara", "nara_core", "nara_reflect", "nara_ecs", "nara_app",
+                              "nara_input", "nara_physics2d", "nara_physics3d"), set()) | {
+            "nara_net": self.facade_features[selection].copy(),
+        }
+
     def test_checks_every_network_feature_selection_and_target(self):
-        with patch.object(check_boundaries, "packages", side_effect=self.graph) as graph:
+        with (patch.object(check_boundaries, "packages", side_effect=self.graph) as graph,
+              patch.object(check_boundaries, "resolved_features", side_effect=self.facade_graph) as features):
             check_boundaries.check_network_boundaries()
         net_calls = {call.args[2:]: call.kwargs["edges"] for call in graph.call_args_list
                      if call.args[1] == "nara_net"}
@@ -103,23 +120,50 @@ class NetworkBoundaryTests(unittest.TestCase):
                 expected[("--no-default-features", *selection, "--target", target)] = "normal,build,dev"
             expected[("--all-features", "--target", target)] = "normal,build,dev"
         self.assertEqual(net_calls, expected)
+        self.assertEqual({call.args[4:] for call in features.call_args_list}, {
+            (selection, "--target", target)
+            for selection in self.facade_features for target in ("all", "wasm32-unknown-unknown")
+        })
 
     def test_rejects_host_dependencies_from_every_network_configuration(self):
-        with patch.object(check_boundaries, "packages", side_effect=self.graph) as graph:
+        with (patch.object(check_boundaries, "packages", side_effect=self.graph) as graph,
+              patch.object(check_boundaries, "resolved_features", side_effect=self.facade_graph)):
             check_boundaries.check_network_boundaries()
         for call in graph.call_args_list:
-            if call.args[1] != "nara_net" and "headless,net,net-rollback" not in call.args:
+            if call.args[1] != "nara_net" and "headless" not in call.args:
                 continue
-            for dependency in ("wgpu", "winit", "nara_window", "nara_render_core", "nara_render_2d",
+            for dependency in ("wgpu", "winit", "web-sys", "nara_window", "nara_render_core", "nara_render_2d",
                                "nara_render_3d", "nara_ui", "nara_audio"):
                 with self.subTest(args=call.args, dependency=dependency):
                     def graph_with_leak(*args, edges):
                         base = self.graph(*args, edges=edges)
                         return base | {dependency} if args == call.args else base
 
-                    with patch.object(check_boundaries, "packages", side_effect=graph_with_leak):
+                    with (patch.object(check_boundaries, "packages", side_effect=graph_with_leak),
+                          patch.object(check_boundaries, "resolved_features", side_effect=self.facade_graph)):
                         with self.assertRaisesRegex(SystemExit, f"includes forbidden packages: {dependency}$"):
                             check_boundaries.check_network_boundaries()
+
+    def test_facade_rejects_missing_or_excess_net_features_and_web_sys(self):
+        for selection, problem in (
+            ("net-ecs", ("ecs",)), ("physics-2d,net-rollback", ("physics-2d",)),
+            ("physics-3d,net-rollback", ("physics-3d",)), ("physics-2d,net", ("rollback",)),
+            *((feature, ("web-sys",)) for feature in self.facade_features),
+        ):
+            with self.subTest(selection=selection, problem=problem):
+                def bad_wiring(*args):
+                    graph = self.facade_graph(*args)
+                    if selection in args:
+                        if problem == ("web-sys",):
+                            graph["web-sys"] = set()
+                        else:
+                            graph["nara_net"].symmetric_difference_update(problem)
+                    return graph
+
+                with (patch.object(check_boundaries, "packages", side_effect=self.graph),
+                      patch.object(check_boundaries, "resolved_features", side_effect=bad_wiring)):
+                    with self.assertRaisesRegex(SystemExit, problem[0]):
+                        check_boundaries.check_network_boundaries()
 
     def test_network_remains_opt_in_for_default_and_headless(self):
         for headless in (False, True):
@@ -131,7 +175,8 @@ class NetworkBoundaryTests(unittest.TestCase):
                             graph.add("nara_net")
                     return graph
 
-                with patch.object(check_boundaries, "packages", side_effect=leaking_facade):
+                with (patch.object(check_boundaries, "packages", side_effect=leaking_facade),
+                      patch.object(check_boundaries, "resolved_features", side_effect=self.facade_graph)):
                     with self.assertRaisesRegex(SystemExit, "includes forbidden packages: nara_net$"):
                         check_boundaries.check_network_boundaries()
 

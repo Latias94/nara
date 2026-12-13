@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    ActionBuffer, ButtonTransitionPhase, InputFrame,
+    ButtonTransitionPhase, InputFrame,
     calibration::pipeline::{CalibratedEdge, CalibratedInput, CalibratedSample},
 };
 use nara_app::{
@@ -131,7 +131,7 @@ impl CalibratedSample {
             } else {
                 vector
             };
-            return Some((ActionValue::Axis2d(dead_zone.apply(vector)), retained));
+            return Some((ActionValue::axis2d(dead_zone.apply(vector)), retained));
         }
         let value = match *self {
             Self::Button(phase) => binding.value_for_button(phase)?,
@@ -414,7 +414,6 @@ pub(crate) fn resolve_actions(
     mut state: ResMut<ActionState>,
     calibrated: Res<CalibratedInput>,
     time: ActionTime,
-    mut buffer: ResMut<ActionBuffer>,
 ) {
     if frame.resolved {
         return;
@@ -422,11 +421,10 @@ pub(crate) fn resolve_actions(
     frame.resolved = true;
     let times = time.clocks(&mut state.paused_real_time);
     state.advance(&maps, &times);
-    if times.paused {
-        if let Some(pending) = &mut state.edges.pending {
-            pending.discard_paused(&maps);
-        }
-        buffer.discard_paused(&maps);
+    if times.paused
+        && let Some(pending) = &mut state.edges.pending
+    {
+        pending.discard_paused(&maps);
     }
     let mut relative = BTreeMap::<(InputSeatId, Control, usize), Vec2>::new();
     for edge in &calibrated.edges {

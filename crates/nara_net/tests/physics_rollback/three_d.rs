@@ -9,6 +9,9 @@ use nara_scene_data::spatial::Transform3d;
 
 use super::*;
 
+#[path = "three_d_boundaries.rs"]
+mod boundaries;
+
 #[derive(Component)]
 struct Player(InputSeatId);
 

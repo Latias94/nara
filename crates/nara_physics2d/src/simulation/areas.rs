@@ -8,7 +8,6 @@ use nara_ecs::{Entity, Messages, Query};
 use nara_physics::{
     AreaOverlaps, AreaProperty, FluidEffects, point_acceleration, submerged_fraction,
 };
-use nara_scene::EntityOrderKey;
 use rapier2d::{
     math::Pose,
     parry::query::intersection_test,
@@ -20,7 +19,7 @@ use rapier2d::{
 
 use rapier2d::parry::bounding_volume::Aabb;
 
-use super::PhysicsWorld2d;
+use super::{BodyOrder, PhysicsWorld2d};
 use crate::{PhysicsArea2d, PhysicsAreaEvent2d, PhysicsError2d, native_vector, scene_vector};
 
 pub(super) type AreaInputs<'w, 's> = Query<'w, 's, (Entity, &'static PhysicsArea2d)>;
@@ -40,8 +39,7 @@ pub(super) struct ActiveArea<'a> {
     settings: &'a PhysicsArea2d,
 }
 
-type BodyAreas<'a> =
-    BTreeMap<(EntityOrderKey, Entity), (Aabb, ColliderHandle, Vec<&'a ActiveArea<'a>>)>;
+type BodyAreas<'a> = BTreeMap<(BodyOrder, Entity), (Aabb, ColliderHandle, Vec<&'a ActiveArea<'a>>)>;
 
 impl PhysicsWorld2d {
     pub(super) fn active_areas<'a>(&mut self, inputs: &'a AreaInputs) -> Vec<ActiveArea<'a>> {
@@ -77,7 +75,7 @@ impl PhysicsWorld2d {
         areas.sort_unstable_by_key(|area| {
             (
                 Reverse(area.settings.priority),
-                self.entity_order(area.entity),
+                self.body_order_key(area.entity),
             )
         });
         areas
@@ -182,18 +180,15 @@ impl PhysicsWorld2d {
                 let body = Entity::from_bits(collider.user_data as u64);
                 present.insert((area.entity, body));
                 overlapping
-                    .entry((self.entity_order(body), body))
+                    .entry((self.body_order_key(body), body))
                     .or_insert_with(|| (collider.shape().compute_aabb(&pose), handle, Vec::new()))
                     .2
                     .push(area);
             }
         }
         let entries = &self.bodies;
-        let order = |entity| {
-            entries
-                .get(&entity)
-                .map_or(EntityOrderKey::Runtime(entity), |entry| entry.order)
-        };
+        let retired = &self.retired_order;
+        let order = |entity| super::entity_order(entries, retired, entity);
         self.areas.overlaps.update(
             present,
             |area, body| (order(area), order(body)),

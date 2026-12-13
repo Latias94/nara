@@ -212,6 +212,7 @@ fn postcard_round_trips_single_multi_and_mixed_frame_logs() {
     single.ticks.truncate(1);
     let mut mixed = multi.clone();
     mixed.ticks[0].preceding_empty_frames = vec![ReplayEmptyFrame::Paused];
+    mixed.ticks[0].actions.buffer_discards = vec![InputSeatId::PRIMARY, InputSeatId::new(1)];
     mixed.ticks[1].same_frame_continuation = true;
     mixed.ticks[2].preceding_empty_frames =
         vec![ReplayEmptyFrame::Active, ReplayEmptyFrame::Paused];
@@ -240,6 +241,7 @@ fn postcard_round_trips_single_multi_and_mixed_frame_logs() {
                         tick.actions.held(),
                         tick.actions.edges(),
                         tick.actions.progress(),
+                        tick.actions.buffer_discards(),
                     ),
                     tick.same_frame_continuation,
                     &tick.preceding_empty_frames,
@@ -593,6 +595,7 @@ fn replay_rejects_duplicate_held_keys_without_replacing_the_current_session() {
             preceding_empty_frames: Vec::new(),
             actions: RecordedActions {
                 continuous: None,
+                buffer_discards: Vec::new(),
                 progress: Vec::new(),
                 held: vec![
                     key.clone(),
@@ -649,6 +652,7 @@ fn replay_rejects_a_tick_with_more_than_the_edge_limit() {
             preceding_empty_frames: Vec::new(),
             actions: RecordedActions {
                 continuous: None,
+                buffer_discards: Vec::new(),
                 progress: Vec::new(),
                 held: Vec::new(),
                 edges: vec![edge; ReplayLog::MAX_EDGES_PER_TICK + 1],
@@ -714,4 +718,60 @@ fn stop_playback_clears_buffered_replay_actions() {
             .resource_mut::<crate::ActionBuffer>()
             .consume("fire")
     );
+}
+#[cfg(feature = "serde")]
+#[test]
+fn fixed_vectors_canonicalize_signed_zero_on_both_axes() {
+    use crate::{ActionContext, ActionId, ActionValue, InputSeatId, RecordedActions};
+    use nara_core::Vec2;
+
+    let seat = InputSeatId::PRIMARY;
+    let snapshot = |value| {
+        RecordedActions::from_parts(
+            [(
+                seat,
+                ActionId::new("move").unwrap(),
+                ActionContext::gameplay(),
+                value,
+            )],
+            [],
+            [],
+        )
+        .unwrap()
+    };
+    for (raw, canonical, json) in [
+        (
+            Vec2::new(-1.0, -0.0),
+            Vec2::NEG_X,
+            r#"{"Axis2d":[-1.0,-0.0]}"#,
+        ),
+        (
+            Vec2::new(-0.0, -1.0),
+            Vec2::NEG_Y,
+            r#"{"Axis2d":[-0.0,-1.0]}"#,
+        ),
+    ] {
+        let canonical = Vec2::new(canonical.x + 0.0, canonical.y + 0.0);
+        let assert_bits = |value| {
+            let ActionValue::Axis2d(vector) = value else {
+                panic!("expected a vector")
+            };
+            assert_eq!(
+                vector.to_array().map(f32::to_bits),
+                canonical.to_array().map(f32::to_bits)
+            );
+        };
+        assert_bits(ActionValue::axis2d(raw));
+        assert_bits(serde_json::from_str(json).unwrap());
+        let recorded = snapshot(ActionValue::Axis2d(raw));
+        assert_bits(recorded.held()[0].3);
+        let merged = RecordedActions::merge_seats([(seat, recorded)]).unwrap();
+        assert_bits(merged.held()[0].3);
+        let expected = snapshot(ActionValue::Axis2d(canonical));
+        assert!(merged.matches(&expected));
+        let bytes = postcard::to_stdvec(&merged).unwrap();
+        assert_eq!(bytes, postcard::to_stdvec(&expected).unwrap());
+        let restored: RecordedActions = postcard::from_bytes(&bytes).unwrap();
+        assert_bits(restored.held()[0].3);
+    }
 }

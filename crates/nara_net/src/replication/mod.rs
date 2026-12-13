@@ -9,7 +9,7 @@ mod registry;
 mod server;
 mod snapshot;
 
-pub use client::ClientReplicator;
+pub use client::{ClientReplicator, ReplicationApplyOutcome, ReplicationDeltaSummary};
 #[cfg(feature = "ecs")]
 pub use ecs::{EcsClientReplicator, NetEntityMap};
 pub use interest::{InterestFilter, ReplicationEntity, ReplicationPosition};

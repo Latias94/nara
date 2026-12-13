@@ -20,6 +20,9 @@ use nara_net::{
 };
 use nara_reflect::Schema;
 
+#[path = "rollback/boundaries.rs"]
+mod boundaries;
+
 const LOCAL: InputSeatId = InputSeatId::PRIMARY;
 const REMOTE: InputSeatId = InputSeatId::new(1);
 const STEP: Duration = Duration::from_millis(16);

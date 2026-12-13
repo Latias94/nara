@@ -15,6 +15,8 @@ struct SimulatedTick {
     before: RollbackCheckpoint,
     local: [u8; 32],
     predicted: Option<[u8; 32]>,
+    outcome: AppFrameOutcome,
+    replay_buffer_clear: bool,
 }
 
 /// Owns a fixed simulation timeline. Incoming input is confirmed by seat and tick. Batch
@@ -23,8 +25,10 @@ pub struct RollbackSession {
     config: RollbackConfig,
     runner: RollbackWorldRunner,
     inputs: RollbackInputQueue,
+    local_capture: Option<(NetTick, BTreeMap<InputSeatId, RecordedActions>)>,
     history: VecDeque<SimulatedTick>,
     confirmed_through: NetTick,
+    confirmed_exits: VecDeque<(NetTick, AppFrameOutcome)>,
     remote_digests: BTreeMap<NetTick, [u8; 32]>,
     verified_through: NetTick,
     desync: Option<DesyncReport>,
@@ -37,8 +41,10 @@ impl RollbackSession {
             config,
             runner,
             inputs: RollbackInputQueue::new(config, tick)?,
+            local_capture: None,
             history: VecDeque::new(),
             confirmed_through: tick,
+            confirmed_exits: VecDeque::new(),
             remote_digests: BTreeMap::new(),
             verified_through: tick,
             desync: None,
@@ -70,6 +76,12 @@ impl RollbackSession {
         self.desync
     }
 
+    /// Delivers a confirmed exit and its original tick outcome once. Check after submitting
+    /// input, which can confirm an exit on an earlier tick or produce one during replay.
+    pub fn take_confirmed_exit(&mut self) -> Option<(NetTick, AppFrameOutcome)> {
+        self.confirmed_exits.pop_front()
+    }
+
     pub fn digest_record(&self, tick: NetTick) -> Option<SyncDigestRecord> {
         let local = self.history.get(self.index(tick)?)?;
         Some(SyncDigestRecord {
@@ -82,6 +94,8 @@ impl RollbackSession {
 
     /// Advances once. If the earliest unconfirmed tick would be evicted, the session waits for
     /// its input and returns `RollbackWindowExceeded` without advancing the world.
+    /// An exit from this tick can be returned immediately when confirmed. Exits confirmed by
+    /// late input are delivered in tick order through [`Self::take_confirmed_exit`].
     pub fn advance(&mut self) -> Result<AppFrameOutcome, NetError> {
         self.check_ready()?;
         let tick = next_tick(self.current_tick())?;
@@ -96,7 +110,8 @@ impl RollbackSession {
             });
         }
         let mut queue = self.inputs.clone();
-        let (entry, outcome) = self.simulate(&mut queue, tick, self.confirmed_through)?;
+        let entry = self.simulate(&mut queue, tick, self.confirmed_through, None)?;
+        let mut outcome = entry.outcome;
         self.inputs = queue;
         self.history.push_back(entry);
         let oldest = self.inputs.oldest_tick();
@@ -110,6 +125,14 @@ impl RollbackSession {
         self.remote_digests.retain(|&tick, _| tick >= oldest);
         self.mark_confirmed();
         self.compare_digests()?;
+        outcome.exit = self
+            .confirmed_exits
+            .front()
+            .filter(|(at, _)| *at == tick)
+            .and_then(|(_, confirmed)| confirmed.exit);
+        if outcome.exit.is_some() {
+            self.confirmed_exits.pop_front();
+        }
         Ok(outcome)
     }
 
@@ -159,8 +182,9 @@ impl RollbackSession {
         Ok(target)
     }
 
-    /// Captures the host's live inputs once, assigns participating local seats to their delayed
-    /// tick, and returns those snapshots for sending to peers.
+    /// Captures the host's live inputs once per tick. Subsequent calls for additional local
+    /// seats share that capture, including accumulated edges, motion, and buffer discards.
+    /// The returned snapshots can be sent to peers for the assigned delayed tick.
     pub fn capture_local_inputs(
         &mut self,
         seats: &[InputSeatId],
@@ -184,13 +208,22 @@ impl RollbackSession {
         if local.is_empty() {
             return Ok((tick, BTreeMap::new()));
         }
-        let mut captured = self
-            .runner
-            .capture_live_input(self.config.fixed_dt)?
-            .split_by_seat();
+        if self
+            .local_capture
+            .as_ref()
+            .is_none_or(|(at, _)| *at != tick)
+        {
+            self.local_capture = Some((
+                tick,
+                self.runner
+                    .capture_live_input(self.config.fixed_dt)?
+                    .split_by_seat(),
+            ));
+        }
+        let (_, captured) = self.local_capture.as_ref().expect("captured this tick");
         let inputs: BTreeMap<_, _> = local
             .into_iter()
-            .map(|seat| (seat, captured.remove(&seat).unwrap_or_default()))
+            .map(|seat| (seat, captured.get(&seat).cloned().unwrap_or_default()))
             .collect();
         self.submit_inputs(
             inputs
@@ -225,12 +258,15 @@ impl RollbackSession {
         queue: &mut RollbackInputQueue,
         tick: NetTick,
         confirmed_through: NetTick,
-    ) -> Result<(SimulatedTick, AppFrameOutcome), NetError> {
+        replay_buffer_clear: Option<bool>,
+    ) -> Result<SimulatedTick, NetError> {
         let input = queue.resolve_tick(tick)?;
         let before = self.runner.capture_checkpoint()?;
+        let cleared =
+            replay_buffer_clear.unwrap_or_else(|| self.runner.replay_buffer_clear_pending());
         let result = self
             .runner
-            .step(self.config.fixed_dt, input)
+            .step_with_replay_buffer_clear(self.config.fixed_dt, input, replay_buffer_clear)
             .and_then(|outcome| Ok((self.runner.canonical_digest()?, outcome)));
         let (local, outcome) = match result {
             Ok(result) => result,
@@ -242,15 +278,14 @@ impl RollbackSession {
         let predicted = (tick.0 != confirmed_through.0.saturating_add(1)
             || !queue.is_confirmed(tick))
         .then_some(local);
-        Ok((
-            SimulatedTick {
-                tick,
-                before,
-                local,
-                predicted,
-            },
+        Ok(SimulatedTick {
+            tick,
+            before,
+            local,
+            predicted,
             outcome,
-        ))
+            replay_buffer_clear: cleared,
+        })
     }
 
     fn replay(
@@ -269,8 +304,11 @@ impl RollbackSession {
             let mut confirmed = self.confirmed_through;
             for at in tick.0..=current.0 {
                 let at = NetTick(at);
-                let (mut entry, _) = self.simulate(queue, at, confirmed)?;
-                entry.predicted = self.history[index + entries.len()].predicted;
+                let previous = &self.history[index + entries.len()];
+                let predicted = previous.predicted;
+                let cleared = previous.replay_buffer_clear;
+                let mut entry = self.simulate(queue, at, confirmed, Some(cleared))?;
+                entry.predicted = predicted;
                 entries.push(entry);
                 if at.0 == confirmed.0.saturating_add(1) && queue.is_confirmed(at) {
                     confirmed = at;
@@ -298,6 +336,11 @@ impl RollbackSession {
                 break;
             }
             self.confirmed_through = tick;
+            if let Some(outcome) = self.index(tick).map(|index| self.history[index].outcome)
+                && outcome.exit.is_some()
+            {
+                self.confirmed_exits.push_back((tick, outcome));
+            }
         }
     }
 

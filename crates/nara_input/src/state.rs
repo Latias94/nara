@@ -56,6 +56,13 @@ impl ActionMaps {
         self.maps.get_mut(&seat)
     }
 
+    pub(crate) fn discarding_buffer_on_pause(&self) -> impl Iterator<Item = InputSeatId> + '_ {
+        let gameplay = ActionContext::gameplay();
+        self.maps.iter().filter_map(move |(&seat, map)| {
+            (map.pause_policy(&gameplay) == Some(PausePolicy::Discard)).then_some(seat)
+        })
+    }
+
     /// Transfers one map into this owner, returning the previous map when replacing a seat.
     ///
     /// Capacity refusal returns the supplied map without changing either installed state or its

@@ -7,6 +7,9 @@ use nara_scene_data::spatial::Transform2d;
 
 use super::*;
 
+#[path = "two_d_boundaries.rs"]
+mod boundaries;
+
 #[derive(Component)]
 struct Player(InputSeatId);
 

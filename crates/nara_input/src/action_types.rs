@@ -176,7 +176,25 @@ pub enum ActionPhase {
 pub enum ActionValue {
     Button(bool),
     Axis(AxisValue),
-    Axis2d(#[cfg_attr(feature = "serde", serde(deserialize_with = "deserialize_vector"))] Vec2),
+    Axis2d(
+        #[cfg_attr(
+            feature = "serde",
+            serde(
+                deserialize_with = "deserialize_vector",
+                serialize_with = "serialize_vector"
+            )
+        )]
+        Vec2,
+    ),
+}
+
+fn canonical_vector(value: Vec2) -> Vec2 {
+    Vec2::new(value.x + 0.0, value.y + 0.0)
+}
+
+#[cfg(feature = "serde")]
+fn serialize_vector<S: serde::Serializer>(value: &Vec2, serializer: S) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&canonical_vector(*value), serializer)
 }
 
 #[cfg(feature = "serde")]
@@ -187,7 +205,7 @@ fn deserialize_vector<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Resu
             "an action vector must be finite and within the unit circle",
         ));
     }
-    Ok(value)
+    Ok(canonical_vector(value))
 }
 
 impl Default for ActionValue {
@@ -197,6 +215,19 @@ impl Default for ActionValue {
 }
 
 impl ActionValue {
+    /// Constructs a vector value with canonical zero on both axes.
+    #[must_use]
+    pub fn axis2d(value: Vec2) -> Self {
+        Self::Axis2d(canonical_vector(value))
+    }
+
+    pub(crate) fn canonicalized(self) -> Self {
+        match self {
+            Self::Axis2d(value) => Self::axis2d(value),
+            value => value,
+        }
+    }
+
     #[must_use]
     pub const fn pressed() -> Self {
         Self::Button(true)

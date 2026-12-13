@@ -96,6 +96,7 @@ impl ServerReplicator {
 
     /// Supplies the complete list of authority entities at a new tick for this client. Use a
     /// higher generation to reuse a destroyed ID. The interest predicate selects a visible subset.
+    /// The visible state must fit a recovery snapshot before it can be sent as a delta.
     pub fn replicate(
         &mut self,
         client: NetClientId,
@@ -126,27 +127,26 @@ impl ServerReplicator {
             session_id: self.handshake.session_id,
             message: NetMessage::Snapshot(NetSnapshot {
                 server_tick: tick,
-                entities: Vec::new(),
+                entities: state.iter().map(|(&id, row)| row.row(id)).collect(),
             }),
         };
+        check_message(&packet, &self.limits)?;
+        check_packet_size(&packet, &self.limits)?;
         if let Some((baseline, previous)) = history
             .sent
             .iter()
             .find(|(tick, _)| Some(*tick) == history.acknowledged)
         {
-            packet.message = NetMessage::Delta(build_delta(tick, *baseline, previous, &state));
-        }
-        if !matches!(packet.message, NetMessage::Delta(_))
-            || check_message(&packet, &self.limits)
-                .and_then(|()| check_packet_size(&packet, &self.limits))
-                .is_err()
-        {
-            packet.message = NetMessage::Snapshot(NetSnapshot {
-                server_tick: tick,
-                entities: state.iter().map(|(&id, row)| row.row(id)).collect(),
-            });
-            check_message(&packet, &self.limits)?;
-            check_packet_size(&packet, &self.limits)?;
+            let delta = NetPacket {
+                session_id: packet.session_id,
+                message: NetMessage::Delta(build_delta(tick, *baseline, previous, &state)),
+            };
+            if check_message(&delta, &self.limits)
+                .and_then(|()| check_packet_size(&delta, &self.limits))
+                .is_ok()
+            {
+                packet = delta;
+            }
         }
         history.authority = authority;
         history.sent.push_back((tick, state));

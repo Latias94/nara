@@ -171,7 +171,9 @@ impl PhysicalBone3d {
 }
 
 /// Maps skeleton joints to the physics entities owned by [`Ragdoll3dPlugin`].
+/// Rollback rejects this resource because the plugin owns the lifecycle of its bone proxies.
 #[derive(Resource, Default)]
+#[require(nara_app::FixedCheckpointRequirement("RagdollBodies3d"))]
 pub struct RagdollBodies3d {
     bones: BTreeMap<Entity, BoneProxy>,
 }

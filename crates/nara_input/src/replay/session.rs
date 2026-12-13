@@ -119,6 +119,11 @@ impl FixedInputReplay {
             .flatten()
     }
 
+    /// Whether the next new fixed tick will clear presses left by playback.
+    pub const fn buffer_clear_pending(&self) -> bool {
+        self.clear_buffer
+    }
+
     pub(crate) fn take_clear_buffer(&mut self) -> bool {
         std::mem::take(&mut self.clear_buffer)
     }
@@ -243,7 +248,7 @@ fn verify(world: &mut World) -> Result<(), BevyError> {
             Mode::Recording {
                 log, empty_frames, ..
             } => {
-                let actions = world.resource::<FixedActionState>().recorded();
+                let actions = world.resource::<FixedActionState>().snapshot();
                 log.push_tick_in_frame(
                     tick,
                     time.delta(),

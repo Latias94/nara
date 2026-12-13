@@ -4,17 +4,15 @@ use std::{
     time::Duration,
 };
 
-use nara_app::{App, AppFrameOutcome, FixedTimelineSnapshot, States};
+use crate::{NetError, NetTick, replication::encode_value};
+use nara_app::{App, AppFrameOutcome, FixedCheckpointRequirement, FixedTimelineSnapshot, States};
 use nara_core::DeterministicRng;
-use nara_ecs::{Component, Entity, Resource, World};
+use nara_ecs::{Component, Entity, Resource, World, bevy_ecs::component::ComponentId};
 use nara_input::{
     ActionBuffer, ActionBufferSnapshot, ActionMaps, ActionState, FixedActionState,
-    FixedInputOverride, RecordedActions,
+    FixedInputOverride, RecordedActions, replay::FixedInputReplay,
 };
 use nara_reflect::Schema;
-use nara_scene_data::EntityOrderKey;
-
-use crate::{NetError, NetTick, replication::encode_value};
 
 use super::{
     CanonicalDigest,
@@ -33,7 +31,7 @@ impl Default for RollbackRng {
     }
 }
 
-type RestoreWorld = Box<dyn Fn(&mut World) + Send + Sync>;
+type RestoreWorld = Box<dyn Fn(&mut World) -> Result<(), NetError> + Send + Sync>;
 type Capture = Box<dyn Fn(&World) -> SavedWorld>;
 type WriteDigest = Box<dyn Fn(&App, &mut CanonicalDigest) -> Result<(), NetError>>;
 
@@ -56,12 +54,18 @@ pub struct RollbackCheckpoint {
 /// to by retained checkpoints alive. Use registered components to represent the active state of
 /// pooled entities. Local system state should be derived scratch data, with rollback message
 /// consumers reading `nara_app::FixedEventLog` by tick.
+///
+/// Restore preserves Bevy change ticks for equal registered values and fixed states. Inserting a
+/// missing value, removing an extra one, or replacing a different value is an ordinary ECS edit.
+/// Bevy's world and system change-detection cursors keep advancing during resimulation. Use explicit
+/// checkpointed state for gameplay that depends on historical changes or removals.
 pub struct RollbackWorldRunner {
     app: App,
     captures: Vec<Capture>,
     digests: BTreeMap<(&'static str, &'static str), WriteDigest>,
     components: HashSet<TypeId>,
     resources: HashSet<TypeId>,
+    checkpoint_resources: HashSet<ComponentId>,
 }
 
 impl RollbackWorldRunner {
@@ -83,6 +87,7 @@ impl RollbackWorldRunner {
             digests: BTreeMap::new(),
             components: HashSet::new(),
             resources: HashSet::new(),
+            checkpoint_resources: HashSet::new(),
         };
         #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
         super::physics::register(&mut runner);
@@ -92,6 +97,7 @@ impl RollbackWorldRunner {
             TypeId::of::<ActionBuffer>(),
             TypeId::of::<FixedActionState>(),
         ]);
+        runner.validate_checkpoint_resources()?;
         Ok(runner)
     }
 
@@ -107,7 +113,8 @@ impl RollbackWorldRunner {
 
     /// Captures native component values (including skipped fields) and compares their canonical
     /// Schema values. Register any additional digest fields with [`Self::register_digest`].
-    pub fn register_component<T: Component + Schema + Clone>(
+    /// `PartialEq` must cover all state that matters to simulation, including skipped fields.
+    pub fn register_component<T: Component + Schema + Clone + PartialEq>(
         &mut self,
     ) -> Result<&mut Self, NetError> {
         let schema = T::type_schema()?;
@@ -119,7 +126,7 @@ impl RollbackWorldRunner {
         if self.digests.contains_key(&("component", T::COMPONENT_ID)) {
             return Err(NetError::ComponentIdConflict(T::COMPONENT_ID));
         }
-        self.register_component_capture::<T>();
+        self.register_component_capture::<T>(PartialEq::eq);
         self.digests.insert(
             ("component", T::COMPONENT_ID),
             Box::new(move |app, digest| {
@@ -170,7 +177,8 @@ impl RollbackWorldRunner {
         })
     }
 
-    pub fn register_resource<R: Resource + Clone>(
+    /// Captures a game resource and skips restoring it when its native value is equal.
+    pub fn register_resource<R: Resource + Clone + PartialEq>(
         &mut self,
         key: &'static str,
         encode: fn(&R, &mut CanonicalDigest) -> Result<(), NetError>,
@@ -216,6 +224,7 @@ impl RollbackWorldRunner {
     }
 
     pub fn capture_checkpoint(&self) -> Result<RollbackCheckpoint, NetError> {
+        self.validate_checkpoint_resources()?;
         let world = self.app.world();
         Ok(RollbackCheckpoint {
             timeline: self.app.capture_fixed_timeline()?,
@@ -237,15 +246,19 @@ impl RollbackWorldRunner {
         required::<ActionBuffer>(world)?;
         self.app.restore_fixed_timeline(&checkpoint.timeline)?;
         let world = self.app.world_mut()?;
-        world.insert_resource(checkpoint.rng);
-        world
-            .resource_mut::<FixedActionState>()
-            .restore(&checkpoint.actions);
-        world
-            .resource_mut::<ActionBuffer>()
-            .restore(&checkpoint.buffer);
+        restore_resource(world, Some(&checkpoint.rng));
+        if world.resource::<FixedActionState>().snapshot() != checkpoint.actions {
+            world
+                .resource_mut::<FixedActionState>()
+                .restore(&checkpoint.actions);
+        }
+        if world.resource::<ActionBuffer>().snapshot() != checkpoint.buffer {
+            world
+                .resource_mut::<ActionBuffer>()
+                .restore(&checkpoint.buffer);
+        }
         for part in &checkpoint.saved {
-            (part.restore)(world);
+            (part.restore)(world)?;
         }
         Ok(())
     }
@@ -255,8 +268,30 @@ impl RollbackWorldRunner {
         delta: Duration,
         actions: RecordedActions,
     ) -> Result<AppFrameOutcome, NetError> {
+        self.step_with_replay_buffer_clear(delta, actions, None)
+    }
+
+    pub(super) fn replay_buffer_clear_pending(&self) -> bool {
+        self.app
+            .world()
+            .get_resource::<FixedInputReplay>()
+            .is_some_and(FixedInputReplay::buffer_clear_pending)
+    }
+
+    pub(super) fn step_with_replay_buffer_clear(
+        &mut self,
+        delta: Duration,
+        actions: RecordedActions,
+        replay_buffer_clear: Option<bool>,
+    ) -> Result<AppFrameOutcome, NetError> {
+        self.validate_checkpoint_resources()?;
         let tick = next_tick(self.tick()?)?;
         let input = FixedInputOverride::new(tick.0, actions)?;
+        let input = if let Some(clear) = replay_buffer_clear {
+            input.with_replay_buffer_clear(clear)
+        } else {
+            input
+        };
         let previous = self
             .app
             .world_mut()?
@@ -268,7 +303,9 @@ impl RollbackWorldRunner {
         if let Some(previous) = previous {
             world.insert_resource(previous);
         }
-        Ok(result.map_err(Box::new)?)
+        let outcome = result.map_err(Box::new)?;
+        self.validate_checkpoint_resources()?;
+        Ok(outcome)
     }
 
     /// Collects the live accumulator once on the host path. Replay uses only [`Self::step`].
@@ -291,22 +328,14 @@ impl RollbackWorldRunner {
     }
 
     pub fn canonical_digest(&self) -> Result<[u8; 32], NetError> {
+        self.validate_checkpoint_resources()?;
         let world = self.app.world();
         let clock = self.app.capture_fixed_clock()?;
         let time = clock.time();
         let mut digest = CanonicalDigest::new("nara.net.rollback.v1");
         digest.push_u64(time.tick());
-        for span in [
-            time.delta(),
-            time.elapsed(),
-            time.timestep(),
-            time.remainder(),
-            time.debt(),
-        ] {
+        for span in [time.delta(), time.elapsed(), time.timestep()] {
             push_duration(&mut digest, span);
-        }
-        for word in time.scaled_remainder().words() {
-            digest.push_u64(word);
         }
         for word in required::<RollbackRng>(world)?.0.state() {
             digest.push_u64(word);
@@ -335,54 +364,75 @@ impl RollbackWorldRunner {
         self.captures.push(Box::new(capture));
     }
 
-    pub(super) fn register_component_capture<T: Component + Clone>(&mut self) {
+    pub(super) fn register_component_capture<T: Component + Clone>(
+        &mut self,
+        equal: fn(&T, &T) -> bool,
+    ) {
         if self.components.insert(TypeId::of::<T>()) {
-            self.add_capture(|world| save_components::<T>(world, |_| true, |_, _| false));
+            self.add_capture(move |world| save_components::<T>(world, equal));
         }
     }
 
     #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
-    pub(super) fn register_physics_component<T: Component + Clone + PartialEq>(
-        &mut self,
-        include: fn(nara_ecs::bevy_ecs::world::EntityRef<'_>) -> bool,
-    ) {
-        // Keep this filter specific to the physics capture. Explicit registration of the
-        // same type may also cover game entities without physics.
-        self.add_capture(move |world| save_components::<T>(world, include, PartialEq::eq));
+    pub(super) fn register_physics_component<T: Component + Clone + PartialEq>(&mut self) {
+        self.register_component_capture::<T>(PartialEq::eq);
     }
 
     #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
     pub(super) fn register_marker<T: Component + Clone>(&mut self) {
-        self.add_capture(|world| save_components::<T>(world, |_| true, |_, _| true));
+        self.register_component_capture::<T>(|_, _| true);
     }
 
-    pub(super) fn register_resource_capture<R: Resource + Clone>(&mut self) {
+    pub(super) fn register_resource_capture<R: Resource + Clone + PartialEq>(&mut self) {
         if self.resources.insert(TypeId::of::<R>()) {
             self.add_capture(|world| {
                 let value = world.get_resource::<R>().cloned();
                 SavedWorld {
                     entities: Vec::new(),
                     restore: Box::new(move |world| {
-                        if let Some(value) = &value {
-                            world.insert_resource(value.clone());
-                        } else {
-                            world.remove_resource::<R>();
-                        }
+                        restore_resource(world, value.as_ref());
+                        Ok(())
                     }),
                 }
             });
         }
     }
+
+    #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
+    pub(super) fn support_checkpoint_resource<R: Resource>(&mut self) {
+        if let Some(id) = self.app.world().component_id::<R>() {
+            self.checkpoint_resources.insert(id);
+        }
+    }
+
+    fn validate_checkpoint_resources(&self) -> Result<(), NetError> {
+        let world = self.app.world();
+        for (id, entity) in world.resource_entities().iter() {
+            if !self.checkpoint_resources.contains(&id)
+                && let Some(requirement) = world.get::<FixedCheckpointRequirement>(entity)
+                && world.contains_resource_by_id(id)
+            {
+                return Err(NetError::UnsupportedRollbackResource(requirement.0));
+            }
+        }
+        Ok(())
+    }
 }
 
-fn save_components<T: Component + Clone>(
-    world: &World,
-    include: fn(nara_ecs::bevy_ecs::world::EntityRef<'_>) -> bool,
-    equal: fn(&T, &T) -> bool,
-) -> SavedWorld {
+fn restore_resource<R: Resource + Clone + PartialEq>(world: &mut World, saved: Option<&R>) {
+    if world.get_resource::<R>() == saved {
+        return;
+    }
+    if let Some(value) = saved {
+        world.insert_resource(value.clone());
+    } else {
+        world.remove_resource::<R>();
+    }
+}
+
+fn save_components<T: Component + Clone>(world: &World, equal: fn(&T, &T) -> bool) -> SavedWorld {
     let mut rows: Vec<_> = world
         .iter_entities()
-        .filter(|row| include(*row))
         .filter_map(|row| row.get::<T>().map(|value| (row.id(), value.clone())))
         .collect();
     rows.sort_unstable_by_key(|(entity, _)| entity_order(world, *entity));
@@ -393,7 +443,7 @@ fn save_components<T: Component + Clone>(
         restore: Box::new(move |world| {
             let mut extra: Vec<_> = world
                 .iter_entities()
-                .filter(|row| include(*row) && row.contains::<T>() && !saved.contains(&row.id()))
+                .filter(|row| row.contains::<T>() && !saved.contains(&row.id()))
                 .map(|row| row.id())
                 .collect();
             extra.sort_unstable_by_key(|&entity| entity_order(world, entity));
@@ -408,13 +458,12 @@ fn save_components<T: Component + Clone>(
                     world.entity_mut(*entity).insert(value.clone());
                 }
             }
+            Ok(())
         }),
     }
 }
 
-pub(super) fn check_unique_keys(
-    keys: impl IntoIterator<Item = EntityOrderKey>,
-) -> Result<(), NetError> {
+pub(super) fn check_unique_keys<K: Eq>(keys: impl IntoIterator<Item = K>) -> Result<(), NetError> {
     let mut keys = keys.into_iter();
     if let Some(first) = keys.next() {
         let mut previous = first;

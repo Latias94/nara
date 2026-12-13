@@ -364,11 +364,13 @@ impl PhysicsWorld3d {
         for handle in self.removed_colliders.drain(..) {
             self.collider_entities.remove(&handle);
         }
+        self.retired_order.clear();
     }
 
     pub(super) fn retire(&mut self, entity: Entity) {
         self.velocity_kinematics.remove(&entity);
         if let Some(entry) = self.bodies.remove(&entity) {
+            self.retired_order.insert(entity, entry.order);
             entry.retire(&mut self.native, &mut self.removed_colliders);
         }
         self.errors.remove(&entity);
