@@ -290,14 +290,14 @@ fn static_physics_appends_only_solid_static_colliders_in_entity_order() {
     let sphere = Collider3d::Sphere { radius: 1.0 };
     world.spawn((sphere.clone(), Sensor3d));
     let dynamic = world.spawn((sphere.clone(), RigidBody3d::Dynamic)).id();
-    let kinematic = world.spawn((sphere, RigidBody3d::Kinematic)).id();
+    let kinematic = world.spawn((sphere, RigidBody3d::KinematicPosition)).id();
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
 
     let physics = app.world().resource::<PhysicsWorld3d>();
     assert_eq!(physics.colliders().count(), solids.len() + 3);
     for (entity, kind) in [
         (dynamic, RigidBody3d::Dynamic),
-        (kinematic, RigidBody3d::Kinematic),
+        (kinematic, RigidBody3d::KinematicPosition),
     ] {
         assert_eq!(
             physics

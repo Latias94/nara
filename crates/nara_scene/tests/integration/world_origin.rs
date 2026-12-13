@@ -5,8 +5,8 @@ use nara_core::Vec3;
 use nara_ecs::IntoScheduleConfigs;
 use nara_ecs::{Component, Disabled, Messages, Query, Res};
 use nara_scene::{
-    FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d, WorldOriginRebase,
-    WorldOriginRebaseEvent, WorldOriginRebaseSet,
+    EntityIdentity, FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d,
+    WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
     spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d},
 };
 
@@ -99,6 +99,33 @@ fn repeated_rebases_propagate_roots_and_keep_absolute_child_positions() {
             .accumulated_offset,
         [50_000.0, 0.0, 0.0]
     );
+}
+
+#[test]
+fn origin_anchor_follows_uuid_across_spawn_orders() {
+    let low = EntityIdentity("0193a100-1111-7000-8000-000000000001".parse().unwrap());
+    let high = EntityIdentity("0193a100-1111-7000-8000-000000000002".parse().unwrap());
+    for (reverse, extra) in [(false, false), (true, false), (true, true)] {
+        let mut app = App::new();
+        app.add_plugin(Spatial3dPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        world.spawn((FloatingOrigin3d, Transform3d::from_xyz(-12_000.0, 0.0, 0.0)));
+        let mut anchors = [(low, 4000.0), (high, 8000.0)];
+        if reverse {
+            anchors.reverse();
+        }
+        for (id, x) in anchors {
+            if extra {
+                world.spawn(Transform3d::from_xyz(16_000.0, 0.0, 0.0));
+            }
+            world.spawn((id, FloatingOrigin3d, Transform3d::from_xyz(x, 0.0, 0.0)));
+        }
+        app.step_fixed(Duration::from_millis(10)).unwrap();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let origin = app.world().resource::<WorldOriginOffset3d>();
+        assert_eq!(origin.accumulated_offset, [4000.0, 0.0, 0.0]);
+        assert_eq!(origin.generation, 1);
+    }
 }
 
 #[test]

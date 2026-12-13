@@ -17,7 +17,7 @@ use crate::{
 /// the result as this step's kinematic target. Gravity, jumping, and velocity policy are owned
 /// by the game.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
-#[require(RigidBody2d = RigidBody2d::Kinematic, CharacterState2d)]
+#[require(RigidBody2d = RigidBody2d::KinematicPosition, CharacterState2d)]
 pub struct CharacterMotor2d {
     /// World-space scene units per second. The motor integrates it over the fixed delta.
     pub velocity: Vec2,
@@ -86,7 +86,7 @@ pub(super) fn drive_characters(
             ..input.motor.filter
         };
         let displacement = input.motor.velocity * time.delta().as_secs_f32();
-        let movement = if input.parented || input.kind != Some(&RigidBody2d::Kinematic) {
+        let movement = if input.parented || input.kind != Some(&RigidBody2d::KinematicPosition) {
             Err(PhysicsError::InvalidCharacterBody)
         } else {
             match (input.platformer, input.top_down) {

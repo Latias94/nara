@@ -8,7 +8,7 @@ use bevy_ecs::{
     system::SystemParam,
 };
 use nara_core::Vec3;
-use nara_physics::{AreaOverlaps, AreaProperty, submerged_fraction};
+use nara_physics::{AreaOverlaps, AreaProperty, PhysicsDimension, submerged_fraction};
 use nara_scene::WorldOriginOffset3d;
 use rapier3d::{
     math::Pose,
@@ -23,7 +23,7 @@ use rapier3d::parry::bounding_volume::Aabb;
 
 use super::PhysicsWorld3d;
 use crate::{
-    PhysicsArea3d, PhysicsAreaEvent3d, PhysicsError, PointGravity3d, native_vector, scene_vector,
+    PhysicsArea3d, PhysicsAreaEvent, PhysicsError, PointGravity3d, native_vector, scene_vector,
 };
 
 #[derive(SystemParam)]
@@ -88,7 +88,12 @@ impl PhysicsWorld3d {
                 });
             }
         }
-        areas.sort_unstable_by_key(|area| (Reverse(area.settings.priority), area.entity));
+        areas.sort_unstable_by_key(|area| {
+            (
+                Reverse(area.settings.priority),
+                self.entity_order(area.entity),
+            )
+        });
         areas
     }
 
@@ -96,7 +101,7 @@ impl PhysicsWorld3d {
         &mut self,
         active: &[ActiveArea<'_>],
         origin_y: f64,
-        messages: &mut Messages<PhysicsAreaEvent3d>,
+        messages: &mut Messages<PhysicsAreaEvent>,
     ) {
         if active.is_empty() {
             self.areas.moved_colliders.clear();
@@ -153,7 +158,7 @@ impl PhysicsWorld3d {
     pub(super) fn finish_areas(
         &mut self,
         active: &[ActiveArea<'_>],
-        messages: &mut Messages<PhysicsAreaEvent3d>,
+        messages: &mut Messages<PhysicsAreaEvent>,
     ) {
         self.sample_areas(active, messages);
     }
@@ -161,7 +166,7 @@ impl PhysicsWorld3d {
     fn sample_areas<'a>(
         &mut self,
         areas: &'a [ActiveArea<'a>],
-        messages: &mut Messages<PhysicsAreaEvent3d>,
+        messages: &mut Messages<PhysicsAreaEvent>,
     ) -> BodyAreas<'a> {
         let mut present = BTreeSet::new();
         let mut overlapping = BTreeMap::<_, (_, _, Vec<_>)>::new();
@@ -205,9 +210,17 @@ impl PhysicsWorld3d {
         }
         self.areas.overlaps.update(present, |area, body, entered| {
             messages.write(if entered {
-                PhysicsAreaEvent3d::Entered { area, body }
+                PhysicsAreaEvent::Entered {
+                    dimension: PhysicsDimension::ThreeD,
+                    area,
+                    body,
+                }
             } else {
-                PhysicsAreaEvent3d::Exited { area, body }
+                PhysicsAreaEvent::Exited {
+                    dimension: PhysicsDimension::ThreeD,
+                    area,
+                    body,
+                }
             });
         });
         overlapping

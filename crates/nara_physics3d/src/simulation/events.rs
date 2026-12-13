@@ -1,14 +1,9 @@
 use std::sync::mpsc;
 
-use bevy_ecs::{
-    message::MessageCursor,
-    prelude::{Entity, Message, Messages, Res, ResMut},
-    system::SystemParam,
-};
-use nara_app::FixedTime;
+use bevy_ecs::prelude::Entity;
 use nara_core::Vec3;
 use rapier3d::{
-    geometry::ContactPair,
+    geometry::ContactPair as RapierContactPair,
     math::Pose,
     parry::query::contact,
     prelude::{
@@ -19,49 +14,10 @@ use rapier3d::{
 };
 
 use super::PhysicsWorld3d;
-use crate::{CollisionEvent, PhysicsAreaEvent3d, SensorEvent, scene_vector};
-
-/// Representative geometry for a touching pair from the last fixed step. The point is in world
-/// space, the normal points from `a` to `b`, and penetration is a nonnegative depth. A zero normal
-/// denotes an overlap for which the narrow phase could not provide contact geometry.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ContactPair3d {
-    /// First collider in entity order.
-    pub a: Entity,
-    pub b: Entity,
-    pub point: Vec3,
-    pub normal: Vec3,
-    pub penetration: f32,
-    pub is_sensor: bool,
-}
-
-/// A contact or sensor overlap started or ended. Stop messages carry the geometry recorded on
-/// entry, so they remain usable even if a collider was removed.
-#[derive(Message, Clone, Copy, Debug, PartialEq)]
-pub struct ContactEvent3d {
-    pub a: Entity,
-    pub b: Entity,
-    /// World-space point in the current floating-origin basis at the time of reading.
-    pub point: Vec3,
-    pub normal: Vec3,
-    pub penetration: f32,
-    pub is_sensor: bool,
-    pub started: bool,
-}
-
-/// Contact forces reported by Rapier on a fixed step. Vectors point from `a` toward `b`.
-#[derive(Message, Clone, Copy, Debug, PartialEq)]
-pub struct ContactForceEvent3d {
-    /// First collider in entity order.
-    pub a: Entity,
-    pub b: Entity,
-    /// Vector sum of the forces at the pair's contact points.
-    pub total_force: Vec3,
-    /// Sum of the scalar force magnitudes at all contact points.
-    pub total_force_magnitude: f32,
-    pub max_force_direction: Vec3,
-    pub max_force_magnitude: f32,
-}
+use crate::scene_vector;
+use nara_physics::{
+    ContactEvent, ContactForceEvent, ContactPair, PhysicsDimension, PhysicsMessages,
+};
 
 #[derive(Clone, Copy, Default)]
 struct ContactGeometry {
@@ -75,13 +31,13 @@ impl ContactGeometry {
         colliders: &ColliderSet,
         first: ColliderHandle,
         second: ColliderHandle,
-        pair: Option<&ContactPair>,
+        pair: Option<&RapierContactPair>,
     ) -> Self {
         let (Some(a), Some(b)) = (colliders.get(first), colliders.get(second)) else {
             return Self::default();
         };
         let (pose1, pose2) = (a.position(), b.position());
-        if let Some((manifold, point)) = pair.and_then(ContactPair::find_deepest_contact) {
+        if let Some((manifold, point)) = pair.and_then(RapierContactPair::find_deepest_contact) {
             let part1 = *pose1 * manifold.subshape_pos1().copied().unwrap_or(Pose::IDENTITY);
             let part2 = *pose2 * manifold.subshape_pos2().copied().unwrap_or(Pose::IDENTITY);
             return Self {
@@ -108,7 +64,7 @@ impl ContactGeometry {
 
 impl PhysicsWorld3d {
     /// Returns active solid contacts and sensor overlaps in entity order.
-    pub fn contacts_with(&self, entity: Entity) -> Vec<ContactPair3d> {
+    pub fn contacts_with(&self, entity: Entity) -> Vec<ContactPair<Vec3>> {
         let Some(collider) = self
             .bodies
             .get(&entity)
@@ -146,9 +102,9 @@ impl PhysicsWorld3d {
         second: ColliderHandle,
         is_sensor: bool,
         geometry: ContactGeometry,
-    ) -> Option<ContactPair3d> {
+    ) -> Option<ContactPair<Vec3>> {
         let (a, b) = (self.collider_entity(first)?, self.collider_entity(second)?);
-        Some(ContactPair3d {
+        Some(ContactPair {
             a: a.min(b),
             b: a.max(b),
             point: geometry.point,
@@ -176,7 +132,7 @@ impl EventHandler for Collector {
         _: &RigidBodySet,
         colliders: &ColliderSet,
         event: RapierCollisionEvent,
-        pair: Option<&ContactPair>,
+        pair: Option<&RapierContactPair>,
     ) {
         // Capture start geometry here, while the manifold is still valid even on CCD substeps.
         let geometry = if event.started() {
@@ -192,7 +148,7 @@ impl EventHandler for Collector {
         dt: f32,
         _: &RigidBodySet,
         _: &ColliderSet,
-        contact_pair: &ContactPair,
+        contact_pair: &RapierContactPair,
         total_force_magnitude: f32,
     ) {
         let force =
@@ -207,8 +163,8 @@ pub(crate) struct RapierEvents {
     collector: Collector,
     collision_recv: mpsc::Receiver<Collision>,
     contact_force_recv: mpsc::Receiver<RapierContactForceEvent>,
-    contacts: Vec<ContactEvent3d>,
-    forces: Vec<ContactForceEvent3d>,
+    contacts: Vec<ContactEvent>,
+    forces: Vec<ContactForceEvent>,
 }
 
 impl Default for RapierEvents {
@@ -228,33 +184,12 @@ impl Default for RapierEvents {
     }
 }
 
-#[derive(SystemParam)]
-pub(crate) struct ContactMessages<'w> {
-    collisions: ResMut<'w, Messages<CollisionEvent>>,
-    sensors: ResMut<'w, Messages<SensorEvent>>,
-    contacts: ResMut<'w, Messages<ContactEvent3d>>,
-    forces: ResMut<'w, Messages<ContactForceEvent3d>>,
-    pub(super) areas: ResMut<'w, Messages<PhysicsAreaEvent3d>>,
-}
-
-impl ContactMessages<'_> {
-    pub(super) fn rebase_points(&mut self, delta: Vec3) {
-        for contact in MessageCursor::default().read_mut(&mut self.contacts) {
-            contact.point += delta;
-        }
-    }
-}
-
 impl RapierEvents {
     pub(super) fn handler(&self) -> &impl EventHandler {
         &self.collector
     }
 
-    pub(super) fn publish(
-        &mut self,
-        physics: &mut PhysicsWorld3d,
-        messages: &mut ContactMessages<'_>,
-    ) {
+    fn collect_contacts(&mut self, physics: &mut PhysicsWorld3d) {
         for (event, geometry) in self.collision_recv.try_iter() {
             let is_sensor = event.sensor();
             let Some(mut pair) =
@@ -270,7 +205,8 @@ impl RapierEvents {
             } else {
                 pair = physics.active_contacts.remove(&key).unwrap_or(pair);
             }
-            self.contacts.push(ContactEvent3d {
+            self.contacts.push(ContactEvent {
+                dimension: PhysicsDimension::ThreeD,
                 a,
                 b,
                 point: pair.point,
@@ -280,31 +216,31 @@ impl RapierEvents {
                 started,
             });
         }
+    }
+
+    pub(super) fn queue_rebase_contacts(&mut self, physics: &mut PhysicsWorld3d) {
+        self.collect_contacts(physics);
+        physics.pending_rebase_contacts.append(&mut self.contacts);
+    }
+
+    pub(super) fn publish(
+        &mut self,
+        physics: &mut PhysicsWorld3d,
+        messages: &mut PhysicsMessages<'_>,
+    ) {
+        self.contacts.append(&mut physics.pending_rebase_contacts);
+        self.collect_contacts(physics);
         // CCD may emit several transitions for a pair in one tick. Keep their temporal order.
         self.contacts.sort_by_key(|event| (event.a, event.b));
-        for &event in &self.contacts {
-            let (a, b) = (event.a, event.b);
-            messages.collisions.write(if event.started {
-                CollisionEvent::Started(a, b)
-            } else {
-                CollisionEvent::Stopped(a, b)
-            });
-            if event.is_sensor {
-                messages.sensors.write(if event.started {
-                    SensorEvent::Entered(a, b)
-                } else {
-                    SensorEvent::Exited(a, b)
-                });
-            }
-        }
-        messages.contacts.write_batch(self.contacts.drain(..));
+        messages.write_contacts(self.contacts.drain(..));
 
         self.forces
             .extend(self.contact_force_recv.try_iter().filter_map(|force| {
                 let a = physics.collider_entity(force.collider1)?;
                 let b = physics.collider_entity(force.collider2)?;
                 let sign = if a <= b { 1.0 } else { -1.0 };
-                Some(ContactForceEvent3d {
+                Some(ContactForceEvent {
+                    dimension: PhysicsDimension::ThreeD,
                     a: a.min(b),
                     b: a.max(b),
                     total_force: scene_vector(force.total_force) * sign,
@@ -318,24 +254,14 @@ impl RapierEvents {
     }
 }
 
-pub(crate) fn advance_contact_events(
-    time: Res<FixedTime>,
-    mut contacts: ResMut<Messages<ContactEvent3d>>,
-    mut forces: ResMut<Messages<ContactForceEvent3d>>,
-    mut areas: ResMut<Messages<PhysicsAreaEvent3d>>,
-) {
-    if time.steps_this_frame() == 1 {
-        contacts.update();
-        forces.update();
-        areas.update();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use bevy_ecs::{prelude::World, system::SystemState};
     use nara_app::App;
     use rapier3d::geometry::CollisionEventFlags;
+
+    use bevy_ecs::prelude::{Message, Messages, ResMut};
+    use nara_physics::{CollisionEvent, SensorEvent};
 
     use super::*;
     use crate::Physics3dPlugin;
@@ -358,7 +284,7 @@ mod tests {
 
         let mut events = RapierEvents::default();
         {
-            let mut state = SystemState::<(ResMut<PhysicsWorld3d>, ContactMessages)>::new(world);
+            let mut state = SystemState::<(ResMut<PhysicsWorld3d>, PhysicsMessages)>::new(world);
             let (mut physics, mut messages) = state.get_mut(world).unwrap();
             // Queue pairs in reverse order and send their collider handles in the opposite orientation.
             for (index, &(a, b)) in pairs.iter().enumerate().rev() {
@@ -413,9 +339,21 @@ mod tests {
             drain::<CollisionEvent>(world),
             pairs
                 .map(|(a, b)| [
-                    CollisionEvent::Started(a, b),
-                    CollisionEvent::Stopped(a, b),
-                    CollisionEvent::Started(a, b)
+                    CollisionEvent::Started {
+                        dimension: PhysicsDimension::ThreeD,
+                        a,
+                        b
+                    },
+                    CollisionEvent::Stopped {
+                        dimension: PhysicsDimension::ThreeD,
+                        a,
+                        b
+                    },
+                    CollisionEvent::Started {
+                        dimension: PhysicsDimension::ThreeD,
+                        a,
+                        b
+                    }
                 ])
                 .concat()
         );
@@ -423,18 +361,31 @@ mod tests {
             drain::<SensorEvent>(world),
             [pairs[0], pairs[2]]
                 .map(|(a, b)| [
-                    SensorEvent::Entered(a, b),
-                    SensorEvent::Exited(a, b),
-                    SensorEvent::Entered(a, b)
+                    SensorEvent::Entered {
+                        dimension: PhysicsDimension::ThreeD,
+                        a,
+                        b
+                    },
+                    SensorEvent::Exited {
+                        dimension: PhysicsDimension::ThreeD,
+                        a,
+                        b
+                    },
+                    SensorEvent::Entered {
+                        dimension: PhysicsDimension::ThreeD,
+                        a,
+                        b
+                    }
                 ])
                 .concat()
         );
-        let contacts = drain::<ContactEvent3d>(world);
+        let contacts = drain::<ContactEvent>(world);
         assert_eq!(contacts.len(), pairs.len() * 3);
         for (index, ((a, b), transitions)) in
             pairs.into_iter().zip(contacts.chunks_exact(3)).enumerate()
         {
-            let start = ContactEvent3d {
+            let start = ContactEvent {
+                dimension: PhysicsDimension::ThreeD,
                 a,
                 b,
                 point: Vec3::Y,
@@ -447,7 +398,7 @@ mod tests {
                 transitions,
                 [
                     start,
-                    ContactEvent3d {
+                    ContactEvent {
                         started: false,
                         ..start
                     },
@@ -456,7 +407,7 @@ mod tests {
             );
         }
         assert_eq!(
-            drain::<ContactForceEvent3d>(world)
+            drain::<ContactForceEvent>(world)
                 .into_iter()
                 .map(|event| {
                     assert_eq!(event.total_force, Vec3::NEG_X);

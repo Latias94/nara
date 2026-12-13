@@ -437,12 +437,12 @@ impl PreparedScene<'_> {
         let spawned: Vec<_> = (0..self.entities.len())
             .map(|_| world.spawn_empty().id())
             .collect();
-        world.insert_batch(
-            self.entities
-                .iter()
-                .enumerate()
-                .map(|(slot, row)| (spawned[slot], bundle(row.id))),
-        );
+        world.insert_batch(self.entities.iter().enumerate().map(|(slot, row)| {
+            (
+                spawned[slot],
+                (crate::EntityIdentity(row.id), bundle(row.id)),
+            )
+        }));
         world.insert_batch(self.entities.iter().enumerate().filter_map(|(index, row)| {
             row.parent
                 .map(|slot| spawned[slot])

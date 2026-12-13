@@ -1,44 +1,26 @@
 //! Fixed-step and stateless query contracts shared by the 2D and 3D physics crates.
 
 mod area;
+mod body;
+mod collision_filter;
+mod events;
 mod provenance;
 mod static_query;
 
-pub use area::{
-    AreaOverlaps, AreaProperty, PhysicsAreaEvent2d, PhysicsAreaEvent3d, PhysicsAreaOverrideMode,
-    submerged_fraction,
+pub use area::{AreaOverlaps, AreaProperty, PhysicsAreaOverrideMode, submerged_fraction};
+pub use body::{RigidBodyMode, parented_collider_rotation_2d};
+pub use collision_filter::{CollisionGroups2d, CollisionGroups3d, CollisionLayerMask};
+pub use events::{
+    CollisionEvent, ContactEvent, ContactForceEvent, ContactPair, PhysicsAreaEvent,
+    PhysicsDimension, PhysicsMessages, SensorEvent,
 };
-pub use nara_core::CollisionLayerMask;
 pub use provenance::PhysicsProvenance;
 pub use static_query::{
     StaticColliderId, StaticQueryFilter, StaticRayHit, StaticShapeContact, StaticShapeContacts,
 };
 
-use nara_app::{App, CoreStage, FixedTime, FixedUpdateSet, PluginError};
-use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, Res, ResMut, Resource, SystemSet,
-    bevy_ecs::{
-        self,
-        message::{Message, Messages},
-    },
-};
-
-/// A collider pair began or ended contact or sensor overlap. Pairs use entity order.
-/// A stopped pair can refer to a collider that has been despawned. The buffer retains the
-/// current and previous frames with fixed steps, including frames that run several ticks.
-#[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CollisionEvent {
-    Started(Entity, Entity),
-    Stopped(Entity, Entity),
-}
-
-/// A sensor overlap pair began or ended. Pairs use entity order.
-/// Emitted whenever at least one collider in the pair is a sensor.
-#[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SensorEvent {
-    Entered(Entity, Entity),
-    Exited(Entity, Entity),
-}
+use nara_app::{App, CoreStage, FixedUpdateSet, PluginError};
+use nara_ecs::{Component, IntoScheduleConfigs, Resource, SystemSet};
 
 /// Per-entity visual transform interpolation mode between fixed physics steps.
 ///
@@ -109,13 +91,17 @@ pub enum PhysicsStep {
 #[derive(Resource, Default)]
 struct SharedPhysicsInstalled;
 
-/// Installs the shared collision & sensor event lifecycles once when either dimension is enabled.
-pub fn install_collision_events(app: &mut App) -> Result<(), PluginError> {
+/// Installs shared physics messages and dimension order once. Read messages in fixed systems
+/// after the physics step so each tick is observed during catch-up.
+pub fn install_physics_events(app: &mut App) -> Result<(), PluginError> {
     if app.world().contains_resource::<SharedPhysicsInstalled>() {
         return Ok(());
     }
-    app.init_resource::<Messages<CollisionEvent>>()?
-        .init_resource::<Messages<SensorEvent>>()?
+    app.add_fixed_message::<CollisionEvent>()?
+        .add_fixed_message::<SensorEvent>()?
+        .add_fixed_message::<ContactEvent>()?
+        .add_fixed_message::<ContactForceEvent>()?
+        .add_fixed_message::<PhysicsAreaEvent>()?
         .init_resource::<PhysicsInterpolationSettings>()?
         .configure_sets(
             CoreStage::FixedUpdate,
@@ -123,24 +109,6 @@ pub fn install_collision_events(app: &mut App) -> Result<(), PluginError> {
                 .chain()
                 .in_set(FixedUpdateSet::Simulate),
         )?
-        .add_systems(
-            CoreStage::FixedUpdate,
-            advance_events
-                .in_set(FixedUpdateSet::Simulate)
-                .before(PhysicsStep::TwoD)
-                .before(PhysicsStep::ThreeD),
-        )?
         .init_resource::<SharedPhysicsInstalled>()?;
     Ok(())
-}
-
-fn advance_events(
-    time: Res<FixedTime>,
-    mut collisions: ResMut<Messages<CollisionEvent>>,
-    mut sensors: ResMut<Messages<SensorEvent>>,
-) {
-    if time.steps_this_frame() == 1 {
-        collisions.update();
-        sensors.update();
-    }
 }

@@ -1,3 +1,5 @@
+use nara_physics::PhysicsDimension;
+
 use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use nara_app::App;
@@ -10,11 +12,11 @@ use nara_physics2d::{
     PlatformerConfig, RigidBody2d, Teleport2d, TopDownCharacter, Velocity2d,
 };
 use nara_reflect::Schema;
-use nara_scene::spatial::Transform2d;
+use nara_scene::{EntityIdentity, spatial::Transform2d};
 
 use nara_physics2d::{
     Buoyancy2d, CollisionGroups2d, CollisionLayerMask, Damping2d, ExternalForce2d, GravityScale2d,
-    MassProperties2d, PhysicsArea2d, PhysicsAreaEvent2d, PhysicsAreaOverrideMode as Mode,
+    MassProperties2d, PhysicsArea2d, PhysicsAreaEvent, PhysicsAreaOverrideMode as Mode,
     PointGravity2d, Sensor2d,
 };
 
@@ -187,7 +189,7 @@ fn kinematic_lift_carries_a_rider_while_a_ball_jumps_through_it() {
     app.world_mut()
         .unwrap()
         .entity_mut(lift)
-        .insert(RigidBody2d::Kinematic);
+        .insert(RigidBody2d::KinematicPosition);
     let rider = ball(&mut app, Vec2::new(-1.0, REST_HEIGHT), Vec2::ZERO);
     let jumper = ball(&mut app, Vec2::new(1.0, -1.2), Vec2::Y * 6.5);
     let mut peak_height = -1.0_f32;
@@ -577,7 +579,7 @@ fn rotating_platform_keeps_its_rider_supported_as_the_angle_changes() {
     app.world_mut()
         .unwrap()
         .entity_mut(floor)
-        .insert(RigidBody2d::Kinematic);
+        .insert(RigidBody2d::KinematicPosition);
     let rider = ball(&mut app, Vec2::Y * REST_HEIGHT, Vec2::ZERO);
     step(&mut app, 15);
     let control = ball(&mut app, Vec2::new(5.0, REST_HEIGHT), Vec2::NEG_Y * 0.02);
@@ -665,7 +667,7 @@ fn distant_one_way_geometry_preserves_top_down_solid_obstacle_resolution() {
                 Collider2d::Box {
                     half_extents: Vec2::splat(0.5),
                 },
-                RigidBody2d::Kinematic,
+                RigidBody2d::KinematicPosition,
             ))
             .id();
         if distant {
@@ -711,7 +713,10 @@ fn manual_sweeps_complete_drop_through_for_both_controllers() {
         let body = app
             .world_mut()
             .unwrap()
-            .spawn((RigidBody2d::Kinematic, Transform2d::from_xy(0.0, 0.65)))
+            .spawn((
+                RigidBody2d::KinematicPosition,
+                Transform2d::from_xy(0.0, 0.65),
+            ))
             .id();
         ignore_platform(&mut app, body, floor);
         step(&mut app, 1);
@@ -807,12 +812,9 @@ fn area(app: &mut App, settings: PhysicsArea2d, center: Vec2, half_extents: Vec2
         .id()
 }
 
-fn area_events(
-    app: &App,
-    reader: &mut MessageCursor<PhysicsAreaEvent2d>,
-) -> Vec<PhysicsAreaEvent2d> {
+fn area_events(app: &App, reader: &mut MessageCursor<PhysicsAreaEvent>) -> Vec<PhysicsAreaEvent> {
     reader
-        .read(app.world().resource::<Messages<PhysicsAreaEvent2d>>())
+        .read(app.world().resource::<Messages<PhysicsAreaEvent>>())
         .copied()
         .collect()
 }
@@ -927,6 +929,102 @@ fn equal_priority_prefers_entity_order_when_an_earlier_index_is_reused() {
 }
 
 #[test]
+fn area_priority_and_equal_distance_queries_follow_live_uuids() {
+    let [low_id, high_id, replacement] = [
+        "0193a100-1111-7000-8000-000000000001",
+        "0193a100-1111-7000-8000-000000000002",
+        "0193a100-1111-7000-8000-000000000003",
+    ]
+    .map(|id| EntityIdentity(id.parse().unwrap()));
+    for (reverse, extra) in [(false, false), (true, false), (true, true)] {
+        let mut app = app(Vec2::ZERO);
+        let center = Vec2::X * 5.0;
+        let mut spawn = [(low_id, 2.0), (high_id, 5.0)];
+        if reverse {
+            spawn.reverse();
+        }
+        let mut fields = spawn.map(|(id, gravity)| {
+            let field = area(
+                &mut app,
+                PhysicsArea2d {
+                    gravity_mode: Mode::ReplaceAndStop,
+                    gravity: Some(Vec2::Y * gravity),
+                    ..Default::default()
+                },
+                center,
+                Vec2::ONE,
+            );
+            app.world_mut().unwrap().entity_mut(field).insert(id);
+            if extra {
+                area(
+                    &mut app,
+                    PhysicsArea2d::default(),
+                    Vec2::Y * 100.0,
+                    Vec2::ONE,
+                );
+            }
+            (id.0, field)
+        });
+        fields.sort_unstable_by_key(|&(id, _)| id);
+        let [(_, low), (_, high)] = fields;
+        let body = ball(&mut app, center, Vec2::ZERO);
+        let filter = PhysicsQueryFilter2d {
+            include_sensors: true,
+            exclude: Some(body),
+            ..Default::default()
+        };
+        let check = |app: &mut App, winner, other, gravity| {
+            *app.world_mut()
+                .unwrap()
+                .get_mut::<Velocity2d>(body)
+                .unwrap() = Velocity2d::default();
+            step(app, 1);
+            near(
+                velocity(app, body).linear.y,
+                gravity * STEP.as_secs_f32(),
+                0.0002,
+            );
+            let physics = app.world().resource::<PhysicsWorld2d>();
+            let hits = physics
+                .cast_ray_all(Vec2::ZERO, Vec2::X, 4.0, filter)
+                .unwrap();
+            assert_eq!(
+                hits.iter().map(|hit| hit.entity).collect::<Vec<_>>(),
+                [winner, other]
+            );
+            assert_eq!(
+                physics.cast_ray(Vec2::ZERO, Vec2::X, 4.0, filter).unwrap(),
+                Some(hits[0])
+            );
+            assert_eq!(
+                physics
+                    .project_point(Vec2::ZERO, true, filter)
+                    .unwrap()
+                    .unwrap()
+                    .entity,
+                winner
+            );
+            assert_eq!(
+                physics
+                    .cast_shape(BALL, PhysicsPose2d::IDENTITY, Vec2::X * 10.0, filter)
+                    .unwrap()
+                    .unwrap()
+                    .entity,
+                winner
+            );
+        };
+        check(&mut app, low, high, 2.0);
+        app.world_mut().unwrap().entity_mut(low).insert(replacement);
+        check(&mut app, high, low, 5.0);
+        app.world_mut()
+            .unwrap()
+            .entity_mut(high)
+            .remove::<EntityIdentity>();
+        check(&mut app, low, high, 2.0);
+    }
+}
+
+#[test]
 fn rotated_finite_maximum_point_gravity_offset_keeps_its_direction() {
     let mut app = app(Vec2::ZERO);
     let field = area(
@@ -1021,7 +1119,11 @@ fn authored_damping_gravity_and_external_force_are_restored_bit_exactly_on_the_e
         step(&mut app, 1);
         assert_eq!(
             area_events(&app, &mut reader),
-            [PhysicsAreaEvent2d::Entered { area: field, body }]
+            [PhysicsAreaEvent::Entered {
+                dimension: PhysicsDimension::TwoD,
+                area: field,
+                body
+            }]
         );
         assert!(velocity(&app, body).linear.y > 0.0);
         assert!(velocity(&app, body).linear.x < 0.8);
@@ -1069,7 +1171,11 @@ fn authored_damping_gravity_and_external_force_are_restored_bit_exactly_on_the_e
         step(&mut app, 1);
         assert_eq!(
             area_events(&app, &mut reader),
-            [PhysicsAreaEvent2d::Exited { area: field, body }]
+            [PhysicsAreaEvent::Exited {
+                dimension: PhysicsDimension::TwoD,
+                area: field,
+                body
+            }]
         );
         assert_eq!(
             velocity_bits(velocity(&app, body)),
@@ -1114,8 +1220,16 @@ fn natural_motion_publishes_exit_on_the_crossing_tick() {
     assert_eq!(
         area_events(&app, &mut reader),
         [
-            PhysicsAreaEvent2d::Entered { area: field, body },
-            PhysicsAreaEvent2d::Exited { area: field, body },
+            PhysicsAreaEvent::Entered {
+                dimension: PhysicsDimension::TwoD,
+                area: field,
+                body
+            },
+            PhysicsAreaEvent::Exited {
+                dimension: PhysicsDimension::TwoD,
+                area: field,
+                body
+            },
         ]
     );
     let crossing_velocity = velocity_bits(velocity(&app, body));
@@ -1162,7 +1276,8 @@ fn wind_and_messages_follow_exact_sensor_overlap_and_membership() {
     let mut reader = MessageCursor::default();
     assert_eq!(
         area_events(&app, &mut reader),
-        [PhysicsAreaEvent2d::Entered {
+        [PhysicsAreaEvent::Entered {
+            dimension: PhysicsDimension::TwoD,
             area: field,
             body: included
         }]
@@ -1174,7 +1289,8 @@ fn wind_and_messages_follow_exact_sensor_overlap_and_membership() {
     step(&mut app, 1);
     assert_eq!(
         area_events(&app, &mut reader),
-        [PhysicsAreaEvent2d::Exited {
+        [PhysicsAreaEvent::Exited {
+            dimension: PhysicsDimension::TwoD,
             area: field,
             body: included
         }]
@@ -1265,7 +1381,7 @@ fn invalid_areas_report_diagnostics_and_repair_without_poisoning_the_world() {
 
 #[test]
 fn overlapping_area_runs_repeat_bit_for_bit() {
-    fn run() -> Vec<([u32; 2], [u32; 3], Vec<PhysicsAreaEvent2d>)> {
+    fn run() -> Vec<([u32; 2], [u32; 3], Vec<PhysicsAreaEvent>)> {
         let mut app = app(Vec2::NEG_Y * 10.0);
         let mut reader = MessageCursor::default();
         for (priority, mode, acceleration) in [
@@ -1314,12 +1430,12 @@ fn overlapping_area_runs_repeat_bit_for_bit() {
     assert!(trajectory.iter().any(|(_, _, events)| {
         events
             .iter()
-            .any(|event| matches!(event, PhysicsAreaEvent2d::Entered { .. }))
+            .any(|event| matches!(event, PhysicsAreaEvent::Entered { .. }))
     }));
     assert!(trajectory.iter().any(|(_, _, events)| {
         events
             .iter()
-            .any(|event| matches!(event, PhysicsAreaEvent2d::Exited { .. }))
+            .any(|event| matches!(event, PhysicsAreaEvent::Exited { .. }))
     }));
     assert_eq!(trajectory, run());
 }

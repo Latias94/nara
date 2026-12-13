@@ -16,7 +16,8 @@ use nara_scene::{
 use super::*;
 use crate::{
     Nav3dPlugin, NavAgent3d, NavAreaId, NavQueryError, OffMeshLink3d,
-    query::{Carve, DEFAULT_AREA_COSTS, LinkDeclaration},
+    filter::DEFAULT_AREA_COSTS,
+    query::{Carve, LinkDeclaration},
 };
 
 const TAKEOFF: Vec3 = Vec3::new(1.5, 0.0, 0.5);
@@ -68,7 +69,7 @@ fn source(product: AssetProductRef, bytes: &[u8]) -> RuntimeAssetSource {
     RuntimeAssetSource::from_memory_products(
         RuntimeAssetMode::Cooked,
         files,
-        [(product, NpakEntryKind::NavMesh)],
+        [(product, NpakEntryKind::NavMesh3d)],
     )
 }
 

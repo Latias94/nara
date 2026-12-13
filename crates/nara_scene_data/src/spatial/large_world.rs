@@ -4,7 +4,8 @@ use nara_ecs::{Component, Resource};
 use super::Transform3d;
 
 /// Tracks this entity's propagated translation when choosing the local world origin.
-/// If several anchors exist, the one with the lowest entity ID takes precedence.
+/// If several anchors exist, the lowest entity UUID takes precedence. Anchors without a UUID
+/// follow in entity order.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[require(Transform3d)]
 #[cfg_attr(

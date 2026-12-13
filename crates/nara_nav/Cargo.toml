@@ -4,11 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Cooked three-dimensional navigation meshes and steering for Nara."
+description = "Cooked 2D and 3D navigation meshes and steering for Nara."
 
 [dependencies]
 glam.workspace = true
-nara_app = { workspace = true, features = ["tasks"] }
+nara_app.workspace = true
 nara_asset = { workspace = true, features = ["runtime"] }
 nara_core.workspace = true
 nara_ecs.workspace = true
@@ -23,11 +23,15 @@ spade = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [features]
-nav-bake = [
+default = ["2d", "3d"]
+2d = []
+3d = ["nara_app/tasks"]
+bake-2d = ["2d", "dep:ron", "dep:serde", "dep:spade", "nara_asset/authoring"]
+bake-3d = [
+    "3d",
     "dep:rerecast",
     "dep:ron",
     "dep:serde",
-    "dep:spade",
     "dep:nara_physics3d",
     "dep:nara_reflect",
     "nara_scene/authoring",

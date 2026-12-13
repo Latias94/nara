@@ -2780,7 +2780,6 @@ dependencies = [
  "ron",
  "rstar 0.14.0",
  "serde",
- "spade",
  "thiserror 2.0.21",
 ]
 
@@ -2869,6 +2868,7 @@ dependencies = [
  "nara_dev_protocol",
  "nara_editor_ipc",
  "nara_manifest",
+ "nara_physics",
  "nara_physics2d",
  "nara_physics3d",
  "nara_reflect",
@@ -3054,6 +3054,7 @@ dependencies = [
  "nara_asset",
  "nara_core",
  "nara_ecs",
+ "nara_physics",
  "nara_reflect",
  "ron",
  "serde",

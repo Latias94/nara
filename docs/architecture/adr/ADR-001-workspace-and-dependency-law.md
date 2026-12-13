@@ -66,8 +66,8 @@ Rapier, Recast, and `nara_audio`. The isolated `nara_cook/2d` graph excludes Rap
 `physics-2d` extends `runtime-core` and works independently of `runtime-2d` and `render-2d`.
 `3d`, `full-2d`, and `full-3d` include cooked asset and scene loading by default; `headless` and
 `2d` stay leaner and opt into `asset-cooked` or `scene-cooked` when needed. `nav-2d` and `nav-3d`
-let `2d` and `3d` games opt into cooked `nara_nav`. Cook and explicit `nav-bake` users can also link
-the Recast 3D and Spade CDT 2D bakers. `nara_save` is independent of cooked scene loading. The full
+let `2d` and `3d` games opt into cooked `nara_nav`. `bake-2d` adds Spade CDT baking and `bake-3d`
+adds Recast baking for Cook and explicit baker users. `nara_save` is independent of cooked scene loading. The full
 profiles enable `save` on every target and provide `IndexedDbSaveBackend` on
 `wasm32-unknown-unknown`, where the facade's `web-save` selects `nara_save/web-save` and links
 `web-sys`. Native full profiles stay free of `web-sys`. Browser profiles avoid `zstd-sys`.

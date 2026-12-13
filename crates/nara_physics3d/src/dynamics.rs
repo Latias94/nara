@@ -11,10 +11,10 @@ use rapier3d::{
 
 use crate::{PhysicsError, native_vector, nonnegative_finite, positive_finite, scene_vector};
 
-/// Optional velocity input and readback for a dynamic body.
+/// World-space velocity input for dynamic and velocity-driven kinematic bodies.
 ///
-/// Omit it to keep the body's velocity in the solver. Inserting or editing it before the fixed
-/// step sets the body's velocity. Physics writes the resulting velocity back after the step.
+/// Dynamic bodies write the resulting velocity back when this component is present. Kinematic
+/// bodies use the authored velocity each tick and stop when the component is removed.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Schema)]
 #[component(summary_tick)]
 #[schema(

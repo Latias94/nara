@@ -541,7 +541,7 @@ fn platformer_carries_solid_and_one_way_support_velocity_once() {
         let mut app = physics_app();
         let (shape, transform, surface) = one_way_floor(3.0);
         let world = app.world_mut().unwrap();
-        let mut platform = world.spawn((RigidBody2d::Kinematic, shape, transform));
+        let mut platform = world.spawn((RigidBody2d::KinematicPosition, shape, transform));
         if one_way {
             platform.insert(surface);
         }
@@ -607,7 +607,7 @@ fn platformer_stops_carry_when_it_reaches_another_support() {
     let (shape, transform, surface) = one_way_floor(0.5);
     let platform = world
         .spawn((
-            RigidBody2d::Kinematic,
+            RigidBody2d::KinematicPosition,
             shape,
             Transform2d::from_xy(-0.5, transform.translation.y),
             surface,
@@ -656,7 +656,7 @@ fn platformer_follows_a_lift_in_both_directions() {
         let platform = app
             .world_mut()
             .unwrap()
-            .spawn((RigidBody2d::Kinematic, shape, transform, surface))
+            .spawn((RigidBody2d::KinematicPosition, shape, transform, surface))
             .id();
         app.step_fixed(STEP).unwrap();
         let character = PlatformerCharacter::new(CIRCLE, PlatformerConfig::default()).unwrap();
@@ -687,7 +687,7 @@ fn platformer_lands_during_takeoff_carry_from_a_descending_lift() {
     let (shape, transform, surface) = one_way_floor(2.0);
     let platform = world
         .spawn((
-            RigidBody2d::Kinematic,
+            RigidBody2d::KinematicPosition,
             shape,
             Transform2d::from_xy(0.0, transform.translation.y + 0.4),
             surface,
@@ -723,7 +723,7 @@ fn platformer_takeoff_carry_lands_on_a_solid_floor() {
     };
     let lift = world
         .spawn((
-            RigidBody2d::Kinematic,
+            RigidBody2d::KinematicPosition,
             shape,
             Transform2d::from_xy(0.0, 0.325),
         ))
@@ -754,7 +754,7 @@ fn platformer_carry_can_be_blocked_by_a_wall() {
     let world = app.world_mut().unwrap();
     let (shape, transform, surface) = one_way_floor(2.0);
     let platform = world
-        .spawn((RigidBody2d::Kinematic, shape, transform, surface))
+        .spawn((RigidBody2d::KinematicPosition, shape, transform, surface))
         .id();
     world.spawn((
         Collider2d::Box {
@@ -789,7 +789,7 @@ fn platformer_inherits_angular_velocity_at_the_support_point() {
         .world_mut()
         .unwrap()
         .spawn((
-            RigidBody2d::Kinematic,
+            RigidBody2d::KinematicPosition,
             Collider2d::Box {
                 half_extents: Vec2::new(2.0, 0.125),
             },

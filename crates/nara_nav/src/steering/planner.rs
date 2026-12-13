@@ -1,3 +1,5 @@
+use crate::nonnegative;
+
 use std::sync::Arc;
 
 use glam::DVec3;
@@ -299,14 +301,6 @@ impl NavAgent3d {
 
 fn waypoint_reached(waypoint: Vec3, position: DVec3) -> bool {
     waypoint.as_dvec3().distance_squared(position) <= WAYPOINT_TOLERANCE.powi(2)
-}
-
-pub(crate) fn nonnegative(value: f32) -> f64 {
-    if value.is_finite() && value > 0.0 {
-        f64::from(value)
-    } else {
-        0.0
-    }
 }
 
 #[cfg(test)]

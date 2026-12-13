@@ -11,11 +11,14 @@ use spade::{
 use crate::{
     NavAreaId, NavAreaMask, NavMesh2dAsset, NavMeshError, OffMeshLink2d,
     asset::{MAX_COORDINATE, MAX_ROWS},
-    query::{AREA_COUNT, DEFAULT_AREA_COSTS},
+    filter::{AREA_COUNT, DEFAULT_AREA_COSTS},
     query2d::surface::orient,
 };
 
 mod grid;
+mod source;
+
+pub use source::register_nav_2d_importer;
 
 /// Polygon geometry in world XY. Rings may use either winding and may repeat their first
 /// vertex once to close the ring.

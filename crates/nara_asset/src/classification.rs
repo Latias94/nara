@@ -119,7 +119,8 @@ suffix_table! {
         TIMELINE_IMPORTER = "nara.timeline", TIMELINE_EXTENSIONS = &["timeline.ron"], Imported(Timeline), RequireCooked;
         LOCALIZATION_IMPORTER = "nara.localization", LOCALIZATION_EXTENSIONS = &["loc.ron"], Imported(LocalizationCatalog), RequireCooked;
         DATA_TABLE_IMPORTER = "nara.data-table", DATA_TABLE_EXTENSIONS = &["table.ron"], Imported(DataTable), RequireCooked;
-        NAV_MESH_IMPORTER = "nara.nav-mesh", NAV_MESH_EXTENSIONS = &["nav.ron"], Imported(NavMesh), RequireCooked;
+        NAV_MESH_2D_IMPORTER = "nara.nav-mesh-2d", NAV_MESH_2D_EXTENSIONS = &["nav2d.ron"], Imported(NavMesh2d), RequireCooked;
+        NAV_MESH_3D_IMPORTER = "nara.nav-mesh-3d", NAV_MESH_3D_EXTENSIONS = &["nav3d.ron"], Imported(NavMesh3d), RequireCooked;
         HEIGHTFIELD_IMPORTER = "nara.heightfield", HEIGHTFIELD_EXTENSIONS = &["heightfield.ron"], Imported(Heightfield), RequireCooked;
         SHADER_IMPORTER = "nara.shader", SHADER_EXTENSIONS = &["2d.wgsl"], Direct(Shader), Inherit;
         WESL_SHADER_IMPORTER = "nara.shader-wesl", WESL_SHADER_EXTENSIONS = &["2d.wesl"], Imported(Shader), Inherit;

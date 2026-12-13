@@ -5,8 +5,9 @@ use bevy_ecs::{
     query::QueryData,
 };
 use nara_core::Mat3;
-use nara_physics::PhysicsInterpolation;
+use nara_physics::{PhysicsInterpolation, RigidBodyMode};
 use nara_scene::{
+    EntityIdentity, EntityOrderKey,
     components::MeshCollider3d,
     spatial::{ChildOf, GlobalTransform3d, Transform3d},
 };
@@ -22,7 +23,7 @@ use rapier3d::{
 use crate::{
     Ccd3d, Collider3d, ColliderOffset3d, CollisionGroups3d, CompoundCollider3d, MassProperties3d,
     PhysicsError, PhysicsMaterial3d, PhysicsPose3d, RigidBody3d, Sensor3d, Sleeping3d, Teleport3d,
-    collider::{collider_from_mesh, validate_shape_pose},
+    collider::{collider_from_mesh, native_groups, validate_shape_pose},
     dynamics::{ConsumedImpulses, DynamicsInput},
 };
 
@@ -35,6 +36,7 @@ use super::{
 #[derive(QueryData)]
 pub(crate) struct BodyInput {
     entity: Entity,
+    identity: Option<&'static EntityIdentity>,
     local: &'static Transform3d,
     global: &'static GlobalTransform3d,
     parent: Option<&'static ChildOf>,
@@ -92,17 +94,19 @@ impl PhysicsWorld3d {
         default_mode: PhysicsInterpolation,
     ) -> Result<ConsumedImpulses, PhysicsError> {
         let entity = input.entity;
-        let body_type = match input.kind.copied().unwrap_or_default() {
-            RigidBody3d::Static => RigidBodyType::Fixed,
-            RigidBody3d::Kinematic => RigidBodyType::KinematicPositionBased,
-            RigidBody3d::KinematicVelocity if input.parent.is_some() => {
-                return Err(PhysicsError::ParentedVelocityKinematic);
-            }
-            RigidBody3d::KinematicVelocity => RigidBodyType::KinematicVelocityBased,
-            RigidBody3d::Dynamic if input.parent.is_some() => {
-                return Err(PhysicsError::ParentedDynamic);
-            }
-            RigidBody3d::Dynamic => RigidBodyType::Dynamic,
+        let motion = input.kind.copied().unwrap_or_default().mode;
+        if input.parent.is_some() && motion.requires_root() {
+            return Err(if motion == RigidBodyMode::Dynamic {
+                PhysicsError::ParentedDynamic
+            } else {
+                PhysicsError::ParentedVelocityKinematic
+            });
+        }
+        let body_type = match motion {
+            RigidBodyMode::Static => RigidBodyType::Fixed,
+            RigidBodyMode::KinematicPosition => RigidBodyType::KinematicPositionBased,
+            RigidBodyMode::KinematicVelocity => RigidBodyType::KinematicVelocityBased,
+            RigidBodyMode::Dynamic => RigidBodyType::Dynamic,
         };
         if body_type.is_dynamic()
             && input
@@ -132,7 +136,7 @@ impl PhysicsWorld3d {
         material.validate()?;
         let settings = ColliderSettings {
             sensor: input.sensor,
-            groups: input.groups.copied().unwrap_or_default().native(),
+            groups: native_groups(input.groups.copied().unwrap_or_default()),
             material,
         };
 
@@ -143,7 +147,7 @@ impl PhysicsWorld3d {
             local != entry.pose.current && Some(local) != entry.pose.character_target
         });
         let mode = input.interpolation.copied().unwrap_or(default_mode);
-        let velocity_driven = body_type == RigidBodyType::KinematicVelocityBased;
+        let velocity_driven = motion == RigidBodyMode::KinematicVelocity;
         let reposition = input.teleport
             || (edited
                 && (velocity_driven
@@ -231,6 +235,7 @@ impl PhysicsWorld3d {
             }
         }
 
+        let order = EntityOrderKey::new(entity, input.identity);
         let entry = self.bodies.entry(entity).or_insert_with(|| BodyEntry {
             handle: self.native.insert_body(
                 RigidBodyBuilder::new(body_type)
@@ -239,6 +244,7 @@ impl PhysicsWorld3d {
             ),
             collider: None,
             pose: PreviousPhysicsPose3d::new(local),
+            order,
             parented_position,
             transform_written: None,
             velocity_written: None,
@@ -246,6 +252,7 @@ impl PhysicsWorld3d {
             last_velocity: None,
             sleeping: None,
         });
+        entry.order = order;
         entry.parented_position = parented_position;
         let body = &self.native.bodies[entry.handle];
         let type_changed = body.body_type() != body_type;

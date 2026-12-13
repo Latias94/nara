@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use nara_asset::model::{MeshTopology, ModelAsset};
 use nara_core::{Affine3A, EntityUuid, Mat3, Quat};
+use nara_physics::RigidBodyMode;
 use nara_physics3d::{
     Collider3d, CompoundCollider3d, GravityScale3d, PhysicsPose3d,
     stateless::{compound_collider, mesh_collider, rapier::prelude::Collider, shape_collider},
@@ -9,9 +10,7 @@ use nara_physics3d::{
 use nara_reflect::Schema;
 use nara_scene::{
     authoring::SceneEntity,
-    components::{
-        Collider3dSource, MeshCollider3d, ModelScene3dSource, RigidBody3dSource, Sensor3d,
-    },
+    components::{Collider3dSource, MeshCollider3d, ModelScene3dSource, RigidBody3d, Sensor3d},
     spatial::Transform3d,
 };
 
@@ -88,7 +87,7 @@ pub(in super::super) fn model_frames(model: &ModelAsset, frame: World3d) -> Opti
 }
 
 pub(in super::super) fn has_3d_geometry(row: &SceneEntity) -> bool {
-    has::<Collider3dSource>(row) || has::<RigidBody3dSource>(row) || has::<ModelScene3dSource>(row)
+    has::<Collider3dSource>(row) || has::<RigidBody3d>(row) || has::<ModelScene3dSource>(row)
 }
 
 pub(in super::super) fn gather_3d(
@@ -103,7 +102,7 @@ pub(in super::super) fn gather_3d(
             Transform3d::COMPONENT_ID,
             Collider3dSource::COMPONENT_ID,
             ModelScene3dSource::COMPONENT_ID,
-            RigidBody3dSource::COMPONENT_ID,
+            RigidBody3d::COMPONENT_ID,
             GravityScale3d::COMPONENT_ID,
             Sensor3d::COMPONENT_ID,
         ],
@@ -122,10 +121,7 @@ pub(in super::super) fn gather_3d(
             Ok(None) => {}
             Err(problem) => result.generated(scene, diagnostics, row.id, Err(problem)),
         }
-        if !(has::<Collider3dSource>(row)
-            || has::<RigidBody3dSource>(row)
-            || compound_model.is_some())
-        {
+        if !(has::<Collider3dSource>(row) || has::<RigidBody3d>(row) || compound_model.is_some()) {
             continue;
         }
         match typed::<Sensor3d>(row) {
@@ -158,7 +154,7 @@ pub(in super::super) fn gather_3d(
                 motion,
                 model_compound(meshes, &source, frame),
             ),
-            Ok(None) if matches!(motion, Motion::Static) => {}
+            Ok(None) if motion.mode == RigidBodyMode::Static => {}
             Ok(None) => result.problem(
                 scene,
                 diagnostics,
@@ -175,24 +171,9 @@ pub(in super::super) fn gather_3d(
 }
 
 fn motion(row: &SceneEntity) -> Result<Motion, GeometryProblem> {
-    let source = typed::<RigidBody3dSource>(row)?.unwrap_or_default();
-    Ok(match source.mode.as_str() {
-        "static" => Motion::Static,
-        "kinematic" => Motion::Kinematic,
-        "dynamic" => {
-            if row.parent.is_some() {
-                return Err(GeometryProblem::invalid::<RigidBody3dSource>(
-                    "A dynamic 3D body must be a scene root.",
-                ));
-            }
-            let gravity = typed::<GravityScale3d>(row)?.unwrap_or_default().0;
-            Motion::Dynamic { gravity }
-        }
-        _ => {
-            return Err(GeometryProblem::invalid::<RigidBody3dSource>(
-                "Unknown 3D body mode.",
-            ));
-        }
+    let mode = typed::<RigidBody3d>(row)?.unwrap_or_default().mode;
+    Motion::from_scene::<RigidBody3d>(row, mode, || {
+        Ok(typed::<GravityScale3d>(row)?.unwrap_or_default().0)
     })
 }
 
@@ -219,7 +200,7 @@ fn build_collider(
             .map_err(GeometryProblem::invalid::<Collider3dSource>);
     }
     if let Some((mode, reference)) = source.mesh_mode().zip(source.mesh) {
-        if matches!(motion, Motion::Dynamic { .. }) {
+        if motion.mode == RigidBodyMode::Dynamic {
             return Err(GeometryProblem::invalid::<Collider3dSource>(
                 "A mesh collider requires a static or kinematic body.",
             ));
@@ -235,7 +216,7 @@ fn build_collider(
     })?;
     let collider =
         shape_collider(&shape, pose).map_err(GeometryProblem::invalid::<Collider3dSource>)?;
-    if matches!(motion, Motion::Dynamic { .. }) && !collider.shape().is_convex() {
+    if motion.mode == RigidBodyMode::Dynamic && !collider.shape().is_convex() {
         return Err(GeometryProblem::invalid::<Collider3dSource>(
             "A dynamic collider must have a convex shape.",
         ));

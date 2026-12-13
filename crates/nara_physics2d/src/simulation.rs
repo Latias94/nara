@@ -13,8 +13,14 @@ use nara_ecs::{
         query::QueryData,
     },
 };
-use nara_physics::{PhysicsInterpolation, PhysicsInterpolationSettings};
-use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d};
+use nara_physics::{
+    PhysicsInterpolation, PhysicsInterpolationSettings, RigidBodyMode,
+    parented_collider_rotation_2d,
+};
+use nara_scene::{
+    EntityIdentity, EntityOrderKey,
+    spatial::{ChildOf, GlobalTransform2d, Transform2d},
+};
 use rapier2d::math::Vector;
 use rapier2d::prelude::{
     ActiveCollisionTypes, ActiveEvents, ActiveHooks, ColliderBuilder, ColliderHandle, ColliderSet,
@@ -28,7 +34,7 @@ use crate::{
     OneWayPassThrough2d, PhysicsError, PhysicsMaterial2d, PhysicsPose2d, RigidBody2d, Sensor2d,
     Teleport2d, Velocity2d,
     dynamics::{ConsumedImpulses, DynamicsInput},
-    native_vector,
+    native_groups, native_vector,
     one_way::{OneWayPhysicsHooks, OneWayState},
     positive_finite, scene_vector, validate_shape_pose,
 };
@@ -39,11 +45,10 @@ mod events;
 use areas::{AreaInputs, AreaState};
 mod interpolation;
 
-pub(crate) use events::advance_contact_events;
-pub use events::{ContactEvent2d, ContactForceEvent2d, ContactPair2d};
-use events::{ContactMessages, RapierEvents};
+use events::RapierEvents;
 use interpolation::PreviousPhysicsPose2d;
 pub(crate) use interpolation::{interpolate_physics_transforms, restore_physics_transforms};
+use nara_physics::PhysicsMessages;
 
 const GRAVITY_METERS_PER_SECOND_SQUARED: f32 = 9.81;
 
@@ -262,6 +267,10 @@ impl PhysicsWorld2d {
         self.collider_entities.get(&handle).copied()
     }
 
+    pub(super) fn entity_order(&self, entity: Entity) -> EntityOrderKey {
+        self.bodies[&entity].order
+    }
+
     pub(super) fn body_handle(&self, entity: Entity) -> Option<RigidBodyHandle> {
         self.bodies.get(&entity).map(|entry| entry.handle)
     }
@@ -311,11 +320,19 @@ impl PhysicsWorld2d {
             .local
             .zip(input.global)
             .ok_or(PhysicsError::MissingBodyTransform)?;
-        let body_type = match input.kind.copied().unwrap_or_default() {
-            RigidBody2d::Static => RigidBodyType::Fixed,
-            RigidBody2d::Kinematic => RigidBodyType::KinematicPositionBased,
-            RigidBody2d::Dynamic if input.parented => return Err(PhysicsError::ParentedDynamic),
-            RigidBody2d::Dynamic => RigidBodyType::Dynamic,
+        let motion = input.kind.copied().unwrap_or_default().mode;
+        if input.parented && motion.requires_root() {
+            return Err(if motion == RigidBodyMode::Dynamic {
+                PhysicsError::ParentedDynamic
+            } else {
+                PhysicsError::ParentedVelocityKinematic
+            });
+        }
+        let body_type = match motion {
+            RigidBodyMode::Static => RigidBodyType::Fixed,
+            RigidBodyMode::KinematicPosition => RigidBodyType::KinematicPositionBased,
+            RigidBodyMode::KinematicVelocity => RigidBodyType::KinematicVelocityBased,
+            RigidBodyMode::Dynamic => RigidBodyType::Dynamic,
         };
 
         input.dynamics.validate()?;
@@ -336,7 +353,7 @@ impl PhysicsWorld2d {
             } else {
                 ActiveHooks::empty()
             },
-            groups: input.groups.copied().unwrap_or_default().native(),
+            groups: native_groups(input.groups.copied().unwrap_or_default()),
             material,
         };
 
@@ -347,10 +364,17 @@ impl PhysicsWorld2d {
             local_pose != entry.pose.current && Some(local_pose) != entry.pose.character_target
         });
         let mode = input.interpolation.copied().unwrap_or(default_mode);
+        let velocity_driven = motion == RigidBodyMode::KinematicVelocity;
         let reposition = input.teleport
-            || (edited && body_type.is_dynamic() && mode != PhysicsInterpolation::None);
+            || (edited
+                && (velocity_driven
+                    || (body_type.is_dynamic() && mode != PhysicsInterpolation::None)));
         let pose = match prior_body {
-            Some(body) if body.is_dynamic() && body_type.is_dynamic() && !reposition => {
+            Some(body)
+                if body.body_type() == body_type
+                    && (body.is_dynamic() || velocity_driven)
+                    && !reposition =>
+            {
                 *body.position()
             }
             _ => input.authored_pose(local, global)?.native()?,
@@ -384,13 +408,16 @@ impl PhysicsWorld2d {
             validate_shape_pose(self.native.colliders[collider.handle].shared_shape(), &pose)?;
         }
 
+        let order = EntityOrderKey::new(entity, input.identity);
         let entry = self.bodies.entry(entity).or_insert_with(|| BodyEntry {
             handle: self
                 .native
                 .insert_body(RigidBodyBuilder::new(body_type).pose(pose)),
             collider: None,
             pose: PreviousPhysicsPose2d::new(local_pose),
+            order,
         });
+        entry.order = order;
         let body = &self.native.bodies[entry.handle];
         let type_changed = body.body_type() != body_type;
         entry.pose.snap |= edited || type_changed || input.teleport;
@@ -399,7 +426,9 @@ impl PhysicsWorld2d {
             let body = &mut self.native.bodies[entry.handle];
             body.set_body_type(body_type, true);
             body.set_position(pose, true);
-        } else if body.is_kinematic() && body.next_position() != &pose {
+        } else if body_type == RigidBodyType::KinematicPositionBased
+            && body.next_position() != &pose
+        {
             self.native.bodies[entry.handle].set_next_kinematic_position(pose);
         } else if body.is_fixed() && body.position() != &pose {
             self.native.bodies[entry.handle].set_position(pose, false);
@@ -576,6 +605,7 @@ struct BodyEntry {
     handle: RigidBodyHandle,
     collider: Option<BodyCollider>,
     pose: PreviousPhysicsPose2d,
+    order: EntityOrderKey,
 }
 
 impl BodyEntry {
@@ -602,6 +632,7 @@ enum ColliderSpec {
 #[derive(QueryData)]
 pub(super) struct BodyInput {
     entity: Entity,
+    identity: Option<&'static EntityIdentity>,
     local: Option<&'static Transform2d>,
     global: Option<&'static GlobalTransform2d>,
     kind: Option<&'static RigidBody2d>,
@@ -632,16 +663,8 @@ impl BodyInputItem<'_, '_> {
         if !local.translation.is_finite() || !local.rotation.is_finite() {
             return Err(PhysicsError::InvalidPose);
         }
-        let axes = global.affine().matrix2;
-        let right = axes.x_axis * local.scale.x.signum();
-        let up = axes.y_axis * local.scale.y.signum();
-        let rotation = if right.is_finite() && right != Vec2::ZERO {
-            right.y.atan2(right.x)
-        } else if up.is_finite() && up != Vec2::ZERO {
-            (-up.x).atan2(up.y)
-        } else {
-            return Err(PhysicsError::InvalidPose);
-        };
+        let rotation = parented_collider_rotation_2d(global.affine(), local.scale)
+            .ok_or(PhysicsError::InvalidPose)?;
         Ok(PhysicsPose2d::new(global.translation(), rotation))
     }
 }
@@ -740,7 +763,7 @@ pub(super) fn step_physics(
         Query<(Entity, &mut OneWayPassThrough2d)>,
     ),
     joints: Query<(Entity, &Joint2d)>,
-    mut messages: ContactMessages<'_>,
+    mut messages: PhysicsMessages<'_>,
     mut commands: Commands,
     (mut events, mut ordered, mut warnings, entities): (
         Local<RapierEvents>,
@@ -862,12 +885,14 @@ pub(super) fn write_back_dynamic_state(
             && let Ok((mut transform, velocity)) = state.get_mut(entity)
         {
             let local = PhysicsPose2d::from_transform(&transform);
-            let pose = if body.is_dynamic() {
+            let pose = if body.body_type() != RigidBodyType::KinematicPositionBased {
                 let pose = PhysicsPose2d::from_native(body.position());
                 if local != pose {
                     pose.write_transform(&mut transform);
                 }
-                if let Some(mut velocity) = velocity {
+                if body.is_dynamic()
+                    && let Some(mut velocity) = velocity
+                {
                     let result = Velocity2d::from_native(body);
                     if *velocity != result {
                         *velocity = result;

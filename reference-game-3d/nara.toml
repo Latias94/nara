@@ -16,7 +16,7 @@ boot_assets = [
     "music-charged.opus",
     "relay-cue.wav",
     "pilot-footstep.wav",
-    "vault.nav.ron",
+    "vault.nav3d.ron",
     "vault.fret",
 ]
 

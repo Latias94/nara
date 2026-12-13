@@ -56,14 +56,14 @@ replaceable without changing game systems.
 
 ### Physics, navigation, and audio
 
-- `nara_physics2d` (successor to `nara_rapier2d`) and `nara_physics3d` use `rapier2d` and `rapier3d`
-  at `=0.36.1` in `FixedUpdate`. They synchronize transforms and publish contacts through the
-  shared `nara_physics` queue, keeping the shared core dimension-independent. The 3D integration
-  gathers structural and changed-component edits into an ordered dirty set. Write-back visits
-  awake dynamic bodies and those awake on the previous tick to capture sleep transitions.
-- `nara_nav` loads cooked 3D `NavMeshAsset` products. `NavMeshQuery` projects endpoints in 3D,
-  runs A* across indexed triangle portals, and pulls a height-aware funnel path. `NavAgent3d`
-  follows the resulting waypoints. The `nav-bake` feature serves Cook and explicit baker users.
+- `nara_physics2d` and `nara_physics3d` step Rapier `=0.36.1` in `FixedUpdate`. `nara_physics`
+  owns rigid-body modes, collision filters, and dimension-tagged collision, sensor, contact,
+  force, and area messages. `App::add_fixed_message` advances those buffers once per tick.
+  Equal-priority areas, equal-distance hits, and floating-origin anchors order by authored UUID
+  and fall back to ECS entity order for entities without an identity.
+- `nara_nav` loads `NavMesh2d` and `NavMesh3d` products under independent `2d` and `3d` features.
+  Each queries triangle portals and steers agents in its dimension. `bake-2d` adds Spade and
+  `bake-3d` adds Recast for Cook and explicit baker users.
 - `nara_audio` owns ECS playback, streams, mixer buses, spatial audio, and meters. Kira remains
   behind that API and supplies a headless mock backend. Native output uses CPAL, with ALSA via
   `audio-device` on Linux. The full profiles select `audio-pipewire` for PipeWire with ALSA fallback.

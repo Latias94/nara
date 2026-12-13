@@ -7,7 +7,7 @@ use bevy_ecs::{
     world::EntityWorldMut,
 };
 use nara_app::{FixedTime, SpatialDiscontinuity};
-use nara_physics::PhysicsInterpolationSettings;
+use nara_physics::{PhysicsInterpolationSettings, PhysicsMessages};
 use nara_scene::spatial::Transform3d;
 use rapier3d::prelude::RigidBodyType;
 
@@ -23,7 +23,7 @@ use super::{
     areas::AreaInputs,
     bodies::{BodyFilter, BodyInput},
     dirty::DirtyBodies,
-    events::{ContactMessages, RapierEvents},
+    events::RapierEvents,
     hierarchy::SpatialAncestors,
 };
 
@@ -41,7 +41,7 @@ pub(crate) fn step_physics(
     ),
     ancestors: SpatialAncestors,
     joints: JointInputs,
-    mut messages: ContactMessages<'_>,
+    mut messages: PhysicsMessages<'_>,
     mut commands: Commands,
     (mut events, mut visited, mut vehicles): (
         Local<RapierEvents>,

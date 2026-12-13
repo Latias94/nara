@@ -8,7 +8,8 @@ use nara_scene::{WorldOriginRebasePoses3d, spatial::Transform3d};
 use rstar::{AABB, RTree};
 
 use crate::{
-    NavAreaMask, NavMeshQuery, NavTileObstacle, TiledNavMesh3d,
+    NavAreaMask, NavMeshQuery, NavTileObstacle, TiledNavMesh3d, nonnegative,
+    orca::{self, Body, Intent, ShapeBody},
     origin::ObstacleOrigins,
     query::Carve,
     tiled::{
@@ -19,8 +20,7 @@ use crate::{
 
 use super::{
     NavAgent3d, NavObstacle3d,
-    orca::{self, Body, Intent, ShapeBody},
-    planner::{RepathBudget, Steering, Travel, nonnegative},
+    planner::{RepathBudget, Steering, Travel},
     pose::{self, PoseCache, PoseQuery},
 };
 

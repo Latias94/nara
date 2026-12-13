@@ -7,8 +7,8 @@ use nara_ecs::{DetectChangesMut, Res, ResMut, Resource};
 
 use crate::{
     NavMesh2dAsset, NavMeshError, NavQueryFilter, NavReachability, OffMeshLinkId,
-    asset::{LinkAnchor2d, ResolvedLink2d},
-    query::{ArrivalId, AssetBinding, DirectedLink, SearchQueue},
+    asset::{AssetBinding, LinkAnchor2d, ResolvedLink2d},
+    search::{ArrivalId, DirectedLink, SearchQueue},
 };
 
 mod funnel;

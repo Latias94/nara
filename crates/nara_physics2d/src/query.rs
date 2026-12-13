@@ -4,8 +4,11 @@ use nara_core::Vec2;
 use nara_ecs::{Component, Entity};
 use rapier2d::{
     control::KinematicCharacterController,
-    math::Pose,
-    parry::query::{RayIntersection, ShapeCastOptions},
+    math::{Pose, Vector},
+    parry::{
+        bounding_volume::Aabb,
+        query::{RayIntersection, ShapeCastOptions},
+    },
     prelude::{ColliderHandle, QueryFilter, QueryPipeline, Ray, SharedShape},
 };
 
@@ -36,14 +39,6 @@ pub struct RayHit2d {
     pub distance: f32,
     pub point: Vec2,
     pub normal: Vec2,
-}
-
-impl RayHit2d {
-    fn compare(a: &Self, b: &Self) -> std::cmp::Ordering {
-        a.distance
-            .total_cmp(&b.distance)
-            .then_with(|| a.entity.cmp(&b.entity))
-    }
 }
 
 /// Closest point on a collider matching a point projection query.
@@ -98,7 +93,7 @@ impl TopDownCharacter {
 impl PhysicsWorld2d {
     /// Casts a solid ray, normalizing `direction` so `max_distance` is in scene units.
     ///
-    /// Rays starting inside a collider hit at distance zero.
+    /// Rays starting inside a collider hit at distance zero. Ties prefer the lowest entity UUID.
     pub fn cast_ray(
         &self,
         origin: Vec2,
@@ -110,7 +105,7 @@ impl PhysicsWorld2d {
         Ok(self.nearest_ray_hit(self.queries(filter), ray, max_distance))
     }
 
-    /// Returns one solid-ray hit per collider, ordered by distance and then by entity.
+    /// Returns one solid-ray hit per collider, ordered by distance, then by UUID or entity.
     pub fn cast_ray_all(
         &self,
         origin: Vec2,
@@ -127,11 +122,12 @@ impl PhysicsWorld2d {
                 .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
                 .collect()
         };
-        hits.sort_unstable_by(RayHit2d::compare);
+        hits.sort_unstable_by(|a, b| self.compare_hits(a.distance, a.entity, b.distance, b.entity));
         Ok(hits)
     }
 
-    /// Projects onto the nearest collider. With `solid`, interior points project to themselves.
+    /// Projects onto the nearest collider, breaking ties as in [`Self::cast_ray`].
+    /// With `solid`, interior points project to themselves.
     pub fn project_point(
         &self,
         point: Vec2,
@@ -157,7 +153,7 @@ impl PhysicsWorld2d {
             .intersect_ray(ray, nearest.time_of_impact.next_up(), true)
             .filter(|(_, _, hit)| hit.time_of_impact <= nearest.time_of_impact)
             .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
-            .min_by(RayHit2d::compare)
+            .min_by(|a, b| self.compare_hits(a.distance, a.entity, b.distance, b.entity))
     }
 
     fn point_projection(
@@ -166,14 +162,32 @@ impl PhysicsWorld2d {
         point: Vec2,
         solid: bool,
     ) -> Option<PointProjection2d> {
-        let (handle, projection) = query.project_point(native_vector(point), f32::MAX, solid)?;
-        let projected = scene_vector(projection.point);
-        Some(PointProjection2d {
-            entity: self.collider_entity(handle)?,
-            point: projected,
-            distance: point.distance(projected),
-            is_inside: projection.is_inside,
-        })
+        let origin = native_vector(point);
+        let (handle, projection) = query.project_point(origin, f32::MAX, solid)?;
+        let make_hit = |handle, projection: rapier2d::parry::query::PointProjection| {
+            let projected = scene_vector(projection.point);
+            Some(PointProjection2d {
+                entity: self.collider_entity(handle)?,
+                point: projected,
+                distance: point.distance(projected),
+                is_inside: projection.is_inside,
+            })
+        };
+        let nearest = make_hit(handle, projection)?;
+        let margin = Vector::splat(nearest.distance.next_up());
+        query
+            .intersect_aabb_conservative(Aabb::new(origin - margin, origin + margin))
+            .filter(|(candidate, _)| *candidate != handle)
+            .filter_map(|(candidate, collider)| {
+                make_hit(
+                    candidate,
+                    collider
+                        .shape()
+                        .project_point(collider.position(), origin, solid),
+                )
+            })
+            .chain([nearest])
+            .min_by(|a, b| self.compare_hits(a.distance, a.entity, b.distance, b.entity))
     }
 
     fn ray_hit(&self, ray: &Ray, handle: ColliderHandle, hit: RayIntersection) -> Option<RayHit2d> {
@@ -186,6 +200,7 @@ impl PhysicsWorld2d {
     }
 
     /// Sweeps a shape along a world displacement at a constant angle. An initial overlap hits at zero.
+    /// Ties use the same ordering as [`Self::cast_ray`].
     pub fn cast_shape(
         &self,
         shape: impl Into<ColliderShape2d>,
@@ -195,25 +210,76 @@ impl PhysicsWorld2d {
     ) -> Result<Option<ShapeHit2d>, PhysicsError> {
         let shape = shape.into().native_shape()?;
         let pose = validate_sweep(&shape, pose, displacement)?;
-        let hit = self.queries(filter).cast_shape(
+        Ok(self.nearest_shape_hit(
+            self.queries(filter),
+            &shape,
             &pose,
             native_vector(displacement),
-            shape.as_ref(),
-            ShapeCastOptions {
-                compute_impact_geometry_on_penetration: true,
-                ..ShapeCastOptions::with_max_time_of_impact(1.0_f32.next_up())
-            },
+        ))
+    }
+
+    fn nearest_shape_hit(
+        &self,
+        query: QueryPipeline<'_>,
+        shape: &SharedShape,
+        pose: &Pose,
+        displacement: Vector,
+    ) -> Option<ShapeHit2d> {
+        let options = ShapeCastOptions {
+            compute_impact_geometry_on_penetration: true,
+            ..ShapeCastOptions::with_max_time_of_impact(1.0_f32.next_up())
+        };
+        let (handle, hit) = query
+            .cast_shape(pose, displacement, shape.as_ref(), options)
+            .filter(|(_, hit)| hit.time_of_impact <= 1.0)?;
+        let make_hit = |handle, hit: rapier2d::parry::query::ShapeCastHit| {
+            Some(ShapeHit2d {
+                entity: self.collider_entity(handle)?,
+                fraction: hit.time_of_impact,
+                point: scene_vector(hit.witness1),
+                normal: scene_vector(hit.normal1),
+            })
+        };
+        let nearest = make_hit(handle, hit)?;
+        let bounds = shape.compute_aabb(pose);
+        let offset = displacement * nearest.fraction.next_up().min(1.0);
+        let swept = Aabb::new(
+            bounds.mins + offset.min(Vector::ZERO),
+            bounds.maxs + offset.max(Vector::ZERO),
         );
-        Ok(hit
-            .filter(|(_, hit)| hit.time_of_impact <= 1.0)
-            .and_then(|(handle, hit)| {
-                Some(ShapeHit2d {
-                    entity: self.collider_entity(handle)?,
-                    fraction: hit.time_of_impact,
-                    point: scene_vector(hit.witness1),
-                    normal: scene_vector(hit.normal1),
-                })
-            }))
+        query
+            .intersect_aabb_conservative(swept)
+            .filter(|(candidate, _)| *candidate != handle)
+            .filter_map(|(candidate, collider)| {
+                let target = collider.position();
+                let hit = query
+                    .dispatcher
+                    .cast_shapes(
+                        &target.inv_mul(pose),
+                        target.rotation.inverse() * displacement,
+                        collider.shape(),
+                        shape.as_ref(),
+                        options,
+                    )
+                    .ok()
+                    .flatten()?;
+                (hit.time_of_impact <= nearest.fraction)
+                    .then(|| make_hit(candidate, hit.transform1_by(target)))?
+            })
+            .chain([nearest])
+            .min_by(|a, b| self.compare_hits(a.fraction, a.entity, b.fraction, b.entity))
+    }
+
+    fn compare_hits(
+        &self,
+        a_distance: f32,
+        a: Entity,
+        b_distance: f32,
+        b: Entity,
+    ) -> std::cmp::Ordering {
+        (a_distance + 0.0)
+            .total_cmp(&(b_distance + 0.0))
+            .then_with(|| self.entity_order(a).cmp(&self.entity_order(b)))
     }
 
     /// Returns intersecting collider entities in entity order.
@@ -352,7 +418,7 @@ impl PhysicsWorld2d {
             native = native.exclude_rigid_body(body);
         }
         if let Some(groups) = filter.groups {
-            native = native.groups(groups.native());
+            native = native.groups(crate::native_groups(groups));
         }
         self.native.query_pipeline_with_filter(native)
     }

@@ -5,7 +5,7 @@ use nara_ecs::{
 };
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
 use rapier2d::prelude::{
-    LockedAxes, MassProperties, PhysicsWorld, RigidBody, RigidBodyHandle, Shape,
+    LockedAxes, MassProperties, PhysicsWorld, RigidBody, RigidBodyHandle, RigidBodyType, Shape,
 };
 
 use crate::{PhysicsError, native_vector, nonnegative_finite, positive_finite, scene_vector};
@@ -19,10 +19,10 @@ use crate::{PhysicsError, native_vector, nonnegative_finite, positive_finite, sc
 #[schema(id = "nara.Ccd2d", version = 1, group = "Physics", authoring_initial)]
 pub struct Ccd2d;
 
-/// Opt-in velocity input and readback for a dynamic body.
+/// World-space velocity input for dynamic and velocity-driven kinematic bodies.
 ///
-/// Physics reads the component before the step and writes the resulting velocity back after it.
-/// A dynamic body without the component keeps its velocity internally.
+/// Dynamic bodies write the resulting velocity back when this component is present. Kinematic
+/// bodies use the authored velocity each tick and stop when the component is removed.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Schema)]
 #[schema(
     id = "nara.Velocity2d",
@@ -389,6 +389,13 @@ impl DynamicsInputItem<'_, '_> {
         let dominance = self.dominance.copied().unwrap_or_default().0;
         if body.dominance_group() != dominance {
             body.set_dominance_group(dominance);
+        }
+        if body.body_type() == RigidBodyType::KinematicVelocityBased {
+            let velocity = self.velocity.copied().unwrap_or_default();
+            if velocity != Velocity2d::from_native(body) {
+                body.set_linvel(native_vector(velocity.linear), true);
+                body.set_angvel(velocity.angular, true);
+            }
         }
         if !body.is_dynamic() {
             return Ok(ConsumedImpulses::default());

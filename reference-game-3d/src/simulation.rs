@@ -20,12 +20,12 @@ use nara::{
     physics3d::{
         Ccd3d, CharacterConfig3d, CharacterController3d, Collider3d, CollisionEvent,
         CollisionGroups3d, Damping3d, ExternalForce3d, GravityScale3d, Joint3d, JointKind3d,
-        Physics3dSet, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d, Sensor3d,
-        Teleport3d, Velocity3d,
+        Physics3dSet, PhysicsDimension, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d,
+        RigidBody3d, Sensor3d, Teleport3d, Velocity3d,
     },
     scene::{
         SceneManager,
-        components::{Collider3dSource, RigidBody3dSource},
+        components::Collider3dSource,
         spatial::{ChildOf, Transform3d, Visibility},
         switch_scene_sync,
     },
@@ -304,10 +304,10 @@ fn install_authored_room(world: &mut World) -> GameResult<(Entity, Entity)> {
 
 fn validate_room_actor(world: &World, entity: Entity, name: &str, size: &str) -> GameResult<()> {
     if world
-        .get::<RigidBody3dSource>(entity)
-        .is_some_and(|body| body.mode != "static")
+        .get::<RigidBody3d>(entity)
+        .is_some_and(|body| *body != RigidBody3d::Static)
     {
-        return Err(format!("the {name} must use a static RigidBody3dSource").into());
+        return Err(format!("the {name} must use a static RigidBody3d").into());
     }
     let mut current = Some(entity);
     while let Some(ancestor) = current {
@@ -378,7 +378,7 @@ fn spawn_level(world: &mut World, capsule: Collider3d, station: Entity, cell: En
     let player = world
         .spawn((
             Transform3d::from_translation(START),
-            RigidBody3d::Kinematic,
+            RigidBody3d::KinematicPosition,
             capsule,
             PLAYER_GROUPS,
         ))
@@ -615,7 +615,11 @@ fn release_gate(commands: &mut Commands, run: &mut Run, hinge: &mut Joint3d) {
 }
 
 fn started(a: Entity, b: Entity) -> CollisionEvent {
-    CollisionEvent::Started(a.min(b), a.max(b))
+    CollisionEvent::Started {
+        dimension: PhysicsDimension::ThreeD,
+        a: a.min(b),
+        b: a.max(b),
+    }
 }
 
 fn resolve_collisions(
@@ -770,10 +774,11 @@ fn prove_route(app: &mut App) -> GameResult<()> {
     send_key(app, KeyE, Released)?;
     step(app, 1)?;
     let started = started(pulse.entity, actors.relay);
-    let stopped = CollisionEvent::Stopped(
-        pulse.entity.min(actors.relay),
-        pulse.entity.max(actors.relay),
-    );
+    let stopped = CollisionEvent::Stopped {
+        dimension: PhysicsDimension::ThreeD,
+        a: pulse.entity.min(actors.relay),
+        b: pulse.entity.max(actors.relay),
+    };
     let messages = app.world().resource::<Messages<CollisionEvent>>();
     require(
         app,

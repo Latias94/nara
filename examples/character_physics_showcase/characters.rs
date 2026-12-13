@@ -625,7 +625,7 @@ pub(crate) fn spawn_dummy(world: &mut World, kit: &Kit) -> DemoResult<Dummy> {
         .spawn((
             Name::new("Articulated impact dummy"),
             Ragdoll3d::default(),
-            RigidBody3d::Kinematic,
+            RigidBody3d::KinematicPosition,
             DummyMotion::default(),
             bind_root,
         ))
@@ -860,7 +860,7 @@ mod tests {
             .proxy_bodies(app.world())
             .ok_or("first tick did not initialize ragdoll proxies")?;
         assert!(bodies.iter().all(|body| {
-            app.world().get::<RigidBody3d>(*body) == Some(&RigidBody3d::Kinematic)
+            app.world().get::<RigidBody3d>(*body) == Some(&RigidBody3d::KinematicPosition)
         }));
 
         app.step_fixed(STEP)?;

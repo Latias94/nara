@@ -131,7 +131,7 @@ Choose a tier with `--no-default-features --features <profile>`.
 
 | Tier | Profiles | Use |
 | --- | --- | --- |
-| Development | `dev-2d`, `dev-3d` | Desktop iteration builds with Winit, device audio, gamepads, cooked scenes, replay, hostless UI, PNG import (`ImageAsset::from_png`), WESL, live metrics (`F3`/`F12`), and GPU timestamps. `dev-3d` adds world rendering and `nav-bake`. |
+| Development | `dev-2d`, `dev-3d` | Desktop iteration builds with Winit, device audio, gamepads, cooked scenes, replay, hostless UI, PNG import (`ImageAsset::from_png`), WESL, live metrics (`F3`/`F12`), and GPU timestamps. `dev-3d` adds world rendering and `nav-bake-3d`. |
 | Full runtime | `full-2d`, `full-3d` | Lean shipping builds (desktop and WebGPU) with cooked scenes, Winit, hostless UI, saves, replay, audio, gamepads, and navigation—free of PNG/WESL/authoring compilers. `full-3d` also includes terrain, foliage, trees, ocean, clouds, and godrays. |
 | Minimal rendering | `2d`, `3d` | Headless WGPU rendering, input, and Rapier for the selected dimension (no window or audio device; use `dev-*`/`full-*` or add `desktop-winit` to open a window). `3d` includes cooked scene loading. |
 | Simulation | `headless` | App, ECS, assets, and spatial state for tests and servers. Add `physics-2d` for Rapier 2D or `replay` for fixed input recording and playback. |
@@ -150,7 +150,8 @@ gamepads, and IndexedDB saves.
 | `shader-wesl` | Development and code-first compilation of modular WESL shaders |
 | `nav-2d` | Cooked 2D navigation with `NavMesh2dAsset`, `NavMesh2dQuery`, and `NavAgent2d` |
 | `nav-3d` | Cooked 3D navigation with `NavMeshAsset`, `NavMeshQuery`, and `NavAgent3d` |
-| `nav-bake` | Recast 3D and Spade 2D baking (`bake_nav_mesh_2d` for grids/rectangles/circles/contours and 3D `.nav.ron` / collider / mesh baking) |
+| `nav-bake-2d` | Spade baking for 2D contours, grids, rectangles, and circles with `bake_nav_mesh_2d` |
+| `nav-bake-3d` | Recast baking for 3D colliders and meshes, including tiles |
 
 For native gamepads in a standalone Linux game, use
 `DefaultPlugins::new("My Game").with_process_owned_gamepad(true)`. The evdev worker shuts down
@@ -170,11 +171,11 @@ and module edits. The `shader-authoring` feature also exposes
 [shaders and rendering guide](docs/guides/shaders-and-rendering.md) and
 [shader architecture](docs/architecture/adr/ADR-003-shared-gpu-rendering-and-color.md#shader-modules).
 
-For navigation, add a `.nav.ron` recipe to the delivery assets. The
-[Relay Vault recipe](reference-game-3d/assets/vault.nav.ron) defines agent clearance and static
-geometry. Cook stores an NNAV product. Load it as `NavMeshAsset`, build a `NavMeshQuery` from it,
-and pass the resulting paths to `NavAgent3d`. A game can use `nav-bake` to generate the same
-product from static colliders or render meshes in code.
+Add `.nav2d.ron` or `.nav3d.ron` recipes to the delivery assets for the selected dimension. Cook
+stores NNAV products with distinct `NavMesh2d` and `NavMesh3d` archive kinds. In 2D, load
+`NavMesh2dAsset` and query it with `NavMesh2dQuery`. In 3D, load `NavMeshAsset`, build a
+`NavMeshQuery`, and pass the resulting paths to `NavAgent3d`. The Relay Vault recipe defines agent
+clearance and static geometry. [Relay Vault recipe](reference-game-3d/assets/vault.nav3d.ron)
 
 ## Quick Start
 

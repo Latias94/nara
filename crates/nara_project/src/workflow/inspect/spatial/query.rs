@@ -56,7 +56,7 @@ pub enum SpatialQuerySpec {
         goal: [f32; 3],
         #[serde(default = "default_snap_distance")]
         max_snap_distance: f32,
-        /// An explicit `.nav.ron` asset path or UUID if automatic selection is ambiguous.
+        /// An explicit `.nav3d.ron` asset path or UUID if automatic selection is ambiguous.
         navmesh: Option<String>,
     },
     NavReachability {

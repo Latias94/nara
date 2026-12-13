@@ -22,7 +22,7 @@ use nara_scene::{
         AuthoringSpatialSnapshot, PrefabInstance, SceneAssetRecord, SceneDocument, SceneEntity,
         builtin_component_schemas, prefab::expand_prefabs_for_editor,
     },
-    components::{Collider3dSource, ColliderSource, RigidBody3dSource, TilemapSource},
+    components::{Collider3dSource, ColliderSource, RigidBody3d, TilemapSource},
     spatial::{Transform2d, Transform3d},
 };
 use serde_json::json;
@@ -377,10 +377,7 @@ fn solid_queries_report_surface_clearance_and_penetration_in_meters() {
             ..Default::default()
         })
         .unwrap();
-        row.set(&RigidBody3dSource {
-            mode: "dynamic".into(),
-        })
-        .unwrap();
+        row.set(&RigidBody3d::Dynamic).unwrap();
         row
     };
     let supported = body(41, Vec3::new(-1.0, 1.02, 0.0));
@@ -554,7 +551,7 @@ fn navigation_reports_partial_routes_and_three_raycast_outcomes() {
     ));
     let connected =
         "(geometry: [Cuboid(center: (0.0, -0.15, 0.0), half_extents: (4.0, 0.15, 4.0))])";
-    asset(root, "floor.nav.ron", AUX, "nara.nav-mesh", connected);
+    asset(root, "floor.nav3d.ron", AUX, "nara.nav-mesh-3d", connected);
     for (start, goal, expected) in [
         ([0.0; 3], [1.0, 0.0, 0.0], SpatialReachability::Reachable),
         ([0.0; 3], [40.0, 0.0, 0.0], SpatialReachability::Partial),
@@ -610,7 +607,7 @@ fn navigation_reports_partial_routes_and_three_raycast_outcomes() {
     );
 
     let islands = "(geometry: [Cuboid(center: (0.0, -0.15, 0.0), half_extents: (4.0, 0.15, 4.0)), Cuboid(center: (14.0, -0.15, 0.0), half_extents: (2.0, 0.15, 2.0))])";
-    fs::write(root.join("assets/floor.nav.ron"), islands).unwrap();
+    fs::write(root.join("assets/floor.nav3d.ron"), islands).unwrap();
     let report = verify_static_spatial(root, None).unwrap();
     assert!(!report.ok);
     assert_eq!(report.navmesh_reachable, Some(false));

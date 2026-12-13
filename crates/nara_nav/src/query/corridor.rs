@@ -4,9 +4,11 @@ use glam::DVec3;
 
 use crate::asset::{LinkBudget, LinkKey};
 
+use crate::search::{ArrivalId, DirectedLink, SearchQueue};
+
 use super::{
-    ArrivalId, DirectedLink, NavMeshAsset, NavQueryError, NavQueryFilter, OffMeshLink3d,
-    OffMeshLinkId, Projection, ResolvedLink, SearchQueue, SurfaceQuery,
+    NavMeshAsset, NavQueryError, NavQueryFilter, OffMeshLink3d, OffMeshLinkId, Projection,
+    ResolvedLink, SurfaceQuery,
 };
 
 #[derive(Debug, Default)]

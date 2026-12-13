@@ -5,7 +5,7 @@ use nara_core::Vec2;
 use nara_ecs::{Component, SystemSet};
 use nara_scene::spatial::Transform2d;
 
-use crate::{NavAreaMask, NavMesh2dQuery, NavPath2d, NavQueryFilter, steering::nonnegative};
+use crate::{NavAreaMask, NavMesh2dQuery, NavPath2d, NavQueryFilter, nonnegative};
 
 mod simulation;
 pub(crate) use simulation::update;

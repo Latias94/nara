@@ -583,7 +583,7 @@ fn tire_forces_use_ground_motion_and_kinematic_targets() {
     app.world_mut()
         .unwrap()
         .entity_mut(floor)
-        .insert(RigidBody3d::Kinematic);
+        .insert(RigidBody3d::KinematicPosition);
     tick(&mut app, 100);
     let before = car.velocity(&app).linear.x;
     app.world_mut()

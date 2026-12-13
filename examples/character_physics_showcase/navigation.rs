@@ -34,7 +34,7 @@ impl Court {
         if barrier.get::<RigidBody3d>() == Some(&RigidBody3d::Dynamic) {
             barrier.get_mut::<NavObstacle3d>().unwrap().enabled = false;
             barrier.insert((
-                RigidBody3d::Kinematic,
+                RigidBody3d::KinematicPosition,
                 Transform3d::from_translation(BARRIER_UP),
                 Velocity3d::default(),
                 Teleport3d,
@@ -303,7 +303,7 @@ pub(crate) fn spawn(world: &mut World, kit: &Kit) -> DemoResult<Court> {
                 half_extents: BARRIER_HALF,
             },
             CollisionGroups3d::new(1 << 3, u32::MAX),
-            RigidBody3d::Kinematic,
+            RigidBody3d::KinematicPosition,
             Ccd3d,
             LockedAxes3d {
                 lock_translation_x: true,

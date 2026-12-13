@@ -1,4 +1,5 @@
 use bevy_ecs::prelude::{Local, Query, Res, ResMut};
+use nara_physics::PhysicsMessages;
 use nara_scene::{SpatialRoots3d, WorldOriginRebaseEvent, WorldOriginRebasePoses3d};
 use rapier3d::prelude::{
     ActiveHooks, EventHandler, ImpulseJointSet, PairFilterContext, PhysicsHooks, PhysicsWorld,
@@ -10,10 +11,7 @@ use crate::{
     scene_vector,
 };
 
-use super::{
-    PhysicsWorld3d,
-    events::{ContactMessages, RapierEvents},
-};
+use super::{PhysicsWorld3d, events::RapierEvents};
 
 pub(crate) fn rebase_physics(
     event: Res<WorldOriginRebaseEvent>,
@@ -26,7 +24,7 @@ pub(crate) fn rebase_physics(
         Query<&mut ExternalImpulseAtPoint3d>,
     ),
     mut events: Local<RapierEvents>,
-    mut messages: ContactMessages<'_>,
+    mut messages: PhysicsMessages<'_>,
 ) {
     let delta = -event.delta;
     let native_delta = native_vector(delta);
@@ -70,7 +68,10 @@ pub(crate) fn rebase_physics(
     for pair in physics.active_contacts.values_mut() {
         pair.point += delta;
     }
-    messages.rebase_points(delta);
+    for contact in &mut physics.pending_rebase_contacts {
+        contact.point += delta;
+    }
+    messages.rebase_3d_contact_points(delta);
     for mut wheel in &mut wheels {
         if let Some(contact) = &mut wheel.contact {
             contact.point += delta;
@@ -90,7 +91,9 @@ pub(crate) fn rebase_physics(
         }
     }
     refresh_rebased_contacts(&mut physics.native, events.handler());
-    events.publish(physics, &mut messages);
+    // A collision-only refresh can run between fixed ticks. Preserve its edges in order for
+    // the next simulation step, when the shared message readers and rotation owner run.
+    events.queue_rebase_contacts(physics);
 }
 
 fn refresh_rebased_contacts(native: &mut PhysicsWorld, events: &dyn EventHandler) {

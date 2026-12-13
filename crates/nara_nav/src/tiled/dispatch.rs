@@ -71,7 +71,7 @@ pub enum NavTileBakeError {
     Panicked,
     #[error(transparent)]
     Tile(#[from] NavTileError),
-    #[cfg(feature = "nav-bake")]
+    #[cfg(feature = "bake-3d")]
     #[error(transparent)]
     Recast(#[from] crate::bake::NavBakeError),
 }

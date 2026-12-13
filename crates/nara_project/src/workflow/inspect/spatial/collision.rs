@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, ops::Range};
 
 use nara_core::{EntityUuid, Vec2, Vec3};
+use nara_physics::RigidBodyMode;
 use nara_physics2d::stateless::{StaticQueryFilter, StaticRayHit, StaticShapeContacts};
 use nara_reflect::{ComponentTypeId, Schema};
 use nara_scene::authoring::{SceneEntity, SpatialSnapshotEntity, SpatialUnresolvedPrefab};
@@ -22,10 +23,34 @@ pub(super) const SUPPORT_GAP: f32 = 0.05;
 pub(super) const PENETRATION_EPSILON: f32 = 0.001;
 
 #[derive(Clone, Copy)]
-enum Motion {
-    Static,
-    Kinematic,
-    Dynamic { gravity: f32 },
+struct Motion {
+    mode: RigidBodyMode,
+    gravity: f32,
+}
+
+impl Motion {
+    const STATIC: Self = Self {
+        mode: RigidBodyMode::Static,
+        gravity: 0.0,
+    };
+
+    fn from_scene<T: Schema>(
+        row: &SceneEntity,
+        mode: RigidBodyMode,
+        gravity: impl FnOnce() -> Result<f32, GeometryProblem>,
+    ) -> Result<Self, GeometryProblem> {
+        if mode.requires_root() && row.parent.is_some() {
+            return Err(GeometryProblem::invalid::<T>(format!(
+                "A {mode:?} body must be a scene root."
+            )));
+        }
+        let gravity = if mode == RigidBodyMode::Dynamic {
+            gravity()?
+        } else {
+            0.0
+        };
+        Ok(Self { mode, gravity })
+    }
 }
 
 pub(super) struct Geometry<C> {
@@ -56,15 +81,12 @@ impl<C> Geometry<C> {
         motion: Motion,
         collider: Result<C, GeometryProblem>,
     ) {
-        match (motion, collider) {
-            (Motion::Static, Ok(collider)) => {
+        match (motion.mode, collider) {
+            (RigidBodyMode::Static, Ok(collider)) => {
                 self.statics.entry(entity).or_default().push(collider)
             }
-            (Motion::Kinematic, Ok(collider)) => {
-                self.moving.insert(entity, (collider, 0.0));
-            }
-            (Motion::Dynamic { gravity }, Ok(collider)) => {
-                self.moving.insert(entity, (collider, gravity));
+            (_, Ok(collider)) => {
+                self.moving.insert(entity, (collider, motion.gravity));
             }
             (_, Err(problem)) => self.problem(scene, diagnostics, entity, motion, problem),
         }
@@ -82,7 +104,7 @@ impl<C> Geometry<C> {
                 self.statics.entry(owner).or_default().extend(colliders)
             }
             Ok(_) => {}
-            Err(problem) => self.problem(scene, diagnostics, owner, Motion::Static, problem),
+            Err(problem) => self.problem(scene, diagnostics, owner, Motion::STATIC, problem),
         }
     }
 
@@ -94,9 +116,10 @@ impl<C> Geometry<C> {
         motion: Motion,
         problem: GeometryProblem,
     ) {
-        match motion {
-            Motion::Static => self.missing_static = true,
-            Motion::Kinematic | Motion::Dynamic { .. } => self.missing_moving = true,
+        if motion.mode == RigidBodyMode::Static {
+            self.missing_static = true;
+        } else {
+            self.missing_moving = true;
         }
         diagnostics.push(problem.diagnostic(scene, entity, "nara.spatial.collider_unavailable"));
     }

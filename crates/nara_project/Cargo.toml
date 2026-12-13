@@ -31,7 +31,8 @@ nara_dev_protocol = { workspace = true, optional = true }
 nara_editor_ipc = { workspace = true, optional = true }
 nara_import_baozi = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true, features = ["replay", "serde"] }
-nara_nav = { workspace = true, optional = true, features = ["nav-bake"] }
+nara_nav = { workspace = true, optional = true, features = ["bake-3d"] }
+nara_physics = { workspace = true, optional = true }
 nara_physics2d = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
 nara_render_data = { workspace = true, optional = true, features = ["authoring"] }
@@ -68,6 +69,7 @@ workflow = [
     "dep:nara_cook",
     "dep:nara_dev_protocol",
     "dep:nara_editor_ipc",
+    "dep:nara_physics",
     "dep:nara_physics2d",
     "dep:nara_physics3d",
     "nara_reflect/serde",

@@ -1,28 +1,45 @@
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, OnceLock},
-};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+#[cfg(feature = "3d")]
+use std::sync::{Arc, OnceLock};
+
+#[cfg(feature = "3d")]
 use glam::DVec3;
-use nara_asset::AssetProductRef;
+use nara_asset::{AssetProductRef, AssetSlotRevision};
+#[cfg(feature = "3d")]
 use nara_core::Vec3;
 
-use crate::query::{
-    AREA_COUNT, DEFAULT_AREA_COSTS, LinkDeclaration, NavAreaId, NavAreaMask, NavQueryError,
-    OffMeshLink3d, ResolvedLink, SurfaceIndex, valid_cost,
+use crate::{
+    NavAreaId, NavAreaMask, NavQueryError,
+    filter::{AREA_COUNT, valid_cost},
+};
+#[cfg(feature = "3d")]
+use crate::{
+    OffMeshLink3d,
+    filter::DEFAULT_AREA_COSTS,
+    query::{LinkDeclaration, ResolvedLink, SurfaceIndex},
 };
 
 mod cooked;
+#[cfg(feature = "2d")]
 mod two_d;
 
-pub use cooked::{NavMeshDimension, validate_cooked_nav_mesh};
+#[cfg(feature = "2d")]
 pub(crate) use two_d::{LinkAnchor2d, ResolvedLink2d};
+#[cfg(feature = "2d")]
 pub use two_d::{NavMesh2dAsset, OffMeshLink2d};
+
+#[derive(Debug)]
+pub(crate) struct AssetBinding {
+    pub(crate) product: AssetProductRef,
+    pub(crate) revision: AssetSlotRevision,
+}
 
 pub(crate) const MAX_ROWS: usize = 1 << 18;
 pub(crate) const MAX_COORDINATE: f32 = 1e8;
 pub(crate) const MAX_LINKS_PER_FACE: usize = 64;
 
+#[cfg(feature = "3d")]
 /// A walkable triangle surface in scene units. Full XYZ vertex identity keeps overlapping
 /// floors separate. Triangles sharing an indexed edge share a navigation portal.
 #[derive(Clone, Debug)]
@@ -38,6 +55,7 @@ pub struct NavMeshAsset {
     links: Arc<[ResolvedLink]>,
 }
 
+#[cfg(feature = "3d")]
 impl PartialEq for NavMeshAsset {
     fn eq(&self, other: &Self) -> bool {
         self.source_vertices == other.source_vertices
@@ -63,8 +81,6 @@ pub enum NavMeshError {
     InvalidCooked,
     #[error("unsupported NNAV version {0}")]
     UnsupportedVersion(u32),
-    #[error("unsupported NNAV dimension {0}")]
-    UnsupportedDimension(u32),
     #[error("NNAV dimension {actual} does not match expected dimension {expected}")]
     DimensionMismatch { expected: u32, actual: u32 },
     #[error("navigation needs 3..={MAX_ROWS} vertices and 1..={MAX_ROWS} triangles")]
@@ -101,6 +117,7 @@ pub enum NavMeshError {
     NotResident(AssetProductRef),
 }
 
+#[cfg(feature = "3d")]
 impl NavMeshAsset {
     /// Validates a walkable triangle mesh. Winding is normalized to counterclockwise in XZ.
     /// Use the same vertex indices on both sides of a traversable edge.
@@ -356,6 +373,7 @@ impl<const AXES: usize> LinkBudget<AXES> {
         Ok(())
     }
 
+    #[cfg(feature = "3d")]
     pub(crate) fn remove(&mut self, key: LinkKey<AXES>, faces: impl Iterator<Item = u32>) {
         self.keys.remove(&key);
         for face in faces {

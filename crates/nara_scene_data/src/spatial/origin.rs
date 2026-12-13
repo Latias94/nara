@@ -7,6 +7,8 @@ use nara_ecs::{
     ScheduleLabel, SystemParam, SystemSet, With, World, bevy_ecs::entity::EntityHashMap,
 };
 
+use crate::{EntityIdentity, EntityOrderKey};
+
 use super::{
     ChildOf, FloatingOrigin3d, FloatingOriginSettings3d, GlobalTransform3d, Spatial3dPass,
     SpatialSet, Transform3d, WorldOriginOffset3d, has_valid_spatial_ancestry_3d,
@@ -92,7 +94,14 @@ pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
     Ok(())
 }
 
-type Anchors = QueryState<(Entity, &'static GlobalTransform3d), With<FloatingOrigin3d>>;
+type Anchors = QueryState<
+    (
+        Entity,
+        &'static GlobalTransform3d,
+        Option<&'static EntityIdentity>,
+    ),
+    With<FloatingOrigin3d>,
+>;
 
 fn rebase_origin(world: &mut World, anchors: &mut Anchors) {
     let settings = *world.resource::<FloatingOriginSettings3d>();
@@ -104,10 +113,10 @@ fn rebase_origin(world: &mut World, anchors: &mut Anchors) {
     }
     let Some((_, position)) = anchors
         .iter(world)
-        .filter(|(entity, _)| has_valid_spatial_ancestry_3d(world, *entity))
-        .map(|(entity, pose)| (entity, pose.translation()))
+        .filter(|(entity, _, _)| has_valid_spatial_ancestry_3d(world, *entity))
+        .map(|(entity, pose, identity)| (EntityOrderKey::new(entity, identity), pose.translation()))
         .filter(|(_, position)| position.is_finite())
-        .min_by_key(|(entity, _)| entity.to_bits())
+        .min_by_key(|(key, _)| *key)
     else {
         return;
     };

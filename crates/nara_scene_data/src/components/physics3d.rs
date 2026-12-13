@@ -3,30 +3,37 @@ use std::sync::Arc;
 use nara_asset::{AssetProductRef, model::MeshAsset};
 use nara_core::Vec3;
 use nara_ecs::Component;
+use nara_physics::RigidBodyMode;
 use nara_reflect::{ComponentCodecError, PackedF32, PackedU32, Schema};
 
 use crate::spatial::Transform3d;
 
-/// Motion mode of an authored 3D body. A collider by itself has static motion.
-#[derive(Component, Schema, Debug, Clone, PartialEq, Eq)]
+/// The motion authority of a 3D body. Use the same component in scenes and ECS.
+#[derive(Component, Schema, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[component(summary_tick)]
 #[require(Transform3d)]
 #[schema(
-    crate = "nara_reflect",
-    id = "nara.RigidBody3dSource",
+    id = "nara.RigidBody3d",
     version = 1,
+    group = "Physics",
     default,
+    authoring_initial,
     alias = "Rigid Body 3D"
 )]
-pub struct RigidBody3dSource {
-    #[schema(choices("static", "kinematic", "dynamic"))]
-    pub mode: String,
+pub struct RigidBody3d {
+    pub mode: RigidBodyMode,
 }
 
-impl Default for RigidBody3dSource {
-    fn default() -> Self {
-        Self {
-            mode: "static".into(),
-        }
+#[allow(non_upper_case_globals)]
+impl RigidBody3d {
+    pub const Static: Self = Self::new(RigidBodyMode::Static);
+    pub const Dynamic: Self = Self::new(RigidBodyMode::Dynamic);
+    pub const KinematicPosition: Self = Self::new(RigidBodyMode::KinematicPosition);
+    pub const KinematicVelocity: Self = Self::new(RigidBodyMode::KinematicVelocity);
+
+    #[must_use]
+    pub const fn new(mode: RigidBodyMode) -> Self {
+        Self { mode }
     }
 }
 

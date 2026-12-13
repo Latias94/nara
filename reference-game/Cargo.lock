@@ -2540,7 +2540,10 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_scene",
+ "ron",
  "rstar 0.14.0",
+ "serde",
+ "spade",
  "thiserror 2.0.21",
 ]
 
@@ -2761,6 +2764,7 @@ dependencies = [
  "nara_asset",
  "nara_core",
  "nara_ecs",
+ "nara_physics",
  "nara_reflect",
  "ron",
  "serde",

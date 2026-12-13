@@ -36,7 +36,9 @@ pub use spatial::{
     WorldPartitionCell, WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
 };
 
-pub use nara_scene_data::{DespawnAfter, Easing, Name, SpatialDiscontinuity, Tags};
+pub use nara_scene_data::{
+    DespawnAfter, Easing, EntityIdentity, EntityOrderKey, Name, SpatialDiscontinuity, Tags,
+};
 #[cfg(feature = "runtime")]
 pub use runtime::tilemap::{ResolveTilemapAssets, TilemapAsset, install_tilemap_resolution};
 #[cfg(feature = "runtime")]
@@ -69,7 +71,7 @@ pub mod prelude {
         GlobalTransform2d, GlobalTransform3d, Spatial3dPlugin, SpatialPlugin, Transform2d,
         Transform3d,
     };
-    pub use crate::{DespawnAfter, Name, SpatialDiscontinuity, Tags, Visibility};
+    pub use crate::{DespawnAfter, EntityIdentity, Name, SpatialDiscontinuity, Tags, Visibility};
     #[cfg(feature = "runtime")]
     pub use crate::{
         PrefabAsset, RegisterSceneComponent, SceneAsset, SceneError, SceneEvent, SceneInstanceId,

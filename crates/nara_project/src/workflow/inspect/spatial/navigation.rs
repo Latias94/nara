@@ -47,7 +47,7 @@ pub(super) fn verify(
 mod available {
     use std::sync::Arc;
 
-    use nara_asset::{AssetPathScope, ImportContext, NAV_MESH_IMPORTER};
+    use nara_asset::{AssetPathScope, ImportContext, NAV_MESH_3D_IMPORTER};
     use nara_core::Vec3;
     use nara_nav::{
         NavMeshQuery, NavRaycastOutcome, NavReachability,
@@ -229,7 +229,7 @@ mod available {
         digests: &mut BTreeMap<AssetId, String>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<NavMeshQuery> {
-        if asset.meta().importer() != NAV_MESH_IMPORTER {
+        if asset.meta().importer() != NAV_MESH_3D_IMPORTER {
             diagnostics.push(recipe_error(
                 scene,
                 asset,
@@ -295,7 +295,7 @@ mod available {
                 .index
                 .record_for_id(id)
                 .and_then(|row| scene.index.indexed_asset(row))
-                .filter(|asset| asset.meta().importer() == NAV_MESH_IMPORTER)
+                .filter(|asset| asset.meta().importer() == NAV_MESH_3D_IMPORTER)
         };
         let mut assets: Vec<_> = scene
             .asset_hints()
@@ -341,7 +341,7 @@ mod available {
                     .database
                     .records()
                     .filter_map(|row| scene.index.indexed_asset(row))
-                    .filter(|asset| asset.meta().importer() == NAV_MESH_IMPORTER),
+                    .filter(|asset| asset.meta().importer() == NAV_MESH_3D_IMPORTER),
             );
         }
         assets.sort_unstable_by_key(|asset| asset.id());

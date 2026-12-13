@@ -1,3 +1,5 @@
+use nara_physics::PhysicsDimension;
+
 use std::time::Duration;
 
 use nara_app::{App, FixedTime};
@@ -5,8 +7,8 @@ use nara_core::Vec2;
 use nara_ecs::{Entity, Messages, bevy_ecs::message::MessageCursor};
 use nara_physics2d::SensorEvent;
 use nara_physics2d::{
-    Collider2d, CollisionEvent, ContactEvent2d, ContactForceEvent2d, Physics2dPlugin,
-    PhysicsWorld2d, RigidBody2d, Sensor2d,
+    Collider2d, CollisionEvent, ContactEvent, ContactForceEvent, Physics2dPlugin, PhysicsWorld2d,
+    RigidBody2d, Sensor2d,
 };
 use nara_scene::spatial::Transform2d;
 
@@ -45,7 +47,7 @@ fn publishes_touch_geometry_forces_and_sensor_lifetimes() {
         .id();
     let actor = world
         .spawn((
-            RigidBody2d::Kinematic,
+            RigidBody2d::KinematicPosition,
             Collider2d::Circle { radius: 0.5 },
             Transform2d::from_xy(10.25, 0.0),
         ))
@@ -53,7 +55,7 @@ fn publishes_touch_geometry_forces_and_sensor_lifetimes() {
     let (solid_a, solid_b) = pair(floor, ball);
     let (sensor_a, sensor_b) = pair(sensor, actor);
 
-    app.update_with_delta(step * 3).unwrap();
+    app.update_with_delta(step).unwrap();
     let world = app.world();
     let physics = world.resource::<PhysicsWorld2d>();
     let ongoing = physics.contacts_with(ball);
@@ -63,7 +65,7 @@ fn publishes_touch_geometry_forces_and_sensor_lifetimes() {
 
     let mut contacts = MessageCursor::default();
     let events: Vec<_> = contacts
-        .read(world.resource::<Messages<ContactEvent2d>>())
+        .read(world.resource::<Messages<ContactEvent>>())
         .copied()
         .collect();
     let start = events
@@ -78,7 +80,7 @@ fn publishes_touch_geometry_forces_and_sensor_lifetimes() {
     } else {
         Vec2::NEG_Y
     };
-    assert!(start.normal.abs_diff_eq(up, 1.0e-4), "{start:?}");
+    assert!(start.normal.truncate().abs_diff_eq(up, 1.0e-4), "{start:?}");
     let entered = events
         .iter()
         .find(|event| (event.a, event.b) == (sensor_a, sensor_b))
@@ -92,20 +94,29 @@ fn publishes_touch_geometry_forces_and_sensor_lifetimes() {
             .read(world.resource::<Messages<SensorEvent>>())
             .copied()
             .collect::<Vec<_>>(),
-        [SensorEvent::Entered(sensor_a, sensor_b)]
+        [SensorEvent::Entered {
+            dimension: PhysicsDimension::TwoD,
+            a: sensor_a,
+            b: sensor_b
+        }]
     );
     assert!(
         collisions
             .read(world.resource::<Messages<CollisionEvent>>())
-            .any(|event| *event == CollisionEvent::Started(sensor_a, sensor_b))
+            .any(|event| *event
+                == CollisionEvent::Started {
+                    dimension: PhysicsDimension::TwoD,
+                    a: sensor_a,
+                    b: sensor_b
+                })
     );
-    let forces = world.resource::<Messages<ContactForceEvent2d>>();
+    let forces = world.resource::<Messages<ContactForceEvent>>();
     assert!(MessageCursor::default().read(forces).any(|force| {
         (force.a, force.b) == (solid_a, solid_b)
             && force.total_force_magnitude > 0.0
             && force.max_force_magnitude > 0.0
-            && force.total_force.dot(up) > 0.0
-            && force.max_force_direction.dot(up) > 0.99
+            && force.total_force.truncate().dot(up) > 0.0
+            && force.max_force_direction.truncate().dot(up) > 0.99
     }));
     assert!(
         MessageCursor::default()
@@ -114,7 +125,7 @@ fn publishes_touch_geometry_forces_and_sensor_lifetimes() {
     );
 
     app.update_with_delta(step / 2).unwrap();
-    assert!(app.world().resource::<Messages<ContactEvent2d>>().len() >= 2);
+    assert!(app.world().resource::<Messages<ContactEvent>>().len() >= 2);
     app.world_mut().unwrap().despawn(sensor);
     app.update_with_delta(step / 2).unwrap();
     let world = app.world();
@@ -129,15 +140,24 @@ fn publishes_touch_geometry_forces_and_sensor_lifetimes() {
             .read(world.resource::<Messages<SensorEvent>>())
             .copied()
             .collect::<Vec<_>>(),
-        [SensorEvent::Exited(sensor_a, sensor_b)]
+        [SensorEvent::Exited {
+            dimension: PhysicsDimension::TwoD,
+            a: sensor_a,
+            b: sensor_b
+        }]
     );
     assert!(
         collisions
             .read(world.resource::<Messages<CollisionEvent>>())
-            .any(|event| *event == CollisionEvent::Stopped(sensor_a, sensor_b))
+            .any(|event| *event
+                == CollisionEvent::Stopped {
+                    dimension: PhysicsDimension::TwoD,
+                    a: sensor_a,
+                    b: sensor_b
+                })
     );
     let exited = contacts
-        .read(world.resource::<Messages<ContactEvent2d>>())
+        .read(world.resource::<Messages<ContactEvent>>())
         .find(|event| (event.a, event.b) == (sensor_a, sensor_b))
         .unwrap();
     assert!(!exited.started && exited.is_sensor);
@@ -147,7 +167,7 @@ fn publishes_touch_geometry_forces_and_sensor_lifetimes() {
     app.step_fixed(step).unwrap();
     assert!(
         MessageCursor::default()
-            .read(app.world().resource::<Messages<ContactEvent2d>>())
+            .read(app.world().resource::<Messages<ContactEvent>>())
             .all(|event| !event.started)
     );
 }

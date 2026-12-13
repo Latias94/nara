@@ -406,7 +406,7 @@ pub(super) fn geometry_changed(before: &SceneEntity, after: &SceneEntity) -> boo
             "nara.ColliderSource"
                 | "nara.Collider3dSource"
                 | "nara.RigidBody2d"
-                | "nara.RigidBody3dSource"
+                | "nara.RigidBody3d"
                 | "nara.SpriteSource"
                 | "nara.TilemapSource"
                 | "nara.Mesh3dSource"

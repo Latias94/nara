@@ -26,8 +26,8 @@ use nara_render_data::{
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity},
     components::{
-        AmbientLight, AnimationSource, DirectionalLight, Mesh3dSource, PointLight,
-        RigidBody3dSource, SpotLight, StandardMaterialSource,
+        AmbientLight, AnimationSource, DirectionalLight, Mesh3dSource, PointLight, RigidBody3d,
+        SpotLight, StandardMaterialSource,
     },
     spatial::{MorphWeights3d, Transform3d, Visibility},
 };
@@ -656,8 +656,8 @@ pub(super) fn frames(document: &SceneDocument) -> Result<Frames, BakeError> {
                 return Err(invalid(format!("invalid world transform on {}", row.id)));
             }
             moving |= row
-                .typed::<RigidBody3dSource>()?
-                .is_some_and(|body| body.mode != "static")
+                .typed::<RigidBody3d>()?
+                .is_some_and(|body| body != RigidBody3d::Static)
                 || row.typed::<AnimationSource>()?.is_some()
                 || row.typed::<BoneSocket>()?.is_some()
                 || row.typed::<MorphWeights3d>()?.is_some();

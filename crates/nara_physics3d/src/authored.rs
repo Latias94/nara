@@ -19,12 +19,12 @@ use nara_asset::{
 };
 use nara_core::{Affine3A, Mat3};
 use nara_scene::{
-    components::{Collider3dSource, MeshCollider3d, ModelScene3dSource, RigidBody3dSource},
+    components::{Collider3dSource, MeshCollider3d, ModelScene3dSource},
     spatial::{ChildOf, GlobalTransform3d, Transform3d},
 };
 
 use crate::{
-    Collider3d, CompoundCollider3d, RigidBody3d,
+    Collider3d, CompoundCollider3d,
     simulation::{SpatialAncestors, composed_pose},
 };
 
@@ -46,47 +46,6 @@ pub(super) fn register_asset_loaders(app: &mut App) -> Result<(), PluginError> {
         app.register_asset_loader(ConvexHullSetLoader)?;
     }
     Ok(())
-}
-
-#[derive(Component)]
-pub(super) struct AuthoredBody(RigidBody3d);
-
-type BodySources<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Entity,
-        Option<&'static RigidBody3dSource>,
-        Option<&'static AuthoredBody>,
-    ),
-    Or<(With<RigidBody3dSource>, With<AuthoredBody>)>,
->;
-
-pub(super) fn hydrate_bodies(mut commands: Commands, sources: BodySources) {
-    for (entity, source, authored) in &sources {
-        let Some(source) = source else {
-            commands
-                .entity(entity)
-                .try_remove::<(AuthoredBody, RigidBody3d)>();
-            continue;
-        };
-        let body = match source.mode.as_str() {
-            "static" => RigidBody3d::Static,
-            "kinematic" => RigidBody3d::Kinematic,
-            "dynamic" => RigidBody3d::Dynamic,
-            _ => {
-                commands
-                    .entity(entity)
-                    .try_remove::<(AuthoredBody, RigidBody3d)>();
-                continue;
-            }
-        };
-        if authored.is_none_or(|applied| applied.0 != body) {
-            commands
-                .entity(entity)
-                .try_insert((body, AuthoredBody(body)));
-        }
-    }
 }
 
 #[derive(Component, PartialEq)]

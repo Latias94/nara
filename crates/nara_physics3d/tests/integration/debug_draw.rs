@@ -638,7 +638,7 @@ fn body_activation_kinematics_and_sensors_use_distinct_colors() {
     let kinematic = world
         .spawn((
             Transform3d::from_translation(Vec3::X * -10.0),
-            RigidBody3d::Kinematic,
+            RigidBody3d::KinematicPosition,
             shape.clone(),
         ))
         .id();
@@ -655,7 +655,7 @@ fn body_activation_kinematics_and_sensors_use_distinct_colors() {
     let sensor = world
         .spawn((
             Transform3d::from_translation(Vec3::X * 20.0),
-            RigidBody3d::Kinematic,
+            RigidBody3d::KinematicPosition,
             shape,
             Sensor3d,
         ))

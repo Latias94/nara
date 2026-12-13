@@ -8,8 +8,8 @@ description = "Headless project schema, asset cooking, preview, and delivery for
 
 [features]
 default = ["2d", "3d", "baozi-importer"]
-2d = ["delivery", "schema-2d", "dep:nara_render_2d"]
-3d = ["delivery", "schema-3d", "dep:nara_pbr_shader", "nara_nav/nav-bake"]
+2d = ["delivery", "schema-2d", "dep:nara_render_2d", "nara_nav/bake-2d"]
+3d = ["delivery", "schema-3d", "dep:nara_pbr_shader", "nara_nav/bake-3d"]
 baozi-importer = ["3d", "dep:nara_import_baozi"]
 schema-2d = ["dep:nara_physics2d"]
 schema-3d = ["dep:nara_physics3d"]
@@ -19,7 +19,6 @@ delivery = [
     "dep:brotli",
     "dep:flate2",
     "dep:nara_animation",
-    "dep:nara_nav",
     "dep:nara_render_core",
     "dep:nara_ui",
     "dep:rustix",

@@ -150,7 +150,7 @@ fn setup(world: &mut World) -> SystemResult {
             grounded: false,
         },
         Transform2d::from_xy(-8.0, -0.5),
-        RigidBody2d::Kinematic,
+        RigidBody2d::KinematicPosition,
         collider,
         Sprite::from_color(Vec2::new(0.56, 1.0), Color::rgb(0.95, 0.67, 0.26)).with_layer(1),
     ));
@@ -231,7 +231,12 @@ fn collect_coins(
     mut demo: Option<ResMut<DemoRun>>,
 ) {
     for &event in events.read() {
-        if let SensorEvent::Entered(first, second) = event {
+        if let SensorEvent::Entered {
+            dimension: PhysicsDimension::TwoD,
+            a: first,
+            b: second,
+        } = event
+        {
             let coin = if first == *player {
                 second
             } else if second == *player {
