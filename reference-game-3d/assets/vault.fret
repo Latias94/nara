@@ -116,10 +116,8 @@ skin ControlSkin {
 }
 
 skin MenuScrimSkin {
-    inset_top: 0px
-    inset_bottom: 0px
-    inset_start: 0px
-    inset_end: 0px
+    w: 100vw
+    h: 100vh
     z_index: 1
     align: .center
     distribute: .center
@@ -218,34 +216,36 @@ skin TerminalButtonSkin {
 }
 
 export component VaultHud() {
-    col(
-        skin: OverlaySkin,
-        key: "hud",
-        pad_start: $view.safe_start + 16px,
-        pad_end: $view.safe_end + 16px,
-        pad_top: $view.safe_top + 16px,
-        pad_bottom: $view.safe_bottom + 16px,
-    ) {
-        col(skin: [PlateSkin, MissionSkin]) {
-            text("RELAY VAULT", skin: EyebrowSkin)
-            text(objective, skin: ObjectiveSkin)
-            row(skin: StatusRowSkin) {
-                row(skin: StatusSkin) {
-                    text("POWER CELL", skin: StatusLabelSkin)
-                    text(cell, skin: StatusValueSkin)
-                }
-                row(skin: StatusSkin) {
-                    text("PULSE", skin: StatusLabelSkin)
-                    text(pulse, skin: StatusValueSkin)
+    stack(w: 100vw, h: 100vh, hit: .passthrough) {
+        col(
+            skin: OverlaySkin,
+            key: "hud",
+            pad_start: $view.safe_start + 16px,
+            pad_end: $view.safe_end + 16px,
+            pad_top: $view.safe_top + 16px,
+            pad_bottom: $view.safe_bottom + 16px,
+        ) {
+            col(skin: [PlateSkin, MissionSkin]) {
+                text("RELAY VAULT", skin: EyebrowSkin)
+                text(objective, skin: ObjectiveSkin)
+                row(skin: StatusRowSkin) {
+                    row(skin: StatusSkin) {
+                        text("POWER CELL", skin: StatusLabelSkin)
+                        text(cell, skin: StatusValueSkin)
+                    }
+                    row(skin: StatusSkin) {
+                        text("PULSE", skin: StatusLabelSkin)
+                        text(pulse, skin: StatusValueSkin)
+                    }
                 }
             }
-        }
-        row(skin: [PlateSkin, ControlsSkin]) {
-            text("WASD / Arrows  Move", skin: ControlSkin)
-            text("Space  Jump", skin: ControlSkin)
-            text("E  Fire pulse", skin: ControlSkin)
-            text("Esc  Pause", skin: ControlSkin)
-            text("R  Restart", skin: ControlSkin)
+            row(skin: [PlateSkin, ControlsSkin]) {
+                text("WASD / Arrows  Move", skin: ControlSkin)
+                text("Space  Jump", skin: ControlSkin)
+                text("E  Fire pulse", skin: ControlSkin)
+                text("Esc  Pause", skin: ControlSkin)
+                text("R  Restart", skin: ControlSkin)
+            }
         }
         if (paused == true || won) {
             row(skin: MenuScrimSkin, key: "run-menu", hit: .opaque) {
