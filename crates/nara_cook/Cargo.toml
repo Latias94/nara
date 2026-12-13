@@ -7,23 +7,21 @@ license.workspace = true
 description = "Headless project schema, asset cooking, preview, and delivery for Nara."
 
 [features]
-default = ["2d", "3d", "baozi-importer"]
+default = ["2d", "3d", "baozi-importer", "web-export"]
 2d = ["delivery", "schema-2d", "dep:nara_render_2d", "nara_nav/bake-2d"]
 3d = ["delivery", "schema-3d", "dep:nara_pbr_shader", "nara_nav/bake-3d"]
 baozi-importer = ["3d", "dep:nara_import_baozi"]
 schema-2d = ["dep:nara_physics2d", "nara_camera_rig/2d"]
 schema-3d = ["dep:nara_physics3d", "nara_camera_rig/3d", "nara_animation/skeletal-3d"]
 source-preview = ["delivery", "nara_scene/hot-reload"]
+web-export = ["delivery", "dep:brotli", "dep:flate2", "dep:wasmparser"]
 delivery = [
     "dep:blake3",
-    "dep:brotli",
-    "dep:flate2",
     "dep:nara_animation",
     "dep:nara_render_core",
     "dep:nara_ui",
     "dep:rustix",
     "dep:tempfile",
-    "dep:wasmparser",
     "nara_asset/cook",
     "nara_content/cook",
     "nara_render_data/cooked",

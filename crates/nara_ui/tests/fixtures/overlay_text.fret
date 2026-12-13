@@ -1,0 +1,7 @@
+@fret(1)
+
+export component Hud() {
+    row(bg: #38a889, w: 224px, h: 96px, pad: 16px) {
+        text("World UI", color: #ffffff, font_size: 22px, w: 180px, h: 42px)
+    }
+}

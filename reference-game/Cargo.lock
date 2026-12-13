@@ -48,21 +48,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "alloc-no-stdlib"
-version = "3.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
-
-[[package]]
-name = "alloc-stdlib"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
-dependencies = [
- "alloc-no-stdlib",
-]
-
-[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -537,27 +522,6 @@ checksum = "553c5d846a6ba5150c65e3b1b8ec073bcf1abc20f9b7220de384a4443ea4e20a"
 dependencies = [
  "bytes",
  "cfg_aliases",
-]
-
-[[package]]
-name = "brotli"
-version = "9.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8aa80dae1bf2461007e6b64308edc7c59b1aca84e5b0fc59dc0a22606d897a86"
-dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
- "brotli-decompressor",
-]
-
-[[package]]
-name = "brotli-decompressor"
-version = "6.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "968e28b51837a735d00f25c8d10cca6ab376cec4813a65bb8eab1bbce97502c2"
-dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
 ]
 
 [[package]]
@@ -1198,7 +1162,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 [[package]]
 name = "fret-base"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=364cc9d56b99ee1f994ab8652cbf97d5542233e4#364cc9d56b99ee1f994ab8652cbf97d5542233e4"
+source = "git+https://github.com/fret-ui/fret?rev=c97e9fdea88aa21dc079809726994ac1c667b88f#c97e9fdea88aa21dc079809726994ac1c667b88f"
 dependencies = [
  "fret-core",
  "fret-data",
@@ -1213,7 +1177,7 @@ dependencies = [
 [[package]]
 name = "fret-compiler"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=364cc9d56b99ee1f994ab8652cbf97d5542233e4#364cc9d56b99ee1f994ab8652cbf97d5542233e4"
+source = "git+https://github.com/fret-ui/fret?rev=c97e9fdea88aa21dc079809726994ac1c667b88f#c97e9fdea88aa21dc079809726994ac1c667b88f"
 dependencies = [
  "fret-loader",
  "fret-syntax",
@@ -1225,7 +1189,7 @@ dependencies = [
 [[package]]
 name = "fret-core"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=364cc9d56b99ee1f994ab8652cbf97d5542233e4#364cc9d56b99ee1f994ab8652cbf97d5542233e4"
+source = "git+https://github.com/fret-ui/fret?rev=c97e9fdea88aa21dc079809726994ac1c667b88f#c97e9fdea88aa21dc079809726994ac1c667b88f"
 dependencies = [
  "bitflags 2.13.2",
  "fret-render",
@@ -1245,7 +1209,7 @@ dependencies = [
 [[package]]
 name = "fret-data"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=364cc9d56b99ee1f994ab8652cbf97d5542233e4#364cc9d56b99ee1f994ab8652cbf97d5542233e4"
+source = "git+https://github.com/fret-ui/fret?rev=c97e9fdea88aa21dc079809726994ac1c667b88f#c97e9fdea88aa21dc079809726994ac1c667b88f"
 dependencies = [
  "fret-compiler",
  "fret-core",
@@ -1264,12 +1228,12 @@ dependencies = [
 [[package]]
 name = "fret-loader"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=364cc9d56b99ee1f994ab8652cbf97d5542233e4#364cc9d56b99ee1f994ab8652cbf97d5542233e4"
+source = "git+https://github.com/fret-ui/fret?rev=c97e9fdea88aa21dc079809726994ac1c667b88f#c97e9fdea88aa21dc079809726994ac1c667b88f"
 
 [[package]]
 name = "fret-render"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=364cc9d56b99ee1f994ab8652cbf97d5542233e4#364cc9d56b99ee1f994ab8652cbf97d5542233e4"
+source = "git+https://github.com/fret-ui/fret?rev=c97e9fdea88aa21dc079809726994ac1c667b88f#c97e9fdea88aa21dc079809726994ac1c667b88f"
 dependencies = [
  "bytemuck",
  "png",
@@ -1282,12 +1246,12 @@ dependencies = [
 [[package]]
 name = "fret-syntax"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=364cc9d56b99ee1f994ab8652cbf97d5542233e4#364cc9d56b99ee1f994ab8652cbf97d5542233e4"
+source = "git+https://github.com/fret-ui/fret?rev=c97e9fdea88aa21dc079809726994ac1c667b88f#c97e9fdea88aa21dc079809726994ac1c667b88f"
 
 [[package]]
 name = "fret-wgpu"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=364cc9d56b99ee1f994ab8652cbf97d5542233e4#364cc9d56b99ee1f994ab8652cbf97d5542233e4"
+source = "git+https://github.com/fret-ui/fret?rev=c97e9fdea88aa21dc079809726994ac1c667b88f#c97e9fdea88aa21dc079809726994ac1c667b88f"
 dependencies = [
  "bytemuck",
  "etagere",
@@ -2439,8 +2403,6 @@ name = "nara_cook"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "brotli",
- "flate2",
  "libc",
  "nara_animation",
  "nara_asset",
@@ -2463,7 +2425,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml",
- "wasmparser",
  "windows-sys 0.101.0",
 ]
 
@@ -4929,16 +4890,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "wasmparser"
-version = "0.245.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f08c9adee0428b7bddf3890fc27e015ac4b761cc608c822667102b8bfd6995e"
-dependencies = [
- "bitflags 2.13.2",
- "indexmap",
 ]
 
 [[package]]

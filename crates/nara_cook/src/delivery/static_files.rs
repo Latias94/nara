@@ -11,7 +11,9 @@ use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 
 use nara_asset::source::SourceDirectory;
 
-use nara_manifest::{extra_file_key, is_desktop_static_path, is_static_path};
+#[cfg(feature = "web-export")]
+use nara_manifest::is_static_path;
+use nara_manifest::{extra_file_key, is_desktop_static_path};
 
 use super::{DeliveryError, GAME_ARCHIVE, PSO_MANIFEST, PSO_MANIFEST_COOKED, check_export_stop};
 
@@ -20,6 +22,7 @@ mod tests;
 
 #[derive(Clone, Copy)]
 pub(super) enum StaticFiles {
+    #[cfg(feature = "web-export")]
     Web,
     Desktop,
 }
@@ -164,6 +167,7 @@ impl StaticFiles {
             .map_err(|error| self.io(input, error))?
         {
             let message = match self {
+                #[cfg(feature = "web-export")]
                 Self::Web => "choose an export destination outside web_static_dir",
                 Self::Desktop => "choose an export destination outside every extra_files directory",
             };
@@ -227,6 +231,7 @@ impl StaticFiles {
             check_export_stop(stop)?;
             let invalid_name = |path: &Path| {
                 let message = match self {
+                    #[cfg(feature = "web-export")]
                     Self::Web => "use a portable name without a leading dot",
                     Self::Desktop => "use a portable name without whitespace or a leading dot",
                 };
@@ -238,6 +243,7 @@ impl StaticFiles {
                 Err(name) => return Err(invalid_name(&path.join(name))),
             };
             let key = match self {
+                #[cfg(feature = "web-export")]
                 Self::Web => name.to_lowercase(),
                 Self::Desktop => extra_file_key(&name),
             };
@@ -245,6 +251,7 @@ impl StaticFiles {
                 continue;
             }
             let valid_name = match self {
+                #[cfg(feature = "web-export")]
                 Self::Web => is_static_path(&name),
                 Self::Desktop => is_desktop_static_path(&name),
             };
@@ -328,6 +335,7 @@ impl StaticFiles {
     pub(super) fn io(self, path: &Path, source: io::Error) -> DeliveryError {
         let path = path.to_owned();
         match self {
+            #[cfg(feature = "web-export")]
             Self::Web => DeliveryError::WebStatic { path, source },
             Self::Desktop => DeliveryError::ExtraFile { path, source },
         }

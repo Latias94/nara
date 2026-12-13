@@ -5,16 +5,11 @@ use nara_input::InputPlugin;
 use nara_ui::{
     Ui, UiDocument, UiOverlay, UiPlugin, UiValue,
     binding::{UiBindable, UiBindingAppExt},
-    parse_blueprint,
 };
 use std::time::Duration;
 
 fn document() -> UiDocument {
-    UiDocument::new(
-        parse_blueprint("@fret(1)\nexport component Hud() { frame }").unwrap(),
-        "Hud",
-    )
-    .unwrap()
+    UiDocument::from_fretb(include_bytes!("../fixtures/simple.fretb"), "Hud").unwrap()
 }
 
 #[test]

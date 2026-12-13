@@ -5,7 +5,6 @@ use nara_render_core::Extent2d;
 
 use super::*;
 use crate::overlay::tests::{readback, ui_gpu};
-use crate::test_support::package;
 
 const ATLAS: &str = "panel.atlas.json/icon";
 const SECOND_IMAGE: &str = "other.png";
@@ -33,28 +32,6 @@ fn texture_transaction_keeps_the_warm_pass_and_metadata_on_failure() {
     let target = PassTargetKey::new(format)
         .with_sample_count(1, &gpu.renderer)
         .unwrap();
-    let blueprint = |shader| {
-        package::blueprint(
-            &format!(
-                r#"@fret(1)
-
-export component Panel() {{
-    row {{
-        sprite(w: 12px, h: 16px, texture: asset("{ATLAS}"))
-        frame(w: 4px, h: 16px) @material("{shader}")
-    }}
-}}"#
-            ),
-            &[(
-                ATLAS,
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../reference-game/assets/power-cell.png"
-                )),
-            )],
-        )
-        .unwrap()
-    };
     let descriptor = wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -149,9 +126,12 @@ export component Panel() {{
         0.0,
     );
     let original = Arc::clone(&first.snapshot);
-    let mut doc =
-        UiDocument::with_resources(blueprint(ORIGINAL_SHADER), "Panel", Arc::clone(&original))
-            .unwrap();
+    let mut doc = UiDocument::with_resources(
+        crate::test_bundle(include_bytes!("../fixtures/material.fretb")),
+        "Panel",
+        Arc::clone(&original),
+    )
+    .unwrap();
     let atlas_path = doc.data_mut().path("$asset::panel.atlas.json/icon");
     let image_path = doc.data_mut().path("$asset::other.png");
     let shader_path = material_path(doc.data_mut(), ORIGINAL_SHADER);
@@ -216,7 +196,7 @@ export component Panel() {{
         0.25,
     );
     let replacement = |staged: &StagedResources| UiBundlePatch {
-        blueprint: blueprint(REPLACEMENT_SHADER),
+        program: crate::test_bundle(include_bytes!("../fixtures/material_reloaded.fretb")),
         resources: Arc::clone(&staged.snapshot),
     };
     let rejected_patch = replacement(&rejected);

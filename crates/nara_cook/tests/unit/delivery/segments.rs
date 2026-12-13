@@ -4,21 +4,14 @@ mod runtime_boot;
 #[cfg(feature = "3d")]
 use nara_asset::model::MeshTopology;
 use nara_asset::{
-    AssetLoadError, NpakEntryKind, RuntimeAssetBackend, RuntimeAssetSource, SegmentCancellation,
-    SegmentError, SegmentGet, SegmentHttpResponse, SegmentSink, SegmentTransport,
-    SegmentedAssetBackend,
+    NpakEntryKind,
     cooked::{NpakArchive, NpakCompression},
 };
 #[cfg(feature = "3d")]
 use nara_pbr_shader::{
     MaterialLayoutTier, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
 };
-use nara_scene::cooked::{CookedScene, boot};
-use std::{
-    sync::{Arc, Mutex},
-    thread,
-    time::Duration,
-};
+use std::{fs, thread, time::Duration};
 
 use super::*;
 use crate::delivery::assets::Payload;
@@ -290,6 +283,7 @@ fn two_scene_pack(first: &[u8]) -> Pack {
     pack
 }
 
+#[cfg(feature = "web-export")]
 #[test]
 fn web_boot_budget_charges_the_resident_record_for_the_entire_closure() {
     let mut pack = two_scene_pack(b"entry");
@@ -318,6 +312,48 @@ fn web_boot_budget_charges_the_resident_record_for_the_entire_closure() {
     assert!(error.to_string().contains("first.scene.ron"));
     assert!(error.to_string().contains(&dependency.to_string()));
     assert!(!error.to_string().contains("second.scene.ron"));
+}
+
+#[test]
+fn cook_collects_only_packs_obsoleted_by_a_successful_publication() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let state = root.join(".nara");
+    let scenes = scene_ids();
+    let (original, _) = cook(
+        &two_scene_pack(b"original"),
+        &scenes,
+        &[],
+        root,
+        &mut || false,
+    )
+    .unwrap();
+    let manifest_path = state.join(ASSET_BUILD_MANIFEST);
+    let original_manifest = fs::read(&manifest_path).unwrap();
+    let stale = state.join(original.manifest.boot().relative_url());
+    let live = state.join(original.manifest.segments()[0].relative_url());
+    let unrelated = state.join("packs/keep.txt");
+    fs::write(&unrelated, b"keep").unwrap();
+    let updated = two_scene_pack(b"updated");
+    let failed = cook(&updated, &scenes, &[], root, &mut || {
+        // Interrupt after the new boot pack reaches disk, before the manifest is committed.
+        fs::read_dir(state.join("packs")).is_ok_and(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "npak"))
+                .count()
+                > 2
+        })
+    });
+    assert!(matches!(failed, Err(DeliveryError::Interrupted)));
+    assert_eq!(fs::read(&manifest_path).unwrap(), original_manifest);
+    assert!(stale.is_file() && live.is_file());
+
+    let (new, _) = cook(&updated, &scenes, &[], root, &mut || false).unwrap();
+    assert!(!stale.exists());
+    assert!(live.is_file() && unrelated.is_file());
+    assert!(state.join(new.manifest.boot().relative_url()).is_file());
+    assert_eq!(fs::read(manifest_path).unwrap(), new.manifest.encode());
 }
 
 fn scene_ids() -> [AssetId; 2] {
@@ -655,6 +691,7 @@ fn cook_snapshot_shares_readers_and_excludes_writers() {
 }
 
 #[cfg(unix)]
+#[cfg(feature = "web-export")]
 #[test]
 fn web_files_follow_static_file_permissions_and_cook_stays_private() {
     use std::os::unix::fs::PermissionsExt;

@@ -1,0 +1,376 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
+
+use fret_base::{WriteOutcome, WriteRejection};
+use fret_core::{
+    EditMode, EditPhase, EditSession, NodeId, OccupantId, PathId, SeatId, SurfaceOrigin, UiAction,
+    value::VectorChannel,
+};
+use fret_data::PathOrigin;
+use nara_ecs::{
+    Commands, DetectChangesMut, Entity, Mut, NonSend, Res, ResMut, Resource, World,
+    bevy_ecs::{
+        self,
+        message::{Message, MessageId, Messages},
+    },
+};
+
+use super::{
+    TransactionId, UiBindable, UiCommit, UiCommitError, UiEditTarget, UiValue,
+    commit::{canonical_edit_path, row_field_mut, row_index, validate_mode},
+    ecs::{Bindings, publish_value},
+};
+use crate::{Ui, UiActionEvent, UiId};
+
+/// Outcome of an individual gameplay commit. `Ok(false)` follows [`UiBindable::set_ui_field`].
+#[derive(Debug, Message)]
+pub struct UiBindingResult {
+    pub ui: UiId,
+    pub path: PathId,
+    pub outcome: Result<bool, UiCommitError>,
+}
+
+/// The binding generation at delivery, keyed by the exact ECS message.
+#[derive(Default, Resource)]
+pub(crate) struct CommitOrigins {
+    entries: HashMap<MessageId<UiActionEvent>, u64>,
+}
+
+impl CommitOrigins {
+    #[cfg(any(feature = "wgpu", all(test, feature = "fret-source")))]
+    pub(crate) fn record(&mut self, message: MessageId<UiActionEvent>, generation: u64) {
+        self.entries.insert(message, generation);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct EditControl {
+    ui: UiId,
+    source: NodeId,
+    seat: SeatId,
+    surface: SurfaceOrigin,
+    path: PathId,
+    channel: Option<VectorChannel>,
+}
+
+pub(super) struct EditBaseline {
+    target: UiEditTarget,
+    entity: Option<Entity>,
+    generation: Option<u64>,
+    occupant: OccupantId,
+    vector: Option<UiValue>,
+}
+
+const RETIRED_EDIT_LIMIT: usize = 256;
+
+fn retire_edit(
+    retired: &mut VecDeque<(EditControl, TransactionId)>,
+    key: EditControl,
+    tx: TransactionId,
+) {
+    if !retired.contains(&(key, tx)) {
+        if retired.len() == RETIRED_EDIT_LIMIT {
+            retired.pop_front();
+        }
+        retired.push_back((key, tx));
+    }
+}
+
+impl Bindings {
+    pub(super) fn prune(&mut self, host: &Ui) {
+        let mounted = |ui| host.surface_mode(ui).is_some();
+        self.documents.retain(|&ui, _| mounted(ui));
+        self.projected.retain(|_, projections| {
+            projections.retain(|projection| mounted(projection.ui));
+            !projections.is_empty()
+        });
+        self.retired.retain(|(key, _)| mounted(key.ui));
+        self.sessions.retain(|key, session| {
+            let Some(document) = host.document(key.ui) else {
+                return false;
+            };
+            let Some(baseline) = session.baseline() else {
+                return false;
+            };
+            let live = baseline
+                .generation
+                .is_none_or(|generation| host.binding_generation(key.ui) == generation)
+                && baseline.occupant.is_live_in(document.tree())
+                && document.data().origin(key.path).is_some();
+            if !live && let Some(tx) = session.active_tx() {
+                retire_edit(&mut self.retired, *key, tx);
+            }
+            live
+        });
+    }
+}
+
+pub(super) fn apply_commits(
+    mut bindings: ResMut<Bindings>,
+    mut origins: ResMut<CommitOrigins>,
+    messages: Res<Messages<UiActionEvent>>,
+    host: Option<NonSend<Ui>>,
+    mut commands: Commands,
+) {
+    if let Some(host) = host.as_deref() {
+        bindings.prune(host);
+    }
+    let Bindings {
+        documents,
+        sessions,
+        retired,
+        cursor,
+        ..
+    } = &mut *bindings;
+    for (event, message) in cursor.read_with_id(&messages) {
+        let origin_gen = origins.entries.remove(&message);
+        let UiAction::SetPath {
+            source,
+            path,
+            phase,
+            seat,
+            surface,
+            tx,
+            channel,
+            ..
+        } = &event.action
+        else {
+            continue;
+        };
+        if *phase == EditPhase::Live {
+            continue;
+        }
+        let Some(host) = host.as_deref() else {
+            continue;
+        };
+        let Some(fields) = documents.get(&event.ui) else {
+            continue;
+        };
+        let Some(document) = host.document(event.ui) else {
+            continue;
+        };
+        let store = document.data();
+        let key = EditControl {
+            ui: event.ui,
+            source: *source,
+            seat: *seat,
+            surface: *surface,
+            path: *path,
+            channel: *channel,
+        };
+        let (base, channel) = canonical_edit_path(store, *path, *channel);
+        let root_path = store.row_source_path(base);
+        let binding = store
+            .resolve_path(root_path)
+            .and_then(|name| fields.get(name));
+        let entity = binding.and_then(|binding| binding.source.target.entity(host, event.ui));
+        let generation =
+            binding.and_then(|binding| binding.source.target.generation(host, event.ui));
+        let stale = generation
+            .zip(origin_gen)
+            .is_some_and(|(current, recorded)| current != recorded);
+        let baseline = match phase {
+            EditPhase::Begin => {
+                if stale {
+                    retire_edit(retired, key, *tx);
+                } else if (generation.is_some() || channel.is_some())
+                    && binding.is_some()
+                    && !retired.contains(&(key, *tx))
+                    && let Ok(target) = UiEditTarget::resolve(store, *path)
+                    && let Some(occupant) = document.tree().occupant_id(*source)
+                {
+                    let session = sessions.entry(key).or_default();
+                    if let Some(previous) = session.active_tx() {
+                        if previous.0 >= tx.0 {
+                            continue;
+                        }
+                        session.cancel(previous);
+                        retire_edit(retired, key, previous);
+                    }
+                    session.begin(
+                        *tx,
+                        EditBaseline {
+                            target,
+                            entity,
+                            generation,
+                            occupant,
+                            vector: channel.and_then(|_| store.get(base).cloned()),
+                        },
+                        (),
+                    );
+                }
+                continue;
+            }
+            EditPhase::Cancel => {
+                if sessions.get(&key).and_then(EditSession::active_tx) == Some(*tx) {
+                    sessions.remove(&key);
+                    if generation.is_some() {
+                        retire_edit(retired, key, *tx);
+                    }
+                }
+                continue;
+            }
+            EditPhase::Commit => {
+                if sessions.get(&key).and_then(EditSession::active_tx) == Some(*tx) {
+                    sessions
+                        .remove(&key)
+                        .and_then(|mut session| session.cancel(*tx))
+                } else {
+                    None
+                }
+            }
+            EditPhase::Live => continue,
+        };
+        let cancelled = retired.contains(&(key, *tx));
+        if !cancelled
+            && (binding.is_none()
+                || store
+                    .origin(root_path)
+                    .is_some_and(|origin| origin != PathOrigin::Host))
+        {
+            continue;
+        }
+        let edit = if stale
+            || cancelled
+            || baseline
+                .as_ref()
+                .is_some_and(|edit| edit.generation != generation || edit.entity != entity)
+        {
+            Err(UiCommitError::MissingSource)
+        } else {
+            UiCommit::resolve(store, &event.action).and_then(|commit| {
+                if baseline
+                    .as_ref()
+                    .is_some_and(|edit| edit.target != commit.target)
+                {
+                    Err(UiCommitError::MissingSource)
+                } else {
+                    Ok(commit)
+                }
+            })
+        };
+        let (ui, path) = (event.ui, *path);
+        let action = event.action.clone();
+        let binding = binding.cloned();
+        commands.queue(move |world: &mut World| {
+            let stale = world.get_non_send::<Ui>().is_none_or(|host| {
+                generation.is_some_and(|generation| host.binding_generation(ui) != generation)
+                    || host.document(ui).is_none()
+            });
+            let outcome = if stale {
+                Err(UiCommitError::MissingSource)
+            } else {
+                edit.and_then(|commit| {
+                    let binding = binding.as_ref().ok_or(UiCommitError::MissingSource)?;
+                    (binding.source.edit)(
+                        world,
+                        entity,
+                        &binding.relative,
+                        &commit,
+                        baseline.as_ref().and_then(|edit| edit.vector.as_ref()),
+                    )
+                })
+            };
+            let readback = binding.and_then(|binding| {
+                let host = world.get_non_send::<Ui>()?;
+                let entity = binding.source.target.entity(host, ui);
+                Some((binding.source.read)(world, entity, &binding.relative))
+            });
+            if let Some(mut host) = world.get_non_send_mut::<Ui>()
+                && let Some(mut document) = host.document_mut(ui)
+            {
+                let store = document.data_mut();
+                if let Some(readback) = readback
+                    && store.origin(root_path) == Some(PathOrigin::Host)
+                {
+                    publish_value(store, root_path, readback);
+                }
+                let receipt = outcome.as_ref().ok().and_then(|_| {
+                    let canonical = if let Some(channel) = channel {
+                        channel.project(store.public_value(base)?)?
+                    } else {
+                        store.public_value(path)?.clone()
+                    };
+                    Some(WriteOutcome::Accepted {
+                        canonical,
+                        revision: store.revision(base)?,
+                    })
+                });
+                if !receipt
+                    .is_some_and(|receipt| document.acknowledge_control_write(&action, receipt))
+                {
+                    let rejected = document.acknowledge_control_write(
+                        &action,
+                        WriteOutcome::Rejected(WriteRejection {
+                            code: "ecs_binding".into(),
+                            message: outcome.as_ref().err().map_or_else(
+                                || "The ECS field has no compatible control value".into(),
+                                |error| error.to_string().into(),
+                            ),
+                        }),
+                    );
+                    if rejected {
+                        document.cancel_rejected_control_edit(&action);
+                    }
+                }
+            }
+            world.write_message(UiBindingResult { ui, path, outcome });
+        });
+    }
+    // Every retained message has been read, so only expired messages can still have stamps.
+    origins.entries.clear();
+}
+
+pub(super) fn apply<T: UiBindable>(
+    mut source: Mut<T>,
+    field: &str,
+    commit: &UiCommit,
+    baseline: Option<&UiValue>,
+) -> Result<bool, UiCommitError> {
+    validate_mode(&commit.mode)?;
+    if matches!(commit.mode, EditMode::RelativeDelta(_)) {
+        if commit.channel.is_none() {
+            return Err(UiCommitError::RelativeDeltaUnsupported);
+        }
+        if baseline.is_none() {
+            return Err(UiCommitError::MissingEditBaseline);
+        }
+    }
+    let stage = |latest: &UiValue| commit.apply_validated(baseline.unwrap_or(latest), latest);
+    let model = source.bypass_change_detection();
+    let changed = match &commit.target {
+        UiEditTarget::Field(_) => {
+            let latest = if commit.channel.is_some() {
+                model
+                    .ui_field(field)
+                    .ok_or(UiCommitError::InvalidVectorChannel)?
+            } else {
+                UiValue::Null
+            };
+            model.set_ui_field(field, &stage(&latest)?)
+        }
+        UiEditTarget::Row { hops, .. } => {
+            let mut list = model.ui_field(field).ok_or(UiCommitError::ExpectedList)?;
+            let mut target = &mut list;
+            for hop in hops {
+                let UiValue::List(rows) = target else {
+                    return Err(UiCommitError::ExpectedList);
+                };
+                let index = row_index(rows, hop)?;
+                target = row_field_mut(&mut Arc::make_mut(rows)[index], &hop.field)?;
+            }
+            let value = stage(target)?;
+            if *target == value {
+                return Ok(false);
+            }
+            *target = value;
+            model.set_ui_field(field, &list)
+        }
+    };
+    if changed {
+        source.set_changed();
+    }
+    Ok(changed)
+}

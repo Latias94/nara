@@ -203,7 +203,7 @@ pub fn build_interruptible(
 
 pub(crate) struct BuildArtifact {
     pub(crate) executable: PathBuf,
-    #[cfg(feature = "delivery")]
+    #[cfg(feature = "web-export")]
     pub(crate) opt_level: Option<String>,
     #[cfg(feature = "delivery")]
     pub(crate) features: Vec<String>,
@@ -293,7 +293,7 @@ pub(crate) fn build_interruptible_in_profile(
     if interrupted {
         return Err(BuildError::Interrupted);
     }
-    #[cfg(feature = "delivery")]
+    #[cfg(feature = "web-export")]
     let opt_level = messages.opt_level.take();
     #[cfg(feature = "delivery")]
     let features = std::mem::take(&mut messages.features);
@@ -305,7 +305,7 @@ pub(crate) fn build_interruptible_in_profile(
     }
     Ok(BuildArtifact {
         executable,
-        #[cfg(feature = "delivery")]
+        #[cfg(feature = "web-export")]
         opt_level,
         #[cfg(feature = "delivery")]
         features,
@@ -366,7 +366,7 @@ enum CargoMessage {
         manifest_path: PathBuf,
         target: CargoTarget,
         executable: Option<PathBuf>,
-        #[cfg(feature = "delivery")]
+        #[cfg(feature = "web-export")]
         profile: Option<CargoArtifactProfile>,
         #[cfg(feature = "delivery")]
         #[serde(default)]
@@ -389,7 +389,7 @@ struct CargoTarget {
     kind: Vec<String>,
 }
 
-#[cfg(feature = "delivery")]
+#[cfg(feature = "web-export")]
 #[derive(Deserialize)]
 struct CargoArtifactProfile {
     opt_level: String,
@@ -399,7 +399,7 @@ struct BuildMessages<'selection> {
     manifest: &'selection Path,
     binary: &'selection str,
     executable: Option<PathBuf>,
-    #[cfg(feature = "delivery")]
+    #[cfg(feature = "web-export")]
     opt_level: Option<String>,
     #[cfg(feature = "delivery")]
     features: Vec<String>,
@@ -413,7 +413,7 @@ impl<'selection> BuildMessages<'selection> {
             manifest,
             binary,
             executable: None,
-            #[cfg(feature = "delivery")]
+            #[cfg(feature = "web-export")]
             opt_level: None,
             #[cfg(feature = "delivery")]
             features: Vec::new(),
@@ -432,7 +432,7 @@ impl<'selection> BuildMessages<'selection> {
                 manifest_path,
                 target,
                 executable: Some(executable),
-                #[cfg(feature = "delivery")]
+                #[cfg(feature = "web-export")]
                 profile,
                 #[cfg(feature = "delivery")]
                 mut features,
@@ -444,9 +444,12 @@ impl<'selection> BuildMessages<'selection> {
                     self.ambiguous |= *previous != executable;
                 } else {
                     self.executable = Some(executable);
-                    #[cfg(feature = "delivery")]
+                    #[cfg(feature = "web-export")]
                     {
                         self.opt_level = profile.map(|profile| profile.opt_level);
+                    }
+                    #[cfg(feature = "delivery")]
+                    {
                         features.sort_unstable();
                         self.features = features;
                     }

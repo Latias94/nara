@@ -32,7 +32,7 @@ pub use crate::heightfield::import_heightfield;
 
 const DOCUMENT_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
 
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 #[error("{}", .diagnostics[0].message)]
 pub struct InspectError {
     diagnostics: Vec<Diagnostic>,
@@ -403,9 +403,19 @@ pub fn inspection_catalog(
     project_dir: &Path,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<Cow<'static, ComponentSchemaCatalog>, InspectError> {
-    let cached = cached_schema(project_dir, diagnostics).unwrap_or_default();
+    let cached = cached_schema(project_dir, diagnostics);
+    inspection_catalog_with_cache(cached.as_ref())
+}
+
+/// Combines an already read project schema cache with the builtin scene schemas.
+pub fn inspection_catalog_with_cache(
+    cached: Option<&ComponentSchemaCatalog>,
+) -> Result<Cow<'static, ComponentSchemaCatalog>, InspectError> {
     let builtin = builtin_scene_catalog().map_err(schema_expansion_error)?;
-    let schemas = scene_schema_refs(&cached).map_err(schema_expansion_error)?;
+    let Some(cached) = cached else {
+        return Ok(Cow::Borrowed(builtin));
+    };
+    let schemas = scene_schema_refs(cached).map_err(schema_expansion_error)?;
     if schemas.len() == builtin.components().len() {
         return Ok(Cow::Borrowed(builtin));
     }

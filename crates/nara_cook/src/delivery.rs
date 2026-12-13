@@ -8,6 +8,7 @@ mod static_files;
 #[cfg(all(test, feature = "2d", feature = "3d"))]
 #[path = "../tests/unit/delivery/mod.rs"]
 mod tests;
+#[cfg(feature = "web-export")]
 mod web;
 
 pub use segments::with_cook_snapshot;
@@ -22,7 +23,7 @@ use std::{
 
 use nara_asset::{
     AssetProductRef, AssetScanError, ImportError, ImporterRegistry,
-    cooked::{ASSET_BUILD_MANIFEST, AssetBuildManifestError, NpakArchive, NpakError},
+    cooked::{AssetBuildManifestError, NpakArchive, NpakError},
 };
 use nara_core::AssetId;
 #[cfg(feature = "3d")]
@@ -133,6 +134,7 @@ impl From<ProjectTrust> for CookPolicy {
 pub enum ExportTarget {
     #[default]
     Host,
+    #[cfg(feature = "web-export")]
     Web,
 }
 
@@ -150,6 +152,7 @@ impl ExportTarget {
     pub fn platform(self) -> String {
         match self {
             Self::Host => assets::host_platform(),
+            #[cfg(feature = "web-export")]
             Self::Web => web::TARGET.to_owned(),
         }
     }
@@ -157,6 +160,7 @@ impl ExportTarget {
     fn features(self, profile: &ProjectDelivery) -> &[String] {
         match self {
             Self::Host => &profile.features,
+            #[cfg(feature = "web-export")]
             Self::Web => profile.web_features.as_deref().unwrap_or(&profile.features),
         }
     }
@@ -268,7 +272,7 @@ pub enum DeliveryError {
     InvalidExecutableName,
     #[error(
         "the active Rust toolchain is missing {target}. Run `rustup target add {target}` in the project directory",
-        target = web::TARGET,
+        target = "wasm32-unknown-unknown"
     )]
     MissingWebTarget,
     #[error(
@@ -616,11 +620,13 @@ pub fn export_project_for_target_with_importers(
         lockfile,
         release: true,
         no_default_features: true,
+        #[cfg(feature = "web-export")]
         target: (target == ExportTarget::Web).then_some(web::TARGET),
         ..BuildRequest::new(&project, package.name(), binary)
     };
     let temporary = match target {
         ExportTarget::Host => static_files::desktop_staging_directory(&parent)?,
+        #[cfg(feature = "web-export")]
         ExportTarget::Web => {
             let staging = web::staging_directory(&parent)?;
             let title = manifest
@@ -647,6 +653,7 @@ pub fn export_project_for_target_with_importers(
         .then(|| lockfile_hash(&lockfile_path))
         .transpose()?;
     let toolchain = rustc_version(&project, &mut stop, &mut emit)?;
+    #[cfg(feature = "web-export")]
     let bindgen = (target == ExportTarget::Web)
         .then(|| web::preflight(&request, &mut stop, &mut emit))
         .transpose()?;
@@ -666,6 +673,7 @@ pub fn export_project_for_target_with_importers(
     )?;
     let roots = cooker.resolve_roots(profile)?;
     let pack = cooker.build_pack(&roots.scenes, &roots.assets, &mut stop)?;
+    #[cfg(feature = "web-export")]
     let web_packs = if target == ExportTarget::Web {
         Some(segments::export_web(
             &pack,
@@ -682,8 +690,8 @@ pub fn export_project_for_target_with_importers(
         artifact_directory: Some(artifacts.path()),
         ..request
     };
-    let (executable_name, web_wasm, active_features) = match bindgen {
-        None => {
+    let (executable_name, web_wasm, active_features) = match target {
+        ExportTarget::Host => {
             let artifact =
                 build_interruptible_in_profile(&request, None, &[], trust, &mut stop, &mut emit)?;
             let executable = artifact.executable;
@@ -709,11 +717,12 @@ pub fn export_project_for_target_with_importers(
             )?;
             (name.to_owned(), None, artifact.features)
         }
-        Some(bindgen) => {
+        #[cfg(feature = "web-export")]
+        ExportTarget::Web => {
             let (wasm, features) = web::stage(
                 &request,
                 temporary.path(),
-                &bindgen,
+                &bindgen.expect("preflight for web export"),
                 &workspace.workspace_root,
                 trust,
                 &mut stop,
@@ -742,13 +751,18 @@ pub fn export_project_for_target_with_importers(
                 None,
             )
         }
+        #[cfg(feature = "web-export")]
         ExportTarget::Web => {
             let segmented = web_packs.expect("staged Web packs").report(&output);
-            (ASSET_BUILD_MANIFEST, segmented.bytes, Some(segmented))
+            (
+                nara_asset::cooked::ASSET_BUILD_MANIFEST,
+                segmented.bytes,
+                Some(segmented),
+            )
         }
     };
     check_export_stop(&mut stop)?;
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "web-export"))]
     if target == ExportTarget::Web {
         web::prepare_publication(temporary.path())?;
     }
@@ -760,7 +774,7 @@ pub fn export_project_for_target_with_importers(
         }
     })?;
     let _ = temporary.keep();
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "web-export"))]
     if target == ExportTarget::Web {
         nara_asset::source::SourceDirectory::open_root(&parent)?.sync_entries()?;
     }
@@ -836,6 +850,7 @@ fn load_schemas(
     let trusted = policy.trust == ProjectTrust::Trusted;
     let fallback = || match target {
         ExportTarget::Host => Ok(read_schema_cache(project)?.unwrap_or_default()),
+        #[cfg(feature = "web-export")]
         ExportTarget::Web => Ok(ComponentSchemaCatalog::default()),
     };
     if !trusted && !project.join("Cargo.toml").try_exists()? {

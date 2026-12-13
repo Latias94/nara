@@ -1,0 +1,24 @@
+@fret(1)
+
+extern readonly warm: Bool = "warm"
+
+extern readonly button_width: Length = "button_width"
+
+action orange() = "orange"
+
+action blue() = "blue"
+
+export component Panel() {
+    row(w: 128px, h: 128px) {
+        row(bg: warm ? #ec6f31 : #34d05a, w: 64px, h: 128px, backdrop_blur: 6px) {
+            button(w: button_width, h: 40px) {
+                on click => emit orange()
+            }
+        }
+        row(bg: #249fd0, w: 64px, h: 128px) {
+            button(w: 64px, h: 40px) {
+                on click => emit blue()
+            }
+        }
+    }
+}

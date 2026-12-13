@@ -59,7 +59,7 @@ mod tests {
         app::App,
         asset::{AssetAppExt, AssetPlugin, RuntimeAssetSource},
         input::InputPlugin,
-        ui::{UiPlugin, core::layout::ViewportMetrics, parse_blueprint},
+        ui::{FretHostBindings, UiPlugin, UiValue, core::layout::ViewportMetrics},
     };
     use nara_asset::cooked::{NpakArchive, NpakCompression, NpakEntryKind, NpakInput, encode_npak};
 
@@ -95,8 +95,18 @@ mod tests {
 
         for (sample, expected_font) in [("夜间中继", &sc), ("ひらがなカタカナ", &jp), ("𠮷", &jp)]
         {
-            let source = format!("@fret(1)\nexport component Test() {{ text(\"{sample}\") }}\n");
-            let mut document = UiDocument::new(parse_blueprint(&source).unwrap(), "Test").unwrap();
+            let mut document = UiDocument::from_fretb_with_bindings(
+                include_bytes!("fonts.fretb"),
+                "Test",
+                FretHostBindings {
+                    externs: vec!["sample".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let data = document.data_mut();
+            let path = data.path("sample");
+            assert!(data.set(path, UiValue::Str(sample.into())));
             for face in &cooked {
                 document.register_font_face(face);
             }

@@ -1,0 +1,346 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use nara_asset::{
+    AssetProductRef, AssetSourcePath,
+    convex_hull::convex_collision_kind,
+    cook::ImportCacheGcPolicy,
+    cooked::NpakEntryKind,
+    fret::FretAtlasPage,
+    image::ImageExtent,
+    model::{MeshAsset, MeshTopology, ModelAsset, SkeletonAsset},
+};
+use nara_audio::AudioCodec;
+use nara_core::{AssetId, EntityUuid};
+use nara_render_data::animation::{SpriteAnimationSet, validate_sprite_animation_clip};
+
+#[cfg(feature = "3d")]
+use super::pso;
+use super::{
+    Cooker, DeliveryError,
+    pack::{Pack, Payload},
+};
+use crate::delivery::check_stop;
+
+pub(super) struct TilemapReference {
+    pub(super) owner: AssetProductRef,
+    pub(super) entity: EntityUuid,
+    pub(super) tileset: AssetId,
+    pub(super) largest_cell: u16,
+}
+
+pub(super) struct SpriteAnimationReference {
+    pub(super) owner: AssetProductRef,
+    pub(super) entity: EntityUuid,
+    pub(super) clip: String,
+}
+
+pub(super) struct AudioStreamReference {
+    pub(super) owner: AssetProductRef,
+    pub(super) entity: EntityUuid,
+    pub(super) field: &'static str,
+    pub(super) clip: AssetId,
+}
+
+#[derive(Default)]
+pub(super) struct ProductLinks {
+    #[cfg(feature = "3d")]
+    pub(super) pso: pso::PsoProducts,
+    pub(super) meshes: BTreeMap<AssetProductRef, MeshTopology>,
+    pub(super) models:
+        BTreeMap<AssetProductRef, BTreeSet<(AssetProductRef, Option<AssetProductRef>)>>,
+    pub(super) tilemaps: Vec<TilemapReference>,
+    pub(super) tile_counts: BTreeMap<AssetProductRef, usize>,
+    pub(super) sprite_animations: BTreeMap<AssetId, Vec<SpriteAnimationReference>>,
+    pub(super) audio_streams: Vec<AudioStreamReference>,
+    pub(super) audio_products: BTreeMap<AssetProductRef, (AudioCodec, bool)>,
+    pub(super) product_kinds: Vec<(AssetProductRef, AssetProductRef, NpakEntryKind, bool)>,
+    pub(super) image_extents: BTreeMap<AssetProductRef, ImageExtent>,
+    pub(super) fret_atlas_pages: Vec<(AssetProductRef, usize, FretAtlasPage)>,
+    pub(super) skins: BTreeMap<(AssetProductRef, AssetProductRef, usize), AssetProductRef>,
+    pub(super) morphs: BTreeMap<(AssetProductRef, usize), (AssetProductRef, EntityUuid)>,
+    pub(super) mesh_morph_counts: BTreeMap<AssetProductRef, usize>,
+    pub(super) mesh_materials: BTreeMap<(AssetProductRef, AssetProductRef), AssetProductRef>,
+    pub(super) model_material_overrides:
+        BTreeMap<(AssetProductRef, AssetProductRef), AssetProductRef>,
+    pub(super) model_colliders: BTreeMap<AssetProductRef, BTreeSet<AssetProductRef>>,
+    pub(super) mesh_uv_sets: BTreeMap<AssetProductRef, [bool; 2]>,
+    pub(super) material_uv_sets: BTreeMap<AssetProductRef, [bool; 2]>,
+}
+
+impl ProductLinks {
+    pub(super) fn record_draw(
+        &mut self,
+        owner: AssetProductRef,
+        mesh: AssetProductRef,
+        material: Option<AssetProductRef>,
+    ) {
+        #[cfg(feature = "3d")]
+        self.pso.draws.insert((mesh, material));
+        if let Some(material) = material {
+            self.mesh_materials.entry((mesh, material)).or_insert(owner);
+        }
+    }
+
+    pub(super) fn require_primary(
+        &mut self,
+        owner: AssetProductRef,
+        target: AssetId,
+        kind: NpakEntryKind,
+    ) {
+        self.product_kinds
+            .push((owner, AssetProductRef::primary(target), kind, true));
+    }
+
+    pub(super) fn require_deferred_primary(
+        &mut self,
+        owner: AssetProductRef,
+        target: AssetId,
+        kind: NpakEntryKind,
+    ) {
+        self.product_kinds
+            .push((owner, AssetProductRef::primary(target), kind, false));
+    }
+}
+
+impl ProductLinks {
+    pub(super) fn finish(
+        mut self,
+        cooker: &Cooker,
+        mut pack: BTreeMap<AssetProductRef, Payload>,
+        stop: &mut impl FnMut() -> bool,
+    ) -> Result<Pack, DeliveryError> {
+        // Every derived hull belongs to the same source bundle as its model node's linked mesh.
+        // Traversal has imported those bundles. Attach the hulls to the scene or prefab that
+        // requests collision so its segment closure includes them.
+        let mut hull_links = BTreeSet::new();
+        for (model, owners) in self.model_colliders {
+            check_stop(stop)?;
+            let Some(payload) = pack
+                .get(&model)
+                .filter(|payload| payload.kind == NpakEntryKind::Model)
+            else {
+                continue; // The model link already has a kind check below.
+            };
+            let asset = cooker.asset(model.source_id())?;
+            let model =
+                ModelAsset::from_cooked(&payload.bytes).map_err(|error| asset.error(error))?;
+            let hulls: BTreeSet<_> = model
+                .nodes()
+                .iter()
+                .filter(|node| {
+                    node.primitives.iter().any(|primitive| {
+                        self.meshes.get(&primitive.mesh) == Some(&MeshTopology::TriangleList)
+                    })
+                })
+                .filter_map(|node| node.convex_hull_product())
+                .collect();
+            if hulls.is_empty() {
+                return Err(asset.error("convex hull collision requires a triangle mesh"));
+            }
+            for owner in owners {
+                hull_links.extend(hulls.iter().map(|&hull| (owner, hull)));
+            }
+        }
+        let hull_kind = convex_collision_kind();
+        let hull_links = hull_links
+            .into_iter()
+            .map(|(owner, hull)| (owner, hull, hull_kind, true));
+        for (owner, reference, expected, immediate) in
+            self.product_kinds.into_iter().chain(hull_links)
+        {
+            check_stop(stop)?;
+            let actual = pack
+                .get(&reference)
+                .ok_or_else(|| cooker.missing_product(reference, Some(owner)))?
+                .kind;
+            if actual != expected {
+                return Err(DeliveryError::WrongProductKind {
+                    owner,
+                    reference,
+                    expected,
+                    actual,
+                });
+            }
+            if immediate
+                && owner != reference
+                && let Some(payload) = pack.get_mut(&owner)
+                && !payload.dependencies.contains(&reference)
+            {
+                payload.dependencies.push(reference);
+            }
+        }
+        for ((model, material), owner) in self.model_material_overrides {
+            check_stop(stop)?;
+            #[cfg(feature = "3d")]
+            self.pso.model_overrides.insert((model, material));
+            if let Some(primitives) = self.models.get(&model) {
+                for &(mesh, _) in primitives {
+                    self.mesh_materials.entry((mesh, material)).or_insert(owner);
+                }
+            }
+        }
+        for ((mesh, material), owner) in self.mesh_materials {
+            check_stop(stop)?;
+            let provided = self
+                .mesh_uv_sets
+                .get(&mesh)
+                .ok_or_else(|| cooker.missing_product(mesh, Some(owner)))?;
+            let required = self
+                .material_uv_sets
+                .get(&material)
+                .ok_or_else(|| cooker.missing_product(material, Some(owner)))?;
+            for (set, (&provided, &required)) in provided.iter().zip(required).enumerate() {
+                if required && !provided {
+                    return Err(cooker.asset(owner.source_id())?.error(format!(
+                        "product {owner} mesh {mesh} lacks UV set {set} required by material {material}"
+                    )));
+                }
+            }
+        }
+        for (owner, index, page) in self.fret_atlas_pages {
+            check_stop(stop)?;
+            let actual = self
+                .image_extents
+                .get(&page.image)
+                .ok_or_else(|| cooker.missing_product(page.image, Some(owner)))?;
+            if *actual != page.size {
+                return Err(cooker.asset(owner.source_id())?.error(format!(
+                    "Fret atlas {owner} page {index} declares {}x{} for image {}, whose cooked extent is {}x{}",
+                    page.size.width, page.size.height, page.image, actual.width, actual.height
+                )));
+            }
+        }
+        for ((mesh, weights), (owner, node)) in self.morphs {
+            check_stop(stop)?;
+            let targets = self.mesh_morph_counts.get(&mesh).copied().unwrap_or(0);
+            if weights != targets {
+                return Err(cooker.asset(owner.source_id())?.error(format!(
+                    "model {owner} node {node} provides {weights} morph weights for mesh {mesh} with {targets} targets"
+                )));
+            }
+        }
+        let mut skeletons = BTreeMap::new();
+        for ((mesh, skeleton, joints), owner) in self.skins {
+            check_stop(stop)?;
+            let payload = |reference| {
+                pack.get(&reference)
+                    .map(|payload| payload.bytes.as_slice())
+                    .ok_or_else(|| cooker.missing_product(reference, Some(owner)))
+            };
+            let asset = cooker.asset(owner.source_id())?;
+            let skeleton = match skeletons.entry(skeleton) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                    SkeletonAsset::from_cooked(payload(skeleton)?)
+                        .map_err(|error| asset.error(error))?,
+                ),
+            };
+            if skeleton.joints().len() != joints {
+                return Err(asset.error(format!(
+                    "model {owner} binds {joints} joint nodes to a skeleton with {} joints",
+                    skeleton.joints().len(),
+                )));
+            }
+            MeshAsset::from_cooked(payload(mesh)?)
+                .and_then(|mesh| mesh.validate_skin(skeleton).map_err(Into::into))
+                .map_err(|error| {
+                    asset.error(format!(
+                        "invalid skinned mesh {mesh} in model {owner}: {error}"
+                    ))
+                })?;
+        }
+        for map in self.tilemaps {
+            let tileset = AssetProductRef::primary(map.tileset);
+            let tiles = *self
+                .tile_counts
+                .get(&tileset)
+                .ok_or_else(|| cooker.missing_product(tileset, Some(map.owner)))?;
+            if usize::from(map.largest_cell) > tiles {
+                return Err(cooker.asset(map.owner.source_id())?.error(format!(
+                    "tilemap on {} in product {} selects tile {} from tileset '{}' with {tiles} tiles",
+                    map.entity, map.owner, map.largest_cell, map.tileset
+                )));
+            }
+        }
+        for (id, references) in self.sprite_animations {
+            check_stop(stop)?;
+            let asset = cooker.asset(id)?;
+            let set = pack
+                .get(&AssetProductRef::primary(id))
+                .map(|payload| SpriteAnimationSet::from_cooked(&payload.bytes))
+                .transpose()
+                .map_err(|error| asset.error(error))?;
+            for reference in references {
+                if let Err(error) = validate_sprite_animation_clip(
+                    reference.entity,
+                    id,
+                    &reference.clip,
+                    set.as_ref(),
+                ) {
+                    return Err(cooker
+                        .asset(reference.owner.source_id())?
+                        .error(format!("{error} in product {}", reference.owner)));
+                }
+            }
+        }
+        for stream in self.audio_streams {
+            check_stop(stop)?;
+            let clip = AssetProductRef::primary(stream.clip);
+            let (codec, _) = *self
+                .audio_products
+                .get(&clip)
+                .ok_or_else(|| cooker.missing_product(clip, Some(stream.owner)))?;
+            if !matches!(codec, AudioCodec::OggVorbis | AudioCodec::Opus) {
+                return Err(cooker.asset(stream.owner.source_id())?.error(format!(
+                    "AudioStreamPlayer on {} field '{}' in product {} requires Ogg Vorbis or Opus audio, got {codec:?} from '{}'",
+                    stream.entity, stream.field, stream.owner, stream.clip
+                )));
+            }
+        }
+        for (&owner, payload) in &pack {
+            check_stop(stop)?;
+            for &dependency in &payload.dependencies {
+                if let Some(&(_, false)) = self.audio_products.get(&dependency) {
+                    return Err(cooker.asset(owner.source_id())?.error(format!(
+                        "product {owner} requires audio {dependency} as an immediate static clip, exceeding the static PCM limit"
+                    )));
+                }
+            }
+        }
+        if cooker.cache_misses > 0
+            && let Some(cache) = &cooker.cache
+        {
+            let _ = cache.prune(ImportCacheGcPolicy::default());
+        }
+        #[cfg(feature = "3d")]
+        let (pso_manifest, pso_manifest_cooked) = {
+            let pso = self.pso.manifest(&self.meshes, &self.models, &pack, stop)?;
+            (
+                Some(pso::encode_pso_manifest_json(&pso)?),
+                Some(pso.encode_cooked()),
+            )
+        };
+        #[cfg(not(feature = "3d"))]
+        let (pso_manifest, pso_manifest_cooked) = (None, None);
+        let paths = pack
+            .keys()
+            .filter(|key| key.is_primary())
+            .map(|key| {
+                let id = key.source_id();
+                let source = cooker.asset(id)?;
+                let path = cooker
+                    .scope
+                    .relative_path(source.record.path())
+                    .ok_or_else(|| source.error("cooked source is outside the asset root"))?;
+                let path = AssetSourcePath::new(path).map_err(|error| source.error(error))?;
+                Ok((id, path))
+            })
+            .collect::<Result<_, DeliveryError>>()?;
+        Ok(Pack {
+            products: pack,
+            paths,
+            pso_manifest,
+            pso_manifest_cooked,
+        })
+    }
+}

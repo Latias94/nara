@@ -20,7 +20,11 @@ use nara_asset::{SHADER_EXTENSIONS, SHADER_IMPORTER};
 use nara_audio::register_audio_importer;
 use nara_render_data::animation::MAX_SPRITE_ANIMATION_SOURCE_BYTES;
 
-use super::*;
+use nara_asset::cooked::NpakEntryKind;
+use nara_render_data::{SpriteMaterialData, animation::SpriteAnimationSet};
+use nara_scene::cooked::CookedScene;
+#[cfg(feature = "2d")]
+use {nara_core::Vec4, nara_render_2d::material::SpriteMaterialAsset};
 
 #[cfg(feature = "3d")]
 mod material3d;

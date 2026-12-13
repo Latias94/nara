@@ -4,7 +4,7 @@ use std::error::Error;
 
 use nara::{
     prelude::*,
-    ui::{UiSounds, data::UiBlueprint},
+    ui::{FretHostBindings, UiSounds},
 };
 
 mod verify;
@@ -42,18 +42,15 @@ fn main() -> ExampleResult<()> {
         app.add_plugin(nara::input::GamepadPlugin::process_owned(true))?;
     }
 
-    let manifest =
-        b"[package]\nname = 'game_ui'\nversion = '1.0.0'\nrole = 'app'\nentry = 'menu.fret'\n";
-    let menu = UiBlueprint::from_package_files(
-        "",
-        [
-            ("fret.toml", manifest.as_slice()),
-            ("menu.fret", include_bytes!("menu.fret").as_slice()),
-            ("audio/pickup.wav", CUE_BYTES),
-        ]
-        .map(|(path, bytes)| (path.to_owned(), bytes.to_vec())),
+    let mut document = UiDocument::from_fretb_with_bindings(
+        include_bytes!("menu.fretb"),
+        "Menu",
+        FretHostBindings {
+            externs: vec!["menu.callsign".into(), "menu.pulses".into()],
+            actions: vec!["menu.pulse".into()],
+            ..Default::default()
+        },
     )?;
-    let mut document = UiDocument::new(menu, "Menu")?;
     document.register_font_face(&FontFace::from_bytes(
         include_bytes!("../../reference-game/assets/fonts/NotoSansSC-Callsign.otf").to_vec(),
         0,

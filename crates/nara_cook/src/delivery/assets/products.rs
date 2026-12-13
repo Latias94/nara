@@ -1,0 +1,332 @@
+use nara_animation::PropertyAnimationClip;
+use nara_asset::{
+    AssetProductRef, ImportedProduct, ProductCompression,
+    convex_hull::{ConvexHullSetAsset, convex_collision_kind},
+    cooked::{MAX_NPAK_LZ4_BYTES, NpakCompression, NpakEntryKind},
+    fret::FretAtlasAsset,
+    image::ImageAsset,
+    model::{Material3dAsset, MeshAsset, ModelAsset, SkeletonAsset, TextureUvSet},
+    tilemap::TileSetAsset,
+};
+use nara_audio::{AudioCodec, cooked_audio_fits_static_limit, validate_cooked_audio};
+#[cfg(feature = "2d")]
+use nara_core::Vec4;
+#[cfg(feature = "3d")]
+use nara_pbr_shader::Material3dShaderAsset;
+#[cfg(feature = "2d")]
+use nara_render_2d::material::SpriteMaterialAsset;
+use nara_render_core::shader::validate_post_process_wgsl;
+use nara_render_data::{SpriteMaterialData, animation::SpriteAnimationSet};
+use nara_scene::cooked::{CookedPrefab, CookedScene, UnknownComponentPolicy};
+
+use super::{
+    Cooker, DeliveryError,
+    links::ProductLinks,
+    pack::Payload,
+    scene::{link_registry, record_component_links},
+    source::Source,
+};
+
+impl Cooker {
+    pub(super) fn pack_product(
+        &self,
+        asset: Source<'_>,
+        product: ImportedProduct,
+        links: &mut ProductLinks,
+    ) -> Result<Payload, DeliveryError> {
+        let ImportedProduct {
+            reference,
+            kind,
+            bytes,
+            mut dependencies,
+            compression,
+        } = product;
+        let mut deferred_dependencies = Vec::new();
+        let mut linked = Vec::new();
+        let mut compress = bytes.len() >= 1_024;
+        match kind {
+            NpakEntryKind::Scene => {
+                let scene = CookedScene::parse(&bytes).map_err(|error| asset.error(error))?;
+                dependencies.extend_from_slice(scene.asset_dependencies());
+                deferred_dependencies.extend_from_slice(scene.deferred_asset_dependencies());
+                let prepared = scene
+                    .prepare_with_policy(&link_registry(asset)?, UnknownComponentPolicy::Skip)
+                    .map_err(|error| asset.error(error))?;
+                record_component_links(asset, reference, &prepared, links)?;
+            }
+            NpakEntryKind::Prefab => {
+                let prefab = CookedPrefab::parse(&bytes).map_err(|error| asset.error(error))?;
+                dependencies.extend_from_slice(prefab.asset_dependencies());
+                deferred_dependencies.extend_from_slice(prefab.deferred_asset_dependencies());
+                let prepared = prefab
+                    .prepare_template(&link_registry(asset)?, UnknownComponentPolicy::Skip)
+                    .map_err(|error| asset.error(error))?;
+                record_component_links(asset, reference, &prepared, links)?;
+            }
+            NpakEntryKind::Image => {
+                let image = ImageAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                links.image_extents.insert(reference, image.extent());
+            }
+            #[cfg(feature = "2d")]
+            NpakEntryKind::Shader => {
+                let shader = asset.utf8(&bytes)?;
+                SpriteMaterialAsset::new(reference.source_id(), Vec4::ONE)
+                    .and_then(|material| material.bind(shader))
+                    .map_err(|error| asset.error(error))?;
+            }
+            #[cfg(not(feature = "2d"))]
+            NpakEntryKind::Shader => {
+                return Err(asset.error("sprite shader products require the 2d Cook feature"));
+            }
+            NpakEntryKind::PostProcessShader => {
+                validate_post_process_wgsl(asset.utf8(&bytes)?)
+                    .map_err(|error| asset.error(error))?;
+            }
+            NpakEntryKind::FretBundle => {
+                let document = nara_asset::fret::FretDocumentAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+                nara_ui::load_fret_bundle(&document).map_err(|error| asset.error(error))?;
+                linked.extend(document.dependencies());
+            }
+            NpakEntryKind::FretAtlas => {
+                let atlas =
+                    FretAtlasAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                links.fret_atlas_pages.extend(
+                    atlas
+                        .pages()
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(index, page)| (reference, index, page)),
+                );
+                linked.extend(atlas.dependencies());
+            }
+            NpakEntryKind::FretShader => {
+                nara_ui::authoring::validate_fret_shader(asset.utf8(&bytes)?)
+                    .map_err(|error| asset.error(error))?;
+            }
+            NpakEntryKind::Material => {
+                let material =
+                    SpriteMaterialData::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                linked.push((
+                    AssetProductRef::primary(material.shader()),
+                    NpakEntryKind::Shader,
+                ));
+            }
+            NpakEntryKind::Raw => {}
+            NpakEntryKind::Custom(_) => {
+                if kind == convex_collision_kind() {
+                    ConvexHullSetAsset::from_cooked(&bytes).map_err(|error| {
+                        asset.error(format!("convex collision product {reference}: {error}"))
+                    })?;
+                }
+                compress = true;
+            }
+            NpakEntryKind::Audio => {
+                let codec = validate_cooked_audio(&bytes).map_err(|error| asset.error(error))?;
+                let static_eligible =
+                    cooked_audio_fits_static_limit(&bytes).map_err(|error| asset.error(error))?;
+                links
+                    .audio_products
+                    .insert(reference, (codec, static_eligible));
+                compress = matches!(codec, AudioCodec::PcmWav);
+            }
+            NpakEntryKind::Font => {
+                nara_ui::FontFace::validate_bytes(&bytes, 0).map_err(|error| asset.error(error))?;
+                compress = true;
+            }
+            NpakEntryKind::TileSet => {
+                let tileset =
+                    TileSetAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                linked.push((
+                    AssetProductRef::primary(tileset.image),
+                    NpakEntryKind::Image,
+                ));
+                links.tile_counts.insert(reference, tileset.tiles.len());
+            }
+            NpakEntryKind::SpriteAnimation => {
+                SpriteAnimationSet::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+            }
+            NpakEntryKind::PropertyAnimation => {
+                PropertyAnimationClip::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+            }
+            NpakEntryKind::AnimationGraph => {
+                let graph = nara_animation::graph::CookedAnimationGraph::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+                linked.extend(
+                    graph
+                        .clip_dependencies()
+                        .iter()
+                        .map(|&clip| (clip, NpakEntryKind::PropertyAnimation)),
+                );
+            }
+            NpakEntryKind::NavMesh2d => {
+                #[cfg(feature = "2d")]
+                nara_nav::NavMesh2dAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+                #[cfg(not(feature = "2d"))]
+                return Err(asset.error("2D navigation requires the `2d` Cook feature"));
+            }
+            NpakEntryKind::NavMesh3d => {
+                #[cfg(feature = "3d")]
+                nara_nav::NavMesh3dAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+                #[cfg(not(feature = "3d"))]
+                return Err(asset.error("3D navigation requires the `3d` Cook feature"));
+            }
+            NpakEntryKind::Heightfield => {
+                nara_asset::Heightfield3dAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+            }
+            NpakEntryKind::Mesh => {
+                let mesh = MeshAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                links.meshes.insert(reference, mesh.topology());
+                let attributes = mesh.attributes();
+                links.mesh_uv_sets.insert(
+                    reference,
+                    [
+                        attributes.tex_coords_0.is_some(),
+                        attributes.tex_coords_1.is_some(),
+                    ],
+                );
+                if !mesh.morph_targets().is_empty() {
+                    links
+                        .mesh_morph_counts
+                        .insert(reference, mesh.morph_targets().len());
+                }
+            }
+            NpakEntryKind::Skeleton => {
+                SkeletonAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+            }
+            NpakEntryKind::Model => {
+                let model = ModelAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                for node in model.nodes() {
+                    for primitive in &node.primitives {
+                        links
+                            .models
+                            .entry(reference)
+                            .or_default()
+                            .insert((primitive.mesh, primitive.material));
+                        if let Some(material) = primitive.material {
+                            links
+                                .mesh_materials
+                                .entry((primitive.mesh, material))
+                                .or_insert(reference);
+                        }
+                        if let Some(skin) = &node.skin {
+                            links
+                                .skins
+                                .entry((primitive.mesh, skin.skeleton, skin.joints.len()))
+                                .or_insert(reference);
+                        }
+                        if let Some(weights) = &node.morph_weights {
+                            links
+                                .morphs
+                                .entry((primitive.mesh, weights.len()))
+                                .or_insert((reference, node.id));
+                        }
+                    }
+                }
+                linked.extend(model.dependencies());
+            }
+            NpakEntryKind::Material3d => {
+                let material =
+                    Material3dAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                #[cfg(feature = "3d")]
+                links
+                    .pso
+                    .materials
+                    .insert(reference, material.descriptor().into());
+                links
+                    .material_uv_sets
+                    .insert(reference, material_uv_sets(&material));
+                linked.extend(material.dependencies());
+            }
+            #[cfg(feature = "3d")]
+            NpakEntryKind::Material3dShader => {
+                let shader = Material3dShaderAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+                links
+                    .pso
+                    .shaders
+                    .insert(reference, shader.compiled().into());
+            }
+            #[cfg(not(feature = "3d"))]
+            NpakEntryKind::Material3dShader => {
+                return Err(asset.error("3D shader products require the 3d Cook feature"));
+            }
+            NpakEntryKind::LocalizationCatalog => {
+                nara_content::loc::LocalizationCatalog::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+            }
+            NpakEntryKind::DataTable => {
+                let table = nara_content::table::DataTableAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+                for &target in table.asset_dependencies() {
+                    if target == reference {
+                        return Err(asset.error(format!("product {reference} links to itself")));
+                    }
+                    dependencies.push(target);
+                }
+            }
+            NpakEntryKind::AudioMix => {
+                nara_audio::AudioMixAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+            }
+            NpakEntryKind::Timeline => {
+                let timeline = nara_animation::timeline::TimelineAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+                linked.extend(
+                    timeline
+                        .asset_dependencies()
+                        .iter()
+                        .map(|&clip| (clip, NpakEntryKind::Audio)),
+                );
+            }
+            NpakEntryKind::Mesh2d => {
+                nara_render_data::mesh2d::Mesh2dAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+            }
+        }
+        for (target, expected) in linked {
+            if target == reference {
+                return Err(asset.error(format!("product {reference} links to itself")));
+            }
+            dependencies.push(target);
+            links
+                .product_kinds
+                .push((reference, target, expected, true));
+        }
+        let compression = match compression {
+            ProductCompression::None => NpakCompression::None,
+            ProductCompression::Lz4 => NpakCompression::Lz4,
+            ProductCompression::Zstd => NpakCompression::Zstd,
+            ProductCompression::Auto if !compress => NpakCompression::None,
+            ProductCompression::Auto if bytes.len() <= MAX_NPAK_LZ4_BYTES => NpakCompression::Lz4,
+            ProductCompression::Auto => NpakCompression::Zstd,
+        };
+        Ok(Payload {
+            kind,
+            bytes,
+            compression,
+            dependencies,
+            deferred_dependencies,
+        })
+    }
+}
+
+fn material_uv_sets(material: &Material3dAsset) -> [bool; 2] {
+    let mut sets = [false; 2];
+    for texture in material
+        .descriptor()
+        .texture_slots()
+        .into_iter()
+        .filter_map(|(_, slot)| slot)
+    {
+        match texture.uv_set {
+            TextureUvSet::Uv0 => sets[0] = true,
+            TextureUvSet::Uv1 => sets[1] = true,
+        }
+    }
+    sets
+}

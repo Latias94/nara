@@ -107,6 +107,73 @@ fn write_scene(path: &Path, asset: AssetId, scene: &nara_scene::authoring::Scene
 }
 
 #[test]
+fn multi_scene_verify_keeps_one_inventory_for_all_scene_selectors() {
+    use crate::workflow::verify::{VerifyOptions, VerifySuite, verify_project};
+    use nara_scene::authoring::{SceneDocument, SceneEntity};
+
+    let second = "f2ccaa32-1010-7000-8000-000000000004";
+    let fixture = scene_project(SCENE);
+    let root = fixture.path();
+    fs::write(root.join("nara.toml"), format!(
+        "[project]\nname = 'Fixture'\nversion = '1.0.0'\n[delivery]\nscenes = ['{SCENE}', '{second}']\n"
+    )).unwrap();
+    let document = "f2ccaa32-1010-7000-8000-000000000005".parse().unwrap();
+    let first_scene = SceneDocument::new(document);
+    let mut second_scene = SceneDocument::new(document);
+    second_scene.entities.push(SceneEntity::new(
+        "f2ccaa32-1010-7000-8000-000000000006".parse().unwrap(),
+        "Second scene entity",
+    ));
+    write_scene(
+        &root.join("assets/first.scene.ron"),
+        SCENE.parse().unwrap(),
+        &first_scene,
+    );
+    write_scene(
+        &root.join("assets/second.scene.ron"),
+        second.parse().unwrap(),
+        &second_scene,
+    );
+
+    let duplicate = root.join("assets/duplicate.scene.ron");
+    for (suite, second_scene_check) in [(VerifySuite::Static, 3), (VerifySuite::Perf, 4)] {
+        let mut checks = 0;
+        let report = verify_project(
+            root,
+            &VerifyOptions {
+                suite,
+                ..Default::default()
+            },
+            || {
+                checks += 1;
+                if checks == second_scene_check {
+                    // A fresh scan rejects the duplicate ID. The indexed scene is still intact.
+                    write_scene(&duplicate, second.parse().unwrap(), &second_scene);
+                }
+                false
+            },
+            |_| {},
+            |_| {},
+        );
+        assert!(report.ok, "{suite:?}: {:?}", report.diagnostics);
+        assert!(inspect_scene(root, second).is_err());
+        if let Some(scenes) = report.static_scenes {
+            assert_eq!(
+                scenes
+                    .iter()
+                    .map(|scene| scene.asset_id.unwrap().to_string())
+                    .collect::<Vec<_>>(),
+                [SCENE, second]
+            );
+        } else {
+            assert_eq!(report.perf.unwrap().max_scene_entities, Some(1));
+        }
+        fs::remove_file(&duplicate).unwrap();
+        fs::remove_file(duplicate.with_extension("ron.meta")).unwrap();
+    }
+}
+
+#[test]
 fn baked_delivery_entry_resolves_to_authored_preview_snapshot_and_verification() {
     use crate::{
         play::ProjectTrust,

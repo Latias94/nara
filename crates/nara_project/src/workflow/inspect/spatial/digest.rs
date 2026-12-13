@@ -70,12 +70,13 @@ pub fn inspect_spatial_digest(
     project_dir: &Path,
     scene: Option<&str>,
 ) -> Result<SpatialDigestInspection, InspectError> {
-    let mut scene = SpatialScene::required(project_dir, scene)?;
+    let context = super::InspectionContext::open(project_dir)?;
+    let mut scene = SpatialScene::required(&context, scene)?;
     let mut diagnostics = std::mem::take(&mut scene.diagnostics);
     diagnostics.extend(scene.asset_dependency_diagnostics());
     let frames_2d = frames_2d(&scene);
     let frames_3d = frames_3d(&scene);
-    let mut meshes = MeshSources::new(&scene.index);
+    let mut meshes = MeshSources::new(scene.index);
     let mut planar = gather_2d(&scene, &mut diagnostics);
     let mut solid = gather_3d(&scene, &mut meshes, &mut diagnostics);
     let mut bounds_2d = BTreeMap::new();

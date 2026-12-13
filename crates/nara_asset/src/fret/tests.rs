@@ -12,20 +12,21 @@ fn product(id: &str) -> AssetProductRef {
 
 #[test]
 fn cooked_document_bundle_preserves_uris_bytes_and_typed_resources() {
-    let entry = path("ui/hud.fret");
-    let theme = path("@fret-ui/app/themes/dark.fret");
+    let font = path("@fret_ui/app/fonts/inter.ttf");
     let atlas = path("ui/status.atlas.json");
     let link = FretAssetLink {
         product: product("0193a100-1111-7000-8000-000000000003"),
         kind: NpakEntryKind::FretAtlas,
     };
-    let root_bytes = b"import \"@fret-ui/app/themes/dark.fret\"\n";
+    let fretb = b"FRETB\0\x01\0test binary image";
     let bundle = FretDocumentAsset::new(
-        entry.clone(),
-        BTreeMap::from([
-            (entry, Arc::from(root_bytes.as_slice())),
-            (theme, Arc::from(b"// theme\n".as_slice())),
-        ]),
+        Arc::from(fretb.as_slice()),
+        FretHostBindings {
+            externs: vec!["ui.label".into()],
+            actions: vec!["ui.click".into()],
+            record_fields: BTreeMap::from([(14, vec!["label".into(), "key".into()])]),
+        },
+        BTreeMap::from([(font.clone(), Arc::from(b"embedded font".as_slice()))]),
         BTreeMap::from([(atlas, link)]),
     )
     .unwrap();
@@ -34,9 +35,10 @@ fn cooked_document_bundle_preserves_uris_bytes_and_typed_resources() {
     assert_eq!(&bytes[..6], b"NUID\x01\x00");
     let decoded = FretDocumentAsset::from_cooked(&bytes).unwrap();
     assert_eq!(decoded, bundle);
+    assert_eq!(decoded.fretb(), fretb);
     assert_eq!(
-        decoded.document("ui/hud.fret").unwrap().as_ref(),
-        root_bytes
+        decoded.embedded().next(),
+        Some((&font, b"embedded font".as_slice()))
     );
     assert_eq!(decoded.resource("ui/status.atlas.json"), Some(link));
     assert_eq!(decoded.encode_cooked().unwrap(), bytes);

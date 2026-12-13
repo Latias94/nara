@@ -17,7 +17,7 @@ LOCKFILES = (
     "reference-game-3d/Cargo.lock",
     "examples/shared-viewport/Cargo.lock",
 )
-FRET_REVISION = "364cc9d56b99ee1f994ab8652cbf97d5542233e4"
+FRET_REVISION = "c97e9fdea88aa21dc079809726994ac1c667b88f"
 FRET_SOURCE = f"git+https://github.com/fret-ui/fret?rev={FRET_REVISION}#{FRET_REVISION}"
 SHIPPING_PROFILES = ("headless", "2d", "3d", "full-2d", "full-3d")
 EDITOR_PACKAGE_PATTERN = (
@@ -28,10 +28,12 @@ TOOLING_PACKAGES = (
 )
 PROJECT_SOURCE_LIMIT = 15_000
 TOOLING_PATTERN = rf"^(?:{'|'.join(TOOLING_PACKAGES)})$"
-SHIPPING_BANS = re.compile(
+DEPENDENCY_BANS = re.compile(
     rf"{EDITOR_PACKAGE_PATTERN}|{TOOLING_PATTERN}|bevy_reflect$|baozi(?:[-_]|$)|nara_import_baozi$"
     r"|fret[-_]host(?:[-_]|$)|dockspace(?:[-_]|$)"
 )
+FRET_SOURCE_BANS = r"^fret[-_](?:compiler|syntax)$"
+SHIPPING_BANS = re.compile(rf"{DEPENDENCY_BANS.pattern}|{FRET_SOURCE_BANS}")
 SHIPPING_ASSET_BANS = re.compile(
     rf"{SHIPPING_BANS.pattern}|^(?:notify|png|ron|image|block_compression|serde_json|rerecast)$"
 )
@@ -113,8 +115,8 @@ def check_renderer_boundaries():
         check_dependencies(renderer, re.compile(rf"^(?:{banned})$"), "--all-features", "--target", "all")
     for profile in ("full-3d", "dev-3d", "3d,gi-3d"):
         check_dependencies(
-            "nara", SHIPPING_BANS, "--no-default-features", "--features", profile,
-            edges="normal", required=("nara_gi_3d",),
+            "nara", DEPENDENCY_BANS if profile in DEV_PROFILES else SHIPPING_BANS,
+            "--no-default-features", "--features", profile, edges="normal", required=("nara_gi_3d",),
         )
 
 
@@ -243,7 +245,7 @@ def check_shipping_profile_features(features):
 
 def check_dev_profile(profile, required):
     options = ("--no-default-features", "--features", profile)
-    check_dependencies("nara", SHIPPING_BANS, *options, "--target", "all")
+    check_dependencies("nara", DEPENDENCY_BANS, *options, "--target", "all")
     # Stock shaders already pull in WESL through build dependencies.
     runtime = resolved_features("-p", "nara", *options, edges="normal")
     missing = sorted(required.keys() - runtime.keys())
@@ -270,7 +272,7 @@ def check_dev_2d():
         "nara_scene": {"runtime"},
         "nara_save": set(),
         "nara_asset": {"image-import"},
-        "nara_ui": {"debug-hud"},
+        "nara_ui": {"debug-hud", "fret-source"},
         "nara_render_core": {"gpu-timestamps", "debug-draw"},
         "nara_window": {"winit"},
         "wesl": set(),
@@ -290,7 +292,7 @@ def check_dev_3d():
         "nara_scene": {"runtime"},
         "nara_save": set(),
         "nara_asset": {"image-import"},
-        "nara_ui": {"debug-hud"},
+        "nara_ui": {"debug-hud", "fret-source"},
         "nara_render_core": {"gpu-timestamps", "debug-draw"},
         "nara_window": {"winit"},
         "wesl": set(),
@@ -298,16 +300,17 @@ def check_dev_3d():
 
 
 def check_game_ui(package, *features):
-    expected = {f"fret-{crate}" for crate in ("base", "core", "data", "render", "syntax", "wgpu")}
+    expected = {f"fret-{crate}" for crate in ("base", "core", "data", "render", "wgpu")}
     graph = packages("-p", package, *features, edges="normal")
     missing = sorted(expected - graph)
     if missing:
         raise SystemExit(f"{package} is missing hostless UI packages: {', '.join(missing)}")
     check_dependencies(
         package,
-        re.compile(r"^(?:fret-(?:host|widgets|ui-assets)|dockspace)(?:[-_]|$)|^serde_json$"),
+        re.compile(rf"^(?:fret-(?:host|widgets|ui-assets)|dockspace)(?:[-_]|$)|^serde_json$|{FRET_SOURCE_BANS}"),
         *features,
     )
+    return graph
 
 
 def check_fret_authoring():
@@ -804,12 +807,12 @@ if __name__ == "__main__":
         manifest = ("--manifest-path", f"{game}/Cargo.toml", "--no-default-features")
         desktop = (*manifest, "--features", "desktop")
         for target in ((), wasm):
-            check_game_ui(package, *desktop, *target)
+            graph = check_game_ui(package, *desktop, *target)
             forbidden = rf"{export_assets.pattern}|^{'zstd-sys' if target == wasm else 'web-sys'}$"
             if game == "reference-game-3d":
                 forbidden += r"|^spade$"
-            check_dependencies(package, re.compile(forbidden), *desktop, *target,
-                               allowed=fret_bitmap_png(package, *desktop, *target))
+            allowed = fret_bitmap_png(package, *desktop, *target) if "png" in graph else ()
+            check_dependencies(package, re.compile(forbidden), *desktop, *target, allowed=allowed)
             check_play_features("-p", package, *desktop, *target)
             check_runtime_wesl(package, *desktop, *target)
         check_play_features(*manifest, "--features", "editor-play", development=True)
@@ -820,7 +823,7 @@ if __name__ == "__main__":
         "nara", re.compile(rf"{SHIPPING_BANS.pattern}|{RUNTIME_WESL.pattern}"),
         "--no-default-features", "--features", "desktop-winit,debug-hud,audio-device,gamepad", edges="normal",
     )
-    check_dependencies("nara", re.compile(rf"{SHIPPING_BANS.pattern}|ctrlc$"), "--all-features", "--target", "all")
+    check_dependencies("nara", re.compile(rf"{DEPENDENCY_BANS.pattern}|ctrlc$"), "--all-features", "--target", "all")
     for features in ("desktop-winit,render-3d", "desktop-winit,render-wgpu"):
         check_dependencies(
             "nara", re.compile(rf"^(?:nara_render_2d|nara_ui|{native_devices})$"),
@@ -874,7 +877,7 @@ if __name__ == "__main__":
         with manifest.open("rb") as stream:
             package = tomllib.load(stream)["package"]["name"]
         if not editor_packages.match(package) and package not in (*TOOLING_PACKAGES, "nara_import_baozi"):
-            check_dependencies(package, SHIPPING_BANS, "--all-features", "--target", "all")
+            check_dependencies(package, DEPENDENCY_BANS, "--all-features", "--target", "all")
     check_locked_versions()
     check_tool_targets()
     check_rust_sources()

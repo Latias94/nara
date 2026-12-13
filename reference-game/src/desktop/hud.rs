@@ -4,7 +4,7 @@ use nara::{
         bevy_ecs::{change_detection::Tick, error::Result as SystemResult},
     },
     input::{ActiveInputDevice, InputDeviceKind},
-    ui::{Ui, UiDocument, UiId, UiValue, parse_blueprint},
+    ui::{FretHostBindings, Ui, UiDocument, UiId, UiValue},
 };
 
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
 
 use super::settings::Settings;
 
-const BLUEPRINT: &str = include_str!("hud.fret");
+const HUD: &[u8] = include_bytes!("hud.fretb");
 const DEFAULT_CONTROLS: &str =
     "WASD / ARROWS   Fly               R / ENTER   Restart               ESC   Quit";
 
@@ -44,7 +44,31 @@ impl HudState {
 }
 
 pub(super) fn setup(world: &mut World) -> SystemResult {
-    let document = UiDocument::new(parse_blueprint(BLUEPRINT)?, "Hud")?;
+    let document = UiDocument::from_fretb_with_bindings(
+        HUD,
+        "Hud",
+        FretHostBindings {
+            externs: [
+                "hud.visible",
+                "hud.callsign",
+                "hud.objective",
+                "hud.clock",
+                "hud.warning",
+                "hud.cells",
+                "hud.cell_fraction",
+                "hud.shields",
+                "hud.shield_fraction",
+                "hud.controls",
+                "hud.show_result",
+                "hud.escaped",
+                "hud.result",
+                "hud.reason",
+            ]
+            .map(String::from)
+            .into(),
+            ..Default::default()
+        },
+    )?;
     let id = world
         .get_non_send_mut::<Ui>()
         .ok_or("Night Relay HUD requires UiPlugin")?
@@ -246,4 +270,15 @@ mod tests {
             assert!((fill_bounds.width / bounds.width - fraction).abs() < 0.01);
         }
     }
+}
+
+#[cfg(all(test, feature = "hot-reload"))]
+#[test]
+fn hud_bundle_matches_its_source() {
+    let source = include_str!("hud.fret").replace("\r\n", "\n");
+    let module = nara::ui::parse_blueprint(&source)
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+    assert_eq!(module.fretb_bytes(), Some(HUD));
 }

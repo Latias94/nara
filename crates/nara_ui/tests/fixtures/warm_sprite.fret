@@ -1,0 +1,5 @@
+@fret(1)
+
+export component Hud() {
+    sprite(key: "warm", w: 48px, h: 48px, texture: asset("color.png"))
+}

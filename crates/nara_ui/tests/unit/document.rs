@@ -1,9 +1,15 @@
-use fret_core::{ChangeSource, HapticKind};
-use fret_data::{UiValue, parse_blueprint};
+use fret_base::{ControlEvent, ControlInput};
 #[cfg(feature = "wgpu")]
-use fret_render::DrawCmd;
+use fret_core::{AtlasRegion, NodeKind, TextureResolution};
+use fret_core::{
+    ChangeSource, DirtyFlags, HapticKind, InputEvent, PointerButton, PointerId, SeatId, UiAction,
+};
+use fret_data::{BlueprintError, SurfaceEnvironment, UiValue, parse_blueprint};
+use fret_render::UiSurface;
+#[cfg(feature = "wgpu")]
+use fret_render::{DrawCmd, TextureId, UvRect};
 
-use super::*;
+use super::{frame::FIRA_SANS, *};
 
 #[cfg(feature = "wgpu")]
 use crate::test_support::package;

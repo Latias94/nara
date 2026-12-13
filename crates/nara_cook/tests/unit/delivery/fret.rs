@@ -95,7 +95,7 @@ export component Panel() {
     let archive = NpakArchive::from_bytes(fs::read(report.archive).unwrap()).unwrap();
     let read = |id: &str, kind| archive.read_kind(id.parse().unwrap(), kind).unwrap();
     let doc = FretDocumentAsset::from_cooked(&read(HUD, NpakEntryKind::FretBundle)).unwrap();
-    assert!(doc.document("panel.fret").is_some());
+    assert!(doc.embedded().next().is_none());
     assert!(archive.entry(COMPONENT.parse().unwrap()).is_none());
     assert_eq!(
         doc.resource("pulse.ui.wesl").unwrap().kind,
@@ -117,7 +117,7 @@ export component Panel() {
     assert!(shader.wgsl().contains("struct FretVertex"));
     assert!(!shader.wgsl().contains("import "));
     nara_ui::authoring::validate_fret_shader(shader.wgsl()).unwrap();
-    nara_ui::load_fret_blueprint(&doc).unwrap();
+    nara_ui::load_fret_bundle(&doc).unwrap();
 }
 
 #[test]

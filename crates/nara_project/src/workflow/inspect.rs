@@ -10,13 +10,18 @@ mod spatial;
 #[path = "../../tests/unit/inspect.rs"]
 mod tests;
 
-use std::{collections::BTreeMap, path::Path};
+use std::{borrow::Cow, collections::BTreeMap, path::Path};
 
+#[cfg(feature = "replay")]
+use nara_asset::ImporterRegistry;
 use nara_asset::{AssetProductRef, MODEL_IMPORTER, NpakEntryKind};
+#[cfg(feature = "replay")]
+use nara_cook::check::{check_inventory, inspection_importers};
 use nara_cook::schema::SCHEMA_CACHE_PATH;
 pub use nara_cook::source::InspectError;
-use nara_cook::source::{IndexedAsset, Inspection, cached_schema};
+use nara_cook::source::{IndexedAsset, Inspection, cached_schema, inspection_catalog_with_cache};
 use nara_core::{AssetId, EntityUuid};
+use nara_reflect::ComponentSchemaCatalog;
 use serde::{Serialize, Serializer};
 
 use super::{
@@ -26,6 +31,8 @@ use super::{
 };
 use nara_manifest::{DeliveryAsset, ProjectDelivery, ProjectEditor, ProjectManifest};
 
+#[cfg(feature = "replay")]
+pub(super) use scene::inspect_scene_with_context;
 pub use scene::{
     ComponentInspection, DeclaredAssetInspection, EntityInspection, PrefabExpansion,
     SceneInspection, inspect_scene,
@@ -34,6 +41,8 @@ pub use scene::{
 pub use schema_example::{
     SchemaExampleInspection, SchemaListInspection, inspect_schema_example, inspect_schema_list,
 };
+#[cfg(feature = "replay")]
+pub(super) use spatial::verify_static_spatial_with_context;
 pub use spatial::*;
 
 pub const INSPECT_SCHEMA_VERSION: u32 = 1;
@@ -92,7 +101,7 @@ fn serialize_delivery<S: Serializer>(
         .serialize(serializer)
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SchemaCacheInspection {
     pub available: bool,
     pub component_count: usize,
@@ -184,48 +193,91 @@ pub struct ModelAnimationInspection {
     pub clip: AssetProductRef,
 }
 
-/// Reads project metadata and inventories all admissible assets, with diagnostics for rejected entries.
-pub fn inspect_project(project_dir: &Path) -> Result<ProjectInspection, InspectError> {
-    let manifest = read_manifest_config(project_dir).map_err(|error| Diagnostic::from(&error))?;
-    let cargo = CargoPackage::read(project_dir).map_err(|error| Diagnostic::from(&error))?;
-    let index = Inspection::scan(project_dir, &manifest)?;
-    let mut diagnostics = index.diagnostics();
-    let schema = cached_schema(project_dir, &mut diagnostics);
-    Ok(ProjectInspection {
-        schema_version: INSPECT_SCHEMA_VERSION,
-        ok: diagnostics_ok(&diagnostics),
-        name: manifest.project.name,
-        version: manifest.project.version,
-        cargo_package: cargo.name().into(),
-        assets_root: manifest.paths.assets,
-        default_binary: cargo.default_binary().into(),
-        editor: manifest.editor,
-        delivery: manifest.delivery,
-        plugin_ids: manifest.plugins.into_keys().collect(),
-        schema_cache: SchemaCacheInspection {
-            available: schema.is_some(),
-            component_count: schema
+/// A read-only snapshot of the project settings and asset inventory used by inspection.
+pub(super) struct InspectionContext {
+    pub(super) manifest: ProjectManifest,
+    index: Inspection,
+    schema_cache: SchemaCacheInspection,
+    schema_diagnostics: Vec<Diagnostic>,
+    catalog: Result<Cow<'static, ComponentSchemaCatalog>, InspectError>,
+    #[cfg(feature = "replay")]
+    importers: ImporterRegistry,
+}
+
+impl InspectionContext {
+    pub(super) fn open(project: &Path) -> Result<Self, InspectError> {
+        let manifest = read_manifest_config(project).map_err(|error| Diagnostic::from(&error))?;
+        let index = Inspection::scan(project, &manifest)?;
+        let mut schema_diagnostics = Vec::new();
+        let cached = cached_schema(project, &mut schema_diagnostics);
+        let schema_cache = SchemaCacheInspection {
+            available: cached.is_some(),
+            component_count: cached
                 .as_ref()
                 .map_or(0, |schema| schema.components().len()),
             path: SCHEMA_CACHE_PATH,
-        },
-        assets: index
-            .scan_report()
-            .database
-            .records()
-            .filter_map(|record| {
-                let asset = IndexedAsset::new(record)?;
-                Some(AssetSummary {
-                    path: asset.path().into(),
-                    asset_id: asset.id(),
-                    importer: asset.meta().importer().into(),
-                    source_kind: asset.record().source_kind().to_string(),
-                    byte_size: index.scan_report().byte_size(record.path())?,
+        };
+        let catalog = inspection_catalog_with_cache(cached.as_ref());
+        Ok(Self {
+            manifest,
+            index,
+            schema_cache,
+            schema_diagnostics,
+            catalog,
+            #[cfg(feature = "replay")]
+            importers: inspection_importers().map_err(|error| Diagnostic::from(&error))?,
+        })
+    }
+
+    #[cfg(feature = "replay")]
+    pub(super) fn check(
+        &self,
+        project: &Path,
+    ) -> Result<Vec<Diagnostic>, super::ProjectCheckError> {
+        check_inventory(project, &self.manifest, &self.index, &self.importers)
+    }
+
+    pub(super) fn inventory(&self, project: &Path) -> Result<ProjectInspection, InspectError> {
+        let manifest = &self.manifest;
+        let index = &self.index;
+        let cargo = CargoPackage::read(project).map_err(|error| Diagnostic::from(&error))?;
+        let mut diagnostics = index.diagnostics();
+        diagnostics.extend(self.schema_diagnostics.iter().cloned());
+        Ok(ProjectInspection {
+            schema_version: INSPECT_SCHEMA_VERSION,
+            ok: diagnostics_ok(&diagnostics),
+            name: manifest.project.name.clone(),
+            version: manifest.project.version.clone(),
+            cargo_package: cargo.name().into(),
+            assets_root: manifest.paths.assets.clone(),
+            default_binary: cargo.default_binary().into(),
+            editor: manifest.editor.clone(),
+            delivery: manifest.delivery.clone(),
+            plugin_ids: manifest.plugins.keys().cloned().collect(),
+            schema_cache: self.schema_cache.clone(),
+            assets: index
+                .scan_report()
+                .database
+                .records()
+                .filter_map(|record| {
+                    let asset = IndexedAsset::new(record)?;
+                    Some(AssetSummary {
+                        path: asset.path().into(),
+                        asset_id: asset.id(),
+                        importer: asset.meta().importer().into(),
+                        source_kind: asset.record().source_kind().to_string(),
+                        byte_size: index.scan_report().byte_size(record.path())?,
+                    })
                 })
-            })
-            .collect(),
-        diagnostics,
-    })
+                .collect(),
+            diagnostics,
+        })
+    }
+}
+
+/// Reads project metadata and inventories all admissible assets, with diagnostics for rejected entries.
+pub fn inspect_project(project_dir: &Path) -> Result<ProjectInspection, InspectError> {
+    InspectionContext::open(project_dir)?.inventory(project_dir)
 }
 
 /// Resolves an asset by UUID, project-relative path, or asset-root-relative path.

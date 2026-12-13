@@ -1,0 +1,305 @@
+use std::{mem, sync::Arc, time::Duration};
+
+use fret_base::UiSurfaceRuntime;
+use fret_core::{
+    DirtyFlags, FrameClockSample, UiTree,
+    layout::ViewportMetrics,
+    text::{Blob, GenericFamily, TextLayoutCache},
+};
+use fret_data::{
+    BlueprintError,
+    frame::{SurfaceFrame, SurfaceFrameInput},
+};
+use fret_render::{DrawList, UiSurface};
+#[cfg(feature = "wgpu")]
+use fret_render::{FontResolver, FontSource};
+
+#[cfg(feature = "wgpu")]
+use super::atlas::{ViewportAtlasRestore, map_atlas_nodes};
+use super::{DocumentMount, UiDocument};
+use crate::mounted_asset::UiResources;
+
+pub(super) const FIRA_SANS: &[u8] = include_bytes!("../../assets/FiraSans-Regular.ttf");
+
+impl UiDocument {
+    /// Registers a validated game font as a sans-serif fallback or named family.
+    pub fn register_font_face(&mut self, font: &crate::FontFace) {
+        self.register_font(Blob::new(font.shared_bytes()));
+    }
+
+    pub(crate) fn replace_resources(&mut self, resources: Arc<UiResources>) {
+        if self.inner.resources.fonts != resources.fonts {
+            self.install_fonts(&resources);
+        }
+        self.inner.resources = resources;
+    }
+
+    pub(super) fn install_fonts(&mut self, resources: &UiResources) {
+        self.inner.text = TextLayoutCache::new();
+        let fonts = self.inner.text.font_collection_mut();
+        let families = fonts.register_fonts(Blob::new(Arc::new(FIRA_SANS)), None);
+        fonts.set_generic_families(
+            GenericFamily::SansSerif,
+            families.into_iter().map(|(id, _)| id),
+        );
+        let extra = self.inner.registered_fonts.iter().cloned().chain(
+            resources
+                .fonts
+                .values()
+                .map(|font| Blob::new(font.shared_bytes())),
+        );
+        for font in extra {
+            let families = fonts.register_fonts(font, None);
+            fonts.append_generic_families(
+                GenericFamily::SansSerif,
+                families.into_iter().map(|(id, _)| id),
+            );
+        }
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn resources(&self) -> &Arc<UiResources> {
+        &self.inner.resources
+    }
+
+    /// Binds an in-memory image using the URI written in the document's `texture` property.
+    pub fn set_image(&mut self, uri: impl Into<String>, image: nara_asset::image::ImageAsset) {
+        Arc::make_mut(&mut self.inner.resources)
+            .images
+            .insert(uri.into(), Arc::new(image));
+    }
+
+    /// Registers font faces by name and appends their families to the sans-serif fallbacks.
+    pub fn register_font(&mut self, font: Blob<u8>) {
+        let fonts = self.inner.text.font_collection_mut();
+        self.inner.registered_fonts.push(font.clone());
+        let families = fonts.register_fonts(font, None);
+        fonts.append_generic_families(
+            GenericFamily::SansSerif,
+            families.into_iter().map(|(id, _)| id),
+        );
+    }
+
+    /// Flushes bindings, advances active motion, and prepares paint for a logical viewport.
+    /// `scale` is the number of physical pixels per logical pixel.
+    pub fn prepare(
+        &mut self,
+        metrics: ViewportMetrics,
+        scale: f32,
+        elapsed_seconds: f32,
+    ) -> Result<(), BlueprintError> {
+        let [width, height] = metrics.size;
+        self.prepare_surface(
+            metrics,
+            UiSurface::ScreenOverlay {
+                width,
+                height,
+                scale_factor: scale,
+            },
+            elapsed_seconds,
+        )
+    }
+
+    pub(crate) fn prepare_surface(
+        &mut self,
+        metrics: ViewportMetrics,
+        surface: UiSurface,
+        elapsed_seconds: f32,
+    ) -> Result<(), BlueprintError> {
+        self.advance_clock(elapsed_seconds);
+        self.present_surface(metrics, surface)
+    }
+
+    fn advance_clock(&mut self, seconds: f32) {
+        let delta = Duration::try_from_secs_f32(seconds).unwrap_or_default();
+        self.inner.clock = FrameClockSample {
+            frame_epoch: self.inner.clock.frame_epoch.wrapping_add(1),
+            dt_seconds: delta.as_secs_f32(),
+            monotonic_ns: self
+                .inner
+                .clock
+                .monotonic_ns
+                .saturating_add(u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX)),
+        };
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn prepare_render_frame(
+        &mut self,
+        metrics: ViewportMetrics,
+        surface: UiSurface,
+        elapsed_seconds: f32,
+        stamp: nara_render_core::RenderPresentationStamp,
+    ) -> Result<(), BlueprintError> {
+        let extraction = stamp.extracted();
+        if self.inner.consumed_extraction != Some(extraction) {
+            self.inner.consumed_extraction = Some(extraction);
+            self.advance_clock(elapsed_seconds);
+        }
+        self.present_surface(metrics, surface)
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn has_consumed_extraction(&self) -> bool {
+        self.inner.consumed_extraction.is_some()
+    }
+
+    fn present_surface(
+        &mut self,
+        metrics: ViewportMetrics,
+        surface: UiSurface,
+    ) -> Result<(), BlueprintError> {
+        let mut input = SurfaceFrameInput::new(
+            self.root(),
+            metrics,
+            surface.scale_factor(),
+            self.inner.clock.dt_seconds,
+        )
+        .for_surface(surface);
+        let metrics_changed = self.inner.prepared.is_none_or(|old| {
+            old.viewport != input.viewport
+                || old.scale_factor() != input.scale_factor()
+                || matches!(old.render_surface(), UiSurface::ScreenOverlay { .. })
+                    != matches!(surface, UiSurface::ScreenOverlay { .. })
+        });
+        let fonts_changed = self.inner.draw_list.font_scope() != self.inner.text.font_scope();
+        input.force_extract = metrics_changed || fonts_changed;
+        // The scratch list is only published when its content changes. Retain its font scope
+        // between extractions so an idle tick can reuse the current draw list.
+        self.inner
+            .scratch_draw_list
+            .set_font_scope(self.inner.draw_list.font_scope());
+        let before = self.inner.tree.settled_layout_revision();
+        #[cfg(feature = "wgpu")]
+        self.restore_atlas_bindings_for_flush(
+            metrics_changed || self.inner.tree.has_dirty_surface_visuals(input.root),
+        );
+        #[cfg(feature = "wgpu")]
+        let mut atlas = ViewportAtlasRestore {
+            tree: &mut self.inner.tree,
+            originals: Vec::new(),
+        };
+        #[cfg(feature = "wgpu")]
+        let tree = &mut *atlas.tree;
+        #[cfg(not(feature = "wgpu"))]
+        let tree = &mut self.inner.tree;
+        let mut runtime = UiSurfaceRuntime::new(
+            SurfaceFrame {
+                tree,
+                store: &mut self.inner.data,
+                text: &mut self.inner.text,
+                paint_cache: &mut self.inner.paint,
+                draw_list: &mut self.inner.scratch_draw_list,
+            },
+            &mut self.inner.controls,
+        )
+        .with_clock(self.inner.clock);
+        runtime.advance(Duration::ZERO);
+        let mount = self.inner.mount.as_mut().expect("live document mount");
+        match mount {
+            DocumentMount::Bundle { mount, .. } => {
+                runtime.set_frame_metrics(input);
+                runtime.flush_with_bundles([], [&mut **mount], |_, _, _, _| {})?;
+            }
+            #[cfg(feature = "fret-source")]
+            DocumentMount::Source(mount) => {
+                if metrics_changed {
+                    runtime.refresh_for_input(input, [&mut **mount])?;
+                } else {
+                    runtime.set_frame_metrics(input);
+                    runtime.flush([&mut **mount])?;
+                }
+            }
+        }
+
+        let mut geometry_dirty = has_dirty_geometry(runtime.frame.tree);
+        #[cfg(feature = "wgpu")]
+        let original_atlas_nodes = &mut atlas.originals;
+        #[cfg(feature = "wgpu")]
+        let sprite_resources = &mut self.inner.sprite_resources;
+        let result = runtime.finish_with_layout_feedback(
+            input,
+            (),
+            |(), input, tree, text| {
+                input.layout(tree, text);
+                geometry_dirty |= has_dirty_geometry(tree);
+                #[cfg(feature = "wgpu")]
+                if input.force_extract || tree.has_dirty_surface_visuals(input.root) {
+                    map_atlas_nodes(
+                        tree,
+                        input.root,
+                        &self.inner.atlas_regions,
+                        sprite_resources,
+                        original_atlas_nodes,
+                    );
+                }
+            },
+            |(), runtime| match mount {
+                DocumentMount::Bundle { mount, .. } => {
+                    runtime.flush_with_bundles([], [&mut **mount], |_, _, _, _| {})
+                }
+                #[cfg(feature = "fret-source")]
+                DocumentMount::Source(_) => Ok(()),
+            },
+            |(), _| Ok(None),
+        )?;
+        #[cfg(feature = "wgpu")]
+        {
+            let mapped = !atlas.originals.is_empty();
+            drop(atlas);
+            if mapped {
+                self.inner.tree.clear_surface_visuals(input.root);
+                self.inner.tree.clear_dirty();
+            }
+        }
+        if metrics_changed
+            || fonts_changed
+            || geometry_dirty
+            || self.inner.tree.settled_layout_revision() != before
+        {
+            self.inner.layout_revision = self.inner.layout_revision.wrapping_add(1);
+        }
+        if result.repainted {
+            // Hover can dirty paint without changing the commands passed to the renderer.
+            let fingerprint = self.inner.scratch_draw_list.fingerprint();
+            if self.inner.draw_fingerprint != fingerprint
+                || self.inner.draw_list.font_scope() != self.inner.scratch_draw_list.font_scope()
+            {
+                mem::swap(&mut self.inner.draw_list, &mut self.inner.scratch_draw_list);
+                self.inner.draw_fingerprint = fingerprint;
+                self.inner.scratch_draw_list = self.inner.draw_list.clone();
+            }
+            self.inner.prepared_revision = self.inner.prepared_revision.wrapping_add(1);
+        }
+        self.inner.prepared = Some(input);
+        Ok(())
+    }
+
+    /// Returns the last prepared commands and glyphs.
+    pub fn draw_list(&self) -> &DrawList {
+        &self.inner.draw_list
+    }
+
+    /// Advances when a new paint preparation processes dirty document state.
+    pub const fn prepared_revision(&self) -> u64 {
+        self.inner.prepared_revision
+    }
+
+    /// Advances when preparation updates the document's input geometry.
+    pub const fn layout_revision(&self) -> u64 {
+        self.inner.layout_revision
+    }
+
+    /// Resolves a glyph font ID from this document's draw list.
+    #[cfg(feature = "wgpu")]
+    pub fn font(&self, id: u32) -> Option<FontSource<'_>> {
+        self.inner.text.resolve_font(id)
+    }
+}
+
+fn has_dirty_geometry(tree: &UiTree) -> bool {
+    tree.dirty_nodes().iter().any(|&id| {
+        tree.dirty_flags(id)
+            .intersects(DirtyFlags::LAYOUT | DirtyFlags::HIT)
+    })
+}

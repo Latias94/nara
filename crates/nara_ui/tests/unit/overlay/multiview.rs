@@ -79,35 +79,14 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
     let mut image_targets = RenderImageTargets::default();
     image_targets.insert(image);
     world.insert_resource(image_targets);
-    let mut document = UiDocument::new(
-        crate::parse_blueprint(
-            r#"@fret(1)
-
-extern readonly warm: Bool = "warm"
-
-extern readonly button_width: Length = "button_width"
-
-action orange() = "orange"
-
-action blue() = "blue"
-
-export component Panel() {
-    row(w: 128px, h: 128px) {
-        row(bg: warm ? #ec6f31 : #34d05a, w: 64px, h: 128px, backdrop_blur: 6px) {
-            button(w: button_width, h: 40px) {
-                on click => emit orange()
-            }
-        }
-        row(bg: #249fd0, w: 64px, h: 128px) {
-            button(w: 64px, h: 40px) {
-                on click => emit blue()
-            }
-        }
-    }
-}"#,
-        )
-        .unwrap(),
+    let mut document = UiDocument::from_fretb_with_bindings(
+        include_bytes!("../../fixtures/multiview.fretb"),
         "Panel",
+        crate::FretHostBindings {
+            externs: ["warm".into(), "button_width".into()].into(),
+            actions: ["orange".into(), "blue".into()].into(),
+            ..Default::default()
+        },
     )
     .unwrap();
     let warm = document.data_mut().path("warm");

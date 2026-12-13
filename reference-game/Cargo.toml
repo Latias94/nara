@@ -79,6 +79,13 @@ required-features = ["schema"]
 [patch.crates-io]
 winit = { path = "../vendor/winit" }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
 [profile.wasm-release]
 inherits = "release"
 opt-level = "s"

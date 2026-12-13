@@ -11,9 +11,6 @@ use super::*;
 use crate::UiDocument;
 
 #[cfg(not(target_family = "wasm"))]
-use crate::test_support::package;
-
-#[cfg(not(target_family = "wasm"))]
 mod multiview;
 
 #[test]
@@ -81,14 +78,7 @@ fn panel(transform: Mat4) -> UiSurfaceMode {
 }
 
 fn document() -> UiDocument {
-    UiDocument::new(
-        crate::parse_blueprint(
-            "@fret(1)\nexport component Panel() { button(label: \"Panel\", w: 100px, h: 100px) }",
-        )
-        .unwrap(),
-        "Panel",
-    )
-    .unwrap()
+    UiDocument::from_fretb(include_bytes!("../../fixtures/simple.fretb"), "PanelButton").unwrap()
 }
 
 #[test]
@@ -327,25 +317,8 @@ fn scaled_backdrop_admission_rejects_reload_and_keeps_warm_textures_drawable() {
         )
         .unwrap()
     };
-    let mut document = UiDocument::new(
-        package::blueprint(
-            r#"@fret(1)
-
-export component Hud() {
-    sprite(key: "warm", w: 48px, h: 48px, texture: asset("color.png"))
-}"#,
-            &[(
-                "color.png",
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../reference-game/assets/power-cell.png"
-                )),
-            )],
-        )
-        .unwrap(),
-        "Hud",
-    )
-    .unwrap();
+    let mut document =
+        UiDocument::from_fretb(include_bytes!("../../fixtures/warm_sprite.fretb"), "Hud").unwrap();
     document.set_image("color.png", image([255, 0, 0, 255]));
     let resources = Arc::clone(document.resources());
     let mut ui = Ui::default();
@@ -399,23 +372,7 @@ export component Hud() {
         .unwrap();
     assert!(warm_pixels.as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
     ui.surfaces.borrow_mut().get_mut(&id).unwrap().pending_patch = Some(UiBundlePatch {
-        blueprint: package::blueprint(
-            r#"@fret(1)
-
-export component Hud() {
-    row(backdrop_blur: 300px, w: 48px, h: 48px) {
-        sprite(key: "candidate", w: 48px, h: 48px, texture: asset("color.png"))
-    }
-}"#,
-            &[(
-                "color.png",
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../reference-game/assets/power-cell.png"
-                )),
-            )],
-        )
-        .unwrap(),
+        program: crate::test_bundle(include_bytes!("../../fixtures/blur_sprite.fretb")),
         resources: Arc::new(UiResources {
             images: BTreeMap::from([("color.png".into(), Arc::new(image([0, 255, 0, 255])))]),
             ..Default::default()
@@ -480,30 +437,14 @@ fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
     let color_view = color.create_view(&Default::default());
     let mut ui = Ui::default();
     let panel = ui.mount(
-        UiDocument::new(
-            crate::parse_blueprint(
-                r#"@fret(1)
-
-export component Hud() {
-    row(bg: #38a889, w: 224px, h: 96px, pad: 16px) {
-        text("World UI", color: #ffffff, font_size: 22px, w: 180px, h: 42px)
-    }
-}"#,
-            )
-            .unwrap(),
-            "Hud",
-        )
-        .unwrap(),
+        UiDocument::from_fretb(include_bytes!("../../fixtures/overlay_text.fretb"), "Hud").unwrap(),
         UiSurfaceMode::ScreenOverlay {
             target: RenderTarget::PrimaryWindow,
         },
     );
     let background = ui.mount(
-        UiDocument::new(
-            crate::parse_blueprint(
-                "@fret(1)\nexport component Hud() { frame(bg: #243759, w: 320px, h: 160px) }",
-            )
-            .unwrap(),
+        UiDocument::from_fretb(
+            include_bytes!("../../fixtures/overlay_background.fretb"),
             "Hud",
         )
         .unwrap(),

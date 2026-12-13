@@ -1,7 +1,7 @@
 use std::task::{Context, Poll, Waker};
 
 use nara_asset::{
-    AssetServer, AssetSourcePath,
+    AssetServer,
     image::{ImageColorSpace, ImageExtent, ImageFormat},
 };
 use nara_ecs::Schedule;
@@ -43,29 +43,17 @@ fn asset_backed_panels_mount_when_resident_and_own_independent_documents() {
     app.update_with_delta(Duration::ZERO).unwrap();
     assert!(app.world().non_send::<Ui>().world_ui_id(first).is_none());
 
-    let path = AssetSourcePath::new("panel.fret").unwrap();
-    let asset = |text: &str| {
-        let source = format!(
-            r#"@fret(1)
-
-export component Terminal() {{
-    button(key: "power", label: "{text}")
-}}"#
-        );
-        UiDocumentAsset {
-            document: FretDocumentAsset::new(
-                path.clone(),
-                BTreeMap::from([(path.clone(), Arc::from(source.into_bytes()))]),
-                BTreeMap::new(),
-            )
-            .unwrap(),
-            resources: Arc::default(),
-        }
+    let asset = |bytes| UiDocumentAsset {
+        program: crate::test_bundle(bytes),
+        resources: Arc::default(),
     };
     app.world_mut()
         .unwrap()
         .resource_mut::<Assets<UiDocumentAsset>>()
-        .insert(handle, asset("Ready"));
+        .insert(
+            handle,
+            asset(include_bytes!("../fixtures/panel.fretb").as_slice()),
+        );
     app.update_with_delta(Duration::ZERO).unwrap();
     let ui = app.world().non_send::<Ui>();
     let a = ui.world_ui_id(first).unwrap();
@@ -77,7 +65,10 @@ export component Terminal() {{
     app.world_mut()
         .unwrap()
         .resource_mut::<Assets<UiDocumentAsset>>()
-        .insert(handle, asset("Reloaded"));
+        .insert(
+            handle,
+            asset(include_bytes!("../fixtures/panel_reloaded.fretb").as_slice()),
+        );
     app.update_with_delta(Duration::ZERO).unwrap();
     let ui = app.world().non_send::<Ui>();
     assert_eq!(ui.world_ui_id(first), Some(a));
@@ -156,27 +147,15 @@ fn one_bundle_revision_remains_pending_until_all_image_strips_are_ready() {
     )];
     let source = RenderFrameSourceGeneration::try_acquire().unwrap();
     let views = ExtractedViews::default();
-    let bundle = |text: &str, resources| {
-        let source = format!(
-            r#"@fret(1)
-
-export component Hud() {{
-    text("{text}", color: #ffffff, w: 112px, h: 32px)
-}}"#
-        );
-        let path = AssetSourcePath::new("hud.fret").unwrap();
-        UiDocumentAsset {
-            document: FretDocumentAsset::new(
-                path.clone(),
-                BTreeMap::from([(path, Arc::from(source.into_bytes()))]),
-                BTreeMap::new(),
-            )
-            .unwrap(),
-            resources: Arc::new(resources),
-        }
+    let bundle = |bytes, resources| UiDocumentAsset {
+        program: crate::test_bundle(bytes),
+        resources: Arc::new(resources),
     };
-    let initial = bundle("A", UiResources::default());
-    let doc = UiDocument::new(load_fret_blueprint(&initial.document).unwrap(), "Hud").unwrap();
+    let initial = bundle(
+        include_bytes!("../fixtures/panel.fretb").as_slice(),
+        UiResources::default(),
+    );
+    let doc = UiDocument::from_bundle(&initial.program.image, "Panel").unwrap();
     let mut assets = Assets::default();
     let handle = assets.add(&mut AssetServer::new(), initial).unwrap();
     let mut ui = Ui::default();
@@ -222,7 +201,7 @@ export component Hud() {{
     world.resource_mut::<Assets<UiDocumentAsset>>().insert(
         handle,
         bundle(
-            "Updated",
+            include_bytes!("../fixtures/panel_reloaded.fretb").as_slice(),
             UiResources {
                 images: BTreeMap::from([("ui.png".to_owned(), Arc::new(pixels))]),
                 ..Default::default()

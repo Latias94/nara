@@ -3,13 +3,15 @@ use std::path::Path;
 use crate::{
     diagnostics::{Diagnostic, DiagnosticSeverity},
     project::{CargoPackage, ProjectCheckError, read_manifest_config, resolve_delivery_asset},
-    source::IndexedAsset,
+    source::{IndexedAsset, Inspection},
 };
 use nara_asset::source::ProjectAssetSource;
 use nara_asset::{
-    AssetPathScope, AssetScanError, AssetSourcePath, NpakEntryKind, ProjectAssetDatabase,
+    AssetPathScope, AssetScanError, AssetScanReport, AssetSourcePath, ImportError,
+    ImporterRegistry, NpakEntryKind, ProjectAssetDatabase,
 };
 use nara_core::vfs::DirAssetSource;
+use nara_manifest::ProjectManifest;
 
 #[cfg(test)]
 #[path = "../tests/unit/check.rs"]
@@ -71,8 +73,48 @@ pub fn check_project_with_options(
     } else {
         before
     };
-    let database = scan.database;
-    diagnostics.extend(scan.errors.iter().map(Diagnostic::from));
+    diagnostics.extend(check_assets(
+        project_dir,
+        &manifest,
+        &root,
+        &scan,
+        &inspection_importers()?,
+    )?);
+    Ok(diagnostics)
+}
+
+/// Importers used when checking a read-only project inventory.
+pub fn inspection_importers() -> Result<ImporterRegistry, ImportError> {
+    let mut importers = ImporterRegistry::new();
+    nara_asset::heightfield::register_heightfield_importer(&mut importers)?;
+    Ok(importers)
+}
+
+/// Checks a project's sources and delivery selections from an existing asset scan.
+pub fn check_inventory(
+    project: &Path,
+    manifest: &ProjectManifest,
+    index: &Inspection,
+    importers: &ImporterRegistry,
+) -> Result<Vec<Diagnostic>, ProjectCheckError> {
+    check_assets(
+        project,
+        manifest,
+        index.asset_root(),
+        index.scan_report(),
+        importers,
+    )
+}
+
+fn check_assets(
+    project_dir: &Path,
+    manifest: &ProjectManifest,
+    root: &AssetSourcePath,
+    scan: &AssetScanReport,
+    importers: &ImporterRegistry,
+) -> Result<Vec<Diagnostic>, ProjectCheckError> {
+    let database = &scan.database;
+    let mut diagnostics = scan.errors.iter().map(Diagnostic::from).collect::<Vec<_>>();
     #[cfg(not(feature = "baozi-importer"))]
     for record in database.records().filter(|record| {
         record.meta().is_some_and(|meta| {
@@ -91,24 +133,25 @@ pub fn check_project_with_options(
     #[cfg(feature = "baozi-importer")]
     diagnostics.extend(crate::source::check_model_settings(
         project_dir,
-        &root,
-        &database,
+        root,
+        database,
     )?);
     diagnostics.extend(crate::heightfield::check_sources(
         project_dir,
-        &root,
-        &database,
+        root,
+        database,
+        importers,
     )?);
-    diagnostics.extend(check_tabular_sources(project_dir, &database)?);
-    if let Some(profile) = manifest.delivery {
-        let scope = AssetPathScope::under(root);
+    diagnostics.extend(check_tabular_sources(project_dir, database)?);
+    if let Some(profile) = &manifest.delivery {
+        let scope = AssetPathScope::under(root.clone());
         for (field, assets) in [
-            ("scenes", profile.scenes),
-            ("assets", profile.assets),
-            ("boot_assets", profile.boot_assets),
+            ("scenes", &profile.scenes),
+            ("assets", &profile.assets),
+            ("boot_assets", &profile.boot_assets),
         ] {
             diagnostics.extend(assets.iter().filter_map(|asset| {
-                let id = match resolve_delivery_asset(&database, &scope, field, asset) {
+                let id = match resolve_delivery_asset(database, &scope, field, asset) {
                     Ok(id) => id,
                     Err(error) => return Some(Diagnostic::from(&error)),
                 };

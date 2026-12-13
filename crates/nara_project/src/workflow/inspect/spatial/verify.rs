@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use super::{
     super::{INSPECT_SCHEMA_VERSION, diagnostics_ok},
-    Diagnostic, DiagnosticSeverity, InspectError, SpatialScene,
+    Diagnostic, DiagnosticSeverity, InspectError, InspectionContext, SpatialScene,
     collision::{
         Geometry, MeshSources, PENETRATION_EPSILON, SUPPORT_GAP, gather_2d, gather_3d, query_filter,
     },
@@ -42,7 +42,15 @@ pub fn verify_static_spatial(
     project_dir: &Path,
     scene: Option<&str>,
 ) -> Result<StaticSpatialVerification, InspectError> {
-    let Some(mut scene) = SpatialScene::open(project_dir, scene)? else {
+    let context = InspectionContext::open(project_dir)?;
+    verify_static_spatial_with_context(&context, scene)
+}
+
+pub(in crate::workflow) fn verify_static_spatial_with_context(
+    context: &InspectionContext,
+    scene: Option<&str>,
+) -> Result<StaticSpatialVerification, InspectError> {
+    let Some(mut scene) = SpatialScene::open(context, scene)? else {
         return Ok(StaticSpatialVerification {
             schema_version: INSPECT_SCHEMA_VERSION,
             ok: true,
@@ -60,7 +68,7 @@ pub fn verify_static_spatial(
     let mut diagnostics = std::mem::take(&mut scene.diagnostics);
     diagnostics.extend(scene.asset_dependency_diagnostics());
     let planar = gather_2d(&scene, &mut diagnostics);
-    let mut meshes = MeshSources::new(&scene.index);
+    let mut meshes = MeshSources::new(scene.index);
     let solid = gather_3d(&scene, &mut meshes, &mut diagnostics);
     let planar_world =
         nara_physics2d::stateless::StaticCollisionScene::with_ids(planar.static_parts().inputs());

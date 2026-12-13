@@ -3,6 +3,8 @@ use nara::prelude::*;
 use nara::render2d::animation::{Clip, Frame, PlaybackMode};
 use std::{error::Error, time::Duration};
 
+const FRETB: &[u8] = include_bytes!("first_game.fretb");
+
 #[derive(Component)]
 struct Player(Clip, TopDownCharacter, Handle<AudioClip>);
 
@@ -19,8 +21,15 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 pub(crate) fn configure(app: &mut App) -> Result<(), Box<dyn Error>> {
-    let hud = parse_blueprint(include_str!("first_game.fret"))?;
-    let overlay = UiOverlay::new(UiDocument::new(hud, "GameHud")?);
+    let hud = UiDocument::from_fretb_with_bindings(
+        FRETB,
+        "GameHud",
+        nara::ui::FretHostBindings {
+            externs: vec!["game.wall_hits".into()],
+            ..Default::default()
+        },
+    )?;
+    let overlay = UiOverlay::new(hud);
     let id = overlay.id();
     let world = app.world_mut()?;
     world.spawn(overlay);

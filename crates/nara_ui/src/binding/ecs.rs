@@ -1,0 +1,423 @@
+use std::{
+    any::TypeId,
+    borrow::Cow,
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
+
+use fret_core::{EditSession, PathId, layout::Length};
+use fret_data::{DataStore, PathOrigin};
+use nara_app::{
+    App, CoreStage, FrameCleanup, FrameCleanupSet, FrameExecutionStart, FrameIntent,
+    FrameIntentSet, PluginError, RealTime,
+};
+use nara_ecs::{
+    Component, DetectChanges, Entity, IntoScheduleConfigs, NonSendMut, Query, Ref, Res, ResMut,
+    Resource, SystemSet, World,
+    bevy_ecs::{self, component::Mutable, message::MessageCursor, system::ScheduleSystem},
+};
+use nara_input::InputSet;
+
+use super::{
+    CommitOrigins, TransactionId, UiBindable, UiBindingResult, UiCommit, UiCommitError, UiValue,
+    dispatch::{EditBaseline, EditControl, apply, apply_commits},
+};
+use crate::{UI_PLUGIN_ID, Ui, UiActionEvent, UiId};
+
+/// Projects changed ECS values in [`CoreStage::Extract`], before Fret prepares the document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
+pub struct UiBindingSet;
+
+/// Installs bindings to a specific mounted UI during [`App`] configuration.
+///
+/// Use an empty prefix for fields at the document root. Each host path in a document has one
+/// binding. ECS projects to host paths, including read-only externs. Fret owns local paths and
+/// tokens. A missing source suspends projection and edits until it is available again.
+///
+/// The built-in binding applies independent commits to ECS in message order before simulation.
+/// It accepts absolute values and vector channel deltas with a matching `Begin`. Projected row
+/// writes replace the declared list field with its updated value.
+/// Read [`UiBindingResult`] for commit outcomes and use [`UiCommitBatch`] for atomic host edits.
+/// All [`UiActionEvent`] messages remain available to gameplay readers.
+pub trait UiBindingAppExt {
+    fn bind_ui_resource<R: Resource<Mutability = Mutable> + UiBindable>(
+        &mut self,
+        ui: UiId,
+        prefix: &str,
+    ) -> Result<&mut Self, PluginError>;
+
+    fn bind_ui_component<C: Component<Mutability = Mutable> + UiBindable>(
+        &mut self,
+        ui: UiId,
+        entity: Entity,
+        prefix: &str,
+    ) -> Result<&mut Self, PluginError>;
+}
+
+impl UiBindingAppExt for App {
+    fn bind_ui_resource<R: Resource<Mutability = Mutable> + UiBindable>(
+        &mut self,
+        ui: UiId,
+        prefix: &str,
+    ) -> Result<&mut Self, PluginError> {
+        let fields = binding_fields(prefix, R::ui_fields())?;
+        install(
+            self,
+            ui,
+            fields,
+            TypeId::of::<R>(),
+            project_resources::<R>,
+            BoundSource {
+                target: BindingSource::Resource,
+                edit: |world, _, field, commit, baseline| {
+                    apply(
+                        world
+                            .get_resource_mut::<R>()
+                            .ok_or(UiCommitError::MissingSource)?,
+                        field,
+                        commit,
+                        baseline,
+                    )
+                },
+                read: |world, _, field| world.get_resource::<R>()?.ui_field(field),
+            },
+        )
+    }
+
+    fn bind_ui_component<C: Component<Mutability = Mutable> + UiBindable>(
+        &mut self,
+        ui: UiId,
+        entity: Entity,
+        prefix: &str,
+    ) -> Result<&mut Self, PluginError> {
+        let fields = binding_fields(prefix, C::ui_fields())?;
+        install(
+            self,
+            ui,
+            fields,
+            TypeId::of::<C>(),
+            project_components::<C>,
+            BoundSource {
+                target: BindingSource::Component(entity),
+                edit: |world, target, field, commit, baseline| {
+                    let target =
+                        active_entity(world, target).ok_or(UiCommitError::MissingSource)?;
+                    apply(
+                        world
+                            .get_mut::<C>(target)
+                            .ok_or(UiCommitError::MissingSource)?,
+                        field,
+                        commit,
+                        baseline,
+                    )
+                },
+                read: |world, target, field| {
+                    world
+                        .get::<C>(active_entity(world, target)?)?
+                        .ui_field(field)
+                },
+            },
+        )
+    }
+}
+
+fn active_entity(world: &World, target: Option<Entity>) -> Option<Entity> {
+    let target = target?;
+    let entity = world.get_entity(target).ok()?;
+    (!entity.contains::<bevy_ecs::entity_disabling::Disabled>()).then_some(target)
+}
+
+struct Field {
+    path: Arc<str>,
+    relative: Arc<str>,
+}
+
+type Edit = fn(
+    &mut World,
+    Option<Entity>,
+    &str,
+    &UiCommit,
+    Option<&UiValue>,
+) -> Result<bool, UiCommitError>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum BindingKind {
+    Resource,
+    Component,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BindingSource {
+    Resource,
+    Component(Entity),
+}
+
+impl BindingSource {
+    fn kind(self) -> BindingKind {
+        match self {
+            Self::Resource => BindingKind::Resource,
+            Self::Component(_) => BindingKind::Component,
+        }
+    }
+
+    pub(super) fn entity(self, host: &Ui, ui: UiId) -> Option<Entity> {
+        match self {
+            Self::Resource => None,
+            Self::Component(initial) => host.bound_entity(ui).unwrap_or(Some(initial)),
+        }
+    }
+
+    pub(super) fn generation(self, host: &Ui, ui: UiId) -> Option<u64> {
+        (self.kind() == BindingKind::Component).then(|| host.binding_generation(ui))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BoundSource {
+    pub(super) target: BindingSource,
+    pub(super) edit: Edit,
+    pub(super) read: fn(&World, Option<Entity>, &str) -> Option<UiValue>,
+}
+
+#[derive(Clone)]
+pub(super) struct BoundEdit {
+    pub(super) relative: Arc<str>,
+    pub(super) source: BoundSource,
+}
+
+pub(super) type BindingType = (TypeId, BindingKind);
+
+pub(super) struct Projection {
+    pub(super) ui: UiId,
+    fields: Arc<[Field]>,
+    source: BindingSource,
+    previous: Option<(Option<Entity>, bool)>,
+}
+
+#[derive(Default, Resource)]
+pub(super) struct Bindings {
+    pub(super) documents: HashMap<UiId, HashMap<Arc<str>, BoundEdit>>,
+    pub(super) projected: HashMap<BindingType, Vec<Projection>>,
+    pub(super) installed: HashSet<BindingType>,
+    pub(super) sessions: HashMap<EditControl, EditSession<EditBaseline, ()>>,
+    pub(super) retired: VecDeque<(EditControl, TransactionId)>,
+    // First and FrameIntent share a cursor because a full frame runs both schedules.
+    pub(super) cursor: MessageCursor<UiActionEvent>,
+}
+
+fn binding_fields(
+    prefix: &str,
+    names: Vec<Cow<'static, str>>,
+) -> Result<Arc<[Field]>, PluginError> {
+    let has_empty_segment = |path: &str| path.split('.').any(str::is_empty);
+    if !prefix.is_empty() && has_empty_segment(prefix) {
+        return Err(binding_error(format!(
+            "invalid UI binding prefix {prefix:?}"
+        )));
+    }
+    let mut fields = Vec::<Field>::with_capacity(names.len());
+    for relative in names {
+        let relative = relative.as_ref();
+        if has_empty_segment(relative)
+            || fields
+                .iter()
+                .any(|field| field.relative.as_ref() == relative)
+        {
+            return Err(binding_error(format!(
+                "invalid or repeated UI binding field {relative:?}"
+            )));
+        }
+        let relative: Arc<str> = Arc::from(relative);
+        let path = if prefix.is_empty() {
+            Arc::clone(&relative)
+        } else {
+            Arc::from(format!("{prefix}.{relative}"))
+        };
+        fields.push(Field { path, relative });
+    }
+    Ok(fields.into())
+}
+
+fn binding_error(message: String) -> PluginError {
+    PluginError::SetupFailed {
+        plugin: UI_PLUGIN_ID,
+        message,
+    }
+}
+
+fn install<M>(
+    app: &mut App,
+    ui: UiId,
+    fields: Arc<[Field]>,
+    type_id: TypeId,
+    project: impl IntoScheduleConfigs<ScheduleSystem, M> + Clone,
+    source: BoundSource,
+) -> Result<&mut App, PluginError> {
+    if let Some(document) = app
+        .world()
+        .get_resource::<Bindings>()
+        .and_then(|state| state.documents.get(&ui))
+        && let Some(field) = fields
+            .iter()
+            .find(|field| document.contains_key(&field.path))
+    {
+        return Err(binding_error(format!(
+            "UI path {:?} already has a binding in {ui:?}",
+            field.path
+        )));
+    }
+    app.add_message::<UiActionEvent>()?
+        .add_message::<UiBindingResult>()?;
+    if !app.world().contains_resource::<Bindings>() {
+        app.init_resource::<Bindings>()?
+            .init_resource::<CommitOrigins>()?
+            .add_systems(
+                CoreStage::First,
+                apply_commits.after(InputSet::RouteWorldUi),
+            )?
+            .add_systems(
+                FrameIntent,
+                apply_commits
+                    .after(InputSet::RouteWorldUi)
+                    .in_set(FrameIntentSet::Prepare),
+            )?;
+    }
+    let binding_type = (type_id, source.target.kind());
+    if !app
+        .world()
+        .resource::<Bindings>()
+        .installed
+        .contains(&binding_type)
+    {
+        app.add_systems(CoreStage::Extract, project.clone().in_set(UiBindingSet))?
+            .add_systems(
+                FrameCleanup,
+                project
+                    .in_set(FrameCleanupSet::Prepare)
+                    .in_set(UiBindingSet)
+                    .run_if(is_exact_step),
+            )?;
+    }
+
+    let mut state = app.world_mut()?.resource_mut::<Bindings>();
+    state.installed.insert(binding_type);
+    state
+        .documents
+        .entry(ui)
+        .or_default()
+        .extend(fields.iter().map(|field| {
+            (
+                Arc::clone(&field.path),
+                BoundEdit {
+                    relative: Arc::clone(&field.relative),
+                    source,
+                },
+            )
+        }));
+    state
+        .projected
+        .entry(binding_type)
+        .or_default()
+        .push(Projection {
+            ui,
+            fields,
+            source: source.target,
+            previous: None,
+        });
+    Ok(app)
+}
+
+pub(crate) fn is_exact_step(time: Res<RealTime>, start: Option<Res<FrameExecutionStart>>) -> bool {
+    start.is_none_or(|start| start.frame() != time.frame)
+}
+
+fn project_resources<R: Resource + UiBindable>(
+    host: Option<NonSendMut<Ui>>,
+    source: Option<Res<R>>,
+    mut bindings: ResMut<Bindings>,
+) {
+    let (Some(mut host), Some(source), Some(projections)) = (
+        host,
+        source,
+        bindings
+            .projected
+            .get_mut(&(TypeId::of::<R>(), BindingKind::Resource)),
+    ) else {
+        return;
+    };
+    for projection in projections {
+        if (source.is_changed() || projection.previous.is_none())
+            && let Some(mut document) = host.document_mut(projection.ui)
+        {
+            publish_fields(document.data_mut(), &projection.fields, Some(&*source));
+            projection.previous = Some((None, true));
+        }
+    }
+}
+
+fn project_components<C: Component + UiBindable>(
+    host: Option<NonSendMut<Ui>>,
+    sources: Query<Ref<C>>,
+    mut bindings: ResMut<Bindings>,
+) {
+    let (Some(mut host), Some(projections)) = (
+        host,
+        bindings
+            .projected
+            .get_mut(&(TypeId::of::<C>(), BindingKind::Component)),
+    ) else {
+        return;
+    };
+    for projection in projections {
+        let target = projection.source.entity(&host, projection.ui);
+        let source = target.and_then(|target| sources.get(target).ok());
+        let current = (target, source.is_some());
+        let changed = projection.previous != Some(current)
+            || source.as_ref().is_some_and(DetectChanges::is_changed);
+        if changed
+            && (source.is_some()
+                || host.bound_entity(projection.ui).is_some()
+                || projection.previous.is_some_and(|(_, present)| present))
+            && let Some(mut document) = host.document_mut(projection.ui)
+        {
+            publish_fields(document.data_mut(), &projection.fields, source.as_deref());
+        }
+        projection.previous = Some(current);
+    }
+}
+
+fn publish_fields<T: UiBindable>(store: &mut DataStore, fields: &[Field], source: Option<&T>) {
+    for field in fields {
+        let path = store.path(&field.path);
+        if store.origin(path) == Some(PathOrigin::Host) {
+            let value = source.and_then(|source| source.ui_field(&field.relative));
+            publish_value(store, path, value);
+        }
+    }
+}
+
+pub(super) fn publish_value(store: &mut DataStore, path: PathId, value: Option<UiValue>) {
+    if let Some(value) = value {
+        let _ = store.set(path, value);
+    } else if !store.set(path, UiValue::Null)
+        && let Some(current) = store.get(path)
+    {
+        let empty = match current {
+            UiValue::Null => return,
+            UiValue::Bool(_) => UiValue::Bool(false),
+            UiValue::I64(_) => UiValue::I64(0),
+            UiValue::U64(_) => UiValue::U64(0),
+            UiValue::F64(_) => UiValue::F64(0.0),
+            UiValue::Vec2(_) => UiValue::Vec2([0.0; 2]),
+            UiValue::Vec3(_) => UiValue::Vec3([0.0; 3]),
+            UiValue::Vec4(_) => UiValue::Vec4([0.0; 4]),
+            UiValue::Color(_) => UiValue::Color(fret_render::Color::TRANSPARENT),
+            UiValue::Length(_) => UiValue::Length(Length::Px(0.0)),
+            UiValue::Str(_) => UiValue::Str("".into()),
+            UiValue::Texture(_) => UiValue::Texture(fret_render::TextureId(0)),
+            UiValue::List(_) => UiValue::List(Arc::from([])),
+            UiValue::Object(_) => UiValue::Object(Arc::default()),
+        };
+        let _ = store.set(path, empty);
+    }
+}

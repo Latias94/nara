@@ -36,6 +36,7 @@ mod fret;
 mod image_links;
 mod nav;
 mod roots;
+#[cfg(feature = "web-export")]
 mod targets;
 mod wesl;
 
