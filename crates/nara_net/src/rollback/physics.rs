@@ -1,16 +1,16 @@
-use nara_ecs::{World, bevy_ecs::world::EntityRef};
+use nara_ecs::{DetectChangesMut, World};
 
 use crate::NetError;
 
 use super::{
     CanonicalDigest, RollbackWorldRunner,
-    digest::{entity_order, push_entity},
+    digest::push_entity,
     world::{SavedWorld, check_unique_keys},
 };
 
 pub(super) fn register(runner: &mut RollbackWorldRunner) {
     runner.register_resource_capture::<nara_physics::PhysicsInterpolationSettings>();
-    runner.register_physics_component::<nara_physics::PhysicsInterpolation>(|_| true);
+    runner.register_physics_component::<nara_physics::PhysicsInterpolation>();
     #[cfg(feature = "physics-2d")]
     two_d::register(runner);
     #[cfg(feature = "physics-3d")]
@@ -29,13 +29,13 @@ pub(super) fn digest(world: &World, digest: &mut CanonicalDigest) -> Result<(), 
 // components even if their entity is disabled or hasn't registered with Rapier yet.
 macro_rules! capture_components {
     ($runner:ident, $($component:ty),+ $(,)?) => {
-        $($runner.register_physics_component::<$component>(|_| true);)+
+        $($runner.register_physics_component::<$component>();)+
     };
 }
 
 #[cfg(feature = "physics-2d")]
 mod two_d {
-    use nara_physics2d::prelude::*;
+    use nara_physics2d::{TilemapColliderCheckpoint2d, prelude::*};
     use nara_scene_data::spatial::{GlobalTransform2d, Transform2d};
 
     use super::*;
@@ -44,10 +44,23 @@ mod two_d {
         if !runner.app().world().contains_resource::<PhysicsWorld2d>() {
             return;
         }
-        runner.register_physics_component::<Transform2d>(spatial);
-        runner.register_physics_component::<GlobalTransform2d>(spatial);
+        runner.support_checkpoint_resource::<PhysicsWorld2d>();
+        runner.add_capture(|world| {
+            let tiles = TilemapColliderCheckpoint2d::capture(world);
+            SavedWorld {
+                entities: tiles.entities().collect(),
+                restore: Box::new(move |world| {
+                    tiles
+                        .restore(world)
+                        .map_err(NetError::MissingCheckpointEntity)
+                }),
+            }
+        });
         capture_components!(
             runner,
+            Transform2d,
+            GlobalTransform2d,
+            TilemapColliderGrid2d,
             RigidBody2d,
             Collider2d,
             ColliderShape2d,
@@ -69,13 +82,13 @@ mod two_d {
             OneWayPassThrough2d,
             Joint2d,
             CharacterMotor2d,
-            CharacterState2d
+            CharacterState2d,
+            TopDownCharacter,
+            PlatformerCharacter
         );
         runner.register_marker::<Sensor2d>();
         runner.register_marker::<Ccd2d>();
         runner.register_marker::<Teleport2d>();
-        runner.register_component_capture::<TopDownCharacter>();
-        runner.register_component_capture::<PlatformerCharacter>();
         runner.register_resource_capture::<Physics2dConfig>();
         runner.add_capture(|world| {
             let checkpoint = world
@@ -88,39 +101,38 @@ mod two_d {
                         world.init_resource::<PhysicsWorld2d>();
                         world
                             .resource_mut::<PhysicsWorld2d>()
+                            .bypass_change_detection()
                             .restore_checkpoint(checkpoint);
                     } else {
                         world.remove_resource::<PhysicsWorld2d>();
                     }
+                    Ok(())
                 }),
             }
         });
     }
 
-    fn spatial(row: EntityRef<'_>) -> bool {
-        row.contains::<RigidBody2d>()
-            || row.contains::<Collider2d>()
-            || row.contains::<ColliderShape2d>()
-            || row.contains::<CompoundCollider2d>()
-            || row.contains::<PhysicsArea2d>()
-            || row.contains::<TilemapColliderGrid2d>()
-            || row.contains::<nara_ecs::Children>()
-    }
-
     pub(super) fn digest(world: &World, digest: &mut CanonicalDigest) -> Result<(), NetError> {
-        digest.push_str("physics-2d");
-        let physics = world.get_resource::<PhysicsWorld2d>();
-        digest.push_bool(physics.is_some());
-        let Some(physics) = physics else {
+        let Some(physics) = world.get_resource::<PhysicsWorld2d>() else {
             return Ok(());
         };
+        digest.push_str("physics-2d");
         digest.push_vec2(physics.gravity())?;
         digest.push_f32(physics.pixels_per_meter())?;
         let bodies = physics.committed_bodies();
-        check_unique_keys(bodies.iter().map(|body| entity_order(world, body.entity)))?;
+        let order = |entity| physics.body_order_key(entity);
+        check_unique_keys(bodies.iter().map(|body| order(body.entity)))?;
+        let push_body = |digest: &mut CanonicalDigest, entity| {
+            let (owner, tile) = order(entity);
+            push_entity(digest, owner);
+            digest.push_bool(tile.is_some());
+            if let Some(tile) = tile {
+                digest.push_u64(tile as u64);
+            }
+        };
         digest.push_u64(bodies.len() as u64);
         for body in bodies {
-            push_entity(digest, entity_order(world, body.entity));
+            push_body(digest, body.entity);
             digest.push_vec2(body.pose.translation)?;
             digest.push_f32(body.pose.rotation)?;
             digest.push_vec2(body.velocity.linear)?;
@@ -147,8 +159,8 @@ mod two_d {
         let contacts = physics.committed_contacts();
         digest.push_u64(contacts.len() as u64);
         for contact in contacts {
-            push_entity(digest, entity_order(world, contact.a));
-            push_entity(digest, entity_order(world, contact.b));
+            push_body(digest, contact.a);
+            push_body(digest, contact.b);
             digest.push_bool(contact.is_sensor);
             digest.push_vec2(contact.point)?;
             digest.push_vec2(contact.normal)?;
@@ -160,22 +172,29 @@ mod two_d {
 
 #[cfg(feature = "physics-3d")]
 mod three_d {
-    use nara_physics3d::prelude::*;
+    use nara_physics3d::{AuthoredCollider, prelude::*};
     use nara_scene_data::{
-        components::MeshCollider3d,
+        SpatialDiscontinuity,
+        components::{Collider3dSource, MeshCollider3d, ModelScene3dSource},
         spatial::{GlobalTransform3d, Transform3d, WorldOriginOffset3d},
     };
 
     use super::*;
+    use crate::rollback::digest::entity_order;
 
     pub(super) fn register(runner: &mut RollbackWorldRunner) {
         if !runner.app().world().contains_resource::<PhysicsWorld3d>() {
             return;
         }
-        runner.register_physics_component::<Transform3d>(spatial);
-        runner.register_physics_component::<GlobalTransform3d>(spatial);
+        runner.support_checkpoint_resource::<PhysicsWorld3d>();
         capture_components!(
             runner,
+            Transform3d,
+            GlobalTransform3d,
+            SpatialDiscontinuity,
+            Collider3dSource,
+            ModelScene3dSource,
+            AuthoredCollider,
             RigidBody3d,
             Collider3d,
             CompoundCollider3d,
@@ -203,13 +222,15 @@ mod three_d {
             RaycastVehicle3d,
             VehicleInput3d,
             VehicleWheel3d,
-            VehicleWheelState3d
+            VehicleWheelState3d,
+            CharacterController3d
         );
         runner.register_marker::<Sensor3d>();
         runner.register_marker::<Ccd3d>();
         runner.register_marker::<Teleport3d>();
-        runner.register_component_capture::<CharacterController3d>();
-        runner.register_component_capture::<MeshCollider3d>();
+        runner.register_component_capture::<MeshCollider3d>(|a, b| {
+            a.mode == b.mode && std::sync::Arc::ptr_eq(&a.mesh, &b.mesh)
+        });
         runner.register_resource_capture::<WorldOriginOffset3d>();
         runner.add_capture(|world| {
             let checkpoint = world
@@ -222,32 +243,22 @@ mod three_d {
                         world.init_resource::<PhysicsWorld3d>();
                         world
                             .resource_mut::<PhysicsWorld3d>()
+                            .bypass_change_detection()
                             .restore_checkpoint(checkpoint);
                     } else {
                         world.remove_resource::<PhysicsWorld3d>();
                     }
+                    Ok(())
                 }),
             }
         });
     }
 
-    fn spatial(row: EntityRef<'_>) -> bool {
-        row.contains::<RigidBody3d>()
-            || row.contains::<Collider3d>()
-            || row.contains::<CompoundCollider3d>()
-            || row.contains::<MeshCollider3d>()
-            || row.contains::<PhysicsArea3d>()
-            || row.contains::<VehicleWheel3d>()
-            || row.contains::<nara_ecs::Children>()
-    }
-
     pub(super) fn digest(world: &World, digest: &mut CanonicalDigest) -> Result<(), NetError> {
-        digest.push_str("physics-3d");
-        let physics = world.get_resource::<PhysicsWorld3d>();
-        digest.push_bool(physics.is_some());
-        let Some(physics) = physics else {
+        let Some(physics) = world.get_resource::<PhysicsWorld3d>() else {
             return Ok(());
         };
+        digest.push_str("physics-3d");
         digest.push_vec3(physics.gravity())?;
         let bodies = physics.committed_bodies();
         check_unique_keys(bodies.iter().map(|body| entity_order(world, body.entity)))?;

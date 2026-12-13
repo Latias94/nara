@@ -24,26 +24,32 @@ pub(crate) const MAX_FIXED_EDGES: usize = 2 * MAX_FIXED_HELD_ACTIONS;
 /// relative motion, and tap pulses accumulate between ticks and are consumed exactly once.
 /// Read [`ActionState`] instead for display-frame input in `Update`.
 #[derive(Debug, Default, Resource)]
-pub struct FixedActionState(ActionState, Option<Vec<RecordedHeldAction>>);
+pub struct FixedActionState {
+    state: ActionState,
+    continuous: Option<Vec<RecordedHeldAction>>,
+    buffer_discards: Vec<InputSeatId>,
+}
 
 impl Deref for FixedActionState {
     type Target = ActionState;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.state
     }
 }
 
 impl FixedActionState {
     pub fn snapshot(&self) -> RecordedActions {
-        let mut snapshot = self.0.recorded();
-        snapshot.continuous.clone_from(&self.1);
+        let mut snapshot = self.state.recorded();
+        snapshot.continuous.clone_from(&self.continuous);
+        snapshot.buffer_discards.clone_from(&self.buffer_discards);
         snapshot
     }
 
     pub fn restore(&mut self, snapshot: &RecordedActions) {
-        self.0.load_recorded(snapshot);
-        self.1.clone_from(&snapshot.continuous);
+        self.state.load_recorded(snapshot);
+        self.continuous.clone_from(&snapshot.continuous);
+        self.buffer_discards.clone_from(&snapshot.buffer_discards);
     }
 
     pub(crate) fn capture_live(
@@ -110,6 +116,14 @@ pub struct RecordedActions {
         serde(default, deserialize_with = "deserialize_continuous")
     )]
     pub(crate) continuous: Option<Vec<RecordedHeldAction>>,
+    #[cfg_attr(
+        all(feature = "serde", feature = "replay"),
+        serde(
+            default,
+            deserialize_with = "crate::replay::bounded::vec::<_, _, MAX_SEAT_ACTION_MAPS>"
+        )
+    )]
+    pub(crate) buffer_discards: Vec<InputSeatId>,
 }
 
 #[cfg(all(feature = "serde", feature = "replay"))]
@@ -165,8 +179,14 @@ impl RecordedActions {
                 .into_iter()
                 .take(MAX_FIXED_HELD_ACTIONS + 1)
                 .collect(),
-            continuous: None,
+            ..Self::default()
         };
+        for (_, _, _, value) in &mut snapshot.held {
+            *value = value.canonicalized();
+        }
+        for edge in &mut snapshot.edges {
+            edge.value = edge.value.canonicalized();
+        }
         snapshot.validate()?;
         snapshot
             .held
@@ -192,6 +212,9 @@ impl RecordedActions {
         held: impl IntoIterator<Item = RecordedHeldAction>,
     ) -> Result<Self, RecordedActionsError> {
         let mut values: Vec<_> = held.into_iter().take(MAX_FIXED_HELD_ACTIONS + 1).collect();
+        for (_, _, _, value) in &mut values {
+            *value = value.canonicalized();
+        }
         values.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
         self.continuous = (values != self.held).then_some(values);
         self.validate()?;
@@ -200,6 +223,11 @@ impl RecordedActions {
 
     pub fn edges(&self) -> &[ActionEdge] {
         &self.edges
+    }
+
+    /// Seats whose buffered gameplay presses are cleared before this tick's new edges.
+    pub fn buffer_discards(&self) -> &[InputSeatId] {
+        &self.buffer_discards
     }
 
     pub fn progress(&self) -> &[RecordedActionProgress] {
@@ -213,6 +241,7 @@ impl RecordedActions {
             .chain(self.continuous.iter().flatten().map(|entry| entry.0))
             .chain(self.edges.iter().map(|edge| edge.seat))
             .chain(self.progress.iter().map(|entry| entry.0))
+            .chain(self.buffer_discards.iter().copied())
     }
 
     pub fn for_seat(&self, seat: InputSeatId) -> Self {
@@ -235,7 +264,13 @@ impl RecordedActions {
                 .filter(|entry| entry.0 == seat)
                 .cloned()
                 .collect(),
-            continuous: None,
+            buffer_discards: self
+                .buffer_discards
+                .iter()
+                .copied()
+                .filter(|&id| id == seat)
+                .collect(),
+            ..Self::default()
         };
         if let Some(values) = &self.continuous {
             let values: Vec<_> = values
@@ -262,6 +297,9 @@ impl RecordedActions {
                 .or_default()
                 .progress
                 .push(entry.clone());
+        }
+        for &seat in &self.buffer_discards {
+            seats.entry(seat).or_default().buffer_discards.push(seat);
         }
         if let Some(values) = &self.continuous {
             for entry in values {
@@ -299,7 +337,7 @@ impl RecordedActions {
             .iter()
             .chain(&replacement.edges)
             .chain(self.edges[offset..].iter().filter(|edge| edge.seat != seat));
-        *self = Self::from_parts(
+        let mut next = Self::from_parts(
             self.held
                 .iter()
                 .filter(|entry| entry.0 != seat)
@@ -319,6 +357,16 @@ impl RecordedActions {
                 .chain(replacement.continuous())
                 .cloned(),
         )?;
+        next.buffer_discards = self
+            .buffer_discards
+            .iter()
+            .copied()
+            .filter(|&id| id != seat)
+            .chain(replacement.buffer_discards.iter().copied())
+            .collect();
+        next.buffer_discards.sort_unstable();
+        next.validate()?;
+        *self = next;
         Ok(())
     }
 
@@ -335,7 +383,7 @@ impl RecordedActions {
                 return Err(RecordedActionsError::DuplicateSeat(seat));
             }
         }
-        Self::from_parts(
+        let mut merged = Self::from_parts(
             ordered
                 .values()
                 .flat_map(|snapshot| snapshot.held.iter().cloned()),
@@ -350,7 +398,13 @@ impl RecordedActions {
             ordered
                 .values()
                 .flat_map(|snapshot| snapshot.continuous().iter().cloned()),
-        )
+        )?;
+        merged.buffer_discards = ordered
+            .values()
+            .flat_map(|snapshot| snapshot.buffer_discards.iter().copied())
+            .collect();
+        merged.validate()?;
+        Ok(merged)
     }
 
     pub(crate) fn within_limits(&self) -> bool {
@@ -358,6 +412,7 @@ impl RecordedActions {
             && self.edges.len() <= MAX_FIXED_EDGES
             && self.progress.len() <= MAX_FIXED_HELD_ACTIONS
             && self.continuous().len() <= MAX_FIXED_HELD_ACTIONS
+            && self.buffer_discards.len() <= MAX_SEAT_ACTION_MAPS
     }
 
     pub fn validate(&self) -> Result<(), RecordedActionsError> {
@@ -372,7 +427,12 @@ impl RecordedActions {
                 (0.0..=1.0).contains(value) && progress.insert((*seat, action, context))
             })
             && self.edges.iter().all(|edge| valid_value(edge.value));
-        if valid {
+        if valid
+            && self
+                .buffer_discards
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+        {
             Ok(())
         } else {
             Err(RecordedActionsError::InvalidSnapshot)
@@ -401,9 +461,8 @@ fn valid_value(value: ActionValue) -> bool {
 pub fn predict_next_tick_input(previous: &RecordedActions) -> RecordedActions {
     RecordedActions {
         held: previous.continuous().to_vec(),
-        edges: Vec::new(),
         progress: previous.progress.clone(),
-        continuous: None,
+        ..RecordedActions::default()
     }
 }
 
@@ -413,16 +472,31 @@ pub fn predict_next_tick_input(previous: &RecordedActions) -> RecordedActions {
 pub struct FixedInputOverride {
     tick: u64,
     actions: RecordedActions,
+    #[cfg(feature = "replay")]
+    replay_buffer_clear: Option<bool>,
 }
 
 impl FixedInputOverride {
     pub fn new(tick: u64, actions: RecordedActions) -> Result<Self, RecordedActionsError> {
         actions.validate()?;
-        Ok(Self { tick, actions })
+        Ok(Self {
+            tick,
+            actions,
+            #[cfg(feature = "replay")]
+            replay_buffer_clear: None,
+        })
     }
 
     pub const fn tick(&self) -> u64 {
         self.tick
+    }
+
+    /// Uses the original tick's replay-stop buffer clear during resimulation. A newly driven
+    /// tick consumes the live replay-stop request when this method has not been called.
+    #[cfg(feature = "replay")]
+    pub const fn with_replay_buffer_clear(mut self, clear: bool) -> Self {
+        self.replay_buffer_clear = Some(clear);
+        self
     }
 }
 
@@ -448,27 +522,39 @@ pub(crate) fn publish_fixed_actions(
     mut fixed: ResMut<FixedActionState>,
     mut buffer: ResMut<ActionBuffer>,
     source: Option<Res<FixedInputOverride>>,
-    #[cfg(feature = "replay")] replay: Option<ResMut<FixedInputReplay>>,
+    #[cfg(feature = "replay")] mut replay: Option<ResMut<FixedInputReplay>>,
 ) -> Result<(), BevyError> {
-    if let Some(source) = source.filter(|source| source.tick == time.tick()) {
-        fixed.restore(&source.actions);
-        buffer.advance(time.delta(), fixed.edges());
-        return Ok(());
-    }
-    let live = live.bypass_change_detection();
-    live.advance_fixed(&maps, time.elapsed());
+    let source = source.filter(|source| source.tick == time.tick());
     #[cfg(feature = "replay")]
-    if let Some(mut replay) = replay {
-        if replay.take_clear_buffer() {
-            buffer.clear();
-        }
-        replay.capture_tick(&time, live, &mut fixed)?;
-        buffer.advance(time.delta(), fixed.edges());
-        return Ok(());
+    if source
+        .as_ref()
+        .and_then(|source| source.replay_buffer_clear)
+        .unwrap_or_else(|| {
+            replay
+                .as_deref_mut()
+                .is_some_and(FixedInputReplay::take_clear_buffer)
+        })
+    {
+        buffer.clear();
     }
-    fixed
-        .capture_live(live, time.tick())
-        .map_err(BevyError::error)?;
+    if let Some(source) = source {
+        fixed.restore(&source.actions);
+    } else {
+        let live = live.bypass_change_detection();
+        live.advance_fixed(&maps, time.elapsed());
+        #[cfg(feature = "replay")]
+        match replay {
+            Some(mut replay) => replay.capture_tick(&time, live, &mut fixed)?,
+            None => fixed
+                .capture_live(live, time.tick())
+                .map_err(BevyError::error)?,
+        }
+        #[cfg(not(feature = "replay"))]
+        fixed
+            .capture_live(live, time.tick())
+            .map_err(BevyError::error)?;
+    }
+    buffer.discard_seats(&fixed.buffer_discards);
     buffer.advance(time.delta(), fixed.edges());
     Ok(())
 }

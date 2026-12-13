@@ -9,7 +9,8 @@ use nara_ecs::Resource;
 
 use crate::{
     ActionBinding, ActionContext, ActionId, ActionMap, ActionMaps, ActionPhase, ActionTransform,
-    ActionTrigger, ActionValue, ActionValueKind, AxisValue, InputBinding, InputSeatId, PausePolicy,
+    ActionTrigger, ActionValue, ActionValueKind, AxisValue, InputBinding, InputSeatId,
+    MAX_SEAT_ACTION_MAPS, PausePolicy,
     control::Control,
     fixed::{MAX_FIXED_EDGES, RecordedActions},
     trigger::TriggerTiming,
@@ -57,6 +58,7 @@ struct ActionEdges {
 #[derive(Debug, Default)]
 struct PendingFixedInput {
     events: Vec<PendingEvent>,
+    buffer_discards: BTreeSet<InputSeatId>,
     overflowed: bool,
     relative_tail_open: bool,
 }
@@ -152,6 +154,15 @@ impl PendingFixedInput {
             };
             maps.get(seat).and_then(|map| map.pause_policy(context)) != Some(PausePolicy::Discard)
         });
+        for seat in maps.discarding_buffer_on_pause() {
+            if self.buffer_discards.len() == MAX_SEAT_ACTION_MAPS
+                && !self.buffer_discards.contains(&seat)
+            {
+                self.overflowed = true;
+                break;
+            }
+            self.buffer_discards.insert(seat);
+        }
         self.relative_tail_open = false;
     }
 }
@@ -186,7 +197,7 @@ impl ActionState {
                 })
                 .collect(),
             edges: self.edges.frame.clone(),
-            continuous: None,
+            ..RecordedActions::default()
         }
     }
 
@@ -252,6 +263,9 @@ impl ActionState {
         }
         let mut edges = Vec::new();
         let events = std::mem::take(&mut pending.events);
+        let buffer_discards = std::mem::take(&mut pending.buffer_discards)
+            .into_iter()
+            .collect();
         let mut actions = BTreeMap::new();
         let mut continuous = Vec::new();
         for (key, held) in &self.held {
@@ -347,6 +361,7 @@ impl ActionState {
         }
         let mut snapshot = RecordedActions {
             edges,
+            buffer_discards,
             ..RecordedActions::default()
         };
         for (key, (kind, totals, scripted_visible)) in actions {
@@ -517,7 +532,7 @@ impl ActionTotals {
             ActionValueKind::Axis => ActionValue::Axis(
                 AxisValue::new(horizontal.clamp(-1.0, 1.0) as f32).unwrap_or_default(),
             ),
-            ActionValueKind::Axis2d => ActionValue::Axis2d(
+            ActionValueKind::Axis2d => ActionValue::axis2d(
                 Vec2::new(horizontal as f32, vertical as f32).clamp_length_max(1.0),
             ),
         }

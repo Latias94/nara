@@ -37,7 +37,7 @@ SHIPPING_ASSET_BANS = re.compile(
 )
 RUNTIME_WESL = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
 PHYSICS_3D_PACKAGES = r"^(?:nara_physics3d|(?:rapier|parry)3d.*|rerecast)$"
-NET_HOST_PACKAGES = r"^(?:wgpu(?:-.*)?|winit|nara_window|nara_render_.*|nara_ui|nara_audio)$"
+NET_HOST_PACKAGES = r"^(?:wgpu(?:-.*)?|winit|web-sys|nara_window|nara_render_.*|nara_ui|nara_audio)$"
 TOOL_COMMAND_DOCS = (
     "README.md",
     "docs/guides/first-2d-game.md",
@@ -134,6 +134,16 @@ def check_network_boundaries():
         (("--features", "rollback,physics-3d"), ("nara_app", "nara_input", "nara_physics3d"),
          r"|^(?:nara_physics2d|rapier2d|parry2d)$"),
     )
+    facade_configurations = (
+        ("headless,net", set(), {"nara_core", "nara_reflect"}),
+        ("net-ecs", {"ecs"}, {"nara_ecs"}),
+        ("headless,net-ecs", {"ecs"}, {"nara_ecs"}),
+        ("headless,net,net-rollback", {"ecs", "rollback"}, {"nara_app", "nara_input"}),
+        ("physics-2d,net", {"physics-2d"}, {"nara_physics2d"}),
+        ("physics-3d,net", {"physics-3d"}, {"nara_physics3d"}),
+        ("physics-2d,net-rollback", {"ecs", "rollback", "physics-2d"}, {"nara_physics2d"}),
+        ("physics-3d,net-rollback", {"ecs", "rollback", "physics-3d"}, {"nara_physics3d"}),
+    )
     for target in ("all", "wasm32-unknown-unknown"):
         for features, required, extra_bans in configurations:
             check_dependencies(
@@ -145,13 +155,24 @@ def check_network_boundaries():
             "nara_net", re.compile(NET_HOST_PACKAGES), "--all-features", "--target", target,
             edges="normal,build,dev", required=("nara_physics2d", "nara_physics3d"),
         )
-        for features in ((), ("--no-default-features", "--features", "headless")):
-            check_dependencies("nara", re.compile(r"^nara_net$"), *features, "--target", target)
+        check_dependencies("nara", re.compile(r"^nara_net$"), "--target", target)
         check_dependencies(
-            "nara", re.compile(NET_HOST_PACKAGES), "--no-default-features",
-            "--features", "headless,net,net-rollback", "--target", target,
-            required=("nara_net", "nara_app", "nara_input"),
+            "nara", re.compile(NET_HOST_PACKAGES + r"|^nara_net$"), "--no-default-features",
+            "--features", "headless", "--target", target,
         )
+        for selection, expected, required in facade_configurations:
+            options = ("--no-default-features", "--features", selection, "--target", target)
+            graph = resolved_features("-p", "nara", *options)
+            check_dependency_bans("nara", graph, re.compile(NET_HOST_PACKAGES), options)
+            missing = sorted((required | {"nara_net"}) - graph.keys())
+            if missing:
+                raise SystemExit(f"nara {selection} is missing required packages: {', '.join(missing)}")
+            actual = graph["nara_net"]
+            if actual != expected:
+                raise SystemExit(
+                    f"nara {selection} on {target} enables nara_net features {sorted(actual)}, "
+                    f"expected {sorted(expected)}"
+                )
 
 
 def check_vfx_3d_runtime():

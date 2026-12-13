@@ -93,8 +93,8 @@ impl PhysicsWorld2d {
         let mut contacts: Vec<_> = solids.chain(sensors).collect();
         contacts.sort_unstable_by_key(|pair| {
             (
-                self.entity_order(pair.a),
-                self.entity_order(pair.b),
+                self.body_order_key(pair.a),
+                self.body_order_key(pair.b),
                 pair.is_sensor,
             )
         });
@@ -109,7 +109,7 @@ impl PhysicsWorld2d {
         geometry: ContactGeometry,
     ) -> Option<ContactPair<Vec2>> {
         let (a, b) = (self.collider_entity(first)?, self.collider_entity(second)?);
-        let forward = self.entity_order(a) <= self.entity_order(b);
+        let forward = self.body_order_key(a) <= self.body_order_key(b);
         Some(ContactPair {
             a: if forward { a } else { b },
             b: if forward { b } else { a },
@@ -218,15 +218,19 @@ impl RapierEvents {
             self.contacts.push((pair, started));
         }
         // CCD may emit several transitions for a pair in one tick. Keep their temporal order.
-        self.contacts
-            .sort_by_key(|(pair, _)| (physics.entity_order(pair.a), physics.entity_order(pair.b)));
+        self.contacts.sort_by_key(|(pair, _)| {
+            (
+                physics.body_order_key(pair.a),
+                physics.body_order_key(pair.b),
+            )
+        });
         messages.write_contacts(self.contacts.drain(..));
 
         self.forces
             .extend(self.contact_force_recv.try_iter().filter_map(|force| {
                 let a = physics.collider_entity(force.collider1)?;
                 let b = physics.collider_entity(force.collider2)?;
-                let (a, b, sign) = if physics.entity_order(a) <= physics.entity_order(b) {
+                let (a, b, sign) = if physics.body_order_key(a) <= physics.body_order_key(b) {
                     (a, b, 1.0)
                 } else {
                     (b, a, -1.0)
@@ -240,8 +244,12 @@ impl RapierEvents {
                     max_force_magnitude: force.max_force_magnitude,
                 })
             }));
-        self.forces
-            .sort_by_key(|event| (physics.entity_order(event.a), physics.entity_order(event.b)));
+        self.forces.sort_by_key(|event| {
+            (
+                physics.body_order_key(event.a),
+                physics.body_order_key(event.b),
+            )
+        });
         messages.forces.write_batch(self.forces.drain(..));
     }
 }

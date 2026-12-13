@@ -30,7 +30,7 @@ impl PhysicsWorld2d {
                 }
             })
             .collect();
-        samples.sort_unstable_by_key(|sample| self.entity_order(sample.entity));
+        samples.sort_unstable_by_key(|sample| self.body_order_key(sample.entity));
         samples
     }
 
@@ -39,8 +39,8 @@ impl PhysicsWorld2d {
         let mut contacts: Vec<_> = self.active_contacts.values().copied().collect();
         contacts.sort_unstable_by_key(|pair| {
             (
-                self.entity_order(pair.a),
-                self.entity_order(pair.b),
+                self.body_order_key(pair.a),
+                self.body_order_key(pair.b),
                 pair.is_sensor,
             )
         });
@@ -56,6 +56,7 @@ impl PhysicsWorld2d {
             areas,
             one_way,
             bodies,
+            retired_order,
             collider_entities,
             active_contacts,
             removed_colliders,
@@ -73,6 +74,7 @@ impl PhysicsWorld2d {
             areas: areas.clone(),
             one_way: one_way.clone(),
             bodies: bodies.clone(),
+            retired_order: retired_order.clone(),
             collider_entities: collider_entities.clone(),
             active_contacts: active_contacts.clone(),
             removed_colliders: removed_colliders.clone(),

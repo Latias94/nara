@@ -44,6 +44,7 @@ use rapier3d::math::{Pose, Rotation, Vector};
 use thiserror::Error;
 
 pub use area::{Buoyancy3d, PhysicsArea3d, PointGravity3d};
+pub use authored::AuthoredCollider;
 pub use character::{
     CharacterAutostep3d, CharacterConfig3d, CharacterController3d, CharacterMovement3d,
 };

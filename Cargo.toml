@@ -97,7 +97,7 @@ nara_input = { path = "crates/nara_input" }
 nara_manifest = { path = "crates/nara_manifest" }
 nara_material_derive = { path = "crates/nara_material_derive" }
 nara_nav = { path = "crates/nara_nav", default-features = false }
-nara_net = { path = "crates/nara_net" }
+nara_net = { path = "crates/nara_net", default-features = false }
 nara_pbr_shader = { path = "crates/nara_pbr_shader" }
 nara_post_process_3d = { path = "crates/nara_post_process_3d" }
 nara_physics = { path = "crates/nara_physics" }
@@ -227,8 +227,9 @@ tempfile.workspace = true
 [features]
 default = ["runtime-core", "runtime-input", "runtime-window"]
 headless = ["runtime-core"]
-net = ["dep:nara_net"]
-net-rollback = ["net", "runtime-input", "nara_net/rollback"]
+net = ["dep:nara_net", "dep:nara_core", "dep:nara_reflect"]
+net-ecs = ["net", "dep:nara_ecs", "nara_net/ecs"]
+net-rollback = ["net-ecs", "runtime-input", "nara_net/rollback"]
 2d = ["physics-2d", "render-2d", "camera-rig-2d", "picking-2d", "scene-cooked", "content"]
 3d = ["physics-3d", "render-3d", "camera-rig-3d", "picking-3d", "ragdoll", "scene-cooked", "content"]
 full-2d = ["2d", "nav-2d", "audio-device", "desktop-winit", "gamepad", "presentation-ui", "replay", "web-save"]
@@ -301,8 +302,8 @@ audio = ["runtime-core", "dep:nara_audio"]
 audio-authoring = ["audio", "nara_audio/authoring"]
 audio-device = ["audio", "nara_audio/device"]
 audio-pipewire = ["audio-device", "nara_audio/pipewire"]
-physics-2d = ["runtime-core", "dep:nara_physics2d", "nara_picking?/physics-2d"]
-physics-3d = ["scene-3d", "dep:nara_physics3d", "nara_camera_rig?/physics-3d", "nara_picking?/physics-3d", "nara_world_3d?/physics"]
+physics-2d = ["runtime-core", "dep:nara_physics2d", "nara_picking?/physics-2d", "nara_net?/physics-2d"]
+physics-3d = ["scene-3d", "dep:nara_physics3d", "nara_camera_rig?/physics-3d", "nara_picking?/physics-3d", "nara_world_3d?/physics", "nara_net?/physics-3d"]
 nav-2d = ["runtime-core", "nara_nav/2d"]
 nav-3d = ["scene-3d", "nara_nav/3d"]
 nav-bake-2d = ["nav-2d", "nara_nav/bake-2d"]

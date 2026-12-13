@@ -1,4 +1,7 @@
-#![cfg(any(feature = "physics-2d", feature = "physics-3d"))]
+#![cfg(all(
+    feature = "rollback",
+    any(feature = "physics-2d", feature = "physics-3d")
+))]
 
 use std::time::Duration;
 
@@ -31,6 +34,30 @@ fn identity(index: u8) -> EntityIdentity {
             .parse::<EntityUuid>()
             .unwrap(),
     )
+}
+
+fn short_session(app: nara_app::App) -> RollbackSession {
+    let config = RollbackConfig {
+        fixed_dt: STEP,
+        max_rollback_ticks: 8,
+        input_delay_ticks: 0,
+        seat_count: 2,
+    };
+    RollbackSession::new(config, RollbackWorldRunner::new(app).unwrap()).unwrap()
+}
+
+fn correction(name: &str) -> RecordedActions {
+    RecordedActions::from_parts(
+        [(
+            REMOTE,
+            ActionId::new(name).unwrap(),
+            ActionContext::gameplay(),
+            ActionValue::pressed(),
+        )],
+        [],
+        [],
+    )
+    .unwrap()
 }
 
 fn inputs(seat: InputSeatId, tick: u64) -> RecordedActions {

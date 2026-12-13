@@ -11,7 +11,17 @@ pub trait Interpolate: Clone {
 
 impl Interpolate for f64 {
     fn interpolate(&self, other: &Self, factor: f64) -> Self {
-        self + (other - self) * factor
+        if factor == 0.0 {
+            *self
+        } else if factor == 1.0 {
+            *other
+        } else if (0.0..1.0).contains(&factor)
+            || self.is_sign_positive() != other.is_sign_positive()
+        {
+            (1.0 - factor) * self + factor * other
+        } else {
+            self + (other - self) * factor
+        }
     }
 }
 
@@ -23,19 +33,32 @@ impl Interpolate for f32 {
 
 impl Interpolate for Vec2 {
     fn interpolate(&self, other: &Self, factor: f64) -> Self {
-        self.lerp(*other, factor as f32)
+        Self::new(
+            self.x.interpolate(&other.x, factor),
+            self.y.interpolate(&other.y, factor),
+        )
     }
 }
 
 impl Interpolate for Vec3 {
     fn interpolate(&self, other: &Self, factor: f64) -> Self {
-        self.lerp(*other, factor as f32)
+        Self::new(
+            self.x.interpolate(&other.x, factor),
+            self.y.interpolate(&other.y, factor),
+            self.z.interpolate(&other.z, factor),
+        )
     }
 }
 
 impl Interpolate for Quat {
     fn interpolate(&self, other: &Self, factor: f64) -> Self {
-        self.slerp(*other, factor as f32).normalize()
+        if factor == 0.0 {
+            *self
+        } else if factor == 1.0 {
+            *other
+        } else {
+            self.slerp(*other, factor as f32).normalize()
+        }
     }
 }
 

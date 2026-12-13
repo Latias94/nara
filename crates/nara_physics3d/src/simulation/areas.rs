@@ -212,11 +212,8 @@ impl PhysicsWorld3d {
             }
         }
         let entries = &self.bodies;
-        let order = |entity| {
-            entries
-                .get(&entity)
-                .map_or(EntityOrderKey::Runtime(entity), |entry| entry.order)
-        };
+        let retired = &self.retired_order;
+        let order = |entity| super::entity_order(entries, retired, entity);
         self.areas.overlaps.update(
             present,
             |area, body| (order(area), order(body)),

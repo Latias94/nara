@@ -32,6 +32,22 @@ pub(super) struct PreparedReplica {
     generations: BTreeMap<NetEntityId, NetGeneration>,
 }
 
+/// Changes from the client's previous visible state to its newly applied state, in entity ID
+/// order. Replacing a generation despawns the old key and spawns the new key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplicationDeltaSummary {
+    pub spawned: Vec<NetEntityKey>,
+    pub updated: Vec<NetEntityKey>,
+    pub despawned: Vec<NetEntityKey>,
+}
+
+/// Result of applying a snapshot or delta, including the acknowledgement to send back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicationApplyOutcome {
+    pub ack: NetPacket,
+    pub delta: ReplicationDeltaSummary,
+}
+
 impl ClientReplicator {
     pub fn new(
         session: NetSessionId,
@@ -68,17 +84,26 @@ impl ClientReplicator {
         self.current()?.get(&id).map(|entry| entry.row(id))
     }
 
+    /// Iterates visible entity keys in ascending network ID order without cloning payloads.
+    pub fn entities(&self) -> impl Iterator<Item = NetEntityKey> + '_ {
+        self.current()
+            .into_iter()
+            .flatten()
+            .map(|(&id, row)| row.key(id))
+    }
+
     pub(super) fn current(&self) -> Option<&ReplicaState> {
         self.history.back().map(|(_, state)| state)
     }
 
-    /// Applies a validated snapshot or delta and returns the acknowledgement to send back.
-    pub fn receive(&mut self, bytes: &[u8]) -> Result<NetPacket, NetError> {
+    /// Decodes and applies a packet. The summary includes changes relative to the client's
+    /// current view even when the packet is a snapshot or its baseline is older than that view.
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<ReplicationApplyOutcome, NetError> {
         let packet = decode_packet(bytes, &self.limits)?;
         self.apply(&packet)
     }
 
-    pub fn apply(&mut self, packet: &NetPacket) -> Result<NetPacket, NetError> {
+    pub fn apply(&mut self, packet: &NetPacket) -> Result<ReplicationApplyOutcome, NetError> {
         let staged = self.prepare(packet)?;
         Ok(self.commit(staged))
     }
@@ -127,15 +152,36 @@ impl ClientReplicator {
         })
     }
 
-    pub(super) fn commit(&mut self, staged: PreparedReplica) -> NetPacket {
+    pub(super) fn commit(&mut self, staged: PreparedReplica) -> ReplicationApplyOutcome {
+        let previous = self.current();
+        let mut delta = ReplicationDeltaSummary::default();
+        for (&id, old) in previous.into_iter().flatten() {
+            if !staged
+                .state
+                .get(&id)
+                .is_some_and(|row| row.generation == old.generation)
+            {
+                delta.despawned.push(old.key(id));
+            }
+        }
+        for (&id, row) in &staged.state {
+            match previous.and_then(|state| state.get(&id)) {
+                Some(old) if old == row => (),
+                Some(old) if old.generation == row.generation => delta.updated.push(row.key(id)),
+                _ => delta.spawned.push(row.key(id)),
+            }
+        }
         self.generations = staged.generations;
         self.history.push_back((staged.tick, staged.state));
         if self.history.len() > self.history_size.get() {
             self.history.pop_front();
         }
-        NetPacket {
-            session_id: self.handshake.session_id,
-            message: NetMessage::Ack(staged.tick),
+        ReplicationApplyOutcome {
+            ack: NetPacket {
+                session_id: self.handshake.session_id,
+                message: NetMessage::Ack(staged.tick),
+            },
+            delta,
         }
     }
 

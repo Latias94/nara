@@ -7,7 +7,10 @@ use bevy_ecs::{
     system::SystemParam,
 };
 use nara_core::{Mat3, Quat, Vec3};
-use nara_scene::spatial::{ChildOf, Transform3d};
+use nara_scene::{
+    EntityIdentity, EntityOrderKey,
+    spatial::{ChildOf, Transform3d},
+};
 use rapier3d::prelude::{
     ColliderHandle, PhysicsWorld, RigidBody, RigidBodyHandle, RigidBodyPosition, RigidBodyType,
     Vector,
@@ -42,6 +45,7 @@ pub(crate) struct VehicleInputs<'w, 's> {
 #[query_data(mutable)]
 struct WheelInput {
     entity: Entity,
+    identity: Option<&'static EntityIdentity>,
     parent: Option<&'static ChildOf>,
     settings: &'static VehicleWheel3d,
     state: &'static mut VehicleWheelState3d,
@@ -78,6 +82,8 @@ impl VehicleStep {
                 self.wheels.push(WheelStep {
                     entity: wheel.entity,
                     chassis,
+                    chassis_key: physics.entity_order(chassis),
+                    wheel_key: EntityOrderKey::new(wheel.entity, wheel.identity),
                     settings: *wheel.settings,
                     state: VehicleWheelState3d {
                         active: true,
@@ -92,8 +98,13 @@ impl VehicleStep {
                 wheel.state.set_if_neq(VehicleWheelState3d::default());
             }
         }
-        self.wheels
-            .sort_unstable_by_key(|wheel| (wheel.chassis, wheel.settings.axle, wheel.entity));
+        self.wheels.sort_unstable_by_key(|wheel| {
+            (
+                (wheel.chassis_key, wheel.chassis),
+                wheel.settings.axle,
+                (wheel.wheel_key, wheel.entity),
+            )
+        });
         for (_, support) in physics.vehicle_supports.drain() {
             if support.ground.is_some() {
                 support.queue_wake(&mut self.wake);
@@ -268,6 +279,8 @@ pub(crate) fn refresh_vehicle_queries(
 struct WheelStep {
     entity: Entity,
     chassis: Entity,
+    chassis_key: EntityOrderKey,
+    wheel_key: EntityOrderKey,
     settings: VehicleWheel3d,
     state: VehicleWheelState3d,
     patch: Option<ContactPatch>,

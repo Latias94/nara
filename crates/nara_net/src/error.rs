@@ -62,6 +62,9 @@ pub enum NetError {
     #[error("checkpoint entity {0:?} is no longer alive in the simulation world")]
     MissingCheckpointEntity(nara_ecs::Entity),
     #[cfg(feature = "rollback")]
+    #[error("rollback has no checkpoint support for the installed resource {0}")]
+    UnsupportedRollbackResource(&'static str),
+    #[cfg(feature = "rollback")]
     #[error(transparent)]
     PendingInput(#[from] nara_input::PendingInputLimitExceeded),
     #[cfg(feature = "rollback")]

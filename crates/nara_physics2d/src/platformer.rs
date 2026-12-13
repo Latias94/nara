@@ -94,6 +94,12 @@ pub struct PlatformerCharacter {
     pub(super) config: PlatformerConfig,
 }
 
+impl PartialEq for PlatformerCharacter {
+    fn eq(&self, other: &Self) -> bool {
+        self.config == other.config && std::sync::Arc::ptr_eq(&self.shape.0, &other.shape.0)
+    }
+}
+
 impl PlatformerCharacter {
     /// Validates the character shape and settings. Slope angles are in `[0, π/2]`.
     pub fn new(

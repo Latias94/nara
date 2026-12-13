@@ -152,6 +152,7 @@ fn warn_config(code: &str, message: &str) {
 /// Changes in ECS become queryable when the next [`crate::Physics2dSet::Step`] completes. Queries
 /// made before that boundary use the previous step, or an empty world before the first step.
 #[derive(Resource, Default)]
+#[require(nara_app::FixedCheckpointRequirement("PhysicsWorld2d (nara_net/physics-2d)"))]
 pub struct PhysicsWorld2d {
     pub(super) native: PhysicsWorld,
     identity: Arc<()>,
@@ -160,6 +161,7 @@ pub struct PhysicsWorld2d {
     areas: AreaState,
     pub(super) one_way: OneWayState,
     bodies: EntityHashMap<BodyEntry>,
+    retired_order: EntityHashMap<BodyOrder>,
     collider_entities: HashMap<ColliderHandle, Entity>,
     active_contacts: HashMap<(Entity, Entity, bool), nara_physics::ContactPair<Vec2>>,
     removed_colliders: Vec<ColliderHandle>,
@@ -293,10 +295,10 @@ impl PhysicsWorld2d {
         self.native.colliders.get(handle)
     }
 
-    pub(super) fn entity_order(&self, entity: Entity) -> EntityOrderKey {
-        self.bodies
-            .get(&entity)
-            .map_or(EntityOrderKey::Runtime(entity), |entry| entry.order)
+    /// The committed ordering key. Generated tilemap colliders use the map identity and
+    /// their grid slot so rebuilding them preserves the order across different ECS IDs.
+    pub fn body_order_key(&self, entity: Entity) -> (EntityOrderKey, Option<usize>) {
+        entity_order(&self.bodies, &self.retired_order, entity)
     }
 
     pub(super) fn body_handle(&self, entity: Entity) -> Option<RigidBodyHandle> {
@@ -433,7 +435,7 @@ impl PhysicsWorld2d {
             validate_shape_pose(self.native.colliders[collider.handle].shared_shape(), &pose)?;
         }
 
-        let order = EntityOrderKey::new(entity, input.identity);
+        let order = input.order_key();
         let entry = self.bodies.entry(entity).or_insert_with(|| BodyEntry {
             handle: self
                 .native
@@ -518,7 +520,7 @@ impl PhysicsWorld2d {
     ) {
         self.joint_errors.clear();
         ordered.extend(self.joints.keys().filter(|&&owner| !joints.contains(owner)));
-        ordered.sort_unstable_by_key(|owner| registration_order(self.joints[owner].order));
+        ordered.sort_unstable_by_key(|owner| registration_order((self.joints[owner].order, None)));
         for owner in ordered.drain(..) {
             if let Some(entry) = self.joints.remove(&owner) {
                 entry.retire(&mut self.native);
@@ -528,7 +530,7 @@ impl PhysicsWorld2d {
         ordered.extend(joints.iter().map(|(owner, _, _)| owner));
         let order =
             |owner| EntityOrderKey::new(owner, joints.get(owner).ok().and_then(|(_, _, id)| id));
-        ordered.sort_unstable_by_key(|&owner| registration_order(order(owner)));
+        ordered.sort_unstable_by_key(|&owner| registration_order((order(owner), None)));
         for owner in ordered.drain(..) {
             let Ok((_, &joint, identity)) = joints.get(owner) else {
                 continue;
@@ -585,6 +587,7 @@ impl PhysicsWorld2d {
     fn retire_body(&mut self, entity: Entity) {
         self.retire_character_passages(entity);
         if let Some(entry) = self.bodies.remove(&entity) {
+            self.retired_order.insert(entity, entry.order);
             if let Some(collider) = &entry.collider {
                 self.one_way.set_surface(collider.handle, None);
             }
@@ -596,6 +599,7 @@ impl PhysicsWorld2d {
         for handle in self.removed_colliders.drain(..) {
             self.collider_entities.remove(&handle);
         }
+        self.retired_order.clear();
     }
 }
 
@@ -643,7 +647,21 @@ struct BodyEntry {
     handle: RigidBodyHandle,
     collider: Option<BodyCollider>,
     pose: PreviousPhysicsPose2d,
-    order: EntityOrderKey,
+    order: BodyOrder,
+}
+
+type BodyOrder = (EntityOrderKey, Option<usize>);
+
+fn entity_order(
+    bodies: &EntityHashMap<BodyEntry>,
+    retired: &EntityHashMap<BodyOrder>,
+    entity: Entity,
+) -> BodyOrder {
+    bodies
+        .get(&entity)
+        .map(|entry| entry.order)
+        .or_else(|| retired.get(&entity).copied())
+        .unwrap_or((EntityOrderKey::Runtime(entity), None))
 }
 
 impl BodyEntry {
@@ -673,6 +691,7 @@ enum ColliderSpec {
 pub(super) struct BodyInput {
     entity: Entity,
     identity: Option<&'static EntityIdentity>,
+    tilemap_order: Option<&'static crate::tilemap::TilemapColliderOrder>,
     local: Option<&'static Transform2d>,
     global: Option<&'static GlobalTransform2d>,
     kind: Option<&'static RigidBody2d>,
@@ -692,6 +711,13 @@ pub(super) struct BodyInput {
 }
 
 impl BodyInputItem<'_, '_> {
+    fn order_key(&self) -> BodyOrder {
+        self.tilemap_order.map_or_else(
+            || (EntityOrderKey::new(self.entity, self.identity), None),
+            |order| (order.0, Some(order.1)),
+        )
+    }
+
     fn authored_pose(
         &self,
         local: &Transform2d,

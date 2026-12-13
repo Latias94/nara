@@ -137,6 +137,7 @@ fn execution_verification_compares_keyed_inputs_and_ordered_edges() {
     };
     baseline.ticks[1].actions = RecordedActions {
         continuous: None,
+        buffer_discards: Vec::new(),
         held: vec![
             key(&fire, ActionValue::pressed()),
             key(&jump, ActionValue::pressed()),

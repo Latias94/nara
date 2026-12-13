@@ -342,7 +342,7 @@ impl ActionBinding {
             }
             ActionTransform::Axis2dButton { axis, direction } => {
                 let value = direction.endpoint(pressed).get();
-                Some(ActionValue::Axis2d(match axis {
+                Some(ActionValue::axis2d(match axis {
                     MouseAxis::X => Vec2::new(value, 0.0),
                     MouseAxis::Y => Vec2::new(0.0, value),
                 }))

@@ -112,8 +112,8 @@ pub use simulation::{
     PhysicsWorld2d,
 };
 pub use tilemap::{
-    TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, TileCollision2d, TilemapColliderGrid2d,
-    TilemapColliders2d,
+    TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, TileCollision2d, TilemapColliderCheckpoint2d,
+    TilemapColliderGrid2d, TilemapColliders2d,
 };
 
 /// Bodies, colliders, controllers, and queries for fixed-step 2D gameplay.
@@ -212,6 +212,7 @@ impl Plugin for Physics2dPlugin {
                 CoreStage::FixedUpdate,
                 (
                     propagate_physics_spatial,
+                    tilemap::reclaim_retired_tilemap_colliders,
                     tilemap::retire_disabled_tilemap_colliders,
                     tilemap::hydrate_live_tilemap_colliders,
                     #[cfg(feature = "scene-runtime")]

@@ -1,17 +1,25 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+};
 
 #[cfg(feature = "scene-runtime")]
 use nara_asset::{AssetSlotRevision, Assets, Handle, tilemap::TileSetAsset};
 use nara_core::Vec2;
 use nara_ecs::{
-    Commands, Component, DetectChanges, Disabled, Entity, EntityRef, Local, Or, Query, QueryState,
-    Ref, Res, With, Without, World,
+    Allow, Commands, Component, Disabled, Entity, EntityRef, Local, Or, Query, QueryState, Res,
+    With, Without, World,
     bevy_ecs::{
         entity_disabling::DefaultQueryFilters, lifecycle::HookContext, world::DeferredWorld,
     },
     query_including_disabled,
 };
-use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d};
+#[cfg(feature = "scene-runtime")]
+use nara_ecs::{DetectChanges, Ref};
+use nara_scene::{
+    EntityIdentity, EntityOrderKey,
+    spatial::{ChildOf, GlobalTransform2d, Transform2d},
+};
 #[cfg(feature = "scene-runtime")]
 use nara_scene::{TilemapAsset, components::TilemapSource};
 
@@ -21,6 +29,9 @@ use crate::{
 };
 
 const CHUNK_SIDE: i32 = 32;
+
+mod checkpoint;
+pub use checkpoint::TilemapColliderCheckpoint2d;
 
 /// Default membership for solid tiles whose definition omits a collision group.
 pub const TILEMAP_SOLID_GROUP: u32 = 1;
@@ -54,11 +65,11 @@ impl TileCollision2d {
 /// Static collision from an in-memory tile grid. Attach this to the entity that owns the map's
 /// transform. [`crate::Physics2dPlugin`] merges the cells and commits the collider children on
 /// the next fixed step. Replace the component after editing the grid.
-#[derive(Component, Clone, Debug)]
+#[derive(Component, Clone, Debug, PartialEq)]
 #[require(Transform2d)]
 pub struct TilemapColliderGrid2d {
     tile_size: Vec2,
-    cells: Vec<(i32, i32, TileCollision2d)>,
+    cells: Arc<[(i32, i32, TileCollision2d)]>,
 }
 
 impl TilemapColliderGrid2d {
@@ -81,18 +92,24 @@ impl TilemapColliderGrid2d {
 #[derive(Component)]
 #[component(on_discard = discard_tilemap_colliders)]
 pub struct TilemapColliders2d {
-    entities: Vec<Entity>,
+    entities: Arc<[Entity]>,
     source: GridSource,
     scale: Vec2,
     grid_changed: bool,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 enum GridSource {
-    Live,
+    Live(TilemapColliderGrid2d),
     #[cfg(feature = "scene-runtime")]
     Cooked(Handle<TileSetAsset>, AssetSlotRevision),
 }
+
+#[derive(Component, Clone, Copy)]
+pub(super) struct TilemapColliderOrder(pub EntityOrderKey, pub usize);
+
+#[derive(Component)]
+pub(super) struct RetiredTilemapCollider(Weak<[Entity]>);
 
 impl TilemapColliders2d {
     #[must_use]
@@ -107,9 +124,33 @@ fn discard_tilemap_colliders(mut world: DeferredWorld, context: HookContext) {
     };
     let entities = std::mem::take(&mut built.entities);
     built.grid_changed = true;
-    let mut commands = world.commands();
-    for entity in entities {
-        commands.entity(entity).try_despawn();
+    if Arc::strong_count(&entities) == 1 {
+        for &entity in &*entities {
+            world.commands().entity(entity).try_despawn();
+        }
+    } else {
+        // A retained checkpoint still refers to these exact entity IDs and native handles.
+        // Detach the colliders and reclaim their slots when the last checkpoint drops them.
+        let lease = Arc::downgrade(&entities);
+        world.commands().queue(move |world: &mut World| {
+            for &entity in &*entities {
+                if let Ok(mut child) = world.get_entity_mut(entity) {
+                    child.retain::<TilemapColliderOrder>();
+                    child.insert((Disabled, RetiredTilemapCollider(lease.clone())));
+                }
+            }
+        });
+    }
+}
+
+pub(super) fn reclaim_retired_tilemap_colliders(
+    retired: Query<(Entity, &RetiredTilemapCollider), Allow<Disabled>>,
+    mut commands: Commands,
+) {
+    for (entity, retired) in &retired {
+        if retired.0.strong_count() == 0 {
+            commands.entity(entity).try_despawn();
+        }
     }
 }
 
@@ -139,7 +180,8 @@ type LiveGrids<'w, 's> = Query<
     's,
     (
         Entity,
-        Option<Ref<'static, TilemapColliderGrid2d>>,
+        Option<&'static EntityIdentity>,
+        Option<&'static TilemapColliderGrid2d>,
         Option<&'static GlobalTransform2d>,
         Option<&'static TilemapColliders2d>,
     ),
@@ -153,26 +195,38 @@ pub(super) fn hydrate_live_tilemap_colliders(
     mut commands: Commands,
     config: Res<crate::Physics2dConfig>,
     maps: LiveGrids,
+    colliders: Query<(), With<CompoundCollider2d>>,
 ) {
     let ppm = config.pixels_per_meter();
-    for (entity, grid, global, built) in &maps {
+    for (entity, identity, grid, global, built) in &maps {
         let Some(grid) = grid else {
-            if built.is_some_and(|built| built.source == GridSource::Live) {
+            if built.is_some_and(|built| matches!(built.source, GridSource::Live(_))) {
                 commands.entity(entity).try_remove::<TilemapColliders2d>();
             }
             continue;
         };
         let scale = global.and_then(tile_scale).unwrap_or(Vec2::ZERO);
         if built.is_some_and(|built| {
-            built.source == GridSource::Live
+            matches!(&built.source, GridSource::Live(previous) if previous == grid)
                 && built.scale == scale
                 && !built.grid_changed
-                && !grid.is_changed()
+                && built
+                    .entities()
+                    .iter()
+                    .all(|&child| colliders.contains(child))
         }) {
             continue;
         }
         let result = build_colliders(grid.tile_size, grid.cells.iter().copied(), scale);
-        spawn_colliders(&mut commands, entity, GridSource::Live, scale, ppm, result);
+        spawn_colliders(
+            &mut commands,
+            entity,
+            EntityOrderKey::new(entity, identity),
+            GridSource::Live(grid.clone()),
+            scale,
+            ppm,
+            result,
+        );
     }
 }
 
@@ -182,6 +236,7 @@ type SceneGrids<'w, 's> = Query<
     's,
     (
         Entity,
+        Option<&'static EntityIdentity>,
         Option<Ref<'static, TilemapSource>>,
         Option<&'static TilemapAsset>,
         Option<&'static GlobalTransform2d>,
@@ -200,9 +255,10 @@ pub(super) fn hydrate_scene_tilemap_colliders(
     config: Res<crate::Physics2dConfig>,
     assets: Res<Assets<TileSetAsset>>,
     mut maps: SceneGrids,
+    colliders: Query<(), With<CompoundCollider2d>>,
 ) {
     let ppm = config.pixels_per_meter();
-    for (entity, source, asset, global, mut built) in &mut maps {
+    for (entity, identity, source, asset, global, mut built) in &mut maps {
         let Some(source) = source else {
             if built.is_some() {
                 commands.entity(entity).try_remove::<TilemapColliders2d>();
@@ -221,7 +277,13 @@ pub(super) fn hydrate_scene_tilemap_colliders(
         let scale = global.and_then(tile_scale).unwrap_or(Vec2::ZERO);
         let grid_source = GridSource::Cooked(handle, revision.clone());
         if built.as_ref().is_some_and(|built| {
-            !built.grid_changed && built.source == grid_source && built.scale == scale
+            !built.grid_changed
+                && built.source == grid_source
+                && built.scale == scale
+                && built
+                    .entities()
+                    .iter()
+                    .all(|&child| colliders.contains(child))
         }) {
             continue;
         }
@@ -248,24 +310,35 @@ pub(super) fn hydrate_scene_tilemap_colliders(
                 Some((x, y, collision))
             });
         let result = build_colliders(source.tile_size, cells, scale);
-        spawn_colliders(&mut commands, entity, grid_source, scale, ppm, result);
+        spawn_colliders(
+            &mut commands,
+            entity,
+            EntityOrderKey::new(entity, identity),
+            grid_source,
+            scale,
+            ppm,
+            result,
+        );
     }
 }
 
 fn spawn_colliders(
     commands: &mut Commands,
     entity: Entity,
+    order: EntityOrderKey,
     source: GridSource,
     scale: Vec2,
     pixels_per_meter: f32,
     result: Result<Vec<TileCollider>, PhysicsError2d>,
 ) {
-    let entities = match result {
+    let entities: Arc<[Entity]> = match result {
         Ok(colliders) => colliders
             .into_iter()
-            .map(|built| {
+            .enumerate()
+            .map(|(index, built)| {
                 let mut child = commands.spawn((
                     ChildOf(entity),
+                    TilemapColliderOrder(order, index),
                     Transform2d::from_translation(built.position),
                     CollisionGroups2d::new(built.memberships, u32::MAX),
                     built.collider,
@@ -282,7 +355,7 @@ fn spawn_colliders(
             .collect(),
         Err(error) => {
             warn_rejection(entity, "tilemap collider", error);
-            Vec::new()
+            Arc::default()
         }
     };
     commands.entity(entity).try_insert(TilemapColliders2d {

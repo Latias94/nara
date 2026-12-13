@@ -107,12 +107,17 @@ cfg_desktop_os! { []
     mod live_bridge_plugin;
 }
 
+#[cfg(any(feature = "runtime-core", feature = "net-ecs"))]
+pub use nara_ecs as ecs;
 #[cfg(feature = "runtime-core")]
 pub use {
     nara_app::{self as app, tasks},
-    nara_asset as asset, nara_core as core, nara_ecs as ecs,
+    nara_asset as asset, nara_scene as scene,
+};
+#[cfg(any(feature = "runtime-core", feature = "net"))]
+pub use {
+    nara_core as core,
     nara_reflect::{self as reflect, SchemaValue},
-    nara_scene as scene,
 };
 
 #[cfg(any(
@@ -122,10 +127,10 @@ pub use {
 ))]
 pub use nara_animation::{self as animation, timeline};
 
-#[cfg(feature = "runtime-core")]
+#[cfg(any(feature = "runtime-core", feature = "net"))]
 extern crate self as nara;
 
-#[cfg(feature = "runtime-core")]
+#[cfg(any(feature = "runtime-core", feature = "net"))]
 #[doc(hidden)]
 pub mod __macro_support {
     pub use nara_reflect::__macro_support::*;

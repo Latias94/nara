@@ -189,20 +189,27 @@ pub fn normalize_f32(value: f32) -> Result<f32, NetError> {
 
 /// Maps the closed interval `[min, max]` to `0..=steps`, rounding to the nearest grid point.
 pub fn quantize_f32(value: f32, min: f32, max: f32, steps: u16) -> Result<u16, NetError> {
-    let (min, span) = quantization_range(min, max, steps)?;
-    let offset = f64::from(normalize_f32(value)?) - min;
-    if !(0.0..=span).contains(&offset) {
+    let (min, max) = quantization_range(min, max, steps)?;
+    let value = f64::from(normalize_f32(value)?);
+    if value < min || value > max {
         return Err(NetError::Malformed("value outside quantization range"));
     }
-    Ok((offset / span * f64::from(steps)).round() as u16)
+    Ok(((value - min) / (max - min) * f64::from(steps)).round() as u16)
 }
 
 pub fn dequantize_f32(code: u16, min: f32, max: f32, steps: u16) -> Result<f32, NetError> {
-    let (min, span) = quantization_range(min, max, steps)?;
+    let (min, max) = quantization_range(min, max, steps)?;
     if code > steps {
         return Err(NetError::Malformed("code outside quantization range"));
     }
-    normalize_f32((min + span * (f64::from(code) / f64::from(steps))) as f32)
+    if code == 0 {
+        return Ok(min as f32);
+    }
+    if code == steps {
+        return Ok(max as f32);
+    }
+    let factor = f64::from(code) / f64::from(steps);
+    normalize_f32(((1.0 - factor) * min + factor * max) as f32)
 }
 
 fn quantization_range(min: f32, max: f32, steps: u16) -> Result<(f64, f64), NetError> {
@@ -213,7 +220,7 @@ fn quantization_range(min: f32, max: f32, steps: u16) -> Result<(f64, f64), NetE
             "quantization requires min < max and positive steps",
         ));
     }
-    Ok((min, max - min))
+    Ok((min, max))
 }
 
 /// Smallest-three encoding. The largest-magnitude component is reconstructed with positive sign.

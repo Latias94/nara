@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 #[cfg(feature = "serde")]
-use crate::{RecordedActionProgress, RecordedHeldAction};
+use crate::{MAX_SEAT_ACTION_MAPS, RecordedActionProgress, RecordedHeldAction};
 #[cfg(feature = "serde")]
 use std::borrow::Cow;
 
@@ -42,6 +42,7 @@ impl RecordedActions {
 
     pub(super) fn matches(&self, actual: &Self) -> bool {
         self.edges == actual.edges
+            && self.buffer_discards == actual.buffer_discards
             && keyed_values_match(&self.held, &actual.held)
             && keyed_values_match(&self.progress, &actual.progress)
     }
@@ -109,6 +110,11 @@ struct ReplayTickInput<'a> {
         deserialize_with = "decode_tick_values::<_, _, MAX_FIXED_HELD_ACTIONS>"
     )]
     progress: Cow<'a, [RecordedActionProgress]>,
+    #[serde(
+        default,
+        deserialize_with = "decode_tick_values::<_, _, MAX_SEAT_ACTION_MAPS>"
+    )]
+    buffer_discards: Cow<'a, [InputSeatId]>,
 }
 
 #[cfg(feature = "serde")]
@@ -131,6 +137,7 @@ pub(super) fn deserialize_tick_input<'de, D: serde::Deserializer<'de>>(
         held: input.held.into_owned(),
         edges: input.edges.into_owned(),
         progress: input.progress.into_owned(),
+        buffer_discards: input.buffer_discards.into_owned(),
         continuous: None,
     })
 }
@@ -154,6 +161,7 @@ impl serde::Serialize for RecordedTick {
                 held: Cow::Borrowed(self.actions.held()),
                 edges: Cow::Borrowed(self.actions.edges()),
                 progress: Cow::Borrowed(self.actions.progress()),
+                buffer_discards: Cow::Borrowed(self.actions.buffer_discards()),
             },
         )?;
         tick.serialize_field("same_frame_continuation", &self.same_frame_continuation)?;

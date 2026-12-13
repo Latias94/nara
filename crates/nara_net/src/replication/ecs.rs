@@ -12,7 +12,8 @@ use crate::{
 };
 
 use super::{
-    ClientReplicator, NetEntityKey, ReplicationRegistry, client::PreparedReplica, snapshot::Replica,
+    ClientReplicator, NetEntityKey, ReplicationApplyOutcome, ReplicationRegistry,
+    client::PreparedReplica, snapshot::Replica,
 };
 
 // A validated, decoded value is moved into ECS during commit.
@@ -59,6 +60,13 @@ impl NetEntityMap {
 
     pub fn key(&self, entity: Entity) -> Option<NetEntityKey> {
         self.outgoing.get(&entity).copied()
+    }
+
+    /// Iterates live replica mappings in ascending network ID order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (NetEntityKey, Entity)> + '_ {
+        self.incoming
+            .iter()
+            .map(|(&id, &(entity, generation))| (NetEntityKey { id, generation }, entity))
     }
 
     pub fn len(&self) -> usize {
@@ -122,12 +130,20 @@ impl EcsClientReplicator {
         self.client.server_tick()
     }
 
-    pub fn receive(&mut self, world: &mut World, bytes: &[u8]) -> Result<NetPacket, NetError> {
+    pub fn receive(
+        &mut self,
+        world: &mut World,
+        bytes: &[u8],
+    ) -> Result<ReplicationApplyOutcome, NetError> {
         let packet = decode_packet(bytes, &self.client.limits)?;
         self.apply(world, &packet)
     }
 
-    pub fn apply(&mut self, world: &mut World, packet: &NetPacket) -> Result<NetPacket, NetError> {
+    pub fn apply(
+        &mut self,
+        world: &mut World,
+        packet: &NetPacket,
+    ) -> Result<ReplicationApplyOutcome, NetError> {
         let prepared = self.client.prepare(packet)?;
         let edits = self.stage(world, &prepared)?;
         for id in edits.retire {

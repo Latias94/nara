@@ -1,0 +1,246 @@
+use nara_app::FixedTime;
+use nara_physics2d::{TileCollision2d, TilemapColliderGrid2d, TilemapColliders2d};
+use nara_scene_data::spatial::{ChildOf, GlobalTransform2d};
+
+use super::*;
+
+#[test]
+fn cancelling_a_collider_swap_preserves_existing_2d_spatial_components() {
+    let mut app = App::new();
+    app.add_plugins((InputPlugin, Physics2dPlugin)).unwrap();
+    let world = app.world_mut().unwrap();
+    let new_pose = Transform2d::from_xy(6.0, 3.0);
+    let spatial = world
+        .spawn((
+            identity(1),
+            new_pose,
+            GlobalTransform2d::from_transform(new_pose),
+        ))
+        .id();
+    let solid = world
+        .spawn((
+            identity(2),
+            Transform2d::from_xy(-6.0, 3.0),
+            Collider2d::circle(0.5),
+        ))
+        .id();
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        (move |world: &mut World| {
+            if !world
+                .resource::<FixedActionState>()
+                .for_seat(REMOTE)
+                .pressed("keep")
+            {
+                world.entity_mut(spatial).insert(Collider2d::circle(0.25));
+                world.entity_mut(solid).remove::<Collider2d>();
+            }
+        })
+        .in_set(FixedSimSet::GameplayIntent),
+    )
+    .unwrap();
+    let mut session = short_session(app);
+    session.advance().unwrap();
+    assert!(session.app().world().get::<Collider2d>(spatial).is_some());
+    assert!(session.app().world().get::<Collider2d>(solid).is_none());
+    assert_eq!(
+        session
+            .submit_input(REMOTE, NetTick(1), correction("keep"))
+            .unwrap(),
+        Some(NetTick(1))
+    );
+    let world = session.app().world();
+    assert!(world.get::<Collider2d>(spatial).is_none());
+    assert_eq!(
+        world.get::<Collider2d>(solid),
+        Some(&Collider2d::circle(0.5))
+    );
+    assert_eq!(world.get::<Transform2d>(spatial), Some(&new_pose));
+    assert_eq!(
+        world.get::<GlobalTransform2d>(spatial),
+        Some(&GlobalTransform2d::from_transform(new_pose))
+    );
+    assert!(world.get::<GlobalTransform2d>(solid).is_some());
+}
+
+fn grid(column: i32) -> TilemapColliderGrid2d {
+    TilemapColliderGrid2d::new(Vec2::ONE, [(column, 0, TileCollision2d::SOLID)])
+}
+
+fn map_child(session: &RollbackSession, map: Entity, column: i32) -> Entity {
+    let world = session.app().world();
+    let children = world.get::<TilemapColliders2d>(map).unwrap().entities();
+    assert_eq!(children.len(), 1);
+    let child = children[0];
+    assert_eq!(world.get::<ChildOf>(child).unwrap().parent(), map);
+    assert!(world.get::<CompoundCollider2d>(child).is_some());
+    let physics = world.resource::<PhysicsWorld2d>();
+    assert_eq!(physics.compound_colliders().count(), 1);
+    let hit = physics
+        .cast_ray(
+            Vec2::new(column as f32 + 0.5, 2.0),
+            Vec2::NEG_Y,
+            2.0,
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(hit.unwrap().entity, child);
+    child
+}
+
+#[test]
+fn replay_rehydrates_tick_zero_tiles_and_recovers_retained_children_after_edits() {
+    let mut app = App::new();
+    app.add_plugins((InputPlugin, Physics2dPlugin)).unwrap();
+    let map = app.world_mut().unwrap().spawn((identity(1), grid(0))).id();
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        (move |world: &mut World| {
+            if world.resource::<FixedTime>().tick() == 2
+                && !world
+                    .resource::<FixedActionState>()
+                    .for_seat(REMOTE)
+                    .pressed("keep")
+            {
+                world.entity_mut(map).insert(grid(33));
+            }
+        })
+        .in_set(FixedSimSet::GameplayIntent),
+    )
+    .unwrap();
+    let mut session = short_session(app);
+    assert!(
+        session
+            .app()
+            .world()
+            .get::<TilemapColliders2d>(map)
+            .is_none()
+    );
+    session
+        .submit_local_input(LOCAL, RecordedActions::default())
+        .unwrap();
+    session.advance().unwrap();
+    map_child(&session, map, 0);
+    assert_eq!(
+        session
+            .submit_input(REMOTE, NetTick(1), correction("rewind"))
+            .unwrap(),
+        Some(NetTick(1))
+    );
+    let original = map_child(&session, map, 0);
+    let record = session.digest_record(NetTick(1)).unwrap();
+    assert_eq!(record.predicted, record.confirmed);
+
+    session.advance().unwrap();
+    let edited = map_child(&session, map, 33);
+    assert_ne!(edited, original);
+    assert!(session.app().world().get_entity(original).is_ok());
+    assert!(
+        session
+            .app()
+            .world()
+            .get::<CompoundCollider2d>(original)
+            .is_none()
+    );
+    assert_eq!(
+        session
+            .submit_input(REMOTE, NetTick(2), correction("keep"))
+            .unwrap(),
+        Some(NetTick(2))
+    );
+    assert_eq!(map_child(&session, map, 0), original);
+    session.advance().unwrap();
+    assert!(session.app().world().get_entity(edited).is_err());
+    assert_eq!(map_child(&session, map, 0), original);
+}
+
+#[test]
+fn simultaneous_2d_retirement_orders_area_exits_and_stopped_contacts_by_uuid() {
+    for order in [[1, 4], [4, 1]] {
+        let mut app = App::new();
+        app.add_plugins(Physics2dPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        let floor = world
+            .spawn((
+                identity(3),
+                Transform2d::from_xy(0.0, -0.25),
+                Collider2d::rect(Vec2::new(12.0, 0.5)),
+            ))
+            .id();
+        let area = world
+            .spawn((
+                identity(9),
+                Collider2d::rect(Vec2::splat(16.0)),
+                Sensor2d,
+                PhysicsArea2d::default(),
+            ))
+            .id();
+        let mut actors = [Entity::PLACEHOLDER; 2];
+        for id in order {
+            let slot = usize::from(id == 4);
+            actors[slot] = world
+                .spawn((
+                    identity(id),
+                    RigidBody2d::Dynamic,
+                    Collider2d::circle(0.5),
+                    Transform2d::from_xy(if slot == 0 { -2.0 } else { 2.0 }, 0.45),
+                ))
+                .id();
+        }
+        app.step_fixed_simulation(STEP).unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<FixedEventLog<PhysicsAreaEvent2d>>()
+                .at(1)
+                .len(),
+            2
+        );
+        let [first, last] = actors;
+        for body in actors {
+            assert!(app.world_mut().unwrap().despawn(body));
+        }
+        app.step_fixed_simulation(STEP).unwrap();
+        let world = app.world();
+        assert_eq!(
+            world.resource::<FixedEventLog<PhysicsAreaEvent2d>>().at(2),
+            [
+                PhysicsAreaEvent2d::Exited { area, body: first },
+                PhysicsAreaEvent2d::Exited { area, body: last },
+            ]
+        );
+        assert_eq!(
+            world.resource::<FixedEventLog<CollisionEvent2d>>().at(2),
+            [
+                CollisionEvent2d::Stopped { a: first, b: floor },
+                CollisionEvent2d::Stopped { a: floor, b: last },
+            ]
+        );
+    }
+}
+
+#[test]
+fn an_uninstalled_physics_dimension_contributes_no_digest_bytes() {
+    use nara_net::rollback::{CanonicalDigest, RollbackRng};
+
+    let mut app = App::new();
+    app.add_plugins((InputPlugin, Physics2dPlugin)).unwrap();
+    let runner = RollbackWorldRunner::new(app).unwrap();
+    let physics = runner.app().world().resource::<PhysicsWorld2d>();
+    let mut expected = CanonicalDigest::new("nara.net.rollback.v1");
+    expected.push_u64(0);
+    for duration in [Duration::ZERO, Duration::ZERO, FixedTime::DEFAULT_TIMESTEP] {
+        expected.push_u64(duration.as_secs());
+        expected.push_u32(duration.subsec_nanos());
+    }
+    for word in RollbackRng::default().0.state() {
+        expected.push_u64(word);
+    }
+    expected.push_u64(0);
+    expected.push_str("physics-2d");
+    expected.push_vec2(physics.gravity()).unwrap();
+    expected.push_f32(physics.pixels_per_meter()).unwrap();
+    for _ in 0..3 {
+        expected.push_u64(0);
+    }
+    assert_eq!(runner.canonical_digest().unwrap(), expected.finish());
+}

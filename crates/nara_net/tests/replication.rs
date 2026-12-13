@@ -9,8 +9,9 @@ use nara_net::{
         quantize_unit_quat,
     },
     replication::{
-        ClientReplicator, InterestFilter, InterpolationBuffer, NetEntityKey, NetEntitySnapshot,
-        NetSnapshot, ReplicationEntity, ReplicationPosition, ReplicationRegistry,
+        ClientReplicator, InterestFilter, Interpolate, InterpolationBuffer, NetEntityKey,
+        NetEntitySnapshot, NetSnapshot, ReplicationDeltaSummary, ReplicationEntity,
+        ReplicationPosition, ReplicationRegistry, ServerReplicator,
     },
     sim_transport::{SimulatedLink, SimulatedNetwork, SimulatedNetworkConfig},
     transport::{NetChannel, NetTransport, TransportPacket},
@@ -259,7 +260,7 @@ fn simulated_link_replicates_deltas_interest_and_generations_through_packet_faul
         }
         send(&mut tx, reliable, &packet);
         let received = deliver(&mut network, &mut rx);
-        let ack = client.receive(&received).unwrap();
+        let ack = client.receive(&received).unwrap().ack;
         assert!(matches!(
             client.receive(&received),
             Err(NetError::StalePacket { .. })
@@ -480,8 +481,189 @@ fn ecs_replication_rejects_bad_packets_without_touching_entities_or_change_ticks
             &encode_packet(&snapshot(2, vec![changed]), &limits).unwrap(),
         )
         .unwrap();
-    assert_eq!(ack.message, NetMessage::Ack(NetTick(2)));
+    assert_eq!(ack.ack.message, NetMessage::Ack(NetTick(2)));
+    assert_eq!(
+        ack.delta.updated,
+        [client.entities().key(ecs_entity).unwrap()]
+    );
+    assert_eq!(
+        client.entities().iter().collect::<Vec<_>>(),
+        [(client.entities().key(ecs_entity).unwrap(), ecs_entity)]
+    );
     assert_eq!(client.entities().key(ecs_entity).unwrap().id, ENTITY);
     assert_eq!(world.get::<Position>(ecs_entity).unwrap().x, 7.0);
     assert!(world.get::<Label>(ecs_entity).is_none());
+}
+
+#[test]
+fn a_delta_must_leave_a_recoverable_snapshot_after_loss_of_the_only_baseline() {
+    let registry = Arc::new(registry());
+    let generous = NetDecodeLimits::default();
+    let interest = InterestFilter::Always;
+    let mut baseline = entity(&registry, 1, 0.0, 10, true);
+    baseline.state.components[2] = registry
+        .encode(&Label {
+            name: "a".repeat(256),
+        })
+        .unwrap();
+    let mut wide = ServerReplicator::new(SESSION, registry.clone(), generous, history(1));
+    let mut client = ClientReplicator::new(SESSION, registry.clone(), generous, history(1));
+    client.accept_handshake(&wide.handshake()).unwrap();
+    wide.connect(CLIENT, &client.handshake()).unwrap();
+    let snapshot = wide
+        .replicate(
+            CLIENT,
+            NetTick(1),
+            std::slice::from_ref(&baseline),
+            &interest,
+        )
+        .unwrap();
+    let limits = NetDecodeLimits {
+        max_packet_bytes: encode_packet(&snapshot, &generous).unwrap().len(),
+        ..generous
+    };
+    let mut server = ServerReplicator::new(SESSION, registry.clone(), limits, history(1));
+    let mut client = ClientReplicator::new(SESSION, registry.clone(), limits, history(1));
+    client.accept_handshake(&server.handshake()).unwrap();
+    server.connect(CLIENT, &client.handshake()).unwrap();
+    let first = server
+        .replicate(
+            CLIENT,
+            NetTick(1),
+            std::slice::from_ref(&baseline),
+            &interest,
+        )
+        .unwrap();
+    assert_eq!(first, snapshot);
+    let ack = client.apply(&first).unwrap().ack;
+    wide.apply_ack(CLIENT, &ack).unwrap();
+    server.apply_ack(CLIENT, &ack).unwrap();
+
+    let mut added = entity(&registry, 1, 0.5, 20, true);
+    added.state.entity.id = NetEntityId(9);
+    let too_large = [baseline.clone(), added];
+    let lost = wide
+        .replicate(CLIENT, NetTick(2), &too_large, &interest)
+        .unwrap();
+    assert!(matches!(lost.message, NetMessage::Delta(_)));
+    assert!(encode_packet(&lost, &limits).is_ok());
+    assert!(matches!(
+        wide.replicate(CLIENT, NetTick(3), &too_large, &interest)
+            .unwrap()
+            .message,
+        NetMessage::Snapshot(_)
+    ));
+    assert!(
+        matches!(server.replicate(CLIENT, NetTick(2), &too_large, &interest),
+        Err(NetError::BudgetExceeded { kind: "packet bytes", actual, limit }) if actual > limit)
+    );
+
+    let repaired = [baseline];
+    let lost = server
+        .replicate(CLIENT, NetTick(2), &repaired, &interest)
+        .unwrap();
+    assert!(matches!(lost.message, NetMessage::Delta(_)));
+    let recovery = server
+        .replicate(CLIENT, NetTick(3), &repaired, &interest)
+        .unwrap();
+    assert!(matches!(recovery.message, NetMessage::Snapshot(_)));
+    let applied = client
+        .receive(&encode_packet(&recovery, &limits).unwrap())
+        .unwrap();
+    assert_eq!(applied.ack.message, NetMessage::Ack(NetTick(3)));
+    assert_eq!(applied.delta, ReplicationDeltaSummary::default());
+}
+
+#[test]
+fn client_summary_compares_with_the_current_view_including_generation_changes() {
+    let registry = Arc::new(registry());
+    let limits = NetDecodeLimits::default();
+    let mut server = ServerReplicator::new(SESSION, registry.clone(), limits, history(4));
+    let mut client = ClientReplicator::new(SESSION, registry.clone(), limits, history(4));
+    client.accept_handshake(&server.handshake()).unwrap();
+    server.connect(CLIENT, &client.handshake()).unwrap();
+    let original = entity(&registry, 1, 1.0, 10, true);
+    let key = original.state.entity;
+    let first = server
+        .replicate(
+            CLIENT,
+            NetTick(1),
+            std::slice::from_ref(&original),
+            &InterestFilter::Always,
+        )
+        .unwrap();
+    let applied = client.apply(&first).unwrap();
+    assert_eq!(applied.delta.spawned, [key]);
+    server.apply_ack(CLIENT, &applied.ack).unwrap();
+    let mut temporary = entity(&registry, 1, 0.0, 10, true);
+    temporary.state.entity.id = NetEntityId(9);
+    let temporary_key = temporary.state.entity;
+    let changed = entity(&registry, 1, 2.0, 10, true);
+    let second = server
+        .replicate(
+            CLIENT,
+            NetTick(2),
+            &[changed, temporary],
+            &InterestFilter::Always,
+        )
+        .unwrap();
+    let applied = client.apply(&second).unwrap();
+    assert_eq!(applied.delta.spawned, [temporary_key]);
+    assert_eq!(applied.delta.updated, [key]);
+    assert_eq!(client.entities().collect::<Vec<_>>(), [key, temporary_key]);
+
+    let third = server
+        .replicate(CLIENT, NetTick(3), &[original], &InterestFilter::Always)
+        .unwrap();
+    let NetMessage::Delta(delta) = &third.message else {
+        panic!("expected a delta against tick 1")
+    };
+    assert!(delta.updates.is_empty() && delta.despawns.is_empty());
+    assert_eq!(
+        client.apply(&third).unwrap().delta,
+        ReplicationDeltaSummary {
+            spawned: vec![],
+            updated: vec![key],
+            despawned: vec![temporary_key],
+        }
+    );
+
+    let replacement = entity(&registry, 2, 1.0, 10, true);
+    let replacement_key = replacement.state.entity;
+    let fourth = server
+        .replicate(CLIENT, NetTick(4), &[replacement], &InterestFilter::Always)
+        .unwrap();
+    assert_eq!(
+        client.apply(&fourth).unwrap().delta,
+        ReplicationDeltaSummary {
+            spawned: vec![replacement_key],
+            updated: vec![],
+            despawned: vec![key],
+        }
+    );
+    assert_eq!(client.entities().collect::<Vec<_>>(), [replacement_key]);
+}
+
+#[test]
+fn wide_float_ranges_keep_exact_endpoints_and_reject_out_of_range_samples() {
+    let (min, max, steps) = (-1e20_f32, 1.0_f32, 256);
+    assert_eq!(quantize_f32(min, min, max, steps).unwrap(), 0);
+    assert_eq!(quantize_f32(max, min, max, steps).unwrap(), steps);
+    assert!(quantize_f32(max.next_up(), min, max, steps).is_err());
+    assert!(quantize_f32(min.next_down(), min, max, steps).is_err());
+    assert_eq!(dequantize_f32(0, min, max, steps).unwrap(), min);
+    assert_eq!(dequantize_f32(steps, min, max, steps).unwrap(), max);
+    assert_eq!(min.interpolate(&max, 0.0), min);
+    assert_eq!(min.interpolate(&max, 1.0), max);
+    assert_eq!(max.interpolate(&min, 1.0), min);
+    assert_eq!(
+        Vec2::splat(min).interpolate(&Vec2::splat(max), 1.0),
+        Vec2::splat(max)
+    );
+    assert_eq!((-f64::MAX).interpolate(&f64::MAX, 0.5), 0.0);
+    let mut buffer = InterpolationBuffer::new(history(2), 0.0, 0.0).unwrap();
+    buffer.push(NetTick(1), min);
+    buffer.push(NetTick(2), max);
+    assert_eq!(buffer.sample(2.0), Some(max));
+    assert_eq!(buffer.sample(3.0), Some(max));
 }

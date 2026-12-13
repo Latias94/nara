@@ -1,0 +1,489 @@
+use nara_app::{
+    AppExit, AppExitRequests, FixedCatchUpPolicy, FixedCheckpointRequirement, OnEnter,
+    RuntimeTimeSettings,
+};
+use nara_core::Vec2;
+use nara_ecs::{Changed, DetectChanges, Query};
+use nara_input::{
+    InputPointerId, MouseAxis, PausePolicy,
+    replay::{
+        FixedInputReplay, FixedInputReplayPlugin, ReplayLog, ReplayObservation, SimulationObserver,
+    },
+};
+
+use super::*;
+
+fn app_with_input() -> App {
+    let mut app = App::new();
+    app.add_plugins(InputPlugin).unwrap();
+    app
+}
+
+fn session(app: App) -> RollbackSession {
+    RollbackSession::new(config(), RollbackWorldRunner::new(app).unwrap()).unwrap()
+}
+
+fn submit_neutral(session: &mut RollbackSession, tick: u64) {
+    session
+        .submit_input(LOCAL, NetTick(tick), RecordedActions::default())
+        .unwrap();
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Resource)]
+struct ObservedChanges([u64; 3]);
+
+#[derive(Clone, PartialEq, Resource)]
+struct Constant(u8);
+
+fn change_observer() -> RollbackSession {
+    let mut app = app_with_input();
+    app.world_mut().unwrap().spawn(Score { value: 1 });
+    app.insert_resource(Constant(19))
+        .unwrap()
+        .insert_fixed_state(Phase::Ready)
+        .unwrap()
+        .init_resource::<ObservedChanges>()
+        .unwrap()
+        .add_systems(
+            CoreStage::FixedUpdate,
+            |scores: Query<(), Changed<Score>>,
+             constant: Res<Constant>,
+             state: Res<State<Phase>>,
+             mut seen: ResMut<ObservedChanges>| {
+                seen.0[0] += scores.iter().count() as u64;
+                seen.0[1] += u64::from(constant.is_changed());
+                seen.0[2] += u64::from(state.is_changed());
+            },
+        )
+        .unwrap();
+    let mut runner = RollbackWorldRunner::new(app).unwrap();
+    runner
+        .register_component::<Score>()
+        .unwrap()
+        .register_resource::<Constant>("constant.v1", |value, digest| {
+            digest.push_u8(value.0);
+            Ok(())
+        })
+        .unwrap()
+        .register_resource::<ObservedChanges>("changes.v1", |seen, digest| {
+            for value in seen.0 {
+                digest.push_u64(value);
+            }
+            Ok(())
+        })
+        .unwrap();
+    RollbackSession::new(config(), runner).unwrap()
+}
+
+#[test]
+fn unchanged_registered_components_resources_and_states_do_not_trigger_replay_changes() {
+    let mut lockstep = change_observer();
+    let mut delayed = change_observer();
+    for tick in 1..=3 {
+        let input = if tick == 2 {
+            held(REMOTE, "corrected")
+        } else {
+            RecordedActions::default()
+        };
+        lockstep.submit_input(REMOTE, NetTick(tick), input).unwrap();
+        if tick != 2 {
+            delayed
+                .submit_input(REMOTE, NetTick(tick), RecordedActions::default())
+                .unwrap();
+        }
+        for session in [&mut lockstep, &mut delayed] {
+            submit_neutral(session, tick);
+            session.advance().unwrap();
+        }
+    }
+    assert_eq!(
+        delayed
+            .submit_input(REMOTE, NetTick(2), held(REMOTE, "corrected"))
+            .unwrap(),
+        Some(NetTick(2))
+    );
+    assert_eq!(
+        lockstep.app().world().resource::<ObservedChanges>().0,
+        [1, 1, 1]
+    );
+    assert_eq!(
+        delayed.app().world().resource::<ObservedChanges>().0,
+        [1, 1, 1]
+    );
+    assert_eq!(
+        delayed.digest_record(NetTick(3)).unwrap().confirmed,
+        lockstep.digest_record(NetTick(3)).unwrap().confirmed
+    );
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Resource)]
+struct StartupMessages(u64);
+
+#[test]
+fn initial_on_enter_message_commits_again_after_rewinding_to_tick_zero() {
+    let mut app = app_with_input();
+    app.insert_fixed_state(Phase::Ready)
+        .unwrap()
+        .add_rollback_message::<Move>()
+        .unwrap()
+        .init_resource::<StartupMessages>()
+        .unwrap()
+        .add_systems(OnEnter(Phase::Ready), |mut writer: MessageWriter<Move>| {
+            writer.write(Move(7));
+        })
+        .unwrap()
+        .add_systems(
+            CoreStage::FixedUpdate,
+            |time: Res<FixedTime>,
+             log: Res<FixedEventLog<Move>>,
+             mut seen: ResMut<StartupMessages>| {
+                seen.0 += log
+                    .at(time.tick() - 1)
+                    .iter()
+                    .map(|message| message.0)
+                    .sum::<u64>();
+            },
+        )
+        .unwrap();
+    let mut runner = RollbackWorldRunner::new(app).unwrap();
+    runner
+        .register_resource::<StartupMessages>("initial-messages.v1", |seen, digest| {
+            digest.push_u64(seen.0);
+            Ok(())
+        })
+        .unwrap();
+    let mut session = RollbackSession::new(config(), runner).unwrap();
+    for tick in 1..=2 {
+        submit_neutral(&mut session, tick);
+        session.advance().unwrap();
+        assert_eq!(
+            session.app().world().resource::<StartupMessages>().0,
+            if tick == 2 { 7 } else { 0 }
+        );
+    }
+    assert_eq!(
+        session
+            .submit_input(REMOTE, NetTick(1), held(REMOTE, "corrected"))
+            .unwrap(),
+        Some(NetTick(1))
+    );
+    assert_eq!(session.app().world().resource::<StartupMessages>().0, 7);
+    session.advance().unwrap();
+    assert_eq!(session.app().world().resource::<StartupMessages>().0, 7);
+}
+
+fn write_input(app: &mut App, seat: InputSeatId, kind: InputEdgeKind) {
+    let mut edge = InputEdge::primary(kind);
+    edge.seat = seat;
+    app.world_mut().unwrap().write_message(edge).unwrap();
+}
+
+#[test]
+fn sequential_capture_preserves_both_seats_edges_pulses_and_motion() {
+    let map = || {
+        let mut map = ActionMapBuilder::gameplay();
+        map.bind_key("jump", KeyCode::Space)
+            .unwrap()
+            .bind(ActionBinding::key(ActionId::new("tap").unwrap(), KeyCode::KeyT).with_tap(STEP))
+            .unwrap()
+            .bind(ActionBinding::mouse_motion_axis(
+                ActionId::new("look").unwrap(),
+                MouseAxis::X,
+            ))
+            .unwrap();
+        map.build().unwrap()
+    };
+    let mut app = app_with_input();
+    let mut maps = ActionMaps::new(map());
+    maps.insert(REMOTE, map()).unwrap();
+    app.insert_resource(maps).unwrap();
+    let mut session = session(app);
+    for phase in [
+        ButtonTransitionPhase::Pressed,
+        ButtonTransitionPhase::Released,
+    ] {
+        for seat in [LOCAL, REMOTE] {
+            for key in [KeyCode::Space, KeyCode::KeyT] {
+                write_input(session.app_mut(), seat, InputEdgeKind::Key { key, phase });
+            }
+        }
+        session.app_mut().update_with_delta(Duration::ZERO).unwrap();
+    }
+    for (seat, amount) in [(LOCAL, 0.25), (REMOTE, -0.5)] {
+        write_input(
+            session.app_mut(),
+            seat,
+            InputEdgeKind::MouseMotion {
+                pointer: InputPointerId::PRIMARY,
+                delta: Vec2::new(amount, 0.0),
+            },
+        );
+    }
+    session.app_mut().update_with_delta(Duration::ZERO).unwrap();
+
+    for seat in [LOCAL, REMOTE] {
+        let (tick, captured) = session.capture_local_inputs(&[seat]).unwrap();
+        assert_eq!(tick, NetTick(1));
+        let actions = &captured[&seat];
+        assert_eq!(
+            actions
+                .edges()
+                .iter()
+                .filter(|edge| edge.action.as_str() == "jump")
+                .map(|edge| edge.phase)
+                .collect::<Vec<_>>(),
+            [ActionPhase::Started, ActionPhase::Released]
+        );
+        assert!(
+            actions
+                .held()
+                .iter()
+                .any(|entry| entry.1.as_str() == "tap" && entry.3 == ActionValue::pressed())
+        );
+        assert!(predict_next_tick_input(actions).held().is_empty());
+    }
+    session.advance().unwrap();
+    let published = session.app().world().resource::<FixedActionState>();
+    assert!((published.axis("look") - 0.25).abs() < 0.001);
+    assert!((published.for_seat(REMOTE).axis("look") + 0.5).abs() < 0.001);
+    let (_, next) = session.capture_local_inputs(&[LOCAL, REMOTE]).unwrap();
+    assert!(
+        next.values()
+            .all(|actions| *actions == RecordedActions::default())
+    );
+}
+
+fn press(name: &str) -> RecordedActions {
+    RecordedActions::from_parts([], [edge(LOCAL, name, ActionPhase::Started)], []).unwrap()
+}
+
+fn buffered(session: &RollbackSession) -> Vec<String> {
+    session
+        .app()
+        .world()
+        .resource::<ActionBuffer>()
+        .snapshot()
+        .presses()
+        .map(|(_, action, _)| action.to_owned())
+        .collect()
+}
+
+#[test]
+fn pause_discard_clears_the_same_buffer_at_the_same_tick_during_replay() {
+    let mut app = app_with_input();
+    let mut map = ActionMapBuilder::gameplay();
+    map.set_pause_policy(&ActionContext::gameplay(), PausePolicy::Discard)
+        .unwrap();
+    app.insert_resource(ActionMaps::new(map.build().unwrap()))
+        .unwrap()
+        .insert_resource(ActionBuffer::default().with_window("jump", STEP * 8))
+        .unwrap();
+    let mut session = session(app);
+    session.submit_local_input(LOCAL, press("jump")).unwrap();
+    session.advance().unwrap();
+    assert_eq!(buffered(&session), ["jump"]);
+    session
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_paused(true);
+    assert_eq!(
+        session
+            .app_mut()
+            .update_with_delta(STEP * 2)
+            .unwrap()
+            .status
+            .fixed_steps,
+        0
+    );
+    assert_eq!(buffered(&session), ["jump"]);
+    session
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_paused(false);
+    let (tick, captured) = session.capture_local_inputs(&[LOCAL]).unwrap();
+    assert_eq!(tick, NetTick(2));
+    assert_eq!(captured[&LOCAL].buffer_discards(), [LOCAL]);
+    let bytes = postcard::to_stdvec(&captured[&LOCAL]).unwrap();
+    assert_eq!(
+        postcard::from_bytes::<RecordedActions>(&bytes).unwrap(),
+        captured[&LOCAL]
+    );
+    assert!(
+        predict_next_tick_input(&captured[&LOCAL])
+            .buffer_discards()
+            .is_empty()
+    );
+    session.advance().unwrap();
+    assert!(buffered(&session).is_empty());
+    assert_eq!(
+        session
+            .submit_input(REMOTE, NetTick(1), held(REMOTE, "corrected"))
+            .unwrap(),
+        Some(NetTick(1))
+    );
+    assert!(buffered(&session).is_empty());
+}
+
+#[test]
+fn speculative_exits_are_hidden_and_replayed_confirmed_exits_are_delivered_once() {
+    for exits_when_pressed in [false, true] {
+        let mut app = app_with_input();
+        app.add_systems(
+            CoreStage::FixedUpdate,
+            move |time: Res<FixedTime>,
+                  input: Res<FixedActionState>,
+                  mut exits: ResMut<AppExitRequests>| {
+                if time.tick() == 1
+                    && input.for_seat(REMOTE).pressed("exit-control") == exits_when_pressed
+                {
+                    exits.request_exit();
+                }
+            },
+        )
+        .unwrap();
+        let mut session = session(app);
+        for tick in 1..=2 {
+            submit_neutral(&mut session, tick);
+            assert_eq!(session.advance().unwrap().exit, None);
+        }
+        assert!(session.take_confirmed_exit().is_none());
+        assert_eq!(
+            session
+                .submit_input(REMOTE, NetTick(1), held(REMOTE, "exit-control"))
+                .unwrap(),
+            Some(NetTick(1))
+        );
+        if exits_when_pressed {
+            let (tick, outcome) = session.take_confirmed_exit().unwrap();
+            assert_eq!(tick, NetTick(1));
+            assert_eq!(outcome.exit, Some(AppExit::Requested));
+            assert_eq!(outcome.status.fixed_steps, 1);
+        }
+        assert!(session.take_confirmed_exit().is_none());
+        assert_eq!(session.advance().unwrap().exit, None);
+    }
+}
+
+#[test]
+fn replay_stop_clears_playback_presses_before_override_and_is_replayed_once() {
+    let observe: SimulationObserver = |_| Ok(ReplayObservation::digest_only([0; 32]));
+    let mut log = ReplayLog::default();
+    log.push_tick(
+        1,
+        STEP,
+        press("jump"),
+        ReplayObservation::digest_only([0; 32]),
+    )
+    .unwrap();
+    let mut app = app_with_input();
+    app.add_plugins(FixedInputReplayPlugin).unwrap();
+    app.insert_resource(
+        ActionBuffer::default()
+            .with_window("jump", STEP * 8)
+            .with_window("dash", STEP * 8),
+    )
+    .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<FixedInputReplay>()
+        .start_playback(log, observe)
+        .unwrap();
+    app.step_fixed_simulation(STEP).unwrap();
+    let mut session = session(app);
+    assert_eq!(buffered(&session), ["jump"]);
+    session.advance().unwrap();
+    assert_eq!(session.current_tick(), NetTick(2));
+    session.app_mut().world_mut().unwrap().resource_scope(
+        |world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
+            replay.stop(&mut world.resource_mut::<FixedActionState>());
+        },
+    );
+    session.submit_local_input(LOCAL, press("dash")).unwrap();
+    session.advance().unwrap();
+    assert_eq!(buffered(&session), ["dash"]);
+    assert_eq!(
+        session
+            .submit_input(REMOTE, NetTick(2), held(REMOTE, "corrected"))
+            .unwrap(),
+        Some(NetTick(2))
+    );
+    assert_eq!(buffered(&session), ["dash"]);
+    session.app_mut().step_fixed_simulation(STEP).unwrap();
+    assert_eq!(buffered(&session), ["dash"]);
+}
+
+#[test]
+fn equal_fixed_timelines_have_equal_digests_despite_display_debt_and_rounding() {
+    let mut displayed = app_with_input();
+    displayed
+        .insert_resource(
+            FixedTime::new(STEP)
+                .unwrap()
+                .with_max_steps_per_frame(1)
+                .unwrap()
+                .with_catch_up_policy(FixedCatchUpPolicy::PreserveDebt),
+        )
+        .unwrap();
+    displayed
+        .insert_resource(RuntimeTimeSettings::default().with_time_scale(0.5).unwrap())
+        .unwrap();
+    let mut exact = app_with_input();
+    exact
+        .insert_resource(FixedTime::new(STEP).unwrap())
+        .unwrap();
+    exact.step_fixed_simulation(STEP).unwrap();
+    displayed
+        .update_with_delta(STEP * 4 + Duration::from_nanos(3))
+        .unwrap();
+    let time = displayed.world().resource::<FixedTime>();
+    assert_eq!(time.tick(), 1);
+    assert!(!time.remainder().is_zero() && !time.debt().is_zero());
+    assert_ne!(
+        time.scaled_remainder(),
+        exact.world().resource::<FixedTime>().scaled_remainder()
+    );
+    let exact = RollbackWorldRunner::new(exact).unwrap();
+    let displayed = RollbackWorldRunner::new(displayed).unwrap();
+    assert_eq!(
+        exact.canonical_digest().unwrap(),
+        displayed.canonical_digest().unwrap()
+    );
+}
+
+#[derive(Resource)]
+#[require(FixedCheckpointRequirement("unhandled test solver"))]
+struct UnhandledSolver;
+
+#[test]
+fn runner_refuses_an_installed_solver_without_a_checkpoint_hook() {
+    let mut app = app_with_input();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(UnhandledSolver);
+    assert!(matches!(
+        RollbackWorldRunner::new(app),
+        Err(NetError::UnsupportedRollbackResource(
+            "unhandled test solver"
+        ))
+    ));
+
+    let mut app = app_with_input();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(UnhandledSolver);
+    world.remove_resource::<UnhandledSolver>();
+    let mut runner = RollbackWorldRunner::new(app).unwrap();
+    runner
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .insert_resource(UnhandledSolver);
+    assert!(matches!(
+        runner.capture_checkpoint(),
+        Err(NetError::UnsupportedRollbackResource(
+            "unhandled test solver"
+        ))
+    ));
+}

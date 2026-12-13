@@ -1,10 +1,92 @@
-use std::time::Duration;
+use std::{any::type_name, time::Duration};
 
 use nara_app::{
-    App, CoreStage, FixedTime, RuntimeControl, RuntimeControlRequestResult, RuntimeControlStatus,
-    RuntimeInstance, RuntimeState, RuntimeTimeSettings, StartupStage,
+    App, AppRunError, CoreStage, FixedCheckpointError, FixedTime, FixedTimeError, RuntimeControl,
+    RuntimeControlRequestResult, RuntimeControlStatus, RuntimeFaultReporter, RuntimeInstance,
+    RuntimeState, RuntimeTimeSettings, StartupStage, TimeFrameError,
 };
-use nara_ecs::{ResMut, Resource};
+use nara_ecs::{
+    ResMut, Resource,
+    bevy_ecs::message::{Message, Messages},
+};
+
+#[test]
+fn missing_rollback_message_buffer_rejects_the_checkpoint_without_mutating_the_timeline() {
+    #[derive(Clone, Message)]
+    struct RollbackMessage;
+
+    #[derive(Message)]
+    struct OtherMessage;
+
+    let mut app = App::new();
+    app.add_rollback_message::<RollbackMessage>()
+        .unwrap()
+        .add_fixed_message::<OtherMessage>()
+        .unwrap();
+    let original = app
+        .world_mut()
+        .unwrap()
+        .write_message(RollbackMessage)
+        .unwrap();
+    let checkpoint = app.capture_fixed_timeline().unwrap();
+    app.step_fixed_simulation(FixedTime::DEFAULT_TIMESTEP)
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    world.write_message(OtherMessage).unwrap();
+    let removed = world
+        .remove_resource::<Messages<RollbackMessage>>()
+        .unwrap();
+    let mut cursor = removed.get_cursor_current();
+
+    let expected = FixedCheckpointError::MissingMessageBuffer {
+        message: type_name::<RollbackMessage>(),
+    };
+    assert_eq!(app.capture_fixed_timeline().err(), Some(expected));
+    assert_eq!(app.restore_fixed_timeline(&checkpoint), Err(expected));
+    assert_eq!(app.world().resource::<FixedTime>().tick(), 1);
+    assert_eq!(app.world().resource::<Messages<OtherMessage>>().len(), 1);
+
+    app.world_mut().unwrap().insert_resource(removed);
+    app.restore_fixed_timeline(&checkpoint).unwrap();
+    assert_eq!(app.world().resource::<FixedTime>().tick(), 0);
+    let messages = app.world().resource::<Messages<RollbackMessage>>();
+    let mut replayed = cursor.read_with_id(messages);
+    assert!(replayed.next().unwrap().1.id > original.id);
+    assert!(replayed.next().is_none());
+}
+
+#[test]
+fn zero_fixed_simulation_step_does_not_start_or_poison_the_app() {
+    #[derive(Default, Resource)]
+    struct Starts(u32);
+
+    let mut app = App::new();
+    app.init_resource::<Starts>()
+        .unwrap()
+        .add_systems(StartupStage::Core, |mut starts: ResMut<Starts>| {
+            starts.0 += 1
+        })
+        .unwrap();
+    assert_eq!(
+        app.step_fixed_simulation(Duration::ZERO).unwrap_err(),
+        AppRunError::Time {
+            error: TimeFrameError::Fixed(FixedTimeError::ZeroStep),
+        }
+    );
+    assert_eq!(app.world().resource::<Starts>().0, 0);
+    assert!(
+        app.world()
+            .resource::<RuntimeFaultReporter>()
+            .fault()
+            .is_none()
+    );
+
+    let outcome = app
+        .step_fixed_simulation(FixedTime::DEFAULT_TIMESTEP)
+        .unwrap();
+    assert_eq!(outcome.status.fixed_tick, 1);
+    assert_eq!(app.world().resource::<Starts>().0, 1);
+}
 
 fn startup_pause_fixture(configured: bool, startup: Option<bool>) -> RuntimeInstance {
     let mut app = App::new();
