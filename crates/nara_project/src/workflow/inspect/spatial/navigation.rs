@@ -286,10 +286,10 @@ mod available {
         }
     }
 
-    fn associated_assets(
-        scene: &SpatialScene,
+    fn associated_assets<'a>(
+        scene: &SpatialScene<'a>,
         include_delivery_with_scene_hints: bool,
-    ) -> Vec<IndexedAsset<'_>> {
+    ) -> Vec<IndexedAsset<'a>> {
         let nav_at = |id| {
             scene
                 .index
@@ -333,7 +333,7 @@ mod available {
                 );
             }
         }
-        if assets.is_empty() && unique_scene(&scene.index) == Some(scene.asset_id) {
+        if assets.is_empty() && unique_scene(scene.index) == Some(scene.asset_id) {
             assets.extend(
                 scene
                     .index

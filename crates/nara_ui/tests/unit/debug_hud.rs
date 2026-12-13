@@ -14,18 +14,8 @@ fn shortcuts_toggle_separate_overlays_and_inspect_presented_game_geometry() {
     app.add_plugins((AssetPlugin, InputPlugin, UiPlugin, UiDebugHudPlugin))
         .unwrap();
     let world = app.world_mut().unwrap();
-    let mut game = UiDocument::new(
-        parse_blueprint(
-            r#"@fret(1)
-
-export component Game() {
-    frame(key: "marker", w: 100px, h: 60px, hit: .none)
-}"#,
-        )
-        .unwrap(),
-        "Game",
-    )
-    .unwrap();
+    let mut game =
+        UiDocument::from_fretb(include_bytes!("../fixtures/simple.fretb"), "Marker").unwrap();
     game.prepare(ViewportMetrics::new([640.0, 400.0]), 1.0, 0.0)
         .unwrap();
     let node = game.tree().children(game.root())[0];

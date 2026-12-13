@@ -7,9 +7,12 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use fret_compiler::{CompileOptions, PackageFs, Severity, compile_package_with_contracts};
+use fret_compiler::{
+    CompileOptions, CompileOutput, PackageFs, Severity, compile_package_with_contracts,
+};
 use fret_data::asset::AssetUri;
 use fret_data::atlas::ResourceMap;
+use fret_data::{UiBlueprint, runtime::FretBundle};
 use fret_render::Rect;
 use fret_syntax::{
     BuiltinDirective,
@@ -23,12 +26,26 @@ use nara_asset::{
     classify_authoring_suffix,
     fret::{
         FretAssetLink, FretAtlasAsset, FretAtlasPage, FretAtlasSprite, FretDocumentAsset,
-        MAX_FRET_DOCUMENT_BYTES, MAX_FRET_DOCUMENT_FILES, MAX_FRET_PRODUCT_BYTES,
+        FretHostBindings, MAX_FRET_DOCUMENT_BYTES, MAX_FRET_DOCUMENT_FILES, MAX_FRET_PRODUCT_BYTES,
     },
     image::ImageExtent,
 };
 
-use crate::bundle::{MANIFEST_PATH, PROJECT_ROOT, is_document, project_manifest};
+const PROJECT_ROOT: &str = "project";
+const MANIFEST_PATH: &str = "project/fret.toml";
+
+fn is_document(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("fret"))
+}
+
+fn project_manifest(entry: &str) -> String {
+    let entry = format!("src/{entry}");
+    format!(
+        "[package]\nname = 'nara_ui'\nversion = '1.0.0'\nrole = 'app'\nentry = {entry:?}\n\
+         [dependencies]\n\"@fret_ui/app\" = {{ path = '../@fret_ui/app' }}\n\"@fret_ui/icons\" = {{ path = '../@fret_ui/icons' }}\n"
+    )
+}
 
 mod shader;
 pub use shader::validate_fret_shader;
@@ -52,7 +69,7 @@ impl AssetImporter for DocumentImporter {
 
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> =
-            LazyLock::new(|| format!("nara.fret.v1.364cc9d56b.{}", crate::kit::fingerprint()));
+            LazyLock::new(|| format!("nara.fret.v1.c97e9fdea8.{}", crate::kit::fingerprint()));
         VERSION.as_str()
     }
 
@@ -80,7 +97,7 @@ impl AssetImporter for DocumentImporter {
         }
         let package = ProjectPackage {
             source: &source,
-            manifest: project_manifest(entry.as_str(), true),
+            manifest: project_manifest(entry.as_str()),
             files: RefCell::new(BTreeMap::from([(entry.clone(), Arc::from(bytes))])),
             read_error: RefCell::new(None),
         };
@@ -101,7 +118,24 @@ impl AssetImporter for DocumentImporter {
                 None => ImportError::adapter(diagnostic),
             });
         }
+        let fretb = compiled
+            .fretb
+            .as_deref()
+            .ok_or_else(|| ImportError::adapter("missing compiled Fret App image"))?;
+        let bindings = host_bindings(&package, entry.as_str(), &compiled, fretb)?;
         let files = package.files.into_inner();
+        let mut embedded = BTreeMap::new();
+        for (root, paths) in &compiled.asset_paths {
+            if root.starts_with("@fret_ui/") {
+                for path in paths {
+                    let path = AssetSourcePath::new(format!("{root}/{path}"))
+                        .map_err(ImportError::adapter)?;
+                    if let Some(bytes) = files.get(&path) {
+                        embedded.insert(path, Arc::clone(bytes));
+                    }
+                }
+            }
+        }
         let mut resources = BTreeMap::new();
         let project_assets = compiled.asset_paths.get(PROJECT_ROOT).into_iter().flatten();
         for path in project_assets.map(String::as_str) {
@@ -111,6 +145,7 @@ impl AssetImporter for DocumentImporter {
                 atlas_uri(path).map_or(path, |(atlas, _)| atlas),
             )?;
         }
+        // Fret v1 reflects @material bindings in its host bus, outside asset_paths.
         for (path, bytes) in &files {
             if path.as_str().starts_with("@fret_ui/") || !is_document(path.as_str()) {
                 continue;
@@ -119,8 +154,8 @@ impl AssetImporter for DocumentImporter {
                 insert_resource(&source, &mut resources, &material)?;
             }
         }
-        let asset =
-            FretDocumentAsset::new(entry, files, resources).map_err(ImportError::adapter)?;
+        let asset = FretDocumentAsset::new(Arc::from(fretb), bindings, embedded, resources)
+            .map_err(ImportError::adapter)?;
         let bytes = asset.encode_cooked().map_err(ImportError::adapter)?;
         Ok(ImportedBundle::primary_only(
             context.source_id(),
@@ -129,6 +164,55 @@ impl AssetImporter for DocumentImporter {
             asset.dependencies().map(|(id, _)| id).collect(),
         ))
     }
+}
+
+fn host_bindings(
+    package: &ProjectPackage<'_>,
+    entry: &str,
+    compiled: &CompileOutput,
+    fretb: &[u8],
+) -> Result<FretHostBindings, ImportError> {
+    let bundle =
+        FretBundle::from_fretb(fretb, &Default::default()).map_err(ImportError::adapter)?;
+    let files = compiled
+        .source_links
+        .keys()
+        .filter_map(|path| package.read_bytes(path).map(|bytes| (path.clone(), bytes)));
+    let blueprint = UiBlueprint::from_package_compilation(
+        files,
+        [format!("{PROJECT_ROOT}/src/{entry}").as_str()],
+        &bundle,
+        compiled,
+    )
+    .map_err(ImportError::adapter)?;
+    let module = blueprint
+        .compile(fret_base::CONTROL_TAGS)
+        .map_err(ImportError::adapter)?;
+    let manifest = module.manifest_all().map_err(ImportError::adapter)?;
+    let names = |entries: Vec<fret_data::blueprint::ManifestEntry>| {
+        let mut names = entries
+            .into_iter()
+            .map(|entry| entry.name.to_string())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names.dedup();
+        names
+    };
+    let record_fields = compiled
+        .host_types
+        .nominal
+        .keys()
+        .filter_map(|&id| {
+            let view = module.bundle_host_type(id)?;
+            let (fields, _) = view.fields()?;
+            Some((id, fields.iter().map(|(name, _)| name.clone()).collect()))
+        })
+        .collect();
+    Ok(FretHostBindings {
+        externs: names(manifest.read_paths),
+        actions: names(manifest.actions),
+        record_fields,
+    })
 }
 
 struct ProjectPackage<'a> {
@@ -197,11 +281,10 @@ impl PackageFs for ProjectPackage<'_> {
         files.insert(key, Arc::from(bytes.as_slice()));
         Some(bytes)
     }
-}
 
-impl ProjectPackage<'_> {
-    fn read_project(&self, path: &str) -> io::Result<Vec<u8>> {
-        if let Some((atlas, name)) = atlas_uri(path) {
+    fn asset_image_extent(&self, path: &str) -> Option<(u32, u32)> {
+        let (atlas, name) = atlas_uri(path.strip_prefix("project/")?)?;
+        let result = (|| {
             let json = self.source.read_path(atlas, MAX_FRET_DOCUMENT_BYTES)?;
             let invalid = |error: &dyn std::fmt::Display| {
                 io::Error::new(io::ErrorKind::InvalidData, error.to_string())
@@ -209,24 +292,31 @@ impl ProjectPackage<'_> {
             let uri = AssetUri::new(atlas).map_err(|error| invalid(&error))?;
             let atlas =
                 ResourceMap::from_tex_packer(&uri, &json).map_err(|error| invalid(&error))?;
-            let [width, height] = atlas
+            atlas
                 .sprite(name)
+                .map(|sprite| {
+                    let [width, height] = sprite.source_size;
+                    (width, height)
+                })
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::NotFound,
                         format!("missing atlas sprite '{path}'"),
                     )
-                })?
-                .source_size;
-            // Fret verifies dimensions and identity at link time. The runtime samples the
-            // cooked atlas page and region directly, so the compiler needs only a PNG header.
-            let mut descriptor = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-            descriptor.extend_from_slice(&width.to_be_bytes());
-            descriptor.extend_from_slice(&height.to_be_bytes());
-            descriptor.extend_from_slice(blake3::hash(&json).as_bytes());
-            descriptor.extend_from_slice(path.as_bytes());
-            return Ok(descriptor);
+                })
+        })();
+        match result {
+            Ok(extent) => Some(extent),
+            Err(error) => {
+                self.read_error.borrow_mut().replace(error);
+                None
+            }
         }
+    }
+}
+
+impl ProjectPackage<'_> {
+    fn read_project(&self, path: &str) -> io::Result<Vec<u8>> {
         let limit = if is_document(path) {
             MAX_FRET_DOCUMENT_BYTES
         } else {

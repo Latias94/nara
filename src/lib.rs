@@ -298,12 +298,13 @@ pub mod prelude {
     };
     #[cfg(feature = "debug-hud")]
     pub use nara_ui::UiDebugHudPlugin;
+    #[cfg(feature = "ui-source")]
+    pub use nara_ui::parse_blueprint;
     #[cfg(feature = "runtime-ui")]
     pub use nara_ui::{
         FontFace, Ui, UiActionEvent, UiDocument, UiId, UiOverlay, UiSafeAreaMode, UiSurfaceMode,
         UiValue, WorldUi3d, WorldUiBillboard, WorldUiMount, WorldUiResolution, WorldUiSource,
         binding::{UiBindable, UiBindingAppExt},
-        parse_blueprint,
     };
     #[cfg(feature = "presentation-ui")]
     pub use nara_ui::{
@@ -319,4 +320,18 @@ pub mod prelude {
     };
     #[cfg(feature = "world-3d-sim")]
     pub use nara_world_3d::{Heightfield3dLoader, prelude::*};
+}
+
+#[cfg(all(test, feature = "ui-source"))]
+#[test]
+fn first_game_bundle_matches_its_source() {
+    let source = include_str!("../examples/first_game.fret").replace("\r\n", "\n");
+    let module = nara_ui::parse_blueprint(&source)
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+    assert_eq!(
+        module.fretb_bytes(),
+        Some(include_bytes!("../examples/first_game.fretb").as_slice()),
+    );
 }

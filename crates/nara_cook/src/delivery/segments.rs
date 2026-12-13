@@ -1,27 +1,33 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    fs::File,
     io::{self, Read, Seek, Write},
     path::Path,
 };
 
+#[cfg(feature = "web-export")]
+use super::check_export_stop;
+#[cfg(feature = "web-export")]
+use nara_asset::cooked::SegmentBudgetConfig;
 use nara_asset::{
     AssetProductRef,
     cooked::{
         ASSET_BUILD_MANIFEST, AssetBuildManifest, AssetSegmentDescriptor, AssetSegmentProduct,
-        NpakInput, SegmentBudgetConfig, SegmentId, write_npak_with_paths,
+        NpakInput, SegmentId, write_npak_with_paths,
     },
     source::{SourceDirectory, StagedSourceFile},
 };
 use nara_core::AssetId;
 use nara_scene::cooked::boot::{BOOT_INDEX_PRODUCT, boot_index_entry, encode_boot_index};
+#[cfg(feature = "web-export")]
+use std::fs;
 
 use crate::process::wait_for_lock;
 
 use super::{
     DeliveryError, GAME_ARCHIVE, PSO_MANIFEST, PSO_MANIFEST_COOKED, SegmentedDeliveryReport,
     assets::Pack,
-    check_export_stop, check_stop,
+    check_stop,
     freshness::{ARCHIVE_RECEIPT, CookReceipt},
     write_archive,
 };
@@ -148,6 +154,7 @@ fn stage_pso<'a>(
     ])
 }
 
+#[cfg(feature = "web-export")]
 pub(super) fn export_web(
     pack: &Pack,
     scenes: &[AssetId],
@@ -177,6 +184,7 @@ pub(super) fn export_web(
     Ok(packs)
 }
 
+#[cfg(feature = "web-export")]
 fn validate_web_boot(
     grouping: &Grouping<'_>,
     budget: SegmentBudgetConfig,
@@ -240,7 +248,7 @@ pub(super) fn cook(
     }
     check_stop(stop)?;
     recover(&state)?;
-    let directory = state.ensure_dir("packs")?;
+    let mut directory = state.ensure_dir("packs")?;
     let mut archive = state.stage_file(false)?;
     let bytes = write_archive(
         pack,
@@ -275,7 +283,32 @@ pub(super) fn cook(
         ],
         archive_hash,
     )?;
+    // Publication is complete. Keep the Cook lock through collection so another writer
+    // cannot publish packs between the manifest comparison and removal.
+    prune_packs(&mut directory, &packs.manifest);
     Ok((packs, bytes))
+}
+
+fn prune_packs(directory: &mut SourceDirectory, manifest: &AssetBuildManifest) {
+    let active = std::iter::once(manifest.boot())
+        .chain(manifest.segments())
+        .map(|segment| format!("{}.npak", segment.digest.to_hex()))
+        .collect::<BTreeSet<_>>();
+    let Ok(entries) = directory.read_dir() else {
+        return;
+    };
+    for entry in entries.into_iter().filter(|entry| !entry.is_dir) {
+        let Some(name) = entry.name.to_str() else {
+            continue;
+        };
+        let normalized = name.to_ascii_lowercase();
+        if normalized.ends_with(".npak") && !active.contains(&normalized) {
+            // Readers can still hold a file from an older generation. Retry any
+            // file the platform is unable to unlink on the next successful Cook.
+            let _ = remove_if_present(directory, name);
+        }
+    }
+    let _ = directory.sync_entries();
 }
 
 const COOK_LOCK: &str = "cook.lock";
@@ -293,7 +326,7 @@ const ROLLBACK_FILES: [(&str, &str); 5] = [
 const JOURNAL_BYTES: u64 = 4 + ROLLBACK_FILES.len() as u64 * (32 + 33);
 
 /// Opens one coherent Cook generation under a shared reader lock. Open every required
-/// file inside `read`; archive handles and immutable packs can outlive the lock.
+/// file inside `read`. Open file handles can outlive the lock.
 /// An interrupted publication requires Cook recovery before readers can use the files.
 pub fn with_cook_snapshot<T>(
     project: &Path,

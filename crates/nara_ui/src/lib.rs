@@ -33,9 +33,17 @@ mod ui_overlay;
 #[cfg(feature = "runtime")]
 mod world_ui;
 
-#[cfg(all(test, feature = "runtime"))]
+#[cfg(all(test, feature = "fret-source"))]
 #[path = "../tests/support/document.rs"]
 pub(crate) mod test_support;
+
+#[cfg(all(test, feature = "wgpu", not(target_family = "wasm")))]
+fn test_bundle(bytes: &[u8]) -> document::BundleProgram {
+    document::BundleProgram {
+        image: fret_data::runtime::FretBundle::from_fretb(bytes, &Default::default()).unwrap(),
+        bindings: Default::default(),
+    }
+}
 
 #[cfg(feature = "runtime")]
 extern crate self as nara_ui;
@@ -48,6 +56,8 @@ pub use font::{FontFace, FontFaceError, FontFaceId, MAX_FONT_CONTAINER_BYTES};
 pub use fret_a11y as a11y;
 #[cfg(any(feature = "runtime", feature = "fret-authoring"))]
 pub use fret_base as base;
+#[cfg(feature = "fret-source")]
+pub use fret_data::parse_blueprint;
 #[cfg(feature = "debug-hud")]
 pub use fret_devtools as devtools;
 #[cfg(feature = "runtime")]
@@ -69,8 +79,9 @@ pub use {
 };
 #[cfg(feature = "fret-assets")]
 pub use {
-    bundle::load_fret_blueprint,
-    fret_data::{self as data, UiValue, parse_blueprint},
+    bundle::load_fret_bundle,
+    fret_data::{self as data, UiValue},
+    nara_asset::fret::FretHostBindings,
 };
 #[cfg(feature = "wgpu")]
 pub use {

@@ -1,20 +1,30 @@
 use std::{
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use fret_core::{
-    ActionId, ChangeReason, ChangeSource, InputEvent, KeyCode, KeyStroke, PointerButton, PointerId,
-    UiTree, layout::ViewportMetrics,
+    ActionId, ChangeReason, ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke,
+    PathId, PointerButton, PointerId, SeatId, SurfaceOrigin, UiAction, UiTree,
+    layout::{Length, ViewportMetrics},
+    value::VectorChannel,
 };
-use fret_data::{PathOrigin, UiValueCodec, parse_blueprint};
-use nara_ecs::bevy_ecs::message::MessageReader;
-use nara_input::InputPlugin;
+use fret_data::{DataStore, PathOrigin, UiValueCodec, ValueKey, parse_blueprint};
+use nara_app::{App, CoreStage, FrameIntent, FrameIntentSet};
+use nara_ecs::{
+    Component, IntoScheduleConfigs, Res, ResMut, Resource, World,
+    bevy_ecs::message::{MessageCursor, MessageReader, Messages},
+};
+use nara_input::{InputPlugin, InputSet};
 use nara_render_core::RenderTarget;
 
-use crate::{UiDocument, UiSurfaceMode};
+use crate::{Ui, UiActionEvent, UiDocument, UiId, UiSurfaceMode};
 
 use super::*;
+use super::{dispatch::apply, ecs::Bindings};
 
 #[test]
 fn derived_bindings_flatten_nested_generic_fields_and_validate_edits() {
@@ -1660,11 +1670,7 @@ export component Hud() {
     let mut host = app.world_mut().unwrap().non_send_mut::<Ui>();
     let mut document = host.document_mut(ui).unwrap();
     document
-        .prepare(
-            fret_core::layout::ViewportMetrics::new([400.0, 200.0]),
-            1.0,
-            0.0,
-        )
+        .prepare(ViewportMetrics::new([400.0, 200.0]), 1.0, 0.0)
         .unwrap();
     let box_node = document.tree().children(document.root())[0];
     let texts: Vec<_> = document

@@ -67,6 +67,7 @@ def generate_project(project: Path, scenario: str):
         source = project / "src"
         shutil.copy2(REPO / "examples/first_game.rs", source)
         shutil.copy2(REPO / "examples/first_game.fret", source)
+        shutil.copy2(REPO / "examples/first_game.fretb", source)
         (source / "assets").mkdir()
         shutil.copy2(REPO / "examples/assets/pickup.wav", source / "assets")
 

@@ -9,12 +9,11 @@ use nara_scene::authoring::{
 };
 use serde::Serialize;
 
-pub(super) use nara_cook::source::{
-    inspection_catalog, load_prefab, read_scene_document, schema_expansion_error,
-};
+pub(super) use nara_cook::source::{load_prefab, read_scene_document, schema_expansion_error};
 
 use super::{
-    Diagnostic, INSPECT_SCHEMA_VERSION, IndexedAsset, InspectError, Inspection, diagnostics_ok,
+    Diagnostic, INSPECT_SCHEMA_VERSION, IndexedAsset, InspectError, Inspection, InspectionContext,
+    diagnostics_ok,
 };
 
 #[derive(Debug, Serialize)]
@@ -63,7 +62,14 @@ pub struct PrefabExpansion {
 
 /// Inspects the authored entity table and expands its prefab hierarchy in memory.
 pub fn inspect_scene(project_dir: &Path, target: &str) -> Result<SceneInspection, InspectError> {
-    let index = Inspection::open(project_dir)?;
+    inspect_scene_with_context(&InspectionContext::open(project_dir)?, target)
+}
+
+pub(in crate::workflow) fn inspect_scene_with_context(
+    context: &InspectionContext,
+    target: &str,
+) -> Result<SceneInspection, InspectError> {
+    let index = &context.index;
     let asset = index.resolve(target)?;
     let asset = if asset.meta().importer() == nara_asset::BAKED_SCENE_IMPORTER {
         let selected = index.select_scene(asset)?;
@@ -72,19 +78,20 @@ pub fn inspect_scene(project_dir: &Path, target: &str) -> Result<SceneInspection
         asset
     };
     let mut diagnostics = index.diagnostics();
-    let catalog = match inspection_catalog(project_dir, &mut diagnostics) {
+    diagnostics.extend(context.schema_diagnostics.iter().cloned());
+    let catalog = match context.catalog.as_deref() {
         Ok(catalog) => catalog,
         Err(error) => {
-            return Err(error.at_asset(asset).with_context(diagnostics));
+            return Err(error.clone().at_asset(asset).with_context(diagnostics));
         }
     };
-    let mut document = match read_scene_document(&index, asset, &catalog) {
+    let mut document = match read_scene_document(index, asset, catalog) {
         Ok(document) => document,
         Err(error) => return Err(error.with_context(diagnostics)),
     };
     document.entities.sort_unstable_by_key(|entity| entity.id);
     let expanded_entity_count = if document.entities.iter().any(|row| row.prefab.is_some()) {
-        expand(&index, asset, &document, &catalog, &mut diagnostics)
+        expand(index, asset, &document, catalog, &mut diagnostics)
             .map(|expanded| expanded.document.entities.len())
     } else {
         Some(document.entities.len())

@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use fret_data::UiBlueprint;
+use fret_data::{patch::CompiledModule, runtime::BundleError};
 use nara_app::{App, CoreStage, PluginError};
 use nara_asset::{
     AssetError, AssetLoadContext, AssetLoadError, AssetLoader, AssetProductRef, AssetSlotRevision,
@@ -12,7 +12,10 @@ use nara_asset::{
 use nara_audio::{AudioClip, AudioClipError, AudioClipLoader};
 use nara_ecs::{IntoScheduleConfigs, NonSendMut, Res, World};
 
-use crate::{FontFace, FontFaceError, Ui, UiDocument, UiId, UiSurfaceMode, load_fret_blueprint};
+use crate::{
+    FontFace, FontFaceError, Ui, UiDocument, UiId, UiSurfaceMode, document::BundleProgram,
+    load_fret_bundle,
+};
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct UiResources {
@@ -22,6 +25,7 @@ pub(crate) struct UiResources {
     pub(crate) shaders: BTreeMap<String, FretShaderAsset>,
     pub(crate) sounds: BTreeMap<String, AudioClip>,
     pub(crate) fonts: BTreeMap<String, FontFace>,
+    pub(crate) icons: Vec<([u8; 16], fret_render::Icon)>,
 }
 
 #[cfg(feature = "wgpu")]
@@ -35,7 +39,7 @@ impl UiResources {
 /// [`nara_asset::load_asset_product_sync`] after installing [`crate::UiPlugin`].
 #[derive(Debug)]
 pub struct UiDocumentAsset {
-    document: FretDocumentAsset,
+    program: BundleProgram,
     resources: Arc<UiResources>,
 }
 
@@ -55,9 +59,12 @@ impl AssetLoader for BundleLoader {
         context: &mut AssetLoadContext<'_>,
     ) -> Result<Self::Asset, Self::Error> {
         let document = FretDocumentAsset::from_cooked(bytes)?;
-        load_fret_blueprint(&document)?;
+        let program = BundleProgram {
+            image: load_fret_bundle(&document)?,
+            bindings: Arc::new(document.bindings().clone()),
+        };
         let mut resources = UiResources::default();
-        for (path, bytes) in document.files() {
+        for (path, bytes) in document.embedded() {
             if let Some(name) = path.as_str().strip_prefix("@fret_ui/app/") {
                 if name.starts_with("fonts/") {
                     resources
@@ -69,6 +76,12 @@ impl AssetLoader for BundleLoader {
                         AudioClip::from_bytes(bytes.to_vec())?,
                     );
                 }
+            } else if path.as_str().starts_with("@fret_ui/icons/") {
+                let icon = fret_render::Icon::from_svg_bytes(bytes)
+                    .ok_or(FretAssetError::Invalid("invalid embedded Fret icon"))?;
+                let mut digest = [0; 16];
+                digest.copy_from_slice(&blake3::hash(bytes).as_bytes()[..16]);
+                resources.icons.push((digest, icon));
             }
         }
         for (path, link) in document.resources() {
@@ -123,7 +136,7 @@ impl AssetLoader for BundleLoader {
             }
         }
         Ok(UiDocumentAsset {
-            document,
+            program,
             resources: Arc::new(resources),
         })
     }
@@ -156,6 +169,8 @@ pub enum UiAssetError {
     #[error(transparent)]
     Blueprint(#[from] fret_data::BlueprintError),
     #[error(transparent)]
+    Bundle(#[from] BundleError),
+    #[error(transparent)]
     Font(#[from] FontFaceError),
     #[error(transparent)]
     Audio(#[from] AudioClipError),
@@ -184,19 +199,25 @@ pub(crate) fn instantiate(
     template: Option<&str>,
 ) -> Result<(UiDocument, MountedAsset), UiAssetError> {
     let bundle = assets.get(handle).ok_or(UiAssetError::MissingBundle)?;
-    let blueprint = load_fret_blueprint(&bundle.document)?;
-    let default_template;
+    let module;
     let template = if let Some(template) = template {
         template
     } else {
-        let manifest = blueprint.extract_manifest()?;
-        let [entry] = manifest.templates.as_slice() else {
+        module = CompiledModule::from_verified_bundle(
+            bundle.program.image.clone(),
+            fret_base::CONTROL_TAGS,
+        )?;
+        let entries = module.entry_template_names();
+        let [entry] = entries.as_slice() else {
             return Err(UiAssetError::TemplateRequired);
         };
-        default_template = entry.name.clone();
-        &default_template
+        *entry
     };
-    let document = UiDocument::with_resources(blueprint, template, Arc::clone(&bundle.resources))?;
+    let document = UiDocument::with_resources(
+        bundle.program.clone(),
+        template,
+        Arc::clone(&bundle.resources),
+    )?;
     let slot = MountedAsset {
         handle,
         observed: assets.slot_revision(handle),
@@ -225,22 +246,13 @@ pub(crate) struct MountedAsset {
 }
 
 pub(crate) struct UiBundlePatch {
-    pub(crate) blueprint: UiBlueprint,
+    pub(crate) program: BundleProgram,
     pub(crate) resources: Arc<UiResources>,
 }
 
 impl UiBundlePatch {
-    pub(crate) fn apply(self, document: &mut UiDocument) -> Result<(), fret_data::BlueprintError> {
-        #[cfg(feature = "wgpu")]
-        {
-            document.patch_bundle(self.blueprint, self.resources)
-        }
-        #[cfg(not(feature = "wgpu"))]
-        {
-            document.patch(self.blueprint)?;
-            document.replace_resources(self.resources);
-            Ok(())
-        }
+    pub(crate) fn apply(self, document: &mut UiDocument) -> Result<(), BundleError> {
+        document.patch_bundle(self.program, self.resources)
     }
 }
 
@@ -285,15 +297,8 @@ pub(crate) fn patch_bundles(
         let Some(bundle) = assets.get(asset.handle) else {
             continue;
         };
-        let blueprint = match load_fret_blueprint(&bundle.document) {
-            Ok(blueprint) => blueprint,
-            Err(error) => {
-                surface.reload_error = Some(error.to_string());
-                continue;
-            }
-        };
         let patch = UiBundlePatch {
-            blueprint,
+            program: bundle.program.clone(),
             resources: Arc::clone(&bundle.resources),
         };
         #[cfg(feature = "wgpu")]

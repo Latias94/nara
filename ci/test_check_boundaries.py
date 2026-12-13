@@ -8,7 +8,7 @@ from unittest.mock import patch
 from ci import check_boundaries
 
 
-PIN = "364cc9d56b99ee1f994ab8652cbf97d5542233e4"
+PIN = "c97e9fdea88aa21dc079809726994ac1c667b88f"
 GIT_SOURCE = "git+https://github.com/fret-ui/fret"
 PINNED_SOURCE = f"{GIT_SOURCE}?rev={PIN}#{PIN}"
 
@@ -419,7 +419,7 @@ class ShippingProfileSelectionTests(unittest.TestCase):
                     check_boundaries.check_shipping_profile_selection("full-2d", check_boundaries.SHIPPING_BANS)
 
     def test_rejects_leaks_even_if_both_selections_agree(self):
-        for package in ("nara_cli", "nara_project", "nara_editor_ipc", "image", "ron"):
+        for package in ("nara_cli", "nara_project", "nara_editor_ipc", "image", "ron", "fret-compiler", "fret-syntax"):
             with self.subTest(package=package), patch.object(
                 check_boundaries, "resolved_features", return_value=self.graph | {package: set()},
             ):
@@ -441,6 +441,29 @@ class ShippingProfileSelectionTests(unittest.TestCase):
             dependents.return_value.add("nara_asset")
             with self.assertRaisesRegex(SystemExit, "includes forbidden packages: png$"):
                 check_boundaries.check_shipping_profile_selection("full-2d", check_boundaries.SHIPPING_ASSET_BANS)
+
+
+class ShippingFretTests(unittest.TestCase):
+    packages = {f"fret-{name}" for name in ("base", "core", "data", "render", "wgpu")}
+
+    def test_reference_games_accept_a_compiler_free_ui(self):
+        for game in ("reference-game", "reference-game-3d"):
+            with self.subTest(game=game), patch.object(check_boundaries, "packages", return_value=self.packages):
+                check_boundaries.check_game_ui(
+                    f"nara-{game}", "--manifest-path", f"{game}/Cargo.toml", "--features", "desktop",
+                )
+
+    def test_reference_games_reject_source_packages_on_host_and_wasm(self):
+        for game in ("reference-game", "reference-game-3d"):
+            for target in ((), ("--target", "wasm32-unknown-unknown")):
+                for package in ("fret-compiler", "fret-syntax"):
+                    with self.subTest(game=game, target=target, package=package), patch.object(
+                        check_boundaries, "packages", return_value=self.packages | {package},
+                    ):
+                        with self.assertRaisesRegex(SystemExit, f"includes forbidden packages: {package}$"):
+                            check_boundaries.check_game_ui(
+                                f"nara-{game}", "--manifest-path", f"{game}/Cargo.toml", "--features", "desktop", *target,
+                            )
 
 
 class ToolTargetTests(unittest.TestCase):
@@ -529,7 +552,7 @@ class ProfileFeatureTests(unittest.TestCase):
                 self.assertTrue({"scene-cooked", "content"} <= set(features[dimension]))
                 self.assertIn(dimension, features[f"full-{dimension}"])
                 self.assertEqual(set(features[f"dev-{dimension}"]), {
-                    f"full-{dimension}", f"nav-bake-{dimension}", "asset-image-import", "shader-wesl", "debug-hud",
+                    f"full-{dimension}", f"nav-bake-{dimension}", "asset-image-import", "shader-wesl", "debug-hud", "ui-source",
                 })
         check_boundaries.check_shipping_profile_features(features)
 
@@ -649,7 +672,7 @@ class Dev2dGraphTests(unittest.TestCase):
         "nara_scene": "runtime",
         "nara_save": "",
         "nara_asset": "image-import",
-        "nara_ui": "debug-hud,wgpu",
+        "nara_ui": "debug-hud,fret-source,wgpu",
         "nara_render_core": "debug-draw,gpu-timestamps,wgpu",
         "nara_window": "winit",
         "wesl": "",
@@ -684,7 +707,7 @@ class Dev3dGraphTests(unittest.TestCase):
         "nara_scene": "runtime",
         "nara_save": "",
         "nara_asset": "image-import",
-        "nara_ui": "debug-hud,wgpu",
+        "nara_ui": "debug-hud,fret-source,wgpu",
         "nara_render_core": "debug-draw,gpu-timestamps,wgpu",
         "nara_window": "winit",
         "wesl": "",

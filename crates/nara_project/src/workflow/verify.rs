@@ -19,12 +19,12 @@ pub use perf::{PerfBudgets, PerfReport};
 use crate::play::{BuildEvent, OutputLine, ProjectTrust};
 
 use super::{
-    check_project,
     diagnostics::{
         DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, DiagnosticSeverity, FailureKind, diagnostics_ok,
     },
     inspect::{
-        ProjectInspection, StaticSpatialVerification, inspect_project, verify_static_spatial,
+        InspectionContext, ProjectInspection, StaticSpatialVerification,
+        verify_static_spatial_with_context,
     },
     replay::{ReplayOutcome, ReplayRunOptions, run_project},
 };
@@ -189,31 +189,38 @@ pub fn verify_project(
     }
     let gameplay_log = options.gameplay_log(project);
     let budget_inputs = budget::prepare_inputs(project, options, gameplay_log.as_deref());
-    if run_static {
-        match check_project(project) {
-            Ok(diagnostics) => report.diagnostics.extend(diagnostics),
-            Err(error) => report.diagnostics.push(Diagnostic::from(&error)),
-        }
-    }
-    if (run_static || run_perf) && report.failure_kind() != Some(FailureKind::Tool) {
-        match inspect_project(project) {
-            Ok(inventory) => {
-                let scenes = scene_selectors(&inventory, options.scene.as_deref());
-                report
-                    .diagnostics
-                    .extend(inventory.diagnostics.iter().cloned());
+    if run_static || run_perf {
+        let inspection = InspectionContext::open(project).and_then(|context| {
+            let inventory = context.inventory(project)?;
+            Ok((context, inventory))
+        });
+        match inspection {
+            Ok((context, inventory)) => {
                 if run_static {
-                    static_suite(project, &scenes, &mut report, &mut stop);
+                    match context.check(project) {
+                        Ok(diagnostics) => report.diagnostics.extend(diagnostics),
+                        Err(error) => report.diagnostics.push(Diagnostic::from(&error)),
+                    }
                 }
-                if run_perf && !stop() {
-                    perf::run(
-                        project,
-                        options,
-                        &inventory,
-                        &scenes,
-                        &mut report,
-                        (&mut stop, &mut build, &mut output),
-                    );
+                if report.failure_kind() != Some(FailureKind::Tool) {
+                    let scenes = scene_selectors(&inventory, options.scene.as_deref());
+                    report
+                        .diagnostics
+                        .extend(inventory.diagnostics.iter().cloned());
+                    if run_static {
+                        static_suite(&context, &scenes, &mut report, &mut stop);
+                    }
+                    if run_perf && !stop() {
+                        perf::run(
+                            project,
+                            options,
+                            &context,
+                            &inventory,
+                            &scenes,
+                            &mut report,
+                            (&mut stop, &mut build, &mut output),
+                        );
+                    }
                 }
             }
             Err(error) => {
@@ -279,7 +286,7 @@ fn scene_selectors(inventory: &ProjectInspection, scene: Option<&str>) -> Vec<St
 }
 
 fn static_suite(
-    project: &Path,
+    context: &InspectionContext,
     scenes: &[String],
     report: &mut VerifyReport,
     stop: &mut impl FnMut() -> bool,
@@ -289,7 +296,7 @@ fn static_suite(
         if stop() {
             return;
         }
-        match verify_static_spatial(project, Some(scene)) {
+        match verify_static_spatial_with_context(context, Some(scene)) {
             Ok(result) => {
                 report.diagnostics.extend_from_slice(&result.diagnostics);
                 results.push(result);

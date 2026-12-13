@@ -1,7 +1,7 @@
 use super::{
     Arc, AssetProductRef, AssetSourcePath, BTreeMap, FretAssetError, FretAssetLink,
-    FretDocumentAsset, MAX_FRET_DOCUMENT_FILES, MAX_FRET_LINKS, MAX_FRET_PATH_BYTES,
-    MAX_FRET_PRODUCT_BYTES, NpakEntryKind, check_limit,
+    FretDocumentAsset, FretHostBindings, MAX_FRET_DOCUMENT_FILES, MAX_FRET_LINKS,
+    MAX_FRET_PATH_BYTES, MAX_FRET_PRODUCT_BYTES, NpakEntryKind, check_limit,
 };
 
 const DOCUMENT_MAGIC: &[u8; 4] = b"NUID";
@@ -13,9 +13,19 @@ impl FretDocumentAsset {
     pub(super) fn encoded_len(&self) -> usize {
         HEADER_BYTES
             + 2 * size_of::<u16>()
-            + string_bytes(self.entry.as_str())
+            + size_of::<u32>()
+            + self.fretb.len()
+            + names_bytes(&self.bindings.externs)
+            + names_bytes(&self.bindings.actions)
+            + size_of::<u16>()
             + self
-                .files
+                .bindings
+                .record_fields
+                .values()
+                .map(|fields| size_of::<u16>() + names_bytes(fields))
+                .sum::<usize>()
+            + self
+                .embedded
                 .iter()
                 .map(|(path, data)| string_bytes(path.as_str()) + size_of::<u32>() + data.len())
                 .sum::<usize>()
@@ -29,10 +39,18 @@ impl FretDocumentAsset {
     /// Encodes a cooked UI document (`NUID`).
     pub fn encode_cooked(&self) -> Result<Vec<u8>, FretAssetError> {
         let mut bytes = output(DOCUMENT_MAGIC, self.encoded_len())?;
-        bytes.extend_from_slice(&(self.files.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&(self.embedded.len() as u16).to_le_bytes());
         bytes.extend_from_slice(&(self.resources.len() as u16).to_le_bytes());
-        put_string(&mut bytes, self.entry.as_str());
-        for (path, data) in &self.files {
+        bytes.extend_from_slice(&(self.fretb.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&self.fretb);
+        put_names(&mut bytes, &self.bindings.externs);
+        put_names(&mut bytes, &self.bindings.actions);
+        bytes.extend_from_slice(&(self.bindings.record_fields.len() as u16).to_le_bytes());
+        for (id, fields) in &self.bindings.record_fields {
+            bytes.extend_from_slice(&id.to_le_bytes());
+            put_names(&mut bytes, fields);
+        }
+        for (path, data) in &self.embedded {
             put_string(&mut bytes, path.as_str());
             bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
             bytes.extend_from_slice(data);
@@ -52,19 +70,32 @@ impl FretDocumentAsset {
         let mut reader = Reader::open(bytes, DOCUMENT_MAGIC)?;
         let file_count = reader.u16()? as usize;
         let resource_count = reader.u16()? as usize;
-        check_limit(
-            file_count,
-            MAX_FRET_DOCUMENT_FILES,
-            "Fret package file count",
-        )?;
+        check_limit(file_count, MAX_FRET_DOCUMENT_FILES, "embedded file count")?;
         check_limit(resource_count, MAX_FRET_LINKS, "resource count")?;
-        let entry = AssetSourcePath::new(reader.string()?)?;
-        let mut files = BTreeMap::new();
+        let size = reader.u32()? as usize;
+        let fretb = Arc::from(reader.take(size)?);
+        let externs = reader.names()?;
+        let actions = reader.names()?;
+        let count = reader.u16()? as usize;
+        check_limit(count, MAX_FRET_LINKS, "host record count")?;
+        let mut record_fields = BTreeMap::new();
+        for _ in 0..count {
+            let id = reader.u16()?;
+            if record_fields.insert(id, reader.names()?).is_some() {
+                return Err(FretAssetError::Invalid("duplicate host record ID"));
+            }
+        }
+        let bindings = FretHostBindings {
+            externs,
+            actions,
+            record_fields,
+        };
+        let mut embedded = BTreeMap::new();
         for _ in 0..file_count {
             let path = AssetSourcePath::new(reader.string()?)?;
             let size = reader.u32()? as usize;
             let data = Arc::from(reader.take(size)?);
-            if files.insert(path.clone(), data).is_some() {
+            if embedded.insert(path.clone(), data).is_some() {
                 return Err(FretAssetError::DuplicateUri(path));
             }
         }
@@ -82,7 +113,18 @@ impl FretDocumentAsset {
             }
         }
         reader.finish()?;
-        Self::new(entry, files, resources)
+        Self::new(fretb, bindings, embedded, resources)
+    }
+}
+
+fn names_bytes(names: &[String]) -> usize {
+    size_of::<u16>() + names.iter().map(|name| string_bytes(name)).sum::<usize>()
+}
+
+fn put_names(bytes: &mut Vec<u8>, names: &[String]) {
+    bytes.extend_from_slice(&(names.len() as u16).to_le_bytes());
+    for name in names {
+        put_string(bytes, name);
     }
 }
 
@@ -161,6 +203,14 @@ impl<'a> Reader<'a> {
         let length = self.u16()? as usize;
         check_limit(length, MAX_FRET_PATH_BYTES, "string bytes")?;
         Ok(std::str::from_utf8(self.take(length)?)?)
+    }
+
+    fn names(&mut self) -> Result<Vec<String>, FretAssetError> {
+        let count = self.u16()? as usize;
+        check_limit(count, MAX_FRET_LINKS, "host name count")?;
+        (0..count)
+            .map(|_| self.string().map(str::to_owned))
+            .collect()
     }
 
     pub(super) fn product(&mut self) -> Result<AssetProductRef, FretAssetError> {

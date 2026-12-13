@@ -4,8 +4,8 @@ use nara::{
     ecs::{World, bevy_ecs::error::Result as SystemResult},
     render_core::RenderTarget,
     ui::{
-        FretAction, Ui, UiDocument, UiId, UiSurfaceMode, UiValue, base::WriteOutcome,
-        data::DataStore, parse_blueprint,
+        FretAction, FretHostBindings, Ui, UiDocument, UiId, UiSurfaceMode, UiValue,
+        base::WriteOutcome, data::DataStore,
     },
 };
 
@@ -19,7 +19,7 @@ mod settings;
 #[cfg(test)]
 mod tests;
 
-const MENU: &str = include_str!("view/menu.fret");
+const MENU: &[u8] = include_bytes!("view/menu.fretb");
 pub(super) const SECTOR_PATH: &str = "menu.sector";
 const UNLOCKED_PATH: &str = "menu.unlocked";
 
@@ -79,7 +79,71 @@ impl View {
         selected: usize,
         note: &str,
     ) -> SystemResult<UiDocument> {
-        let mut document = UiDocument::new(parse_blueprint(MENU)?, page.template())?;
+        let mut document = UiDocument::from_fretb_with_bindings(
+            MENU,
+            page.template(),
+            FretHostBindings {
+                externs: [
+                    "menu.note",
+                    "menu.unlocked",
+                    "menu.sector",
+                    "menu.cleared",
+                    "settings.master",
+                    "settings.sfx",
+                    "settings.master_preview",
+                    "settings.sfx_preview",
+                    "settings.muted",
+                    "settings.window_mode",
+                    "settings.bloom",
+                    "settings.shake",
+                    "settings.rumble",
+                    "settings.callsign",
+                    "bindings.up_keyboard",
+                    "bindings.up_gamepad",
+                    "bindings.down_keyboard",
+                    "bindings.down_gamepad",
+                    "bindings.left_keyboard",
+                    "bindings.left_gamepad",
+                    "bindings.right_keyboard",
+                    "bindings.right_gamepad",
+                    "bindings.restart_keyboard",
+                    "bindings.restart_gamepad",
+                    "bindings.pause_keyboard",
+                    "bindings.pause_gamepad",
+                ]
+                .map(String::from)
+                .into(),
+                actions: [
+                    "back",
+                    "callsign-submit",
+                    "continue",
+                    "launch-sector",
+                    "menu-confirm",
+                    "new-run",
+                    "quit",
+                    "rebind-down-gamepad",
+                    "rebind-down-keyboard",
+                    "rebind-left-gamepad",
+                    "rebind-left-keyboard",
+                    "rebind-pause-gamepad",
+                    "rebind-pause-keyboard",
+                    "rebind-restart-gamepad",
+                    "rebind-restart-keyboard",
+                    "rebind-right-gamepad",
+                    "rebind-right-keyboard",
+                    "rebind-up-gamepad",
+                    "rebind-up-keyboard",
+                    "reset-defaults",
+                    "resume",
+                    "retry",
+                    "settings",
+                    "title",
+                ]
+                .map(String::from)
+                .into(),
+                ..Default::default()
+            },
+        )?;
         document.set_control_input_handler(input::dispatch);
         let data = document.data_mut();
         if page == Page::Settings {
@@ -215,4 +279,15 @@ fn set(data: &mut DataStore, name: &str, value: UiValue) {
 
 fn value<'a>(data: &'a DataStore, name: &str) -> Option<&'a UiValue> {
     data.find_path(name).and_then(|path| data.get(path))
+}
+
+#[cfg(all(test, feature = "hot-reload"))]
+#[test]
+fn menu_bundle_matches_its_source() {
+    let source = include_str!("view/menu.fret").replace("\r\n", "\n");
+    let module = nara::ui::parse_blueprint(&source)
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+    assert_eq!(module.fretb_bytes(), Some(MENU));
 }

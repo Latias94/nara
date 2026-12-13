@@ -140,7 +140,7 @@ fn relay_vault_mounts_cooked_ui_and_both_music_streams_from_boot() -> GameResult
         .read_resident(hud, Some(NpakEntryKind::FretBundle))?
         .bytes;
     assert!(bytes.starts_with(b"NUID"));
-    nara::ui::load_fret_blueprint(&FretDocumentAsset::from_cooked(&bytes)?)?;
+    nara::ui::load_fret_bundle(&FretDocumentAsset::from_cooked(&bytes)?)?;
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::headless())?
         .set_asset_source(source.clone())?;

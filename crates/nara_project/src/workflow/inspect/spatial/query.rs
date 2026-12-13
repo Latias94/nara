@@ -383,9 +383,10 @@ pub fn inspect_spatial_query(
     spec: &SpatialQuerySpec,
 ) -> Result<SpatialQueryInspection, InspectError> {
     spec.validate(None)?;
-    let mut scene = SpatialScene::required(project_dir, scene)?;
+    let context = super::InspectionContext::open(project_dir)?;
+    let mut scene = SpatialScene::required(&context, scene)?;
     let mut diagnostics = std::mem::take(&mut scene.diagnostics);
-    let mut meshes = collision::MeshSources::new(&scene.index);
+    let mut meshes = collision::MeshSources::new(scene.index);
     let mut external_asset_digests = BTreeMap::new();
     let result = match spec {
         SpatialQuerySpec::Raycast2d {

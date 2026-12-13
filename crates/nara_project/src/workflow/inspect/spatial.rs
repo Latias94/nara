@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use nara_asset::{AssetProductRef, SCENE_IMPORTER};
 use nara_core::{AssetId, EntityUuid};
 use nara_scene::authoring::{
@@ -8,8 +6,8 @@ use nara_scene::authoring::{
 };
 
 use super::{
-    Diagnostic, DiagnosticSeverity, InspectError, Inspection, entry_scene, read_manifest_config,
-    scene::{expand, inspection_catalog, read_scene_document},
+    Diagnostic, DiagnosticSeverity, InspectError, Inspection, InspectionContext, entry_scene,
+    scene::{expand, read_scene_document},
 };
 #[cfg(feature = "delivery")]
 use crate::ProjectManifest;
@@ -29,12 +27,14 @@ pub use query::{
     SpatialQuerySpec, SpatialRayHit, SpatialReachability, SpatialUnknownReason,
     inspect_spatial_query, load_spatial_query_spec,
 };
+#[cfg(feature = "replay")]
+pub(in crate::workflow) use verify::verify_static_spatial_with_context;
 pub use verify::{StaticSpatialVerification, verify_static_spatial};
 
-struct SpatialScene {
-    index: Inspection,
+struct SpatialScene<'a> {
+    index: &'a Inspection,
     #[cfg(feature = "delivery")]
-    manifest: ProjectManifest,
+    manifest: &'a ProjectManifest,
     asset_id: AssetId,
     path: String,
     source: SceneDocument,
@@ -43,18 +43,20 @@ struct SpatialScene {
     diagnostics: Vec<Diagnostic>,
 }
 
-impl SpatialScene {
-    fn open(project_dir: &Path, selector: Option<&str>) -> Result<Option<Self>, InspectError> {
-        let manifest =
-            read_manifest_config(project_dir).map_err(|error| Diagnostic::from(&error))?;
-        let index = Inspection::scan(project_dir, &manifest)?;
+impl<'a> SpatialScene<'a> {
+    fn open(
+        context: &'a InspectionContext,
+        selector: Option<&str>,
+    ) -> Result<Option<Self>, InspectError> {
+        let manifest = &context.manifest;
+        let index = &context.index;
         let entry;
         let selector = match selector {
             Some(selector) => selector,
             None => {
-                let Some(id) = entry_scene(&manifest)
+                let Some(id) = entry_scene(manifest)
                     .map(ToString::to_string)
-                    .or_else(|| unique_scene(&index).map(|id| id.to_string()))
+                    .or_else(|| unique_scene(index).map(|id| id.to_string()))
                 else {
                     return Ok(None);
                 };
@@ -65,32 +67,29 @@ impl SpatialScene {
         let selected = index.resolve_scene(selector)?;
         let asset = index.resolve_scoped(&selected.authored_asset.to_string())?;
         let mut diagnostics = index.path_diagnostics(asset.record().path());
-        let catalog = match inspection_catalog(project_dir, &mut diagnostics) {
-            Ok(catalog) => catalog,
-            Err(error) => {
-                return Err(error.at_asset(asset).with_context(diagnostics));
-            }
-        };
+        diagnostics.extend(context.schema_diagnostics.iter().cloned());
+        let catalog = context.catalog.as_deref().map_err(|error| {
+            error
+                .clone()
+                .at_asset(asset)
+                .with_context(diagnostics.clone())
+        })?;
         if let Err(error) = manifest.validate_bitmasks(catalog.components()) {
             diagnostics.push(
                 Diagnostic::error("nara.schema.bitmask_labels", "schema", error.to_string())
                     .at_path("nara.toml"),
             );
         }
-        let source = match read_scene_document(&index, asset, &catalog) {
+        let source = match read_scene_document(index, asset, catalog) {
             Ok(source) => source,
             Err(error) => return Err(error.with_context(diagnostics)),
         };
-        let expanded = expand(&index, asset, &source, &catalog, &mut diagnostics);
+        let expanded = expand(index, asset, &source, catalog, &mut diagnostics);
         let snapshot = expanded.as_ref().map_or_else(
-            || {
-                AuthoringSpatialSnapshot::from_document_without_prefabs(
-                    source.id, &source, &catalog,
-                )
-            },
+            || AuthoringSpatialSnapshot::from_document_without_prefabs(source.id, &source, catalog),
             |expanded| {
                 AuthoringSpatialSnapshot::from_expanded_with_source(
-                    source.id, expanded, &source, &catalog,
+                    source.id, expanded, &source, catalog,
                 )
             },
         );
@@ -111,8 +110,11 @@ impl SpatialScene {
         Ok(Some(scene))
     }
 
-    fn required(project_dir: &Path, selector: Option<&str>) -> Result<Self, InspectError> {
-        Self::open(project_dir, selector)?.ok_or_else(|| no_scene(DiagnosticSeverity::Error).into())
+    fn required(
+        context: &'a InspectionContext,
+        selector: Option<&str>,
+    ) -> Result<Self, InspectError> {
+        Self::open(context, selector)?.ok_or_else(|| no_scene(DiagnosticSeverity::Error).into())
     }
 
     fn document(&self) -> &SceneDocument {

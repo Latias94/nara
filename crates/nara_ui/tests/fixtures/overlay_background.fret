@@ -1,0 +1,2 @@
+@fret(1)
+export component Hud() { frame(bg: #243759, w: 320px, h: 160px) }

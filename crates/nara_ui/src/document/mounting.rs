@@ -1,0 +1,342 @@
+use std::sync::Arc;
+
+use fret_base::{BaseRuntime, CONTROL_TAGS};
+use fret_core::{
+    NodeId, PointerFilter, UiTree,
+    layout::{EdgeInsets, Length, SafeEdge},
+};
+use fret_data::{
+    BlueprintError, DataStore, SurfaceEnvironment,
+    runtime::{BundleError, BundleMaterialBinding, BundleMountOptions, FretBundle},
+};
+#[cfg(feature = "fret-source")]
+use fret_data::{
+    UiBlueprint,
+    patch::{CompiledModule, EnvironmentScope, MountOptions},
+};
+use fret_render::DrawList;
+
+use super::{BundleProgram, DocumentMount, UiDocument, UiDocumentInner};
+use crate::{FretHostBindings, mounted_asset::UiResources};
+
+// Each Fret owner has its own allocation so construction and reload staging can
+// move these handles without materializing a large aggregate on the caller's stack.
+pub(super) struct DocumentState {
+    tree: Box<UiTree>,
+    pub(super) data: Box<DataStore>,
+    controls: Box<BaseRuntime>,
+}
+
+impl DocumentState {
+    pub(super) fn new() -> Self {
+        let mut tree = Box::new(UiTree::new());
+        tree.set_cue_capacity(1_024);
+        Self {
+            tree,
+            data: Box::new(DataStore::new()),
+            controls: Box::default(),
+        }
+    }
+}
+
+impl BundleProgram {
+    fn with_options<T>(
+        &self,
+        data: &mut DataStore,
+        resources: &UiResources,
+        environment: Option<SurfaceEnvironment>,
+        apply: impl FnOnce(&mut DataStore, BundleMountOptions<'_>) -> Result<T, BundleError>,
+    ) -> Result<T, BundleError> {
+        let extern_paths = self
+            .bindings
+            .externs
+            .iter()
+            .map(|name| data.path(name))
+            .collect::<Vec<_>>();
+        let actions = self
+            .bindings
+            .actions
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let fields = self
+            .bindings
+            .record_fields
+            .iter()
+            .map(|(&id, names)| (id, names.iter().map(String::as_str).collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        let record_fields = fields
+            .iter()
+            .map(|(id, names)| (*id, names.as_slice()))
+            .collect::<Vec<_>>();
+        let materials = material_bindings(data, resources)?;
+        apply(
+            data,
+            BundleMountOptions {
+                extern_paths: &extern_paths,
+                actions: &actions,
+                tags: CONTROL_TAGS,
+                record_fields: &record_fields,
+                environment,
+                icons: &resources.icons,
+                materials: &materials,
+                capture_properties: true,
+                ..Default::default()
+            },
+        )
+    }
+}
+
+impl UiDocument {
+    /// Compiles and mounts an inline source blueprint for development.
+    #[cfg(feature = "fret-source")]
+    pub fn new(blueprint: UiBlueprint, template: &str) -> Result<Self, BlueprintError> {
+        Self::mount_source(
+            DocumentState::new(),
+            blueprint.compile(CONTROL_TAGS)?,
+            template,
+            Arc::default(),
+            None,
+            None,
+        )
+    }
+
+    /// Verifies and mounts a named template from a precompiled Fret v1 image.
+    pub fn from_fretb(bytes: &[u8], template: &str) -> Result<Self, BundleError> {
+        let bundle = FretBundle::from_fretb(bytes, &Default::default())?;
+        Self::from_bundle(&bundle, template)
+    }
+
+    /// Mounts a verified Fret image with an independent tree and data store.
+    pub fn from_bundle(bundle: &FretBundle, template: &str) -> Result<Self, BundleError> {
+        Self::with_resources(
+            BundleProgram {
+                image: bundle.clone(),
+                bindings: Arc::default(),
+            },
+            template,
+            Arc::default(),
+        )
+    }
+
+    /// Mounts a precompiled image with explicit names for host data and actions.
+    pub fn from_fretb_with_bindings(
+        bytes: &[u8],
+        template: &str,
+        bindings: FretHostBindings,
+    ) -> Result<Self, BundleError> {
+        Self::with_resources(
+            BundleProgram {
+                image: FretBundle::from_fretb(bytes, &Default::default())?,
+                bindings: Arc::new(bindings),
+            },
+            template,
+            Arc::default(),
+        )
+    }
+
+    pub(crate) fn with_resources(
+        program: BundleProgram,
+        template: &str,
+        resources: Arc<UiResources>,
+    ) -> Result<Self, BundleError> {
+        Self::mount_bundle(DocumentState::new(), program, template, resources, None)
+    }
+
+    pub(super) fn mount_bundle(
+        mut state: DocumentState,
+        program: BundleProgram,
+        template: &str,
+        resources: Arc<UiResources>,
+        environment: Option<SurfaceEnvironment>,
+    ) -> Result<Self, BundleError> {
+        let mount =
+            program.with_options(&mut state.data, &resources, environment, |data, options| {
+                program
+                    .image
+                    .mount(template, &mut state.tree, data, options)
+                    .map(Box::new)
+            })?;
+        state
+            .controls
+            .attach_bundle(&mut state.tree, &mut state.data, &mount)?;
+        let mut mount = mount;
+        state
+            .controls
+            .flush_bundle(&mut state.tree, &mut state.data, &mut mount)?;
+        configure_root(&mut state.tree, mount.root()).map_err(|_| BundleError::Mount {
+            code: "E410",
+            message: "could not configure document root",
+        })?;
+        Ok(Self::from_mount(
+            state,
+            DocumentMount::Bundle { program, mount },
+            template,
+            resources,
+        ))
+    }
+
+    #[cfg(feature = "fret-source")]
+    pub(super) fn mount_source(
+        mut state: DocumentState,
+        program: Arc<CompiledModule>,
+        template: &str,
+        resources: Arc<UiResources>,
+        namespace: Option<fret_data::MountId>,
+        environment: Option<SurfaceEnvironment>,
+    ) -> Result<Self, BlueprintError> {
+        let options = MountOptions {
+            namespace,
+            track_changes: true,
+            environment: environment.map_or(EnvironmentScope::Surface, EnvironmentScope::Initial),
+            ..Default::default()
+        };
+        let materials = material_bindings(&mut state.data, &resources).map_err(bundle_error)?;
+        let mut mount = Box::new(program.mount_with_admission(
+            &mut state.tree,
+            &mut state.data,
+            template,
+            options.with_materials(materials),
+        )?);
+        state
+            .controls
+            .attach(&mut state.tree, &mut state.data, &mount)?;
+        state
+            .controls
+            .flush(&mut state.tree, &mut state.data, &mut mount)?;
+        configure_root(&mut state.tree, mount.root())?;
+        Ok(Self::from_mount(
+            state,
+            DocumentMount::Source(mount),
+            template,
+            resources,
+        ))
+    }
+
+    fn from_mount(
+        state: DocumentState,
+        mount: DocumentMount,
+        template: &str,
+        resources: Arc<UiResources>,
+    ) -> Self {
+        let draw_list = DrawList::new();
+        let mut document = Self {
+            inner: Box::new(UiDocumentInner {
+                tree: state.tree,
+                data: state.data,
+                controls: state.controls,
+                mount: Some(mount),
+                template: template.into(),
+                text: Default::default(),
+                paint: Default::default(),
+                draw_fingerprint: draw_list.fingerprint(),
+                draw_list,
+                scratch_draw_list: DrawList::new(),
+                prepared: None,
+                clock: fret_core::FrameClockSample {
+                    frame_epoch: 0,
+                    dt_seconds: 0.0,
+                    monotonic_ns: 0,
+                },
+                #[cfg(feature = "wgpu")]
+                consumed_extraction: None,
+                prepared_revision: 0,
+                layout_revision: 0,
+                resources: Arc::clone(&resources),
+                registered_fonts: Vec::new(),
+                input_handler: None,
+                #[cfg(feature = "debug-hud")]
+                inspection: None,
+                #[cfg(feature = "wgpu")]
+                atlas_regions: Default::default(),
+                #[cfg(feature = "wgpu")]
+                sprite_resources: Default::default(),
+            }),
+        };
+        document.install_fonts(&resources);
+        document
+    }
+
+    /// Applies a validated source blueprint, retaining state for surviving nodes.
+    #[cfg(feature = "fret-source")]
+    pub fn patch(&mut self, blueprint: UiBlueprint) -> Result<(), BlueprintError> {
+        let inner = &mut self.inner;
+        let Some(DocumentMount::Source(mount)) = inner.mount.as_mut() else {
+            return Err(BlueprintError::new(
+                Default::default(),
+                "source patches require a source-mounted document",
+            ));
+        };
+        inner
+            .controls
+            .reload(&mut inner.tree, &mut inner.data, mount, blueprint)
+    }
+
+    /// Reconciles a replacement image against the retained nodes and controller state.
+    pub(crate) fn patch_bundle(
+        &mut self,
+        next: BundleProgram,
+        resources: Arc<UiResources>,
+    ) -> Result<(), BundleError> {
+        let inner = &mut self.inner;
+        let Some(DocumentMount::Bundle { program, mount }) = inner.mount.as_mut() else {
+            return Err(BundleError::Mount {
+                code: "E410",
+                message: "binary patches require a bundle-mounted document",
+            });
+        };
+        next.with_options(&mut inner.data, &resources, None, |data, options| {
+            mount.reload(&next.image, &inner.template, &mut inner.tree, data, options)
+        })?;
+        inner
+            .controls
+            .reconcile_bundle(&mut inner.tree, &mut inner.data, mount);
+        *program = next;
+        self.replace_resources(resources);
+        Ok(())
+    }
+}
+
+#[cfg(any(feature = "fret-source", feature = "wgpu"))]
+pub(super) fn bundle_error(error: BundleError) -> BlueprintError {
+    BlueprintError::new(Default::default(), error.to_string())
+}
+
+pub(crate) fn material_path(data: &mut DataStore, name: &str) -> fret_data::PathId {
+    data.path(&format!("nara.material/{name}"))
+}
+
+fn material_bindings(
+    data: &mut DataStore,
+    resources: &UiResources,
+) -> Result<Vec<BundleMaterialBinding>, BundleError> {
+    resources
+        .shaders
+        .keys()
+        .map(|name| {
+            let path = material_path(data, name);
+            BundleMaterialBinding::new(name.as_str(), path, &[]).map_err(|_| BundleError::Mount {
+                code: "E410",
+                message: "invalid document material binding",
+            })
+        })
+        .collect()
+}
+
+fn configure_root(tree: &mut UiTree, root: NodeId) -> Result<(), BlueprintError> {
+    tree.node_mut(root)
+        .and_then(|mut root| {
+            root.edit_style(|style| {
+                style.pointer_filter = PointerFilter::IgnoreSelf;
+                style.padding = EdgeInsets {
+                    left: Some(Length::SafeInset(SafeEdge::Left, 0.0)),
+                    top: Length::SafeInset(SafeEdge::Top, 0.0),
+                    right: Some(Length::SafeInset(SafeEdge::Right, 0.0)),
+                    bottom: Length::SafeInset(SafeEdge::Bottom, 0.0),
+                    ..EdgeInsets::ZERO
+                };
+            })
+        })
+        .map(|_| ())
+        .map_err(|error| BlueprintError::new(Default::default(), error.to_string()))
+}

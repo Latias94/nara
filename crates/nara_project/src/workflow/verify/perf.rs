@@ -8,7 +8,10 @@ use super::{
 };
 use nara_manifest::BudgetLimits;
 
-use crate::workflow::{inspect::inspect_scene, read_manifest_config, shot::find_helper};
+use crate::workflow::{
+    inspect::{InspectionContext, inspect_scene_with_context},
+    shot::find_helper,
+};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -63,6 +66,7 @@ pub struct PerfReport {
 pub(super) fn run(
     project: &Path,
     options: &VerifyOptions,
+    context: &InspectionContext,
     inventory: &ProjectInspection,
     scenes: &[String],
     report: &mut VerifyReport,
@@ -72,16 +76,12 @@ pub(super) fn run(
         &mut impl FnMut(OutputLine),
     ),
 ) {
-    let mut defaults = match read_manifest_config(project) {
-        Ok(manifest) => manifest
-            .verify
-            .and_then(|verify| verify.budget)
-            .unwrap_or_default(),
-        Err(error) => {
-            report.diagnostics.push(Diagnostic::from(&error));
-            return;
-        }
-    };
+    let mut defaults = context
+        .manifest
+        .verify
+        .as_ref()
+        .and_then(|verify| verify.budget.clone())
+        .unwrap_or_default();
     if let Some(budget) = &options.budget {
         if let Some(path) = &budget.config_file {
             match super::budget::read_limits(path) {
@@ -118,7 +118,7 @@ pub(super) fn run(
         if stop() {
             return;
         }
-        match inspect_scene(project, scene) {
+        match inspect_scene_with_context(context, scene) {
             Ok(result) => {
                 report.diagnostics.extend(result.diagnostics);
                 if let Some(count) = result.prefab_expansion.expanded_entity_count {

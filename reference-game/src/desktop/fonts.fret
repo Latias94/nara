@@ -1,0 +1,7 @@
+@fret(1)
+
+extern readonly sample: String
+
+export component Test() {
+    text(sample)
+}

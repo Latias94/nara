@@ -884,6 +884,6 @@ fn pointer_intent(
     Some((pointer, intent, position.filter(|point| point.is_finite())))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fret-source"))]
 #[path = "../../tests/unit/world_input.rs"]
 mod tests;

@@ -1,7 +1,7 @@
 //! F3 frame metrics and F12 inspection of presented Fret game UI.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -10,7 +10,7 @@ use fret_core::{
     DirtyFlags, InputEvent, NodeId, NodeKind, RoutingTraceSubscription, UiAction, UiTree, UiValue,
     observe::{CoreFrameStats, InvalidationCause, UiObserver},
 };
-use fret_data::{DataStore, parse_blueprint};
+use fret_data::DataStore;
 use fret_devtools::{FrameCounters, LayoutBlame};
 use nara_app::{
     App, CoreStage, FrameIntent, FrameIntentSet, Plugin, PluginCategory, PluginDeclaration,
@@ -32,7 +32,11 @@ use nara_render_core::{
 };
 use nara_window::WindowId;
 
-use crate::{UI_PLUGIN_ID, Ui, UiActionEvent, UiDocument, UiId, UiInputSeat, UiSurfaceMode};
+use crate::{
+    FretHostBindings, UI_PLUGIN_ID, Ui, UiActionEvent, UiDocument, UiId, UiInputSeat, UiSurfaceMode,
+};
+
+const FRETB: &[u8] = include_bytes!("debug_hud.fretb");
 
 const ID: PluginId = PluginId::new("nara.ui.debug-hud");
 const SAMPLE_COUNT: usize = 48;
@@ -54,9 +58,46 @@ impl Plugin for UiDebugHudPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        let templates = parse_blueprint(include_str!("debug_hud.fret")).map_err(setup_error)?;
-        let metrics = UiDocument::new(templates.clone(), "Metrics").map_err(setup_error)?;
-        let inspector = UiDocument::new(templates, "Inspector").map_err(setup_error)?;
+        let bindings = FretHostBindings {
+            externs: [
+                "rate",
+                "draws",
+                "textures",
+                "samples",
+                "passes",
+                "colliders",
+                "skeletons",
+                "navigation",
+                "shadows",
+                "reload",
+                "has_hit",
+                "node",
+                "rect",
+                "routing",
+                "layout",
+                "fret_work",
+                "host_work",
+                "x",
+                "y",
+                "width",
+                "height",
+            ]
+            .map(String::from)
+            .into(),
+            actions: [
+                "debug.colliders",
+                "debug.skeletons",
+                "debug.navigation",
+                "debug.shadows",
+            ]
+            .map(String::from)
+            .into(),
+            ..Default::default()
+        };
+        let metrics = UiDocument::from_fretb_with_bindings(FRETB, "Metrics", bindings.clone())
+            .map_err(setup_error)?;
+        let inspector = UiDocument::from_fretb_with_bindings(FRETB, "Inspector", bindings)
+            .map_err(setup_error)?;
         app.init_resource::<RenderDiagnostics>()?
             .init_resource::<DebugDrawLayers>()?
             .add_systems(
@@ -301,7 +342,6 @@ impl DebugHud {
             .map(|(index, span)| {
                 row(
                     index,
-                    "height",
                     UiValue::F64((span.as_secs_f64() * 800.0).clamp(2.0, 28.0).round()),
                 )
             })
@@ -351,7 +391,7 @@ impl DebugHud {
                         }
                         None => pass.0.to_owned(),
                     };
-                    row(index, "label", text(name))
+                    row(index, text(name))
                 })
                 .collect();
             set(data, "passes", UiValue::List(passes));
@@ -602,11 +642,9 @@ fn write_inspector(data: &mut DataStore, inspection: Option<Inspection>) {
     }
 }
 
-fn row(index: usize, field: &str, value: UiValue) -> UiValue {
-    UiValue::Object(Arc::new(BTreeMap::from([
-        ("id".into(), UiValue::I64(index as i64)),
-        (field.into(), value),
-    ])))
+fn row(index: usize, value: UiValue) -> UiValue {
+    // FrameSample and PassSample both declare the key first and the value second.
+    UiValue::List([UiValue::I64(index as i64), value].into())
 }
 
 fn set(data: &mut DataStore, name: &str, value: UiValue) {
@@ -616,4 +654,15 @@ fn set(data: &mut DataStore, name: &str, value: UiValue) {
 
 fn text(value: impl Into<Arc<str>>) -> UiValue {
     UiValue::Str(value.into())
+}
+
+#[cfg(all(test, feature = "fret-source"))]
+#[test]
+fn debug_hud_bundle_matches_its_source() {
+    let source = include_str!("debug_hud.fret").replace("\r\n", "\n");
+    let module = crate::parse_blueprint(&source)
+        .unwrap()
+        .compile(&[])
+        .unwrap();
+    assert_eq!(module.fretb_bytes(), Some(FRETB));
 }

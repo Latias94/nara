@@ -36,7 +36,7 @@ wgpu = { workspace = true, optional = true, features = ["counters"] }
 
 [target.'cfg(any(unix, windows))'.dev-dependencies]
 nara_asset = { workspace = true, features = ["hot-reload"] }
-tempfile = "3.27"
+tempfile.workspace = true
 
 [features]
 default = ["runtime"]
@@ -44,12 +44,11 @@ a11y = ["runtime", "dep:fret-a11y"]
 debug-hud = ["wgpu", "dep:fret-devtools", "nara_render_core/debug-draw", "nara_render_core/render-diagnostics"]
 font = ["dep:swash", "dep:ttf-parser"]
 fret-assets = ["dep:fret-data", "dep:nara_asset"]
+fret-source = ["runtime", "fret-data/source", "fret-data/hot-reload"]
 fret-authoring = [
-    "fret-assets",
+    "fret-source",
     "fret-data/atlas",
-    "dep:fret-base",
     "dep:fret-compiler",
-    "dep:fret-render",
     "dep:fret-syntax",
     "dep:naga",
     "dep:nara_render_core",

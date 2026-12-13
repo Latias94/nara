@@ -1,10 +1,22 @@
 use super::*;
 
+#[cfg(feature = "web-export")]
+use nara_asset::{
+    AssetLoadError, RuntimeAssetBackend, RuntimeAssetSource, SegmentCancellation, SegmentError,
+    SegmentGet, SegmentHttpResponse, SegmentSink, SegmentTransport, SegmentedAssetBackend,
+};
+#[cfg(feature = "web-export")]
+use nara_scene::cooked::{CookedScene, boot};
+#[cfg(feature = "web-export")]
+use std::sync::{Arc, Mutex};
+
+#[cfg(feature = "web-export")]
 struct StaticGet {
     root: std::path::PathBuf,
     requests: Arc<Mutex<Vec<SegmentId>>>,
 }
 
+#[cfg(feature = "web-export")]
 impl SegmentTransport for StaticGet {
     fn get(
         &self,
@@ -22,6 +34,7 @@ impl SegmentTransport for StaticGet {
     }
 }
 
+#[cfg(feature = "web-export")]
 fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
     use std::task::{Context, Poll, Waker};
     match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
@@ -30,6 +43,7 @@ fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
     }
 }
 
+#[cfg(feature = "web-export")]
 #[test]
 fn web_boot_fixture_matches_cook_and_second_scene_is_only_fetched_on_request() {
     let output = tempfile::tempdir().unwrap();
@@ -104,6 +118,7 @@ fn web_boot_fixture_matches_cook_and_second_scene_is_only_fetched_on_request() {
     assert_eq!(*requests.lock().unwrap(), [SegmentId::BOOT, SegmentId(1)]);
 }
 
+#[cfg(feature = "web-export")]
 #[test]
 fn renamed_and_reordered_delivery_scenes_boot_on_desktop_and_web() {
     use crate::{

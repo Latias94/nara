@@ -1,0 +1,287 @@
+use std::io::{self, Read as _};
+
+use nara_asset::{
+    AssetMeta, AssetProductRef, AssetRecord, BAKED_SCENE_IMPORTER, ImportContext, ImportError,
+    ImportedBundle, ImportedProduct, PREFAB_IMPORTER, RAW_IMPORTER, SCENE_IMPORTER,
+    SHADER_LIB_IMPORTER,
+    cook::{ImportCacheError, ImportCacheKey, ImportCacheOptions},
+    cooked::NpakEntryKind,
+    requires_cooked_importer,
+    source::ProjectAssetSource,
+};
+use nara_core::AssetId;
+use nara_scene::{
+    authoring::prefab::{PrefabError, PrefabOverrideError},
+    cook::CookSceneError,
+};
+
+use super::{Cooker, DeliveryError};
+use crate::delivery::freshness::CookInputs;
+
+impl Cooker {
+    pub(super) fn cook_asset(
+        &self,
+        asset: Source<'_>,
+        mut inputs: Option<&mut CookInputs>,
+        options: &mut ImportCacheOptions<'_>,
+    ) -> Result<(ImportedBundle, bool), DeliveryError> {
+        let importer = asset.meta.importer();
+        // Scene documents need the project Schema catalog and prefab graph before wire encoding.
+        if importer == SCENE_IMPORTER {
+            let (bytes, hit) = self.cook_scene(asset, inputs.as_deref_mut(), options)?;
+            return Ok((
+                ImportedBundle::primary_only(asset.id, NpakEntryKind::Scene, bytes, Vec::new()),
+                hit,
+            ));
+        }
+        if importer == PREFAB_IMPORTER {
+            let (bytes, hit) = self.cook_prefab(asset, inputs.as_deref_mut(), options)?;
+            return Ok((
+                ImportedBundle::primary_only(asset.id, NpakEntryKind::Prefab, bytes, Vec::new()),
+                hit,
+            ));
+        }
+        if importer == SHADER_LIB_IMPORTER {
+            return Err(asset
+                .error("shader library modules are compiled through entry shaders during Cook"));
+        }
+        if importer == RAW_IMPORTER && requires_cooked_importer(asset.record.path()) {
+            return Err(asset.error("authoring files require a cooked importer"));
+        }
+        let adapter = self
+            .importers
+            .resolve(asset.meta)
+            .map_err(|error| asset.error(error))?;
+        let bytes = self.read(asset, adapter.source_limit(), inputs.as_deref_mut())?;
+        let source = ProjectAssetSource::new(&self.source, &self.database);
+        let context = ImportContext::new(asset.meta, &self.platform);
+        let context = if adapter.uses_source_path() {
+            context.with_project_source(&source, self.scope.clone())
+        } else {
+            context.with_source(&source)
+        };
+        let (bundle, dependencies, hit) = match &self.cache {
+            Some(cache) => cache
+                .get_or_import_bundle_bounded(&self.importers, &bytes, &context, options)
+                .map_err(|error| match error {
+                    ImportCacheError::Io(error) => asset.cache_error(error),
+                    ImportCacheError::Produce(error) => asset.import_error(error),
+                })?,
+            None => self
+                .importers
+                .import_with_dependencies(&bytes, &context)
+                .map(|(bundle, dependencies)| (bundle, dependencies, false))
+                .map_err(|error| asset.import_error(error))?,
+        };
+        if let Some(inputs) = inputs {
+            inputs.record_dependencies(asset.record.path(), dependencies.as_ref());
+        }
+        Ok((bundle, hit))
+    }
+    pub(super) fn missing_product(
+        &self,
+        reference: AssetProductRef,
+        owner: Option<AssetProductRef>,
+    ) -> DeliveryError {
+        let source_path = |product: AssetProductRef| {
+            self.database
+                .record_for_stable_id(product.source_id())
+                .map(|record| record.path().to_string())
+        };
+        DeliveryError::MissingProduct {
+            reference,
+            source_path: source_path(reference),
+            owner,
+            owner_path: owner.and_then(source_path),
+        }
+    }
+
+    pub(super) fn asset(&self, id: AssetId) -> Result<Source<'_>, DeliveryError> {
+        let record = self
+            .database
+            .record_for_stable_id(id)
+            .ok_or(DeliveryError::MissingAsset(id))?;
+        let meta = record.meta().ok_or(DeliveryError::MissingAsset(id))?;
+        Ok(Source { id, record, meta })
+    }
+
+    pub(super) fn require_importer(
+        &self,
+        id: AssetId,
+        expected: &'static str,
+    ) -> Result<Source<'_>, DeliveryError> {
+        let source = self.asset(id)?;
+        if source.meta.importer() != expected {
+            return Err(DeliveryError::AssetImporter {
+                id,
+                path: source.record.path().to_string(),
+                expected,
+                importer: source.meta.importer().to_owned(),
+            });
+        }
+        Ok(source)
+    }
+
+    pub(super) fn read(
+        &self,
+        source: Source<'_>,
+        limit: usize,
+        cook_inputs: Option<&mut CookInputs>,
+    ) -> Result<Vec<u8>, DeliveryError> {
+        let file = ProjectAssetSource::new(&self.source, &self.database)
+            .open_verified_asset(source.id)
+            .map_err(|error| {
+                if crate::diagnostics::is_import_io_failure(&error) {
+                    source.io_error(error)
+                } else {
+                    source.error(error)
+                }
+            })?;
+        let mut bytes = Vec::new();
+        file.take((limit as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| source.io_error(error))?;
+        if bytes.len() > limit {
+            return Err(source.error(format!("source exceeds {limit} bytes")));
+        }
+        // A lighting bake reads geometry and image products. Its own generated scene can be
+        // replaced between bakes without invalidating the inputs to those products.
+        if let Some(cook_inputs) = cook_inputs
+            && source.meta.importer() != BAKED_SCENE_IMPORTER
+        {
+            let sidecar = source.meta.as_ron();
+            cook_inputs.record_source(source.record.path(), source.id, sidecar, &bytes);
+        }
+        Ok(bytes)
+    }
+    pub(super) fn cached(
+        &self,
+        asset: Source<'_>,
+        source: &[u8],
+        version: &str,
+        kind: NpakEntryKind,
+        options: &mut ImportCacheOptions<'_>,
+        produce: impl FnOnce() -> Result<Vec<u8>, DeliveryError>,
+    ) -> Result<(Vec<u8>, bool), DeliveryError> {
+        let key = ImportCacheKey::new(
+            source,
+            asset.meta.as_ron().as_bytes(),
+            version,
+            &self.platform,
+        );
+        let mut miss = false;
+        let produce = || {
+            miss = true;
+            let bytes = produce()?;
+            ImportedBundle::new(
+                ImportedProduct::new(AssetProductRef::primary(asset.id), kind, bytes, Vec::new()),
+                Vec::new(),
+            )
+            .map_err(|error| asset.error(error))
+        };
+        let bundle = match &self.cache {
+            Some(cache) => cache
+                .get_or_insert_bundle_bounded(key, produce, options)
+                .map_err(|error| match error {
+                    ImportCacheError::Io(error) => asset.cache_error(error),
+                    ImportCacheError::Produce(error) => error,
+                })?,
+            None => produce()?,
+        };
+        if bundle.source_id() != asset.id
+            || bundle.primary().kind != kind
+            || !bundle.primary().dependencies.is_empty()
+            || !bundle.subproducts().is_empty()
+        {
+            return Err(asset.error("cached bundle does not match the requested single product"));
+        }
+        let primary = bundle
+            .into_products()
+            .next()
+            .ok_or_else(|| asset.error("cached bundle is missing its primary product"))?;
+        Ok((primary.bytes, !miss))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Source<'a> {
+    pub(super) id: AssetId,
+    pub(super) record: &'a AssetRecord,
+    pub(super) meta: &'a AssetMeta,
+}
+
+impl Source<'_> {
+    pub(super) fn utf8(self, bytes: &[u8]) -> Result<&str, DeliveryError> {
+        std::str::from_utf8(bytes).map_err(|error| self.error(error))
+    }
+
+    pub(super) fn error(self, message: impl std::fmt::Display) -> DeliveryError {
+        DeliveryError::Asset {
+            id: self.id,
+            path: self.record.path().to_string(),
+            message: message.to_string(),
+        }
+    }
+
+    pub(super) fn io_error(self, source: io::Error) -> DeliveryError {
+        DeliveryError::AssetIo {
+            id: self.id,
+            path: self.record.path().to_string(),
+            source,
+        }
+    }
+
+    pub(super) fn cache_error(self, source: io::Error) -> DeliveryError {
+        match source.kind() {
+            io::ErrorKind::Interrupted => DeliveryError::Interrupted,
+            // The cache reader enforces the cook's product and byte budgets.
+            io::ErrorKind::FileTooLarge => self.error(source),
+            _ => self.io_error(source),
+        }
+    }
+
+    pub(super) fn import_error(self, source: ImportError) -> DeliveryError {
+        if crate::diagnostics::import_tool_error(&source) {
+            DeliveryError::AssetImport {
+                id: self.id,
+                path: self.record.path().to_string(),
+                source: Box::new(source),
+            }
+        } else {
+            self.error(source)
+        }
+    }
+
+    pub(super) fn cook_error(self, error: CookSceneError) -> DeliveryError {
+        match error {
+            CookSceneError::Prefab(error) => self.prefab_error(error),
+            CookSceneError::Opaque {
+                component, version, ..
+            } => DeliveryError::MissingComponentSchema {
+                id: self.id,
+                path: self.record.path().to_string(),
+                component: component.to_string(),
+                version: version.0,
+            },
+            error => self.error(error),
+        }
+    }
+
+    pub(super) fn prefab_error(self, error: PrefabError) -> DeliveryError {
+        if let PrefabError::Override {
+            source:
+                PrefabOverrideError::OpaqueComponent(component)
+                | PrefabOverrideError::MissingSchema(component),
+            ..
+        } = &error
+        {
+            return DeliveryError::MissingPrefabSchema {
+                id: self.id,
+                path: self.record.path().to_string(),
+                component: component.to_string(),
+                source: Box::new(error),
+            };
+        }
+        error.into()
+    }
+}

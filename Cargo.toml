@@ -132,15 +132,15 @@ bevy_macro_utils = "=0.20.1"
 blake3 = "1"
 bytemuck = { version = "1", features = ["derive"] }
 encase = "=0.13.0"
-fret-a11y = { git = "https://github.com/fret-ui/fret", rev = "364cc9d56b99ee1f994ab8652cbf97d5542233e4" }
-fret-base = { git = "https://github.com/fret-ui/fret", rev = "364cc9d56b99ee1f994ab8652cbf97d5542233e4" }
-fret-compiler = { git = "https://github.com/fret-ui/fret", rev = "364cc9d56b99ee1f994ab8652cbf97d5542233e4" }
-fret-core = { git = "https://github.com/fret-ui/fret", rev = "364cc9d56b99ee1f994ab8652cbf97d5542233e4", features = ["complex-scripts"] }
-fret-data = { git = "https://github.com/fret-ui/fret", rev = "364cc9d56b99ee1f994ab8652cbf97d5542233e4" }
-fret-devtools = { git = "https://github.com/fret-ui/fret", rev = "364cc9d56b99ee1f994ab8652cbf97d5542233e4" }
-fret-render = { git = "https://github.com/fret-ui/fret", rev = "364cc9d56b99ee1f994ab8652cbf97d5542233e4" }
-fret-syntax = { git = "https://github.com/fret-ui/fret", rev = "364cc9d56b99ee1f994ab8652cbf97d5542233e4" }
-fret-wgpu = { git = "https://github.com/fret-ui/fret", rev = "364cc9d56b99ee1f994ab8652cbf97d5542233e4" }
+fret-a11y = { git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
+fret-base = { git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
+fret-compiler = { git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
+fret-core = { git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f", features = ["complex-scripts"] }
+fret-data = { git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
+fret-devtools = { git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
+fret-render = { git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
+fret-syntax = { git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
+fret-wgpu = { git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
 glam = { version = "0.34", features = ["serde"] }
 getrandom = { version = "0.4.3", features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -234,8 +234,8 @@ net-rollback = ["net-ecs", "runtime-input", "nara_net/rollback"]
 3d = ["physics-3d", "render-3d", "camera-rig-3d", "picking-3d", "ragdoll", "scene-cooked", "content"]
 full-2d = ["2d", "nav-2d", "audio-device", "desktop-winit", "gamepad", "presentation-ui", "replay", "web-save"]
 full-3d = ["3d", "world-3d", "gi-3d", "nav-3d", "audio-device", "audio-occlusion-3d", "desktop-winit", "gamepad", "presentation-ui", "replay", "web-save"]
-dev-2d = ["full-2d", "nav-bake-2d", "asset-image-import", "shader-wesl", "debug-hud"]
-dev-3d = ["full-3d", "nav-bake-3d", "asset-image-import", "shader-wesl", "debug-hud"]
+dev-2d = ["full-2d", "nav-bake-2d", "asset-image-import", "shader-wesl", "debug-hud", "ui-source"]
+dev-3d = ["full-3d", "nav-bake-3d", "asset-image-import", "shader-wesl", "debug-hud", "ui-source"]
 runtime-core = [
     "dep:nara_app",
     "nara_app/diagnostics",
@@ -287,7 +287,8 @@ world-3d = ["render-3d", "world-3d-sim", "nara_world_3d/render"]
 gi-3d = ["render-3d", "dep:nara_gi_3d"]
 runtime-ui = ["runtime-input", "runtime-window", "dep:nara_render_data", "dep:nara_ui"]
 presentation-ui = ["runtime-ui", "render-wgpu", "nara_render_core/image-runtime", "nara_ui/wgpu"]
-ui-authoring = ["runtime-ui", "nara_ui/fret-authoring"]
+ui-source = ["runtime-ui", "nara_ui/fret-source"]
+ui-authoring = ["ui-source", "nara_ui/fret-authoring"]
 asset-authoring = ["runtime-core", "nara_asset/authoring"]
 asset-cook = ["asset-authoring", "nara_asset/cook"]
 asset-cooked = ["runtime-core", "nara_asset/cooked", "nara_audio?/cooked"]
@@ -340,12 +341,12 @@ required-features = ["desktop-winit", "render-3d"]
 [[example]]
 name = "render_foundry"
 path = "examples/render_foundry/main.rs"
-required-features = ["desktop-winit", "world-3d", "camera-rig-3d", "presentation-ui", "shader-wesl", "gpu-timestamps", "debug-hud"]
+required-features = ["desktop-winit", "world-3d", "camera-rig-3d", "presentation-ui", "shader-wesl", "gpu-timestamps", "debug-hud", "ui-source"]
 
 [[example]]
 name = "toon_shrine"
 path = "examples/toon_shrine/main.rs"
-required-features = ["desktop-winit", "render-3d", "camera-rig-3d", "presentation-ui", "gpu-timestamps", "debug-hud"]
+required-features = ["desktop-winit", "render-3d", "camera-rig-3d", "presentation-ui", "gpu-timestamps", "debug-hud", "ui-source"]
 
 [[example]]
 name = "archipelago_stress"

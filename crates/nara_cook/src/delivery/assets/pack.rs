@@ -1,0 +1,312 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{Seek, Write},
+};
+
+use nara_asset::{
+    AssetProductRef, AssetSourcePath, ImportedProduct,
+    cook::ImportCacheOptions,
+    cooked::{
+        MAX_NPAK_ENTRIES, NpakCompression, NpakEntryKind, NpakError, NpakInput,
+        write_npak_with_paths,
+    },
+};
+use nara_core::AssetId;
+
+use super::{
+    Cooker, DeliveryError, PSO_MANIFEST, PSO_MANIFEST_COOKED, links::ProductLinks, source::Source,
+};
+use crate::delivery::{check_stop, freshness::CookInputs};
+
+pub(in crate::delivery) const COOK_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
+
+struct PackBudget {
+    bytes: usize,
+    entries: usize,
+}
+
+impl PackBudget {
+    fn reserve(
+        &mut self,
+        source: Source<'_>,
+        product: &ImportedProduct,
+    ) -> Result<(), DeliveryError> {
+        self.entries = self.entries.checked_sub(1).ok_or_else(|| {
+            source.error(format!(
+                "cooked pack entry budget exceeded at product {}",
+                product.reference
+            ))
+        })?;
+        self.bytes = self.bytes.checked_sub(product.bytes.len()).ok_or_else(|| {
+            source.error(format!(
+                "cooked pack payload byte budget exceeded at product {}",
+                product.reference
+            ))
+        })?;
+        Ok(())
+    }
+}
+
+impl Cooker {
+    pub(in crate::delivery) fn build_pack(
+        &mut self,
+        scenes: &[AssetId],
+        assets: &[AssetId],
+        stop: &mut impl FnMut() -> bool,
+    ) -> Result<Pack, DeliveryError> {
+        self.build_pack_with_inputs(scenes, assets, None, stop)
+    }
+
+    pub(in crate::delivery) fn build_pack_with_inputs(
+        &mut self,
+        scenes: &[AssetId],
+        assets: &[AssetId],
+        inputs: Option<&mut CookInputs>,
+        stop: &mut impl FnMut() -> bool,
+    ) -> Result<Pack, DeliveryError> {
+        self.build_pack_with_budget(
+            scenes,
+            assets,
+            inputs,
+            stop,
+            PackBudget {
+                bytes: COOK_PAYLOAD_BYTES,
+                entries: MAX_NPAK_ENTRIES,
+            },
+        )
+    }
+
+    fn build_pack_with_budget(
+        &mut self,
+        scenes: &[AssetId],
+        assets: &[AssetId],
+        mut inputs: Option<&mut CookInputs>,
+        stop: &mut impl FnMut() -> bool,
+        mut budget: PackBudget,
+    ) -> Result<Pack, DeliveryError> {
+        let mut pending: BTreeMap<_, _> = scenes
+            .iter()
+            .chain(assets)
+            .copied()
+            .map(|id| (AssetProductRef::primary(id), None))
+            .collect();
+        let mut imported = BTreeSet::new();
+        let mut pack = BTreeMap::new();
+        let mut links = ProductLinks::default();
+        for &id in scenes {
+            links.require_primary(AssetProductRef::primary(id), id, NpakEntryKind::Scene);
+        }
+        while let Some((reference, owner)) = pending.pop_first() {
+            check_stop(stop)?;
+            let id = reference.source_id();
+            if nara_scene::cooked::boot::uses_boot_index_id(reference) {
+                return Err(NpakError::InvalidHeader(
+                    "ordinary assets may not use the reserved scene boot index UUID",
+                )
+                .into());
+            }
+            if imported.insert(id) {
+                let source = self.asset(id).map_err(|error| match error {
+                    DeliveryError::MissingAsset(_) if owner.is_some() => {
+                        self.missing_product(reference, owner)
+                    }
+                    error => error,
+                })?;
+                let (bundle, hit) = self.cook_asset(
+                    source,
+                    inputs.as_deref_mut(),
+                    &mut ImportCacheOptions {
+                        max_bytes: budget.bytes,
+                        max_entries: budget.entries,
+                        stop,
+                    },
+                )?;
+                check_stop(stop)?;
+                for product in bundle.products() {
+                    budget.reserve(source, product)?;
+                }
+                for product in bundle.into_products() {
+                    check_stop(stop)?;
+                    let product_ref = product.reference;
+                    let payload = self.pack_product(source, product, &mut links)?;
+                    for dependency in payload.all_dependencies() {
+                        if !pack.contains_key(&dependency) {
+                            pending.entry(dependency).or_insert(Some(product_ref));
+                        }
+                    }
+                    pack.insert(product_ref, payload);
+                }
+                self.cache_hits += usize::from(hit);
+                self.cache_misses += usize::from(!hit);
+            }
+            if !pack.contains_key(&reference) {
+                return Err(self.missing_product(reference, owner));
+            }
+        }
+        links.finish(self, pack, stop)
+    }
+}
+
+pub(in crate::delivery) struct Payload {
+    pub(in crate::delivery) kind: NpakEntryKind,
+    pub(in crate::delivery) bytes: Vec<u8>,
+    pub(in crate::delivery) compression: NpakCompression,
+    /// Immediate activation dependencies (used for segment grouping and manifest prefetch edges).
+    pub(in crate::delivery) dependencies: Vec<AssetProductRef>,
+    /// Deferred on-demand dependencies (packaged into archives without forcing boot residency).
+    pub(in crate::delivery) deferred_dependencies: Vec<AssetProductRef>,
+}
+
+impl Payload {
+    pub(in crate::delivery) fn all_dependencies(
+        &self,
+    ) -> impl Iterator<Item = AssetProductRef> + '_ {
+        self.dependencies
+            .iter()
+            .chain(&self.deferred_dependencies)
+            .copied()
+    }
+}
+
+pub(in crate::delivery) struct Pack {
+    pub(in crate::delivery) products: BTreeMap<AssetProductRef, Payload>,
+    pub(in crate::delivery) paths: BTreeMap<AssetId, AssetSourcePath>,
+    pub(in crate::delivery) pso_manifest: Option<Vec<u8>>,
+    pub(in crate::delivery) pso_manifest_cooked: Option<Vec<u8>>,
+}
+
+impl Pack {
+    pub(in crate::delivery) fn len(&self) -> usize {
+        self.products.len()
+    }
+
+    pub(in crate::delivery) fn pso_files(&self) -> impl Iterator<Item = (&'static str, &[u8])> {
+        [
+            (PSO_MANIFEST, self.pso_manifest.as_deref()),
+            (PSO_MANIFEST_COOKED, self.pso_manifest_cooked.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(name, bytes)| Some((name, bytes?)))
+    }
+
+    pub(in crate::delivery) fn write(
+        &self,
+        output: &mut (impl Seek + Write),
+        entry_scene: Option<AssetProductRef>,
+        boot: &[AssetProductRef],
+    ) -> Result<(), NpakError> {
+        use nara_scene::cooked::boot::{
+            MAX_BOOT_PRODUCT_BYTES, boot_index_entry, encode_boot_index, uses_boot_index_id,
+        };
+
+        if self.products.keys().copied().any(uses_boot_index_id) {
+            return Err(NpakError::InvalidHeader(
+                "ordinary assets may not use the reserved scene boot index UUID",
+            ));
+        }
+        let boot_bytes: u64 = boot
+            .iter()
+            .map(|key| self.products[key].bytes.len() as u64)
+            .sum();
+        if boot_bytes > MAX_BOOT_PRODUCT_BYTES {
+            return Err(NpakError::InvalidHeader(
+                "scene boot products exceed the residency budget",
+            ));
+        }
+        let index = encode_boot_index(entry_scene, boot)?;
+        let mut entries = self
+            .products
+            .iter()
+            .map(|(&reference, payload)| {
+                NpakInput::for_product(reference, payload.kind, &payload.bytes, payload.compression)
+            })
+            .collect::<Vec<_>>();
+        if entry_scene.is_some() || !boot.is_empty() {
+            entries.push(boot_index_entry(&index));
+        }
+        let paths = self
+            .paths
+            .iter()
+            .map(|(&id, path)| (path, id))
+            .collect::<Vec<_>>();
+        write_npak_with_paths(output, &entries, &paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::delivery::{ExportTarget, assets::importers};
+    use crate::process::ProjectTrust;
+    use nara_manifest::ProjectPaths;
+    use nara_reflect::ComponentSchemaCatalog;
+
+    fn check_budget(bytes: usize, entries: usize, expected: &str) {
+        let project = tempfile::tempdir().unwrap();
+        let assets = project.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        let ids = [
+            "0193f300-657f-7000-8000-000000000101".parse().unwrap(),
+            "0193f300-657f-7000-8000-000000000102".parse().unwrap(),
+        ];
+        for (index, id) in ids.iter().enumerate() {
+            fs::write(assets.join(format!("{index}.bin")), b"raw").unwrap();
+            fs::write(
+                assets.join(format!("{index}.bin.meta")),
+                format!("AssetMeta(id: \"{id}\", importer: \"nara.raw\", settings: ())"),
+            )
+            .unwrap();
+        }
+        let mut cooker = Cooker::open(
+            project.path(),
+            &ProjectPaths::default(),
+            ExportTarget::Host,
+            ProjectTrust::Untrusted.into(),
+            ComponentSchemaCatalog::default(),
+            importers::registry().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            cooker
+                .build_pack_with_budget(
+                    &[],
+                    &ids,
+                    None,
+                    &mut || false,
+                    PackBudget {
+                        bytes: 6,
+                        entries: 2
+                    }
+                )
+                .unwrap()
+                .len(),
+            2
+        );
+        match cooker.build_pack_with_budget(
+            &[],
+            &ids,
+            None,
+            &mut || false,
+            PackBudget { bytes, entries },
+        ) {
+            Err(DeliveryError::Asset { id, path, message }) => {
+                assert_eq!(id, ids[1]);
+                assert_eq!(path, "assets/1.bin");
+                assert!(message.contains(expected), "{message}");
+            }
+            _ => panic!("expected a structured budget failure for the second asset"),
+        }
+    }
+
+    #[test]
+    fn cook_enforces_cumulative_payload_bytes() {
+        check_budget(5, 2, "payload byte budget");
+    }
+
+    #[test]
+    fn cook_enforces_cumulative_entry_count() {
+        check_budget(6, 1, "entry budget");
+    }
+}

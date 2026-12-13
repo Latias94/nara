@@ -9,7 +9,7 @@ use nara_render_core::{
 use nara_scene::spatial::{ChildOf, Spatial3dPlugin, Transform3d, Visibility};
 
 use super::*;
-use crate::{UiDocument, UiPlugin, parse_blueprint};
+use crate::{UiDocument, UiPlugin};
 
 fn app() -> App {
     let mut app = App::new();
@@ -19,12 +19,9 @@ fn app() -> App {
 }
 
 fn mount(app: &mut App) -> (UiId, (WorldUi3d, WorldUiMount)) {
-    let document = UiDocument::new(
-        parse_blueprint(
-            "@fret(1)\nexport component Panel() { button(label: \"Panel\", w: 40px, h: 40px) }",
-        )
-        .unwrap(),
-        "Panel",
+    let document = UiDocument::from_fretb(
+        include_bytes!("../fixtures/simple.fretb"),
+        "SmallPanelButton",
     )
     .unwrap();
     let id = app.world_mut().unwrap().non_send_mut::<Ui>().mount(
@@ -41,7 +38,7 @@ fn mount(app: &mut App) -> (UiId, (WorldUi3d, WorldUiMount)) {
 
 fn cooked_panel_source(app: &mut App) -> (AssetProductRef, Handle<UiDocumentAsset>) {
     use nara_asset::{
-        AssetAppExt, AssetSourcePath, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
+        AssetAppExt, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
         fret::FretDocumentAsset,
         source::{MemoryAssetSource, asset_id_path},
     };
@@ -49,21 +46,14 @@ fn cooked_panel_source(app: &mut App) -> (AssetProductRef, Handle<UiDocumentAsse
 
     let id = "ed887534-027e-4735-a0ff-871c4aeefaaf".parse().unwrap();
     let reference = AssetProductRef::primary(id);
-    let path = AssetSourcePath::new("panel.fret").unwrap();
-    // Two templates require both source and template to survive cloning.
+    // Two templates require both the asset reference and template to survive cloning.
     let document = FretDocumentAsset::new(
-        path.clone(),
-        [(
-            path,
-            Arc::from(
-                &b"@fret(1)\n\nexport component First() {\n    frame(key: \"other\", w: 20px, h: 20px)\n}\n\nexport component Panel() {\n    frame(key: \"panel\", w: 40px, h: 40px)\n}"[..],
-            ),
-        )]
-        .into(),
+        Arc::from(&include_bytes!("../fixtures/simple.fretb")[..]),
+        Default::default(),
+        Default::default(),
         Default::default(),
     )
     .unwrap();
-    crate::load_fret_blueprint(&document).unwrap();
     let mut source = MemoryAssetSource::new();
     source
         .insert(&asset_id_path(id), document.encode_cooked().unwrap())
@@ -231,14 +221,10 @@ fn document_mount_requeues_after_its_staged_image_is_prefetched() {
     let document = "ed887534-027e-4735-a0ff-871c4aeefaaf".parse().unwrap();
     let image = "ed887534-027e-4735-a0ff-871c4aeefab0".parse().unwrap();
     let image_reference = AssetProductRef::primary(image);
-    let path = AssetSourcePath::new("panel.fret").unwrap();
     let bundle = FretDocumentAsset::new(
-        path.clone(),
-        [(
-            path,
-            Arc::from(&b"@fret(1)\nexport component Panel() { frame(w: 40px, h: 40px) }"[..]),
-        )]
-        .into(),
+        Arc::from(&include_bytes!("../fixtures/panel.fretb")[..]),
+        Default::default(),
+        Default::default(),
         [(
             AssetSourcePath::new("image.png").unwrap(),
             FretAssetLink {

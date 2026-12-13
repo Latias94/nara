@@ -300,7 +300,7 @@ impl SurfaceGpu {
         patch: Option<&UiBundlePatch>,
     ) -> Result<(), WgpuRenderError> {
         let mut candidate = match patch {
-            Some(patch) => document.bundle_candidate(patch.blueprint.clone(), &patch.resources),
+            Some(patch) => document.bundle_candidate(patch.program.clone(), &patch.resources),
             None => document.detached(),
         }
         .map_err(validation)?;

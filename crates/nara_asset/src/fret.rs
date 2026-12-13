@@ -51,39 +51,63 @@ pub struct FretAssetLink {
     pub kind: NpakEntryKind,
 }
 
-/// Fret package inputs and typed links to independently loaded runtime resources.
+/// Host names omitted from the Fret v1 image's hashed binding tables.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FretHostBindings {
+    pub externs: Vec<String>,
+    pub actions: Vec<String>,
+    /// Record field names in ABI ordinal order, keyed by the bundle-local type ID.
+    pub record_fields: BTreeMap<u16, Vec<String>>,
+}
+
+/// A verified-at-load Fret image, embedded kit resources, and typed product links.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FretDocumentAsset {
-    entry: AssetSourcePath,
-    files: BTreeMap<AssetSourcePath, Arc<[u8]>>,
+    fretb: Arc<[u8]>,
+    bindings: FretHostBindings,
+    embedded: BTreeMap<AssetSourcePath, Arc<[u8]>>,
     resources: BTreeMap<AssetSourcePath, FretAssetLink>,
 }
 
 impl FretDocumentAsset {
     pub fn new(
-        entry: AssetSourcePath,
-        files: BTreeMap<AssetSourcePath, Arc<[u8]>>,
+        fretb: Arc<[u8]>,
+        bindings: FretHostBindings,
+        embedded: BTreeMap<AssetSourcePath, Arc<[u8]>>,
         resources: BTreeMap<AssetSourcePath, FretAssetLink>,
     ) -> Result<Self, FretAssetError> {
-        if !files.contains_key(&entry) {
-            return Err(FretAssetError::MissingEntry(entry));
+        if !fretb.starts_with(b"FRETB\0\x01\0") {
+            return Err(FretAssetError::Invalid("expected a Fret v1 image"));
         }
         check_limit(
-            files.len(),
+            embedded.len(),
             MAX_FRET_DOCUMENT_FILES,
-            "Fret package file count",
+            "embedded file count",
         )?;
         check_limit(resources.len(), MAX_FRET_LINKS, "resource count")?;
-        for (path, bytes) in &files {
+        check_limit(
+            bindings.record_fields.len(),
+            MAX_FRET_LINKS,
+            "host record count",
+        )?;
+        for names in [&bindings.externs, &bindings.actions]
+            .into_iter()
+            .chain(bindings.record_fields.values())
+        {
+            check_limit(names.len(), MAX_FRET_LINKS, "host name count")?;
+            for name in names {
+                check_limit(name.len(), MAX_FRET_PATH_BYTES, "host name bytes")?;
+                if name.is_empty() {
+                    return Err(FretAssetError::Invalid("empty host name"));
+                }
+            }
+        }
+        for path in embedded.keys() {
             check_limit(
                 path.as_str().len(),
                 MAX_FRET_PATH_BYTES,
-                "Fret package path bytes",
+                "embedded path bytes",
             )?;
-            if path == &entry || is_fret_source(path.as_str()) {
-                check_limit(bytes.len(), MAX_FRET_DOCUMENT_BYTES, "document bytes")?;
-                std::str::from_utf8(bytes)?;
-            }
         }
         for (path, link) in &resources {
             check_limit(
@@ -91,7 +115,7 @@ impl FretDocumentAsset {
                 MAX_FRET_PATH_BYTES,
                 "resource path bytes",
             )?;
-            if is_fret_source(path.as_str()) && files.contains_key(path) {
+            if embedded.contains_key(path) {
                 return Err(FretAssetError::DuplicateUri(path.clone()));
             }
             if !matches!(
@@ -106,26 +130,25 @@ impl FretDocumentAsset {
             }
         }
         let asset = Self {
-            entry,
-            files,
+            fretb,
+            bindings,
+            embedded,
             resources,
         };
         check_limit(asset.encoded_len(), MAX_FRET_PRODUCT_BYTES, "product bytes")?;
         Ok(asset)
     }
 
-    pub const fn entry(&self) -> &AssetSourcePath {
-        &self.entry
+    pub fn fretb(&self) -> &[u8] {
+        &self.fretb
     }
 
-    pub fn document(&self, uri: &str) -> Option<&Arc<[u8]>> {
-        (uri == self.entry.as_str() || is_fret_source(uri))
-            .then(|| self.files.get(uri))
-            .flatten()
+    pub const fn bindings(&self) -> &FretHostBindings {
+        &self.bindings
     }
 
-    pub fn files(&self) -> impl Iterator<Item = (&AssetSourcePath, &[u8])> {
-        self.files
+    pub fn embedded(&self) -> impl Iterator<Item = (&AssetSourcePath, &[u8])> {
+        self.embedded
             .iter()
             .map(|(path, bytes)| (path, bytes.as_ref()))
     }
@@ -145,16 +168,9 @@ impl FretDocumentAsset {
     }
 }
 
-fn is_fret_source(path: &str) -> bool {
-    path.rsplit_once('.')
-        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("fret"))
-}
-
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum FretAssetError {
-    #[error("UI document bundle is missing its entry document '{0}'")]
-    MissingEntry(AssetSourcePath),
     #[error("duplicate UI asset URI '{0}'")]
     DuplicateUri(AssetSourcePath),
     #[error("unsupported UI asset dependency kind {0:?}")]

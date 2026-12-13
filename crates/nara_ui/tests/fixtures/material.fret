@@ -1,0 +1,8 @@
+@fret(1)
+
+export component Panel() {
+    row {
+        sprite(w: 12px, h: 16px, texture: asset("panel.atlas.json/icon"))
+        frame(w: 4px, h: 16px) @material("panel.ui.wesl")
+    }
+}

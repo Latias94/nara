@@ -20,7 +20,11 @@ fn export_guards_destination_and_trust_before_running_cargo() {
             |_| panic!("unexpected build"),
         )
     };
-    for target in [ExportTarget::Host, ExportTarget::Web] {
+    for target in [
+        ExportTarget::Host,
+        #[cfg(feature = "web-export")]
+        ExportTarget::Web,
+    ] {
         assert!(matches!(
             export(target, ProjectTrust::Untrusted).unwrap_err(),
             DeliveryError::UntrustedProject
@@ -37,6 +41,7 @@ fn export_guards_destination_and_trust_before_running_cargo() {
             temp.path(),
             &cancelled,
             crate::delivery::ExportOptions {
+                #[cfg(feature = "web-export")]
                 target: ExportTarget::Web,
                 ..Default::default()
             },
@@ -55,6 +60,7 @@ fn export_guards_destination_and_trust_before_running_cargo() {
     );
 }
 
+#[cfg(feature = "web-export")]
 #[test]
 fn web_export_stages_nested_static_files_and_boot_metadata() {
     let root = tempfile::tempdir().unwrap();
@@ -107,6 +113,7 @@ fn web_export_stages_nested_static_files_and_boot_metadata() {
     }
 }
 
+#[cfg(feature = "web-export")]
 #[test]
 fn web_export_rejects_invalid_static_configuration_before_running_tools() {
     let root = tempfile::tempdir().unwrap();
@@ -203,6 +210,7 @@ fn web_export_rejects_invalid_static_configuration_before_running_tools() {
     }
 }
 
+#[cfg(feature = "web-export")]
 #[test]
 fn web_feature_overrides_preserve_binary_requirements_and_can_be_empty() {
     let root = tempfile::tempdir().unwrap();

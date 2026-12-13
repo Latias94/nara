@@ -2,8 +2,7 @@ use std::path::Path;
 
 use nara_asset::{
     AssetPathScope, AssetScanError, AssetSourcePath, HEIGHTFIELD_IMPORTER, ImportContext,
-    ImporterRegistry, ProjectAssetDatabase,
-    heightfield::{MAX_HEIGHTFIELD_SOURCE_BYTES, register_heightfield_importer},
+    ImporterRegistry, ProjectAssetDatabase, heightfield::MAX_HEIGHTFIELD_SOURCE_BYTES,
     source::ProjectAssetSource,
 };
 use nara_core::vfs::DirAssetSource;
@@ -17,6 +16,7 @@ pub(crate) fn check_sources(
     project: &Path,
     asset_root: &AssetSourcePath,
     database: &ProjectAssetDatabase,
+    importers: &ImporterRegistry,
 ) -> Result<Vec<Diagnostic>, AssetScanError> {
     let mut assets = database
         .records()
@@ -34,7 +34,7 @@ pub(crate) fn check_sources(
     let source = ProjectAssetSource::new(&directory, database);
     let mut diagnostics = Vec::new();
     for asset in assets {
-        if let Err(error) = import_heightfield(&source, asset_root, asset) {
+        if let Err(error) = import_with_registry(importers, &source, asset_root, asset) {
             diagnostics.extend_from_slice(error.diagnostics());
         }
     }
@@ -46,21 +46,33 @@ pub fn import_heightfield(
     asset_root: &AssetSourcePath,
     asset: IndexedAsset<'_>,
 ) -> Result<nara_asset::ImportedBundle, InspectError> {
-    let diagnostic = |message: String| {
-        asset.locate(Diagnostic::error(
-            "nara.import.heightfield",
-            "import",
-            message,
-        ))
-    };
+    let importers = crate::check::inspection_importers()
+        .map_err(|error| heightfield_diagnostic(asset, error.to_string()))?;
+    import_with_registry(&importers, source, asset_root, asset)
+}
+
+fn heightfield_diagnostic(asset: IndexedAsset<'_>, message: String) -> Diagnostic {
+    asset.locate(Diagnostic::error(
+        "nara.import.heightfield",
+        "import",
+        message,
+    ))
+}
+
+fn import_with_registry(
+    importers: &ImporterRegistry,
+    source: &ProjectAssetSource<'_>,
+    asset_root: &AssetSourcePath,
+    asset: IndexedAsset<'_>,
+) -> Result<nara_asset::ImportedBundle, InspectError> {
+    let diagnostic = |message| heightfield_diagnostic(asset, message);
+
     let bytes = asset
         .read(source, MAX_HEIGHTFIELD_SOURCE_BYTES as u64)
         .map_err(|error| diagnostic(error.to_string()))?;
     let platform = nara_asset::cook::host_import_target();
     let context = ImportContext::new(asset.meta(), &platform)
         .with_project_source(source, AssetPathScope::under(asset_root.clone()));
-    let mut importers = ImporterRegistry::new();
-    register_heightfield_importer(&mut importers).map_err(|error| diagnostic(error.to_string()))?;
     importers
         .import(&bytes, &context)
         .map_err(|error| diagnostic(error.to_string()).into())

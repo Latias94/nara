@@ -6,14 +6,10 @@ use nara_input::InputPlugin;
 use nara_window::WindowId;
 
 use super::*;
-use crate::{UiPlugin, parse_blueprint};
+use crate::UiPlugin;
 
 fn document() -> UiDocument {
-    UiDocument::new(
-        parse_blueprint("@fret(1)\nexport component Hud() { frame }").unwrap(),
-        "Hud",
-    )
-    .unwrap()
+    UiDocument::from_fretb(include_bytes!("../fixtures/simple.fretb"), "Hud").unwrap()
 }
 
 #[derive(Resource, Default)]
