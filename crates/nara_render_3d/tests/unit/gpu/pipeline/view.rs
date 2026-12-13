@@ -53,3 +53,77 @@ fn sparse_wind_is_vertex_only_and_keeps_shadow_offsets() {
         }
     }
 }
+
+#[test]
+fn webgpu_core_stock_and_custom_pipeline_layouts() {
+    use crate::assert_webgpu_core_layout as check;
+    use crate::gpu::pipeline::{
+        TRANSMISSION_ENTRIES, atmosphere_entries, custom_entry, geometry_entries, sky_entries,
+        stock_material_entries,
+    };
+    use nara_pbr_shader::Material3dBindingKind as Kind;
+
+    check("PBR sky", &[&sky_entries()]);
+    check("Atmospheric sky", &[&atmosphere_entries()]);
+    let geometry = geometry_entries();
+    for (tier, color, textures, samplers) in [
+        (MaterialLayoutTier::FullPbr, PbrViewPass::Lit, 2, 7),
+        (MaterialLayoutTier::LeanPbr, PbrViewPass::Lit, 6, 9),
+        (MaterialLayoutTier::UnlitCustom, PbrViewPass::Unlit, 15, 15),
+    ] {
+        let stock = stock_material_entries(tier);
+        for pass in [
+            color,
+            PbrViewPass::Depth,
+            PbrViewPass::Motion,
+            PbrViewPass::Shadow,
+        ] {
+            let cloud = tier == MaterialLayoutTier::FullPbr && pass == PbrViewPass::Lit;
+            let label = format!("{tier:?}/{pass:?}");
+            check(
+                &label,
+                &[
+                    &PbrViewLayoutKey::new(pass, cloud, false).entries(),
+                    &geometry,
+                    &stock,
+                ],
+            );
+            for scene_color in [false, true] {
+                let kinds = [
+                    Kind::Uniform { min_size: 16 },
+                    Kind::Storage { min_size: 16 },
+                ]
+                .into_iter()
+                .chain(scene_color.then_some(Kind::SceneColorImage))
+                .chain(scene_color.then_some(Kind::SceneColorSampler))
+                .chain(std::iter::repeat_n(
+                    Kind::Texture2d,
+                    textures - usize::from(scene_color),
+                ))
+                .chain(std::iter::repeat_n(
+                    Kind::Sampler,
+                    samplers - usize::from(scene_color),
+                ));
+                let custom = kinds
+                    .enumerate()
+                    .map(|(i, ty)| custom_entry(i as u32, ty))
+                    .collect::<Vec<_>>();
+                let view = PbrViewLayoutKey::new(pass, cloud, true).entries();
+                check(
+                    &format!("Custom {label}, scene color={scene_color}"),
+                    &[&view, &geometry, &stock, &custom],
+                );
+            }
+        }
+    }
+    let view = PbrViewLayoutKey::new(PbrViewPass::Transmission, true, false).entries();
+    check(
+        "Stock transmission",
+        &[
+            &view,
+            &geometry,
+            &stock_material_entries(MaterialLayoutTier::FullPbr),
+            &TRANSMISSION_ENTRIES,
+        ],
+    );
+}

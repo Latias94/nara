@@ -170,7 +170,7 @@ impl WorldLighting {
         Self::create(device, true)
     }
 
-    fn create(device: &wgpu::Device, directional_cookies: bool) -> Self {
+    pub(crate) fn layout_entries(directional_cookies: bool) -> Vec<wgpu::BindGroupLayoutEntry> {
         let fragment = wgpu::ShaderStages::FRAGMENT;
         let mut entries = vec![
             texture_layout(
@@ -213,9 +213,13 @@ impl WorldLighting {
                 },
             ]);
         }
+        entries
+    }
+
+    fn create(device: &wgpu::Device, directional_cookies: bool) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_world_lighting"),
-            entries: &entries,
+            entries: &Self::layout_entries(directional_cookies),
         });
         let comparison = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: Some(wgpu::CompareFunction::GreaterEqual),
@@ -303,7 +307,7 @@ impl WorldLighting {
             nara_render_3d::ScreenLightingFallbacks::new(gpu.device(), gpu.queue())
         });
         let ao = view
-            .ambient_visibility
+            .screen_indirect_ao
             .unwrap_or(&fallback.indirect)
             .clone();
         let contact_shadows = view
@@ -316,7 +320,7 @@ impl WorldLighting {
         };
         let residency = [
             view.shadow_cascades_residency,
-            view.ambient_visibility_residency,
+            view.screen_indirect_ao_residency,
             view.contact_shadows_residency,
             cloud_token,
             cookies.map(|cookie| cookie.atlas_residency),

@@ -68,10 +68,11 @@ impl SharedPlan {
         let mut compute = Vec::new();
         for features in stages {
             for (index, feature) in features.iter().enumerate() {
+                let declared = feature.descriptor();
+                validate_compute_only(feature.as_ref(), declared)?;
                 if !feature_active(feature.as_ref(), view, has_csm) {
                     continue;
                 }
-                let declared = feature.descriptor();
                 plan.screen_depth |= declared.flags.contains(FeatureFlags::SCREEN_DEPTH);
                 plan.opaque_history |= declared.flags.contains(FeatureFlags::OPAQUE_HISTORY);
                 let location = |hook| FeatureLocation {
@@ -161,11 +162,21 @@ impl SharedPlan {
             compute_dependencies.retain(|&(_, producer, _)| producer != feature);
             plan.order.push((feature.stage as usize, feature.index));
         }
-        plan.validate_extensions()?;
+        plan.validate_extensions(view)?;
         Ok(plan)
     }
 
-    fn validate_extensions(&self) -> Result<(), WgpuRenderError> {
+    fn validate_extensions(&self, view: &ExtractedView) -> Result<(), WgpuRenderError> {
+        for &(key, descriptor) in &self.outputs {
+            let contact = key == Render3dShared::CONTACT_SHADOWS;
+            if !contact && key != Render3dShared::SCREEN_INDIRECT {
+                continue;
+            }
+            let producer = self.metadata.producers[&key];
+            if let Err(kind) = validate_screen_output(view, producer.hook, descriptor, contact) {
+                return Err(self.metadata.texture_error(key, producer, kind).into());
+            }
+        }
         if let Some(mask) = self.metadata.get::<crate::ProjectedLightMask>() {
             let compatible = self.outputs.iter().any(|&(key, descriptor)| {
                 key == mask.texture
@@ -261,6 +272,103 @@ impl SharedPlan {
     }
 }
 
+fn validate_screen_output(
+    view: &ExtractedView,
+    hook: FeatureHook,
+    descriptor: PooledTextureDescriptor,
+    contact: bool,
+) -> Result<(), ErrorKind> {
+    use wgpu::TextureUsages as Usage;
+    if hook != FeatureHook::Compute {
+        return Err(ErrorKind::InvalidWriteHook);
+    }
+    if descriptor.dimension != wgpu::TextureDimension::D2
+        || descriptor.size.depth_or_array_layers != 1
+        || descriptor
+            .view_dimension
+            .is_some_and(|dim| dim != wgpu::TextureViewDimension::D2)
+        || descriptor.view_aspect != wgpu::TextureAspect::All
+    {
+        return Err(ErrorKind::InvalidDimension);
+    }
+    if descriptor.sample_count != 1 {
+        return Err(ErrorKind::InvalidSampleCount);
+    }
+    if descriptor.mip_level_count != 1 {
+        return Err(ErrorKind::InvalidMipCount);
+    }
+    let format_ok = if contact {
+        descriptor.format == wgpu::TextureFormat::R32Float
+    } else {
+        descriptor.format.sample_type(None, None)
+            == Some(wgpu::TextureSampleType::Float { filterable: true })
+    };
+    if !format_ok {
+        return Err(ErrorKind::InvalidFormat);
+    }
+    let usage = descriptor.usage;
+    if !descriptor
+        .format
+        .guaranteed_format_features(wgpu::Features::empty())
+        .allowed_usages
+        .contains(usage)
+        || (contact && !usage.contains(Usage::STORAGE_BINDING))
+        || (!contact
+            && (!usage.contains(Usage::TEXTURE_BINDING)
+                || !usage.intersects(
+                    Usage::STORAGE_BINDING | Usage::RENDER_ATTACHMENT | Usage::COPY_DST,
+                )))
+    {
+        return Err(ErrorKind::InvalidUsage);
+    }
+    let viewport = view.viewport;
+    if viewport
+        .physical_x
+        .checked_add(viewport.physical_width)
+        .is_none_or(|x| x > descriptor.size.width)
+        || viewport
+            .physical_y
+            .checked_add(viewport.physical_height)
+            .is_none_or(|y| y > descriptor.size.height)
+    {
+        return Err(ErrorKind::InvalidExtent);
+    }
+    Ok(())
+}
+
+fn validate_compute_only(
+    feature: &dyn RenderFeature3d,
+    descriptor: crate::FeatureDescriptor,
+) -> Result<(), WgpuRenderError> {
+    if !descriptor.flags.contains(FeatureFlags::COMPUTE_ONLY) {
+        return Ok(());
+    }
+    let flags = descriptor.flags
+        & (FeatureFlags::SCENE_COLOR
+            | FeatureFlags::OPAQUE_DEPTH
+            | FeatureFlags::SCENE_LIGHTING
+            | FeatureFlags::DIRECTIONAL_COOKIES
+            | FeatureFlags::DEPTH_PREPASS
+            | FeatureFlags::CAST_SHADOWS
+            | FeatureFlags::LATE_DRAW);
+    let hook = descriptor
+        .shared_reads
+        .iter()
+        .map(|input| input.hook)
+        .chain(descriptor.shared_writes.iter().map(|output| output.hook))
+        .find(|hook| *hook != FeatureHook::Compute);
+    if !flags.is_empty() || hook.is_some() {
+        return Err(WgpuRenderError::Pass(std::sync::Arc::new(
+            crate::ComputeOnlyFeatureError {
+                feature: feature.name(),
+                flags,
+                hook,
+            },
+        )));
+    }
+    Ok(())
+}
+
 fn hook_enabled(hook: FeatureHook, flags: FeatureFlags, has_csm: bool) -> bool {
     match hook {
         FeatureHook::ShadowPrepare | FeatureHook::ShadowDraw => {
@@ -285,6 +393,18 @@ pub(in crate::gpu) fn feature_active(
                 .contains(crate::FeatureFlags::REQUIRE_SHADOW_CASCADES))
 }
 
+pub(in crate::gpu) fn raster_feature_active(
+    feature: &dyn RenderFeature3d,
+    view: &ExtractedView,
+    has_csm: bool,
+) -> bool {
+    feature_active(feature, view, has_csm)
+        && !feature
+            .descriptor()
+            .flags
+            .contains(FeatureFlags::COMPUTE_ONLY)
+}
+
 #[derive(Clone, Copy, Default)]
 pub(in crate::gpu) struct StageNeeds {
     pub active: bool,
@@ -304,13 +424,7 @@ impl StageNeeds {
         let mut active = false;
         let flags = features
             .iter()
-            .filter(|feature| {
-                feature_active(feature.as_ref(), view, has_csm)
-                    && !feature
-                        .descriptor()
-                        .flags
-                        .contains(FeatureFlags::COMPUTE_ONLY)
-            })
+            .filter(|feature| raster_feature_active(feature.as_ref(), view, has_csm))
             .fold(FeatureFlags::empty(), |flags, feature| {
                 active = true;
                 flags | feature.descriptor().flags
@@ -341,7 +455,7 @@ pub(super) fn with_feature_scratch(
         features
             .iter()
             .enumerate()
-            .filter(|(_, feature)| feature_active(feature.as_ref(), view, has_csm))
+            .filter(|(_, feature)| raster_feature_active(feature.as_ref(), view, has_csm))
             .filter_map(|(index, feature)| {
                 feature.scratch_texture(view).map(|descriptor| {
                     graph.transient(texture::FEATURE_SCRATCH.indexed(index), descriptor)

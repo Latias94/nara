@@ -7,7 +7,9 @@ use nara_asset::model::{Material3dAsset, Material3dDescriptor};
 use nara_core::{Color, Mat4, Vec3, camera::rh::view::look_to_mat4};
 use nara_ecs::{Entity, World};
 use nara_gi_3d::install_gi_3d;
-use nara_render_3d::{Camera3d, Gpu3dPass, Mesh3d, Projection3d, StandardMaterial, geometry};
+use nara_render_3d::{
+    Camera3d, Gi3dViewStatus, Gpu3dPass, Mesh3d, Projection3d, StandardMaterial, geometry,
+};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderFrameTarget,
     RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewPipelineId,
@@ -71,11 +73,17 @@ pub(super) struct RenderTest {
 
 impl RenderTest {
     pub(super) fn new(extra: impl FnOnce(&mut Gpu3dPass)) -> Self {
+        Self::with_features(|pass| {
+            install_gi_3d(pass);
+            extra(pass);
+        })
+    }
+
+    pub(super) fn with_features(install: impl FnOnce(&mut Gpu3dPass)) -> Self {
         let gpu = vulkan();
         let mut renderer = Renderer::new(gpu.clone());
         let mut pass = Gpu3dPass::default();
-        install_gi_3d(&mut pass);
-        extra(&mut pass);
+        install(&mut pass);
         renderer
             .passes_mut()
             .register_view_pass(ViewPipelineId::RENDER_3D, pass)
@@ -145,6 +153,36 @@ impl RenderTest {
             target,
             report,
         }
+    }
+
+    pub(super) fn gi_status(&mut self) -> Gi3dViewStatus {
+        self.renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)
+            .unwrap()
+            .gi_status(self.view)
+            .unwrap()
+            .clone()
+    }
+
+    pub(super) fn rebase(&mut self, shift: Vec3) {
+        self.translate(shift);
+        self.world.insert_resource(WorldOriginOffset3d {
+            accumulated_offset: (-shift).as_dvec3().to_array(),
+            generation: 1,
+            last_delta: -shift,
+        });
+    }
+
+    pub(super) fn translate(&mut self, shift: Vec3) {
+        let mut transforms = self
+            .world
+            .query::<(&mut Transform3d, &mut GlobalTransform3d)>();
+        for (mut transform, mut global) in transforms.iter_mut(&mut self.world) {
+            transform.translation += shift;
+            *global = GlobalTransform3d::from_transform(*transform);
+        }
+        self.pose.w_axis += shift.extend(0.0);
     }
 }
 

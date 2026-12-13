@@ -112,7 +112,8 @@ fn main(@builtin(workgroup_id) slot: vec3u, @builtin(local_invocation_index) lan
     let previous_local = vec3i(local) + lattice.shift.xyz;
     let retained = lattice.oct_phase_valid.w != 0u && all(previous_local >= vec3i(0)) && all(previous_local < vec3i(counts));
     let index = (slot.z * counts.y + slot.y) * counts.x + slot.x;
-    let refresh = index % 4u == lattice.oct_phase_valid.z;
+    // A new toroidal slot must be valid before the resolve can interpolate across it.
+    let refresh = !retained || index % 4u == lattice.oct_phase_valid.z;
     if refresh {
         let y = 1.0 - 2.0 * (f32(lane) + 0.5) / f32(RAYS);
         let phase = fract(f32(index) * 0.75487766) * 6.2831853;

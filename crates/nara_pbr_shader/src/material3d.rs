@@ -292,6 +292,10 @@ pub enum ShaderCompileError {
 /// `lighting_custom` can also access the main pass's view and lighting resources, including
 /// `scene_color_image` and `scene_color_sampler` when enabled. Its `screen_uv` is normalized
 /// to the attachment. Use `clamp_scene_color_uv` after applying any UV offset.
+/// `nara_screen_indirect(input)` returns diffuse irradiance and `nara_ambient_occlusion(input)`
+/// returns screen-space visibility. Binding 14 is `screen_indirect_ao` (RGB irradiance, A
+/// visibility). The helpers read the opaque surface's lighting at the fragment's pixel, including
+/// from scene-color hooks. Layouts without the binding return zero irradiance and full visibility.
 /// Hook shaders require error-level `derivative_uniformity` diagnostics.
 pub fn compile_material_3d(
     source: &str,

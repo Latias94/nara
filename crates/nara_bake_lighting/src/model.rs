@@ -175,12 +175,12 @@ pub(super) fn finish(
     document: &mut SceneDocument,
     expansions: Vec<Expansion>,
     bound: &BTreeSet<usize>,
-    stripped_lights: &BTreeSet<usize>,
+    retained_lights: &BTreeSet<usize>,
 ) {
     let mut unused = BTreeSet::new();
     for expansion in expansions {
         if bound.range(expansion.generated.clone()).next().is_some()
-            || stripped_lights
+            || retained_lights
                 .range(expansion.generated.clone())
                 .next()
                 .is_some()

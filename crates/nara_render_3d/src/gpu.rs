@@ -25,6 +25,7 @@ mod extension_render_tests;
 pub mod fog;
 mod frame;
 mod frame_images;
+pub(crate) mod gi_status;
 mod gpu_driven;
 mod gtao;
 mod ibl;
@@ -37,6 +38,7 @@ mod material;
 mod morph;
 mod motion;
 mod pipeline;
+pub use pipeline::scene_lighting_layout_entries;
 
 pub(crate) mod presentation;
 mod pso_delivery;
@@ -116,6 +118,7 @@ pub struct Gpu3dPass {
     normal_views: Vec<RenderViewId>,
     shadow_texture_limit: Option<u32>,
     active_features_for_target: bool,
+    gi: gi_status::GiDiagnostics,
     startup_prewarm: Option<StartupPrewarm>,
     redraw_waker: Option<Waker>,
     features: [Vec<Box<dyn RenderFeature3d>>; 4],
@@ -464,8 +467,8 @@ impl<'a> FeatureViewBase<'a> {
             opaque_scene_color_residency: None,
             opaque_depth_residency: None,
             shadow_cascades_residency: None,
-            ambient_visibility: None,
-            ambient_visibility_residency: None,
+            screen_indirect_ao: None,
+            screen_indirect_ao_residency: None,
             contact_shadows: None,
             contact_shadows_residency: None,
             directional_shadow_caster: self.active_cascades.map(shadows::Cascades::caster),

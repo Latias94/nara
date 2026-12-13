@@ -458,28 +458,80 @@ pub(super) struct FoliageGpu {
     submission: u64,
 }
 
+struct FoliageLayoutEntries {
+    compute: [wgpu::BindGroupLayoutEntry; 5],
+    scratch: [wgpu::BindGroupLayoutEntry; 1],
+    render: [wgpu::BindGroupLayoutEntry; 2],
+    motion: [wgpu::BindGroupLayoutEntry; 3],
+}
+
+fn layout_entries() -> FoliageLayoutEntries {
+    use wgpu::BufferBindingType::{Storage, Uniform};
+    let read = Storage { read_only: true };
+    let write = Storage { read_only: false };
+    let vertex = wgpu::ShaderStages::VERTEX;
+    let compute_buffers = [Uniform, read, read, write, write];
+    FoliageLayoutEntries {
+        compute: std::array::from_fn(|binding| wgpu::BindGroupLayoutEntry {
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ..buffer_layout(binding as u32, compute_buffers[binding])
+        }),
+        scratch: [wgpu::BindGroupLayoutEntry {
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ..buffer_layout(0, write)
+        }],
+        render: [
+            buffer_layout(0, Uniform),
+            wgpu::BindGroupLayoutEntry {
+                visibility: wgpu::ShaderStages::VERTEX,
+                ..buffer_layout(1, read)
+            },
+        ],
+        motion: [
+            texture_layout(
+                0,
+                vertex,
+                wgpu::TextureSampleType::Float { filterable: true },
+                wgpu::TextureViewDimension::D2,
+            ),
+            sampler_layout(1, vertex, wgpu::SamplerBindingType::Filtering),
+            wgpu::BindGroupLayoutEntry {
+                visibility: vertex,
+                ..buffer_layout(2, read)
+            },
+        ],
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn webgpu_core_foliage_layouts() {
+    let entries = layout_entries();
+    nara_render_3d::assert_webgpu_core_layout(
+        "Foliage cull",
+        &[&entries.compute, &entries.scratch],
+    );
+    nara_render_3d::assert_webgpu_core_layout(
+        "Foliage draw and motion",
+        &[
+            &entries.render,
+            &crate::gpu::WorldLighting::layout_entries(true),
+            &entries.motion,
+        ],
+    );
+}
+
 impl FoliageGpu {
     pub(super) fn new(gpu: &GpuContext, heightfield_buffers: SharedHeightfieldBuffers) -> Self {
-        use wgpu::BufferBindingType::{Storage, Uniform};
-
         let device = gpu.device();
-        let read = Storage { read_only: true };
-        let write = Storage { read_only: false };
-        let compute_entries = [Uniform, read, read, write, write];
-        let compute_entries: [_; 5] = std::array::from_fn(|binding| wgpu::BindGroupLayoutEntry {
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ..buffer_layout(binding as u32, compute_entries[binding])
-        });
+        let entries = layout_entries();
         let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_foliage3d_cull"),
-            entries: &compute_entries,
+            entries: &entries.compute,
         });
         let scratch_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_foliage3d_scan"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ..buffer_layout(0, write)
-            }],
+            entries: &entries.scratch,
         });
         let compute_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -500,30 +552,11 @@ impl FoliageGpu {
         });
         let render_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_foliage3d_draw"),
-            entries: &[
-                buffer_layout(0, Uniform),
-                wgpu::BindGroupLayoutEntry {
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ..buffer_layout(1, read)
-                },
-            ],
+            entries: &entries.render,
         });
-        let vertex = wgpu::ShaderStages::VERTEX;
         let motion_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_foliage3d_motion"),
-            entries: &[
-                texture_layout(
-                    0,
-                    vertex,
-                    wgpu::TextureSampleType::Float { filterable: true },
-                    wgpu::TextureViewDimension::D2,
-                ),
-                sampler_layout(1, vertex, wgpu::SamplerBindingType::Filtering),
-                wgpu::BindGroupLayoutEntry {
-                    visibility: vertex,
-                    ..buffer_layout(2, read)
-                },
-            ],
+            entries: &entries.motion,
         });
         let wind_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nara_foliage3d_wind_repeat"),

@@ -20,7 +20,7 @@ use nara_render_data::SsilSettings;
 
 use super::{
     motion::MotionBindings,
-    pipeline::{DEPTH_FORMAT, RasterPipeline},
+    pipeline::{DEPTH_FORMAT, RasterPipeline, buffer_entry, depth_texture_entry},
     scene::Camera,
     schedule, set_viewport, validate_viewport,
 };
@@ -55,8 +55,14 @@ impl GtaoPipelines {
             source: wgpu::ShaderSource::Wgsl(GTAO.into()),
         });
         Self {
-            evaluate: create_pipeline(device, &shader, EVALUATE, "fs_gtao", FORMAT),
-            blur: create_pipeline(device, &shader, BLUR, "fs_gtao_blur", FORMAT),
+            evaluate: create_pipeline(device, &shader, EVALUATE, "fs_gtao", &[Some(FORMAT.into())]),
+            blur: create_pipeline(
+                device,
+                &shader,
+                BLUR,
+                "fs_gtao_blur",
+                &[Some(FORMAT.into())],
+            ),
             pending: None,
             history: history::OpaqueHistory::new(device, &shader),
         }
@@ -162,11 +168,10 @@ impl GtaoPipelines {
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
         pass: ViewPassResources<'_>,
-        normalization: (f32, ViewTemporalContext),
+        exposure: f32,
         neutral: &wgpu::TextureView,
     ) -> Result<(), WgpuRenderError> {
-        self.history
-            .capture(context, view, pass, normalization, neutral)
+        self.history.capture(context, view, pass, exposure, neutral)
     }
 }
 
@@ -210,7 +215,7 @@ impl NormalPipelines {
                 &shader,
                 NORMAL,
                 "fs_view_normal",
-                NORMAL_FORMAT,
+                &[Some(NORMAL_FORMAT.into())],
             );
             let layout = pipeline.get_bind_group_layout(0);
             (pipeline, layout)
@@ -384,9 +389,64 @@ fn create_pipeline(
     shader: &wgpu::ShaderModule,
     label: &str,
     fragment: &str,
-    format: wgpu::TextureFormat,
+    targets: &[Option<wgpu::ColorTargetState>],
 ) -> wgpu::RenderPipeline {
-    RasterPipeline::fullscreen(label, shader, fragment, &[Some(format.into())]).create(device)
+    let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &layout_entries(fragment),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(&group)],
+        immediate_size: 0,
+    });
+    RasterPipeline {
+        layout: Some(&layout),
+        ..RasterPipeline::fullscreen(label, shader, fragment, targets)
+    }
+    .create(device)
+}
+
+fn layout_entries(fragment: &str) -> Vec<wgpu::BindGroupLayoutEntry> {
+    let stage = wgpu::ShaderStages::FRAGMENT;
+    let uniform = wgpu::BufferBindingType::Uniform;
+    let depth = depth_texture_entry(1, wgpu::TextureViewDimension::D2);
+    let texture = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: stage,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    let view = buffer_entry::<GtaoView>(0, stage, uniform);
+    match fragment {
+        "fs_gtao" => vec![view, depth, texture(3), texture(4), texture(5)],
+        "fs_gtao_blur" => vec![view, depth, texture(2)],
+        "fs_view_normal" => vec![view, depth],
+        "fs_opaque_history" => vec![
+            depth,
+            texture(2),
+            texture(6),
+            buffer_entry::<[f32; 4]>(7, stage, uniform),
+        ],
+        _ => unreachable!("unknown screen lighting entry {fragment}"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn webgpu_core_gtao_ssil_and_history_layouts() {
+    for entry in [
+        "fs_gtao",
+        "fs_gtao_blur",
+        "fs_view_normal",
+        "fs_opaque_history",
+    ] {
+        crate::assert_webgpu_core_layout(entry, &[&layout_entries(entry)]);
+    }
 }
 
 #[cfg(test)]

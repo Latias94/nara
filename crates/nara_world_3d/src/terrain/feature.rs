@@ -95,31 +95,44 @@ struct TerrainBinding {
     last_used: Option<NonZeroU64>,
 }
 
+fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
+    let storage = wgpu::BufferBindingType::Storage { read_only: true };
+    let [albedo, normal, roughness_ao, sampler] = TerrainTextureCache::layout();
+    [
+        wgpu::BindGroupLayoutEntry {
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: wgpu::BufferSize::new(size_of::<TerrainUniform>() as u64),
+            },
+            ..buffer_layout(0, wgpu::BufferBindingType::Uniform)
+        },
+        buffer_layout(1, storage),
+        buffer_layout(2, storage),
+        albedo,
+        normal,
+        roughness_ao,
+        sampler,
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn webgpu_core_terrain_layout() {
+    nara_render_3d::assert_webgpu_core_layout(
+        TERRAIN_LABEL,
+        &[&layout_entries(), &WorldLighting::layout_entries(true)],
+    );
+}
+
 impl TerrainGpu {
     fn new(gpu: &mut RenderFeature3dPrepare<'_, '_>, submission: Option<NonZeroU64>) -> Self {
-        let storage = wgpu::BufferBindingType::Storage { read_only: true };
         let lighting = WorldLighting::with_directional_cookies(gpu.device());
-        let [albedo, normal, roughness_ao, sampler] = TerrainTextureCache::layout();
         let pipeline = SurfacePipeline::new(
             gpu.device(),
             TERRAIN_LABEL,
             TERRAIN_3D,
-            &[
-                wgpu::BindGroupLayoutEntry {
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(size_of::<TerrainUniform>() as u64),
-                    },
-                    ..buffer_layout(0, wgpu::BufferBindingType::Uniform)
-                },
-                buffer_layout(1, storage),
-                buffer_layout(2, storage),
-                albedo,
-                normal,
-                roughness_ao,
-                sampler,
-            ],
+            &layout_entries(),
             &lighting.layout,
         );
         Self {

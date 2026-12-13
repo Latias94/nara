@@ -20,6 +20,11 @@ use crate::{
 };
 
 const LABEL: &str = "nara_3d_contact_shadows";
+pub(super) const ENTRIES: [wgpu::BindGroupLayoutEntry; 3] = [
+    super::compute_entry(0, super::uniform::<ContactView>()),
+    super::compute_entry(1, super::sampled(wgpu::TextureSampleType::Depth)),
+    super::compute_entry(2, super::storage(wgpu::TextureFormat::R32Float)),
+];
 
 #[derive(Default)]
 pub(super) struct ContactShadows {
@@ -114,7 +119,7 @@ impl RenderFeature3d for ContactShadows {
             bytemuck::bytes_of(&uniform),
         )?;
         let pipeline = self.pipeline.get_or_insert_with(|| {
-            super::compute_pipeline(gpu.device(), LABEL, crate::shader::SSCS)
+            super::compute_pipeline(gpu.device(), LABEL, crate::shader::SSCS, &ENTRIES)
         });
         let group = bind_group(
             gpu.device(),

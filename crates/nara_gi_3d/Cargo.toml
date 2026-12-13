@@ -21,5 +21,5 @@ nara_shader_build = { workspace = true, features = ["wesl"] }
 [dev-dependencies]
 nara_asset = { workspace = true, features = ["runtime"] }
 nara_pbr_shader.workspace = true
-nara_scene = { workspace = true, features = ["runtime"] }
+nara_scene = { workspace = true, features = ["cook", "runtime"] }
 nara_world_3d = { workspace = true, features = ["render"] }

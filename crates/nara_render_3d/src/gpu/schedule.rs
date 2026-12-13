@@ -27,7 +27,9 @@ use attachments::{
     plan_motion, plan_normals, plan_outline, plan_reflectance, plan_shading_normals,
 };
 use features::with_feature_scratch;
-pub(super) use features::{SharedPlan, StageNeeds, feature_active, feature_stage};
+pub(super) use features::{
+    SharedPlan, StageNeeds, feature_active, feature_stage, raster_feature_active,
+};
 
 pub(super) fn plan(
     renderer: &Gpu3dPass,
@@ -69,9 +71,10 @@ pub(super) fn plan(
             .iter()
             .any(|stage| stage.depth_prepass),
     );
-    let opaque_history = shared_plan.opaque_history
-        || (needs_gtao && settings.is_some_and(|settings| settings.ssil.is_some()));
-    let needs_screen_depth = needs_gtao || shared_plan.screen_depth || opaque_history;
+    let opaque_history = batches.shading == crate::CameraShading3d::Lit
+        && (shared_plan.opaque_history
+            || needs_gtao && settings.is_some_and(|settings| settings.ssil.is_some()));
+    let needs_screen_depth = needs_gtao || shared_plan.screen_depth;
     let needs_decals = renderer.has_decals(batches, opaque.active);
     let transparency_effects = renderer.has_transparency_effects(batches);
     let transparent = !batches.transparent().is_empty() || transparency_effects;
@@ -127,6 +130,7 @@ pub(super) fn plan(
         && !before_transparent
         && !after_transparent
         && !opaque_history
+        && shared_plan.order.is_empty()
     {
         match view.load {
             ViewLoadOp::Clear(_) => {
@@ -242,6 +246,7 @@ pub(super) fn plan(
             || resolve_early
             || resolve_final
             || needs_screen_depth
+            || opaque_history
             || needs_decals
             || transparency_effects
             || feature_needs_opaque_depth
@@ -271,7 +276,9 @@ pub(super) fn plan(
         plan_depth_resolve(
             graph,
             depth,
-            needs_screen_depth || !resolve_final && (publish_depth || publish_normal),
+            needs_screen_depth
+                || opaque_history && !after_opaque
+                || !resolve_final && (publish_depth || publish_normal),
             publish_depth && !resolve_final,
             preserves_outside,
         )?
@@ -369,7 +376,15 @@ pub(super) fn plan(
         let history_color = opaque_resolve
             .unwrap_or(opaque_color)
             .with_key(texture::OPAQUE_COLOR);
-        let mut reads = vec![history_color, resolved_depth];
+        // The history color includes the AfterOpaque draws. Sample the matching depth version.
+        let history_depth = if !multisampled {
+            raster_depth
+        } else if after_opaque || !resolve_early {
+            plan_depth_resolve(graph, raster_depth, true, false, false)?
+        } else {
+            resolved_depth
+        };
+        let mut reads = vec![history_color, history_depth];
         reads.extend(ao);
         graph.add_pass(PassId("3d.opaque_history"), OPAQUE_HISTORY, &reads, &[]);
     }

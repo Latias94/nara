@@ -1,5 +1,7 @@
 use std::{collections::BTreeSet, ffi::OsString, path::PathBuf};
 
+use nara_bake_lighting::BakeLightingMode;
+
 use super::{BakeLightingOptions, Command, text_arg, unknown_option, value_path};
 
 pub(super) fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
@@ -30,11 +32,26 @@ pub(super) fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Str
             Some("--output-dir") => {
                 options.output_dir = Some(value_path(&mut args, "--output-dir")?)
             }
+            Some("--mode") => {
+                options.mode = match text_arg(&mut args, "--mode")?.as_str() {
+                    "indirect" => BakeLightingMode::Indirect,
+                    "static" => BakeLightingMode::Static,
+                    "mixed-shadowmask" => BakeLightingMode::MixedShadowmask,
+                    _ => return Err("--mode requires indirect, static, or mixed-shadowmask".into()),
+                };
+            }
+            Some("--directional") => options.directional_lightmaps = true,
             Some("--include-direct") => options.include_direct = true,
             Some("--dry-run") => options.dry_run = true,
             Some("--json") => json = true,
             _ => return Err(unknown_option(&arg)),
         }
+    }
+    if options.include_direct
+        && seen.contains(std::ffi::OsStr::new("--mode"))
+        && options.mode != BakeLightingMode::Static
+    {
+        return Err("--include-direct requires --mode static when --mode is specified".into());
     }
     if options.samples == 0 {
         return Err("--samples must be positive".into());

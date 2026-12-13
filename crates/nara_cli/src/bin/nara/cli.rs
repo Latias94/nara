@@ -108,10 +108,10 @@ const DELIVERY_HELP: &str = "
 Delivery:
   nara cook [project] [--trusted] [--json]
   nara bake-lighting [project | --project <dir>] [--scene <path|uuid>] [--samples <u32>] [--bounces <u32>]
-    [--atlas-size <u32>] [--output-dir <dir>] [--include-direct] [--dry-run] [--json]
+    [--atlas-size <u32>] [--output-dir <dir>] [--mode <indirect|static|mixed-shadowmask>]
+    [--directional] [--include-direct] [--dry-run] [--json]
     Bakes HDR scenes to <assets>/baked-lighting by default. Relative paths use the project directory.
-    --include-direct transfers supported static lighting to the bake. Lights that affect
-    both baked and uncovered render layers fail the bake.
+    --directional stores signed L1 lightmaps. --include-direct selects static mode.
   nara shot [project] --out <image.png> [--scene <path|uuid>] [--archive <path.npak> | --cook [--trusted]] [--helper <path>] [--timeout-secs <seconds>] [--json]
     Capture options: --width, --height, --steps, --frames, --fixed-dt-ms, --camera-3d,
     --camera-2d, --camera <uuid|name|2d:override|3d:override> (repeatable),

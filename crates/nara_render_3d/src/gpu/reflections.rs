@@ -28,10 +28,12 @@ use super::{
 mod ambient;
 mod irradiance;
 
-pub(super) use ambient::{AmbientCube, AmbientExtractor};
+use ambient::CUBES_PER_VIEW;
+pub(super) use ambient::{AmbientCube, AmbientExtractor, AmbientGridIssues};
 pub(super) use irradiance::{IrradianceExtractor, IrradianceProbe};
 
 const DIFFUSE_CANDIDATES: usize = 8;
+const DIFFUSE_OVERFLOW: u32 = 1 << 31;
 const MAX_PROBE_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct Environments {
@@ -177,11 +179,15 @@ pub(super) struct ProbeBuffer {
     empty: Option<ProbeBinding>,
     target: Option<ProbeBinding>,
     candidates: Vec<[u32; DIFFUSE_CANDIDATES]>,
+    pub(super) ambient_counts: [usize; MAX_VIEWS_PER_TARGET],
+    pub(super) ambient_dropped: u32,
 }
 
 impl ProbeBuffer {
     pub(super) fn clear_target(&mut self) {
         self.target = None;
+        self.ambient_counts.fill(0);
+        self.ambient_dropped = 0;
     }
 
     pub(super) fn empty(&mut self, context: &mut RenderPassContext<'_>) -> ProbeBinding {
@@ -321,6 +327,8 @@ impl ProbeBuffer {
                             self.candidates[cell].iter_mut().find(|entry| **entry == 0)
                         {
                             *entry = index as u32 + 1;
+                        } else {
+                            self.candidates[cell][0] |= DIFFUSE_OVERFLOW;
                         }
                     }
                 }
@@ -328,17 +336,22 @@ impl ProbeBuffer {
             self.bytes
                 .extend_from_slice(bytemuck::cast_slice(&self.candidates));
         }
+        let mut tables = [[0u32; CUBES_PER_VIEW]; MAX_VIEWS_PER_TARGET];
+        let table_bytes = size_of_val(&tables);
         for cube in &scene.ambient_cubes {
-            let input_size =
-                3 * WORD_SIZE + (cube.words.len() * size_of::<u32>()).next_multiple_of(WORD_SIZE);
-            if self.bytes.len() + input_size > limit {
+            let input_size = AmbientCube::byte_size(cube.words.len());
+            if self.bytes.len() + input_size + table_bytes > limit {
+                self.ambient_dropped |= cube.views;
                 continue;
             }
             let base = (self.bytes.len() - HEADER_SIZE) / WORD_SIZE;
-            for (i, offset) in header.ambient_cubes.iter_mut().enumerate() {
-                if cube.views & (1 << i) != 0 {
-                    *offset = base as u32 + 1;
-                }
+            for (i, table) in tables
+                .iter_mut()
+                .enumerate()
+                .filter(|(i, _)| cube.views & (1 << i) != 0)
+            {
+                table[self.ambient_counts[i]] = base as u32 + 1;
+                self.ambient_counts[i] += 1;
             }
             let [x, y, z] = cube.resolution;
             let words = [x, y, z, 0];
@@ -353,6 +366,14 @@ impl ProbeBuffer {
                 .extend_from_slice(bytemuck::cast_slice(&cube.words));
             self.bytes
                 .resize(HEADER_SIZE + (base * WORD_SIZE) + input_size, 0);
+        }
+        for (i, table) in tables
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.ambient_counts[*i] != 0)
+        {
+            header.ambient_cubes[i] = 1 + ((self.bytes.len() - HEADER_SIZE) / WORD_SIZE) as u32;
+            self.bytes.extend_from_slice(bytemuck::bytes_of(table));
         }
         self.bytes[..HEADER_SIZE].copy_from_slice(bytemuck::bytes_of(&header));
         self.bytes.resize(self.bytes.len().max(size), 0);

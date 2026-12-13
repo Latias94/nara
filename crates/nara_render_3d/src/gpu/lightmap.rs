@@ -6,6 +6,7 @@ use nara_core::{Diagnostic, DiagnosticSeverity, EntityUuid, Vec2};
 use nara_ecs::Entity;
 use nara_render_core::gpu::{GpuAllocation, GpuAllocationId, RenderPassContext};
 use nara_render_data::{CookieAtlasRegion, CookiePixels};
+use nara_scene::SceneInstanceId;
 
 use crate::{LightmapAtlas3d, LightmapUvSet};
 
@@ -48,14 +49,17 @@ impl LightAtlasSource {
     }
 }
 
-pub(super) fn uuid_words(uuid: EntityUuid) -> [u32; 4] {
-    let bytes = *uuid.as_uuid().as_bytes();
-    bytes
-        .as_chunks::<4>()
-        .0
-        .try_into()
-        .map(|chunks: &[[u8; 4]; 4]| chunks.map(u32::from_le_bytes))
-        .expect("16-byte UUID")
+pub(super) fn shadowmask_key(instance: Option<SceneInstanceId>, uuid: EntityUuid) -> [u32; 4] {
+    // Standalone receivers match standalone lights with an explicit EntityIdentity.
+    let mut identity = [0; 25];
+    identity[..16].copy_from_slice(uuid.as_uuid().as_bytes());
+    if let Some(instance) = instance {
+        identity[16] = 1;
+        identity[17..].copy_from_slice(&instance.raw().to_le_bytes());
+    }
+    let digest = blake3::hash(&identity);
+    let words = digest.as_bytes().as_chunks::<4>().0;
+    std::array::from_fn(|i| u32::from_le_bytes(words[i]))
 }
 
 /// Lighting used when the atlas cannot admit a source.
@@ -290,7 +294,7 @@ impl LightmapCache {
                         | replaces;
                     let mut lights = [[0; 4]; 4];
                     for (channel, &uuid) in lights.iter_mut().zip(&layout.shadowmask_lights) {
-                        *channel = uuid_words(uuid);
+                        *channel = shadowmask_key(map.instance, uuid);
                     }
                     (
                         [scale.x, scale.y, offset.x, offset.y],

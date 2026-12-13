@@ -1,5 +1,5 @@
 use nara_ecs::{EntityRef, World};
-use nara_scene::{LiveEntityAddress, SceneManager, SceneMember, spatial::ChildOf};
+use nara_scene::{LiveEntityAddress, SceneInstanceId, SceneManager, SceneMember, spatial::ChildOf};
 
 use crate::{
     Lightmap3d, Lightmap3dSource, LightmapAtlas3d, LightmapUvRect, LightmapUvSet, ModelNode3d,
@@ -8,6 +8,7 @@ use crate::{
 
 pub(in crate::gpu) struct DrawLightmap {
     pub(in crate::gpu) atlas: LightmapAtlas3d,
+    pub(in crate::gpu) instance: Option<SceneInstanceId>,
     pub(in crate::gpu) layer: u32,
     pub(in crate::gpu) uv_rect: LightmapUvRect,
     pub(in crate::gpu) uv_set: LightmapUvSet,
@@ -42,6 +43,7 @@ fn bound_lightmap(world: &World, entity: EntityRef<'_>) -> Option<DrawLightmap> 
     if let Some(map) = entity.get::<Lightmap3d>() {
         return Some(DrawLightmap {
             atlas: map.atlas.as_ref().clone(),
+            instance: entity.get::<SceneMember>().map(|member| member.0),
             layer: map.layer,
             uv_rect: map.uv_rect,
             uv_set: map.uv_set,
@@ -59,6 +61,7 @@ fn bound_lightmap(world: &World, entity: EntityRef<'_>) -> Option<DrawLightmap> 
         .resolve_live_entity(world, address)?;
     Some(DrawLightmap {
         atlas: world.get::<LightmapAtlas3d>(atlas)?.clone(),
+        instance: Some(address.instance),
         layer: map.layer,
         uv_rect: map.uv_rect,
         uv_set: map.uv_set,

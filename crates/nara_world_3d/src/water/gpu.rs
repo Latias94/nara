@@ -275,40 +275,57 @@ pub(super) struct WaterGpu {
     pub(super) foam_frames: Vec<FoamFrame>,
 }
 
+fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 10] {
+    let fragment = wgpu::ShaderStages::FRAGMENT;
+    let both = wgpu::ShaderStages::VERTEX_FRAGMENT;
+    let texture =
+        |binding, stage, ty| texture_layout(binding, stage, ty, wgpu::TextureViewDimension::D2);
+    [
+        dynamic_buffer_layout(
+            0,
+            both,
+            wgpu::BufferBindingType::Uniform,
+            size_of::<WaterUniform>(),
+        ),
+        texture(
+            1,
+            fragment,
+            wgpu::TextureSampleType::Float { filterable: false },
+        ),
+        texture(2, fragment, wgpu::TextureSampleType::Depth),
+        texture(3, fragment, FILTERED),
+        sampler_layout(4, fragment, wgpu::SamplerBindingType::Filtering),
+        texture_layout(5, both, FILTERED, ARRAY_VIEW),
+        texture_layout(6, fragment, FILTERED, ARRAY_VIEW),
+        sampler_layout(7, both, wgpu::SamplerBindingType::Filtering),
+        texture_layout(8, fragment, FILTERED, ARRAY_VIEW),
+        wake_layout(9, both),
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn webgpu_core_water_layout() {
+    nara_render_3d::assert_webgpu_core_layout(
+        WATER_LABEL,
+        &[
+            &surface_entries(),
+            &WorldLighting::layout_entries(false),
+            &nara_render_3d::scene_lighting_layout_entries(),
+        ],
+    );
+}
+
 impl WaterGpu {
     pub(super) fn new(
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         scene_lighting: &wgpu::BindGroupLayout,
     ) -> Self {
         let device = gpu.device();
-        let fragment = wgpu::ShaderStages::FRAGMENT;
-        let both = wgpu::ShaderStages::VERTEX_FRAGMENT;
-        let texture =
-            |binding, stage, ty| texture_layout(binding, stage, ty, wgpu::TextureViewDimension::D2);
         let lighting = WorldLighting::new(device);
         let surface_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(WATER_LABEL),
-            entries: &[
-                dynamic_buffer_layout(
-                    0,
-                    both,
-                    wgpu::BufferBindingType::Uniform,
-                    size_of::<WaterUniform>(),
-                ),
-                texture(
-                    1,
-                    fragment,
-                    wgpu::TextureSampleType::Float { filterable: false },
-                ),
-                texture(2, fragment, wgpu::TextureSampleType::Depth),
-                texture(3, fragment, FILTERED),
-                sampler_layout(4, fragment, wgpu::SamplerBindingType::Filtering),
-                texture_layout(5, both, FILTERED, ARRAY_VIEW),
-                texture_layout(6, fragment, FILTERED, ARRAY_VIEW),
-                sampler_layout(7, both, wgpu::SamplerBindingType::Filtering),
-                texture_layout(8, fragment, FILTERED, ARRAY_VIEW),
-                wake_layout(9, both),
-            ],
+            entries: &surface_entries(),
         });
         // The three layouts expose 14 sampled textures, six samplers and six storage buffers
         // to the fragment stage, within WebGPU's default limits.

@@ -380,7 +380,7 @@ impl DeviceData {
             probes,
             shadows: [shadow.cascades.clone(), shadow.atlas.clone()],
             lightmaps,
-            ambient_visibility: fallback.indirect.clone(),
+            screen_indirect_ao: fallback.indirect.clone(),
             contact_shadows: fallback.contact_shadows.clone(),
             cloud_shadow: None,
         };

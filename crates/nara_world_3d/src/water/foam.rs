@@ -54,26 +54,36 @@ pub(super) struct FoamCompute {
     pipeline: wgpu::ComputePipeline,
 }
 
+fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
+    let compute = wgpu::ShaderStages::COMPUTE;
+    let image = |binding| texture_layout(binding, compute, FILTERED, ARRAY_VIEW);
+    [
+        dynamic_buffer_layout(
+            5,
+            compute,
+            wgpu::BufferBindingType::Uniform,
+            size_of::<FoamUniform>(),
+        ),
+        image(6),
+        array_storage_layout(7),
+        image(8),
+        image(9),
+        sampler_layout(10, compute, wgpu::SamplerBindingType::Filtering),
+        wake_layout(11, compute),
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn webgpu_core_foam_layout() {
+    nara_render_3d::assert_webgpu_core_layout(FOAM_LABEL, &[&layout_entries()]);
+}
+
 impl FoamCompute {
     pub(super) fn new(device: &wgpu::Device) -> Self {
-        let compute = wgpu::ShaderStages::COMPUTE;
-        let image = |binding| texture_layout(binding, compute, FILTERED, ARRAY_VIEW);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(FOAM_LABEL),
-            entries: &[
-                dynamic_buffer_layout(
-                    5,
-                    compute,
-                    wgpu::BufferBindingType::Uniform,
-                    size_of::<FoamUniform>(),
-                ),
-                image(6),
-                array_storage_layout(7),
-                image(8),
-                image(9),
-                sampler_layout(10, compute, wgpu::SamplerBindingType::Filtering),
-                wake_layout(11, compute),
-            ],
+            entries: &layout_entries(),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(FOAM_LABEL),

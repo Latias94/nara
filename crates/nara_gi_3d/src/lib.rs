@@ -42,14 +42,28 @@ mod shader {
     include!(concat!(env!("OUT_DIR"), "/builtins.rs"));
 }
 
-fn compute_pipeline(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ComputePipeline {
+fn compute_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    source: &str,
+    entries: &[wgpu::BindGroupLayoutEntry],
+) -> wgpu::ComputePipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
+    let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries,
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(&group)],
+        immediate_size: 0,
+    });
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(label),
-        layout: None,
+        layout: Some(&layout),
         module: &module,
         entry_point: Some("main"),
         compilation_options: Default::default(),
@@ -57,9 +71,49 @@ fn compute_pipeline(device: &wgpu::Device, label: &str, source: &str) -> wgpu::C
     })
 }
 
+const fn compute_entry(binding: u32, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty,
+        count: None,
+    }
+}
+
+const fn uniform<T>() -> wgpu::BindingType {
+    wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Uniform,
+        has_dynamic_offset: false,
+        min_binding_size: wgpu::BufferSize::new(size_of::<T>() as u64),
+    }
+}
+
+const fn sampled(sample_type: wgpu::TextureSampleType) -> wgpu::BindingType {
+    wgpu::BindingType::Texture {
+        sample_type,
+        multisampled: false,
+        view_dimension: wgpu::TextureViewDimension::D2,
+    }
+}
+
+const fn storage(format: wgpu::TextureFormat) -> wgpu::BindingType {
+    wgpu::BindingType::StorageTexture {
+        access: wgpu::StorageTextureAccess::WriteOnly,
+        format,
+        view_dimension: wgpu::TextureViewDimension::D2,
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn webgpu_core_gi_binding_budget() {
+    for (name, entries) in [
+        ("SSCS", &sscs::ENTRIES[..]),
+        ("DDGI update", &ddgi::UPDATE_ENTRIES[..]),
+        ("DDGI resolve", &ddgi::RESOLVE_ENTRIES[..]),
+    ] {
+        nara_render_3d::assert_webgpu_core_layout(name, &[entries]);
+    }
     for &(name, wgsl) in shader::ALL_BUILTINS {
         for (entry, counts) in
             nara_pbr_shader::binding_budget::assert_webgpu_core(name, wgsl, false)

@@ -1,7 +1,3 @@
-use std::collections::HashMap;
-
-use nara_render_core::RenderTarget;
-
 use super::*;
 
 const INDIRECT: &str = "nara.3d.ssil";
@@ -21,24 +17,22 @@ pub(super) struct PreviousLighting {
 
 pub(super) struct OpaqueHistory {
     capture: wgpu::RenderPipeline,
-    origins: HashMap<(RenderTarget, RenderViewId), (u64, [f64; 3])>,
 }
 
 impl OpaqueHistory {
     pub(super) fn new(device: &wgpu::Device, shader: &wgpu::ShaderModule) -> Self {
         Self {
-            capture: RasterPipeline::fullscreen(
-                LABEL,
+            capture: create_pipeline(
+                device,
                 shader,
+                LABEL,
                 "fs_opaque_history",
                 &[
                     Some(FORMAT.into()),
                     Some(wgpu::TextureFormat::R32Float.into()),
                     Some(FORMAT.into()),
                 ],
-            )
-            .create(device),
-            origins: HashMap::new(),
+            ),
         }
     }
 
@@ -49,14 +43,8 @@ impl OpaqueHistory {
         temporal: ViewTemporalContext,
         neutral: &wgpu::TextureView,
     ) -> Result<PreviousLighting, WgpuRenderError> {
-        let same_origin =
-            self.origins
-                .get(&(temporal.target, view.id))
-                .is_some_and(|&(sequence, origin)| {
-                    sequence.saturating_add(1) == temporal.submission_sequence
-                        && origin == temporal.world_origin_offset
-                });
-        let reset = temporal.reset_geometry || temporal.reset_lighting || !same_origin;
+        // The core rebases prev_origin and only supplies history from consecutive submissions.
+        let reset = temporal.reset_lighting;
         let requests =
             history_descriptors(context.target.extent).map(|(slot, desc)| (slot, desc, reset));
         match context.prepare_history_group(view.id, requests) {
@@ -79,7 +67,7 @@ impl OpaqueHistory {
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
         pass: ViewPassResources<'_>,
-        (exposure, temporal): (f32, ViewTemporalContext),
+        exposure: f32,
         neutral: &wgpu::TextureView,
     ) -> Result<(), WgpuRenderError> {
         let requests =
@@ -144,12 +132,6 @@ impl OpaqueHistory {
         for (slot, _, _) in requests {
             context.mark_history_written(view.id, slot);
         }
-        self.origins
-            .retain(|_, (sequence, _)| sequence.saturating_add(8) >= temporal.submission_sequence);
-        self.origins.insert(
-            (temporal.target, view.id),
-            (temporal.submission_sequence, temporal.world_origin_offset),
-        );
         Ok(())
     }
 }

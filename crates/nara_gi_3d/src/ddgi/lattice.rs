@@ -79,7 +79,7 @@ impl State {
         let absolute_anchor =
             std::array::from_fn::<_, 3, _>(|i| absolute_origin[i] + f64::from(anchor[i]));
         let first = std::array::from_fn(|i| {
-            let cell = ((absolute_origin[i] + f64::from(eye[i])) / spacing_f64).floor() as i64;
+            let cell = ((absolute_origin[i] + f64::from(eye[i])) / spacing_f64).round() as i64;
             cell.saturating_sub(i64::from(counts[i] / 2))
         });
         let previous = previous.filter(|state| state.layout == layout);
@@ -144,6 +144,33 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitized_lattices_strictly_enclose_the_eye() {
+        for count in [0, 2, 3, 4, 5, 16] {
+            let volume = DdgiVolume3d {
+                near: DdgiCascade3d {
+                    counts: nara_core::UVec3::splat(count),
+                    spacing: 2.0,
+                },
+                ..Default::default()
+            }
+            .sanitized();
+            let [layout, _] = Layout::pair(volume);
+            assert_eq!(layout.cascade.counts.min_element(), count.max(3));
+            for sign in [-1.0, 1.0] {
+                for fraction in [0.0, 0.24, 0.5, 0.99] {
+                    let eye = Vec3::new(0.0, 1.0, sign) * (10.0 + fraction);
+                    let anchor = eye + Vec3::Z * sign * 0.25;
+                    let (_, lattice) = State::advance(layout, [0.0; 3], anchor, eye, None, 0.0);
+                    let [x, y, z, spacing] = lattice.first_probe_spacing;
+                    let first = Vec3::new(x, y, z);
+                    let last = first + (layout.cascade.counts.as_vec3() - Vec3::ONE) * spacing;
+                    assert!((eye - anchor).cmpgt(first).all() && (eye - anchor).cmplt(last).all());
+                }
+            }
+        }
+    }
 
     #[test]
     fn scroll_uses_absolute_cells_and_explicit_warmup() {

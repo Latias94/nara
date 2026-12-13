@@ -237,7 +237,8 @@ impl DdgiVolume3d {
     pub fn sanitized(self) -> Self {
         let cascade = |value: DdgiCascade3d, minimum: f32| DdgiCascade3d {
             spacing: bounded(value.spacing, minimum, 2048.0),
-            counts: value.counts.map(|axis| axis.clamp(2, 16)),
+            // Leave a full cell on either side of the nearest lattice point.
+            counts: value.counts.map(|axis| axis.clamp(3, 16)),
         };
         let near = cascade(self.near, 0.0625);
         Self {

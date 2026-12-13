@@ -7,7 +7,9 @@ use nara_render_core::{
     },
 };
 
-use crate::{FeatureHook, MsaaSamples, ProjectedLightMask, ViewBlackboard, WindField3d};
+use crate::{
+    FeatureHook, MsaaSamples, ProjectedLightMask, Render3dShared, ViewBlackboard, WindField3d,
+};
 
 use super::{
     FeatureViewBase, FrameData, Gpu3dPass, GtaoPipelines, MsaaPipelines, ViewRecord, auto_exposure,
@@ -372,6 +374,17 @@ impl Gpu3dPass {
                 );
                 feature.compute(&mut gpu, &mut board)?;
             }
+            if let Some(status) = self.gi.pending.get_mut(&view.id) {
+                status.contact_shadows_active = pass.has_write(Render3dShared::CONTACT_SHADOWS);
+                status.diffuse_probes_active = pass.has_write(Render3dShared::SCREEN_INDIRECT);
+                if let Some(budget) = shared_plan
+                    .metadata
+                    .get::<super::gi_status::DdgiHistoryBudget>()
+                {
+                    status.diffuse_probes_active = budget.0;
+                    status.degrade(crate::Gi3dIssue::DdgiHistoryBudget);
+                }
+            }
             return Ok(());
         }
         let late_stage = match step {
@@ -487,6 +500,9 @@ impl Gpu3dPass {
                     })?
                     .target;
                 return if step == schedule::GTAO {
+                    if let Some(status) = self.gi.pending.get_mut(&view.id) {
+                        status.ssil_active = settings.is_some_and(|view| view.ssil.is_some());
+                    }
                     let fallback = gpu.screen_fallbacks.get_or_insert_with(|| {
                         crate::ScreenLightingFallbacks::new(context.device, context.queue)
                     });
@@ -521,7 +537,7 @@ impl Gpu3dPass {
                     context,
                     view,
                     pass,
-                    (feature_base.fog_uniform[4][3], temporal),
+                    feature_base.fog_uniform[4][3],
                     &fallback.indirect,
                 );
             }
@@ -742,6 +758,14 @@ impl Gpu3dPass {
             }
             schedule::OPAQUE => {
                 gpu.record_opaque(context, record, pass, feature_base, phases[0], extensions)?;
+                if let Some(status) = self.gi.pending.get_mut(&view.id)
+                    && let Some(index) = self.scene.view_order.iter().position(|&id| id == view.id)
+                {
+                    status.ambient_cube_grids = gpu.probe_buffer.ambient_counts[index];
+                    if gpu.probe_buffer.ambient_dropped & (1 << index) != 0 {
+                        status.degrade(crate::Gi3dIssue::AmbientCubeBudget);
+                    }
+                }
 
                 self.mesh_presentation.record(
                     context.frame,

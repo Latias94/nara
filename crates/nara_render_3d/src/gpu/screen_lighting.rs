@@ -89,8 +89,8 @@ pub(super) fn feature_inputs<'a>(
 ) -> Result<(), WgpuRenderError> {
     if let Some(key) = indirect_key(graph) {
         let indirect = graph.read(key)?;
-        view.ambient_visibility = Some(indirect.target.view);
-        view.ambient_visibility_residency = indirect.allocation_id;
+        view.screen_indirect_ao = Some(indirect.target.view);
+        view.screen_indirect_ao_residency = indirect.allocation_id;
     }
     if graph.has_read(Render3dShared::CONTACT_SHADOWS) {
         let contact = graph.read(Render3dShared::CONTACT_SHADOWS)?;

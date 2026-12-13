@@ -96,6 +96,7 @@ impl TargetCaptures {
 
 impl Gpu3dPass {
     fn publish_submitted_target(&mut self, frame: &RenderFramePacket) {
+        self.gi.finish(frame, true);
         self.view_jitters.lock().finish(frame, true);
         self.motion.history.finish(frame, true);
         for feature in self.features_mut() {
@@ -202,6 +203,7 @@ impl Gpu3dPass {
             has_consumer(view.id, Render3dShared::CSM_LABEL)
         });
         self.scene.capture_probes(world, &self.draws);
+        self.prepare_gi_status(world, frame);
         if let Some(effects) = &mut self.effects {
             let layers = self
                 .scene
@@ -269,6 +271,8 @@ impl RenderViewPass for Gpu3dPass {
         frames: &[&RenderFramePacket],
         complete: bool,
     ) {
+        self.gi.pending.clear();
+        self.gi.prune_dead(world);
         for feature in self.features_mut() {
             feature.begin_frame_extraction(world, frames, complete);
         }
@@ -376,6 +380,10 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn finish_frame_extraction(&mut self, submitted: bool) {
+        // Successful targets publish their observations after frame extraction finishes.
+        if !submitted {
+            self.gi.pending.clear();
+        }
         self.extraction_started = false;
         self.view_jitters.lock().finish_retirements(submitted);
         self.motion.history.finish_retirements(submitted);
@@ -386,11 +394,13 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn on_removed(&mut self) {
+        self.gi = Default::default();
         *self.view_jitters.lock() = Default::default();
         self.motion.history = Default::default();
     }
 
     fn abort_frame(&mut self) {
+        self.gi.pending.clear();
         self.view_jitters.lock().abort();
         self.motion.history.abort();
         self.mesh_presentation.abort_recording();
@@ -415,6 +425,7 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        self.gi.finish(frame, submitted);
         self.view_jitters.lock().finish(frame, false);
         self.motion.history.finish(frame, false);
         for feature in self.features_mut() {
@@ -496,6 +507,7 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn clear_caches(&mut self) {
+        self.gi = Default::default();
         *self.view_jitters.lock() = Default::default();
         self.motion = motion::MotionFrame::default();
         self.wind_noise = None;
@@ -557,6 +569,9 @@ impl RenderPresentationHook for Gpu3dPass {
         stamp: Option<RenderPresentationStamp>,
     ) {
         let target = RenderTarget::Image(image);
+        self.gi.retire(|candidate, submitted| {
+            candidate == target && stamp.is_none_or(|stamp| stamp == submitted)
+        });
         self.view_jitters.lock().retire_target(target, stamp);
         self.motion.history.retire_target(target, stamp);
         for feature in self.features_mut() {
@@ -576,6 +591,7 @@ impl RenderPresentationHook for Gpu3dPass {
 
     fn on_surface_invalidated(&mut self, _world: &mut World, window: nara_window::WindowId) {
         let target = RenderTarget::Window(window);
+        self.gi.retire(|candidate, _| candidate == target);
         self.view_jitters.lock().retire_target(target, None);
         self.motion.history.retire_target(target, None);
         self.driven.retire_target(target, None);
@@ -588,6 +604,7 @@ impl RenderPresentationHook for Gpu3dPass {
     }
 
     fn on_surface_detached(&mut self, _world: &mut World) {
+        self.gi.retire(|target, _| target.window_id(None).is_some());
         self.view_jitters.lock().retire_windows();
         self.motion.history.retire_windows();
         self.scene.instances.lods.clear_history();

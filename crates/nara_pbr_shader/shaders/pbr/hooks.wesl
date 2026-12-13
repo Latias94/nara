@@ -73,6 +73,7 @@ struct LightingCustomInput {
     screen_uv: vec2f,
     time_seconds: f32,
     instance_custom: vec4f,
+    screen_lighting: vec4f,
 };
 
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {

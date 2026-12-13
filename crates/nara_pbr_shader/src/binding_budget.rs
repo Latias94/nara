@@ -1,8 +1,19 @@
-//! Reflects entry-point resource usage for the stock pipelines and material tiers.
+//! WebGPU Core resource limits for shader reflection and pipeline layout tests.
 
 use naga::{AddressSpace, ImageClass, ShaderStage, TypeInner, valid};
 
 pub const WEBGPU_CORE: [u32; 5] = [16, 16, 8, 4, 12];
+
+/// Checks sampled textures, samplers, storage buffers, storage textures and uniform buffers.
+pub fn assert_webgpu_core_counts(label: &str, counts: [u32; 5]) {
+    assert!(
+        counts
+            .into_iter()
+            .zip(WEBGPU_CORE)
+            .all(|(used, max)| used <= max),
+        "{label}: {counts:?} exceeds WebGPU Core {WEBGPU_CORE:?}"
+    );
+}
 
 /// Counts sampled textures, samplers, storage buffers, storage textures and uniform buffers.
 /// Material group 3 slots have layout visibility even if the hook leaves them unused.
@@ -61,13 +72,7 @@ pub fn assert_webgpu_core(name: &str, source: &str, material: bool) -> Vec<(Stri
                 counts[category] += length;
             }
             let label = format!("{name}/{}", entry.name);
-            assert!(
-                counts
-                    .into_iter()
-                    .zip(WEBGPU_CORE)
-                    .all(|(used, max)| used <= max),
-                "{label}: {counts:?} exceeds WebGPU Core {WEBGPU_CORE:?}"
-            );
+            assert_webgpu_core_counts(&label, counts);
             if entry.stage == ShaderStage::Compute {
                 assert!(
                     workgroup_bytes <= 16_384,

@@ -131,6 +131,7 @@ pub(super) struct CapturedScene {
     pub(super) probes: Vec<Probe>,
     pub(super) irradiance_probes: Vec<IrradianceProbe>,
     pub(super) ambient_cubes: Vec<AmbientCube>,
+    pub(super) ambient_issues: super::reflections::AmbientGridIssues,
 }
 
 impl CapturedScene {
@@ -421,6 +422,7 @@ impl Scene {
         self.target.probes.clear();
         self.target.irradiance_probes.clear();
         self.target.ambient_cubes.clear();
+        self.target.ambient_issues = Default::default();
         let lit_views: [_; MAX_VIEWS_PER_TARGET] = std::array::from_fn(|index| {
             let &id = self.view_order.get(index)?;
             let view = draws.view(id).ok()?;
@@ -435,7 +437,7 @@ impl Scene {
                 &lit_views,
                 &mut self.target.irradiance_probes,
             );
-            self.ambient_extractor.capture(
+            self.target.ambient_issues = self.ambient_extractor.capture(
                 world,
                 self.target.world_origin,
                 &lit_views,

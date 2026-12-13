@@ -479,6 +479,7 @@ fn bake_scene(
         report.include_direct,
     );
     let mut bound = BTreeSet::new();
+    let mut retained_lights = BTreeSet::new();
     let mut baked_layers = RenderLayers::NONE;
     for ((key, faces), layout) in pages.into_iter().zip(page_layouts) {
         let baked = atlas::bake(
@@ -497,6 +498,13 @@ fn bake_scene(
             }
         }
         if let Some(atlas) = baked.atlas {
+            retained_lights.extend(
+                atlas
+                    .page_layout()
+                    .shadowmask_lights
+                    .iter()
+                    .map(|id| frames[id].row),
+            );
             let atlas_id = insert_atlas(&mut document.entities, asset.id(), key, &atlas)?;
             for &(row, mut source) in &bindings[&key] {
                 let layers = frames[&document.entities[row].id].layers;
@@ -530,6 +538,11 @@ fn bake_scene(
     if report.dry_run {
         return Ok((summary, None));
     }
+    let stripped_layers = if report.include_direct {
+        baked_layers
+    } else {
+        RenderLayers::NONE
+    };
     for input::Probe {
         row, mut component, ..
     } in unbaked_probes
@@ -547,7 +560,14 @@ fn bake_scene(
     {
         let environment = &environments[&layers];
         if environment.replaces_diffuse_ibl() {
-            tracer.bake_ambient_grid(&mut component, row as u64, layers, environment, stop)?;
+            tracer.bake_ambient_grid(
+                &mut component,
+                row as u64,
+                layers,
+                stripped_layers,
+                environment,
+                stop,
+            )?;
         } else {
             component.enabled = false;
         }
@@ -563,7 +583,14 @@ fn bake_scene(
         if stop() {
             return Err(BakeError::Interrupted);
         }
-        component.sh = tracer.probe(position, row as u64, layers, &environments[&layers], stop)?;
+        component.sh = tracer.probe(
+            position,
+            row as u64,
+            layers,
+            stripped_layers,
+            &environments[&layers],
+            stop,
+        )?;
         document.entities[row].set(&component)?;
     }
     let mut stripped = BTreeSet::new();
@@ -585,7 +612,8 @@ fn bake_scene(
             remove::<LightCookie3d>(entity);
         }
     }
-    model::finish(&mut document, expansions, &bound, &stripped);
+    retained_lights.extend(stripped);
+    model::finish(&mut document, expansions, &bound, &retained_lights);
     let cooked = cook_flattened_scene(&document, catalog).map_err(invalid)?;
     if cooked.bytes.len() > MAX_NPAK_ENTRY_BYTES {
         return Err(invalid(

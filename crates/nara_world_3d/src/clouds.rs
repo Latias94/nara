@@ -175,6 +175,25 @@ struct CloudGpu {
     shadow_bindings: Vec<ShadowBindings>,
 }
 
+pub(crate) fn raymarch_inputs() -> [wgpu::BindGroupLayoutEntry; 3] {
+    let compute = wgpu::ShaderStages::COMPUTE;
+    [
+        texture_layout(
+            4,
+            compute,
+            wgpu::TextureSampleType::Float { filterable: true },
+            wgpu::TextureViewDimension::D3,
+        ),
+        sampler_layout(5, compute, wgpu::SamplerBindingType::Filtering),
+        texture_layout(
+            11,
+            compute,
+            wgpu::TextureSampleType::Float { filterable: true },
+            wgpu::TextureViewDimension::D2,
+        ),
+    ]
+}
+
 impl CloudGpu {
     fn new(gpu: &mut RenderFeature3dPrepare<'_, '_>) -> Self {
         let device = gpu.device();
@@ -218,7 +237,6 @@ impl CloudGpu {
             entries: &[texture_entry(0, &noise), texture_entry(1, &weather)],
         });
         let sampler = repeat_linear_sampler(device, NOISE_LABEL);
-        let compute = wgpu::ShaderStages::COMPUTE;
         let shader = shader_module(device, CLOUD_LABEL, CLOUDS_3D);
         let shadow = compute_pipeline(device, &shader, None, "project_shadow");
         let pass = VolumePass::new::<CloudUniform>(
@@ -233,21 +251,7 @@ impl CloudGpu {
                     crate::shader::builtin::CLOUDS_3D_RESOLVE_HISTORY_WORKGROUP_SIZE,
                 ],
             ),
-            &[
-                texture_layout(
-                    4,
-                    compute,
-                    wgpu::TextureSampleType::Float { filterable: true },
-                    wgpu::TextureViewDimension::D3,
-                ),
-                sampler_layout(5, compute, wgpu::SamplerBindingType::Filtering),
-                texture_layout(
-                    11,
-                    compute,
-                    wgpu::TextureSampleType::Float { filterable: true },
-                    wgpu::TextureViewDimension::D2,
-                ),
-            ],
+            &raymarch_inputs(),
         );
         Self {
             pass,

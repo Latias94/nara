@@ -43,6 +43,20 @@ struct GodrayGpu {
     wind_sampler: wgpu::Sampler,
 }
 
+pub(crate) fn raymarch_inputs() -> [wgpu::BindGroupLayoutEntry; 3] {
+    let compute = wgpu::ShaderStages::COMPUTE;
+    [
+        texture_layout(
+            4,
+            compute,
+            wgpu::TextureSampleType::Depth,
+            wgpu::TextureViewDimension::D2Array,
+        ),
+        sampler_layout(5, compute, wgpu::SamplerBindingType::Comparison),
+        sampler_layout(13, compute, wgpu::SamplerBindingType::Filtering),
+    ]
+}
+
 impl GodrayGpu {
     fn new(gpu: &mut RenderFeature3dPrepare<'_, '_>) -> Self {
         let sampler = gpu.device().create_sampler(&wgpu::SamplerDescriptor {
@@ -57,7 +71,6 @@ impl GodrayGpu {
             dst_factor: wgpu::BlendFactor::One,
             operation: wgpu::BlendOperation::Add,
         };
-        let compute = wgpu::ShaderStages::COMPUTE;
         let pass = VolumePass::new::<GodrayUniform>(
             gpu,
             LABEL,
@@ -73,16 +86,7 @@ impl GodrayGpu {
                     crate::shader::builtin::GODRAYS_3D_RESOLVE_HISTORY_WORKGROUP_SIZE,
                 ],
             ),
-            &[
-                texture_layout(
-                    4,
-                    compute,
-                    wgpu::TextureSampleType::Depth,
-                    wgpu::TextureViewDimension::D2Array,
-                ),
-                sampler_layout(5, compute, wgpu::SamplerBindingType::Comparison),
-                sampler_layout(13, compute, wgpu::SamplerBindingType::Filtering),
-            ],
+            &raymarch_inputs(),
         );
         Self {
             pass,
