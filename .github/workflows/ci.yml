@@ -6,6 +6,8 @@ name: CI
     branches:
       - main
     tags: ['v*']
+  schedule:
+    - cron: '42 3 * * *'
   workflow_dispatch:
     inputs:
       cold:
@@ -18,10 +20,11 @@ permissions:
 
 concurrency:
   group: "ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ inputs.cold && '-cold' || '' }}"
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   RUSTUP_TOOLCHAIN: "1.100.0"
+  RUST_BACKTRACE: "1"
   CARGO_TERM_COLOR: always
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
   CARGO_INCREMENTAL: "0"
@@ -47,6 +50,36 @@ jobs:
           crates/nara_editor/build.rs crates/nara_editor/src/main.rs
           crates/nara_editor_viewport/src/lib.rs examples/shared-viewport/src/main.rs
 
+  repository-checks:
+    name: Dependency policy and Python checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - uses: &rust-cache Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !inputs.cold }}
+        with:
+          workspaces: . -> target
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - uses: &python actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: 3.13.17
+      - name: Check the gallery and documented Cargo commands
+        run: |
+          python -m unittest tools.gallery.test_gallery tools.ci.test_ci_tools
+          python tools/ci/check_doc_commands.py
+          python tools/gallery/build_gallery.py --check-only
+      - uses: &install-tools taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-deny@0.19.9
+          fallback: none
+      - run: cargo deny --locked check --hide-inclusion-graph
+
   workspace:
     name: Workspace (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -70,17 +103,20 @@ jobs:
       - run: rustup toolchain install 1.100.0 --profile minimal
       # Rust Cache prunes a target directory for each workspace. Configure one workspace per
       # job so the same target is not pruned repeatedly against different dependency sets.
-      - uses: &rust-cache Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: *rust-cache
         if: ${{ !inputs.cold }}
         with:
           workspaces: . -> target
-      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - uses: *python
         with:
           python-version: 3.13.17
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: >-
-          sudo apt-get update && sudo apt-get install --yes --no-install-recommends
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
           libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev pkg-config
       - name: Fetch the shared viewport's Open-GPUI dependency
         shell: bash
@@ -96,6 +132,11 @@ jobs:
       - name: Test Web Export bootstrap and WebGPU telemetry
         if: runner.os == 'Linux'
         run: node --test crates/nara_cook/src/delivery/web/boot.test.mjs tools/webgpu_e2e/telemetry.test.mjs
+      - name: Check development feature profiles
+        if: runner.os == 'Linux'
+        run: |
+          cargo check --locked -p nara --no-default-features --features dev-2d
+          cargo check --locked -p nara --no-default-features --features dev-3d
       - name: Check 2D-only Cook
         run: cargo check --locked -p nara_cook --no-default-features --features 2d
       - name: Check the standalone shared viewport
@@ -146,7 +187,7 @@ jobs:
           python -c 'import sys; from ci.check_boundaries import check_play_features; check_play_features("--manifest-path", sys.argv[1], "--no-default-features", "--features", "desktop")' "$starter"
           cargo check --manifest-path "$starter" --locked --no-default-features --features editor-play --tests
           cargo test --manifest-path "$starter" --locked --features desktop --bin game
-      - uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+      - uses: *install-tools
         if: runner.os == 'macOS'
         with:
           tool: nextest@0.9.138
@@ -166,6 +207,16 @@ jobs:
         run: >-
           cargo nextest run --locked -p nara_project --no-default-features --features workflow --lib
           -E 'test(/^play::tests::/)' --no-tests fail
+      - &prune-rust-cache
+        name: Prune disposable outputs before caching dependencies
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && !inputs.cold }}
+        shell: bash
+        run: |
+          : "${CARGO_TARGET_DIR:?}"
+          for profile in debug release wasm-release; do
+            rm -rf -- "$CARGO_TARGET_DIR/$profile/examples" "$CARGO_TARGET_DIR/$profile/incremental"
+          done
+          rm -rf -- "$CARGO_TARGET_DIR/doc"
 
   engine-tests:
     name: ${{ matrix.name }}
@@ -233,14 +284,17 @@ jobs:
         with:
           key: ${{ matrix.suite }}${{ matrix.suite == 'relay-vault' && format('-{0}', hashFiles('Cargo.lock')) || '' }}
           workspaces: ${{ matrix.cache-workspace }}
-      - uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - uses: *install-tools
         with:
           tool: nextest@0.9.138
           fallback: none
       - name: Install Linux device and software Vulkan dependencies
         if: runner.os == 'Linux'
         run: >-
-          sudo apt-get update && sudo apt-get install --yes --no-install-recommends
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
           libasound2-dev libudev-dev libxkbcommon-x11-0 mesa-vulkan-drivers pkg-config xauth xvfb
       - name: Test core engine crates
         if: matrix.suite == 'core'
@@ -407,6 +461,7 @@ jobs:
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-3d
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-audio
           xvfb-run -a cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-window
+      - *prune-rust-cache
 
   reference-game:
     name: Reference game
@@ -422,7 +477,9 @@ jobs:
         if: ${{ !inputs.cold }}
         with:
           workspaces: reference-game -> ../target
-      - uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - uses: *install-tools
         with:
           tool: nextest@0.9.138
           fallback: none
@@ -434,6 +491,7 @@ jobs:
         run: >-
           cargo nextest run --manifest-path reference-game/Cargo.toml --profile default --no-fail-fast --status-level pass --final-status-level slow --locked --no-default-features
           --features simulation,source --no-tests fail
+      - *prune-rust-cache
 
   reference-game-3d:
     name: 3D reference game
@@ -449,7 +507,9 @@ jobs:
         if: ${{ !inputs.cold }}
         with:
           workspaces: reference-game-3d -> ../target
-      - uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - uses: *install-tools
         with:
           tool: nextest@0.9.138
           fallback: none
@@ -460,6 +520,7 @@ jobs:
           cargo nextest run --manifest-path reference-game-3d/Cargo.toml --profile default --no-fail-fast --status-level pass --final-status-level slow --locked --no-tests fail
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-audio
+      - *prune-rust-cache
 
   wasm-core:
     name: Wasm core
@@ -474,6 +535,8 @@ jobs:
         if: ${{ !inputs.cold }}
         with:
           workspaces: . -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - run: cargo check -p nara --locked --no-default-features --features runtime-core --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features headless --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features headless,net,net-rollback,physics-2d,physics-3d --lib --target wasm32-unknown-unknown
@@ -499,9 +562,11 @@ jobs:
             cargo run --locked -p nara_cli --bin nara --no-default-features -- new "$starter" --package wasm-game --nara-checkout . --template "$template"
             cargo check --manifest-path "$starter/Cargo.toml" --no-default-features --features desktop --bin game --target wasm32-unknown-unknown
           done
+      - *prune-rust-cache
 
   wasm-size:
     name: Web bundle sizes (${{ matrix.project }})
+    if: github.event_name != 'pull_request' && (github.event_name != 'push' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -518,15 +583,21 @@ jobs:
         with:
           key: wasm-size-${{ matrix.project }}
           workspaces: . -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - name: Install browser delivery and analysis tools
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends binaryen libasound2-dev libudev-dev pkg-config
-          wasm-opt --version
-      - uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends libasound2-dev libudev-dev pkg-config
+          bash tools/ci/install_wasm_opt.sh
+      - uses: *install-tools
         with:
-          tool: wasm-bindgen-cli@0.2.130,twiggy@0.8.0
-      - uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+          tool: wasm-bindgen@0.2.130
+          fallback: none
+      - uses: *install-tools
+        with:
+          tool: twiggy@0.8.0
+      - uses: *install-tools
         if: matrix.project == 'reference-game'
         with:
           tool: nextest@0.9.138
@@ -544,20 +615,62 @@ jobs:
         env:
           NARA_WEB_PROJECT: ${{ matrix.project }}
         run: |
-          export NARA_WASM_OPT="$(command -v wasm-opt)"
           bundle="$RUNNER_TEMP/$NARA_WEB_PROJECT-web"
           cargo run --locked -p nara_cli --bin nara -- \
             export "$NARA_WEB_PROJECT" --target web --out "$bundle" --trusted
+          python tools/ci/check_wasm_budget.py "$NARA_WEB_PROJECT" "$bundle" --wasm-opt-version "$("$NARA_WASM_OPT" --version)"
           {
-            echo '### Web executable sizes in bytes'
-            echo '```text'
-            (cd "$bundle" && wc -c game_bg.wasm game_bg.wasm.br game_bg.wasm.gz)
-            echo '```'
             echo '### Largest Wasm items'
             echo '```text'
             twiggy top -n 30 "$bundle/game_bg.wasm"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - *prune-rust-cache
+
+  showcases-gpu:
+    name: Showcase capture (${{ matrix.showcase }}, software Vulkan)
+    if: github.event_name != 'pull_request' && (github.event_name != 'push' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        showcase: [render_foundry, toon_shrine, archipelago_stress, painterly_world, character_physics_showcase]
+    env:
+      WGPU_BACKEND: vulkan
+      NARA_WGPU_FORCE_FALLBACK: "1"
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - uses: *rust-cache
+        if: ${{ !inputs.cold }}
+        with:
+          shared-key: gallery-showcases
+          workspaces: . -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Install software Vulkan and device libraries
+        run: >-
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
+          libasound2-dev libudev-dev mesa-vulkan-drivers pkg-config
+      - name: Capture and compare the showcase
+        env:
+          SHOWCASE: ${{ matrix.showcase }}
+        run: |
+          python tools/gallery/capture_showcases.py --showcase "$SHOWCASE" --out "$RUNNER_TEMP/gallery-captures"
+          python tools/gallery/check_screenshots.py --check-captures examples/gallery.toml "$RUNNER_TEMP/gallery-captures" \
+            --showcase "$SHOWCASE" --baseline tools/gallery/baseline.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: showcase-captures-${{ matrix.showcase }}
+          path: ${{ runner.temp }}/gallery-captures
+          if-no-files-found: ignore
+          retention-days: 7
+      - *prune-rust-cache
 
   clippy:
     name: Clippy (${{ matrix.project }})
@@ -586,11 +699,15 @@ jobs:
         with:
           key: ${{ matrix.project }}
           workspaces: ${{ matrix.cache-workspace }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - name: Install Linux dependencies
         run: >-
-          sudo apt-get update && sudo apt-get install --yes --no-install-recommends
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
           libasound2-dev libclang-dev libpipewire-0.3-dev libudev-dev pkg-config
       - run: cargo clippy ${{ matrix.args }} --locked --all-targets -- -D warnings
+      - *prune-rust-cache
 
   rustdoc:
     name: Rustdoc and doc tests (${{ matrix.profile }})
@@ -616,11 +733,15 @@ jobs:
         with:
           key: ${{ matrix.profile }}
           workspaces: . -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - name: Install Linux dependencies
         run: >-
-          sudo apt-get update && sudo apt-get install --yes --no-install-recommends
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
           libasound2-dev libclang-dev libpipewire-0.3-dev libudev-dev pkg-config
       - run: cargo test --doc --locked ${{ matrix.args }}
       - env:
           RUSTDOCFLAGS: -D rustdoc::broken_intra_doc_links
         run: cargo doc --locked --no-deps ${{ matrix.args }}
+      - *prune-rust-cache

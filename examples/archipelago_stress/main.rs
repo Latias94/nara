@@ -8,14 +8,19 @@
 
 mod runner;
 mod scene;
+#[path = "../common/showcase_cli.rs"]
+mod showcase_cli;
+#[path = "../common/showcase_verify.rs"]
+mod showcase_verify;
 mod trace;
 mod verification;
 
-use std::{env, error::Error, ffi::OsString, path::PathBuf};
+use std::{error::Error, path::PathBuf};
 
 use nara::prelude::*;
 
 use scene::{Ocean, Preset};
+use showcase_cli::Mode;
 
 type DemoResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -47,121 +52,36 @@ Clean-room attribution (conceptual references only):
   three-good-godrays (zlib-style notice).
 ";
 
-enum Mode {
-    Interactive,
-    Export,
-    Verify(Option<PathBuf>),
-    Bench { extent: Extent2d, frames: u64 },
-    Help,
-}
-
-struct Cli {
-    mode: Mode,
-    preset: Preset,
-    ocean: Ocean,
-    export_path: Option<PathBuf>,
-}
-
-fn value(args: &mut impl Iterator<Item = OsString>, flag: &str) -> DemoResult<OsString> {
-    args.next()
-        .filter(|arg| !arg.to_string_lossy().starts_with("--"))
-        .ok_or_else(|| format!("{flag} requires a value").into())
-}
-
-fn parse_cli() -> DemoResult<Cli> {
-    let mut args = env::args_os().skip(1);
-    let mut cli = Cli {
-        mode: Mode::Interactive,
-        preset: Preset::Noon,
-        ocean: Ocean::Fft,
-        export_path: None,
-    };
-    let (mut verify, mut bench) = (false, false);
-    let (mut out_dir, mut frames, mut extent) = (None, None, None);
-
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--help" | "-h") => {
-                cli.mode = Mode::Help;
-                return Ok(cli);
-            }
-            Some("--verify") => verify = true,
-            Some("--bench") => bench = true,
-            Some("--output-dir" | "--out-dir") => {
-                out_dir = Some(value(&mut args, "--output-dir")?.into());
-            }
-            Some("--export-tree-glb") => {
-                cli.export_path = Some(value(&mut args, "--export-tree-glb")?.into());
-            }
-            Some("--frames") => {
-                let count: u64 = value(&mut args, "--frames")?.to_string_lossy().parse()?;
-                if count == 0 {
-                    return Err("--frames must be positive".into());
-                }
-                frames = Some(count);
-            }
-            Some("--resolution") => {
-                let spec = value(&mut args, "--resolution")?;
-                let spec = spec.to_string_lossy();
-                let (width, height) = spec
-                    .split_once(['x', 'X'])
-                    .ok_or("--resolution requires WIDTHxHEIGHT")?;
-                extent = Some(
-                    Extent2d::new(width.parse()?, height.parse()?)
-                        .ok_or("resolution dimensions must be positive")?,
-                );
-            }
-            Some("--preset") => {
-                cli.preset = match value(&mut args, "--preset")?.to_str() {
-                    Some("dawn") => Preset::Dawn,
-                    Some("noon") => Preset::Noon,
-                    Some("sunset") => Preset::Sunset,
-                    Some("night") => Preset::Night,
+fn main() -> DemoResult {
+    let mut preset = Preset::Noon;
+    let mut ocean = Ocean::Fft;
+    let mut export_path = None;
+    let Some(mode) = showcase_cli::parse(HELP, true, |flag, args| {
+        match flag {
+            "--export-tree-glb" => export_path = Some(PathBuf::from(args.value(flag)?)),
+            "--preset" => {
+                preset = match args.text(flag)?.as_str() {
+                    "dawn" => Preset::Dawn,
+                    "noon" => Preset::Noon,
+                    "sunset" => Preset::Sunset,
+                    "night" => Preset::Night,
                     _ => return Err("--preset requires dawn|noon|sunset|night".into()),
                 };
             }
-            Some("--ocean") => {
-                cli.ocean = match value(&mut args, "--ocean")?.to_str() {
-                    Some("fft") => Ocean::Fft,
-                    Some("gerstner") => Ocean::Gerstner,
+            "--ocean" => {
+                ocean = match args.text(flag)?.as_str() {
+                    "fft" => Ocean::Fft,
+                    "gerstner" => Ocean::Gerstner,
                     _ => return Err("--ocean requires fft|gerstner".into()),
                 };
             }
-            _ => return Err(format!("unknown argument: {}", arg.to_string_lossy()).into()),
+            _ => return Ok(false),
         }
-    }
-
-    if verify && bench {
-        return Err("choose either --verify or --bench".into());
-    }
-    if out_dir.is_some() && !verify {
-        return Err("--output-dir requires --verify".into());
-    }
-    if (frames.is_some() || extent.is_some()) && !bench {
-        return Err("--frames and --resolution require --bench".into());
-    }
-    cli.mode = if verify {
-        Mode::Verify(out_dir)
-    } else if bench {
-        Mode::Bench {
-            extent: extent.unwrap_or_else(|| Extent2d::new(1920, 1080).expect("valid 1080p")),
-            frames: frames.unwrap_or(120),
-        }
-    } else if cli.export_path.is_some() {
-        Mode::Export
-    } else {
-        Mode::Interactive
-    };
-    Ok(cli)
-}
-
-fn main() -> DemoResult {
-    let cli = parse_cli()?;
-    if matches!(cli.mode, Mode::Help) {
-        print!("{HELP}");
+        Ok(true)
+    }) else {
         return Ok(());
-    }
-    if let Some(path) = cli.export_path {
+    };
+    if let Some(path) = export_path {
         let glb = scene::export_tree()?;
         nara::asset::model::write_glb_file(&path, &glb)?;
         println!(
@@ -169,12 +89,14 @@ fn main() -> DemoResult {
             glb.len(),
             path.display()
         );
+        if matches!(mode, Mode::Interactive) {
+            return Ok(());
+        }
     }
 
-    match cli.mode {
-        Mode::Help | Mode::Export => Ok(()),
-        Mode::Verify(out_dir) => runner::run_verify(out_dir.as_deref()),
-        Mode::Bench { extent, frames } => runner::run_bench(extent, frames, cli.preset, cli.ocean),
+    match mode {
+        Mode::Verify { output_dir } => runner::run_verify(output_dir.as_deref()),
+        Mode::Bench { extent, frames } => runner::run_bench(extent, frames, preset, ocean),
         Mode::Interactive => {
             let mut app = App::new();
             app.add_plugins(
@@ -182,13 +104,7 @@ fn main() -> DemoResult {
                     .with_window_size(1440, 810)
                     .without_gamepad(),
             )?;
-            scene::setup(
-                &mut app,
-                RenderTarget::PrimaryWindow,
-                cli.preset,
-                cli.ocean,
-                true,
-            )?;
+            scene::setup(&mut app, RenderTarget::PrimaryWindow, preset, ocean, true)?;
             app.run()?;
             Ok(())
         }

@@ -7,7 +7,7 @@ use nara::{
     asset::import_settings_serde as serde,
     prelude::WorldOriginOffset3d,
     reflect::runtime_wire::decode_json,
-    render_wgpu::{OffscreenDurationSummary, OffscreenRunner, RenderReport},
+    render_wgpu::{OffscreenDurationSummary, OffscreenRunner, RenderReport, wgpu::DeviceType},
     render3d::Render3dShared,
 };
 
@@ -28,6 +28,8 @@ const ALLOC_LIMITS: RuntimeBudgetLimits = RuntimeBudgetLimits {
     resident_asset_bytes: None,
 };
 const CPU_P95_BUDGET_MS: f64 = 250.0;
+// The trace's wall-clock CPU spans include waiting for GPU work to finish.
+const SOFTWARE_P95_BUDGET_MS: f64 = 10_000.0;
 const GPU_TIMING_TOLERANCE_MS: f64 = 0.05;
 const BUDGET_EVENT: &str = "nara.runtime_budget";
 const CPU_FRAME: &str = "archipelago.frame";
@@ -116,7 +118,7 @@ impl PerfettoProbe {
         Ok(())
     }
 
-    pub fn finish(self, out_dir: Option<&Path>) -> DemoResult {
+    pub fn finish(self, out_dir: Option<&Path>, device_type: DeviceType) -> DemoResult {
         let temporary = if out_dir.is_none() {
             Some(
                 tempfile::Builder::new()
@@ -134,7 +136,12 @@ impl PerfettoProbe {
             return Err("the Perfetto recorder dropped events".into());
         }
         self.0.write_chrome_trace_json(&path)?;
-        verify_trace(&fs::read(&path)?)?;
+        let budget = if device_type == DeviceType::Cpu {
+            SOFTWARE_P95_BUDGET_MS
+        } else {
+            CPU_P95_BUDGET_MS
+        };
+        verify_trace(&fs::read(&path)?, budget)?;
         if out_dir.is_some() {
             println!("Saved {}", path.display());
         } else {
@@ -209,7 +216,7 @@ impl From<BudgetArgs> for RuntimeBudgetSnapshot {
     }
 }
 
-fn verify_trace(bytes: &[u8]) -> DemoResult {
+fn verify_trace(bytes: &[u8], cpu_p95_budget_ms: f64) -> DemoResult {
     let trace: Trace = decode_json(bytes)?;
     if trace.display_time_unit != "ms" {
         return Err("Perfetto trace is missing millisecond display units".into());
@@ -320,9 +327,9 @@ fn verify_trace(bytes: &[u8]) -> DemoResult {
         .p95
         .as_secs_f64()
         * 1000.0;
-    if events.next().is_some() || p95 > CPU_P95_BUDGET_MS {
+    if events.next().is_some() || p95 > cpu_p95_budget_ms {
         return Err(format!(
-            "unexpected trace tail or CPU p95 {p95:.3} ms above {CPU_P95_BUDGET_MS} ms"
+            "unexpected trace tail or CPU p95 {p95:.3} ms above {cpu_p95_budget_ms} ms"
         )
         .into());
     }

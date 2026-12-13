@@ -3,11 +3,16 @@
 mod acoustics;
 mod characters;
 mod navigation;
+#[expect(dead_code, reason = "Kinetic Field Lab has no benchmark mode")]
+#[path = "../common/showcase_cli.rs"]
+mod showcase_cli;
+#[path = "../common/showcase_verify.rs"]
+mod showcase_verify;
 mod stage;
 mod vehicle;
 mod verify;
 
-use std::{error::Error, path::PathBuf, time::Duration};
+use std::{error::Error, time::Duration};
 
 use nara::{ecs::IntoScheduleConfigs, prelude::*};
 
@@ -149,31 +154,15 @@ fn interactive() -> DemoResult {
 }
 
 fn main() -> DemoResult {
-    let mut args = std::env::args_os().skip(1);
-    let mut verify = false;
-    let mut output = None;
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--verify") => verify = true,
-            Some("--output-dir") if output.is_none() => {
-                output = Some(PathBuf::from(
-                    args.next()
-                        .filter(|path| !path.as_encoded_bytes().starts_with(b"--"))
-                        .ok_or("--output-dir requires a path")?,
-                ));
-            }
-            Some("--help" | "-h") => {
-                println!(
-                    "{TITLE}\ncharacter_physics_showcase [--verify [--output-dir <path>]]\n{CONTROLS}"
-                );
-                return Ok(());
-            }
-            _ => return Err(format!("unknown or repeated argument {arg:?}").into()),
-        }
-    }
-    match (verify, output) {
-        (true, output) => verify::run(output.as_deref()),
-        (false, None) => interactive(),
-        (false, Some(_)) => Err("--output-dir requires --verify".into()),
+    use showcase_cli::Mode;
+
+    let help = format!(
+        "{TITLE}\n\nUsage:\n  character_physics_showcase [--verify [--output-dir DIR]]\n  character_physics_showcase --help\n\n{CONTROLS}"
+    );
+    match showcase_cli::parse(&help, false, |_, _| Ok(false)) {
+        Some(Mode::Verify { output_dir }) => verify::run(output_dir.as_deref()),
+        Some(Mode::Interactive) => interactive(),
+        Some(Mode::Bench { .. }) => unreachable!("benchmarks are disabled"),
+        None => Ok(()),
     }
 }

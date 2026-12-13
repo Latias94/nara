@@ -26,7 +26,7 @@ pub fn run_verify(out_dir: Option<&Path>) -> Result<(), Box<dyn Error>> {
         fs::create_dir_all(dir)?;
     }
 
-    println!("=== [1/2] Neon Foundry v2 production PBR and live security feed ===");
+    println!("=== [1/2] Neon Foundry production PBR and live security feed ===");
     let captures = run_offscreen_session(extent, STEADY_FRAMES, false, Mode::Verify(out_dir))?;
 
     println!("\n=== [2/2] L4 custom Toon RenderViewPass ===");
@@ -47,7 +47,7 @@ pub fn run_bench(
     let mode_name = if custom_pipeline {
         "L4 Custom Toon RenderViewPass"
     } else {
-        "Neon Foundry v2 Production PBR"
+        "Neon Foundry Production PBR"
     };
     println!(
         "=== Benchmarking {mode_name} at {}x{} ({measured_frames} steady frames) ===",
@@ -81,7 +81,10 @@ fn run_offscreen_session(
     let config = OffscreenRunnerConfig {
         warmup_frames: WARMUP_FRAMES,
         assert_zero_steady_allocations: true,
-        gpu_timeout: Duration::from_secs(10),
+        gpu_timeout: crate::showcase_verify::submission_timeout(
+            info.device_type,
+            Duration::from_secs(10),
+        ),
         diagnostics: true,
         ..Default::default()
     };

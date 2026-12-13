@@ -170,6 +170,10 @@ fn build_runner(
     let config = OffscreenRunnerConfig {
         warmup_frames: WARMUP_FRAMES,
         assert_zero_steady_allocations: true,
+        gpu_timeout: crate::showcase_verify::submission_timeout(
+            gpu.adapter().get_info().device_type,
+            OffscreenRunnerConfig::default().gpu_timeout,
+        ),
         diagnostics: true,
         ..Default::default()
     };
