@@ -18,9 +18,9 @@ use nara_scene::spatial::{InheritedVisibility, propagate_spatial_3d};
 
 /// Adds camera extraction and the native 3D view pass to the render host.
 #[derive(Debug, Default)]
-pub struct Render3dPlugin;
+pub struct Render3dCorePlugin;
 
-use crate::RENDER_3D_PLUGIN_ID;
+use crate::RENDER_3D_CORE_PLUGIN_ID;
 
 /// The stock `Outline3d` composite, configured by [`OutlineSettings3d`].
 pub const SELECTION_OUTLINE_3D_PASS_ID: PassId = PassId("3d.selection_outline");
@@ -36,22 +36,21 @@ pub fn selection_outline_3d() -> SelectionOutline {
     })
 }
 
-impl Plugin for Render3dPlugin {
+impl Plugin for Render3dCorePlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
-            PluginDeclaration::new(RENDER_3D_PLUGIN_ID, PluginCategory::Render).requires_plugins(
-                &[
+            PluginDeclaration::new(RENDER_3D_CORE_PLUGIN_ID, PluginCategory::Render)
+                .requires_plugins(&[
                     nara_scene::spatial::SPATIAL_3D_PLUGIN_ID,
                     nara_asset::ASSET_PLUGIN_ID,
-                ],
-            );
+                ]);
         &DECLARATION
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         nara_render_data::register_render_data_schemas(app).map_err(|error| {
             PluginError::SetupFailed {
-                plugin: RENDER_3D_PLUGIN_ID,
+                plugin: RENDER_3D_CORE_PLUGIN_ID,
                 message: error.to_string(),
             }
         })?;
@@ -62,7 +61,7 @@ impl Plugin for Render3dPlugin {
         lod::install(app)?;
         vfx::install(app)?;
         app.register_required_components::<DayNightCycle3d, InheritedVisibility>(
-            RENDER_3D_PLUGIN_ID,
+            RENDER_3D_CORE_PLUGIN_ID,
         )?;
         app.init_resource::<sky::SceneDayNight3d>()?;
         app.add_systems(CoreStage::Update, sky::advance_day_night)?;
@@ -86,7 +85,7 @@ impl Plugin for Render3dPlugin {
         Gpu3dPass::with_view_jitters(jitters)
             .register(&mut world.non_send_mut::<RenderPassRegistry>())
             .map_err(|error| PluginError::SetupFailed {
-                plugin: RENDER_3D_PLUGIN_ID,
+                plugin: RENDER_3D_CORE_PLUGIN_ID,
                 message: error.to_string(),
             })
     }
@@ -99,7 +98,7 @@ impl Plugin for Render3dPlugin {
         }
         nara_render_data::register_render_data_schemas(app).map_err(|error| {
             PluginError::SetupFailed {
-                plugin: RENDER_3D_PLUGIN_ID,
+                plugin: RENDER_3D_CORE_PLUGIN_ID,
                 message: error.to_string(),
             }
         })
@@ -107,11 +106,10 @@ impl Plugin for Render3dPlugin {
 }
 
 impl Gpu3dPass {
-    /// Installs the stock 3D view and its camera post-processing on an offscreen renderer.
+    /// Installs the stock 3D view and its selection outline on a render host.
     pub fn register(self, registry: &mut RenderPassRegistry) -> Result<(), WgpuRenderError> {
         let mut passes = RenderPassRegistry::default();
         passes.register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, self)?;
-        nara_post_process_3d::register_camera_post_process(&mut passes)?;
         passes.register_post_process(
             SELECTION_OUTLINE_3D_PASS_ID,
             PostProcessStage::AfterToneMapping,

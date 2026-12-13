@@ -19,6 +19,8 @@ mod prepare;
 mod prepare_tests;
 mod presentation;
 #[cfg(feature = "runtime")]
+mod presented_meshes;
+#[cfg(feature = "runtime")]
 mod runtime;
 pub mod shader;
 mod target;
@@ -80,6 +82,8 @@ pub use prepare::{
     RenderResourceContentHash, RenderResourceKey, RenderResourceKind, RenderResourceSnapshot,
 };
 pub use presentation::{DisplayMapping2d, DisplayRect, DisplaySampling, DisplayScale};
+#[cfg(feature = "runtime")]
+pub use presented_meshes::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes, ViewDraws};
 #[cfg(feature = "runtime")]
 pub use runtime::{ClearColor, RENDER_PLUGIN_DECLARATION, RENDER_PLUGIN_ID, RenderPlugin, plugin};
 pub use target::{

@@ -284,7 +284,7 @@ impl WorldLighting {
             Some(ao) => ao.clone(),
             None => gpu.white_image()?,
         };
-        let (cloud_shadow, cloud_token) = match board.texture(crate::CLOUD_LIGHT_MASK) {
+        let (cloud_shadow, cloud_token) = match board.optional_read(crate::CLOUD_LIGHT_MASK)? {
             Some((tex, token)) => (tex.clone(), Some(token)),
             None => (gpu.white_image()?, None),
         };

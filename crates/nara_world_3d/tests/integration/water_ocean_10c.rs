@@ -53,7 +53,7 @@ mod native {
     use nara_ecs::{ChildOf, Entity, World};
     use nara_render_3d::{
         Camera3d, CameraCut3d, DirectionalLight, Fog3d, FogMode3d, Gpu3dPass,
-        GpuParticleSpawnShape3d, Mesh3d, MsaaSamples, Projection3d, Render3dPlugin,
+        GpuParticleSpawnShape3d, Mesh3d, MsaaSamples, Projection3d, Render3dCorePlugin,
         RenderFeature3d, RenderFeature3dPrepare, StandardMaterial, WorldWind3d, WorldWindState3d,
         geometry,
     };
@@ -436,7 +436,7 @@ mod native {
             AssetPlugin,
             SpatialPlugin,
             Spatial3dPlugin,
-            Render3dPlugin,
+            Render3dCorePlugin,
             World3dPlugin,
         ))
         .unwrap();

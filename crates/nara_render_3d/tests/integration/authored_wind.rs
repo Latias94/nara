@@ -1,12 +1,12 @@
 use nara_app::App;
 use nara_asset::AssetPlugin;
-use nara_render_3d::{Render3dPlugin, WorldWind3d, WorldWindState3d};
+use nara_render_3d::{Render3dCorePlugin, WorldWind3d, WorldWindState3d};
 use nara_scene::spatial::Spatial3dPlugin;
 
 #[test]
 fn scene_wind_overrides_and_restores_the_runtime_resource() {
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin))
+    app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dCorePlugin))
         .unwrap();
     let baseline = WorldWind3d {
         speed: 2.0,

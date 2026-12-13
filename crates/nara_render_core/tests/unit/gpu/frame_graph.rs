@@ -68,6 +68,7 @@ fn effects_order_around_bloom_and_composite_and_ping_pong_color() {
             ..Default::default()
         },
         &effects,
+        extent,
         None,
         None,
     );
@@ -149,7 +150,7 @@ fn conflicting_effect_adoption_keeps_both_registries() {
     );
     assert!(registered.remove_post_process(id).is_some());
     registered.append(&mut pending).unwrap();
-    let (_, adopted, stage, _) = registered.post_processes().next().unwrap();
+    let (_, adopted, stage, _, _) = registered.post_processes().next().unwrap();
     assert_eq!((adopted, stage), (id, AfterToneMapping));
     assert_eq!(pending.post_processes().count(), 0);
 }

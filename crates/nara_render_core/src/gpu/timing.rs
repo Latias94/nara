@@ -1,4 +1,10 @@
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    num::NonZeroU32,
+    ops::Range,
+    sync::Arc,
+    time::Duration,
+};
 
 use nara_app::profiling::{ChromeTraceRecorder, GpuTraceSpan, TraceInstant};
 
@@ -596,14 +602,49 @@ fn read_mapped<T>(
     (map.status(epoch) == GpuWorkStatus::Complete).then_some(value)
 }
 
-pub(super) const GPU_COUNTER_COUNT: usize = 128;
+pub const GPU_COUNTER_COUNT: usize = 128;
 const COUNTER_BUFFER_SIZE: u64 = (GPU_COUNTER_COUNT * size_of::<u32>()) as u64;
+
+/// An exclusive contiguous range of `u32` indices in the renderer's counter buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuCounterRange {
+    start: u32,
+    count: NonZeroU32,
+}
+
+impl GpuCounterRange {
+    pub const fn indices(self) -> Range<u32> {
+        self.start..self.start + self.count.get()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum GpuCounterReservationError {
+    #[error(
+        "GPU counter range {name:?} was reserved with {existing} counters, requested {requested}"
+    )]
+    SizeMismatch {
+        name: &'static str,
+        existing: u32,
+        requested: u32,
+    },
+    #[error("GPU counter range {name:?} needs {requested} counters, {remaining} remaining")]
+    Capacity {
+        name: &'static str,
+        requested: u32,
+        remaining: u32,
+    },
+    #[error(transparent)]
+    Gpu(#[from] WgpuRenderError),
+}
 
 /// GPU-writable counter banks and their readbacks, owned by one device epoch.
 pub(super) struct GpuCounterPool {
     epoch: GpuEpoch,
     slots: [CounterSlot; SLOT_COUNT],
     next_slot: usize,
+    ranges: HashMap<&'static str, GpuCounterRange>,
+    next_counter: u32,
 }
 
 struct CounterSlot {
@@ -670,7 +711,43 @@ impl GpuCounterPool {
             epoch: context.epoch(),
             slots,
             next_slot: 0,
+            ranges: HashMap::new(),
+            next_counter: 0,
         })
+    }
+
+    pub(super) fn reserve(
+        &mut self,
+        name: &'static str,
+        count: NonZeroU32,
+    ) -> Result<GpuCounterRange, GpuCounterReservationError> {
+        let requested = count.get();
+        if let Some(&range) = self.ranges.get(name) {
+            return if range.count == count {
+                Ok(range)
+            } else {
+                Err(GpuCounterReservationError::SizeMismatch {
+                    name,
+                    existing: range.count.get(),
+                    requested,
+                })
+            };
+        }
+        let remaining = GPU_COUNTER_COUNT as u32 - self.next_counter;
+        if requested > remaining {
+            return Err(GpuCounterReservationError::Capacity {
+                name,
+                requested,
+                remaining,
+            });
+        }
+        let range = GpuCounterRange {
+            start: self.next_counter,
+            count,
+        };
+        self.next_counter += requested;
+        self.ranges.insert(name, range);
+        Ok(range)
     }
 
     pub(super) fn begin(&mut self, epoch: GpuEpoch) -> Option<CounterRecording> {

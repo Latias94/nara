@@ -1,4 +1,4 @@
-import package::pbr::bindings::{ScalarSource, layer_scalars, view};
+import package::pbr::bindings::{ScalarSource, layer_scalars};
 
 // Address the original mip before translating to the linear atlas. Filter footprints
 // can cross a source edge without reading texels from another source or mip.
@@ -70,14 +70,14 @@ fn scalar_lod(source: ScalarSource, uv: vec2f, lod: f32) -> f32 {
     return mix(mips.x, mips.y, blend);
 }
 
-fn sample_layer_scalar(source: ScalarSource, uv: vec2f, gradient_x: vec2f, gradient_y: vec2f) -> f32 {
+fn sample_layer_scalar(source: ScalarSource, uv: vec2f, gradient_x: vec2f, gradient_y: vec2f, lod_bias: f32) -> f32 {
     let size = vec2f(f32(source.width), f32(source.height));
     let dx = length(gradient_x * size);
     let dy = length(gradient_y * size);
     let major = max(dx, dy);
     let minor = max(min(dx, dy), 1.0);
     let taps = min(source.anisotropy, max(1u, u32(ceil(major / minor))));
-    let lod = log2(max(major / f32(taps), 1e-6)) + view.environment.w;
+    let lod = log2(max(major / f32(taps), 1e-6)) + lod_bias;
     let axis = select(gradient_y, gradient_x, dx >= dy);
     var sum = 0.0;
     for (var tap = 0u; tap < taps; tap += 1u) {
@@ -89,7 +89,7 @@ fn sample_layer_scalar(source: ScalarSource, uv: vec2f, gradient_x: vec2f, gradi
 
 // March from the top of the height field, then refine the bracket of the first intersection.
 // Keep both phases in one loop so HLSL/DXC does not unroll and duplicate the sampler call tree.
-fn parallax_depth(source: ScalarSource, uv: vec2f, dx: vec2f, dy: vec2f, travel: vec2f, no_v: f32) -> f32 {
+fn parallax_depth(source: ScalarSource, uv: vec2f, dx: vec2f, dy: vec2f, travel: vec2f, no_v: f32, lod_bias: f32) -> f32 {
     let layers = u32(mix(32.0, 8.0, clamp(no_v, 0.0, 1.0)));
     var outside = 0.0;
     var inside = 0.0;
@@ -106,7 +106,7 @@ fn parallax_depth(source: ScalarSource, uv: vec2f, dx: vec2f, dy: vec2f, travel:
             refine_left -= 1u;
         }
         let sample_t = select(inside, (outside + inside) * 0.5, refining);
-        let height = sample_layer_scalar(source, uv + travel * sample_t, dx, dy);
+        let height = sample_layer_scalar(source, uv + travel * sample_t, dx, dy, lod_bias);
         if !refining {
             if sample_t >= 1.0 - clamp(height, 0.0, 1.0) {
                 refining = true;

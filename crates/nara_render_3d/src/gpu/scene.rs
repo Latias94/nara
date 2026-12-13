@@ -266,11 +266,6 @@ impl Scene {
             let samples = camera.map_or(MsaaSamples::Off, |camera| camera.msaa);
             let shading = camera.map_or(CameraShading3d::Lit, |camera| camera.shading);
             let background = Background::capture(world, view.camera_entity);
-            let effects = frame.post_process_mode() == nara_render_core::PostProcessMode::Inherit;
-            let motion_vectors = world
-                .get::<crate::MotionVectors3d>(view.camera_entity)
-                .is_some_and(|motion| motion.enabled);
-            let taa = crate::motion::taa_active(world, frame, view);
             self.target.view_order.push(view.id);
             self.target.views.insert(
                 view.id,
@@ -303,18 +298,17 @@ impl Scene {
                     lighting_cut: world
                         .get::<crate::CameraLightingCut3d>(view.camera_entity)
                         .map(|cut| cut.revision()),
-                    jitter: crate::jitter_for_view(world, frame, view),
-                    motion_vectors,
-                    taa,
+                    jitter: world
+                        .get::<crate::TemporalJitter3d>(view.camera_entity)
+                        .copied()
+                        .filter(|jitter| jitter.enabled),
+                    motion_vectors: false,
+                    taa: false,
                     outline: world
                         .get::<crate::OutlineSettings3d>(view.camera_entity)
                         .copied()
                         .unwrap_or_default(),
-                    ssr: effects
-                        && shading == CameraShading3d::Lit
-                        && world
-                            .get::<crate::SsrSettings>(view.camera_entity)
-                            .is_some_and(crate::SsrSettings::is_active),
+                    ssr: false,
                     auto_exposure: world
                         .get::<crate::AutoExposure3d>(view.camera_entity)
                         .copied()
@@ -782,10 +776,10 @@ impl Camera {
                 extent,
                 viewport: view.viewport,
             },
-            [
-                settings.and_then(|settings| settings.cut),
-                settings.and_then(|settings| settings.lighting_cut),
-            ],
+            nara_render_core::gpu::ViewTemporalCuts {
+                geometry: settings.and_then(|settings| settings.cut),
+                lighting: settings.and_then(|settings| settings.lighting_cut),
+            },
         )
     }
 

@@ -152,7 +152,7 @@ mod native {
 
     use nara_core::{Color, Vec2};
     use nara_ecs::World;
-    use nara_render_3d::{AmbientLight, Camera3d, Gpu3dPass, Render3dPlugin};
+    use nara_render_3d::{AmbientLight, Camera3d, Gpu3dPass, Render3dCorePlugin};
     use nara_render_core::{
         Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
         build_image_render_frame_packet,
@@ -204,8 +204,13 @@ mod native {
             .unwrap();
 
         let mut app = App::new();
-        app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin, World3dPlugin))
-            .unwrap();
+        app.add_plugins((
+            AssetPlugin,
+            Spatial3dPlugin,
+            Render3dCorePlugin,
+            World3dPlugin,
+        ))
+        .unwrap();
         let world = app.world_mut().unwrap();
         world.spawn((
             AmbientLight {

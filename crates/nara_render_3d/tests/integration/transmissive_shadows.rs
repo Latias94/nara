@@ -287,6 +287,153 @@ fn capture(name: &str, light: Light, pixels: &[[u8; 4]]) {
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
+fn shared_local_shadow_coverage_is_independent_of_taa_camera_order() {
+    use nara_render_3d::{TaaSettings, TemporalJitter3d};
+    use nara_render_core::{ViewPipelineId, gpu::HdrSettings, graph::PassId};
+
+    let mut fixture = Fixture::new();
+    nara_post_process_3d::register_camera_post_process(
+        fixture.renderer.passes_mut(),
+        ViewPipelineId::RENDER_3D,
+    )
+    .unwrap();
+    Light::Point.spawn(&mut fixture.world);
+    fixture
+        .world
+        .entity_mut(fixture.view.camera_entity)
+        .insert(HdrSettings::linear());
+    let temporal = fixture
+        .world
+        .spawn((
+            Camera3d::default(),
+            HdrSettings::linear(),
+            TaaSettings {
+                blend_factor: 0.0,
+                sharpen_strength: 0.0,
+                ..Default::default()
+            },
+            TemporalJitter3d {
+                enabled: false,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let product = AssetProductRef::from_bytes([5; 32]).unwrap();
+    let handle = fixture
+        .world
+        .get_resource_or_init::<AssetServer>()
+        .reserve_product::<ImageAsset>(product)
+        .unwrap();
+    let size = ImageExtent::new(256, 256);
+    let mut bytes = Vec::new();
+    for level in 0..size.mip_level_count() {
+        let alpha = if level % 2 == 0 { 255 } else { 0 };
+        for _ in 0..size.mip_extent(level).unwrap().pixel_count() {
+            bytes.extend([128, 128, 128, alpha]);
+        }
+    }
+    fixture
+        .world
+        .get_resource_or_init::<Assets<ImageAsset>>()
+        .insert(
+            handle,
+            ImageAsset::with_mips(
+                size,
+                ImageFormat::Rgba8,
+                ImageColorSpace::Linear,
+                size.mip_level_count(),
+                bytes,
+            )
+            .unwrap(),
+        );
+    let material = Material3dDescriptor {
+        alpha_mode: MaterialAlphaMode::Mask { cutoff: 0.5 },
+        base_color_texture: Some(MaterialTexture {
+            image: product,
+            sampler: SamplerDescriptor::LINEAR_CLAMP,
+            uv_set: TextureUvSet::Uv0,
+            uv_transform: UvTransform2d::IDENTITY,
+        }),
+        ..Default::default()
+    };
+    fixture
+        .world
+        .entity_mut(fixture.caster)
+        .insert(StandardMaterial(Arc::new(
+            Material3dAsset::new(material).unwrap(),
+        )));
+    let extent = Extent2d::new(SIDE * 2, SIDE).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let readback = ImageReadback::new(&fixture.gpu, extent);
+    let views = [fixture.view.camera_entity, temporal]
+        .into_iter()
+        .enumerate()
+        .map(|(index, camera)| {
+            let viewport = ViewportRect::new(index as u32 * SIDE, 0, SIDE, SIDE).unwrap();
+            ExtractedView {
+                load: ViewLoadOp::ClearViewport(Color::BLACK),
+                ..ExtractedView::from_camera(
+                    RenderViewId::try_acquire().unwrap(),
+                    camera,
+                    RenderTarget::Image(image.image()),
+                    viewport,
+                    camera_mapping(viewport, 0.0),
+                    index as i32,
+                    None,
+                )
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut renders = Vec::new();
+    for (frame, order) in [[0, 1], [1, 0]].into_iter().enumerate() {
+        let mut extracted = ExtractedViews::default();
+        for (index, view_index) in order.into_iter().enumerate() {
+            let mut view = views[view_index];
+            view.order = index as i32;
+            extracted.push(view);
+        }
+        let packet =
+            build_image_render_frame_packet(fixture.generation, frame as u64, &extracted, image)
+                .unwrap()
+                .unwrap();
+        let (output, report) = fixture
+            .renderer
+            .render_to_image(
+                &fixture.world,
+                &RenderInput::capture(&fixture.world, packet.clone()),
+            )
+            .unwrap();
+        let passes = report.pass_ids(packet.target());
+        assert_eq!(
+            passes
+                .iter()
+                .filter(|&&pass| pass == PassId("3d.shadow_atlas"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            passes
+                .iter()
+                .filter(|&&pass| pass == PassId("nara.3d.taa"))
+                .count(),
+            1
+        );
+        let pixels = readback.read(&fixture.gpu, &output);
+        renders.push(
+            pixels
+                .chunks_exact((2 * SIDE) as usize)
+                .flat_map(|row| row[..SIDE as usize].iter().copied())
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert!(renders[0].iter().any(|pixel| pixel[0] > 16));
+    capture("shadow-atlas-taa-first", Light::Point, &renders[1]);
+    assert_eq!(renders[0], renders[1]);
+    fixture.renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
 fn transmissive_casters_preserve_alpha_holes_and_textured_blockers() {
     let mut fixture = Fixture::new();
     let mut transmission = fixture.texture(

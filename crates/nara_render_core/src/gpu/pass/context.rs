@@ -291,12 +291,11 @@ impl<'a> RenderPassContext<'a> {
     }
 
     /// Stages camera state that becomes visible to the next frame at submission.
-    /// The revisions in `cuts` identify explicit geometry and lighting cuts, respectively.
     pub fn prepare_view_temporal(
         &mut self,
         view: RenderViewId,
         camera: ViewTemporalCamera,
-        cuts: [Option<u64>; 2],
+        cuts: super::ViewTemporalCuts,
     ) -> ViewTemporalContext {
         let clock = self.frame.virtual_time();
         self.resources.prepare_temporal(
@@ -307,8 +306,7 @@ impl<'a> RenderPassContext<'a> {
                 submission_sequence: self.resources.next_submission_sequence(),
                 camera,
                 world_origin_offset: self.frame.world_origin_offset(),
-                cut: cuts[0],
-                lighting_cut: cuts[1],
+                cuts,
                 time_seconds: clock.map_or(0.0, |time| time.elapsed_seconds() as f32),
                 delta_seconds: clock.map_or(0.0, |time| time.delta_seconds().max(0.0)),
                 has_clock: clock.is_some(),
@@ -339,6 +337,27 @@ impl<'a> RenderPassContext<'a> {
     /// Looks up metadata recorded by an earlier pass in the current submission.
     pub fn view_frame_context_3d(&self, view_id: RenderViewId) -> Option<&ViewFrameContext3d> {
         self.resources.view_frame_context_3d.get(&view_id)
+    }
+
+    /// Marks the active view after a post-process pass writes unjittered scene color.
+    pub fn mark_scene_color_dejittered(&mut self) {
+        if let Some(id) = self.active_view_id() {
+            self.resources.mark_dejittered(id);
+        }
+    }
+
+    /// Whether the active view's scene color is on the unjittered grid. Depth and velocity
+    /// continue to use the raster grid.
+    pub fn scene_color_dejittered(&self) -> bool {
+        self.active_view_id()
+            .is_some_and(|id| self.resources.is_dejittered(id))
+    }
+
+    pub(in crate::gpu) fn scene_color_sampling_changed(&self, view: RenderViewId) -> bool {
+        self.resources.is_dejittered(view)
+            != self
+                .resources
+                .was_dejittered(view, self.frame.temporal_target())
     }
 
     /// Borrows the current view's depth attachment. The stock 3D pass uses reverse Z.

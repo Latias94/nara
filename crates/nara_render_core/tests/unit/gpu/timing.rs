@@ -357,8 +357,24 @@ mod native {
             cache: None,
         });
         let mut renderer = Renderer::new(context);
-        renderer.enable_gpu_counters().unwrap();
-        renderer.enable_gpu_counters().unwrap();
+        let one = NonZeroU32::MIN;
+        let count = NonZeroU32::new(GPU_COUNTER_COUNT as u32 - 1).unwrap();
+        let invocations = renderer.reserve_gpu_counters("invocations", one).unwrap();
+        let sums = renderer.reserve_gpu_counters("sums", count).unwrap();
+        assert_eq!(invocations.indices(), 0..1);
+        assert_eq!(sums.indices(), 1..GPU_COUNTER_COUNT as u32);
+        assert_eq!(
+            renderer.reserve_gpu_counters("invocations", one).unwrap(),
+            invocations
+        );
+        assert!(matches!(
+            renderer.reserve_gpu_counters("invocations", count),
+            Err(GpuCounterReservationError::SizeMismatch { existing: 1, .. })
+        ));
+        assert!(matches!(
+            renderer.reserve_gpu_counters("another", one),
+            Err(GpuCounterReservationError::Capacity { remaining: 0, .. })
+        ));
         renderer
             .passes_mut()
             .register_overlay(

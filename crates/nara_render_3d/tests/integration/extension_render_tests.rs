@@ -75,6 +75,11 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
     let packet = single_target(image, [left, right, empty]);
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
     register_probe(&mut renderer);
+    nara_post_process_3d::register_camera_post_process(
+        renderer.passes_mut(),
+        nara_render_core::ViewPipelineId::RENDER_3D,
+    )
+    .unwrap();
     world
         .entity_mut(left.camera_entity)
         .insert(nara_render_3d::SsrSettings::default());

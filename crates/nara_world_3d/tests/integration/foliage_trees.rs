@@ -579,7 +579,7 @@ mod gpu {
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
         AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, Material3d, Mesh3d, MsaaSamples,
-        NotShadowCaster, ProjectedLightMask, Projection3d, Render3dPlugin, RenderFeature3d,
+        NotShadowCaster, ProjectedLightMask, Projection3d, Render3dCorePlugin, RenderFeature3d,
         RenderFeature3dPrepare, ShadowConfig3d, StandardMaterial, WorldWind3d, WorldWindState3d,
     };
     use nara_render_core::{
@@ -1565,8 +1565,13 @@ mod gpu {
     #[ignore = "requires a native WGPU adapter"]
     fn authored_terrain_and_foliage_share_heightfield_gpu_uploads() {
         let mut app = App::new();
-        app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin, World3dPlugin))
-            .unwrap();
+        app.add_plugins((
+            AssetPlugin,
+            Spatial3dPlugin,
+            Render3dCorePlugin,
+            World3dPlugin,
+        ))
+        .unwrap();
         let world = app.world_mut().unwrap();
         populate_scene(world);
         let camera = world
@@ -1689,7 +1694,7 @@ mod gpu {
     #[ignore = "requires a native WGPU adapter"]
     fn sphere_and_capsule_trample_grass_and_leave_recovering_footprints() {
         let mut app = App::new();
-        app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin))
+        app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dCorePlugin))
             .unwrap();
         #[cfg(feature = "physics")]
         app.add_plugins(nara_physics3d::Physics3dPlugin).unwrap();
@@ -1828,7 +1833,10 @@ mod gpu {
     impl RenderFeature3d for TestCloudShadow {
         fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
             nara_render_3d::FeatureDescriptor {
-                shared_writes: &[CLOUD_LIGHT_MASK],
+                shared_writes: &[nara_render_3d::FeatureTextureWrite {
+                    key: CLOUD_LIGHT_MASK,
+                    hook: nara_render_3d::FeatureHook::Compute,
+                }],
                 ..nara_render_3d::FeatureDescriptor::new(
                     nara_render_3d::RenderFeature3dStage::AfterOpaque,
                 )
@@ -1866,7 +1874,7 @@ mod gpu {
             gpu: &mut RenderFeature3dPrepare<'_, '_>,
             board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
-            let (map, _) = board.texture(CLOUD_LIGHT_MASK).unwrap();
+            let (map, _) = board.write(CLOUD_LIGHT_MASK)?;
             gpu.encoder()
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("test_grass_cloud_shadow"),

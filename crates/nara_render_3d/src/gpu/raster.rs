@@ -7,7 +7,7 @@ use nara_render_core::{
 };
 
 use crate::{
-    AtmosphereLut, CameraShading3d, MsaaSamples, ProjectedLightMask, RenderFeature3d,
+    AtmosphereLut, CameraShading3d, FeatureHook, MsaaSamples, ProjectedLightMask, RenderFeature3d,
     RenderFeature3dPrepare, RenderFeature3dView, ViewBlackboard, ViewMetadata,
 };
 
@@ -88,10 +88,6 @@ impl DeviceData {
         let mut sky = None;
         let mesh_lighting = !wireframe && record.batches.has_pbr;
         let feature_lighting = record.batches.feature_lighting;
-        let froxel_lut = graph
-            .read(AtmosphereLut::TEXTURE)
-            .map_or(&self.empty_froxel_lut, |texture| texture.target.view)
-            .clone();
         let mut lighting = None;
         if mesh_lighting
             || feature_lighting
@@ -123,7 +119,8 @@ impl DeviceData {
             if mesh_lighting || feature_lighting {
                 let cloud_shadow = extensions
                     .get::<ProjectedLightMask>()
-                    .and_then(|mask| graph.read(mask.texture).ok())
+                    .map(|mask| graph.read(mask.texture))
+                    .transpose()?
                     .map(|texture| texture.target.view.clone());
                 lighting = Some(self.mesh_lighting(
                     context,
@@ -147,7 +144,7 @@ impl DeviceData {
         }
         let mut bindings = ColorBindings {
             groups: PbrViewGroups::default(),
-            fog: froxel_lut,
+            fog: self.empty_froxel_lut.clone(),
             lighting,
         };
         if feature_lighting {
@@ -288,6 +285,10 @@ impl DeviceData {
             .ok_or(WgpuRenderError::InvalidTarget(
                 "3D transparent pass requires its opaque pass bindings",
             ))?;
+        if graph.has_read(AtmosphereLut::TEXTURE) {
+            bindings.fog = graph.read(AtmosphereLut::TEXTURE)?.target.view.clone();
+            bindings.groups = PbrViewGroups::default();
+        }
         let multisampled = record.samples == MsaaSamples::X4;
         let resolves = multisampled && !record.after_transparent;
         let writes_depth = record.batches.transmission_writes_depth();
@@ -598,7 +599,14 @@ fn prepare_features(
             .read(texture::FEATURE_SCRATCH.indexed(index))
             .ok()
             .and_then(|texture| Some((texture.target.view, texture.allocation_id?)));
-        let mut board = ViewBlackboard::new(metadata, graph, view, feature.descriptor());
+        let mut board = ViewBlackboard::new(
+            metadata,
+            graph,
+            view,
+            feature.as_ref(),
+            index,
+            FeatureHook::Prepare,
+        );
         feature.prepare(
             view.frame,
             &mut RenderFeature3dPrepare {
@@ -619,12 +627,18 @@ fn draw_features(
     graph: ViewPassResources<'_>,
     metadata: &mut ViewMetadata,
 ) -> Result<(), WgpuRenderError> {
-    for feature in features
-        .iter_mut()
-        .filter(|f| schedule::feature_active(f.as_ref(), view.view, view.shadow_cascades.is_some()))
-    {
+    for (index, feature) in features.iter_mut().enumerate().filter(|(_, f)| {
+        schedule::feature_active(f.as_ref(), view.view, view.shadow_cascades.is_some())
+    }) {
         set_viewport(pass, view.viewport);
-        let mut board = ViewBlackboard::new(metadata, graph, view, feature.descriptor());
+        let mut board = ViewBlackboard::new(
+            metadata,
+            graph,
+            view,
+            feature.as_ref(),
+            index,
+            FeatureHook::Draw,
+        );
         feature.draw(view.frame, pass, &mut board)?;
     }
     Ok(())

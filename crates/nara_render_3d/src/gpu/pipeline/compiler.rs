@@ -316,7 +316,7 @@ impl ReplayShaders {
             }
             PassPipeline::SurfaceReplay(_, _, output, _) => {
                 let extension = match output {
-                    SurfaceReplay::Reflectance => nara_post_process_3d::reflectance_replay(tier),
+                    SurfaceReplay::Reflectance => crate::gpu::reflectance::reflectance_replay(tier),
                     SurfaceReplay::Normals => {
                         include_str!(concat!(env!("OUT_DIR"), "/normal_material.wgsl"))
                     }

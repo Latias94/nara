@@ -12,7 +12,7 @@ use crate::HdrSettings;
     default,
     authoring_initial
 )]
-#[require(HdrSettings, TemporalJitter3d = TemporalJitter3d::for_taa(), MotionVectors3d)]
+#[require(HdrSettings, TemporalJitter3d = TemporalJitter3d::for_taa())]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -46,7 +46,7 @@ impl Default for TaaSettings {
     default,
     authoring_initial
 )]
-#[require(HdrSettings, MotionVectors3d)]
+#[require(HdrSettings)]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -195,7 +195,8 @@ impl Default for TemporalJitter3d {
     }
 }
 
-/// Enables the per-object velocity attachment for a 3D camera.
+/// Overrides velocity rendering for a 3D camera. Without this component the renderer
+/// produces velocity on demand for registered temporal effects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Component, Schema)]
 #[schema(
     id = "nara.MotionVectors3d",

@@ -3061,7 +3061,7 @@ dependencies = [
  "nara_render_data",
  "nara_scene",
  "nara_shader_build",
- "wesl",
+ "thiserror 2.0.21",
  "wgpu",
 ]
 

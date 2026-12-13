@@ -1,6 +1,16 @@
 use super::*;
+use crate::{FeatureFlags, FeatureHook, FeatureLocation, FeatureTextureErrorKind as ErrorKind};
 
-const COMPOSITE_STAGE: usize = RenderFeature3dStage::OpaqueComposite as usize;
+#[cfg(test)]
+#[path = "../../../tests/unit/gpu/feature_schedule.rs"]
+mod tests;
+
+const COLOR_STEPS: [ViewStepId; 4] = [
+    OPAQUE,
+    BEFORE_TRANSPARENT,
+    OPAQUE_COMPOSITE,
+    AFTER_TRANSPARENT,
+];
 
 pub(in crate::gpu) fn feature_stage(step: ViewStepId) -> Option<RenderFeature3dStage> {
     match step {
@@ -12,9 +22,31 @@ pub(in crate::gpu) fn feature_stage(step: ViewStepId) -> Option<RenderFeature3dS
     }
 }
 
+impl FeatureLocation {
+    fn step(self) -> ViewStepId {
+        match self.hook {
+            FeatureHook::ShadowPrepare | FeatureHook::ShadowDraw => CSM,
+            FeatureHook::DepthPrepare | FeatureHook::DepthDraw => DEPTH,
+            FeatureHook::Compute => SHARED_PREPARE,
+            FeatureHook::Prepare | FeatureHook::Draw => COLOR_STEPS[self.stage as usize],
+        }
+    }
+
+    fn execution_order(self) -> (usize, FeatureHook, RenderFeature3dStage, usize) {
+        let phase = match self.step() {
+            CSM => 0,
+            DEPTH => 1,
+            SHARED_PREPARE => 2,
+            _ => 3 + self.stage as usize,
+        };
+        (phase, self.hook, self.stage, self.index)
+    }
+}
+
 #[derive(Default)]
 pub(in crate::gpu) struct SharedPlan {
-    outputs: Vec<(GraphResourceKey, PooledTextureDescriptor, bool)>,
+    outputs: Vec<(GraphResourceKey, PooledTextureDescriptor)>,
+    reads: Vec<(ViewStepId, GraphResourceKey)>,
     pub(in crate::gpu) metadata: crate::ViewMetadata,
     pub(in crate::gpu) order: Vec<(usize, usize)>,
     pub(in crate::gpu) stages: [StageNeeds; 4],
@@ -30,73 +62,110 @@ impl SharedPlan {
             stages: stages.map(|features| StageNeeds::new(features, view, has_csm)),
             ..Self::default()
         };
-        let mut pending = Vec::new();
-        for (stage, features) in stages.iter().enumerate() {
+        let mut inputs = Vec::new();
+        let mut compute = Vec::new();
+        for features in stages {
             for (index, feature) in features.iter().enumerate() {
                 if !feature_active(feature.as_ref(), view, has_csm) {
                     continue;
                 }
                 let declared = feature.descriptor();
-                let late = stage == COMPOSITE_STAGE;
-                let mut writes = Vec::new();
-                for &key in declared.shared_writes {
-                    let Some(descriptor) = feature.texture_descriptor(view, key) else {
+                let location = |hook| FeatureLocation {
+                    feature: feature.name(),
+                    stage: declared.stage,
+                    hook,
+                    index,
+                };
+                let mut runs_compute = declared.flags.contains(FeatureFlags::EARLY_COMPUTE);
+                for output in declared
+                    .shared_writes
+                    .iter()
+                    .filter(|output| hook_enabled(output.hook, declared.flags, has_csm))
+                {
+                    let producer = location(output.hook);
+                    if matches!(
+                        output.hook,
+                        FeatureHook::ShadowDraw | FeatureHook::DepthDraw | FeatureHook::Draw
+                    ) {
+                        return Err(plan
+                            .metadata
+                            .texture_error(output.key, producer, ErrorKind::InvalidWriteHook)
+                            .into());
+                    }
+                    let Some(descriptor) = feature.texture_descriptor(view, output.key) else {
                         continue;
                     };
-                    if plan.outputs.iter().any(|entry| entry.0 == key) {
-                        return Err(WgpuRenderError::InvalidTarget(
-                            "duplicate 3D shared texture producer",
-                        ));
+                    if plan.metadata.producers.contains_key(&output.key) {
+                        return Err(plan
+                            .metadata
+                            .texture_error(output.key, producer, ErrorKind::DuplicateProducer)
+                            .into());
                     }
-                    plan.outputs.push((key, descriptor, late));
-                    writes.push(key);
+                    plan.metadata.producers.insert(output.key, producer);
+                    plan.outputs.push((output.key, descriptor));
+                    runs_compute |= output.hook == FeatureHook::Compute;
+                }
+                for input in declared
+                    .shared_reads
+                    .iter()
+                    .filter(|input| hook_enabled(input.hook, declared.flags, has_csm))
+                {
+                    inputs.push((*input, location(input.hook)));
+                    runs_compute |= input.hook == FeatureHook::Compute;
+                }
+                if runs_compute {
+                    compute.push(location(FeatureHook::Compute));
                 }
                 feature.publish_view_metadata(view, &mut plan.metadata);
-                if !writes.is_empty()
-                    || declared.flags.contains(crate::FeatureFlags::EARLY_COMPUTE)
-                    || late
-                {
-                    pending.push(((stage, index), declared.shared_reads, writes));
-                }
             }
+        }
+        let mut compute_dependencies = Vec::new();
+        for (input, consumer) in inputs {
+            let Some(&producer) = plan.metadata.producers.get(&input.key) else {
+                if input.optional {
+                    continue;
+                }
+                return Err(plan
+                    .metadata
+                    .texture_error(input.key, consumer, ErrorKind::MissingProducer)
+                    .into());
+            };
+            if producer.hook == FeatureHook::Compute && consumer.hook == FeatureHook::Compute {
+                compute_dependencies.push((input.key, producer, consumer));
+            } else if producer.execution_order() >= consumer.execution_order() {
+                return Err(plan
+                    .metadata
+                    .texture_error(input.key, consumer, ErrorKind::PrematureRead)
+                    .into());
+            }
+            plan.reads.push((consumer.step(), input.key));
+        }
+        while !compute.is_empty() {
+            let next = compute.iter().position(|feature| {
+                !compute_dependencies
+                    .iter()
+                    .any(|&(_, _, consumer)| consumer == *feature)
+            });
+            let Some(next) = next else {
+                let &(key, _, consumer) = &compute_dependencies[0];
+                return Err(plan
+                    .metadata
+                    .texture_error(key, consumer, ErrorKind::Cycle)
+                    .into());
+            };
+            let feature = compute.remove(next);
+            compute_dependencies.retain(|&(_, producer, _)| producer != feature);
+            plan.order.push((feature.stage as usize, feature.index));
         }
         plan.validate_extensions()?;
-        let mut ready = Vec::new();
-        let (late, mut early): (Vec<_>, Vec<_>) = pending
-            .into_iter()
-            .partition(|((stage, _), _, _)| *stage == COMPOSITE_STAGE);
-        let available = |inputs: &[GraphResourceKey], ready: &[GraphResourceKey]| {
-            inputs
-                .iter()
-                .all(|key| ready.contains(key) || !plan.outputs.iter().any(|entry| entry.0 == *key))
-        };
-        while !early.is_empty() {
-            let index = early
-                .iter()
-                .position(|(_, inputs, _)| available(inputs, &ready))
-                .ok_or(WgpuRenderError::InvalidTarget(
-                    "unavailable early 3D shared texture dependency",
-                ))?;
-            let (feature, _, writes) = early.remove(index);
-            ready.extend(writes);
-            plan.order.push(feature);
-        }
-        for (_, inputs, writes) in late {
-            if !available(inputs, &ready) {
-                return Err(WgpuRenderError::InvalidTarget(
-                    "unavailable 3D composite texture dependency",
-                ));
-            }
-            ready.extend(writes);
-        }
         Ok(plan)
     }
 
     fn validate_extensions(&self) -> Result<(), WgpuRenderError> {
         if let Some(mask) = self.metadata.get::<crate::ProjectedLightMask>() {
-            let compatible = self.outputs.iter().any(|&(key, descriptor, late)| {
+            let compatible = self.outputs.iter().any(|&(key, descriptor)| {
                 key == mask.texture
-                    && !late
+                    && self.metadata.producers[&key].hook == FeatureHook::Compute
                     && descriptor.dimension == wgpu::TextureDimension::D2
                     && descriptor.size.depth_or_array_layers == 1
                     && descriptor.sample_count == 1
@@ -117,67 +186,87 @@ impl SharedPlan {
                 ));
             }
         }
-        if let Some(&(_, descriptor, late)) = self
+        if let Some(&(key, descriptor)) = self
             .outputs
             .iter()
             .find(|entry| entry.0 == crate::AtmosphereLut::TEXTURE)
-            && (!late
+        {
+            let producer = self.metadata.producers[&key];
+            if producer.step() != OPAQUE_COMPOSITE
+                || producer.hook != FeatureHook::Prepare
                 || descriptor.dimension != wgpu::TextureDimension::D3
                 || descriptor.format != wgpu::TextureFormat::Rgba16Float
                 || descriptor.sample_count != 1
                 || !descriptor.usage.contains(
                     wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
                 )
-                || self.metadata.get::<crate::AtmosphereLut>().is_none())
-        {
-            return Err(WgpuRenderError::InvalidTarget(
-                "invalid atmosphere scattering LUT",
-            ));
+                || self.metadata.get::<crate::AtmosphereLut>().is_none()
+            {
+                return Err(WgpuRenderError::InvalidTarget(
+                    "invalid atmosphere scattering LUT",
+                ));
+            }
         }
         Ok(())
     }
 
-    pub(super) fn declare(&self, graph: &mut ViewGraph<'_>) -> Vec<GraphTextureHandle> {
-        let mut shared: Vec<_> = self
-            .outputs
-            .iter()
-            .map(|&(key, descriptor, _)| graph.transient(key, descriptor))
-            .collect();
-        if !shared.is_empty() {
-            graph.add_pass(PassId("3d.shared_reserve"), SHARED_RESERVE, &[], &shared);
-        }
-        if !self.order.is_empty() {
-            let reserved = shared.clone();
-            let written = self.advance_versions(graph, &mut shared, false);
-            graph.add_pass(
-                PassId("3d.shared_prepare"),
-                SHARED_PREPARE,
-                &reserved,
-                &written,
-            );
-        }
-        shared
-    }
-
-    pub(super) fn advance_versions(
+    pub(super) fn declare(
         &self,
         graph: &mut ViewGraph<'_>,
-        shared: &mut [GraphTextureHandle],
-        composite: bool,
-    ) -> Vec<GraphTextureHandle> {
-        shared
-            .iter_mut()
-            .zip(&self.outputs)
-            .filter_map(|(id, &(_, _, late))| {
-                (late == composite).then(|| {
-                    *id = graph.next_version(*id);
-                    *id
-                })
-            })
+    ) -> Vec<(GraphResourceKey, GraphTextureHandle)> {
+        self.outputs
+            .iter()
+            .map(|&(key, descriptor)| (key, graph.transient(key, descriptor)))
             .collect()
+    }
+
+    pub(super) fn bindings(
+        &self,
+        step: ViewStepId,
+        shared: &[(GraphResourceKey, GraphTextureHandle)],
+    ) -> (Vec<GraphTextureHandle>, Vec<GraphTextureHandle>) {
+        let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        for &(key, handle) in shared {
+            if self.metadata.producers[&key].step() == step {
+                writes.push(handle);
+            } else if self.reads.contains(&(step, key)) || self.stock_reads(step, key) {
+                reads.push(handle);
+            }
+        }
+        (reads, writes)
+    }
+
+    fn stock_reads(&self, step: ViewStepId, key: GraphResourceKey) -> bool {
+        // Stock PBR bindings retain the projected mask through late features and replays.
+        let cloud = self
+            .metadata
+            .get::<crate::ProjectedLightMask>()
+            .is_some_and(|mask| mask.texture == key);
+        cloud
+            && (COLOR_STEPS.contains(&step)
+                || matches!(
+                    step,
+                    SCENE_COLOR_OPAQUE | TRANSPARENT | SHADING_NORMALS | REFLECTANCE
+                ))
+            || key == crate::AtmosphereLut::TEXTURE
+                && matches!(
+                    step,
+                    TRANSPARENT | AFTER_TRANSPARENT | SHADING_NORMALS | REFLECTANCE
+                )
     }
 }
 
+fn hook_enabled(hook: FeatureHook, flags: FeatureFlags, has_csm: bool) -> bool {
+    match hook {
+        FeatureHook::ShadowPrepare | FeatureHook::ShadowDraw => {
+            has_csm && flags.contains(FeatureFlags::CAST_SHADOWS)
+        }
+        FeatureHook::DepthPrepare | FeatureHook::DepthDraw => {
+            flags.contains(FeatureFlags::DEPTH_PREPASS)
+        }
+        _ => true,
+    }
+}
 pub(in crate::gpu) fn feature_active(
     feature: &dyn RenderFeature3d,
     view: &ExtractedView,
@@ -207,39 +296,25 @@ impl StageNeeds {
         view: &ExtractedView,
         has_csm: bool,
     ) -> Self {
-        let mut needs = Self::default();
-        for feature in features
+        let mut active = false;
+        let flags = features
             .iter()
-            .filter(|f| feature_active(f.as_ref(), view, has_csm))
-        {
-            needs.active = true;
-            needs.scene_color |= feature
-                .descriptor()
-                .flags
-                .contains(crate::FeatureFlags::SCENE_COLOR);
-            needs.opaque_depth |= feature
-                .descriptor()
-                .flags
-                .contains(crate::FeatureFlags::OPAQUE_DEPTH);
-            needs.scene_lighting |= feature
-                .descriptor()
-                .flags
-                .contains(crate::FeatureFlags::SCENE_LIGHTING);
-            needs.cascades |= has_csm
-                && (feature
-                    .descriptor()
-                    .flags
-                    .contains(crate::FeatureFlags::SHADOW_CASCADES)
-                    || feature
-                        .descriptor()
-                        .flags
-                        .contains(crate::FeatureFlags::REQUIRE_SHADOW_CASCADES));
-            needs.depth_prepass |= feature
-                .descriptor()
-                .flags
-                .contains(crate::FeatureFlags::DEPTH_PREPASS);
+            .filter(|feature| feature_active(feature.as_ref(), view, has_csm))
+            .fold(FeatureFlags::empty(), |flags, feature| {
+                active = true;
+                flags | feature.descriptor().flags
+            });
+        Self {
+            active,
+            scene_color: flags.contains(FeatureFlags::SCENE_COLOR),
+            opaque_depth: flags.contains(FeatureFlags::OPAQUE_DEPTH),
+            scene_lighting: flags.contains(FeatureFlags::SCENE_LIGHTING),
+            cascades: has_csm
+                && flags.intersects(
+                    FeatureFlags::SHADOW_CASCADES | FeatureFlags::REQUIRE_SHADOW_CASCADES,
+                ),
+            depth_prepass: flags.contains(FeatureFlags::DEPTH_PREPASS),
         }
-        needs
     }
 }
 

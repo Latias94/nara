@@ -6,7 +6,7 @@ use nara_core::{Color, Quat, Vec3};
 use nara_ecs::{ChildOf, Component, IntoScheduleConfigs, Query, With};
 use nara_render_3d::{
     AmbientLight, AtmosphericSky3d, Camera3d, DayNightCycle3d, DayNightMoonLight, DayNightSunLight,
-    DirectionalLight, EnvironmentSettings3d, Fog3d, Render3dPlugin, Skybox,
+    DirectionalLight, EnvironmentSettings3d, Fog3d, Render3dCorePlugin, Skybox,
     atmospheric_sky_for_view,
 };
 use nara_render_core::RenderPlugin;
@@ -169,7 +169,7 @@ fn day_night_app() -> App {
         AssetPlugin,
         Spatial3dPlugin,
         RenderPlugin::default(),
-        Render3dPlugin,
+        Render3dCorePlugin,
     ))
     .unwrap();
     app

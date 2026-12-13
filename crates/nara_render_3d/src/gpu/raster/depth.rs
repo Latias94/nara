@@ -56,17 +56,24 @@ impl DeviceData {
                 scratch: None,
                 scene_lighting_layout: None,
             };
-            for feature in features
+            for (index, feature) in features
                 .iter_mut()
-                .flat_map(|stage| stage.iter_mut())
-                .filter(|f| {
+                .flat_map(|stage| stage.iter_mut().enumerate())
+                .filter(|(_, f)| {
                     f.descriptor()
                         .flags
                         .contains(crate::FeatureFlags::DEPTH_PREPASS)
                         && schedule::feature_active(f.as_ref(), view.view, *has_csm)
                 })
             {
-                let mut board = ViewBlackboard::new(metadata, graph, view, feature.descriptor());
+                let mut board = ViewBlackboard::new(
+                    metadata,
+                    graph,
+                    view,
+                    feature.as_ref(),
+                    index,
+                    FeatureHook::DepthPrepare,
+                );
                 feature.prepare_depth_prepass(view.frame, &mut gpu, &mut board)?;
             }
         }
@@ -116,10 +123,10 @@ impl DeviceData {
             }
         }
         if let Some((has_csm, view, features, metadata)) = features {
-            for feature in features
+            for (index, feature) in features
                 .iter_mut()
-                .flat_map(|stage| stage.iter_mut())
-                .filter(|f| {
+                .flat_map(|stage| stage.iter_mut().enumerate())
+                .filter(|(_, f)| {
                     f.descriptor()
                         .flags
                         .contains(crate::FeatureFlags::DEPTH_PREPASS)
@@ -127,7 +134,14 @@ impl DeviceData {
                 })
             {
                 set_viewport(&mut pass, view.viewport);
-                let mut board = ViewBlackboard::new(metadata, graph, &view, feature.descriptor());
+                let mut board = ViewBlackboard::new(
+                    metadata,
+                    graph,
+                    &view,
+                    feature.as_ref(),
+                    index,
+                    FeatureHook::DepthDraw,
+                );
                 feature.depth_prepass(view.frame, &mut pass, &mut board)?;
             }
         }

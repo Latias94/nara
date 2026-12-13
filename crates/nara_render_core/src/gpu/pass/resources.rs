@@ -127,6 +127,13 @@ pub struct ViewTemporalCamera {
     pub viewport: ViewportRect,
 }
 
+/// Revisions for explicit camera and lighting discontinuities.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewTemporalCuts {
+    pub geometry: Option<u64>,
+    pub lighting: Option<u64>,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct TemporalSample {
     pub(super) source: RenderFrameSourceGeneration,
@@ -134,8 +141,7 @@ pub(super) struct TemporalSample {
     pub(super) submission_sequence: u64,
     pub(super) camera: ViewTemporalCamera,
     pub(super) world_origin_offset: [f64; 3],
-    pub(super) cut: Option<u64>,
-    pub(super) lighting_cut: Option<u64>,
+    pub(super) cuts: ViewTemporalCuts,
     pub(super) time_seconds: f32,
     pub(super) delta_seconds: f32,
     pub(super) has_clock: bool,
@@ -145,6 +151,7 @@ struct TemporalState {
     sample: TemporalSample,
     context: ViewTemporalContext,
     reset_generation: u64,
+    dejittered: bool,
 }
 
 fn manual_clip_translation_error(camera: &ViewTemporalCamera) -> Vec4 {
@@ -216,7 +223,7 @@ impl TemporalSample {
             prev.camera.extent != self.camera.extent
                 || prev.camera.viewport != self.camera.viewport
                 || projection_jump
-                || (self.cut.is_some() && prev.cut != self.cut)
+                || (self.cuts.geometry.is_some() && prev.cuts.geometry != self.cuts.geometry)
                 || prev.camera.position.distance_squared(self.camera.position) > 32.0_f32.powi(2)
                 || prev.camera.forward.dot(self.camera.forward) < 0.5
                 || prev.camera.right.dot(self.camera.right) < 0.5
@@ -241,7 +248,7 @@ impl TemporalSample {
             reset_geometry,
             reset_lighting: reset_geometry
                 || previous.is_some_and(|prev| {
-                    self.lighting_cut.is_some() && self.lighting_cut != prev.lighting_cut
+                    self.cuts.lighting.is_some() && self.cuts.lighting != prev.cuts.lighting
                 }),
             target: self.target,
             submission_sequence: self.submission_sequence,
@@ -585,16 +592,8 @@ impl GpuFrameResources {
                 if !sample.has_clock {
                     sample.time_seconds = previous.map_or(0.0, |state| state.sample.time_seconds);
                 }
-                // Detect skipped slot writes before motion and persistent consumers record.
-                let valid = previous.filter(|state| {
-                    state.sample.submission_sequence == self.committed_frames
-                        && !self.persistent.iter().any(|(key, slot)| {
-                            key.view == view
-                                && key.target == sample.target
-                                && slot.temporal_generation == state.reset_generation
-                                && slot.last_written != self.committed_frames
-                        })
-                });
+                let valid = previous
+                    .filter(|state| state.sample.submission_sequence == self.committed_frames);
                 let frame_index =
                     valid.map_or(0, |state| state.context.frame_index.saturating_add(1));
                 let context = sample.context(valid.map(|state| &state.sample), frame_index);
@@ -605,9 +604,28 @@ impl GpuFrameResources {
                     sample,
                     context,
                     reset_generation,
+                    dejittered: false,
                 }
             })
             .context
+    }
+
+    pub(super) fn mark_dejittered(&mut self, view: RenderViewId) {
+        if let Some(state) = self.pending_temporal.get_mut(&view) {
+            state.dejittered = true;
+        }
+    }
+
+    pub(super) fn is_dejittered(&self, view: RenderViewId) -> bool {
+        self.pending_temporal
+            .get(&view)
+            .is_some_and(|state| state.dejittered)
+    }
+
+    pub(super) fn was_dejittered(&self, view: RenderViewId, target: RenderTarget) -> bool {
+        self.temporal
+            .get(&view)
+            .is_some_and(|state| state.sample.target == target && state.dejittered)
     }
 
     pub(in crate::gpu) fn graph_textures(

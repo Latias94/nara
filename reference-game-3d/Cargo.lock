@@ -2845,13 +2845,15 @@ name = "nara_post_process_3d"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "nara_app",
  "nara_core",
  "nara_ecs",
  "nara_pbr_shader",
+ "nara_render_3d",
  "nara_render_core",
  "nara_render_data",
  "nara_shader_build",
- "wesl",
+ "thiserror 2.0.21",
  "wgpu",
 ]
 
@@ -2942,7 +2944,6 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_pbr_shader",
- "nara_post_process_3d",
  "nara_render_core",
  "nara_render_data",
  "nara_scene",

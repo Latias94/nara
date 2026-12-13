@@ -125,9 +125,8 @@ pub enum OffscreenRunnerError {
     Drive(#[from] RuntimeDriveError),
     #[error("offscreen runtime stopped or exited ({0:?})")]
     RuntimeStopped(Option<AppExit>),
-    #[cfg(feature = "render-diagnostics")]
     #[error(transparent)]
-    Diagnostics(#[from] nara_app::RuntimeScopeError),
+    RuntimeScope(#[from] nara_app::RuntimeScopeError),
     #[error(transparent)]
     Retirement(#[from] Box<RuntimeRetirement>),
     #[error(transparent)]
@@ -286,14 +285,16 @@ impl OffscreenRunner {
             .adopt_passes(app.world_mut().map_err(OffscreenRunnerError::from)?)
             .map_err(OffscreenRunnerError::from)?;
         configure(&mut renderer, &mut app)?;
-        Ok(Self {
+        let mut runner = Self {
             runtime: RuntimeInstance::start(app).map_err(OffscreenRunnerError::from)?,
             renderer,
             primary,
             config,
             frame_index: 0,
             samples: TimingSamples::default(),
-        })
+        };
+        runner.adopt_late_passes()?;
+        Ok(runner)
     }
 
     pub const fn runtime(&self) -> &RuntimeInstance {
@@ -353,6 +354,7 @@ impl OffscreenRunner {
     }
 
     fn render(&mut self, start: Instant) -> Result<RenderFrameOutput, OffscreenRunnerError> {
+        self.adopt_late_passes()?;
         let index = self
             .frame_index
             .checked_add(1)
@@ -401,6 +403,23 @@ impl OffscreenRunner {
                 .record_gpu(&self.renderer, output.report.ticket.ticket());
         }
         Ok(output)
+    }
+
+    fn adopt_late_passes(&mut self) -> Result<(), OffscreenRunnerError> {
+        let renderer = &mut self.renderer;
+        let outcome = self.runtime.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                let result = renderer.adopt_passes(world);
+                if result.is_err() {
+                    world.remove_non_send::<super::RenderPassRegistry>();
+                }
+                result
+            })
+        })?;
+        if let Some(fault) = outcome.post_operation_fault {
+            return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
+        }
+        Ok(outcome.output?)
     }
 
     #[cfg(feature = "render-diagnostics")]

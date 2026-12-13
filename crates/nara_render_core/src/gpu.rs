@@ -96,9 +96,9 @@ pub use offscreen::{
 pub use output::WgpuImageOutput;
 pub use pass::{
     GpuFrameResources, PersistentTextureKey, PersistentTexturePair, RenderPass, RenderPassContext,
-    RenderPassRegistry, RenderPresentationHook, RenderViewPass, ViewFrameContext3d, ViewHistory,
-    ViewTemporalCamera, ViewTemporalContext, begin_color_pass, sampler_layout_entry,
-    texture_layout_entry,
+    RenderPassRegistry, RenderPresentationHook, RenderViewPass, TargetPresentation,
+    TargetPresentations, ViewFrameContext3d, ViewHistory, ViewTemporalCamera, ViewTemporalContext,
+    ViewTemporalCuts, begin_color_pass, sampler_layout_entry, texture_layout_entry,
 };
 pub use pipeline_cache::PersistentPipelineCache;
 pub use post_process::{
@@ -124,7 +124,11 @@ pub use surface::{
 };
 pub use texture_cache::{PooledTextureDescriptor, TextureCache, TextureCacheStats, TextureLease};
 #[cfg(feature = "gpu-timestamps")]
-pub use timing::{GpuFrameTiming, GpuPassTiming, GpuPassTimings, GpuTimestampProfiler};
+pub use timing::{
+    GPU_COUNTER_COUNT, GpuCounterRange, GpuCounterReservationError, GpuFrameTiming, GpuPassTiming,
+    GpuPassTimings, GpuScopeKind, GpuScopeTimings, GpuTimestampProfiler, GpuTimingScope,
+    MAX_PROFILED_SCOPES,
+};
 pub use work::{
     DeviceLifecycle, DeviceLifecycleState, GpuCallbackHub, GpuEpoch, GpuMap, GpuSubmission,
     GpuWorkStatus, SubmissionTicket, WgpuNativeWorkStats,

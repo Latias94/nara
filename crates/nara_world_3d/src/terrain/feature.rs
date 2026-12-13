@@ -289,7 +289,11 @@ impl RenderFeature3d for TerrainFeature3d {
                 | nara_render_3d::FeatureFlags::SHADOW_CASCADES
                 | nara_render_3d::FeatureFlags::DEPTH_PREPASS
                 | nara_render_3d::FeatureFlags::CAST_SHADOWS,
-            shared_reads: &[crate::CLOUD_LIGHT_MASK],
+            shared_reads: &[nara_render_3d::FeatureTextureRead {
+                key: crate::CLOUD_LIGHT_MASK,
+                hook: nara_render_3d::FeatureHook::Prepare,
+                optional: true,
+            }],
             ..nara_render_3d::FeatureDescriptor::new(
                 nara_render_3d::RenderFeature3dStage::AfterOpaque,
             )

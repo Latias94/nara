@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use crate::shader::builtin::{
     LIGHTING_2D, SHADOW_FIELD_2D, SHADOW_FIELD_2D_EVALUATE_WORKGROUP_SIZE,
     SHADOW_FIELD_2D_FLOOD_WORKGROUP_SIZE, SHADOW_FIELD_2D_SEED_WORKGROUP_SIZE, TILED_LIGHTS_2D,
-    TILED_LIGHTS_2D_WORKGROUP_SIZE,
+    TILED_LIGHTS_2D_BIN_LIGHTS_WORKGROUP_SIZE,
     dispatch::{dispatch_workgroups_2d, dispatch_workgroups_3d},
 };
 use nara_render_core::{
@@ -16,7 +16,7 @@ use super::{LABEL, LightingLayers, RenderPassContext, ShadowGrid, ShadowViews, W
 
 const _: () = {
     // Binning writes one invocation per tile word without padding the domain.
-    let [x, y, z] = TILED_LIGHTS_2D_WORKGROUP_SIZE;
+    let [x, y, z] = TILED_LIGHTS_2D_BIN_LIGHTS_WORKGROUP_SIZE;
     assert!(x == 1 && y == 1 && TILE_WORDS.is_multiple_of(z));
     assert!(SHADOW_FIELD_2D_SEED_WORKGROUP_SIZE[2] == 1);
     assert!(SHADOW_FIELD_2D_FLOOD_WORKGROUP_SIZE[2] == 1);
@@ -85,8 +85,10 @@ impl Pipelines {
             view.tiles.binding(4)?,
         ];
         let [cols, rows] = tile_grid(viewport);
-        let groups =
-            dispatch_workgroups_3d([cols, rows, TILE_WORDS], TILED_LIGHTS_2D_WORKGROUP_SIZE);
+        let groups = dispatch_workgroups_3d(
+            [cols, rows, TILE_WORDS],
+            TILED_LIGHTS_2D_BIN_LIGHTS_WORKGROUP_SIZE,
+        );
         kernel.dispatch(ctx, view.last_used, groups, &entries);
         Ok(())
     }

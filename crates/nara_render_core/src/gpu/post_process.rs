@@ -46,6 +46,10 @@ pub const DEPTH_LABEL: &str = "3d.depth";
 pub const NORMAL_LABEL: &str = "3d.normal";
 /// Graph label for the motion-vector texture of a 3D view.
 pub const VELOCITY_LABEL: &str = "3d.velocity";
+/// Extraction demand for 3D temporal antialiasing, including camera mip bias.
+pub const TEMPORAL_AA_DEMAND: &str = "nara.post_process.temporal_aa";
+/// Extraction demand for 3D velocity even when the camera has no manual velocity component.
+pub const MOTION_VECTORS_DEMAND: &str = "nara.post_process.motion_vectors";
 
 /// Where a registered effect runs relative to the scene composite.
 ///
@@ -128,6 +132,12 @@ pub trait PostProcessPass: Any {
         &[]
     }
 
+    /// Names renderer behaviors requested by a planned view effect, in addition to its textures.
+    /// The view pass sees these alongside attachment labels during extraction.
+    fn view_demands(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Declares an active effect and its ordered scratch textures for each invocation on this
     /// target. `None` skips this target. The extent is the entire world raster.
     /// Runs before commands are recorded or frame hooks run, using the current world and packet.
@@ -170,7 +180,10 @@ pub trait PostProcessPass: Any {
         self.plan_with_gpu(world, frame, extent, gpu)
     }
 
-    /// Advances renderer-local state once per submission, including skipped targets.
+    /// Ages planning state before dependency discovery, even if the batch fails validation.
+    fn begin_planning(&mut self) {}
+
+    /// Advances recording state once per submission, including skipped targets.
     fn begin_frame(&mut self) {}
 
     /// Captures data for the active target immediately before each effect invocation.
@@ -357,7 +370,7 @@ impl SceneComposite {
             _ => unreachable!(),
         };
         let bloom = bloom
-            .map(|mode| bloom::bind_result(device, &mut native.bindings, pass.read(1)?, mode))
+            .map(|mode| bloom::bind_result(context, &mut native.bindings, pass.read(1)?, mode))
             .transpose()?;
         native.composite(context, source.target, output.target, kind, bloom.as_ref());
         Ok(())
@@ -440,7 +453,7 @@ impl NativePostProcess {
                 blend.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             )
         });
-        let source = self.bindings.texture(context.device, source.view);
+        let source = self.bindings.texture(context, source.view);
         if let Some(viewport) = context.active_viewport() {
             let mut pass = pipeline.begin(context.encoder, target.view, wgpu::LoadOp::Load);
             set_scissor(&mut pass, viewport);
@@ -471,10 +484,10 @@ impl NativePostProcess {
                 .cloned(),
             _ => None,
         };
-        let scene = self.bindings.texture(context.device, scene.view);
+        let scene = self.bindings.texture(context, scene.view);
         let exposure = exposure
             .as_ref()
-            .map(|texture| self.bindings.unfiltered_texture(context.device, texture));
+            .map(|texture| self.bindings.unfiltered_texture(context, texture));
         let key = (target.format, kind, exposure.is_some());
         let pipeline = self.composites.entry(key).or_insert_with(|| {
             let fragment = match (kind, exposure.is_some()) {
@@ -555,8 +568,10 @@ struct Settings {
     bloom_history: u32,
     bloom_velocity: u32,
     jitter_delta: [f32; 2],
+    velocity_offset: [f32; 2],
     final_output: u32,
     finish_camera: u32,
+    _padding: [u32; 2],
 }
 
 impl Settings {
@@ -613,8 +628,10 @@ impl Settings {
             bloom_history: 0,
             bloom_velocity: 0,
             jitter_delta: [0.0; 2],
+            velocity_offset: [0.0; 2],
             final_output: 0,
             finish_camera: 0,
+            _padding: [0; 2],
         }
     }
 }
@@ -657,7 +674,7 @@ impl TargetSettings {
         if options.finish == CameraFinish::Fade {
             effects.vignette = None;
         }
-        let mut settings = Settings::new(effects, scene_extent, rect, viewport, format);
+        let mut settings = Settings::new(effects, viewport.extent(), rect, viewport, format);
         settings.final_output = u32::from(options.final_output);
         settings.finish_camera = u32::from(options.finish != CameraFinish::None);
         let buffer = context.upload_buffer(
@@ -669,13 +686,13 @@ impl TargetSettings {
             .bloom
             .is_some_and(|bloom| bloom.mode == BloomMode::MipChain)
         {
-            bloom::mip_depth(scene_extent, settings.bloom_radius)
+            bloom::mip_depth(viewport.extent(), settings.bloom_radius)
         } else {
             0.0
         };
         Ok(Self {
             values: settings,
-            uniform: bindings.uniform(context.device, &buffer),
+            uniform: bindings.uniform(context, &buffer),
             mip_depth,
             canvas: fit,
             clear,

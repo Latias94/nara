@@ -186,6 +186,16 @@ impl Gpu3dPass {
             .iter()
             .filter(|view| view.mapping_3d().is_some())
         {
+            use nara_render_core::gpu::post_process::{MOTION_VECTORS_DEMAND, TEMPORAL_AA_DEMAND};
+            if let Some(settings) = self.scene.target.views.get_mut(&view.id) {
+                let velocity_demand = has_consumer(view.id, MOTION_VECTORS_DEMAND);
+                settings.motion_vectors = world
+                    .get::<crate::MotionVectors3d>(view.camera_entity)
+                    .map_or(velocity_demand, |motion| motion.enabled);
+                settings.taa = settings.motion_vectors && has_consumer(view.id, TEMPORAL_AA_DEMAND);
+                settings.ssr = settings.shading == crate::CameraShading3d::Lit
+                    && has_consumer(view.id, Render3dShared::SSR_SURFACE_LABEL);
+            }
             if has_consumer(view.id, Render3dShared::CSM_LABEL) {
                 self.csm_views.push(view.id);
             }
@@ -340,6 +350,7 @@ impl RenderViewPass for Gpu3dPass {
             gpu.geometry.begin_frame(self.frame);
             gpu.motion.prune(self.frame);
             gpu.normal.prune(self.frame);
+            gpu.prune_surface_resolve_groups(self.frame);
             gpu.images.begin_frame(self.frame);
             gpu.custom_bindings.begin_frame(self.frame);
             gpu.ibl.begin_frame();
@@ -506,8 +517,6 @@ impl RenderViewPass for Gpu3dPass {
 impl RenderPresentationHook for Gpu3dPass {
     fn on_window_submitted(&mut self, _: &World, frame: &RenderFramePacket) {
         self.publish_submitted_target(frame);
-
-        self.mesh_presentation.window_submitted(frame);
     }
 
     fn on_window_discarded(
@@ -519,8 +528,6 @@ impl RenderPresentationHook for Gpu3dPass {
         if let Some(gpu) = &mut self.gpu {
             gpu.ibl.discard(target, Some(stamp));
         }
-
-        self.mesh_presentation.discard(target, stamp);
     }
 
     fn on_presented(
@@ -528,14 +535,19 @@ impl RenderPresentationHook for Gpu3dPass {
         _world: &mut World,
         _frame: &RenderFramePacket,
     ) -> Result<(), WgpuRenderError> {
-        self.mesh_presentation.present_window(_world, _frame);
         Ok(())
     }
 
-    fn on_image_submitted(&mut self, world: &World, frame: &RenderFramePacket) {
+    fn on_image_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
         self.publish_submitted_target(frame);
+    }
 
-        self.mesh_presentation.submit_image(world, frame);
+    fn collect_target_presentation(
+        &mut self,
+        frame: &RenderFramePacket,
+        snapshots: &mut nara_render_core::gpu::TargetPresentations,
+    ) {
+        self.mesh_presentation.collect(frame, snapshots);
     }
 
     fn on_image_invalidated(
@@ -559,7 +571,7 @@ impl RenderPresentationHook for Gpu3dPass {
             self.scene.instances.lods.retire_target(target);
         }
 
-        self.mesh_presentation.invalidate(_world, target, stamp);
+        presentation::MeshPresentation::invalidate(_world, target, stamp);
     }
 
     fn on_surface_invalidated(&mut self, _world: &mut World, window: nara_window::WindowId) {
@@ -572,7 +584,7 @@ impl RenderPresentationHook for Gpu3dPass {
             feature.retire_targets(&|candidate, _| candidate == target);
         }
 
-        self.mesh_presentation.invalidate(_world, target, None);
+        presentation::MeshPresentation::invalidate(_world, target, None);
     }
 
     fn on_surface_detached(&mut self, _world: &mut World) {

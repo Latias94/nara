@@ -180,7 +180,11 @@ impl RenderFeature3d for WaterFeature3d {
                 | nara_render_3d::FeatureFlags::OPAQUE_DEPTH
                 | nara_render_3d::FeatureFlags::SCENE_LIGHTING
                 | nara_render_3d::FeatureFlags::SHADOW_CASCADES,
-            shared_reads: &[crate::CLOUD_LIGHT_MASK],
+            shared_reads: &[nara_render_3d::FeatureTextureRead {
+                key: crate::CLOUD_LIGHT_MASK,
+                hook: nara_render_3d::FeatureHook::Prepare,
+                optional: true,
+            }],
             ..nara_render_3d::FeatureDescriptor::new(
                 nara_render_3d::RenderFeature3dStage::BeforeTransparent,
             )

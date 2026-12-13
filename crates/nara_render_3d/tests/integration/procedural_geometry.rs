@@ -712,7 +712,7 @@ fn vulkan_renders_all_procedural_meshes() {
     use nara_app::App;
     use nara_asset::AssetPlugin;
     use nara_core::Color;
-    use nara_render_3d::{Camera3d, Mesh3d, Projection3d, Render3dPlugin, StandardMaterial};
+    use nara_render_3d::{Camera3d, Mesh3d, Projection3d, Render3dCorePlugin, StandardMaterial};
     use nara_render_core::{
         Extent2d, RenderFrameTarget, RenderPlugin, RenderTarget,
         gpu::{OffscreenRunner, OffscreenRunnerConfig, post_process::HdrSettings, wgpu},
@@ -725,7 +725,7 @@ fn vulkan_renders_all_procedural_meshes() {
         AssetPlugin,
         Spatial3dPlugin,
         RenderPlugin::default(),
-        Render3dPlugin,
+        Render3dCorePlugin,
     ))
     .unwrap();
     let extent = Extent2d::new(192, 72).unwrap();

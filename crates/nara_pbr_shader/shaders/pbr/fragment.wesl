@@ -34,16 +34,22 @@ struct MaterialGradients {
     dy: vec3f,
     uv_dx: vec4f,
     uv_dy: vec4f,
+    lod_bias: f32,
 };
 
+fn material_gradients_with_bias(input: Varyings, lod_bias: f32) -> MaterialGradients {
+    return MaterialGradients(dpdx(input.relative), dpdy(input.relative), dpdx(input.uv), dpdy(input.uv), lod_bias);
+}
+
 fn material_gradients(input: Varyings) -> MaterialGradients {
-    return MaterialGradients(dpdx(input.relative), dpdy(input.relative), dpdx(input.uv), dpdy(input.uv));
+    return material_gradients_with_bias(input, view.environment.w);
 }
 
 struct TextureCoordinates {
     uv: vec2f,
     dx: vec2f,
     dy: vec2f,
+    lod_bias: f32,
 };
 
 fn material_coordinates(input: Varyings, surface: SurfaceData, g: MaterialGradients, slot: u32) -> TextureCoordinates {
@@ -54,18 +60,19 @@ fn material_coordinates(input: Varyings, surface: SurfaceData, g: MaterialGradie
         transform_uv(vec3f(select(uv.xy, uv.zw, second), 1.0), rows),
         transform_uv(vec3f(select(g.uv_dx.xy, g.uv_dx.zw, second), 0.0), rows),
         transform_uv(vec3f(select(g.uv_dy.xy, g.uv_dy.zw, second), 0.0), rows),
+        g.lod_bias,
     );
 }
 
 fn sample_material(map: texture_2d<f32>, filter_sampler: sampler, coord: TextureCoordinates) -> vec4f {
     // Explicit gradients retain transformed UVs and remain valid in non-uniform material branches.
-    let bias = exp2(view.environment.w);
+    let bias = exp2(coord.lod_bias);
     return textureSampleGrad(map, filter_sampler, coord.uv, coord.dx * bias, coord.dy * bias);
 }
 
 @if(PBR_FULL)
 fn sample_scalar_map(source: ScalarSource, coord: TextureCoordinates) -> f32 {
-    return sample_layer_scalar(source, coord.uv, coord.dx, coord.dy);
+    return sample_layer_scalar(source, coord.uv, coord.dx, coord.dy, coord.lod_bias);
 }
 
 fn tangent_frame(input: Varyings, surface: SurfaceData, g: MaterialGradients, front: bool,
@@ -136,7 +143,7 @@ fn parallax_varyings(input: Varyings, surface: SurfaceData, g: MaterialGradients
         let area = coord.dx.x * coord.dy.y - coord.dx.y * coord.dy.x;
         if abs(area) > 1e-12 && dot(ray.xy, ray.xy) > 0.0 {
             let travel = -ray.xy * min(surface.anisotropy_height.z / max(ray.z, 0.05), 4.0);
-            let offset = travel * parallax_depth(surface.layer_sources[9], coord.uv, coord.dx, coord.dy, travel, ray.z);
+            let offset = travel * parallax_depth(surface.layer_sources[9], coord.uv, coord.dx, coord.dy, travel, ray.z, coord.lod_bias);
             // Convert the height-map offset to screen derivatives so every map retains its UV set and transform.
             let pixels = vec2f(offset.x * coord.dy.y - offset.y * coord.dy.x,
                 coord.dx.x * offset.y - coord.dx.y * offset.x) / area;

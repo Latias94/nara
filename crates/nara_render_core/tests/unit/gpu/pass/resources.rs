@@ -20,8 +20,7 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
             viewport: ViewportRect::from_extent(extent).unwrap(),
             extent,
         },
-        cut: None,
-        lighting_cut: None,
+        cuts: ViewTemporalCuts::default(),
         time_seconds: 1.0,
         delta_seconds: 0.016,
         has_clock: true,
@@ -48,13 +47,13 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
     assert!((next.delta_seconds - 1.0).abs() < 1e-6);
     // Duplicate submission of the exact same clock sample produces zero delta_seconds.
     assert_eq!(previous.context(Some(&previous), 1).delta_seconds, 0.0);
-    current.lighting_cut = Some(1);
+    current.cuts.lighting = Some(1);
     let lighting = current.context(Some(&previous), 1);
     assert!(!lighting.reset_geometry);
     assert!(lighting.reset_lighting);
     assert_eq!(lighting.prev_world_to_clip, previous.camera.world_to_clip);
     assert!(!current.context(Some(&current), 2).reset_lighting);
-    current.lighting_cut = None;
+    current.cuts.lighting = None;
 
     // Changing camera projection (FOV/aspect/ortho) must trigger reset_geometry.
     current.camera.projection = Some(proj_b);
@@ -66,13 +65,13 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
     current.camera.viewport.physical_width -= 1;
     assert!(current.context(Some(&previous), 1).reset_geometry);
     current.camera.viewport = previous.camera.viewport;
-    current.cut = Some(1);
+    current.cuts.geometry = Some(1);
     let cut = current.context(Some(&previous), 1);
     assert!(cut.reset_geometry);
     assert_eq!(cut.frame_index, 1);
     assert_eq!(cut.prev_world_to_clip, current.camera.world_to_clip);
     assert!(!current.context(Some(&current), 2).reset_geometry);
-    current.cut = None;
+    current.cuts.geometry = None;
     current.camera.position = Vec3::X * 100.0;
     assert!(current.context(Some(&previous), 1).reset_geometry);
     current.camera.position = Vec3::X;
@@ -128,8 +127,7 @@ fn manual_projection_preserves_history_across_a_rebase_with_rounded_absolute_cli
             viewport: ViewportRect::from_extent(extent).unwrap(),
         },
         world_origin_offset: [0.0; 3],
-        cut: None,
-        lighting_cut: None,
+        cuts: ViewTemporalCuts::default(),
         time_seconds: 0.0,
         delta_seconds: 0.0,
         has_clock: false,
@@ -423,8 +421,7 @@ fn overlapping_pending_submissions_preserve_ping_pong_history_and_advance_tempor
                 target: RenderTarget::PrimaryWindow,
                 submission_sequence: resources.next_submission_sequence(),
                 camera,
-                cut: None,
-                lighting_cut: None,
+                cuts: ViewTemporalCuts::default(),
                 time_seconds: step as f32 * 0.016,
                 delta_seconds: 0.016,
                 has_clock: true,
@@ -466,7 +463,7 @@ fn overlapping_pending_submissions_preserve_ping_pong_history_and_advance_tempor
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn temporal_camera_and_texture_history_reset_on_target_swaps_and_gaps() {
+fn temporal_camera_resets_on_view_gaps_and_texture_gaps_only_reset_their_slot() {
     use crate::RenderImage2d;
 
     let gpu = GpuContext::request(
@@ -486,6 +483,7 @@ fn temporal_camera_and_texture_history_reset_on_target_swaps_and_gaps() {
     let mut work = WgpuNativeWorkStats::default();
     let mut written = None;
 
+    let mut previous_write = false;
     for (target, present, write, reset) in [
         (first, true, true, true),
         (first, true, true, false),
@@ -494,7 +492,7 @@ fn temporal_camera_and_texture_history_reset_on_target_swaps_and_gaps() {
         (first, false, false, false),
         (first, true, true, true),
         (first, true, false, false),
-        (first, true, true, true),
+        (first, true, true, false),
         (first, true, true, false),
     ] {
         gpu.collect(&owner).unwrap();
@@ -517,8 +515,7 @@ fn temporal_camera_and_texture_history_reset_on_target_swaps_and_gaps() {
                         extent,
                         viewport,
                     },
-                    cut: None,
-                    lighting_cut: None,
+                    cuts: ViewTemporalCuts::default(),
                     time_seconds: 1.0,
                     delta_seconds: 0.016,
                     has_clock: true,
@@ -527,7 +524,28 @@ fn temporal_camera_and_texture_history_reset_on_target_swaps_and_gaps() {
             );
             assert_eq!(temporal.target, target);
             assert_eq!(temporal.reset_geometry, reset);
+            assert_eq!(temporal.reset_lighting, reset);
             assert_eq!(temporal.frame_index == 0, reset);
+            let always = resources
+                .acquire_persistent_texture(
+                    &gpu,
+                    &mut work,
+                    PersistentTextureKey {
+                        view,
+                        slot: "test.continuous",
+                        target,
+                    },
+                    descriptor,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(always.history_valid, !reset);
+            drop(crate::gpu::begin_color_pass(
+                &mut encoder,
+                always.current,
+                "continuous history",
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            ));
             if write {
                 let pair = resources
                     .acquire_persistent_texture(
@@ -542,8 +560,9 @@ fn temporal_camera_and_texture_history_reset_on_target_swaps_and_gaps() {
                         false,
                     )
                     .unwrap();
-                assert_eq!(pair.history_valid, !reset);
-                assert_eq!(pair.prev, if reset { None } else { written.as_ref() });
+                let valid = !reset && previous_write;
+                assert_eq!(pair.history_valid, valid);
+                assert_eq!(pair.prev, written.as_ref().filter(|_| valid));
                 drop(crate::gpu::begin_color_pass(
                     &mut encoder,
                     pair.current,
@@ -553,6 +572,7 @@ fn temporal_camera_and_texture_history_reset_on_target_swaps_and_gaps() {
                 written = Some(pair.current.clone());
             }
         }
+        previous_write = write;
         let mut retained = Vec::new();
         resources.retain_transients(&mut retained);
         let (ticket, _) = gpu

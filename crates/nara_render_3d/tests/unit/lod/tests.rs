@@ -8,7 +8,7 @@ fn removing_a_group_retires_its_handles_before_adding_authored_levels() {
     app.add_plugins((
         nara_asset::AssetPlugin,
         nara_scene::spatial::Spatial3dPlugin,
-        crate::Render3dPlugin,
+        crate::Render3dCorePlugin,
     ))
     .unwrap();
     let world = app.world_mut().unwrap();

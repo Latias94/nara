@@ -55,8 +55,8 @@ fn pending_window_submissions_are_bounded_and_consumed_by_exact_stamp() {
     let pending = &registry.windows[&window];
     assert_eq!(pending.len(), MAX_PENDING_WINDOW_SUBMISSIONS);
     assert_eq!(
-        pending.front(),
-        Some(&packet(window, 2).presentation_stamp())
+        pending.front().map(|entry| entry.stamp),
+        Some(packet(window, 2).presentation_stamp())
     );
     registry
         .on_presented(&mut world, &packet(window, 1))
@@ -73,14 +73,14 @@ fn pending_window_submissions_are_bounded_and_consumed_by_exact_stamp() {
         .on_presented(&mut world, &packet(window, 3))
         .unwrap();
     assert_eq!(
-        registry.windows[&window].front(),
-        Some(&packet(window, 4).presentation_stamp())
+        registry.windows[&window].front().map(|entry| entry.stamp),
+        Some(packet(window, 4).presentation_stamp())
     );
     registry.on_surface_invalidated(&mut world, window);
     assert!(!registry.windows.contains_key(&window));
     assert_eq!(
-        registry.windows[&other].front(),
-        Some(&other_packet.presentation_stamp())
+        registry.windows[&other].front().map(|entry| entry.stamp),
+        Some(other_packet.presentation_stamp())
     );
     registry.on_presented(&mut world, &other_packet).unwrap();
     assert!(registry.windows.is_empty());

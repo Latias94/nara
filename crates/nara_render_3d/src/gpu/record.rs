@@ -6,7 +6,7 @@ use nara_render_core::{
     },
 };
 
-use crate::{MsaaSamples, ProjectedLightMask, ViewBlackboard, WindField3d};
+use crate::{FeatureHook, MsaaSamples, ProjectedLightMask, ViewBlackboard, WindField3d};
 
 use super::{
     FeatureViewBase, FrameData, Gpu3dPass, GtaoPipelines, MsaaPipelines, ViewRecord, auto_exposure,
@@ -32,7 +32,11 @@ impl Gpu3dPass {
         let settings = self.scene.target.views.get(&view.id);
         let attachment_extent = context.target.extent;
         let temporal = camera.prepare_temporal(context, view, attachment_extent, settings);
-        let jitter_settings = settings.and_then(|settings| settings.jitter);
+        let jitter_settings = settings.and_then(|settings| {
+            settings
+                .jitter
+                .filter(|jitter| !jitter.taa_only || settings.taa)
+        });
         if self
             .view_jitters
             .needs_sample(view.id, jitter_settings.is_some())
@@ -96,7 +100,7 @@ impl Gpu3dPass {
         step: ViewStepId,
         pass: ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
-        if matches!(step, schedule::FEATURE_SCRATCH | schedule::SHARED_RESERVE) {
+        if step == schedule::FEATURE_SCRATCH {
             return Ok(());
         }
         let metadata = self.prepare_view_metadata(context, view)?;
@@ -115,9 +119,21 @@ impl Gpu3dPass {
             return Ok(());
         }
         if step == schedule::VIEW_METADATA {
+            self.mesh_presentation.record(
+                context.frame,
+                view.id,
+                &self.scene.instances,
+                std::iter::empty(),
+            );
             return Ok(());
         }
         if matches!(step, schedule::CLEAR | schedule::CLEAR_VIEWPORT) {
+            self.mesh_presentation.record(
+                context.frame,
+                view.id,
+                &self.scene.instances,
+                std::iter::empty(),
+            );
             let target = pass
                 .write(nara_render_core::gpu::GraphResourceKey::SCENE_COLOR)?
                 .target;
@@ -331,7 +347,9 @@ impl Gpu3dPass {
                     &mut shared_plan.metadata,
                     pass,
                     &feature_view,
-                    feature.descriptor(),
+                    feature.as_ref(),
+                    index,
+                    FeatureHook::Compute,
                 );
                 feature.compute(&metadata, &mut gpu, &mut board)?;
             }
@@ -514,7 +532,7 @@ impl Gpu3dPass {
                 } else {
                     SurfaceReplay::Normals
                 };
-                return gpu.resolve_surface_replay(context, view, pass, output);
+                return gpu.resolve_surface_replay(context, view, pass, output, self.frame);
             }
             schedule::OUTLINE_CLEAR => {
                 gpu.msaa

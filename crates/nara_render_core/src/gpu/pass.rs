@@ -10,8 +10,10 @@ pub use registry::RenderPassRegistry;
 pub(super) use resources::create_sampled_texture;
 pub use resources::{
     GpuFrameResources, PersistentTextureKey, PersistentTexturePair, ViewTemporalCamera,
-    ViewTemporalContext, sampler_layout_entry, texture_layout_entry,
+    ViewTemporalContext, ViewTemporalCuts, sampler_layout_entry, texture_layout_entry,
 };
-pub use traits::{RenderPass, RenderPresentationHook, RenderViewPass};
+pub use traits::{
+    RenderPass, RenderPresentationHook, RenderViewPass, TargetPresentation, TargetPresentations,
+};
 pub use view_frame_context_3d::ViewFrameContext3d;
 pub use view_history::ViewHistory;

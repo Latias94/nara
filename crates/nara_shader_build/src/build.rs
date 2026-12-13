@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     env,
     error::Error,
     fmt::Write as _,
@@ -164,9 +164,10 @@ pub fn write_builtins<'a>(
         println!("cargo:rerun-if-changed={}", root.display());
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("Cargo did not set OUT_DIR")?);
-    let mut builtins = String::new();
+    let mut symbols = GeneratedSymbols::default();
+    let mut sources = Vec::new();
     let mut catalog = String::from("#[cfg(test)]\npub const ALL_BUILTINS: &[(&str, &str)] = &[\n");
-    let mut workgroup_constants = BTreeSet::new();
+    let mut has_compute = false;
     for shader in shaders {
         let name = shader.name;
         let hooks = shader.hooks;
@@ -178,87 +179,132 @@ pub fn write_builtins<'a>(
             options.features.set(feature, enabled);
         }
         let root = format!("package::{}", shader.entry).parse()?;
+        let file = resolver
+            .display_name(&root)
+            .unwrap_or_else(|| shader.entry.to_owned());
+        let origin = format!("{name} ({file})");
+        symbols.insert(
+            name.into(),
+            origin.clone(),
+            format!("pub const {name}: &str = include_str!(\"{name}.wgsl\");"),
+        )?;
         let mut compiled =
             wesl::compile(&root, &options, resolver).map_err(|error| format!("{name}: {error}"))?;
         let wgsl = lowering::emit(&compiled.syntax, |_, _, _| {});
         let module = validate_wgsl(name, &wgsl, shader.capabilities.into_naga())?;
-        write_workgroup_sizes(&mut builtins, &mut workgroup_constants, name, &module)?;
+        has_compute |= collect_workgroup_sizes(&mut symbols, name, &origin, &module)?;
 
         let wgsl = if hooks.is_empty() {
             wgsl
         } else {
             if !matches!(shader.hook_metadata, HookMetadata::None) {
                 let reserved = material_reserved_names(&compiled.syntax, hooks);
-                writeln!(
-                    builtins,
-                    "pub(crate) const {name}_RESERVED_NAMES: &[&str] = &{reserved:?};",
-                    reserved = reserved.into_iter().collect::<Vec<_>>()
+                symbols.insert(
+                    format!("{name}_RESERVED_NAMES"),
+                    format!("reserved names for {origin}"),
+                    format!(
+                        "pub(crate) const {name}_RESERVED_NAMES: &[&str] = &{reserved:?};",
+                        reserved = reserved.into_iter().collect::<Vec<_>>()
+                    ),
                 )?;
             }
             let defaults = strip_hooks(name, &mut compiled.syntax, hooks)?;
             if matches!(shader.hook_metadata, HookMetadata::ReservedNamesAndDefaults) {
-                writeln!(
-                    builtins,
-                    "pub(crate) const {name}_DEFAULT_HOOKS: &[(&str, &str)] = &{defaults:?};"
+                symbols.insert(
+                    format!("{name}_DEFAULT_HOOKS"),
+                    format!("default hooks for {origin}"),
+                    format!(
+                        "pub(crate) const {name}_DEFAULT_HOOKS: &[(&str, &str)] = &{defaults:?};"
+                    ),
                 )?;
             }
             lowering::emit(&compiled.syntax, |_, _, _| {})
         };
-        fs::write(out.join(format!("{name}.wgsl")), wgsl)?;
-        writeln!(
-            builtins,
-            "pub const {name}: &str = include_str!(\"{name}.wgsl\");"
-        )?;
+        sources.push((name, wgsl));
         writeln!(catalog, "    ({name:?}, {name}),")?;
     }
-    if !workgroup_constants.is_empty() {
+    if has_compute {
         // Renderers consuming the generated catalog only need a build dependency.
-        writeln!(
-            builtins,
-            "#[allow(dead_code)]\npub mod dispatch {{\n{}}}",
-            include_str!("dispatch.rs")
+        symbols.insert(
+            "dispatch".into(),
+            "generated dispatch helpers".into(),
+            format!(
+                "#[allow(dead_code)]\npub mod dispatch {{\n{}}}",
+                include_str!("dispatch.rs")
+            ),
         )?;
     }
     catalog.push_str("];\n");
-    builtins.push_str(&catalog);
-    fs::write(out.join("builtins.rs"), builtins)?;
+    symbols.insert(
+        "ALL_BUILTINS".into(),
+        "generated shader catalog".into(),
+        catalog,
+    )?;
+    for (name, wgsl) in sources {
+        fs::write(out.join(format!("{name}.wgsl")), wgsl)?;
+    }
+    fs::write(out.join("builtins.rs"), symbols.emit())?;
     Ok(out)
 }
 
-fn write_workgroup_sizes(
-    builtins: &mut String,
-    constants: &mut BTreeSet<String>,
+#[derive(Default)]
+struct GeneratedSymbols(BTreeMap<String, (String, String)>);
+
+impl GeneratedSymbols {
+    fn insert(&mut self, name: String, origin: String, declaration: String) -> Result<(), String> {
+        match self.0.entry(name) {
+            Entry::Vacant(entry) => {
+                entry.insert((origin, declaration));
+                Ok(())
+            }
+            Entry::Occupied(entry) => Err(format!(
+                "generated shader symbol {} collides between {} and {origin}",
+                entry.key(),
+                entry.get().0,
+            )),
+        }
+    }
+
+    fn emit(self) -> String {
+        self.0
+            .into_values()
+            .map(|(_, declaration)| declaration)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+fn collect_workgroup_sizes(
+    symbols: &mut GeneratedSymbols,
     shader: &str,
+    origin: &str,
     module: &naga::Module,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<bool, Box<dyn Error>> {
     let compute = module
         .entry_points
         .iter()
         .filter(|entry| entry.stage == naga::ShaderStage::Compute);
-    let multiple = compute.clone().nth(1).is_some();
+    let has_compute = compute.clone().next().is_some();
     for entry in compute {
         if entry.workgroup_size_overrides.is_some() {
             return Err(format!(
-                "{shader}: compute entry {} needs a fixed @workgroup_size for reflection",
+                "{origin}: compute entry {} needs a fixed @workgroup_size for reflection",
                 entry.name
             )
             .into());
         }
-        let name = if multiple {
-            format!("{shader}_{}_WORKGROUP_SIZE", entry.name.to_uppercase())
-        } else {
-            format!("{shader}_WORKGROUP_SIZE")
-        };
-        if !constants.insert(name.clone()) {
-            return Err(format!("{shader}: duplicate reflected constant {name}").into());
-        }
-        writeln!(
-            builtins,
+        let name = format!("{shader}_{}_WORKGROUP_SIZE", entry.name.to_uppercase());
+        let declaration = format!(
             "#[allow(dead_code)]\npub const {name}: [u32; 3] = {:?};",
             entry.workgroup_size
+        );
+        symbols.insert(
+            name,
+            format!("compute entry {} in {origin}", entry.name),
+            declaration,
         )?;
     }
-    Ok(())
+    Ok(has_compute)
 }
 
 fn material_reserved_names(unit: &TranslationUnit, hooks: &[&str]) -> BTreeSet<String> {

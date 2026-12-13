@@ -11,6 +11,78 @@ use super::*;
 const AFTER: PostProcessStage = PostProcessStage::AfterToneMapping;
 
 #[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn stock_effects_bind_only_their_uniform_range_in_oversized_pool_buffers() {
+    struct SeedUniformPool;
+
+    impl RenderPass for SeedUniformPool {
+        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            let size = context.device.limits().max_uniform_buffer_binding_size as usize;
+            let bytes = vec![0; size.next_multiple_of(4) + 4];
+            for _ in 0..4 {
+                context.upload_buffer(
+                    "oversized post-process uniforms",
+                    wgpu::BufferUsages::UNIFORM,
+                    &bytes,
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    let extent = Extent2d::new(8, 8).unwrap();
+    let mut renderer = vulkan_renderer();
+    let mut world = World::new();
+    let camera = world.spawn_empty().id();
+    let packet = window_camera_packet(extent, None, Color::rgb(0.5, 0.0, 0.0), camera);
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    let seed = PassId("test.seed_stock_uniforms");
+    renderer
+        .passes_mut()
+        .register_overlay(seed, SeedUniformPool)
+        .unwrap();
+    target.draw_with_world(
+        &mut renderer,
+        &world,
+        &RenderInput::capture(&world, packet.clone()),
+    );
+    renderer.passes_mut().remove_overlay(seed).unwrap();
+
+    let mask = upload_selection_mask(
+        renderer.context(),
+        extent,
+        &std::array::from_fn::<_, 64, _>(|i| if i % 8 >= 4 { 255 } else { 0 }),
+    );
+    let outline = PassId("test.oversized_outline");
+    renderer
+        .passes_mut()
+        .register_post_process(
+            outline,
+            AFTER,
+            SelectionOutline::new(Color::rgb(0.0, 1.0, 0.0), move |_, _| Some(mask.clone())),
+        )
+        .unwrap();
+    world.entity_mut(camera).insert((
+        FxaaSettings::default(),
+        ColorGradingSettings {
+            saturation: 0.0,
+            ..Default::default()
+        },
+    ));
+    let (pixels, report) = target.draw_with_world(
+        &mut renderer,
+        &world,
+        &RenderInput::capture(&world, packet.clone()),
+    );
+    for id in [outline, PassId("nara.fxaa"), PassId("nara.color_grading")] {
+        assert!(report.pass_ids(packet.target()).contains(&id));
+    }
+    assert!(pixels[0][0] > 0 && pixels[0][0] == pixels[0][1]);
+    assert!(pixels[3][1] > pixels[3][0]);
+    renderer.check_errors().unwrap();
+}
+
+#[test]
 #[ignore = "requires a native WGPU adapter"]
 fn a_missing_or_unwritten_view_mask_has_no_gpu_cost() {
     struct DeclaresMaskOnly;

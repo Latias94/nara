@@ -11,7 +11,7 @@ use nara_asset::{
     },
 };
 use nara_core::{Affine3A, AssetId, Color, Vec3};
-use nara_render_3d::{Camera3d, MeshColliderMode, ModelScene3d, Render3dPlugin};
+use nara_render_3d::{Camera3d, MeshColliderMode, ModelScene3d, Render3dCorePlugin};
 use nara_scene::{
     components::MeshCollider3d,
     spatial::{ChildOf, Spatial3dPlugin, SpatialPlugin, Transform3d},
@@ -176,8 +176,13 @@ fn test_model() -> (AssetProductRef, RuntimeAssetSource) {
 
 fn model_app(source: RuntimeAssetSource) -> App {
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, SpatialPlugin, Spatial3dPlugin, Render3dPlugin))
-        .unwrap();
+    app.add_plugins((
+        AssetPlugin,
+        SpatialPlugin,
+        Spatial3dPlugin,
+        Render3dCorePlugin,
+    ))
+    .unwrap();
     app.set_asset_source(source).unwrap();
     app
 }

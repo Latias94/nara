@@ -27,14 +27,14 @@ fn product() -> AssetProductRef {
 #[test]
 fn world_plugins_can_share_simulation_and_render_setup() {
     use nara_app::PluginGroupBuilder;
-    use nara_render_3d::Render3dPlugin;
+    use nara_render_3d::Render3dCorePlugin;
     use nara_world_3d::{
         WaterPlanarReflections, World3dPlugin, World3dRenderPlugin, WorldInteractorState3d,
     };
 
     for combined_first in [false, true] {
         let mut app = App::new();
-        app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin))
+        app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dCorePlugin))
             .unwrap();
         if combined_first {
             app.add_plugins(World3dPlugin).unwrap();
@@ -159,12 +159,12 @@ fn source_hydration_tracks_residency_settings_revision_and_removal() {
 #[test]
 fn authored_terrain_requests_and_publishes_layer_images() {
     use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePlugin};
-    use nara_render_3d::Render3dPlugin;
+    use nara_render_3d::Render3dCorePlugin;
     use nara_render_data::resolve_image_product;
     use nara_world_3d::World3dRenderPlugin;
 
     let mut app = app();
-    app.add_plugins((ImagePlugin, Render3dPlugin, World3dRenderPlugin))
+    app.add_plugins((ImagePlugin, Render3dCorePlugin, World3dRenderPlugin))
         .unwrap();
     let heightfield = product();
     let image = AssetProductRef::primary("0193f990-1111-7000-8000-000000000002".parse().unwrap());

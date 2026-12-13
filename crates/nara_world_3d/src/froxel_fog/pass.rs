@@ -47,8 +47,15 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         nara_render_3d::FeatureDescriptor {
             flags: nara_render_3d::FeatureFlags::SCENE_LIGHTING
                 | nara_render_3d::FeatureFlags::SHADOW_CASCADES,
-            shared_reads: &[crate::CLOUD_LIGHT_MASK],
-            shared_writes: &[nara_render_3d::AtmosphereLut::TEXTURE],
+            shared_reads: &[nara_render_3d::FeatureTextureRead {
+                key: crate::CLOUD_LIGHT_MASK,
+                hook: nara_render_3d::FeatureHook::Prepare,
+                optional: true,
+            }],
+            shared_writes: &[nara_render_3d::FeatureTextureWrite {
+                key: AtmosphereLut::TEXTURE,
+                hook: nara_render_3d::FeatureHook::Prepare,
+            }],
             ..nara_render_3d::FeatureDescriptor::new(
                 nara_render_3d::RenderFeature3dStage::OpaqueComposite,
             )
@@ -192,14 +199,14 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             Some(lights),
             Some(atlas),
             Some(lighting_layout),
-            Some((integrated, residency)),
+            (integrated, residency),
             Some(world),
         ) = (
             view.raster_depth,
             view.scene_lighting_group,
             gpu.scratch_texture(),
             gpu.scene_lighting_layout().cloned(),
-            board.texture(AtmosphereLut::TEXTURE),
+            board.write(AtmosphereLut::TEXTURE)?,
             self.world,
         )
         else {
@@ -233,7 +240,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                 .insert(FogTargets::new(gpu, pipelines, fog, view, world)),
         };
 
-        let cloud = board.texture(crate::CLOUD_LIGHT_MASK);
+        let cloud = board.optional_read(crate::CLOUD_LIGHT_MASK)?;
         let atlas = TextureBinding::new(atlas, gpu.scratch_residency());
         let integrated = TextureBinding::new(integrated, Some(residency));
         let previous = resources
@@ -337,7 +344,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             &resources.inject,
             crate::shader::builtin::dispatch::dispatch_workgroups_3d(
                 [width, height, slices],
-                crate::shader::builtin::FROXEL_INJECT_WORKGROUP_SIZE,
+                crate::shader::builtin::FROXEL_INJECT_CS_MAIN_WORKGROUP_SIZE,
             ),
         );
         {
@@ -369,7 +376,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             &integrate,
             crate::shader::builtin::dispatch::dispatch_workgroups_2d(
                 [width, height],
-                crate::shader::builtin::FROXEL_TEMPORAL_INTEGRATE_WORKGROUP_SIZE,
+                crate::shader::builtin::FROXEL_TEMPORAL_INTEGRATE_CS_MAIN_WORKGROUP_SIZE,
             ),
         );
         gpu.record_draw_calls(2);
