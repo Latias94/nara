@@ -496,18 +496,17 @@ fn save_refuses_to_recreate_a_deleted_file_and_save_as_can_choose_a_new_path() {
     ));
     assert!(session.save_as(&path).is_err());
     fs::create_dir(directory.path().join("nested")).unwrap();
-    for alias in [
-        directory.path().join("nested/../old.scene.ron"),
-        #[cfg(windows)]
-        directory.path().join("OLD.SCENE.RON"),
-    ] {
+    let mut assert_missing_alias = |alias: std::path::PathBuf| {
         assert_ne!(alias, path);
         assert!(matches!(
             session.save_as(&alias),
             Err(EditorError::Scene(SceneDocumentError::Io { path: missing, source }))
                 if missing == alias && source.kind() == ErrorKind::NotFound
         ));
-    }
+    };
+    assert_missing_alias(directory.path().join("nested/../old.scene.ron"));
+    #[cfg(windows)]
+    assert_missing_alias(directory.path().join("OLD.SCENE.RON"));
     #[cfg(windows)]
     assert!(
         session

@@ -23,7 +23,7 @@ impl DeterministicRng {
     }
 
     /// Restores an exact 256-bit state. All-zero states are deterministically remapped
-    /// to [`Self::from_seed(0)`] because `Xoshiro256++` cannot escape the zero state.
+    /// to [`Self::from_seed`]`(0)` because `Xoshiro256++` cannot escape the zero state.
     #[must_use]
     pub const fn from_state(state: [u64; 4]) -> Self {
         if state[0] == 0 && state[1] == 0 && state[2] == 0 && state[3] == 0 {

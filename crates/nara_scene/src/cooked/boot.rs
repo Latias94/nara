@@ -1,11 +1,15 @@
 //! Startup products embedded in a single-pack scene delivery archive.
 
+use nara_asset::AssetProductRef;
 #[cfg(all(any(feature = "cook", feature = "runtime"), any(unix, windows)))]
 use nara_asset::NpakEntryKind;
-use nara_asset::{AssetProductRef, cooked::NpakError};
+#[cfg(any(feature = "cook", all(feature = "runtime", any(unix, windows))))]
+use nara_asset::cooked::NpakError;
 use nara_core::AssetId;
 
+#[cfg(any(feature = "cook", all(feature = "runtime", any(unix, windows))))]
 const MAGIC: [u8; 4] = *b"NBP1";
+#[cfg(any(feature = "cook", all(feature = "runtime", any(unix, windows))))]
 const PRODUCT_BYTES: usize = 32;
 const BOOT_INDEX: AssetId = match AssetId::try_from_uuid(uuid::Uuid::from_u128(
     0xd74a1ee5_c35f_5f39_976d_20835a90955f,
@@ -40,6 +44,7 @@ pub fn uses_boot_index_id(product: AssetProductRef) -> bool {
     product.source_id() == BOOT_INDEX
 }
 
+#[cfg(any(feature = "cook", all(feature = "runtime", any(unix, windows))))]
 fn validate_products(products: &[AssetProductRef]) -> Result<(), NpakError> {
     if products.len() > nara_asset::cooked::MAX_NPAK_ENTRIES
         || products.windows(2).any(|pair| pair[0] >= pair[1])

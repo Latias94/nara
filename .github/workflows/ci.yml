@@ -81,7 +81,7 @@ jobs:
         if: runner.os == 'Linux'
         run: >-
           sudo apt-get update && sudo apt-get install --yes --no-install-recommends
-          libasound2-dev libclang-dev libpipewire-0.3-dev libudev-dev pkg-config
+          libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev pkg-config
       - name: Fetch the shared viewport's Open-GPUI dependency
         shell: bash
         run: |
@@ -333,7 +333,7 @@ jobs:
           NARA_WGPU_FORCE_FALLBACK: "1"
         run: >-
           xvfb-run -a cargo run --locked --example external_ui_smoke
-          --features desktop-winit,presentation-ui
+          --features desktop-winit,presentation-2d,presentation-ui
       - name: Test the editor overlay on software Vulkan
         if: matrix.suite == 'overlays'
         env:

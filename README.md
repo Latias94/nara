@@ -380,7 +380,7 @@ cargo run --locked --release --example pbr_demo --features render-2d,render-3d,d
 Verify the external UI contract in a native window.
 
 ```text
-cargo run --locked --example external_ui_smoke --features desktop-winit,presentation-ui
+cargo run --locked --example external_ui_smoke --features desktop-winit,presentation-2d,presentation-ui
 ```
 
 ### Build and test

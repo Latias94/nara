@@ -184,6 +184,15 @@ impl Evidence {
     }
 }
 
+type PostProcessProbeQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Option<&'static BloomSettings>,
+        Option<&'static ScreenFadeSettings>,
+    ),
+>;
+
 pub(super) fn observe(
     (presentation, ui, hud, time): (
         Res<DesktopPresentation>,
@@ -195,7 +204,7 @@ pub(super) fn observe(
     (views, sprites, post): (
         Res<ExtractedViews>,
         Res<QueuedSpriteItems>,
-        Query<(Option<&BloomSettings>, Option<&ScreenFadeSettings>)>,
+        PostProcessProbeQuery<'_, '_>,
     ),
     (animations, tweens, shakes): (
         Query<(&AnimationPlayer, &Transform2d)>,
