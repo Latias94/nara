@@ -62,6 +62,22 @@ impl<T: Asset> PartialEq for AssetSlot<T> {
 
 impl<T: Asset> Eq for AssetSlot<T> {}
 
+#[cfg(feature = "serde")]
+impl<T: Asset> serde::Serialize for AssetSlot<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.product_ref()
+            .ok_or_else(|| serde::ser::Error::custom("expected an authored product reference"))?
+            .serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de, T: Asset> serde::Deserialize<'de> for AssetSlot<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        AssetProductRef::deserialize(deserializer).map(Self::Product)
+    }
+}
+
 impl<T: Asset> From<AssetProductRef> for AssetSlot<T> {
     fn from(reference: AssetProductRef) -> Self {
         Self::product(reference)

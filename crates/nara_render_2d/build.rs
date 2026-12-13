@@ -6,17 +6,17 @@ use nara_shader_build::build::{
 };
 
 const SPRITE_HOOKS: &[&str] = &["material_fragment"];
-const FLAT: &[(&str, bool)] = &[
+const FLAT: &[(&str, bool); 3] = &[
     ("NORMAL_LIGHTING", false),
     ("FORWARD_LIGHTING", false),
     ("SKINNED", false),
 ];
-const NORMAL: &[(&str, bool)] = &[
+const NORMAL: &[(&str, bool); 3] = &[
     ("NORMAL_LIGHTING", true),
     ("FORWARD_LIGHTING", false),
     ("SKINNED", false),
 ];
-const FORWARD: &[(&str, bool)] = &[
+const FORWARD: &[(&str, bool); 3] = &[
     ("NORMAL_LIGHTING", false),
     ("FORWARD_LIGHTING", true),
     ("SKINNED", false),
@@ -26,7 +26,7 @@ const SKIN: &[(&str, bool)] = &[
     ("FORWARD_LIGHTING", false),
     ("SKINNED", true),
 ];
-const SKIN_NORMAL: &[(&str, bool)] = &[
+const SKIN_NORMAL: &[(&str, bool); 3] = &[
     ("NORMAL_LIGHTING", true),
     ("FORWARD_LIGHTING", false),
     ("SKINNED", true),
@@ -39,6 +39,10 @@ const fn stock(name: &'static str, entry: &'static str) -> BuiltinShader {
     }
 }
 
+const fn quad_features(base: &[(&'static str, bool); 3], stock: bool) -> [(&'static str, bool); 4] {
+    [base[0], base[1], base[2], ("STOCK_TEXTURE_ALPHA", stock)]
+}
+
 const SHADERS: &[BuiltinShader] = &[
     stock("LIGHTING_2D", "render2d::lighting"),
     stock("TILED_LIGHTS_2D", "render2d::tiled_lights"),
@@ -47,9 +51,12 @@ const SHADERS: &[BuiltinShader] = &[
     stock("CANVAS_COMPOSITE_2D", "render2d::canvas_composite"),
     stock("CLIP_MASK_2D", "render2d::clip_mask"),
     stock("GPU_PARTICLES_2D", "render2d::gpu_particles_2d"),
-    stock("SPRITE_QUAD", "render2d::quad"),
     BuiltinShader {
-        features: FORWARD,
+        features: &quad_features(FLAT, true),
+        ..BuiltinShader::stock("SPRITE_QUAD", "render2d::quad")
+    },
+    BuiltinShader {
+        features: &quad_features(FORWARD, true),
         ..BuiltinShader::stock("SPRITE_QUAD_FORWARD", "render2d::quad")
     },
     BuiltinShader {
@@ -57,7 +64,7 @@ const SHADERS: &[BuiltinShader] = &[
         entry: "render2d::quad",
         hooks: SPRITE_HOOKS,
         hook_metadata: HookMetadata::None,
-        features: FORWARD,
+        features: &quad_features(FORWARD, false),
         capabilities: BuiltinCapabilities::Default,
     },
     stock("MULTI_MESH_VERTEX", "render2d::multi_mesh_vertex"),
@@ -71,7 +78,7 @@ const SHADERS: &[BuiltinShader] = &[
         ..BuiltinShader::stock("SKIN_NORMAL_VERTEX_2D", "render2d::mesh_vertex")
     },
     BuiltinShader {
-        features: SKIN_NORMAL,
+        features: &quad_features(SKIN_NORMAL, true),
         ..BuiltinShader::stock("SPRITE_QUAD_SKIN_NORMAL", "render2d::quad")
     },
     BuiltinShader {
@@ -83,11 +90,11 @@ const SHADERS: &[BuiltinShader] = &[
         entry: "render2d::quad",
         hooks: SPRITE_HOOKS,
         hook_metadata: HookMetadata::None,
-        features: FLAT,
+        features: &quad_features(FLAT, false),
         capabilities: BuiltinCapabilities::Default,
     },
     BuiltinShader {
-        features: NORMAL,
+        features: &quad_features(NORMAL, true),
         ..BuiltinShader::stock("SPRITE_QUAD_NORMAL", "render2d::quad")
     },
     BuiltinShader {
@@ -95,7 +102,7 @@ const SHADERS: &[BuiltinShader] = &[
         entry: "render2d::quad",
         hooks: SPRITE_HOOKS,
         hook_metadata: HookMetadata::None,
-        features: NORMAL,
+        features: &quad_features(NORMAL, false),
         capabilities: BuiltinCapabilities::Default,
     },
     BuiltinShader {

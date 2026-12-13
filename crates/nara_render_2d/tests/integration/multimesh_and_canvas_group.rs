@@ -165,6 +165,62 @@ fn texture(world: &mut World, pixels: &[[u8; 4]]) -> Handle<ImageAsset> {
     .unwrap()
 }
 
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn translucent_render_target_preserves_coverage_for_all_stock_2d_geometry() {
+    use nara_render_2d::mesh2d::{Mesh2d, Mesh2dAsset, Mesh2dPlugin};
+    use nara_render_core::RenderImageTargets;
+
+    let (mut app, output) = fixture();
+    app.add_plugin(Mesh2dPlugin).unwrap();
+    let source = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), output.extent())
+        .unwrap()
+        .with_post_process_mode(PostProcessMode::Disabled);
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<RenderImageTargets>().insert(source);
+    let source_layer = RenderLayers::layer(1);
+    world.spawn((camera(source, Color::TRANSPARENT), source_layer));
+    world.spawn((
+        Sprite::from_color(Vec2::splat(32.0), Color::rgba(1.0, 0.0, 0.0, 0.5)),
+        source_layer,
+    ));
+    world.spawn(camera(output, Color::TRANSPARENT));
+
+    let tint = Color::rgba(1.0, 1.0, 1.0, 0.5);
+    let size = Vec2::splat(3.0);
+    world.spawn((
+        Sprite::from_image(source.image(), size).with_tint(tint),
+        Transform2d::from_xy(-4.0, 0.0),
+    ));
+    let geometry = add_asset(world, Mesh2dAsset::try_rect(size, Color::WHITE).unwrap()).unwrap();
+    world.spawn(
+        Mesh2d::new(geometry)
+            .with_texture(source.image())
+            .with_tint(tint),
+    );
+    world.spawn((
+        MultiMesh2d {
+            instances: MultiMesh2dInstances::new(vec![MultiMesh2dInstance {
+                color: tint,
+                ..Default::default()
+            }])
+            .unwrap(),
+            texture: Some(source.image().into()),
+            ..MultiMesh2d::default().rect(size)
+        },
+        Transform2d::from_xy(4.0, 0.0),
+    ));
+
+    let mut runner = start(app, output);
+    let frame = runner.step_frames(4, STEP).unwrap();
+    capture(&runner, &frame, "translucent-target-stock-geometry.png");
+    let pixels = runner.readback_primary(&frame).unwrap();
+    for x in [-4.0, 0.0, 4.0] {
+        rgba_eq(at(&pixels, x, 0.0), [srgb(0.25), 0, 0, 64], 2);
+    }
+    assert_eq!(at(&pixels, 0.0, 3.0), [0; 4]);
+}
+
 fn child_sprite(
     world: &mut World,
     parent: Entity,
@@ -429,7 +485,7 @@ fn multimesh_and_sprites_share_tangent_normals_tiled_lights_and_jfa() {
         .spawn(MultiMesh2d {
             instances: MultiMesh2dInstances::new(Vec::from(instances)).unwrap(),
             size: Vec2::splat(1.5),
-            normal_map: Some(normal),
+            normal_map: Some(normal.into()),
             normal_scale: 1.25,
             ..Default::default()
         })
@@ -550,7 +606,7 @@ fn multimesh_normals_match_sprites_when_both_f32_orientation_products_overflow()
         .spawn((
             MultiMesh2d {
                 instances: MultiMesh2dInstances::new(vec![reflected]).unwrap(),
-                normal_map: Some(normal),
+                normal_map: Some(normal.into()),
                 ..Default::default()
             },
             ChildOf(parent),

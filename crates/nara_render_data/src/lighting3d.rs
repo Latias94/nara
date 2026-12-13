@@ -1,5 +1,5 @@
 use nara_asset::{
-    AssetProductRef, Handle, TextureRef,
+    AssetProductRef, AssetSlot, Handle,
     image::{ImageAsset, ImageContentHash, ImageExtent, ImageFlags, ImageFormat},
 };
 use nara_core::{Color, Vec2, Vec3};
@@ -23,7 +23,7 @@ use crate::{RenderLayers, lightmap3d::positive_half};
 pub struct LightCookie3d {
     /// An uncompressed RGBA8 color image product. An unavailable product leaves the light unfiltered.
     #[schema(default)]
-    pub texture: Option<TextureRef>,
+    pub texture: Option<AssetSlot<ImageAsset>>,
     /// Directional projection repeats over this many world units along the light's local X and Y.
     /// The light position anchors the center of a tile.
     #[schema(default = Vec2::ONE)]
@@ -54,7 +54,7 @@ impl LightCookie3d {
     #[must_use]
     pub fn from_asset(image: AssetProductRef) -> Self {
         Self {
-            texture: Some(TextureRef::product(image)),
+            texture: Some(AssetSlot::product(image)),
             ..Self::default()
         }
     }
@@ -62,7 +62,7 @@ impl LightCookie3d {
     #[must_use]
     pub fn from_image(texture: ImageAsset) -> Self {
         Self {
-            texture: Some(TextureRef::inline(texture)),
+            texture: Some(AssetSlot::inline(texture)),
             ..Self::default()
         }
     }
@@ -70,7 +70,7 @@ impl LightCookie3d {
     #[must_use]
     pub fn from_handle(image_handle: Handle<ImageAsset>) -> Self {
         Self {
-            texture: Some(TextureRef::handle(image_handle)),
+            texture: Some(AssetSlot::handle(image_handle)),
             ..Self::default()
         }
     }
@@ -115,9 +115,8 @@ impl LightCookie3d {
         {
             return None;
         }
-        self.texture
-            .as_ref()?
-            .resolve(world)
+        nara_asset::AssetResolver::resolve(world, self.texture.as_ref())
+            .value
             .filter(|image| is_cookie_image(image))
     }
 

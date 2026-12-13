@@ -153,6 +153,172 @@ fn reserved_document_is_loaded_and_entity_clones_keep_reusable_sources_only() {
 }
 
 #[test]
+fn document_mount_requeues_after_its_staged_image_is_prefetched() {
+    use nara_asset::{
+        AssetAppExt, AssetLoadError, AssetSourcePath, LoadState, NpakEntryKind,
+        RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetRequest, RuntimeAssetSource,
+        SegmentCancellation,
+        fret::{FretAssetLink, FretDocumentAsset},
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+    };
+    use nara_core::AssetId;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        time::Instant,
+    };
+
+    struct StagedPanel {
+        document: AssetId,
+        bundle: Vec<u8>,
+        image: AssetId,
+        image_bytes: Vec<u8>,
+        resident: AtomicBool,
+        document_reads: Arc<AtomicUsize>,
+    }
+
+    impl RuntimeAssetBackend for StagedPanel {
+        fn mode(&self) -> RuntimeAssetMode {
+            RuntimeAssetMode::Cooked
+        }
+
+        fn read_asset(
+            &self,
+            id: AssetId,
+            _: Option<NpakEntryKind>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            if id == self.document {
+                self.document_reads.fetch_add(1, Ordering::Relaxed);
+                return Ok(self.bundle.clone());
+            }
+            if id == self.image && self.resident.load(Ordering::Relaxed) {
+                return Ok(self.image_bytes.clone());
+            }
+            Err(AssetLoadError::NotResident {
+                reference: AssetProductRef::primary(id),
+            })
+        }
+
+        fn request<'a>(
+            &'a self,
+            reference: AssetProductRef,
+            _: &'a SegmentCancellation,
+        ) -> RuntimeAssetRequest<'a> {
+            Box::pin(async move {
+                assert_eq!(reference, AssetProductRef::primary(self.image));
+                self.resident.store(true, Ordering::Relaxed);
+                Ok(())
+            })
+        }
+    }
+
+    let document = "ed887534-027e-4735-a0ff-871c4aeefaaf".parse().unwrap();
+    let image = "ed887534-027e-4735-a0ff-871c4aeefab0".parse().unwrap();
+    let image_reference = AssetProductRef::primary(image);
+    let path = AssetSourcePath::new("panel.fret").unwrap();
+    let bundle = FretDocumentAsset::new(
+        path.clone(),
+        [(
+            path,
+            Arc::from(&b"@fret(1)\ntemplate Panel { box { width: 40px; height: 40px } }"[..]),
+        )]
+        .into(),
+        [(
+            AssetSourcePath::new("image.png").unwrap(),
+            FretAssetLink {
+                product: image_reference,
+                kind: NpakEntryKind::Image,
+            },
+        )]
+        .into(),
+    )
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
+    let image_bytes = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![255; 4],
+    )
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let source = RuntimeAssetSource::new(StagedPanel {
+        document,
+        bundle,
+        image,
+        image_bytes,
+        resident: AtomicBool::new(false),
+        document_reads: reads.clone(),
+    });
+    let mut app = app();
+    app.set_asset_source(source).unwrap();
+    let world = app.world_mut().unwrap();
+    let asset = AssetProductRef::primary(document);
+    let handle = world
+        .resource_mut::<AssetServer>()
+        .reserve_product::<UiDocumentAsset>(asset)
+        .unwrap();
+    let entity = world
+        .spawn(WorldUi3d::new(
+            WorldUiSource::Document {
+                asset,
+                template: Some("Panel".into()),
+            },
+            Vec2::ONE,
+            WorldUiResolution {
+                width: 100,
+                height: 50,
+            },
+        ))
+        .id();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !app
+        .world()
+        .resource::<AssetStates>()
+        .state(handle.id())
+        .is_some_and(|state| {
+            state.load_state()
+                == &LoadState::NotResident {
+                    reference: image_reference,
+                }
+        })
+    {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "the panel must defer on its image resource"
+        );
+        std::thread::yield_now();
+    }
+    for _ in 0..3 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(app.world().non_send::<Ui>().world_ui_id(entity).is_none());
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+    let prefetch = app
+        .world()
+        .resource::<AssetServer>()
+        .prefetch_product(image_reference, SegmentCancellation::default());
+    nara_app::tasks::block_on(prefetch).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.world().non_send::<Ui>().world_ui_id(entity).is_none() {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "the panel must mount after prefetch"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn zero_resolution_hides_and_disables_a_panel_until_it_recovers() {
     let mut app = app();
     let (id, panel) = mount(&mut app);

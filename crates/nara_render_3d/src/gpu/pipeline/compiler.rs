@@ -1,9 +1,10 @@
 use nara_asset::BlendMode;
+use nara_pbr_shader::PsoAlphaMode;
 use nara_render_core::gpu::mesh_asset::Vertex;
 use std::borrow::Cow;
 
 use super::{
-    Alpha, DEPTH_FORMAT, DrawLayer, MaterialLayoutTier, MsaaSamples, OUTLINE_FORMAT, PassPipeline,
+    DEPTH_FORMAT, DrawLayer, MaterialLayoutTier, MsaaSamples, OUTLINE_FORMAT, PassPipeline,
     Pipelines, RasterPipeline, depth_state,
 };
 use crate::gpu::{
@@ -50,12 +51,12 @@ impl PipelineCompiler {
                 true,
                 "vs_mesh",
                 Some(match (key.alpha, key.dithered) {
-                    (Alpha::Opaque, false) => "fs_opaque",
-                    (Alpha::Mask, false) => "fs_mask",
-                    (Alpha::Blend(_), false) => "fs_blend",
-                    (Alpha::Opaque, true) => "fs_opaque_lod",
-                    (Alpha::Mask, true) => "fs_mask_lod",
-                    (Alpha::Blend(_), true) => "fs_blend_lod",
+                    (PsoAlphaMode::Opaque, false) => "fs_opaque",
+                    (PsoAlphaMode::Mask, false) => "fs_mask",
+                    (PsoAlphaMode::Blend(_), false) => "fs_blend",
+                    (PsoAlphaMode::Opaque, true) => "fs_opaque_lod",
+                    (PsoAlphaMode::Mask, true) => "fs_mask_lod",
+                    (PsoAlphaMode::Blend(_), true) => "fs_blend_lod",
                 }),
                 key.primitive(),
                 layer == DrawLayer::SceneColorOpaque,
@@ -99,9 +100,9 @@ impl PipelineCompiler {
             ),
             PassPipeline::Depth(key, _, _) => (
                 view_layout,
-                key.alpha == Alpha::Mask,
+                key.alpha == PsoAlphaMode::Mask,
                 "vs_mesh",
-                match (key.alpha == Alpha::Mask, key.dithered) {
+                match (key.alpha == PsoAlphaMode::Mask, key.dithered) {
                     (false, false) => None,
                     (true, false) => Some("fs_depth_mask"),
                     (false, true) => Some("fs_depth_lod"),
@@ -114,9 +115,9 @@ impl PipelineCompiler {
             ),
             PassPipeline::Motion(key, _, wireframe) => (
                 view_layout,
-                key.alpha == Alpha::Mask,
+                key.alpha == PsoAlphaMode::Mask,
                 "vs",
-                Some(match (key.alpha == Alpha::Mask, key.dithered) {
+                Some(match (key.alpha == PsoAlphaMode::Mask, key.dithered) {
                     (false, false) => "fs_opaque",
                     (true, false) => "fs_mask",
                     (false, true) => "fs_opaque_lod",
@@ -135,16 +136,18 @@ impl PipelineCompiler {
                 view_layout,
                 true,
                 "vs_mesh",
-                Some(match (output, key.alpha == Alpha::Mask, key.dithered) {
-                    (SurfaceReplay::Reflectance, false, false) => "fs_opaque",
-                    (SurfaceReplay::Reflectance, true, false) => "fs_mask",
-                    (SurfaceReplay::Reflectance, false, true) => "fs_opaque_lod",
-                    (SurfaceReplay::Reflectance, true, true) => "fs_mask_lod",
-                    (SurfaceReplay::Normals, false, false) => "fs_normal_opaque",
-                    (SurfaceReplay::Normals, true, false) => "fs_normal_mask",
-                    (SurfaceReplay::Normals, false, true) => "fs_normal_opaque_lod",
-                    (SurfaceReplay::Normals, true, true) => "fs_normal_mask_lod",
-                }),
+                Some(
+                    match (output, key.alpha == PsoAlphaMode::Mask, key.dithered) {
+                        (SurfaceReplay::Reflectance, false, false) => "fs_opaque",
+                        (SurfaceReplay::Reflectance, true, false) => "fs_mask",
+                        (SurfaceReplay::Reflectance, false, true) => "fs_opaque_lod",
+                        (SurfaceReplay::Reflectance, true, true) => "fs_mask_lod",
+                        (SurfaceReplay::Normals, false, false) => "fs_normal_opaque",
+                        (SurfaceReplay::Normals, true, false) => "fs_normal_mask",
+                        (SurfaceReplay::Normals, false, true) => "fs_normal_opaque_lod",
+                        (SurfaceReplay::Normals, true, true) => "fs_normal_mask_lod",
+                    },
+                ),
                 key.primitive(),
                 false,
                 wgpu::CompareFunction::Equal,
@@ -152,15 +155,15 @@ impl PipelineCompiler {
             ),
             PassPipeline::Outline(key, _, occluded) => (
                 view_layout,
-                key.alpha != Alpha::Opaque,
+                key.alpha != PsoAlphaMode::Opaque,
                 "vs_mesh",
                 Some(match (key.alpha, key.dithered) {
-                    (Alpha::Opaque, false) => "fs_outline",
-                    (Alpha::Mask, false) => "fs_outline_mask",
-                    (Alpha::Blend(_), false) => "fs_outline_blend",
-                    (Alpha::Opaque, true) => "fs_outline_lod",
-                    (Alpha::Mask, true) => "fs_outline_mask_lod",
-                    (Alpha::Blend(_), true) => "fs_outline_blend_lod",
+                    (PsoAlphaMode::Opaque, false) => "fs_outline",
+                    (PsoAlphaMode::Mask, false) => "fs_outline_mask",
+                    (PsoAlphaMode::Blend(_), false) => "fs_outline_blend",
+                    (PsoAlphaMode::Opaque, true) => "fs_outline_lod",
+                    (PsoAlphaMode::Mask, true) => "fs_outline_mask_lod",
+                    (PsoAlphaMode::Blend(_), true) => "fs_outline_blend_lod",
                 }),
                 key.primitive(),
                 false,
@@ -177,9 +180,9 @@ impl PipelineCompiler {
             ),
             PassPipeline::Shadow(key) => (
                 view_layout,
-                key.alpha == Alpha::Mask,
+                key.alpha == PsoAlphaMode::Mask,
                 "vs_shadow",
-                (key.alpha == Alpha::Mask).then_some("fs_shadow_mask"),
+                (key.alpha == PsoAlphaMode::Mask).then_some("fs_shadow_mask"),
                 key.primitive(),
                 true,
                 wgpu::CompareFunction::GreaterEqual,

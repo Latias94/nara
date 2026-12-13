@@ -892,8 +892,8 @@ mod native {
         ));
         let mut terrain =
             Terrain3d::new(Heightfield3dAsset::flat(17, 17, Vec2::new(5.6, 8.0), 1.0).unwrap());
-        terrain.layers[0].base_color = Color::WHITE;
-        terrain.layers[0].uv_scale = 0.0;
+        terrain.settings.layers[0].base_color = Color::WHITE;
+        terrain.settings.layers[0].uv_scale = 0.0;
         let terrain_pose = Transform3d::from_xyz(3.0, 0.0, 0.0);
         world.spawn((
             terrain,

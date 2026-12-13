@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use nara_asset::{image::ImageAsset, model::MeshAsset};
+use nara_asset::{AssetResolver, AssetSlot, image::ImageAsset, model::MeshAsset};
 use nara_core::{Quat, Vec2, Vec3};
 use nara_ecs::{EntityRef, World};
-use nara_render_data::{RenderLayers, TextureRef};
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::gpu::VfxQueries;
@@ -140,7 +140,7 @@ impl VfxScene {
             });
             self.styles.push(style(
                 world,
-                billboard.texture.clone(),
+                billboard.texture.as_ref(),
                 None,
                 entity,
                 entity_layers,
@@ -168,7 +168,7 @@ impl VfxScene {
             };
             let style = style(
                 world,
-                settings.texture.map(Into::into),
+                settings.texture.as_ref(),
                 mesh,
                 entity,
                 entity_layers,
@@ -276,7 +276,7 @@ impl VfxScene {
             if self.items.len() != first {
                 self.styles.push(style(
                     world,
-                    trail.settings.texture.map(Into::into),
+                    trail.settings.texture.as_ref(),
                     None,
                     entity,
                     entity_layers,
@@ -302,16 +302,13 @@ fn scaled_length(axis: Vec3, length: f32) -> f32 {
 
 fn style(
     world: &World,
-    texture: Option<TextureRef>,
+    texture: Option<&AssetSlot<ImageAsset>>,
     mesh: Option<Arc<MeshAsset>>,
     entity: EntityRef<'_>,
     layers: RenderLayers,
 ) -> VfxStyle {
     VfxStyle {
-        image: texture
-            .as_ref()
-            .and_then(|reference| reference.resolve(world))
-            .cloned(),
+        image: AssetResolver::resolve(world, texture).value.cloned(),
         mesh,
         layers,
         blend: entity.get::<VfxBlend3d>().copied().unwrap_or_default().0,

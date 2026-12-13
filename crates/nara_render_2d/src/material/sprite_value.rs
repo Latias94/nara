@@ -5,6 +5,7 @@ use nara_core::Color;
 /// Image and blend settings shared by sprites and tilesets.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpriteMaterial {
+    /// Render targets store premultiplied color. Stock shaders preserve that coverage when sampled.
     pub texture: Option<TextureRef>,
     pub sampler: SamplerDescriptor,
     pub alpha_mode: AlphaMode,

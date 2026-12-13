@@ -178,7 +178,7 @@ pub(super) struct SimulationParams {
 
 impl SimulationParams {
     pub(super) fn new(
-        value: GpuParticleEmitter2d,
+        value: &GpuParticleEmitter2d,
         transform: Affine2,
         dt: f32,
         burst: u32,

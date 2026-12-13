@@ -7,7 +7,7 @@ use nara_render_core::{
 use nara_scene::spatial::Transform3d;
 use nara_window::{Window, WindowResolution};
 
-use crate::{LodLevel3dHandles, Projection3d};
+use crate::{LodLevel3d, Projection3d};
 
 use super::*;
 use nara_asset::{Assets, Handle, model::MeshAsset};
@@ -44,25 +44,22 @@ fn install_mesh(world: &mut World, handle: Handle<MeshAsset>) {
 fn group(world: &mut World, meshes: [Handle<MeshAsset>; 2]) -> Entity {
     world
         .spawn((
-            LodGroup3d {
-                hysteresis: 1.0,
-                ..Default::default()
-            },
             LodSettings3d {
                 shadow_lod: ShadowLodPolicy::PrimaryView,
                 ..Default::default()
             },
-            LodGroup3dHandles(
-                [5.0, f32::INFINITY]
+            LodGroup3d {
+                levels: [Some(5.0), None]
                     .into_iter()
                     .zip(meshes)
-                    .map(|(max_distance, mesh)| LodLevel3dHandles {
+                    .map(|(max_distance, mesh)| LodLevel3d {
                         mesh: mesh.into(),
                         max_distance,
                         material: None,
                     })
                     .collect(),
-            ),
+                hysteresis: 1.0,
+            },
         ))
         .id()
 }

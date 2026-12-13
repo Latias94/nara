@@ -3,7 +3,7 @@ use nara_asset::AssetProductRef;
 use super::*;
 
 #[test]
-fn removing_a_group_retires_its_handles_before_adding_authored_levels() {
+fn removing_a_group_retires_its_resident_state() {
     let mut app = App::new();
     app.add_plugins((
         nara_asset::AssetPlugin,
@@ -13,16 +13,18 @@ fn removing_a_group_retires_its_handles_before_adding_authored_levels() {
     .unwrap();
     let world = app.world_mut().unwrap();
     let entity = world
-        .spawn(LodGroup3dHandles(vec![LodLevel3dHandles {
-            max_distance: 2.0,
-            mesh: nara_asset::allocate_anonymous_handle().unwrap().into(),
-            material: None,
-        }]))
+        .spawn(LodGroup3d {
+            levels: vec![LodLevel3d {
+                max_distance: Some(2.0),
+                mesh: nara_asset::allocate_anonymous_handle().unwrap().into(),
+                material: None,
+            }],
+            ..Default::default()
+        })
         .id();
     assert!(world.get::<LodState>(entity).is_some());
     world.entity_mut(entity).remove::<LodGroup3d>();
     world.flush();
-    assert!(world.get::<LodGroup3dHandles>(entity).is_none());
     assert!(world.get::<LodState>(entity).is_none());
     let authored = LodGroup3d {
         levels: vec![LodLevel3d {
@@ -36,23 +38,23 @@ fn removing_a_group_retires_its_handles_before_adding_authored_levels() {
     world.entity_mut(entity).insert(authored.clone());
     assert_eq!(world.get::<LodGroup3d>(entity), Some(&authored));
     assert!(world.get::<LodState>(entity).is_some());
-    assert!(world.get::<LodGroup3dHandles>(entity).is_none());
 }
 
 #[test]
 fn unordered_bands_use_the_first_tie_and_keep_hysteresis_through_culling() {
     let mut bands = Vec::new();
     let mesh = nara_asset::allocate_anonymous_handle().unwrap();
-    let handles = LodGroup3dHandles(
-        [20.0, 10.0, f32::NAN, 20.0, -1.0]
-            .map(|max_distance| LodLevel3dHandles {
-                max_distance,
+    let group = LodGroup3d {
+        levels: [20.0, 10.0, f32::NAN, 20.0, -1.0]
+            .map(|max_distance| LodLevel3d {
+                max_distance: Some(max_distance),
                 mesh: mesh.into(),
                 material: None,
             })
             .into(),
-    );
-    capture_bands(&mut bands, &LodGroup3d::default(), Some(&handles));
+        ..Default::default()
+    };
+    capture_bands(&mut bands, &group);
     assert_eq!(
         bands.iter().map(|band| band.index).collect::<Vec<_>>(),
         [1, 0]
@@ -91,7 +93,7 @@ fn unbounded_authored_band_and_optional_transition_cover_the_distance_range() {
         ..Default::default()
     };
     let mut bands = Vec::new();
-    capture_bands(&mut bands, &group, None);
+    capture_bands(&mut bands, &group);
     assert_eq!(select(&bands, f32::MAX, None, 0.0), Selection::Level(2));
     assert_eq!(transition(&bands, 10.0, 0.0), None);
     assert_eq!(transition(&bands, 10.0, 2.0), Some((0, Some(1), 0.5)));

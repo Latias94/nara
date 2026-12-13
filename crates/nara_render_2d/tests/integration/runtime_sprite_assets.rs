@@ -155,7 +155,7 @@ mod loader {
         app.world_mut().unwrap().spawn(MultiMesh2d {
             instances: MultiMesh2dInstances::new(vec![MultiMesh2dInstance::default()]).unwrap(),
             texture: Some(refs[0].into()),
-            normal_map_source: Some(refs[1]),
+            normal_map: Some(refs[1].into()),
             ..Default::default()
         });
         let drive = |app: &mut App| {

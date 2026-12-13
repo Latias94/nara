@@ -404,6 +404,118 @@ fn white_hdr_environment_conserves_dielectric_energy_at_grazing_angles() {
 }
 
 #[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn image_environment_supplies_the_sky_and_ibl_for_every_slot_kind() {
+    use nara_asset::{
+        AssetProductRef, AssetServer, AssetSlot, Assets,
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+    };
+
+    let mut world = World::new();
+    let camera = world
+        .spawn((HdrSettings::linear(), Camera3d::default()))
+        .id();
+    world.spawn((
+        Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
+        StandardMaterial::from_asset(
+            Material3dAsset::new(Material3dDescriptor {
+                metallic: 1.0,
+                roughness: 0.05,
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+    ));
+    let reference =
+        AssetProductRef::primary("ed887534-027e-4735-a0ff-871c4aeefab1".parse().unwrap());
+    let environment = ImageAsset::new(
+        ImageExtent::new(8, 4),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        [0, 0, 255, 255].repeat(32),
+    )
+    .unwrap();
+    let mut server = AssetServer::default();
+    let handle = server.reserve_product(reference).unwrap();
+    let mut assets = Assets::default();
+    assets.insert(handle, environment.clone());
+    world.insert_resource(server);
+    world.insert_resource(assets);
+
+    let extent = Extent2d::new(32, 32).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera,
+        target: RenderTarget::Image(image.image()),
+        viewport,
+        order: 0,
+        mapping: Projection3d::Orthographic {
+            viewport_height: 2.0,
+            near: 0.1,
+            far: 10.0,
+        }
+        .view_mapping(Mat4::from_translation(Vec3::Z * 2.0), viewport)
+        .unwrap()
+        .into(),
+        load: ViewLoadOp::Clear(Color::BLACK),
+    });
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
+        .unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    for (frame, (name, slot)) in [
+        ("inline", AssetSlot::inline(environment)),
+        ("product", AssetSlot::Product(reference)),
+        ("handle", AssetSlot::Handle(handle)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        world
+            .entity_mut(camera)
+            .insert(EnvironmentMap::from_image(slot));
+        let packet = build_image_render_frame_packet(generation, frame as u64, &views, image)
+            .unwrap()
+            .unwrap();
+        let input = RenderInput::capture(&world, packet);
+        let (output, _) = renderer.render_to_image(&world, &input).unwrap();
+        let pixels = read_image(&gpu, &output);
+        if let Some(directory) = std::env::var_os("NARA_TEST_READBACK_DIR") {
+            let path =
+                std::path::PathBuf::from(directory).join(format!("image-environment-{name}.png"));
+            nara_render_core::gpu::write_rgba8_png(
+                path,
+                extent.width,
+                extent.height,
+                bytemuck::cast_slice(&pixels),
+            )
+            .unwrap();
+        }
+        for pixel in [pixels[0], pixels[16 * 32 + 16]] {
+            assert!(
+                pixel[2] > 200 && pixel[0] < 10 && pixel[1] < 10,
+                "{name}: {pixel:?}"
+            );
+        }
+    }
+    renderer.check_errors().unwrap();
+}
+
+#[test]
 #[ignore = "requires a native WGPU adapter"]
 fn environment_settings_rotate_and_scale_the_sky_and_mirror_without_rebaking() {
     let mut world = World::new();

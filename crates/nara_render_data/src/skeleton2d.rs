@@ -1,4 +1,4 @@
-use nara_asset::{AssetProductRef, Handle, image::ImageAsset};
+use nara_asset::{AssetSlot, image::ImageAsset};
 use nara_core::{Affine2, EntityUuid, Vec2};
 use nara_ecs::{Component, Entity};
 use nara_reflect::{Schema, SchemaValue};
@@ -91,7 +91,7 @@ impl Default for Bone2d {
 }
 
 /// Binds a weighted mesh to a rig. With no reference the rig is on the mesh entity.
-#[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
+#[derive(Debug, Clone, PartialEq, Component, Schema)]
 #[schema(
     id = "nara.MeshSkin2d",
     version = 1,
@@ -102,10 +102,7 @@ impl Default for Bone2d {
 #[require(Transform2d)]
 pub struct MeshSkin2d {
     pub skeleton: Option<SkeletonEntity2d>,
-    /// Durable scene reference used when there is no explicit normal map handle.
-    pub normal_map_source: Option<AssetProductRef>,
-    #[schema(skip)]
-    pub normal_map: Option<Handle<ImageAsset>>,
+    pub normal_map: Option<AssetSlot<ImageAsset>>,
     #[schema(default = 1.0)]
     pub normal_scale: f32,
 }
@@ -114,7 +111,6 @@ impl Default for MeshSkin2d {
     fn default() -> Self {
         Self {
             skeleton: None,
-            normal_map_source: None,
             normal_map: None,
             normal_scale: 1.0,
         }

@@ -69,8 +69,8 @@ fn schemas_round_trip_authoring_and_skip_runtime_image_sources() {
         cookie
     );
     for texture in [
-        nara_asset::TextureRef::handle(allocate_anonymous_handle().unwrap()),
-        nara_asset::TextureRef::inline(image(
+        nara_asset::AssetSlot::handle(allocate_anonymous_handle().unwrap()),
+        nara_asset::AssetSlot::inline(image(
             ImageExtent::new(1, 1),
             ImageColorSpace::Linear,
             [255; 4],

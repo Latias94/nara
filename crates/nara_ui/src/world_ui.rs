@@ -1,5 +1,7 @@
 use nara_app::{App, CoreStage, PluginError};
-use nara_asset::{AssetServer, AssetSlotRevision, AssetStates, Assets, Handle};
+use nara_asset::{
+    AssetResolver, AssetServer, AssetSlot, AssetSlotRevision, AssetStates, Assets, Handle,
+};
 use nara_core::Vec2;
 use nara_ecs::{
     Commands, Component, Entity, IntoScheduleConfigs, NonSendMut, Query, Res, ResMut, Resource,
@@ -187,11 +189,28 @@ fn panel_source(
     states: &AssetStates,
 ) -> Option<LiveSource> {
     match &panel.source {
-        WorldUiSource::External => mount?.0.clone(),
+        WorldUiSource::External => {
+            let source = mount?.0.clone()?;
+            if let LiveSource::Document { handle, .. } = &source {
+                let _ = AssetResolver::request_from(
+                    &AssetSlot::Handle(*handle),
+                    server,
+                    Some(states),
+                    Some(assets),
+                    false,
+                );
+            }
+            Some(source)
+        }
         WorldUiSource::Document { asset, template } => {
-            let handle = server
-                .get_or_load_product(*asset, Some(assets), Some(states))
-                .ok()?;
+            let handle = AssetResolver::request_from(
+                &AssetSlot::Product(*asset),
+                server,
+                Some(states),
+                Some(assets),
+                false,
+            )
+            .ok()??;
             Some(LiveSource::Document {
                 handle,
                 template: template.clone(),

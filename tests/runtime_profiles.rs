@@ -182,7 +182,7 @@ mod native {
             heightfield: Some(AssetProductRef::primary(heightfield)),
             ..Default::default()
         };
-        terrain.layers[0].base_color_texture = Some(AssetProductRef::primary(image));
+        terrain.settings.layers[0].base_color_texture = Some(AssetProductRef::primary(image));
         row.set(&terrain).unwrap();
         document.entities.push(row);
         let schemas =

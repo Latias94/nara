@@ -163,12 +163,13 @@ mod native {
                 for column in x.clone() {
                     let actual = self.pixel(column, row);
                     let expected = other.pixel(column, row);
-                    for channel in 0..4 {
+                    for channel in 0..3 {
                         assert!(
                             actual[channel].abs_diff(expected[channel]) <= 1,
                             "({column}, {row}) channel {channel}: left {actual:?} vs right {expected:?}"
                         );
                     }
+                    assert_eq!(actual[3], expected[3], "({column}, {row}) alpha");
                 }
             }
         }

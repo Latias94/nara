@@ -1,3 +1,4 @@
+use nara_pbr_shader::PsoAlphaMode;
 use nara_render_core::gpu::mesh_asset::{PooledMesh, index_ranges};
 use std::ops::Range;
 
@@ -9,7 +10,6 @@ use super::{
     DeviceData, MeshPool, Scene, ViewRecord,
     batch::{DrawBatch, DrawLayer},
     custom_bindings::SceneColorViews,
-    material::Alpha,
     pipeline::{MeshPipeline, PassPipeline, PbrViewLayoutKey},
     shadows,
 };
@@ -123,12 +123,12 @@ pub(super) enum DrawPass {
 }
 
 impl DrawPass {
-    fn uses_surface(self, alpha: Alpha) -> bool {
+    fn uses_surface(self, alpha: PsoAlphaMode) -> bool {
         match self {
             Self::Scene(..) | Self::Probe | Self::SurfaceReplay(..) => true,
             Self::Wireframe(..) => false,
-            Self::Depth(..) | Self::Motion(..) | Self::Shadow => alpha == Alpha::Mask,
-            Self::Outline(..) => alpha != Alpha::Opaque,
+            Self::Depth(..) | Self::Motion(..) | Self::Shadow => alpha == PsoAlphaMode::Mask,
+            Self::Outline(..) => alpha != PsoAlphaMode::Opaque,
         }
     }
 }

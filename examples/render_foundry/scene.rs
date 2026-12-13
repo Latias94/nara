@@ -15,7 +15,7 @@ use nara::{
         Gpu3dPass, geometry,
         vfx::{
             Decal3d, DecalCoverage3d, LifetimeCurve, ParticleEmitter3d, ParticleSettings3d,
-            ParticleShape3d, Ribbon3d, TrailSettings3d,
+            ParticleShape3d, Trail3d, TrailSettings3d,
         },
     },
     ui::{
@@ -793,7 +793,7 @@ pub fn setup_foundry(
         ));
     }
 
-    // 3D VFX: Soft-depth plasma spark emitters and orbiting Ribbon3d drones.
+    // 3D VFX: Soft-depth plasma spark emitters and orbiting Trail3d drones.
     for (idx, offset) in [Vec3::new(-0.9, 0.7, 0.2), Vec3::new(0.9, 0.7, -0.2)]
         .into_iter()
         .enumerate()
@@ -860,7 +860,7 @@ pub fn setup_foundry(
             },
             Mesh3d::from_mesh(Arc::clone(&drone_mesh)),
             drone_mat.clone(),
-            Ribbon3d::new(TrailSettings3d {
+            Trail3d::new(TrailSettings3d {
                 emitting: true,
                 lifetime: 0.55,
                 min_distance: 0.04,

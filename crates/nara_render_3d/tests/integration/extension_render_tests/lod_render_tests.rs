@@ -1,8 +1,8 @@
 use nara_asset::{Assets, Handle, allocate_anonymous_handle};
 
 use nara_render_3d::{
-    DirectionalLight, LodGroup3dHandles, LodLevel3dHandles, LodSettings3d, NotShadowCaster,
-    ShadowConfig3d, ShadowLodPolicy, SpotLight,
+    DirectionalLight, LodGroup3d, LodLevel3d, LodSettings3d, NotShadowCaster, ShadowConfig3d,
+    ShadowLodPolicy, SpotLight,
 };
 
 use super::*;
@@ -29,8 +29,8 @@ fn band(
     half: Vec2,
     z: f32,
     color: Color,
-    max_distance: f32,
-) -> LodLevel3dHandles {
+    max_distance: Option<f32>,
+) -> LodLevel3d {
     let mesh = quad(half);
     let mesh = MeshAsset::new(
         mesh.0
@@ -47,7 +47,7 @@ fn band(
         },
     )
     .unwrap();
-    LodLevel3dHandles {
+    LodLevel3d {
         max_distance,
         mesh: asset(world, mesh).into(),
         material: Some(unlit(color, AlphaMode::Opaque).0),
@@ -81,16 +81,16 @@ fn lod_multiview_renders_distinct_bounds_and_shares_the_shadow_policy() {
         image_target(2 * VIEW_SIDE, VIEW_SIDE).with_post_process_mode(PostProcessMode::Disabled);
     let rtt = image_target(VIEW_SIDE, VIEW_SIDE).with_post_process_mode(PostProcessMode::Disabled);
     let mut world = scene_world();
-    let near = band(&mut world, Vec2::new(0.55, 0.19), 0.0, NEAR_COLOR, 5.0);
-    let far = band(
+    let near = band(
         &mut world,
-        Vec2::new(0.22, 0.65),
+        Vec2::new(0.55, 0.19),
         0.0,
-        FAR_COLOR,
-        f32::INFINITY,
+        NEAR_COLOR,
+        Some(5.0),
     );
+    let far = band(&mut world, Vec2::new(0.22, 0.65), 0.0, FAR_COLOR, None);
     let blue = Color::rgb(0.05, 0.11, 0.95);
-    let middle = band(&mut world, Vec2::splat(0.34), 0.0, blue, 8.0);
+    let middle = band(&mut world, Vec2::splat(0.34), 0.0, blue, Some(8.0));
     let original = Arc::new(
         MeshAsset::new(
             vec![Vec3::X * 10.0, Vec3::X * 11.0, Vec3::X * 10.0 + Vec3::Y],
@@ -105,7 +105,10 @@ fn lod_multiview_renders_distinct_bounds_and_shares_the_shadow_policy() {
             Mesh3d::from_mesh(Arc::clone(&original)),
             authored.clone(),
             Transform3d::IDENTITY,
-            LodGroup3dHandles(vec![near, far, middle]),
+            LodGroup3d {
+                levels: vec![near, far, middle],
+                ..Default::default()
+            },
             LodSettings3d::default(),
         ))
         .id();
@@ -287,10 +290,13 @@ fn verify_lod_dither(far_depth: f32, capture: &str) {
     let image =
         image_target(2 * VIEW_SIDE, VIEW_SIDE).with_post_process_mode(PostProcessMode::Disabled);
     let mut world = scene_world();
-    let near = band(&mut world, Vec2::ONE, 0.0, NEAR_COLOR, 5.0);
-    let far = band(&mut world, Vec2::ONE, far_depth, FAR_COLOR, f32::INFINITY);
+    let near = band(&mut world, Vec2::ONE, 0.0, NEAR_COLOR, Some(5.0));
+    let far = band(&mut world, Vec2::ONE, far_depth, FAR_COLOR, None);
     world.spawn((
-        LodGroup3dHandles(vec![near, far]),
+        LodGroup3d {
+            levels: vec![near, far],
+            ..Default::default()
+        },
         LodSettings3d {
             transition_width: 2.0,
             ..Default::default()

@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use nara_asset::{AssetProductRef, model::MeshAsset};
+use nara_asset::{AssetSlot, image::ImageAsset, model::MeshAsset};
 use nara_core::{Affine3A, Color, Quat, Vec3, try_decompose_affine_trs};
 use nara_ecs::Component;
 use nara_scene::spatial::Transform3d;
@@ -109,7 +109,7 @@ pub struct ParticleSettings3d {
     /// Linear tint and opacity over normalized particle age.
     pub color: LifetimeCurve<Color>,
     /// Optional resident image product. The renderer uses white while it is unavailable.
-    pub texture: Option<AssetProductRef>,
+    pub texture: Option<AssetSlot<ImageAsset>>,
     /// Intersection fade distance in world units. Zero uses a hard depth test.
     pub soft_depth: f32,
     /// The live particle limit, clamped to [`MAX_PARTICLES_PER_EMITTER`].

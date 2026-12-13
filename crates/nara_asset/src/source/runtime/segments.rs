@@ -236,8 +236,17 @@ impl SegmentSink {
                 .get_mut(&self.segment)
                 .filter(|flight| Arc::ptr_eq(&flight.generation, &self.generation))
                 .ok_or(SegmentError::Cancelled)?;
-            let staging = flight.staging.as_ref().ok_or(SegmentError::Cancelled)?;
-            Self::chunk_end(staging, len).map(|end| (flight.staging.take().unwrap(), end))
+            let FlightState::Receiving(staging) = &flight.state else {
+                return Err(SegmentError::Cancelled);
+            };
+            Self::chunk_end(staging, len).map(|end| {
+                let FlightState::Receiving(staging) =
+                    std::mem::replace(&mut flight.state, FlightState::Copying)
+                else {
+                    unreachable!("receiving flight is locked");
+                };
+                (staging, end)
+            })
         };
         let (mut staging, end) = match checked {
             Ok(checked) => checked,
@@ -260,7 +269,7 @@ impl SegmentSink {
                 .inflight
                 .get_mut(&self.segment)
                 .filter(|flight| Arc::ptr_eq(&flight.generation, &self.generation))
-                .map(|flight| flight.staging = Some(staging))
+                .map(|flight| flight.state = FlightState::Receiving(staging))
                 .is_some()
         };
         if let Err(panic) = copied {
@@ -307,8 +316,16 @@ impl SegmentSink {
             else {
                 return;
             };
-            let Some(staging) = flight.staging.take() else {
-                return;
+            let staging = match &flight.state {
+                FlightState::Receiving(_) => {
+                    let FlightState::Receiving(staging) =
+                        std::mem::replace(&mut flight.state, FlightState::Verifying)
+                    else {
+                        unreachable!("receiving flight is locked");
+                    };
+                    staging
+                }
+                FlightState::Copying | FlightState::Verifying => return,
             };
             (staging, flight.transport.take())
         };
@@ -346,9 +363,11 @@ impl SegmentSink {
                 .inflight
                 .get_mut(&self.segment)
                 .filter(|flight| Arc::ptr_eq(&flight.generation, &self.generation))
-                .and_then(|flight| flight.staging.as_mut())
                 .ok_or(SegmentError::Cancelled)?;
-            work(flight)
+            let FlightState::Receiving(staging) = &mut flight.state else {
+                return Err(SegmentError::Cancelled);
+            };
+            work(staging)
         };
         if let Err(error) = &result {
             self.complete(Err(error.clone()));
@@ -361,7 +380,21 @@ struct Flight {
     generation: Arc<AtomicBool>,
     waiters: Vec<Arc<Waiter>>,
     transport: Option<Box<dyn Send + Sync>>,
-    staging: Option<Staging>,
+    state: FlightState,
+}
+
+// A terminated generation has no entry in Storage::inflight. Copying and verifying both own
+// the staging buffer outside the storage lock, but only copying still needs the transport.
+enum FlightState {
+    Receiving(Box<Staging>),
+    Copying,
+    Verifying,
+}
+
+impl FlightState {
+    fn needs_transport(&self) -> bool {
+        matches!(self, Self::Receiving(_) | Self::Copying)
+    }
 }
 
 struct Staging {
@@ -668,7 +701,7 @@ impl SegmentedAssetBackend {
                     generation: Arc::new(AtomicBool::new(false)),
                     waiters: vec![waiter.clone()],
                     transport: None,
-                    staging: Some(staging),
+                    state: FlightState::Receiving(Box::new(staging)),
                 };
                 let sink = SegmentSink {
                     inner: Arc::downgrade(&self.0),
@@ -739,7 +772,8 @@ impl SegmentedAssetBackend {
             Ok(handle) => {
                 let mut storage = self.0.storage.lock().unwrap();
                 if let Some(flight) = storage.inflight.get_mut(&sink.segment).filter(|flight| {
-                    Arc::ptr_eq(&flight.generation, &sink.generation) && flight.staging.is_some()
+                    Arc::ptr_eq(&flight.generation, &sink.generation)
+                        && flight.state.needs_transport()
                 }) {
                     flight.transport = Some(handle);
                 }

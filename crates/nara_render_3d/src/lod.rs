@@ -12,20 +12,6 @@ use crate::authored::request_material_products;
 
 pub use nara_render_data::{LodGroup3d, LodLevel3d, LodSettings3d, ShadowLodPolicy};
 
-/// A distance band for assets already held by a code-first game.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LodLevel3dHandles {
-    pub max_distance: f32,
-    pub mesh: AssetSlot<MeshAsset>,
-    pub material: Option<AssetSlot<Material3dAsset>>,
-}
-
-/// Supplies code-first levels for the associated [`LodGroup3d`].
-/// These levels use the entity's hysteresis and [`LodSettings3d`].
-#[derive(Debug, Clone, Component)]
-#[require(LodGroup3d)]
-pub struct LodGroup3dHandles(pub Vec<LodLevel3dHandles>);
-
 /// Resident products for the authored LOD bands. View selection lives in the renderer.
 #[derive(Clone, Default, Component)]
 #[component(clone_behavior = Ignore)]
@@ -67,30 +53,19 @@ pub(crate) struct Band {
 }
 
 /// Captures valid, distinct cutoffs in order of distance. The first entry wins equal cutoffs.
-pub(crate) fn capture_bands(
-    bands: &mut Vec<Band>,
-    group: &LodGroup3d,
-    handles: Option<&LodGroup3dHandles>,
-) {
+pub(crate) fn capture_bands(bands: &mut Vec<Band>, group: &LodGroup3d) {
     bands.clear();
-    if let Some(handles) = handles {
-        bands.extend(handles.0.iter().enumerate().map(|(index, level)| Band {
-            index,
-            limit: level.max_distance,
-        }));
-    } else {
-        bands.extend(group.levels.iter().enumerate().map(|(index, level)| Band {
-            index,
-            limit: level.max_distance.map_or(f32::INFINITY, |distance| {
-                if distance.is_finite() {
-                    distance
-                } else {
-                    f32::NAN
-                }
+    bands.extend(
+        group
+            .levels
+            .iter()
+            .enumerate()
+            .filter_map(|(index, level)| {
+                let limit = level.max_distance.unwrap_or(f32::INFINITY);
+                (level.max_distance.is_none() || (limit.is_finite() && limit >= 0.0))
+                    .then_some(Band { index, limit })
             }),
-        }));
-    }
-    bands.retain(|band| band.limit >= 0.0);
+    );
     bands.sort_unstable_by(|a, b| {
         a.limit
             .partial_cmp(&b.limit)
@@ -169,7 +144,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
             world
                 .commands()
                 .entity(context.entity)
-                .try_remove::<(LodState, LodGroup3dHandles)>();
+                .try_remove::<LodState>();
         })
         .ok_or_else(|| PluginError::SetupFailed {
             plugin: crate::RENDER_3D_CORE_PLUGIN_ID,
@@ -182,8 +157,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     Ok(())
 }
 
-type LodEntities =
-    QueryState<Entity, Or<(With<LodGroup3d>, With<LodState>, With<LodGroup3dHandles>)>>;
+type LodEntities = QueryState<Entity, Or<(With<LodGroup3d>, With<LodState>)>>;
 
 fn hydrate_lod_products(
     world: &mut World,
@@ -193,29 +167,10 @@ fn hydrate_lod_products(
 ) {
     entities.extend(groups.iter(world));
     for entity in entities.drain(..) {
-        if world.get::<LodGroup3d>(entity).is_none() {
-            world
-                .entity_mut(entity)
-                .remove::<(LodState, LodGroup3dHandles)>();
+        let Some(group) = world.get::<LodGroup3d>(entity) else {
+            world.entity_mut(entity).remove::<LodState>();
             continue;
-        }
-        if let Some(handles) = world.get::<LodGroup3dHandles>(entity) {
-            let levels = handles.0.clone();
-            for level in &levels {
-                let _ = AssetResolver::request(world, &level.mesh);
-            }
-            request_material_products(world, levels.into_iter().filter_map(|level| level.material));
-        }
-        let group = world.get::<LodGroup3d>(entity).expect("retained LOD group");
-        if world.get::<LodGroup3dHandles>(entity).is_some() || group.levels.is_empty() {
-            if world
-                .get::<LodState>(entity)
-                .is_some_and(|state| !state.levels.is_empty())
-            {
-                world.entity_mut(entity).insert(LodState::default());
-            }
-            continue;
-        }
+        };
         let levels = group.levels.clone();
         for level in &levels {
             let _ = AssetResolver::request(world, &level.mesh);

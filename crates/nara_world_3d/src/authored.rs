@@ -74,6 +74,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
         NpakEntryKind::Image,
         |source, visit| {
             source
+                .settings
                 .layers
                 .iter()
                 .flat_map(layer_texture_refs)

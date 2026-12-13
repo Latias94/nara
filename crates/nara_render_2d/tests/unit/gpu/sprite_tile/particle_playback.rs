@@ -15,7 +15,7 @@ fn replay_keeps_debt_after_rejection_and_never_consumes_newer_frames() {
     let mut playback = Playback::default();
     let settings = GpuParticleEmitter2d::default();
     for frame in [4, 5, 8] {
-        playback.enqueue(time(frame), settings, Affine2::IDENTITY, 0);
+        playback.enqueue(time(frame), &settings, Affine2::IDENTITY, 0);
     }
     let mut uniforms = Vec::new();
     assert!(playback.plan(3, &mut uniforms).is_none());
@@ -36,7 +36,7 @@ fn a_long_gap_keeps_excess_steps_for_the_next_submission() {
     let mut playback = Playback::default();
     let settings = GpuParticleEmitter2d::default();
     for frame in 1..=45 {
-        playback.enqueue(time(frame), settings, Affine2::IDENTITY, 0);
+        playback.enqueue(time(frame), &settings, Affine2::IDENTITY, 0);
     }
     let mut uniforms = Vec::new();
     let first = playback.plan(45, &mut uniforms).unwrap();
@@ -60,11 +60,11 @@ fn drained_one_shot_uses_the_birth_lifetime_and_waits_for_new_emission() {
         lifetime_max: 0.25,
         ..Default::default()
     };
-    playback.enqueue(time(1), settings, Affine2::IDENTITY, 0);
+    playback.enqueue(time(1), &settings, Affine2::IDENTITY, 0);
     settings.lifetime_min = 0.001;
     settings.lifetime_max = 0.001;
     for frame in 2..=4 {
-        playback.enqueue(time(frame), settings, Affine2::IDENTITY, 0);
+        playback.enqueue(time(frame), &settings, Affine2::IDENTITY, 0);
     }
     let mut uniforms = Vec::new();
     let drained = playback.plan(4, &mut uniforms).unwrap();
@@ -72,10 +72,10 @@ fn drained_one_shot_uses_the_birth_lifetime_and_waits_for_new_emission() {
     playback.commit(drained);
     uniforms.clear();
     settings.initial_burst = 40;
-    playback.enqueue(time(5), settings, Affine2::IDENTITY, 0);
+    playback.enqueue(time(5), &settings, Affine2::IDENTITY, 0);
     assert!(playback.plan(5, &mut uniforms).is_none());
     settings.one_shot = false;
-    playback.enqueue(time(6), settings, Affine2::IDENTITY, 0);
+    playback.enqueue(time(6), &settings, Affine2::IDENTITY, 0);
     assert!(playback.plan(6, &mut uniforms).is_some());
     assert_eq!(uniforms.len(), 1);
 }
@@ -87,7 +87,7 @@ fn moving_frames_keep_pending_steps_bounded_during_paused_rendering() {
     for frame in 1..=10_000 {
         playback.enqueue(
             time(frame),
-            settings,
+            &settings,
             Affine2::from_translation(nara_core::Vec2::new(frame as f32, 0.0)),
             0,
         );
@@ -111,7 +111,7 @@ fn bounded_backlog_preserves_the_initial_one_shot_burst() {
     for frame in 1..=10_000 {
         playback.enqueue(
             time(frame),
-            settings,
+            &settings,
             Affine2::from_translation(nara_core::Vec2::new(frame as f32, 0.0)),
             0,
         );

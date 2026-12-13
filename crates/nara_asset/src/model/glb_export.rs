@@ -4,6 +4,7 @@ use nara_core::Color;
 use std::fmt::Write;
 
 use super::{AlphaMode, Indices, MeshAsset, MeshTopology, SubMeshRange, in_unit_interval};
+use crate::BlendMode;
 
 /// Base color image, in sRGB with linear alpha.
 #[derive(Clone, Copy, Debug)]
@@ -95,6 +96,8 @@ pub enum GlbExportError {
     AnimatedMesh(String),
     #[error("material '{0}' contains a factor outside 0..=1")]
     InvalidMaterial(String),
+    #[error("material '{0}' uses additive blending, which glTF 2.0 cannot represent")]
+    AdditiveBlending(String),
     #[error("mesh '{0}' needs TEXCOORD_0 for its base color texture")]
     MissingTextureCoordinates(String),
     #[error(
@@ -325,6 +328,9 @@ fn material_json(
     let mode = match material.alpha_mode {
         AlphaMode::Opaque => "OPAQUE",
         AlphaMode::Mask { .. } => "MASK",
+        AlphaMode::Blend(BlendMode::Additive) => {
+            return Err(GlbExportError::AdditiveBlending(material.name.into()));
+        }
         AlphaMode::Blend(_) => "BLEND",
     };
     let mut value = vec![

@@ -7,7 +7,9 @@ use nara_render_core::RenderImage2d;
 use nara_render_core::gpu::{
     RenderPassContext, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
 };
-use nara_render_core::image::{ImageColorSpace, ImageContentHash, PreparedImageSnapshot};
+use nara_render_core::image::{
+    ImageColorSpace, ImageContentHash, PreparedImageResource, PreparedImageSnapshot,
+};
 
 const MAX_CACHED_IMAGES: usize = 1024;
 const RETAIN_BINDING_FRAMES: u64 = 3;
@@ -81,14 +83,14 @@ impl SpriteTextureCache {
         let NormalMapState::Ready(snapshot) = state else {
             return Ok(self.flat_normal_linear.clone());
         };
-        match Self::view(ctx, snapshot) {
+        match ctx.sampled_prepared_image(snapshot) {
             Err(error @ (WgpuRenderError::TargetsBusy | WgpuRenderError::Capacity(_))) => {
                 if matches!(error, WgpuRenderError::TargetsBusy)
                     && let Some(waker) = ctx.gpu_context().callbacks().redraw_waker()
                 {
                     waker.wake_by_ref();
                 }
-                Ok(self.flat_normal(snapshot.resource().color_space()).clone())
+                Ok(self.flat_normal(snapshot.color_space()).clone())
             }
             result => result,
         }
@@ -97,13 +99,13 @@ impl SpriteTextureCache {
     pub(super) fn bind(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
-        snapshot: Option<&PreparedImageSnapshot>,
+        snapshot: Option<&PreparedImageResource>,
         sampler: SamplerDescriptor,
         frame: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        let hash = snapshot.map(|image| image.resource().content_hash());
+        let hash = snapshot.map(PreparedImageResource::content_hash);
         let view = match snapshot {
-            Some(snapshot) => Self::view(ctx, snapshot)?,
+            Some(snapshot) => ctx.sampled_prepared_image(snapshot)?,
             None => ctx.white_image()?,
         };
         Ok(self.bind_view(ctx, TextureKey::Image(hash), view, sampler, frame))
@@ -138,7 +140,7 @@ impl SpriteTextureCache {
         let (key, view) = match texture {
             None => return self.bind(ctx, None, sampler, frame),
             Some(PreparedTexture2d::Image(image) | PreparedTexture2d::Product(_, image)) => {
-                return self.bind(ctx, Some(image), sampler, frame);
+                return self.bind(ctx, Some(image.resource()), sampler, frame);
             }
             Some(PreparedTexture2d::Inline(image)) => (
                 TextureKey::Image(Some(image.content_hash())),

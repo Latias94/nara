@@ -189,7 +189,7 @@ fn textured_decals_composite_in_order_on_visible_receivers_in_the_camera_layers(
         .unwrap(),
     );
     let material = DecalMaterial3d {
-        texture: Some(texture),
+        texture: Some(texture.into()),
     };
     let decal = Decal3d {
         half_extents: Vec3::new(0.8, 0.8, 0.35),
@@ -197,7 +197,7 @@ fn textured_decals_composite_in_order_on_visible_receivers_in_the_camera_layers(
         coverage: DecalCoverage3d::Box { feather: 0.0 },
         order: 0,
     };
-    world.spawn((decal, material, layer));
+    world.spawn((decal, material.clone(), layer));
     world.spawn((
         Decal3d {
             half_extents: Vec3::new(0.07, 0.07, 0.35),

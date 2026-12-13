@@ -222,14 +222,14 @@ mod native {
         let heightfield =
             Arc::new(Heightfield3dAsset::flat(2, 2, Vec2::new(2.6, 1.3), 1.0).unwrap());
         let mut grass = FoliageField3d::new(heightfield);
-        grass.spacing = 0.135;
-        grass.blade_width = 0.082;
-        grass.blade_height_min = 0.95;
-        grass.blade_height_max = 1.10;
-        grass.max_blades = 1024;
-        grass.wind_strength = 0.0;
-        grass.view_distance = 20.0;
-        grass.dry_tip_color = grass.tip_color;
+        grass.settings.spacing = 0.135;
+        grass.settings.blade_width = 0.082;
+        grass.settings.blade_height_min = 0.95;
+        grass.settings.blade_height_max = 1.10;
+        grass.settings.max_blades = 1024;
+        grass.settings.wind_strength = 0.0;
+        grass.settings.view_distance = 20.0;
+        grass.settings.dry_tip_color = grass.settings.tip_color;
         let image = RenderImagePacket::new(
             RenderImage2d::allocate_handle().unwrap(),
             Extent2d::new(WIDTH, HEIGHT).unwrap(),

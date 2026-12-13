@@ -1,3 +1,4 @@
+use nara_pbr_shader::PsoAlphaMode;
 use std::{
     collections::{BTreeSet, HashMap},
     sync::Arc,
@@ -11,7 +12,7 @@ use nara_ecs::{
 
 use crate::{
     Material3d, Material3dOptions, MaterialLayoutTier,
-    gpu::material::{Alpha, MaterialImages, SurfaceData, uses_stock_transmission},
+    gpu::material::{MaterialImages, SurfaceData, uses_stock_transmission},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -107,7 +108,7 @@ impl<'a> MaterialInputs<'a> {
 
 pub(in crate::gpu) struct Material {
     pub(in crate::gpu) images: MaterialImages,
-    pub(in crate::gpu) alpha: Alpha,
+    pub(in crate::gpu) alpha: PsoAlphaMode,
     pub(in crate::gpu) custom: Option<Material3d>,
     pub(super) double_sided: bool,
     pub(super) source: Option<Arc<Material3dAsset>>,

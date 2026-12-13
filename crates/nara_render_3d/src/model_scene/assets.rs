@@ -6,8 +6,8 @@ use std::{
 
 use nara_animation::PropertyAnimationClip;
 use nara_asset::{
-    Asset, AssetError, AssetHandleId, AssetLoadError, AssetProductRef, AssetServer,
-    AssetSlotRevision, AssetState, AssetStates, AssetVersion, Assets, Handle, LoadState,
+    Asset, AssetError, AssetHandleId, AssetLoadError, AssetProductRef, AssetResolver, AssetServer,
+    AssetSlot, AssetSlotRevision, AssetState, AssetStates, AssetVersion, Assets, Handle, LoadState,
     NpakEntryKind,
     image::ImageAsset,
     load_asset_product_sync,
@@ -90,6 +90,11 @@ impl AssetSnapshot {
                         previous.as_ref().map(|(version, state)| (*version, state))
                             == asset_state(world, handle.id())
                                 .map(|state| (state.version(), state.load_state()))
+                            && !previous.as_ref().is_some_and(|(_, state)| {
+                                world
+                                    .get_resource::<AssetServer>()
+                                    .is_some_and(|server| server.can_resume_deferred_load(state))
+                            })
                     }
                     _ => false,
                 }
@@ -102,6 +107,14 @@ impl AssetSnapshot {
         request: &ModelScene3d,
         mode: LoadMode,
     ) -> Result<bool, ModelSceneError> {
+        if mode == LoadMode::Deferred {
+            AssetResolver::request(world, &AssetSlot::Handle(request.model))
+                .map_err(AssetLoadError::from)?;
+            if let Some(material) = request.overrides.material {
+                AssetResolver::request(world, &AssetSlot::Handle(material))
+                    .map_err(AssetLoadError::from)?;
+            }
+        }
         let model_ready = self.record(world, ModelAssetHandle::Model(request.model));
         if !model_ready {
             let id = request.model.id();
@@ -202,7 +215,9 @@ impl ProductLoads<'_> {
         }
         let handle = match self.mode {
             LoadMode::Deferred => {
-                request_product(world, reference, AssetServer::load_linked_product)?
+                AssetResolver::request_linked(world, &AssetSlot::Product(reference))
+                    .map_err(AssetLoadError::from)?
+                    .ok_or(AssetLoadError::MissingPlugin)?
             }
             LoadMode::Immediate => load_asset_product_sync(world, reference)?,
         };
@@ -262,25 +277,6 @@ fn resident_revision<T: Asset>(world: &World, handle: Handle<T>) -> Option<Asset
     assets
         .contains_id(handle.id())
         .then(|| assets.slot_revision(handle))
-}
-
-pub(super) fn request_product<T: Asset>(
-    world: &mut World,
-    reference: AssetProductRef,
-    queue: fn(&mut AssetServer, AssetProductRef) -> Result<Handle<T>, AssetError>,
-) -> Result<Handle<T>, AssetLoadError> {
-    let server = world
-        .get_resource::<AssetServer>()
-        .ok_or(AssetLoadError::MissingPlugin)?;
-    if let Some(handle) = server.get_product_handle(reference)
-        && (value(world, handle).is_some()
-            || world
-                .get_resource::<AssetStates>()
-                .is_some_and(|states| states.missing_asset_load_version(handle.id()).is_none()))
-    {
-        return Ok(handle);
-    }
-    Ok(queue(&mut world.resource_mut::<AssetServer>(), reference)?)
 }
 
 pub(super) fn linked_handle<T: Asset>(

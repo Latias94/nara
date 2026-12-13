@@ -568,7 +568,7 @@ fn build_heightfield() -> Result<Heightfield3dAsset, HeightfieldError> {
 
 fn spawn_terrain(world: &mut World, field: &Arc<Heightfield3dAsset>) -> Entity {
     let mut terrain = Terrain3d::new(Arc::clone(field));
-    terrain.layers = [
+    terrain.settings.layers = [
         (Color::rgb(0.77, 0.55, 0.28), 0.92, 0.95),
         (Color::rgb(0.062, 0.225, 0.026), 0.89, 0.48),
         (Color::rgb(0.13, 0.165, 0.063), 0.96, 0.64),
@@ -579,32 +579,36 @@ fn spawn_terrain(world: &mut World, field: &Arc<Heightfield3dAsset>) -> Entity {
         roughness,
         uv_scale,
         ..Default::default()
-    });
-    terrain.slope_layer = Some(3);
-    terrain.slope_start = 0.20;
-    terrain.slope_end = 0.56;
-    terrain.ring_grid_resolution = 128;
-    terrain.lod_rings = 4;
+    })
+    .to_vec();
+    terrain.settings.slope_layer = Some(3);
+    terrain.settings.slope_start = 0.20;
+    terrain.settings.slope_end = 0.56;
+    terrain.settings.ring_grid_resolution = 128;
+    terrain.settings.lod_rings = 4;
 
     let grass = FoliageField3d {
-        max_blades: 262_144,
-        view_distance: 140.0,
-        lod_distance: 114.0,
-        spacing: 0.145,
-        blade_width: 0.041,
-        blade_height_min: 0.24,
-        blade_height_max: 0.68,
-        min_elevation: 1.2,
-        splat_channel: Some(1),
-        splat_threshold: 0.43,
-        max_slope_cos: 0.76,
-        use_world_wind: true,
-        wind_strength: 0.35,
-        root_color: Color::rgb(0.021, 0.093, 0.028),
-        tip_color: Color::rgb(0.19, 0.45, 0.066),
-        dry_tip_color: Color::rgb(0.49, 0.42, 0.15),
-        subsurface_color: Color::rgb(0.28, 0.44, 0.079),
-        seed: 187,
+        settings: nara::world3d::FoliageSettings3d {
+            max_blades: 262_144,
+            view_distance: 140.0,
+            lod_distance: 114.0,
+            spacing: 0.145,
+            blade_width: 0.041,
+            blade_height_min: 0.24,
+            blade_height_max: 0.68,
+            min_elevation: 1.2,
+            splat_channel: Some(1),
+            splat_threshold: 0.43,
+            max_slope_cos: 0.76,
+            use_world_wind: true,
+            wind_strength: 0.35,
+            root_color: Color::rgb(0.021, 0.093, 0.028),
+            tip_color: Color::rgb(0.19, 0.45, 0.066),
+            dry_tip_color: Color::rgb(0.49, 0.42, 0.15),
+            subsurface_color: Color::rgb(0.28, 0.44, 0.079),
+            seed: 187,
+            ..Default::default()
+        },
         ..FoliageField3d::new(Arc::clone(field))
     };
     world

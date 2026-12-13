@@ -2,9 +2,8 @@ use std::{collections::BTreeSet, marker::PhantomData};
 
 use nara_app::{App, PluginError};
 use nara_asset::{
-    Asset, AssetProductRef, AssetResolver, AssetSlot, Handle,
-    image::ImageAsset,
-    model::{Material3dAsset, MeshAsset},
+    Asset, AssetProductRef, AssetResolver, AssetServer, AssetSlot, Handle, TextureRef,
+    image::ImageAsset, model::Material3dAsset,
 };
 use nara_ecs::{
     Component, Entity, World,
@@ -53,10 +52,7 @@ pub(crate) fn hydrate(world: &mut World) {
         }
         fog
     });
-    sync_source(world, |world, _, source: SkyboxSource| {
-        if let Some(image) = source.image {
-            resident_handle::<ImageAsset>(world, image);
-        }
+    sync_source(world, |_, _, source: SkyboxSource| {
         Some(Skybox {
             color: source.color,
             image: source.image.map(Into::into),
@@ -67,62 +63,59 @@ pub(crate) fn hydrate(world: &mut World) {
             }),
         })
     });
-    let mut environments: Vec<_> = world
+    let mut environments: Vec<AssetSlot<ImageAsset>> = world
         .query::<&EnvironmentMapSource>()
         .iter(world)
-        .map(|source| source.image)
+        .map(|source| AssetSlot::Product(source.image))
         .collect();
     environments.extend(
         world
             .query::<&ReflectionProbe3dSource>()
             .iter(world)
-            .map(|source| source.image),
+            .map(|source| AssetSlot::Product(source.image)),
     );
     environments.extend(
         world
             .query::<&LightCookie3d>()
             .iter(world)
-            .filter_map(|cookie| cookie.texture.as_ref()?.product_ref()),
+            .filter_map(|cookie| cookie.texture.clone()),
     );
-    let product = |map: &EnvironmentMap| map.image_slot()?.product_ref();
     environments.extend(
         world
             .query::<&EnvironmentMap>()
             .iter(world)
-            .filter_map(product),
+            .filter_map(|map| map.image_slot().cloned()),
     );
     environments.extend(
         world
             .query::<&ReflectionProbe3d>()
             .iter(world)
-            .filter_map(|probe| probe.environment.as_ref().and_then(product)),
+            .filter_map(|probe| probe.environment.as_ref()?.image_slot().cloned()),
     );
     environments.extend(
         world
             .query::<&Skybox>()
             .iter(world)
-            .filter_map(|sky| sky.image.as_ref()?.product_ref()),
+            .filter_map(|sky| image_slot(sky.image.as_ref()?)),
     );
     environments.extend(
         world
             .query::<&crate::Material3d>()
             .iter(world)
             .flat_map(crate::Material3d::textures)
-            .filter_map(nara_asset::TextureRef::product_ref),
+            .filter_map(image_slot),
     );
-    for image in environments {
-        resident_handle::<ImageAsset>(world, image);
-    }
+    request_slots(world, environments);
     request_mesh_products(world);
 }
 
 fn request_mesh_products(world: &mut World) {
-    let mut meshes = BTreeSet::new();
+    let mut meshes = Vec::new();
     let mut materials = Vec::new();
     {
         let mut query = world.query::<&Mesh3d>();
         for mesh in query.iter(world) {
-            meshes.extend(mesh.0.product_ref());
+            meshes.push(mesh.0.clone());
         }
     }
     let mut query = world.query::<&StandardMaterial>();
@@ -131,12 +124,10 @@ fn request_mesh_products(world: &mut World) {
     }
     let mut query = world.query::<&MultiMesh3d>();
     for batch in query.iter(world) {
-        meshes.extend(batch.mesh.product_ref());
+        meshes.push(batch.mesh.clone());
         materials.extend(batch.material.clone());
     }
-    for mesh in meshes {
-        resident_handle::<MeshAsset>(world, mesh);
-    }
+    request_slots(world, meshes);
     request_material_products(world, materials);
 }
 
@@ -144,15 +135,39 @@ pub(crate) fn request_material_products(
     world: &mut World,
     materials: impl IntoIterator<Item = AssetSlot<Material3dAsset>>,
 ) {
-    let mut images = BTreeSet::new();
+    let mut images = Vec::new();
     for material in materials {
         let _ = AssetResolver::request(world, &material);
         if let Some(material) = AssetResolver::resolve(world, Some(&material)).value {
-            images.extend(material.dependencies().map(|(image, _)| image));
+            images.extend(
+                material
+                    .descriptor()
+                    .texture_slots()
+                    .into_iter()
+                    .filter_map(|(_, binding)| image_slot(&binding?.texture)),
+            );
         }
     }
-    for image in images {
-        resident_handle::<ImageAsset>(world, image);
+    request_slots(world, images);
+}
+
+fn image_slot(texture: &TextureRef) -> Option<AssetSlot<ImageAsset>> {
+    match texture {
+        TextureRef::Image(slot) => Some(slot.clone()),
+        TextureRef::RenderTarget(_) => None,
+    }
+}
+
+fn request_slots<T: Asset>(world: &mut World, slots: Vec<AssetSlot<T>>) {
+    let mut seen = BTreeSet::new();
+    for slot in slots {
+        if let Some(product) = world
+            .get_resource::<AssetServer>()
+            .and_then(|server| AssetResolver::product_reference(&slot, server))
+            && seen.insert(product)
+        {
+            let _ = AssetResolver::request(world, &slot);
+        }
     }
 }
 

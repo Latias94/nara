@@ -1,3 +1,4 @@
+use nara_pbr_shader::PsoAlphaMode;
 use nara_render_core::gpu::mesh_asset::{MeshPool, index_ranges};
 use std::{cell::OnceCell, collections::HashMap, ops::Range};
 
@@ -15,7 +16,6 @@ use super::{
     gpu_driven::CullLimits,
     instances::Draw,
     local_shadows::LocalShadows,
-    material::Alpha,
     pipeline::FrameMaterial,
     scene::{Camera, Scene},
     schedule::StageNeeds,
@@ -33,15 +33,15 @@ pub(super) enum DrawLayer {
 }
 
 impl DrawLayer {
-    pub(super) fn new(alpha: Alpha, scene_color: bool, wireframe: bool) -> Self {
+    pub(super) fn new(alpha: PsoAlphaMode, scene_color: bool, wireframe: bool) -> Self {
         match alpha {
-            Alpha::Blend(_) => Self::Transparent,
+            PsoAlphaMode::Blend(_) => Self::Transparent,
             _ if scene_color && !wireframe => Self::SceneColorOpaque,
             _ => Self::Opaque,
         }
     }
 
-    fn for_view(alpha: Alpha, draw: &Draw, shading: CameraShading3d) -> Self {
+    fn for_view(alpha: PsoAlphaMode, draw: &Draw, shading: CameraShading3d) -> Self {
         let layer = Self::new(
             alpha,
             draw.route.scene_color,

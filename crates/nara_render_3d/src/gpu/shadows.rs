@@ -2,6 +2,7 @@ use nara_asset::model::MeshTopology;
 use nara_core::{
     Aabb3d, Affine3A, LinearRgb, Mat4, Vec2, Vec3, Vec4, camera::rh::view::look_to_mat4,
 };
+use nara_pbr_shader::PsoAlphaMode;
 use nara_render_core::{Extent2d, ViewMapping3d, gpu::PooledTextureDescriptor};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
@@ -10,7 +11,6 @@ use crate::{RenderFeature3dCascades, ShadowConfig3d, render_feature::ShadowProje
 
 use super::{
     instances::Draw,
-    material::Alpha,
     pipeline::DEPTH_FORMAT,
     scene::{Camera, Scene, ViewData},
 };
@@ -215,9 +215,9 @@ impl Cascades {
     }
 }
 
-pub(super) fn coverage_alpha(alpha: Alpha, stock_transmission: bool) -> Alpha {
-    if alpha == Alpha::Opaque && stock_transmission {
-        Alpha::Mask
+pub(super) fn coverage_alpha(alpha: PsoAlphaMode, stock_transmission: bool) -> PsoAlphaMode {
+    if alpha == PsoAlphaMode::Opaque && stock_transmission {
+        PsoAlphaMode::Mask
     } else {
         alpha
     }

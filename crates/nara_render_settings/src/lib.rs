@@ -280,6 +280,7 @@ impl Default for FxaaSettings {
 
 /// Transfer function of the LUT coordinates and texel values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, SchemaValue)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum LutDomain {
     /// Interpolates sRGB-encoded texels in sRGB, then decodes the result to linear light.
     #[default]
@@ -292,6 +293,7 @@ pub enum LutDomain {
 
 /// 3D color lookup table with red varying fastest, then green, then blue.
 #[derive(Clone, Debug, PartialEq, Eq, SchemaValue)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ColorGradingLut {
     size: u32,
     image: AssetSlot<ImageAsset>,
@@ -386,8 +388,31 @@ pub struct ColorGradingSettings {
     /// Tint in `-1..=1`, from green to magenta.
     pub tint: f32,
     #[schema(default)]
-    #[cfg_attr(feature = "serde", serde(skip))]
     pub lut: Option<ColorGradingLut>,
+}
+
+#[cfg(all(test, feature = "serde"))]
+mod tests {
+    use super::*;
+    use nara_asset::AssetProductRef;
+
+    #[test]
+    fn color_grading_preserves_the_product_lut_in_serde() {
+        let product =
+            AssetProductRef::primary("0193a100-1111-7000-8000-000000000001".parse().unwrap());
+        let mut lut = ColorGradingLut::try_from_image(16, product).unwrap();
+        lut.domain = LutDomain::Linear;
+        let settings = ColorGradingSettings {
+            lut: Some(lut),
+            exposure: 0.5,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&settings).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ColorGradingSettings>(&encoded).unwrap(),
+            settings
+        );
+    }
 }
 
 impl Default for ColorGradingSettings {

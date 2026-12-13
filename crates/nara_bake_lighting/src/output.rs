@@ -43,26 +43,7 @@ pub(super) fn authored_scene<'a>(
             asset.path()
         )));
     }
-    let authored = if let Some(id) = provenance(asset.meta())? {
-        index.resolve_scoped(&id.to_string())?
-    } else {
-        // Older bakes used unit settings and the same derived identity.
-        index
-            .scan_report()
-            .database
-            .records()
-            .filter_map(|row| index.indexed_asset(row))
-            .find(|candidate| {
-                candidate.meta().importer() == SCENE_IMPORTER
-                    && baked_id(candidate.id()).is_ok_and(|id| id == asset.id())
-            })
-            .ok_or_else(|| {
-                invalid(format!(
-                    "cannot recover the authored scene for {}",
-                    asset.path()
-                ))
-            })?
-    };
+    let authored = index.resolve_scoped(&provenance(asset.meta())?.to_string())?;
     if authored.meta().importer() != SCENE_IMPORTER || baked_id(authored.id())? != asset.id() {
         return Err(invalid(format!(
             "invalid authored scene identity in {}.meta",
@@ -196,28 +177,18 @@ fn check_confined_pair(
     name: &str,
     authored: AssetId,
     baked: AssetId,
-) -> Result<Option<AssetMeta>, BakeError> {
+) -> Result<bool, BakeError> {
     let open = |name| match directory.open_file(name) {
         Ok(file) => Ok(Some(file)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(invalid(error)),
     };
     match (open(name)?, open(&format!("{name}.meta"))?) {
-        (None, None) => Ok(None),
+        (None, None) => Ok(false),
         (Some(_), Some(file)) => {
-            let mut sidecar = Vec::new();
-            file.take(MAX_SIDECAR_BYTES + 1)
-                .read_to_end(&mut sidecar)
-                .map_err(invalid)?;
-            if sidecar.len() as u64 > MAX_SIDECAR_BYTES {
-                return Err(invalid(format!(
-                    "baked scene sidecar {name}.meta exceeds the {MAX_SIDECAR_BYTES}-byte limit"
-                )));
-            }
-            let sidecar = std::str::from_utf8(&sidecar).map_err(invalid)?;
-            let meta = AssetMeta::from_ron(sidecar).map_err(invalid)?;
+            let meta = read_sidecar(file, format_args!("{name}.meta"))?;
             check_meta(&meta, authored, baked)?;
-            Ok(Some(meta))
+            Ok(true)
         }
         _ => Err(invalid(format!("incomplete baked scene pair at {name}"))),
     }
@@ -235,13 +206,9 @@ fn publish_confined(
     let mut scene = directory.stage_file(true).map_err(invalid)?;
     scene.file().write_all(bytes).map_err(invalid)?;
     scene.file().sync_all().map_err(invalid)?;
-    let mut staged_meta = if existing
-        .as_ref()
-        .map(provenance)
-        .transpose()?
-        .flatten()
-        .is_none()
-    {
+    let staged_meta = if existing {
+        None
+    } else {
         let mut staged = directory.stage_file(true).map_err(invalid)?;
         staged
             .file()
@@ -249,16 +216,12 @@ fn publish_confined(
             .map_err(invalid)?;
         staged.file().sync_all().map_err(invalid)?;
         staged
-            .publish(&format!("{name}.meta"), existing.is_some())
+            .publish(&format!("{name}.meta"), false)
             .map_err(invalid)?;
         Some(staged)
-    } else {
-        None
     };
-    if let Err(error) = scene.publish(name, existing.is_some()) {
-        if existing.is_none()
-            && let Some(meta) = staged_meta.take()
-        {
+    if let Err(error) = scene.publish(name, existing) {
+        if let Some(meta) = staged_meta {
             meta.remove().map_err(invalid)?;
         }
         return Err(invalid(error));
@@ -274,12 +237,7 @@ fn publish_explicit(
     bytes: &[u8],
     sidecar: &str,
 ) -> Result<(), BakeError> {
-    if let Some(existing) = check_pair(output, meta, authored, baked)? {
-        // Provenance is immutable for a baked UUID. Existing readers retain a valid pair while
-        // the scene is replaced, including when upgrading equivalent legacy sidecar metadata.
-        if provenance(&existing)?.is_none() {
-            write_atomic(meta, sidecar.as_bytes()).map_err(invalid)?;
-        }
+    if check_pair(output, meta, authored, baked)? {
         return write_atomic(output, bytes).map_err(invalid);
     }
     let bundle = output
@@ -308,14 +266,13 @@ fn check_pair(
     meta: &Path,
     authored: AssetId,
     baked: AssetId,
-) -> Result<Option<AssetMeta>, BakeError> {
+) -> Result<bool, BakeError> {
     match (regular_file(output)?, regular_file(meta)?) {
-        (false, false) => Ok(None),
+        (false, false) => Ok(false),
         (true, true) => {
-            let sidecar =
-                AssetMeta::from_ron(fs::read_to_string(meta).map_err(invalid)?).map_err(invalid)?;
+            let sidecar = read_sidecar(File::open(meta).map_err(invalid)?, meta.display())?;
             check_meta(&sidecar, authored, baked)?;
-            Ok(Some(sidecar))
+            Ok(true)
         }
         _ => Err(invalid(format!(
             "incomplete baked scene pair at {}",
@@ -324,10 +281,23 @@ fn check_pair(
     }
 }
 
+fn read_sidecar(file: File, name: impl std::fmt::Display) -> Result<AssetMeta, BakeError> {
+    let mut sidecar = Vec::new();
+    file.take(MAX_SIDECAR_BYTES + 1)
+        .read_to_end(&mut sidecar)
+        .map_err(invalid)?;
+    if sidecar.len() as u64 > MAX_SIDECAR_BYTES {
+        return Err(invalid(format!(
+            "baked scene sidecar {name} exceeds the {MAX_SIDECAR_BYTES}-byte limit"
+        )));
+    }
+    AssetMeta::from_ron(std::str::from_utf8(&sidecar).map_err(invalid)?).map_err(invalid)
+}
+
 fn check_meta(meta: &AssetMeta, authored: AssetId, baked: AssetId) -> Result<(), BakeError> {
     if meta.id().as_uuid() != baked.as_uuid()
         || meta.importer() != BAKED_SCENE_IMPORTER
-        || provenance(meta)?.is_some_and(|id| id != authored)
+        || provenance(meta)? != authored
     {
         return Err(invalid(format!(
             "asset UUID {baked} belongs to a different source"
@@ -336,14 +306,10 @@ fn check_meta(meta: &AssetMeta, authored: AssetId, baked: AssetId) -> Result<(),
     Ok(())
 }
 
-fn provenance(meta: &AssetMeta) -> Result<Option<AssetId>, BakeError> {
-    if meta.settings::<()>().is_ok() {
-        Ok(None)
-    } else {
-        meta.settings::<BakedSceneSettings>()
-            .map(|settings| Some(settings.authored_scene))
-            .map_err(invalid)
-    }
+fn provenance(meta: &AssetMeta) -> Result<AssetId, BakeError> {
+    meta.settings::<BakedSceneSettings>()
+        .map(|settings| settings.authored_scene)
+        .map_err(invalid)
 }
 
 fn regular_file(path: &Path) -> Result<bool, BakeError> {
@@ -377,7 +343,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn confined_bake_reports_oversized_sidecar_before_parsing() {
+    fn bake_reports_oversized_sidecars_in_both_output_modes() {
         let root = tempfile::tempdir().unwrap();
         let directory = SourceDirectory::open_root(root.path()).unwrap();
         let authored: AssetId = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
@@ -388,11 +354,21 @@ mod tests {
             vec![b' '; MAX_SIDECAR_BYTES as usize + 1],
         )
         .unwrap();
-        let error = check_confined_pair(&directory, "scene.nscn", authored, baked).unwrap_err();
-        assert!(
-            error.to_string().contains("exceeds the 1048576-byte limit"),
-            "{error}"
-        );
+        for result in [
+            check_confined_pair(&directory, "scene.nscn", authored, baked),
+            check_pair(
+                &root.path().join("scene.nscn"),
+                &root.path().join("scene.nscn.meta"),
+                authored,
+                baked,
+            ),
+        ] {
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("exceeds the 1048576-byte limit"),
+                "{error}"
+            );
+        }
     }
 
     #[cfg(unix)]

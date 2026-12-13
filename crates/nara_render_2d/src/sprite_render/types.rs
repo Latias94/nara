@@ -336,7 +336,7 @@ impl SpriteInstance {
 pub enum NormalMapState {
     Absent,
     Pending,
-    Ready(PreparedImageSnapshot),
+    Ready(PreparedImageResource),
 }
 
 #[derive(Debug, Clone, PartialEq)]

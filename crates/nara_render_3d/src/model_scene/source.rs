@@ -1,4 +1,7 @@
-use nara_asset::{Asset, AssetProductRef, AssetServer, Handle, load_asset_product_sync};
+use nara_asset::{
+    Asset, AssetLoadError, AssetProductRef, AssetResolver, AssetSlot, Handle,
+    load_asset_product_sync,
+};
 use nara_ecs::{
     Component, Entity, EntityWorldMut, World,
     bevy_ecs::query::{Or, With},
@@ -7,7 +10,7 @@ use nara_scene::components::ModelScene3dSource;
 
 use super::{
     Attempt, ModelScene3d, ModelSceneError, ModelSceneFailure, ModelSceneOverrides,
-    assets::{LoadMode, mount_generation, request_product},
+    assets::{LoadMode, mount_generation},
 };
 
 #[derive(Component)]
@@ -171,7 +174,9 @@ fn load_product<T: Asset>(
     mode: LoadMode,
 ) -> Result<Handle<T>, ModelSceneError> {
     let handle = match mode {
-        LoadMode::Deferred => request_product(world, reference, AssetServer::load_product)?,
+        LoadMode::Deferred => AssetResolver::request(world, &AssetSlot::Product(reference))
+            .map_err(AssetLoadError::from)?
+            .ok_or(AssetLoadError::MissingPlugin)?,
         LoadMode::Immediate => load_asset_product_sync(world, reference)?,
     };
     Ok(handle)

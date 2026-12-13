@@ -3,7 +3,7 @@ use std::ops::Range;
 use crate::shader::builtin::{DECALS, DECALS_MSAA};
 use bytemuck::{Pod, Zeroable};
 use nara_asset::{
-    Assets,
+    AssetResolver,
     image::{ImageAsset, ImageContentHash, SamplerDescriptor},
 };
 use nara_core::{BoundingSphere, Mat3, Mat4};
@@ -59,7 +59,6 @@ impl DecalScene {
         if self.frusta.is_empty() {
             return;
         }
-        let images = world.get_resource::<Assets<ImageAsset>>();
         for (entity, decal, transform, visibility) in self.query.iter(world) {
             if !visibility.get() {
                 continue;
@@ -74,10 +73,10 @@ impl DecalScene {
                     .iter()
                     .any(|(layers, frustum)| projector.in_view(*layers, frustum))
             {
-                projector.image = images
-                    .zip(world.get::<DecalMaterial3d>(entity))
-                    .and_then(|(images, material)| images.get(material.texture?))
-                    .cloned();
+                let slot = world
+                    .get::<DecalMaterial3d>(entity)
+                    .and_then(|material| material.texture.as_ref());
+                projector.image = AssetResolver::resolve(world, slot).value.cloned();
                 self.items.push(projector);
             }
         }

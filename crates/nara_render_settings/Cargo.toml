@@ -15,4 +15,7 @@ serde = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [features]
-serde = ["dep:serde", "nara_core/serde"]
+serde = ["dep:serde", "nara_asset/serde", "nara_core/serde"]
+
+[dev-dependencies]
+serde_json.workspace = true

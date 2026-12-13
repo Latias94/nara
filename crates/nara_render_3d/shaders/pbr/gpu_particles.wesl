@@ -37,7 +37,7 @@ struct Particle {
 
 struct Indirect {
     vertex_count: u32,
-    instance_count: atomic<u32>,
+    instance_count: u32,
     first_vertex: u32,
     first_instance: u32,
     frame: u32,
@@ -63,8 +63,8 @@ fn cs_begin() {
     let initialized = args.vertex_count == 6u;
     args.run = u32(!initialized || args.frame != p.counts.w);
     if args.run == 0u { return; }
-    // On first initialization consume total accumulated emissions (preserving pre-render bursts).
-    args.spawn_count = min(select(p.counts.y, p.counts.y - args.emitted, initialized), p.counts.x);
+    // New streams start at zero. Resized pools inherit the last submitted emission count.
+    args.spawn_count = min(p.counts.y - args.emitted, p.counts.x);
     if !initialized {
         args.sim_dt = clamp(p.time_wind.x, 0.0, 0.25);
     } else {
@@ -79,7 +79,6 @@ fn cs_begin() {
     args.frame = p.counts.w;
     args.emitted = p.counts.y;
     args.vertex_count = 6u;
-    atomicStore(&args.instance_count, 0u);
 }
 
 var<workgroup> scan: array<u32, 64>;
@@ -97,7 +96,11 @@ fn cs_rank_dead(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocat
         let particle = particles[id.x];
         dead = u32(particle.offset_age.w + args.sim_dt >= particle.velocity_life.w);
     }
-    scan[lane] = dead;
+    rank_slot(id.x, lane, group.x, dead);
+}
+
+fn rank_slot(slot: u32, lane: u32, group: u32, counted: u32) {
+    scan[lane] = counted;
     for (var stride = 1u; stride < 64u; stride <<= 1u) {
         workgroupBarrier();
         var add = 0u;
@@ -105,13 +108,17 @@ fn cs_rank_dead(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocat
         workgroupBarrier();
         scan[lane] += add;
     }
-    if id.x < p.counts.x { ranks[id.x] = scan[lane] - dead; }
-    if lane == 63u { ranks[p.counts.x + group.x] = scan[lane]; }
+    if slot < p.counts.x { ranks[slot] = scan[lane] - counted; }
+    if lane == 63u { ranks[p.counts.x + group] = scan[lane]; }
 }
 
 @compute @workgroup_size(1)
 fn cs_prefix_dead() {
     if args.run == 0u || args.spawn_count == 0u { return; }
+    _ = prefix_groups();
+}
+
+fn prefix_groups() -> u32 {
     var offset = 0u;
     for (var group = 0u; group < p.control.z; group += 1u) {
         let index = p.counts.x + group;
@@ -119,6 +126,7 @@ fn cs_prefix_dead() {
         ranks[index] = offset;
         offset += count;
     }
+    return offset;
 }
 
 fn random(seed: ptr<function, u32>) -> f32 {
@@ -253,8 +261,33 @@ fn cs_simulate(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) 
         particle.offset_age = vec4f(particle.offset_age.xyz, age);
     }
     particles[id.x] = particle;
-    let slot = atomicAdd(&args.instance_count, 1u);
-    alive[slot] = id.x;
+}
+
+fn is_alive(slot: u32) -> bool {
+    return particles[slot].velocity_life.w > 0.0;
+}
+
+// Compact in slot order so overlapping transparent particles blend consistently.
+@compute @workgroup_size(64)
+fn cs_rank_alive(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocation_index) lane: u32,
+                 @builtin(workgroup_id) group: vec3u) {
+    var live = 0u;
+    if id.x < p.counts.x && is_alive(id.x) {
+        live = 1u;
+    }
+    rank_slot(id.x, lane, group.x, live);
+}
+
+@compute @workgroup_size(1)
+fn cs_prefix_alive() {
+    if args.run == 0u { return; }
+    args.instance_count = prefix_groups();
+}
+
+@compute @workgroup_size(64)
+fn cs_scatter_alive(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) group: vec3u) {
+    if args.run == 0u || id.x >= p.counts.x || !is_alive(id.x) { return; }
+    alive[ranks[id.x] + ranks[p.counts.x + group.x]] = id.x;
 }
 
 struct Vertex {

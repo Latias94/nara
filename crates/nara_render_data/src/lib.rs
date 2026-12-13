@@ -48,12 +48,16 @@ pub use audio_occlusion3d::AudioOcclusionProbe3d;
 pub use auto_exposure3d::AutoExposure3d;
 pub use camera_blend::CameraBlendState;
 pub use canvas_group_2d::{CanvasBlendMode2d, CanvasGroup2d, ClipMask2d};
-pub use gpu_particle_playback::{GpuParticlePlayback, GpuParticlePlaybackMode};
+pub use gpu_particle_playback::{
+    GpuParticleDimension, GpuParticlePlayback, GpuParticlePlaybackMode,
+};
 pub use gpu_particles2d::{
     GpuParticleEmitter2d, GpuParticleSpawnShape2d, MAX_GPU_PARTICLES_PER_EMITTER_2D,
 };
 pub use gpu_particles3d::{GpuParticleEmitter3d, GpuParticleSpawnShape3d, VfxBlendMode};
-pub use heightfield_sources::{FoliageField3dSource, Terrain3dSource, TerrainLayer3d};
+pub use heightfield_sources::{
+    FoliageField3dSource, FoliageSettings3d, Terrain3dSource, TerrainLayer3d, TerrainSettings3d,
+};
 pub use lightmap3d::{
     IrradianceProbe3d, IrradianceSh3d, Lightmap3d, Lightmap3dSource, LightmapAtlas3d,
     LightmapAtlasError, LightmapUvRect, LightmapUvSet,

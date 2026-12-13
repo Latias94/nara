@@ -1169,7 +1169,7 @@ fn presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks() {
             runtime_integration::{WorldPointerHits3d, publish_presented_world_frame},
         },
         render_wgpu::{RenderTargetView, WgpuImageOutput, wgpu},
-        render3d::{LodGroup3dHandles, LodLevel3dHandles, geometry::cuboid},
+        render3d::{LodGroup3d, LodLevel3d, geometry::cuboid},
         ui::{UiActionEvent, UiDocument, parse_blueprint},
     };
 
@@ -1234,11 +1234,14 @@ template Panel {
             Mesh3d::from_mesh(Arc::clone(&cube)),
             Pickable3d::Triangles,
             Transform3d::IDENTITY,
-            LodGroup3dHandles(vec![LodLevel3dHandles {
-                max_distance: 5.0,
-                mesh: mesh.into(),
-                material: Some(material.into()),
-            }]),
+            LodGroup3d {
+                levels: vec![LodLevel3d {
+                    max_distance: Some(5.0),
+                    mesh: mesh.into(),
+                    material: Some(material.into()),
+                }],
+                ..Default::default()
+            },
         ))
         .id();
     let mut views = ExtractedViews::default();

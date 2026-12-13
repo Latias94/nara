@@ -7,13 +7,12 @@ use nara_asset::{
 };
 use nara_ecs::Schedule;
 use nara_ecs::bevy_ecs::change_detection::{DetectChangesMut, MAX_CHANGE_AGE};
+use nara_pbr_shader::PsoAlphaMode;
 use nara_render_core::RenderImage2d;
 use nara_render_data::{MultiMesh3d, MultiMesh3dInstances};
 use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
 
-use crate::{
-    StandardMaterial, gpu::material::Alpha, material::MaterialParameters, model_scene::share,
-};
+use crate::{StandardMaterial, material::MaterialParameters, model_scene::share};
 
 use super::*;
 
@@ -219,10 +218,10 @@ fn material_residency_tracks_asset_revisions_uniforms_and_image_overrides() {
     let standard = StandardMaterial::from_asset(share(&mut world, material).unwrap());
     world.entity_mut(second).insert(standard);
     assert_eq!(refresh(&mut table, &world), [1]);
-    assert!(table.materials.get(table.draws[0].material).alpha == Alpha::Opaque);
+    assert!(table.materials.get(table.draws[0].material).alpha == PsoAlphaMode::Opaque);
     assert!(
         table.materials.get(table.draws[1].material).alpha
-            == Alpha::Blend(nara_asset::BlendMode::Premultiplied)
+            == PsoAlphaMode::Blend(nara_asset::BlendMode::Premultiplied)
     );
 
     let image = RenderImage2d::allocate_handle().unwrap();

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nara_asset::{
     AssetProductRef,
-    model::{AlphaMode, Material3dDescriptor, MeshTopology, ShadingModel3d},
+    model::{Material3dDescriptor, MeshTopology, ShadingModel3d},
 };
 use nara_pbr_shader::{
     CompiledMaterial3d, MAX_PSO_MANIFEST_BYTES, MaterialLayoutTier, PsoAlphaMode, PsoManifest,
@@ -42,11 +42,7 @@ impl Default for Surface {
 impl From<&Material3dDescriptor> for Surface {
     fn from(material: &Material3dDescriptor) -> Self {
         Self {
-            alpha: match material.alpha_mode {
-                AlphaMode::Opaque => PsoAlphaMode::Opaque,
-                AlphaMode::Mask { .. } => PsoAlphaMode::Mask,
-                AlphaMode::Blend(mode) => PsoAlphaMode::Blend(mode),
-            },
+            alpha: material.alpha_mode.into(),
             double_sided: material.double_sided,
             transmission: material.shading_model == ShadingModel3d::Pbr
                 && material.transmission_factor > 0.0,

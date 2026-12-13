@@ -47,7 +47,6 @@ use crate::{picking::PointerPickEvent2d, trail::record_trails};
 /// Read-only packet and geometry integration used by the first-party backend and Editor.
 #[doc(hidden)]
 pub mod batching {
-    pub use crate::sprite::SpriteMaterial as ExtractedSpriteMaterial;
     pub use crate::sprite_render::types::{
         ExtractedSprite, ExtractedSpriteKind, ExtractedSprites, NormalMapState, PreparedMaterial2d,
         PreparedTexture2d, QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind,

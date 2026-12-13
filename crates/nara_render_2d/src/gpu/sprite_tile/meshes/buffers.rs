@@ -174,7 +174,8 @@ impl NativeScene {
             mesh.instance.alpha_mode,
             projection,
             mesh.unlit || normal_mapped,
-        );
+        )
+        .with_texture(mesh.image.as_ref());
         key.normal_mapped = normal_mapped;
         key.flat_lit = lighting.forward() && !mesh.unlit && !key.normal_mapped;
         key.stencil = lighting.stencil;

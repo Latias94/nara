@@ -171,8 +171,8 @@ pub fn spawn_lod_beacons(
     ]
     .into_iter()
     .map(|(max_distance, mesh, color, emissive)| {
-        Ok::<_, Box<dyn Error>>(LodLevel3dHandles {
-            max_distance,
+        Ok::<_, Box<dyn Error>>(LodLevel3d {
+            max_distance: max_distance.is_finite().then_some(max_distance),
             mesh: add_asset(world, (*mesh).clone())?.into(),
             material: Some(
                 StandardMaterial::from_color(color)
@@ -197,9 +197,8 @@ pub fn spawn_lod_beacons(
             chassis.clone(),
             LodGroup3d {
                 hysteresis: 0.15,
-                ..Default::default()
+                levels: levels.clone(),
             },
-            LodGroup3dHandles(levels.clone()),
             LodSettings3d {
                 transition_width: 0.85,
                 shadow_lod: ShadowLodPolicy::HighestDetail,
