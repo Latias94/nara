@@ -75,12 +75,19 @@ pub mod prelude {
     pub use crate::{
         App, AppExit, AppExitRequests, CoreStage,
         CoreStage::{First, FixedUpdate, Last, PostUpdate, PreUpdate, Update},
-        FixedPreStep, FixedSimSet, FixedTime, FixedUpdateSet, NextState, OnEnter, OnExit, Plugin,
-        RealTime, SimClock, StartupStage,
+        FixedMessage, FixedPreStep, FixedSimSet, FixedTime, FixedUpdateSet, NextState, OnEnter,
+        OnExit, Plugin, RealTime, SimClock, StartupStage,
         StartupStage::Scene as Startup,
         State, StateTransition, States, VirtualTime, in_state,
     };
 }
+
+/// A fixed-tick copy of a message that is also published to a display-frame stream.
+/// Register this type with [`App::add_fixed_message`] and read it from fixed systems.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixedMessage<M: Message>(pub M);
+
+impl<M: Message> Message for FixedMessage<M> {}
 
 /// Monotonic per-entity generation for an accepted spatial discontinuity.
 ///

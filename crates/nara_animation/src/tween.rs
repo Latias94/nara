@@ -26,7 +26,8 @@ mod lifecycle;
 mod systems;
 
 use lifecycle::{
-    Cancellation, SingleTween, TweenLife, discard_concurrent, discard_sequence, discard_single,
+    Cancellation, DiscardedTweens, SingleTween, TweenLife, discard_concurrent, discard_sequence,
+    discard_single,
 };
 pub use lifecycle::{TweenEvent, TweenId};
 use systems::{
@@ -153,6 +154,7 @@ impl TweenTracks {
         world: &mut World,
         entity: Entity,
         progress: f32,
+        is_current: impl Fn(&mut World) -> bool,
     ) -> Result<bool, PropertyAnimationError> {
         let samples = self
             .fields
@@ -165,7 +167,7 @@ impl TweenTracks {
                 path: &track.path,
                 value: track.sample(progress, self.translation_offset),
             });
-        apply_sample(world, entity, samples)
+        apply_sample(world, entity, samples, is_current)
     }
 }
 
@@ -421,8 +423,10 @@ impl Plugin for TweenPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        crate::events::register::<TweenEvent>(app)?;
         app.init_resource::<PropertyAppliers>()?
-            .add_message::<TweenEvent>()?
+            .init_resource::<crate::AnimationIds>()?
+            .init_resource::<DiscardedTweens>()?
             .add_systems(
                 WorldOriginRebase,
                 rebase_tweens.in_set(WorldOriginRebaseSet),
@@ -438,6 +442,7 @@ impl Plugin for TweenPlugin {
                     fixed_single::<Tween3d>,
                     fixed_concurrent_tweens,
                     fixed_tween_sequences,
+                    fixed_discarded_tweens,
                 )
                     .chain()
                     .in_set(AnimationSet::Fixed)
@@ -450,6 +455,7 @@ impl Plugin for TweenPlugin {
                     frame_single::<Tween3d>,
                     frame_concurrent_tweens,
                     frame_tween_sequences,
+                    frame_discarded_tweens,
                 )
                     .chain()
                     .in_set(AnimationSet::Frame)
@@ -457,6 +463,16 @@ impl Plugin for TweenPlugin {
             )?;
         Ok(())
     }
+}
+
+fn fixed_discarded_tweens(world: &mut World) {
+    let deltas = ClockDeltas::fixed(world);
+    lifecycle::publish_discarded(world, deltas);
+}
+
+fn frame_discarded_tweens(world: &mut World) {
+    let deltas = ClockDeltas::frame(world);
+    lifecycle::publish_discarded(world, deltas);
 }
 
 type OriginTweens<'w, 's> = Query<

@@ -253,9 +253,8 @@ mod tests {
     use nara::{
         app::{RuntimeControl, RuntimeControlRequestResult},
         asset::AssetStates,
-        render2d::{
-            camera::CameraTarget2d, material::SamplerDescriptor, sprite::SpriteSourceHydrationSet,
-        },
+        camera_rig::CameraTarget2d,
+        render2d::{material::SamplerDescriptor, sprite::SpriteSourceHydrationSet},
         scene::TilemapAsset,
     };
 
@@ -652,7 +651,7 @@ mod tests {
             .get::<Sprite>(pilot)
             .ok_or("missing hydrated courier sprite")?;
         assert_eq!(sprite.size, Vec2::splat(34.0));
-        assert!(sprite.material.image.is_some());
+        assert!(sprite.material.texture.is_some());
         assert_eq!(sprite.material.sampler, SamplerDescriptor::NEAREST_CLAMP);
         assert_eq!(
             sprite.texture_region,

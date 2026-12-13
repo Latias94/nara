@@ -220,6 +220,15 @@ impl DebugDraw2d {
         }
     }
 
+    /// Appends the outline of a world-space circle.
+    pub fn circle(&mut self, center: Vec2, radius: f32, color: Color) {
+        if radius.is_finite() && radius > 0.0 {
+            circle_segments(|from, to| {
+                self.line(center + from * radius, center + to * radius, color)
+            });
+        }
+    }
+
     /// Connects four world-space perimeter corners in order and closes the loop.
     pub fn box_outline(&mut self, corners: [Vec2; 4], color: Color) {
         if corners.into_iter().all(Vec2::is_finite) {
@@ -303,6 +312,16 @@ impl DebugDraw3d {
     }
 
     pub fn aabb(&mut self, bounds: Aabb3d, color: Color) {
+        self.transformed_aabb(bounds, |point| point, color);
+    }
+
+    /// Outlines a local AABB after mapping its eight corners to world space.
+    pub fn transformed_aabb(
+        &mut self,
+        bounds: Aabb3d,
+        map: impl FnMut(Vec3) -> Vec3,
+        color: Color,
+    ) {
         let min = bounds.min();
         let max = bounds.max();
         self.box_outline(
@@ -315,9 +334,23 @@ impl DebugDraw3d {
                 Vec3::new(max.x, min.y, max.z),
                 max,
                 Vec3::new(min.x, max.y, max.z),
-            ],
+            ]
+            .map(map),
             color,
         );
+    }
+
+    /// Outlines an ellipse using two world-space radius vectors.
+    pub fn ellipse(&mut self, center: Vec3, x: Vec3, y: Vec3, color: Color) {
+        let point = |p: Vec2| center + p.x * x + p.y * y;
+        circle_segments(|from, to| self.line(point(from), point(to), color));
+    }
+
+    /// Appends three orthogonal outlines of an ellipsoid using its world-space axes.
+    pub fn ellipsoid(&mut self, center: Vec3, [x, y, z]: [Vec3; 3], color: Color) {
+        self.ellipse(center, x, y, color);
+        self.ellipse(center, x, z, color);
+        self.ellipse(center, y, z, color);
     }
 
     /// Connects two loops of four perimeter corners and joins corresponding corners.
@@ -369,6 +402,17 @@ impl DebugDraw3d {
         }
         self.box_outline(corners, color);
     }
+}
+
+fn circle_segments(mut line: impl FnMut(Vec2, Vec2)) {
+    const SEGMENTS: usize = 24;
+    let mut previous = Vec2::X;
+    for i in 1..SEGMENTS {
+        let next = Vec2::from_angle(i as f32 * (std::f32::consts::TAU / SEGMENTS as f32));
+        line(previous, next);
+        previous = next;
+    }
+    line(previous, Vec2::X);
 }
 
 fn append_lines<Point: Copy + PartialEq>(

@@ -11,7 +11,7 @@ use nara_asset::{
 use nara_core::{AssetId, EntityUuid};
 use nara_ecs::{
     Commands, Component, DetectChangesMut, Entity, EntityWorldMut, IntoScheduleConfigs, Local,
-    Message, Messages, Or, Query, QueryState, Res, ResMut, SystemSet, With, Without, World,
+    Message, Or, Query, QueryState, Res, ResMut, SystemSet, With, Without, World,
     bevy_ecs::error::warn, error::BevyError,
 };
 use nara_reflect::{ComponentCodecError, ComponentFieldPath, ComponentTypeId, SchemaPropertyError};
@@ -43,9 +43,7 @@ mod tests;
 
 pub(super) use crate::clip::sample_time;
 pub(super) use blend::BlendValue;
-#[cfg(test)]
 use markers::visit_markers;
-use markers::write_markers;
 pub(super) use markers::{MarkerBudget, MarkerTracks, scan_markers};
 use playback::Playback;
 use properties::{PrepareProperty, PropertyApplier};
@@ -84,11 +82,13 @@ pub enum PropertyAnimationEvent {
     Marker {
         entity: Entity,
         clip: Handle<PropertyAnimationClip>,
+        clock: SimClock,
         name: String,
     },
     Completed {
         entity: Entity,
         clip: Handle<PropertyAnimationClip>,
+        clock: SimClock,
     },
 }
 
@@ -198,6 +198,7 @@ impl AnimationPlayer {
 
     pub fn pause(&mut self) {
         self.playing = false;
+        self.sampling = false;
     }
 
     pub fn resume(&mut self) {
@@ -212,6 +213,7 @@ impl AnimationPlayer {
             return Err(PropertyAnimationError::InvalidSpeed);
         }
         self.speed = speed;
+        self.sampling = false;
         Ok(())
     }
 
@@ -275,6 +277,11 @@ pub enum PropertyAnimationError {
     MissingComponent(&'static str),
     #[error("no property applier is registered for '{0}'")]
     MissingApplier(ComponentTypeId),
+    #[error("animation cannot restore field '{path}' of '{component}' after an interrupted write")]
+    UnrestorableProperty {
+        component: ComponentTypeId,
+        path: ComponentFieldPath,
+    },
     #[error("the animation value is incompatible with field '{0}'")]
     WrongValue(ComponentFieldPath),
     #[error("tween endpoints must be finite")]
@@ -305,11 +312,12 @@ impl Plugin for AnimationPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         PropertyAnimationLoader::register(app)?;
         register_scene_dependency_kinds(app, AnimationSource::visit_asset_links)?;
+        crate::events::register::<PropertyAnimationEvent>(app)?;
+        crate::events::register::<AnimationEvent>(app)?;
+        crate::events::register::<AnimationStateEvent>(app)?;
         AnimationGraphAssetLoader::register(app)?
             .init_resource::<PropertyAppliers>()?
-            .add_message::<PropertyAnimationEvent>()?
-            .add_message::<AnimationEvent>()?
-            .add_message::<AnimationStateEvent>()?
+            .init_resource::<crate::AnimationIds>()?
             .add_systems(
                 CoreStage::TaskUpdate,
                 hydrate_players
@@ -521,6 +529,7 @@ fn advance_players(
 ) {
     scratch.clear();
     scratch.extend(query.iter(world));
+    scratch.sort_unstable();
     for &entity in scratch.iter() {
         let Some(player) = world.get::<AnimationPlayer>(entity) else {
             continue;
@@ -528,6 +537,7 @@ fn advance_players(
         let Some(delta) = deltas.get(player.clock).filter(|_| player.playing) else {
             continue;
         };
+        let clock = player.clock;
         let scaled_delta =
             Duration::try_from_secs_f64(delta.as_secs_f64() * f64::from(player.speed))
                 .unwrap_or(Duration::MAX);
@@ -539,7 +549,12 @@ fn advance_players(
             continue;
         };
         player.bypass_change_detection().sampling = true;
-        let applied = step.apply(world, entity);
+        let applied = step.apply(world, entity, |world| {
+            world.get::<AnimationGraphPlayer>(entity).is_none()
+                && world
+                    .get::<AnimationPlayer>(entity)
+                    .is_some_and(|player| player.sampling && player.clock == clock)
+        });
         let Some(mut player) = world.get_mut::<AnimationPlayer>(entity) else {
             continue;
         };
@@ -560,10 +575,7 @@ fn advance_players(
         if player.playback.completed() {
             player.playing = false;
         }
-        step.write_events(
-            &mut world.resource_mut::<Messages<PropertyAnimationEvent>>(),
-            entity,
-        );
+        step.write_events(world, entity, clock);
     }
 }
 

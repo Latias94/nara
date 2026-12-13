@@ -1143,6 +1143,56 @@ fn retirement_hooks_cannot_parent_instances_to_another_retiring_root() {
     );
 }
 
+#[test]
+fn unload_waits_for_follow_on_members_beyond_one_cleanup_budget() {
+    #[derive(Component, Clone, Copy)]
+    struct FollowOn(SceneInstanceId, u8);
+
+    let mut app = app(nested_source(cook_nested(&nested_prefabs())));
+    let world = app.world_mut().unwrap();
+    world
+        .register_component_hooks::<FollowOn>()
+        .on_remove(|mut world, context| {
+            let FollowOn(instance, remaining) = *world.get::<FollowOn>(context.entity).unwrap();
+            if remaining > 0 {
+                world
+                    .commands()
+                    .spawn((SceneMember(instance), FollowOn(instance, remaining - 1)));
+            }
+        });
+    let (_, instance, _) = two_root_scene(world);
+    world.spawn((SceneMember(instance), FollowOn(instance, 12)));
+    let mut events = world
+        .resource::<Messages<SceneEvent>>()
+        .get_cursor_current();
+    world.resource_mut::<SceneManager>().despawn_scene(instance);
+
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    assert_eq!(events.read(world.resource()).count(), 0);
+    assert!(
+        world
+            .iter_entities()
+            .any(|entity| entity.get::<SceneMember>() == Some(&SceneMember(instance)))
+    );
+    assert!(world.resource::<SceneManager>().state(instance).is_none());
+
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    assert!(
+        !world
+            .iter_entities()
+            .any(|entity| entity.get::<SceneMember>() == Some(&SceneMember(instance)))
+    );
+    assert_eq!(
+        events.read(world.resource()).cloned().collect::<Vec<_>>(),
+        [SceneEvent::Unloaded {
+            instance,
+            scene_id: asset(700),
+        }]
+    );
+}
+
 fn two_root_scene(world: &mut World) -> (SceneAsset, SceneInstanceId, [Entity; 2]) {
     let source = document(700, vec![row(701, "First", None), row(702, "Second", None)]);
     let scene =

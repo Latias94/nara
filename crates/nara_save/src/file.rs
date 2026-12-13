@@ -18,7 +18,7 @@ use nara_core::vfs::write_atomic;
 use super::{
     LoadedSaveSlot, PreparedSaveCommit, SaveBackend, SaveCapabilities, SaveCommitReceipt,
     SaveCommitRequest, SaveDurability, SaveError, SaveFuture, SaveLocation, SaveOperationId,
-    SavePersistence, SaveSlotKey, SaveSlotRecord, SaveStore, is_portable_id,
+    SavePersistence, SaveSlotKey, SaveSlotRecord, SaveStore, normalize_app_id,
 };
 
 const SLOT_SUFFIX: &str = ".slot.nsav";
@@ -118,13 +118,12 @@ impl FilePause {
 impl SaveStore<FileSaveBackend> {
     /// Uses the desktop platform's per-user data directory for the given application ID.
     ///
-    /// IDs may contain ASCII letters, digits, underscores, hyphens, and interior dots.
+    /// IDs are case-insensitive and may contain ASCII letters, digits, underscores, hyphens,
+    /// and interior dots.
     /// Windows device names are rejected on every platform. On iOS and Android, supply an
     /// app-container path with [`Self::in_dir`].
     pub fn for_app(app_id: &str) -> Result<Self, SaveError> {
-        if !is_portable_id(app_id, b"_-.") {
-            return Err(SaveError::InvalidAppId(app_id.to_owned()));
-        }
+        let app_id = normalize_app_id(app_id)?;
         let app_directory = user_data_directory()
             .ok_or(SaveError::UserDataDirectoryUnavailable)?
             .join(app_id);

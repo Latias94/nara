@@ -1,11 +1,12 @@
 use std::{collections::HashSet, time::Duration};
 
+use nara_app::SimClock;
 use nara_asset::{Assets, Handle};
-use nara_ecs::{Entity, Messages, World};
+use nara_ecs::{Entity, World};
 
 use super::{
     PropertyAnimationClip, PropertyAnimationError, PropertyAnimationEvent, PropertyPlaybackMode,
-    PropertySample, apply_sample, blend::apply_blend, sample_time, write_markers,
+    PropertySample, apply_sample, blend::apply_blend, sample_time, visit_markers,
 };
 
 pub(super) enum Playback {
@@ -276,13 +277,15 @@ impl PlaybackStep {
         &self,
         world: &mut World,
         entity: Entity,
+        is_current: impl Fn(&mut World) -> bool,
     ) -> Result<bool, PropertyAnimationError> {
         match self {
-            Self::Single(step) => apply_sample(world, entity, step.samples()),
+            Self::Single(step) => apply_sample(world, entity, step.samples(), is_current),
             Self::Blended(step) => apply_blend(
                 world,
                 entity,
                 step.clips.iter().map(|clip| (clip.weight, &clip.step)),
+                is_current,
             ),
         }
     }
@@ -305,16 +308,12 @@ impl PlaybackStep {
         }
     }
 
-    pub(super) fn write_events(
-        &self,
-        events: &mut Messages<PropertyAnimationEvent>,
-        entity: Entity,
-    ) {
+    pub(super) fn write_events(&self, world: &mut World, entity: Entity, clock: SimClock) {
         match self {
-            Self::Single(step) => step.write_events(events, entity),
+            Self::Single(step) => step.write_events(world, entity, clock),
             Self::Blended(step) => {
                 for clip in &step.clips {
-                    clip.step.write_events(events, entity);
+                    clip.step.write_events(world, entity, clock);
                 }
             }
         }
@@ -368,23 +367,31 @@ impl ClipStep {
         })
     }
 
-    fn write_events(&self, events: &mut Messages<PropertyAnimationEvent>, entity: Entity) {
+    fn write_events(&self, world: &mut World, entity: Entity, clock: SimClock) {
         if !self.changed() {
             return;
         }
-        write_markers(
-            events,
-            entity,
-            self.before.clip,
+        let mut emit = |event| crate::events::emit(world, clock, event);
+        visit_markers(
             &self.clip,
+            self.clip.mode(),
             !self.before.sampled,
             self.before.elapsed,
             self.after.elapsed,
+            |_, marker| {
+                emit(PropertyAnimationEvent::Marker {
+                    entity,
+                    clip: self.before.clip,
+                    clock,
+                    name: marker.name.clone(),
+                })
+            },
         );
         if self.after.completed && !self.before.completed {
-            events.write(PropertyAnimationEvent::Completed {
+            emit(PropertyAnimationEvent::Completed {
                 entity,
                 clip: self.before.clip,
+                clock,
             });
         }
     }

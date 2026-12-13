@@ -11,7 +11,7 @@ use nara_asset::{
     model::{MeshAsset, MeshTopology},
 };
 use nara_core::{Affine3A, EntityUuid, UVec3, Vec3};
-use nara_physics3d::{Collider3d, PhysicsPose3d, PhysicsWorld3d, RigidBody3d};
+use nara_physics3d::{Collider3d, PhysicsPose3d, PhysicsWorld3d};
 use nara_scene::{
     authoring::{SceneComponentError, SceneDocumentError},
     spatial::Transform3d,
@@ -226,18 +226,12 @@ impl NavBake3dGeometry {
         self.append(mesh.positions(), triangles, transform)
     }
 
-    /// Appends the solid static colliders of the last physics step in entity order.
+    /// Appends the solid static geometry of the last physics step in entity and part order.
     /// On failure the geometry retains its previous contents.
     pub fn extend_static_physics(&mut self, physics: &PhysicsWorld3d) -> Result<(), NavBakeError> {
-        let mut colliders: Vec<_> = physics
-            .colliders()
-            .filter(|collider| !collider.sensor && collider.body == RigidBody3d::Static)
-            .collect();
-        colliders.sort_unstable_by_key(|collider| collider.entity);
-
         let vertex_count = self.vertices.len();
         let triangle_count = self.indices.len();
-        for collider in colliders {
+        for collider in physics.static_geometry() {
             if let Err(error) = self.extend_collider(collider.shape, collider.pose) {
                 self.vertices.truncate(vertex_count);
                 self.indices.truncate(triangle_count);

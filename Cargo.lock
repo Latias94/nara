@@ -2990,6 +2990,7 @@ dependencies = [
  "nara_ecs",
  "nara_physics3d",
  "nara_reflect",
+ "nara_render_core",
  "nara_scene",
  "rerecast",
  "ron",
@@ -3101,7 +3102,6 @@ name = "nara_project"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "ctrlc",
  "libc",
  "nara_app",
  "nara_asset",

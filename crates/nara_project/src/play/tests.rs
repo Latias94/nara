@@ -182,7 +182,7 @@ fn timed_capture_reaps_the_leader_and_its_descendant() {
         &env::current_exe().unwrap(),
         &helper_arguments("tree_helper"),
         4096,
-        Duration::from_secs(2),
+        TEST_TIMEOUT,
         || false,
         |_| {
             if processes.is_none()

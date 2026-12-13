@@ -24,7 +24,7 @@ nara_input = { workspace = true, optional = true }
 nara_render_core = { workspace = true, optional = true }
 nara_render_data = { workspace = true, optional = true }
 nara_scene = { workspace = true, optional = true }
-nara_ui_derive = { path = "../nara_ui_derive", optional = true }
+nara_ui_derive = { workspace = true, optional = true }
 nara_window = { workspace = true, optional = true, features = ["runtime"] }
 serde = { workspace = true, optional = true }
 swash = { workspace = true, optional = true }

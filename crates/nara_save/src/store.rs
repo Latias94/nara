@@ -250,10 +250,10 @@ pub struct SaveStore<B> {
 }
 
 #[cfg(any(unix, windows))]
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default)]
 struct BlockingBaseline {
     revision: Option<SaveRevision>,
-    unresolved: Option<SaveOperationId>,
+    unresolved: Option<SaveCommitRequest>,
 }
 
 #[cfg(any(unix, windows))]
@@ -407,6 +407,31 @@ impl<B: SaveBackend> SaveStore<B> {
         }
     }
 
+    pub(crate) async fn recover_request(
+        &self,
+        request: &SaveCommitRequest,
+    ) -> Result<SaveCommitReceipt, SaveError> {
+        let recover = || {
+            self.recover_commit_async(
+                &request.key,
+                request.expected_revision,
+                request.operation_id,
+            )
+        };
+        match recover().await {
+            Err(SaveError::Indeterminate { .. }) => {
+                // Publication can race this retry. The original ID and CAS protect both attempts.
+                match self.backend.commit(request.clone()).await {
+                    Err(SaveError::Conflict { .. } | SaveError::OperationAlreadyCommitted(_)) => {
+                        recover().await
+                    }
+                    result => result,
+                }
+            }
+            result => result,
+        }
+    }
+
     /// Exports a standalone NSAV v1 envelope, with no storage-specific metadata.
     pub async fn export_async(&self, key: &SaveSlotKey) -> Result<Option<Vec<u8>>, SaveError> {
         match self.backend.load_slot(key).await? {
@@ -470,7 +495,7 @@ impl<B: SaveBackend> SaveStore<B> {
 impl<B: SaveBackend> SaveStore<B> {
     /// The blocking convenience methods remember the baseline of their last successful load
     /// or commit on this store. Without a baseline, `save` can only create a new slot.
-    /// After an indeterminate write they look up its receipt before issuing another write.
+    /// After an indeterminate write they recover or retry the original request before a new write.
     pub fn save<T: Schema>(&self, slot: &str, value: &T) -> Result<SaveCommitReceipt, SaveError> {
         let key = SaveSlotKey::new(slot)?;
         self.save_key(key, value, false)
@@ -493,7 +518,7 @@ impl<B: SaveBackend> SaveStore<B> {
         observe_if_unknown: bool,
     ) -> Result<SaveCommitReceipt, SaveError> {
         self.blocking_write(key, observe_if_unknown, |key, revision| {
-            self.commit(key, revision, SaveOperationId::generate()?, value)
+            SaveCommitRequest::put(key, revision, SaveOperationId::generate()?, value)
         })
     }
 
@@ -522,10 +547,11 @@ impl<B: SaveBackend> SaveStore<B> {
     pub fn delete(&self, slot: &str) -> Result<SaveCommitReceipt, SaveError> {
         let key = SaveSlotKey::new(slot)?;
         self.blocking_write(key, false, |key, revision| {
-            nara_app::tasks::block_on(self.delete_async(
+            Ok(SaveCommitRequest::new(
                 key,
                 revision,
                 SaveOperationId::generate()?,
+                SaveMutation::Delete,
             ))
         })
     }
@@ -544,7 +570,12 @@ impl<B: SaveBackend> SaveStore<B> {
             Some(raw) => raw.decode_snapshot(recover)?,
             None => self.missing(),
         };
-        if let Some(revision) = loaded.revision {
+        if let Some(baseline) = baselines
+            .get_mut(&key)
+            .filter(|entry| entry.unresolved.is_some())
+        {
+            baseline.revision = loaded.revision;
+        } else if let Some(revision) = loaded.revision {
             baselines.insert(key.clone(), BlockingBaseline::confirmed(revision));
         } else {
             baselines.remove(&key);
@@ -556,41 +587,49 @@ impl<B: SaveBackend> SaveStore<B> {
         &self,
         key: SaveSlotKey,
         observe_if_unknown: bool,
-        write: impl FnOnce(&SaveSlotKey, Option<SaveRevision>) -> Result<SaveCommitReceipt, SaveError>,
+        request: impl FnOnce(SaveSlotKey, Option<SaveRevision>) -> Result<SaveCommitRequest, SaveError>,
     ) -> Result<SaveCommitReceipt, SaveError> {
         let mut baselines = self
             .blocking_baselines
             .lock()
             .map_err(|_| SaveError::Aborted)?;
         if observe_if_unknown
-            && !baselines.contains_key(&key)
+            && baselines
+                .get(&key)
+                .is_none_or(|entry| entry.revision.is_none() && entry.unresolved.is_none())
             && let Some(raw) = nara_app::tasks::block_on(self.backend.load_slot(&key))?
         {
             baselines.insert(key.clone(), BlockingBaseline::confirmed(raw.revision));
         }
-        let mut baseline = baselines.get(&key).copied().unwrap_or_default();
-        let recover = |revision, operation_id| {
-            nara_app::tasks::block_on(self.recover_commit_async(&key, revision, operation_id))
-        };
-        if let Some(operation_id) = baseline.unresolved {
-            baseline =
-                BlockingBaseline::confirmed(recover(baseline.revision, operation_id)?.revision);
-            baselines.insert(key.clone(), baseline);
+        let baseline = baselines.entry(key.clone()).or_default();
+        if baseline.unresolved.is_some() {
+            self.recover_blocking(baseline)?;
         }
-        let receipt = match write(&key, baseline.revision) {
-            Err(SaveError::Indeterminate { operation_id }) => {
-                baselines.insert(
-                    key.clone(),
-                    BlockingBaseline {
-                        revision: baseline.revision,
-                        unresolved: Some(operation_id),
-                    },
-                );
-                recover(baseline.revision, operation_id)?
+        let request = request(key, baseline.revision)?;
+        match nara_app::tasks::block_on(self.backend.commit(request.clone())) {
+            Err(SaveError::Indeterminate { .. } | SaveError::OperationAlreadyCommitted(_)) => {
+                baseline.unresolved = Some(request);
+                self.recover_blocking(baseline)
             }
-            result => result?,
-        };
-        baselines.insert(key, BlockingBaseline::confirmed(receipt.revision));
-        Ok(receipt)
+            result => {
+                let receipt = result?;
+                baseline.revision = Some(receipt.revision);
+                Ok(receipt)
+            }
+        }
+    }
+
+    fn recover_blocking(
+        &self,
+        baseline: &mut BlockingBaseline,
+    ) -> Result<SaveCommitReceipt, SaveError> {
+        let request = baseline.unresolved.as_ref().expect("pending save request");
+        let result = nara_app::tasks::block_on(self.recover_request(request));
+        match &result {
+            Ok(receipt) => *baseline = BlockingBaseline::confirmed(receipt.revision),
+            Err(SaveError::Conflict { .. }) => baseline.unresolved = None,
+            Err(_) => {}
+        }
+        result
     }
 }

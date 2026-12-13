@@ -15,7 +15,7 @@ nara_physics = { workspace = true, optional = true }
 nara_reflect = { workspace = true, optional = true }
 ron = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
-thiserror = { workspace = true, optional = true }
+thiserror.workspace = true
 uuid = { workspace = true, optional = true, features = ["v5"] }
 
 [dev-dependencies]
@@ -23,8 +23,8 @@ serde_json.workspace = true
 
 [features]
 schema = ["dep:nara_reflect", "dep:nara_physics", "nara_asset/reflect"]
-authoring = ["schema", "dep:nara_asset", "nara_reflect/serde", "dep:ron", "dep:serde", "dep:thiserror", "dep:uuid"]
-cooked = ["schema", "dep:nara_asset", "nara_reflect/postcard", "dep:thiserror", "dep:uuid"]
+authoring = ["schema", "dep:nara_asset", "nara_reflect/serde", "dep:ron", "dep:serde", "dep:uuid"]
+cooked = ["schema", "dep:nara_asset", "nara_reflect/postcard", "dep:uuid"]
 cook = ["authoring", "cooked"]
 runtime = ["cooked", "nara_app/diagnostics", "nara_asset/runtime"]
 serde = ["runtime", "dep:serde", "nara_core/serde", "nara_reflect/serde"]

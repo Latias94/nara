@@ -13,21 +13,21 @@ use nara_animation::{
     SPRITE_COMPONENT_ID, Tween2d, TweenEvent, TweenPlugin,
     graph::{
         AnimationEvent, AnimationGraph, AnimationGraphError, AnimationGraphPlayer, AnimationNode,
-        AnimationState, AnimationStateEvent, ClipNode, StateMachineNode,
+        AnimationPlayId, AnimationState, AnimationStateEvent, ClipNode, StateMachineNode,
     },
     validate_prepared_animation,
 };
-use nara_app::{App, SimClock};
+use nara_app::{App, CoreStage, FixedMessage, FixedTime, FixedUpdateSet, SimClock};
 use nara_asset::{
-    AssetAppExt, AssetError, AssetEvents, AssetLoadError, AssetPlugin, AssetStates, Assets,
+    AssetAppExt, AssetError, AssetEvents, AssetLoadError, AssetPlugin, AssetStates, Assets, Handle,
     NpakEntryKind, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetSource, add_asset,
     load_asset_sync,
     source::{MemoryAssetSource, asset_id_path},
 };
 use nara_core::{AssetId, Color, EntityUuid, Quat, Vec2, Vec3, Vec4};
 use nara_ecs::{
-    Component, Entity, Messages, Resource, bevy_ecs::lifecycle::HookContext,
-    bevy_ecs::world::DeferredWorld,
+    Component, Entity, IntoScheduleConfigs, MessageReader, Messages, Res, ResMut, Resource,
+    bevy_ecs::lifecycle::HookContext, bevy_ecs::world::DeferredWorld,
 };
 use nara_reflect::{
     ComponentCodecError, ComponentFieldPathError, ComponentFieldPathSegment,
@@ -223,6 +223,7 @@ fn waiting_typed_tracks_preserve_player_and_tween_samples_until_ready() {
         [PropertyAnimationEvent::Marker {
             entity: player,
             clip,
+            clock: SimClock::Fixed,
             name: "first".into()
         },]
     );
@@ -316,9 +317,14 @@ fn a_failing_schema_track_keeps_earlier_values_ticks_and_recoverable_markers() {
             PropertyAnimationEvent::Marker {
                 entity,
                 clip,
+                clock: SimClock::Fixed,
                 name: "finish".into()
             },
-            PropertyAnimationEvent::Completed { entity, clip },
+            PropertyAnimationEvent::Completed {
+                entity,
+                clip,
+                clock: SimClock::Fixed
+            },
         ]
     );
 }
@@ -705,6 +711,7 @@ fn waiting_discards_prepared_writes_and_retries_without_advancing() {
         [PropertyAnimationEvent::Marker {
             entity,
             clip,
+            clock: SimClock::Fixed,
             name: "first".into(),
         }]
     );
@@ -799,10 +806,14 @@ fn a_prepared_writer_replacing_a_tween_keeps_the_replacement_and_its_timing() {
     let entity = world
         .spawn((
             Transform2d::default(),
-            Tween2d::new(STEP, Easing::Linear).with_tint(Color::WHITE, Color::WHITE),
+            Tween2d::new(STEP, Easing::Linear)
+                .with_delay(STEP * 2)
+                .with_tint(Color::WHITE, Color::WHITE)
+                .with_translation(Vec2::ZERO, Vec2::splat(100.0)),
         ))
         .id();
-    let original = app.world().get::<Tween2d>(entity).unwrap().id();
+    app.step_fixed(STEP).unwrap();
+    let original = app.world().get::<Tween2d>(entity).unwrap().id().unwrap();
     let mut events = app
         .world()
         .resource::<Messages<TweenEvent>>()
@@ -821,9 +832,14 @@ fn a_prepared_writer_replacing_a_tween_keeps_the_replacement_and_its_timing() {
     );
     let replacement = app.world().get::<Tween2d>(entity).unwrap();
     assert!(!replacement.is_finished());
-    let id = replacement.id();
-    assert_ne!(id, original);
+    assert_eq!(replacement.id(), None);
+    assert_eq!(
+        app.world().get::<Transform2d>(entity).unwrap().translation,
+        Vec2::ZERO
+    );
     app.step_fixed(STEP).unwrap();
+    let id = app.world().get::<Tween2d>(entity).unwrap().id().unwrap();
+    assert_ne!(id, original);
     assert_eq!(
         app.world()
             .get::<Transform2d>(entity)
@@ -843,6 +859,297 @@ fn a_prepared_writer_replacing_a_tween_keeps_the_replacement_and_its_timing() {
             clock: SimClock::Fixed
         }]
     );
+}
+
+#[test]
+fn player_callbacks_can_redirect_single_and_blended_samples_before_later_writes() {
+    #[derive(Clone, Copy)]
+    enum Command {
+        Play,
+        Restart,
+        Seek,
+    }
+
+    #[derive(Resource)]
+    struct Callback {
+        command: Command,
+        replacement: Handle<PropertyAnimationClip>,
+        later_writes: usize,
+    }
+
+    for blended in [false, true] {
+        for command in [Command::Play, Command::Restart, Command::Seek] {
+            let mut app = app();
+            let world = app.world_mut().unwrap();
+            let make_clip = || {
+                marked_clip(vec![
+                    track(
+                        "test.AControl",
+                        "value",
+                        [(Duration::ZERO, KeyframeValue::F32(3.0))],
+                    ),
+                    track(
+                        "test.ZLater",
+                        "value",
+                        [(Duration::ZERO, KeyframeValue::F32(5.0))],
+                    ),
+                ])
+            };
+            let clip = add_asset(world, make_clip()).unwrap();
+            let blend = add_asset(world, make_clip()).unwrap();
+            let replacement = add_asset(world, marked_clip(vec![translation()])).unwrap();
+            world.insert_resource(Callback {
+                command,
+                replacement,
+                later_writes: 0,
+            });
+            let mut appliers = world.resource_mut::<PropertyAppliers>();
+            appliers.register_prepared(
+                "test.AControl",
+                |world, entity, _, _| {
+                    let before = world.get::<AnimatedFields>(entity).unwrap().position;
+                    Ok(PreparedPropertyWrite::reversible(
+                        move |world| {
+                            world.get_mut::<AnimatedFields>(entity).unwrap().position.x = 3.0;
+                            let callback = world.resource::<Callback>();
+                            let (command, replacement) = (callback.command, callback.replacement);
+                            let mut player = world.get_mut::<AnimationPlayer>(entity).unwrap();
+                            match command {
+                                Command::Play => player.play(replacement),
+                                Command::Restart => player.restart(),
+                                Command::Seek => player.seek(STEP * 2),
+                            }
+                            true
+                        },
+                        move |world| {
+                            world.get_mut::<AnimatedFields>(entity).unwrap().position = before
+                        },
+                    ))
+                },
+                |_, _, _| Ok(true),
+            );
+            appliers.register_prepared(
+                "test.ZLater",
+                |_, _, _, _| {
+                    Ok(PreparedPropertyWrite::reversible(
+                        |world| {
+                            world.resource_mut::<Callback>().later_writes += 1;
+                            true
+                        },
+                        |_| {},
+                    ))
+                },
+                |_, _, _| Ok(true),
+            );
+            let mut player = AnimationPlayer::new(clip);
+            if blended {
+                player.play_weighted([(clip, 1.0), (blend, 1.0)]).unwrap();
+            }
+            let entity = world.spawn((player, AnimatedFields::default())).id();
+            app.step_fixed(STEP).unwrap();
+            let world = app.world();
+            assert_eq!(world.resource::<Callback>().later_writes, 0);
+            assert_eq!(
+                world.get::<AnimatedFields>(entity).unwrap().position,
+                Vec2::ZERO
+            );
+            assert!(
+                world
+                    .resource::<Messages<PropertyAnimationEvent>>()
+                    .is_empty()
+            );
+            let player = world.get::<AnimationPlayer>(entity).unwrap();
+            assert!(player.error().is_none());
+            match command {
+                Command::Play => assert_eq!(player.clip(), replacement),
+                Command::Restart => assert_eq!(player.elapsed(), Duration::ZERO),
+                Command::Seek => assert_eq!(player.elapsed(), STEP * 2),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_write_only_property_rejects_a_multi_write_sample_before_side_effects() {
+    #[derive(Default, Resource)]
+    struct Writes(usize);
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    world.init_resource::<Writes>();
+    world.resource_mut::<PropertyAppliers>().register_prepared(
+        "test.WriteOnly",
+        |_, _, _, _| {
+            Ok(PreparedPropertyWrite::Ready(Box::new(|world| {
+                world.resource_mut::<Writes>().0 += 1;
+            })))
+        },
+        |_, _, _| Ok(true),
+    );
+    let clip = add_asset(
+        world,
+        marked_clip(vec![
+            translation(),
+            track(
+                "test.WriteOnly",
+                "value",
+                [(Duration::ZERO, KeyframeValue::F32(3.0))],
+            ),
+        ]),
+    )
+    .unwrap();
+    let player = world
+        .spawn((AnimationPlayer::new(clip), Transform2d::IDENTITY))
+        .id();
+    let tween = world
+        .spawn((
+            Transform2d::IDENTITY,
+            Tween2d::new(STEP, Easing::Linear)
+                .with_translation(Vec2::ZERO, Vec2::X)
+                .with_property(
+                    "test.WriteOnly",
+                    "value",
+                    KeyframeValue::F32(0.0),
+                    KeyframeValue::F32(1.0),
+                ),
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let world = app.world();
+    let error = PropertyAnimationError::UnrestorableProperty {
+        component: ComponentTypeId::new("test.WriteOnly"),
+        path: "value".parse().unwrap(),
+    };
+    assert_eq!(world.resource::<Writes>().0, 0);
+    assert_eq!(
+        world.get::<AnimationPlayer>(player).unwrap().error(),
+        Some(&error)
+    );
+    assert_eq!(world.get::<Tween2d>(tween).unwrap().error(), Some(&error));
+    for entity in [player, tween] {
+        assert_eq!(
+            world.get::<Transform2d>(entity).unwrap().translation,
+            Vec2::ZERO
+        );
+    }
+}
+
+#[test]
+fn fixed_animation_messages_and_ids_match_between_single_and_catch_up_frames() {
+    #[derive(Debug, PartialEq)]
+    struct Tick {
+        time: u64,
+        properties: Vec<String>,
+        graph: Vec<(String, AnimationPlayId)>,
+        states: Vec<String>,
+        tweens: Vec<TweenEvent>,
+    }
+
+    #[derive(Default, Resource)]
+    struct Trace(Vec<Tick>);
+
+    let run = |catch_up| {
+        let mut app = app();
+        app.insert_resource(FixedTime::new(STEP).unwrap()).unwrap();
+        let world = app.world_mut().unwrap();
+        world.init_resource::<Trace>();
+        let clip = add_asset(world, marked_clip(vec![])).unwrap();
+        let graph = AnimationGraph::new(
+            AnimationNode::StateMachine(StateMachineNode {
+                initial: 0,
+                aliases: vec![],
+                transitions: vec![],
+                states: vec![AnimationState {
+                    on_enter: vec!["entered".into()],
+                    ..AnimationState::new("run", ClipNode::new(clip).into())
+                }],
+            }),
+            [],
+        )
+        .unwrap();
+        let graph = add_asset(world, graph).unwrap();
+        world.spawn(AnimationGraphPlayer::new(graph));
+        world.spawn(AnimationPlayer::new(clip));
+        world.spawn(Tween2d::new(STEP, Easing::Linear));
+        let mut real = AnimationPlayer::new(clip);
+        real.clock = SimClock::Real;
+        world.spawn(real);
+        app.add_systems(
+            CoreStage::FixedUpdate,
+            (|time: Res<FixedTime>,
+              mut properties: MessageReader<FixedMessage<PropertyAnimationEvent>>,
+              mut graph: MessageReader<FixedMessage<AnimationEvent>>,
+              mut states: MessageReader<FixedMessage<AnimationStateEvent>>,
+              mut tweens: MessageReader<FixedMessage<TweenEvent>>,
+              mut trace: ResMut<Trace>| {
+                trace.0.push(Tick {
+                    time: time.tick(),
+                    properties: properties
+                        .read()
+                        .map(|event| match &event.0 {
+                            PropertyAnimationEvent::Marker { name, clock, .. } => {
+                                assert_eq!(*clock, SimClock::Fixed);
+                                name.clone()
+                            }
+                            PropertyAnimationEvent::Completed { clock, .. } => {
+                                assert_eq!(*clock, SimClock::Fixed);
+                                "completed".into()
+                            }
+                        })
+                        .collect(),
+                    graph: graph
+                        .read()
+                        .map(|event| (event.0.marker_name.clone(), event.0.play_id))
+                        .collect(),
+                    states: states
+                        .read()
+                        .map(|event| {
+                            assert_eq!(event.0.clock, SimClock::Fixed);
+                            event.0.name.clone()
+                        })
+                        .collect(),
+                    tweens: tweens.read().map(|event| event.0.clone()).collect(),
+                });
+            })
+            .in_set(FixedUpdateSet::Finalize),
+        )
+        .unwrap();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(app.world().resource::<Trace>().0.is_empty());
+        if catch_up {
+            app.update_with_delta(STEP * 3).unwrap();
+        } else {
+            for _ in 0..3 {
+                app.update_with_delta(STEP).unwrap();
+                app.update_with_delta(Duration::ZERO).unwrap();
+            }
+        }
+        app.world_mut()
+            .unwrap()
+            .remove_resource::<Trace>()
+            .unwrap()
+            .0
+    };
+    let trace = run(false);
+    assert_eq!(trace, run(true));
+    assert_eq!(trace.len(), 3);
+    assert_eq!(trace[0].properties, ["first"]);
+    assert_eq!(trace[0].states, ["entered"]);
+    assert_eq!(trace[0].graph[0].0, "first");
+    assert!(matches!(
+        trace[0].tweens[..],
+        [TweenEvent::Completed {
+            clock: SimClock::Fixed,
+            ..
+        }]
+    ));
+    assert_eq!(trace[1].properties, ["finish", "completed"]);
+    assert_eq!(trace[1].graph[0].0, "finish");
+    assert_eq!(trace[1].graph[0].1, trace[0].graph[0].1);
+    assert!(trace[1].states.is_empty());
+    assert!(trace[1].tweens.is_empty());
+    assert!(trace[2].properties.is_empty());
+    assert!(trace[2].graph.is_empty());
 }
 
 fn asset_id(number: u128) -> AssetId {

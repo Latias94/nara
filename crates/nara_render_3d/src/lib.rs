@@ -13,6 +13,8 @@ mod authored;
 pub mod camera;
 #[cfg(feature = "wgpu")]
 mod components;
+#[cfg(all(feature = "debug-draw", feature = "wgpu"))]
+pub mod debug_draw;
 #[cfg(feature = "wgpu")]
 mod environment_map;
 #[cfg(feature = "wgpu")]

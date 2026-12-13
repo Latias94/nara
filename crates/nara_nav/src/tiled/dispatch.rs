@@ -6,17 +6,18 @@ use std::{
 
 use glam::{DVec3, Vec3Swizzles};
 use nara_app::{
-    App, FrameIntent, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
+    App, CoreStage, FixedTime, FrameIntent, Plugin, PluginCategory, PluginDeclaration, PluginError,
+    PluginId,
 };
 use nara_core::Vec3;
 use nara_ecs::{
-    Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource, With,
+    Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource, With,
     bevy_ecs::system::{ParamBuilder, SystemParamBuilder},
 };
 use nara_scene::spatial::Transform3d;
 
 use crate::{
-    Nav3dPlugin, NavMesh3dQuery, NavObstacle3d, origin,
+    Nav3dPlugin, Nav3dUpdateSet, NavMesh3dQuery, NavObstacle3d, SolveNavigation, origin,
     steering::pose::{PoseCache, PoseQuery, pose_query_builder},
 };
 
@@ -76,7 +77,7 @@ pub enum NavTileBakeError {
     Recast(#[from] crate::bake::NavBakeError),
 }
 
-/// Re-bake counters updated once per frame. The last failure is retained for diagnostics.
+/// Re-bake counters updated after dispatch. The last failure is retained for diagnostics.
 #[derive(Debug, Default, Resource)]
 pub struct TiledNavMeshStats {
     pub active_tiles: usize,
@@ -93,14 +94,14 @@ pub struct TiledNavMeshStats {
 #[derive(Clone, Copy, Debug, Default, Resource)]
 pub struct NavTileBakeFocus(pub Option<Vec3>);
 
-/// Tile bake limits and obstacle tracking settings, read on every frame.
+/// Tile bake limits and obstacle tracking settings, read on every dispatch pass.
 #[derive(Clone, Copy, Debug, PartialEq, Resource)]
 pub struct TiledNavMeshBakeSettings {
     /// Maximum number of in-flight bakes.
     pub max_concurrent_bakes: usize,
-    /// Maximum number of new jobs to dispatch on one frame.
+    /// Maximum jobs per display frame, or per fixed tick in deterministic mode.
     pub max_dispatches_per_frame: usize,
-    /// Runs each dispatched bake inline. Wasm always uses this mode.
+    /// Dispatches and publishes inline once per fixed tick. Wasm always bakes inline.
     pub deterministic: bool,
     /// Maximum world-space obstacle displacement to coalesce, in scene units.
     pub obstacle_change_epsilon: f32,
@@ -117,14 +118,14 @@ impl Default for TiledNavMeshBakeSettings {
     }
 }
 
-/// Installs tiled navigation and one bounded bake pass per frame, including exact fixed-step
-/// frames. Each installed [`TiledNavMesh3d`] carries its own bake source. The plugin's settings
+/// Installs tiled navigation and bounded bake passes. Deterministic bakes run on fixed ticks.
+/// Each installed [`TiledNavMesh3d`] carries its own bake source. The plugin's settings
 /// seed [`TiledNavMeshBakeSettings`] when the app has not already supplied the resource.
 #[derive(Clone)]
 pub struct TiledNavMesh3dPlugin {
     pub max_concurrent_bakes: usize,
     pub max_dispatches_per_frame: usize,
-    /// Runs each dispatched bake inline. Wasm always uses this mode.
+    /// Dispatches and publishes inline once per fixed tick. Wasm always bakes inline.
     pub deterministic: bool,
     /// Maximum world-space obstacle displacement to coalesce, in scene units.
     pub obstacle_change_epsilon: f32,
@@ -194,6 +195,7 @@ impl Plugin for TiledNavMesh3dPlugin {
             .init_resource::<NavMesh3dQuery>()?
             .init_resource::<TiledNavMeshStats>()?
             .init_resource::<NavTileBakeFocus>()?
+            .init_resource::<BakeState>()?
             .add_systems(
                 FrameIntent,
                 (
@@ -202,8 +204,21 @@ impl Plugin for TiledNavMesh3dPlugin {
                     ParamBuilder,
                     pose_query_builder(),
                 )
-                    .build_system(dispatch_bakes)
+                    .build_system(dispatch_bakes::<false>)
                     .after(origin::sync_navigation),
+            )?
+            .add_systems(
+                CoreStage::FixedUpdate,
+                (
+                    ParamBuilder,
+                    ParamBuilder,
+                    ParamBuilder,
+                    pose_query_builder(),
+                )
+                    .build_system(dispatch_bakes::<true>)
+                    .after(origin::sync_navigation)
+                    .before(SolveNavigation)
+                    .in_set(Nav3dUpdateSet),
             )?;
         if let Some(baker) = &self.baker {
             app.world_mut()?
@@ -226,7 +241,7 @@ impl fmt::Debug for BakeSource {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Resource)]
 struct BakeState {
     poses: PoseCache,
     in_flight: Vec<(BakeStamp, BakeTask)>,
@@ -289,11 +304,12 @@ struct BakeResources<'w> {
     settings: Res<'w, TiledNavMeshBakeSettings>,
     focus: Res<'w, NavTileBakeFocus>,
     origins: Res<'w, origin::ObstacleOrigins>,
+    time: Res<'w, FixedTime>,
 }
 
-fn dispatch_bakes(
+fn dispatch_bakes<const FIXED: bool>(
     resources: BakeResources<'_>,
-    mut state: Local<BakeState>,
+    mut state: ResMut<BakeState>,
     obstacles: Query<(Entity, &NavObstacle3d), With<Transform3d>>,
     poses: PoseQuery<'_, '_>,
 ) {
@@ -303,7 +319,17 @@ fn dispatch_bakes(
         settings,
         focus,
         origins,
+        time,
     } = resources;
+    if FIXED != settings.deterministic || FIXED && !grid.dirty.enter_fixed_tick(time.tick()) {
+        return;
+    }
+    if FIXED && !state.in_flight.is_empty() {
+        // Changing modes must not publish a result on whichever tick the worker finishes.
+        state.in_flight.clear();
+        let config = grid.source_config;
+        grid.dirty.requeue_running(config);
+    }
     state.poses.clear();
     let source_to_local = grid.source_to_local;
     let obstacles = obstacles.iter().filter_map(|(entity, obstacle)| {

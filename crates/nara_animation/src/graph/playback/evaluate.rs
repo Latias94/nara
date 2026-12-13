@@ -327,7 +327,10 @@ impl<'a, 's> Evaluation<'a, 's> {
                 elapsed,
                 revision: previous,
             } if *previous_handle == handle && *previous == revision => (Some(*elapsed), *play_id),
-            _ => (None, AnimationPlayId::allocate()),
+            _ => (
+                None,
+                AnimationPlayId::allocate(self.clock, &mut self.scratch.last_play_id),
+            ),
         };
         let mode = node.mode.unwrap_or(clip.mode());
         let length = cycle_length(clip, mode);

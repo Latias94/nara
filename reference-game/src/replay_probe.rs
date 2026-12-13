@@ -37,7 +37,7 @@ use crate::{
     campaign::Sector,
     route::{STEP, exercise_round},
     scene_roles::register_scene_roles,
-    simulation::ReplayTrace,
+    simulation::{ReplayTrace, read_pilot_actions},
 };
 
 type GameResult<T> = Result<T, Box<dyn Error>>;
@@ -273,8 +273,7 @@ fn play(
     let mut app = app(source)?;
     app.add_systems(
         FixedUpdate,
-        (|input: Res<FixedActionState>, mut pilot: ResMut<PilotInput>| pilot.read_actions(&input))
-            .in_set(FixedUpdateSet::Prepare),
+        read_pilot_actions.in_set(FixedUpdateSet::Prepare),
     )?;
     let start = Instant::now();
     let actual = run_app_replay(&mut app, log.clone(), metadata.clone(), observe);

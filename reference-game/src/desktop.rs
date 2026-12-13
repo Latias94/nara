@@ -27,7 +27,7 @@ use nara::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::campaign::SaveSnapshot;
 use crate::{
-    GamePlugin, PilotInput, TITLE, WINDOW_SIZE,
+    GamePlugin, TITLE, WINDOW_SIZE,
     audio::MENU_BUS,
     campaign::{Campaign, Sector, resolve_switch},
     scene_roles::register_scene_roles,
@@ -351,13 +351,18 @@ fn desktop_app(
     .add_systems(
         FixedUpdate,
         (
-            world::update_appearance
-                .before(SpatialSet::AfterFixed)
-                .before(SpriteAnimationUpdateSet)
+            crate::simulation::read_pilot_actions
+                .in_set(FixedUpdateSet::Prepare)
                 .run_if(gameplay_active),
-            hud::update.run_if(not(resource_exists::<menu::MenuFlow>)),
-        )
-            .in_set(FixedUpdateSet::Finalize),
+            (
+                world::update_appearance
+                    .before(SpatialSet::AfterFixed)
+                    .before(SpriteAnimationUpdateSet)
+                    .run_if(gameplay_active),
+                hud::update.run_if(not(resource_exists::<menu::MenuFlow>)),
+            )
+                .in_set(FixedUpdateSet::Finalize),
+        ),
     )?;
     #[cfg(not(target_arch = "wasm32"))]
     app.add_systems(CoreStage::TaskUpdate, poll_saves)?;
@@ -375,13 +380,8 @@ fn poll_saves(world: &mut World) -> nara::ecs::bevy_ecs::error::Result {
 fn read_controls(
     actions: Res<ActionState>,
     active: Option<Res<GameplayActive>>,
-    mut input: ResMut<PilotInput>,
     mut exit: ResMut<AppExitRequests>,
 ) {
-    if active.as_ref().is_some_and(|active| !active.0) {
-        return;
-    }
-    input.read_actions(&actions);
     if active.is_none()
         && actions.edges().iter().any(|edge| {
             edge.action.as_str() == "pause"

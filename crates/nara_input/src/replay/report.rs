@@ -190,7 +190,8 @@ impl ReplayDivergence {
     }
 }
 
-fn digest_hex(digest: [u8; 32]) -> String {
+/// Formats a replay digest using the report's lowercase hexadecimal representation.
+pub fn digest_hex(digest: [u8; 32]) -> String {
     blake3::Hash::from_bytes(digest).to_hex().to_string()
 }
 

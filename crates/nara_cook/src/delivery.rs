@@ -350,6 +350,18 @@ pub enum DeliveryError {
         path: String,
         message: String,
     },
+    #[error("could not access asset {id} at {path}: {source}")]
+    AssetIo {
+        id: AssetId,
+        path: String,
+        source: io::Error,
+    },
+    #[error("could not import asset {id} at {path}: {source}")]
+    AssetImport {
+        id: AssetId,
+        path: String,
+        source: Box<ImportError>,
+    },
     #[error(transparent)]
     Prefab(Box<PrefabError>),
     #[error(transparent)]

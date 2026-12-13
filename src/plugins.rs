@@ -185,10 +185,10 @@ impl PluginGroup for DefaultPlugins {
         let plugins = plugins.add_default::<nara_render_core::gpu::DebugDrawPlugin>();
         #[cfg(feature = "runtime-ui")]
         let plugins = plugins.add_default::<nara_ui::UiPlugin>();
+        #[cfg(all(feature = "debug-hud", any(feature = "render-3d", feature = "nav-3d")))]
+        let plugins = plugins.add_default::<crate::debug_draw::DeveloperGeometryPlugin>();
         #[cfg(feature = "debug-hud")]
-        let plugins = plugins
-            .add_default::<crate::debug_draw::DeveloperGeometryPlugin>()
-            .add_definition(optional_default::<nara_ui::UiDebugHudPlugin>());
+        let plugins = plugins.add_definition(optional_default::<nara_ui::UiDebugHudPlugin>());
         #[cfg(feature = "render-3d")]
         let plugins = plugins.add_group(crate::render3d::Render3dPlugin);
         #[cfg(feature = "animation-3d")]

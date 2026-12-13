@@ -377,7 +377,7 @@ fn replacing_a_grid_uses_only_that_grids_bake_source() {
             .with_deterministic_bakes(true),
     )
     .unwrap();
-    app.update_with_delta(std::time::Duration::from_millis(1))
+    app.step_fixed(std::time::Duration::from_millis(16))
         .unwrap();
     assert_eq!(
         app.world()
@@ -392,7 +392,7 @@ fn replacing_a_grid_uses_only_that_grids_bake_source() {
     let mut replacement = TiledNavMesh3d::default().with_baker(ShapeBake(5.0));
     replacement.mark_dirty(WEST).unwrap();
     app.world_mut().unwrap().insert_resource(replacement);
-    app.update_with_delta(std::time::Duration::from_millis(1))
+    app.step_fixed(std::time::Duration::from_millis(16))
         .unwrap();
     assert_eq!(
         app.world()

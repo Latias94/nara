@@ -1,3 +1,7 @@
+use std::io::ErrorKind;
+
+use nara_asset::cooked::NpakError;
+
 use super::{Diagnostic, DiagnosticSeverity, path_text};
 use crate::delivery::DeliveryError;
 
@@ -30,6 +34,11 @@ impl From<&DeliveryError> for Diagnostic {
             Delivery::InvalidWebBundle { .. } => ("invalid_web_bundle", "export"),
             Delivery::MissingLockfile(_) => ("missing_lockfile", "export"),
             Delivery::LockfileChanged(_) => ("lockfile_changed", "export"),
+            Delivery::WebStatic { source, .. } | Delivery::ExtraFile { source, .. }
+                if source.kind() != ErrorKind::InvalidInput =>
+            {
+                ("io", "export")
+            }
             Delivery::WebStatic { .. } => ("web_static", "export"),
             Delivery::ExtraFile { .. } => ("extra_file", "export"),
             Delivery::WebBootRequiresStaticDir => ("web_boot_requires_static_dir", "export"),
@@ -46,6 +55,12 @@ impl From<&DeliveryError> for Diagnostic {
             Delivery::AssetImporter { .. } => ("asset_importer", "assets"),
             Delivery::WrongProductKind { .. } => ("wrong_product_kind", "cook"),
             Delivery::Asset { .. } => ("cook_asset", "cook"),
+            Delivery::AssetImport { id, path, source } => {
+                let mut diagnostic = Self::from(source.as_ref()).at_path(path);
+                diagnostic.asset_id = Some(*id);
+                return diagnostic;
+            }
+            Delivery::AssetIo { .. } | Delivery::Archive(NpakError::Io(_)) => ("io", "cook"),
             Delivery::Archive(_) => ("archive", "cook"),
             Delivery::RecookRequired(_) => ("recook_required", "cook"),
             Delivery::AssetBuildManifest(_) => ("asset_build_manifest", "cook"),
@@ -96,7 +111,9 @@ impl From<&DeliveryError> for Diagnostic {
                 diagnostic.component_id =
                     nara_reflect::ComponentTypeId::try_new(component.as_str()).ok();
             }
-            Delivery::AssetImporter { id, path, .. } | Delivery::Asset { id, path, .. } => {
+            Delivery::AssetImporter { id, path, .. }
+            | Delivery::Asset { id, path, .. }
+            | Delivery::AssetIo { id, path, .. } => {
                 diagnostic.path = Some(path.clone());
                 diagnostic.asset_id = Some(*id);
             }
@@ -117,5 +134,45 @@ impl From<&DeliveryError> for Diagnostic {
             _ => {}
         }
         diagnostic
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostics::FailureKind;
+    use std::{io, path::PathBuf};
+
+    #[test]
+    fn delivery_preserves_tool_exit_codes_for_wrapped_io_errors() {
+        let denied = || io::Error::from(ErrorKind::PermissionDenied);
+        for error in [
+            DeliveryError::Io(denied()),
+            DeliveryError::Archive(NpakError::Io(denied())),
+            DeliveryError::AssetIo {
+                id: "0193f300-657f-7000-8000-000000000101".parse().unwrap(),
+                path: "assets/fixture.bin".into(),
+                source: denied(),
+            },
+            DeliveryError::AssetImport {
+                id: "0193f300-657f-7000-8000-000000000101".parse().unwrap(),
+                path: "assets/fixture.bin".into(),
+                source: Box::new(nara_asset::ImportError::adapter(denied())),
+            },
+            DeliveryError::WebStatic {
+                path: PathBuf::from("site"),
+                source: denied(),
+            },
+            DeliveryError::ExtraFile {
+                path: PathBuf::from("runtime"),
+                source: denied(),
+            },
+        ] {
+            let diagnostic = Diagnostic::from(&error);
+            assert_eq!(
+                FailureKind::from_diagnostics(&[diagnostic]),
+                Some(FailureKind::Tool)
+            );
+        }
     }
 }

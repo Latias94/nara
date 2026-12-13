@@ -83,6 +83,8 @@ pub(crate) struct Campaign {
     pub progress: SaveSnapshot,
     #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
     pub(crate) save: Option<ManagedSaveSlot<SaveSnapshot>>,
+    #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
+    pub(crate) checkpoint_pending: bool,
 }
 
 impl Campaign {
@@ -148,12 +150,16 @@ impl Campaign {
             *best = Some(millis);
         }
         #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
-        self.checkpoint();
+        {
+            self.checkpoint_pending = true;
+        }
     }
 
     #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
     pub(crate) fn checkpoint(&mut self) {
-        if let Some(save) = &mut self.save {
+        if std::mem::take(&mut self.checkpoint_pending)
+            && let Some(save) = &mut self.save
+        {
             if let Err(error) = save.checkpoint(self.progress) {
                 eprintln!("Night Relay could not save progress: {error}");
             }
@@ -161,6 +167,13 @@ impl Campaign {
                 self.progress = self.progress.merged(*saved);
             }
         }
+    }
+}
+
+#[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
+pub(crate) fn checkpoint_progress(campaign: Option<ResMut<Campaign>>) {
+    if let Some(mut campaign) = campaign {
+        campaign.checkpoint();
     }
 }
 

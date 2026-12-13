@@ -10,6 +10,8 @@
 mod asset;
 #[cfg(any(feature = "bake-2d", feature = "bake-3d"))]
 pub mod bake;
+#[cfg(all(feature = "3d", feature = "debug-draw"))]
+pub mod debug_draw;
 mod filter;
 mod orca;
 #[cfg(feature = "3d")]
@@ -49,7 +51,7 @@ pub use query2d::{
 #[cfg(feature = "3d")]
 pub use steering::{Nav3dUpdateSet, NavAgent3d, NavObstacle3d};
 #[cfg(feature = "2d")]
-pub use steering2d::{Nav2dUpdateSet, NavAgent2d, NavObstacle2d};
+pub use steering2d::{Nav2dUpdateSet, NavAgent2d, NavObstacle2d, NavSteeringState2d};
 #[cfg(feature = "3d")]
 pub use tiled::{
     DirtyNavTiles, NavMeshTile3d, NavObstacleShape3d, NavTileBakeError, NavTileBakeFocus,
@@ -227,6 +229,7 @@ impl Plugin for Nav2dPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.register_asset_loader(NavMesh2dLoader)?
             .init_resource::<NavMesh2dQuery>()?
+            .init_resource::<NavSteeringState2d>()?
             .configure_sets(
                 CoreStage::FixedUpdate,
                 Nav2dUpdateSet.in_set(FixedSimSet::NavPlan),
@@ -278,7 +281,7 @@ pub enum MotionMode {
     Transform,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RepathBudget {
     tick: Option<u64>,
     remaining: usize,

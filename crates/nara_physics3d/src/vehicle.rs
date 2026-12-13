@@ -19,7 +19,9 @@ use nara_scene::spatial::Transform3d;
 
 use crate::{CollisionLayerMask, RayHit3d, RigidBody3d, nonnegative_finite, positive_finite};
 
-pub(crate) use solver::{VehicleInputs, VehicleStep, refresh_vehicle_queries, write_wheel_visuals};
+pub(crate) use solver::{
+    Support, VehicleInputs, VehicleStep, refresh_vehicle_queries, write_wheel_visuals,
+};
 
 /// Enables raycast suspension and tire forces on a dynamic chassis during fixed simulation.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]

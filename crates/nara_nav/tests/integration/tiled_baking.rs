@@ -135,7 +135,7 @@ fn obstacle_rebakes_retain_authored_areas_override_order_and_costs() {
             ..Default::default()
         },
     ));
-    app.update_with_delta(Duration::from_millis(1)).unwrap();
+    app.step_fixed(Duration::from_millis(16)).unwrap();
     let rebuilt = app.world().resource::<TiledNavMesh3d>();
     assert!(rebuilt.tile_generation(CENTER).unwrap() > previous);
     assert!(rebuilt.find_nearest_point(door, 0.15).is_none());

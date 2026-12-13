@@ -229,9 +229,10 @@ fn valid_comparison(
     {
         exceeded.push("max_mean_abs_error");
     }
+    let outlier_ratio = comparison.outlier_pixels as f64 / pixels as f64;
     if limits
         .max_outlier_ratio
-        .is_some_and(|limit| comparison.outlier_ratio > limit)
+        .is_some_and(|limit| outlier_ratio > limit)
     {
         exceeded.push("max_outlier_ratio");
     }
@@ -239,6 +240,7 @@ fn valid_comparison(
         && (0.0..=255.0).contains(&comparison.mean_abs_error)
         && (0.0..=1.0).contains(&comparison.outlier_ratio)
         && comparison.outlier_pixels <= pixels
+        && (comparison.outlier_ratio - outlier_ratio).abs() <= 2.0 * f64::EPSILON * outlier_ratio
         && comparison.channel_tolerance == budget.channel_tolerance
         && comparison.budgets == limits
         && comparison.exceeded_budgets == exceeded
@@ -511,6 +513,10 @@ mod tests {
         let mut mismatch = wire.clone();
         mismatch["views"][0]["comparison"]["max_channel_diff"] = json!(1);
         mismatch["comparison"]["max_channel_diff"] = json!(1);
+        assert!(!check(mismatch));
+        let mut mismatch = wire.clone();
+        mismatch["views"][0]["comparison"]["outlier_pixels"] = json!(1);
+        mismatch["comparison"]["outlier_pixels"] = json!(1);
         assert!(!check(mismatch));
 
         let mut multi_settings = settings;

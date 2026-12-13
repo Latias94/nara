@@ -281,6 +281,7 @@ mod tests {
 
         stale.sector = Sector::One;
         stale.clear(Duration::from_millis(1));
+        stale.checkpoint();
         let merged = SaveSnapshot {
             sector_one_best_ms: Some(1),
             ..completed

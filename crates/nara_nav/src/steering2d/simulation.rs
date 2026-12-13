@@ -4,7 +4,7 @@ use glam::DVec2;
 use nara_app::FixedTime;
 use nara_core::{Affine2, Vec2};
 use nara_ecs::{
-    ChildOf, DetectChangesMut, Entity, Local, Mut, ParamSet, Query, Res, With,
+    ChildOf, DetectChangesMut, Entity, Local, Mut, ParamSet, Query, Res, ResMut, Resource, With,
     bevy_ecs::{entity_disabling::Disabled, query::Allow},
 };
 use nara_scene::spatial::Transform2d;
@@ -112,12 +112,17 @@ struct MovingAgent {
     body: Option<Body>,
 }
 
+/// Position history and remaining replans for a fixed-step XY navigation snapshot.
+#[derive(Clone, Default, Resource)]
+pub struct NavSteeringState2d {
+    previous: HashMap<Entity, Vec2>,
+    budget: RepathBudget,
+}
+
 #[derive(Default)]
 pub(crate) struct Scratch {
-    previous: HashMap<Entity, Vec2>,
     current: HashMap<Entity, Vec2>,
     poses: PoseCache,
-    budget: RepathBudget,
     entities: Vec<Entity>,
 }
 
@@ -127,17 +132,17 @@ pub(crate) fn update(
     mut transforms: TransformAccess<'_, '_>,
     mut agents: Query<(Entity, &mut NavAgent2d), With<Transform2d>>,
     obstacles: Query<(Entity, &NavObstacle2d), With<Transform2d>>,
+    mut state: ResMut<NavSteeringState2d>,
     mut scratch: Local<Scratch>,
 ) {
     let dt = time.delta().as_secs_f64();
     if dt == 0.0 {
         return;
     }
+    let NavSteeringState2d { previous, budget } = &mut *state;
     let Scratch {
-        previous,
         current,
         poses: cache,
-        budget,
         entities,
     } = &mut *scratch;
     budget.begin_tick(time.tick());

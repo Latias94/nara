@@ -172,6 +172,32 @@ fn held_keys_survive_a_frame_without_a_fixed_tick_and_pause_freezes_the_jump() -
 }
 
 #[test]
+fn jump_tap_before_physics_registration_is_used_on_the_first_playable_tick() -> GameResult<()> {
+    let mut app = test_app()?;
+    let player = app.world().resource::<Run>().actors.player;
+    assert!(
+        app.world()
+            .resource::<PhysicsWorld3d>()
+            .body_pose(player)
+            .is_none()
+    );
+    send_key(&mut app, KeyCode::Space, ButtonTransitionPhase::Pressed)?;
+    send_key(&mut app, KeyCode::Space, ButtonTransitionPhase::Released)?;
+    step(&mut app, 1)?;
+    assert_eq!(pose(&app, player)?.translation, START);
+    assert!(
+        app.world()
+            .resource::<PhysicsWorld3d>()
+            .body_pose(player)
+            .is_some()
+    );
+    step(&mut app, 1)?;
+    assert!(pose(&app, player)?.translation.y > START.y);
+    assert!(!app.world().resource::<Run>().pending_jump);
+    Ok(())
+}
+
+#[test]
 fn restart_after_escape_restores_the_same_actors_and_colliders() -> GameResult<()> {
     use ButtonTransitionPhase::{Pressed, Released};
 

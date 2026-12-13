@@ -185,6 +185,22 @@ impl Samples {
 }
 
 impl BudgetEvidence {
+    pub(super) fn check_scene(&mut self, expected: AssetId) {
+        let (code, message) = match self.capture.as_ref().and_then(|capture| capture.scene_id) {
+            Some(actual) if actual == expected => return,
+            Some(actual) => (
+                "nara.verify.budget_scene_mismatch",
+                format!("Runtime budget evidence is for scene {actual}, expected {expected}"),
+            ),
+            None => (
+                "nara.verify.budget_scene_missing",
+                format!("Runtime budget evidence must identify scene {expected} in scene_id"),
+            ),
+        };
+        self.diagnostics
+            .push(Diagnostic::error(code, "verify", message));
+    }
+
     pub(super) fn parse(bytes: Vec<u8>) -> Result<Self, BudgetError> {
         let report_invalid = BudgetError::ReportInvalid;
         let JsonObject(keys) = serde_json::from_slice::<JsonObject<ReportKeys>>(&bytes)

@@ -23,7 +23,6 @@ nara_scene = { workspace = true, features = ["authoring", "runtime"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 blake3 = { workspace = true, optional = true }
-ctrlc = { version = "3.5", optional = true }
 nara_asset = { workspace = true, optional = true, features = ["authoring"] }
 nara_bake_lighting = { workspace = true, optional = true }
 nara_cook = { workspace = true, optional = true, features = ["schema-2d", "schema-3d"] }
@@ -49,7 +48,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 [features]
 default = ["baozi-importer"]
 baozi-importer = ["delivery", "nara_bake_lighting/baozi-importer", "nara_cook/baozi-importer", "dep:nara_import_baozi"]
-replay = ["workflow", "dep:nara_input", "dep:tempfile", "ctrlc/termination"]
+replay = ["workflow", "dep:nara_input", "dep:tempfile"]
 delivery = [
     "replay",
     "dep:blake3",
@@ -62,7 +61,6 @@ delivery = [
     "nara_scene/cook",
 ]
 workflow = [
-    "dep:ctrlc",
     "dep:libc",
     "dep:nara_asset",
     "nara_asset/heightfield-import",

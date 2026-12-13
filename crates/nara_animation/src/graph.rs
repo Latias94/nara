@@ -20,10 +20,7 @@ mod source;
 mod state_machine;
 
 #[cfg(feature = "runtime")]
-use std::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
-};
+use std::time::Duration;
 
 #[cfg(feature = "runtime")]
 use nara_app::SimClock;
@@ -60,16 +57,13 @@ pub(super) use root_motion::publish_fixed_root_motion;
 /// Identifies one activation of a clip node in an animation graph player.
 #[cfg(feature = "runtime")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AnimationPlayId(u64);
+pub struct AnimationPlayId(SimClock, u64);
 
 #[cfg(feature = "runtime")]
 impl AnimationPlayId {
-    fn allocate() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self(
-            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                .expect("animation play IDs exhausted"),
-        )
+    fn allocate(clock: SimClock, last: &mut u64) -> Self {
+        *last = last.checked_add(1).expect("animation play IDs exhausted");
+        Self(clock, *last)
     }
 }
 
@@ -91,6 +85,7 @@ pub struct AnimationEvent {
 #[derive(Clone, Debug, PartialEq, Eq, Message)]
 pub struct AnimationStateEvent {
     pub entity: Entity,
+    pub clock: SimClock,
     pub state: String,
     pub kind: AnimationStateEventKind,
     pub name: String,

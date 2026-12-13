@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::mpsc};
+use std::sync::mpsc;
 
 use nara_core::Vec2;
 use nara_ecs::Entity;
@@ -162,7 +162,6 @@ pub(crate) struct RapierEvents {
     collector: Collector,
     collision_recv: mpsc::Receiver<Collision>,
     contact_force_recv: mpsc::Receiver<RapierContactForceEvent>,
-    active: HashMap<(Entity, Entity, bool), ContactPair<Vec2>>,
     contacts: Vec<(ContactPair<Vec2>, bool)>,
     forces: Vec<ContactForceEvent2d>,
 }
@@ -178,7 +177,6 @@ impl Default for RapierEvents {
             },
             collision_recv,
             contact_force_recv,
-            active: HashMap::new(),
             contacts: Vec::new(),
             forces: Vec::new(),
         }
@@ -192,7 +190,7 @@ impl RapierEvents {
 
     pub(super) fn publish(
         &mut self,
-        physics: &PhysicsWorld2d,
+        physics: &mut PhysicsWorld2d,
         messages: &mut PhysicsMessages2d<'_>,
     ) {
         for (event, geometry) in self.collision_recv.try_iter() {
@@ -206,9 +204,9 @@ impl RapierEvents {
             let key = (a, b, is_sensor);
             let started = event.started();
             if started {
-                self.active.insert(key, pair);
+                physics.active_contacts.insert(key, pair);
             } else {
-                pair = self.active.remove(&key).unwrap_or(pair);
+                pair = physics.active_contacts.remove(&key).unwrap_or(pair);
             }
             self.contacts.push((pair, started));
         }
@@ -313,7 +311,7 @@ mod tests {
                         .unwrap();
                 }
             }
-            events.publish(&physics, &mut messages);
+            events.publish(&mut physics, &mut messages);
         }
 
         let solids = [pairs[1], pairs[3]];

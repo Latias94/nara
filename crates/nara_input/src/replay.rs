@@ -39,7 +39,7 @@ pub use policy::{
 };
 pub use report::{
     REPLAY_REPORT_SCHEMA_VERSION, ReplayDivergence, ReplayDivergenceDetail, ReplayDivergenceKind,
-    ReplayQuantityMismatch, ReplayVerificationReport, ReplayVerificationStatus,
+    ReplayQuantityMismatch, ReplayVerificationReport, ReplayVerificationStatus, digest_hex,
 };
 pub use sample::{
     ReplayCausalEvent, ReplayObservation, ReplayQuantity, ReplayQuantityValue, ReplaySample,

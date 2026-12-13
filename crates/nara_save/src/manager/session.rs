@@ -169,7 +169,7 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
         let mut next_reload = None;
         loop {
             if let Some(attempt) = &self.unresolved {
-                match self.recover(&attempt.request).await {
+                match self.store.recover_request(&attempt.request).await {
                     Ok(receipt) => {
                         self.confirm(receipt, attempt.snapshot.clone(), attempt.fingerprint);
                         // A receipt proves that our request committed, even if another writer
@@ -328,29 +328,6 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
     async fn commit(&self, request: &SaveCommitRequest) -> Result<SaveCommitReceipt, SaveError> {
         match self.store.backend().commit(request.clone()).await {
             Err(SaveError::Aborted) => self.store.backend().commit(request.clone()).await,
-            result => result,
-        }
-    }
-
-    async fn recover(&self, request: &SaveCommitRequest) -> Result<SaveCommitReceipt, SaveError> {
-        let recover = || {
-            self.store.recover_commit_async(
-                &request.key,
-                request.expected_revision,
-                request.operation_id,
-            )
-        };
-        match recover().await {
-            Err(SaveError::Indeterminate { .. }) => {
-                // The same operation and CAS baseline are safe to replay. If the transaction
-                // publishes between inspection and replay, look for the receipt again.
-                match self.store.backend().commit(request.clone()).await {
-                    Err(SaveError::Conflict { .. } | SaveError::OperationAlreadyCommitted(_)) => {
-                        recover().await
-                    }
-                    result => result,
-                }
-            }
             result => result,
         }
     }

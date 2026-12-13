@@ -62,6 +62,7 @@ serde = [
 image = ["nara_render_core/image"]
 image-runtime = ["image", "runtime", "nara_render_core/image-runtime"]
 render-prepare = ["image", "nara_render_core/render-prepare"]
+debug-draw = ["nara_render_core/debug-draw"]
 material = ["image", "dep:naga", "dep:nara_ecs", "nara_render_core/material"]
 material-authoring = ["material", "nara_render_data/authoring", "nara_asset/authoring", "nara_render_core/authoring"]
 shader-wesl = ["material", "nara_render_core/shader-wesl"]

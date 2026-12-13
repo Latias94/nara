@@ -1,23 +1,19 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use nara_app::SimClock;
 use nara_ecs::bevy_ecs::{component::Mutable, lifecycle::HookContext, world::DeferredWorld};
-use nara_ecs::{Component, Entity, Message, Messages, World};
+use nara_ecs::{Component, Entity, Message, Resource, World};
 
 use super::{TweenCore, TweenSequence, Tweens};
-use crate::PropertyAnimationError;
+use crate::{AnimationIds, ClockDeltas, PropertyAnimationError};
 
 /// Identity of one tween run. Restarting a tween assigns a new ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TweenId(u64);
+pub struct TweenId(SimClock, u64);
 
 impl TweenId {
-    fn allocate() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self(
-            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                .expect("tween IDs exhausted"),
-        )
+    pub(super) fn allocate(ids: &mut AnimationIds, clock: SimClock) -> Self {
+        let last = &mut ids.tween[clock as usize];
+        *last = last.checked_add(1).expect("tween IDs exhausted");
+        Self(clock, *last)
     }
 }
 
@@ -44,8 +40,11 @@ pub enum TweenEvent {
 
 pub(super) type Cancellation = (TweenId, SimClock);
 
+#[derive(Resource, Clone, Default)]
+pub(super) struct DiscardedTweens(Vec<(Entity, Cancellation)>);
+
 pub(super) struct TweenLife {
-    pub id: TweenId,
+    pub id: Option<TweenId>,
     pub ended: bool,
     pub cancellations: Vec<Cancellation>,
 }
@@ -53,7 +52,7 @@ pub(super) struct TweenLife {
 impl TweenLife {
     pub(super) fn new() -> Self {
         Self {
-            id: TweenId::allocate(),
+            id: None,
             ended: false,
             cancellations: Vec::new(),
         }
@@ -62,20 +61,22 @@ impl TweenLife {
     pub(super) fn cancel(&mut self, clock: SimClock) {
         if !self.ended {
             self.ended = true;
-            self.cancellations.push((self.id, clock));
+            if let Some(id) = self.id {
+                self.cancellations.push((id, clock));
+            }
         }
     }
 
     pub(super) fn restart(&mut self, clock: SimClock) {
         self.cancel(clock);
-        self.id = TweenId::allocate();
+        self.id = None;
         self.ended = false;
     }
 
     pub(super) fn finish(&mut self, entity: Entity, clock: SimClock) -> TweenEvent {
         self.ended = true;
         TweenEvent::Completed {
-            id: self.id,
+            id: self.id.expect("scheduled tween has an ID"),
             entity,
             clock,
         }
@@ -89,7 +90,7 @@ impl TweenLife {
     ) -> TweenEvent {
         self.ended = true;
         TweenEvent::Failed {
-            id: self.id,
+            id: self.id.expect("scheduled tween has an ID"),
             entity,
             clock,
             error,
@@ -102,16 +103,13 @@ pub(super) trait SingleTween: Component<Mutability = Mutable> {
     fn core_mut(&mut self) -> &mut TweenCore;
 }
 
-fn write_cancellations(
-    messages: &mut Messages<TweenEvent>,
-    entity: Entity,
-    cancellations: Vec<Cancellation>,
-) {
-    messages.write_batch(
-        cancellations
-            .into_iter()
-            .map(|(id, clock)| TweenEvent::Cancelled { id, entity, clock }),
-    );
+pub(super) fn take_cancellations(
+    cancellations: &mut Vec<Cancellation>,
+    deltas: ClockDeltas,
+) -> Vec<Cancellation> {
+    cancellations
+        .extract_if(.., |&mut (_, clock)| deltas.get(clock).is_some())
+        .collect()
 }
 
 pub(super) fn publish_cancellations(
@@ -119,8 +117,28 @@ pub(super) fn publish_cancellations(
     entity: Entity,
     cancellations: Vec<Cancellation>,
 ) {
-    if !cancellations.is_empty() {
-        write_cancellations(&mut world.resource_mut(), entity, cancellations);
+    for (id, clock) in cancellations {
+        crate::events::emit(world, clock, TweenEvent::Cancelled { id, entity, clock });
+    }
+}
+
+pub(super) fn publish_discarded(world: &mut World, deltas: ClockDeltas) {
+    let mut ready: Vec<_> = world
+        .resource_mut::<DiscardedTweens>()
+        .0
+        .extract_if(.., |&mut (_, (_, clock))| deltas.get(clock).is_some())
+        .collect();
+    ready.sort_by_key(|&(entity, _)| entity);
+    for (entity, (id, clock)) in ready {
+        crate::events::emit(world, clock, TweenEvent::Cancelled { id, entity, clock });
+    }
+}
+
+fn queue_discarded(world: &mut DeferredWorld, entity: Entity, cancellations: Vec<Cancellation>) {
+    if let Some(mut queue) = world.get_resource_mut::<DiscardedTweens>() {
+        queue
+            .0
+            .extend(cancellations.into_iter().map(|event| (entity, event)));
     }
 }
 
@@ -133,9 +151,7 @@ pub(super) fn discard_single<T: SingleTween>(mut world: DeferredWorld, context: 
     } else {
         return;
     };
-    if let Some(mut messages) = world.get_resource_mut::<Messages<TweenEvent>>() {
-        write_cancellations(&mut messages, context.entity, cancellations);
-    }
+    queue_discarded(&mut world, context.entity, cancellations);
 }
 
 pub(super) fn discard_concurrent(mut world: DeferredWorld, context: HookContext) {
@@ -145,9 +161,7 @@ pub(super) fn discard_concurrent(mut world: DeferredWorld, context: HookContext)
     } else {
         return;
     };
-    if let Some(mut messages) = world.get_resource_mut::<Messages<TweenEvent>>() {
-        write_cancellations(&mut messages, context.entity, cancellations);
-    }
+    queue_discarded(&mut world, context.entity, cancellations);
 }
 
 pub(super) fn discard_sequence(mut world: DeferredWorld, context: HookContext) {
@@ -157,7 +171,5 @@ pub(super) fn discard_sequence(mut world: DeferredWorld, context: HookContext) {
     } else {
         return;
     };
-    if let Some(mut messages) = world.get_resource_mut::<Messages<TweenEvent>>() {
-        write_cancellations(&mut messages, context.entity, cancellations);
-    }
+    queue_discarded(&mut world, context.entity, cancellations);
 }
