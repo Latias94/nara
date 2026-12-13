@@ -128,11 +128,18 @@ pub enum CaptureError {
 }
 
 impl CaptureError {
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::ArchiveIo(_) | Self::Gpu(_) | Self::MissingOutput => 3,
+            _ => 1,
+        }
+    }
+
     pub const fn code(&self) -> &'static str {
         match self {
             Self::SceneSelection(..) => "nara.shot.scene_selection",
             Self::NoCamera(_) => "nara.shot.no_camera",
-            Self::InvalidCamera(_) => "nara.shot.invalid_arguments",
+            Self::InvalidCamera(_) => "nara.shot.invalid_camera",
             Self::Reference(_) => "nara.shot.invalid_reference",
             Self::Output(_) => "nara.shot.output_failed",
             Self::Archive(_) | Self::ArchiveIo(_) => "nara.shot.invalid_archive",
@@ -146,6 +153,27 @@ impl CaptureError {
     }
 }
 
+pub(super) fn open_hashed_archive(path: &Path) -> Result<(NpakArchive, String), CaptureError> {
+    let mut file = open_regular(path)?;
+    let archive = NpakArchive::from_file(file.try_clone()?)?;
+    file.rewind()?;
+    let hash = blake3::Hasher::new().update_reader(file)?.finalize();
+    Ok((archive, hash.to_hex().to_string()))
+}
+
+pub(super) fn adapter_info(renderer: &Renderer) -> CaptureAdapter {
+    let adapter = renderer.context().adapter().get_info();
+    CaptureAdapter {
+        name: adapter.name,
+        backend: adapter.backend.to_str().into(),
+        device_type: format!("{:?}", adapter.device_type),
+        vendor_id: adapter.vendor,
+        device_id: adapter.device,
+        driver: adapter.driver,
+        driver_info: adapter.driver_info,
+    }
+}
+
 pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError> {
     let archive_path = options.archive.as_path();
     let protected: Vec<_> = std::iter::once(archive_path)
@@ -154,14 +182,7 @@ pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError>
     let outputs = options
         .output_plan(out, &protected)
         .map_err(|error| CaptureError::Output(error.into()))?;
-    let mut file = open_regular(archive_path)?;
-    let archive = NpakArchive::from_file(file.try_clone()?)?;
-    file.rewind()?;
-    let archive_blake3 = blake3::Hasher::new()
-        .update_reader(&mut file)?
-        .finalize()
-        .to_hex()
-        .to_string();
+    let (archive, archive_blake3) = open_hashed_archive(archive_path)?;
     let scene = select_scene(&archive, options.scene.as_deref())?;
     let reference = options
         .compare
@@ -179,14 +200,14 @@ pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError>
     } = prepare_preview(archive, scene, outputs.views.len(), options)?;
     let fixed_steps = app.world().resource::<FixedTime>().tick();
     let mut renderer = preview_renderer(&mut app, options.backend)?;
-    let adapter = renderer.context().adapter().get_info();
+    let adapter = adapter_info(&renderer);
     let CapturedFrames {
         mut last,
         metrics,
         meshes,
     } = render_frames(&mut app, &mut renderer, &images, options)?;
 
-    let mut diagnostics = skipped_diagnostics(scene, &spawned);
+    let mut diagnostics = skipped_diagnostics(scene, &spawned, CaptureSeverity::Warning);
     let skipped_components = spawned
         .skipped_components
         .iter()
@@ -269,15 +290,7 @@ pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError>
             fixed_dt_ns: options.fixed_dt_ns(),
             color_conversion: options.conversion.name().into(),
             default_light_applied,
-            adapter: CaptureAdapter {
-                name: adapter.name,
-                backend: adapter.backend.to_str().into(),
-                device_type: format!("{:?}", adapter.device_type),
-                vendor_id: adapter.vendor,
-                device_id: adapter.device,
-                driver: adapter.driver,
-                driver_info: adapter.driver_info,
-            },
+            adapter,
             skipped_components,
             frame_metrics: metrics,
             primary,
@@ -298,12 +311,13 @@ pub(super) struct Preview {
 pub(super) fn skipped_diagnostics(
     scene: AssetProductRef,
     spawned: &SceneSpawnOutcome,
+    severity: CaptureSeverity,
 ) -> Vec<CaptureDiagnostic> {
     let mut diagnostics = Vec::new();
     for component in &spawned.skipped_components {
         let mut warning = diagnostic(
             "nara.shot.skipped_component",
-            CaptureSeverity::Warning,
+            severity,
             &format!(
                 "Skipped {} rows for unregistered component type {:016x} and any animation tracks targeting those rows.",
                 component.row_count, component.type_hash
@@ -315,7 +329,7 @@ pub(super) fn skipped_diagnostics(
     for (product, kind) in &spawned.skipped_dependencies {
         let mut warning = diagnostic(
             "nara.shot.skipped_dependency",
-            CaptureSeverity::Warning,
+            severity,
             &format!("Skipped {kind:?} product {product} because no preview loader is installed."),
         );
         warning.asset_id = Some(product.source_id().to_string());

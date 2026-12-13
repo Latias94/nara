@@ -534,9 +534,10 @@ fn trusted_fixture_verifies_and_reports_a_live_tick_three_divergence() {
             .unwrap()
     };
     let failed = verify();
-    assert_eq!(failed.status.code(), Some(2));
+    assert_eq!(failed.status.code(), Some(1));
     let report: Value = serde_json::from_slice(&failed.stdout).unwrap();
     assert_eq!(report["ok"], false);
+    assert_eq!(report["failure_kind"], "domain");
     assert_eq!(report["gameplay"]["divergence"]["expected_tick"], 2);
     write_log(root, "expected.json", &log());
     let passed = verify();
@@ -586,7 +587,7 @@ fn trusted_fixture_verifies_and_reports_a_live_tick_three_divergence() {
     ] {
         let before = fs::read(root.join(baseline)).unwrap();
         let (exit, report) = combined(baseline, extra);
-        assert_eq!(exit, 1, "{report}");
+        assert_eq!(exit, 3, "{report}");
         assert!(
             report["diagnostics"]
                 .as_array()

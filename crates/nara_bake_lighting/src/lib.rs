@@ -110,6 +110,15 @@ enum BakeError {
     Archive(DeliveryError),
     #[error(transparent)]
     Component(#[from] nara_scene::authoring::SceneComponentError),
+    #[error(
+        "cannot strip {component} from light '{name}' ({entity}); uncovered render layers: {layers:?}"
+    )]
+    UncoveredLightLayers {
+        entity: EntityUuid,
+        name: String,
+        component: &'static str,
+        layers: Vec<u8>,
+    },
 }
 
 fn invalid(error: impl std::fmt::Display) -> BakeError {
@@ -287,10 +296,19 @@ fn bake(
 }
 
 fn scene_error(error: BakeError) -> Diagnostic {
-    if let BakeError::Archive(error) = error {
-        return Diagnostic::from(&error);
+    match error {
+        BakeError::Archive(error) => Diagnostic::from(&error),
+        BakeError::UncoveredLightLayers { entity, .. } => {
+            let mut diagnostic = Diagnostic::error(
+                "nara.bake_lighting.uncovered_light_layers",
+                "lighting",
+                error.to_string(),
+            );
+            diagnostic.entity_id = Some(entity);
+            diagnostic
+        }
+        _ => Diagnostic::error("nara.bake_lighting.scene", "lighting", error.to_string()),
     }
-    Diagnostic::error("nara.bake_lighting.scene", "lighting", error.to_string())
 }
 
 #[derive(Default)]
@@ -337,11 +355,7 @@ fn bake_scene(
         .values()
         .flatten()
         .map(|&(row, _)| frames[&document.entities[row].id].layers);
-    let mut baked_layers = RenderLayers::NONE;
-    for layers in receiver_layers
-        .clone()
-        .chain(probes.iter().map(|probe| probe.layers))
-    {
+    for layers in receiver_layers.chain(probes.iter().map(|probe| probe.layers)) {
         if let std::collections::hash_map::Entry::Vacant(entry) = environments.entry(layers) {
             entry.insert(views.resolve(layers, products, &mut summary.unbaked_environments)?);
         }
@@ -349,9 +363,6 @@ fn bake_scene(
     let (probes, unbaked_probes): (Vec<_>, Vec<_>) = probes
         .into_iter()
         .partition(|probe| environments[&probe.layers].replaces_diffuse_ibl());
-    for layers in receiver_layers.chain(probes.iter().map(|probe| probe.layers)) {
-        baked_layers = baked_layers.union(layers);
-    }
     summary.probe_count = probes.len();
     let tracer = trace::Tracer::new(
         triangles,
@@ -362,6 +373,7 @@ fn bake_scene(
         report.include_direct,
     );
     let mut bound = BTreeSet::new();
+    let mut baked_layers = RenderLayers::NONE;
     for (key, faces) in pages {
         let baked = atlas::bake(
             &tracer,
@@ -372,6 +384,11 @@ fn bake_scene(
             stop,
         )?;
         summary.atlas_texel_coverage += baked.covered;
+        if baked.covered > 0 {
+            for &(row, _) in &bindings[&key] {
+                baked_layers = baked_layers.union(frames[&document.entities[row].id].layers);
+            }
+        }
         if let Some(atlas) = baked.atlas {
             let atlas_id = insert_atlas(&mut document.entities, asset.id(), key, &atlas)?;
             for &(row, mut source) in &bindings[&key] {
@@ -382,6 +399,25 @@ fn bake_scene(
                 document.entities[row].set(&source)?;
                 bound.insert(row);
             }
+        }
+    }
+    let mut strip = Vec::new();
+    if report.include_direct {
+        for (row, layers, component) in light_rows {
+            if !layers.intersects(baked_layers) {
+                continue;
+            }
+            let uncovered = RenderLayers::from_bits(layers.bits() & !baked_layers.bits());
+            if !uncovered.is_empty() {
+                let entity = &document.entities[row];
+                return Err(BakeError::UncoveredLightLayers {
+                    entity: entity.id,
+                    name: entity.name.clone(),
+                    component,
+                    layers: uncovered.iter().collect(),
+                });
+            }
+            strip.push((row, component));
         }
     }
     if report.dry_run {
@@ -410,26 +446,22 @@ fn bake_scene(
         document.entities[row].set(&component)?;
     }
     let mut stripped = BTreeSet::new();
-    if report.include_direct {
-        for (row, layers, component) in light_rows {
-            if layers.intersects(baked_layers) {
-                let entity = &mut document.entities[row];
-                entity.components.remove(&ComponentTypeId::new(component));
-                stripped.insert(row);
-            }
-        }
-        for &row in &stripped {
-            let entity = &mut document.entities[row];
-            if ![
-                DirectionalLight::COMPONENT_ID,
-                PointLight::COMPONENT_ID,
-                SpotLight::COMPONENT_ID,
-            ]
-            .into_iter()
-            .any(|id| entity.components.contains_key(&ComponentTypeId::new(id)))
-            {
-                remove::<LightCookie3d>(entity);
-            }
+    for (row, component) in strip {
+        let entity = &mut document.entities[row];
+        entity.components.remove(&ComponentTypeId::new(component));
+        stripped.insert(row);
+    }
+    for &row in &stripped {
+        let entity = &mut document.entities[row];
+        if ![
+            DirectionalLight::COMPONENT_ID,
+            PointLight::COMPONENT_ID,
+            SpotLight::COMPONENT_ID,
+        ]
+        .into_iter()
+        .any(|id| entity.components.contains_key(&ComponentTypeId::new(id)))
+        {
+            remove::<LightCookie3d>(entity);
         }
     }
     model::finish(&mut document, expansions, &bound, &stripped);

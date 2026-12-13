@@ -198,6 +198,8 @@ pub mod prelude {
         StartupStage::Scene as Startup,
         State, StateTransition, States, VirtualTime, in_state,
     };
+    #[cfg(feature = "asset-image-import")]
+    pub use nara_asset::image::load_image;
     #[cfg(any(
         feature = "runtime-2d",
         feature = "render-3d",

@@ -37,15 +37,11 @@ pub struct ReplayOutcome {
     pub diagnostics: Vec<Diagnostic>,
     #[serde(skip)]
     pub interrupted: bool,
-    #[serde(skip)]
-    regression: bool,
 }
 
 impl ReplayOutcome {
     fn from_report(report: ReplayVerificationReport, mut diagnostics: Vec<Diagnostic>) -> Self {
         use ReplayVerificationStatus as Status;
-        let regression = diagnostics_ok(&diagnostics)
-            && !matches!(report.status, Status::Matched | Status::InvalidLog);
         let (code, message) = match report.status {
             Status::Matched => ("", ""),
             Status::Diverged => (
@@ -125,7 +121,6 @@ impl ReplayOutcome {
             ok,
             diagnostics,
             interrupted: false,
-            regression,
         }
     }
 
@@ -154,12 +149,7 @@ impl ReplayOutcome {
             ok: false,
             diagnostics,
             interrupted,
-            regression: false,
         }
-    }
-
-    pub(super) fn is_regression(&self) -> bool {
-        self.regression
     }
 }
 
@@ -491,8 +481,10 @@ fn run_wasm_probe(
             observed.clone().into_os_string(),
         ],
     )?;
-    let actual =
-        read_json::<ReplayLog>(&observed).map_err(|error| invalid_log(&observed, &error))?;
+    let actual = read_json::<ReplayLog>(&observed).map_err(|error| {
+        Diagnostic::error("nara.replay.invalid_report", "replay", error.to_string())
+            .at_path(observed.to_string_lossy())
+    })?;
     Ok((
         baseline.log.compare_execution(&actual, verification),
         status,
@@ -811,9 +803,15 @@ fn cancelled() -> Diagnostic {
     )
 }
 
-fn invalid_log(path: &Path, error: &dyn std::fmt::Display) -> Diagnostic {
-    Diagnostic::error("nara.replay.invalid_log", "replay", error.to_string())
-        .at_path(path.to_string_lossy())
+fn invalid_log(path: &Path, error: &io::Error) -> Diagnostic {
+    let code = match error.kind() {
+        io::ErrorKind::NotFound
+        | io::ErrorKind::InvalidData
+        | io::ErrorKind::InvalidInput
+        | io::ErrorKind::FileTooLarge => "nara.replay.invalid_log",
+        _ => "nara.replay.log_read",
+    };
+    Diagnostic::error(code, "replay", error.to_string()).at_path(path.to_string_lossy())
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<T> {

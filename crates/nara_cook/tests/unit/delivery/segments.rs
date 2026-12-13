@@ -1,13 +1,17 @@
 #[cfg(feature = "3d")]
 use nara_asset::model::MeshTopology;
 use nara_asset::{
-    NpakEntryKind,
+    AssetLoadError, NpakEntryKind, RuntimeAssetBackend, RuntimeAssetSource, SegmentCancellation,
+    SegmentError, SegmentGet, SegmentHttpResponse, SegmentSink, SegmentTransport,
+    SegmentedAssetBackend,
     cooked::{NpakArchive, NpakCompression},
 };
 #[cfg(feature = "3d")]
 use nara_pbr_shader::{
     MaterialLayoutTier, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
 };
+use nara_scene::cooked::{CookedScene, boot};
+use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::delivery::assets::Payload;
@@ -292,7 +296,8 @@ fn web_boot_budget_charges_the_resident_record_for_the_entire_closure() {
         .insert(dependency, payload(NpakEntryKind::Raw, vec![], b"linked"));
     let grouping = Grouping::boot(&pack, &scene_ids(), &[]);
     let bytes = SegmentBudgetConfig::web_resident_product_bytes(5)
-        + SegmentBudgetConfig::web_resident_product_bytes(6);
+        + SegmentBudgetConfig::web_resident_product_bytes(6)
+        + SegmentBudgetConfig::web_resident_product_bytes(4 + 3 * 32);
     let mut budget = SegmentBudgetConfig {
         resident_output_bytes: bytes as usize,
         ..Default::default()
@@ -472,7 +477,7 @@ fn publish_replacement(
     .unwrap();
     let manifest = packs.stage_manifest(state, false).unwrap();
     let mut archive = state.stage_file(false).unwrap();
-    let archive_len = write_archive(&replacement, &[], archive.file()).unwrap();
+    let archive_len = write_archive(&replacement, None, &[], archive.file()).unwrap();
     archive.file().rewind().unwrap();
     let archive_hash = hash(archive.file()).unwrap();
     let receipt = CookReceipt::new("assets", Default::default())
@@ -659,43 +664,38 @@ fn web_files_follow_static_file_permissions_and_cook_stays_private() {
     );
 }
 
+struct StaticGet {
+    root: std::path::PathBuf,
+    requests: Arc<Mutex<Vec<SegmentId>>>,
+}
+
+impl SegmentTransport for StaticGet {
+    fn get(
+        &self,
+        get: SegmentGet,
+        sink: SegmentSink,
+    ) -> Result<Box<dyn Send + Sync>, SegmentError> {
+        self.requests.lock().unwrap().push(get.segment);
+        let bytes = fs::read(self.root.join(get.relative_url)).unwrap();
+        sink.response(SegmentHttpResponse::Full)?;
+        for chunk in bytes.chunks(get.max_chunk_bytes.min(13)) {
+            sink.push(chunk)?;
+        }
+        sink.complete(Ok(()));
+        Ok(Box::new(()))
+    }
+}
+
+fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
+    use std::task::{Context, Poll, Waker};
+    match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("fixture transports all chunks synchronously"),
+    }
+}
+
 #[test]
 fn web_boot_fixture_matches_cook_and_second_scene_is_only_fetched_on_request() {
-    use nara_asset::{
-        AssetLoadError, RuntimeAssetBackend, SegmentBudgetConfig, SegmentCancellation,
-        SegmentError, SegmentGet, SegmentHttpResponse, SegmentSink, SegmentTransport,
-        SegmentedAssetBackend,
-    };
-    use std::sync::{Arc, Mutex};
-
-    struct StaticGet {
-        root: std::path::PathBuf,
-        requests: Arc<Mutex<Vec<SegmentId>>>,
-    }
-    impl SegmentTransport for StaticGet {
-        fn get(
-            &self,
-            get: SegmentGet,
-            sink: SegmentSink,
-        ) -> Result<Box<dyn Send + Sync>, SegmentError> {
-            self.requests.lock().unwrap().push(get.segment);
-            let bytes = fs::read(self.root.join(get.relative_url)).unwrap();
-            sink.response(SegmentHttpResponse::Full)?;
-            for chunk in bytes.chunks(get.max_chunk_bytes.min(13)) {
-                sink.push(chunk)?;
-            }
-            sink.complete(Ok(()));
-            Ok(Box::new(()))
-        }
-    }
-    fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
-        use std::task::{Context, Poll, Waker};
-        match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(value) => value,
-            Poll::Pending => panic!("fixture transports all chunks synchronously"),
-        }
-    }
-
     let output = tempfile::tempdir().unwrap();
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../../../src/delivery/web/two-scenes.json")).unwrap();
@@ -742,6 +742,10 @@ fn web_boot_fixture_matches_cook_and_second_scene_is_only_fetched_on_request() {
     let cancel = SegmentCancellation::default();
     ready(backend.request_segment(SegmentId::BOOT, &cancel)).unwrap();
     assert_eq!(
+        boot::entry_scene(&RuntimeAssetSource::new(backend.clone())).unwrap(),
+        key(1)
+    );
+    assert_eq!(
         backend
             .read_resident(key(1), Some(NpakEntryKind::Scene))
             .unwrap()
@@ -762,6 +766,103 @@ fn web_boot_fixture_matches_cook_and_second_scene_is_only_fetched_on_request() {
         b"second scene"
     );
     assert_eq!(*requests.lock().unwrap(), [SegmentId::BOOT, SegmentId(1)]);
+}
+
+#[test]
+fn renamed_and_reordered_delivery_scenes_boot_on_desktop_and_web() {
+    use crate::{
+        delivery::{CookPolicy, ExportTarget, cook_project, default_importers, prepare},
+        process::ProjectTrust,
+        project::read_manifest_config,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path();
+    let assets = project.join("assets");
+    fs::create_dir(&assets).unwrap();
+    for (name, key) in [("first", key(1)), ("second", key(2))] {
+        let id = key.source_id();
+        fs::write(
+            assets.join(format!("{name}.scene.ron")),
+            format!(r#"Scene(version: 1, id: "{id}", entities: [])"#),
+        )
+        .unwrap();
+        fs::write(
+            assets.join(format!("{name}.scene.ron.meta")),
+            format!(r#"AssetMeta(id: "{id}", importer: "nara.scene", settings: ())"#),
+        )
+        .unwrap();
+    }
+    for (first, second, selected) in [
+        ("first.scene.ron", "second.scene.ron", key(1)),
+        ("renamed.scene.ron", "second.scene.ron", key(1)),
+        ("second.scene.ron", "renamed.scene.ron", key(2)),
+    ] {
+        if first == "renamed.scene.ron" {
+            for suffix in [".scene.ron", ".scene.ron.meta"] {
+                fs::rename(
+                    assets.join(format!("first{suffix}")),
+                    assets.join(format!("renamed{suffix}")),
+                )
+                .unwrap();
+            }
+        }
+        fs::write(project.join("nara.toml"), format!(
+            "[project]\nname = 'Fixture'\nversion = '0.1.0'\n[delivery]\nscenes = ['{first}', '{second}']\n"
+        )).unwrap();
+
+        let trust = ProjectTrust::Untrusted;
+        let report = cook_project(project, trust, || false, |_| {}).unwrap();
+        let host = boot::open_scene_archive(report.archive).unwrap();
+        let manifest = read_manifest_config(project).unwrap();
+        let mut cooker = prepare(
+            project,
+            &manifest,
+            ExportTarget::Web,
+            CookPolicy::from(trust),
+            default_importers().unwrap(),
+            &mut || false,
+            &mut |_| {},
+        )
+        .unwrap();
+        let roots = cooker
+            .resolve_roots(manifest.delivery.as_ref().unwrap())
+            .unwrap();
+        let pack = cooker
+            .build_pack(&roots.scenes, &roots.assets, &mut || false)
+            .unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let published = export_web(
+            &pack,
+            &roots.scenes,
+            &roots.boot_assets,
+            output.path(),
+            &mut || false,
+        )
+        .unwrap();
+        let backend = SegmentedAssetBackend::new(
+            published.manifest,
+            StaticGet {
+                root: output.path().into(),
+                requests: Arc::default(),
+            },
+            SegmentBudgetConfig::default(),
+        );
+        ready(backend.request_segment(SegmentId::BOOT, &SegmentCancellation::default())).unwrap();
+        let web = RuntimeAssetSource::new(backend);
+        let read_entry = |source: &RuntimeAssetSource| {
+            let entry = boot::entry_scene(source).unwrap();
+            assert_eq!(entry, selected);
+            let bytes = source
+                .backend()
+                .read_resident(entry, Some(NpakEntryKind::Scene))
+                .unwrap()
+                .bytes;
+            CookedScene::parse(&bytes).unwrap();
+            bytes
+        };
+        assert_eq!(read_entry(&host), read_entry(&web));
+    }
 }
 
 #[test]
@@ -819,7 +920,7 @@ fn deferred_stream_audio_stays_out_of_boot_segment_and_prefetch_edges() {
     let report = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
     let segmented = report.segmented.expect("segmented delivery report");
     let manifest = AssetBuildManifest::decode(&fs::read(&segmented.manifest).unwrap()).unwrap();
-    assert_eq!(manifest.boot().product_count, 1);
+    assert_eq!(manifest.boot().product_count, 2);
     assert!(manifest.boot().dependencies.is_empty());
     let boot_archive = NpakArchive::open(
         segmented

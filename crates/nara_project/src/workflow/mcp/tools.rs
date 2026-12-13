@@ -387,6 +387,7 @@ fn verify(project: &Path, args: VerifyArgs, trust: ProjectTrust) -> ToolOutput {
         report_file: args.budget_report.map(|path| project.join(path)),
         config_file: args.budget_file.map(|path| project.join(path)),
         trace_out: args.trace_out.map(|path| project.join(path)),
+        strict: false,
     };
     let budget = if args.suite == VerifySuite::Budget || budget != BudgetOptions::default() {
         Some(budget)

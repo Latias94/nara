@@ -39,11 +39,11 @@ fn main() -> std::process::ExitCode {
 
     let arguments: Vec<_> = env::args_os().skip(1).collect();
     let machine = arguments.iter().any(|arg| arg == "--json");
-    let (report, code): (CaptureReport, ExitCode) =
+    let (report, code): (CaptureReport, u8) =
         match secure_library_search().map(|()| args::parse(arguments)) {
             Err(error) => (
                 failure("nara.shot.library_search_failed", &error.to_string()),
-                ExitCode::FAILURE,
+                3,
             ),
             Ok(Ok(args::Command::Version)) => {
                 println!("nara-shot {}", env!("CARGO_PKG_VERSION"));
@@ -53,45 +53,58 @@ fn main() -> std::process::ExitCode {
                 print!("{}", args::HELP);
                 return ExitCode::SUCCESS;
             }
-            Ok(Ok(args::Command::Budget(options))) => match budget::run(&options) {
+            Ok(Ok(args::Command::Budget(options, strict))) => match budget::run(&options, strict) {
                 Ok(capture) => {
                     let stdout = &mut io::stdout().lock();
                     return match budget::write_report(&mut *stdout, &capture)
                         .and_then(|()| writeln!(stdout))
                     {
-                        Ok(()) => ExitCode::SUCCESS,
+                        Ok(()) => {
+                            if capture.ok {
+                                ExitCode::SUCCESS
+                            } else {
+                                ExitCode::FAILURE
+                            }
+                        }
                         Err(error) => {
                             eprintln!("Could not write budget report: {error}");
-                            ExitCode::FAILURE
+                            ExitCode::from(3)
                         }
                     };
                 }
-                Err(error) => (failure(error.code(), &error.to_string()), ExitCode::FAILURE),
+                Err(error) => (failure(error.code(), &error.to_string()), error.exit_code()),
             },
             Ok(Ok(args::Command::Capture(options, out))) => match capture::run(&options, &out) {
                 Ok(report) => {
-                    let code = if report.ok {
-                        ExitCode::SUCCESS
-                    } else {
-                        ExitCode::FAILURE
-                    };
+                    let code = u8::from(!report.ok);
                     (report, code)
                 }
-                Err(error) => (failure(error.code(), &error.to_string()), ExitCode::FAILURE),
+                Err(error) => (failure(error.code(), &error.to_string()), error.exit_code()),
             },
-            Ok(Err(error)) => (
-                failure("nara.shot.invalid_arguments", &error),
-                ExitCode::from(2),
-            ),
+            Ok(Err(error)) => (failure("nara.shot.invalid_arguments", &error), 2),
         };
     if machine {
         let stdout = &mut io::stdout().lock();
-        if let Err(error) = serde_json::to_writer(&mut *stdout, &report)
+        let kind = match code {
+            1 => Some("domain"),
+            2 => Some("usage"),
+            3 => Some("tool"),
+            _ => None,
+        };
+        let encoded = if let Some(kind) = kind {
+            serde_json::to_value(&report).and_then(|mut payload| {
+                payload["failure_kind"] = kind.into();
+                serde_json::to_writer(&mut *stdout, &payload)
+            })
+        } else {
+            serde_json::to_writer(&mut *stdout, &report)
+        };
+        if let Err(error) = encoded
             .map_err(io::Error::other)
             .and_then(|()| writeln!(stdout))
         {
             eprintln!("Could not write capture report: {error}");
-            return ExitCode::FAILURE;
+            return ExitCode::from(3);
         }
     } else {
         if let Some(evidence) = report.evidence {
@@ -111,7 +124,7 @@ fn main() -> std::process::ExitCode {
             );
         }
     }
-    code
+    ExitCode::from(code)
 }
 
 #[cfg(windows)]
@@ -162,5 +175,5 @@ fn diagnostic(
 #[cfg(not(any(unix, windows)))]
 fn main() -> std::process::ExitCode {
     eprintln!("nara-shot requires a native host with a WGPU backend.");
-    std::process::ExitCode::FAILURE
+    std::process::ExitCode::from(3)
 }

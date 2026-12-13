@@ -3,23 +3,20 @@ use std::error::Error;
 use game_components::{Turntable, register_game_components};
 use nara::{
     prelude::{
-        App, AssetAppExt, DefaultPlugins, Quat, Query, Res, RuntimeAssetSource,
+        App, AssetAppExt, AssetId, DefaultPlugins, Quat, Query, Res, RuntimeAssetSource,
         Transform3d, Update, VirtualTime,
     },
     pbr_shader::PsoManifest,
     render3d::configure_pso_prewarm,
 };
+#[cfg(not(all(feature = "source", any(target_os = "linux", target_os = "macos", windows))))]
+use nara::scene::cooked::boot;
 
 #[cfg(all(
     feature = "editor-play",
     any(target_os = "linux", target_os = "macos", windows)
 ))]
 mod editor_play;
-
-#[cfg(not(target_arch = "wasm32"))]
-const ENTRY_SCENE: &str = "main.scene.ron";
-#[cfg(target_arch = "wasm32")]
-const ENTRY_SCENE_ID: &str = "{entry_scene_id}";
 
 #[cfg(target_arch = "wasm32")]
 fn main() {}
@@ -31,7 +28,8 @@ use nara::asset::web::{wasm_bindgen, wasm_bindgen_futures};
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
     async {
-        let source = nara::scene::cooked::boot::open_web_scene_archive().await?;
+        let source = boot::open_web_scene_archive().await?;
+        let entry = boot::entry_scene(&source)?.source_id();
         let manifest = nara::render3d::load_web_pso_manifest()
             .await
             .map_err(|error| {
@@ -39,7 +37,7 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
                     .as_string()
                     .unwrap_or_else(|| "could not load the web PSO manifest".into())
             })?;
-        build_app(source, manifest)?.run()?;
+        build_app(source, entry, manifest)?.run()?;
         Ok::<(), Box<dyn Error>>(())
     }
     .await
@@ -56,23 +54,26 @@ fn main() -> Result<(), Box<dyn Error>> {
         return editor_play::run(&snapshot);
     }
     #[cfg(all(feature = "source", any(target_os = "linux", target_os = "macos", windows)))]
-    let (source, manifest) = {
+    let (source, entry, manifest) = {
         let project = std::env::current_dir()?;
-        (
-            nara_cook::preview::mount_project_source(&project, &game_components::game_component_schemas()?)?,
-            nara::render3d::read_pso_manifest(&project.join(".nara"))?,
-        )
+        let (source, entry) = nara_cook::preview::mount_project_entry_scene(
+            &project, &game_components::game_component_schemas()?,
+        )?;
+        (source, entry, nara::render3d::read_pso_manifest(&project.join(".nara"))?)
     };
     #[cfg(not(all(feature = "source", any(target_os = "linux", target_os = "macos", windows))))]
-    let (source, manifest) = nara::scene::cooked::boot::open_packaged_scene_archive_with(
-        nara::render3d::read_pso_manifest,
-    )?;
-    build_app(source, manifest)?.run()?;
+    let (source, entry, manifest) = {
+        let (source, manifest) = boot::open_packaged_scene_archive_with(nara::render3d::read_pso_manifest)?;
+        let entry = boot::entry_scene(&source)?.source_id();
+        (source, entry, manifest)
+    };
+    build_app(source, entry, manifest)?.run()?;
     Ok(())
 }
 
 fn build_app(
     source: RuntimeAssetSource,
+    entry: AssetId,
     manifest: Option<PsoManifest>,
 ) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
@@ -93,10 +94,7 @@ fn build_app(
     configure_pso_prewarm(app.world_mut()?, manifest, &source)?;
     register_game_components(&mut app)?;
 
-    #[cfg(not(target_arch = "wasm32"))]
-    nara::scene::switch_scene_path_sync(app.world_mut()?, ENTRY_SCENE)?;
-    #[cfg(target_arch = "wasm32")]
-    nara::scene::switch_scene_sync(app.world_mut()?, ENTRY_SCENE_ID.parse()?)?;
+    nara::scene::switch_scene_sync(app.world_mut()?, entry)?;
 
     app.add_systems(Update, spin)?;
     Ok(app)

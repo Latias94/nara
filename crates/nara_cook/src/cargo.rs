@@ -13,6 +13,23 @@ use thiserror::Error;
 
 use crate::process::{OutputLine, OutputStream, ProjectTrust, SupervisedProcess};
 
+/// Whether Cargo may create or change the workspace lockfile.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockfilePolicy {
+    #[default]
+    Locked,
+    Unlocked,
+}
+
+impl LockfilePolicy {
+    fn append_argument(self, arguments: &mut Vec<OsString>) {
+        if self == Self::Locked {
+            arguments.push("--locked".into());
+        }
+    }
+}
+
 /// Selects one binary from a package for an incremental Cargo build.
 #[derive(Debug, Clone, Copy)]
 pub struct BuildRequest<'paths> {
@@ -26,6 +43,7 @@ pub struct BuildRequest<'paths> {
     pub features: &'paths [&'paths str],
     pub release: bool,
     pub no_default_features: bool,
+    pub lockfile: LockfilePolicy,
     /// Optional operation-owned directory for final artifacts. Cargo's build cache stays in place.
     pub artifact_directory: Option<&'paths Path>,
 }
@@ -41,6 +59,7 @@ impl<'paths> BuildRequest<'paths> {
             features: &[],
             release: false,
             no_default_features: false,
+            lockfile: LockfilePolicy::Unlocked,
             artifact_directory: None,
         }
     }
@@ -53,7 +72,8 @@ impl<'paths> BuildRequest<'paths> {
         Ok(manifest)
     }
 
-    pub fn append_feature_arguments(&self, arguments: &mut Vec<OsString>) {
+    pub(crate) fn append_resolution_arguments(&self, arguments: &mut Vec<OsString>) {
+        self.lockfile.append_argument(arguments);
         if self.no_default_features {
             arguments.push("--no-default-features".into());
         }
@@ -154,6 +174,8 @@ pub enum BuildError {
     MetadataFailed(ExitStatus),
     #[error("could not read Cargo build directory: {0}")]
     Metadata(#[from] serde_json::Error),
+    #[error("could not get the Rust toolchain version ({0})")]
+    RustcVersionFailed(ExitStatus),
     #[error("Cargo produced an executable outside the operation's artifact directory: {0}")]
     ArtifactOutsideDirectory(PathBuf),
 }
@@ -183,6 +205,8 @@ pub(crate) struct BuildArtifact {
     pub(crate) executable: PathBuf,
     #[cfg(feature = "delivery")]
     pub(crate) opt_level: Option<String>,
+    #[cfg(feature = "delivery")]
+    pub(crate) features: Vec<String>,
 }
 
 pub(crate) fn build_interruptible_in_profile(
@@ -222,13 +246,23 @@ pub(crate) fn build_interruptible_in_profile(
     } else if request.release {
         arguments.push("--release".into());
     }
-    request.append_feature_arguments(&mut arguments);
+    request.append_resolution_arguments(&mut arguments);
     let artifact_directory = request
         .artifact_directory
         .map(Path::canonicalize)
         .transpose()?;
     if let Some(artifacts) = &artifact_directory {
-        let build_dir = cargo_build_directory(&directory, &manifest, &cargo, &mut stop, &mut emit)?;
+        let metadata = workspace_metadata(
+            &directory,
+            &manifest,
+            &cargo,
+            request.lockfile,
+            &mut stop,
+            &mut emit,
+        )?;
+        let build_dir = metadata
+            .build_directory
+            .unwrap_or(metadata.target_directory);
         let build_dir = build_dir.to_str().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -261,6 +295,8 @@ pub(crate) fn build_interruptible_in_profile(
     }
     #[cfg(feature = "delivery")]
     let opt_level = messages.opt_level.take();
+    #[cfg(feature = "delivery")]
+    let features = std::mem::take(&mut messages.features);
     let executable = messages.finish(status)?;
     if let Some(artifacts) = artifact_directory
         && !executable.canonicalize()?.starts_with(artifacts)
@@ -271,22 +307,27 @@ pub(crate) fn build_interruptible_in_profile(
         executable,
         #[cfg(feature = "delivery")]
         opt_level,
+        #[cfg(feature = "delivery")]
+        features,
     })
 }
 
-fn cargo_build_directory(
+#[derive(Deserialize)]
+pub(crate) struct CargoWorkspace {
+    pub(crate) build_directory: Option<PathBuf>,
+    pub(crate) target_directory: PathBuf,
+    #[cfg(feature = "delivery")]
+    pub(crate) workspace_root: PathBuf,
+}
+
+pub(crate) fn workspace_metadata(
     directory: &Path,
     manifest: &Path,
     cargo: &Path,
+    lockfile: LockfilePolicy,
     stop: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(BuildEvent),
-) -> Result<PathBuf, BuildError> {
-    #[derive(Deserialize)]
-    struct CargoDirectories {
-        build_directory: Option<PathBuf>,
-        target_directory: PathBuf,
-    }
-
+) -> Result<CargoWorkspace, BuildError> {
     let mut arguments = [
         "metadata",
         "--format-version=1",
@@ -296,6 +337,7 @@ fn cargo_build_directory(
     .map(OsString::from)
     .to_vec();
     arguments.push(manifest.as_os_str().to_owned());
+    lockfile.append_argument(&mut arguments);
     let mut interrupted = false;
     let (status, output) = crate::process::capture_stdout(
         directory,
@@ -314,10 +356,7 @@ fn cargo_build_directory(
     if !status.success() {
         return Err(BuildError::MetadataFailed(status));
     }
-    let directories: CargoDirectories = serde_json::from_slice(&output)?;
-    Ok(directories
-        .build_directory
-        .unwrap_or(directories.target_directory))
+    Ok(serde_json::from_slice(&output)?)
 }
 
 #[derive(Deserialize)]
@@ -329,6 +368,9 @@ enum CargoMessage {
         executable: Option<PathBuf>,
         #[cfg(feature = "delivery")]
         profile: Option<CargoArtifactProfile>,
+        #[cfg(feature = "delivery")]
+        #[serde(default)]
+        features: Vec<String>,
     },
     CompilerMessage {
         package_id: String,
@@ -359,6 +401,8 @@ struct BuildMessages<'selection> {
     executable: Option<PathBuf>,
     #[cfg(feature = "delivery")]
     opt_level: Option<String>,
+    #[cfg(feature = "delivery")]
+    features: Vec<String>,
     ambiguous: bool,
     successful: bool,
 }
@@ -371,6 +415,8 @@ impl<'selection> BuildMessages<'selection> {
             executable: None,
             #[cfg(feature = "delivery")]
             opt_level: None,
+            #[cfg(feature = "delivery")]
+            features: Vec::new(),
             ambiguous: false,
             successful: false,
         }
@@ -388,6 +434,8 @@ impl<'selection> BuildMessages<'selection> {
                 executable: Some(executable),
                 #[cfg(feature = "delivery")]
                 profile,
+                #[cfg(feature = "delivery")]
+                mut features,
             }) if target.name == self.binary
                 && target.kind.iter().any(|kind| kind == "bin")
                 && fs::canonicalize(&manifest_path).is_ok_and(|path| path == self.manifest) =>
@@ -399,6 +447,8 @@ impl<'selection> BuildMessages<'selection> {
                     #[cfg(feature = "delivery")]
                     {
                         self.opt_level = profile.map(|profile| profile.opt_level);
+                        features.sort_unstable();
+                        self.features = features;
                     }
                 }
             }
@@ -450,6 +500,51 @@ fn diagnostic_code<'input, D: Deserializer<'input>>(
 pub fn cargo_executable() -> io::Result<PathBuf> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     program_path(&cargo)
+}
+
+#[cfg(feature = "delivery")]
+pub(crate) fn rustc_executable() -> io::Result<PathBuf> {
+    if let Some(rustc) = env::var_os("RUSTC").or_else(|| env::var_os("CARGO_BUILD_RUSTC")) {
+        return program_path(&rustc);
+    }
+    let sibling = cargo_executable()
+        .ok()
+        .map(|cargo| cargo.with_file_name(if cfg!(windows) { "rustc.exe" } else { "rustc" }));
+    sibling
+        .filter(|path| path.is_file())
+        .map_or_else(|| program_path(OsStr::new("rustc")), Ok)
+}
+
+#[cfg(feature = "delivery")]
+pub(crate) fn rustc_version(
+    project: &Path,
+    stop: &mut impl FnMut() -> bool,
+    emit: &mut impl FnMut(BuildEvent),
+) -> Result<String, BuildError> {
+    let mut interrupted = false;
+    let (status, output) = crate::process::capture_stdout(
+        project,
+        &rustc_executable()?,
+        &["--version".into()],
+        4096,
+        || {
+            interrupted = interrupted || stop();
+            interrupted
+        },
+        |line| emit(BuildEvent::Output(line)),
+    )?;
+    if interrupted || stop() {
+        return Err(BuildError::Interrupted);
+    }
+    if !status.success() {
+        return Err(BuildError::RustcVersionFailed(status));
+    }
+    let version = String::from_utf8_lossy(&output);
+    let version = version.trim();
+    if version.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "rustc returned no version").into());
+    }
+    Ok(version.into())
 }
 
 pub fn program_path(program: &OsStr) -> io::Result<PathBuf> {

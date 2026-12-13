@@ -2,34 +2,41 @@ use std::{io, time::Instant};
 
 use nara::{
     app::profiling::RuntimeBudgetSnapshot,
-    asset::{AssetStates, cooked::NpakArchive, is_runtime_asset_resident},
+    asset::{AssetStates, is_runtime_asset_resident},
+    core::AssetId,
     render_core::{ExtractedViews, RenderFrameSourceGeneration, RenderFrameTarget},
     render_wgpu::OffscreenFrame,
 };
-use nara_dev_protocol::visual_verification::open_regular;
 use serde_json::{Value, json};
 
 use crate::{
     args::Options,
     capture::{self, CaptureError},
     readback,
-    wire::CaptureDiagnostic,
+    wire::{CaptureAdapter, CaptureDiagnostic, CaptureSeverity},
 };
 
 const WARMUP_FRAMES: u64 = 8;
 
 pub struct BudgetCapture {
+    pub ok: bool,
+    scene_id: AssetId,
+    archive_blake3: String,
+    adapter: CaptureAdapter,
+    skipped_component_count: usize,
+    skipped_dependency_count: usize,
     samples: Vec<Value>,
     diagnostics: Vec<CaptureDiagnostic>,
 }
 
-pub fn run(options: &Options) -> Result<BudgetCapture, CaptureError> {
-    let archive = NpakArchive::from_file(open_regular(&options.archive)?)?;
+pub fn run(options: &Options, strict: bool) -> Result<BudgetCapture, CaptureError> {
+    let (archive, archive_blake3) = capture::open_hashed_archive(&options.archive)?;
     let scene = capture::select_scene(&archive, options.scene.as_deref())?;
     let view_count = options.cameras.len().max(1);
     let preview = capture::prepare_preview(archive, scene, view_count, options)?;
     let mut app = preview.app;
     let mut renderer = capture::preview_renderer(&mut app, options.backend)?;
+    let adapter = capture::adapter_info(&renderer);
     let generation =
         RenderFrameSourceGeneration::try_acquire().ok_or(CaptureError::IncompleteTarget)?;
     let mut samples = Vec::with_capacity(options.frames as usize);
@@ -73,9 +80,28 @@ pub fn run(options: &Options) -> Result<BudgetCapture, CaptureError> {
             samples.push(sample(runtime, resident_assets, vram_bytes));
         }
     }
+    let skipped_component_count = preview
+        .spawned
+        .skipped_components
+        .iter()
+        .map(|entry| entry.row_count)
+        .sum();
+    let skipped_dependency_count = preview.spawned.skipped_dependencies.len();
+    let ok = !strict || (skipped_component_count == 0 && skipped_dependency_count == 0);
+    let severity = if strict {
+        CaptureSeverity::Error
+    } else {
+        CaptureSeverity::Warning
+    };
     Ok(BudgetCapture {
+        ok,
+        scene_id: scene.source_id(),
+        archive_blake3,
+        adapter,
+        skipped_component_count,
+        skipped_dependency_count,
         samples,
-        diagnostics: capture::skipped_diagnostics(scene, &preview.spawned),
+        diagnostics: capture::skipped_diagnostics(scene, &preview.spawned, severity),
     })
 }
 
@@ -102,7 +128,13 @@ pub fn write_report(output: impl io::Write, capture: &BudgetCapture) -> io::Resu
         output,
         &json!({
             "schema_version": 1,
-            "ok": true,
+            "ok": capture.ok,
+            "failure_kind": (!capture.ok).then_some("domain"),
+            "scene_id": capture.scene_id,
+            "archive_blake3": capture.archive_blake3,
+            "adapter": capture.adapter,
+            "skipped_component_count": capture.skipped_component_count,
+            "skipped_dependency_count": capture.skipped_dependency_count,
             "vram_bytes_source": "wgpu_allocator_reserved",
             "diagnostics": capture.diagnostics,
             "snapshots": capture.samples,
@@ -155,6 +187,20 @@ mod tests {
         write_report(
             &mut output,
             &BudgetCapture {
+                ok: true,
+                scene_id: "0193a100-1111-7000-8000-000000000001".parse().unwrap(),
+                archive_blake3: "0".repeat(64),
+                adapter: CaptureAdapter {
+                    name: "Fixture".into(),
+                    backend: "vulkan".into(),
+                    device_type: "DiscreteGpu".into(),
+                    vendor_id: 0,
+                    device_id: 0,
+                    driver: String::new(),
+                    driver_info: String::new(),
+                },
+                skipped_component_count: 0,
+                skipped_dependency_count: 0,
                 samples: vec![snapshot, sample(runtime, 4, None)],
                 diagnostics: Vec::new(),
             },
@@ -162,6 +208,11 @@ mod tests {
         .unwrap();
         let series: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(series["schema_version"], 1);
+        assert_eq!(series["scene_id"], "0193a100-1111-7000-8000-000000000001");
+        assert_eq!(series["archive_blake3"], "0".repeat(64));
+        assert_eq!(series["adapter"]["name"], "Fixture");
+        assert_eq!(series["skipped_component_count"], 0);
+        assert_eq!(series["skipped_dependency_count"], 0);
         let decoded: Vec<BudgetSnapshot> =
             serde_json::from_value(series["snapshots"].clone()).unwrap();
         assert_eq!(decoded.len(), 2);

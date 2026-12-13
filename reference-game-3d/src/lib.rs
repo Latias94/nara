@@ -7,6 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+use nara::scene::cooked::boot;
 use nara::{pbr_shader::PsoManifest, prelude::*, render3d::configure_pso_prewarm};
 
 mod drone;
@@ -27,7 +29,7 @@ const TITLE: &str = "Relay Vault";
 #[cfg(target_arch = "wasm32")]
 const PROJECT_ID: &str = "b2e65352-1b77-4780-8989-4b60c968d8fe";
 #[cfg(not(target_arch = "wasm32"))]
-const USAGE: &str = "relay-vault [--archive <game.npak>] [--verify-3d | --verify-audio | --verify-replay | --record-replay <log.json> | --verify-window]";
+const USAGE: &str = "relay-vault [--archive <game.npak> | --project <dir>] [--verify-3d | --verify-audio | --verify-replay | --record-replay <log.json> | --verify-window]";
 
 #[cfg(target_arch = "wasm32")]
 pub async fn start_segmented() -> Result<(), wasm_bindgen::JsValue> {
@@ -64,6 +66,7 @@ async fn start_web() -> GameResult<()> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run() -> GameResult<()> {
     let mut archive = None;
+    let mut project = None;
     let mut mode = None;
     let mut record = None;
     #[cfg(feature = "editor-play")]
@@ -81,6 +84,9 @@ pub fn run() -> GameResult<()> {
             }
             Some("--archive") if archive.is_none() => {
                 archive = Some(PathBuf::from(arguments.next().ok_or(USAGE)?));
+            }
+            Some("--project") if project.is_none() => {
+                project = Some(PathBuf::from(arguments.next().ok_or(USAGE)?));
             }
             #[cfg(feature = "editor-play")]
             Some("--editor-play") if snapshot.is_none() => {
@@ -101,12 +107,18 @@ pub fn run() -> GameResult<()> {
             _ => return Err(USAGE.into()),
         }
     }
+    if archive.is_some() && project.is_some() {
+        return Err(USAGE.into());
+    }
     #[cfg(feature = "editor-play")]
     if let Some(snapshot) = snapshot {
         if mode.is_some() || record.is_some() {
             return Err("--editor-play cannot be combined with a verification mode".into());
         }
-        let project = editor_play::project_root(&snapshot, archive.as_deref())?;
+        let project = match project {
+            Some(project) => project,
+            None => editor_play::project_root(&snapshot, archive.as_deref())?,
+        };
         let (source, document) =
             editor_play::mount_snapshot_with_identity(&project, &snapshot, archive.as_deref())?;
         return editor_play::run(window_app(&source, None)?, document);
@@ -123,20 +135,30 @@ pub fn run() -> GameResult<()> {
         any(target_os = "linux", target_os = "macos", windows)
     ))]
     if archive.is_none()
+        && project.is_none()
+        && !packaged_archive()?.is_file()
         && record.is_none()
         && replay_input.is_none()
-        && mode.as_deref().is_none_or(|mode| mode == "--verify-window")
+        && mode.is_none()
     {
         let project = std::env::current_dir()?;
         let source = nara_cook::preview::mount_project_source(&project, &Default::default())?;
-        return run_window(source, None, mode.is_some());
+        return run_window(source, None, false);
     }
-    let archive = archive.map_or_else(default_archive, Ok)?;
+    let archive = archive
+        .or_else(|| project.map(|root| root.join(".nara/game.npak")))
+        .map_or_else(default_archive, Ok)?;
     if record.is_some()
         || replay_input.is_some()
         || mode.as_deref() == Some(OsStr::new("--verify-replay"))
     {
-        let (source, metadata) = simulation::replay::open_archive(&archive)?;
+        let (source, metadata) = boot::with_scene_archive_snapshot(&archive, |_| {
+            let loaded = simulation::replay::open_archive(&archive)?;
+            if mode.is_some() {
+                print_archive_evidence(&archive)?;
+            }
+            Ok::<_, Box<dyn Error>>(loaded)
+        })?;
         #[cfg(feature = "replay-probe")]
         if let Some(path) = record {
             return simulation::replay::record(&source, &metadata, &path);
@@ -147,13 +169,16 @@ pub fn run() -> GameResult<()> {
         }
         return simulation::replay::verify(&source, &metadata);
     }
-    let (source, manifest) = nara::scene::cooked::boot::open_scene_archive_with(
-        &archive,
-        nara::render3d::read_pso_manifest,
-    )
+    let (source, manifest) = boot::open_scene_archive_with(&archive, |directory| {
+        let manifest = nara::render3d::read_pso_manifest(directory)?;
+        if mode.is_some() {
+            print_archive_evidence(&archive)?;
+        }
+        Ok(manifest)
+    })
     .map_err(|error| {
         format!(
-            "{}: {error}. Cook Relay Vault or pass --archive <game.npak>",
+            "{}: {error}. Cook Relay Vault and pass --project <dir>, or pass --archive <game.npak>",
             archive.display()
         )
     })?;
@@ -166,19 +191,42 @@ pub fn run() -> GameResult<()> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn default_archive() -> std::io::Result<PathBuf> {
-    let packaged = std::env::current_exe()?.with_file_name("game.npak");
-    Ok(select_default_archive(&std::env::current_dir()?, packaged))
+    let packaged = packaged_archive()?;
+    let current = (cfg!(feature = "source") && !packaged.is_file())
+        .then(std::env::current_dir)
+        .transpose()?;
+    Ok(select_default_archive(current.as_deref(), packaged))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn select_default_archive(current: &Path, packaged: PathBuf) -> PathBuf {
-    for root in [current, &current.join("reference-game-3d")] {
-        let cooked = root.join(".nara/game.npak");
-        if root.join("nara.toml").is_file() && cooked.is_file() {
-            return cooked;
+fn packaged_archive() -> std::io::Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name("game.npak"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn select_default_archive(dev_cwd: Option<&Path>, packaged: PathBuf) -> PathBuf {
+    if let Some(current) = dev_cwd
+        && !packaged.is_file()
+    {
+        for root in [current, &current.join("reference-game-3d")] {
+            let cooked = root.join(".nara/game.npak");
+            if root.join("nara.toml").is_file() && cooked.is_file() {
+                return cooked;
+            }
         }
     }
     packaged
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn print_archive_evidence(path: &Path) -> std::io::Result<()> {
+    let path = std::path::absolute(path)?;
+    println!(
+        "Archive {} (BLAKE3 {})",
+        path.display(),
+        boot::archive_blake3(&path)?
+    );
+    Ok(())
 }
 
 fn install_game(
@@ -226,4 +274,42 @@ fn run_window(
         );
     }
     Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod archive_tests {
+    use std::fs;
+
+    use super::{GameResult, select_default_archive};
+
+    #[test]
+    fn default_archive_prefers_the_package_across_working_directories() -> GameResult<()> {
+        let temporary = tempfile::tempdir()?;
+        let checkout = temporary.path().join("checkout");
+        let project = checkout.join("reference-game-3d");
+        let cooked = project.join(".nara/game.npak");
+        fs::create_dir_all(project.join(".nara"))?;
+        fs::write(project.join("nara.toml"), [])?;
+        fs::write(&cooked, b"project cook")?;
+
+        let export = temporary.path().join("export");
+        fs::create_dir(&export)?;
+        let packaged = export.join("game.npak");
+        fs::write(&packaged, b"packaged archive")?;
+
+        for cwd in [&project, &checkout, &export] {
+            assert_eq!(
+                select_default_archive(Some(cwd), packaged.clone()),
+                packaged
+            );
+        }
+        fs::remove_file(&packaged)?;
+        assert_eq!(select_default_archive(None, packaged.clone()), packaged);
+        assert_eq!(
+            select_default_archive(Some(&project), packaged.clone()),
+            cooked
+        );
+        assert_eq!(select_default_archive(Some(&checkout), packaged), cooked);
+        Ok(())
+    }
 }

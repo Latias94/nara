@@ -163,12 +163,14 @@ fn stock_importers_cook_standalone_materials_and_explicit_csv_and_po_roles() {
     fs::write(root.join("keys.csv.meta"), &keys_meta).unwrap();
     let diagnostics =
         check_project_with_options(project, CheckOptions { fix_sidecars: true }).unwrap();
-    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].code, "nara.assets.sidecar_created");
     let report = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
     let archive = NpakArchive::open(report.archive).unwrap();
     let material_id = archive
         .resolve_path(&AssetSourcePath::new("surface.mat3d.ron").unwrap())
         .unwrap();
+    assert_eq!(diagnostics[0].asset_id, Some(material_id));
     let material = nara_asset::model::Material3dAsset::from_cooked(
         &archive
             .read_kind(material_id, NpakEntryKind::Material3d)

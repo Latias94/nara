@@ -20,7 +20,9 @@ use crate::play::{BuildEvent, OutputLine, ProjectTrust};
 
 use super::{
     check_project,
-    diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, DiagnosticSeverity, diagnostics_ok},
+    diagnostics::{
+        DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, DiagnosticSeverity, FailureKind, diagnostics_ok,
+    },
     inspect::{
         ProjectInspection, StaticSpatialVerification, inspect_project, verify_static_spatial,
     },
@@ -127,56 +129,21 @@ pub struct VerifyReport {
     pub perf: Option<PerfReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetReport>,
-    #[serde(skip)]
-    tool_error: bool,
 }
 
 impl VerifyReport {
     #[must_use]
     pub fn exit_code(&self) -> u8 {
-        if self.ok {
-            0
-        } else if self.tool_error {
-            1
-        } else {
-            2
-        }
+        self.failure_kind().map_or(0, FailureKind::exit_code)
+    }
+
+    pub fn failure_kind(&self) -> Option<FailureKind> {
+        FailureKind::from_diagnostics(&self.diagnostics)
     }
 
     fn error(&mut self, code: &str, message: impl Into<String>) {
-        self.tool_failure(Diagnostic::error(code, "verify", message));
-    }
-
-    fn tool_failure(&mut self, diagnostic: Diagnostic) {
-        self.tool_error = true;
-        self.diagnostics.push(diagnostic);
-    }
-
-    fn extend(&mut self, entries: impl IntoIterator<Item = Diagnostic>) {
-        for entry in entries {
-            self.tool_error |= entry.severity == DiagnosticSeverity::Error
-                && matches!(
-                    entry.code.as_str(),
-                    "nara.manifest.read"
-                        | "nara.manifest.parse"
-                        | "nara.assets.io"
-                        | "nara.scene.read"
-                        | "nara.spatial.navmesh_read"
-                        | "nara.spatial.navmesh_dependency_read"
-                        | "nara.spatial.collision_asset_read"
-                        | "nara.import.baozi_unavailable"
-                        | "nara.import.unknown_importer"
-                        | "nara.import.dependency_unavailable"
-                        | "nara.import.dependency_io"
-                        | "nara.import.read_dependency"
-                        | "nara.import.read_source"
-                        | "nara.schema.cache_io"
-                        | "nara.inspect.asset_not_found"
-                        | "nara.inspect.invalid_target"
-                        | "nara.scene.wrong_importer"
-                );
-            self.diagnostics.push(entry);
-        }
+        self.diagnostics
+            .push(Diagnostic::error(code, "verify", message));
     }
 
     fn finish(mut self) -> Self {
@@ -204,7 +171,6 @@ pub fn verify_project(
         gameplay: None,
         perf: None,
         budget: None,
-        tool_error: false,
     };
     if let Err(error) = options.validate() {
         report.error("nara.verify.invalid_arguments", error);
@@ -225,18 +191,17 @@ pub fn verify_project(
     let budget_inputs = budget::prepare_inputs(project, options, gameplay_log.as_deref());
     if run_static {
         match check_project(project) {
-            Ok(diagnostics) => report.extend(diagnostics),
-            Err(error) => {
-                report.tool_error = true;
-                report.extend([Diagnostic::from(&error)]);
-            }
+            Ok(diagnostics) => report.diagnostics.extend(diagnostics),
+            Err(error) => report.diagnostics.push(Diagnostic::from(&error)),
         }
     }
-    if (run_static || run_perf) && !report.tool_error {
+    if (run_static || run_perf) && report.failure_kind() != Some(FailureKind::Tool) {
         match inspect_project(project) {
             Ok(inventory) => {
                 let scenes = scene_selectors(&inventory, options.scene.as_deref());
-                report.extend(inventory.diagnostics.iter().cloned());
+                report
+                    .diagnostics
+                    .extend(inventory.diagnostics.iter().cloned());
                 if run_static {
                     static_suite(project, &scenes, &mut report, &mut stop);
                 }
@@ -252,8 +217,7 @@ pub fn verify_project(
                 }
             }
             Err(error) => {
-                report.tool_error = true;
-                report.extend(error.diagnostics().iter().cloned());
+                report.diagnostics.extend_from_slice(error.diagnostics());
             }
         }
     }
@@ -275,8 +239,7 @@ pub fn verify_project(
                 &mut build,
                 &mut output,
             );
-            report.tool_error |= !outcome.ok && !outcome.is_regression();
-            report.extend(outcome.diagnostics.iter().cloned());
+            report.diagnostics.extend_from_slice(&outcome.diagnostics);
             report.gameplay = Some(outcome);
         }
     }
@@ -328,10 +291,10 @@ fn static_suite(
         }
         match verify_static_spatial(project, Some(scene)) {
             Ok(result) => {
-                report.extend(result.diagnostics.iter().cloned());
+                report.diagnostics.extend_from_slice(&result.diagnostics);
                 results.push(result);
             }
-            Err(error) => report.extend(error.diagnostics().iter().cloned()),
+            Err(error) => report.diagnostics.extend_from_slice(error.diagnostics()),
         }
     }
     if scenes.is_empty() {

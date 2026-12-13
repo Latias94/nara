@@ -114,8 +114,6 @@ fn write_2d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
         id = prefab_asset
     );
     let image_meta = format!(include_str!("template/white.png.meta"), id = image_asset);
-    let main =
-        include_str!("template/main.rs").replace("{entry_scene_id}", &scene_asset.to_string());
     let files = [
         ("README.md", include_bytes!("template/README.md").as_slice()),
         ("nara.toml", project_manifest.as_bytes()),
@@ -126,7 +124,7 @@ fn write_2d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
         ("assets/white.png", STARTER_IMAGE),
         ("assets/white.png.meta", image_meta.as_bytes()),
         ("src/lib.rs", include_bytes!("template/lib.rs")),
-        ("src/main.rs", main.as_bytes()),
+        ("src/main.rs", include_bytes!("template/main.rs")),
         (
             "src/editor_play.rs",
             include_bytes!("template/editor_play.rs"),
@@ -185,8 +183,6 @@ fn write_3d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
         include_str!("template_3d/assets/cuboid.gltf.meta"),
         id = floor_model
     );
-    let main = include_str!("template_3d/src/main.rs")
-        .replace("{entry_scene_id}", &scene_asset.to_string());
     let files = [
         (
             "README.md",
@@ -206,7 +202,7 @@ fn write_3d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
             "src/bin/nara_schema.rs",
             include_bytes!("template_3d/src/bin/nara_schema.rs"),
         ),
-        ("src/main.rs", main.as_bytes()),
+        ("src/main.rs", include_bytes!("template_3d/src/main.rs")),
         (
             "src/editor_play.rs",
             include_bytes!("template_3d/src/editor_play.rs"),

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BuildEvent, Diagnostic, DiagnosticSeverity, OutputLine, ProjectInspection, ProjectTrust,
-    VerifyOptions, VerifyReport,
+    VerifyOptions, VerifyReport, diagnostics_ok,
 };
 use nara_manifest::BudgetLimits;
 
@@ -78,7 +78,7 @@ pub(super) fn run(
             .and_then(|verify| verify.budget)
             .unwrap_or_default(),
         Err(error) => {
-            report.tool_failure(Diagnostic::from(&error));
+            report.diagnostics.push(Diagnostic::from(&error));
             return;
         }
     };
@@ -87,11 +87,7 @@ pub(super) fn run(
             match super::budget::read_limits(path) {
                 Ok(file_limits) => defaults = defaults.override_with(&file_limits),
                 Err(error) => {
-                    report.tool_failure(Diagnostic::error(
-                        "nara.verify.budget_config",
-                        "verify",
-                        error.to_string(),
-                    ));
+                    report.diagnostics.push(error.diagnostic(Some(path)));
                     return;
                 }
             }
@@ -124,7 +120,7 @@ pub(super) fn run(
         }
         match inspect_scene(project, scene) {
             Ok(result) => {
-                report.extend(result.diagnostics);
+                report.diagnostics.extend(result.diagnostics);
                 if let Some(count) = result.prefab_expansion.expanded_entity_count {
                     largest_scene = largest_scene.max(Some(count as u64));
                 } else {
@@ -133,7 +129,7 @@ pub(super) fn run(
                 }
             }
             Err(error) => {
-                report.extend(error.diagnostics().iter().cloned());
+                report.diagnostics.extend_from_slice(error.diagnostics());
                 largest_scene = None;
                 break;
             }
@@ -142,6 +138,7 @@ pub(super) fn run(
     metrics.max_scene_entities = largest_scene;
     let explicit = options.perf_helper();
     let required = metrics.budgets.requires_capture() || explicit.is_some();
+    let capture_diagnostics = report.diagnostics.len();
     if required {
         if options.trust != ProjectTrust::Trusted {
             report.error(
@@ -158,11 +155,12 @@ pub(super) fn run(
                     report,
                     (stop, build, output),
                 ),
-                Err(diagnostic) => report.tool_failure(*diagnostic),
+                Err(diagnostic) => report.diagnostics.push(*diagnostic),
             }
         }
     }
-    check_budgets(&metrics, report);
+    let capture_failed = !diagnostics_ok(&report.diagnostics[capture_diagnostics..]);
+    check_budgets(&metrics, report, capture_failed);
     if let (Some(draws), Some(baseline)) =
         (metrics.max_draw_calls, metrics.budgets.baseline_draw_calls)
     {
@@ -191,7 +189,7 @@ fn archive_metrics(project: &Path) -> Result<Option<(u64, u64)>, String> {
     Ok(Some((bytes, products as u64)))
 }
 
-fn check_budgets(metrics: &PerfReport, report: &mut VerifyReport) {
+fn check_budgets(metrics: &PerfReport, report: &mut VerifyReport, capture_failed: bool) {
     let budgets = &metrics.budgets;
     for (name, value, maximum) in [
         ("entities", metrics.max_scene_entities, budgets.max_entities),
@@ -211,8 +209,16 @@ fn check_budgets(metrics: &PerfReport, report: &mut VerifyReport) {
             metrics.cooked_products,
             budgets.max_cooked_products,
         ),
-        ("draw_calls", metrics.max_draw_calls, budgets.max_draw_calls),
-        ("frame_ns", metrics.max_frame_ns, budgets.max_frame_ns),
+        (
+            "draw_calls",
+            metrics.max_draw_calls,
+            budgets.max_draw_calls.filter(|_| !capture_failed),
+        ),
+        (
+            "frame_ns",
+            metrics.max_frame_ns,
+            budgets.max_frame_ns.filter(|_| !capture_failed),
+        ),
     ] {
         if let Some(maximum) = maximum {
             match value {
@@ -288,14 +294,12 @@ fn capture_metrics(
         }
         capture.scene = Some(scene.clone());
         let shot = capture_project(project, &capture, &mut *stop, &mut *build, &mut *output);
+        report.diagnostics.extend(shot.diagnostics);
         if !shot.ok {
-            report.tool_error = true;
-            report.extend(shot.diagnostics);
             metrics.max_draw_calls = None;
             metrics.max_frame_ns = None;
             return;
         }
-        report.extend(shot.diagnostics);
         for frame in shot
             .evidence
             .into_iter()

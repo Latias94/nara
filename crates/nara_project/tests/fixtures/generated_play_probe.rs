@@ -12,15 +12,13 @@ use nara::{
         RuntimeAssetMode, RuntimeAssetSource, load_dependency_sync,
     },
     core::vfs::write_atomic,
-    prelude::{App, SceneAsset},
+    prelude::{App, AssetId, SceneAsset},
 };
 
-pub fn run(mut app: App, snapshot: bool) -> Result<(), Box<dyn Error>> {
+pub fn run(mut app: App, entry_id: AssetId, snapshot: bool) -> Result<(), Box<dyn Error>> {
     let project = Path::new(env!("CARGO_MANIFEST_DIR"));
     let source = app.world().resource::<RuntimeAssetSource>().clone();
     let backend = source.backend();
-    let entry_path = AssetPath::new(super::ENTRY_SCENE)?;
-    let entry_id = source.resolve_path(&entry_path).ok_or("missing entry scene")?;
     let entry = AssetProductRef::primary(entry_id);
     let scene = app
         .world()

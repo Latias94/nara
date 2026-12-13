@@ -316,5 +316,5 @@ pub(super) fn resolve_shot_scene(
 }
 
 fn entry_scene(manifest: &ProjectManifest) -> Option<&DeliveryAsset> {
-    manifest.delivery.as_ref()?.scenes.first()
+    manifest.delivery.as_ref()?.entry_scene()
 }

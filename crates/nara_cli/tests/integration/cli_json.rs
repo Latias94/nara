@@ -36,6 +36,16 @@ fn payload(output: &Output, success: bool) -> Value {
     let report: Value = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|error| panic!("{error}\nstdout: {stdout}\nstderr: {stderr}"));
     assert_eq!(report["schema_version"], 1);
+    if let Some(code) = output.status.code() {
+        let kind = match code {
+            0 => Value::Null,
+            1 => Value::from("domain"),
+            2 => Value::from("usage"),
+            3 => Value::from("tool"),
+            _ => panic!("unexpected exit code {code}: {report}"),
+        };
+        assert_eq!(report["failure_kind"], kind, "{report}");
+    }
     let diagnostics = report["diagnostics"]
         .as_array()
         .expect("structured diagnostics");
@@ -82,9 +92,31 @@ fn inspect_and_check_keep_stdout_machine_readable() {
         .args(["check", ".", "--json", "--fix-sidecars"])
         .output()
         .unwrap();
-    assert_eq!(payload(&output, true)["ok"], true);
+    let fixed = payload(&output, true);
+    let created = &fixed["diagnostics"][0];
+    assert_eq!(created["code"], "nara.assets.sidecar_created");
+    assert_eq!(created["path"], "assets/new.bin.meta");
+    let id = created["asset_id"].as_str().unwrap();
+    assert!(
+        fs::read_to_string(root.join("assets/new.bin.meta"))
+            .unwrap()
+            .contains(id)
+    );
     assert!(root.join("assets/new.bin.meta").is_file());
     assert!(!root.join(".nara").exists());
+
+    fs::write(root.join("assets/unclaimed.csv"), b"col\ncontent\n").unwrap();
+    let output = cli(root)
+        .args(["check", "--fix-sidecars", "--json"])
+        .output()
+        .unwrap();
+    let ambiguous = payload(&output, false);
+    assert_eq!(
+        ambiguous["diagnostics"][0]["code"],
+        "nara.assets.ambiguous_importer"
+    );
+    assert!(!root.join("assets/unclaimed.csv.meta").exists());
+    fs::remove_file(root.join("assets/unclaimed.csv")).unwrap();
 
     fs::write(root.join("nara.toml"), "broken manifest").unwrap();
     let output = cli(root).args(["check", ".", "--json"]).output().unwrap();
@@ -166,7 +198,7 @@ fn verify_exit_codes_and_badges_distinguish_failures_from_tool_errors() {
         assert!(checked["badges"][key].is_null(), "{checked}");
     }
     verify(&["--suite", "perf", "--max-assets", "1"], 0);
-    let exceeded = verify(&["--suite", "perf", "--max-assets", "0"], 2);
+    let exceeded = verify(&["--suite", "perf", "--max-assets", "0"], 1);
     assert!(
         exceeded["diagnostics"]
             .as_array()
@@ -176,10 +208,18 @@ fn verify_exit_codes_and_badges_distinguish_failures_from_tool_errors() {
                 entry["code"] == "nara.verify.budget_exceeded" && entry["slot"] == "assets"
             })
     );
-    let untrusted = verify(&["--suite", "gameplay"], 1);
+    let untrusted = verify(&["--suite", "gameplay"], 2);
     assert_eq!(
         untrusted["diagnostics"][0]["code"],
         "nara.verify.gameplay_untrusted"
+    );
+    let untrusted_capture = verify(&["--suite", "perf", "--max-draw-calls", "1"], 2);
+    assert!(
+        untrusted_capture["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["code"] == "nara.verify.helper_untrusted")
     );
     let no_baseline = verify(&["--suite", "gameplay", "--trusted"], 1);
     assert_eq!(
@@ -196,7 +236,7 @@ fn verify_exit_codes_and_badges_distinguish_failures_from_tool_errors() {
 
     fs::write(root.join("assets/no-meta.bin"), b"asset").unwrap();
     let before = directory_contents(root);
-    let rejected = verify(&[], 2);
+    let rejected = verify(&[], 1);
     assert_eq!(
         rejected["diagnostics"][0]["code"],
         "nara.assets.missing_sidecar"
@@ -271,7 +311,7 @@ fn verify_checks_every_associated_navigation_recipe() {
         "(geometry: [Cuboid(center: (0.0, -0.15, 0.0), half_extents: (4.0, 0.15, 4.0)), Cuboid(center: (14.0, -0.15, 0.0), half_extents: (2.0, 0.15, 2.0))])",
     );
 
-    let report = verify_static(root, 2);
+    let report = verify_static(root, 1);
     assert_eq!(report["badges"]["navmesh_reachable"], false);
     assert_eq!(
         report["static_scenes"][0]["navmesh_reachability"],
@@ -307,7 +347,7 @@ fn verify_checks_every_associated_navigation_recipe() {
     assert!(
         matches!(query.result, SpatialQueryResult::NavReachability { navmesh, .. } if navmesh == floor)
     );
-    let with_hint = verify_static(root, 2);
+    let with_hint = verify_static(root, 1);
     assert_eq!(
         with_hint["static_scenes"][0]["navmesh_reachability"],
         report["static_scenes"][0]["navmesh_reachability"]
@@ -335,7 +375,7 @@ fn verify_reports_a_navigation_scene_read_failure_as_a_tool_error() {
         r#"(scenes: ["missing.scene.ron"])"#,
     );
 
-    let report = verify_static(root, 1);
+    let report = verify_static(root, 3);
     assert_eq!(
         report["diagnostics"][0]["code"],
         "nara.spatial.navmesh_dependency_read"
@@ -373,7 +413,7 @@ fn verify_reports_a_missing_collision_importer_as_a_tool_error() {
     );
     write_verify_asset(root, "mesh.obj", VERIFY_DEPENDENCY, "nara.baozi", "fixture");
 
-    let report = verify_static(root, 1);
+    let report = verify_static(root, 3);
     assert_eq!(
         report["diagnostics"][0]["code"],
         "nara.import.baozi_unavailable"
@@ -425,7 +465,7 @@ fn verify_preserves_baozi_collision_dependency_io_errors() {
     }"#,
     );
 
-    let report = verify_static(root, 1);
+    let report = verify_static(root, 3);
     assert_eq!(
         report["diagnostics"][0]["code"],
         "nara.import.dependency_io"
@@ -509,7 +549,7 @@ fn check_validates_empty_model_settings_without_decoding_the_model() {
 }
 
 #[test]
-fn schema_prints_the_catalog_without_a_status_envelope() {
+fn schema_prints_the_catalog_by_default_and_an_envelope_with_json() {
     use nara_cook::schema::SCHEMA_CACHE_PATH;
     use nara_reflect::ComponentSchemaCatalog;
 
@@ -523,6 +563,16 @@ fn schema_prints_the_catalog_without_a_status_envelope() {
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim_end(),
         expected
+    );
+    assert!(output.stderr.is_empty());
+    let output = cli(root.path())
+        .args(["schema", ".", "--json"])
+        .output()
+        .unwrap();
+    let report = payload(&output, true);
+    assert_eq!(
+        report["catalog"],
+        serde_json::from_str::<Value>(&expected).unwrap()
     );
     assert!(output.stderr.is_empty());
 }
@@ -606,6 +656,8 @@ fn json_usage_errors_have_a_payload() {
         ["inspect", ".", "--scene", "level", "--asset", "model"].as_slice(),
         &["verify", ".", "--suite", "unknown"],
         &["replay", "rn"],
+        &["new", "fixture"],
+        &["schema", "--bad-flag"],
     ] {
         let output = cli(root.path())
             .args(arguments)
@@ -660,11 +712,13 @@ fn shot_checks_the_helper_version_without_building_or_creating_sidecars() {
             .unwrap()
     };
     let missing = shot(&root.join("no-helper"));
+    assert_eq!(missing.status.code(), Some(3));
     let report = payload(&missing, false);
     assert_eq!(report["diagnostics"][0]["code"], "nara.shot.helper_missing");
     assert_eq!(report["diagnostics"].as_array().unwrap().len(), 1);
 
     let wrong_version = shot(Path::new(env!("CARGO_BIN_EXE_nara")));
+    assert_eq!(wrong_version.status.code(), Some(3));
     assert_eq!(
         payload(&wrong_version, false)["diagnostics"][0]["code"],
         "nara.shot.helper_version_mismatch"
@@ -868,7 +922,7 @@ fn shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure() {
             0
         );
         let result = process.wait_with_output().unwrap();
-        assert_eq!(result.status.code(), Some(130));
+        assert_eq!(result.status.code(), Some(3));
         assert_eq!(
             payload(&result, false)["diagnostics"][0]["code"],
             "nara.shot.interrupted"
@@ -975,6 +1029,13 @@ fn delivery_json_preserves_missing_product_and_owner_coordinates() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     project(root, &format!("[delivery]\nscenes = ['{SCENE}']\n"));
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+    fs::write(
+        root.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = 'cli-fixture'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
     let reference = AssetProductRef::named(SOURCE.parse().unwrap(), "missing-mesh").unwrap();
     let asset = |path, id, importer, data: &str| {
         fs::write(root.join("assets").join(path), data).unwrap();
@@ -1032,7 +1093,9 @@ fn trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json() {
     let root = root.path();
     project(
         root,
-        &format!("[delivery]\nassets = ['{RAW}']\nextra_files = ['deploy/runtime', 'guest.dll']\n"),
+        &format!(
+            "[delivery]\nassets = ['{RAW}']\nfeatures = ['desktop']\nextra_files = ['deploy/runtime', 'guest.dll']\n"
+        ),
     );
     fs::create_dir_all(root.join("deploy/runtime/data")).unwrap();
     fs::write(
@@ -1043,6 +1106,14 @@ fn trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json() {
     fs::write(root.join("deploy/private.bin"), b"not part of the bundle").unwrap();
     fs::write(root.join("guest.dll"), b"guest library").unwrap();
     fs::write(root.join("assets/data.bin"), b"abcd").unwrap();
+    fs::write(root.join("assets/unused.bin"), b"unused and unregistered").unwrap();
+    let cargo = root.join("Cargo.toml");
+    let manifest = fs::read_to_string(&cargo).unwrap();
+    fs::write(
+        cargo,
+        format!("{manifest}\n[features]\ndesktop = ['nested']\nnested = []\n"),
+    )
+    .unwrap();
     fs::write(
         root.join("assets/data.bin.meta"),
         format!(r#"AssetMeta(id: "{RAW}", importer: "nara.raw", settings: ())"#),
@@ -1072,10 +1143,28 @@ fn trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json() {
     assert_eq!(report["ok"], true);
     assert_eq!(report["assets"], 1);
     assert!(String::from_utf8_lossy(&cooked.stderr).contains("schema exporter log"));
+    let lockfile = fs::read(root.join("Cargo.lock")).unwrap();
 
     let exported = run(&["export", ".", "--trusted", "--out", "dist", "--json"]);
     let report = payload(&exported, true);
     assert_eq!(report["ok"], true);
+    assert_eq!(report["build"]["lockfile_policy"], "locked");
+    assert_eq!(
+        report["build"]["features"],
+        serde_json::json!(["desktop", "nested"])
+    );
+    assert_eq!(
+        report["build"]["lockfile_blake3"],
+        blake3::hash(&lockfile).to_hex().as_str()
+    );
+    assert!(
+        report["build"]["toolchain"]
+            .as_str()
+            .unwrap()
+            .starts_with("rustc ")
+    );
+    assert_eq!(fs::read(root.join("Cargo.lock")).unwrap(), lockfile);
+    assert!(!root.join("assets/unused.bin.meta").exists());
     assert!(report["executable"].is_string());
     assert!(root.join("dist/game.npak").is_file());
     assert_eq!(

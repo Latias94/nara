@@ -8,13 +8,13 @@ use nara::{
 };
 use nara_cook::preview::{mount_scene_snapshot, snapshot_project_root};
 
-use super::{ENTRY_SCENE, build_app};
+use super::build_app;
 
 pub(super) fn run(snapshot: &Path) -> Result<(), Box<dyn Error>> {
     let project = snapshot_project_root(snapshot)?;
-    let source = mount_scene_snapshot(&project, snapshot, ENTRY_SCENE, &game_component_schemas()?)?;
+    let (source, entry) = mount_scene_snapshot(&project, snapshot, &game_component_schemas()?)?;
     run_supervised_play(
-        build_app(source, None)?,
+        build_app(source, entry, None)?,
         Box::new(DesktopPresentationDriver::default()),
         Presented,
     )
@@ -36,7 +36,7 @@ mod tests {
     use std::fs;
 
     use nara::{
-        asset::{AssetPath, AssetProductRef, AssetServer, Assets, HEIGHTFIELD_IMPORTER, Heightfield3dAsset, NpakEntryKind, RuntimeAssetMode},
+        asset::{AssetProductRef, AssetServer, Assets, HEIGHTFIELD_IMPORTER, Heightfield3dAsset, NpakEntryKind, RuntimeAssetMode},
         core::AssetId,
         physics3d::PhysicsMaterial3d,
         render_data::AudioOcclusionProbe3d,
@@ -50,14 +50,13 @@ mod tests {
     fn mounts_a_cooked_snapshot_with_the_project_prefab_and_schema() -> Result<(), Box<dyn Error>> {
         let project = Path::new(env!("CARGO_MANIFEST_DIR"));
         let snapshot = project.join("assets/main.scene.ron");
-        let source = mount_scene_snapshot(project, &snapshot, ENTRY_SCENE, &game_component_schemas()?)?;
-        let entry = AssetProductRef::primary(source.resolve_path(&AssetPath::new(ENTRY_SCENE)?).ok_or("missing entry scene")?);
+        let (source, entry) = mount_scene_snapshot(project, &snapshot, &game_component_schemas()?)?;
         let payload = source
             .backend()
-            .read_product(entry, Some(NpakEntryKind::Scene))?;
+            .read_product(AssetProductRef::primary(entry), Some(NpakEntryKind::Scene))?;
         assert_eq!(payload.mode, RuntimeAssetMode::Cooked);
         assert!(payload.bytes.starts_with(b"NSCN"));
-        let mut app = build_app(source, None)?;
+        let mut app = build_app(source, entry, None)?;
         let world = app.world_mut()?;
         let turntable = world.query::<&Turntable>().single(world)?;
         assert_eq!(turntable.radians_per_second, 0.75);
@@ -118,8 +117,8 @@ mod tests {
                 1,
             ),
         )?;
-        let source = mount_scene_snapshot(project, &snapshot, ENTRY_SCENE, &game_component_schemas()?)?;
-        let app = build_app(source, None)?;
+        let (source, entry) = mount_scene_snapshot(project, &snapshot, &game_component_schemas()?)?;
+        let app = build_app(source, entry, None)?;
         let world = app.world();
         let handle = world
             .resource::<AssetServer>()

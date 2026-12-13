@@ -1,15 +1,18 @@
-//! Startup products embedded in a single-pack scene delivery archive.
+//! NBP1 startup index embedded as a raw product in the desktop archive and Web boot pack.
+//!
+//! The four-byte magic is followed by the 32-byte entry scene key (all zero for asset-only
+//! delivery), then the sorted 32-byte keys of the products to preload.
 
 use nara_asset::AssetProductRef;
-#[cfg(all(any(feature = "cook", feature = "runtime"), any(unix, windows)))]
+#[cfg(any(feature = "runtime", all(feature = "cook", any(unix, windows))))]
 use nara_asset::NpakEntryKind;
-#[cfg(any(feature = "cook", all(feature = "runtime", any(unix, windows))))]
+#[cfg(any(feature = "cook", feature = "runtime"))]
 use nara_asset::cooked::NpakError;
 use nara_core::AssetId;
 
-#[cfg(any(feature = "cook", all(feature = "runtime", any(unix, windows))))]
+#[cfg(any(feature = "cook", feature = "runtime"))]
 const MAGIC: [u8; 4] = *b"NBP1";
-#[cfg(any(feature = "cook", all(feature = "runtime", any(unix, windows))))]
+#[cfg(any(feature = "cook", feature = "runtime"))]
 const PRODUCT_BYTES: usize = 32;
 const BOOT_INDEX: AssetId = match AssetId::try_from_uuid(uuid::Uuid::from_u128(
     0xd74a1ee5_c35f_5f39_976d_20835a90955f,
@@ -17,21 +20,26 @@ const BOOT_INDEX: AssetId = match AssetId::try_from_uuid(uuid::Uuid::from_u128(
     Ok(id) => id,
     Err(_) => unreachable!(),
 };
+pub const BOOT_INDEX_PRODUCT: AssetProductRef = AssetProductRef::primary(BOOT_INDEX);
 pub const MAX_BOOT_PRODUCT_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Encodes startup products in stable order for the desktop scene archive.
+/// Encodes the resolved entry scene and startup products in stable order.
 #[cfg(feature = "cook")]
-pub fn encode_boot_products(products: &[AssetProductRef]) -> Result<Vec<u8>, NpakError> {
-    validate_products(products)?;
-    let mut bytes = Vec::with_capacity(MAGIC.len() + products.len() * PRODUCT_BYTES);
+pub fn encode_boot_index(
+    entry_scene: Option<AssetProductRef>,
+    products: &[AssetProductRef],
+) -> Result<Vec<u8>, NpakError> {
+    validate_index(entry_scene, products)?;
+    let mut bytes = Vec::with_capacity(MAGIC.len() + (1 + products.len()) * PRODUCT_BYTES);
     bytes.extend_from_slice(&MAGIC);
+    bytes.extend_from_slice(&entry_scene.map_or([0; PRODUCT_BYTES], AssetProductRef::to_bytes));
     for product in products {
         bytes.extend_from_slice(&product.to_bytes());
     }
     Ok(bytes)
 }
 
-/// The reserved NPAK product containing the desktop startup index.
+/// The reserved NPAK product containing the startup index.
 #[cfg(all(feature = "cook", any(unix, windows)))]
 pub fn boot_index_entry(bytes: &[u8]) -> nara_asset::cooked::NpakInput<'_> {
     use nara_asset::cooked::{NpakCompression, NpakInput};
@@ -44,9 +52,15 @@ pub fn uses_boot_index_id(product: AssetProductRef) -> bool {
     product.source_id() == BOOT_INDEX
 }
 
-#[cfg(any(feature = "cook", all(feature = "runtime", any(unix, windows))))]
-fn validate_products(products: &[AssetProductRef]) -> Result<(), NpakError> {
-    if products.len() > nara_asset::cooked::MAX_NPAK_ENTRIES
+#[cfg(any(feature = "cook", feature = "runtime"))]
+fn validate_index(
+    entry_scene: Option<AssetProductRef>,
+    products: &[AssetProductRef],
+) -> Result<(), NpakError> {
+    if entry_scene.is_some_and(|entry| !entry.is_primary() || uses_boot_index_id(entry)) {
+        return Err(NpakError::InvalidHeader("invalid scene boot entry key"));
+    }
+    if products.len() >= nara_asset::cooked::MAX_NPAK_ENTRIES
         || products.windows(2).any(|pair| pair[0] >= pair[1])
         || products.iter().copied().any(uses_boot_index_id)
     {
@@ -55,39 +69,74 @@ fn validate_products(products: &[AssetProductRef]) -> Result<(), NpakError> {
     Ok(())
 }
 
+#[cfg(feature = "runtime")]
+fn decode_boot_index(
+    bytes: &[u8],
+) -> Result<(Option<AssetProductRef>, Vec<AssetProductRef>), NpakError> {
+    let invalid = || NpakError::InvalidHeader("malformed scene boot index");
+    let (rows, remainder) = bytes
+        .strip_prefix(&MAGIC)
+        .ok_or_else(invalid)?
+        .as_chunks::<PRODUCT_BYTES>();
+    let (entry, rows) = rows.split_first().ok_or_else(invalid)?;
+    if !remainder.is_empty() || rows.len() >= nara_asset::cooked::MAX_NPAK_ENTRIES {
+        return Err(invalid());
+    }
+    let entry_scene = (*entry != [0; PRODUCT_BYTES])
+        .then(|| AssetProductRef::from_bytes(*entry).map_err(|_| invalid()))
+        .transpose()?;
+    let products = rows
+        .iter()
+        .map(|&row| AssetProductRef::from_bytes(row).map_err(|_| invalid()))
+        .collect::<Result<Vec<_>, _>>()?;
+    validate_index(entry_scene, &products)?;
+    Ok((entry_scene, products))
+}
+
+/// Resolves the cooked `[delivery].scenes[0]` from either mounted archive type.
+/// The entry scene must be locally available for synchronous activation.
+#[cfg(feature = "runtime")]
+pub fn entry_scene(
+    source: &nara_asset::RuntimeAssetSource,
+) -> Result<AssetProductRef, nara_asset::AssetLoadError> {
+    let backend = source.backend();
+    let index = backend.read_resident(BOOT_INDEX_PRODUCT, Some(NpakEntryKind::Raw))?;
+    let (entry, _) = decode_boot_index(&index.bytes)?;
+    let entry = entry.ok_or(NpakError::InvalidHeader(
+        "no [delivery].scenes[0] in the boot index",
+    ))?;
+    backend.probe_resident(entry, Some(NpakEntryKind::Scene))?;
+    Ok(entry)
+}
+
 /// Opens a desktop scene archive and reads its startup products before mounting it. Other
 /// products remain file-backed. Works with archives that declare no startup products.
 #[cfg(all(feature = "runtime", any(unix, windows)))]
 pub fn open_scene_archive(
     path: impl AsRef<std::path::Path>,
 ) -> Result<nara_asset::RuntimeAssetSource, NpakError> {
+    open_archive(nara_asset::cooked::NpakArchive::open(path)?)
+}
+
+#[cfg(all(feature = "runtime", any(unix, windows)))]
+fn open_archive(
+    archive: nara_asset::cooked::NpakArchive,
+) -> Result<nara_asset::RuntimeAssetSource, NpakError> {
     use std::sync::Arc;
 
-    use nara_asset::{RuntimeAssetSource, cooked::NpakArchive};
+    use nara_asset::RuntimeAssetSource;
 
-    let archive = Arc::new(NpakArchive::open(path)?);
+    let archive = Arc::new(archive);
     let source = RuntimeAssetSource::from_npak_archive(archive.clone());
     let Some(index) = archive.entry(BOOT_INDEX) else {
         return Ok(source);
     };
-    let invalid = || NpakError::InvalidHeader("malformed scene boot product index");
     let limit = MAGIC.len() + nara_asset::cooked::MAX_NPAK_ENTRIES * PRODUCT_BYTES;
     if index.uncompressed_len > limit as u64 {
-        return Err(invalid());
+        return Err(NpakError::InvalidHeader("malformed scene boot index"));
     }
     let bytes = archive.read_kind(BOOT_INDEX, NpakEntryKind::Raw)?;
-    let (rows, remainder) = bytes
-        .strip_prefix(&MAGIC)
-        .ok_or_else(invalid)?
-        .as_chunks::<PRODUCT_BYTES>();
-    if !remainder.is_empty() {
-        return Err(invalid());
-    }
-    let products = rows
-        .iter()
-        .map(|&row| AssetProductRef::from_bytes(row).map_err(|_| invalid()))
-        .collect::<Result<Vec<_>, _>>()?;
-    validate_products(&products)?;
+    let (_, products) = decode_boot_index(&bytes)?;
     let mut remaining = MAX_BOOT_PRODUCT_BYTES;
     let mut resident = Vec::with_capacity(products.len());
     for product in products {
@@ -112,6 +161,18 @@ pub fn open_scene_archive_with<T>(
     path: &std::path::Path,
     read_companion: impl FnOnce(&std::path::Path) -> std::io::Result<T>,
 ) -> std::io::Result<(nara_asset::RuntimeAssetSource, T)> {
+    with_scene_archive_snapshot(path, |directory| {
+        let source = open_scene_archive(path).map_err(std::io::Error::other)?;
+        Ok((source, read_companion(directory)?))
+    })
+}
+
+/// Runs a reader while holding the shared Cook lock, when one exists beside the archive.
+#[cfg(all(feature = "runtime", any(unix, windows)))]
+pub fn with_scene_archive_snapshot<T, E: From<std::io::Error>>(
+    path: &std::path::Path,
+    read: impl FnOnce(&std::path::Path) -> Result<T, E>,
+) -> Result<T, E> {
     use std::{fs::File, io, path::Path};
 
     let directory = path.parent().unwrap_or_else(|| Path::new(""));
@@ -122,15 +183,22 @@ pub fn open_scene_archive_with<T>(
         Ok(lock) => {
             lock.lock_shared()?;
             if directory.join("cook-pending").try_exists()? {
-                return Err(io::Error::other("an interrupted Cook needs recovery"));
+                return Err(io::Error::other("an interrupted Cook needs recovery").into());
             }
             Some(lock)
         }
         Err(error) if !cook_state && error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
+        Err(error) => return Err(error.into()),
     };
-    let source = open_scene_archive(path).map_err(io::Error::other)?;
-    Ok((source, read_companion(directory)?))
+    read(directory)
+}
+
+/// Streams the BLAKE3 fingerprint of the bytes in a scene archive.
+#[cfg(all(feature = "runtime", any(unix, windows)))]
+pub fn archive_blake3(path: &std::path::Path) -> std::io::Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(std::fs::File::open(path)?)?;
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 /// Opens the shipped `game.npak` beside the running executable.

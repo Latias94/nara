@@ -50,6 +50,16 @@ fn payload(output: &Output, exit: i32) -> Value {
     assert_eq!(value["schema_version"], 1);
     assert_eq!(value["ok"], exit == 0);
     assert!(value["diagnostics"].is_array());
+    assert_eq!(
+        value["failure_kind"],
+        match exit {
+            0 => Value::Null,
+            1 => json!("domain"),
+            2 => json!("usage"),
+            3 => json!("tool"),
+            _ => panic!("invalid exit code {exit}"),
+        }
+    );
     value
 }
 
@@ -131,6 +141,61 @@ fn cli_checks_inclusive_project_limits_and_exports_replayable_trace() {
 }
 
 #[test]
+fn strict_budget_requires_zero_skips_and_reports_capture_provenance() {
+    let fixture = fixture(LIMITS);
+    let root = fixture.path();
+    let verify_report = |strict, code| {
+        let mut args = vec!["--budget", "--budget-report", "evidence.json"];
+        if strict {
+            args.push("--strict");
+        }
+        verify(root, &args, code)
+    };
+    let mut report = json!({
+        "schema_version": 1,
+        "ok": true,
+        "scene_id": "0193f300-657f-7000-8000-000000000101",
+        "archive_blake3": "1".repeat(64),
+        "adapter": {"name":"Fixture", "backend":"vulkan", "device_type":"integrated_gpu",
+            "vendor_id":0, "device_id":0, "driver":"", "driver_info":""},
+        "snapshots": [serde_json::from_str::<Value>(SNAPSHOT).unwrap()],
+    });
+    let write = |report: &Value| fs::write(root.join("evidence.json"), report.to_string()).unwrap();
+    write(&report);
+    assert_eq!(
+        verify_report(true, 1)["diagnostics"][0]["code"],
+        "nara.verify.budget_skip_counts_missing"
+    );
+    for (components, dependencies) in [(2, 0), (0, 1)] {
+        report["skipped_component_count"] = json!(components);
+        report["skipped_dependency_count"] = json!(dependencies);
+        write(&report);
+        assert_eq!(verify_report(false, 0)["budget"]["ok"], true);
+        let strict = verify_report(true, 1);
+        assert_eq!(strict["budget"]["ok"], false);
+        assert_eq!(
+            strict["diagnostics"][0]["code"],
+            "nara.verify.budget_skipped_content"
+        );
+        let capture = &strict["budget"]["capture"];
+        for field in [
+            "scene_id",
+            "archive_blake3",
+            "adapter",
+            "skipped_component_count",
+            "skipped_dependency_count",
+        ] {
+            assert_eq!(capture[field], report[field]);
+        }
+    }
+    report["skipped_component_count"] = json!(0);
+    report["skipped_dependency_count"] = json!(0);
+    write(&report);
+    assert_eq!(verify_report(true, 0)["budget"]["ok"], true);
+    verify(root, &["--strict"], 2);
+}
+
+#[test]
 fn cli_returns_the_exact_diagnostic_for_each_isolated_threshold_failure() {
     let root = fixture(LIMITS);
     for (flag, limit, slot, observed, message) in [
@@ -174,7 +239,7 @@ fn cli_returns_the_exact_diagnostic_for_each_isolated_threshold_failure() {
         let report = verify(
             root.path(),
             &[flag, limit, "--budget", "--budget-report", "snapshot.json"],
-            2,
+            1,
         );
         assert_eq!(
             report["diagnostics"],
@@ -466,7 +531,7 @@ fn cli_never_replaces_a_trace_with_evidence_it_cannot_read_back() {
             "--trace-out",
             "capture.json",
         ],
-        1,
+        3,
     );
     assert_eq!(
         report["diagnostics"][0]["code"],
@@ -547,7 +612,7 @@ fn cli_preserves_wave_11a_trace_events_and_uses_only_full_cpu_frames_for_p95() {
             "--trace-out",
             "annotated.trace.json",
         ],
-        2,
+        1,
     );
     assert_eq!(report["budget"]["checks"][0]["observed"], 12.5);
     assert_eq!(
@@ -581,7 +646,7 @@ fn cli_accepts_offline_report_without_a_project_manifest() {
         .args(args)
         .output()
         .unwrap();
-    let report = payload(&output, 1);
+    let report = payload(&output, 3);
     assert_eq!(report["diagnostics"][0]["code"], "nara.manifest.read");
     assert!(report.get("budget").is_none());
 }
@@ -637,7 +702,7 @@ fn cli_rejects_budget_fifos_without_waiting_for_a_writer() {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        let report = payload(&child.wait_with_output().unwrap(), 1);
+        let report = payload(&child.wait_with_output().unwrap(), 3);
         assert_eq!(report["diagnostics"][0]["code"], code);
     }
 }
@@ -668,7 +733,7 @@ fn cli_rejects_non_regular_budget_inputs() {
                 "nara.verify.budget_config_read",
             ),
         ] {
-            let report = verify(root.path(), args, 1);
+            let report = verify(root.path(), args, 3);
             assert_eq!(report["diagnostics"][0]["code"], code);
         }
     }
@@ -702,7 +767,7 @@ fn cli_rejects_trace_destinations_that_name_verification_inputs() {
                 "--trace-out",
                 destination,
             ],
-            1,
+            3,
         );
         assert_eq!(
             report["diagnostics"][0]["code"],
@@ -742,7 +807,7 @@ fn cli_protects_the_default_and_explicit_gameplay_logs() {
                 .args(replay_args)
                 .output()
                 .unwrap(),
-            1,
+            3,
         );
         assert!(
             report["diagnostics"]
@@ -785,7 +850,7 @@ fn workflow_keeps_one_shot_cancellation_through_the_trace_commit() {
             |_| {},
             |_| {},
         );
-        assert_eq!(report.exit_code(), 1, "pulse at poll {pulse}");
+        assert_eq!(report.exit_code(), 3, "pulse at poll {pulse}");
         assert_eq!(report.diagnostics[0].code, "nara.verify.interrupted");
         assert_eq!(fs::read_to_string(&trace).unwrap(), "previous capture");
     }
@@ -826,7 +891,7 @@ fn workflow_does_not_redirect_trace_after_the_output_parent_is_replaced() {
         |_| {},
         |_| {},
     );
-    assert_eq!(report.exit_code(), 1);
+    assert_eq!(report.exit_code(), 3);
     assert_eq!(report.diagnostics[0].code, "nara.verify.budget_trace_write");
     assert_eq!(
         fs::read_to_string(parent.join("trace.json")).unwrap(),
@@ -866,7 +931,7 @@ fn workflow_rechecks_the_protected_file_identity_before_replacing_a_trace() {
         |_| {},
         |_| {},
     );
-    assert_eq!(report.exit_code(), 1);
+    assert_eq!(report.exit_code(), 3);
     assert_eq!(report.diagnostics[0].code, "nara.verify.budget_trace_write");
     assert_eq!(fs::read_to_string(&existing).unwrap(), "previous capture");
     assert_eq!(fs::read_to_string(&input).unwrap(), "previous capture");
@@ -911,7 +976,7 @@ fn workflow_checks_nearest_rank_p95_per_frame_allocation_peaks_and_exact_counts(
         ..VerifyOptions::default()
     };
     let report = verify_project(root, &options, || false, |_| {}, |_| {});
-    assert_eq!(report.exit_code(), 2);
+    assert_eq!(report.exit_code(), 1);
     assert_eq!(report.diagnostics.len(), 1);
     assert_eq!(report.diagnostics[0].slot.as_deref(), Some("entities"));
     let budget = report.budget.unwrap();
@@ -950,7 +1015,7 @@ fn workflow_rejects_missing_or_partial_measurements_for_enabled_metrics() {
         ..VerifyOptions::default()
     };
     let report = verify_project(root, &options, || false, |_| {}, |_| {});
-    assert_eq!(report.exit_code(), 1);
+    assert_eq!(report.exit_code(), 3);
     let unavailable: Vec<_> = report
         .diagnostics
         .iter()
@@ -1018,7 +1083,7 @@ fn cli_runs_only_trusted_budget_probes_and_requires_a_successful_capture() {
         String::from_utf8_lossy(&compiled.stderr)
     );
 
-    let report = verify(root, &["--budget", "--helper", &helper_path], 1);
+    let report = verify(root, &["--budget", "--helper", &helper_path], 2);
     assert_eq!(
         report["diagnostics"][0]["code"],
         "nara.verify.helper_untrusted"
@@ -1050,6 +1115,44 @@ fn cli_runs_only_trusted_budget_probes_and_requires_a_successful_capture() {
     let trace = trace(root, "live.trace.json");
     assert_eq!(trace["traceEvents"][2]["args"]["passed"], 5);
 
+    let incomplete = verify(
+        root,
+        &[
+            "--budget",
+            "--trusted",
+            "--helper",
+            &helper_path,
+            "--strict",
+        ],
+        1,
+    );
+    assert_eq!(incomplete["budget"]["ok"], false);
+    assert_eq!(
+        incomplete["budget"]["capture"]["skipped_component_count"],
+        2
+    );
+    assert_eq!(
+        incomplete["budget"]["capture"]["skipped_dependency_count"],
+        1
+    );
+    assert!(
+        incomplete["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["code"] == "nara.shot.skipped_component")
+    );
+
+    let missing = verify(
+        root,
+        &["--budget", "--trusted", "--helper", "missing-helper.exe"],
+        3,
+    );
+    assert_eq!(
+        missing["diagnostics"][0]["code"],
+        "nara.verify.budget_helper_io"
+    );
+
     verify(
         root,
         &["--suite", "budget", "--trusted", "--helper", &helper_path],
@@ -1070,7 +1173,7 @@ fn cli_runs_only_trusted_budget_probes_and_requires_a_successful_capture() {
             "--scene",
             "fail.scene.ron",
         ],
-        1,
+        3,
     );
     assert_eq!(
         report["diagnostics"][0]["code"],
@@ -1215,7 +1318,7 @@ fn cli_perf_suite_merges_budget_file_and_skips_capture_without_capture_budgets()
             "--budget-report",
             "snapshot.json",
         ],
-        2,
+        1,
     );
     assert_eq!(failed["perf"]["budgets"]["max_assets"], 1);
     assert!(

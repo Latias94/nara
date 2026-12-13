@@ -44,6 +44,7 @@ pub(super) fn parse_verify(
             }
             "--budget-file" => budget.config_file = Some(value_path(&mut arguments, flag)?),
             "--budget-report" => budget.report_file = Some(value_path(&mut arguments, flag)?),
+            "--strict" => budget.strict = true,
             "--max-vram-mb" => budget.limits.max_vram_mb = Some(float_limit(&mut arguments, flag)?),
             "--max-steady-gpu-allocs" => {
                 budget.limits.max_steady_gpu_allocs = Some(limit(&mut arguments, flag)?)

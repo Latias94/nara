@@ -26,6 +26,10 @@ impl From<&DeliveryError> for Diagnostic {
             Delivery::WebToolFailed { .. } => ("web_tool_failed", "export"),
             Delivery::InvalidWasmArtifact(_) => ("invalid_wasm_artifact", "export"),
             Delivery::IncompleteWebBundle(_) => ("incomplete_web_bundle", "export"),
+            Delivery::MissingWebEntryPoint { .. } => ("missing_web_entry_point", "export"),
+            Delivery::InvalidWebBundle { .. } => ("invalid_web_bundle", "export"),
+            Delivery::MissingLockfile(_) => ("missing_lockfile", "export"),
+            Delivery::LockfileChanged(_) => ("lockfile_changed", "export"),
             Delivery::WebStatic { .. } => ("web_static", "export"),
             Delivery::ExtraFile { .. } => ("extra_file", "export"),
             Delivery::WebBootRequiresStaticDir => ("web_boot_requires_static_dir", "export"),
@@ -104,6 +108,10 @@ impl From<&DeliveryError> for Diagnostic {
             Delivery::DestinationExists(path)
             | Delivery::InvalidWasmArtifact(path)
             | Delivery::IncompleteWebBundle(path)
+            | Delivery::MissingWebEntryPoint { path, .. }
+            | Delivery::InvalidWebBundle { path, .. }
+            | Delivery::MissingLockfile(path)
+            | Delivery::LockfileChanged(path)
             | Delivery::ExtraFile { path, .. }
             | Delivery::WebStatic { path, .. } => diagnostic.path = Some(path_text(path)),
             _ => {}

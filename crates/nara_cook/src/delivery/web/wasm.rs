@@ -13,7 +13,9 @@ use crate::{
     process::run_tool,
 };
 
-use super::{DeliveryError, GAME_WASM, check_export_stop, wait_for_tool};
+use super::{
+    DeliveryError, GAME_WASM, capture_tool, check_export_stop, validate_startup, wait_for_tool,
+};
 use crate::delivery::{PrecompressedWasm, WebWasmReport};
 
 pub(super) const BROTLI_WASM: &str = "game_bg.wasm.br";
@@ -26,7 +28,7 @@ const BROTLI_WINDOW: u32 = 22;
 
 pub(in crate::delivery) struct StagedWasm {
     bytes: u64,
-    optimized: bool,
+    optimizer_version: Option<String>,
     brotli: u64,
     gzip: u64,
 }
@@ -35,7 +37,8 @@ impl StagedWasm {
     pub(in crate::delivery) fn report(&self, output: &Path) -> WebWasmReport {
         WebWasmReport {
             bytes: self.bytes,
-            optimized: self.optimized,
+            optimized: self.optimizer_version.is_some(),
+            wasm_opt_version: self.optimizer_version.clone(),
             brotli: PrecompressedWasm {
                 path: output.join(BROTLI_WASM),
                 bytes: self.brotli,
@@ -58,8 +61,24 @@ pub(super) fn stage(
 ) -> Result<StagedWasm, DeliveryError> {
     let wasm = staging.join(GAME_WASM);
     let optimizer = find_optimizer(env::var_os(OPTIMIZER_ENV))?;
-    if let Some(executable) = &optimizer {
+    let optimizer_version = if let Some(executable) = &optimizer {
+        let version = capture_tool(
+            WASM_OPT,
+            project,
+            executable,
+            &["--version".into()],
+            stop,
+            emit,
+        )?;
+        let version = String::from_utf8_lossy(&version).trim().to_owned();
+        if version.is_empty() {
+            return Err(DeliveryError::WebToolIo {
+                tool: WASM_OPT,
+                source: io::Error::new(io::ErrorKind::InvalidData, "wasm-opt returned no version"),
+            });
+        }
         optimize(project, &wasm, executable, opt_level, stop, emit)?;
+        Some(version)
     } else {
         emit(BuildEvent::Diagnostic {
             package_id: package.to_owned(),
@@ -72,10 +91,12 @@ pub(super) fn stage(
                 children: Vec::new(),
             },
         });
-    }
+        None
+    };
+    validate_startup(staging)?;
     Ok(StagedWasm {
         bytes: artifact_size(&wasm)?,
-        optimized: optimizer.is_some(),
+        optimizer_version,
         brotli: compress(
             brotli::CompressorReader::new(
                 File::open(&wasm)?,

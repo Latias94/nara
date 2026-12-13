@@ -2,20 +2,17 @@ use std::error::Error;
 
 use game_components::{Spin, register_game_components};
 use nara::prelude::{
-    App, AssetAppExt, DefaultPlugins, Query, Res, RuntimeAssetSource, Transform2d, Update,
+    App, AssetAppExt, AssetId, DefaultPlugins, Query, Res, RuntimeAssetSource, Transform2d, Update,
     VirtualTime,
 };
+#[cfg(not(all(feature = "source", any(target_os = "linux", target_os = "macos", windows))))]
+use nara::scene::cooked::boot;
 
 #[cfg(all(
     feature = "editor-play",
     any(target_os = "linux", target_os = "macos", windows)
 ))]
 mod editor_play;
-
-#[cfg(not(target_arch = "wasm32"))]
-const ENTRY_SCENE: &str = "main.scene.ron";
-#[cfg(target_arch = "wasm32")]
-const ENTRY_SCENE_ID: &str = "{entry_scene_id}";
 
 #[cfg(target_arch = "wasm32")]
 fn main() {}
@@ -27,8 +24,9 @@ use nara::asset::web::{wasm_bindgen, wasm_bindgen_futures};
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
     async {
-        let source = nara::scene::cooked::boot::open_web_scene_archive().await?;
-        build_app(source)?.run()?;
+        let source = boot::open_web_scene_archive().await?;
+        let entry = boot::entry_scene(&source)?.source_id();
+        build_app(source, entry)?.run()?;
         Ok::<(), Box<dyn Error>>(())
     }
     .await
@@ -45,17 +43,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         return editor_play::run(&snapshot);
     }
     #[cfg(all(feature = "source", any(target_os = "linux", target_os = "macos", windows)))]
-    let source = nara_cook::preview::mount_project_source(
+    let (source, entry) = nara_cook::preview::mount_project_entry_scene(
         &std::env::current_dir()?, &game_components::game_component_schemas()?,
     )?;
     #[cfg(not(all(feature = "source", any(target_os = "linux", target_os = "macos", windows))))]
-    let source = nara::scene::cooked::boot::open_packaged_scene_archive()?;
+    let (source, entry) = {
+        let source = boot::open_packaged_scene_archive()?;
+        let entry = boot::entry_scene(&source)?.source_id();
+        (source, entry)
+    };
 
-    build_app(source)?.run()?;
+    build_app(source, entry)?.run()?;
     Ok(())
 }
 
-fn build_app(source: RuntimeAssetSource) -> Result<App, Box<dyn Error>> {
+fn build_app(source: RuntimeAssetSource, entry: AssetId) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::new(env!("CARGO_PKG_NAME")).with_process_owned_gamepad(true))?;
     app.set_asset_source(source)?;
@@ -64,10 +66,7 @@ fn build_app(source: RuntimeAssetSource) -> Result<App, Box<dyn Error>> {
         .add_plugin(nara::scene::SceneHotReloadPlugin::default())?;
     register_game_components(&mut app)?;
 
-    #[cfg(not(target_arch = "wasm32"))]
-    nara::scene::switch_scene_path_sync(app.world_mut()?, ENTRY_SCENE)?;
-    #[cfg(target_arch = "wasm32")]
-    nara::scene::switch_scene_sync(app.world_mut()?, ENTRY_SCENE_ID.parse()?)?;
+    nara::scene::switch_scene_sync(app.world_mut()?, entry)?;
 
     app.add_systems(Update, spin)?;
     Ok(app)

@@ -26,8 +26,13 @@ function decodeManifest(bytes) {
   for (let id = 0; id < view.getUint32(44, true); id++) {
     const key = bytes[offset + 15];
     const pack = view.getUint32(offset + 32, true);
-    assert.equal(view.getBigUint64(offset + 36, true), 1n);
-    scenes.set(key, packs[pack]);
+    const kind = view.getBigUint64(offset + 36, true);
+    if (kind === 1n) {
+      scenes.set(key, packs[pack]);
+    } else {
+      assert.equal(kind, 5n);
+      assert.equal(pack, 0);
+    }
     offset += 44;
   }
   assert.equal(offset, bytes.length);

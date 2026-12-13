@@ -39,7 +39,9 @@ pub enum ProjectCheckError {
     Assets(#[from] AssetScanError),
     #[error(transparent)]
     Import(#[from] nara_asset::ImportError),
-    #[error("[delivery] {field} refers to unknown asset '{reference}'")]
+    #[error(
+        "[delivery] {field} refers to unknown asset '{reference}'. Check the path or UUID and register missing sidecars with `nara check --fix-sidecars`"
+    )]
     UnknownDeliveryAsset {
         field: &'static str,
         reference: DeliveryAsset,
@@ -108,6 +110,25 @@ pub fn read_project_paths(project_dir: &Path) -> Result<ProjectPaths, ProjectChe
     Ok(read_manifest_config(project_dir)?.paths)
 }
 
+pub(crate) fn delivery_source_index(
+    project: &Path,
+    paths: &ProjectPaths,
+) -> Result<(ProjectAssetDatabase, AssetPathScope), ProjectCheckError> {
+    let root = AssetSourcePath::new(paths.assets.as_str())
+        .map_err(|_| ProjectCheckError::AssetDirectory(paths.assets.clone()))?;
+    let directory = DirAssetSource::new(project).map_err(|source| AssetScanError::Io {
+        operation: "open project directory",
+        path: project.to_owned(),
+        source,
+    })?;
+    let scan = ProjectAssetDatabase::scan_read_only_with_options(
+        &directory,
+        std::slice::from_ref(&root),
+        &asset_scan_options(paths),
+    )?;
+    Ok((scan.database, AssetPathScope::under(root)))
+}
+
 /// Reads `nara.toml` and resolves delivery paths to stable IDs through the asset database.
 /// ID entries can be resolved without opening the asset directory.
 pub fn read_project_manifest(
@@ -163,22 +184,7 @@ fn resolve_manifest_delivery(
                 }
                 let (database, scope) = match &index {
                     Some(index) => index,
-                    None => {
-                        let root = AssetSourcePath::new(paths.assets.as_str())
-                            .map_err(|_| ProjectCheckError::AssetDirectory(paths.assets.clone()))?;
-                        let directory =
-                            DirAssetSource::new(project).map_err(|source| AssetScanError::Io {
-                                operation: "open project directory",
-                                path: project.to_owned(),
-                                source,
-                            })?;
-                        let scan = ProjectAssetDatabase::scan_read_only_with_options(
-                            &directory,
-                            std::slice::from_ref(&root),
-                            &asset_scan_options(paths),
-                        )?;
-                        index.insert((scan.database, AssetPathScope::under(root)))
-                    }
+                    None => index.insert(delivery_source_index(project, paths)?),
                 };
                 resolve_delivery_asset(database, scope, field, &value)
             })

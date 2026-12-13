@@ -12,5 +12,5 @@ fn main() -> ExitCode {
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn main() -> ExitCode {
     eprintln!("The Nara CLI is supported on Windows, macOS, and Linux.");
-    ExitCode::FAILURE
+    ExitCode::from(3)
 }

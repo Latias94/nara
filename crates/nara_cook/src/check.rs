@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::{
-    diagnostics::Diagnostic,
+    diagnostics::{Diagnostic, DiagnosticSeverity},
     project::{
         CargoPackage, ProjectCheckError, asset_scan_options, read_manifest_config,
         resolve_delivery_asset,
@@ -39,22 +39,43 @@ pub fn check_project_with_options(
         .map_err(|_| ProjectCheckError::AssetDirectory(manifest.paths.assets.clone()))?;
     let roots = std::slice::from_ref(&root);
     let scan_options = asset_scan_options(&manifest.paths);
+    let source = DirAssetSource::new(project_dir).map_err(|source| AssetScanError::Io {
+        operation: "open project directory",
+        path: project_dir.to_owned(),
+        source,
+    })?;
+    let before = ProjectAssetDatabase::scan_read_only_with_options(&source, roots, &scan_options)?;
+    let mut diagnostics = Vec::new();
     let scan = if options.fix_sidecars {
         #[cfg(feature = "delivery")]
         let importers = crate::delivery::default_importers()?;
         #[cfg(not(feature = "delivery"))]
         let importers = nara_asset::ImporterRegistry::default();
-        ProjectAssetDatabase::discover_sidecars(project_dir, roots, &scan_options, &importers)?
+        let scan =
+            ProjectAssetDatabase::discover_sidecars(project_dir, roots, &scan_options, &importers)?;
+        diagnostics.extend(scan.database.records().filter_map(|record| {
+            let path = record.path();
+            if before.database.record_for_path(path).is_some() {
+                return None;
+            }
+            let id = record.stable_id();
+            let sidecar = format!("{path}.meta");
+            let mut diagnostic = Diagnostic::new(
+                "nara.assets.sidecar_created",
+                DiagnosticSeverity::Info,
+                "assets",
+                format!("{sidecar} now records UUID {id}"),
+            )
+            .at_path(sidecar);
+            diagnostic.asset_id = Some(id);
+            Some(diagnostic)
+        }));
+        scan
     } else {
-        let source = DirAssetSource::new(project_dir).map_err(|source| AssetScanError::Io {
-            operation: "open project directory",
-            path: project_dir.to_owned(),
-            source,
-        })?;
-        ProjectAssetDatabase::scan_read_only_with_options(&source, roots, &scan_options)?
+        before
     };
     let database = scan.database;
-    let mut diagnostics: Vec<_> = scan.errors.iter().map(Diagnostic::from).collect();
+    diagnostics.extend(scan.errors.iter().map(Diagnostic::from));
     #[cfg(not(feature = "baozi-importer"))]
     for record in database.records().filter(|record| {
         record.meta().is_some_and(|meta| {

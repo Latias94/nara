@@ -15,7 +15,7 @@ pub(super) fn subcommand(name: &str) -> Option<&'static str> {
     Some(match name {
         "new" => "Create a desktop-ready 2D or 3D starter from a Nara checkout.
 
-Usage: nara new <destination> --nara-checkout <path> [--template <2d|3d>] [--package <name>]
+Usage: nara new <destination> --nara-checkout <path> [--template <2d|3d>] [--package <name>] [--json]
 
 The package name defaults to the destination's directory name. The template defaults to 2d.
 Example: nara new beacon --nara-checkout ../nara --template 3d
@@ -24,7 +24,8 @@ Example: nara new beacon --nara-checkout ../nara --template 3d
 
 Usage: nara check [project] [--fix-sidecars] [--json]
 
-The project defaults to the current directory. --fix-sidecars creates missing sidecars.
+The project defaults to the current directory. --fix-sidecars creates missing sidecars,
+reports their UUIDs, and identifies assets that need an explicit importer.
 Example: nara check --json
 ",
         "inspect" => "Read project, asset, scene, spatial, and component data.
@@ -33,14 +34,14 @@ Usage: nara inspect [project] [--scene <path|uuid> | --asset <path|uuid> | --sch
        nara inspect [project] [--scene <path|uuid>] (--spatial-digest | --spatial-query <json-or-path>)
 
 With no selector, returns project metadata and the asset inventory. Spatial reports use JSON.
-Error diagnostics in a completed report return exit code 1. Argument errors return 2.
 Example: nara inspect --scene main.scene.ron --spatial-digest
 ",
         "schema" => "Read the cached component schemas, or build and run nara_schema to refresh them.
 
-Usage: nara schema [project] [--trusted]
+Usage: nara schema [project] [--trusted] [--json]
 
-Example: nara schema --trusted
+Stdout is the raw schema catalog by default. --json adds the status and diagnostics envelope.
+Example: nara schema --trusted --json
 ",
         "play" => "Build and run the default or selected game binary with the project's Cargo defaults.
 
@@ -60,7 +61,7 @@ Example: nara dev ../beacon --trusted --features debug-tools
         "verify" => "Run static scene, gameplay, performance, or runtime budget checks.
 
 Usage: nara verify [project] [--suite <static|gameplay|perf|all|budget>] [--scene <path|uuid>] [--json]
-       nara verify [project] --budget [--budget-report <snapshot-or-trace.json> | --trusted [--helper <path>]]
+       nara verify [project] --budget [--budget-report <snapshot-or-trace.json> | --trusted [--helper <path>]] [--strict] [--json]
 
 Gameplay uses --log <expected.json> or replay.json in the project directory.
 Perf limits: --max-entities, --max-assets, --max-source-bytes, --max-archive-bytes,
@@ -70,6 +71,7 @@ Runtime budget limits: --max-vram-mb, --max-steady-gpu-allocs, --max-frame-p95-m
 In [verify.budget], max_frame_ms limits the maximum captured frame time, max_frame_p95_ms
 limits runtime p95, and max_vram_mb uses MiB. max_entities applies to both checks.
 The helper is selected by --helper, NARA_SHOT_BIN, a sibling nara-shot, or PATH.
+--strict requires a report with zero skipped component rows and dependencies.
 --trace-out <path> writes an annotated trace. Use --trusted to run project code or a helper.
 Example: nara verify --budget --budget-report budget.json --max-entities 250
 ",
@@ -86,16 +88,17 @@ Example: nara mcp serve
 
 Usage: nara cook [project] [--trusted] [--json]
 
---trusted permits Schema refresh and creation of missing sidecars. Otherwise Cook reads
-the existing schemas and sidecars.
+--trusted permits Schema refresh. Cook reads asset sidecars. Use check --fix-sidecars to
+create missing ones.
 Example: nara cook --trusted
 ",
         #[cfg(feature = "delivery")]
         "export" => "Build a release executable or static WebGPU site in a new output directory.
 
-Usage: nara export [project] --out <directory> --trusted [--target <host|web>] [--force] [--json]
+Usage: nara export [project] --out <directory> --trusted [--target <host|web>] [--force] [--unlocked] [--json]
 
 The target defaults to host. Builds use the delivery features with Cargo defaults disabled.
+Export uses Cargo --locked. --unlocked permits Cargo to update the lockfile.
 --force reimports all sources without using the incremental import cache.
 Example: nara export --target web --out dist-web --trusted --force
 ",
@@ -120,7 +123,8 @@ Usage: nara bake-lighting [project | --project <dir>] [--scene <path|uuid>] [--s
        [--atlas-size <n>] [--output-dir <dir>] [--include-direct] [--dry-run] [--json]
 
 Outputs default to <assets>/baked-lighting. --dry-run computes coverage without writing files.
---include-direct transfers supported static lights to the bake and removes them from the copy.
+--include-direct removes supported static lights from the copy when the bake covers all their
+render layers. Lights spanning baked and uncovered layers fail the bake.
 Example: nara bake-lighting --scene main.scene.ron --dry-run --json
 ",
         _ => return None,

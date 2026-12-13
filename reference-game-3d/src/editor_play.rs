@@ -207,8 +207,6 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::select_default_archive;
-
     #[test]
     fn snapshot_project_discovery_prefers_configured_and_local_sources() -> GameResult<()> {
         let temporary = tempfile::tempdir()?;
@@ -248,28 +246,6 @@ mod tests {
         fs::write(current.join("nara.toml"), include_str!("../nara.toml"))?;
         fs::write(current.join("assets").join(RECIPE), [])?;
         assert_eq!(find(None, &loose, None), Some(current.clone()));
-        Ok(())
-    }
-
-    #[test]
-    fn default_archive_prefers_a_project_cook_and_uses_the_sibling_in_an_export() -> GameResult<()>
-    {
-        let temporary = tempfile::tempdir()?;
-        let checkout = temporary.path().join("checkout");
-        let project = checkout.join("reference-game-3d");
-        let cooked = project.join(".nara/game.npak");
-        fs::create_dir_all(project.join(".nara"))?;
-        fs::write(project.join("nara.toml"), [])?;
-        fs::write(&cooked, b"project cook")?;
-
-        let export = temporary.path().join("export");
-        fs::create_dir(&export)?;
-        let sibling = export.join("game.npak");
-        fs::write(&sibling, b"packaged archive")?;
-
-        assert_eq!(select_default_archive(&project, sibling.clone()), cooked);
-        assert_eq!(select_default_archive(&checkout, sibling.clone()), cooked);
-        assert_eq!(select_default_archive(&export, sibling.clone()), sibling);
         Ok(())
     }
 
