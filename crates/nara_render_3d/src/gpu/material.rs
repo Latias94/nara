@@ -757,7 +757,7 @@ impl ScalarPacker {
                     &bindings,
                     crate::shader::builtin::dispatch::dispatch_workgroups_2d(
                         [width, height],
-                        crate::shader::builtin::PBR_PACK_LAYER_WORKGROUP_SIZE,
+                        crate::shader::builtin::PBR_PACK_LAYER_PACK_WORKGROUP_SIZE,
                     ),
                 );
             }

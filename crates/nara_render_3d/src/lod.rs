@@ -163,7 +163,7 @@ pub(crate) fn transition(
 }
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
-    app.register_required_components::<LodGroup3d, LodState>(crate::RENDER_3D_PLUGIN_ID)?;
+    app.register_required_components::<LodGroup3d, LodState>(crate::RENDER_3D_CORE_PLUGIN_ID)?;
     app.world_mut()?
         .register_component_hooks::<LodGroup3d>()
         .try_on_remove(|mut world, context| {
@@ -173,7 +173,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
                 .try_remove::<(LodState, LodGroup3dHandles)>();
         })
         .ok_or_else(|| PluginError::SetupFailed {
-            plugin: crate::RENDER_3D_PLUGIN_ID,
+            plugin: crate::RENDER_3D_CORE_PLUGIN_ID,
             message: "LodGroup3d already has a removal hook".into(),
         })?;
     app.init_resource::<Assets<StandardMaterial>>()?

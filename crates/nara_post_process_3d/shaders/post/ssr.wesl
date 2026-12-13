@@ -1,6 +1,6 @@
 import package::post::camera_inputs::{aux_at, camera, clamp_pixel, depth_at, interleaved_gradient_noise,
     linear_depth, linear_sampler, scene_at, scene_sample, scratch, specular_environment_buffer};
-import package::post::reflection_basis::nara_surface_reflection_basis;
+import package::pbr::reflection_basis::nara_surface_reflection_basis;
 
 fn viewport_uv(ndc: vec2f) -> vec2f {
     return ndc * vec2f(0.5, -0.5) + 0.5;

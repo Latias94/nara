@@ -97,7 +97,7 @@ impl CameraDraw<'_> {
                     );
                     bind_group(context.device, "nara_ssr", &ssr.layout, &entries)
                 });
-        let [x, y, _] = crate::builtin::SSR_WORKGROUP_SIZE;
+        let [x, y, _] = crate::builtin::SSR_CS_SSR_WORKGROUP_SIZE;
         let mut pass = context
             .encoder
             .begin_compute_pass(&wgpu::ComputePassDescriptor {

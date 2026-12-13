@@ -167,24 +167,23 @@ impl BloomPipelines {
         let device = context.device;
         match step {
             BloomStep::Extract { mode, .. } => {
-                let source_group = bindings.texture(device, source.target.view);
+                let extent = context
+                    .active_viewport()
+                    .map_or(source.target.extent, |viewport| viewport.extent());
+                let source_group = bindings.texture(context, source.target.view);
                 let view = match mode {
                     BloomMode::Classic => {
-                        validate_classic_bloom(
-                            source.target,
-                            output.target,
-                            bloom_extent(source.target.extent),
-                        )?;
+                        validate_classic_bloom(source.target, output.target, bloom_extent(extent))?;
                         output.target.view.clone()
                     }
                     BloomMode::MipChain => {
                         let texture = mip_texture(output)?;
-                        if !matches_bloom_texture(texture, mip_descriptor(source.target.extent)) {
+                        if !matches_bloom_texture(texture, mip_descriptor(extent)) {
                             return Err(WgpuRenderError::InvalidTarget(
                                 "invalid bloom mip texture",
                             ));
                         }
-                        bound_mip(bindings.mips(device, texture), 0)?.view.clone()
+                        bound_mip(bindings.mips(context, texture), 0)?.view.clone()
                     }
                 };
                 if let Some(id) = context.active_view_id()
@@ -193,26 +192,31 @@ impl BloomPipelines {
                     let history = context.acquire_persistent_texture(
                         id,
                         "nara.bloom.extract",
-                        classic_descriptor(bloom_extent(source.target.extent)),
-                        metadata.temporal.reset_geometry || metadata.temporal.reset_lighting,
+                        classic_descriptor(bloom_extent(extent)),
+                        metadata.temporal.reset_lighting
+                            || context.scene_color_sampling_changed(id),
                     )?;
                     let current = history.current.clone();
                     let previous = history.prev.cloned();
                     let mut values = settings.values;
                     values.bloom_history = u32::from(history.history_valid);
                     values.bloom_velocity = u32::from(velocity.is_some());
-                    values.jitter_delta =
-                        (metadata.previous_jitter_pixels - metadata.jitter_pixels).to_array();
+                    if context.scene_color_dejittered() {
+                        values.velocity_offset = metadata.jitter_pixels.to_array();
+                    } else {
+                        values.jitter_delta =
+                            (metadata.previous_jitter_pixels - metadata.jitter_pixels).to_array();
+                    }
                     let buffer = context.upload_buffer(
                         "nara_bloom_temporal",
                         wgpu::BufferUsages::UNIFORM,
                         bytemuck::bytes_of(&values),
                     )?;
-                    let uniform = bindings.uniform(device, &buffer);
+                    let uniform = bindings.uniform(context, &buffer);
                     let previous =
-                        bindings.texture(device, previous.as_ref().unwrap_or(source.target.view));
+                        bindings.texture(context, previous.as_ref().unwrap_or(source.target.view));
                     let velocity = bindings.unfiltered_texture(
-                        device,
+                        context,
                         velocity.map_or(source.target.view, |velocity| velocity.target.view),
                     );
                     let pipeline = self.temporal.get_or_insert_with(|| {
@@ -296,7 +300,7 @@ impl BloomPipelines {
                 } else {
                     vertical
                 };
-                let group = bindings.texture(device, source.target.view);
+                let group = bindings.texture(context, source.target.view);
                 pipeline.draw_to(
                     context.encoder,
                     output.target.view,
@@ -331,7 +335,7 @@ impl BloomPipelines {
                         ),
                     ]
                 });
-                let mips = bindings.mips(device, texture);
+                let mips = bindings.mips(context, texture);
                 let fine = bound_mip(mips, fine_mip)?;
                 let coarse = bound_mip(mips, fine_mip + 1)?;
                 if matches!(step, BloomStep::Upsample { .. }) {
@@ -355,15 +359,15 @@ impl BloomPipelines {
 }
 
 pub(super) fn bind_result(
-    device: &wgpu::Device,
+    context: &mut RenderPassContext<'_>,
     bindings: &mut PostProcessBindings,
     result: GraphTexture<'_>,
     mode: BloomMode,
 ) -> Result<wgpu::BindGroup, WgpuRenderError> {
     match mode {
-        BloomMode::Classic => Ok(bindings.texture(device, result.target.view)),
+        BloomMode::Classic => Ok(bindings.texture(context, result.target.view)),
         BloomMode::MipChain => {
-            let mips = bindings.mips(device, mip_texture(result)?);
+            let mips = bindings.mips(context, mip_texture(result)?);
             Ok(bound_mip(mips, 0)?.group.clone())
         }
     }

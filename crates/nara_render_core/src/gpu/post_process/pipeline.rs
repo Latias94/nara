@@ -1,6 +1,8 @@
 use std::{collections::HashMap, hash::Hash, mem::size_of};
 
-use crate::gpu::{TextureCache, begin_color_pass, sampler_layout_entry, texture_layout_entry};
+use crate::gpu::{
+    RenderPassContext, TextureCache, begin_color_pass, sampler_layout_entry, texture_layout_entry,
+};
 
 use super::Settings;
 
@@ -179,39 +181,48 @@ impl PostProcessBindings {
 
     pub(super) fn texture(
         &mut self,
-        device: &wgpu::Device,
+        context: &mut RenderPassContext<'_>,
         view: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         self.textures
-            .get_or_create(view, self.frame, || self.layouts.bind_texture(device, view))
+            .get_or_create(view, self.frame, || {
+                context.record_post_process_bind_group_creation();
+                self.layouts.bind_texture(context.device, view)
+            })
             .clone()
     }
 
     pub(super) fn unfiltered_texture(
         &mut self,
-        device: &wgpu::Device,
+        context: &mut RenderPassContext<'_>,
         view: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         self.unfiltered_textures
             .get_or_create(view, self.frame, || {
-                self.layouts.bind_unfiltered_texture(device, view)
+                context.record_post_process_bind_group_creation();
+                self.layouts.bind_unfiltered_texture(context.device, view)
             })
             .clone()
     }
 
     pub(super) fn uniform(
         &mut self,
-        device: &wgpu::Device,
+        context: &mut RenderPassContext<'_>,
         buffer: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         self.uniforms
             .get_or_create(buffer, self.frame, || {
-                self.layouts.bind_uniform(device, buffer)
+                context.record_post_process_bind_group_creation();
+                self.layouts.bind_uniform(context.device, buffer)
             })
             .clone()
     }
 
-    pub(super) fn mips(&mut self, device: &wgpu::Device, texture: &wgpu::Texture) -> &[BoundMip] {
+    pub(super) fn mips(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        texture: &wgpu::Texture,
+    ) -> &[BoundMip] {
         self.mips.get_or_create(texture, self.frame, || {
             (0..texture.mip_level_count())
                 .map(|base_mip_level| {
@@ -221,7 +232,8 @@ impl PostProcessBindings {
                         mip_level_count: Some(1),
                         ..Default::default()
                     });
-                    let group = self.layouts.bind_texture(device, &view);
+                    context.record_post_process_bind_group_creation();
+                    let group = self.layouts.bind_texture(context.device, &view);
                     BoundMip { view, group }
                 })
                 .collect()
@@ -249,7 +261,7 @@ impl<K: Clone + Eq + Hash, V> BindingCache<K, V> {
         self.0.clear();
     }
 
-    pub(super) fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+    pub fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
         self.0.retain(|key, _| keep(key));
     }
 

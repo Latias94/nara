@@ -33,7 +33,7 @@ use nara_window::{Window, WindowResolution};
 
 use nara_render_3d::{
     Camera3d, Gpu3dPass, Mesh3d, MeshSkin3d, ModelScene3d, MsaaSamples, Outline3d, Projection3d,
-    Render3dPlugin, RenderLayers, SELECTION_OUTLINE_3D_PASS_ID, SkinnedMesh, Skybox,
+    Render3dCorePlugin, RenderLayers, SELECTION_OUTLINE_3D_PASS_ID, SkinnedMesh, Skybox,
     StandardMaterial,
 };
 
@@ -569,7 +569,7 @@ fn stock_and_direct_renderers_default_to_agx_only_on_3d_targets() {
 
 fn stock_app() -> App {
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin))
+    app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dCorePlugin))
         .unwrap();
     app
 }

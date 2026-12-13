@@ -11,7 +11,7 @@ use nara_ecs::World;
 use nara_render_core::{
     ExtractedView, RenderFramePacket,
     gpu::{
-        GpuContext, GraphResourceKey, PooledTextureDescriptor, RenderPassContext,
+        GpuContext, GraphResourceKey, GraphTexture, PooledTextureDescriptor, RenderPassContext,
         ViewFrameContext3d, ViewPassResources, WgpuRenderError,
     },
 };
@@ -41,12 +41,12 @@ impl Render3dShared {
     /// SSR-only `Rgba16Float` bent normal (view-space XYZ) scaled by one plus the
     /// anisotropic spread. Alpha is the narrow-axis perceptual roughness.
     /// Zero-length normals denote surfaces without SSR. A 4× view uses the closest depth sample.
-    pub const SSR_SURFACE_LABEL: &str = nara_post_process_3d::SSR_SURFACE_LABEL;
+    pub const SSR_SURFACE_LABEL: &str = "3d.ssr.surface";
     /// SSR-only `Rgba16Float` RGB Fresnel F0 and material reflection weight (A).
-    pub const SSR_F0_LABEL: &str = nara_post_process_3d::SSR_F0_LABEL;
+    pub const SSR_F0_LABEL: &str = "3d.ssr.f0";
     /// SSR-only `Rgba16Float` RGB environment specular in exposed scene units.
     /// Alpha is the anisotropic spread angle in the bent normal's tangent plane.
-    pub const SSR_ENVIRONMENT_LABEL: &str = nara_post_process_3d::SSR_ENVIRONMENT_LABEL;
+    pub const SSR_ENVIRONMENT_LABEL: &str = "3d.ssr.environment";
 
     /// 1× `Depth32Float` `D2Array` (3 layers), readable as `texture_depth_2d_array`.
     /// Produced when a shadow-casting directional light and shadow casters are active.
@@ -64,7 +64,7 @@ impl Render3dShared {
 }
 
 /// An insertion point for draws that can update scene color and reverse-Z depth.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RenderFeature3dStage {
     /// Inside the opaque raster pass after the sky and opaque/masked meshes, before decals,
     /// transparent meshes, and VFX. Later depth tests observe writes from this stage.
@@ -81,6 +81,67 @@ pub enum RenderFeature3dStage {
     /// After transparent meshes and VFX, before single-sample depth publication and view overlays.
     /// The pass loads the same color and depth attachments at the camera's sample count.
     AfterTransparent,
+}
+
+/// The hook that accesses a feature's shared texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FeatureHook {
+    ShadowPrepare,
+    ShadowDraw,
+    DepthPrepare,
+    DepthDraw,
+    Compute,
+    Prepare,
+    Draw,
+}
+
+/// A shared texture input at a specific hook. Optional inputs can be absent for a view.
+#[derive(Clone, Copy, Debug)]
+pub struct FeatureTextureRead {
+    pub key: GraphResourceKey,
+    pub hook: FeatureHook,
+    pub optional: bool,
+}
+
+/// A shared texture's first write. Compute and preparation hooks can encode writes.
+#[derive(Clone, Copy, Debug)]
+pub struct FeatureTextureWrite {
+    pub key: GraphResourceKey,
+    pub hook: FeatureHook,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeatureLocation {
+    pub feature: &'static str,
+    pub stage: RenderFeature3dStage,
+    pub hook: FeatureHook,
+    pub index: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeatureTextureErrorKind {
+    MissingProducer,
+    DuplicateProducer,
+    PrematureRead,
+    Cycle,
+    InvalidWriteHook,
+    UndeclaredAccess,
+    UnavailableTexture,
+}
+
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("{kind:?} for {key:?} at {consumer:?} (producer: {producer:?})")]
+pub struct FeatureTextureError {
+    pub key: GraphResourceKey,
+    pub producer: Option<FeatureLocation>,
+    pub consumer: FeatureLocation,
+    pub kind: FeatureTextureErrorKind,
+}
+
+impl From<FeatureTextureError> for WgpuRenderError {
+    fn from(error: FeatureTextureError) -> Self {
+        Self::Pass(Arc::new(error))
+    }
 }
 
 bitflags::bitflags! {
@@ -104,8 +165,8 @@ bitflags::bitflags! {
 pub struct FeatureDescriptor {
     pub stage: RenderFeature3dStage,
     pub flags: FeatureFlags,
-    pub shared_reads: &'static [GraphResourceKey],
-    pub shared_writes: &'static [GraphResourceKey],
+    pub shared_reads: &'static [FeatureTextureRead],
+    pub shared_writes: &'static [FeatureTextureWrite],
 }
 
 impl FeatureDescriptor {
@@ -168,15 +229,32 @@ impl AtmosphereLut {
 
 /// Per-view metadata published during planning and carried through recording.
 #[derive(Default)]
-pub struct ViewMetadata(HashMap<TypeId, Box<dyn Any + Send + Sync>>);
+pub struct ViewMetadata {
+    values: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+    pub(crate) producers: HashMap<GraphResourceKey, FeatureLocation>,
+}
 
 impl ViewMetadata {
     pub fn insert<T: Any + Send + Sync>(&mut self, value: T) {
-        self.0.insert(TypeId::of::<T>(), Box::new(value));
+        self.values.insert(TypeId::of::<T>(), Box::new(value));
     }
 
     pub fn get<T: Any>(&self) -> Option<&T> {
-        self.0.get(&TypeId::of::<T>())?.downcast_ref()
+        self.values.get(&TypeId::of::<T>())?.downcast_ref()
+    }
+
+    pub(crate) fn texture_error(
+        &self,
+        key: GraphResourceKey,
+        consumer: FeatureLocation,
+        kind: FeatureTextureErrorKind,
+    ) -> FeatureTextureError {
+        FeatureTextureError {
+            key,
+            producer: self.producers.get(&key).copied(),
+            consumer,
+            kind,
+        }
     }
 }
 
@@ -185,7 +263,8 @@ pub struct ViewBlackboard<'a, 'scope> {
     pub(crate) metadata: &'scope mut ViewMetadata,
     pub(crate) graph: ViewPassResources<'a>,
     pub(crate) attachments: &'scope RenderFeature3dView<'a>,
-    pub(crate) descriptor: FeatureDescriptor,
+    descriptor: FeatureDescriptor,
+    location: FeatureLocation,
 }
 
 impl<'a, 'scope> ViewBlackboard<'a, 'scope> {
@@ -193,13 +272,22 @@ impl<'a, 'scope> ViewBlackboard<'a, 'scope> {
         metadata: &'scope mut ViewMetadata,
         graph: ViewPassResources<'a>,
         attachments: &'scope RenderFeature3dView<'a>,
-        descriptor: FeatureDescriptor,
+        feature: &dyn RenderFeature3d,
+        index: usize,
+        hook: FeatureHook,
     ) -> Self {
+        let descriptor = feature.descriptor();
         Self {
             metadata,
             graph,
             attachments,
             descriptor,
+            location: FeatureLocation {
+                feature: feature.name(),
+                stage: descriptor.stage,
+                hook,
+                index,
+            },
         }
     }
 
@@ -215,20 +303,79 @@ impl<'a, 'scope> ViewBlackboard<'a, 'scope> {
         self.attachments
     }
 
-    /// Returns a texture declared by this hook's feature and available at this step.
-    pub fn texture(
+    /// Borrows a required input whose producer has already written it.
+    pub fn read(
         &self,
         key: GraphResourceKey,
-    ) -> Option<(&'a wgpu::TextureView, GpuAllocationId)> {
-        let texture = if self.descriptor.shared_writes.contains(&key) {
-            self.graph.write(key).or_else(|_| self.graph.read(key))
-        } else if self.descriptor.shared_reads.contains(&key) {
-            self.graph.read(key)
-        } else {
-            return None;
+    ) -> Result<(&'a wgpu::TextureView, GpuAllocationId), FeatureTextureError> {
+        self.read_input(key, false)
+    }
+
+    /// Borrows an optional input. `None` means this view has no active producer for it.
+    pub fn optional_read(
+        &self,
+        key: GraphResourceKey,
+    ) -> Result<Option<(&'a wgpu::TextureView, GpuAllocationId)>, FeatureTextureError> {
+        if !self.declares_read(key, true) {
+            return Err(self.error(key, FeatureTextureErrorKind::UndeclaredAccess));
         }
-        .ok()?;
-        Some((texture.target.view, texture.allocation_id?))
+        self.metadata
+            .producers
+            .contains_key(&key)
+            .then(|| self.read_input(key, true))
+            .transpose()
+    }
+
+    /// Borrows the allocation to be initialized by the current producer hook.
+    pub fn write(
+        &self,
+        key: GraphResourceKey,
+    ) -> Result<(&'a wgpu::TextureView, GpuAllocationId), FeatureTextureError> {
+        if self.metadata.producers.get(&key) != Some(&self.location) {
+            return Err(self.error(key, FeatureTextureErrorKind::UndeclaredAccess));
+        }
+        self.binding(key, self.graph.write(key))
+    }
+
+    fn declares_read(&self, key: GraphResourceKey, optional: bool) -> bool {
+        self.descriptor.shared_reads.iter().any(|input| {
+            input.key == key && input.hook == self.location.hook && input.optional == optional
+        })
+    }
+
+    fn read_input(
+        &self,
+        key: GraphResourceKey,
+        optional: bool,
+    ) -> Result<(&'a wgpu::TextureView, GpuAllocationId), FeatureTextureError> {
+        if !self.declares_read(key, optional) {
+            return Err(self.error(key, FeatureTextureErrorKind::UndeclaredAccess));
+        }
+        // Several feature hooks can record inside one graph step. Planning has already
+        // verified the intra-step order, and the step owns the output allocation.
+        let texture = if self.graph.has_write(key) {
+            self.graph.write(key)
+        } else {
+            self.graph.read(key)
+        };
+        self.binding(key, texture)
+    }
+
+    fn binding(
+        &self,
+        key: GraphResourceKey,
+        binding: Result<GraphTexture<'a>, WgpuRenderError>,
+    ) -> Result<(&'a wgpu::TextureView, GpuAllocationId), FeatureTextureError> {
+        let error = || self.error(key, FeatureTextureErrorKind::UnavailableTexture);
+        let texture = binding.map_err(|_| error())?;
+        Ok((
+            texture.target.view,
+            texture.allocation_id.ok_or_else(error)?,
+        ))
+    }
+
+    fn error(&self, key: GraphResourceKey, kind: FeatureTextureErrorKind) -> FeatureTextureError {
+        self.metadata.texture_error(key, self.location, kind)
     }
 }
 
@@ -553,6 +700,10 @@ pub trait RenderFeature3d: Send + Sync + 'static {
     }
 
     fn descriptor(&self) -> FeatureDescriptor;
+
+    fn name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
 
     /// Declares scratch used within the feature's color stage. Compute or copy into it during
     /// preparation before sampling it during recording.

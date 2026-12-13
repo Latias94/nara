@@ -35,14 +35,11 @@ struct TerrainProbe(Arc<Mutex<ObservedTerrain>>);
 
 impl RenderFeature3d for TerrainProbe {
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
-        nara_render_3d::FeatureDescriptor {
-            flags: nara_render_3d::FeatureFlags::DIRECTIONAL_COOKIES
-                | nara_render_3d::FeatureFlags::SHADOW_CASCADES
-                | nara_render_3d::FeatureFlags::CAST_SHADOWS,
-            ..nara_render_3d::FeatureDescriptor::new(
-                nara_render_3d::RenderFeature3dStage::AfterOpaque,
-            )
-        }
+        let mut descriptor = self.0.lock().unwrap().terrain.descriptor();
+        descriptor
+            .flags
+            .remove(nara_render_3d::FeatureFlags::DEPTH_PREPASS);
+        descriptor
     }
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {

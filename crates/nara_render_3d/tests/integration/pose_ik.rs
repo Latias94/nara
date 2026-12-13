@@ -17,7 +17,7 @@ use nara_asset::{
 use nara_core::{Affine3A, AssetId, Vec3};
 use nara_ecs::{Entity, World};
 use nara_gameplay_3d::{BoneSocket, BoneSocketTarget, PosePostProcessPlugin};
-use nara_render_3d::{MeshSkin3d, ModelInstance3d, ModelScene3d, Render3dPlugin};
+use nara_render_3d::{MeshSkin3d, ModelInstance3d, ModelScene3d, Render3dCorePlugin};
 use nara_scene::spatial::{
     ChildOf, GlobalTransform3d, InheritedVisibility, Spatial3dPlugin, SpatialPlugin, Transform3d,
 };
@@ -59,7 +59,7 @@ fn model_socket_app() -> (App, AssetProductRef, ModelAsset) {
         AssetPlugin,
         SpatialPlugin,
         Spatial3dPlugin,
-        Render3dPlugin,
+        Render3dCorePlugin,
         PosePostProcessPlugin,
     ))
     .unwrap();

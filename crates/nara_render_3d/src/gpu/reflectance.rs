@@ -1,6 +1,6 @@
 use nara_render_core::gpu::{
-    RenderPassContext, ViewPassResources, WgpuRenderError, begin_raster_pass, bind_group,
-    color_attachment, depth_attachment, texture_binding,
+    GpuAllocationId, GpuEpoch, RenderPassContext, ViewPassResources, WgpuRenderError,
+    begin_raster_pass, bind_group, color_attachment, depth_attachment, texture_binding,
 };
 
 use super::schedule::texture;
@@ -11,10 +11,26 @@ use super::{DeviceData, DrawPass, ViewRecord, pipeline::RasterPipeline, set_view
 pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const LABEL: &str = "nara_3d_reflectance";
 
+pub(super) fn reflectance_replay(tier: nara_pbr_shader::MaterialLayoutTier) -> &'static str {
+    use nara_pbr_shader::MaterialLayoutTier::*;
+    match tier {
+        FullPbr => include_str!(concat!(env!("OUT_DIR"), "/reflectance_full.wgsl")),
+        LeanPbr => include_str!(concat!(env!("OUT_DIR"), "/reflectance_lean.wgsl")),
+        UnlitCustom => include_str!(concat!(env!("OUT_DIR"), "/reflectance_unlit.wgsl")),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum SurfaceReplay {
     Reflectance,
     Normals,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct SurfaceResolveKey {
+    epoch: GpuEpoch,
+    kind: SurfaceReplay,
+    inputs: [Option<GpuAllocationId>; 4],
 }
 
 impl SurfaceReplay {
@@ -46,6 +62,13 @@ impl SurfaceReplay {
 }
 
 impl DeviceData {
+    pub(super) fn prune_surface_resolve_groups(&mut self, frame: u64) {
+        self.surface_resolve_groups.retain(|key| {
+            key.epoch == self.epoch && key.inputs.iter().flatten().all(|id| id.is_live())
+        });
+        self.surface_resolve_groups.prune(frame);
+    }
+
     pub(super) fn record_surface_replay(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -115,6 +138,7 @@ impl DeviceData {
         view: &nara_render_core::ExtractedView,
         graph: ViewPassResources<'_>,
         output: SurfaceReplay,
+        frame: u64,
     ) -> Result<(), WgpuRenderError> {
         let device = context.device;
         let count = output.target_count();
@@ -138,22 +162,46 @@ impl DeviceData {
             }
             .create(device)
         });
-        let depth = texture_binding(0, graph.read(texture::DEPTH)?.target.view);
+        let depth_input = graph.read(texture::DEPTH)?;
+        let depth = texture_binding(0, depth_input.target.view);
         let mut entries = [depth.clone(), depth.clone(), depth.clone(), depth];
+        let mut inputs = [None; 4];
+        inputs[0] = depth_input.allocation_id;
         for (index, (&key, entry)) in output
             .texture_keys()
             .iter()
             .zip(&mut entries[1..])
             .enumerate()
         {
-            *entry = texture_binding(index as u32 + 1, graph.read(key)?.target.view);
+            let input = graph.read(key)?;
+            inputs[index + 1] = input.allocation_id;
+            *entry = texture_binding(index as u32 + 1, input.target.view);
         }
-        let group = bind_group(
-            device,
-            LABEL,
-            &pipeline.get_bind_group_layout(0),
-            &entries[..=count],
-        );
+        let epoch = context.epoch;
+        let mut create = || {
+            context.record_post_process_bind_group_creation();
+            bind_group(
+                device,
+                LABEL,
+                &pipeline.get_bind_group_layout(0),
+                &entries[..=count],
+            )
+        };
+        let group = if inputs[..=count].iter().all(Option::is_some) {
+            self.surface_resolve_groups
+                .get_or_create(
+                    &SurfaceResolveKey {
+                        epoch,
+                        kind: output,
+                        inputs,
+                    },
+                    frame,
+                    create,
+                )
+                .clone()
+        } else {
+            create()
+        };
         let attachments = attachments(graph, output, output.load(true))?;
         let mut pass = begin_raster_pass(context.encoder, LABEL, &attachments[..count], None);
         set_viewport(&mut pass, view.viewport);

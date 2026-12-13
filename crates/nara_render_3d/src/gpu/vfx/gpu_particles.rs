@@ -82,7 +82,11 @@ impl RenderFeature3d for GpuParticles {
     fn descriptor(&self) -> crate::FeatureDescriptor {
         crate::FeatureDescriptor {
             flags: crate::FeatureFlags::OPAQUE_DEPTH,
-            shared_reads: &[crate::AtmosphereLut::TEXTURE],
+            shared_reads: &[crate::FeatureTextureRead {
+                key: crate::AtmosphereLut::TEXTURE,
+                hook: crate::FeatureHook::Prepare,
+                optional: true,
+            }],
             ..crate::FeatureDescriptor::new(crate::RenderFeature3dStage::AfterTransparent)
         }
     }
@@ -177,7 +181,7 @@ impl RenderFeature3d for GpuParticles {
             self.gpu = None;
         }
         let gpu = self.gpu.get_or_insert_with(|| DeviceParticles::new(device));
-        let fog = board.texture(crate::AtmosphereLut::TEXTURE);
+        let fog = board.optional_read(crate::AtmosphereLut::TEXTURE)?;
         let (lut, fog_residency) = match fog {
             Some((lut, id)) => (lut, Some(id)),
             None => (&gpu.empty_froxel_lut, None),

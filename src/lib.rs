@@ -1,5 +1,9 @@
 //! Public facade for code-first Nara games.
 
+#[cfg(all(doc, feature = "render-3d", feature = "shader-wesl"))]
+#[doc = include_str!("../docs/guides/shaders-and-rendering.md")]
+mod shaders_and_rendering_guide {}
+
 #[cfg(feature = "debug-draw")]
 pub mod debug_draw;
 
@@ -83,6 +87,8 @@ pub use nara_window as window;
 pub use nara_window::winit;
 #[cfg(feature = "world-3d-sim")]
 pub use nara_world_3d as world3d;
+#[cfg(feature = "gpu-timestamps")]
+pub use render_wgpu::{GpuScopeKind, GpuScopeTimings, GpuTimingScope, MAX_PROFILED_SCOPES};
 #[cfg(all(
     feature = "supervised-play",
     any(

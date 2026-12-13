@@ -20,6 +20,7 @@ struct Settings {
     bloom_history: u32,
     bloom_velocity: u32,
     jitter_delta: vec2f,
+    velocity_offset: vec2f,
     final_output: u32,
     finish_camera: u32,
 };
@@ -43,8 +44,8 @@ fn view_pixel(pixel: vec2i) -> vec2i {
 }
 
 fn highlight(pixel: vec2i) -> vec3f {
-    // A scene attachment can yield infinity when a highlight exceeds the f16 range.
-    let rgb = clamp(textureLoad(source, view_pixel(pixel), 0).rgb, vec3f(0.0), vec3f(HALF_FLOAT_MAX));
+    let raster = pixel + vec2i(settings.view_rect.xy);
+    let rgb = sanitize_post_color(textureLoad(source, view_pixel(raster), 0), 0.0).rgb;
     let peak = max(rgb.r, max(rgb.g, rgb.b));
     return rgb * (max(peak - settings.bloom_threshold, 0.0) / max(peak, 0.00001));
 }
@@ -89,23 +90,36 @@ struct BloomHistory {
     @location(1) history: vec4f,
 };
 
+fn history_texel(pixel: vec2i, high: vec2i) -> vec3f {
+    return sanitize_post_color(textureLoad(bloom, clamp(pixel, vec2i(0), high), 0), 0.0).rgb;
+}
+
+fn history_at(local: vec2f) -> vec3f {
+    let texel = local * 0.5 - 0.5;
+    let low = vec2i(floor(texel));
+    let weight = fract(texel);
+    let high = vec2i(textureDimensions(bloom)) - 1;
+    let a = mix(history_texel(low, high), history_texel(low + vec2i(1, 0), high), weight.x);
+    let b = mix(history_texel(low + vec2i(0, 1), high), history_texel(low + vec2i(1, 1), high), weight.x);
+    return mix(a, b, weight.y);
+}
+
 @fragment
 fn fs_extract_temporal(@builtin(position) position: vec4f) -> BloomHistory {
-    let raster = position.xy * 2.0;
+    let local = position.xy * 2.0;
     let samples = highlight_quad(vec2i(position.xy) * 2);
     var color = karis_average(samples);
     if settings.bloom_history != 0u {
         let origin = settings.view_rect.xy;
         let size = settings.view_rect.zw;
-        var previous = raster + settings.jitter_delta;
+        var previous = local + settings.jitter_delta;
         if settings.bloom_velocity != 0u {
+            let raster = origin + local + settings.velocity_offset;
             let motion = textureLoad(exposure_or_velocity, view_pixel(vec2i(raster)), 0).xy;
             previous -= motion * size;
         }
-        if all(raster >= origin) && all(raster <= origin + size)
-            && all(previous >= origin) && all(previous <= origin + size) {
-            let uv = previous / (2.0 * vec2f(textureDimensions(bloom)));
-            let history = textureSampleLevel(bloom, linear_sampler, uv, 0.0).rgb;
+        if all(previous >= vec2f(0.0)) && all(previous <= size) {
+            let history = history_at(previous);
             let low = min(min(samples[0], samples[1]), min(samples[2], samples[3]));
             let high = max(max(samples[0], samples[1]), max(samples[2], samples[3]));
             let bounded = clamp(history, low, high);
@@ -299,7 +313,8 @@ fn fs_composite_world(@builtin(position) position: vec4f) -> @location(0) vec4f 
 
 fn bloom_at(pixel: vec2i) -> vec3f {
     // Each bloom texel covers two world pixels, including the clamped edge at odd extents.
-    let uv = (vec2f(pixel) + vec2f(0.5)) / (2.0 * vec2f(textureDimensions(bloom)));
+    let local = vec2f(pixel) - settings.view_rect.xy + 0.5;
+    let uv = local / (2.0 * vec2f(textureDimensions(bloom)));
     return textureSampleLevel(bloom, linear_sampler, uv, 0.0).rgb;
 }
 
@@ -332,7 +347,7 @@ fn fs_composite_bloom_world(@builtin(position) position: vec4f) -> @location(0) 
 @fragment
 fn fs_output(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = world_pixel(position.xy);
-    return output_color(textureLoad(source, pixel, 0), pixel);
+    return output_color(scene_color(pixel), pixel);
 }
 
 fn exposure_multiplier() -> f32 {

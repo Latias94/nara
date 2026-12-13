@@ -4,12 +4,12 @@ use nara_asset::{
 };
 use nara_core::{Aabb3d, Affine3A, Mat3, Ray3d, Vec3};
 use nara_ecs::{Component, Entity, Has, Query, Res, SystemParam, bevy_ecs::entity::Entities};
-use nara_render_core::PresentedRay3d;
+use nara_render_core::{PresentedMeshDraw, PresentedMeshes3d, PresentedRay3d};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use super::RayPickHit3d;
-use nara_render_3d::{PresentedMeshDraw, PresentedMeshes3d, StandardMaterial};
+use nara_render_3d::StandardMaterial;
 use nara_render_data::{LodGroup3d, Mesh3d, MultiMesh3d};
 
 /// Opts a visible mesh into ray picking. Submitted views use their recorded draw geometry.
@@ -117,7 +117,7 @@ impl MeshPicker<'_, '_> {
         if let Some((ray_info, Some(draws))) = presented {
             let candidates = draws.iter().filter_map(|draw| {
                 if !self.entities.contains(draw.entity())
-                    || layers.is_some_and(|layers| !draw.layers().intersects(layers))
+                    || layers.is_some_and(|layers| !draw.layers().intersects(layers.into()))
                     || !draw.covers_pixel(ray_info.raster_position)
                 {
                     return None;

@@ -3,31 +3,50 @@
 mod camera;
 
 pub use camera::{DepthOfFieldPass, MotionBlurPass, SsrPass, TaaPass};
+use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+use nara_render_3d::{Gpu3dPass, RENDER_3D_CORE_PLUGIN_ID, Render3dShared};
 use nara_render_core::{
-    gpu::{PostProcessStage, RenderPassRegistry},
-    graph::{GraphError, PassId},
+    ViewPipelineId,
+    gpu::{PostProcessStage, RenderPassRegistry, WgpuRenderError},
+    graph::PassId,
 };
 
-use nara_pbr_shader::MaterialLayoutTier;
-use nara_render_core::gpu::post_process::{DEPTH_LABEL, VELOCITY_LABEL};
+pub const POST_PROCESS_3D_PLUGIN_ID: PluginId = PluginId::new("nara.post_process.3d");
 
-pub const SSR_SURFACE_LABEL: &str = "3d.ssr.surface";
-pub const SSR_F0_LABEL: &str = "3d.ssr.f0";
-pub const SSR_ENVIRONMENT_LABEL: &str = "3d.ssr.environment";
+/// Installs camera effects for the stock 3D pipeline.
+#[derive(Debug, Default)]
+pub struct PostProcess3dPlugin;
 
-/// Stock material replay inputs for the screen-space reflection pass.
-pub fn reflectance_replay(tier: MaterialLayoutTier) -> &'static str {
-    match tier {
-        MaterialLayoutTier::FullPbr => {
-            include_str!(concat!(env!("OUT_DIR"), "/reflectance_full.wgsl"))
-        }
-        MaterialLayoutTier::LeanPbr => {
-            include_str!(concat!(env!("OUT_DIR"), "/reflectance_lean.wgsl"))
-        }
-        MaterialLayoutTier::UnlitCustom => {
-            include_str!(concat!(env!("OUT_DIR"), "/reflectance_unlit.wgsl"))
-        }
+impl Plugin for PostProcess3dPlugin {
+    fn declaration() -> &'static PluginDeclaration {
+        const DECLARATION: PluginDeclaration =
+            PluginDeclaration::new(POST_PROCESS_3D_PLUGIN_ID, PluginCategory::Render)
+                .requires_plugins(&[RENDER_3D_CORE_PLUGIN_ID]);
+        &DECLARATION
     }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        let world = app.world_mut()?;
+        let pipeline = ViewPipelineId::RENDER_3D;
+        world
+            .get_non_send_mut::<RenderPassRegistry>()
+            .ok_or(CameraPostProcessRegistrationError::Missing3dPipeline(
+                pipeline,
+            ))
+            .and_then(|mut registry| register_camera_post_process(&mut registry, pipeline))
+            .map_err(|error| PluginError::SetupFailed {
+                plugin: POST_PROCESS_3D_PLUGIN_ID,
+                message: error.to_string(),
+            })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CameraPostProcessRegistrationError {
+    #[error("no Gpu3dPass registered for {0:?}")]
+    Missing3dPipeline(ViewPipelineId),
+    #[error(transparent)]
+    Registration(#[from] WgpuRenderError),
 }
 
 #[allow(dead_code)]
@@ -36,39 +55,61 @@ mod builtin {
 }
 
 /// Installs SSR, depth of field, motion blur, and TAA in view order before tone mapping.
-/// The stock 3D renderer installs these passes. Custom pipelines can install them on their registry.
-/// Attach a settings component to an eligible camera to opt in.
+/// The target pipeline must already be owned by a [`Gpu3dPass`]. Attach a settings component to a
+/// camera routed to that pipeline to opt in.
 /// [`nara_render_data::TaaSettings`] enables motion vectors and the default eight-sample [`nara_render_data::TemporalJitter3d`]
 /// sequence. Add an explicit jitter component to override the sequence or disable jitter.
 /// [`nara_render_data::MotionBlurSettings`] also enables motion vectors and leaves jitter under camera control.
-pub fn register_camera_post_process(registry: &mut RenderPassRegistry) -> Result<(), GraphError> {
+pub fn register_camera_post_process(
+    registry: &mut RenderPassRegistry,
+    pipeline: ViewPipelineId,
+) -> Result<(), CameraPostProcessRegistrationError> {
+    if registry.view_pass_mut::<Gpu3dPass>(pipeline).is_none() {
+        return Err(CameraPostProcessRegistrationError::Missing3dPipeline(
+            pipeline,
+        ));
+    }
+    let mut effects = RenderPassRegistry::default();
     let stage = PostProcessStage::AfterView;
-    let depth = DEPTH_LABEL;
-    let velocity = VELOCITY_LABEL;
-    registry.register_post_process(
-        PassId("nara.3d.ssr"),
-        stage,
-        SsrPass::new([
-            depth,
-            SSR_SURFACE_LABEL,
-            SSR_F0_LABEL,
-            SSR_ENVIRONMENT_LABEL,
-        ]),
-    )?;
-    registry.register_post_process(
-        PassId("nara.3d.depth_of_field"),
-        stage,
-        DepthOfFieldPass::new([depth]),
-    )?;
-    registry.register_post_process(
-        PassId("nara.3d.motion_blur"),
-        stage,
-        MotionBlurPass::new([depth, velocity]),
-    )?;
-    registry.register_post_process(
-        PassId("nara.3d.taa"),
-        stage,
-        TaaPass::new([depth, velocity]),
-    )?;
+    let depth = Render3dShared::DEPTH_LABEL;
+    let velocity = Render3dShared::VELOCITY_LABEL;
+    effects
+        .register_pipeline_post_process(
+            pipeline,
+            PassId("nara.3d.ssr"),
+            stage,
+            SsrPass::new([
+                depth,
+                Render3dShared::SSR_SURFACE_LABEL,
+                Render3dShared::SSR_F0_LABEL,
+                Render3dShared::SSR_ENVIRONMENT_LABEL,
+            ]),
+        )
+        .map_err(WgpuRenderError::from)?;
+    effects
+        .register_pipeline_post_process(
+            pipeline,
+            PassId("nara.3d.depth_of_field"),
+            stage,
+            DepthOfFieldPass::new([depth]),
+        )
+        .map_err(WgpuRenderError::from)?;
+    effects
+        .register_pipeline_post_process(
+            pipeline,
+            PassId("nara.3d.motion_blur"),
+            stage,
+            MotionBlurPass::new([depth, velocity]),
+        )
+        .map_err(WgpuRenderError::from)?;
+    effects
+        .register_pipeline_post_process(
+            pipeline,
+            PassId("nara.3d.taa"),
+            stage,
+            TaaPass::new([depth, velocity]),
+        )
+        .map_err(WgpuRenderError::from)?;
+    registry.append(&mut effects)?;
     Ok(())
 }

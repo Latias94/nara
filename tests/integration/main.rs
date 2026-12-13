@@ -15,6 +15,8 @@ mod builtin_schema_round_trip;
     not(target_family = "wasm")
 ))]
 mod camera_post_process;
+#[cfg(feature = "gpu-timestamps")]
+mod gpu_profiling_api;
 #[cfg(all(
     feature = "presentation-ui",
     feature = "render-wgpu",

@@ -1,4 +1,7 @@
-use std::any::Any;
+use std::{
+    any::{Any, TypeId},
+    collections::HashMap,
+};
 
 use nara_asset::Handle;
 use nara_ecs::World;
@@ -92,6 +95,7 @@ pub trait RenderViewPass: Any {
     /// Extracts CPU data once for this pipeline's views of a destination before graph planning.
     /// Keep the capture until recording has consumed it. A batch can plan several destinations
     /// before calling [`Self::begin_target`] to select each capture for recording.
+    /// `has_consumer` tests the planned effects' attachment labels and view demands.
     /// To query this shared `&World`, initialize a `QueryState` during setup with `&mut World`.
     /// Refresh its archetypes with `QueryState::update_archetypes(world)` before calling
     /// `QueryState::iter_manual(world)` here.
@@ -165,6 +169,16 @@ pub trait RenderPresentationHook {
     /// Hosts displaying a leased image can pair input with that image's presentation stamp.
     fn on_image_submitted(&mut self, _world: &World, _frame: &RenderFramePacket) {}
 
+    /// Contributes the views owned by this pass after GPU submission. The registry holds the
+    /// aggregate until presentation for windows and publishes immediately for image outputs.
+    /// The packet contains the full view order.
+    fn collect_target_presentation(
+        &mut self,
+        _frame: &RenderFramePacket,
+        _snapshots: &mut TargetPresentations,
+    ) {
+    }
+
     /// Withdraws an abandoned output's presentation or all geometry for a retired image.
     fn on_image_invalidated(
         &mut self,
@@ -182,4 +196,34 @@ pub trait RenderPresentationHook {
 
     /// Applies input-dependent platform state even while a new presentation is pending.
     fn sync_window_input(&mut self, _world: &mut World) {}
+}
+
+/// A target-level snapshot assembled from all view passes before publication.
+pub trait TargetPresentation: Default + 'static {
+    fn publish(self, world: &World, frame: &RenderFramePacket);
+}
+
+type PresentationPublisher = fn(Box<dyn Any>, &World, &RenderFramePacket);
+
+#[derive(Default)]
+pub struct TargetPresentations(HashMap<TypeId, (Box<dyn Any>, PresentationPublisher)>);
+
+impl TargetPresentations {
+    pub fn snapshot<T: TargetPresentation>(&mut self) -> &mut T {
+        let (value, _) = self.0.entry(TypeId::of::<T>()).or_insert_with(|| {
+            (Box::<T>::default(), |value, world, frame| {
+                value
+                    .downcast::<T>()
+                    .expect("target presentation type")
+                    .publish(world, frame);
+            })
+        });
+        value.downcast_mut().expect("target presentation type")
+    }
+
+    pub(super) fn publish(self, world: &World, frame: &RenderFramePacket) {
+        for (value, publish) in self.0.into_values() {
+            publish(value, world, frame);
+        }
+    }
 }

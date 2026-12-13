@@ -379,6 +379,22 @@ impl Renderer {
         Ok(())
     }
 
+    /// Reserves named, non-overlapping `u32` indices for this device epoch. Repeat a name
+    /// with the same size to retrieve its range. These indices address both the shader buffer
+    /// and the completed sample returned by [`Self::gpu_counters_for_submission`].
+    #[cfg(feature = "gpu-timestamps")]
+    pub fn reserve_gpu_counters(
+        &mut self,
+        name: &'static str,
+        count: std::num::NonZeroU32,
+    ) -> Result<super::GpuCounterRange, super::GpuCounterReservationError> {
+        self.enable_gpu_counters()?;
+        self.counters
+            .as_mut()
+            .expect("counter banks enabled")
+            .reserve(name, count)
+    }
+
     /// Returns a completed counter sample after polling. The slot retains its values until
     /// its next successful readback. An unused bank produces no sample for that submission.
     #[cfg(feature = "gpu-timestamps")]

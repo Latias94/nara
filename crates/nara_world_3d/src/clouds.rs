@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use crate::shader::builtin::{
     CLOUDS_3D, CLOUDS_3D_PROJECT_SHADOW_WORKGROUP_SIZE, CLOUDS_NOISE_3D,
-    CLOUDS_NOISE_3D_WORKGROUP_SIZE, dispatch,
+    CLOUDS_NOISE_3D_GENERATE_NOISE_WORKGROUP_SIZE, dispatch,
 };
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Vec2, Vec3};
@@ -269,8 +269,10 @@ impl CloudGpu {
             });
             pass.set_pipeline(&self.generate);
             pass.set_bind_group(0, &self.noise_bindings, &[]);
-            let [x, y, z] =
-                dispatch::dispatch_workgroups_3d([NOISE_SIZE; 3], CLOUDS_NOISE_3D_WORKGROUP_SIZE);
+            let [x, y, z] = dispatch::dispatch_workgroups_3d(
+                [NOISE_SIZE; 3],
+                CLOUDS_NOISE_3D_GENERATE_NOISE_WORKGROUP_SIZE,
+            );
             pass.dispatch_workgroups(x, y, z);
         });
     }
@@ -425,7 +427,10 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
         nara_render_3d::FeatureDescriptor {
             flags: nara_render_3d::FeatureFlags::OPAQUE_DEPTH,
-            shared_writes: &[crate::CLOUD_LIGHT_MASK],
+            shared_writes: &[nara_render_3d::FeatureTextureWrite {
+                key: crate::CLOUD_LIGHT_MASK,
+                hook: nara_render_3d::FeatureHook::Compute,
+            }],
             ..nara_render_3d::FeatureDescriptor::new(
                 nara_render_3d::RenderFeature3dStage::AfterTransparent,
             )
@@ -520,9 +525,8 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         let view = board.attachments();
         let wind_field = board.get::<WindField3d>().expect("view wind field");
         let light_mask = board.get::<ProjectedLightMask>().copied();
-        if let (Some(clouds), Some((image, residency))) =
-            (self.config, board.texture(crate::CLOUD_LIGHT_MASK))
-        {
+        if let Some(clouds) = self.config.filter(|_| light_mask.is_some()) {
+            let (image, residency) = board.write(crate::CLOUD_LIGHT_MASK)?;
             let mut uniform =
                 CloudUniform::new(clouds, self.elapsed, view, None, (wind_field, light_mask));
             if let Some(projection) = board.get::<nara_render_3d::ProjectedLightMask>().copied() {

@@ -37,7 +37,7 @@ fn registration_uses_the_same_pass_and_stage_in_app_and_registry() {
         assert!(
             registry
                 .post_processes()
-                .map(|(_, id, stage, _)| (id, stage))
+                .map(|(_, id, stage, _, _)| (id, stage))
                 .eq(expected)
         );
     }
@@ -60,4 +60,78 @@ fn typed_uniform_size_matches_the_reflected_binding() {
     contract.size = 0;
     assert!(!contract.matches(shader.parameter_layout()));
     assert!(contract.matches(None));
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn failed_plans_age_without_recording_and_have_a_hard_capacity() {
+    use crate::{
+        Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
+        RenderTarget, ViewMapping3d, ViewportRect, build_image_render_frame_packet,
+    };
+    use nara_core::{Color, Mat4};
+    use nara_ecs::Entity;
+
+    let gpu = crate::gpu::OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let mut pass = MaterialPass::new(
+        PostProcessStage::AfterView,
+        true,
+        |_, _, _| {
+            Some(MaterialSource {
+                shader: FullscreenShader::Wgsl("invalid source"),
+                uniform: UniformContract::default(),
+            })
+        },
+        |_, _, _| {},
+    );
+    let extent = Extent2d::new(4, 4).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let mut view = ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        Entity::PLACEHOLDER,
+        RenderTarget::Image(image.image()),
+        viewport,
+        ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+        0,
+        Some(Color::BLACK),
+    );
+    let mut views = ExtractedViews::default();
+    views.push(view);
+    let frame = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        0,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    let world = World::new();
+    let target = PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba16Float);
+    let fail = |pass: &MaterialPass, view: &mut ExtractedView| {
+        view.id = RenderViewId::try_acquire().unwrap();
+        pass.plan_view_with_gpu(&world, &frame, target, &gpu, Some(view))
+            .unwrap_err()
+    };
+    for _ in 0..(MAX_MATERIAL_PROGRAMS + 8) {
+        pass.begin_planning();
+        assert!(matches!(
+            fail(&pass, &mut view),
+            WgpuRenderError::Validation(_)
+        ));
+        assert!(pass.programs.borrow().len() as u64 <= PIPELINE_GRACE_FRAMES + 1);
+    }
+    pass.begin_planning();
+    for _ in 0..MAX_MATERIAL_PROGRAMS {
+        assert!(matches!(
+            fail(&pass, &mut view),
+            WgpuRenderError::Validation(_)
+        ));
+    }
+    assert!(matches!(
+        fail(&pass, &mut view),
+        WgpuRenderError::Capacity(_)
+    ));
+    assert_eq!(pass.programs.borrow().len(), MAX_MATERIAL_PROGRAMS);
 }

@@ -384,7 +384,10 @@ struct Producer {
 impl RenderFeature3d for Producer {
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
         nara_render_3d::FeatureDescriptor {
-            shared_writes: &[CLOUD_LIGHT_MASK],
+            shared_writes: &[nara_render_3d::FeatureTextureWrite {
+                key: CLOUD_LIGHT_MASK,
+                hook: nara_render_3d::FeatureHook::Compute,
+            }],
             ..nara_render_3d::FeatureDescriptor::new(
                 nara_render_3d::RenderFeature3dStage::AfterOpaque,
             )
@@ -422,8 +425,8 @@ impl RenderFeature3d for Producer {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        let (texture, residency) = board.texture(CLOUD_LIGHT_MASK).unwrap();
-        assert_eq!(board.texture(CLOUD_LIGHT_MASK).unwrap().1, residency);
+        let (texture, residency) = board.write(CLOUD_LIGHT_MASK)?;
+        assert_eq!(board.write(CLOUD_LIGHT_MASK)?.1, residency);
         assert!(residency.is_live());
         let pipeline = self.pipeline.get_or_insert_with(|| {
             pipeline(
@@ -470,8 +473,23 @@ struct Consumer {
 impl RenderFeature3d for Consumer {
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
         nara_render_3d::FeatureDescriptor {
-            flags: nara_render_3d::FeatureFlags::EARLY_COMPUTE,
-            shared_reads: &[CLOUD_LIGHT_MASK],
+            shared_reads: &[
+                nara_render_3d::FeatureTextureRead {
+                    key: CLOUD_LIGHT_MASK,
+                    hook: nara_render_3d::FeatureHook::Compute,
+                    optional: false,
+                },
+                nara_render_3d::FeatureTextureRead {
+                    key: CLOUD_LIGHT_MASK,
+                    hook: nara_render_3d::FeatureHook::Prepare,
+                    optional: false,
+                },
+                nara_render_3d::FeatureTextureRead {
+                    key: CLOUD_LIGHT_MASK,
+                    hook: nara_render_3d::FeatureHook::Draw,
+                    optional: false,
+                },
+            ],
             ..nara_render_3d::FeatureDescriptor::new(
                 nara_render_3d::RenderFeature3dStage::AfterOpaque,
             )
@@ -497,7 +515,7 @@ impl RenderFeature3d for Consumer {
         let view = board.attachments();
         self.check_allocation(board);
         let device = gpu.device();
-        let (map, _) = board.texture(CLOUD_LIGHT_MASK).unwrap();
+        let (map, _) = board.read(CLOUD_LIGHT_MASK).unwrap();
         let pipeline = self.pipeline.get_or_insert_with(|| {
             pipeline(
                 device,
@@ -536,7 +554,7 @@ impl RenderFeature3d for Consumer {
 
 impl Consumer {
     fn check_allocation(&self, board: &nara_render_3d::ViewBlackboard<'_, '_>) {
-        let (_, allocation) = board.texture(CLOUD_LIGHT_MASK).unwrap();
+        let (_, allocation) = board.read(CLOUD_LIGHT_MASK).unwrap();
         assert_eq!(Some(allocation), *self.state.lock().unwrap());
         assert!(allocation.is_live());
     }

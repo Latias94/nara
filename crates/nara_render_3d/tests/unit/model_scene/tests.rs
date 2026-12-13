@@ -28,7 +28,7 @@ use nara_scene::{
     spatial::{MorphWeights3d, Spatial3dPlugin, SpatialPlugin},
 };
 
-use crate::{Camera3d, Mesh3d, MeshSkin3d, PointLight, Render3dPlugin, StandardMaterial};
+use crate::{Camera3d, Mesh3d, MeshSkin3d, PointLight, Render3dCorePlugin, StandardMaterial};
 
 use super::*;
 
@@ -197,7 +197,7 @@ fn model_scene_loads_named_clips_and_shares_meshes_while_scoping_joints_to_each_
         AssetPlugin,
         SpatialPlugin,
         Spatial3dPlugin,
-        Render3dPlugin,
+        Render3dCorePlugin,
         AnimationPlugin,
     ))
     .unwrap();
@@ -317,8 +317,13 @@ fn model_scene_loads_named_clips_and_shares_meshes_while_scoping_joints_to_each_
 fn invalid_replacement_preserves_the_live_hierarchy_and_unmount_reclaims_owned_children() {
     let (reference, source) = test_model();
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, SpatialPlugin, Spatial3dPlugin, Render3dPlugin))
-        .unwrap();
+    app.add_plugins((
+        AssetPlugin,
+        SpatialPlugin,
+        Spatial3dPlugin,
+        Render3dCorePlugin,
+    ))
+    .unwrap();
     app.set_asset_source(source).unwrap();
     let world = app.world_mut().unwrap();
     let model = nara_asset::load_asset_product_sync::<ModelAsset>(world, reference).unwrap();
@@ -502,8 +507,13 @@ fn republishing_and_detaching_models_ignore_replaced_query_tables() {
 
 fn model_app(source: RuntimeAssetSource) -> App {
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, SpatialPlugin, Spatial3dPlugin, Render3dPlugin))
-        .unwrap();
+    app.add_plugins((
+        AssetPlugin,
+        SpatialPlugin,
+        Spatial3dPlugin,
+        Render3dCorePlugin,
+    ))
+    .unwrap();
     app.set_asset_source(source).unwrap();
     app
 }

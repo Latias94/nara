@@ -102,7 +102,7 @@ mod native {
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
         Camera3d, CameraCut3d, DirectionalLight, Gpu3dPass, GpuParticleEmitter3d, Mesh3d,
-        MsaaSamples, NotShadowCaster, PointLight, Projection3d, Render3dPlugin, ShadowConfig3d,
+        MsaaSamples, NotShadowCaster, PointLight, Projection3d, Render3dCorePlugin, ShadowConfig3d,
         SpotLight, StandardMaterial, TemporalJitter3d, geometry,
     };
     use nara_render_core::{
@@ -808,7 +808,7 @@ mod native {
                 SpatialPlugin,
                 Spatial3dPlugin,
                 RenderPlugin::default(),
-                Render3dPlugin,
+                Render3dCorePlugin,
             ))
             .unwrap();
             let world = app.world_mut().unwrap();

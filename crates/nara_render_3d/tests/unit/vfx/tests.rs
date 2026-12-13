@@ -495,7 +495,7 @@ fn world_vfx_samples_the_post_ik_socket_hierarchy_in_the_same_frame() {
         nara_asset::AssetPlugin,
         SpatialPlugin,
         Spatial3dPlugin,
-        crate::Render3dPlugin,
+        crate::Render3dCorePlugin,
         PosePostProcessPlugin,
     ))
     .unwrap();

@@ -39,6 +39,7 @@ use crate::{gpu::validate_custom_pipeline, shader::NativePipelineJob};
 const LABEL: &str = "nara_fullscreen_material";
 const PIPELINE_CAPACITY: usize = 8;
 const PIPELINE_GRACE_FRAMES: u64 = 3;
+const MAX_MATERIAL_PROGRAMS: usize = 256;
 
 /// Shader source for one fullscreen material component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -101,9 +102,9 @@ impl RenderPassRegistry {
         view: RenderViewId,
         effect: &CustomPostProcess,
     ) -> Option<WgpuRenderError> {
-        let (_, _, _, pass) = self
-            .post_processes()
-            .find(|(_, id, _, _)| *id == CustomPostProcess::pass_id(effect.stage))?;
+        let (_, _, _, _, pass) = self.post_processes().find(|(_, id, _, pipeline, _)| {
+            pipeline.is_none() && *id == CustomPostProcess::pass_id(effect.stage)
+        })?;
         let pass = (pass as &dyn std::any::Any).downcast_ref::<MaterialPass>()?;
         let key = ProgramKey {
             shader: FullscreenShader::Asset(effect.shader),
@@ -339,8 +340,7 @@ impl MaterialPass {
         {
             *state = CustomState::default();
         }
-        let next_frame = self.frame.saturating_add(1);
-        state.last_used = next_frame;
+        state.last_used = self.frame;
         let shader = match source.shader {
             FullscreenShader::Wgsl(wgsl) => state
                 .static_shader
@@ -394,7 +394,7 @@ impl MaterialPass {
                 device,
                 &shader,
                 format,
-                next_frame,
+                self.frame,
                 frame.logical_target(),
                 Some(gpu.callbacks()),
             )
@@ -446,7 +446,7 @@ impl PostProcessPass for MaterialPass {
                         && let Some(program) = programs
                             .get_mut(&self.key(view, FullscreenShader::Asset(effect.shader)))
                     {
-                        program.last_used = self.frame.saturating_add(1);
+                        program.last_used = self.frame;
                     }
                     None
                 })
@@ -462,6 +462,7 @@ impl PostProcessPass for MaterialPass {
         gpu: &GpuContext,
         view: Option<&ExtractedView>,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        self.last_inputs.set(PostProcessSceneInputs::default());
         let Some(view) = view else {
             return Ok(None);
         };
@@ -470,6 +471,16 @@ impl PostProcessPass for MaterialPass {
         };
         let key = self.key(view, source.shader);
         let mut programs = self.programs.borrow_mut();
+        if programs.len() == MAX_MATERIAL_PROGRAMS && !programs.contains_key(&key) {
+            // Earlier invocations in this batch still need their planned programs for recording.
+            let oldest = programs
+                .iter()
+                .filter(|(_, program)| program.last_used < self.frame && program.active.is_none())
+                .min_by_key(|(_, program)| program.last_used)
+                .map(|(key, _)| *key)
+                .ok_or(WgpuRenderError::Capacity("fullscreen material programs"))?;
+            programs.remove(&oldest);
+        }
         let inputs = self.plan_material(
             world,
             frame,
@@ -487,7 +498,7 @@ impl PostProcessPass for MaterialPass {
         scene::labels(self.last_inputs.get())
     }
 
-    fn begin_frame(&mut self) {
+    fn begin_planning(&mut self) {
         self.frame = self.frame.saturating_add(1);
         let programs = self.programs.get_mut();
         programs.retain(|_, program| {

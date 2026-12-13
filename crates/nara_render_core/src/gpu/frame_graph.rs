@@ -84,7 +84,7 @@ impl FrameDeclaration {
                 let mut labels: Vec<_> = candidates
                     .iter()
                     .filter(|effect| effect.applies_to(view))
-                    .flat_map(|effect| effect.labels.iter().copied())
+                    .flat_map(|effect| effect.labels.iter().chain(effect.view_demands).copied())
                     .collect();
                 if frame.camera_post_process(view).bloom.is_some() {
                     labels.push(VELOCITY_LABEL);
@@ -360,6 +360,7 @@ fn declare_views(
             chain.camera(
                 settings,
                 &planned,
+                viewport.extent(),
                 shared_resource(&shared_transients, VELOCITY_LABEL, Some(index)),
                 direct_output,
             );
@@ -533,6 +534,7 @@ pub(super) struct EffectCandidate {
     output: PooledTextureDescriptor,
     pub(super) view: Option<usize>,
     pub(super) labels: Vec<&'static str>,
+    view_demands: &'static [&'static str],
     scratch: Result<Vec<PooledTextureDescriptor>, WgpuRenderError>,
 }
 
@@ -545,6 +547,7 @@ impl EffectCandidate {
         &self,
         shared: &[SharedTransient],
     ) -> Result<Option<PlannedEffect>, WgpuRenderError> {
+        let scratch = self.scratch.clone()?;
         let Some(view_reads) = self
             .labels
             .iter()
@@ -559,7 +562,7 @@ impl EffectCandidate {
             stage: self.stage,
             output: self.output,
             view_reads,
-            scratch: self.scratch.clone()?,
+            scratch,
         }))
     }
 }
@@ -592,21 +595,27 @@ pub(super) fn plan_effects(
     let sole_view = matches!(packet.views(), [view] if Some(view.viewport) == crate::ViewportRect::from_extent(extent));
     let output = PooledTextureDescriptor::target(extent, SceneComposite::FORMAT);
     let mut effects = Vec::new();
-    for (index, id, stage, pass) in passes.post_processes() {
+    for (index, id, stage, pipeline, pass) in passes.post_processes() {
         let scope = pass.view_scope(world, packet);
-        let per_camera = stage != PostProcessStage::AfterView
-            && matches!(scope, super::PostProcessViewScope::Target)
-            && (sole_view
-                || matches!(
-                    stage,
-                    PostProcessStage::BeforeToneMapping | PostProcessStage::AfterBloom
-                ) && !packet.views().is_empty());
+        let per_camera = pipeline.is_some() && scope == super::PostProcessViewScope::Target
+            || stage != PostProcessStage::AfterView
+                && matches!(scope, super::PostProcessViewScope::Target)
+                && (sole_view
+                    || matches!(
+                        stage,
+                        PostProcessStage::BeforeToneMapping | PostProcessStage::AfterBloom
+                    ) && !packet.views().is_empty());
         let invocations = scope
             .invocations(packet)
             .filter(|_| !per_camera)
             .chain((0..packet.views().len()).filter(|_| per_camera).map(Some));
         for view in invocations {
             if stage == PostProcessStage::AfterView && view.is_none() {
+                continue;
+            }
+            if let Some(pipeline) = pipeline
+                && !view.is_some_and(|view| packet.views()[view].pipeline(world) == pipeline)
+            {
                 continue;
             }
             let scratch = pass
@@ -626,6 +635,11 @@ pub(super) fn plan_effects(
                     output,
                     view,
                     labels: pass.required_view_transients().to_vec(),
+                    view_demands: if scratch.is_ok() {
+                        pass.view_demands()
+                    } else {
+                        &[]
+                    },
                     scratch,
                 });
             }
@@ -696,6 +710,7 @@ impl PostChain<'_> {
         &mut self,
         settings: CameraPostProcess,
         effects: &[PlannedEffect],
+        viewport_extent: Extent2d,
         velocity: Option<ResourceId>,
         output: Option<ResourceId>,
     ) {
@@ -705,7 +720,7 @@ impl PostChain<'_> {
             let texture = SceneComposite::declare_bloom(
                 self.graph,
                 self.color,
-                self.extent,
+                viewport_extent,
                 self.last.as_slice(),
                 bloom,
                 self.view,

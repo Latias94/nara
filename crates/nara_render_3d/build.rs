@@ -147,13 +147,27 @@ fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
         &out,
         "normal_material",
         &[
-            lut,
-            surface,
+            lut.clone(),
+            surface.clone(),
             pbr.join("pbr/surface_clip.wesl"),
             shaders.join("pbr/normal_mesh.wesl"),
         ],
         &[],
     )?;
+    let replay = [
+        lut,
+        surface,
+        pbr.join("pbr/surface_clip.wesl"),
+        pbr.join("pbr/reflection_basis.wesl"),
+        shaders.join("pbr/reflectance_mesh.wesl"),
+    ];
+    for (name, full, lit) in [
+        ("reflectance_full", true, true),
+        ("reflectance_lean", false, true),
+        ("reflectance_unlit", false, false),
+    ] {
+        write_replay(&out, name, &replay, &[("PBR_FULL", full), ("PBR_LIT", lit)])?;
+    }
     Ok(())
 }
 

@@ -76,6 +76,7 @@ pub(super) fn plan_depth(
     sampled: bool,
     shared: bool,
     load: bool,
+    (mut reads, mut writes): (Vec<GraphTextureHandle>, Vec<GraphTextureHandle>),
 ) -> Result<GraphTextureHandle, WgpuRenderError> {
     let (depth, prior) = plan_attachment(
         graph,
@@ -85,11 +86,13 @@ pub(super) fn plan_depth(
         shared,
         load,
     )?;
+    reads.extend(prior);
+    writes.push(depth);
     graph.add_pass(
         PassId("3d.depth_prepass"),
         if prior.is_some() { DEPTH_LOAD } else { DEPTH },
-        prior.as_slice(),
-        &[depth],
+        &reads,
+        &writes,
     );
     Ok(depth)
 }

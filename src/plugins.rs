@@ -186,7 +186,7 @@ impl PluginGroup for DefaultPlugins {
             .add_default::<crate::debug_draw::DeveloperGeometryPlugin>()
             .add_definition(optional_default::<nara_ui::UiDebugHudPlugin>());
         #[cfg(feature = "render-3d")]
-        let plugins = plugins.add_default::<crate::render3d::Render3dPlugin>();
+        let plugins = plugins.add_group(crate::render3d::Render3dPlugin);
         #[cfg(feature = "gameplay-3d")]
         let plugins = plugins
             .add_default::<nara_gameplay_3d::PosePostProcessPlugin>()

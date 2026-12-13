@@ -29,7 +29,7 @@ macro_rules! frame_hook {
         $registry
             .post_process
             .iter_mut()
-            .for_each(|(_, _, pass)| pass.$hook());
+            .for_each(|entry| entry.pass.$hook());
     };
 }
 
@@ -45,6 +45,18 @@ enum ImagePresentationLifetime {
     External,
 }
 
+struct RegisteredEffect {
+    id: PassId,
+    pipeline: Option<ViewPipelineId>,
+    stage: PostProcessStage,
+    pass: Box<dyn PostProcessPass>,
+}
+
+struct WindowPresentation {
+    stamp: RenderPresentationStamp,
+    snapshots: super::TargetPresentations,
+}
+
 /// Device-local world renderers, post-process effects, and overlays.
 ///
 /// A desktop plugin can initialize this registry as a `NonSend` during app configuration.
@@ -55,8 +67,8 @@ pub struct RenderPassRegistry {
     overlays: Vec<(PassId, Box<dyn RenderPass>)>,
     views: HashMap<ViewPipelineId, Box<dyn RenderViewPass>>,
     view_overlays: Vec<(ViewDimension, PassId, Box<dyn RenderPass>)>,
-    post_process: Vec<(PassId, PostProcessStage, Box<dyn PostProcessPass>)>,
-    windows: HashMap<WindowId, VecDeque<RenderPresentationStamp>>,
+    post_process: Vec<RegisteredEffect>,
+    windows: HashMap<WindowId, VecDeque<WindowPresentation>>,
     image_outputs: VecDeque<ImagePresentation>,
 }
 
@@ -67,21 +79,21 @@ impl RenderPassRegistry {
             effects::{ColorGrading, Fxaa},
         };
 
-        let mut registry = Self {
-            post_process: vec![
-                (
-                    COLOR_GRADING_PASS,
-                    PostProcessStage::AfterToneMapping,
-                    Box::new(ColorGrading::default()),
-                ),
-                (
-                    FXAA_PASS,
-                    PostProcessStage::AfterToneMapping,
-                    Box::new(Fxaa::default()),
-                ),
-            ],
-            ..Self::default()
-        };
+        let mut registry = Self::default();
+        registry.post_process.extend([
+            RegisteredEffect {
+                id: COLOR_GRADING_PASS,
+                pipeline: None,
+                stage: PostProcessStage::AfterToneMapping,
+                pass: Box::new(ColorGrading::default()),
+            },
+            RegisteredEffect {
+                id: FXAA_PASS,
+                pipeline: None,
+                stage: PostProcessStage::AfterToneMapping,
+                pass: Box::new(Fxaa::default()),
+            },
+        ]);
         use crate::gpu::post_process::{CustomPostProcess, MaterialPass};
         for stage in [
             PostProcessStage::AfterView,
@@ -89,11 +101,12 @@ impl RenderPassRegistry {
             PostProcessStage::AfterBloom,
             PostProcessStage::AfterToneMapping,
         ] {
-            registry.post_process.push((
-                CustomPostProcess::pass_id(stage),
+            registry.post_process.push(RegisteredEffect {
+                id: CustomPostProcess::pass_id(stage),
+                pipeline: None,
                 stage,
-                Box::new(MaterialPass::custom(stage)),
-            ));
+                pass: Box::new(MaterialPass::custom(stage)),
+            });
         }
         registry
     }
@@ -177,14 +190,41 @@ impl RenderPassRegistry {
         stage: PostProcessStage,
         pass: impl PostProcessPass + 'static,
     ) -> Result<(), GraphError> {
+        self.register_effect(None, id, stage, pass)
+    }
+
+    /// Runs a camera effect only on views routed to `pipeline`.
+    /// The same pass ID can be registered independently on another pipeline.
+    pub fn register_pipeline_post_process(
+        &mut self,
+        pipeline: ViewPipelineId,
+        id: PassId,
+        stage: PostProcessStage,
+        pass: impl PostProcessPass + 'static,
+    ) -> Result<(), GraphError> {
+        self.register_effect(Some(pipeline), id, stage, pass)
+    }
+
+    fn register_effect(
+        &mut self,
+        pipeline: Option<ViewPipelineId>,
+        id: PassId,
+        stage: PostProcessStage,
+        pass: impl PostProcessPass + 'static,
+    ) -> Result<(), GraphError> {
         if self
             .post_process
             .iter()
-            .any(|(previous, _, _)| *previous == id)
+            .any(|entry| entry.id == id && entry.pipeline == pipeline)
         {
             return Err(GraphError::DuplicatePass(id));
         }
-        self.post_process.push((id, stage, Box::new(pass)));
+        self.post_process.push(RegisteredEffect {
+            id,
+            pipeline,
+            stage,
+            pass: Box::new(pass),
+        });
         Ok(())
     }
 
@@ -192,27 +232,52 @@ impl RenderPassRegistry {
         let index = self
             .post_process
             .iter()
-            .position(|(key, _, _)| *key == id)?;
-        Some(self.post_process.remove(index).2)
+            .position(|entry| entry.pipeline.is_none() && entry.id == id)?;
+        Some(self.post_process.remove(index).pass)
+    }
+
+    pub fn remove_pipeline_post_process(
+        &mut self,
+        pipeline: ViewPipelineId,
+        id: PassId,
+    ) -> Option<Box<dyn PostProcessPass>> {
+        let index = self
+            .post_process
+            .iter()
+            .position(|entry| entry.pipeline == Some(pipeline) && entry.id == id)?;
+        Some(self.post_process.remove(index).pass)
     }
 
     /// Accesses a registered effect to edit its runtime parameters and preserve its GPU caches.
     pub fn post_process_mut<P: PostProcessPass>(&mut self, id: PassId) -> Option<&mut P> {
-        let (_, _, pass) = self
+        let entry = self
             .post_process
             .iter_mut()
-            .find(|(key, _, _)| *key == id)?;
-        let pass: &mut dyn std::any::Any = pass.as_mut();
+            .find(|entry| entry.pipeline.is_none() && entry.id == id)?;
+        let pass: &mut dyn std::any::Any = entry.pass.as_mut();
         pass.downcast_mut()
     }
 
     pub(in crate::gpu) fn post_processes(
         &self,
-    ) -> impl Iterator<Item = (usize, PassId, PostProcessStage, &dyn PostProcessPass)> {
-        self.post_process
-            .iter()
-            .enumerate()
-            .map(|(index, (id, stage, pass))| (index, *id, *stage, pass.as_ref()))
+    ) -> impl Iterator<
+        Item = (
+            usize,
+            PassId,
+            PostProcessStage,
+            Option<ViewPipelineId>,
+            &dyn PostProcessPass,
+        ),
+    > {
+        self.post_process.iter().enumerate().map(|(index, entry)| {
+            (
+                index,
+                entry.id,
+                entry.stage,
+                entry.pipeline,
+                entry.pass.as_ref(),
+            )
+        })
     }
 
     pub(in crate::gpu) fn record_post_process(
@@ -222,14 +287,16 @@ impl RenderPassRegistry {
         context: &mut RenderPassContext<'_>,
         bindings: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let (_, _, pass) =
-            self.post_process
-                .get_mut(index)
-                .ok_or(WgpuRenderError::InvalidTarget(
-                    "unregistered post-process pass in the frame plan",
-                ))?;
-        pass.prepare_view(world, context.frame, context.active_view());
-        pass.record(context, bindings)
+        let entry = self
+            .post_process
+            .get_mut(index)
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "unregistered post-process pass in the frame plan",
+            ))?;
+        entry
+            .pass
+            .prepare_view(world, context.frame, context.active_view());
+        entry.pass.record(context, bindings)
     }
 
     pub fn register_overlay(
@@ -381,7 +448,7 @@ impl RenderPassRegistry {
         self.overlays_mut().for_each(|pass| pass.begin_frame());
         self.post_process
             .iter_mut()
-            .for_each(|(_, _, pass)| pass.begin_frame());
+            .for_each(|entry| entry.pass.begin_frame());
     }
 
     pub(in crate::gpu) fn begin_frame_extraction(
@@ -391,6 +458,9 @@ impl RenderPassRegistry {
         frames: &[&RenderFramePacket],
         complete: bool,
     ) {
+        for entry in &mut self.post_process {
+            entry.pass.begin_planning();
+        }
         for (pipeline, pass) in &mut self.views {
             pass.prepare_device(gpu);
             let scoped: Vec<_> = frames
@@ -446,12 +516,12 @@ impl RenderPassRegistry {
         }) {
             return Err(GraphError::DuplicatePass(*id).into());
         }
-        if let Some((id, _, _)) = pending.post_process.iter().find(|(id, _, _)| {
-            self.post_process
-                .iter()
-                .any(|(previous, _, _)| previous == id)
+        if let Some(entry) = pending.post_process.iter().find(|entry| {
+            self.post_process.iter().any(|registered| {
+                registered.id == entry.id && registered.pipeline == entry.pipeline
+            })
         }) {
-            return Err(GraphError::DuplicatePass(*id).into());
+            return Err(GraphError::DuplicatePass(entry.id).into());
         }
         self.views.extend(pending.views.drain());
         self.overlays.append(&mut pending.overlays);
@@ -492,35 +562,39 @@ impl RenderPassRegistry {
         let RenderFrameTarget::Window(window) = frame.target() else {
             return Ok(());
         };
-        if !self.take_window_submission(window.id, frame.presentation_stamp()) {
+        let Some(presentation) = self.take_window_submission(window.id, frame.presentation_stamp())
+        else {
             return Ok(());
-        }
+        };
         let mut result = Ok(());
         for hook in self.hooks() {
             result = result.and(hook.on_presented(world, frame));
         }
+        presentation.snapshots.publish(world, frame);
         result
     }
 
     /// Releases a submitted window frame that the host will never display.
     pub fn discard_window_submission(&mut self, window: WindowId, stamp: RenderPresentationStamp) {
-        if self.take_window_submission(window, stamp) {
+        if self.take_window_submission(window, stamp).is_some() {
             self.notify_window_discarded(window, stamp);
         }
     }
 
-    fn take_window_submission(&mut self, window: WindowId, stamp: RenderPresentationStamp) -> bool {
-        let Some(pending) = self.windows.get_mut(&window) else {
-            return false;
-        };
-        let Some(index) = pending.iter().position(|candidate| *candidate == stamp) else {
-            return false;
-        };
-        pending.remove(index);
+    fn take_window_submission(
+        &mut self,
+        window: WindowId,
+        stamp: RenderPresentationStamp,
+    ) -> Option<WindowPresentation> {
+        let pending = self.windows.get_mut(&window)?;
+        let index = pending
+            .iter()
+            .position(|candidate| candidate.stamp == stamp)?;
+        let presentation = pending.remove(index);
         if pending.is_empty() {
             self.windows.remove(&window);
         }
-        true
+        presentation
     }
 
     fn notify_window_discarded(&mut self, window: WindowId, stamp: RenderPresentationStamp) {
@@ -537,15 +611,20 @@ impl RenderPassRegistry {
     ) {
         match frame.target() {
             RenderFrameTarget::Window(window) => {
+                let mut snapshots = super::TargetPresentations::default();
+                for hook in self.hooks() {
+                    hook.on_window_submitted(world, frame);
+                    hook.collect_target_presentation(frame, &mut snapshots);
+                }
                 let pending = self.windows.entry(window.id).or_default();
-                pending.push_back(frame.presentation_stamp());
+                pending.push_back(WindowPresentation {
+                    stamp: frame.presentation_stamp(),
+                    snapshots,
+                });
                 if pending.len() > MAX_PENDING_WINDOW_SUBMISSIONS
                     && let Some(discarded) = pending.pop_front()
                 {
-                    self.notify_window_discarded(window.id, discarded);
-                }
-                for hook in self.hooks() {
-                    hook.on_window_submitted(world, frame);
+                    self.notify_window_discarded(window.id, discarded.stamp);
                 }
             }
             RenderFrameTarget::Image(image) => {
@@ -596,9 +675,12 @@ impl RenderPassRegistry {
                         .expect("the lease index exists");
                     self.notify_image_invalidated(world, abandoned.image, Some(abandoned.stamp));
                 }
+                let mut snapshots = super::TargetPresentations::default();
                 for hook in self.hooks() {
                     hook.on_image_submitted(world, frame);
+                    hook.collect_target_presentation(frame, &mut snapshots);
                 }
+                snapshots.publish(world, frame);
             }
         }
     }

@@ -3,7 +3,9 @@
 mod kernel;
 
 use nara_ecs::{Component, World};
-use nara_render_data::{DepthOfFieldSettings, MotionBlurSettings, SsrSettings, TaaSettings};
+use nara_render_data::{
+    DepthOfFieldSettings, MotionBlurSettings, MotionVectors3d, SsrSettings, TaaSettings,
+};
 
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, RenderViewId, ViewDimension,
@@ -15,7 +17,8 @@ use nara_render_core::{
 
 use kernel::{CameraUniform, Kernel, NativeKernel};
 use nara_render_core::gpu::post_process::{
-    HDR_SCENE_FORMAT, PostProcessPass, PostProcessViewScope,
+    HDR_SCENE_FORMAT, MOTION_VECTORS_DEMAND, PostProcessPass, PostProcessViewScope,
+    TEMPORAL_AA_DEMAND,
 };
 
 struct ViewEffect<S, const N: usize> {
@@ -36,6 +39,7 @@ impl<S: Component + Copy, const N: usize> ViewEffect<S, N> {
     fn view_scope(
         world: &World,
         frame: &RenderFramePacket,
+        needs_velocity: bool,
         active: impl Fn(&S) -> bool,
     ) -> PostProcessViewScope {
         PostProcessViewScope::Views(
@@ -45,6 +49,10 @@ impl<S: Component + Copy, const N: usize> ViewEffect<S, N> {
                 .filter(|view| {
                     view.dimension() == ViewDimension::ThreeD
                         && world.get::<S>(view.camera_entity).is_some_and(&active)
+                        && (!needs_velocity
+                            || world
+                                .get::<MotionVectors3d>(view.camera_entity)
+                                .is_none_or(|value| value.enabled))
                 })
                 .map(|view| view.id)
                 .collect(),
@@ -88,11 +96,20 @@ macro_rules! camera_pass {
 
         impl PostProcessPass for $name {
             fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
-                ViewEffect::<$settings, $count>::view_scope(world, frame, $active)
+                let needs_velocity = self.view_demands().contains(&MOTION_VECTORS_DEMAND);
+                ViewEffect::<$settings, $count>::view_scope(world, frame, needs_velocity, $active)
             }
 
             fn required_view_transients(&self) -> &[&'static str] {
                 &self.0.labels
+            }
+
+            fn view_demands(&self) -> &'static [&'static str] {
+                match Kernel::$kernel {
+                    Kernel::Taa => &[MOTION_VECTORS_DEMAND, TEMPORAL_AA_DEMAND],
+                    Kernel::MotionBlur => &[MOTION_VECTORS_DEMAND],
+                    _ => &[],
+                }
             }
 
             $($plan)?
@@ -156,12 +173,14 @@ impl TaaPass {
             (pair.current.clone(), pair.prev.cloned(), pair.history_valid)
         };
         let [dx, dy] = view.jitter_pixels.to_array();
+        let blend = bounded(settings.blend_factor, 0.0, 0.99);
+        let sharpen = bounded(settings.sharpen_strength, 0.0, 1.0);
         let uniform = CameraUniform::new(
             view,
             [
-                bounded(settings.blend_factor, 0.0, 0.99),
+                blend,
                 bounded(settings.variance_gamma, 0.0, 4.0),
-                bounded(settings.sharpen_strength, 0.0, 1.0),
+                sharpen,
                 0.0,
             ],
             [dx, dy, u8::from(valid).into(), 0.0],
@@ -185,6 +204,9 @@ impl TaaPass {
             (graph.write(0)?.target.view, uniform.scissor()),
             [&current, depth, velocity, scene, scene],
         );
+        if valid && (blend > 0.0 || sharpen > 0.0) {
+            context.mark_scene_color_dejittered();
+        }
         Ok(())
     }
 }
@@ -193,7 +215,7 @@ const MIN_TILE_SIZE: u32 = 16;
 
 camera_pass!(
     /// Gathers shutter-weighted motion before tone mapping. The labels are depth and velocity.
-    MotionBlurPass, MotionBlurSettings, |_| true, 2, MotionBlur, [depth, velocity], [depth, velocity],
+    MotionBlurPass, MotionBlurSettings, |settings| bounded(settings.shutter_scale, 0.0, 4.0) > 0.0 && bounded(settings.max_blur_px, 0.0, 64.0) >= 0.5, 2, MotionBlur, [depth, velocity], [depth, velocity],
     fn plan(
         &self,
         _world: &World,

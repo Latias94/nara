@@ -15,8 +15,8 @@ use nara_ecs::{Entity, World};
 use nara_render_3d::{
     AmbientLight, AtmosphericSky3d, Camera3d, DayNightCycle3d, DayNightMoonLight, DayNightSunLight,
     DirectionalLight, EnvironmentMap, Gpu3dPass, LightCookie3d, Mesh3d, NotShadowCaster,
-    PointLight, Projection3d, ReflectionProbe3d, Render3dPlugin, ShadowConfig3d, Skybox, SpotLight,
-    StandardMaterial, geometry,
+    PointLight, Projection3d, ReflectionProbe3d, Render3dCorePlugin, ShadowConfig3d, Skybox,
+    SpotLight, StandardMaterial, geometry,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, MAX_VIEWS_PER_TARGET, PostProcessMode,
@@ -175,7 +175,7 @@ fn world_app() -> App {
         AssetPlugin,
         Spatial3dPlugin,
         RenderPlugin::default(),
-        Render3dPlugin,
+        Render3dCorePlugin,
         World3dPlugin,
     ))
     .unwrap();

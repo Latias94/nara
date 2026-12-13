@@ -3,32 +3,12 @@
 use std::sync::{Arc, Mutex};
 
 use nara_core::{Mat4, Vec2};
-use nara_ecs::{World, prelude::Resource};
+use nara_ecs::prelude::Resource;
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderViewId, ViewportRect, gpu::ViewHistory,
 };
 
-use crate::{MotionVectors3d, TaaSettings, TemporalJitter3d, ViewTemporalContext};
-
-pub(crate) fn taa_active(world: &World, frame: &RenderFramePacket, view: &ExtractedView) -> bool {
-    frame.post_process_mode() == nara_render_core::PostProcessMode::Inherit
-        && world
-            .get::<MotionVectors3d>(view.camera_entity)
-            .is_some_and(|motion| motion.enabled)
-        && world.get::<TaaSettings>(view.camera_entity).is_some()
-}
-
-/// Returns the camera's active jitter policy for this destination.
-pub fn jitter_for_view(
-    world: &World,
-    frame: &RenderFramePacket,
-    view: &ExtractedView,
-) -> Option<TemporalJitter3d> {
-    world
-        .get::<TemporalJitter3d>(view.camera_entity)
-        .copied()
-        .filter(|jitter| jitter.enabled && (!jitter.taa_only || taa_active(world, frame, view)))
-}
+use crate::{TemporalJitter3d, ViewTemporalContext};
 
 /// Zero-based Halton(2, 3) sample in `[-0.5, 0.5]` pixels, with +Y pointing down.
 /// Each cycle starts at Halton index one and repeats after `sample_count.clamp(1, 16)` samples.
@@ -100,7 +80,7 @@ impl ViewJitter3d {
     }
 }
 
-/// Per-view jitter lookup shared with post-process passes. [`crate::Render3dPlugin`] installs
+/// Per-view jitter lookup shared with post-process passes. [`crate::Render3dCorePlugin`] installs
 /// this resource. A custom render host can clone the handle from [`crate::Gpu3dPass::view_jitters`].
 ///
 /// Look up the rasterized view during post-process recording to read the jitter for that submission.

@@ -13,7 +13,7 @@ use nara_ecs::{Entity, World};
 use nara_render_3d::{
     Camera3d, CameraLightingCut3d, Gpu3dPass, Material3d, Material3dOptions, MaterialLayoutTier,
     Mesh3d, MeshSkin3d, MotionVectors3d, MsaaSamples, MultiMesh3d, MultiMesh3dInstance,
-    MultiMesh3dInstances, Projection3d, Render3dPlugin, Render3dShared, RenderFeature3d,
+    MultiMesh3dInstances, Projection3d, Render3dCorePlugin, Render3dShared, RenderFeature3d,
     RenderFeature3dPrepare, RenderLayers, SkinnedMesh, StandardMaterial, TemporalJitter3d,
     ViewJitter3d, ViewJitters3d, geometry, halton_2_3,
 };
@@ -212,7 +212,8 @@ impl Fixture {
             SpatialPlugin,
             Spatial3dPlugin,
             RenderPlugin::default(),
-            Render3dPlugin,
+            Render3dCorePlugin,
+            nara_post_process_3d::PostProcess3dPlugin,
         ))
         .unwrap();
         let mut builder =
@@ -1467,7 +1468,7 @@ fn empty_load_overlay_preserves_underlying_velocity() {
 
 #[test]
 #[ignore = "requires native Vulkan"]
-fn temporal_color_motion_and_jitter_reset_together() {
+fn temporal_slot_gaps_preserve_motion_and_jitter_continuity() {
     let mut fixture = Fixture::new();
     let primary = RenderTarget::Image(fixture.image.image());
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), EXTENT).unwrap();
@@ -1490,10 +1491,11 @@ fn temporal_color_motion_and_jitter_reset_together() {
         (primary, false, false, false),
         (primary, true, true, true),
         (primary, true, false, false),
-        (primary, true, true, true),
+        (primary, true, true, false),
         (primary, true, true, false),
     ];
     let mut previous_x = 0.0;
+    let mut wrote_history = false;
     for (index, (target, enabled, write, reset)) in scenarios.into_iter().enumerate() {
         let x = if index.is_multiple_of(2) { 0.0 } else { 0.25 };
         harness.observations.borrow_mut().write_history = write;
@@ -1511,7 +1513,7 @@ fn temporal_color_motion_and_jitter_reset_together() {
             assert_eq!(temporal.reset_geometry, reset, "frame {index}");
             assert_eq!(
                 harness.observations.borrow().history_valid,
-                write.then_some(!reset)
+                write.then_some(!reset && wrote_history)
             );
             let jitter = current.jitter.unwrap();
             assert_eq!(jitter.current_ndc == jitter.previous_ndc, reset);
@@ -1527,6 +1529,7 @@ fn temporal_color_motion_and_jitter_reset_together() {
             }
         }
         previous_x = x;
+        wrote_history = enabled && write;
     }
 }
 

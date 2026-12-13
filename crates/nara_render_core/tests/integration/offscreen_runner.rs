@@ -56,6 +56,63 @@ fn vulkan_runner_orders_targets_and_checks_steady_frames() {
     check_offscreen_runner(gpu);
 }
 
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn vulkan_runner_adopts_start_with_and_frame_boundary_registrations() {
+    struct Paint(wgpu::Color);
+
+    impl RenderPass for Paint {
+        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            begin_color_pass(
+                context.encoder,
+                context.target.view,
+                "late paint",
+                wgpu::LoadOp::Clear(self.0),
+            );
+            Ok(())
+        }
+    }
+
+    let mut app = App::new();
+    app.add_plugins(RenderPlugin::default()).unwrap();
+    let extent = Extent2d::new(8, 8).unwrap();
+    let mut runner =
+        OffscreenRunner::builder(vulkan_gpu(), app, extent, OffscreenRunnerConfig::default())
+            .unwrap()
+            .start_with(|_, app| -> Result<(), OffscreenRunnerError> {
+                let world = app.world_mut()?;
+                world.init_non_send::<RenderPassRegistry>();
+                world
+                    .non_send_mut::<RenderPassRegistry>()
+                    .register_overlay(PassId("test.start_with"), Paint(wgpu::Color::GREEN))
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+    let first = runner.step(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert_eq!(
+        runner.readback_primary(&first).unwrap(),
+        [0, 255, 0, 255].repeat(64)
+    );
+    runner
+        .runtime_mut()
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world.init_non_send::<RenderPassRegistry>();
+                world
+                    .non_send_mut::<RenderPassRegistry>()
+                    .register_overlay(PassId("test.late_frame"), Paint(wgpu::Color::BLUE))
+                    .unwrap();
+            })
+        })
+        .unwrap();
+    let second = runner.step(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert_eq!(
+        runner.readback_primary(&second).unwrap(),
+        [0, 0, 255, 255].repeat(64)
+    );
+}
+
 #[cfg(feature = "render-diagnostics")]
 #[test]
 #[ignore = "requires a native Vulkan adapter with timestamp queries"]
@@ -599,7 +656,7 @@ fn vulkan_last_frame_fails_when_diagnostics_publication_faults() {
     let before = runner.timing_summary();
     assert_eq!(before.cpu.unwrap().samples, 1);
     assert!(
-        matches!(runner.step(step), Err(OffscreenRunnerError::Diagnostics(RuntimeScopeError::Faulted { fault })) if fault == expected)
+        matches!(runner.step(step), Err(OffscreenRunnerError::RuntimeScope(RuntimeScopeError::Faulted { fault })) if fault == expected)
     );
     assert_eq!(runner.frame_index(), 2);
     assert_eq!(runner.timing_summary(), before);

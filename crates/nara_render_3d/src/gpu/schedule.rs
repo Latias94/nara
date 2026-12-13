@@ -111,7 +111,6 @@ pub(super) const CLEAR_VIEWPORT: ViewStepId = ViewStepId::new("clear_viewport");
 pub(super) const DEPTH_COPY: ViewStepId = ViewStepId::new("depth_copy");
 pub(super) const BEFORE_TRANSPARENT: ViewStepId = ViewStepId::new("before_transparent");
 pub(super) const FEATURE_SCRATCH: ViewStepId = ViewStepId::new("feature_scratch");
-pub(super) const SHARED_RESERVE: ViewStepId = ViewStepId::new("shared_reserve");
 pub(super) const SHARED_PREPARE: ViewStepId = ViewStepId::new("shared_prepare");
 pub(super) const AUTO_EXPOSURE: ViewStepId = ViewStepId::new("auto_exposure");
 pub(super) const MOTION_BACKGROUND: ViewStepId = ViewStepId::new("motion_background");
@@ -247,6 +246,7 @@ pub(super) fn plan(
                 publish_depth || publish_normal,
                 publish_depth,
                 preserves_outside,
+                (Vec::new(), Vec::new()),
             )?;
             if publish_normal {
                 plan_normals(graph, depth, preserves_outside)?;
@@ -268,6 +268,7 @@ pub(super) fn plan(
         return Ok(());
     }
 
+    let shared = shared_plan.declare(graph);
     let mut csm = None;
     let mut atlas = None;
     if has_csm {
@@ -279,7 +280,9 @@ pub(super) fn plan(
             publish_csm,
             false,
         )?;
-        graph.add_pass(PassId("3d.csm"), CSM, &[], &[map]);
+        let (reads, mut writes) = shared_plan.bindings(CSM, &shared);
+        writes.push(map);
+        graph.add_pass(PassId("3d.csm"), CSM, &reads, &writes);
         csm = Some(map);
     }
     if batches.needs_lighting() {
@@ -335,6 +338,7 @@ pub(super) fn plan(
             || motion,
         !multisampled && publish_depth,
         preserves_outside,
+        shared_plan.bindings(DEPTH, &shared),
     )?;
     if indirect {
         graph.add_pass(PassId("3d.hiz_pass_one"), HIZ_PASS_ONE, &[depth], &[]);
@@ -405,17 +409,11 @@ pub(super) fn plan(
         )
     });
     let snapshot_resolve = scene_color_copy.filter(|_| multisampled);
-    let mut reads = [depth; 6];
-    let mut color_index = 1;
-    for map in [csm, atlas, ao].into_iter().flatten() {
-        reads[color_index] = map;
-        color_index += 1;
+    if !shared_plan.order.is_empty() {
+        let (reads, writes) = shared_plan.bindings(SHARED_PREPARE, &shared);
+        graph.add_pass(PassId("3d.shared_prepare"), SHARED_PREPARE, &reads, &writes);
     }
-    let mut read_count = color_index;
-    if let Some(input) = color_input {
-        reads[color_index] = input;
-        read_count += 1;
-    }
+    let lighting_inputs = [csm, atlas, ao];
     let opaque_resolves_final = multisampled && !continues_color && !needs_decals;
     let snapshot_from_opaque = snapshot_resolve.is_some() && !needs_decals;
     let mut scene_color = if opaque_resolves_final {
@@ -432,23 +430,23 @@ pub(super) fn plan(
     } else {
         opaque_resolves_final.then_some(scene_color)
     };
-    let opaque_writes = [
-        opaque_color.with_key(texture::COLOR),
-        opaque_resolve.map_or(raster_depth, |target| {
-            target.with_key(texture::RESOLVE_COLOR)
-        }),
-        raster_depth,
-    ];
-    let mut shared = shared_plan.declare(graph);
-    let mut opaque_inputs = reads[..read_count].to_vec();
-    opaque_inputs.extend_from_slice(&shared);
+    let (mut opaque_inputs, mut opaque_writes) = shared_plan.bindings(OPAQUE, &shared);
+    opaque_inputs.extend(
+        [depth]
+            .into_iter()
+            .chain(lighting_inputs.into_iter().flatten()),
+    );
+    opaque_inputs.extend(color_input);
+    opaque_writes.push(opaque_color.with_key(texture::COLOR));
+    opaque_writes.extend(opaque_resolve.map(|target| target.with_key(texture::RESOLVE_COLOR)));
+    opaque_writes.extend(after_opaque.then_some(raster_depth));
     let opaque_reads =
         with_feature_scratch(graph, view, feature_stages[0], has_csm, &opaque_inputs);
     graph.add_pass(
         PassId("3d.opaque_sky"),
         OPAQUE,
         &opaque_reads,
-        &opaque_writes[..1 + usize::from(opaque_resolve.is_some()) + usize::from(after_opaque)],
+        &opaque_writes,
     );
     let mut mesh_color = opaque_color;
     if needs_decals {
@@ -533,13 +531,9 @@ pub(super) fn plan(
             },
             next_depth,
         ];
-        let mut late_reads = reads;
-        late_reads[0] = raster_depth;
-        late_reads[1] = copy;
-        late_reads[2..color_index + 1].copy_from_slice(&reads[1..color_index]);
-        late_reads[color_index + 1] = mesh_color;
-        let mut inputs = late_reads[..color_index + 2].to_vec();
-        inputs.extend_from_slice(&shared);
+        let (mut inputs, _) = shared_plan.bindings(SCENE_COLOR_OPAQUE, &shared);
+        inputs.extend([raster_depth, copy, mesh_color]);
+        inputs.extend(lighting_inputs.into_iter().flatten());
         graph.add_pass(
             PassId("3d.scene_color_opaque"),
             SCENE_COLOR_OPAQUE,
@@ -584,8 +578,7 @@ pub(super) fn plan(
          (stage, step, name): (RenderFeature3dStage, ViewStepId, &'static str),
          needs: StageNeeds,
          final_color: bool,
-         (color, depth): (GraphTextureHandle, GraphTextureHandle),
-         shared: &mut Vec<GraphTextureHandle>| {
+         (color, depth): (GraphTextureHandle, GraphTextureHandle)| {
             let read_only = stage == RenderFeature3dStage::OpaqueComposite;
             let mut inputs = vec![depth, color];
             if !read_only {
@@ -628,7 +621,8 @@ pub(super) fn plan(
             if needs.scene_lighting {
                 inputs.extend([atlas, ao].into_iter().flatten());
             }
-            inputs.extend_from_slice(shared);
+            let (shared_reads, mut writes) = shared_plan.bindings(step, &shared);
+            inputs.extend(shared_reads);
             let reads = with_feature_scratch(
                 graph,
                 view,
@@ -636,11 +630,9 @@ pub(super) fn plan(
                 has_csm,
                 &inputs,
             );
-            let mut writes = vec![color.with_key(texture::COLOR)];
+            writes.push(color.with_key(texture::COLOR));
             writes.extend(resolved.map(|target| target.with_key(texture::RESOLVE_COLOR)));
-            if read_only {
-                writes.extend(shared_plan.advance_versions(graph, shared, true));
-            } else {
+            if !read_only {
                 writes.push(next_depth);
             }
             graph.add_pass(PassId(name), step, &reads, &writes);
@@ -668,14 +660,8 @@ pub(super) fn plan(
         ),
     ] {
         if needs.active {
-            (mesh_color, raster_depth, scene_color) = plan_feature_layer(
-                graph,
-                stage,
-                needs,
-                final_color,
-                (mesh_color, raster_depth),
-                &mut shared,
-            );
+            (mesh_color, raster_depth, scene_color) =
+                plan_feature_layer(graph, stage, needs, final_color, (mesh_color, raster_depth));
         }
     }
     if transparent {
@@ -686,16 +672,10 @@ pub(super) fn plan(
         } else {
             color
         };
-        reads[0] = raster_depth;
-        // Keep all opaque bindings alive and place the snapshot at a fixed recording index.
-        if let Some(copy) = scene_color_copy {
-            reads.copy_within(1..color_index, 2);
-            reads[1] = copy;
-            color_index += 1;
-        }
-        reads[color_index] = mesh_color;
-        let mut inputs = reads[..color_index + 1].to_vec();
-        inputs.extend_from_slice(&shared);
+        let (mut inputs, _) = shared_plan.bindings(TRANSPARENT, &shared);
+        inputs.extend([raster_depth, mesh_color]);
+        inputs.extend(scene_color_copy);
+        inputs.extend(lighting_inputs.into_iter().flatten());
         let mut outputs = vec![color.with_key(texture::COLOR)];
         outputs.extend(resolves.then_some(scene_color.with_key(texture::RESOLVE_COLOR)));
         if transmission_depth {
@@ -737,7 +717,6 @@ pub(super) fn plan(
             after,
             true,
             (mesh_color, raster_depth),
-            &mut shared,
         );
     }
     graph.set_scene_color(scene_color);
@@ -764,14 +743,14 @@ pub(super) fn plan(
         .get::<crate::ProjectedLightMask>()
         .is_some();
     let opaque_snapshot = scene_color_copy.filter(|_| scene_color_opaque);
-    let replay_reads = || {
+    let replay_reads = |step| {
         std::iter::once(raster_depth)
             .chain(opaque_snapshot)
-            .chain([csm, atlas, ao].into_iter().flatten())
-            .chain(shared.iter().copied())
+            .chain(lighting_inputs.into_iter().flatten())
+            .chain(shared_plan.bindings(step, &shared).0)
     };
     if reflectance {
-        plan_reflectance(graph, raster_depth, samples, replay_reads())?;
+        plan_reflectance(graph, raster_depth, samples, replay_reads(REFLECTANCE))?;
         materials.capture_opaque_replay(
             &renderer.scene,
             batches,
@@ -788,7 +767,7 @@ pub(super) fn plan(
                 raster_depth,
                 normals,
                 samples,
-                replay_reads().collect(),
+                replay_reads(SHADING_NORMALS).collect(),
             );
             materials.capture_opaque_replay(
                 &renderer.scene,

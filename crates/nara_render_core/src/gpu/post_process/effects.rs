@@ -688,6 +688,7 @@ impl EffectState {
             viewport_uniform: viewport_uniform.cloned(),
         };
         let group = native.bindings.get_or_create(&key, self.frame, || {
+            context.record_post_process_bind_group_creation();
             use wgpu::BindingResource::{Buffer, Sampler, TextureView};
 
             let mut entries = Vec::with_capacity(6);
@@ -695,7 +696,14 @@ impl EffectState {
             if let Some(sampler) = &native.sampler {
                 entries.push(binding(1, Sampler(sampler)));
             }
-            entries.push(binding(2, uniform.as_entire_binding()));
+            entries.push(binding(
+                2,
+                Buffer(wgpu::BufferBinding {
+                    buffer: &uniform,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(32),
+                }),
+            ));
             if let Some((layout, texture)) = extra {
                 entries.push(binding(layout.binding, TextureView(texture)));
             }

@@ -35,7 +35,7 @@ mod model_scene;
 mod motion;
 #[cfg(feature = "wgpu")]
 mod plugin;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "wgpu")]
 mod presented_meshes;
 #[cfg(feature = "wgpu")]
 mod reflection_probe;
@@ -79,11 +79,12 @@ pub use material_shader_loader::Material3dShaderLoader;
 #[cfg(feature = "runtime")]
 pub use nara_asset::model::{Material3dAsset, Material3dDescriptor};
 #[cfg(feature = "runtime")]
-pub use presented_meshes::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes, ViewDraws};
+pub use nara_render_core::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes, ViewDraws};
 #[cfg(feature = "runtime")]
 pub use standard_material::{BaseColorRenderImage, StandardMaterial};
 #[cfg(feature = "runtime")]
-pub const RENDER_3D_PLUGIN_ID: nara_app::PluginId = nara_app::PluginId::new("nara.render.3d");
+pub const RENDER_3D_CORE_PLUGIN_ID: nara_app::PluginId =
+    nara_app::PluginId::new("nara.render.3d.core");
 #[cfg(all(feature = "wgpu", any(unix, windows)))]
 pub use gpu::read_pso_manifest;
 #[cfg(feature = "wgpu")]
@@ -109,7 +110,7 @@ pub use model_scene::{
     ModelSceneFailure, ModelSceneOverrides,
 };
 #[cfg(feature = "wgpu")]
-pub use motion::{ViewJitter3d, ViewJitters3d, halton_2_3, jitter_for_view};
+pub use motion::{ViewJitter3d, ViewJitters3d, halton_2_3};
 #[cfg(feature = "wgpu")]
 pub use nara_render_core::gpu::{ViewFrameContext3d, ViewTemporalContext};
 #[cfg(feature = "runtime")]
@@ -123,15 +124,17 @@ pub use nara_render_data::{
 #[cfg(feature = "wgpu")]
 pub use nara_scene::components::MeshColliderMode;
 #[cfg(feature = "wgpu")]
-pub use plugin::{Render3dPlugin, SELECTION_OUTLINE_3D_PASS_ID, selection_outline_3d};
+pub use plugin::{Render3dCorePlugin, SELECTION_OUTLINE_3D_PASS_ID, selection_outline_3d};
 #[cfg(feature = "wgpu")]
 pub use reflection_probe::ReflectionProbe3d;
 #[cfg(feature = "wgpu")]
 pub use render_feature::{
-    AtmosphereLut, FeatureDescriptor, FeatureFlags, ProjectedLightMask, Render3dShared,
-    RenderFeature3d, RenderFeature3dCascades, RenderFeature3dLightCookies, RenderFeature3dLighting,
-    RenderFeature3dPrepare, RenderFeature3dShadowCasterView, RenderFeature3dStage,
-    RenderFeature3dView, ViewBlackboard, ViewMetadata,
+    AtmosphereLut, FeatureDescriptor, FeatureFlags, FeatureHook, FeatureLocation,
+    FeatureTextureError, FeatureTextureErrorKind, FeatureTextureRead, FeatureTextureWrite,
+    ProjectedLightMask, Render3dShared, RenderFeature3d, RenderFeature3dCascades,
+    RenderFeature3dLightCookies, RenderFeature3dLighting, RenderFeature3dPrepare,
+    RenderFeature3dShadowCasterView, RenderFeature3dStage, RenderFeature3dView, ViewBlackboard,
+    ViewMetadata,
 };
 #[cfg(feature = "wgpu")]
 pub use shadow::{NotShadowCaster, NotShadowReceiver, ShadowBias3d, ShadowConfig3d};
@@ -165,7 +168,7 @@ pub mod prelude {
         ModelScene3d, ModelSceneOverrides, MorphTargetNames3d, MotionVectors3d, MultiMesh3d,
         MultiMesh3dInstance, MultiMesh3dInstances, NotShadowCaster, NotShadowReceiver, Outline3d,
         PointLight, ProceduralSky, ProjectedLightMask, ReflectionCapture3d, ReflectionCaptureMode,
-        ReflectionProbe3d, Render3dPlugin, Render3dShared, RenderFeature3d,
+        ReflectionProbe3d, Render3dCorePlugin, Render3dShared, RenderFeature3d,
         RenderFeature3dCascades, RenderFeature3dLighting, RenderFeature3dPrepare,
         RenderFeature3dStage, RenderFeature3dView, RenderLayers, SELECTION_OUTLINE_3D_PASS_ID,
         ShadowBias3d, ShadowConfig3d, ShadowLodPolicy, SkinnedMesh, Skybox, SpotLight,

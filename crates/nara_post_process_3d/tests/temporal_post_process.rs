@@ -10,7 +10,7 @@ use nara_core::{Color, Quat, Vec2, Vec3};
 use nara_ecs::World;
 use nara_render_3d::{
     AmbientLight, Camera3d, CameraLightingCut3d, DepthOfFieldSettings, Mesh3d, MotionBlurSettings,
-    MotionVectors3d, MsaaSamples, Projection3d, Render3dPlugin, Render3dShared, RenderLayers,
+    MotionVectors3d, MsaaSamples, Projection3d, Render3dCorePlugin, Render3dShared, RenderLayers,
     SsrSettings, StandardMaterial, TaaSettings, TemporalJitter3d, ViewJitters3d, geometry,
 };
 use nara_render_core::{
@@ -53,7 +53,8 @@ fn fixture() -> OffscreenRunnerBuilder {
         SpatialPlugin,
         Spatial3dPlugin,
         RenderPlugin::default(),
-        Render3dPlugin,
+        Render3dCorePlugin,
+        nara_post_process_3d::PostProcess3dPlugin,
     ))
     .unwrap();
     OffscreenRunner::builder(gpu, app, EXTENT, OffscreenRunnerConfig::default()).unwrap()
@@ -420,7 +421,9 @@ fn taa_bias_selects_a_finer_pbr_mip_only_on_the_active_view() {
     );
 
     change(&mut runner, |world| {
-        world.get_mut::<MotionVectors3d>(active).unwrap().enabled = false
+        world
+            .entity_mut(active)
+            .insert(MotionVectors3d { enabled: false });
     });
     let output = frame(&mut runner);
     assert!(
@@ -430,6 +433,278 @@ fn taa_bias_selects_a_finer_pbr_mip_only_on_the_active_view() {
             .contains(&PassId("nara.3d.taa"))
     );
     assert_eq!(Pixels::read(&runner, &output, primary).at(96, 72), coarse);
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn removing_and_reinserting_temporal_effects_preserves_explicit_motion_controls() {
+    use nara_render_core::ViewPipelineId;
+
+    let mut builder = fixture();
+    let primary = builder.primary_image();
+    let world = builder.app_mut().world_mut().unwrap();
+    let plain = image(world, EXTENT);
+    let active = world
+        .spawn((camera(primary, ORTHOGRAPHIC), TaaSettings::default()))
+        .id();
+    world.spawn((
+        camera(plain, ORTHOGRAPHIC),
+        MotionBlurSettings::default(),
+        MotionVectors3d { enabled: false },
+    ));
+    let mut runner = builder.start().unwrap();
+    let target = RenderFrameTarget::Image(primary);
+    let validate = |output: &RenderFrameOutput, motion, taa, blur| {
+        assert_eq!(
+            output
+                .report
+                .shared_outputs(target)
+                .contains(&Render3dShared::VELOCITY_LABEL),
+            motion
+        );
+        assert_eq!(
+            output
+                .report
+                .pass_ids(target)
+                .contains(&PassId("nara.3d.taa")),
+            taa
+        );
+        assert_eq!(
+            output
+                .report
+                .pass_ids(target)
+                .contains(&PassId("nara.3d.motion_blur")),
+            blur
+        );
+        assert!(
+            !output
+                .report
+                .shared_outputs(RenderFrameTarget::Image(plain))
+                .contains(&Render3dShared::VELOCITY_LABEL)
+        );
+    };
+    validate(&frame(&mut runner), true, true, false);
+    change(&mut runner, |world| {
+        let mut camera = world.entity_mut(active);
+        camera.remove::<TaaSettings>();
+        camera.insert(MotionBlurSettings::default());
+    });
+    validate(&frame(&mut runner), true, false, true);
+    change(&mut runner, |world| {
+        world.entity_mut(active).remove::<MotionBlurSettings>();
+    });
+    validate(&frame(&mut runner), false, false, false);
+    change(&mut runner, |world| {
+        world.entity_mut(active).insert((
+            TaaSettings::default(),
+            MotionBlurSettings::default(),
+            MotionVectors3d { enabled: false },
+        ));
+    });
+    validate(&frame(&mut runner), false, false, false);
+    change(&mut runner, |world| {
+        world.entity_mut(active).remove::<MotionVectors3d>();
+    });
+    validate(&frame(&mut runner), true, true, true);
+    change(&mut runner, |world| {
+        let mut camera = world.entity_mut(active);
+        camera.remove::<(TaaSettings, MotionBlurSettings)>();
+        camera.insert((
+            MotionVectors3d { enabled: true },
+            TemporalJitter3d::default(),
+        ));
+    });
+    let explicit = frame(&mut runner);
+    validate(&explicit, true, false, false);
+    let view = explicit.report.presented_packet(target).unwrap().views()[0].id;
+    assert_ne!(
+        runner
+            .runtime()
+            .world()
+            .resource::<ViewJitters3d>()
+            .get(view)
+            .unwrap()
+            .current_pixels,
+        Vec2::ZERO
+    );
+
+    runner
+        .renderer_mut()
+        .passes_mut()
+        .remove_pipeline_post_process(ViewPipelineId::RENDER_3D, PassId("nara.3d.taa"))
+        .unwrap();
+    change(&mut runner, |world| {
+        let mut camera = world.entity_mut(active);
+        camera.remove::<(MotionVectors3d, TemporalJitter3d)>();
+        camera.insert(TaaSettings::default());
+    });
+    validate(&frame(&mut runner), false, false, false);
+    assert_eq!(
+        runner
+            .runtime()
+            .world()
+            .resource::<ViewJitters3d>()
+            .get(view)
+            .unwrap()
+            .current_pixels,
+        Vec2::ZERO
+    );
+}
+
+#[test]
+fn camera_effect_registration_requires_the_selected_3d_pipeline() {
+    use nara_post_process_3d::{CameraPostProcessRegistrationError, register_camera_post_process};
+    use nara_render_core::{ViewPipelineId, gpu::RenderPassRegistry};
+
+    let pipeline = ViewPipelineId::new("test.camera_effects");
+    let mut passes = RenderPassRegistry::default();
+    nara_render_3d::Gpu3dPass::default()
+        .register(&mut passes)
+        .unwrap();
+    assert!(
+        matches!(register_camera_post_process(&mut passes, pipeline),
+        Err(CameraPostProcessRegistrationError::Missing3dPipeline(id)) if id == pipeline)
+    );
+    passes
+        .register_view_pass(pipeline, nara_render_3d::Gpu3dPass::default())
+        .unwrap();
+    register_camera_post_process(&mut passes, pipeline).unwrap();
+    register_camera_post_process(&mut passes, ViewPipelineId::RENDER_3D).unwrap();
+}
+
+#[derive(nara_ecs::Component)]
+struct BloomHighlight([f32; 4]);
+
+impl nara_render_core::gpu::FullscreenMaterial for BloomHighlight {
+    const STAGE: nara_render_core::gpu::PostProcessStage =
+        nara_render_core::gpu::PostProcessStage::BeforeToneMapping;
+    type Uniform = [f32; 4];
+
+    fn uniform(&self) -> Self::Uniform {
+        self.0
+    }
+
+    fn shader(&self) -> nara_render_core::gpu::FullscreenShader {
+        nara_render_core::gpu::FullscreenShader::Wgsl(
+            r"
+            @group(0) @binding(0) var scene: texture_2d<f32>;
+            @group(0) @binding(1) var linear_sampler: sampler;
+            struct Highlight { color: vec4f }
+            @group(0) @binding(2) var<uniform> highlight: Highlight;
+            @fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {
+                // This highlight lives on the resolved pixel grid.
+                if all(vec2u(p.xy) == vec2u(96, 72)) { return highlight.color; }
+                return vec4f(0.02, 0.02, 0.02, 1.0);
+            }
+        ",
+        )
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn taa_resolved_bloom_keeps_a_static_highlight_stable_through_eight_jitter_samples() {
+    use nara_render_core::gpu::FullscreenMaterialAppExt;
+
+    let mut builder = fixture();
+    builder
+        .app_mut()
+        .register_fullscreen_material::<BloomHighlight>()
+        .unwrap();
+    let primary = builder.primary_image();
+    let camera = builder
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .spawn((
+            camera(primary, ORTHOGRAPHIC),
+            TaaSettings::default(),
+            HdrSettings::linear(),
+            BloomHighlight([12.0, 6.0, 3.0, 1.0]),
+            BloomSettings {
+                threshold: 0.5,
+                intensity: 4.0,
+                radius: 8.0,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let mut runner = builder.start().unwrap();
+    let first = frame(&mut runner);
+    let expected = Pixels::read(&runner, &first, primary);
+    assert!(expected.at(97, 72)[0] > expected.at(120, 72)[0]);
+    for index in 0..8 {
+        let output = frame(&mut runner);
+        let pixels = Pixels::read(&runner, &output, primary);
+        assert_eq!(pixels.rgb_difference(&expected), 0, "jitter sample {index}");
+        if index == 7 {
+            pixels.capture("taa-bloom-static-highlight");
+        }
+    }
+    change(&mut runner, |world| {
+        *world.get_mut::<TaaSettings>(camera).unwrap() = TaaSettings {
+            blend_factor: 0.0,
+            sharpen_strength: 0.0,
+            ..Default::default()
+        };
+    });
+    let output = frame(&mut runner);
+    assert_eq!(
+        Pixels::read(&runner, &output, primary).rgb_difference(&expected),
+        0
+    );
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn bloom_recovers_from_nan_and_signed_infinity_and_preserves_finite_hdr() {
+    use nara_render_core::gpu::FullscreenMaterialAppExt;
+
+    let mut builder = fixture();
+    builder
+        .app_mut()
+        .register_fullscreen_material::<BloomHighlight>()
+        .unwrap();
+    let primary = builder.primary_image();
+    let world = builder.app_mut().world_mut().unwrap();
+    let reference = image(world, EXTENT);
+    let bloom = BloomSettings {
+        threshold: 0.0,
+        intensity: 1.0,
+        radius: 8.0,
+        ..Default::default()
+    };
+    let [test, control] = [primary, reference].map(|image| {
+        world
+            .spawn((
+                camera(image, ORTHOGRAPHIC),
+                HdrSettings::aces(),
+                bloom,
+                BloomHighlight([6.0, 0.5, 1.0, 1.0]),
+            ))
+            .id()
+    });
+    let mut runner = builder.start().unwrap();
+    for (incoming, sanitized) in [
+        ([6.0, 0.5, 1.0, 1.0], [6.0, 0.5, 1.0, 1.0]),
+        (
+            [f32::INFINITY, f32::NAN, f32::NEG_INFINITY, 1.0],
+            [65504.0, 0.0, 0.0, 1.0],
+        ),
+        ([0.3, 5.0, 3.0, 1.0], [0.3, 5.0, 3.0, 1.0]),
+    ] {
+        change(&mut runner, |world| {
+            world.get_mut::<BloomHighlight>(test).unwrap().0 = incoming;
+            world.get_mut::<BloomHighlight>(control).unwrap().0 = sanitized;
+        });
+        let output = frame(&mut runner);
+        let pixels = Pixels::read(&runner, &output, primary);
+        assert_eq!(
+            pixels.rgb_difference(&Pixels::read(&runner, &output, reference)),
+            0,
+            "{incoming:?}"
+        );
+    }
 }
 
 #[test]
@@ -1054,14 +1329,14 @@ fn ssr_uses_the_anisotropic_reflection_axes() {
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
-fn split_screen_matches_independent_rtt_views_with_all_passes_and_msaa() {
+fn odd_offset_split_screen_matches_rtt_with_bloom_and_all_msaa_effects() {
     for samples in [MsaaSamples::Off, MsaaSamples::X4] {
         let mut builder = fixture();
         let primary = builder.primary_image();
         let world = builder.app_mut().world_mut().unwrap();
         let half = Extent2d {
-            width: EXTENT.width / 2,
-            height: EXTENT.height,
+            width: EXTENT.width / 2 - 3,
+            height: EXTENT.height - 3,
         };
         let mut objects = Vec::new();
         for (index, color) in [
@@ -1074,7 +1349,7 @@ fn split_screen_matches_independent_rtt_views_with_all_passes_and_msaa() {
             for (target, viewport) in [
                 (
                     primary,
-                    ViewportRect::new(u32::from(index) * half.width, 0, half.width, half.height),
+                    ViewportRect::new(1 + u32::from(index) * 96, 1, half.width, half.height),
                 ),
                 (reference, None),
             ] {
@@ -1089,6 +1364,12 @@ fn split_screen_matches_independent_rtt_views_with_all_passes_and_msaa() {
                     layer,
                     ssr_camera_pose(),
                     TaaSettings::default(),
+                    BloomSettings {
+                        threshold: 0.25,
+                        intensity: 0.8,
+                        radius: 8.0,
+                        ..Default::default()
+                    },
                     MotionBlurSettings::default(),
                     DepthOfFieldSettings {
                         focus_distance: 8.0,
@@ -1158,12 +1439,12 @@ fn split_screen_matches_independent_rtt_views_with_all_passes_and_msaa() {
             }
             for (view, &(_, _, reference)) in objects.iter().enumerate() {
                 let independent = Pixels::read(&runner, &result, reference);
-                let view_start = view as u32 * half.width;
+                let view_start = 1 + view as u32 * 96;
                 let mut max_difference = 0;
                 for y in 0..half.height {
                     for x in 0..half.width {
                         let delta = split
-                            .at(view_start + x, y)
+                            .at(view_start + x, y + 1)
                             .into_iter()
                             .zip(independent.at(x, y))
                             .map(|(a, b)| a.abs_diff(b))

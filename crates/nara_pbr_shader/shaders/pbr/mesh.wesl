@@ -16,7 +16,7 @@ import package::pbr::bindings::{
 @if(PBR_LIT) import package::pbr::clusters::{cluster_lights, clustered_light_index};
 import package::pbr::fog::apply_fog;
 import package::pbr::fragment::{
-    MaterialGradients, material_gradients, material_surface, material_varyings,
+    MaterialGradients, material_gradients, material_gradients_with_bias, material_surface, material_varyings,
 };
 @if(PBR_FULL) import package::pbr::fragment::parallax_varyings;
 @if(PBR_LIT) import package::pbr::fragment::{geometric_normal, toward_light, toward_light_relative};
@@ -356,7 +356,7 @@ fn coverage_surface(input: Varyings, front: bool) -> SurfaceOverrideOutput {
 @fragment
 fn fs_shadow_mask(input: Varyings, @builtin(front_facing) front: bool) {
     let stock = surfaces[draws[input.draw_index].surface_index];
-    let g = material_gradients(input);
+    let g = material_gradients_with_bias(input, 0.0);
     @if(PBR_FULL) let mapped = parallax_varyings(input, stock, g, front,
         shadow_camera.light_source.xyz - input.relative * shadow_camera.light_source.w);
     @if(!PBR_FULL) let mapped = input;

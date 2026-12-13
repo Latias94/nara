@@ -19,7 +19,7 @@ use nara_ecs::World;
 use nara_render_3d::{
     Camera3d, EnvironmentMap, LodGroup3dHandles, LodLevel3dHandles, Mesh3d, MultiMesh3d,
     MultiMesh3dInstance, MultiMesh3dInstances, NotShadowCaster, Projection3d, ReflectionCapture3d,
-    ReflectionCaptureMode, ReflectionProbe3d, Render3dPlugin, RenderLayers, SsrSettings,
+    ReflectionCaptureMode, ReflectionProbe3d, Render3dCorePlugin, RenderLayers, SsrSettings,
     StandardMaterial, TaaSettings, geometry,
 };
 use nara_render_core::{
@@ -95,7 +95,7 @@ fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
         SpatialPlugin,
         Spatial3dPlugin,
         RenderPlugin::default(),
-        Render3dPlugin,
+        Render3dCorePlugin,
     ))
     .unwrap();
     let mut builder =
@@ -319,7 +319,7 @@ fn moving_capture_publishes_across_eviction_and_retains_the_completed_origin() {
         SpatialPlugin,
         Spatial3dPlugin,
         RenderPlugin::default(),
-        Render3dPlugin,
+        Render3dCorePlugin,
     ))
     .unwrap();
     let mut builder =
@@ -435,7 +435,7 @@ fn capture_selects_probe_only_lod_and_batches_visible_multimeshes() {
         SpatialPlugin,
         Spatial3dPlugin,
         RenderPlugin::default(),
-        Render3dPlugin,
+        Render3dCorePlugin,
     ))
     .unwrap();
     let mut builder =
@@ -571,7 +571,7 @@ fn capture_sorts_blend_by_face_depth_and_skips_offscreen_bc_uploads() {
         SpatialPlugin,
         Spatial3dPlugin,
         RenderPlugin::default(),
-        Render3dPlugin,
+        Render3dCorePlugin,
     ))
     .unwrap();
     let mut builder = OffscreenRunner::builder(

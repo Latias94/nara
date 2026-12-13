@@ -84,7 +84,7 @@ use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, Plug
 use nara_app::{PluginGroup, PluginGroupBuilder};
 use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt};
 #[cfg(feature = "render")]
-use nara_render_3d::{Gpu3dPass, RENDER_3D_PLUGIN_ID};
+use nara_render_3d::{Gpu3dPass, RENDER_3D_CORE_PLUGIN_ID};
 /// View texture produced by the cloud feature for directional-light transmittance.
 #[cfg(feature = "render")]
 pub const CLOUD_LIGHT_MASK: nara_render_core::gpu::GraphResourceKey =
@@ -133,7 +133,7 @@ impl Plugin for World3dRenderPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(WORLD_3D_RENDER_PLUGIN_ID, PluginCategory::Render)
-                .requires_plugins(&[RENDER_3D_PLUGIN_ID, WORLD_3D_SIMULATION_PLUGIN_ID]);
+                .requires_plugins(&[RENDER_3D_CORE_PLUGIN_ID, WORLD_3D_SIMULATION_PLUGIN_ID]);
         &DECLARATION
     }
 

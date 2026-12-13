@@ -8,12 +8,12 @@ use nara_window::{Window, WindowId, WindowResolution};
 use crate::{Camera3d, Gpu3dPass};
 
 use super::*;
-use nara_ecs::Entity;
+use nara_ecs::{Entity, World};
 use nara_render_core::RenderTarget;
 
 #[test]
 fn taa_required_components_preserve_explicit_camera_overrides() {
-    use crate::MotionBlurSettings;
+    use crate::{MotionBlurSettings, MotionVectors3d, TaaSettings};
     use nara_render_core::prelude::{HdrSettings, ToneMapping};
 
     let mut world = World::new();
@@ -21,7 +21,7 @@ fn taa_required_components_preserve_explicit_camera_overrides() {
     let jitter = required.get::<TemporalJitter3d>().unwrap();
     assert!(jitter.enabled && jitter.taa_only);
     assert_eq!(jitter.sample_count, 8);
-    assert!(required.get::<MotionVectors3d>().unwrap().enabled);
+    assert!(required.get::<MotionVectors3d>().is_none());
     assert_eq!(
         required.get::<HdrSettings>().unwrap().tone_mapping,
         ToneMapping::Auto

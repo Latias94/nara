@@ -166,3 +166,71 @@ fn typed_material_binds_its_uniform_range_in_an_oversized_pool_buffer() {
     assert_eq!(draw(&mut renderer, &world), [[0, 0, 255, 255]; 64]);
     renderer.check_errors().unwrap();
 }
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn invalid_shader_errors_in_both_camera_orders_with_missing_scene_inputs() {
+    #[derive(Component)]
+    struct CameraMaterial(&'static str);
+
+    impl FullscreenMaterial for CameraMaterial {
+        const STAGE: PostProcessStage = PostProcessStage::AfterView;
+        type Uniform = ();
+
+        fn shader(&self) -> FullscreenShader {
+            FullscreenShader::Wgsl(self.0)
+        }
+        fn uniform(&self) -> Self::Uniform {}
+    }
+
+    let mut world = World::new();
+    let wants_depth = world
+        .spawn(CameraMaterial(
+            r"
+        @group(0) @binding(0) var source: texture_2d<f32>;
+        @group(0) @binding(1) var linear_sampler: sampler;
+        @group(0) @binding(3) var depth: texture_depth_2d;
+        @fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {
+            let pixel = vec2i(p.xy);
+            return textureLoad(source, pixel, 0) * textureLoad(depth, pixel, 0);
+        }
+    ",
+        ))
+        .id();
+    let invalid = world
+        .spawn(CameraMaterial("invalid fullscreen shader"))
+        .id();
+    let mut renderer = vulkan_renderer();
+    renderer
+        .passes_mut()
+        .register_fullscreen_material::<CameraMaterial>()
+        .unwrap();
+    let extent = Extent2d::new(16, 8).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    for (index, cameras) in [[wants_depth, invalid], [invalid, wants_depth]]
+        .into_iter()
+        .enumerate()
+    {
+        let mut views = ExtractedViews::default();
+        for (order, camera) in cameras.into_iter().enumerate() {
+            views.push(ExtractedView::from_camera(
+                RenderViewId::try_acquire().unwrap(),
+                camera,
+                RenderTarget::Image(image.image()),
+                ViewportRect::new(order as u32 * 8, 0, 8, 8).unwrap(),
+                nara_render_core::ViewMapping3d::new(nara_core::Mat4::IDENTITY).unwrap(),
+                order as i32,
+                Some(Color::WHITE),
+            ));
+        }
+        let packet =
+            nara_render_core::build_image_render_frame_packet(source, index as u64, &views, image)
+                .unwrap()
+                .unwrap();
+        let result = renderer.render_to_image(&world, &RenderInput::capture(&world, packet));
+        assert!(
+            matches!(result, Err(WgpuRenderError::Validation(message)) if message.contains("invalid fullscreen shader"))
+        );
+    }
+}

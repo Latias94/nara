@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use super::schedule::texture;
-use crate::{RenderFeature3dPrepare, RenderFeature3dShadowCasterView};
+use crate::{FeatureHook, RenderFeature3dPrepare, RenderFeature3dShadowCasterView};
 use nara_core::Aabb3d;
 use nara_render_core::gpu::{RenderPassContext, ViewPassResources, WgpuRenderError};
 
@@ -56,10 +56,10 @@ impl DeviceData {
                 scratch: None,
                 scene_lighting_layout: None,
             };
-            for feature in features
+            for (index, feature) in features
                 .iter_mut()
-                .flat_map(|stage| stage.iter_mut())
-                .filter(|f| {
+                .flat_map(|stage| stage.iter_mut().enumerate())
+                .filter(|(_, f)| {
                     f.descriptor()
                         .flags
                         .contains(crate::FeatureFlags::CAST_SHADOWS)
@@ -70,7 +70,9 @@ impl DeviceData {
                     metadata,
                     graph,
                     &cascade.camera,
-                    feature.descriptor(),
+                    feature.as_ref(),
+                    index,
+                    FeatureHook::ShadowPrepare,
                 );
                 feature.prepare_shadow_cascade(&cascade, &mut gpu, &mut board)?;
             }
@@ -89,10 +91,10 @@ impl DeviceData {
                         .draw(&mut pass, record.scene, command.slots.clone());
                 }
             }
-            for feature in features
+            for (index, feature) in features
                 .iter_mut()
-                .flat_map(|stage| stage.iter_mut())
-                .filter(|f| {
+                .flat_map(|stage| stage.iter_mut().enumerate())
+                .filter(|(_, f)| {
                     f.descriptor()
                         .flags
                         .contains(crate::FeatureFlags::CAST_SHADOWS)
@@ -106,7 +108,9 @@ impl DeviceData {
                     metadata,
                     graph,
                     &cascade.camera,
-                    feature.descriptor(),
+                    feature.as_ref(),
+                    index,
+                    FeatureHook::ShadowDraw,
                 );
                 feature.shadow_cascade(&cascade, &mut pass, &mut board)?;
             }

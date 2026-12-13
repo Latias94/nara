@@ -331,7 +331,7 @@ impl Gpu3dPass {
 
     /// Adds a feature in registration order within its stage, for every 3D view.
     /// In an app plugin, access the 3D pass through `RenderPassRegistry::view_pass_mut`
-    /// after `Render3dPlugin` registers it. A custom host can configure its pass before registration.
+    /// after `Render3dCorePlugin` registers it. A custom host can configure its pass before registration.
     pub fn register_feature(&mut self, feature: impl RenderFeature3d) {
         self.features[feature.descriptor().stage as usize].push(Box::new(feature));
     }
@@ -388,6 +388,10 @@ struct DeviceData {
     gtao: Option<GtaoPipelines>,
     normal: gtao::NormalPipelines,
     surface_replay_resolve: [Option<wgpu::RenderPipeline>; 2],
+    surface_resolve_groups: nara_render_core::gpu::post_process::BindingCache<
+        reflectance::SurfaceResolveKey,
+        wgpu::BindGroup,
+    >,
     msaa: Option<MsaaPipelines>,
     motion: motion::MotionPipelines,
 }
@@ -418,6 +422,7 @@ impl DeviceData {
             gtao: None,
             normal: gtao::NormalPipelines::default(),
             surface_replay_resolve: [None, None],
+            surface_resolve_groups: Default::default(),
             msaa: None,
             motion: motion::MotionPipelines::default(),
         }
