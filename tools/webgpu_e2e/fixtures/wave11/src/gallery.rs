@@ -171,7 +171,15 @@ fn stage(world: &mut World, root: Entity) -> Result<Entity, Box<dyn Error>> {
         ));
     }
     let mesh = add_asset(world, (*geometry::cylinder(0.19, 1.0, 6)?).clone())?;
-    let instanced_material = add_asset(world, (*metal.0).clone())?;
+    let instanced_material = add_asset(
+        world,
+        metal
+            .0
+            .inline_asset()
+            .ok_or("missing metal material")?
+            .as_ref()
+            .clone(),
+    )?;
     let instances = (0..INSTANCE_COUNT).map(|index| {
         let row = index / 8;
         let column = index % 8;
@@ -198,7 +206,7 @@ fn stage(world: &mut World, root: Entity) -> Result<Entity, Box<dyn Error>> {
         mesh,
         MultiMesh3dInstances::new(instances.collect::<Vec<_>>())?,
     );
-    pillars.material = Some(instanced_material);
+    pillars.material = Some(nara::asset::AssetSlot::handle(instanced_material));
     world.spawn((pillars, Transform3d::IDENTITY, ChildOf(root)));
     Ok(world
         .spawn((

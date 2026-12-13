@@ -622,11 +622,12 @@ fn release_gate(commands: &mut Commands, run: &mut Run, hinge: &mut Joint3d) {
     run.phase = Phase::Escape;
 }
 
-fn started(a: Entity, b: Entity) -> SensorEvent3d {
-    SensorEvent3d::Entered {
-        a: a.min(b),
-        b: a.max(b),
-    }
+fn is_entered(event: SensorEvent3d, a: Entity, b: Entity) -> bool {
+    matches!(event, SensorEvent3d::Entered { .. }) && event.matches_pair(a, b)
+}
+
+fn is_exited(event: SensorEvent3d, a: Entity, b: Entity) -> bool {
+    matches!(event, SensorEvent3d::Exited { .. }) && event.matches_pair(a, b)
 }
 
 fn resolve_sensor_overlaps(
@@ -649,7 +650,7 @@ fn resolve_sensor_overlaps(
             continue;
         }
         match run.phase {
-            Phase::FindCell if event == started(player, cell) => {
+            Phase::FindCell if is_entered(event, player, cell) => {
                 commands
                     .entity(cell)
                     .remove::<Collider3d>()
@@ -660,7 +661,7 @@ fn resolve_sensor_overlaps(
             Phase::ChargeGate
                 if run
                     .pulse
-                    .is_some_and(|pulse| event == started(pulse.entity, relay)) =>
+                    .is_some_and(|pulse| is_entered(event, pulse.entity, relay)) =>
             {
                 let mut hinge = joints.get_mut(gate)?;
                 ReplayTrace::event(trace.as_deref_mut(), "relay-hit", PULSE, Some(RELAY_ROLE));
@@ -672,7 +673,7 @@ fn resolve_sensor_overlaps(
                     Some(GATE),
                 );
             }
-            Phase::Escape if event == started(player, exit) => {
+            Phase::Escape if is_entered(event, player, exit) => {
                 run.phase = Phase::Won;
                 ReplayTrace::event(trace.as_deref_mut(), "escaped", PILOT, Some(EXIT));
                 run.running = false;
@@ -780,19 +781,20 @@ fn prove_route(app: &mut App) -> GameResult<()> {
         .get_cursor_current();
     send_key(app, KeyE, Released)?;
     step(app, 1)?;
-    let started = started(pulse.entity, actors.relay);
-    let stopped = SensorEvent3d::Exited {
-        a: pulse.entity.min(actors.relay),
-        b: pulse.entity.max(actors.relay),
-    };
     let messages = app.world().resource::<Messages<SensorEvent3d>>();
+    let transitions: Vec<_> = events
+        .read(messages)
+        .copied()
+        .filter(|&event| {
+            is_entered(event, pulse.entity, actors.relay)
+                || is_exited(event, pulse.entity, actors.relay)
+        })
+        .collect();
     require(
         app,
-        events
-            .read(messages)
-            .copied()
-            .filter(|event| [started, stopped].contains(event))
-            .eq([started, stopped])
+        transitions.len() == 2
+            && is_entered(transitions[0], pulse.entity, actors.relay)
+            && is_exited(transitions[1], pulse.entity, actors.relay)
             && app.world().resource::<Run>().phase == Phase::Escape,
         "the CCD pulse did not cross the relay and release the gate",
     )?;

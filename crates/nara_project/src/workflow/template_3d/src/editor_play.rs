@@ -37,9 +37,9 @@ mod tests {
 
     use nara::{
         asset::{AssetProductRef, AssetServer, Assets, HEIGHTFIELD_IMPORTER, Heightfield3dAsset, NpakEntryKind, RuntimeAssetMode},
+        audio::AudioOcclusionProbe3d,
         core::AssetId,
         physics3d::PhysicsMaterial3d,
-        render_data::AudioOcclusionProbe3d,
     };
 
     use game_components::Turntable;

@@ -145,9 +145,9 @@ fn terrain(world: &mut World) -> Result<(), Box<dyn Error>> {
         .collect();
     let field = Arc::new(field.with_splat_weights(weights)?);
     let mut terrain = Terrain3d::new(Arc::clone(&field));
-    terrain.ring_grid_resolution = 64;
-    terrain.lod_rings = 3;
-    terrain.layers = [
+    terrain.settings.ring_grid_resolution = 64;
+    terrain.settings.lod_rings = 3;
+    terrain.settings.layers = [
         (0.61, 0.45, 0.27),
         (0.12, 0.28, 0.065),
         (0.25, 0.31, 0.28),
@@ -156,25 +156,22 @@ fn terrain(world: &mut World) -> Result<(), Box<dyn Error>> {
     .map(|(r, g, b)| TerrainLayer3d {
         base_color: Color::rgb(r, g, b),
         ..Default::default()
-    });
-    terrain.slope_layer = Some(3);
-    world.spawn((
-        terrain,
-        FoliageField3d {
-            spacing: 0.29,
-            view_distance: 66.0,
-            lod_distance: 45.0,
-            max_blades: 32_768,
-            blade_height_min: 0.20,
-            blade_height_max: 0.78,
-            blade_width: 0.08,
-            min_elevation: 0.65,
-            splat_channel: Some(1),
-            splat_threshold: 0.32,
-            use_world_wind: true,
-            ..FoliageField3d::new(Arc::clone(&field))
-        },
-    ));
+    })
+    .to_vec();
+    terrain.settings.slope_layer = Some(3);
+    let mut foliage = FoliageField3d::new(Arc::clone(&field));
+    foliage.settings.spacing = 0.29;
+    foliage.settings.view_distance = 66.0;
+    foliage.settings.lod_distance = 45.0;
+    foliage.settings.max_blades = 32_768;
+    foliage.settings.blade_height_min = 0.20;
+    foliage.settings.blade_height_max = 0.78;
+    foliage.settings.blade_width = 0.08;
+    foliage.settings.min_elevation = 0.65;
+    foliage.settings.splat_channel = Some(1);
+    foliage.settings.splat_threshold = 0.32;
+    foliage.settings.use_world_wind = true;
+    world.spawn((terrain, foliage));
     let position = Vec3::new(-4.0, field.sample_height(-4.0, 6.0).unwrap(), 6.0);
     world.spawn((
         Walker,
@@ -199,7 +196,7 @@ fn material(
         Material3dDescriptor {
             base_color: color,
             roughness,
-            emissive,
+            emissive: emissive.into(),
             ..Default::default()
         },
     )?)))

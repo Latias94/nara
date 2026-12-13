@@ -552,9 +552,9 @@ export function installTelemetry(scenario, baselineFrame) {
     function readFroxelLights(uploads, group) {
       const lights = boundUpload(uploads, group?.entries.get(1));
       const cluster = boundUpload(uploads, group?.entries.get(13));
-      if (!lights || !cluster || lights.byteLength % 144 !== 0 || cluster.byteLength % 4 !== 0) return;
+      if (!lights || !cluster || lights.byteLength % 160 !== 0 || cluster.byteLength % 4 !== 0) return;
       const records = [];
-      for (let base = 0; base < lights.byteLength; base += 144) {
+      for (let base = 0; base < lights.byteLength; base += 160) {
         const radiance = [32, 36, 40].map((offset) => lights.getFloat32(base + offset, true));
         records.push({ kind: lights.getUint32(base + 44, true), radiance,
           shadowTile: lights.getUint32(base + 52, true), cookieLayer: lights.getUint32(base + 60, true),

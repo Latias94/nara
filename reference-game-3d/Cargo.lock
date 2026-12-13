@@ -2460,6 +2460,7 @@ dependencies = [
  "nara_gi_3d",
  "nara_input",
  "nara_nav",
+ "nara_net",
  "nara_pbr_shader",
  "nara_physics2d",
  "nara_physics3d",
@@ -2811,6 +2812,20 @@ dependencies = [
  "rerecast",
  "ron",
  "rstar 0.14.0",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nara_net"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "nara_core",
+ "nara_physics",
+ "nara_physics3d",
+ "nara_reflect",
+ "postcard",
  "serde",
  "thiserror 2.0.21",
 ]

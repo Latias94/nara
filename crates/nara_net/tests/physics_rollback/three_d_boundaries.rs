@@ -69,7 +69,7 @@ fn cancelling_a_collider_swap_preserves_existing_3d_spatial_components() {
 }
 
 #[test]
-fn authored_3d_hydration_replays_from_tick_zero_and_rebuilds_missing_output() {
+fn authored_3d_hydration_replays_from_tick_zero_and_respects_gameplay_removal() {
     let mut app = App::new();
     app.add_plugins((InputPlugin, Physics3dPlugin)).unwrap();
     let body = app
@@ -93,6 +93,7 @@ fn authored_3d_hydration_replays_from_tick_zero_and_rebuilds_missing_output() {
     };
     runner.step(STEP, RecordedActions::default()).unwrap();
     assert_hydrated(runner.app().world());
+    let hydrated = runner.capture_checkpoint().unwrap();
     let initial_hydration = runner.canonical_digest().unwrap();
     runner.restore_checkpoint(&initial).unwrap();
     assert!(runner.app().world().get::<Collider3d>(body).is_none());
@@ -101,6 +102,8 @@ fn authored_3d_hydration_replays_from_tick_zero_and_rebuilds_missing_output() {
     assert_hydrated(runner.app().world());
     assert_eq!(runner.canonical_digest().unwrap(), initial_hydration);
 
+    // Explicit gameplay removal of a hydrated collider (e.g. collecting a pickup) stays removed
+    // until source changes or rollback restores a pre-removal checkpoint.
     runner
         .app_mut()
         .world_mut()
@@ -109,6 +112,8 @@ fn authored_3d_hydration_replays_from_tick_zero_and_rebuilds_missing_output() {
         .remove::<Collider3d>();
     assert!(runner.app().world().get::<AuthoredCollider>(body).is_some());
     runner.step(STEP, RecordedActions::default()).unwrap();
+    assert!(runner.app().world().get::<Collider3d>(body).is_none());
+    runner.restore_checkpoint(&hydrated).unwrap();
     assert_hydrated(runner.app().world());
 }
 

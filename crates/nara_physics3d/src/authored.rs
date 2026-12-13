@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use bevy_ecs::{
     change_detection::{DetectChanges, Ref, Tick},
     entity::EntityHashSet,
-    prelude::{Bundle, Commands, Component, Entity, Has, Local, Or, Query, Res, ResMut, With},
+    prelude::{Bundle, Commands, Component, Entity, Local, Or, Query, Res, ResMut, With},
     query::QueryData,
     system::{EntityCommands, SystemParam},
 };
@@ -74,9 +74,6 @@ pub(super) struct ColliderInput {
     source: Option<Ref<'static, Collider3dSource>>,
     model: Option<&'static ModelScene3dSource>,
     authored: Option<&'static AuthoredCollider>,
-    has_inline: Has<Collider3d>,
-    has_mesh: Has<MeshCollider3d>,
-    has_compound: Has<CompoundCollider3d>,
     local: &'static Transform3d,
     global: &'static GlobalTransform3d,
     parent: Option<&'static ChildOf>,
@@ -122,14 +119,7 @@ pub(super) fn hydrate_colliders(
 ) {
     for input in &sources {
         let mut entity = commands.entity(input.entity);
-        let stamp = input
-            .authored
-            .map(|authored| &authored.0)
-            .filter(|stamp| match stamp {
-                ColliderStamp::Inline(_) => input.has_inline,
-                ColliderStamp::Mesh(_) => input.has_mesh,
-                ColliderStamp::HullSet(..) | ColliderStamp::Model(_) => input.has_compound,
-            });
+        let stamp = input.authored.map(|authored| &authored.0);
         if let Some(source) = &input.source {
             if let Some(reference) = source.convex_hull_product() {
                 if let Some(residual) = input.residual(&ancestors, &mut visited) {

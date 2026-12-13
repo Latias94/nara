@@ -120,8 +120,9 @@ def check_renderer_boundaries():
 
 def check_webgpu_binding_budgets():
     subprocess.run([
-        "cargo", "test", "--locked", "--lib", "-p", "nara_pbr_shader", "-p", "nara_world_3d",
-        "-p", "nara_gi_3d", "webgpu_core_",
+        "cargo", "test", "--locked", "--lib",
+        "-p", "nara_pbr_shader", "-p", "nara_render_3d", "-p", "nara_world_3d", "-p", "nara_gi_3d",
+        "--features", "nara_world_3d/render", "webgpu_core_",
     ], check=True)
 
 

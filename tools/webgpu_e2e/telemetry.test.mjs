@@ -493,7 +493,7 @@ test("Wave 11 collects presented scene, GPU draws, disjoint light uploads and ac
   const scene = device.createTexture({ label: "gallery texture" });
   const history = device.createTexture({ size: [1, 1, 2] });
   const csm = device.createTexture({ size: [1, 1, 3] });
-  const intermediate = device.createBuffer({ label: "pooled", size: 468 });
+  const intermediate = device.createBuffer({ label: "pooled", size: 516 });
   const indirect = device.createBuffer({ label: "nara_gpu_particles_2d_indirect", size: 32, usage: GPUBufferUsage.INDIRECT });
   assert.ok(indirect.usage & GPUBufferUsage.COPY_SRC, "The readback must have legal copy-source usage");
   const data = new DataView(indirect.bytes);
@@ -505,28 +505,28 @@ test("Wave 11 collects presented scene, GPU draws, disjoint light uploads and ac
     api.beginFrame(frame, 0);
     canvas.getCurrentTexture();
     const encoder = device.createCommandEncoder({ label: "nara_frame" });
-    const upload = device.createBuffer({ label: "nara_frame_upload", size: 468 });
+    const upload = device.createBuffer({ label: "nara_frame_upload", size: 516 });
     const mapped = new DataView(upload.getMappedRange());
     mapped.setFloat32(32, 2.5, true);
     mapped.setUint32(60, 1, true);
     mapped.setFloat32(76, 0.8, true);
     mapped.setUint32(120, 16, true);
     mapped.setUint32(124, 16, true);
-    mapped.setFloat32(144 + 32, 61.0, true);
-    mapped.setUint32(144 + 44, 1, true);
-    mapped.setUint32(144 + 52, 1, true);
-    mapped.setFloat32(288 + 36, 4.0, true);
-    mapped.setUint32(288 + 44, 3, true);
+    mapped.setFloat32(160 + 32, 61.0, true);
+    mapped.setUint32(160 + 44, 1, true);
+    mapped.setUint32(160 + 52, 1, true);
+    mapped.setFloat32(320 + 36, 4.0, true);
+    mapped.setUint32(320 + 44, 3, true);
     const clusterWords = [2, 4, 1, 2, 2, 5, 0, 1, 3]; // Light table followed by a probe table.
-    clusterWords.forEach((value, word) => mapped.setUint32(432 + 4 * word, value, true));
+    clusterWords.forEach((value, word) => mapped.setUint32(480 + 4 * word, value, true));
     upload.unmap();
-    encoder.copyBufferToBuffer(upload, 0, intermediate, 0, 432);
-    encoder.copyBufferToBuffer(upload, 432, intermediate, 432, clusterWords.length * 4);
+    encoder.copyBufferToBuffer(upload, 0, intermediate, 0, 480);
+    encoder.copyBufferToBuffer(upload, 480, intermediate, 480, clusterWords.length * 4);
     const fog = encoder.beginRenderPass({ colorAttachments: [{ view: {} }] });
     fog.setPipeline(fogPipeline);
     fog.setBindGroup(0, device.createBindGroup({ label: "nara_3d_pbr_view", entries: [
-      { binding: 1, resource: { buffer: intermediate, offset: 0, size: 432 } },
-      { binding: 13, resource: { buffer: intermediate, offset: 432 } },
+      { binding: 1, resource: { buffer: intermediate, offset: 0, size: 480 } },
+      { binding: 13, resource: { buffer: intermediate, offset: 480 } },
       { binding: 4, resource: {} }, { binding: 15, resource: {} },
     ] }));
     fog.draw(3, 1);

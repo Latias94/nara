@@ -19,6 +19,12 @@ impl CollisionEvent3d {
         let (Self::Started { a, b } | Self::Stopped { a, b }) = *self;
         other_entity(a, b, entity)
     }
+
+    /// Returns `true` when this event involves the unordered pair `(first, second)`.
+    #[must_use]
+    pub fn matches_pair(&self, first: Entity, second: Entity) -> bool {
+        self.other(first) == Some(second)
+    }
 }
 
 /// Colliders began or ended overlapping with at least one sensor in the pair.
@@ -35,6 +41,12 @@ impl SensorEvent3d {
     pub fn other(&self, entity: Entity) -> Option<Entity> {
         let (Self::Entered { a, b } | Self::Exited { a, b }) = *self;
         other_entity(a, b, entity)
+    }
+
+    /// Returns `true` when this event involves the unordered pair `(first, second)`.
+    #[must_use]
+    pub fn matches_pair(&self, first: Entity, second: Entity) -> bool {
+        self.other(first) == Some(second)
     }
 }
 

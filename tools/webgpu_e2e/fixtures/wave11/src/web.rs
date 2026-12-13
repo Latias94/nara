@@ -110,7 +110,7 @@ fn animate(
         } else {
             &gallery.refracting
         };
-        if !std::sync::Arc::ptr_eq(&glass.0, &material.0) {
+        if glass.0 != material.0 {
             *glass = material.clone();
         }
     }
