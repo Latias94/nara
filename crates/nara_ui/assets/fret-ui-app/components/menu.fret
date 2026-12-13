@@ -1,538 +1,581 @@
 @fret(1)
+import { AppTokens } from "../themes/light.fret"
 
-import "button.fret"
-import "overlay_motion.fret"
+import { AppDensityTokens } from "../themes/comfortable.fret"
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { AppTextSkin, AppControl, FocusSkin } from "./button.fret"
+
+import { OverlaySurfaceSkin, PopupMotionSkin } from "./overlay_motion.fret"
+
+// Menu data has four authored levels, matching the finite component graph.
+// The items slots allow callers to compose additional levels.
 export struct MenuItem {
     id: RowKey
     label: String = ""
     shortcut: String? = null
-    icon: String? = null
+    icon: AssetRef<Icon>? = null
     variant: String = "default"
     disabled: Bool = false
     checked: Bool? = null
     default_checked: Bool? = null
     group: String? = null
-    kind: "item" | "checkbox" | "radio" | "heading" = "item"
+    kind: String = "item"
     separator: Bool = false
-    items: List<Value>? = null
+    close_on_select: Bool? = null
+    items: List<MenuItem> = []
 }
+
 export struct MenuCheckRequest {
     key: RowKey
     checked: Bool
 }
 
-style (.app-menu) {
-    flex-direction: "column"
-    align-items: "start"
+skin MenuEntrySkin {
+    ...FocusSkin
+    w: 100%
+    h: clamp($AppDensityTokens.control.row_height, .fit, 88dp)
+    pad_x: $AppTokens.space.sm
+    pad_y: $AppTokens.space.xs
+    gap: $AppTokens.space.sm
+    radius: $AppTokens.radius.xs
+    color: $AppTokens.text.primary
+    cursor: .pointer
+    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
+    when .hover && !.disabled && !.selected { bg: $AppTokens.surface.hover }
+    when .open || .selected { bg: $AppTokens.accent.selection_subtle }
+    when .pressed && !.disabled {
+        bg: $AppTokens.surface.pressed;
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .disabled { color: $AppTokens.text.disabled; cursor: .default }
+    when .focus_visible && .disabled {
+        outline: { width: 2px, offset: -2px, color: $AppTokens.border.focus }
+    }
 }
-style (.app-menu-trigger:open:not(:disabled):not(:active)) {
-    bg: $(accent.subtle)
-}
-style (.app-menu-panel) {
-    min-width: min(196px, $(env.vw))
-    max-width: min(320px, $(env.vw))
-    min-height: 0px
-    padding: $(space.xs)
-    gap: $(space.xs) / 2
-    radius: $(radius.md)
-    overscroll-behavior: "contain"
-    @transition(opacity, 120.0ms, "ease-out")
-    @transition(scale-x, 120.0ms, "ease-out")
-    @transition(scale-y, 120.0ms, "ease-out")
-}
-style (.app-menu-panel[data-instant="group"]) {
-    @transition(opacity, 0.0ms, "linear")
-    @transition(scale-x, 0.0ms, "linear")
-    @transition(scale-y, 0.0ms, "linear")
-}
-style (.app-menu-separator) {
-    height: 1px
-    flex-shrink: 0
-    margin: $(space.xs)
-    bg: $(border.subtle)
-}
-style (.app-menu-title) {
-    padding: $(space.sm)
-    color: $(text.muted)
-    font-family: $(font.ui)
-    font-size: $(font.size-sm)
-    font-weight: 500
-}
-style (.app-menu-option) {
-    min-height: $(control.row-height)
-    min-width: 0px
-    padding-start: $(space.sm)
-    padding-end: $(space.sm)
-    align-items: "center"
-    justify-content: "space-between"
-    flex-shrink: 0
-    gap: $(space.md)
-    radius: $(radius.xs)
-    cursor: "pointer"
-    @cue(click, "@fret-ui/app/cues/menu-select", haptic: "light")
-    @transition(bg, 80.0ms, "ease-out")
-}
-style (.app-menu-option.selected) {
-    bg: $(accent.subtle)
-}
-style (.app-menu-option:hover) {
-    bg: $(surface.hover)
-}
-style (.app-menu-option:open:not(:disabled)) {
-    bg: $(accent.subtle)
-}
-style (.app-menu-option.destructive:hover:not(:disabled)) {
-    bg: $(status.danger-tint)
-}
-style (.app-menu-option:hover:not(:disabled):not(:focus-visible)) {
-    inset-shadow-color: $(border.strong)
-    inset-shadow-spread: $(env.high-contrast) == true ? 1px : 0px
-}
-style (.app-menu-option:active:not(:disabled):not(:focus-visible)) {
-    inset-shadow-color: $(border.strong)
-    inset-shadow-spread: $(env.high-contrast) == true ? 2px : 0px
-}
-style (.app-menu-option:active) {
-    bg: $(surface.pressed)
-    @transition(bg, 0.0ms, "linear")
-}
-style (.app-menu-option.destructive:active:not(:disabled)) {
-    bg: mix($(status.danger-tint), $(status.danger), 0.15)
-}
-style (.app-menu-option:focus-visible) {
-    inset-shadow-color: $(border.focus)
-    inset-shadow-spread: 2px
-}
-style (.app-menu-option:disabled) {
-    bg: alpha($(surface.overlay), 0)
-    cursor: "auto"
-}
-style (.app-menu-label) {
-    min-width: 0px
-    color: $(text.primary)
-    font-family: $(font.ui)
-    font-size: $(font.size-md)
-    text-box-trim: "cap-alphabetic"
-    text-overflow: "ellipsis"
-    wrap: false
-}
-style (.app-menu-label.destructive) {
-    color: $(status.danger)
-}
-style (.app-menu-label:disabled) {
-    color: $(text.disabled)
-}
-style (.app-menu-chevron) {
-    width: 14px
-    height: 14px
-    color: $(text.muted)
-    flex-shrink: 0
-    pointer-filter: "ignore-tree"
-}
-style (.app-menu-chevron:disabled) {
-    color: $(text.disabled)
-}
-style (.app-menu-caption) {
-    flex-grow: 1
-    min-width: 0px
-    align-items: "center"
-    gap: $(space.xs)
-    pointer-filter: "ignore-tree"
-}
-style (.app-menu-icon) {
-    width: 14px
-    height: 14px
-    flex-shrink: 0
-    color: $(text.secondary)
-}
-style (.app-menu-icon:disabled) {
-    color: $(text.disabled)
-}
-style (.app-menu-accessory) {
-    min-width: 0px
-    align-items: "center"
-    gap: $(space.xs)
-    pointer-filter: "ignore-tree"
-}
-style (.app-menu-shortcut) {
-    min-width: 0px
-    text-overflow: "ellipsis"
-    text-direction: "ltr"
-    font-variant-numeric: "tabular"
-    color: $(text.secondary)
-    font-family: $(font.mono)
-    font-features: "liga=0, calt=0"
-    font-size: $(font.size-sm)
-    wrap: false
-}
-style (.app-menu-shortcut:disabled) {
-    color: $(text.disabled)
-}
-style (.app-menu-check) {
-    width: 14px
-    height: 14px
-    color: $(text.primary)
-    flex-shrink: 0
-    opacity: 0
-    pointer-filter: "ignore-tree"
-}
-style (.app-menu-check:checked) {
-    opacity: 1
-}
-style (.app-menu-check.marked) {
-    opacity: 1
-}
-style (.app-menu-check:disabled) {
-    color: $(text.disabled)
-}
-template AppMenuCaption {
-    param item: Value
-    param marked: Bool = false
-    param submenu: Bool = false
-    param radio: Bool = false
-    box &menu_caption {
-        class: "app-menu-caption"
-        if (item.icon != null && item.icon != "") {
-            icon @part(icon) {
-                class: "app-menu-icon"
-                path: item.icon
-                stroke-width: 2.57
-            }
+
+component MenuCaption(item: MenuItem, ...root: Props<Layout, Paint, Typography>) {
+    row(w: 1fr, gap: $AppTokens.space.sm, align_y: .center, ...root, hit: .none) {
+        if let glyph = item.icon {
+            Icon(
+                glyph: glyph,
+                size: 14px,
+                color: item.disabled ? $AppTokens.text.disabled : $AppTokens.text.secondary,
+                a11y: .decorative,
+            ) as export part icon: Skin<Paint>
         }
-        text &menu_option_label @class(destructive, item.variant == "destructive") {
-            class: "app-menu-label"
-            value: item.label
-            pointer-filter: "ignore-tree"
+        text(
+            item.label,
+            w: 1fr,
+            truncate: true,
+            color: item.disabled ? $AppTokens.text.disabled : item.variant == "destructive" ? $AppTokens.status.danger_ink : $AppTokens.text.primary,
+            selectable: false,
+        ) as export part label: Skin<Paint, Typography>
+        if let shortcut = item.shortcut {
+            text(
+                shortcut,
+                direction: .ltr,
+                font_numeric: .tabular,
+                text_style: $AppTokens.font.code,
+                color: item.disabled ? $AppTokens.text.disabled : $AppTokens.text.secondary,
+                selectable: false,
+            ) as export part shortcut: Skin<Paint, Typography>
         }
     }
-    box &menu_accessory @part(accessory) {
-        class: "app-menu-accessory"
-        if (item.shortcut != null && item.shortcut != "") {
-            text &menu_shortcut @part(shortcut) {
-                class: "app-menu-shortcut"
-                value: item.shortcut
+}
+
+component MenuOption(item: MenuItem, selected: RowKey?, close_on_select: Bool?) wraps headless::MenuItem {
+    event select(RowKey)
+    row(
+        skin: MenuEntrySkin,
+        align_y: .center,
+        item_key: item.id,
+        a11y_label: item.label,
+        aria_keyshortcuts: item.shortcut,
+        disabled: item.disabled,
+        selected: item.id == selected,
+        close_on_select: item.close_on_select ?? close_on_select,
+        hit: .opaque,
+    ) as export part entry: Skin<Paint, Typography> {
+        on select => emit self::select(item.id)
+        when item.variant == "destructive" && .hover && !.disabled {
+            bg: $AppTokens.status.danger_tint
+        }
+        MenuCaption(item: item) {
+            export part label = label;
+            export part icon = icon;
+            export part shortcut = shortcut
+        }
+        icon(
+            $Icons.check,
+            size: 14px,
+            color: $AppTokens.accent.selection,
+            visible: item.id == selected,
+            a11y: .decorative,
+            hit: .none,
+        ) as export part indicator: Skin<Paint>
+    }
+}
+
+component MenuCheckbox(
+    item: MenuItem,
+    inout checked: Bool? = item.default_checked ?? false,
+    close_on_select: Bool?,
+) wraps headless::MenuItemCheckbox {
+    event select(RowKey)
+    event check_request(MenuCheckRequest)
+    row &entry(
+        skin: MenuEntrySkin,
+        align_y: .center,
+        value <=>? checked,
+        default_value: item.default_checked == true,
+        item_key: item.id,
+        a11y_label: item.label,
+        aria_keyshortcuts: item.shortcut,
+        disabled: item.disabled,
+        close_on_select: item.close_on_select ?? close_on_select,
+        hit: .opaque,
+    ) as export part entry: Skin<Paint, Typography> {
+        on change => {
+            if item.checked != null {
+                emit self::check_request({ key: item.id, checked: item.checked != true })
             }
         }
-        if (submenu) {
-            icon &submenu_chevron {
-                path: "m9 6 6 6-6 6"
-                class: "app-menu-chevron"
-                stroke-width: 2.57
-                mirror-rtl: true
+        on click => emit self::select(item.id)
+        MenuCaption(item: item) {
+            export part label = label;
+            export part icon = icon;
+            export part shortcut = shortcut
+        }
+        icon(
+            $Icons.check,
+            size: 14px,
+            color: $AppTokens.accent.selection,
+            opacity: 0.0,
+            a11y: .decorative,
+            hit: .none,
+        ) as export part indicator: Skin<Paint> @visual_from(&entry, .checked) {
+            when .checked { opacity: 1.0 }
+        }
+    }
+}
+
+component MenuRadio(
+    item: MenuItem,
+    inout checked: Bool? = item.default_checked ?? false,
+    close_on_select: Bool?,
+) wraps headless::MenuItemRadio {
+    event select(RowKey)
+    event check_request(MenuCheckRequest)
+    row &entry(
+        skin: MenuEntrySkin,
+        align_y: .center,
+        value <=>? checked,
+        default_value: item.default_checked == true,
+        item_key: item.id,
+        a11y_label: item.label,
+        aria_keyshortcuts: item.shortcut,
+        disabled: item.disabled,
+        close_on_select: item.close_on_select ?? close_on_select,
+        hit: .opaque,
+        group: item.group ?? "",
+        host_owned_group: item.checked != null,
+    ) as export part entry: Skin<Paint, Typography> {
+        on change => {
+            if item.checked != null {
+                emit self::check_request({ key: item.id, checked: true })
             }
-        } else if (radio) {
-            icon &menu_mark @part(indicator) {
-                path: "M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0 -10"
-                class: "app-menu-check"
-                stroke-width: 0
+        }
+        on click => emit self::select(item.id)
+        MenuCaption(item: item) {
+            export part label = label;
+            export part icon = icon;
+            export part shortcut = shortcut
+        }
+        frame(w: 14px, h: 14px, opacity: 0.0, a11y: .decorative, hit: .none)
+            as export part indicator: Skin<Paint>
+            @visual_from(&entry, .checked) {
+            when .checked { opacity: 1.0 }
+            frame(
+                w: 8px,
+                h: 8px,
+                radius: $AppTokens.radius.pill,
+                anchor: .center,
+                bg: $AppTokens.accent.selection,
+                a11y: .decorative,
+            )
+        }
+    }
+}
+
+component MenuEntry(item: MenuItem, selected: RowKey?, close_on_select: Bool?) {
+    event select(RowKey)
+    event check_request(MenuCheckRequest)
+    if item.separator {
+        frame(w: 100%, h: 1px, bg: $AppTokens.border.subtle, role: .separator)
+            as export part separator: Skin<Paint>
+    } else if item.kind == "heading" {
+        text(
+            item.label,
+            pad: $AppTokens.space.sm,
+            font_size: $AppTokens.font.size_sm,
+            font_weight: 500,
+            color: $AppTokens.text.muted,
+            selectable: false,
+        ) as export part heading: Skin<Paint, Typography>
+    } else if item.kind == "radio" {
+        if item.checked != null {
+            MenuRadio(item: item, checked: item.checked, close_on_select: close_on_select)
+                as export part entry = entry {
+                on select(key) => emit self::select(key)
+                on check_request(request) => emit self::check_request(request)
+                export part indicator = indicator
+                export part label = label
             }
         } else {
-            icon &menu_mark @part(indicator) @class(marked, marked) {
-                path: "m5 12 4 4L19 6"
-                class: "app-menu-check"
-                stroke-width: 2.57
+            MenuRadio(item: item, close_on_select: close_on_select) as export part entry = entry {
+                on select(key) => emit self::select(key)
+                export part indicator = indicator
+                export part label = label
             }
         }
-    }
-}
-template AppMenuCheckable {
-    param item: Value
-    param inout checked: Bool? = null
-    param check_request: Action<MenuCheckRequest>? = null
-    event select(RowKey)
-    state initial_checked: Bool = item.default_checked == true
-    if (item.kind == "radio") {
-        menu_item_radio &menu_radio @part(entry) @class(destructive, item.variant == "destructive") {
-            class: "app-menu-option"
-            item-key: item.id
-            aria-label: item.label
-            aria-keyshortcuts: item.shortcut
-            group: item.group ?? ""
-            host-owned-group: item.checked != null
-            disabled: item.disabled == true
-            value <=>? checked
-            default-value: initial_checked
-            on change(next) => emit (check_request)({ key: item.id, checked: next })
-            on click => emit self::select(item.id)
-            AppMenuCaption(item: item, radio: true)
+    } else if item.kind == "checkbox" || item.checked != null || item.default_checked != null {
+        if item.checked != null {
+            MenuCheckbox(item: item, checked: item.checked, close_on_select: close_on_select)
+                as export part entry = entry {
+                on select(key) => emit self::select(key)
+                on check_request(request) => emit self::check_request(request)
+                export part indicator = indicator
+                export part label = label
+            }
+        } else {
+            MenuCheckbox(item: item, close_on_select: close_on_select)
+                as export part entry = entry {
+                on select(key) => emit self::select(key)
+                export part indicator = indicator
+                export part label = label
+            }
         }
     } else {
-        menu_item_checkbox &menu_check @part(entry) @class(destructive, item.variant == "destructive") {
-            key: "menu_check"
-            class: "app-menu-option"
-            item-key: item.id
-            aria-label: item.label
-            aria-keyshortcuts: item.shortcut
-            disabled: item.disabled == true
-            value <=>? checked
-            default-value: initial_checked
-            on change(next) => emit (check_request)({ key: item.id, checked: next })
-            on click => emit self::select(item.id)
-            AppMenuCaption(item: item)
+        MenuOption(item: item, selected: selected, close_on_select: close_on_select)
+            as export part entry = entry {
+            on select(key) => emit self::select(key)
+            export part indicator = indicator
+            export part label = label
         }
     }
 }
-template AppMenuItem {
-    param item: Value
-    param selected: RowKey?
-    param check_request: Action<MenuCheckRequest>?
-    event select(RowKey)
-    if (item.separator == true) {
-        box &menu_separator @part(separator) {
-            key: "menu_separator"
-            class: "app-menu-separator"
-            role: "separator"
-            aria-orientation: "horizontal"
-        }
-    } else if (item.kind == "heading") {
-        text &menu_heading {
-            class: "app-menu-title"
-            value: item.label
-            flex-shrink: 0
-        }
-    } else if (item.checked != null) {
-        AppMenuCheckable &controlled_check(item: item, checked: item.checked, check_request: check_request) {
-            on select(key) => emit self::select(key)
-        }
-    } else if (item.kind == "radio" || item.kind == "checkbox" || item.default_checked != null) {
-        AppMenuCheckable &local_check(item: item) {
-            on select(key) => emit self::select(key)
-        }
-    } else {
-        menu_item &menu_option @part(entry) @class(selected, item.id == selected) @class(destructive, item.variant == "destructive") {
-            key: "menu_option"
-            class: "app-menu-option"
-            item-key: item.id
-            aria-label: item.label
-            aria-keyshortcuts: item.shortcut
-            disabled: item.disabled == true
-            on select => emit self::select(item.id)
-            AppMenuCaption(item: item, marked: item.id == selected)
-        }
-    }
-}
-template AppSubmenuFrame {
-    param item: Value
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    menu &menu_submenu_entry @part(entry) ...root {
-        flex-direction: "column"
-        flex-shrink: 0
-        disabled: item.disabled == true
-        box &menu_submenu @part(trigger) @class(destructive, item.variant == "destructive") {
-            key: "menu_submenu"
-            class: "app-menu-option"
-            aria-label: item.label
-            aria-keyshortcuts: item.shortcut
+
+component SubmenuPopup(item: MenuItem, ...root: Props<Layout, Paint, Typography, Motion, A11y>) wraps headless::Menu {
+    col &host(w: 100%, ...root, item_key: item.id, disabled: item.disabled)
+        as export part entry: Skin<Paint, Typography> {
+        row &trigger(
+            w: 100%,
+            skin: MenuEntrySkin,
+            align_y: .center,
+            a11y_label: item.label,
+            aria_keyshortcuts: item.shortcut,
+            hit: .opaque,
+        ) as export part trigger: Skin<Paint, Typography> {
             slot trigger {
-                AppMenuCaption(item: item, submenu: true)
+                MenuCaption(item: item)
+                icon(
+                    $Icons.chevron_right,
+                    size: 14px,
+                    color: $AppTokens.text.muted,
+                    a11y: .decorative,
+                ) {
+                    when .rtl { transform: { scale_x: -1.0 } }
+                }
             }
         }
-        scroll_view &menu_submenu_panel @part(content) {
-            key: "menu_submenu_panel"
-            class: "app-menu-panel app-overlay-surface app-overlay-motion"
-            scroll-axis: "vertical"
-            overscroll-behavior: "contain"
-            focusable: false
-            min-height: 0px
-            max-height: max(1, $(env.vh) - 2 * $(space.sm))
-            aria-label: item.label
+        scroll_view(
+            w: clamp(0dp, 224dp, 100vw),
+            h: clamp(0dp, .fit, 480dp),
+            skin: [OverlaySurfaceSkin, PopupMotionSkin],
+            pad: $AppTokens.space.xs,
+            axis: .y,
+            overscroll: .contain,
+            focusable: false,
+            a11y_label: item.label,
+        ) as export part content: Skin<Paint, Typography> {
             slot items
         }
     }
 }
-// The DSL expands an acyclic template graph. Slot composition supports deeper custom menus.
-template AppMenuLeaves {
-    param items: List<Value>?
-    param selected: RowKey?
-    param check_request: Action<MenuCheckRequest>?
+
+component MenuLeaves(items: List<MenuItem> = [], selected: RowKey?, close_on_select: Bool?) {
     event select(RowKey)
-    for child in (items) key (child.id) {
-        if (len(child.items) > 0) {
-            box &menu_unsupported_branch @part(item) {
-                class: "app-menu-option"
-                item-key: child.id
-                aria-label: child.label
-                disabled: true
-                AppMenuCaption(item: child, submenu: true)
-            }
-        } else {
-            AppMenuItem(item: child, selected: selected, check_request: check_request) {
-                on select(key) => emit self::select(key)
-            }
-        }
-    }
-}
-template AppMenuNestedItems {
-    param items: List<Value>?
-    param selected: RowKey?
-    param check_request: Action<MenuCheckRequest>?
-    event select(RowKey)
-    for child in (items) key (child.id) {
-        if (len(child.items) > 0) {
-            AppSubmenuFrame(item: child) {
-                slot items {
-                    AppMenuLeaves(items: child.items, selected: selected, check_request: check_request) {
-                        on select(key) => emit self::select(key)
-                    }
-                }
-            }
-        } else {
-            AppMenuItem(item: child, selected: selected, check_request: check_request) {
-                on select(key) => emit self::select(key)
-            }
-        }
-    }
-}
-export template Submenu {
-    param item: MenuItem
-    param selected: RowKey? = null
-    param check_request: Action<MenuCheckRequest>? = null
-    event select(RowKey)
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    AppSubmenuFrame(item: item) ...root {
-        slot trigger {
-            slot trigger {
-                AppMenuCaption(item: item, submenu: true)
-            }
-        }
-        slot items {
-            slot items {
-                for child in (item.items) key (child.id) {
-                    if (len(child.items) > 0) {
-                        AppSubmenuFrame(item: child) {
-                            slot items {
-                                AppMenuNestedItems(items: child.items, selected: selected, check_request: check_request) {
-                                    on select(key) => emit self::select(key)
-                                }
-                            }
-                        }
-                    } else {
-                        AppMenuItem(item: child, selected: selected, check_request: check_request) {
-                            on select(key) => emit self::select(key)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-template AppMenuItems {
-    param items: List<MenuItem>?
-    param selected: RowKey?
-    param check_request: Action<MenuCheckRequest>?
-    event select(RowKey)
-    for item in (items) key (item.id) {
-        if (len(item.items) > 0) {
-            Submenu &submenu(item: item, selected: selected, check_request: check_request) {
-                on select(key) => emit self::select(key)
-            }
-        } else {
-            AppMenuItem &menu_entry(item: item, selected: selected, check_request: check_request) {
-                on select(key) => emit self::select(key)
-            }
-        }
-    }
-}
-// For local checkbox/radio state, use default_checked. A supplied checked value
-// is host-owned; check_request proposes changes for the host to settle and publish.
-// The select event reports an activated item id.
-// The items slot accepts Base `item` and `entry` parts for custom menus.
-export template Menu {
-    param items: List<MenuItem>? = null
-    param selected: RowKey? = null
-    param check_request: Action<MenuCheckRequest>? = null
-    param inout open: Bool? = null
-    param part: "root" | "entry" = "root"
-    param title: String = ""
-    param trigger_label: String = "Open menu"
-    event select(RowKey)
-    event dismiss()
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    menu &menu @part(name: part) ...root {
-        class: "app-menu"
-        open <=>? open
-        box &menu_trigger @part(trigger) {
-            key: "menu_trigger"
-            class: "app-button app-button-text app-menu-trigger app-button-variant-outline"
-            aria-label: trigger_label
-            slot trigger {
-                text &menu_trigger_label {
-                    class: "app-menu-label"
-                    value: trigger_label
-                    pointer-filter: "ignore-tree"
-                }
-                icon &menu_chevron {
-                    path: "m6 9 6 6 6-6"
-                    stroke-width: 2
-                    class: "app-menu-chevron"
-                }
-            }
-        }
-        scroll_view &menu_panel @part(content) {
-            scroll-axis: "vertical"
-            focusable: false
-            min-height: 0px
-            max-height: max(1, $(env.vh) - 2 * $(space.sm))
-            overscroll-behavior: "contain"
-            class: "app-menu-panel app-overlay-surface app-overlay-motion"
-            aria-label: title == "" ? trigger_label : title
-            on dismiss => emit self::dismiss()
-            if (title != "") {
-                text &menu_title {
-                    class: "app-menu-title"
-                    value: title
-                }
-            }
-            slot items {
-                AppMenuItems &menu_entries(items: items, selected: selected, check_request: check_request) {
-                    on select(key) => emit self::select(key)
-                }
-            }
-        }
-    }
-}
-export template ContextMenu {
-    param items: List<MenuItem>? = null
-    param selected: RowKey? = null
-    param check_request: Action<MenuCheckRequest>? = null
-    param label: String = "Context menu"
-    event select(RowKey)
-    event dismiss()
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    state context_open: Bool = false
-    context_menu &context_menu @part(root) ...root {
-        class: "app-menu"
-        open <=> context_open
-        box &context_menu_target {
-            slot default {
-                button @part(trigger) {
-                    label: label
-                    class: "app-button app-button-text app-button-variant-outline"
-                    on context-menu => {
-                        set context_open = true
-                    }
-                }
-            }
-        }
-        on context-menu => {
-            set context_open = true
-        }
-        scroll_view &context_menu_panel @part(content) {
-            scroll-axis: "vertical"
-            focusable: false
-            min-height: 0px
-            max-height: max(1, $(env.vh) - 2 * $(space.sm))
-            overscroll-behavior: "contain"
-            class: "app-menu-panel app-overlay-surface app-overlay-motion"
-            aria-label: label
-            on dismiss => emit self::dismiss()
-            slot items {
-                AppMenuItems &context_menu_entries(
-                    items: items,
-                    selected: selected,
-                    check_request: check_request,
+    event check_request(MenuCheckRequest)
+    for item in items key item.id {
+        if len(item.items) > 0 {
+            row(
+                skin: MenuEntrySkin,
+                align_y: .center,
+                item_key: item.id,
+                disabled: true,
+                role: .menuitem,
+                a11y_label: item.label,
+            ) as export part entry: Skin<Paint, Typography> {
+                MenuCaption(item: item)
+                icon(
+                    $Icons.chevron_right,
+                    size: 14px,
+                    color: $AppTokens.text.disabled,
+                    a11y: .decorative,
                 ) {
+                    when .rtl { transform: { scale_x: -1.0 } }
+                }
+            }
+        } else {
+            MenuEntry(item: item, selected: selected, close_on_select: close_on_select)
+                as export part entry = entry {
+                on select(key) => emit self::select(key)
+                on check_request(request) => emit self::check_request(request)
+                export part indicator = indicator
+                export part label = label
+            }
+        }
+    }
+}
+
+component MenuGrandchildren(items: List<MenuItem> = [], selected: RowKey?, close_on_select: Bool?) {
+    event select(RowKey)
+    event check_request(MenuCheckRequest)
+    for item in items key item.id {
+        if len(item.items) > 0 {
+            SubmenuPopup(item: item) as export part entry = entry {
+                export part trigger = trigger
+                export part content = content
+                fill items {
+                    MenuLeaves(
+                        items: item.items,
+                        selected: selected,
+                        close_on_select: item.close_on_select ?? close_on_select,
+                    ) as part entry = entry {
+                        on select(key) => emit self::select(key)
+                        on check_request(request) => emit self::check_request(request)
+                    }
+                }
+            }
+        } else {
+            MenuEntry(item: item, selected: selected, close_on_select: close_on_select)
+                as export part entry = entry {
+                on select(key) => emit self::select(key)
+                on check_request(request) => emit self::check_request(request)
+                export part indicator = indicator
+                export part label = label
+            }
+        }
+    }
+}
+
+component MenuChildren(items: List<MenuItem> = [], selected: RowKey?, close_on_select: Bool?) {
+    event select(RowKey)
+    event check_request(MenuCheckRequest)
+    for item in items key item.id {
+        if len(item.items) > 0 {
+            SubmenuPopup(item: item) as export part entry = entry {
+                export part trigger = trigger
+                export part content = content
+                fill items {
+                    MenuGrandchildren(
+                        items: item.items,
+                        selected: selected,
+                        close_on_select: item.close_on_select ?? close_on_select,
+                    ) as part entry = entry {
+                        on select(key) => emit self::select(key)
+                        on check_request(request) => emit self::check_request(request)
+                    }
+                }
+            }
+        } else {
+            MenuEntry(item: item, selected: selected, close_on_select: close_on_select)
+                as export part entry = entry {
+                on select(key) => emit self::select(key)
+                on check_request(request) => emit self::check_request(request)
+                export part indicator = indicator
+                export part label = label
+            }
+        }
+    }
+}
+
+component MenuItems(items: List<MenuItem> = [], selected: RowKey?, close_on_select: Bool?) {
+    event select(RowKey)
+    event check_request(MenuCheckRequest)
+    for item in items key item.id {
+        if len(item.items) > 0 {
+            SubmenuPopup(item: item) as export part entry = entry {
+                export part trigger = trigger
+                export part content = content
+                fill items {
+                    MenuChildren(
+                        items: item.items,
+                        selected: selected,
+                        close_on_select: item.close_on_select ?? close_on_select,
+                    ) as part entry = entry {
+                        on select(key) => emit self::select(key)
+                        on check_request(request) => emit self::check_request(request)
+                    }
+                }
+            }
+        } else {
+            MenuEntry(item: item, selected: selected, close_on_select: close_on_select)
+                as export part entry = entry {
+                on select(key) => emit self::select(key)
+                on check_request(request) => emit self::check_request(request)
+                export part indicator = indicator
+                export part label = label
+            }
+        }
+    }
+}
+
+// Hosts settle check requests by updating item data. Local entries use default_checked.
+export component Submenu(
+    item: MenuItem = { id: 0 },
+    selected: RowKey? = null,
+    close_on_select: Bool? = null,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    event select(RowKey)
+    event check_request(MenuCheckRequest)
+    SubmenuPopup(item: item, ...root) as export part entry = entry {
+        export part trigger = trigger
+        export part content = content
+        fill trigger(relay: true) {
+            slot trigger {
+                MenuCaption(item: item)
+                icon(
+                    $Icons.chevron_right,
+                    size: 14px,
+                    color: $AppTokens.text.muted,
+                    a11y: .decorative,
+                ) {
+                    when .rtl { transform: { scale_x: -1.0 } }
+                }
+            }
+        }
+        fill items {
+            slot items {
+                MenuChildren(
+                    items: item.items,
+                    selected: selected,
+                    close_on_select: item.close_on_select ?? close_on_select,
+                ) as part entry = entry {
                     on select(key) => emit self::select(key)
+                    on check_request(request) => emit self::check_request(request)
+                }
+            }
+        }
+    }
+}
+
+export component Menu(
+    items: List<MenuItem> = [],
+    selected: RowKey? = null,
+    close_on_select: Bool? = null,
+    inout open: Bool?,
+    title: String = "",
+    trigger_label: String = "Open menu",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Menu {
+    event select(RowKey)
+    event check_request(MenuCheckRequest)
+    event dismiss()
+    col &host(w: .fit, skin: AppTextSkin, ...root, open <=>? open)
+        as export part root: Skin<Paint> {
+        row &trigger(
+            key: "menu_trigger",
+            w: .fit,
+            skin: AppControl,
+            align_y: .center,
+            a11y_label: trigger_label,
+        ) as export part trigger: Skin<Paint, Typography> {
+            when .open && !.disabled { bg: $AppTokens.accent.subtle }
+            slot trigger {
+                text(trigger_label, selectable: false)
+                Icon(
+                    glyph: $Icons.chevron_down,
+                    size: 14px,
+                    color: $AppTokens.text.muted,
+                    a11y: .decorative,
+                )
+            }
+        }
+        scroll_view(
+            w: clamp(0dp, 224dp, 100vw),
+            h: clamp(0dp, .fit, 480dp),
+            axis: .y,
+            overscroll: .contain,
+            focusable: false,
+            skin: [OverlaySurfaceSkin, PopupMotionSkin],
+            pad: $AppTokens.space.xs,
+            a11y_label: title == "" ? trigger_label : title,
+        ) as export part content: Skin<Paint, Typography> {
+            on dismiss => emit self::dismiss()
+            if title != "" {
+                text(
+                    title,
+                    pad: $AppTokens.space.sm,
+                    font_size: $AppTokens.font.size_sm,
+                    color: $AppTokens.text.muted,
+                    font_weight: 500,
+                    selectable: false,
+                ) as export part title: Skin<Paint, Typography>
+            }
+            slot items {
+                MenuItems(items: items, selected: selected, close_on_select: close_on_select) {
+                    on select(key) => emit self::select(key)
+                    on check_request(request) => emit self::check_request(request)
+                    export part entry = entry
+                    export part label = label
+                    export part indicator = indicator
+                }
+            }
+        }
+    }
+}
+
+export component ContextMenu(
+    items: List<MenuItem> = [],
+    selected: RowKey? = null,
+    close_on_select: Bool? = null,
+    label: String = "Context menu",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::ContextMenu {
+    event select(RowKey)
+    event check_request(MenuCheckRequest)
+    event dismiss()
+    state open: Bool = false
+    col &host(w: .fit, skin: AppTextSkin, ...root, open <=> open, a11y_label: label)
+        as export part root: Skin<Paint> {
+        row(key: "menu_trigger", skin: AppControl, a11y_label: label)
+            as export part trigger: Skin<Paint, Typography> {
+            slot {
+                text(label, selectable: false)
+            }
+        }
+        scroll_view(
+            w: clamp(0dp, 224dp, 100vw),
+            h: clamp(0dp, .fit, 480dp),
+            axis: .y,
+            overscroll: .contain,
+            focusable: false,
+            skin: [OverlaySurfaceSkin, PopupMotionSkin],
+            pad: $AppTokens.space.xs,
+            a11y_label: label,
+        ) as export part content: Skin<Paint, Typography> {
+            on dismiss => emit self::dismiss()
+            slot items {
+                MenuItems(items: items, selected: selected, close_on_select: close_on_select) {
+                    on select(key) => emit self::select(key)
+                    on check_request(request) => emit self::check_request(request)
+                    export part entry = entry
+                    export part label = label
+                    export part indicator = indicator
                 }
             }
         }

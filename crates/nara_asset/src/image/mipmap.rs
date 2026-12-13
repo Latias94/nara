@@ -320,7 +320,7 @@ pub(super) fn encode_blocks(extent: ImageExtent, pixels: &[u8], format: ImageFor
         let left = index % block_columns * 4;
         let top = index / block_columns * 4;
         let valid_width = (width - left).min(4);
-        for (row_index, row) in block.chunks_exact_mut(4).enumerate() {
+        for (row_index, row) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let start = (top + row_index).min(height - 1) * width + left;
             let (valid, padding) = row.split_at_mut(valid_width);
             valid.copy_from_slice(&pixels[start..start + valid_width]);

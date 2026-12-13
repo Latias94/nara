@@ -17,8 +17,8 @@ LOCKFILES = (
     "reference-game-3d/Cargo.lock",
     "examples/shared-viewport/Cargo.lock",
 )
-FRET_REVISION = "67a3b7a0eb0f47df4bad62a210c814cd2853d947"
-FRET_SOURCE = f"git+https://github.com/Latias94/fret?rev={FRET_REVISION}#{FRET_REVISION}"
+FRET_REVISION = "364cc9d56b99ee1f994ab8652cbf97d5542233e4"
+FRET_SOURCE = f"git+https://github.com/fret-ui/fret?rev={FRET_REVISION}#{FRET_REVISION}"
 SHIPPING_PROFILES = ("headless", "2d", "3d", "full-2d", "full-3d")
 EDITOR_PACKAGE_PATTERN = (
     r"(?:open[-_]gpui|gpui)(?:[-_]|$)|nara[-_](?:editor|tooling)(?:[-_]|$)|dear[-_]imgui"
@@ -366,11 +366,19 @@ def check_play_graph(graph, arguments, *, development=False):
         raise SystemExit(f"Unexpected Play feature graph for {' '.join(arguments)}: {sorted(play)}")
 
 
+def fret_bitmap_png(package, *options):
+    # Fret v1 rasterizes PNG strikes embedded in OpenType fonts. Keep the codec
+    # ban for every other consumer, including Nara's image authoring pipeline.
+    dependents = packages("-p", package, *options, "--invert", "png", "--depth", "1")
+    return ("png",) if dependents == {"png", "fret-render"} else ()
+
+
 def check_shipping_profile_selection(profile, forbidden, *target):
     options = (*target, "--no-default-features", "--features", profile)
     default = resolved_features(*options)
     explicit = resolved_features("-p", "nara", *options)
-    check_dependency_bans("nara", default.keys() - {"nara"}, forbidden, options)
+    allowed = fret_bitmap_png("nara", *options) if profile.startswith("full-") and "png" in default else ()
+    check_dependency_bans("nara", default.keys() - {"nara"}, forbidden, options, allowed)
     check_play_graph(default, options)
     if default != explicit:
         differences = []
@@ -733,7 +741,8 @@ if __name__ == "__main__":
             forbidden = rf"{export_assets.pattern}|^{'zstd-sys' if target == wasm else 'web-sys'}$"
             if game == "reference-game-3d":
                 forbidden += r"|^spade$"
-            check_dependencies(package, re.compile(forbidden), *desktop, *target)
+            check_dependencies(package, re.compile(forbidden), *desktop, *target,
+                               allowed=fret_bitmap_png(package, *desktop, *target))
             check_play_features("-p", package, *desktop, *target)
             check_runtime_wesl(package, *desktop, *target)
         check_play_features(*manifest, "--features", "editor-play", development=True)

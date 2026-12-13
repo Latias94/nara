@@ -146,7 +146,7 @@ impl OffMeshLinkId {
     pub(crate) fn allocate() -> Result<Self, NavQueryError> {
         static NEXT_LINK_ID: AtomicU64 = AtomicU64::new(0);
         NEXT_LINK_ID
-            .fetch_update(Relaxed, Relaxed, |next| next.checked_add(1))
+            .try_update(Relaxed, Relaxed, |next| next.checked_add(1))
             .map(Self)
             .map_err(|_| NavQueryError::LinkLimit)
     }

@@ -1,588 +1,624 @@
 @fret(1)
 
 extern readonly menu_note: String = "menu.note"
+
 extern readonly menu_unlocked: Bool = "menu.unlocked"
+
 extern menu_sector: Int = "menu.sector"
+
 extern readonly menu_cleared: Bool = "menu.cleared"
 
 extern master: Number = "settings.master"
+
 extern sfx: Number = "settings.sfx"
+
 extern readonly master_preview: Number? = "settings.master_preview"
+
 extern readonly sfx_preview: Number? = "settings.sfx_preview"
+
 extern muted: Bool = "settings.muted"
+
 extern window_mode: Int = "settings.window_mode"
+
 extern bloom: Bool = "settings.bloom"
+
 extern shake: Bool = "settings.shake"
+
 extern rumble: Bool = "settings.rumble"
+
 extern callsign: String = "settings.callsign"
 
 extern readonly up_keyboard: String = "bindings.up_keyboard"
+
 extern readonly up_gamepad: String = "bindings.up_gamepad"
+
 extern readonly down_keyboard: String = "bindings.down_keyboard"
+
 extern readonly down_gamepad: String = "bindings.down_gamepad"
+
 extern readonly left_keyboard: String = "bindings.left_keyboard"
+
 extern readonly left_gamepad: String = "bindings.left_gamepad"
+
 extern readonly right_keyboard: String = "bindings.right_keyboard"
+
 extern readonly right_gamepad: String = "bindings.right_gamepad"
+
 extern readonly restart_keyboard: String = "bindings.restart_keyboard"
+
 extern readonly restart_gamepad: String = "bindings.restart_gamepad"
+
 extern readonly pause_keyboard: String = "bindings.pause_keyboard"
+
 extern readonly pause_gamepad: String = "bindings.pause_gamepad"
 
 action back() = "back"
+
 action callsign_submit() = "callsign-submit"
+
 action continue() = "continue"
+
 action launch_sector() = "launch-sector"
+
 action menu_confirm() = "menu-confirm"
+
 action new_run() = "new-run"
+
 action quit() = "quit"
+
 action rebind_down_gamepad() = "rebind-down-gamepad"
+
 action rebind_down_keyboard() = "rebind-down-keyboard"
+
 action rebind_left_gamepad() = "rebind-left-gamepad"
+
 action rebind_left_keyboard() = "rebind-left-keyboard"
+
 action rebind_pause_gamepad() = "rebind-pause-gamepad"
+
 action rebind_pause_keyboard() = "rebind-pause-keyboard"
+
 action rebind_restart_gamepad() = "rebind-restart-gamepad"
+
 action rebind_restart_keyboard() = "rebind-restart-keyboard"
+
 action rebind_right_gamepad() = "rebind-right-gamepad"
+
 action rebind_right_keyboard() = "rebind-right-keyboard"
+
 action rebind_up_gamepad() = "rebind-up-gamepad"
+
 action rebind_up_keyboard() = "rebind-up-keyboard"
+
 action reset_defaults() = "reset-defaults"
+
 action resume() = "resume"
+
 action retry() = "retry"
+
 action settings() = "settings"
+
 action title() = "title"
 
-@tokens {
-    panel: #162430f5
-    control: #1e323f
-    edge: #3c6776
-    ink: #ebf8fd
-    muted: #a4c0cd
-    accent: #76e1eb
-    warning: #ffd37c
-    primary: #1d5b68
-    hover: #375b68
+tokens Palette {
+    panel: Color = #162430f5
+    control: Color = #1e323f
+    edge: Color = #3c6776
+    ink: Color = #ebf8fd
+    muted: Color = #a4c0cd
+    accent: Color = #76e1eb
+    warning: Color = #ffd37c
+    primary: Color = #1d5b68
+    hover: Color = #375b68
 }
 
-style (text) {
-    color: $(ink)
-    font-size: 16px
-    pointer-filter: "ignore-tree"
+skin TextSkin {
+    color: $Palette.ink
+    font_size: 16px
+    hit: .none
 }
 
-style (.screen) {
-    width: 100vw
-    height: 100vh
-    flex-direction: "column"
-    justify-content: "center"
-    padding-start: 32px
-    padding-end: 32px
-    padding-top: 18px
-    padding-bottom: 18px
+skin ScreenSkin {
+    w: 100vw
+    h: 100vh
+    cross_stretch: true
+    distribute: .center
+    pad_start: 32px
+    pad_end: 32px
+    pad_top: 18px
+    pad_bottom: 18px
     bg: #07121f8f
 }
 
-style (.title-screen) { bg: #07121f57 }
-
-style (.panel-row) {
-    width: 100%
-    justify-content: "center"
-    clip-children: true
+skin TitleScreenSkin {
+    bg: #07121f57
 }
 
-style (.title-row) { justify-content: "start" }
-style (.settings-row) { height: 654px }
+skin PanelRowSkin {
+    w: 100%
+    distribute: .center
+    overflow: .clip
+}
 
-style (.panel) {
-    width: 376px
-    flex-direction: "column"
+skin TitleRowSkin {
+    distribute: .start
+}
+
+skin SettingsRowSkin {
+    h: clamp(0px, 100%, 654px)
+    cross_stretch: true
+}
+
+skin PanelSkin {
+    w: 376px
+    cross_stretch: true
     gap: 14px
-    padding: 22px
-    bg: $(panel)
-    border-width: 1
-    border-color: $(edge)
-    radius: 12
-    clip-children: true
+    pad: 22px
+    bg: $Palette.panel
+    border_width: 1px
+    border_color: $Palette.edge
+    radius: 12px
+    overflow: .clip
 }
 
-style (.title-panel) { width: 432px }
-style (.settings-panel) { width: 616px }
-
-style (.heading) {
-    color: $(accent)
-    font-size: 34px
-    font-weight: 600
-    flex-shrink: 0
+skin TitlePanelSkin {
+    w: 432px
 }
 
-style (.title-heading) { font-size: 42px }
-style (.settings-heading) { font-size: 32px }
-style (.result-heading) { font-size: 30px }
-style (.description) { color: $(muted) }
+skin SettingsPanelSkin {
+    w: 616px
+}
 
-style (.stack) {
-    flex-direction: "column"
+skin HeadingSkin {
+    color: $Palette.accent
+    font_size: 34px
+    font_weight: 600
+}
+
+skin TitleHeadingSkin {
+    font_size: 42px
+}
+
+skin SettingsHeadingSkin {
+    font_size: 32px
+}
+
+skin ResultHeadingSkin {
+    font_size: 30px
+}
+
+skin DescriptionSkin {
+    color: $Palette.muted
+}
+
+skin StackSkin {
+    cross_stretch: true
     gap: 8px
-    flex-shrink: 0
 }
 
-style (.intro) { gap: 4px }
+skin IntroSkin {
+    gap: 4px
+}
 
-style (.row) {
-    align-items: "center"
+skin RowSkin {
+    align: .center
     gap: 10px
-    flex-shrink: 0
 }
 
-style (.control) {
-    height: 36px
-    flex-shrink: 0
-    bg: $(control)
-    border-width: 1
-    border-color: $(edge)
-    radius: 6
-    color: $(ink)
-    font-size: 16px
+skin ControlSkin {
+    h: 36px
+    bg: $Palette.control
+    border_width: 1px
+    border_color: $Palette.edge
+    radius: 6px
+    color: $Palette.ink
+    font_size: 16px
+    when .hover { bg: $Palette.hover }
+    when .pressed { bg: $Palette.primary }
+    when .focus_visible { border_color: $Palette.accent }
+    when .disabled { color: #7794a1 }
 }
 
-style (.action) {
-    height: 42px
-    padding-top: 9px
-    text-align: "center"
+skin ActionSkin {
+    h: 42px
+    pad_top: 9px
+    text_align: .center
 }
 
-style (.shared-action) {
-    width: 0px
-    flex-grow: 1
+skin SharedActionSkin {
+    w: 1fr
 }
 
-style (.primary) {
-    bg: $(primary)
-    border-color: $(accent)
+skin PrimarySkin {
+    bg: $Palette.primary
+    border_color: $Palette.accent
 }
 
-style (.continue) {
-    bg: menu_unlocked == true ? $(primary) : $(control)
-    border-color: menu_unlocked == true ? $(accent) : $(edge)
+skin PickerSkin {
+    align: .center
+    distribute: .space_between
 }
 
-style (.new-run) {
-    bg: menu_unlocked == true ? $(control) : $(primary)
-    border-color: menu_unlocked == true ? $(edge) : $(accent)
+skin PickerArrowSkin {
+    cursor: .pointer
+    w: 17%
+    h: 100%
+    align: .center
+    distribute: .center
+    when .disabled { cursor: .auto }
 }
 
-style (.result-title) {
-    bg: menu_cleared == true ? $(primary) : $(control)
-    border-color: menu_cleared == true ? $(accent) : $(edge)
+skin PickerArrowLabelSkin {
+    text_align: .center
+    color: $Palette.accent
+    when .disabled { color: #7794a1 }
 }
 
-style (.control:hover) { bg: $(hover) }
-style (.control:active) { bg: $(primary) }
-style (.control:focus-visible) { border-color: $(accent) }
-style (.control:disabled) { color: #7794a1 }
-
-style (.picker) {
-    align-items: "center"
-    justify-content: "space-between"
+skin PickerLabelSkin {
+    w: 1fr
+    text_align: .center
+    font_size: 14px
 }
 
-style (.picker-arrow) {
-    cursor: "pointer"
-    width: 17%
-    height: 100%
-    align-items: "center"
-    justify-content: "center"
+skin WarningSkin {
+    color: $Palette.warning
+    font_size: 15px
 }
 
-style (.picker-arrow-label) {
-    text-align: "center"
-    color: $(accent)
+skin UnlockNoteSkin {
+    font_size: 14px
 }
 
-style (.picker-label) {
-    flex-grow: 1
-    text-align: "center"
-    font-size: 14px
+skin FixedNoteSkin {
+    h: 38px
+    overflow: .clip
 }
 
-style (.warning) {
-    color: $(warning)
-    font-size: 15px
-    flex-shrink: 0
+skin SettingsHeaderSkin {
+    distribute: .space_between
 }
 
-style (.unlock-note) { font-size: 14px }
-
-style (.fixed-note) {
-    height: 38px
-    clip-children: true
+skin BackSkin {
+    w: 88px
+    h: 40px
+    pad_top: 8px
 }
 
-style (.settings-header) { justify-content: "space-between" }
-
-style (.back) {
-    width: 88px
-    height: 40px
-    padding-top: 8px
+skin SettingsScrollSkin {
+    w: 100%
+    h: 1fr
+    cross_stretch: true
 }
 
-style (.settings-scroll) {
-    height: 0px
-    flex-grow: 1
-    flex-direction: "column"
-}
-
-style (.settings-content) {
+skin SettingsContentSkin {
+    w: 100%
     gap: 20px
-    padding-top: 1px
-    padding-bottom: 3px
-    padding-start: 8px
-    padding-end: 16px
+    pad_top: 1px
+    pad_bottom: 3px
+    pad_start: 8px
+    pad_end: 16px
 }
 
-style (.section-heading) {
-    color: $(accent)
-    font-size: 20px
-    font-weight: 600
+skin SectionHeadingSkin {
+    color: $Palette.accent
+    font_size: 20px
+    font_weight: 600
 }
 
-style (.setting-row) { gap: 12px }
-style (.binding-row) { gap: 8px }
-style (.setting-label) { width: 30% }
-style (.binding-label) { font-size: 15px }
-style (.binding-header) { font-size: 14px; color: $(muted); text-align: "center" }
-
-style (.stretch-control) {
-    width: 0px
-    flex-grow: 1
+skin SettingRowSkin {
+    gap: 12px
 }
 
-style (.volume-readout) {
-    width: 44px
-    flex-shrink: 0
-    font-size: 15px
-    text-align: "end"
-    color: $(muted)
+skin BindingRowSkin {
+    gap: 8px
 }
 
-style (.volume-slider:focus-within) { border-color: $(accent) }
-
-style (.volume-track) {
-    width: 100%
-    height: 100%
-    cursor: "ew-resize"
+skin SettingLabelSkin {
+    w: 30%
 }
 
-style (.volume-rail) {
-    position: "absolute"
-    inset-top: 14px
-    inset-start: 0px
-    height: 6px
-    width: 100%
+skin BindingLabelSkin {
+    font_size: 15px
+}
+
+skin BindingHeaderSkin {
+    font_size: 14px
+    color: $Palette.muted
+    text_align: .center
+}
+
+skin StretchControlSkin {
+    w: 1fr
+}
+
+skin VolumeReadoutSkin {
+    w: 44px
+    font_size: 15px
+    text_align: .end
+    color: $Palette.muted
+}
+
+skin VolumeSliderSkin {
+    when .focused { border_color: $Palette.accent }
+}
+
+skin VolumeTrackSkin {
+    w: 100%
+    h: 100%
+    cursor: .ew_resize
+}
+
+skin VolumeRailSkin {
+    inset_top: 14px
+    inset_start: 0px
+    h: 6px
+    w: 100%
     bg: #10202a
-    pointer-filter: "ignore-tree"
+    hit: .none
 }
 
-style (.volume-fill) {
-    position: "absolute"
-    inset-top: 14px
-    height: 6px
-    bg: $(accent)
-    pointer-filter: "ignore-tree"
+skin VolumeFillSkin {
+    inset_top: 14px
+    h: 6px
+    bg: $Palette.accent
+    hit: .none
 }
 
-style (.volume-thumb) {
-    position: "absolute"
-    inset-top: 7px
-    width: 6%
-    height: 20px
-    bg: $(ink)
-    radius: 2
-    cursor: "ew-resize"
+skin VolumeThumbSkin {
+    inset_top: 7px
+    w: 6%
+    h: 20px
+    bg: $Palette.ink
+    radius: 2px
+    cursor: .ew_resize
 }
 
-style (.toggle) {
-    width: 100%
-    padding-top: 6px
-    padding-start: 30px
-    text-align: "start"
+skin ToggleSkin {
+    w: 100%
+    pad_top: 6px
+    pad_start: 30px
+    text_align: .start
 }
 
-style (.toggle-mark) {
-    position: "absolute"
-    inset-top: 10px
-    inset-start: 6px
-    width: 16px
-    height: 16px
-    border-width: 1
-    border-color: $(muted)
-    bg: $(control)
-    radius: 2
-    pointer-filter: "ignore-tree"
+skin ToggleMarkSkin {
+    inset_top: 10px
+    inset_start: 6px
+    w: 16px
+    h: 16px
+    border_width: 1px
+    border_color: $Palette.muted
+    bg: $Palette.control
+    radius: 2px
+    hit: .none
+    when .checked { bg: $Palette.accent }
 }
 
-style (.toggle-mark[data-state="on"]) { bg: $(accent) }
-
-style (.binding) {
-    height: 34px
-    padding-top: 6px
-    font-size: 14px
+skin BindingSkin {
+    h: 34px
+    pad_top: 6px
+    font_size: 14px
     wrap: false
-    clip-children: true
-    text-align: "center"
+    overflow: .clip
+    text_align: .center
 }
 
-style (.callsign) {
-    width: 100%
-    padding-top: 6px
-    padding-start: 10px
-    padding-end: 10px
+skin CallsignSkin {
+    w: 100%
+    pad_top: 6px
+    pad_start: 10px
+    pad_end: 10px
     wrap: false
-    clip-children: true
+    overflow: .clip
+    when .focused { border_color: $Palette.accent }
 }
 
-style (.callsign:focus) { border-color: $(accent) }
-
-style (.picker-arrow:disabled) { cursor: "auto" }
-style (.picker-arrow-label:disabled) { color: #7794a1 }
-
-template Volume {
-    param inout! gain: Number
-    param preview: Number?
-    param label: String
-    param track_key: String
-    param thumb_key: String
-    box {
-        class: "row setting-row"
-        text { class: "setting-label"; value: label }
-        slider {
-            key: track_key
-            class: "control stretch-control volume-slider"
-            min: 0
-            max: 1
-            step: 0.05
-            value <=> gain
-            box @part(track) {
-                class: "volume-track"
-                on pointer-down => emit menu_confirm()
-                box { class: "volume-rail" }
-                box @part(fill) { class: "volume-fill" }
-                box @part(thumb) {
-                    key: thumb_key
-                    class: "volume-thumb"
-                    aria-label: label
-                }
+export component Volume(inout! gain: Number, preview: Number?, label: String, track_key: String, thumb_key: String) {
+    row(skin: [RowSkin, SettingRowSkin]) {
+        text(label, skin: [TextSkin, SettingLabelSkin])
+        slider(
+            skin: [ControlSkin, StretchControlSkin, VolumeSliderSkin],
+            key: track_key,
+            min: 0,
+            max: 1,
+            step: 0.05,
+            value <=> gain,
+        ) {
+            stack(skin: VolumeTrackSkin) as part track {
+                on pointer_down => emit menu_confirm()
+                frame(skin: VolumeRailSkin)
+                frame(skin: VolumeFillSkin) as part fill
+                frame(skin: VolumeThumbSkin, key: thumb_key, aria_label: label) as part thumb
             }
         }
-        text { class: "volume-readout"; value: f"{((preview ?? gain) ?? 0) * 100:.0}%" }
+        text(f"{((preview ?? gain) ?? 0) * 100:.0}%", skin: [TextSkin, VolumeReadoutSkin])
     }
 }
 
-template SettingSwitch {
-    param inout! checked: Bool
-    param caption: String
-    param control_key: String
-    switch {
-        width: 100%
-        enter-activates: true
-        value <=> checked
-        box @part(trigger) {
-            key: control_key
-            class: "control toggle"
-            cursor: "pointer"
-            aria-label: caption
+export component SettingSwitch(inout! checked: Bool, caption: String, control_key: String) {
+    switch(w: 100%, enter_activates: true, value <=> checked) {
+        stack(
+            skin: [ControlSkin, ToggleSkin],
+            key: control_key,
+            cursor: .pointer,
+            aria_label: caption,
+        ) as part trigger {
             on click => emit menu_confirm()
-            text { value: caption }
-            box @part(track) { class: "toggle-mark" }
+            text(caption, skin: TextSkin)
+            frame(skin: ToggleMarkSkin) as part track
         }
     }
 }
 
-template Title {
-    box {
-        key: "menu-title"
-        class: "screen title-screen"
-        box {
-            class: "panel-row title-row"
-            box {
-                class: "panel title-panel"
-                box {
-                    class: "stack intro"
-                    text {
-                        key: "menu-heading"
-                        class: "heading title-heading"
-                        value: "NIGHT RELAY"
-                    }
-                    text { class: "description"; value: "Collect the power cells and reach the extraction gate." }
+export component Title() {
+    col(skin: [ScreenSkin, TitleScreenSkin], key: "menu-title") {
+        row(skin: [PanelRowSkin, TitleRowSkin]) {
+            col(skin: [PanelSkin, TitlePanelSkin]) {
+                col(skin: [StackSkin, IntroSkin]) {
+                    text(
+                        "NIGHT RELAY",
+                        skin: [TextSkin, HeadingSkin, TitleHeadingSkin],
+                        key: "menu-heading",
+                    )
+                    text(
+                        "Collect the power cells and reach the extraction gate.",
+                        skin: [TextSkin, DescriptionSkin],
+                    )
                 }
-                box {
-                    class: "row"
-                    button {
-                        key: "continue"
-                        class: "control action shared-action continue"
-                        value: "Continue"
-                        disabled: menu_unlocked != true
+                row(skin: RowSkin) {
+                    button(
+                        skin: [ControlSkin, ActionSkin, SharedActionSkin],
+                        key: "continue",
+                        label: "Continue",
+                        disabled: menu_unlocked != true,
+                        bg: menu_unlocked == true ? $Palette.primary : $Palette.control,
+                        border_color: menu_unlocked == true ? $Palette.accent : $Palette.edge,
+                    ) {
                         on click => emit continue()
                     }
-                    button {
-                        key: "new-run"
-                        class: "control action shared-action new-run"
-                        value: "New run"
+                    button(
+                        skin: [ControlSkin, ActionSkin, SharedActionSkin],
+                        key: "new-run",
+                        label: "New run",
+                        bg: menu_unlocked == true ? $Palette.control : $Palette.primary,
+                        border_color: menu_unlocked == true ? $Palette.edge : $Palette.accent,
+                    ) {
                         on click => emit new_run()
                     }
                 }
-                box {
-                    class: "stack"
-                    text { value: "Select sector"; font-size: 15px }
-                    listbox {
-                        key: "sector-picker"
-                        class: "control picker"
-                        height: 38px
-                        aria-label: "Select sector"
-                        value <=> menu_sector
-                        box @part(option) {
-                            key: "picker-previous"
-                            class: "picker-arrow"
-                            aria-label: "Sector 1"
-                            item-key: 0
-                            on click => emit menu_confirm()
-                            text { class: "picker-arrow-label"; value: "<" }
-                        }
-                        text { class: "picker-label"; value: menu_sector == 1 ? "Sector 2" : "Sector 1" }
-                        box @part(option) {
-                            key: "picker-next"
-                            class: "picker-arrow"
-                            aria-label: "Sector 2"
-                            item-key: 1
-                            disabled: menu_unlocked != true
-                            on click => emit menu_confirm()
-                            text { class: "picker-arrow-label"; value: ">" }
+                col(skin: StackSkin) {
+                    text("Select sector", skin: TextSkin, font_size: 15px)
+                    listbox(
+                        skin: ControlSkin,
+                        key: "sector-picker",
+                        h: 38px,
+                        aria_label: "Select sector",
+                        value <=> menu_sector,
+                    ) {
+                        row(skin: PickerSkin, w: 100%, h: 100%) {
+                            row(
+                                skin: PickerArrowSkin,
+                                key: "picker-previous",
+                                aria_label: "Sector 1",
+                                item_key: 0,
+                            ) as part option {
+                                on click => emit menu_confirm()
+                                text("<", skin: [TextSkin, PickerArrowLabelSkin])
+                            }
+                            text(
+                                menu_sector == 1 ? "Sector 2" : "Sector 1",
+                                skin: [TextSkin, PickerLabelSkin],
+                            )
+                            row(
+                                skin: PickerArrowSkin,
+                                key: "picker-next",
+                                aria_label: "Sector 2",
+                                item_key: 1,
+                                disabled: menu_unlocked != true,
+                            ) as part option {
+                                on click => emit menu_confirm()
+                                text(">", skin: [TextSkin, PickerArrowLabelSkin])
+                            }
                         }
                     }
-                    button {
-                        key: "launch-sector"
-                        class: "control action"
-                        value: "Launch sector"
+                    button(
+                        skin: [ControlSkin, ActionSkin],
+                        key: "launch-sector",
+                        label: "Launch sector",
+                    ) {
                         on click => emit launch_sector()
                     }
                     if (menu_unlocked != true) {
-                        text { class: "warning unlock-note"; value: "Clear Sector 1 to unlock Sector 2." }
+                        text(
+                            "Clear Sector 1 to unlock Sector 2.",
+                            skin: [TextSkin, WarningSkin, UnlockNoteSkin],
+                        )
                     }
                 }
-                box {
-                    class: "row"
-                    button {
-                        key: "settings"
-                        class: "control action shared-action"
-                        value: "Settings"
+                row(skin: RowSkin) {
+                    button(
+                        skin: [ControlSkin, ActionSkin, SharedActionSkin],
+                        key: "settings",
+                        label: "Settings",
+                    ) {
                         on click => emit settings()
                     }
-                    button {
-                        key: "quit"
-                        class: "control action shared-action"
-                        value: "Quit"
+                    button(
+                        skin: [ControlSkin, ActionSkin, SharedActionSkin],
+                        key: "quit",
+                        label: "Quit",
+                    ) {
                         on click => emit quit()
                     }
                 }
-                text {
-                    key: "menu-note"
-                    class: "warning"
-                    value: menu_note
-                }
+                text(menu_note, skin: [TextSkin, WarningSkin], key: "menu-note")
             }
         }
     }
 }
 
-template Paused {
-    box {
-        key: "menu-paused"
-        class: "screen"
-        box {
-            class: "panel-row"
-            box {
-                class: "panel"
-                text {
-                    key: "menu-heading"
-                    class: "heading"
-                    value: "Flight paused"
-                }
-                button {
-                    key: "resume"
-                    class: "control action primary"
-                    value: "Resume"
+export component Paused() {
+    col(skin: ScreenSkin, key: "menu-paused") {
+        row(skin: PanelRowSkin) {
+            col(skin: PanelSkin) {
+                text("Flight paused", skin: [TextSkin, HeadingSkin], key: "menu-heading")
+                button(skin: [ControlSkin, ActionSkin, PrimarySkin], key: "resume", label: "Resume") {
                     on click => emit resume()
                 }
-                button {
-                    key: "retry"
-                    class: "control action"
-                    value: "Restart sector"
+                button(skin: [ControlSkin, ActionSkin], key: "retry", label: "Restart sector") {
                     on click => emit retry()
                 }
-                button {
-                    key: "settings"
-                    class: "control action"
-                    value: "Settings"
+                button(skin: [ControlSkin, ActionSkin], key: "settings", label: "Settings") {
                     on click => emit settings()
                 }
-                box {
-                    class: "row"
-                    button {
-                        key: "title"
-                        class: "control action shared-action"
-                        value: "Return to title"
+                row(skin: RowSkin) {
+                    button(
+                        skin: [ControlSkin, ActionSkin, SharedActionSkin],
+                        key: "title",
+                        label: "Return to title",
+                    ) {
                         on click => emit title()
                     }
-                    button {
-                        key: "quit"
-                        class: "control action shared-action"
-                        value: "Quit"
+                    button(
+                        skin: [ControlSkin, ActionSkin, SharedActionSkin],
+                        key: "quit",
+                        label: "Quit",
+                    ) {
                         on click => emit quit()
                     }
                 }
-                text {
-                    key: "menu-note"
-                    class: "warning"
-                    value: menu_note
-                }
+                text(menu_note, skin: [TextSkin, WarningSkin], key: "menu-note")
             }
         }
     }
 }
 
-template Result {
-    box {
-        key: "menu-result"
-        class: "screen"
-        box {
-            class: "panel-row"
-            box {
-                class: "panel"
-                text {
-                    key: "menu-heading"
-                    class: "heading result-heading"
-                    value: menu_cleared == true ? "Extraction complete" : "Signal lost"
-                    color: menu_cleared == true ? $(accent) : $(warning)
-                }
-                text {
-                    key: "menu-note"
-                    class: "warning"
-                    value: menu_note
-                }
+export component Result() {
+    col(skin: ScreenSkin, key: "menu-result") {
+        row(skin: PanelRowSkin) {
+            col(skin: PanelSkin) {
+                text(
+                    menu_cleared == true ? "Extraction complete" : "Signal lost",
+                    skin: [TextSkin, HeadingSkin, ResultHeadingSkin],
+                    key: "menu-heading",
+                    color: menu_cleared == true ? $Palette.accent : $Palette.warning,
+                )
+                text(menu_note, skin: [TextSkin, WarningSkin], key: "menu-note")
                 if (menu_cleared != true) {
-                    button {
-                        key: "retry"
-                        class: "control action primary"
-                        value: "Retry sector"
+                    button(
+                        skin: [ControlSkin, ActionSkin, PrimarySkin],
+                        key: "retry",
+                        label: "Retry sector",
+                    ) {
                         on click => emit retry()
                     }
                 }
-                button {
-                    key: "title"
-                    class: "control action result-title"
-                    value: "Return to title"
+                button(
+                    skin: [ControlSkin, ActionSkin],
+                    key: "title",
+                    label: "Return to title",
+                    bg: menu_cleared == true ? $Palette.primary : $Palette.control,
+                    border_color: menu_cleared == true ? $Palette.accent : $Palette.edge,
+                ) {
                     on click => emit title()
                 }
             }
@@ -590,206 +626,220 @@ template Result {
     }
 }
 
-template BindingRow {
-    param name: String
-    box {
-        class: "row binding-row"
-        text { class: "setting-label binding-label"; value: name }
-        slot default
+export component BindingRow(name: String) {
+    row(skin: [RowSkin, BindingRowSkin]) {
+        text(name, skin: [TextSkin, SettingLabelSkin, BindingLabelSkin])
+        slot
     }
 }
 
-template Settings {
-    box {
-        key: "menu-settings"
-        class: "screen"
+export component Settings() {
+    col(skin: ScreenSkin, key: "menu-settings") {
         on cancel => emit back()
-        box {
-            class: "panel-row settings-row"
-            box {
-                class: "panel settings-panel"
-                box {
-                    class: "row settings-header"
-                    text {
-                        key: "menu-heading"
-                        class: "heading settings-heading"
-                        value: "Settings"
-                    }
-                    button {
-                        key: "back"
-                        class: "control action back"
-                        value: "Back"
+        row(skin: [PanelRowSkin, SettingsRowSkin]) {
+            col(skin: [PanelSkin, SettingsPanelSkin]) {
+                row(skin: [RowSkin, SettingsHeaderSkin]) {
+                    text(
+                        "Settings",
+                        skin: [TextSkin, HeadingSkin, SettingsHeadingSkin],
+                        key: "menu-heading",
+                    )
+                    button(skin: [ControlSkin, ActionSkin, BackSkin], key: "back", label: "Back") {
                         on click => emit back()
                     }
                 }
-                scroll_view {
-                    key: "settings-scroll"
-                    class: "settings-scroll"
-                    scroll-axis: "vertical"
-                    box {
-                        class: "stack settings-content"
-                        box {
-                            class: "stack"
-                            text { class: "section-heading"; value: "Audio" }
-                            Volume(gain <=> master, preview: master_preview, label: "Master volume", track_key: "master", thumb_key: "master-thumb")
-                            Volume(gain <=> sfx, preview: sfx_preview, label: "Effects volume", track_key: "sfx", thumb_key: "sfx-thumb")
-                            SettingSwitch(checked <=> muted, caption: "Mute audio", control_key: "muted")
+                scroll_view(skin: SettingsScrollSkin, key: "settings-scroll", axis: .y) {
+                    col(skin: [StackSkin, SettingsContentSkin]) {
+                        col(skin: StackSkin) {
+                            text("Audio", skin: [TextSkin, SectionHeadingSkin])
+                            Volume(
+                                gain <=> master, preview: master_preview, label: "Master volume", track_key: "master", thumb_key: "master-thumb",
+                            )
+                            Volume(
+                                gain <=> sfx, preview: sfx_preview, label: "Effects volume", track_key: "sfx", thumb_key: "sfx-thumb",
+                            )
+                            SettingSwitch(
+                                checked <=> muted, caption: "Mute audio", control_key: "muted",
+                            )
                         }
-                        box {
-                            class: "stack"
-                            text { class: "section-heading"; value: "Video" }
-                            box {
-                                class: "row setting-row"
-                                text { class: "setting-label"; value: "Window mode" }
-                                listbox {
-                                    key: "window-mode"
-                                    class: "control picker stretch-control"
-                                    aria-label: "Window mode"
-                                    value <=> window_mode
-                                    box @part(option) {
-                                        key: "picker-previous"
-                                        class: "picker-arrow"
-                                        aria-label: "Windowed"
-                                        item-key: 0
-                                        on click => emit menu_confirm()
-                                        text { class: "picker-arrow-label"; value: "<" }
-                                    }
-                                    text { class: "picker-label"; value: window_mode == 1 ? "Borderless" : "Windowed" }
-                                    box @part(option) {
-                                        key: "picker-next"
-                                        class: "picker-arrow"
-                                        aria-label: "Borderless"
-                                        item-key: 1
-                                        on click => emit menu_confirm()
-                                        text { class: "picker-arrow-label"; value: ">" }
+                        col(skin: StackSkin) {
+                            text("Video", skin: [TextSkin, SectionHeadingSkin])
+                            row(skin: [RowSkin, SettingRowSkin]) {
+                                text("Window mode", skin: [TextSkin, SettingLabelSkin])
+                                listbox(
+                                    skin: [ControlSkin, StretchControlSkin],
+                                    key: "window-mode",
+                                    aria_label: "Window mode",
+                                    value <=> window_mode,
+                                ) {
+                                    row(skin: PickerSkin, w: 100%, h: 100%) {
+                                        row(
+                                            skin: PickerArrowSkin,
+                                            key: "picker-previous",
+                                            aria_label: "Windowed",
+                                            item_key: 0,
+                                        ) as part option {
+                                            on click => emit menu_confirm()
+                                            text("<", skin: [TextSkin, PickerArrowLabelSkin])
+                                        }
+                                        text(
+                                            window_mode == 1 ? "Borderless" : "Windowed",
+                                            skin: [TextSkin, PickerLabelSkin],
+                                        )
+                                        row(
+                                            skin: PickerArrowSkin,
+                                            key: "picker-next",
+                                            aria_label: "Borderless",
+                                            item_key: 1,
+                                        ) as part option {
+                                            on click => emit menu_confirm()
+                                            text(">", skin: [TextSkin, PickerArrowLabelSkin])
+                                        }
                                     }
                                 }
                             }
                             SettingSwitch(checked <=> bloom, caption: "Bloom", control_key: "bloom")
-                            SettingSwitch(checked <=> shake, caption: "Camera shake", control_key: "shake")
+                            SettingSwitch(
+                                checked <=> shake, caption: "Camera shake", control_key: "shake",
+                            )
                         }
-                        box {
-                            class: "stack"
-                            text { class: "section-heading"; value: "Controls" }
-                            SettingSwitch(checked <=> rumble, caption: "Controller vibration", control_key: "rumble")
-                            box {
-                                class: "row binding-row"
-                                box { class: "setting-label" }
-                                text { class: "stretch-control binding-header"; value: "Keyboard" }
-                                text { class: "stretch-control binding-header"; value: "Gamepad" }
+                        col(skin: StackSkin) {
+                            text("Controls", skin: [TextSkin, SectionHeadingSkin])
+                            SettingSwitch(
+                                checked <=> rumble, caption: "Controller vibration", control_key: "rumble",
+                            )
+                            row(skin: [RowSkin, BindingRowSkin]) {
+                                frame(skin: SettingLabelSkin)
+                                text(
+                                    "Keyboard",
+                                    skin: [TextSkin, StretchControlSkin, BindingHeaderSkin],
+                                )
+                                text(
+                                    "Gamepad",
+                                    skin: [TextSkin, StretchControlSkin, BindingHeaderSkin],
+                                )
                             }
                             BindingRow(name: "Up") {
-                                button {
-                                    key: "rebind-up-keyboard"
-                                    class: "control stretch-control binding"
-                                    value: up_keyboard
+                                button(
+                                    skin: [ControlSkin, StretchControlSkin, BindingSkin],
+                                    key: "rebind-up-keyboard",
+                                    label: up_keyboard,
+                                ) {
                                     on click => emit rebind_up_keyboard()
                                 }
-                                button {
-                                    key: "rebind-up-gamepad"
-                                    class: "control stretch-control binding"
-                                    value: up_gamepad
+                                button(
+                                    skin: [ControlSkin, StretchControlSkin, BindingSkin],
+                                    key: "rebind-up-gamepad",
+                                    label: up_gamepad,
+                                ) {
                                     on click => emit rebind_up_gamepad()
                                 }
                             }
                             BindingRow(name: "Down") {
-                                button {
-                                    key: "rebind-down-keyboard"
-                                    class: "control stretch-control binding"
-                                    value: down_keyboard
+                                button(
+                                    skin: [ControlSkin, StretchControlSkin, BindingSkin],
+                                    key: "rebind-down-keyboard",
+                                    label: down_keyboard,
+                                ) {
                                     on click => emit rebind_down_keyboard()
                                 }
-                                button {
-                                    key: "rebind-down-gamepad"
-                                    class: "control stretch-control binding"
-                                    value: down_gamepad
+                                button(
+                                    skin: [ControlSkin, StretchControlSkin, BindingSkin],
+                                    key: "rebind-down-gamepad",
+                                    label: down_gamepad,
+                                ) {
                                     on click => emit rebind_down_gamepad()
                                 }
                             }
                             BindingRow(name: "Left") {
-                                button {
-                                    key: "rebind-left-keyboard"
-                                    class: "control stretch-control binding"
-                                    value: left_keyboard
+                                button(
+                                    skin: [ControlSkin, StretchControlSkin, BindingSkin],
+                                    key: "rebind-left-keyboard",
+                                    label: left_keyboard,
+                                ) {
                                     on click => emit rebind_left_keyboard()
                                 }
-                                button {
-                                    key: "rebind-left-gamepad"
-                                    class: "control stretch-control binding"
-                                    value: left_gamepad
+                                button(
+                                    skin: [ControlSkin, StretchControlSkin, BindingSkin],
+                                    key: "rebind-left-gamepad",
+                                    label: left_gamepad,
+                                ) {
                                     on click => emit rebind_left_gamepad()
                                 }
                             }
                             BindingRow(name: "Right") {
-                                button {
-                                    key: "rebind-right-keyboard"
-                                    class: "control stretch-control binding"
-                                    value: right_keyboard
+                                button(
+                                    skin: [ControlSkin, StretchControlSkin, BindingSkin],
+                                    key: "rebind-right-keyboard",
+                                    label: right_keyboard,
+                                ) {
                                     on click => emit rebind_right_keyboard()
                                 }
-                                button {
-                                    key: "rebind-right-gamepad"
-                                    class: "control stretch-control binding"
-                                    value: right_gamepad
+                                button(
+                                    skin: [ControlSkin, StretchControlSkin, BindingSkin],
+                                    key: "rebind-right-gamepad",
+                                    label: right_gamepad,
+                                ) {
                                     on click => emit rebind_right_gamepad()
                                 }
                             }
                             BindingRow(name: "Restart") {
-                                button {
-                                    key: "rebind-restart-keyboard"
-                                    class: "control stretch-control binding"
-                                    value: restart_keyboard
+                                button(
+                                    skin: [ControlSkin, StretchControlSkin, BindingSkin],
+                                    key: "rebind-restart-keyboard",
+                                    label: restart_keyboard,
+                                ) {
                                     on click => emit rebind_restart_keyboard()
                                 }
-                                button {
-                                    key: "rebind-restart-gamepad"
-                                    class: "control stretch-control binding"
-                                    value: restart_gamepad
+                                button(
+                                    skin: [ControlSkin, StretchControlSkin, BindingSkin],
+                                    key: "rebind-restart-gamepad",
+                                    label: restart_gamepad,
+                                ) {
                                     on click => emit rebind_restart_gamepad()
                                 }
                             }
                             BindingRow(name: "Pause") {
-                                button {
-                                    key: "rebind-pause-keyboard"
-                                    class: "control stretch-control binding"
-                                    value: pause_keyboard
+                                button(
+                                    skin: [ControlSkin, StretchControlSkin, BindingSkin],
+                                    key: "rebind-pause-keyboard",
+                                    label: pause_keyboard,
+                                ) {
                                     on click => emit rebind_pause_keyboard()
                                 }
-                                button {
-                                    key: "rebind-pause-gamepad"
-                                    class: "control stretch-control binding"
-                                    value: pause_gamepad
+                                button(
+                                    skin: [ControlSkin, StretchControlSkin, BindingSkin],
+                                    key: "rebind-pause-gamepad",
+                                    label: pause_gamepad,
+                                ) {
                                     on click => emit rebind_pause_gamepad()
                                 }
                             }
-                            button {
-                                key: "reset-defaults"
-                                class: "control action"
-                                value: "Restore default bindings"
+                            button(
+                                skin: [ControlSkin, ActionSkin],
+                                key: "reset-defaults",
+                                label: "Restore default bindings",
+                            ) {
                                 on click => emit reset_defaults()
                             }
                         }
-                        box {
-                            class: "stack"
-                            text { class: "section-heading"; value: "Callsign" }
-                            text_input {
-                                key: "callsign"
-                                class: "control callsign"
-                                aria-label: "Callsign"
-                                placeholder: "Callsign"
-                                placeholder-color: $(muted)
-                                value <=> callsign using change
+                        col(skin: StackSkin) {
+                            text("Callsign", skin: [TextSkin, SectionHeadingSkin])
+                            text_input(
+                                skin: [ControlSkin, CallsignSkin],
+                                key: "callsign",
+                                aria_label: "Callsign",
+                                placeholder: "Callsign",
+                                placeholder_color: $Palette.muted,
+                                value <=> callsign,
+                            ) {
                                 on click => emit menu_confirm()
                                 on submit => emit callsign_submit()
                             }
                         }
                     }
                 }
-                text {
-                    key: "menu-note"
-                    class: "warning fixed-note"
-                    value: menu_note
-                }
+                text(menu_note, skin: [TextSkin, WarningSkin, FixedNoteSkin], key: "menu-note")
             }
         }
     }

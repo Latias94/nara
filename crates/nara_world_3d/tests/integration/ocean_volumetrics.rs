@@ -324,8 +324,10 @@ mod native {
                 .chunks_exact(self.stride as usize)
                 .flat_map(|row| {
                     row[..extent.width as usize * 4]
-                        .chunks_exact(4)
-                        .map(|pixel| pixel.try_into().unwrap())
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
                 })
                 .collect();
             drop(mapped);
@@ -692,8 +694,10 @@ mod native {
             }
             for (cloudy_row, clear_row) in cloudy
                 .rgba
-                .chunks_exact(193)
-                .zip(clear.rgba.chunks_exact(193))
+                .as_chunks::<193>()
+                .0
+                .iter()
+                .zip(clear.rgba.as_chunks::<193>().0.iter())
             {
                 assert_eq!(
                     cloudy_row[95..],

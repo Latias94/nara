@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../../tests/unit/winit/maintenance_wake.rs"]
 mod tests;
 
 /// A cloneable maintenance-only hint for one original Winit session.

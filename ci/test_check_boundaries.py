@@ -8,8 +8,8 @@ from unittest.mock import patch
 from ci import check_boundaries
 
 
-PIN = "67a3b7a0eb0f47df4bad62a210c814cd2853d947"
-GIT_SOURCE = "git+https://github.com/Latias94/fret"
+PIN = "364cc9d56b99ee1f994ab8652cbf97d5542233e4"
+GIT_SOURCE = "git+https://github.com/fret-ui/fret"
 PINNED_SOURCE = f"{GIT_SOURCE}?rev={PIN}#{PIN}"
 
 
@@ -45,7 +45,7 @@ class FretLockfileTests(unittest.TestCase):
         for source in (
             None,
             "registry+https://github.com/rust-lang/crates.io-index",
-            PINNED_SOURCE.replace("Latias94", "other"),
+            PINNED_SOURCE.replace("fret-ui", "other"),
             f"{GIT_SOURCE}?rev={PIN[:7]}#{PIN}",
             f"{GIT_SOURCE}?branch=main#{PIN}",
         ):
@@ -322,6 +322,16 @@ class ShippingProfileSelectionTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(SystemExit, f"Unexpected authoring features.*{package}/{feature}"):
                     check_boundaries.check_shipping_profile_selection("full-2d", check_boundaries.SHIPPING_BANS)
+
+    def test_png_is_allowed_only_for_fret_bitmap_font_rasterization(self):
+        graph = self.graph | {"png": set(), "fret-render": {"raster-png"}}
+        with patch.object(check_boundaries, "resolved_features", return_value=graph), patch.object(
+            check_boundaries, "packages", return_value={"png", "fret-render"},
+        ) as dependents:
+            check_boundaries.check_shipping_profile_selection("full-2d", check_boundaries.SHIPPING_ASSET_BANS)
+            dependents.return_value.add("nara_asset")
+            with self.assertRaisesRegex(SystemExit, "includes forbidden packages: png$"):
+                check_boundaries.check_shipping_profile_selection("full-2d", check_boundaries.SHIPPING_ASSET_BANS)
 
 
 class ToolTargetTests(unittest.TestCase):

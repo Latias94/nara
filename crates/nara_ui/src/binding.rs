@@ -1161,7 +1161,7 @@ fn row_field_mut<'a>(
 fn validate_mode(mode: &EditMode) -> Result<(), UiCommitError> {
     let finite = match mode {
         EditMode::Absolute(value) => value_is_finite(value),
-        EditMode::RelativeDelta(delta) => delta.is_finite(),
+        EditMode::RelativeDelta(amount) | EditMode::ScaleRatio(amount) => amount.is_finite(),
     };
     if finite {
         Ok(())
@@ -1215,4 +1215,5 @@ fn value_is_finite(value: &UiValue) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/binding.rs"]
 mod tests;

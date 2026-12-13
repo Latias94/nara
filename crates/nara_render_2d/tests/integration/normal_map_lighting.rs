@@ -115,8 +115,10 @@ fn adjacent_normal_atlas_frames_do_not_bleed_under_flips() {
             });
             let atlased = probe.frame().0;
             let changed = isolated
-                .chunks_exact(4)
-                .zip(atlased.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(atlased.as_chunks::<4>().0.iter())
                 .filter(|(expected, actual)| expected != actual)
                 .count();
             assert_eq!(changed, 0, "atlas frame size={size:?}, flip_x={flip}");
@@ -430,8 +432,10 @@ fn spotlight_penumbra_and_flat_sprites_survive_normal_lighting() {
     probe.edit(|world| world.get_mut::<Sprite>(sprite).unwrap().normal_map = Some(normal));
     let (shadowed, _) = probe.frame();
     for (flat_row, mixed_row) in baseline
-        .chunks_exact(WIDTH as usize * 4)
-        .zip(shadowed.chunks_exact(WIDTH as usize * 4))
+        .as_chunks::<{ WIDTH as usize * 4 }>()
+        .0
+        .iter()
+        .zip(shadowed.as_chunks::<{ WIDTH as usize * 4 }>().0)
     {
         assert_eq!(flat_row[..80 * 4], mixed_row[..80 * 4]);
     }

@@ -120,7 +120,7 @@ The release verification record covers the exercised paths and hardware at that 
 
 ## Requirements
 
-- Rust 1.97.1 or newer
+- Rust 1.100.0 or newer
 - `cargo-nextest` 0.9.138 for the documented test workflow
 - A WGPU-capable adapter for desktop rendering. The Windows probes cover Direct3D 12 and Vulkan.
 - Linux builds with `desktop-winit` require the libudev development headers (`libudev-dev` on Debian and Ubuntu).

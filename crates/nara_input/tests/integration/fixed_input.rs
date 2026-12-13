@@ -35,11 +35,12 @@ struct Seen(Vec<TickInput>);
 fn observe(world: &World) -> Result<ReplayObservation, ReplaySampleError> {
     let input = world.resource::<Seen>().0.last().unwrap();
     let mut digest = [0; 32];
-    for (bytes, sample) in
-        digest
-            .chunks_exact_mut(4)
-            .zip([input.look.x, input.look.y, input.wheel, input.steer])
-    {
+    for (bytes, sample) in digest.as_chunks_mut::<4>().0.iter_mut().zip([
+        input.look.x,
+        input.look.y,
+        input.wheel,
+        input.steer,
+    ]) {
         bytes.copy_from_slice(&sample.to_le_bytes());
     }
     digest[16..19].copy_from_slice(&[

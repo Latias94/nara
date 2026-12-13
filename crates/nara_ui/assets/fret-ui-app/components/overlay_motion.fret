@@ -1,63 +1,78 @@
 @fret(1)
+import { AppTokens } from "../themes/light.fret"
 
-// An attached overlay borrows its trigger's geometry and needs no in-flow box.
-export style (.app-attached-overlay) {
-    position: "absolute"
-    width: 0px
-    height: 0px
-    pointer-filter: "ignore-self"
+export skin OverlaySurfaceSkin {
+    bg: $AppTokens.surface.overlay
+    color: $AppTokens.text.primary
+    text_style: $AppTokens.font.body
+    border: { width: 1px, color: $AppTokens.border.subtle }
+    radius: $AppTokens.radius.md
+    pad: $AppTokens.space.md
+    gap: $AppTokens.space.sm
 }
-export style (.app-overlay-surface) {
-    flex-direction: "column"
-    gap: $(space.md)
-    bg: $(surface.overlay)
-    background-clip: $(surface.clip)
-    border-width: 1
-    border-color: $(border.default)
-    radius: $(radius.lg)
-    box-shadow: $(shadow.overlay-recipe)
+
+export skin OverlayTitleSkin {
+    color: $AppTokens.text.primary
+    font_size: $AppTokens.font.size_lg
+    font_weight: 600
 }
-export style (.app-overlay-title) {
-    min-width: 0px
-    color: $(text.primary)
-    font-family: $(font.ui)
-    font-size: $(font.size-xl)
-    font-weight: 600
-    overflow-wrap: "anywhere"
+
+export skin OverlayDescriptionSkin {
+    color: $AppTokens.text.secondary
+    font_size: $AppTokens.font.size_sm
+    overflow_wrap: .anywhere
 }
-export style (.app-overlay-description) {
-    min-width: 0px
-    color: $(text.secondary)
-    font-family: $(font.ui)
-    font-size: $(font.size-md)
-    overflow-wrap: "anywhere"
+
+export(package) keyframes popup_enter {
+    from { opacity: 0.0; scale: 0.97 }
+    to { opacity: 1.0; scale: 1.0 }
 }
-export style (.app-overlay-motion) {
-    opacity: 1
-    scale-x: 1
-    scale-y: 1
-    @transition(opacity, 120.0ms, "ease-out")
-    @transition(scale-x, 120.0ms, "ease-out")
-    @transition(scale-y, 120.0ms, "ease-out")
+
+export(package) keyframes popup_exit {
+    from { opacity: 1.0; scale: 1.0 }
+    to { opacity: 0.0; scale: 0.97 }
 }
-export style (.app-overlay-motion:starting) {
-    opacity: 0
-    scale-x: 0.97
-    scale-y: 0.97
+
+export(package) keyframes modal_enter {
+    from { opacity: 0.0; scale: 0.98 }
+    to { opacity: 1.0; scale: 1.0 }
 }
-export style (.app-overlay-motion:ending) {
-    opacity: 0
-    scale-x: 0.97
-    scale-y: 0.97
+
+export(package) keyframes modal_exit {
+    from { opacity: 1.0; scale: 1.0 }
+    to { opacity: 0.0; scale: 0.98 }
 }
-// Base retains closed content. Its projected state supplies the next entrance's start values.
-export style (.app-overlay-motion[data-state="closed"]) {
-    opacity: 0
-    scale-x: 0.97
-    scale-y: 0.97
+
+export skin PopupMotionSkin {
+    @animation(
+        frames: popup_enter,
+        duration: 120ms,
+        track: "popup.enter",
+        curve: .ease_out,
+        phase: .enter,
+    )
+    @animation(
+        frames: popup_exit,
+        duration: 100ms,
+        track: "popup.exit",
+        curve: .ease_in,
+        phase: .exit,
+    )
 }
-export style (.app-overlay-motion[data-instant="group"]) {
-    @transition(opacity, 0ms, "linear")
-    @transition(scale-x, 0ms, "linear")
-    @transition(scale-y, 0ms, "linear")
+
+export skin ModalMotionSkin {
+    @animation(
+        frames: modal_enter,
+        duration: 150ms,
+        track: "modal.enter",
+        curve: .ease_out,
+        phase: .enter,
+    )
+    @animation(
+        frames: modal_exit,
+        duration: 120ms,
+        track: "modal.exit",
+        curve: .ease_in,
+        phase: .exit,
+    )
 }

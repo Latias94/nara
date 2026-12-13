@@ -1,155 +1,531 @@
-//! Embedded Fret application components, themes, and their shared icons.
+//! The embedded Fret v1 App Kit and icon packages.
 
-use std::sync::LazyLock;
-
-use fret_data::asset::PackageRoots;
-
-macro_rules! documents {
-    ($(($package:literal, $directory:literal) => [$($path:literal),+ $(,)?]),+ $(,)?) => {
-        &[
-            $($(
-                (
-                    concat!($package, "/", $path),
-                    include_bytes!(concat!("../assets/fret-ui-app/", $directory, $path)),
-                ),
-            )+)+
-        ]
-    };
-}
-
-const DOCUMENTS: &[(&str, &[u8])] = documents! {
-    ("@fret-ui/app", "") => [
-        "components/accordion.fret",
-        "components/alert.fret",
-        "components/avatar.fret",
-        "components/badge.fret",
-        "components/breadcrumb.fret",
-        "components/button.fret",
-        "components/button_group.fret",
-        "components/card.fret",
-        "components/carousel.fret",
-        "components/checkbox.fret",
-        "components/checkbox_group.fret",
-        "components/combobox.fret",
-        "components/command_palette.fret",
-        "components/confirm_dialog.fret",
-        "components/dialog.fret",
-        "components/edge_overlays.fret",
-        "components/empty_state.fret",
-        "components/field.fret",
-        "components/fieldset.fret",
-        "components/file_dropzone.fret",
-        "components/form.fret",
-        "components/kbd.fret",
-        "components/menu.fret",
-        "components/overlay_motion.fret",
-        "components/pagination.fret",
-        "components/password_input.fret",
-        "components/popover.fret",
-        "components/progress.fret",
-        "components/radio_group.fret",
-        "components/scroll_area.fret",
-        "components/search_input.fret",
-        "components/segmented_control.fret",
-        "components/select.fret",
-        "components/separator.fret",
-        "components/skeleton.fret",
-        "components/slider.fret",
-        "components/stepper.fret",
-        "components/switch.fret",
-        "components/tabs.fret",
-        "components/tag.fret",
-        "components/text_area.fret",
-        "components/toast.fret",
-        "components/toggle.fret",
-        "components/toolbar.fret",
-        "components/tooltip.fret",
-        "core.fret",
-        "index.fret",
-        "themes/comfortable.fret",
-        "themes/dark.fret",
-        "themes/high-contrast.fret",
-        "themes/light.fret",
-    ],
-    ("@fret-ui/icons", "icons/") => ["index.fret"],
-};
-
-pub(crate) fn package_roots() -> &'static PackageRoots {
-    static ROOTS: LazyLock<PackageRoots> = LazyLock::new(|| {
-        let mut roots = PackageRoots::new();
-        for package in ["@fret-ui/app", "@fret-ui/icons"] {
-            roots.insert(package).expect("valid embedded package root");
-        }
-        roots
-    });
-    &ROOTS
-}
-
-/// Supplies the `@fret-ui/app/` and `@fret-ui/icons/` documents to a Fret asset provider.
-pub fn document(uri: &str) -> Option<&'static [u8]> {
-    let index = DOCUMENTS
-        .binary_search_by_key(&uri, |(path, _)| *path)
-        .ok()?;
-    Some(DOCUMENTS[index].1)
-}
+pub(crate) const FILES: &[(&str, &[u8])] = &[
+    (
+        "@fret_ui/app/cues/click.wav",
+        include_bytes!("../assets/fret-ui-app/cues/click.wav"),
+    ),
+    (
+        "@fret_ui/app/fonts/InterVariable.ttf",
+        include_bytes!("../assets/fret-ui-app/fonts/InterVariable.ttf"),
+    ),
+    (
+        "@fret_ui/app/fonts/JetBrainsMonoVariable.ttf",
+        include_bytes!("../assets/fret-ui-app/fonts/JetBrainsMonoVariable.ttf"),
+    ),
+    (
+        "@fret_ui/app/fret.toml",
+        include_bytes!("../assets/fret-ui-app/fret.toml"),
+    ),
+    (
+        "@fret_ui/app/locales/de.ftl",
+        include_bytes!("../assets/fret-ui-app/locales/de.ftl"),
+    ),
+    (
+        "@fret_ui/app/locales/en.ftl",
+        include_bytes!("../assets/fret-ui-app/locales/en.ftl"),
+    ),
+    (
+        "@fret_ui/app/locales/fr.ftl",
+        include_bytes!("../assets/fret-ui-app/locales/fr.ftl"),
+    ),
+    (
+        "@fret_ui/app/src/components/accordion.fret",
+        include_bytes!("../assets/fret-ui-app/components/accordion.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/alert.fret",
+        include_bytes!("../assets/fret-ui-app/components/alert.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/avatar.fret",
+        include_bytes!("../assets/fret-ui-app/components/avatar.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/badge.fret",
+        include_bytes!("../assets/fret-ui-app/components/badge.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/breadcrumb.fret",
+        include_bytes!("../assets/fret-ui-app/components/breadcrumb.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/button.fret",
+        include_bytes!("../assets/fret-ui-app/components/button.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/button_group.fret",
+        include_bytes!("../assets/fret-ui-app/components/button_group.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/card.fret",
+        include_bytes!("../assets/fret-ui-app/components/card.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/carousel.fret",
+        include_bytes!("../assets/fret-ui-app/components/carousel.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/checkbox.fret",
+        include_bytes!("../assets/fret-ui-app/components/checkbox.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/checkbox_group.fret",
+        include_bytes!("../assets/fret-ui-app/components/checkbox_group.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/combobox.fret",
+        include_bytes!("../assets/fret-ui-app/components/combobox.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/command_palette.fret",
+        include_bytes!("../assets/fret-ui-app/components/command_palette.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/confirm_dialog.fret",
+        include_bytes!("../assets/fret-ui-app/components/confirm_dialog.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/dialog.fret",
+        include_bytes!("../assets/fret-ui-app/components/dialog.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/edge_overlays.fret",
+        include_bytes!("../assets/fret-ui-app/components/edge_overlays.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/empty_state.fret",
+        include_bytes!("../assets/fret-ui-app/components/empty_state.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/field.fret",
+        include_bytes!("../assets/fret-ui-app/components/field.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/fieldset.fret",
+        include_bytes!("../assets/fret-ui-app/components/fieldset.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/file_dropzone.fret",
+        include_bytes!("../assets/fret-ui-app/components/file_dropzone.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/form.fret",
+        include_bytes!("../assets/fret-ui-app/components/form.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/kbd.fret",
+        include_bytes!("../assets/fret-ui-app/components/kbd.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/menu.fret",
+        include_bytes!("../assets/fret-ui-app/components/menu.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/overlay_motion.fret",
+        include_bytes!("../assets/fret-ui-app/components/overlay_motion.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/pagination.fret",
+        include_bytes!("../assets/fret-ui-app/components/pagination.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/password_input.fret",
+        include_bytes!("../assets/fret-ui-app/components/password_input.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/popover.fret",
+        include_bytes!("../assets/fret-ui-app/components/popover.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/progress.fret",
+        include_bytes!("../assets/fret-ui-app/components/progress.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/radio_group.fret",
+        include_bytes!("../assets/fret-ui-app/components/radio_group.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/scroll_area.fret",
+        include_bytes!("../assets/fret-ui-app/components/scroll_area.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/search_input.fret",
+        include_bytes!("../assets/fret-ui-app/components/search_input.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/segmented_control.fret",
+        include_bytes!("../assets/fret-ui-app/components/segmented_control.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/select.fret",
+        include_bytes!("../assets/fret-ui-app/components/select.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/separator.fret",
+        include_bytes!("../assets/fret-ui-app/components/separator.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/skeleton.fret",
+        include_bytes!("../assets/fret-ui-app/components/skeleton.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/slider.fret",
+        include_bytes!("../assets/fret-ui-app/components/slider.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/stepper.fret",
+        include_bytes!("../assets/fret-ui-app/components/stepper.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/switch.fret",
+        include_bytes!("../assets/fret-ui-app/components/switch.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/tabs.fret",
+        include_bytes!("../assets/fret-ui-app/components/tabs.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/tag.fret",
+        include_bytes!("../assets/fret-ui-app/components/tag.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/text_area.fret",
+        include_bytes!("../assets/fret-ui-app/components/text_area.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/toast.fret",
+        include_bytes!("../assets/fret-ui-app/components/toast.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/toggle.fret",
+        include_bytes!("../assets/fret-ui-app/components/toggle.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/toolbar.fret",
+        include_bytes!("../assets/fret-ui-app/components/toolbar.fret"),
+    ),
+    (
+        "@fret_ui/app/src/components/tooltip.fret",
+        include_bytes!("../assets/fret-ui-app/components/tooltip.fret"),
+    ),
+    (
+        "@fret_ui/app/src/core.fret",
+        include_bytes!("../assets/fret-ui-app/core.fret"),
+    ),
+    (
+        "@fret_ui/app/src/index.fret",
+        include_bytes!("../assets/fret-ui-app/index.fret"),
+    ),
+    (
+        "@fret_ui/app/src/themes/comfortable.fret",
+        include_bytes!("../assets/fret-ui-app/themes/comfortable.fret"),
+    ),
+    (
+        "@fret_ui/app/src/themes/dark.fret",
+        include_bytes!("../assets/fret-ui-app/themes/dark.fret"),
+    ),
+    (
+        "@fret_ui/app/src/themes/high_contrast.fret",
+        include_bytes!("../assets/fret-ui-app/themes/high_contrast.fret"),
+    ),
+    (
+        "@fret_ui/app/src/themes/light.fret",
+        include_bytes!("../assets/fret-ui-app/themes/light.fret"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/arrow_down.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/arrow_down.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/arrow_left.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/arrow_left.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/arrow_right.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/arrow_right.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/arrow_up.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/arrow_up.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/camera.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/camera.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/check.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/check.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/chevron_down.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/chevron_down.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/chevron_left.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/chevron_left.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/chevron_right.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/chevron_right.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/chevron_up.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/chevron_up.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/close.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/close.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/copy.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/copy.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/dock_close.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/dock_close.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/dock_float.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/dock_float.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/edit.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/edit.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/error.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/error.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/external_link.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/external_link.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/eye.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/eye.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/eye_off.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/eye_off.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/file.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/file.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/filter.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/filter.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/folder.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/folder.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/folder_open.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/folder_open.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/home.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/home.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/info.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/info.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/key_backspace.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/key_backspace.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/key_caps_lock.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/key_caps_lock.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/key_command.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/key_command.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/key_control.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/key_control.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/key_enter.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/key_enter.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/key_escape.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/key_escape.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/key_option.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/key_option.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/key_shift.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/key_shift.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/key_space.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/key_space.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/key_tab.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/key_tab.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/keyframe.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/keyframe.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/layers.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/layers.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/light.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/light.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/lock.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/lock.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/material.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/material.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/menu.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/menu.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/mesh.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/mesh.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/minus.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/minus.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/more_horizontal.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/more_horizontal.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/more_vertical.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/more_vertical.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/palette.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/palette.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/paste.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/paste.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/pause.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/pause.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/pin.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/pin.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/play.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/play.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/plus.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/plus.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/redo.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/redo.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/refresh.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/refresh.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/reset.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/reset.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/scene.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/scene.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/search.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/search.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/settings.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/settings.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/sliders.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/sliders.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/sort.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/sort.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/sparkles.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/sparkles.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/stop.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/stop.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/success.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/success.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/terminal.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/terminal.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/texture.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/texture.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/trash.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/trash.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/undo.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/undo.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/unlock.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/unlock.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/volume_off.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/volume_off.svg"),
+    ),
+    (
+        "@fret_ui/icons/assets/icons/warning.svg",
+        include_bytes!("../assets/fret-ui-app/icons/assets/icons/warning.svg"),
+    ),
+    (
+        "@fret_ui/icons/fret.toml",
+        include_bytes!("../assets/fret-ui-app/icons/fret.toml"),
+    ),
+    (
+        "@fret_ui/icons/src/index.fret",
+        include_bytes!("../assets/fret-ui-app/icons/index.fret"),
+    ),
+];
 
 #[cfg(all(feature = "fret-authoring", any(unix, windows)))]
 pub(crate) fn fingerprint() -> blake3::Hash {
     let mut digest = blake3::Hasher::new();
-    for &(path, bytes) in DOCUMENTS {
+    for &(path, bytes) in FILES {
         digest.update(path.as_bytes());
         digest.update(b"\0");
         digest.update(blake3::hash(bytes).as_bytes());
     }
     digest.finalize()
-}
-
-#[cfg(test)]
-mod tests {
-    use fret_data::asset::{AssetBytes, AssetProvider, AssetStatus, LoadOutcome, load_blueprint};
-
-    use super::*;
-
-    struct AppKit;
-
-    impl AssetProvider for AppKit {
-        fn package_roots(&self) -> &PackageRoots {
-            package_roots()
-        }
-
-        fn fetch(&mut self, uri: &str) -> AssetStatus {
-            match document(uri) {
-                Some(bytes) => AssetStatus::Ready {
-                    bytes: AssetBytes::Static(bytes),
-                    rev: 1,
-                },
-                None => AssetStatus::NotFound,
-            }
-        }
-
-        fn revision(&self, uri: &str) -> Option<u64> {
-            document(uri).map(|_| 1)
-        }
-    }
-
-    #[test]
-    fn every_app_document_loads_with_its_imports() {
-        assert!(DOCUMENTS.windows(2).all(|pair| pair[0].0 < pair[1].0));
-        for &(path, bytes) in DOCUMENTS {
-            assert_eq!(document(path), Some(bytes));
-            let uri = package_roots().resolve(path).unwrap();
-            let outcome =
-                load_blueprint(&mut AppKit, &uri).unwrap_or_else(|error| panic!("{path}: {error}"));
-            assert!(
-                matches!(outcome, LoadOutcome::Ready(_)),
-                "{path}: pending imports"
-            );
-            #[cfg(any(feature = "runtime", feature = "fret-authoring"))]
-            if let LoadOutcome::Ready(blueprint) = outcome {
-                blueprint
-                    .compile(fret_base::CONTROL_TAGS)
-                    .unwrap_or_else(|error| panic!("{path}: {error}"));
-            }
-        }
-    }
 }

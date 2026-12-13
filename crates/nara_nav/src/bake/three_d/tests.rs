@@ -183,7 +183,13 @@ fn a_thin_tall_agent_can_cross_every_region_portal_on_a_sloped_ramp() {
     assert_eq!(mesh.triangles().len(), source.polygon_count());
     let mut portals = 0;
     let mut crosses_region = false;
-    for (polygon, neighbors) in source.polygon_neighbors.chunks_exact(3).enumerate() {
+    for (polygon, neighbors) in source
+        .polygon_neighbors
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .enumerate()
+    {
         for &neighbor in neighbors {
             if neighbor == PolygonNavmesh::NO_CONNECTION || usize::from(neighbor) <= polygon {
                 continue;

@@ -14,9 +14,9 @@ pub(crate) fn pass_with_vfx() -> Gpu3dPass {
 pub(crate) fn read_image(gpu: &GpuContext, output: &WgpuImageOutput) -> Vec<[u8; 4]> {
     readback_rgba8(gpu, output.native_texture().unwrap())
         .unwrap()
-        .chunks_exact(4)
-        .map(|pixel| pixel.try_into().unwrap())
-        .collect()
+        .as_chunks::<4>()
+        .0
+        .to_vec()
 }
 
 pub(crate) fn capture_pixels(

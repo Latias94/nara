@@ -89,8 +89,10 @@ fn shared_shader_math_matches_scalar_references() {
     graph.submit(&gpu).unwrap();
     let bytes = readback_compute_buffer(&gpu, &buffer, Duration::from_secs(10)).unwrap();
     let rows: Vec<[u32; 4]> = bytes
-        .chunks_exact(16)
-        .map(bytemuck::pod_read_unaligned)
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|chunk| bytemuck::pod_read_unaligned(chunk))
         .collect();
 
     let mut prefix = 0;

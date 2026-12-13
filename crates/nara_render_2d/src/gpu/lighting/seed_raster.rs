@@ -73,7 +73,7 @@ pub(super) fn rasterize(
         }
         for (row, crossings) in coverage.chunks_exact_mut(width + 1).zip(&mut crossings) {
             crossings.sort_unstable_by(f64::total_cmp);
-            for interval in crossings.chunks_exact(2) {
+            for interval in crossings.as_chunks::<2>().0.iter() {
                 row[centers_before(interval[0], width)] += 1;
                 row[centers_before(interval[1], width)] -= 1;
             }

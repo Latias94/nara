@@ -170,7 +170,9 @@ pub(super) fn source(
             } else {
                 frames.extend(
                     samples
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|pair| Frame::new(pair[0], pair[1])),
                 );
             }

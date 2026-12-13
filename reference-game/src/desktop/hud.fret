@@ -1,205 +1,217 @@
 @fret(1)
 
-@tokens {
-    panel: #162430f5
-    edge: #3c6776
-    light: #ebf8fd
-    secondary: #a4c0cd
-    cyan: #76e1eb
-    amber: #ffd37c
-    ink: #0a141f
-    mint: #89f7dd
+tokens Palette {
+    panel: Color = #162430f5
+    edge: Color = #3c6776
+    light: Color = #ebf8fd
+    secondary: Color = #a4c0cd
+    cyan: Color = #76e1eb
+    amber: Color = #ffd37c
+    ink: Color = #0a141f
+    mint: Color = #89f7dd
 }
 
 extern readonly visible: Bool = "hud.visible"
+
 extern readonly callsign: String = "hud.callsign"
+
 extern readonly objective: String = "hud.objective"
+
 extern readonly clock: String = "hud.clock"
+
 extern readonly warning: Bool = "hud.warning"
+
 extern readonly cells: String = "hud.cells"
+
 extern readonly cell_fraction: Number = "hud.cell_fraction"
+
 extern readonly shields: String = "hud.shields"
+
 extern readonly shield_fraction: Number = "hud.shield_fraction"
+
 extern readonly controls: String = "hud.controls"
+
 extern readonly show_result: Bool = "hud.show_result"
+
 extern readonly escaped: Bool = "hud.escaped"
+
 extern readonly result: String = "hud.result"
+
 extern readonly reason: String = "hud.reason"
 
-style (text) {
-    color: $(light)
+skin TextSkin {
+    color: $Palette.light
 }
 
-style (.hud) {
-    position: "absolute"
-    inset-left: 0px
-    inset-top: 0px
-    width: 100vw
-    height: 100vh
-    padding-left: "safe-left+24"
-    padding-right: "safe-right+24"
-    padding-top: "safe-top+22"
-    padding-bottom: "safe-bottom+22"
-    flex-direction: "column"
-    justify-content: "space-between"
-    pointer-filter: "ignore-tree"
+skin HudSkin {
+    inset_start: 0px
+    inset_top: 0px
+    w: 100vw
+    h: 100vh
+    cross_stretch: true
+    distribute: .space_between
+    hit: .none
 }
 
-style (.plate) {
-    bg: $(panel)
-    border-width: 1
-    border-color: $(edge)
-    radius: 7
-    padding: 10px
-    padding-left: 18px
-    padding-right: 18px
+skin PlateSkin {
+    bg: $Palette.panel
+    border_width: 1px
+    border_color: $Palette.edge
+    radius: 7px
+    pad: 10px
+    pad_start: 18px
+    pad_end: 18px
 }
 
-style (.status) {
-    flex-wrap: "wrap"
-    align-items: "center"
-    justify-content: "space-between"
+skin StatusSkin {
+    wrap: true
+    align: .center
+    distribute: .space_between
     gap: 14px
 }
 
-style (.mission) {
-    flex-direction: "column"
+skin MissionSkin {
     gap: 1px
 }
 
-style (.identity) {
-    flex-wrap: "wrap"
-    align-items: "center"
+skin IdentitySkin {
+    wrap: true
+    align: .center
     gap: 14px
 }
 
-style (.title) {
-    font-size: 28px
-    font-weight: 700
-    color: $(cyan)
+skin TitleSkin {
+    font_size: 28px
+    font_weight: 700
+    color: $Palette.cyan
 }
 
-style (.instruments) {
-    flex-wrap: "wrap"
-    align-items: "center"
+skin InstrumentsSkin {
+    wrap: true
+    align: .center
     gap: 16px
 }
 
-style (.meter) {
-    width: 118px
-    flex-shrink: 0
-    flex-direction: "column"
+skin MeterSkin {
+    w: 118px
+    cross_stretch: true
     gap: 3px
 }
 
-style (.meter-bezel) {
-    border-width: 1
-    radius: 3
-    padding: 2px
-    flex-direction: "column"
+skin MeterBezelSkin {
+    w: 100%
+    cross_stretch: true
+    border_width: 1px
+    radius: 3px
+    pad: 2px
 }
 
-style (.meter-track) {
-    height: 9px
-    bg: $(ink)
+skin MeterTrackSkin {
+    w: 100%
+    h: 9px
+    cross_stretch: true
+    bg: $Palette.ink
 }
 
-style (.meter-part) {
-    width: 0px
+skin ControlsSkin {
+    w: 100%
+    font_size: 16px
+    text_align: .center
+    color: $Palette.secondary
 }
 
-style (.controls) {
-    width: 100%
-    font-size: 16px
-    text-align: "center"
-    color: $(secondary)
-}
-
-style (.result-layer) {
-    position: "absolute"
+skin ResultLayerSkin {
     inset: 0px
-    z-index: 1
-    align-items: "center"
-    justify-content: "center"
+    z_index: 1
+    align: .center
+    distribute: .center
 }
 
-style (.result) {
-    width: 48%
-    padding: 18px
-    flex-direction: "column"
+skin ResultSkin {
+    w: 48%
+    cross_stretch: true
+    pad: 18px
     gap: 7px
 }
 
-template Hud {
-    box {
-        key: "hud"
-        class: "hud"
-        display: visible == true ? "flex" : "none"
-        box {
-            class: "plate status"
-            box {
-                class: "mission"
-                box {
-                    class: "identity"
-                    text("NIGHT RELAY") { key: "mission-title"; class: "title" }
-                    text(callsign) { key: "pilot-callsign"; font-size: 14px }
+export component Hud() {
+    col(
+        skin: HudSkin,
+        key: "hud",
+        display: visible == true ? .auto : .none,
+        pad_start: $view.safe_start + 24px,
+        pad_end: $view.safe_end + 24px,
+        pad_top: $view.safe_top + 22px,
+        pad_bottom: $view.safe_bottom + 22px,
+    ) {
+        row(skin: [PlateSkin, StatusSkin]) {
+            col(skin: MissionSkin) {
+                row(skin: IdentitySkin) {
+                    text("NIGHT RELAY", skin: [TextSkin, TitleSkin], key: "mission-title")
+                    text(callsign, skin: TextSkin, key: "pilot-callsign", font_size: 14px)
                 }
-                text(objective) { key: "objective"; font-size: 15px; color: $(secondary) }
+                text(
+                    objective,
+                    skin: TextSkin,
+                    key: "objective",
+                    font_size: 15px,
+                    color: $Palette.secondary,
+                )
             }
-            box {
-                class: "instruments"
-                text(clock) {
-                    key: "vitals"
-                    font-size: 19px
-                    color: warning == true ? $(amber) : $(light)
-                }
-                box {
-                    class: "meter"
-                    text(cells) { font-size: 14px }
-                    box {
-                        class: "meter-bezel"
-                        border-color: $(amber)
-                        box {
-                            key: "cell-bar"
-                            class: "meter-track"
-                            box { class: "meter-part"; flex-grow: cell_fraction; bg: $(amber) }
-                            box { class: "meter-part"; flex-grow: 1 - cell_fraction }
+            row(skin: InstrumentsSkin) {
+                text(
+                    clock,
+                    skin: TextSkin,
+                    key: "vitals",
+                    font_size: 19px,
+                    color: warning == true ? $Palette.amber : $Palette.light,
+                )
+                col(skin: MeterSkin) {
+                    text(cells, skin: TextSkin, font_size: 14px)
+                    col(skin: MeterBezelSkin, border_color: $Palette.amber) {
+                        row(skin: MeterTrackSkin, key: "cell-bar") {
+                            frame(
+                                w: pct((cell_fraction ?? 0.0) * 100.0),
+                                h: 100%,
+                                bg: $Palette.amber,
+                            )
                         }
                     }
                 }
-                box {
-                    class: "meter"
-                    text(shields) { font-size: 14px }
-                    box {
-                        class: "meter-bezel"
-                        border-color: $(cyan)
-                        box {
-                            key: "shield-bar"
-                            class: "meter-track"
-                            box { class: "meter-part"; flex-grow: shield_fraction; bg: $(cyan) }
-                            box { class: "meter-part"; flex-grow: 1 - shield_fraction }
+                col(skin: MeterSkin) {
+                    text(shields, skin: TextSkin, font_size: 14px)
+                    col(skin: MeterBezelSkin, border_color: $Palette.cyan) {
+                        row(skin: MeterTrackSkin, key: "shield-bar") {
+                            frame(
+                                w: pct((shield_fraction ?? 0.0) * 100.0),
+                                h: 100%,
+                                bg: $Palette.cyan,
+                            )
                         }
                     }
                 }
             }
         }
-        box {
-            class: "plate"
-            text(controls) { key: "controls"; class: "controls" }
+        row(skin: PlateSkin) {
+            text(controls, skin: [TextSkin, ControlsSkin], key: "controls")
         }
-        box {
-            key: "result"
-            class: "result-layer"
-            display: show_result == true ? "flex" : "none"
-            box {
-                class: "plate result"
-                text(result) {
-                    key: "result-title"
-                    font-size: 31px
-                    text-align: "center"
-                    color: escaped == true ? $(mint) : $(amber)
-                }
-                text(reason) { key: "result-reason"; font-size: 16px; text-align: "center" }
+        row(skin: ResultLayerSkin, key: "result", display: show_result == true ? .auto : .none) {
+            col(skin: [PlateSkin, ResultSkin]) {
+                text(
+                    result,
+                    skin: TextSkin,
+                    key: "result-title",
+                    font_size: 31px,
+                    text_align: .center,
+                    color: escaped == true ? $Palette.mint : $Palette.amber,
+                )
+                text(
+                    reason,
+                    skin: TextSkin,
+                    key: "result-reason",
+                    font_size: 16px,
+                    text_align: .center,
+                )
             }
         }
     }

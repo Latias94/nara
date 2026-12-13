@@ -1,60 +1,61 @@
 @fret(1)
 
 extern callsign: String = "menu.callsign"
+
 extern readonly pulses: Int = "menu.pulses"
+
+const pickup_cue: AssetRef<Cue> = "audio/pickup.wav"
+
 action pulse() = "menu.pulse"
 
-style (.menu) {
+skin MenuSkin {
     margin: 16px
-    padding: 16px
-    width: 280px
-    flex-direction: "column"
+    pad: 16px
+    w: 280px
     gap: 10px
     bg: #14222e
-    border-width: 1
-    border-color: #465e71
-    radius: 10
+    border_width: 1px
+    border_color: #465e71
+    radius: 10px
 }
 
-style (.field) {
-    padding: 8px
-    min-height: 34px
+skin FieldSkin {
+    pad: 8px
+    h: clamp(34px, .fit, .unbounded)
     bg: #243f52
-    border-width: 1
-    border-color: #526d80
-    radius: 5
+    border_width: 1px
+    border_color: #526d80
+    radius: 5px
     color: #ebf4fc
+    when .hover { bg: #2b4d64 }
+    when .focused { border_color: #8be9df }
 }
 
-style (.field:hover) { bg: #2b4d64 }
-style (.field:focus) { border-color: #8be9df }
+component PulseButton() wraps headless::Button {
+    event activate()
+    stack(
+        skin: FieldSkin,
+        key: "pulse",
+        a11y_label: "Pulse",
+        cue_asset: pickup_cue,
+        cue_haptic: .light,
+    ) as export part trigger {
+        on press => emit self::activate()
+        text("Pulse", hit: .none)
+    }
+}
 
-template Menu {
-    box {
-        class: "menu"
-        text("Beacon controls") {
-            color: #ebf4fc
-            font-size: 22px
-            font-weight: 700
+export component Menu() {
+    col(skin: MenuSkin) {
+        text("Beacon controls", color: #ebf4fc, font_size: 22px, font_weight: 700)
+        PulseButton() {
+            on activate => emit pulse()
         }
-        button {
-            key: "pulse"
-            class: "field"
-            label: "Pulse"
-            on click => emit pulse()
-            @cue(click, "audio/pickup.wav", haptic: "light")
+        row(gap: 6px) {
+            text("Pulses", color: #adc1d3)
+            text(f"{pulses}", color: #8be9df)
         }
-        box {
-            gap: 6px
-            text("Pulses") { color: #adc1d3 }
-            text(f"{pulses}") { color: #8be9df }
-        }
-        text("Callsign") { color: #adc1d3 }
-        text_input {
-            key: "callsign"
-            class: "field"
-            value <=> callsign
-            wrap: false
-        }
+        text("Callsign", color: #adc1d3)
+        text_input(skin: FieldSkin, key: "callsign", value <=> callsign)
     }
 }

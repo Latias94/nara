@@ -210,7 +210,7 @@ impl WindowInputLifecycle {
 fn serial() -> Option<NonZeroU64> {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     SERIAL
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             value.checked_add(1)
         })
         .ok()

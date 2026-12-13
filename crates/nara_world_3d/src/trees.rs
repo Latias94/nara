@@ -1071,8 +1071,12 @@ mod wind_render_tests {
                 let mut shadow_x = 0.0;
                 let mut leaves = 0;
                 let mut shadows = 0;
-                for (i, (pixel, reference)) in
-                    moved.chunks_exact(4).zip(clear.chunks_exact(4)).enumerate()
+                for (i, (pixel, reference)) in moved
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(clear.as_chunks::<4>().0.iter())
+                    .enumerate()
                 {
                     let x = (i % extent.width as usize) as f32;
                     if pixel[1] > pixel[0].saturating_add(12)

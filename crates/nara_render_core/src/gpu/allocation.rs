@@ -33,7 +33,7 @@ impl Default for GpuAllocation {
     fn default() -> Self {
         let id = GpuAllocationId(
             NEXT_ALLOCATION
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                     next.checked_add(1)
                 })
                 .expect("GPU allocation ID space exhausted"),

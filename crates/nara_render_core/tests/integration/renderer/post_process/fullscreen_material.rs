@@ -95,12 +95,12 @@ fn typed_material_pixels_are_isolated_and_gpu_allocations_stop_after_warmup() {
                 image.native_texture().unwrap(),
                 extent,
             );
-            for row in pixels.chunks_exact(16) {
+            for row in pixels.as_chunks::<16>().0.iter() {
                 if *packet == split {
                     assert_eq!(row[..8], [[255, 0, 0, 255]; 8]);
                     assert_eq!(row[8..], [expected_right; 8]);
                 } else {
-                    assert_eq!(row, [[255; 4]; 16]);
+                    assert_eq!(*row, [[255; 4]; 16]);
                 }
             }
         }

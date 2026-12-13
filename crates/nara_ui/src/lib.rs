@@ -18,8 +18,8 @@ mod font;
 mod fret_plugin;
 #[cfg(feature = "wgpu")]
 mod input_route;
-#[cfg(feature = "fret-assets")]
-pub mod kit;
+#[cfg(all(feature = "fret-authoring", any(unix, windows)))]
+mod kit;
 #[cfg(feature = "runtime")]
 mod mounted_asset;
 #[cfg(feature = "wgpu")]
@@ -32,6 +32,10 @@ mod surface;
 mod ui_overlay;
 #[cfg(feature = "runtime")]
 mod world_ui;
+
+#[cfg(all(test, feature = "runtime"))]
+#[path = "../tests/support/document.rs"]
+pub(crate) mod test_support;
 
 #[cfg(feature = "runtime")]
 extern crate self as nara_ui;
@@ -65,7 +69,7 @@ pub use {
 };
 #[cfg(feature = "fret-assets")]
 pub use {
-    bundle::{FretBundleParseError, load_fret_blueprint},
+    bundle::load_fret_blueprint,
     fret_data::{self as data, UiValue, parse_blueprint},
 };
 #[cfg(feature = "wgpu")]

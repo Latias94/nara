@@ -43,26 +43,25 @@ fn cook_packages_a_fret_template_atlas_image_and_complete_shader() {
         "hud.fret",
         HUD,
         "nara.fret",
-        r#"
-        @fret(1)
-        import "panel.fret" as child
-        template Hud {
-            child::Panel
-            custom { width: 20px; height: 20px; material: "pulse.ui.wesl" }
-        }
-        "#,
+        r#"@fret(1)
+
+import "./panel.fret" as child
+
+export component Hud() {
+    child::Panel()
+    frame(w: 20px, h: 20px) @material("pulse.ui.wesl")
+}"#,
     );
     write(
         &assets,
         "panel.fret",
         COMPONENT,
         "nara.fret",
-        r#"
-        @fret(1)
-        export template Panel {
-            sprite { width: 10px; height: 10px; atlas: "status.atlas.json/tile" }
-        }
-        "#,
+        r#"@fret(1)
+
+export component Panel() {
+    sprite(w: 10px, h: 10px, texture: asset("status.atlas.json/tile"))
+}"#,
     );
     write(
         &assets,

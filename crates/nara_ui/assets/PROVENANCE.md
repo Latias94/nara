@@ -15,8 +15,11 @@
 
 ## Fret application kit
 
-The components, themes, and icons in `fret-ui-app/` come from the pinned Fret repository.
+The components, themes, locales, click cue, and icons in `fret-ui-app/` come from Fret
+revision `364cc9d56b99ee1f994ab8652cbf97d5542233e4`.
 The embedded index exports the hostless closure described in the [registry README](fret-ui-app/README.md).
-The MIT and Apache-2.0 licenses accompany the sources.
+The MIT and Apache-2.0 licenses accompany the sources. Inter and JetBrains Mono retain their
+upstream license files in `fret-ui-app/fonts/`.
 
-[Fret application registry at `67a3b7a0eb`](https://github.com/Latias94/fret/tree/67a3b7a0eb0f47df4bad62a210c814cd2853d947/kits/fret-ui-assets/assets/fret-ui-app)
+[Fret App Kit](https://github.com/fret-ui/fret/tree/364cc9d56b99ee1f994ab8652cbf97d5542233e4/kits/fret-ui-assets/assets/fret-ui-app)
+[Fret icons](https://github.com/fret-ui/fret/tree/364cc9d56b99ee1f994ab8652cbf97d5542233e4/kits/fret-ui-assets/assets/fret-ui-icons)

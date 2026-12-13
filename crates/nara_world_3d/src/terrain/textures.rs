@@ -374,7 +374,7 @@ fn build_layer(
                 resample_mip(mip, target, slot, output);
             }
         } else {
-            for pixel in output.chunks_exact_mut(4) {
+            for pixel in output.as_chunks_mut::<4>().0.iter_mut() {
                 pixel.copy_from_slice(&slot.neutral_texel());
             }
         }
@@ -413,7 +413,7 @@ fn resample_mip(mip: ImageMip<'_>, target: ImageExtent, slot: TextureSlot, bytes
     });
     let (texels, _) = mip.bytes.as_chunks::<4>();
     for (y, row) in (0..target.height).zip(bytes.chunks_exact_mut(target.width as usize * 4)) {
-        for (x, pixel) in (0..target.width).zip(row.chunks_exact_mut(4)) {
+        for (x, pixel) in (0..target.width).zip(row.as_chunks_mut::<4>().0.iter_mut()) {
             let mut sum = [0.0; 4];
             for (src_y, weight_y) in box_taps(y, height, target.height) {
                 for (src_x, weight_x) in box_taps(x, width, target.width) {
@@ -463,7 +463,7 @@ mod tests {
     fn checkerboard_mips_average_in_linear_light() {
         const EDGE: usize = 2048;
         let mut checkerboard = vec![255; EDGE * EDGE * 4];
-        for (index, pixel) in checkerboard.chunks_exact_mut(4).enumerate() {
+        for (index, pixel) in checkerboard.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             if (index + index / EDGE).is_multiple_of(2) {
                 pixel[..3].fill(0);
             }
@@ -482,8 +482,10 @@ mod tests {
         for mip in layer.mips() {
             assert!(
                 mip.bytes
-                    .chunks_exact(4)
-                    .all(|pixel| pixel == [188, 188, 188, 255])
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| *pixel == [188, 188, 188, 255])
             );
         }
     }

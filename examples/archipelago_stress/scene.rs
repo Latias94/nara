@@ -1209,7 +1209,7 @@ fn basalt_mesh() -> DemoResult<MeshAsset> {
     let mut positions = Vec::new();
     let mut normals = Vec::new();
     let indices: Vec<_> = source.indices().iter().collect();
-    for face in indices.chunks_exact(3) {
+    for face in indices.as_chunks::<3>().0.iter() {
         let corner = |index: u32| {
             let point = source.positions()[index as usize];
             let warp = 1.0 + 0.24 * (point.dot(Vec3::new(10.1, -8.7, 13.7))).sin();

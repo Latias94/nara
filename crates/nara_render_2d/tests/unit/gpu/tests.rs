@@ -333,8 +333,8 @@ pub(crate) fn read(
         .get_mapped_range()
         .unwrap()
         .chunks_exact(stride as usize)
-        .flat_map(|row| row[..extent.width as usize * 4].chunks_exact(4))
-        .map(|pixel| pixel.try_into().unwrap())
+        .flat_map(|row| row[..extent.width as usize * 4].as_chunks::<4>().0.iter())
+        .copied()
         .collect()
 }
 

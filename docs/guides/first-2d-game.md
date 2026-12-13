@@ -1,7 +1,7 @@
 # Your first 2D game
 
 The 2D starter opens a desktop window and spins a sprite in front of a camera authored in RON.
-Use Rust 1.97.1 or newer. From a Nara checkout, install the CLI and generate a project in a new
+Use Rust 1.100.0 or newer. From a Nara checkout, install the CLI and generate a project in a new
 directory.
 
 ```text

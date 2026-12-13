@@ -1,75 +1,44 @@
 @fret(1)
+import { AppTokens } from "../themes/light.fret"
 
-import "badge.fret"
-@style-facts {
-    tone: StatusTone
-}
+import { StatusTone, StatusIcon, status_ink, status_tint, status_border } from "./badge.fret"
 
-style (.app-status-tint[tone=success]) { bg: $(status.success-tint) }
-style (.app-status-tint[tone=warning]) { bg: $(status.warning-tint) }
-style (.app-status-tint[tone=danger]) { bg: $(status.danger-tint) }
-style (.app-status-tint[tone=info]) { bg: $(status.info-tint) }
-style (.app-status-ink[tone=success]) { color: $(status.success-ink) }
-style (.app-status-ink[tone=warning]) { color: $(status.warning-ink) }
-style (.app-status-ink[tone=danger]) { color: $(status.danger-ink) }
-
-style (.app-alert) {
-    width: 100%
-    min-width: 0px
-    align-items: "start"
-    gap: $(space.sm)
-    padding: $(space.md)
-    bg: $(status.info-tint)
-    border-width: 1
-    border-color: $(border.subtle)
-    radius: $(radius.md)
-}
-style (.app-alert-body) {
-    min-width: 0px
-    flex-grow: 1
-    flex-direction: "column"
-    gap: $(space.xs)
-}
-style (.app-alert-title) {
-    color: $(status.info-ink)
-    font-family: $(font.ui)
-    font-size: $(font.size-md)
-    font-weight: 600
-    overflow-wrap: "anywhere"
-}
-style (.app-alert-description) {
-    color: $(text.primary)
-    font-family: $(font.ui)
-    font-size: $(font.size-sm)
-    overflow-wrap: "anywhere"
-}
-export template Alert {
-    param title: String = "Notice"
-    param description: String = ""
-    param tone: StatusTone = info
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    box &alert export @part(root) ...root @fact(tone, tone) {
-        class: "app-alert app-status-tint"
-        role: match (tone) { danger => "alert", _ => "status" }
-        aria-live: match (tone) { danger => "assertive", _ => "polite" }
-        labelled-by: "#alert_title"
-        described-by: "#alert_description"
-        StatusIcon &alert_icon(tone: tone, margin_top: $(space.xs) / 2) export @part(icon = icon)
-        box &alert_body @part(body) {
-            class: "app-alert-body"
-            text &alert_title @part(title) @fact(tone, tone) {
-                key: "alert_title"
-                class: "app-alert-title app-status-ink"
-                value: title
+export component Alert(
+    title: String = "Notice",
+    description: String = "",
+    tone: StatusTone = .Info,
+    show_actions: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    row(
+        w: 100%,
+        pad: $AppTokens.space.md,
+        gap: $AppTokens.space.sm,
+        align_y: .start,
+        radius: $AppTokens.radius.md,
+        bg: status_tint(tone),
+        border: { width: 1px, color: status_border(tone) },
+        text_style: $AppTokens.font.body,
+        color: status_ink(tone),
+        a11y_live: tone == .Danger ? .assertive : .polite,
+        ...root,
+        role: match tone { .Danger => .alert, _ => .status },
+        a11y_label: title,
+    ) as export part root: Skin<Paint, Typography> {
+        StatusIcon(tone: tone, margin_top: 2px) as export part icon = icon
+        col(w: 1fr, gap: $AppTokens.space.xs) as export part body: Skin<Paint, Typography> {
+            text(title, font_weight: 600, selectable: false)
+                as export part title: Skin<Paint, Typography>
+            if description != "" {
+                text(description, overflow_wrap: .anywhere, selectable: true)
+                    as export part description: Skin<Paint, Typography>
             }
-            if (description != "") {
-                text &alert_description @part(description) {
-                    key: "alert_description"
-                    class: "app-alert-description"
-                    value: description
-                }
+            slot
+        }
+        if show_actions {
+            row(gap: $AppTokens.space.xs, align_y: .center) as export part actions: Skin<Paint> {
+                slot actions
             }
-            slot default
         }
     }
 }

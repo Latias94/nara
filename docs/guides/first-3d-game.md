@@ -1,7 +1,7 @@
 # Your first 3D game
 
 The 3D starter builds a spinning beacon from a RON scene, a prefab, and a Rust component. Use
-Rust 1.97.1 or newer. Generate it from the engine checkout.
+Rust 1.100.0 or newer. Generate it from the engine checkout.
 
 ```text
 cargo install --locked --path crates/nara_cli --bin nara

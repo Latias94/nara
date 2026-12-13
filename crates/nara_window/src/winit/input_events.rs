@@ -536,4 +536,5 @@ const fn touch_phase(phase: WinitTouchPhase) -> TouchPhase {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../../tests/unit/winit/input_events.rs"]
 mod tests;

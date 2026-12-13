@@ -24,8 +24,8 @@ use nara::{
     },
     ui::{
         Ui, UiDocument, UiFrameWork, UiPlugin, UiPresentation, UiSurfaceMode,
-        core::text::Blob,
-        data::{UiValue, parse_blueprint},
+        core::{TextureResolution, text::Blob},
+        data::{UiBlueprint, UiValue, asset::AssetUri, parse_blueprint},
     },
     window::{Window, WindowId, WindowResolution, WindowSafeAreaInsets},
 };
@@ -47,24 +47,26 @@ const ATLAS: &str = "atlas.png";
 const FALLBACK_FONT: &[u8] =
     include_bytes!("../../reference-game/assets/fonts/NotoSansSC-Callsign.otf");
 
-const ORDERED_HUD: &str = r##"
-@fret(1)
-extern caption: String?
-template Hud {
-    box {
-        position: "absolute"
-        inset-left: 8px
-        inset-top: 8px
-        width: 24px
-        height: 24px
-        clip-children: true
-        box { position: "absolute"; inset-left: 0px; inset-top: 0px; width: 32px; height: 32px; bg: #ff000080 }
-        box { position: "absolute"; inset-left: 8px; inset-top: 8px; width: 32px; height: 32px; bg: #00ff0080; radius: 6px }
-        sprite { position: "absolute"; inset-left: 2px; inset-top: 12px; width: 4px; height: 20px; texture: "atlas.png" }
+const ORDERED_HUD: &str = r##"@fret(1)
+
+extern caption: String
+
+export component Hud() {
+    stack(inset_start: 8px, inset_top: 8px, w: 24px, h: 24px, overflow: .clip) {
+        frame(inset_start: 0px, inset_top: 0px, w: 32px, h: 32px, bg: #ff000080)
+        frame(inset_start: 8px, inset_top: 8px, w: 32px, h: 32px, bg: #00ff0080, radius: 6px)
+        sprite(inset_start: 2px, inset_top: 12px, w: 4px, h: 20px, texture: asset("atlas.png"))
     }
-    text { position: "absolute"; inset-left: 6px; inset-top: 35px; width: 54px; height: 24px; value: caption; font-size: 16px; color: #ffffff }
-}
-"##;
+    text(
+        caption,
+        inset_start: 6px,
+        inset_top: 35px,
+        w: 54px,
+        h: 24px,
+        font_size: 16px,
+        color: #ffffff,
+    )
+}"##;
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
@@ -201,13 +203,16 @@ fn hud_preserves_sibling_order_clip_and_alpha_over_the_scene() {
         let mut document = ui.document_mut(hud).unwrap();
         // Fret omits pending textures (ID zero). Reference an unregistered GPU
         // texture to exercise the rejected submission path.
-        set_value(
-            &mut document,
-            "$asset::missing.png",
-            UiValue::Texture(nara::ui::render::TextureId(2)),
-        );
+        let missing = "missing.png";
+        assert!(document.data_mut().set_texture_resolution(
+            &AssetUri::new(missing).unwrap(),
+            TextureResolution::Ready(nara::ui::render::TextureId(2)),
+        ));
         document
-            .patch(parse_blueprint(&ORDERED_HUD.replace(ATLAS, "missing.png")).unwrap())
+            .patch(image_blueprint(
+                &ORDERED_HUD.replace(ATLAS, missing),
+                missing,
+            ))
             .unwrap();
     }
     let missing = RenderInput::capture(world, window_packet(source, 11, &window));
@@ -226,8 +231,10 @@ fn hud_preserves_sibling_order_clip_and_alpha_over_the_scene() {
     let (output, _) = renderer.render_to_image(world, &direct).unwrap();
     assert!(
         readback(&context, output.native_texture().unwrap())
-            .chunks_exact(4)
-            .all(|rgba| rgba == BLUE_PIXEL)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|rgba| *rgba == BLUE_PIXEL)
     );
     drop(output);
     assert_eq!(
@@ -262,7 +269,7 @@ fn hud_preserves_sibling_order_clip_and_alpha_over_the_scene() {
 }
 
 fn ordered_hud() -> UiDocument {
-    let mut document = document(ORDERED_HUD);
+    let mut document = UiDocument::new(image_blueprint(ORDERED_HUD, ATLAS), "Hud").unwrap();
     document.register_font(Blob::new(Arc::new(FALLBACK_FONT)));
     set_value(&mut document, "caption", UiValue::Str("A航".into()));
     bind_atlas(
@@ -289,12 +296,11 @@ fn window_safe_area_preserves_physical_insets_at_double_dpi() {
         .with_safe_area_insets(WindowSafeAreaInsets::new(12.0, 18.0, 4.0, 8.0).unwrap());
     let hud = world.non_send_mut::<Ui>().mount(
         document(
-            r##"
-@fret(1)
-template Hud {
-    box { key: "marker"; width: 8px; height: 6px; bg: #ffff00 }
-}
-"##,
+            r##"@fret(1)
+
+export component Hud() {
+    frame(key: "marker", w: 8px, h: 6px, bg: #ffff00)
+}"##,
         ),
         screen(RenderTarget::PrimaryWindow),
     );
@@ -356,16 +362,36 @@ template Hud {
     renderer.check_errors().unwrap();
 }
 
-const SLICED_HUD: &str = r#"
-@fret(1)
-extern region: Vec4?
-extern borders: Vec4?
-template Hud {
-    nine_slice { position: "absolute"; inset-left: 4px; inset-top: 4px; width: 22px; height: 20px; texture: "atlas.png"; uv: region; nine-slice: borders }
-    nine_slice { position: "absolute"; inset-left: 31px; inset-top: 4px; width: 2px; height: 2px; texture: "atlas.png"; uv: region; nine-slice: borders }
-    sprite { position: "absolute"; inset-left: -4px; inset-top: 32px; width: 6px; height: 6px; texture: "atlas.png"; uv: region }
-}
-"#;
+const SLICED_HUD: &str = r#"@fret(1)
+
+export component Hud() {
+    nine_slice(
+        inset_start: 4px,
+        inset_top: 4px,
+        w: 22px,
+        h: 20px,
+        texture: asset("atlas.png"),
+        uv: (0.25, 0.25, 0.625, 0.625),
+        nine_slice: (2px, 2px, 2px, 2px),
+    )
+    nine_slice(
+        inset_start: 31px,
+        inset_top: 4px,
+        w: 2px,
+        h: 2px,
+        texture: asset("atlas.png"),
+        uv: (0.25, 0.25, 0.625, 0.625),
+        nine_slice: (2px, 2px, 2px, 2px),
+    )
+    sprite(
+        inset_start: -4px,
+        inset_top: 32px,
+        w: 6px,
+        h: 6px,
+        texture: asset("atlas.png"),
+        uv: (0.25, 0.25, 0.625, 0.625),
+    )
+}"#;
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
@@ -449,14 +475,8 @@ fn sliced_hud(colors: [[[u8; 4]; 3]; 3]) -> UiDocument {
             pixels.extend(color);
         }
     }
-    let mut document = document(SLICED_HUD);
+    let mut document = UiDocument::new(image_blueprint(SLICED_HUD, ATLAS), "Hud").unwrap();
     bind_atlas(&mut document, 16, ImageColorSpace::Linear, pixels);
-    set_value(
-        &mut document,
-        "region",
-        UiValue::Vec4([0.25, 0.25, 0.625, 0.625]),
-    );
-    set_value(&mut document, "borders", UiValue::Vec4([2.0; 4]));
     document
 }
 
@@ -482,21 +502,14 @@ fn post_process_leaves_hud_pixels_crisp() {
     let mut ui = Ui::default();
     let hud = ui.mount(
         document(
-            r##"
-        @fret(1)
-        template Hud {
-            box { position: "absolute"; inset-left: 4px; inset-top: 4px; width: 2px; height: 1px; bg: #ffff00 }
-            box {
-                position: "absolute"
-                inset-left: 8px
-                inset-top: 8px
-                width: 52px
-                height: 24px
-                bg: #000000
-                text { value: "HUD"; font-size: 16px; color: #ffffff }
-            }
-        }
-        "##,
+            r##"@fret(1)
+
+export component Hud() {
+    frame(inset_start: 4px, inset_top: 4px, w: 2px, h: 1px, bg: #ffff00)
+    row(inset_start: 8px, inset_top: 8px, w: 52px, h: 24px, bg: #000000) {
+        text("HUD", font_size: 16px, color: #ffffff)
+    }
+}"##,
         ),
         UiSurfaceMode::Offscreen(image.image()),
     );
@@ -615,12 +628,11 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
     ui.install_overlays(renderer.passes_mut()).unwrap();
     ui.mount(
         document(
-            r##"
-        @fret(1)
-        template Hud {
-            box { position: "absolute"; inset-left: 26px; inset-top: 30px; width: 4px; height: 4px; bg: #ffff00 }
-        }
-        "##,
+            r##"@fret(1)
+
+export component Hud() {
+    frame(inset_start: 26px, inset_top: 30px, w: 4px, h: 4px, bg: #ffff00)
+}"##,
         ),
         screen(RenderTarget::PrimaryWindow),
     );
@@ -650,13 +662,15 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
     };
     let panel = ui.mount(
         document(
-            r##"
-        @fret(1)
-        action gate_inspect() = "gate.inspect"
-        template Hud {
-            box { position: "absolute"; inset-left: 0px; inset-top: 0px; width: 220px; height: 80px; bg: #00ff00; on click => emit gate_inspect() }
-        }
-        "##,
+            r##"@fret(1)
+
+action gate_inspect() = "gate.inspect"
+
+export component Hud() {
+    row(inset_start: 0px, inset_top: 0px, w: 220px, h: 80px, bg: #00ff00) {
+        on click => emit gate_inspect()
+    }
+}"##,
         ),
         panel_surface(false, false),
     );
@@ -740,6 +754,24 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
 
 fn document(source: &str) -> UiDocument {
     UiDocument::new(parse_blueprint(source).unwrap(), "Hud").unwrap()
+}
+
+fn image_blueprint(source: &str, path: &str) -> UiBlueprint {
+    const MANIFEST: &str =
+        "[package]\nname = 'ordered_hud'\nversion = '1.0.0'\nrole = 'app'\nentry = 'hud.fret'\n";
+    UiBlueprint::from_package_files(
+        "",
+        [
+            ("fret.toml", MANIFEST.as_bytes()),
+            ("hud.fret", source.as_bytes()),
+            (
+                path,
+                include_bytes!("../../reference-game/assets/power-cell.png").as_slice(),
+            ),
+        ]
+        .map(|(path, bytes)| (path.to_owned(), bytes.to_vec())),
+    )
+    .unwrap()
 }
 
 fn bind_atlas(document: &mut UiDocument, size: u32, space: ImageColorSpace, pixels: Vec<u8>) {

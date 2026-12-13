@@ -1,227 +1,265 @@
 @fret(1)
+import { AppTokens } from "../themes/light.fret"
 
-import "button.fret"
-import "overlay_motion.fret"
+import { AppTextSkin, AppControl } from "./button.fret"
 
-@style-facts {
-    edge: String
+import { OverlaySurfaceSkin, OverlayTitleSkin, OverlayDescriptionSkin } from "./overlay_motion.fret"
+
+export enum OverlayEdge { Start, End, Left, Right, Top, Bottom }
+
+keyframes left_enter { from { transform: { x: -360dp } } to { transform: { x: 0dp } } }
+
+keyframes left_exit { from { transform: { x: 0dp } } to { transform: { x: -360dp } } }
+
+keyframes right_enter { from { transform: { x: 360dp } } to { transform: { x: 0dp } } }
+
+keyframes right_exit { from { transform: { x: 0dp } } to { transform: { x: 360dp } } }
+
+keyframes top_enter { from { transform: { y: -420dp } } to { transform: { y: 0dp } } }
+
+keyframes top_exit { from { transform: { y: 0dp } } to { transform: { y: -420dp } } }
+
+keyframes bottom_enter { from { transform: { y: 420dp } } to { transform: { y: 0dp } } }
+
+keyframes bottom_exit { from { transform: { y: 0dp } } to { transform: { y: 420dp } } }
+
+skin EdgeMotion(edge: OverlayEdge) {
+    when edge == .Left || (edge == .Start && !.rtl) || (edge == .End && .rtl) {
+        @animation(
+            frames: left_enter,
+            duration: 240ms,
+            track: "edge.enter",
+            curve: .ease_out,
+            phase: .enter,
+        )
+        @animation(
+            frames: left_exit,
+            duration: 180ms,
+            track: "edge.exit",
+            curve: .ease_in,
+            phase: .exit,
+        )
+    }
+    when edge == .Right || (edge == .End && !.rtl) || (edge == .Start && .rtl) {
+        @animation(
+            frames: right_enter,
+            duration: 240ms,
+            track: "edge.enter",
+            curve: .ease_out,
+            phase: .enter,
+        )
+        @animation(
+            frames: right_exit,
+            duration: 180ms,
+            track: "edge.exit",
+            curve: .ease_in,
+            phase: .exit,
+        )
+    }
+    when edge == .Top {
+        @animation(
+            frames: top_enter,
+            duration: 240ms,
+            track: "edge.enter",
+            curve: .ease_out,
+            phase: .enter,
+        )
+        @animation(
+            frames: top_exit,
+            duration: 180ms,
+            track: "edge.exit",
+            curve: .ease_in,
+            phase: .exit,
+        )
+    }
+    when edge == .Bottom {
+        @animation(
+            frames: bottom_enter,
+            duration: 240ms,
+            track: "edge.enter",
+            curve: .ease_out,
+            phase: .enter,
+        )
+        @animation(
+            frames: bottom_exit,
+            duration: 180ms,
+            track: "edge.exit",
+            curve: .ease_in,
+            phase: .exit,
+        )
+    }
 }
 
-style (.app-edge-overlay[edge="left"], .app-edge-overlay[edge="start"]) {
-    side: "left"
+fn overlay_edge(side: String) -> OverlayEdge {
+    match side {
+        "left" => .Left,
+        "right" => .Right,
+        "top" => .Top,
+        "bottom" => .Bottom,
+        "start" => .Start,
+        _ => .End,
+    }
 }
-style (.app-edge-overlay[edge="right"], .app-edge-overlay[edge="end"]) {
-    side: "right"
-}
-style (.app-edge-overlay[edge="start"]:rtl) { side: "right" }
-style (.app-edge-overlay[edge="end"]:rtl) { side: "left" }
-style (.app-edge-overlay[edge="top"]) { side: "top" }
-style (.app-edge-overlay[edge="bottom"]) { side: "bottom" }
 
-style (.app-edge-panel) {
-    padding: $(space.xl)
-    max-height: $(env.vh)
-    opacity: 1
-    translate-x: 0
-    translate-y: 0
-    @transition(opacity, 240ms, "ease-out")
-    @transition(translate-x, 240ms, "ease-out")
-    @transition(translate-y, 240ms, "ease-out")
-}
-style (.app-edge-panel[data-state="closed"]:not(:ending)) {
-    @transition(opacity, 0ms, "linear")
-    @transition(translate-x, 0ms, "linear")
-    @transition(translate-y, 0ms, "linear")
-}
-style (.app-edge-panel:ending) {
-    @transition(opacity, 180ms, "ease-in")
-    @transition(translate-x, 180ms, "ease-in")
-    @transition(translate-y, 180ms, "ease-in")
-}
-style (.app-edge-panel:starting, .app-edge-panel:ending, .app-edge-panel[data-state="closed"]) {
-    opacity: 0
-}
-style (.app-edge-panel[data-edge="left"], .app-edge-panel[data-edge="right"]) {
-    width: min(384, $(env.vw))
-    height: $(env.vh)
-}
-style (.app-edge-panel.drawer[data-edge="left"], .app-edge-panel.drawer[data-edge="right"]) {
-    width: min(520, $(env.vw))
-}
-style (.app-edge-panel[data-edge="top"], .app-edge-panel[data-edge="bottom"]) {
-    width: $(env.vw)
-    height: min(384, $(env.vh))
-}
-style (.app-edge-panel.drawer[data-edge="top"], .app-edge-panel.drawer[data-edge="bottom"]) {
-    height: "auto"
-    max-height: min(520, $(env.vh))
-}
-style (.app-edge-panel[data-edge="right"]) {
-    radius-top-right: 0px
-    radius-bottom-right: 0px
-    :is(:starting, :ending, [data-state="closed"]) { translate-x: 56 }
-}
-style (.app-edge-panel[data-edge="left"]) {
-    radius-top-left: 0px
-    radius-bottom-left: 0px
-    :is(:starting, :ending, [data-state="closed"]) { translate-x: -56 }
-}
-style (.app-edge-panel[data-edge="bottom"]) {
-    radius-bottom-left: 0px
-    radius-bottom-right: 0px
-    :is(:starting, :ending, [data-state="closed"]) { translate-y: 56 }
-}
-style (.app-edge-panel[data-edge="top"]) {
-    radius-top-left: 0px
-    radius-top-right: 0px
-    :is(:starting, :ending, [data-state="closed"]) { translate-y: -56 }
-}
-style (.app-edge-body) {
-    min-height: 0px
-    flex-grow: 1
-    flex-direction: "column"
-    gap: $(space.sm)
-    overscroll-behavior: "contain"
-}
-style (.app-edge-footer) {
-    flex-shrink: 0
-    justify-content: "end"
-}
-style (.app-drawer-handle) {
-    height: $(space.lg)
-    flex-shrink: 0
-    align-items: "center"
-    justify-content: "center"
-}
-style (.app-drawer-grip) {
-    width: $(control.height)
-    height: 4px
-    radius: $(radius.xs)
-    bg: $(border.strong)
-}
-template EdgePanel {
-    param title: String
-    param description: String
-    param close_label: String
-    param drawer: Bool = false
-    param swipe: Bool = false
-    box &edge_panel @part(content) @class(drawer, drawer) {
-        class: "app-overlay-surface app-edge-panel"
-        labelled-by: "#edge_title"
-        described-by: "#edge_description"
-        if (drawer || swipe) {
-            box &drawer_handle @part(handle) {
-                class: "app-drawer-handle"
-                box &drawer_grip {
-                    class: "app-drawer-grip"
-                    pointer-filter: "ignore-tree"
-                }
+component EdgePanel(
+    title: String,
+    description: String,
+    close_label: String,
+    swipe: Bool,
+    side: String,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    let edge = overlay_edge(side)
+    let horizontal = side == "top" || side == "bottom"
+    col(
+        w: clamp(0dp, horizontal ? 100vw : 360dp, 100vw),
+        h: clamp(0dp, horizontal ? 420dp : 100vh, 100vh),
+        skin: [OverlaySurfaceSkin, EdgeMotion(edge: edge)],
+        gap: $AppTokens.space.md,
+        ...root,
+        labelled_by: &edge_title,
+        described_by: &edge_description,
+        anchor: match edge {
+            .Top => .top,
+            .Bottom => .bottom,
+            .Left => .left,
+            .Right => .right,
+            .Start => .start,
+            .End => .end,
+        },
+    ) as export part content: Skin<Paint, Typography> {
+        if swipe {
+            frame(w: 100%, h: 24px, hit: .opaque) as export part handle: Skin<Paint> {
+                frame(
+                    w: 36px,
+                    h: 4px,
+                    anchor: .center,
+                    bg: $AppTokens.border.strong,
+                    radius: $AppTokens.radius.pill,
+                    a11y: .decorative,
+                    hit: .none,
+                )
             }
         }
-        text &edge_title @part(title) {
-            key: "edge_title"
-            class: "app-overlay-title"
-            value: title
+        text &edge_title(title, skin: OverlayTitleSkin, selectable: false)
+        if description != "" && description != title {
+            text &edge_description(description, skin: OverlayDescriptionSkin, selectable: true)
         }
-        if (description != "") {
-            text &edge_description @part(description) {
-                key: "edge_description"
-                class: "app-overlay-description"
-                value: description
-            }
+        scroll_view(w: 100%, h: 1fr, axis: .y, overscroll: .contain)
+            as export part body: Skin<Paint> {
+            slot
         }
-        scroll_view &edge_body {
-            class: "app-edge-body"
-            scroll-axis: "vertical"
-            slot default
-        }
-        box &edge_footer {
-            class: "app-edge-footer"
-            button &edge_close @part(close) {
-                class: "app-button app-button-text app-button-variant-outline app-button-size-md"
-                label: close_label
-            }
+        row(skin: AppControl, a11y_label: close_label)
+            as export part close: Skin<Paint, Typography> {
+            text(close_label, selectable: false)
         }
     }
 }
-export template Sheet {
-    param inout open: Bool
-    param title: String = "Details"
-    param description: String = ""
-    param trigger_label: String = "Open sheet"
-    param close_label: String = "Close"
+
+export component Sheet(
+    inout open: Bool,
+    title: String = "Details",
+    description: String = "",
+    trigger_label: String = "Open sheet",
+    attached: Bool = false,
+    close_label: String = "Close",
+    side: String = "end",
+    swipe: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Sheet {
     event open_change()
-    param side: String = "end"
-    param swipe: Bool = false
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    sheet &sheet @fact(edge, side) ...root {
-        key: "sheet"
-        class: "app-edge-overlay"
-        trigger-wrapper: has_slot("trigger")
-        swipe: swipe
-        open <=>? open
-        on open-change => emit self::open_change()
-        scrim-color: $(scrim.modal)
-        scrim-blur: ($(env.reduced-transparency) == true) || ($(env.high-contrast) == true) ? 0 : $(overlay.blur)
-        if (has_slot("trigger")) {
-            box &sheet_trigger_anchor @part(trigger) {
-                focusable: false
-                slot trigger
-            }
-        } else {
-            button &sheet_trigger @part(trigger) {
-                class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
-                label: trigger_label
+    col(
+        key: "sheet",
+        w: 100%,
+        gap: $AppTokens.space.sm,
+        skin: AppTextSkin,
+        ...root,
+        open <=>? open,
+        trigger_wrapper: attached,
+        side: side == "start" ? "left" : side == "end" ? "right" : side,
+        swipe: swipe,
+        scrim_color: $AppTokens.scrim.modal,
+        scrim_blur: $env.prefers_high_contrast ? 0px : $AppTokens.overlay.blur,
+    ) as export part root: Skin<Paint> {
+        on open_change => emit self::open_change()
+        when .rtl { side: side == "start" ? "right" : side == "end" ? "left" : side }
+        row(
+            w: .fit,
+            skin: AppControl,
+            display: attached ? .contents : .auto,
+            a11y_label: trigger_label,
+        ) as export part trigger: Skin<Paint, Typography> {
+            slot trigger {
+                if !attached {
+                    text(trigger_label, selectable: false)
+                }
             }
         }
-        EdgePanel &sheet_panel(
+        EdgePanel(
             title: title,
             description: description,
             close_label: close_label,
             swipe: swipe,
-        ) {
-            slot default {
-                slot default
+            side: side,
+        ) as export part content = content {
+            export part handle = handle
+            export part close = close
+            fill {
+                slot
             }
         }
     }
 }
-export template Drawer {
-    param inout open: Bool
-    param title: String = "Details"
-    param description: String = ""
-    param trigger_label: String = "Open drawer"
-    param close_label: String = "Close"
+
+export component Drawer(
+    inout open: Bool,
+    title: String = "Details",
+    description: String = "",
+    trigger_label: String = "Open drawer",
+    attached: Bool = false,
+    close_label: String = "Close",
+    side: String = "bottom",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Drawer {
     event open_change()
-    param side: String = "bottom"
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    drawer &drawer @fact(edge, side) ...root {
-        key: "drawer"
-        class: "app-edge-overlay"
-        trigger-wrapper: has_slot("trigger")
-        open <=>? open
-        on open-change => emit self::open_change()
-        scrim-color: $(scrim.modal)
-        scrim-blur: ($(env.reduced-transparency) == true) || ($(env.high-contrast) == true) ? 0 : $(overlay.blur)
-        if (has_slot("trigger")) {
-            box &drawer_trigger_anchor @part(trigger) {
-                focusable: false
-                slot trigger
-            }
-        } else {
-            button &drawer_trigger @part(trigger) {
-                class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
-                label: trigger_label
+    col(
+        key: "drawer",
+        w: 100%,
+        gap: $AppTokens.space.sm,
+        skin: AppTextSkin,
+        ...root,
+        open <=>? open,
+        trigger_wrapper: attached,
+        side: side == "start" ? "left" : side == "end" ? "right" : side,
+        swipe: true,
+        scrim_color: $AppTokens.scrim.modal,
+        scrim_blur: $env.prefers_high_contrast ? 0px : $AppTokens.overlay.blur,
+    ) as export part root: Skin<Paint> {
+        on open_change => emit self::open_change()
+        when .rtl { side: side == "start" ? "right" : side == "end" ? "left" : side }
+        row(
+            w: .fit,
+            skin: AppControl,
+            display: attached ? .contents : .auto,
+            a11y_label: trigger_label,
+        ) as export part trigger: Skin<Paint, Typography> {
+            slot trigger {
+                if !attached {
+                    text(trigger_label, selectable: false)
+                }
             }
         }
-        EdgePanel &drawer_panel(
+        EdgePanel(
             title: title,
             description: description,
             close_label: close_label,
-            drawer: true,
-        ) {
-            slot default {
-                slot default
+            swipe: true,
+            side: side,
+        ) as export part content = content {
+            export part handle = handle
+            export part close = close
+            fill {
+                slot
             }
         }
     }

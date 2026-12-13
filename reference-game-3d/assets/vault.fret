@@ -1,22 +1,27 @@
 @fret(1)
 
-@tokens {
-    ink: #eaf6f8
-    muted: #adc4cd
-    cyan: #8ee8f1
-    amber: #ffd080
-    green: #9af0bf
-    edge: #3f5f6c
-    panel: #0c1b24f5
+tokens Palette {
+    ink: Color = #eaf6f8
+    muted: Color = #adc4cd
+    cyan: Color = #8ee8f1
+    amber: Color = #ffd080
+    green: Color = #9af0bf
+    edge: Color = #3f5f6c
+    panel: Color = #0c1b24f5
 }
 
 extern readonly phase: String = "vault.phase"
+
 extern readonly paused: Bool = "vault.paused"
+
 extern readonly pulse_in_flight: Bool = "vault.pulse_in_flight"
 
 computed won: Bool = phase == "won"
+
 computed open: Bool = phase == "open" || won
+
 computed can_activate_terminal: Bool = phase == "charge" && paused != true
+
 computed objective: String = (
     paused == true ? "Paused. Press Esc to resume."
     : (won ? "Vault cleared. Press R to start a new run."
@@ -24,262 +29,236 @@ computed objective: String = (
     : (phase == "charge" ? "Click Activate relay at the gate or press E to fire a pulse."
     : "Jump the ridge and collect the amber power cell.")))
 )
+
 computed cell: String = phase == "locked" ? "Missing" : "Secured"
+
 computed pulse: String = open ? "Sent" : (phase == "charge" ? (pulse_in_flight == true ? "In flight" : "Ready") : "Offline")
+
 computed gate: String = open ? "OPEN" : (phase == "charge" ? "CHARGE" : "LOCKED")
-computed signal: Color = open ? $(green) : (phase == "charge" ? $(cyan) : $(amber))
+
+computed signal: Color = open ? $Palette.green : (phase == "charge" ? $Palette.cyan : $Palette.amber)
 
 action resume() = "vault.resume"
+
 action restart() = "vault.restart"
+
 action activate_terminal() = "vault.activate-terminal"
 
-style (.overlay) {
-    position: "absolute"
-    width: 100vw
-    height: 100vh
-    inset-start: 0px
-    inset-top: 0px
-    flex-direction: "column"
-    justify-content: "space-between"
-    align-items: "start"
-    padding-start: "safe-start+16"
-    padding-end: "safe-end+16"
-    padding-top: "safe-top+16"
-    padding-bottom: "safe-bottom+16"
+skin OverlaySkin {
+    w: 100vw
+    h: 100vh
+    inset_start: 0px
+    inset_top: 0px
+    distribute: .space_between
+    align: .start
     gap: 8px
-    pointer-filter: "ignore-self"
+    hit: .passthrough
 }
 
-style (.plate) {
-    bg: $(panel)
-    border-width: 1
-    border-color: $(edge)
-    radius: 8
-    padding: 12px
-    pointer-filter: "ignore-tree"
+skin PlateSkin {
+    bg: $Palette.panel
+    border_width: 1px
+    border_color: $Palette.edge
+    radius: 8px
+    pad: 12px
+    hit: .none
 }
 
-style (.mission) {
-    flex-direction: "column"
+skin MissionSkin {
     gap: 7px
 }
 
-style (.eyebrow) {
-    font-size: 13px
-    font-weight: 700
-    color: $(cyan)
+skin EyebrowSkin {
+    font_size: 13px
+    font_weight: 700
+    color: $Palette.cyan
 }
 
-style (.objective) {
-    font-size: 18px
-    color: $(ink)
+skin ObjectiveSkin {
+    font_size: 18px
+    color: $Palette.ink
 }
 
-style (.status-row) {
-    flex-wrap: "wrap"
+skin StatusRowSkin {
+    wrap: true
     gap: 9px
 }
 
-style (.status) {
+skin StatusSkin {
     gap: 7px
-    align-items: "center"
+    align: .center
     bg: #182d38
-    radius: 4
-    padding: 5px
-    padding-left: 8px
-    padding-right: 8px
+    radius: 4px
+    pad: 5px
+    pad_start: 8px
+    pad_end: 8px
 }
 
-style (.status-label) {
-    font-size: 12px
-    color: $(muted)
+skin StatusLabelSkin {
+    font_size: 12px
+    color: $Palette.muted
 }
 
-style (.status-value) {
-    font-size: 13px
-    font-weight: 700
-    color: $(ink)
+skin StatusValueSkin {
+    font_size: 13px
+    font_weight: 700
+    color: $Palette.ink
 }
 
-style (.controls) {
-    flex-wrap: "wrap"
+skin ControlsSkin {
+    wrap: true
     gap: 12px
 }
 
-style (.control) {
-    font-size: 14px
-    color: $(ink)
+skin ControlSkin {
+    font_size: 14px
+    color: $Palette.ink
 }
 
-style (.menu-scrim) {
-    position: "absolute"
-    inset-top: 0px
-    inset-bottom: 0px
-    inset-start: 0px
-    inset-end: 0px
-    z-index: 1
-    align-items: "center"
-    justify-content: "center"
+skin MenuScrimSkin {
+    inset_top: 0px
+    inset_bottom: 0px
+    inset_start: 0px
+    inset_end: 0px
+    z_index: 1
+    align: .center
+    distribute: .center
     bg: #040b13ac
 }
 
-style (.menu) {
-    flex-direction: "column"
+skin MenuSkin {
     gap: 12px
-    padding: 20px
-    bg: $(panel)
-    border-width: 1
-    border-color: $(edge)
-    radius: 10
+    pad: 20px
+    bg: $Palette.panel
+    border_width: 1px
+    border_color: $Palette.edge
+    radius: 10px
 }
 
-style (.menu-title) {
-    font-size: 28px
-    font-weight: 700
-    color: $(ink)
+skin MenuTitleSkin {
+    font_size: 28px
+    font_weight: 700
+    color: $Palette.ink
 }
 
-style (.menu-actions) {
-    flex-wrap: "wrap"
+skin MenuActionsSkin {
+    wrap: true
     gap: 8px
 }
 
-style (.menu-button) {
-    padding: 10px
+skin MenuButtonSkin {
+    pad: 10px
     bg: #284655
-    border-width: 1
-    border-color: $(edge)
-    radius: 6
-    color: $(ink)
-    font-size: 16px
-    font-weight: 600
+    border_width: 1px
+    border_color: $Palette.edge
+    radius: 6px
+    color: $Palette.ink
+    font_size: 16px
+    font_weight: 600
+    when .hover { bg: #375d6f }
+    when .pressed { bg: #1a303e }
+    when .focus_visible { border_color: $Palette.cyan }
 }
 
-style (.menu-button:hover) { bg: #375d6f }
-style (.menu-button:active) { bg: #1a303e }
-style (.menu-button:focus-visible) { border-color: $(cyan) }
-
-style (.terminal) {
-    position: "absolute"
-    width: 100vw
-    height: 100vh
-    inset-start: 0px
-    inset-top: 0px
-    padding: 16px
-    padding-left: 26px
+skin TerminalSkin {
+    w: 100vw
+    h: 100vh
+    inset_start: 0px
+    inset_top: 0px
+    pad: 16px
+    pad_start: 26px
     gap: 4px
-    flex-direction: "column"
-    justify-content: "center"
+    distribute: .center
     bg: #091a23
-    border-width: 3
-    border-color: $(edge)
-    radius: 8
-    pointer-filter: "ignore-self"
+    border_width: 3px
+    border_color: $Palette.edge
+    radius: 8px
+    hit: .passthrough
 }
 
-style (.terminal-accent) {
-    position: "absolute"
-    inset-top: 17px
-    inset-bottom: 17px
-    inset-start: 9px
-    width: 6px
-    radius: 3
-    pointer-filter: "ignore-tree"
+skin TerminalAccentSkin {
+    inset_top: 17px
+    inset_bottom: 17px
+    inset_start: 9px
+    w: 6px
+    radius: 3px
+    hit: .none
 }
 
-style (.terminal-title) {
-    font-size: 24px
-    font-weight: 700
-    color: $(muted)
-    pointer-filter: "ignore-tree"
+skin TerminalTitleSkin {
+    font_size: 24px
+    font_weight: 700
+    color: $Palette.muted
+    hit: .none
 }
 
-style (.terminal-status) {
-    font-size: 42px
-    font-weight: 700
-    pointer-filter: "ignore-tree"
+skin TerminalStatusSkin {
+    font_size: 42px
+    font_weight: 700
+    hit: .none
 }
 
-style (.terminal-button) {
-    align-self: "start"
-    align-items: "center"
-    justify-content: "center"
-    width: 180px
-    height: 36px
-    bg: $(cyan)
-    border-width: 1
-    border-color: $(cyan)
-    radius: 5
+skin TerminalButtonSkin {
+    self_cross_align: .start
+    align: .center
+    distribute: .center
+    w: 180px
+    h: 36px
+    bg: $Palette.cyan
+    border_width: 1px
+    border_color: $Palette.cyan
+    radius: 5px
     color: #091a23
-    font-size: 19px
-    font-weight: 700
+    font_size: 19px
+    font_weight: 700
+    when .hover { bg: #c4f8fb }
+    when .pressed { bg: #60bdca }
+    when .focus_visible { border_color: $Palette.ink }
+    when .disabled { bg: #263b45; border_color: $Palette.edge; color: $Palette.muted }
 }
 
-style (.terminal-button:hover) { bg: #c4f8fb }
-style (.terminal-button:active) { bg: #60bdca }
-style (.terminal-button:focus-visible) { border-color: $(ink) }
-style (.terminal-button:disabled) {
-    bg: #263b45
-    border-color: $(edge)
-    color: $(muted)
-}
-
-template VaultHud {
-    box {
-        key: "hud"
-        class: "overlay"
-        box {
-            class: "plate mission"
-            text {
-                class: "eyebrow"
-                value: "RELAY VAULT"
-            }
-            text(objective) { class: "objective" }
-            box {
-                class: "status-row"
-                box {
-                    class: "status"
-                    text("POWER CELL") { class: "status-label" }
-                    text(cell) { class: "status-value" }
+export component VaultHud() {
+    col(
+        skin: OverlaySkin,
+        key: "hud",
+        pad_start: $view.safe_start + 16px,
+        pad_end: $view.safe_end + 16px,
+        pad_top: $view.safe_top + 16px,
+        pad_bottom: $view.safe_bottom + 16px,
+    ) {
+        col(skin: [PlateSkin, MissionSkin]) {
+            text("RELAY VAULT", skin: EyebrowSkin)
+            text(objective, skin: ObjectiveSkin)
+            row(skin: StatusRowSkin) {
+                row(skin: StatusSkin) {
+                    text("POWER CELL", skin: StatusLabelSkin)
+                    text(cell, skin: StatusValueSkin)
                 }
-                box {
-                    class: "status"
-                    text("PULSE") { class: "status-label" }
-                    text(pulse) { class: "status-value" }
+                row(skin: StatusSkin) {
+                    text("PULSE", skin: StatusLabelSkin)
+                    text(pulse, skin: StatusValueSkin)
                 }
             }
         }
-        box {
-            class: "plate controls"
-            text("WASD / Arrows  Move") { class: "control" }
-            text("Space  Jump") { class: "control" }
-            text("E  Fire pulse") { class: "control" }
-            text("Esc  Pause") { class: "control" }
-            text("R  Restart") { class: "control" }
+        row(skin: [PlateSkin, ControlsSkin]) {
+            text("WASD / Arrows  Move", skin: ControlSkin)
+            text("Space  Jump", skin: ControlSkin)
+            text("E  Fire pulse", skin: ControlSkin)
+            text("Esc  Pause", skin: ControlSkin)
+            text("R  Restart", skin: ControlSkin)
         }
         if (paused == true || won) {
-            box {
-                key: "run-menu"
-                class: "menu-scrim"
-                pointer-filter: "stop"
-                box {
-                    class: "menu"
-                    text(won ? "Vault cleared" : "Paused") { class: "menu-title" }
-                    text(objective) { class: "objective" }
-                    box {
-                        class: "menu-actions"
+            row(skin: MenuScrimSkin, key: "run-menu", hit: .opaque) {
+                col(skin: MenuSkin) {
+                    text(won ? "Vault cleared" : "Paused", skin: MenuTitleSkin)
+                    text(objective, skin: ObjectiveSkin)
+                    row(skin: MenuActionsSkin) {
                         if (paused == true) {
-                            button {
-                                key: "resume"
-                                class: "menu-button"
-                                label: "Resume"
+                            button(skin: MenuButtonSkin, key: "resume", label: "Resume") {
                                 on click => emit resume()
                             }
                         }
-                        button {
-                            key: "restart"
-                            class: "menu-button"
-                            label: "Restart"
+                        button(skin: MenuButtonSkin, key: "restart", label: "Restart") {
                             on click => emit restart()
                         }
                     }
@@ -289,21 +268,17 @@ template VaultHud {
     }
 }
 
-template GateTerminal {
-    box {
-        key: "terminal"
-        class: "terminal"
-        box { class: "terminal-accent"; bg: signal }
-        text {
-            class: "terminal-title"
-            value: "RELAY GATE"
-        }
-        text(gate) { class: "terminal-status"; color: signal }
-        button {
-            key: "activate-terminal"
-            class: "terminal-button"
-            label: "Activate relay"
-            disabled: !can_activate_terminal
+export component GateTerminal() {
+    col(skin: TerminalSkin, key: "terminal") {
+        frame(skin: TerminalAccentSkin, bg: signal)
+        text("RELAY GATE", skin: TerminalTitleSkin)
+        text(gate, skin: TerminalStatusSkin, color: signal)
+        button(
+            skin: TerminalButtonSkin,
+            key: "activate-terminal",
+            label: "Activate relay",
+            disabled: !can_activate_terminal,
+        ) {
             on click => emit activate_terminal()
         }
     }

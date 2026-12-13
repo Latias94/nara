@@ -205,7 +205,9 @@ fn every_preset_generates_deterministic_bark_and_canopy_at_three_resolutions() {
         };
         let coverage = |bytes: &[u8]| {
             bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|p| f32::from(p[3]) / 255.0 >= cutoff)
                 .count() as f32
                 / (bytes.len() / 4) as f32
@@ -225,10 +227,12 @@ fn every_preset_generates_deterministic_bark_and_canopy_at_three_resolutions() {
         let normals = first.bark_normal.pixels();
         assert!(
             normals
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|p| p[0].abs_diff(128) > 16 || p[1].abs_diff(128) > 16)
         );
-        assert!(normals.chunks_exact(4).all(|p| {
+        assert!(normals.as_chunks::<4>().0.iter().all(|p| {
             let xyz =
                 nara_core::Vec3::new(p[0].into(), p[1].into(), p[2].into()) * (2.0 / 255.0) - 1.0;
             (xyz.length_squared() - 1.0).abs() < 0.016 && xyz.z > 0.0 && p[3] == 255
@@ -1051,7 +1055,7 @@ mod gpu {
         let (images, _) = capture.draw(&world, &[split, other], &views);
         let mut grass = 0;
         let mut rose = 0;
-        for row in images[0].chunks_exact(320) {
+        for row in images[0].as_chunks::<320>().0.iter() {
             grass += row[..160]
                 .iter()
                 .copied()
@@ -1516,7 +1520,9 @@ mod gpu {
             let bounds =
                 [center - 0.65, center + 0.65].map(|x| (256.0 + pixels_per_meter * x) as usize);
             let rows = pixels
-                .chunks_exact(512)
+                .as_chunks::<512>()
+                .0
+                .iter()
                 .map(|row| &row[bounds[0]..bounds[1]]);
             let contains_blade = |row: &[[u8; 4]]| row.iter().copied().any(green);
             let tip = rows.clone().position(contains_blade).unwrap();

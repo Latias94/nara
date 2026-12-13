@@ -273,7 +273,9 @@ impl MeshBuilder {
     ) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
         for (index, triangle) in self
             .indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .enumerate()
             .skip(validated_prefix)
         {

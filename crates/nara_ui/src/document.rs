@@ -7,8 +7,8 @@ use fret_base::{BaseRuntime, ControlEvent, ControlInput, UiSurfaceRuntime};
 #[cfg(feature = "wgpu")]
 use fret_core::{AtlasRegion, NodeKind, TextureResolution, TextureResource};
 use fret_core::{
-    ChangeSource, DirtyFlags, FrameClockSample, ImeQuery, InputEvent, InputResponse, NodeId,
-    PointerButton, PointerFilter, PointerId, SeatId, UiAction, UiCue, UiTree,
+    ChangeSource, DirtyFlags, FrameClockSample, ImeQuery, InputDeviceId, InputEvent, InputResponse,
+    NodeId, PointerButton, PointerFilter, PointerId, SeatId, UiAction, UiCue, UiTree,
     layout::{EdgeInsets, Length, SafeEdge, ViewportMetrics},
     paint::PaintCache,
     text::{Blob, GenericFamily, TextLayoutCache},
@@ -17,6 +17,7 @@ use fret_data::{
     BlueprintError, DataStore, UiBlueprint,
     frame::{PublishedBatch, SurfaceFrame, SurfaceFrameInput},
     patch::{MountOptions, MountedBlueprint},
+    runtime::BundleMaterialBinding,
 };
 #[cfg(any(feature = "wgpu", test))]
 use fret_data::{ColorScheme, SurfaceEnvironment, UiValue, patch::EnvironmentScope};
@@ -29,6 +30,45 @@ use std::collections::HashMap;
 const FIRA_SANS: &[u8] = include_bytes!("../assets/FiraSans-Regular.ttf");
 
 use crate::mounted_asset::UiResources;
+
+pub(crate) fn material_path(data: &mut DataStore, name: &str) -> fret_data::PathId {
+    data.path(&format!("nara.material/{name}"))
+}
+
+fn material_admission(
+    data: &mut DataStore,
+    resources: &UiResources,
+    options: MountOptions,
+) -> Result<fret_data::patch::MountAdmissionOptions, BlueprintError> {
+    let bindings = resources
+        .shaders
+        .keys()
+        .map(|name| {
+            let path = material_path(data, name);
+            BundleMaterialBinding::new(name.as_str(), path, &[])
+                .map_err(|error| BlueprintError::new(Default::default(), error.to_string()))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(options.with_materials(bindings))
+}
+
+fn configure_root(tree: &mut UiTree, root: NodeId) -> Result<(), BlueprintError> {
+    tree.node_mut(root)
+        .and_then(|mut root| {
+            root.edit_style(|style| {
+                style.pointer_filter = PointerFilter::IgnoreSelf;
+                style.padding = EdgeInsets {
+                    left: Some(Length::SafeInset(SafeEdge::Left, 0.0)),
+                    top: Length::SafeInset(SafeEdge::Top, 0.0),
+                    right: Some(Length::SafeInset(SafeEdge::Right, 0.0)),
+                    bottom: Length::SafeInset(SafeEdge::Bottom, 0.0),
+                    ..EdgeInsets::ZERO
+                };
+            })
+        })
+        .map(|_| ())
+        .map_err(|error| BlueprintError::new(Default::default(), error.to_string()))
+}
 
 type InputHandler = fn(&mut UiTree, &mut DataStore, NodeId, InputEvent) -> InputResponse;
 type ControlInputHandler =
@@ -93,42 +133,43 @@ struct UiDocumentInner {
 impl UiDocument {
     /// Mounts a named template and sets up the bundled sans-serif font.
     pub fn new(blueprint: UiBlueprint, template: &str) -> Result<Self, BlueprintError> {
+        Self::with_resources(blueprint, template, Arc::default())
+    }
+
+    pub(crate) fn with_resources(
+        blueprint: UiBlueprint,
+        template: &str,
+        resources: Arc<UiResources>,
+    ) -> Result<Self, BlueprintError> {
         let mut tree = UiTree::new();
         tree.set_cue_capacity(1_024);
         let mut data = DataStore::new();
         let mut controls = BaseRuntime::default();
-        let mounted = controls.mount(
-            &mut tree,
-            &mut data,
-            blueprint,
-            template,
-            MountOptions::default(),
-        )?;
-        tree.node_mut(mounted.root())
-            .and_then(|mut root| {
-                root.edit_style(|style| {
-                    style.pointer_filter = PointerFilter::IgnoreSelf;
-                    style.padding = EdgeInsets {
-                        left: Some(Length::SafeInset(SafeEdge::Left, 0.0)),
-                        top: Length::SafeInset(SafeEdge::Top, 0.0),
-                        right: Some(Length::SafeInset(SafeEdge::Right, 0.0)),
-                        bottom: Length::SafeInset(SafeEdge::Bottom, 0.0),
-                        ..EdgeInsets::ZERO
-                    };
-                })
-            })
-            .map_err(|error| BlueprintError::new(Default::default(), error.to_string()))?;
-
-        let mut text = TextLayoutCache::new();
-        let fonts = text.font_collection_mut();
-        let families = fonts.register_fonts(Blob::new(Arc::new(FIRA_SANS)), None);
-        fonts.set_generic_families(
-            GenericFamily::SansSerif,
-            families.into_iter().map(|(id, _)| id),
-        );
+        let mounted = if resources.shaders.is_empty() {
+            controls.mount(
+                &mut tree,
+                &mut data,
+                blueprint,
+                template,
+                MountOptions::default(),
+            )?
+        } else {
+            let program = blueprint.compile(fret_base::CONTROL_TAGS)?;
+            let options = MountOptions {
+                track_changes: true,
+                ..Default::default()
+            };
+            let admission = material_admission(&mut data, &resources, options)?;
+            let mut mounted =
+                program.mount_with_admission(&mut tree, &mut data, template, admission)?;
+            controls.attach(&mut tree, &mut data, &mounted)?;
+            controls.flush(&mut tree, &mut data, &mut mounted)?;
+            mounted
+        };
+        configure_root(&mut tree, mounted.root())?;
 
         let draw_list = DrawList::new();
-        Ok(Self {
+        let mut document = Self {
             inner: Box::new(UiDocumentInner {
                 tree,
                 data,
@@ -136,7 +177,7 @@ impl UiDocument {
                 controls,
                 #[cfg(any(feature = "wgpu", test))]
                 template: template.into(),
-                text,
+                text: TextLayoutCache::new(),
                 paint: PaintCache::new(),
                 draw_fingerprint: draw_list.fingerprint(),
                 draw_list,
@@ -161,7 +202,10 @@ impl UiDocument {
                 #[cfg(feature = "wgpu")]
                 sprite_resources: HashMap::new(),
             }),
-        })
+        };
+        document.install_fonts(&resources);
+        document.inner.resources = resources;
+        Ok(document)
     }
 
     /// Applies a validated blueprint in place, retaining state for surviving node identities.
@@ -182,29 +226,81 @@ impl UiDocument {
         Ok(candidate)
     }
 
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn patch_bundle(
+        &mut self,
+        blueprint: UiBlueprint,
+        resources: Arc<UiResources>,
+    ) -> Result<(), BlueprintError> {
+        if self.needs_material_admission(&resources) {
+            // Fret source reloads reuse the material bindings supplied at mount time.
+            *self = self.detached_with(Some(blueprint), &resources)?;
+        } else {
+            self.patch(blueprint)?;
+            self.replace_resources(resources);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "wgpu")]
+    fn needs_material_admission(&self, resources: &UiResources) -> bool {
+        resources
+            .shaders
+            .keys()
+            .any(|name| !self.inner.resources.shaders.contains_key(name))
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn bundle_candidate(
+        &self,
+        blueprint: UiBlueprint,
+        resources: &Arc<UiResources>,
+    ) -> Result<Self, BlueprintError> {
+        if self.needs_material_admission(resources) {
+            self.detached_with(Some(blueprint), resources)
+        } else {
+            let mut candidate = self.patch_candidate(blueprint)?;
+            candidate.replace_resources(Arc::clone(resources));
+            Ok(candidate)
+        }
+    }
+
     #[cfg(any(feature = "wgpu", test))]
     pub(crate) fn detached(&self) -> Result<Self, BlueprintError> {
+        self.detached_with(None, &self.inner.resources)
+    }
+
+    #[cfg(any(feature = "wgpu", test))]
+    fn detached_with(
+        &self,
+        blueprint: Option<UiBlueprint>,
+        resources: &Arc<UiResources>,
+    ) -> Result<Self, BlueprintError> {
         let snapshot = self.inner.data.snapshot();
         let mut tree = UiTree::new();
+        tree.set_cue_capacity(1_024);
         let mut data = DataStore::new();
         data.hydrate(&snapshot);
-        let mut mounted = self.inner.mounted.module().mount(
-            &mut tree,
-            &mut data,
-            &self.inner.template,
-            MountOptions {
-                namespace: Some(self.inner.mounted.namespace().clone()),
-                track_changes: true,
-                environment: self
-                    .live_environment()
-                    .map_or(EnvironmentScope::Surface, EnvironmentScope::Initial),
-                ..Default::default()
-            },
-        )?;
+        let program = match blueprint {
+            Some(blueprint) => blueprint.compile(fret_base::CONTROL_TAGS)?,
+            None => Arc::clone(self.inner.mounted.module()),
+        };
+        let options = MountOptions {
+            namespace: Some(self.inner.mounted.namespace().clone()),
+            track_changes: true,
+            environment: self
+                .live_environment()
+                .map_or(EnvironmentScope::Surface, EnvironmentScope::Initial),
+            ..Default::default()
+        };
+        let admission = material_admission(&mut data, resources, options)?;
+        let mut mounted =
+            program.mount_with_admission(&mut tree, &mut data, &self.inner.template, admission)?;
         data.hydrate(&snapshot);
         let mut controls = BaseRuntime::default();
         controls.attach(&mut tree, &mut data, &mounted)?;
         let root = mounted.root();
+        configure_root(&mut tree, root)?;
         let mut nodes = vec![(self.root(), root)];
         while let Some((live, copy)) = nodes.pop() {
             nodes.extend(match_children(&self.inner.tree, live, &tree, copy));
@@ -280,8 +376,8 @@ impl UiDocument {
                 sprite_resources: HashMap::new(),
             }),
         };
-        candidate.install_fonts(&self.inner.resources);
-        candidate.inner.resources = Arc::clone(&self.inner.resources);
+        candidate.install_fonts(resources);
+        candidate.inner.resources = Arc::clone(resources);
         Ok(candidate)
     }
 
@@ -447,15 +543,7 @@ impl UiDocument {
     #[cfg(feature = "wgpu")]
     fn restore_atlas_bindings_for_flush(&mut self, refresh: bool) {
         if !self.inner.sprite_resources.is_empty()
-            && (refresh
-                || self.inner.data.has_pending_publication(&self.inner.tree)
-                || !self
-                    .inner
-                    .mounted
-                    .pending_binding_nodes(&self.inner.tree, &self.inner.data, |_, property| {
-                        matches!(property, "texture" | "fallback-texture" | "fallback-color")
-                    })
-                    .is_empty())
+            && (refresh || self.inner.data.has_pending_publication(&self.inner.tree))
         {
             restore_sprite_resources(&mut self.inner.tree, &mut self.inner.sprite_resources);
         }
@@ -628,7 +716,7 @@ impl UiDocument {
                 }
             },
             |()| None,
-        );
+        )?;
         #[cfg(feature = "wgpu")]
         {
             let mapped = !atlas.originals.is_empty();
@@ -735,7 +823,10 @@ impl UiDocument {
     /// Routes an input event in surface-local logical coordinates.
     pub fn dispatch(&mut self, event: InputEvent) -> InputResponse {
         let root = self.root();
-        let seat = event.seat();
+        let seat = self
+            .inner
+            .tree
+            .seat_for_input(&event, InputDeviceId::DEFAULT);
         // Native mouse and keyboard events use Fret's primary seat. Seed a controller's
         // focus from that cursor when the player switches devices for the first time.
         if seat != SeatId::PRIMARY
@@ -1013,8 +1104,9 @@ fn map_atlas_nodes(
                         resolution: Some(TextureResolution::Ready(page)),
                         ..logical
                     };
-                    if tree.set_atlas_region(id, Some(region)).is_ok() {
-                        let _ = tree.set_texture_resource(id, mapped);
+                    if tree.set_texture_resource(id, mapped).is_ok()
+                        && tree.set_atlas_region(id, Some(region)).is_ok()
+                    {
                         sprite_resources.insert(
                             id,
                             SpriteAtlasBinding {
@@ -1081,4 +1173,5 @@ fn map_atlas_nodes(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/document.rs"]
 mod tests;

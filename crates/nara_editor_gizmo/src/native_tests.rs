@@ -414,8 +414,8 @@ fn read(context: &GpuContext, texture: &wgpu::Texture, extent: Extent2d) -> Vec<
         .get_mapped_range()
         .unwrap()
         .chunks_exact(stride as usize)
-        .flat_map(|row| row[..row_bytes as usize].chunks_exact(4))
-        .map(|pixel| pixel.try_into().unwrap())
+        .flat_map(|row| row[..row_bytes as usize].as_chunks::<4>().0.iter())
+        .copied()
         .collect()
 }
 

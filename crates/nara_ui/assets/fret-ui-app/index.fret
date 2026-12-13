@@ -1,3 +1,2 @@
 @fret(1)
-
-export import "core.fret"
+export import "./core.fret"

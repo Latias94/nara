@@ -1,4 +1,4 @@
-//! Cooked Fret documents and atlas metadata. Rendering and KDL parsing live in the UI adapter.
+//! Cooked Fret packages and atlas metadata. Compilation and rendering live in the UI adapter.
 
 use std::collections::{BTreeMap, TryReserveError};
 use std::sync::Arc;
@@ -51,33 +51,39 @@ pub struct FretAssetLink {
     pub kind: NpakEntryKind,
 }
 
-/// UTF-8 documents with asset-root-relative URIs and typed links for non-document resources.
+/// Fret package inputs and typed links to independently loaded runtime resources.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FretDocumentAsset {
     entry: AssetSourcePath,
-    documents: BTreeMap<AssetSourcePath, Arc<[u8]>>,
+    files: BTreeMap<AssetSourcePath, Arc<[u8]>>,
     resources: BTreeMap<AssetSourcePath, FretAssetLink>,
 }
 
 impl FretDocumentAsset {
     pub fn new(
         entry: AssetSourcePath,
-        documents: BTreeMap<AssetSourcePath, Arc<[u8]>>,
+        files: BTreeMap<AssetSourcePath, Arc<[u8]>>,
         resources: BTreeMap<AssetSourcePath, FretAssetLink>,
     ) -> Result<Self, FretAssetError> {
-        if !documents.contains_key(&entry) {
+        if !files.contains_key(&entry) {
             return Err(FretAssetError::MissingEntry(entry));
         }
-        check_limit(documents.len(), MAX_FRET_DOCUMENT_FILES, "document count")?;
+        check_limit(
+            files.len(),
+            MAX_FRET_DOCUMENT_FILES,
+            "Fret package file count",
+        )?;
         check_limit(resources.len(), MAX_FRET_LINKS, "resource count")?;
-        for (path, bytes) in &documents {
+        for (path, bytes) in &files {
             check_limit(
                 path.as_str().len(),
                 MAX_FRET_PATH_BYTES,
-                "document path bytes",
+                "Fret package path bytes",
             )?;
-            check_limit(bytes.len(), MAX_FRET_DOCUMENT_BYTES, "document bytes")?;
-            std::str::from_utf8(bytes)?;
+            if path == &entry || is_fret_source(path.as_str()) {
+                check_limit(bytes.len(), MAX_FRET_DOCUMENT_BYTES, "document bytes")?;
+                std::str::from_utf8(bytes)?;
+            }
         }
         for (path, link) in &resources {
             check_limit(
@@ -85,7 +91,7 @@ impl FretDocumentAsset {
                 MAX_FRET_PATH_BYTES,
                 "resource path bytes",
             )?;
-            if documents.contains_key(path) {
+            if is_fret_source(path.as_str()) && files.contains_key(path) {
                 return Err(FretAssetError::DuplicateUri(path.clone()));
             }
             if !matches!(
@@ -101,7 +107,7 @@ impl FretDocumentAsset {
         }
         let asset = Self {
             entry,
-            documents,
+            files,
             resources,
         };
         check_limit(asset.encoded_len(), MAX_FRET_PRODUCT_BYTES, "product bytes")?;
@@ -113,7 +119,15 @@ impl FretDocumentAsset {
     }
 
     pub fn document(&self, uri: &str) -> Option<&Arc<[u8]>> {
-        self.documents.get(uri)
+        (uri == self.entry.as_str() || is_fret_source(uri))
+            .then(|| self.files.get(uri))
+            .flatten()
+    }
+
+    pub fn files(&self) -> impl Iterator<Item = (&AssetSourcePath, &[u8])> {
+        self.files
+            .iter()
+            .map(|(path, bytes)| (path, bytes.as_ref()))
     }
 
     pub fn resource(&self, uri: &str) -> Option<FretAssetLink> {
@@ -129,6 +143,11 @@ impl FretDocumentAsset {
             .values()
             .map(|link| (link.product, link.kind))
     }
+}
+
+fn is_fret_source(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("fret"))
 }
 
 #[derive(Debug, thiserror::Error)]

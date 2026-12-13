@@ -420,7 +420,9 @@ fn shared_local_shadow_coverage_is_independent_of_taa_camera_order() {
         let pixels = readback.read(&fixture.gpu, &output);
         renders.push(
             pixels
-                .chunks_exact((2 * SIDE) as usize)
+                .as_chunks::<{ (2 * SIDE) as usize }>()
+                .0
+                .iter()
                 .flat_map(|row| row[..SIDE as usize].iter().copied())
                 .collect::<Vec<_>>(),
         );

@@ -310,7 +310,7 @@ impl AssetStates {
     ) -> Result<(), AssetStateError> {
         #[cfg(feature = "runtime")]
         let removed_at = REMOVAL_EPOCH
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |epoch| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |epoch| {
                 epoch.checked_add(1)
             })
             .map_err(|_| AssetStateError::RemovalEpochExhausted)?

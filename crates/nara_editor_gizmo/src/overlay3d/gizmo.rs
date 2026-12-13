@@ -152,7 +152,7 @@ mod tests {
             0.25,
         );
         assert_eq!(primitives.len(), 15);
-        for (group, (alpha, width, green, blue)) in primitives.chunks_exact(5).zip([
+        for (group, (alpha, width, green, blue)) in primitives.as_chunks::<5>().0.iter().zip([
             (0.28, 2.0, 0.0, 0.0),
             (0.44, 2.5, 0.375, 0.125),
             (0.60, 3.0, 0.5625, 0.1875),

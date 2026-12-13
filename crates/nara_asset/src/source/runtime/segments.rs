@@ -92,7 +92,7 @@ impl Budgets {
     ) -> Result<SegmentBudgetLease, SegmentError> {
         let limit = self.config.limit(memory);
         self.used[memory as usize]
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|&next| next <= limit)
             })
             .map_err(|_| SegmentError::Budget {

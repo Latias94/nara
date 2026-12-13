@@ -1,96 +1,83 @@
 @fret(1)
+import { AppTokens } from "../themes/light.fret"
 
-import "button.fret"
-import "overlay_motion.fret"
-style (.app-popover) {
-    min-width: 0px
-    flex-direction: "column"
-    align-items: "start"
-}
-style (.app-popover-panel) {
-    padding: $(space.md)
-    radius: $(radius.md)
-}
-style (.app-popover-body) {
-    min-height: 0px
-    flex-direction: "column"
-    gap: $(space.sm)
-    overscroll-behavior: "contain"
-}
-style (.app-popover-title) {
-    font-size: $(font.size-md)
-}
-style (.app-popover-description) {
-    font-size: $(font.size-sm)
-}
-export template Popover {
-    param inout open: Bool
-    param title: String = "Details"
-    param description: String = ""
-    param trigger_label: String = "Show details"
-    param attached: Bool = false
-    param request_open: Bool = false
-    param request_dismiss: Bool = false
+import { AppTextSkin, AppControl } from "./button.fret"
+
+import {
+    OverlaySurfaceSkin,
+    OverlayTitleSkin,
+    OverlayDescriptionSkin,
+    PopupMotionSkin,
+} from "./overlay_motion.fret"
+
+export component Popover(
+    inout open: Bool = false,
+    title: String = "Details",
+    description: String = "",
+    trigger_label: String = "Show details",
+    attached: Bool = false,
+    auto_focus: Bool = true,
+    request_open: Bool = false,
+    request_dismiss: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Popover {
     event open()
     event dismiss()
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    box {
-        display: "contents"
-        popover &popover @class(app-attached-overlay, attached) ...root {
-            key: "popover"
-            class: "app-popover"
-            open <=>? open
-            delegate-open: request_open
-            delegate-dismiss: request_dismiss
-            trigger-wrapper: !attached && has_slot("trigger")
-            side: "bottom"
-            align: "start"
-            placement-gap: 8px
-            placement-margin: 4px
-            if (!attached) {
-                if (has_slot("trigger")) {
-                    box &popover_anchor @part(trigger) {
-                        focusable: false
-                        slot trigger
-                    }
-                } else {
-                    button &popover_trigger @part(trigger) {
-                        class: "app-button app-button-text app-button-variant-outline app-button-size-sm"
-                        label: trigger_label
-                        on click => {
-                            if (!open) { emit self::open() }
-                        }
-                    }
+    col(
+        key: "popover",
+        w: .fit,
+        skin: AppTextSkin,
+        ...root,
+        open <=>? open,
+        auto_focus: auto_focus,
+        delegate_open: request_open,
+        delegate_dismiss: request_dismiss,
+        placement_gap: 8,
+        placement_margin: 4,
+        trigger_wrapper: attached,
+    ) as export part root: Skin<Paint> {
+        row(
+            w: .fit,
+            skin: AppControl,
+            display: attached ? .contents : .auto,
+            a11y_label: trigger_label,
+        ) as export part trigger: Skin<Paint, Typography> {
+            on click => {
+                if !open {
+                    emit self::open()
                 }
             }
-            box &popover_panel @part(content) {
-                key: "popover_panel"
-                class: "app-overlay-surface app-popover-panel app-overlay-motion"
-                width: min(272, max(0, $(env.vw) - 2 * $(space.lg)))
-                placement-size: "fit-available-main"
-                max-height: max(0, $(self.available-height) ?? ($(env.vh) - 8))
-                on dismiss => emit self::dismiss()
-                labelled-by: "#popover_title"
-                described-by: "#popover_description"
-                scroll_view &popover_body {
-                    class: "app-popover-body"
-                    scroll-axis: "vertical"
-                    text &popover_title {
-                        key: "popover_title"
-                        class: "app-overlay-title app-popover-title"
-                        value: title
-                    }
-                    if (description != "") {
-                        text &popover_description {
-                            key: "popover_description"
-                            class: "app-overlay-description app-popover-description"
-                            value: description
-                        }
-                    }
-                    slot body
-                    slot footer
+            slot trigger {
+                if !attached {
+                    text(trigger_label, selectable: false)
                 }
             }
+        }
+        col(
+            w: clamp(0dp, 272dp, 100vw),
+            skin: [OverlaySurfaceSkin, PopupMotionSkin],
+            labelled_by: &popover_title,
+            described_by: &popover_description,
+        ) as export part content: Skin<Paint, Typography> {
+            on dismiss => emit self::dismiss()
+            scroll_view(w: 100%, h: clamp(0dp, .fit, 320dp), axis: .y, overscroll: .contain) {
+                when 100vh < 440dp { h: clamp(0dp, .fit, max(0px, 100vh - 120dp)) }
+                text &popover_title(
+                    title,
+                    skin: OverlayTitleSkin,
+                    font_size: $AppTokens.font.size_md,
+                    selectable: false,
+                )
+                if description != "" && description != title {
+                    text &popover_description(
+                        description,
+                        skin: OverlayDescriptionSkin,
+                        selectable: true,
+                    )
+                }
+                slot body
+            }
+            slot footer
         }
     }
 }

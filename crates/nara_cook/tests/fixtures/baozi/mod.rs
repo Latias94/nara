@@ -265,7 +265,7 @@ fn panel_glb(mut buffer: GltfBuffer) -> Vec<u8> {
 fn binary_stl() -> Vec<u8> {
     let mut bytes = vec![0; 80];
     bytes.extend(2u32.to_le_bytes());
-    for triangle in TRIANGLES.chunks_exact(3) {
+    for triangle in TRIANGLES.as_chunks::<3>().0.iter() {
         bytes.extend([0.0, 0.0, 1.0].into_iter().flat_map(f32::to_le_bytes));
         for &index in triangle {
             bytes.extend(

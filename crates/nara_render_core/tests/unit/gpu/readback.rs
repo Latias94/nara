@@ -46,7 +46,12 @@ fn png_round_trips_multiple_deflate_blocks_and_idat_chunks() {
     }
     assert_eq!(stored, adler32(&decoded).to_be_bytes());
     assert_eq!(decoded.len(), rgba.len() + height as usize);
-    for (filtered, pixels) in decoded.chunks_exact(4101).zip(rgba.chunks_exact(4100)) {
+    for (filtered, pixels) in decoded
+        .as_chunks::<4101>()
+        .0
+        .iter()
+        .zip(rgba.as_chunks::<4100>().0.iter())
+    {
         assert_eq!(filtered[0], 0);
         assert_eq!(&filtered[1..], pixels);
     }

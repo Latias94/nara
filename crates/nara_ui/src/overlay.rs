@@ -837,4 +837,5 @@ fn validation(error: impl std::fmt::Display) -> WgpuRenderError {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/overlay/mod.rs"]
 mod tests;

@@ -1,75 +1,59 @@
 @fret(1)
+import { AppTokens } from "../themes/light.fret"
 
-import "select.fret"
-import "button.fret"
-import "@fret-ui/icons/index.fret" as icons
-style (.app-breadcrumb) {
-    min-width: 0px
-    flex-wrap: "wrap"
-    align-items: "center"
-    gap: $(space.xs)
-}
-style (.app-breadcrumb-caption) {
-    min-width: 0px
-    color: $(text.secondary)
-    font-family: $(font.ui)
-    font-size: $(font.size-sm)
-    text-overflow: "ellipsis"
-    text-box-trim: "cap-alphabetic"
-    wrap: false
-}
-style (.app-breadcrumb-caption.current) {
-    color: $(text.primary)
-    font-weight: 600
-}
-style (.app-breadcrumb-chevron) {
-    width: 12px
-    height: 12px
-    flex-shrink: 0
-    color: $(text.muted)
-    pointer-filter: "ignore-tree"
-}
-export template Breadcrumb {
-    param items: List<ChoiceItem>
-    param label: String = "Breadcrumb"
-    param interactive: Bool = false
+import { Icons } from "@fret_ui/icons"
+
+import { ChoiceItem } from "./select.fret"
+
+import { Button } from "./button.fret"
+
+export component Breadcrumb(
+    items: List<ChoiceItem>,
+    label: String = "Breadcrumb",
+    interactive: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
     event select(RowKey)
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    row &breadcrumb export @part(root) ...root {
-        class: "app-breadcrumb"
-        role: "navigation"
-        aria-label: label
-        for item, index in (items) key (item.id) {
-            if (index > 0) {
-                icon &breadcrumb_chevron {
-                    path: $(icons::icon.chevron-right)
-                    class: "app-breadcrumb-chevron"
-                    stroke-width: 2
-                    mirror-rtl: true
+    row(
+        w: 100%,
+        gap: $AppTokens.space.xs,
+        align_y: .center,
+        ...root,
+        role: .navigation,
+        a11y_label: label,
+    ) as export part root: Skin<Paint, Typography> {
+        for item, index in items key item.id {
+            if index > 0 {
+                icon(
+                    $Icons.chevron_right,
+                    size: 14px,
+                    color: $AppTokens.text.muted,
+                    a11y: .decorative,
+                ) {
+                    when .rtl { transform: { scale_x: -1.0 } }
                 }
             }
-            if (index + 1 == len(items)) {
-                text &breadcrumb_current @part(current) {
-                    class: "app-breadcrumb-caption current"
-                    value: item.label
-                    aria-current: "page"
-                }
-            } else if (interactive) {
-                Button &breadcrumb_link(
-                    part: "segment",
-                    variant: ghost,
-                    size: xs,
-                    role: "link",
+            if index + 1 == len(items) {
+                text(
+                    item.label,
+                    color: $AppTokens.text.primary,
+                    font_weight: 600,
+                    aria_current: .page,
+                    selectable: false,
+                ) as export part current: Skin<Paint, Typography>
+            } else if interactive {
+                Button(
                     label: item.label,
-                    disabled: item.disabled == true,
-                ) {
+                    variant: .Ghost,
+                    size: .Xs,
+                    role: .Link,
+                    disabled: item.disabled,
+                ) as export part segment = trigger {
                     on activate => emit self::select(item.id)
                 }
             } else {
-                text &breadcrumb_segment @part(segment) {
-                    class: "app-breadcrumb-caption"
-                    value: item.label
-                }
+                text(item.label, color: $AppTokens.text.secondary, selectable: false)
+                    as export part segment: Skin<Paint, Typography>
             }
         }
     }

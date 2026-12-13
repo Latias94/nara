@@ -141,7 +141,13 @@ fn make_environment_cubemap(warm: bool) -> Result<EnvironmentMap, Box<dyn Error>
         }
     });
     // +Y ceiling light strip
-    for row in faces[2].chunks_exact_mut(SIDE).skip(10).take(12) {
+    for row in faces[2]
+        .as_chunks_mut::<SIDE>()
+        .0
+        .iter_mut()
+        .skip(10)
+        .take(12)
+    {
         row[4..28].fill(if warm {
             [3.2, 1.8, 0.7]
         } else {
@@ -149,10 +155,22 @@ fn make_environment_cubemap(warm: bool) -> Result<EnvironmentMap, Box<dyn Error>
         });
     }
     // +X / -X accent panels
-    for row in faces[0].chunks_exact_mut(SIDE).skip(8).take(16) {
+    for row in faces[0]
+        .as_chunks_mut::<SIDE>()
+        .0
+        .iter_mut()
+        .skip(8)
+        .take(16)
+    {
         row[8..24].fill([2.8, 1.35, 0.45]);
     }
-    for row in faces[1].chunks_exact_mut(SIDE).skip(8).take(16) {
+    for row in faces[1]
+        .as_chunks_mut::<SIDE>()
+        .0
+        .iter_mut()
+        .skip(8)
+        .take(16)
+    {
         row[8..24].fill([0.38, 1.75, 2.95]);
     }
     // -Y dark industrial floor bounce

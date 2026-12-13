@@ -311,6 +311,10 @@ pub(crate) fn haptic_pulse(gamepad: u64, kind: HapticKind) -> Option<GamepadRumb
         HapticKind::Light => (0.0, 0.25, 60),
         HapticKind::Medium => (0.25, 0.45, 80),
         HapticKind::Heavy => (0.55, 0.75, 120),
+        HapticKind::Selection => (0.0, 0.12, 20),
+        HapticKind::Success => (0.15, 0.45, 75),
+        HapticKind::Warning => (0.4, 0.2, 95),
+        HapticKind::Error => (0.65, 0.35, 120),
     };
     Some(GamepadRumble::Pulse {
         gamepad: Some(gamepad),

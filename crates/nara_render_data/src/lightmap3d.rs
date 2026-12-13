@@ -140,7 +140,7 @@ impl LightmapAtlas3d {
     fn from_validated(mut pixels: AtlasPixels) -> Result<Self, LightmapAtlasError> {
         static GENERATION: AtomicU64 = AtomicU64::new(0);
         pixels.generation = GENERATION
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .map_err(|_| LightmapAtlasError::GenerationExhausted)?

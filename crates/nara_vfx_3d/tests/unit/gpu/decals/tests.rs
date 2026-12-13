@@ -160,8 +160,10 @@ fn view_upload_applies_the_limit_after_frustum_culling_and_ordering() {
         .unwrap()
         .unwrap();
     let uploaded = gpu.bytes[layout.decals]
-        .chunks_exact(size_of::<DecalData>())
-        .map(bytemuck::pod_read_unaligned::<DecalData>);
+        .as_chunks::<{ size_of::<DecalData>() }>()
+        .0
+        .iter()
+        .map(|bytes| bytemuck::pod_read_unaligned::<DecalData>(bytes));
     assert!(
         uploaded
             .map(|data| data.color[0])
@@ -390,8 +392,10 @@ fn view_upload_reconstructs_reverse_z_and_bins_only_overlapping_decals() {
         assert!(point.abs_diff_eq(world, 2e-5));
 
         let words: Vec<u32> = gpu.bytes[clusters]
-            .chunks_exact(4)
-            .map(bytemuck::pod_read_unaligned)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| u32::from_ne_bytes(*bytes))
             .collect();
         let header = words[0] as usize;
         assert_eq!(header, 16 * 9 * 24 + 1);
@@ -478,8 +482,10 @@ fn texture_runs_keep_visible_blend_order_and_share_identical_content() {
     assert_eq!(gpu.runs.len(), 3);
     for (run, expected) in gpu.runs.iter().zip([&[0, 1][..], &[2], &[3]]) {
         let words: Vec<u32> = gpu.bytes[run.clusters.clone()]
-            .chunks_exact(4)
-            .map(bytemuck::pod_read_unaligned)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| u32::from_ne_bytes(*bytes))
             .collect();
         let matches = words[..words[0] as usize]
             .windows(2)

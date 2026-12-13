@@ -27,10 +27,16 @@ macro_rules! input_id {
     };
 }
 
-input_id!(/// A window identifier supplied by the native host or a headless producer.
-          InputWindowId(u64), UNSPECIFIED);
-input_id!(/// A pointer slot within a window and seat.
-          InputPointerId(u32), PRIMARY);
+input_id!(
+    /// A window identifier supplied by the native host or a headless producer.
+    InputWindowId(u64),
+    UNSPECIFIED
+);
+input_id!(
+    /// A pointer slot within a window and seat.
+    InputPointerId(u32),
+    PRIMARY
+);
 
 impl InputWindowId {
     /// The first window in the standalone Winit runner.
