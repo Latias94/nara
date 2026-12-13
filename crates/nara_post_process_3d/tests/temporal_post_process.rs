@@ -169,10 +169,7 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
         .spawn((
             HdrSettings::linear(),
             camera(reference, ORTHOGRAPHIC),
-            TaaSettings {
-                blend_factor: 0.0,
-                ..taa
-            },
+            TemporalJitter3d::default(),
         ))
         .id();
     let edge = world
@@ -350,8 +347,8 @@ fn taa_bias_selects_a_finer_pbr_mip_only_on_the_active_view() {
             camera(primary, ORTHOGRAPHIC),
             HdrSettings::linear(),
             TaaSettings {
+                // The first frame has no history, so the comparison isolates the mip bias.
                 sharpen_strength: 0.0,
-                blend_factor: 0.0,
                 ..Default::default()
             },
             TemporalJitter3d {
@@ -572,19 +569,162 @@ fn camera_effect_registration_requires_the_selected_3d_pipeline() {
     register_camera_post_process(&mut passes, ViewPipelineId::RENDER_3D).unwrap();
 }
 
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn disabled_and_zero_radius_camera_effects_skip_the_render_graph() {
+    use nara_render_3d::AutoExposure3d;
+
+    let mut builder = fixture();
+    let primary = builder.primary_image();
+    let camera = builder
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .spawn((
+            camera(primary, PERSPECTIVE),
+            TaaSettings {
+                enabled: false,
+                ..Default::default()
+            },
+            MotionBlurSettings {
+                enabled: false,
+                ..Default::default()
+            },
+            SsrSettings {
+                enabled: false,
+                ..Default::default()
+            },
+            DepthOfFieldSettings {
+                max_blur_px: 0.0,
+                ..Default::default()
+            },
+            AutoExposure3d {
+                enabled: false,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let mut runner = builder.start().unwrap();
+    let target = RenderFrameTarget::Image(primary);
+    let zero_radius = frame(&mut runner);
+    assert!(
+        !zero_radius
+            .report
+            .shared_outputs(target)
+            .contains(&Render3dShared::VELOCITY_LABEL)
+    );
+    change(&mut runner, |world| {
+        world.entity_mut(camera).insert(DepthOfFieldSettings {
+            enabled: false,
+            ..Default::default()
+        });
+    });
+    let disabled = frame(&mut runner);
+    assert_eq!(
+        disabled.report.pass_ids(target),
+        zero_radius.report.pass_ids(target)
+    );
+    for id in [
+        "taa",
+        "motion_blur",
+        "ssr",
+        "depth_of_field",
+        "auto_exposure",
+    ] {
+        assert!(
+            !disabled
+                .report
+                .pass_ids(target)
+                .iter()
+                .any(|pass| pass.0.strip_prefix("nara.3d.") == Some(id))
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn fullscreen_velocity_binding_enables_motion_vectors_on_its_camera() {
+    use nara_render_core::{
+        gpu::{
+            CustomPostProcess, FullscreenMaterial, FullscreenMaterialAppExt, FullscreenShader,
+            PostProcessStage,
+        },
+        shader::PostProcessShaderAsset,
+    };
+
+    const SHADER: &str = r"
+        @group(0) @binding(0) var scene: texture_2d<f32>;
+        @group(0) @binding(1) var linear_sampler: sampler;
+        @group(0) @binding(5) var velocity: texture_2d<f32>;
+        @fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {
+            let pixel = vec2i(p.xy);
+            return textureLoad(scene, pixel, 0) + vec4f(textureLoad(velocity, pixel, 0).xy, 0.0, 0.0);
+        }
+    ";
+    #[derive(nara_ecs::Component)]
+    struct VelocityEffect(bool);
+    impl FullscreenMaterial for VelocityEffect {
+        const SHADER: FullscreenShader = FullscreenShader::Wgsl(SHADER);
+        const STAGE: PostProcessStage = PostProcessStage::AfterView;
+        type Uniform = ();
+        fn uniform(&self) {}
+        fn enabled(&self) -> bool {
+            self.0
+        }
+    }
+
+    let mut builder = fixture();
+    let primary = builder.primary_image();
+    builder
+        .app_mut()
+        .register_fullscreen_material::<VelocityEffect>()
+        .unwrap();
+    let world = builder.app_mut().world_mut().unwrap();
+    let shader =
+        nara_asset::add_asset(world, PostProcessShaderAsset::from_wgsl(SHADER).unwrap()).unwrap();
+    let camera = world
+        .spawn((camera(primary, PERSPECTIVE), VelocityEffect(true)))
+        .id();
+    let stage = VelocityEffect::STAGE;
+    let mut runner = builder.start().unwrap();
+    let target = RenderFrameTarget::Image(primary);
+    let has_velocity = |output: &RenderFrameOutput| {
+        output
+            .report
+            .shared_outputs(target)
+            .contains(&Render3dShared::VELOCITY_LABEL)
+    };
+    let typed = frame(&mut runner);
+    let typed_id = PassId(std::any::type_name::<VelocityEffect>());
+    assert!(typed.report.pass_ids(target).contains(&typed_id));
+    assert!(has_velocity(&typed));
+    change(&mut runner, |world| {
+        world
+            .entity_mut(camera)
+            .insert((VelocityEffect(false), CustomPostProcess::new(shader, stage)));
+    });
+    let asset = frame(&mut runner);
+    assert!(!asset.report.pass_ids(target).contains(&typed_id));
+    assert!(
+        asset
+            .report
+            .pass_ids(target)
+            .contains(&CustomPostProcess::pass_id(stage))
+    );
+    assert!(has_velocity(&asset));
+    change(&mut runner, |world| {
+        world.get_mut::<CustomPostProcess>(camera).unwrap().enabled = false
+    });
+    assert!(!has_velocity(&frame(&mut runner)));
+}
+
 #[derive(nara_ecs::Component)]
 struct BloomHighlight([f32; 4]);
 
 impl nara_render_core::gpu::FullscreenMaterial for BloomHighlight {
     const STAGE: nara_render_core::gpu::PostProcessStage =
         nara_render_core::gpu::PostProcessStage::BeforeToneMapping;
-    type Uniform = [f32; 4];
-
-    fn uniform(&self) -> Self::Uniform {
-        self.0
-    }
-
-    fn shader(&self) -> nara_render_core::gpu::FullscreenShader {
+    const SHADER: nara_render_core::gpu::FullscreenShader =
         nara_render_core::gpu::FullscreenShader::Wgsl(
             r"
             @group(0) @binding(0) var scene: texture_2d<f32>;
@@ -597,7 +737,11 @@ impl nara_render_core::gpu::FullscreenMaterial for BloomHighlight {
                 return vec4f(0.02, 0.02, 0.02, 1.0);
             }
         ",
-        )
+        );
+    type Uniform = [f32; 4];
+
+    fn uniform(&self) -> Self::Uniform {
+        self.0
     }
 }
 
@@ -933,6 +1077,7 @@ fn depth_of_field_separates_near_focus_and_far_layers() {
     let sharp = Pixels::read(&runner, &original, primary);
     change(&mut runner, |world| {
         world.entity_mut(camera).insert(DepthOfFieldSettings {
+            enabled: true,
             focus_distance: 4.0,
             aperture_f_stop: 0.7,
             focal_length_mm: 250.0,
@@ -1479,6 +1624,7 @@ fn overlapping_pip_keeps_its_depth_and_color_out_of_fullscreen_history() {
             camera(target, PERSPECTIVE),
             fullscreen_layer,
             DepthOfFieldSettings {
+                enabled: true,
                 focus_distance: 4.0,
                 aperture_f_stop: 0.7,
                 focal_length_mm: 250.0,

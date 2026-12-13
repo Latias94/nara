@@ -322,6 +322,7 @@ fn apply_updates_live_controls_and_preserves_action_map_contexts() {
     shake_state.add_trauma(0.8);
     let shake = world.spawn((CameraShake2d::default(), shake_state)).id();
     let fade = ScreenFadeSettings {
+        enabled: true,
         color: Color::BLACK,
         alpha: 0.5,
     };

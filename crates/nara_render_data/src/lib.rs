@@ -71,8 +71,8 @@ pub use multi_mesh_3d::{
 };
 pub use nara_render_settings::{
     BloomMode, BloomSettings, ColorGradingLut, ColorGradingLutError, ColorGradingSettings,
-    FxaaSettings, HdrSettings, LutDomain, OutlineSettings3d, PostProcessSettings,
-    ScreenFadeSettings, ToneMapping, VignetteSettings,
+    FxaaSettings, HdrSettings, LutDomain, OutlineSettings3d, ScreenFadeSettings, SharpenSettings,
+    ToneMapping, VignetteSettings,
 };
 pub use pose3d::{
     BoneSocket, BoneSocketTarget, FabrikIk3d, IkPole3d, LookAtIk3d, PoseEntity3d, SpringBone3d,
@@ -168,7 +168,7 @@ macro_rules! render_components {
             ProceduralSky,
             GtaoSettings,
             HdrSettings,
-            PostProcessSettings,
+            SharpenSettings,
             BloomSettings,
             VignetteSettings,
             ScreenFadeSettings,
@@ -468,7 +468,7 @@ mod tests {
             super::CameraFraming2d::type_schema().unwrap(),
             super::CameraShake3d::type_schema().unwrap(),
             super::HdrSettings::type_schema().unwrap(),
-            super::PostProcessSettings::type_schema().unwrap(),
+            super::SharpenSettings::type_schema().unwrap(),
             super::BloomSettings::type_schema().unwrap(),
             super::VignetteSettings::type_schema().unwrap(),
             super::ScreenFadeSettings::type_schema().unwrap(),

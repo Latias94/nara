@@ -16,8 +16,8 @@ use nara_pbr_shader::{Material3dShaderAsset, PsoManifest};
 use nara_render_core::{
     Extent2d, ExtractedView, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
     gpu::{
-        GpuContext, GpuEpoch, GpuMeshCache, PersistentPipelineCache, WgpuRenderError,
-        begin_depth_pass_with_load, premultiplied_clear_color, set_viewport,
+        GpuContext, GpuEpoch, PersistentPipelineCache, WgpuRenderError, begin_depth_pass_with_load,
+        premultiplied_clear_color, set_viewport,
     },
 };
 use nara_scene::spatial::GlobalTransform3d;
@@ -69,15 +69,16 @@ use custom_bindings::CustomBindings;
 use decals::{DecalScene, GpuDecals};
 use draw::{DrawCommand, DrawPass};
 use frame::{FrameData, GeometryBindings, InstanceBuffer};
+pub use gpu_driven::GpuDrivenConfig;
 use gpu_driven::{GpuDriven, IndirectView};
-pub use gpu_driven::{GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats};
 use gtao::GtaoPipelines;
 use ibl::IblCache;
 use lightmap::{LightmapCache, LightmapViews};
 use lod::LodViews;
 use material::ImageBindings;
 use nara_render_core::gpu::MsaaPipelines;
-use nara_render_core::gpu::mesh_asset::{MeshKey, MeshPool, Vertex};
+use nara_render_core::gpu::mesh_asset::{MeshPool, Vertex};
+pub use nara_render_core::gpu::{GpuDrivenMode, GpuDrivenStats};
 use pipeline::{DEPTH_FORMAT, MaterialRequests, Pipelines};
 pub use pipeline::{PsoPrewarmReport, PsoPrewarmTarget};
 use pso_delivery::StartupPrewarm;
@@ -330,8 +331,8 @@ impl Gpu3dPass {
     }
 
     /// Adds a feature in registration order within its stage, for every 3D view.
-    /// In an app plugin, access the 3D pass through `RenderPassRegistry::view_pass_mut`
-    /// after `Render3dCorePlugin` registers it. A custom host can configure its pass before registration.
+    /// Use [`crate::RenderFeature3dAppExt::add_render_feature_3d`] from an app plugin.
+    /// A custom host can configure its pass before registration.
     pub fn register_feature(&mut self, feature: impl RenderFeature3d) {
         self.features[feature.descriptor().stage as usize].push(Box::new(feature));
     }
@@ -371,7 +372,6 @@ struct DeviceData {
     device: wgpu::Device,
     context_waker: Option<Waker>,
     pipelines: Pipelines,
-    meshes: GpuMeshCache<MeshKey>,
     instances: InstanceBuffer,
     geometry: GeometryBindings,
     vertex_scratch: Vec<Vertex>,
@@ -405,7 +405,6 @@ impl DeviceData {
             context_waker: context.callbacks().redraw_waker(),
             pipelines: Pipelines::new(device, pipeline_cache),
             auto_exposure: None,
-            meshes: GpuMeshCache::new(device, 1024),
             instances: InstanceBuffer::default(),
             geometry: GeometryBindings::default(),
             vertex_scratch: Vec::new(),
@@ -430,7 +429,6 @@ impl DeviceData {
 
     fn clear_instance_bindings(&mut self) {
         self.geometry = GeometryBindings::default();
-        self.meshes.clear();
         self.vertex_scratch = Vec::new();
         self.commands = Vec::new();
         self.shadow_commands = Vec::new();

@@ -26,12 +26,13 @@ use scene_effects::{nonnegative, unit};
 
 pub(super) use custom::MaterialPass;
 pub use custom::{
-    CustomPostProcess, FullscreenMaterial, FullscreenMaterialAppExt, FullscreenShader,
+    CustomPostProcess, CustomPostProcessStack, FullscreenMaterial, FullscreenMaterialAppExt,
+    FullscreenShader, PostProcessShaderDiagnostic,
 };
 pub use effects::SelectionOutline;
 pub use nara_render_settings::{
     BloomMode, BloomSettings, ColorGradingLut, ColorGradingLutError, ColorGradingSettings,
-    FxaaSettings, HdrSettings, LutDomain, PostProcessSettings, ScreenFadeSettings, ToneMapping,
+    FxaaSettings, HdrSettings, LutDomain, ScreenFadeSettings, SharpenSettings, ToneMapping,
     VignetteSettings,
 };
 pub(super) use scene_effects::CameraPostProcess;
@@ -102,6 +103,14 @@ impl PostProcessViewScope {
     }
 }
 
+/// One post-process invocation within the target or a selected camera.
+#[derive(Clone, Copy, Debug)]
+pub struct PostProcessInvocation<'a> {
+    pub view: Option<&'a ExtractedView>,
+    /// Zero-based position within this effect's invocations for the view or target.
+    pub index: usize,
+}
+
 /// Processes a destination's world color in the ordered post-process graph.
 ///
 /// Register through [`super::RenderPassRegistry::register_post_process`]. The graph binds the
@@ -164,6 +173,11 @@ pub trait PostProcessPass: Any {
         self.plan(world, frame, extent, gpu.device())
     }
 
+    /// Number of ordered invocations for this scope. An ordinary effect runs once.
+    fn invocation_count(&self, _world: &World, _view: Option<&ExtractedView>) -> usize {
+        1
+    }
+
     /// Plans one scoped invocation. Target effects can use the default target-wide planning hook.
     fn plan_view_with_gpu(
         &self,
@@ -171,7 +185,7 @@ pub trait PostProcessPass: Any {
         frame: &RenderFramePacket,
         output: PooledTextureDescriptor,
         gpu: &GpuContext,
-        _view: Option<&ExtractedView>,
+        _invocation: PostProcessInvocation<'_>,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
         let extent = Extent2d {
             width: output.size.width,
@@ -194,7 +208,7 @@ pub trait PostProcessPass: Any {
         &mut self,
         world: &World,
         frame: &RenderFramePacket,
-        _view: Option<&ExtractedView>,
+        _invocation: PostProcessInvocation<'_>,
     ) {
         self.prepare(world, frame);
     }
@@ -571,7 +585,8 @@ struct Settings {
     velocity_offset: [f32; 2],
     final_output: u32,
     finish_camera: u32,
-    _padding: [u32; 2],
+    bloom_soft_knee: f32,
+    _padding: u32,
 }
 
 impl Settings {
@@ -631,7 +646,10 @@ impl Settings {
             velocity_offset: [0.0; 2],
             final_output: 0,
             finish_camera: 0,
-            _padding: [0; 2],
+            bloom_soft_knee: bloom.map_or(0.0, |bloom| {
+                nonnegative(bloom.soft_knee).min(nonnegative(bloom.threshold))
+            }),
+            _padding: 0,
         }
     }
 }

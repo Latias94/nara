@@ -188,7 +188,7 @@ impl ViewDraws {
             batches.outlines.clear();
             if scene.has_outlines
                 && index >= scene.first_outline_view
-                && settings.is_none_or(|view| view.outline.width_px > 0.0)
+                && settings.is_none_or(|view| view.outline.is_active())
             {
                 outline_batches(
                     scene,

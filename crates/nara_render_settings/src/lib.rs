@@ -83,10 +83,10 @@ pub enum BloomMode {
     MipChain,
 }
 
-/// Optional post-process controls on a camera.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Component, Schema)]
+/// Contrast-adaptive sharpening before tone mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
 #[schema(
-    id = "nara.PostProcessSettings",
+    id = "nara.SharpenSettings",
     version = 1,
     group = "Camera",
     default,
@@ -98,10 +98,20 @@ pub enum BloomMode {
     derive(serde::Serialize, serde::Deserialize),
     serde(default)
 )]
-pub struct PostProcessSettings {
-    /// Contrast adaptive sharpening strength before tone mapping, in `0..=1`.
+pub struct SharpenSettings {
+    pub enabled: bool,
+    /// Sharpening strength in `0..=1`.
     /// Zero leaves the scene unchanged.
     pub sharpen_strength: f32,
+}
+
+impl Default for SharpenSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sharpen_strength: 0.0,
+        }
+    }
 }
 
 /// Blurs the bright parts of the world and adds the light back within the scene's coverage.
@@ -120,10 +130,13 @@ pub struct PostProcessSettings {
     serde(default)
 )]
 pub struct BloomSettings {
+    pub enabled: bool,
     /// The blur filter. Defaults to multiscale HDR bloom.
     pub mode: BloomMode,
     /// Extraction threshold on the largest premultiplied linear RGB channel.
     pub threshold: f32,
+    /// Half-width of the quadratic transition around the threshold. Zero uses a hard cutoff.
+    pub soft_knee: f32,
     /// Nonnegative multiplier for the extracted light. Zero disables bloom.
     pub intensity: f32,
     /// Blur radius in world raster pixels. Downsampling still applies at zero radius.
@@ -132,11 +145,33 @@ pub struct BloomSettings {
 
 impl Default for BloomSettings {
     fn default() -> Self {
+        Self::hdr()
+    }
+}
+
+impl BloomSettings {
+    /// Multiscale bloom for highlights above scene-linear white.
+    #[must_use]
+    pub const fn hdr() -> Self {
         Self {
+            enabled: true,
             mode: BloomMode::MipChain,
             threshold: 1.0,
+            soft_knee: 0.0,
             intensity: 0.15,
             radius: 4.0,
+        }
+    }
+
+    /// Bloom for bright sprites in the ordinary scene-linear `0..=1` range.
+    #[must_use]
+    pub const fn soft_2d() -> Self {
+        Self {
+            threshold: 0.65,
+            soft_knee: 0.20,
+            intensity: 0.45,
+            radius: 8.0,
+            ..Self::hdr()
         }
     }
 }
@@ -156,6 +191,7 @@ impl Default for BloomSettings {
     serde(default)
 )]
 pub struct VignetteSettings {
+    pub enabled: bool,
     /// Edge darkening from zero to one. Zero disables the vignette.
     pub intensity: f32,
     /// Width of the transition toward the center, from zero to one.
@@ -167,6 +203,7 @@ pub struct VignetteSettings {
 impl Default for VignetteSettings {
     fn default() -> Self {
         Self {
+            enabled: true,
             intensity: 0.25,
             smoothness: 0.5,
             roundness: 0.0,
@@ -189,6 +226,7 @@ impl Default for VignetteSettings {
     serde(default)
 )]
 pub struct ScreenFadeSettings {
+    pub enabled: bool,
     /// Straight linear RGBA in the range zero to one.
     pub color: Color,
     /// Opacity multiplier from zero to one. The effective opacity also includes `color.a`.
@@ -198,6 +236,7 @@ pub struct ScreenFadeSettings {
 impl Default for ScreenFadeSettings {
     fn default() -> Self {
         Self {
+            enabled: true,
             color: Color::BLACK,
             alpha: 0.0,
         }
@@ -338,6 +377,7 @@ impl Default for ColorGradingSettings {
     serde(default)
 )]
 pub struct OutlineSettings3d {
+    pub enabled: bool,
     pub color: Color,
     /// Edge sampling width in raster pixels, from zero (disabled) to eight.
     pub width_px: f32,
@@ -346,8 +386,17 @@ pub struct OutlineSettings3d {
 impl Default for OutlineSettings3d {
     fn default() -> Self {
         Self {
+            enabled: true,
             color: Color::ORANGE,
             width_px: 1.0,
         }
+    }
+}
+
+impl OutlineSettings3d {
+    /// Whether this camera requests the outline mask and composite.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.width_px.is_finite() && self.width_px > 0.0
     }
 }

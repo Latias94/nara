@@ -177,6 +177,7 @@ fn outline_color_and_width_follow_live_ecs_settings() {
 
     let blue = Color::rgb(0.0, 0.0, 1.0);
     world.entity_mut(camera).insert(OutlineSettings3d {
+        enabled: true,
         color: blue,
         width_px: 3.0,
     });
@@ -720,6 +721,7 @@ fn test_camera() -> (Camera3d, HdrSettings, OutlineSettings3d) {
         Camera3d::default(),
         HdrSettings::linear(),
         OutlineSettings3d {
+            enabled: true,
             color: Color::rgb(1.0, 0.0, 0.0),
             width_px: 1.0,
         },

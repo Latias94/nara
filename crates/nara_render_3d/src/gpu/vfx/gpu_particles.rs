@@ -164,7 +164,6 @@ impl RenderFeature3d for GpuParticles {
 
     fn prepare(
         &mut self,
-        _frame: &crate::ViewFrameContext3d,
         context: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut crate::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
@@ -298,7 +297,6 @@ impl RenderFeature3d for GpuParticles {
 
     fn draw(
         &mut self,
-        _frame: &crate::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
         _board: &mut crate::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {

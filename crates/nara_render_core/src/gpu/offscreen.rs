@@ -165,10 +165,10 @@ impl OffscreenRunnerBuilder {
         self.start_with(|_, _| Ok(()))
     }
 
-    /// After adopting the app's passes, runs a setup hook before runtime startup.
+    /// Runs a setup hook after Startup and pass adoption, before the first submission.
     pub fn start_with<E: From<OffscreenRunnerError>>(
         self,
-        configure: impl FnOnce(&mut Renderer, &mut App) -> Result<(), E>,
+        configure: impl FnOnce(&mut Renderer, &mut World) -> Result<(), E>,
     ) -> Result<OffscreenRunner, E> {
         OffscreenRunner::start(
             Renderer::new(self.gpu),
@@ -258,6 +258,7 @@ impl OffscreenRunner {
         primary: Option<RenderImagePacket>,
         _config: OffscreenRunnerConfig,
     ) -> Result<(), OffscreenRunnerError> {
+        super::telemetry::init_resources(app)?;
         if let Some(image) = primary {
             app.init_resource::<RenderImageTargets>()?
                 .world_mut()?
@@ -275,16 +276,12 @@ impl OffscreenRunner {
     }
 
     fn start<E: From<OffscreenRunnerError>>(
-        mut renderer: Renderer,
-        mut app: App,
+        renderer: Renderer,
+        app: App,
         primary: Option<Handle<RenderImage2d>>,
         config: OffscreenRunnerConfig,
-        configure: impl FnOnce(&mut Renderer, &mut App) -> Result<(), E>,
+        configure: impl FnOnce(&mut Renderer, &mut World) -> Result<(), E>,
     ) -> Result<Self, E> {
-        renderer
-            .adopt_passes(app.world_mut().map_err(OffscreenRunnerError::from)?)
-            .map_err(OffscreenRunnerError::from)?;
-        configure(&mut renderer, &mut app)?;
         let mut runner = Self {
             runtime: RuntimeInstance::start(app).map_err(OffscreenRunnerError::from)?,
             renderer,
@@ -293,7 +290,19 @@ impl OffscreenRunner {
             frame_index: 0,
             samples: TimingSamples::default(),
         };
-        runner.adopt_late_passes()?;
+        runner.adopt_pending_passes()?;
+        let outcome = runner
+            .runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| configure(&mut runner.renderer, world))
+            })
+            .map_err(OffscreenRunnerError::from)?;
+        if let Some(fault) = outcome.post_operation_fault {
+            return Err(
+                OffscreenRunnerError::from(nara_app::RuntimeScopeError::Faulted { fault }).into(),
+            );
+        }
+        outcome.output?;
         Ok(runner)
     }
 
@@ -354,22 +363,34 @@ impl OffscreenRunner {
     }
 
     fn render(&mut self, start: Instant) -> Result<RenderFrameOutput, OffscreenRunnerError> {
-        self.adopt_late_passes()?;
+        self.adopt_pending_passes()?;
         let index = self
             .frame_index
             .checked_add(1)
             .ok_or(WgpuRenderError::Capacity("offscreen frame index"))?;
         let generation = self.runtime.generation().into();
         let output =
-            render_offscreen_frame(&mut self.renderer, self.runtime.world(), index, generation)?;
+            render_offscreen_frame(&mut self.renderer, self.runtime.world(), index, generation);
         let elapsed = start.elapsed();
-        self.frame_index = index;
-        poll_gpu(
-            self.renderer.context(),
-            Some(output.report.submission.clone()),
-            self.config.gpu_timeout,
-        )?;
-        self.renderer.poll_gpu()?;
+        let completion = if let Ok(output) = &output {
+            self.frame_index = index;
+            poll_gpu(
+                self.renderer.context(),
+                Some(output.report.submission.clone()),
+                self.config.gpu_timeout,
+            )
+            .and_then(|_| self.renderer.poll_gpu().map(drop))
+        } else {
+            Ok(())
+        };
+        let observation = self.runtime.with_driver_scope(|scope| {
+            scope.with_world_mut(|world| self.renderer.publish_telemetry(world))
+        })?;
+        if let Some(fault) = observation.post_operation_fault {
+            return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
+        }
+        let output = output?;
+        completion?;
 
         let _primary = self
             .primary
@@ -405,7 +426,7 @@ impl OffscreenRunner {
         Ok(output)
     }
 
-    fn adopt_late_passes(&mut self) -> Result<(), OffscreenRunnerError> {
+    fn adopt_pending_passes(&mut self) -> Result<(), OffscreenRunnerError> {
         let renderer = &mut self.renderer;
         let outcome = self.runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {

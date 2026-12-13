@@ -114,6 +114,7 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
             },
             Transform2d::default(),
             VignetteSettings {
+                enabled: true,
                 intensity: 1.0,
                 smoothness: 1.0,
                 roundness: 0.0,

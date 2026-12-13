@@ -608,7 +608,6 @@ fn prepare_features(
             FeatureHook::Prepare,
         );
         feature.prepare(
-            view.frame,
             &mut RenderFeature3dPrepare {
                 context,
                 scratch,
@@ -639,7 +638,7 @@ fn draw_features(
             index,
             FeatureHook::Draw,
         );
-        feature.draw(view.frame, pass, &mut board)?;
+        feature.draw(pass, &mut board)?;
     }
     Ok(())
 }

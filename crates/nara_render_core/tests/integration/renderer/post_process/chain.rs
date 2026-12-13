@@ -177,17 +177,21 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
     let camera = world
         .spawn((
             BloomSettings {
+                enabled: true,
+                soft_knee: 0.0,
                 mode: BloomMode::Classic,
                 threshold: 2.0,
                 intensity: 0.5,
                 radius: 2.0,
             },
             ScreenFadeSettings {
+                enabled: true,
                 color: Color::BLACK,
                 alpha: 0.25,
             },
             FxaaSettings::default(),
             VignetteSettings {
+                enabled: true,
                 intensity: 1.0,
                 smoothness: 1.0,
                 roundness: 0.0,
@@ -265,6 +269,7 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
         assert_eq!(report.work.issued_texture_write_calls, 0);
     }
     world.entity_mut(camera).insert(ScreenFadeSettings {
+        enabled: true,
         color: Color::BLACK,
         alpha: 1.0,
     });
@@ -385,6 +390,7 @@ fn stock_effects_use_split_screen_viewports_for_taps_and_vignette() {
 
     for camera in [left_camera, right_camera, reference_camera] {
         world.entity_mut(camera).insert(VignetteSettings {
+            enabled: true,
             intensity: 1.0,
             smoothness: 1.0,
             roundness: 1.0,
@@ -1053,6 +1059,7 @@ fn vignette_sanitizes_nonfinite_color_before_darkening() {
     let mut world = World::new();
     let camera = world
         .spawn(VignetteSettings {
+            enabled: true,
             intensity: 1.0,
             smoothness: 0.0,
             roundness: 0.0,
@@ -1243,6 +1250,7 @@ fn vignette_dims_hdr_highlights_in_the_sdr_chain() {
     let mut world = World::new();
     let camera = world
         .spawn(VignetteSettings {
+            enabled: true,
             intensity: 1.0,
             smoothness: 1.0,
             roundness: 0.0,
@@ -1280,7 +1288,7 @@ fn cas_sharpens_midtones_only_when_requested() {
         )
         .unwrap();
     let mut world = World::new();
-    let camera = world.spawn(PostProcessSettings::default()).id();
+    let camera = world.spawn(SharpenSettings::default()).id();
     let packet = window_camera_packet(extent, None, Color::BLACK, camera);
     let draw = |renderer: &mut Renderer, world: &World| {
         let input = RenderInput::capture(world, packet.clone());
@@ -1288,7 +1296,7 @@ fn cas_sharpens_midtones_only_when_requested() {
     };
     let (default, _) = draw(&mut renderer, &world);
     world
-        .get_mut::<PostProcessSettings>(camera)
+        .get_mut::<SharpenSettings>(camera)
         .unwrap()
         .sharpen_strength = 1.0;
     let (sharp, _) = draw(&mut renderer, &world);
@@ -1311,7 +1319,8 @@ fn srgb_output_dithers_sub_code_dark_values_and_preserves_endpoints() {
     let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8UnormSrgb);
     let mut world = World::new();
     let camera = world
-        .spawn(PostProcessSettings {
+        .spawn(SharpenSettings {
+            enabled: true,
             sharpen_strength: 1.0,
         })
         .id();
@@ -1570,10 +1579,12 @@ fn outline_reads_a_declared_mask_image_in_the_same_submission() {
             HdrSettings::aces(),
             FxaaSettings::default(),
             ScreenFadeSettings {
+                enabled: true,
                 color: Color::BLACK,
                 alpha: 0.25,
             },
             VignetteSettings {
+                enabled: true,
                 intensity: 1.0,
                 smoothness: 1.0,
                 roundness: 0.0,

@@ -386,6 +386,8 @@ fn offscreen_bloom_pool_reuses_separate_4k_and_5k_working_sets() {
         let mut world = World::new();
         let camera = world
             .spawn(BloomSettings {
+                enabled: true,
+                soft_knee: 0.0,
                 mode: BloomMode::Classic,
                 threshold: 0.25,
                 intensity: 1.0,

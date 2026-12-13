@@ -171,6 +171,7 @@ pub struct SceneHandles {
 pub const REBASE_METRES: f32 = 50_000.0;
 pub const TAA_SAMPLES: u32 = 8;
 pub const TAA: TaaSettings = TaaSettings {
+    enabled: true,
     blend_factor: 0.92,
     variance_gamma: 1.25,
     sharpen_strength: 0.17,
@@ -368,6 +369,8 @@ fn spawn_atmosphere(
             },
             TAA,
             BloomSettings {
+                enabled: true,
+                soft_knee: 0.0,
                 mode: BloomMode::MipChain,
                 threshold: 1.5,
                 intensity: 0.14,

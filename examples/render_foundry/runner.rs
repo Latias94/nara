@@ -98,7 +98,7 @@ fn run_offscreen_session(
         println!("HUD: {}", hud.stats);
     }
 
-    let mut runner = builder.start_with(|renderer, app| -> Result<(), Box<dyn Error>> {
+    let mut runner = builder.start_with(|renderer, world| -> Result<(), Box<dyn Error>> {
         if let Some(inventory) = &handles.prewarm {
             let gpu = renderer.context().clone();
             let pass = renderer
@@ -106,7 +106,7 @@ fn run_offscreen_session(
                 .view_pass_mut::<Gpu3dPass>(nara::render_core::ViewPipelineId::RENDER_3D)
                 .ok_or("missing stock 3D view pass")?;
             let counts = inventory.prewarm(&gpu, pass)?;
-            app.world_mut()?
+            world
                 .resource_mut::<FoundryHudState>()
                 .report_prewarm(counts);
         }

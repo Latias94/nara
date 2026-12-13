@@ -100,20 +100,18 @@ impl RenderFeature3d for TerrainProbe {
 
     fn prepare(
         &mut self,
-        frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.0.lock().unwrap().terrain.prepare(frame, gpu, board)
+        self.0.lock().unwrap().terrain.prepare(gpu, board)
     }
 
     fn draw(
         &mut self,
-        frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.0.lock().unwrap().terrain.draw(frame, pass, board)
+        self.0.lock().unwrap().terrain.draw(pass, board)
     }
 
     fn clear_caches(&mut self) {

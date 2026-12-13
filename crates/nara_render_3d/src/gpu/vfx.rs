@@ -1,16 +1,11 @@
-use nara_render_core::gpu::mesh_asset::{
-    MeshKey, Vertex, index_ranges, mesh_upload, pack_vertices,
-};
+use nara_render_core::gpu::mesh_asset::index_ranges;
 use std::{collections::HashMap, mem::size_of, ops::Range, sync::Arc};
 
 use super::schedule::texture;
 use nara_asset::image::{ImageAsset, ImageContentHash, SamplerDescriptor};
 use nara_render_core::{
     ExtractedView,
-    gpu::{
-        GpuMesh, GpuMeshCache, RenderPassContext, RenderTargetView, ViewPassResources,
-        WgpuRenderError,
-    },
+    gpu::{GpuMesh, RenderPassContext, RenderTargetView, ViewPassResources, WgpuRenderError},
 };
 use nara_render_data::RenderLayers;
 
@@ -47,7 +42,6 @@ impl GpuVfx {
     pub(super) fn begin_frame(&mut self, frame: u64) {
         self.abort_frame();
         if let Some(gpu) = &mut self.gpu {
-            gpu.meshes.prune(frame, CACHE_FRAMES);
             gpu.images
                 .retain(|_, group| frame.saturating_sub(group.used) <= CACHE_FRAMES);
         }
@@ -208,8 +202,6 @@ fn validate_target(
 struct DeviceVfx {
     device: wgpu::Device,
     pipelines: Pipelines,
-    meshes: GpuMeshCache<MeshKey>,
-    vertex_scratch: Vec<Vertex>,
     images: HashMap<Option<ImageContentHash>, ImageBinding>,
 }
 
@@ -224,8 +216,6 @@ impl DeviceVfx {
         Self {
             device: device.clone(),
             pipelines: Pipelines::new(device),
-            meshes: GpuMeshCache::new(device, CACHE_CAPACITY),
-            vertex_scratch: Vec::new(),
             images: HashMap::new(),
         }
     }
@@ -265,15 +255,7 @@ impl DeviceVfx {
             let mesh = style
                 .mesh
                 .as_ref()
-                .map(|mesh| {
-                    let key = MeshKey(Arc::clone(mesh));
-                    if let Some(gpu_mesh) = self.meshes.resident(&key, frame) {
-                        return Ok(gpu_mesh);
-                    }
-                    pack_vertices(mesh, &mut self.vertex_scratch);
-                    let upload = mesh_upload(mesh, &self.vertex_scratch);
-                    self.meshes.get_or_upload(context, key, upload, frame)
-                })
+                .map(|mesh| context.mesh_buffers(mesh))
                 .transpose()?;
             commands.push(DrawCommand {
                 style: style_index,

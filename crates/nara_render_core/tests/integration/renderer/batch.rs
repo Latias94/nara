@@ -252,6 +252,8 @@ fn one_submission_samples_an_earlier_image_and_reuses_transient_slots() {
     let mut world = World::new();
     let camera = world
         .spawn(BloomSettings {
+            enabled: true,
+            soft_knee: 0.0,
             mode: BloomMode::Classic,
             threshold: 2.0,
             intensity: 0.5,

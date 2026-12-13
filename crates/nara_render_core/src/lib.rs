@@ -1,5 +1,8 @@
 //! Shared render-frame data and GPU resource ownership.
 
+#[cfg(feature = "material")]
+pub use bytemuck::{NoUninit, Pod, Zeroable};
+
 mod canvas;
 #[cfg(feature = "debug-draw")]
 pub mod debug_draw;
@@ -35,15 +38,19 @@ mod world_pointer;
 /// Common render settings, fullscreen effects, and scene controls.
 pub mod prelude {
     pub use crate::RenderTarget;
+    #[cfg(feature = "gpu-timestamps")]
+    pub use crate::gpu::GpuProfilerConfig;
     #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
     pub use crate::gpu::OffscreenRunner;
     #[cfg(feature = "wgpu")]
     pub use crate::gpu::post_process::{
         BloomMode, BloomSettings, ColorGradingLut, ColorGradingSettings, CustomPostProcess,
-        FullscreenMaterial, FullscreenMaterialAppExt, FullscreenShader, FxaaSettings, HdrSettings,
-        LutDomain, PostProcessSettings, PostProcessStage, ScreenFadeSettings, SelectionOutline,
-        ToneMapping, VignetteSettings,
+        CustomPostProcessStack, FullscreenMaterial, FullscreenMaterialAppExt, FullscreenShader,
+        FxaaSettings, HdrSettings, LutDomain, PostProcessStage, ScreenFadeSettings,
+        SelectionOutline, SharpenSettings, ToneMapping, VignetteSettings,
     };
+    #[cfg(feature = "wgpu")]
+    pub use crate::gpu::{GpuTelemetry, RenderShaderErrors};
     #[cfg(feature = "runtime")]
     pub use crate::{ClearColor, RenderPlugin, WorldPointer};
 }

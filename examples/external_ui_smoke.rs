@@ -104,6 +104,7 @@ mod native {
                 Camera2d::default().with_target(RenderTarget::Image(image)),
                 Transform2d::default(),
                 ScreenFadeSettings {
+                    enabled: true,
                     color: Color::rgb(0.0, 1.0, 0.0),
                     alpha: 1.0,
                 },

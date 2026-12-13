@@ -8,7 +8,7 @@ use nara_render_data::{
 };
 
 use nara_render_core::{
-    Extent2d, ExtractedView, RenderFramePacket, RenderViewId, ViewDimension,
+    Extent2d, RenderFramePacket, RenderViewId, ViewDimension,
     gpu::{
         GpuContext, GraphPass, PooledTextureDescriptor, RenderPassContext, ViewFrameContext3d,
         WgpuRenderError,
@@ -17,8 +17,8 @@ use nara_render_core::{
 
 use kernel::{CameraUniform, Kernel, NativeKernel};
 use nara_render_core::gpu::post_process::{
-    HDR_SCENE_FORMAT, MOTION_VECTORS_DEMAND, PostProcessPass, PostProcessViewScope,
-    TEMPORAL_AA_DEMAND,
+    HDR_SCENE_FORMAT, MOTION_VECTORS_DEMAND, PostProcessInvocation, PostProcessPass,
+    PostProcessViewScope, TEMPORAL_AA_DEMAND,
 };
 
 struct ViewEffect<S, const N: usize> {
@@ -142,7 +142,7 @@ macro_rules! camera_pass {
 
 camera_pass!(
     /// Reprojects viewport-local HDR history before tone mapping. The labels are depth and velocity.
-    TaaPass, TaaSettings, |_| true, 2, Taa, [depth, velocity], [depth, velocity]
+    TaaPass, TaaSettings, |settings| settings.enabled && (bounded(settings.blend_factor, 0.0, 0.99) > 0.0 || bounded(settings.sharpen_strength, 0.0, 1.0) > 0.0), 2, Taa, [depth, velocity], [depth, velocity]
 );
 
 impl TaaPass {
@@ -215,7 +215,7 @@ const MIN_TILE_SIZE: u32 = 16;
 
 camera_pass!(
     /// Gathers shutter-weighted motion before tone mapping. The labels are depth and velocity.
-    MotionBlurPass, MotionBlurSettings, |settings| bounded(settings.shutter_scale, 0.0, 4.0) > 0.0 && bounded(settings.max_blur_px, 0.0, 64.0) >= 0.5, 2, MotionBlur, [depth, velocity], [depth, velocity],
+    MotionBlurPass, MotionBlurSettings, |settings| settings.enabled && bounded(settings.shutter_scale, 0.0, 4.0) > 0.0 && bounded(settings.max_blur_px, 0.0, 64.0) >= 0.5, 2, MotionBlur, [depth, velocity], [depth, velocity],
     fn plan(
         &self,
         _world: &World,
@@ -285,7 +285,7 @@ impl MotionBlurPass {
 
 camera_pass!(
     /// Gathers near- and far-field HDR bokeh before tone mapping. The label is resolved depth.
-    DepthOfFieldPass, DepthOfFieldSettings, |_| true, 1, DepthOfField, [depth], [depth]
+    DepthOfFieldPass, DepthOfFieldSettings, |settings| settings.enabled && bounded(settings.max_blur_px, 0.0, 48.0) >= 0.5, 1, DepthOfField, [depth], [depth]
 );
 
 impl DepthOfFieldPass {
@@ -298,9 +298,6 @@ impl DepthOfFieldPass {
         view: ViewFrameContext3d,
     ) -> Result<(), WgpuRenderError> {
         let radius = bounded(settings.max_blur_px, 0.0, 48.0);
-        if radius < 0.5 {
-            return Ok(());
-        }
         let focal_length = bounded(settings.focal_length_mm, 1.0, 1000.0) * 0.001;
         let focus = bounded(settings.focus_distance, focal_length + 0.001, 1e8);
         let f_stop = bounded(settings.aperture_f_stop, 0.5, 128.0);
@@ -325,9 +322,9 @@ camera_pass!(
     SsrPass, SsrSettings, SsrSettings::is_active, 4, Ssr, labels, labels,
     fn plan_view_with_gpu(
         &self, _: &World, _: &RenderFramePacket, _: PooledTextureDescriptor, _: &GpuContext,
-        view: Option<&ExtractedView>,
+        invocation: PostProcessInvocation<'_>,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
-        Ok(view.map(|view| vec![ssr_storage(view.viewport.extent())]))
+        Ok(invocation.view.map(|view| vec![ssr_storage(view.viewport.extent())]))
     }
 );
 

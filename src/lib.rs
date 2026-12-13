@@ -56,6 +56,13 @@ pub use nara_render_core as render_core;
 pub use nara_render_core::gpu as render_wgpu;
 #[cfg(any(
     feature = "runtime-2d",
+    feature = "render-wgpu",
+    feature = "material-authoring",
+    feature = "shader-authoring"
+))]
+pub use nara_render_core::{NoUninit, Pod, Zeroable};
+#[cfg(any(
+    feature = "runtime-2d",
     feature = "gameplay-3d",
     feature = "world-3d-sim",
     feature = "render-3d",
@@ -252,7 +259,11 @@ pub mod prelude {
     pub use nara_render_core::image::{
         ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, ImagePlugin,
     };
-    #[cfg(feature = "render-3d")]
+    #[cfg(any(
+        feature = "runtime-2d",
+        feature = "render-3d",
+        feature = "material-authoring"
+    ))]
     pub use nara_render_core::material::MaterialParameters;
     #[cfg(any(
         feature = "runtime-2d",

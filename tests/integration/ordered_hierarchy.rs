@@ -470,6 +470,8 @@ fn post_process_leaves_hud_pixels_crisp() {
     let packet = image_frame(source, 1, image, Color::rgb(0.125, 0.125, 0.125), camera);
     let direct = RenderInput::capture(&world, packet.clone());
     world.entity_mut(camera).insert(BloomSettings {
+        enabled: true,
+        soft_knee: 0.0,
         threshold: 0.05,
         intensity: 3.0,
         radius: 12.0,

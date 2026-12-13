@@ -4,7 +4,7 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 use nara_app::profiling::ChromeTraceRecorder;
 use nara_app::{
     App, AppExit, AppExitRequests, FixedTime, RuntimeControl, RuntimeControlRequestResult,
-    profiling::RuntimeBudgetSnapshot,
+    prelude::Startup, profiling::RuntimeBudgetSnapshot,
 };
 use nara_render_core::{
     Extent2d, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets,
@@ -58,7 +58,7 @@ fn vulkan_runner_orders_targets_and_checks_steady_frames() {
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
-fn vulkan_runner_adopts_start_with_and_frame_boundary_registrations() {
+fn vulkan_runner_adopts_startup_and_frame_boundary_registrations() {
     struct Paint(wgpu::Color);
 
     impl RenderPass for Paint {
@@ -75,17 +75,20 @@ fn vulkan_runner_adopts_start_with_and_frame_boundary_registrations() {
 
     let mut app = App::new();
     app.add_plugins(RenderPlugin::default()).unwrap();
+    app.add_systems(Startup, |world: &mut nara_ecs::World| {
+        world.init_non_send::<RenderPassRegistry>();
+        world
+            .non_send_mut::<RenderPassRegistry>()
+            .register_overlay(PassId("test.startup"), Paint(wgpu::Color::GREEN))
+            .unwrap();
+    })
+    .unwrap();
     let extent = Extent2d::new(8, 8).unwrap();
     let mut runner =
         OffscreenRunner::builder(vulkan_gpu(), app, extent, OffscreenRunnerConfig::default())
             .unwrap()
-            .start_with(|_, app| -> Result<(), OffscreenRunnerError> {
-                let world = app.world_mut()?;
-                world.init_non_send::<RenderPassRegistry>();
-                world
-                    .non_send_mut::<RenderPassRegistry>()
-                    .register_overlay(PassId("test.start_with"), Paint(wgpu::Color::GREEN))
-                    .unwrap();
+            .start_with(|_, world| -> Result<(), OffscreenRunnerError> {
+                assert!(world.get_non_send::<RenderPassRegistry>().is_none());
                 Ok(())
             })
             .unwrap();
@@ -225,8 +228,8 @@ fn check_offscreen_runner(gpu: GpuContext) {
     world.insert_non_send(registry);
 
     let mut runner = builder
-        .start_with(|renderer, app| -> Result<(), OffscreenRunnerError> {
-            assert!(app.world().get_non_send::<RenderPassRegistry>().is_none());
+        .start_with(|renderer, world| -> Result<(), OffscreenRunnerError> {
+            assert!(world.get_non_send::<RenderPassRegistry>().is_none());
             assert_eq!(
                 renderer.context().adapter().get_info().backend,
                 wgpu::Backend::Vulkan

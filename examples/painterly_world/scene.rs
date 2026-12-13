@@ -175,6 +175,8 @@ fn spawn_atmosphere(
     world.spawn((
         Name::new("Valley overlook"),
         BloomSettings {
+            enabled: true,
+            soft_knee: 0.0,
             mode: BloomMode::MipChain,
             threshold: 1.2,
             intensity: 0.16,

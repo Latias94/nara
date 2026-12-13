@@ -698,7 +698,6 @@ mod gpu_tests {
 
         fn draw(
             &mut self,
-            _frame: &nara_render_3d::ViewFrameContext3d,
             _pass: &mut wgpu::RenderPass<'_>,
             board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {

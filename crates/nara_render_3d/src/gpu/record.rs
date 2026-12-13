@@ -351,7 +351,7 @@ impl Gpu3dPass {
                     index,
                     FeatureHook::Compute,
                 );
-                feature.compute(&metadata, &mut gpu, &mut board)?;
+                feature.compute(&mut gpu, &mut board)?;
             }
             return Ok(());
         }

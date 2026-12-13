@@ -105,6 +105,8 @@ fn cameras(world: &mut World) -> Entity {
                     ..Default::default()
                 },
                 BloomSettings {
+                    enabled: true,
+                    soft_knee: 0.0,
                     mode: BloomMode::MipChain,
                     threshold: 0.8,
                     intensity: 0.19,

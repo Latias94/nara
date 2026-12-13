@@ -5,14 +5,16 @@ use std::{
     sync::Arc,
 };
 
-use nara_asset::image::ImageAsset;
+use nara_app::{App, PluginError};
+use nara_asset::{image::ImageAsset, model::MeshAsset};
 use nara_core::{Aabb3d, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::World;
 use nara_render_core::{
-    ExtractedView, RenderFramePacket,
+    ExtractedView, RenderFramePacket, ViewPipelineId,
     gpu::{
-        GpuContext, GraphResourceKey, GraphTexture, PooledTextureDescriptor, RenderPassContext,
-        ViewFrameContext3d, ViewPassResources, WgpuRenderError,
+        GpuContext, GpuMesh, GraphResourceKey, GraphTexture, PooledTextureDescriptor,
+        RenderPassContext, RenderPassRegistry, ResidencyBindGroupCache, ViewFrameContext3d,
+        ViewPassResources, WgpuRenderError,
     },
 };
 
@@ -623,6 +625,43 @@ impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
         self.context.record_draw_calls(draws);
     }
 
+    /// Records a named scope on the frame encoder. Enable scope profiling to sample it.
+    pub fn record_scope<R>(
+        &mut self,
+        label: &'static str,
+        record: impl FnOnce(&mut RenderFeature3dPrepare<'_, 'frame>) -> R,
+    ) -> R {
+        self.context.record_scope(label, |context| {
+            record(&mut RenderFeature3dPrepare {
+                context,
+                scratch: self.scratch,
+                scene_lighting_layout: self.scene_lighting_layout,
+            })
+        })
+    }
+
+    /// Returns the submission's reserved counter bank when a slot is available.
+    pub fn gpu_counter_buffer(&mut self) -> Option<&wgpu::Buffer> {
+        self.context.gpu_counter_buffer()
+    }
+
+    /// Returns the immutable buffers for the stock packed mesh layout.
+    pub fn mesh_buffers(&mut self, mesh: &Arc<MeshAsset>) -> Result<GpuMesh, WgpuRenderError> {
+        self.context.mesh_buffers(mesh)
+    }
+
+    pub fn residency_bind_groups(&mut self) -> &mut ResidencyBindGroupCache {
+        self.context.residency_bind_groups()
+    }
+
+    /// Returns a sampled view using the renderer's shared image cache.
+    pub fn sampled_image(
+        &mut self,
+        image: &ImageAsset,
+    ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        self.context.sampled_image(image)
+    }
+
     /// Returns the shared 1×1 white fallback texture view.
     pub fn white_image(&mut self) -> Result<wgpu::TextureView, WgpuRenderError> {
         self.context.white_image()
@@ -659,6 +698,40 @@ impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
     /// Creates a feature-owned texture and counts it in the render report.
     pub fn create_texture(&mut self, descriptor: &wgpu::TextureDescriptor<'_>) -> wgpu::Texture {
         self.context.create_texture(descriptor)
+    }
+}
+
+/// Installs features on 3D pipelines during app setup, before the host adopts their passes.
+pub trait RenderFeature3dAppExt {
+    fn add_render_feature_3d(
+        &mut self,
+        pipeline: ViewPipelineId,
+        feature: impl RenderFeature3d,
+    ) -> Result<&mut Self, PluginError>;
+}
+
+impl RenderFeature3dAppExt for App {
+    fn add_render_feature_3d(
+        &mut self,
+        pipeline: ViewPipelineId,
+        feature: impl RenderFeature3d,
+    ) -> Result<&mut Self, PluginError> {
+        let world = self.world_mut()?;
+        let mut registry = world
+            .get_non_send_mut::<RenderPassRegistry>()
+            .ok_or_else(|| missing_feature_pipeline(pipeline))?;
+        registry
+            .view_pass_mut::<crate::Gpu3dPass>(pipeline)
+            .ok_or_else(|| missing_feature_pipeline(pipeline))?
+            .register_feature(feature);
+        Ok(self)
+    }
+}
+
+fn missing_feature_pipeline(pipeline: ViewPipelineId) -> PluginError {
+    PluginError::SetupFailed {
+        plugin: crate::RENDER_3D_CORE_PLUGIN_ID,
+        message: format!("register a Gpu3dPass for {pipeline:?} before adding its feature"),
     }
 }
 
@@ -725,7 +798,6 @@ pub trait RenderFeature3d: Send + Sync + 'static {
     /// Records early shared outputs in dependency order before opaque shading.
     fn compute(
         &mut self,
-        _frame: &ViewFrameContext3d,
         _gpu: &mut RenderFeature3dPrepare<'_, '_>,
         _board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
@@ -734,7 +806,6 @@ pub trait RenderFeature3d: Send + Sync + 'static {
 
     fn prepare_depth_prepass(
         &mut self,
-        _frame: &ViewFrameContext3d,
         _gpu: &mut RenderFeature3dPrepare<'_, '_>,
         _board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
@@ -743,7 +814,6 @@ pub trait RenderFeature3d: Send + Sync + 'static {
 
     fn depth_prepass(
         &mut self,
-        _frame: &ViewFrameContext3d,
         _pass: &mut wgpu::RenderPass<'_>,
         _board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
@@ -776,7 +846,6 @@ pub trait RenderFeature3d: Send + Sync + 'static {
 
     fn prepare(
         &mut self,
-        _frame: &ViewFrameContext3d,
         _gpu: &mut RenderFeature3dPrepare<'_, '_>,
         _board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
@@ -785,7 +854,6 @@ pub trait RenderFeature3d: Send + Sync + 'static {
 
     fn draw(
         &mut self,
-        _frame: &ViewFrameContext3d,
         _pass: &mut wgpu::RenderPass<'_>,
         _board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {

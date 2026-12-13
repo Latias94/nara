@@ -19,6 +19,7 @@ use crate::HdrSettings;
     serde(default)
 )]
 pub struct TaaSettings {
+    pub enabled: bool,
     /// History weight before luminance and motion rejection, in `0..=0.99`.
     pub blend_factor: f32,
     /// Standard deviations retained by the YCoCg neighborhood clip, in `0..=4`.
@@ -30,6 +31,7 @@ pub struct TaaSettings {
 impl Default for TaaSettings {
     fn default() -> Self {
         Self {
+            enabled: true,
             blend_factor: 0.90,
             variance_gamma: 1.25,
             sharpen_strength: 0.25,
@@ -53,6 +55,7 @@ impl Default for TaaSettings {
     serde(default)
 )]
 pub struct MotionBlurSettings {
+    pub enabled: bool,
     /// Shutter duration as a multiple of the time between rendered frames.
     pub shutter_scale: f32,
     /// Maximum tail length in physical pixels, capped at 64.
@@ -66,6 +69,7 @@ pub struct MotionBlurSettings {
 impl Default for MotionBlurSettings {
     fn default() -> Self {
         Self {
+            enabled: true,
             shutter_scale: 0.5,
             max_blur_px: 24.0,
             sample_count: 12,
@@ -90,6 +94,7 @@ impl Default for MotionBlurSettings {
     serde(default)
 )]
 pub struct DepthOfFieldSettings {
+    pub enabled: bool,
     /// Distance to the focal plane along the camera axis, in meters.
     pub focus_distance: f32,
     pub aperture_f_stop: f32,
@@ -102,6 +107,7 @@ pub struct DepthOfFieldSettings {
 impl Default for DepthOfFieldSettings {
     fn default() -> Self {
         Self {
+            enabled: true,
             focus_distance: 5.0,
             aperture_f_stop: 2.8,
             focal_length_mm: 50.0,
@@ -126,6 +132,7 @@ impl Default for DepthOfFieldSettings {
     serde(default)
 )]
 pub struct SsrSettings {
+    pub enabled: bool,
     /// Ray steps before binary refinement, clamped to `1..=128`.
     pub max_steps: u32,
     /// Maximum view-axis separation accepted at a hit, in world units.
@@ -142,15 +149,17 @@ impl SsrSettings {
     /// Whether this camera can contribute a screen-space reflection.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        [self.intensity, self.max_distance, self.roughness_cutoff]
-            .into_iter()
-            .all(|value| value.is_finite() && value > 0.0)
+        self.enabled
+            && [self.intensity, self.max_distance, self.roughness_cutoff]
+                .into_iter()
+                .all(|value| value.is_finite() && value > 0.0)
     }
 }
 
 impl Default for SsrSettings {
     fn default() -> Self {
         Self {
+            enabled: true,
             max_steps: 64,
             thickness: 0.18,
             max_distance: 25.0,

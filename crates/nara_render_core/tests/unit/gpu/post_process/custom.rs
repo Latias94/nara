@@ -5,11 +5,8 @@ struct Material([f32; 4]);
 
 impl FullscreenMaterial for Material {
     const STAGE: PostProcessStage = PostProcessStage::AfterBloom;
+    const SHADER: FullscreenShader = FullscreenShader::Wgsl(SHADER);
     type Uniform = [f32; 4];
-
-    fn shader(&self) -> FullscreenShader {
-        FullscreenShader::Wgsl(SHADER)
-    }
 
     fn uniform(&self) -> Self::Uniform {
         self.0
@@ -42,7 +39,7 @@ fn registration_uses_the_same_pass_and_stage_in_app_and_registry() {
         );
     }
     assert!(
-        matches!(registry.register_fullscreen_material::<Material>(), Err(GraphError::DuplicatePass(id)) if id == expected[0].0)
+        matches!(registry.register_fullscreen_material::<Material>(), Err(WgpuRenderError::Graph(crate::graph::GraphError::DuplicatePass(id))) if id == expected[0].0)
     );
     assert!(app.register_fullscreen_material::<Material>().is_err());
 }
@@ -71,26 +68,23 @@ fn failed_plans_age_without_recording_and_have_a_hard_capacity() {
         RenderTarget, ViewMapping3d, ViewportRect, build_image_render_frame_packet,
     };
     use nara_core::{Color, Mat4};
-    use nara_ecs::Entity;
 
     let gpu = crate::gpu::OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
-    let mut pass = MaterialPass::new(
-        PostProcessStage::AfterView,
-        true,
-        |_, _, _| {
-            Some(MaterialSource {
-                shader: FullscreenShader::Wgsl("invalid source"),
-                uniform: UniformContract::default(),
-            })
-        },
-        |_, _, _| {},
-    );
+    let mut pass = MaterialPass::custom(PostProcessStage::AfterView);
+    let mut world = World::new();
+    let shader = nara_asset::allocate_anonymous_handle().unwrap();
+    world
+        .get_resource_or_init::<Assets<PostProcessShaderAsset>>()
+        .insert(shader, PostProcessShaderAsset::from_wgsl(SHADER).unwrap());
+    let camera = world
+        .spawn(CustomPostProcess::new(shader, PostProcessStage::AfterView))
+        .id();
     let extent = Extent2d::new(4, 4).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let mut view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
-        Entity::PLACEHOLDER,
+        camera,
         RenderTarget::Image(image.image()),
         viewport,
         ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
@@ -107,12 +101,20 @@ fn failed_plans_age_without_recording_and_have_a_hard_capacity() {
     )
     .unwrap()
     .unwrap();
-    let world = World::new();
     let target = PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba16Float);
     let fail = |pass: &MaterialPass, view: &mut ExtractedView| {
         view.id = RenderViewId::try_acquire().unwrap();
-        pass.plan_view_with_gpu(&world, &frame, target, &gpu, Some(view))
-            .unwrap_err()
+        pass.plan_view_with_gpu(
+            &world,
+            &frame,
+            target,
+            &gpu,
+            PostProcessInvocation {
+                view: Some(view),
+                index: 0,
+            },
+        )
+        .unwrap_err()
     };
     for _ in 0..(MAX_MATERIAL_PROGRAMS + 8) {
         pass.begin_planning();

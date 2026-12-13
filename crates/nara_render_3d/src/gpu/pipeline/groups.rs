@@ -322,6 +322,14 @@ impl Pipelines {
         }))
     }
 
+    pub(in crate::gpu) fn rejections(
+        &self,
+    ) -> impl Iterator<Item = (Entity, &WgpuRenderError)> + '_ {
+        self.promotions
+            .iter()
+            .filter_map(|(&entity, state)| Some((entity, state.promotion.rejection.as_ref()?)))
+    }
+
     pub(in crate::gpu) fn rejection(&self, entity: Entity) -> Option<&WgpuRenderError> {
         self.promotions.get(&entity)?.promotion.rejection.as_ref()
     }

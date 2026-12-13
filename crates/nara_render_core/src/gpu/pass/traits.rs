@@ -10,8 +10,8 @@ use nara_window::WindowId;
 use crate::{
     Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, RenderViewId,
     gpu::{
-        GpuContext, PooledTextureDescriptor, ViewGraph, ViewPassResources, ViewStepId,
-        WgpuRenderError,
+        GpuContext, GpuTelemetry, PooledTextureDescriptor, RenderShaderErrors, ViewGraph,
+        ViewPassResources, ViewStepId, WgpuRenderError,
     },
 };
 
@@ -59,6 +59,9 @@ pub trait RenderPass {
 
 /// Draws one world view into the scene raster before post-processing and overlays.
 pub trait RenderViewPass: Any {
+    /// Reports the pass's latest published GPU statistics and active material errors.
+    fn collect_telemetry(&self, _telemetry: &mut GpuTelemetry, _errors: &mut RenderShaderErrors) {}
+
     /// Supplies the current GPU before frame extraction.
     fn prepare_device(&mut self, _gpu: &GpuContext) {}
 

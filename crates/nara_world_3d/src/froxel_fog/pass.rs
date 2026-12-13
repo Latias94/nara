@@ -182,7 +182,6 @@ impl RenderFeature3d for VolumetricFogFeature3d {
 
     fn prepare(
         &mut self,
-        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
@@ -391,7 +390,6 @@ impl RenderFeature3d for VolumetricFogFeature3d {
 
     fn draw(
         &mut self,
-        _frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {

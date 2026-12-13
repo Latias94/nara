@@ -192,6 +192,7 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
         }
         if switching_sectors {
             camera.insert(ScreenFadeSettings {
+                enabled: true,
                 color: BACKGROUND,
                 alpha: 1.0,
             });
@@ -204,6 +205,8 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
 
 pub(super) fn arena_bloom() -> BloomSettings {
     BloomSettings {
+        enabled: true,
+        soft_knee: 0.0,
         threshold: 0.65,
         intensity: 0.23,
         radius: 3.0,
