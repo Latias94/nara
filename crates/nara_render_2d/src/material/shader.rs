@@ -24,7 +24,7 @@ use crate::shader::builtin::SPRITE_QUAD_NORMAL_MATERIAL;
 #[doc(hidden)]
 pub use crate::shader::builtin::SPRITE_QUAD_MATERIAL as __STOCK_QUAD_SHADER_SOURCE;
 #[doc(hidden)]
-pub const __STOCK_VIEW_UNIFORM_BYTES: u32 = 272;
+pub const __STOCK_VIEW_UNIFORM_BYTES: u32 = 320;
 const MAX_SOURCE_BYTES: usize = 1_048_576;
 const STOCK_ENTRY_POINTS: [(&str, ShaderStage); 3] = [
     ("vs_main", ShaderStage::Vertex),
@@ -528,7 +528,7 @@ fn validate_view_uniform(
         || members.len() != expected.len() + 1
     {
         return Err(ShaderCompileError::Interface(
-            "NaraView must match the engine-owned name, member count and 272-byte span".to_owned(),
+            "NaraView must match the engine-owned name, member count and 320-byte span".to_owned(),
         ));
     }
     for (member, (name, offset, inner)) in members.iter().zip(expected) {
@@ -543,7 +543,7 @@ fn validate_view_uniform(
         }
     }
     let globals = &members[expected.len()];
-    let TypeInner::Struct { members, span: 48 } = &module.types[globals.ty].inner else {
+    let TypeInner::Struct { members, span: 96 } = &module.types[globals.ty].inner else {
         return Err(ShaderCompileError::Interface(
             "invalid GlobalShaderParams layout".into(),
         ));
@@ -551,10 +551,17 @@ fn validate_view_uniform(
     if globals.name.as_deref() != Some("globals")
         || globals.offset != 224
         || globals.binding.is_some()
-        || members.len() != 3
+        || members.len() != 6
         || members
             .iter()
-            .zip(["wind", "wind_motion", "wind_tile"])
+            .zip([
+                "wind",
+                "wind_motion",
+                "wind_tile",
+                "climate_weights",
+                "environment_scalars",
+                "surface_targets",
+            ])
             .enumerate()
             .any(|(index, (member, name))| {
                 member.name.as_deref() != Some(name)

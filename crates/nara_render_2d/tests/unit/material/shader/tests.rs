@@ -311,7 +311,7 @@ fn stock_view_has_the_exact_naga_uniform_layout_and_period_constant() {
     let TypeInner::Struct { members, span } = &module.types[view.ty].inner else {
         panic!("NaraView must be a struct");
     };
-    assert_eq!(*span, 272);
+    assert_eq!(*span, 320);
     assert_eq!(*span, __STOCK_VIEW_UNIFORM_BYTES);
     let observed: Vec<_> = members
         .iter()
@@ -352,7 +352,7 @@ fn stock_view_has_the_exact_naga_uniform_layout_and_period_constant() {
     );
     let mut layouter = naga::proc::Layouter::default();
     layouter.update(module.to_ctx()).unwrap();
-    assert_eq!(layouter[view.ty].size, 272);
+    assert_eq!(layouter[view.ty].size, 320);
     assert_eq!(layouter[view.ty].alignment, naga::proc::Alignment::SIXTEEN);
     for member in &members[..2] {
         assert_eq!(
@@ -405,15 +405,18 @@ fn stock_view_has_the_exact_naga_uniform_layout_and_period_constant() {
     let TypeInner::Struct { members, span } = &module.types[globals].inner else {
         panic!("GlobalShaderParams must be a struct");
     };
-    assert_eq!(*span, 48);
-    assert_eq!(layouter[globals].size, 48);
+    assert_eq!(*span, 96);
+    assert_eq!(layouter[globals].size, 96);
     assert_eq!(layouter[globals].alignment, naga::proc::Alignment::SIXTEEN);
-    assert_eq!(members.len(), 3);
-    for (member, (name, offset)) in
-        members
-            .iter()
-            .zip([("wind", 0), ("wind_motion", 16), ("wind_tile", 32)])
-    {
+    assert_eq!(members.len(), 6);
+    for (member, (name, offset)) in members.iter().zip([
+        ("wind", 0),
+        ("wind_motion", 16),
+        ("wind_tile", 32),
+        ("climate_weights", 48),
+        ("environment_scalars", 64),
+        ("surface_targets", 80),
+    ]) {
         assert_eq!(member.name.as_deref(), Some(name));
         assert_eq!(member.offset, offset);
         assert_eq!(
