@@ -4,7 +4,7 @@ use bytemuck::{Pod, Zeroable};
 use nara_asset::{AssetSlot, image::ImageAsset};
 use nara_core::{Color, LinearRgb, Vec2, Vec3};
 use nara_ecs::Component;
-use nara_reflect::Schema;
+use nara_reflect::{ComponentCodecError, Schema};
 use nara_scene::spatial::Transform3d;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 const YEAR_DAYS: f32 = 365.2422;
@@ -24,7 +24,8 @@ pub const MAX_RADIANCE: f32 = 65_504.0;
     version = 1,
     group = "World",
     default,
-    authoring_initial
+    authoring_initial,
+    validate = Self::validate
 )]
 pub struct CloudWeatherMap3d {
     pub image: Option<AssetSlot<ImageAsset>>,
@@ -47,6 +48,18 @@ impl Default for CloudWeatherMap3d {
     }
 }
 
+impl CloudWeatherMap3d {
+    fn validate(&self) -> Result<(), ComponentCodecError> {
+        if !self.world_extent.is_finite() || self.world_extent.min_element() < 0.01 {
+            return Err(ComponentCodecError::invalid_field(
+                "world_extent",
+                "finite periods of at least 0.01 m",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// An upright cloud sculpted around the transform's world translation.
 /// Radii are world-space half-extents in meters. The transform positions the cloud.
 #[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
@@ -55,7 +68,8 @@ impl Default for CloudWeatherMap3d {
     version = 1,
     group = "World",
     default,
-    authoring_initial
+    authoring_initial,
+    validate = Self::validate
 )]
 #[require(Transform3d)]
 pub struct HeroCloudVolume3d {
@@ -144,6 +158,16 @@ impl CloudIblSummary3d {
 }
 
 impl HeroCloudVolume3d {
+    fn validate(&self) -> Result<(), ComponentCodecError> {
+        if !self.radii.is_finite() || self.radii.min_element() <= 0.0 {
+            return Err(ComponentCodecError::invalid_field(
+                "radii",
+                "finite positive radii",
+            ));
+        }
+        Ok(())
+    }
+
     /// Projects this volume into a soft IBL lobe from a representative observer position.
     pub fn ibl_lobe(self, observer_to_center: Vec3) -> CloudIblLobe3d {
         let Some(direction) = observer_to_center.try_normalize() else {

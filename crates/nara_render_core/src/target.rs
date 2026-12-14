@@ -45,6 +45,7 @@ pub struct RenderImagePacket {
     pub(crate) image: Handle<RenderImage2d>,
     pub(crate) extent: Extent2d,
     post_process: PostProcessMode,
+    hdr: bool,
 }
 
 /// Whether an image target participates in the scene's post-processing chain.
@@ -68,6 +69,7 @@ impl RenderImagePacket {
             image,
             extent,
             post_process: PostProcessMode::Inherit,
+            hdr: false,
         })
     }
 
@@ -80,6 +82,23 @@ impl RenderImagePacket {
     #[must_use]
     pub const fn post_process_mode(self) -> PostProcessMode {
         self.post_process
+    }
+
+    /// Stores scene values in a linear half-float attachment.
+    #[must_use]
+    pub const fn with_hdr(mut self) -> Self {
+        self.hdr = true;
+        self
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) const fn format(self) -> wgpu::TextureFormat {
+        use crate::gpu::WgpuImageOutput;
+        if self.hdr {
+            WgpuImageOutput::HDR_FORMAT
+        } else {
+            WgpuImageOutput::FORMAT
+        }
     }
 
     #[must_use]

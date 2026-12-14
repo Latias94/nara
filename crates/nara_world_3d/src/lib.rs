@@ -78,9 +78,9 @@ pub use trees::{
 };
 #[cfg(feature = "render")]
 pub use water::{
-    PlanarReflectionError, PlanarReflectionGuard, PlanarReflectionView3d, WaterFeature3d,
-    WaterPlanarReflection, WaterPlanarReflectionRig3d, WaterPlanarReflections,
-    plan_planar_reflection_view,
+    PlanarReflectionEnvironmentOverrides, PlanarReflectionError, PlanarReflectionGuard,
+    PlanarReflectionView3d, WaterFeature3d, WaterPlanarReflection, WaterPlanarReflectionRig3d,
+    WaterPlanarReflections, plan_planar_reflection_view,
 };
 
 /// Terrain, foliage, water, and volumetric components for authoring 3D worlds.
@@ -104,10 +104,11 @@ pub mod prelude {
     pub use crate::{CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d, HeroCloudVolume3d};
     #[cfg(feature = "render")]
     pub use crate::{
-        PlanarReflectionError, PlanarReflectionGuard, PlanarReflectionView3d, PreparedTreeAssets,
-        ProceduralTreeInstance3d, TreeSpawnError, TreeSpawnOptions, WaterPlanarReflection,
-        WaterPlanarReflectionRig3d, WaterPlanarReflections, World3dPlugin, World3dRenderPlugin,
-        plan_planar_reflection_view, spawn_procedural_tree,
+        PlanarReflectionEnvironmentOverrides, PlanarReflectionError, PlanarReflectionGuard,
+        PlanarReflectionView3d, PreparedTreeAssets, ProceduralTreeInstance3d, TreeSpawnError,
+        TreeSpawnOptions, WaterPlanarReflection, WaterPlanarReflectionRig3d,
+        WaterPlanarReflections, World3dPlugin, World3dRenderPlugin, plan_planar_reflection_view,
+        spawn_procedural_tree,
     };
 }
 

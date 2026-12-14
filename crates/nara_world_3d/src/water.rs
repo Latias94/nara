@@ -21,7 +21,8 @@ use nara_render_3d::{
     WorldHydrologyFieldMetadata,
 };
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, RenderImage2d, RenderTarget, gpu::WgpuRenderError,
+    ExtractedView, RenderFramePacket, RenderImage2d, RenderTarget,
+    gpu::{GpuAllocationId, WgpuRenderError},
 };
 use nara_render_data::world3d::{Gerstner, ocean_time, wave_speed};
 use nara_scene::WorldOriginOffset3d;
@@ -40,13 +41,14 @@ use self::{
         wake_affects_surface,
     },
     gpu::{GridKey, WaterBindings, WaterGpu, WaterUploadLayout},
-    reflection::{PlanarReflection, reflection_is_live},
+    reflection::PlanarReflection,
 };
 
 use crate::{OceanSpectrumConfig, River3d, Water3d, WaterPhase3d};
 pub use reflection::{
-    PlanarReflectionError, PlanarReflectionGuard, PlanarReflectionView3d, WaterPlanarReflection,
-    WaterPlanarReflectionRig3d, WaterPlanarReflections, plan_planar_reflection_view,
+    PlanarReflectionEnvironmentOverrides, PlanarReflectionError, PlanarReflectionGuard,
+    PlanarReflectionView3d, WaterPlanarReflection, WaterPlanarReflectionRig3d,
+    WaterPlanarReflections, plan_planar_reflection_view,
 };
 
 const CLIPMAP_RINGS: u32 = 10;
@@ -145,7 +147,7 @@ struct PendingWater {
     absolute_foam_region: [f64; 4],
     foam_pose: FoamPose,
     wakes: WorldInteractorSelection,
-    reflection: Option<wgpu::TextureView>,
+    reflection: Option<(wgpu::TextureView, GpuAllocationId)>,
     spectrum: Option<OceanSpectrumConfig>,
     time: f32,
 }
@@ -427,7 +429,6 @@ impl RenderFeature3d for WaterFeature3d {
                 if let Some(&WaterPlanarReflection(handle)) =
                     world.get::<WaterPlanarReflection>(surface.entity)
                     && let Some(reflection) = reflections.0.get(&handle)
-                    && reflection_is_live(&reflection.output)
                 {
                     self.reflections
                         .entry(surface.entity)
@@ -499,14 +500,14 @@ impl RenderFeature3d for WaterFeature3d {
             let reflection = self
                 .reflections
                 .get(&surface.entity)
-                .filter(|(handle, reflection)| {
+                .filter(|(handle, _)| {
                     let source = RenderTarget::Image(*handle);
-                    source != packet.logical_target()
-                        && source != packet.target().logical_id()
-                        && &reflection.device == gpu.device()
+                    source != packet.logical_target() && source != packet.target().logical_id()
                 })
-                .and_then(|(_, reflection)| {
-                    Some((reflection.output.native_view()?, reflection.exposure))
+                .and_then(|(handle, reflection)| {
+                    let (output, exposure) =
+                        reflection.sample(packet, *handle, view.view.id, gpu.device())?;
+                    Some((output.native_view()?, exposure, output.allocation_id()))
                 });
             let grid = GridKey::new(water);
             let (elapsed, wind) = water.environment_inputs(self.environment, self.elapsed);
@@ -668,7 +669,7 @@ impl RenderFeature3d for WaterFeature3d {
                 ],
                 reflection: [
                     finite(water.ssr_strength, Water3d::default().ssr_strength).clamp(0.0, 1.0),
-                    reflection.map_or(1.0, |(_, exposure)| exposure),
+                    reflection.map_or(1.0, |(_, exposure, _)| exposure),
                     hydrology_height,
                     0.0,
                 ],
@@ -700,7 +701,7 @@ impl RenderFeature3d for WaterFeature3d {
                 absolute_foam_region,
                 foam_pose,
                 wakes,
-                reflection: reflection.map(|(view, _)| view.clone()),
+                reflection: reflection.map(|(view, _, residency)| (view.clone(), residency)),
                 spectrum,
                 time,
             });
@@ -796,10 +797,13 @@ impl RenderFeature3d for WaterFeature3d {
             } else {
                 &state.flat_ocean
             };
+            let (reflection, reflection_residency) = draw
+                .reflection
+                .map_or_else(|| (color.clone(), None), |(view, id)| (view, Some(id)));
             let textures = [
                 color.clone(),
                 depth.clone(),
-                draw.reflection.unwrap_or_else(|| color.clone()),
+                reflection,
                 displacement,
                 normal,
                 foam.clone(),
@@ -812,6 +816,7 @@ impl RenderFeature3d for WaterFeature3d {
             let residency = [
                 view.opaque_scene_color_residency,
                 view.opaque_depth_residency,
+                reflection_residency,
                 use_foam.then_some(targets.current_residency),
                 targets.previous_residency,
                 field.as_ref().and_then(|field| field.texture.allocation_id),

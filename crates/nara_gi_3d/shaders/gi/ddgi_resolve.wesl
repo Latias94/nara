@@ -90,5 +90,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             result = vec4f(max(screen.rgb, probes), screen.a);
         }
     }
-    textureStore(indirect, pixel, result);
+    let rgb = clamp(select(vec3f(0.0), result.rgb, result.rgb == result.rgb), vec3f(0.0), vec3f(65504.0));
+    textureStore(indirect, pixel, vec4f(rgb, result.a));
 }

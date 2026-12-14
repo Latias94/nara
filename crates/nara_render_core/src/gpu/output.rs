@@ -8,7 +8,7 @@ use super::{
     texture_cache::TextureLease,
 };
 
-/// A pooled offscreen image in sRGB with premultiplied alpha.
+/// A pooled sRGB or linear HDR offscreen image with premultiplied alpha.
 ///
 /// The producer retains its lease through verified completion. Pass the output to
 /// [`super::GpuContext::submit`] or bind it via [`super::ComputeBinding::ImageOutput`]
@@ -22,13 +22,20 @@ struct ImageProduction {
     stamp: RenderPresentationStamp,
 }
 
+impl PartialEq for WgpuImageOutput {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.1, &other.1)
+    }
+}
+
 impl WgpuImageOutput {
     pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+    pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-    /// Retains an sRGB image lease issued for a single-mip, single-sample output target.
+    /// Retains an image lease issued for a single-mip, single-sample output target.
     pub fn new(lease: Arc<TextureLease>) -> Result<Self, WgpuRenderError> {
         let descriptor = lease.descriptor();
-        if descriptor.format != Self::FORMAT
+        if !matches!(descriptor.format, Self::FORMAT | Self::HDR_FORMAT)
             || descriptor.dimension != wgpu::TextureDimension::D2
             || descriptor.view_dimension != Some(wgpu::TextureViewDimension::D2)
             || descriptor.view_aspect != wgpu::TextureAspect::All
@@ -40,7 +47,7 @@ impl WgpuImageOutput {
             )
         {
             return Err(WgpuRenderError::InvalidTarget(
-                "an image output requires a single-mip, single-sample sRGB 2D attachment",
+                "an image output requires a single-mip, single-sample sRGB or HDR 2D attachment",
             ));
         }
         Ok(Self(lease, Arc::default()))

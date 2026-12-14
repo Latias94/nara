@@ -6,6 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(all(feature = "world-3d", not(target_family = "wasm")))]
+#[path = "builtin_schema_round_trip_planar.rs"]
+mod planar_gpu;
+
 use nara::{
     MinimalPlugins,
     animation::{RetargetRootMotion, RetargetTwist},

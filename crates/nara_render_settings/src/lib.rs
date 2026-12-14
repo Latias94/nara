@@ -495,9 +495,9 @@ impl ColorGradingSettings {
         }
     }
 
-    /// Returns the authored LUT image product, if one is configured.
-    pub fn lut_product(&self) -> Option<nara_asset::AssetProductRef> {
-        self.lut.as_ref()?.image().product_ref()
+    /// Returns the authored image products in primary, secondary order.
+    pub fn lut_products(&self) -> [Option<nara_asset::AssetProductRef>; 2] {
+        [&self.lut, &self.secondary_lut].map(|lut| lut.as_ref()?.image().product_ref())
     }
 }
 

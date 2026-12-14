@@ -136,7 +136,8 @@ fn request_color_grading_luts(
     for slot in settings
         .iter()
         .filter(|settings| settings.enabled)
-        .filter_map(|settings| settings.lut.as_ref().map(|lut| lut.image()))
+        .flat_map(|settings| [&settings.lut, &settings.secondary_lut])
+        .filter_map(|lut| lut.as_ref().map(|lut| lut.image()))
     {
         let _ = AssetResolver::request_from(
             slot,

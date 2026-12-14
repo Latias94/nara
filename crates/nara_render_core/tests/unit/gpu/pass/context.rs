@@ -3,8 +3,8 @@ use nara_ecs::Entity;
 
 use super::*;
 use crate::{
-    Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderTarget, ViewLoadOp, ViewMapping3d,
-    ViewportRect, build_image_render_frame_packet,
+    Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImagePacket, RenderTarget,
+    ViewLoadOp, ViewMapping3d, ViewportRect, build_image_render_frame_packet,
 };
 
 #[test]

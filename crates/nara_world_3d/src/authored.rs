@@ -5,13 +5,13 @@ use crate::{
 };
 use nara_app::{App, CoreStage, FixedUpdateSet, PluginError};
 use nara_asset::{
-    Asset, AssetLoadSet, AssetProductRef, AssetServer, AssetStates, AssetVersion, Assets,
-    LoadState, NpakEntryKind, RuntimeAssetSource, image::ImageAsset,
+    Asset, AssetLoadSet, AssetProductRef, AssetResolver, AssetServer, AssetStates, AssetVersion,
+    Assets, LoadState, NpakEntryKind, RuntimeAssetSource, image::ImageAsset,
 };
 use nara_core::EntityUuid;
 use nara_ecs::{
-    Component, DetectChanges, Entity, IntoScheduleConfigs, Ref, Resource, With, Without, World,
-    bevy_ecs::change_detection::Tick,
+    Component, DetectChanges, Entity, IntoScheduleConfigs, Query, Ref, Res, ResMut, Resource, With,
+    Without, World, bevy_ecs::change_detection::Tick,
 };
 use nara_scene::{
     SceneUpdateSet, register_optional_scene_dependencies, register_scene_dependency_validator,
@@ -85,13 +85,33 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     app.init_resource::<Heightfields>()?
         .add_systems(
             CoreStage::TaskUpdate,
-            hydrate.after(AssetLoadSet::Publish).after(SceneUpdateSet),
+            (hydrate, request_cloud_weather_maps)
+                .after(AssetLoadSet::Publish)
+                .after(SceneUpdateSet),
         )?
         .add_systems(
             CoreStage::FixedUpdate,
             hydrate_resident_terrains.in_set(FixedUpdateSet::Prepare),
         )?;
     Ok(())
+}
+
+fn request_cloud_weather_maps(
+    maps: Query<&nara_render_data::CloudWeatherMap3d>,
+    server: Option<ResMut<AssetServer>>,
+    images: Option<Res<Assets<ImageAsset>>>,
+    states: Option<Res<AssetStates>>,
+) {
+    let Some(mut server) = server else { return };
+    for slot in maps.iter().filter_map(|map| map.image.as_ref()) {
+        let _ = AssetResolver::request_from(
+            slot,
+            &mut server,
+            states.as_deref(),
+            images.as_deref(),
+            false,
+        );
+    }
 }
 
 pub(crate) fn validate_link<T: Asset>(

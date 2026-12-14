@@ -23,6 +23,59 @@ fn product() -> AssetProductRef {
     AssetProductRef::primary("0193f990-1111-7000-8000-000000000001".parse().unwrap())
 }
 
+#[test]
+fn runtime_requests_a_dynamically_assigned_cloud_weather_map() {
+    use nara_asset::{
+        AssetAppExt,
+        image::{ImageAsset, ImageAssetLoader, ImageColorSpace, ImageExtent, ImageFormat},
+    };
+    use nara_world_3d::CloudWeatherMap3d;
+
+    let mut app = app();
+    app.register_asset_loader(ImageAssetLoader).unwrap();
+    let product = product();
+    let image = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![255; 4],
+    )
+    .unwrap();
+    let mut files = MemoryAssetSource::new();
+    files
+        .insert(
+            &asset_id_path(product.source_id()),
+            image.encode_cooked().unwrap(),
+        )
+        .unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
+        RuntimeAssetMode::Cooked,
+        files,
+        [(product.source_id(), NpakEntryKind::Image)],
+    ))
+    .unwrap();
+    let cloud = app
+        .world_mut()
+        .unwrap()
+        .spawn(CloudWeatherMap3d::default())
+        .id();
+    app.update().unwrap();
+    let requested = |app: &App| {
+        app.world()
+            .resource::<AssetServer>()
+            .get_product_handle::<ImageAsset>(product)
+            .is_some()
+    };
+    assert!(!requested(&app));
+    app.world_mut()
+        .unwrap()
+        .get_mut::<CloudWeatherMap3d>(cloud)
+        .unwrap()
+        .image = Some(product.into());
+    app.update().unwrap();
+    assert!(requested(&app));
+}
+
 #[cfg(feature = "render")]
 #[test]
 fn world_plugins_can_share_simulation_and_render_setup() {
