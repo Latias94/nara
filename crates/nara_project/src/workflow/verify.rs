@@ -5,12 +5,14 @@ mod perf;
 
 use std::{
     borrow::Cow,
+    io,
     path::{Path, PathBuf},
     str::FromStr,
 };
 
-use nara_asset::SCENE_IMPORTER;
+use nara_asset::{AssetId, SCENE_IMPORTER};
 use nara_dev_protocol::editor_ipc::VerifyBadgesWire;
+use nara_manifest::ProjectManifest;
 use serde::{Deserialize, Serialize};
 
 pub use budget::{BudgetCheck, BudgetOptions, BudgetReport, BudgetSnapshot, BudgetValue};
@@ -19,6 +21,7 @@ pub use perf::{PerfBudgets, PerfReport};
 use crate::play::{BuildEvent, OutputLine, ProjectTrust};
 
 use super::{
+    ProjectCheckError,
     diagnostics::{
         DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, DiagnosticSeverity, FailureKind, diagnostics_ok,
     },
@@ -26,6 +29,7 @@ use super::{
         InspectionContext, ProjectInspection, StaticSpatialVerification,
         verify_static_spatial_with_context,
     },
+    read_manifest_config,
     replay::{ReplayOutcome, ReplayRunOptions, run_project},
 };
 
@@ -188,12 +192,24 @@ pub fn verify_project(
         return report.finish();
     }
     let gameplay_log = options.gameplay_log(project);
+    let manifest = verify_manifest(project, options, run_static || run_perf);
+    if let Err(error) = &manifest {
+        report.diagnostics.push(Diagnostic::from(error));
+    }
+    let limits = manifest
+        .as_ref()
+        .ok()
+        .map(|manifest| budget::resolve_limits(manifest.as_ref(), options.budget.as_ref()));
     let budget_inputs = budget::prepare_inputs(project, options, gameplay_log.as_deref());
-    if run_static || run_perf {
-        let inspection = InspectionContext::open(project).and_then(|context| {
-            let inventory = context.inventory(project)?;
-            Ok((context, inventory))
-        });
+    if (run_static || run_perf)
+        && let Ok(Some(manifest)) = &manifest
+    {
+        let inspection =
+            InspectionContext::from_manifest(project, manifest.clone()).and_then(|mut context| {
+                context.pin_scene_documents();
+                let inventory = context.inventory(project)?;
+                Ok((context, inventory))
+            });
         match inspection {
             Ok((context, inventory)) => {
                 if run_static {
@@ -210,10 +226,13 @@ pub fn verify_project(
                     if run_static {
                         static_suite(&context, &scenes, &mut report, &mut stop);
                     }
-                    if run_perf && !stop() {
+                    if run_perf
+                        && !stop()
+                        && let Some(Ok(limits)) = &limits
+                    {
                         perf::run(
                             project,
-                            options,
+                            (options, limits),
                             &context,
                             &inventory,
                             &scenes,
@@ -250,22 +269,59 @@ pub fn verify_project(
             report.gameplay = Some(outcome);
         }
     }
-    if let Some(inputs) = budget_inputs
+    if let (Some(inputs), Some(Ok(limits)), Ok(manifest)) = (budget_inputs, &limits, &manifest)
         && !stop()
     {
         budget::run(
             project,
             options,
             inputs,
+            (manifest.as_ref(), limits),
             &mut report,
             &mut stop,
             &mut output,
         );
     }
+    if let Some(Err(error)) = limits {
+        let budget_file = options
+            .budget
+            .as_ref()
+            .and_then(|budget| budget.config_file.as_deref());
+        report.diagnostics.push(error.diagnostic(budget_file));
+    }
     if stop() {
         report.error("nara.verify.interrupted", "Verification was interrupted");
     }
     report.finish()
+}
+
+fn verify_manifest(
+    project: &Path,
+    options: &VerifyOptions,
+    needs_inspection: bool,
+) -> Result<Option<ProjectManifest>, ProjectCheckError> {
+    if !needs_inspection && options.budget.is_none() {
+        return Ok(None);
+    }
+    match read_manifest_config(project) {
+        Ok(manifest) => Ok(Some(manifest)),
+        Err(ProjectCheckError::Read { source, .. })
+            if !needs_inspection
+                && options
+                    .budget
+                    .as_ref()
+                    .is_some_and(|budget| budget.report_file.is_some())
+                && source.kind() == io::ErrorKind::NotFound
+                && project.is_dir()
+                && options
+                    .scene
+                    .as_deref()
+                    .is_none_or(|scene| scene.parse::<AssetId>().is_ok()) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn scene_selectors(inventory: &ProjectInspection, scene: Option<&str>) -> Vec<String> {

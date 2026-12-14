@@ -24,7 +24,6 @@ mod atlas;
 mod frame;
 mod input;
 mod mounting;
-#[cfg(any(feature = "wgpu", all(test, feature = "fret-source")))]
 mod snapshot;
 
 #[cfg(feature = "wgpu")]
@@ -38,6 +37,7 @@ use input::DocumentInputHandler;
 pub(crate) struct BundleProgram {
     pub(crate) image: FretBundle,
     pub(crate) bindings: Arc<FretHostBindings>,
+    pub(crate) internal_row_entries: Arc<[String]>,
 }
 
 #[derive(Debug)]
@@ -61,6 +61,9 @@ impl DocumentMount {
 }
 
 /// A retained Fret template with its data, interaction state, and reusable paint commands.
+///
+/// Shipping profiles mount compiled `.fretb` images or cooked UI assets. Source editing with
+/// `UiDocument::new` and `patch` requires `fret-source` (`nara/ui-source`).
 #[derive(Debug)]
 pub struct UiDocument {
     inner: Box<UiDocumentInner>,

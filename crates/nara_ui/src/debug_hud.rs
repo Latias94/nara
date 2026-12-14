@@ -36,6 +36,7 @@ use crate::{
     FretHostBindings, UI_PLUGIN_ID, Ui, UiActionEvent, UiDocument, UiId, UiInputSeat, UiSurfaceMode,
 };
 
+// Rebuild with the nara_ui example `rebuild_fretb -- --write`.
 const FRETB: &[u8] = include_bytes!("debug_hud.fretb");
 
 const ID: PluginId = PluginId::new("nara.ui.debug-hud");

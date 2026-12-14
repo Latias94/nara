@@ -319,6 +319,14 @@ fn scaled_backdrop_admission_rejects_reload_and_keeps_warm_textures_drawable() {
     };
     let mut document =
         UiDocument::from_fretb(include_bytes!("../../fixtures/warm_sprite.fretb"), "Hud").unwrap();
+    document
+        .data_mut()
+        .set_system_locale(Some("ar"), fret_core::layout::Direction::Rtl);
+    let focus = document
+        .tree()
+        .find_by_key(document.root(), "focus")
+        .unwrap();
+    document.set_focus(Some(focus));
     document.set_image("color.png", image([255, 0, 0, 255]));
     let resources = Arc::clone(document.resources());
     let mut ui = Ui::default();
@@ -363,6 +371,8 @@ fn scaled_backdrop_admission_rejects_reload_and_keeps_warm_textures_drawable() {
         readback(&gpu, &color, extent)
     };
     let warm_pixels = render(&mut renderer, 1);
+    assert_eq!(ui.document(id).unwrap().tree().root_locale(), Some("ar"));
+    assert_eq!(ui.document(id).unwrap().tree().focused(), Some(focus));
     let warm_key = ui.document(id).unwrap().draw_list().cache_key();
     let warm_node = ui
         .document(id)
@@ -397,6 +407,11 @@ fn scaled_backdrop_admission_rejects_reload_and_keeps_warm_textures_drawable() {
         Some(warm_node)
     );
     assert_eq!(document.draw_list().cache_key(), warm_key);
+    assert_eq!(document.tree().focused(), Some(focus));
+    assert_eq!(
+        document.tree().find_by_key(document.root(), "candidate"),
+        None
+    );
     assert_eq!(pixels, warm_pixels);
     assert_eq!(surface.work.instance_upload_bytes, 0);
 }

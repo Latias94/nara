@@ -26,7 +26,7 @@ preserves earlier results.
 | `nara` | Engine, CLI, editor workflow, and both reference games. Rust Edition 2024 with MSRV `1.100.0`. |
 | `baozi` | Authoring-only GLB, glTF, OBJ, PLY, and STL import through `nara_import_baozi`. The crates.io `0.2` dependency resolves to `0.2.2`. |
 | `dockspace` | Crates.io `0.1.0` docking model and session engine. The M15B shell uses it directly through `fret-host`. |
-| `fret` | Retained game UI through hostless `fret-base` and its companion crates, pinned together at `364cc9d56b99ee1f994ab8652cbf97d5542233e4`. M15B uses a native host after upstream qualification. |
+| `fret` | Retained game UI through hostless `fret-base` and its companion crates, pinned together at `ea50feda538ae84d25c1aa9584bd2469c0c521f0`. M15B uses a native host after upstream qualification. |
 
 ## Workspace Ownership
 
@@ -74,6 +74,10 @@ v1. Built-in `NpakEntryKind` tags `1..=29` are deliverable (`Raw` tag `5` is che
 archive size bounds; typed tags carry format-specific delivery validators). The cooked UI
 document (`NUID`) and cooked UI atlas (`NUIA`) carry typed resource links. The runtime loads the
 same cooked product interfaces from archives and from development mounts.
+
+`full-2d`, `full-3d`, `nara_ui/runtime`, and shipping reference games mount verified `.fretb`
+images with zero Fret compiler or syntax dependencies. `dev-2d` and `dev-3d` enable `ui-source`
+for source editing. `ui-authoring` adds the Cook importers and asset links.
 
 ## Accepted Decisions
 

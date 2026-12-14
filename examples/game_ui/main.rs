@@ -42,6 +42,7 @@ fn main() -> ExampleResult<()> {
         app.add_plugin(nara::input::GamepadPlugin::process_owned(true))?;
     }
 
+    // Rebuild with the nara_ui example `rebuild_fretb -- --write`.
     let mut document = UiDocument::from_fretb_with_bindings(
         include_bytes!("menu.fretb"),
         "Menu",

@@ -16,8 +16,10 @@ the games need to stay usable independently of the editor shell.
 - `nara_ui` mounts retained `UiDocument` state on the game thread. Fret owns layout, text,
   interaction, and paint. Nara owns ECS bindings, asset loading and Cook, input, IME, and render
   integration. `presentation-ui` links `fret-base`, `fret-core`, `fret-data`, `fret-render`, and
-  `fret-wgpu` at `364cc9d56b99ee1f994ab8652cbf97d5542233e4`. Game profiles use hostless crates
-  exclusively and link zero `fret-host`.
+  `fret-wgpu` at `ea50feda538ae84d25c1aa9584bd2469c0c521f0`. Shipping uses the hostless
+  `.fretb` runtime with zero `fret-host`, `fret-compiler`, or `fret-syntax` dependencies.
+  `ui-source` enables in-process source editing in `dev-2d` and `dev-3d`. `ui-authoring`
+  adds the Cook and project-watch importers.
 - `UiSurfaceMode` supports `ScreenOverlay`, `Offscreen`, and `WorldSpace3d`. Window HUDs and
   image panels load final color with `LoadOp::Load`, including zero-camera window overlays.
   World panels can read the current view's reverse-Z depth with `GreaterEqual`. All share
@@ -26,8 +28,9 @@ the games need to stay usable independently of the editor shell.
   input to game actions. Retain text composition, caret, and focus when a validated UI update
   permits it. Apply window safe-area insets and route rumble to the activating controller.
 - `mount_ui_asset` loads the cooked UI document (`NUID`) and typed resources such as the cooked UI
-  atlas (`NUIA`) from NPAK. A development mount reuses the same importers and patches the retained
-  tree after validation.
+  atlas (`NUIA`) from NPAK. Cook records host binding names and internal row entries. Development
+  reloads settle controller outputs and validate GPU resources on a detached candidate before
+  patching the live tree.
   See [Fret integration](../baozi-and-fret-integration.md#fret).
 
 ### Editor core and interactions

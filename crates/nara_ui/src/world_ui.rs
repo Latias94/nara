@@ -51,7 +51,7 @@ impl WorldUiMount {
         )
     }
 
-    /// Instantiates a document from a live handle once it is resident.
+    /// Instantiates the sole public template from a live handle once it is resident.
     pub fn from_document(
         handle: Handle<UiDocumentAsset>,
         size_meters: Vec2,
@@ -66,7 +66,7 @@ impl WorldUiMount {
         )
     }
 
-    /// Selects a template for a live document handle.
+    /// Selects a public template for a live document handle.
     #[must_use]
     pub fn with_template(mut self, name: impl Into<String>) -> Self {
         if let Some(LiveSource::Document { template, .. }) = &mut self.0 {

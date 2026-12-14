@@ -1,0 +1,19 @@
+@fret(1)
+
+extern readonly rows: List<Int>
+
+export component Hud() {
+    row {
+        split_pane &divider {
+            frame as part first
+            frame as part handle
+            frame as part second
+        }
+        frame(key: "candidate")
+        if (&divider.value == 0.5) {
+            for group in [0] key group {
+                for row in rows key row @bounded(max: 1) { text(f"{row}") }
+            }
+        }
+    }
+}

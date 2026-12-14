@@ -3,6 +3,7 @@ use nara::prelude::*;
 use nara::render2d::animation::{Clip, Frame, PlaybackMode};
 use std::{error::Error, time::Duration};
 
+// Rebuild with the nara_ui example `rebuild_fretb -- --write`.
 const FRETB: &[u8] = include_bytes!("first_game.fretb");
 
 #[derive(Component)]

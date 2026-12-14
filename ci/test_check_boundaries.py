@@ -2,13 +2,15 @@ import json
 import re
 import tempfile
 import unittest
+from contextlib import ExitStack, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 from ci import check_boundaries
 
 
-PIN = "c97e9fdea88aa21dc079809726994ac1c667b88f"
+PIN = "ea50feda538ae84d25c1aa9584bd2469c0c521f0"
 GIT_SOURCE = "git+https://github.com/fret-ui/fret"
 PINNED_SOURCE = f"{GIT_SOURCE}?rev={PIN}#{PIN}"
 
@@ -34,6 +36,17 @@ class FretLockfileTests(unittest.TestCase):
         self.assertEqual(check_boundaries.FRET_SOURCE, PINNED_SOURCE)
         check_boundaries.check_locked_versions()
 
+    def test_active_workspace_adr_requires_the_full_fret_pin(self):
+        check_boundaries.check_fret_adr()
+        with tempfile.TemporaryDirectory() as directory:
+            adr = Path(directory) / "ADR-001.md"
+            for revision in ("c97e9fdea88aa21dc079809726994ac1c667b88f", PIN[:10], PIN + "1"):
+                adr.write_text(f"Active Fret revision `{revision}`.\n", encoding="utf-8")
+                with self.subTest(revision=revision), self.assertRaisesRegex(SystemExit, PIN):
+                    check_boundaries.check_fret_adr(adr)
+            adr.write_text(f"Active Fret revision `{PIN}`.\n", encoding="utf-8")
+            check_boundaries.check_fret_adr(adr)
+
     def test_each_active_lockfile_rejects_a_second_fret_revision(self):
         other = "1" * 40
         source = f"{GIT_SOURCE}?rev={PIN}#{other}"
@@ -51,6 +64,38 @@ class FretLockfileTests(unittest.TestCase):
         ):
             with self.subTest(source=source):
                 self.assert_rejects_source("Cargo.lock", source)
+
+
+class BoundaryCliTests(unittest.TestCase):
+    def test_skip_webgpu_tests_preserves_every_other_boundary_call(self):
+        with ExitStack() as stack:
+            checks = {
+                name: stack.enter_context(patch.object(check_boundaries, name))
+                for name in vars(check_boundaries)
+                if name.startswith("check_") and name != "check_webgpu_binding_budgets"
+            }
+            packages = stack.enter_context(patch.object(
+                check_boundaries, "packages", return_value={"nara_nav", "nara_world_3d"},
+            ))
+            run = stack.enter_context(patch.object(check_boundaries.subprocess, "run"))
+            stack.enter_context(redirect_stdout(StringIO()))
+
+            check_boundaries.main([])
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][:2], ["cargo", "test"])
+            self.assertIn("webgpu_core_", run.call_args.args[0])
+            self.assertTrue(checks["check_locked_versions"].called)
+            self.assertTrue(checks["check_fret_adr"].called)
+            self.assertTrue(checks["check_rust_sources"].called)
+            self.assertTrue(checks["check_shipping_profile_selection"].called)
+            mocks = [*checks.values(), packages]
+            baseline = [list(mock.call_args_list) for mock in mocks]
+            for mock in [*mocks, run]:
+                mock.reset_mock()
+
+            check_boundaries.main(["--skip-webgpu-tests"])
+            run.assert_not_called()
+            self.assertEqual([mock.call_args_list for mock in mocks], baseline)
 
 
 class FretAuthoringTests(unittest.TestCase):

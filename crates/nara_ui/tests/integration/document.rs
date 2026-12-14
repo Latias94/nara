@@ -1,15 +1,26 @@
+#[cfg(feature = "fret-source")]
 use std::sync::Arc;
 
+#[cfg(feature = "fret-source")]
 use fret_core::{
-    ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke, NavDirection, PointerButton,
-    PointerId, Utf16Range, text::Blob,
+    ChangeSource, EditMode, EditPhase, NavDirection, PointerButton, PointerId, Utf16Range,
+    text::Blob,
 };
-use fret_data::{BlueprintError, UiAction, UiValue};
-use nara_ui::{UiDocument, parse_blueprint};
+use fret_core::{InputEvent, KeyCode, KeyStroke, layout::ViewportMetrics};
+#[cfg(feature = "fret-source")]
+use fret_data::BlueprintError;
+use fret_data::{UiAction, UiValue};
+#[cfg(feature = "fret-source")]
+use nara_ui::parse_blueprint;
+use nara_ui::{FretHostBindings, UiAssetError, UiDocument};
 
+#[cfg(feature = "fret-source")]
 #[path = "../support/document.rs"]
 mod support;
+#[cfg(feature = "fret-source")]
 use support::{CALLSIGN_FONT, SOURCE, blueprint, center, metrics};
+
+const CONTROL_RELOAD: &[u8] = include_bytes!("../fixtures/control_reload.fretb");
 
 fn press(key: KeyCode) -> InputEvent {
     InputEvent::KeyDown {
@@ -18,6 +29,234 @@ fn press(key: KeyCode) -> InputEvent {
     }
 }
 
+#[test]
+fn binary_patch_keeps_nodes_focus_data_and_queued_actions_on_settlement_failure() {
+    use nara_app::{App, CoreStage};
+    use nara_asset::{
+        AssetAppExt, AssetPlugin, AssetProductRef, NpakEntryKind, RuntimeAssetMode,
+        RuntimeAssetSource,
+        fret::FretDocumentAsset,
+        reload_asset_product_sync,
+        source::{MemoryAssetSource, asset_id_path},
+    };
+    use nara_input::InputPlugin;
+    use nara_render_core::RenderTarget;
+    use nara_ui::{Ui, UiDocumentAsset, UiPlugin, UiSurfaceMode, mount_ui_asset};
+
+    let asset_id = "0193a100-1111-7000-8000-000000000095".parse().unwrap();
+    let reference = AssetProductRef::primary(asset_id);
+    let source = |bytes: &[u8], bindings| {
+        let cooked = FretDocumentAsset::new(
+            bytes.into(),
+            bindings,
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let mut files = MemoryAssetSource::new();
+        files
+            .insert(&asset_id_path(asset_id), cooked.encode_cooked().unwrap())
+            .unwrap();
+        RuntimeAssetSource::from_memory_with_kinds(
+            RuntimeAssetMode::Cooked,
+            files,
+            [(asset_id, NpakEntryKind::FretBundle)],
+        )
+    };
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, InputPlugin, UiPlugin))
+        .unwrap();
+    app.set_asset_source(source(
+        CONTROL_RELOAD,
+        FretHostBindings {
+            externs: vec!["rows".into(), "label".into()],
+            actions: vec!["hud.pulse".into()],
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let ui_id = mount_ui_asset(
+        app.world_mut().unwrap(),
+        reference,
+        "Hud",
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+    )
+    .unwrap();
+    let (root, button, rows, label, snapshot) = {
+        let mut ui = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut document = ui.document_mut(ui_id).unwrap();
+        let rows = document.data().find_path("rows").unwrap();
+        let label = document.data().find_path("label").unwrap();
+        assert!(
+            document
+                .data_mut()
+                .set(rows, vec![1_i64.into(), 2_i64.into()].into())
+        );
+        assert!(
+            document
+                .data_mut()
+                .set(label, UiValue::Str("Keep this".into()))
+        );
+        document
+            .prepare(ViewportMetrics::new([320.0, 240.0]), 1.0, 0.0)
+            .unwrap();
+        let root = document.root();
+        let button = document.tree().find_by_key(root, "previous").unwrap();
+        document.set_focus(Some(button));
+        (root, button, rows, label, document.data().snapshot())
+    };
+    // Queue the action after native input publication and before the reload in Extract.
+    app.add_systems(
+        CoreStage::PostUpdate,
+        move |mut ui: nara_ecs::NonSendMut<Ui>| {
+            let mut document = ui.document_mut(ui_id).unwrap();
+            assert!(document.dispatch(press(KeyCode::Enter)).consumed);
+            assert!(document.tree().has_input_output());
+        },
+    )
+    .unwrap();
+
+    app.set_asset_source(source(
+        include_bytes!("../fixtures/control_reload_rejected.fretb"),
+        FretHostBindings {
+            externs: vec!["rows".into()],
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    reload_asset_product_sync::<UiDocumentAsset>(app.world_mut().unwrap(), reference).unwrap();
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+
+    let mut ui = app.world_mut().unwrap().non_send_mut::<Ui>();
+    let error = ui
+        .reload_error(ui_id)
+        .expect("controller settlement must reject the reload");
+    assert!(error.contains("@bounded maximum"), "{error}");
+    drop(error);
+    let mut document = ui.document_mut(ui_id).unwrap();
+    assert_eq!(document.root(), root);
+    assert_eq!(document.tree().find_by_key(root, "previous"), Some(button));
+    assert_eq!(document.tree().find_by_key(root, "candidate"), None);
+    assert_eq!(document.tree().focused(), Some(button));
+    assert_eq!(document.data().find_path("rows"), Some(rows));
+    assert_eq!(document.data().find_path("label"), Some(label));
+    assert_eq!(document.data().snapshot(), snapshot);
+    let actions = document
+        .publish_actions()
+        .unwrap()
+        .into_actions()
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(actions.as_slice(), [UiAction::Trigger { source, action, .. }]
+        if *source == button && document.data().action_interner().resolve(*action) == Some("hud.pulse")),
+        "{actions:?}"
+    );
+    assert!(document.drain_actions().is_empty());
+}
+
+#[test]
+fn explicit_binary_host_bindings_require_declared_keys() {
+    for name in ["hud.pusle", "hud.missing"] {
+        let error = UiDocument::from_fretb_with_bindings(
+            CONTROL_RELOAD,
+            "Hud",
+            FretHostBindings {
+                actions: vec![name.into()],
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(&error, UiAssetError::UnknownAction(key) if key == name));
+        assert!(error.to_string().contains("host key"));
+    }
+    for name in ["lable", "missing.data"] {
+        let error = UiDocument::from_fretb_with_bindings(
+            CONTROL_RELOAD,
+            "Hud",
+            FretHostBindings {
+                externs: vec![name.into()],
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(&error, UiAssetError::UnknownExtern(key) if key == name));
+        assert!(error.to_string().contains("host key"));
+    }
+}
+
+#[cfg(feature = "fret-source")]
+#[test]
+fn container_feedback_keeps_source_and_binary_hit_regions_and_hover_in_sync()
+-> Result<(), Box<dyn std::error::Error>> {
+    use fret_core::{EventKind, PseudoState};
+    let source = parse_blueprint(
+        r#"@fret(1)
+extern readonly wide: Bool?
+export component Hud() {
+    row(key: "host", w: wide == true ? 160px : 80px, h: 40px) @container(axis: .inline) {
+        if container.w > 100px { frame(key: "spacer", w: 40px, h: 20px) }
+        frame(key: "target", w: 20px, h: 20px)
+    }
+}"#,
+    )?;
+    let compiled = source.clone().compile(fret_base::CONTROL_TAGS)?;
+    let binary = UiDocument::from_fretb_with_bindings(
+        compiled.fretb_bytes().unwrap(),
+        "Hud",
+        FretHostBindings {
+            externs: vec!["wide".into()],
+            ..Default::default()
+        },
+    )?;
+    for mut document in [UiDocument::new(source, "Hud")?, binary] {
+        let viewport = ViewportMetrics::new([200.0, 40.0]);
+        let width_flag = document.data().find_path("wide").unwrap();
+        assert!(document.data_mut().set(width_flag, UiValue::Bool(false)));
+        document.prepare(viewport, 1.0, 0.0)?;
+        let root = document.root();
+        let target = document.tree().find_by_key(root, "target").unwrap();
+        let point = [10.0, 10.0];
+        document.set_input_handler(|tree, data, root, event| {
+            let target = tree.find_by_key(root, "target").unwrap();
+            let enter = data.action_interner_mut().intern("enter");
+            let leave = data.action_interner_mut().intern("leave");
+            tree.set_event_actions(
+                target,
+                &[
+                    (EventKind::PointerEnter, enter),
+                    (EventKind::PointerLeave, leave),
+                ],
+            );
+            tree.dispatch(root, event, Default::default())
+        });
+        document.dispatch(InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            point,
+            delta: [0.0; 2],
+        });
+        for (wide, action) in [(false, "enter"), (true, "leave"), (false, "enter")] {
+            let _ = document.data_mut().set(width_flag, UiValue::Bool(wide));
+            document.prepare(viewport, 1.0, 0.0)?;
+            let tree = document.tree();
+            assert_eq!(tree.find_by_key(root, "spacer").is_some(), wide);
+            assert_eq!(tree.hit_test(root, point) == Some(target), !wide);
+            assert_eq!(tree.hit_test(root, [50.0, 10.0]) == Some(target), wide);
+            assert_eq!(
+                tree.pseudo_state(target).contains(PseudoState::HOVERED),
+                !wide
+            );
+            assert!(
+                matches!(document.drain_actions().as_slice(), [UiAction::Trigger { source, action: id, .. }]
+                if *source == target && document.data().action_interner().resolve(*id) == Some(action))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "fret-source")]
 #[test]
 fn unclaimed_secondary_click_keeps_mouse_hover() -> Result<(), BlueprintError> {
     let mut document = UiDocument::new(blueprint(SOURCE)?, "Hud")?;
@@ -55,6 +294,7 @@ fn unclaimed_secondary_click_keeps_mouse_hover() -> Result<(), BlueprintError> {
     Ok(())
 }
 
+#[cfg(feature = "fret-source")]
 #[test]
 fn patch_retains_caret_and_preedit_and_rolls_back_an_invalid_blueprint()
 -> Result<(), BlueprintError> {
@@ -143,7 +383,7 @@ fn patch_retains_caret_and_preedit_and_rolls_back_an_invalid_blueprint()
     Ok(())
 }
 
-#[cfg(feature = "a11y")]
+#[cfg(all(feature = "a11y", feature = "fret-source"))]
 #[test]
 fn accesskit_projects_and_activates_a_base_button() -> Result<(), BlueprintError> {
     use fret_a11y::{
@@ -189,6 +429,7 @@ fn accesskit_projects_and_activates_a_base_button() -> Result<(), BlueprintError
     Ok(())
 }
 
+#[cfg(feature = "fret-source")]
 #[test]
 fn patch_leaves_live_nodes_in_place_when_control_settlement_fails() -> Result<(), BlueprintError> {
     let source = r#"@fret(1)
@@ -247,6 +488,7 @@ export component Hud() {
     Ok(())
 }
 
+#[cfg(feature = "fret-source")]
 #[test]
 fn queued_actions_survive_control_output_settlement_failure() -> Result<(), BlueprintError> {
     let source = r#"@fret(1)
@@ -299,6 +541,7 @@ export component Hud() {
     Ok(())
 }
 
+#[cfg(feature = "fret-source")]
 #[test]
 fn prepare_advances_running_motion_and_keeps_the_finished_list() -> Result<(), BlueprintError> {
     let source = r#"@fret(1)

@@ -21,9 +21,9 @@ use fret_syntax::{
 };
 use nara_asset::{
     AssetImporter, AssetProductRef, AssetSourcePath, FRET_ATLAS_EXTENSIONS, FRET_ATLAS_IMPORTER,
-    FRET_DOCUMENT_EXTENSIONS, FRET_DOCUMENT_IMPORTER, ImportContext, ImportDependencyIo,
-    ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind, SuffixClassification,
-    classify_authoring_suffix,
+    FRET_DOCUMENT_EXTENSIONS, FRET_DOCUMENT_IMPORTER, FRET_SHADER_IMPORTER, ImportContext,
+    ImportDependencyIo, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
+    SuffixClassification, classify_authoring_suffix,
     fret::{
         FretAssetLink, FretAtlasAsset, FretAtlasPage, FretAtlasSprite, FretDocumentAsset,
         FretHostBindings, MAX_FRET_DOCUMENT_BYTES, MAX_FRET_DOCUMENT_FILES, MAX_FRET_PRODUCT_BYTES,
@@ -69,7 +69,7 @@ impl AssetImporter for DocumentImporter {
 
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> =
-            LazyLock::new(|| format!("nara.fret.v1.c97e9fdea8.{}", crate::kit::fingerprint()));
+            LazyLock::new(|| format!("nara.fret.v1.ea50feda53.{}", crate::kit::fingerprint()));
         VERSION.as_str()
     }
 
@@ -147,14 +147,13 @@ impl AssetImporter for DocumentImporter {
         }
         // Fret v1 reflects @material bindings in its host bus, outside asset_paths.
         for (path, bytes) in &files {
-            if path.as_str().starts_with("@fret_ui/") || !is_document(path.as_str()) {
+            if !is_document(path.as_str()) {
                 continue;
             }
-            for material in shader_paths(bytes)? {
-                insert_resource(&source, &mut resources, &material)?;
-            }
+            insert_materials(&source, &mut resources, path, bytes)?;
         }
         let asset = FretDocumentAsset::new(Arc::from(fretb), bindings, embedded, resources)
+            .and_then(|asset| asset.with_internal_row_entries(compiled.internal_row_entries))
             .map_err(ImportError::adapter)?;
         let bytes = asset.encode_cooked().map_err(ImportError::adapter)?;
         Ok(ImportedBundle::primary_only(
@@ -189,15 +188,14 @@ fn host_bindings(
         .compile(fret_base::CONTROL_TAGS)
         .map_err(ImportError::adapter)?;
     let manifest = module.manifest_all().map_err(ImportError::adapter)?;
-    let names = |entries: Vec<fret_data::blueprint::ManifestEntry>| {
-        let mut names = entries
-            .into_iter()
-            .map(|entry| entry.name.to_string())
-            .collect::<Vec<_>>();
-        names.sort_unstable();
-        names.dedup();
-        names
-    };
+    let mut actions = manifest
+        .actions
+        .into_iter()
+        .filter(|entry| bundle.action_descriptor(&entry.name).is_some())
+        .map(|entry| entry.name.to_string())
+        .collect::<Vec<_>>();
+    actions.sort_unstable();
+    actions.dedup();
     let record_fields = compiled
         .host_types
         .nominal
@@ -209,8 +207,13 @@ fn host_bindings(
         })
         .collect();
     Ok(FretHostBindings {
-        externs: names(manifest.read_paths),
-        actions: names(manifest.actions),
+        externs: bundle
+            .externs()
+            .map_err(ImportError::adapter)?
+            .into_iter()
+            .map(|external| external.name.to_owned())
+            .collect(),
+        actions,
         record_fields,
     })
 }
@@ -331,27 +334,68 @@ fn atlas_uri(path: &str) -> Option<(&str, &str)> {
     Some((&path[..end], &path[end + 1..]))
 }
 
-fn shader_paths(bytes: &[u8]) -> Result<Vec<String>, ImportError> {
+fn insert_materials(
+    io: &ImportDependencyIo,
+    resources: &mut BTreeMap<AssetSourcePath, FretAssetLink>,
+    path: &AssetSourcePath,
+    bytes: &[u8],
+) -> Result<(), ImportError> {
     let source = std::str::from_utf8(bytes).map_err(ImportError::adapter)?;
     let parsed = fret_syntax::parse(source);
-    parsed
+    let lines = parsed.line_index();
+    for directive in parsed
         .root()
         .descendants()
         .filter_map(ast::DirectiveAttachment::cast)
         .filter(|directive| directive.builtin() == Some(BuiltinDirective::Material))
-        .map(|directive| {
-            directive
-                .payload()
-                .and_then(|payload| payload.arguments().next())
-                .and_then(|arg| arg.value())
-                .and_then(|expression| ast::LiteralExpr::cast(expression.syntax().clone()))
-                .and_then(|literal| literal.value())
-                .and_then(|literal| decode_string_literal(literal.text()))
-                .ok_or_else(|| {
-                    ImportError::adapter("a cooked @material requires a literal shader path")
-                })
-        })
-        .collect()
+    {
+        let error = |message: &str| {
+            let position = lines
+                .utf16_position(directive.syntax().range().start)
+                .expect("directive starts on a character boundary");
+            let (line, column) = (position.line + 1, position.column + 1);
+            ImportError::adapter(format!("{path}:{line}:{column}: @material {message}"))
+        };
+        let payload = directive
+            .payload()
+            .ok_or_else(|| error("requires a literal shader path"))?;
+        let mut args = payload.arguments();
+        let name = args
+            .next()
+            .and_then(|arg| arg.value())
+            .and_then(|expression| ast::LiteralExpr::cast(expression.syntax().clone()))
+            .and_then(|literal| literal.value())
+            .and_then(|literal| decode_string_literal(literal.text()))
+            .ok_or_else(|| error("requires a literal shader path"))?;
+        if args.any(|arg| !matches!(arg.value(), Some(ast::Expr::Record(record)) if record.items().next().is_none())) {
+            return Err(error(&format!("'{name}' has parameters, which Cook does not support")));
+        }
+        if !matches!(referenced_kind(&name), Ok(Some(NpakEntryKind::FretShader))) {
+            return Err(error(&format!(
+                "'{name}' must name a .ui.wgsl or .ui.wesl shader"
+            )));
+        }
+        let meta = io.resolve_path_with_meta(&name).map_err(|source| {
+            error(&format!(
+                "'{name}' could not resolve a FretShader asset ({source})"
+            ))
+        })?;
+        if meta.importer() != FRET_SHADER_IMPORTER {
+            return Err(error(&format!(
+                "'{name}' requires importer '{FRET_SHADER_IMPORTER}', found '{}'",
+                meta.importer()
+            )));
+        }
+        let uri = AssetSourcePath::new(&name).map_err(ImportError::adapter)?;
+        resources.insert(
+            uri,
+            FretAssetLink {
+                product: AssetProductRef::primary(meta.id()),
+                kind: NpakEntryKind::FretShader,
+            },
+        );
+    }
+    Ok(())
 }
 
 fn insert_resource(

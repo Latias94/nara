@@ -174,6 +174,131 @@ fn multi_scene_verify_keeps_one_inventory_for_all_scene_selectors() {
 }
 
 #[test]
+fn perf_verify_reports_scene_edited_after_indexing() {
+    use crate::workflow::verify::{PerfBudgets, VerifyOptions, VerifySuite, verify_project};
+    use nara_scene::authoring::{SceneDocument, SceneEntity};
+
+    let project = scene_project(SCENE);
+    let root = project.path();
+    let path = root.join("assets/level.scene.ron");
+    let mut scene = SceneDocument::new(SCENE.parse().unwrap());
+    scene.entities.push(SceneEntity::new(
+        "f2ccaa32-1010-7000-8000-000000000002".parse().unwrap(),
+        "Before",
+    ));
+    write_scene(&path, SCENE.parse().unwrap(), &scene);
+    let indexed = fs::read(&path).unwrap();
+    let mut checks = 0;
+    let report = verify_project(
+        root,
+        &VerifyOptions {
+            suite: VerifySuite::Perf,
+            budgets: PerfBudgets {
+                max_entities: Some(1),
+                max_source_bytes: Some(indexed.len() as u64),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        || {
+            checks += 1;
+            if checks == 2 {
+                scene.entities[0].name = "Edited".into();
+                scene.write(&path).unwrap();
+                let edited = fs::read(&path).unwrap();
+                assert_eq!(indexed.len(), edited.len());
+                assert_ne!(indexed, edited);
+            }
+            false
+        },
+        |_| {},
+        |_| {},
+    );
+    assert!(!report.ok);
+    assert!(
+        report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "nara.scene.stale_source"
+                && diagnostic.path.as_deref() == Some("assets/level.scene.ron")
+        }),
+        "{:?}",
+        report.diagnostics
+    );
+    let perf = report.perf.unwrap();
+    assert_eq!(perf.source_bytes, indexed.len() as u64);
+    assert_eq!(perf.max_scene_entities, None);
+}
+
+#[test]
+fn combined_verify_uses_one_budget_configuration() {
+    use crate::workflow::verify::{
+        BudgetOptions, BudgetValue, VerifyOptions, VerifySuite, verify_project,
+    };
+
+    let project = scene_project(SCENE);
+    let root = project.path();
+    write_scene(
+        &root.join("assets/level.scene.ron"),
+        SCENE.parse().unwrap(),
+        &nara_scene::authoring::SceneDocument::new(SCENE.parse().unwrap()),
+    );
+    let manifest = root.join("nara.toml");
+    let base_manifest = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        format!("{base_manifest}\n[verify.budget]\nmax_assets = 3\nmax_resident_assets = 3\n"),
+    )
+    .unwrap();
+    let config = root.join("budget.json");
+    fs::write(&config, r#"{"max_entities":5}"#).unwrap();
+    let evidence = root.join("report.json");
+    fs::write(&evidence, r#"{"entity_count":4,"resident_asset_count":2}"#).unwrap();
+    let mut checks = 0;
+    let report = verify_project(
+        root,
+        &VerifyOptions {
+            suite: VerifySuite::All,
+            budget: Some(BudgetOptions {
+                config_file: Some(config.clone()),
+                report_file: Some(evidence),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        || {
+            checks += 1;
+            if checks == 2 {
+                fs::write(
+                    &manifest,
+                    format!("{base_manifest}\n[verify.budget]\nmax_assets = 1\nmax_resident_assets = 1\n"),
+                )
+                .unwrap();
+                fs::write(&config, r#"{"max_entities":1}"#).unwrap();
+            }
+            false
+        },
+        |_| {},
+        |_| {},
+    );
+    let perf = report.perf.unwrap();
+    assert_eq!(perf.budgets.max_entities, Some(5));
+    assert_eq!(perf.budgets.max_assets, Some(3));
+    let budget = report.budget.unwrap();
+    assert!(budget.ok, "{:?}", budget.checks);
+    let entities = budget
+        .checks
+        .iter()
+        .find(|check| check.metric == "entities")
+        .unwrap();
+    assert_eq!(entities.limit, BudgetValue::Count(5));
+    let resident_assets = budget
+        .checks
+        .iter()
+        .find(|check| check.metric == "resident_assets")
+        .unwrap();
+    assert_eq!(resident_assets.limit, BudgetValue::Count(3));
+}
+
+#[test]
 fn baked_delivery_entry_resolves_to_authored_preview_snapshot_and_verification() {
     use crate::{
         play::ProjectTrust,

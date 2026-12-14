@@ -1,6 +1,6 @@
 #![cfg(feature = "runtime")]
 
-#[cfg(feature = "fret-source")]
+// Rebuild the binary fixtures with the `nara_ui` example `rebuild_fretb -- --write`.
 mod document;
 mod overlay_component;
 #[cfg(all(feature = "fret-authoring", any(unix, windows)))]

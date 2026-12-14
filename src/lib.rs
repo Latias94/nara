@@ -88,6 +88,9 @@ pub use nara_render_data as render_data;
 /// `install_web_save_backend` for a game-owned project ID and role, plus direct IndexedDB access.
 #[cfg(feature = "save")]
 pub use nara_save as save;
+/// Hostless Fret UI. `full-2d` and `full-3d` mount cooked `.fretb` without a compiler.
+/// `ui-source` enables source preview in `dev-2d` and `dev-3d`, and `ui-authoring` adds Cook.
+/// Use `ui::FretHostBindings` to connect embedded images to game data and actions.
 #[cfg(feature = "runtime-ui")]
 pub use nara_ui as ui;
 #[cfg(feature = "render-3d")]

@@ -51,7 +51,10 @@ pub struct FretAssetLink {
     pub kind: NpakEntryKind,
 }
 
-/// Host names omitted from the Fret v1 image's hashed binding tables.
+/// Host names and record field order supplied to a precompiled Fret image.
+///
+/// Extern privacy comes from the image's host ABI. A `Secret<T>` extern binds
+/// to a private store path and is omitted from public observations and snapshots.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FretHostBindings {
     pub externs: Vec<String>,
@@ -65,6 +68,7 @@ pub struct FretHostBindings {
 pub struct FretDocumentAsset {
     fretb: Arc<[u8]>,
     bindings: FretHostBindings,
+    internal_row_entries: Vec<String>,
     embedded: BTreeMap<AssetSourcePath, Arc<[u8]>>,
     resources: BTreeMap<AssetSourcePath, FretAssetLink>,
 }
@@ -132,6 +136,7 @@ impl FretDocumentAsset {
         let asset = Self {
             fretb,
             bindings,
+            internal_row_entries: Vec::new(),
             embedded,
             resources,
         };
@@ -145,6 +150,31 @@ impl FretDocumentAsset {
 
     pub const fn bindings(&self) -> &FretHostBindings {
         &self.bindings
+    }
+
+    /// Records compiler-emitted entries reserved for control row templates.
+    pub fn with_internal_row_entries(
+        mut self,
+        entries: Vec<String>,
+    ) -> Result<Self, FretAssetError> {
+        check_limit(entries.len(), MAX_FRET_LINKS, "internal row entry count")?;
+        for name in &entries {
+            check_limit(
+                name.len(),
+                MAX_FRET_PATH_BYTES,
+                "internal row entry name bytes",
+            )?;
+            if name.is_empty() {
+                return Err(FretAssetError::Invalid("empty internal row entry name"));
+            }
+        }
+        self.internal_row_entries = entries;
+        check_limit(self.encoded_len(), MAX_FRET_PRODUCT_BYTES, "product bytes")?;
+        Ok(self)
+    }
+
+    pub fn internal_row_entries(&self) -> &[String] {
+        &self.internal_row_entries
     }
 
     pub fn embedded(&self) -> impl Iterator<Item = (&AssetSourcePath, &[u8])> {

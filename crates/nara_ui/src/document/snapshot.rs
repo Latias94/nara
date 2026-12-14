@@ -1,38 +1,55 @@
 use std::sync::Arc;
 
 use fret_base::{ControlEvent, ControlInput, ValuePort};
-use fret_core::{ChangeSource, NodeId, SeatId, UiTree, layout::ViewportMetrics};
-use fret_data::{BlueprintError, ColorScheme, SurfaceEnvironment, UiValue};
+use fret_core::{
+    ChangeSource, NodeId, SeatId, UiTree,
+    layout::{Length, ViewportMetrics},
+};
+use fret_data::{BlueprintError, ColorScheme, PathPrivacy, SurfaceEnvironment, UiValue};
 
-use super::{BundleProgram, DocumentMount, UiDocument, mounting::bundle_error};
+use super::{DocumentMount, UiDocument, mounting::bundle_error};
 use crate::mounted_asset::UiResources;
 
 impl UiDocument {
     pub(crate) fn detached(&self) -> Result<Self, BlueprintError> {
-        self.detached_with(None, &self.inner.resources)
+        self.detached_with(&self.inner.resources)
     }
 
-    #[cfg(feature = "wgpu")]
-    pub(crate) fn bundle_candidate(
-        &self,
-        program: BundleProgram,
-        resources: &Arc<UiResources>,
-    ) -> Result<Self, BlueprintError> {
-        self.detached_with(Some(program), resources)
-    }
-
-    fn detached_with(
-        &self,
-        replacement: Option<BundleProgram>,
-        resources: &Arc<UiResources>,
-    ) -> Result<Self, BlueprintError> {
+    fn detached_with(&self, resources: &Arc<UiResources>) -> Result<Self, BlueprintError> {
         let snapshot = self.inner.data.snapshot();
         let mut state = super::mounting::DocumentState::new();
         state.data.hydrate(&snapshot);
+        let live_tree = &self.inner.tree;
+        let (locale, direction) = self.inner.data.localizer().map_or_else(
+            || (live_tree.root_locale(), live_tree.root_direction()),
+            |localizer| (Some(localizer.locale()), localizer.direction()),
+        );
+        state
+            .tree
+            .set_root_language(direction, locale.map(Into::into));
+        state.data.set_system_locale(
+            locale.or_else(|| direction.is_rtl().then_some("und")),
+            direction,
+        );
+        state.tree.set_reduced_motion(live_tree.reduced_motion());
         let environment = self.live_environment();
         let template = &self.inner.template;
-        let mut candidate = match (replacement.as_ref(), self.inner.mount()) {
-            (Some(program), _) | (None, DocumentMount::Bundle { program, .. }) => {
+        let mut candidate = match self.inner.mount() {
+            DocumentMount::Bundle { program, .. } => {
+                // Public snapshots omit secrets. Keep bound private values private in staging.
+                for name in &program.bindings.externs {
+                    let data = &self.inner.data;
+                    if let Some(path) = data.find_path(name)
+                        && data.privacy(path) == Some(PathPrivacy::Secret)
+                    {
+                        let copy = state.data.path(name);
+                        let _ = state.data.set_privacy(copy, PathPrivacy::Secret);
+                        if let Some(value) = data.get(path).filter(|value| **value != UiValue::Null)
+                        {
+                            let _ = state.data.set(copy, value.clone());
+                        }
+                    }
+                }
                 Self::mount_bundle(
                     state,
                     program.clone(),
@@ -43,7 +60,7 @@ impl UiDocument {
                 .map_err(bundle_error)?
             }
             #[cfg(feature = "fret-source")]
-            (None, DocumentMount::Source(mount)) => Self::mount_source(
+            DocumentMount::Source(mount) => Self::mount_source(
                 state,
                 Arc::clone(mount.module()),
                 template,
@@ -56,6 +73,9 @@ impl UiDocument {
         let root = candidate.root();
         let inner = &mut candidate.inner;
         let (tree, data, controls) = (&mut *inner.tree, &mut *inner.data, &mut *inner.controls);
+        if let Some(environment) = environment {
+            data.set_surface_environment(tree, root, environment);
+        }
         let mut nodes = vec![(self.root(), root)];
         while let Some((live, copy)) = nodes.pop() {
             nodes.extend(match_children(&self.inner.tree, live, tree, copy));
@@ -156,6 +176,10 @@ impl UiDocument {
         environment.viewport.safe_area.bottom =
             number("$env.safe-bottom", metrics.safe_area.bottom);
         environment.viewport.safe_area.left = number("$env.safe-left", metrics.safe_area.left);
+        if let Some(UiValue::Length(Length::Px(inset))) = token("$env.keyboard-inset-bottom") {
+            environment.keyboard_inset_bottom = *inset;
+        }
+        environment.pointer_coarse = flag("$env.pointer-coarse");
         environment.color_scheme = match token("$env.color-scheme").and_then(UiValue::as_str) {
             Some("light") => Some(ColorScheme::Light),
             Some("dark") => Some(ColorScheme::Dark),
@@ -165,6 +189,23 @@ impl UiDocument {
         environment.reduced_transparency = flag("$env.reduced-transparency");
         environment.font_scale = number("$env.font-scale", 1.0);
         environment.hdr_headroom = number("$env.hdr-headroom", 1.0);
+        environment.sdr_white_scale = number("$env.sdr-white-scale", 1.0);
+        // The store exposes the current breakpoint bucket, so reproduce it at the sampled width.
+        if let Some(bucket) = token("$env.bp").and_then(UiValue::as_str)
+            && let Some(index) = ["sm", "md", "lg", "xl"]
+                .iter()
+                .position(|&name| name == bucket)
+        {
+            let width = environment.viewport.size[0];
+            let bp = &mut environment.breakpoints;
+            for (level, threshold) in [&mut bp.md, &mut bp.lg, &mut bp.xl].into_iter().enumerate() {
+                *threshold = if level < index {
+                    threshold.min(width)
+                } else {
+                    threshold.max(width.next_up())
+                };
+            }
+        }
         Some(environment)
     }
 }

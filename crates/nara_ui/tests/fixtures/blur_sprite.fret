@@ -1,7 +1,8 @@
 @fret(1)
 
 export component Hud() {
-    row(backdrop_blur: 300px, w: 48px, h: 48px) {
+    row(w: 48px, h: 48px) {
+        when .rtl { backdrop_blur: 300px }
         sprite(key: "candidate", w: 48px, h: 48px, texture: asset("color.png"))
     }
 }

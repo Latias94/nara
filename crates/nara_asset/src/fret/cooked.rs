@@ -5,7 +5,7 @@ use super::{
 };
 
 const DOCUMENT_MAGIC: &[u8; 4] = b"NUID";
-const VERSION: u16 = 1;
+const DOCUMENT_VERSION: u16 = 2;
 pub(super) const HEADER_BYTES: usize = 6;
 pub(super) const LINK_BYTES: usize = 32;
 
@@ -34,11 +34,12 @@ impl FretDocumentAsset {
                 .keys()
                 .map(|path| string_bytes(path.as_str()) + 1 + LINK_BYTES)
                 .sum::<usize>()
+            + names_bytes(&self.internal_row_entries)
     }
 
     /// Encodes a cooked UI document (`NUID`).
     pub fn encode_cooked(&self) -> Result<Vec<u8>, FretAssetError> {
-        let mut bytes = output(DOCUMENT_MAGIC, self.encoded_len())?;
+        let mut bytes = output(DOCUMENT_MAGIC, DOCUMENT_VERSION, self.encoded_len())?;
         bytes.extend_from_slice(&(self.embedded.len() as u16).to_le_bytes());
         bytes.extend_from_slice(&(self.resources.len() as u16).to_le_bytes());
         bytes.extend_from_slice(&(self.fretb.len() as u32).to_le_bytes());
@@ -62,12 +63,13 @@ impl FretDocumentAsset {
             bytes.push(tag);
             bytes.extend_from_slice(&link.product.to_bytes());
         }
+        put_names(&mut bytes, &self.internal_row_entries);
         Ok(bytes)
     }
 
     /// Decodes a cooked UI document (`NUID`).
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, FretAssetError> {
-        let mut reader = Reader::open(bytes, DOCUMENT_MAGIC)?;
+        let (mut reader, version) = Reader::open(bytes, DOCUMENT_MAGIC, DOCUMENT_VERSION)?;
         let file_count = reader.u16()? as usize;
         let resource_count = reader.u16()? as usize;
         check_limit(file_count, MAX_FRET_DOCUMENT_FILES, "embedded file count")?;
@@ -112,8 +114,14 @@ impl FretDocumentAsset {
                 return Err(FretAssetError::DuplicateUri(path));
             }
         }
+        let internal_row_entries = if version >= 2 {
+            reader.names()?
+        } else {
+            Vec::new()
+        };
         reader.finish()?;
-        Self::new(fretb, bindings, embedded, resources)
+        Self::new(fretb, bindings, embedded, resources)?
+            .with_internal_row_entries(internal_row_entries)
     }
 }
 
@@ -128,11 +136,15 @@ fn put_names(bytes: &mut Vec<u8>, names: &[String]) {
     }
 }
 
-pub(super) fn output(magic: &[u8; 4], size: usize) -> Result<Vec<u8>, FretAssetError> {
+pub(super) fn output(
+    magic: &[u8; 4],
+    version: u16,
+    size: usize,
+) -> Result<Vec<u8>, FretAssetError> {
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(size)?;
     bytes.extend_from_slice(magic);
-    bytes.extend_from_slice(&VERSION.to_le_bytes());
+    bytes.extend_from_slice(&version.to_le_bytes());
     Ok(bytes)
 }
 
@@ -148,17 +160,21 @@ pub(super) fn put_string(bytes: &mut Vec<u8>, value: &str) {
 pub(super) struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
-    pub(super) fn open(bytes: &'a [u8], magic: &[u8; 4]) -> Result<Self, FretAssetError> {
+    pub(super) fn open(
+        bytes: &'a [u8],
+        magic: &[u8; 4],
+        max_version: u16,
+    ) -> Result<(Self, u16), FretAssetError> {
         check_limit(bytes.len(), MAX_FRET_PRODUCT_BYTES, "product bytes")?;
         let mut reader = Self(bytes);
         if &reader.array::<4>()? != magic {
             return Err(FretAssetError::Invalid("incorrect magic"));
         }
         let version = reader.u16()?;
-        if version != VERSION {
+        if !(1..=max_version).contains(&version) {
             return Err(FretAssetError::UnsupportedVersion(version));
         }
-        Ok(reader)
+        Ok((reader, version))
     }
 
     fn take(&mut self, length: usize) -> Result<&'a [u8], FretAssetError> {

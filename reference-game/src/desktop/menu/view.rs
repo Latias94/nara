@@ -19,6 +19,7 @@ mod settings;
 #[cfg(test)]
 mod tests;
 
+// Rebuild with the nara_ui example `rebuild_fretb -- --write`.
 const MENU: &[u8] = include_bytes!("view/menu.fretb");
 pub(super) const SECTOR_PATH: &str = "menu.sector";
 const UNLOCKED_PATH: &str = "menu.unlocked";

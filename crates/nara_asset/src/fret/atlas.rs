@@ -121,7 +121,7 @@ impl FretAtlasAsset {
 
     /// Encodes a cooked UI atlas (`NUIA`).
     pub fn encode_cooked(&self) -> Result<Vec<u8>, FretAssetError> {
-        let mut bytes = output(ATLAS_MAGIC, self.encoded_len())?;
+        let mut bytes = output(ATLAS_MAGIC, 1, self.encoded_len())?;
         bytes.extend_from_slice(&(self.pages.len() as u16).to_le_bytes());
         bytes.extend_from_slice(&(self.sprites.len() as u32).to_le_bytes());
         for page in &self.pages {
@@ -146,7 +146,7 @@ impl FretAtlasAsset {
 
     /// Decodes a cooked UI atlas (`NUIA`).
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, FretAssetError> {
-        let mut reader = Reader::open(bytes, ATLAS_MAGIC)?;
+        let (mut reader, _) = Reader::open(bytes, ATLAS_MAGIC, 1)?;
         let pages = reader.u16()? as usize;
         let sprites = reader.u32()? as usize;
         check_limit(pages, MAX_PAGES, "atlas page count")?;
