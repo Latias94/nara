@@ -1,37 +1,257 @@
-//! 1.2 km valley heightfield, 8-layer height-blended terrain PBR textures, S-curve `River3d`,
-//! `HydrologyField3d` bank-first winter freeze, planar-reflection-bound millpond `Water3d`,
-//! and cross-surface `SurfaceAccumulation3d` (snow/wetness/litter/frost) + shelters.
-//!
-//! Owned by Wave 21D Track 1.
-
-#![allow(dead_code)]
-
-use nara::prelude::*;
-
+//! Shared height samples drive the visible clipmap, grass masks and GPU contact field.
 use crate::{
     DemoResult,
+    materials::ground_layer,
     seasons::{SeasonClimate, SeasonController},
+    world_layout::*,
 };
+use nara::prelude::*;
 
-/// Dedicated render layer for the planar-reflected millpond water surface so the mirrored
-/// reflection camera cleanly excludes the water sheet itself.
 pub const WATER_RENDER_LAYER: u8 = 3;
+#[derive(Resource)]
+pub struct ValleyHydrologyRig {
+    pub(crate) terrain: Entity,
+    pond: Entity,
+}
 
-#[derive(Default, Resource)]
-pub struct ValleyHydrologyRig;
+fn path_distance(p: Vec2) -> f32 {
+    let bend = BRIDGE_XZ.y - 0.42 * (p.x - 1.0).max(0.0) + 0.65 * (p.x * 0.4).sin();
+    (p.y - bend)
+        .abs()
+        .min((p - MILL_XZ - Vec2::Y * 5.8).length() - 3.5)
+        .min(p.distance(DRYING_SHED_XZ) - 4.5)
+}
+
+fn mask(x: f32, z: f32) -> [u8; 4] {
+    let p = Vec2::new(x, z);
+    let bank = (x - river_center_x(z)).abs() - river_half_width(z);
+    let clear = bank > 0.1
+        && path_distance(p) > 1.8
+        && p.distance(MILL_XZ) > 8.7
+        && p.distance(DRYING_SHED_XZ) > 6.0;
+    if !clear {
+        return [0, 0, 0, 255];
+    }
+    let reed = 1.0 - smoothstep(0.1, 3.2, bank);
+    let bloom = smoothstep(0.38, 1.0, (x * 0.55).cos() * (z * 0.83).sin());
+    [
+        (145.0 * (1.0 - reed)) as u8,
+        (95.0 * bloom) as u8,
+        (180.0 * reed) as u8,
+        15,
+    ]
+}
+
+fn splat(x: f32, z: f32) -> TerrainSplatTexel3d {
+    let h = terrain_height(x, z);
+    let slope = 1.0 - terrain_normal(x, z).y;
+    let bank = (x - river_center_x(z)).abs() - river_half_width(z);
+    let path = (1.0 - smoothstep(1.4, 5.8, path_distance(Vec2::new(x, z))))
+        * (1.0 - smoothstep(22.0, 39.0, x.abs()));
+    let forest = smoothstep(7.0, 54.0, h);
+    let gravel = 1.0 - smoothstep(-2.0, 0.6, bank);
+    let humus = 0.15 + 0.14 * (x * 0.16 + z * 0.12).sin();
+    let mut layers = [
+        (0, 1.0 - forest),
+        (1, 1.0 - smoothstep(0.0, 5.0, bank)),
+        (2, gravel * 5.0),
+        (3, 3.3 * path),
+        (4, smoothstep(0.11, 0.46, slope) * 1.6),
+        (5, forest),
+        (6, humus * (0.3 + forest)),
+        (7, 2.3 * smoothstep(122.0, 228.0, h)),
+    ];
+    layers.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    let scale = 255.0 / layers[0].1;
+    TerrainSplatTexel3d {
+        indices: std::array::from_fn(|i| layers[i].0),
+        weights: std::array::from_fn(|i| (scale * layers[i].1).round() as u8),
+    }
+}
+
+fn valley(world: &mut World) -> DemoResult<Terrain3d> {
+    // 1.5 m cells keep the wheel pool and far ridges on the same continuous clipmap.
+    const N: usize = 801;
+    let coord = |i: usize| VALLEY_SIZE_M * (i as f32 / (N - 1) as f32 - 0.5);
+    let masks: Vec<_> = (0..N * N)
+        .map(|i| mask(coord(i % N), coord(i / N)))
+        .collect();
+    let field = Heightfield3dAsset::from_fn(N, N, Vec2::splat(VALLEY_SIZE_M), 1.0, terrain_height)?
+        .with_splat_weights(masks)?;
+    // The indexed grid has a 65,536-word budget. Spend more samples across the channel.
+    let (nx, nz) = (253, 129);
+    let coord = |i: u32, n: u32| VALLEY_SIZE_M * (i as f32 / (n - 1) as f32 - 0.5);
+    let grid = TerrainMaterialSplat3d::new(
+        nx,
+        nz,
+        (0..nx * nz).map(|i| splat(coord(i % nx, nx), coord(i / nx, nz))),
+    );
+    let set = TerrainMaterialSet3d {
+        layers: (0..8)
+            .map(|i| ground_layer(world, i))
+            .collect::<DemoResult<_>>()?,
+        height_blend_sharpness: 3.4,
+        splat: Some(grid),
+    };
+    set.validate()?;
+    let mut terrain = Terrain3d::new(field).with_material_set(set);
+    terrain.settings.slope_layer = Some(4);
+    terrain.settings.slope_start = 0.32;
+    terrain.settings.slope_end = 0.61;
+    terrain.settings.lod_rings = 5;
+    terrain.settings.ring_grid_resolution = 128;
+    terrain.settings.skirt_depth = 0.0;
+    Ok(terrain)
+}
+
+fn river() -> River3d {
+    River3d {
+        render_layers: RenderLayers::layer(WATER_RENDER_LAYER),
+        points: (-32..=32)
+            .map(|i| {
+                let z = i as f32 * 5.0;
+                RiverControlPoint3d {
+                    position: Vec3::new(river_center_x(z), river_water_y(z), z),
+                    half_width: river_half_width(z),
+                    bed_depth: river_depth_m(z),
+                    flow_speed: river_flow_speed(z),
+                    rapids: 0.04 + 0.72 * smoothstep(-28.0, -70.0, z),
+                    shoreline_ice_bias: 0.97,
+                    tint: Color::rgb(0.09, 0.42, 0.39),
+                    clarity: 0.91,
+                }
+            })
+            .collect(),
+    }
+}
+
+fn tune(water: &mut Water3d, c: &SeasonClimate) {
+    let ice = c.surface_targets.frost;
+    water.shallow_color = c.water_shallow;
+    water.deep_color = c.water_deep;
+    water.wave_speed = 0.68 - 0.38 * ice;
+    water.foam_depth = 0.13 - 0.07 * ice;
+    water.roughness = 0.095 + 0.10 * ice;
+    water.refraction_strength = 0.011 - 0.007 * ice;
+    water.wave_model = WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+        resolution: 64,
+        patch_size: 14.0,
+        wind_direction: Vec2::Y,
+        wind_speed: 2.6,
+        amplitude_scale: 0.12,
+        choppiness: 0.27,
+        foam_strength: 0.23 * (1.0 - ice),
+        caustic_strength: c.caustic_strength,
+        ..Default::default()
+    });
+}
 
 pub fn spawn_terrain_and_river(
     world: &mut World,
-    _reflection_rig: &mut WaterPlanarReflectionRig3d,
-    _climate: &SeasonClimate,
+    reflection_rig: &mut WaterPlanarReflectionRig3d,
+    climate: &SeasonClimate,
 ) -> DemoResult<()> {
-    world.insert_resource(ValleyHydrologyRig);
+    let land = valley(world)?;
+    let terrain = world.spawn(land).id();
+    let ribbon = river();
+    // Seed queries before the first fixed tick. World3dSimulationPlugin subsequently owns
+    // field rebuilds, WaterPhase3d advection and flow attenuation from temperature and frost.
+    world.init_resource::<HydrologyField3d>();
+    world
+        .resource_mut::<HydrologyField3d>()
+        .rebuild([&ribbon], [], climate.to_environment_frame());
+    let layer = RenderLayers::layer(WATER_RENDER_LAYER);
+    let mut water = Water3d {
+        size: Vec2::new(13.2, 70.8),
+        subdivisions: 128,
+        render_layers: layer,
+        absorption: Vec3::new(0.51, 0.19, 0.135),
+        ssr_strength: 0.12,
+        fresnel_f0: 0.046,
+        use_world_wind: false,
+        ..Default::default()
+    };
+    tune(&mut water, climate);
+    let binding = reflection_rig.bind_water(&mut water);
+    // A river draws its own ripples. Split at the two grade breaks so they never
+    // interleave with the planar FFT sheet. Keep the middle reach in the CPU flow
+    // index. The GPU samples the finite pond's calm column between those breaks.
+    let head = ribbon.points.partition_point(|p| p.position.z < -30.0);
+    let tail = ribbon.points.partition_point(|p| p.position.z < 40.0);
+    for (points, render_layers) in [
+        (&ribbon.points[..=head], layer),
+        (&ribbon.points[head..=tail], RenderLayers::NONE),
+        (&ribbon.points[tail..], layer),
+    ] {
+        world.spawn(River3d {
+            points: points.to_vec(),
+            render_layers,
+        });
+    }
+    let pond = world
+        .spawn((
+            water,
+            binding,
+            layer,
+            Transform3d::from_xyz(river_center_x(5.0), BASIN_WATER_Y, 5.0)
+                .with_rotation(Quat::from_rotation_y(-0.054)),
+        ))
+        .id();
+    let field = SurfaceAccumulation3d {
+        cascade_extents_m: [48.0, 116.0, 240.0],
+        resolution: 256,
+        accumulation_seconds: Vec4::new(0.58, 0.4, 0.63, 0.48),
+        melt_dry_seconds: Vec4::splat(0.66),
+        litter_color: LinearRgb::new(0.57, 0.245, 0.048),
+        ..Default::default()
+    };
+    field.validate()?;
+    world.spawn((field, Transform3d::IDENTITY));
+    for (p, y, half) in [
+        (MILL_XZ, 6.9, Vec3::new(6.2, 0.3, 5.3)),
+        (BRIDGE_XZ, 1.74, Vec3::new(5.3, 0.24, 1.56)),
+        (DRYING_SHED_XZ, 4.92, Vec3::new(4.55, 0.22, 2.65)),
+    ] {
+        world.spawn((
+            SurfaceAccumulationShelter3d {
+                half_extents: half,
+                feather: 0.36,
+                wind_drift_bleed: 0.045,
+                ..Default::default()
+            },
+            Transform3d::from_xyz(p.x, y, p.y),
+        ));
+    }
+    world.insert_resource(ValleyHydrologyRig { terrain, pond });
     Ok(())
 }
 
 pub fn sync_terrain_and_river(
-    _world: &mut World,
+    world: &mut World,
     _ctrl: &SeasonController,
-    _climate: &SeasonClimate,
+    climate: &SeasonClimate,
 ) {
+    let pond = world.resource::<ValleyHydrologyRig>().pond;
+    if let Some(mut water) = world.get_mut::<Water3d>(pond) {
+        let mut next = *water;
+        tune(&mut next, climate);
+        if *water != next {
+            *water = next;
+        }
+    }
+}
+
+#[test]
+fn winter_freezes_banks_before_midstream() {
+    use crate::seasons::TimeOfDay;
+    let c = SeasonController::at(3.0, TimeOfDay::Noon).climate();
+    let mut field = HydrologyField3d::default();
+    field.rebuild([&river()], [], c.to_environment_frame());
+    let sample = |offset| {
+        field
+            .sample_river([f64::from(river_center_x(0.0) + offset), 0.0, 0.0])
+            .unwrap()
+    };
+    assert_eq!(sample(0.0).ice_thickness, 0.0);
+    assert!(sample(0.94 * river_half_width(0.0)).ice_thickness > 0.0);
 }
