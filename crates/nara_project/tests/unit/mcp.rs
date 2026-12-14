@@ -56,12 +56,85 @@ fn untrusted_calls_are_rejected_before_tool_execution() {
     }
 }
 
+#[cfg(feature = "delivery")]
+#[test]
+fn bake_lighting_input_schema_matches_options() {
+    use nara_bake_lighting::{BakeLightingMode, BakeLightingOptions};
+
+    let definition = Tool::BakeLighting
+        .definition(&McpOptions::default())
+        .unwrap();
+    let schema = &definition["inputSchema"];
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["required"], json!([]));
+    let args = json!({
+        "scene": "level.scene.ron",
+        "samples": 1,
+        "bounces": 0,
+        "atlas_size": 64,
+        "output_dir": "baked",
+        "mode": "mixed_shadowmask",
+        "directional_lightmaps": true,
+        "include_direct": false,
+        "pin_baked": true,
+        "dry_run": false,
+    });
+    let properties = schema["properties"].as_object().unwrap();
+    assert!(properties.keys().eq(args.as_object().unwrap().keys()));
+    for (name, value) in args.as_object().unwrap() {
+        let expected = if value.is_boolean() {
+            "boolean"
+        } else if value.is_u64() {
+            "integer"
+        } else {
+            "string"
+        };
+        assert_eq!(properties[name]["type"], expected, "{name}");
+    }
+    assert_eq!(
+        properties["mode"]["enum"],
+        json!(["indirect", "static", "mixed_shadowmask"])
+    );
+    let parsed: BakeLightingOptions = serde_json::from_value(args).unwrap();
+    assert!(parsed.pin_baked && parsed.directional_lightmaps);
+    assert_eq!(parsed.mode, BakeLightingMode::MixedShadowmask);
+
+    let defaults: BakeLightingOptions = serde_json::from_value(json!({})).unwrap();
+    let expected = json!({
+        "samples": defaults.samples,
+        "bounces": defaults.bounces,
+        "atlas_size": defaults.atlas_size,
+        "mode": defaults.mode,
+        "directional_lightmaps": defaults.directional_lightmaps,
+        "include_direct": defaults.include_direct,
+        "pin_baked": defaults.pin_baked,
+        "dry_run": defaults.dry_run,
+    });
+    for (name, value) in expected.as_object().unwrap() {
+        assert_eq!(&properties[name]["default"], value, "{name}");
+    }
+}
+
 #[test]
 fn repeated_infrastructure_failures_back_off_but_budget_violations_retry() {
+    use nara_scene::authoring::SceneDocument;
+
     let cancelled = AtomicBool::new(false);
     let control = ToolControl::new(&cancelled, TOOL_TIMEOUT);
     let project = tempfile::tempdir().unwrap();
-    std::fs::write(project.path().join("nara.toml"), "[project]\nname = 'Fixture'\nversion = '0.1.0'\n[delivery]\nscenes = ['0193f300-657f-7000-8000-000000000101']\n[verify.budget]\nmax_entities = 1\n").unwrap();
+    let scene = "0193f300-657f-7000-8000-000000000101";
+    let assets = project.path().join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    SceneDocument::new(scene.parse().unwrap())
+        .write(assets.join("level.scene.ron"))
+        .unwrap();
+    std::fs::write(
+        assets.join("level.scene.ron.meta"),
+        format!(r#"AssetMeta(id: "{scene}", importer: "nara.scene", settings: ())"#),
+    )
+    .unwrap();
+    std::fs::write(project.path().join("nara.toml"), format!("[project]\nname = 'Fixture'\nversion = '0.1.0'\n[delivery]\nscenes = ['{scene}']\n[verify.budget]\nmax_entities = 1\n")).unwrap();
     std::fs::write(project.path().join("report.json"), r#"{"entity_count":2}"#).unwrap();
     let options = McpOptions {
         trusted: true,

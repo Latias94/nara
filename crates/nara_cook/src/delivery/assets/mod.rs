@@ -1,8 +1,11 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
 use nara_asset::{
-    AssetPathScope, AssetScanError, AssetSourcePath, ImporterRegistry, ProjectAssetDatabase,
-    cook::ImportCache,
+    AssetPathScope, AssetScanError, AssetSourcePath, BAKED_SCENE_IMPORTER, ImporterRegistry,
+    ProjectAssetDatabase, cook::ImportCache,
 };
 use nara_core::{AssetId, vfs::DirAssetSource};
 use nara_manifest::{DeliveryAsset, ProjectDelivery, ProjectPaths};
@@ -12,7 +15,7 @@ use super::{
     CookPolicy, DeliveryError, DeliveryReport, ExportTarget, PSO_MANIFEST, PSO_MANIFEST_COOKED,
 };
 use crate::{
-    baked_scene::{DeliveryScene, SceneFiles, SceneFreshness},
+    baked_scene::{BakeValidation, DeliveryScene, SceneFiles, SceneFreshness},
     project::resolve_delivery_asset,
     schema::scene_schemas,
     source::IndexedAsset,
@@ -45,6 +48,8 @@ pub(super) struct Cooker {
     cache_misses: usize,
     scan_error: Option<AssetScanError>,
     delivery_scenes: Vec<DeliveryScene>,
+    delivery_scene_indices: BTreeMap<AssetId, usize>,
+    pinned_baked_scenes: BTreeSet<AssetId>,
 }
 
 pub(super) struct DeliveryRoots {
@@ -100,6 +105,8 @@ impl Cooker {
             cache_misses: 0,
             scan_error,
             delivery_scenes: Vec::new(),
+            delivery_scene_indices: BTreeMap::new(),
+            pinned_baked_scenes: BTreeSet::new(),
         })
     }
 
@@ -114,30 +121,51 @@ impl Cooker {
                 .collect::<Result<Vec<_>, _>>()
         };
         let scenes = resolve("scenes", &profile.scenes)?;
-        let files = SceneFiles::new(&self.source, &self.database);
-        self.delivery_scenes = scenes
-            .iter()
-            .map(|&id| {
-                let source = self.asset(id)?;
-                let asset =
-                    IndexedAsset::new(source.record).ok_or(DeliveryError::MissingAsset(id))?;
-                files
-                    .delivery_scene(asset, profile.pinned_baked_scenes.contains(&id))
-                    .map_err(|error| source.error(error))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let boot_assets = resolve("boot_assets", &profile.boot_assets)?;
+        let mut assets = resolve("assets", &profile.assets)?;
+        assets.extend(&boot_assets);
+        self.pinned_baked_scenes = profile.pinned_baked_scenes.iter().copied().collect();
+        for &id in &scenes {
+            self.record_delivery_scene(id)?;
+        }
+        for &id in &assets {
+            if self.asset(id)?.meta.importer() == BAKED_SCENE_IMPORTER {
+                self.record_delivery_scene(id)?;
+            }
+        }
         DeliveryError::check_baked_scenes(&self.delivery_scenes)?;
         if let Some(error) = self.scan_error.take() {
             return Err(error.into());
         }
-        let boot_assets = resolve("boot_assets", &profile.boot_assets)?;
-        let mut assets = resolve("assets", &profile.assets)?;
-        assets.extend(&boot_assets);
         Ok(DeliveryRoots {
             scenes,
             assets,
             boot_assets,
         })
+    }
+
+    fn record_delivery_scene(&mut self, id: AssetId) -> Result<(), DeliveryError> {
+        if self.delivery_scene_indices.contains_key(&id) {
+            return Ok(());
+        }
+        let source = self.asset(id)?;
+        let asset = IndexedAsset::new(source.record).ok_or(DeliveryError::MissingAsset(id))?;
+        let scene = SceneFiles::new(&self.source, &self.database)
+            .delivery_scene(
+                asset,
+                self.pinned_baked_scenes.contains(&id),
+                BakeValidation {
+                    catalog: Some(&self.catalog),
+                    importers: &self.importers,
+                    target: &self.platform,
+                    inspecting: false,
+                },
+            )
+            .map_err(|error| source.error(error))?;
+        self.delivery_scene_indices
+            .insert(id, self.delivery_scenes.len());
+        self.delivery_scenes.push(scene);
+        Ok(())
     }
 
     fn check_baked_bytes(
@@ -146,26 +174,22 @@ impl Cooker {
         path: &AssetSourcePath,
         bytes: &[u8],
     ) -> Result<(), DeliveryError> {
-        let Some(scene) = self
-            .delivery_scenes
-            .iter()
-            .find(|scene| scene.baked_asset_id == Some(id))
-        else {
-            return Ok(());
-        };
+        let index = *self
+            .delivery_scene_indices
+            .get(&id)
+            .ok_or_else(|| DeliveryError::Asset {
+                id,
+                path: path.to_string(),
+                message: "missing baked scene freshness report".into(),
+            })?;
         let digest = blake3::hash(bytes).to_hex();
-        if scene.baked_digest.as_deref() != Some(digest.as_str()) {
+        if self.delivery_scenes[index].baked_digest.as_deref() != Some(digest.as_str()) {
             let mut scenes = self.delivery_scenes.clone();
-            for scene in scenes
-                .iter_mut()
-                .filter(|scene| scene.baked_asset_id == Some(id))
-            {
-                scene.baked_digest = Some(digest.to_string());
-                scene.freshness = SceneFreshness::Stale {
-                    first_changed_dependency: path.to_string(),
-                    reason: "baked output changed during Cook".into(),
-                };
-            }
+            scenes[index].baked_digest = Some(digest.to_string());
+            scenes[index].freshness = SceneFreshness::Stale {
+                first_changed_dependency: path.to_string(),
+                reason: "baked output changed during Cook".into(),
+            };
             return DeliveryError::check_baked_scenes(&scenes);
         }
         Ok(())

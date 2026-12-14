@@ -165,6 +165,7 @@ fn project_inspection_collects_asset_errors_without_changes() {
             ("nara.assets.invalid_sidecar", "assets/large.bin.meta"),
             ("nara.assets.missing_sidecar", "assets/missing-a.bin"),
             ("nara.assets.missing_sidecar", "assets/missing-b.bin"),
+            ("nara.manifest.unknown_delivery_asset", "nara.toml"),
         ]
     );
     assert_eq!(report.diagnostics[1].line, Some(1));

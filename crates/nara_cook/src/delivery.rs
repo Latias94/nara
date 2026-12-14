@@ -21,6 +21,7 @@ use std::{
     io::{self, Write as _},
     path::{self, Path, PathBuf},
     process::ExitStatus,
+    sync::OnceLock,
 };
 
 use nara_asset::{
@@ -35,7 +36,7 @@ use nara_scene::authoring::prefab::PrefabError;
 use thiserror::Error;
 
 use self::assets::Cooker;
-use self::freshness::CookInputs;
+use self::freshness::{CookInputs, CookReceipt};
 use nara_manifest::{BitmaskLabelError, DeliveryAsset, ProjectDelivery, ProjectManifest};
 
 use crate::{
@@ -78,7 +79,7 @@ pub fn open_project_archive_interruptible(
     segments::read_snapshot(project, stop, |state| state.open_file(GAME_ARCHIVE))
 }
 
-/// Verifies the Cook receipt and returns the same open archive for product reads.
+/// Verifies the complete Cook receipt and returns the same open archive for product reads.
 pub fn verify_bake_archive(
     project: &Path,
     asset_root: &Path,
@@ -89,15 +90,21 @@ pub fn verify_bake_archive(
 pub fn verify_bake_archive_interruptible(
     project: &Path,
     asset_root: &Path,
-    stop: impl FnMut() -> bool,
+    mut stop: impl FnMut() -> bool,
 ) -> Result<NpakArchive, DeliveryError> {
-    open_bake_archive(project, asset_root, stop).map(|verified| verified.archive)
+    let verified = open_bake_archive(project, asset_root, &mut stop)?;
+    verified
+        .receipt
+        .verify_inputs(project)
+        .map_err(DeliveryError::RecookRequired)?;
+    check_stop(&mut stop)?;
+    Ok(verified.archive)
 }
 
-/// A verified archive and the import observations from the same Cook generation.
+/// A byte-verified archive and the import observations from the same Cook generation.
 pub struct BakeArchive {
     archive: NpakArchive,
-    inputs: CookInputs,
+    receipt: CookReceipt,
 }
 
 impl BakeArchive {
@@ -105,13 +112,15 @@ impl BakeArchive {
         &self.archive
     }
 
+    /// Verifies and records the inputs of a source whose products were used by the bake.
     pub fn record_dependencies(
         &self,
+        index: &crate::source::Inspection,
         id: AssetId,
         bake: &mut BakeDependencies,
     ) -> Result<(), DeliveryError> {
-        self.inputs
-            .record_bake_dependencies(id, bake)
+        self.receipt
+            .record_bake_dependencies(index, id, bake)
             .map_err(DeliveryError::RecookRequired)
     }
 }
@@ -130,12 +139,12 @@ pub fn open_bake_archive(
             }
         })?;
     check_stop(&mut stop)?;
-    let (file, inputs) = freshness::verify(project, asset_root, receipt, archive)
+    let (file, receipt) = freshness::verify(project, asset_root, receipt, archive)
         .map_err(DeliveryError::RecookRequired)?;
     check_stop(&mut stop)?;
     Ok(BakeArchive {
         archive: NpakArchive::from_file(file)?,
-        inputs,
+        receipt,
     })
 }
 
@@ -463,7 +472,27 @@ impl From<PrefabError> for DeliveryError {
 
 /// Builds the stock asset importer registry. A project host may register additional adapters.
 pub fn default_importers() -> Result<ImporterRegistry, ImportError> {
-    assets::importers::registry()
+    stock_importers().cloned()
+}
+
+pub(crate) fn stock_importers() -> Result<&'static ImporterRegistry, ImportError> {
+    static STOCK: OnceLock<ImporterRegistry> = OnceLock::new();
+    if let Some(registry) = STOCK.get() {
+        return Ok(registry);
+    }
+    let registry = assets::importers::registry()?;
+    Ok(STOCK.get_or_init(|| registry))
+}
+
+pub(crate) fn portable_bake_importer(importer: &dyn nara_asset::AssetImporter) -> bool {
+    // These stock geometry, material, and image adapters ignore ImportContext::target().
+    matches!(
+        importer.id(),
+        nara_asset::MODEL_IMPORTER | nara_asset::MATERIAL_3D_IMPORTER | nara_asset::IMAGE_IMPORTER
+    ) && stock_importers()
+        .ok()
+        .and_then(|registry| registry.get(importer.id()))
+        .is_some_and(|stock| std::ptr::addr_eq(stock, importer))
 }
 
 impl DeliveryError {
@@ -614,7 +643,7 @@ fn cook_with_policy(
         &roots.scenes,
         &roots.boot_assets,
         &project,
-        freshness::CookReceipt::new(&manifest.paths.assets, inputs)?,
+        CookReceipt::new(&manifest.paths.assets, inputs)?,
         &mut stop,
     )?;
     let mut report = cooker.report(archive, None, bytes, pack.len());

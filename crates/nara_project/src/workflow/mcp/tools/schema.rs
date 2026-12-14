@@ -1,3 +1,5 @@
+#[cfg(feature = "delivery")]
+use nara_bake_lighting::{BakeLightingMode, BakeLightingOptions};
 use nara_dev_protocol::editor_ipc::{
     MAX_LIVE_SNAPSHOT_BYTES, MAX_PROPOSAL_ENTITY_REVS, MAX_PROPOSAL_ID_BYTES, MAX_PROPOSAL_OPS,
 };
@@ -80,20 +82,14 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
             object(json!({}), &[]),
             false,
         ),
+        #[cfg(feature = "delivery")]
         Tool::BakeLighting => (
             "Bake diffuse lighting into authored scene copies. Requires --trusted.",
-            object(
-                json!({
-                    "scene": scene,
-                    "samples": {"type": "integer", "minimum": 1, "default": 32},
-                    "bounces": nonnegative_integer(), "atlas_size": nonnegative_integer(),
-                    "output_dir": {"type": "string"}, "include_direct": {"type": "boolean"},
-                    "dry_run": {"type": "boolean"},
-                }),
-                &[],
-            ),
+            bake_lighting(scene),
             false,
         ),
+        #[cfg(not(feature = "delivery"))]
+        Tool::BakeLighting => unreachable!("BakeLighting requires the delivery feature"),
         Tool::SubmitProposal => (
             "Submit an editor proposal for human review. Requires --trusted and --editor-ipc.",
             object(
@@ -137,6 +133,30 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
 
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
+}
+
+#[cfg(feature = "delivery")]
+fn bake_lighting(scene: Value) -> Value {
+    let defaults = BakeLightingOptions::default();
+    object(
+        json!({
+            "scene": scene,
+            "samples": {"type": "integer", "minimum": 1, "default": defaults.samples},
+            "bounces": {"type": "integer", "minimum": 0, "default": defaults.bounces},
+            "atlas_size": {"type": "integer", "minimum": 0, "default": defaults.atlas_size},
+            "output_dir": {"type": "string"},
+            "mode": {
+                "type": "string",
+                "enum": [BakeLightingMode::Indirect, BakeLightingMode::Static, BakeLightingMode::MixedShadowmask],
+                "default": defaults.mode,
+            },
+            "directional_lightmaps": {"type": "boolean", "default": defaults.directional_lightmaps},
+            "include_direct": {"type": "boolean", "default": defaults.include_direct},
+            "pin_baked": {"type": "boolean", "default": defaults.pin_baked, "description": "Keep the baked snapshot eligible for delivery after its authored inputs change"},
+            "dry_run": {"type": "boolean", "default": defaults.dry_run},
+        }),
+        &[],
+    )
 }
 
 fn tagged(tag: &str, value: &str, mut properties: Value, required: &[&str]) -> Value {

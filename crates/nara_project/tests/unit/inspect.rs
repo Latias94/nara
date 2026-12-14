@@ -106,6 +106,197 @@ fn write_scene(path: &Path, asset: AssetId, scene: &nara_scene::authoring::Scene
     .unwrap();
 }
 
+fn bake_scene_fixture(root: &Path) -> AssetId {
+    use nara_bake_lighting::{BakeLightingOptions, bake_project_lighting};
+    use nara_scene::authoring::{SceneDocument, SceneEntity};
+
+    let mut scene = SceneDocument::new(SCENE.parse().unwrap());
+    scene.entities.push(SceneEntity::new(
+        "f2ccaa32-1010-7000-8000-000000000002".parse().unwrap(),
+        "Authored",
+    ));
+    write_scene(
+        &root.join("assets/level.scene.ron"),
+        SCENE.parse().unwrap(),
+        &scene,
+    );
+    let report = bake_project_lighting(
+        root,
+        &BakeLightingOptions {
+            scene: Some(SCENE.into()),
+            samples: 1,
+            ..Default::default()
+        },
+        || false,
+    );
+    assert!(report.ok, "{:?}", report.diagnostics);
+    report.scenes[0].baked_asset_id
+}
+
+#[test]
+fn verify_checks_explicitly_selected_baked_scene_once() {
+    use crate::workflow::verify::{VerifyOptions, verify_project};
+    use nara_cook::baked_scene::SceneFreshness;
+
+    let fixture = scene_project(SCENE);
+    let root = fixture.path();
+    let baked = bake_scene_fixture(root);
+    let options = VerifyOptions {
+        scene: Some(baked.to_string()),
+        ..Default::default()
+    };
+    let verify = || verify_project(root, &options, || false, |_| {}, |_| {});
+    let fresh = verify();
+    assert!(fresh.ok, "{:?}", fresh.diagnostics);
+    assert_eq!(fresh.delivery_scenes.len(), 2);
+    assert_eq!(fresh.delivery_scenes[1].entry_uuid, baked);
+    assert_eq!(fresh.delivery_scenes[1].freshness, SceneFreshness::Fresh);
+
+    let source = root.join("assets/level.scene.ron");
+    let mut edited = fs::read_to_string(&source).unwrap();
+    edited.push_str("\n// Changed after baking\n");
+    fs::write(source, edited).unwrap();
+    let assert_stale = || {
+        let report = verify();
+        assert!(!report.ok);
+        let [_, row] = &report.delivery_scenes[..] else {
+            panic!("expected one report for each delivery scene");
+        };
+        assert_eq!(row.entry_uuid, baked);
+        assert!(matches!(
+            &row.freshness,
+            SceneFreshness::Stale { first_changed_dependency, .. }
+                if first_changed_dependency == "assets/level.scene.ron"
+        ));
+        assert_eq!(
+            report
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| {
+                    diagnostic.code == "nara.delivery.stale_baked_scene"
+                        && diagnostic.asset_id == Some(baked)
+                })
+                .count(),
+            1
+        );
+    };
+    assert_stale();
+
+    fs::write(
+        root.join("nara.toml"),
+        format!("[project]\nname = 'Fixture'\nversion = '1.0.0'\n[delivery]\nscenes = ['{SCENE}', '{baked}']\n"),
+    )
+    .unwrap();
+    assert_stale();
+}
+
+#[test]
+fn inspect_and_verify_report_cook_delivery_resolution_errors() {
+    use crate::{
+        play::ProjectTrust,
+        workflow::verify::{VerifyOptions, VerifySuite, verify_project},
+    };
+    use nara_cook::delivery::cook_project;
+    use nara_scene::authoring::SceneDocument;
+
+    for (selector, code) in [
+        (SCENE, "nara.manifest.unknown_delivery_asset"),
+        ("missing.scene.ron", "nara.manifest.unknown_delivery_asset"),
+        (
+            "assets/level.scene.ron",
+            "nara.manifest.ambiguous_delivery_path",
+        ),
+    ] {
+        let fixture = scene_project(selector);
+        let root = fixture.path();
+        if code == "nara.manifest.ambiguous_delivery_path" {
+            for (path, id) in [
+                (selector, SCENE),
+                (
+                    "assets/assets/level.scene.ron",
+                    "f2ccaa32-1010-7000-8000-000000000002",
+                ),
+            ] {
+                write_scene(
+                    &root.join(path),
+                    id.parse().unwrap(),
+                    &SceneDocument::new(id.parse().unwrap()),
+                );
+            }
+        }
+        let error = cook_project(root, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
+        let expected = Diagnostic::from(&error);
+        assert_eq!(expected.code, code);
+
+        let inspection = inspect_project(root).unwrap();
+        assert!(!inspection.ok);
+        assert!(inspection.delivery_scenes.is_empty());
+        assert!(inspection.diagnostics.contains(&expected));
+
+        for suite in [
+            VerifySuite::Static,
+            VerifySuite::Perf,
+            VerifySuite::Gameplay,
+        ] {
+            let verified = verify_project(
+                root,
+                &VerifyOptions {
+                    suite,
+                    ..Default::default()
+                },
+                || false,
+                |_| {},
+                |_| {},
+            );
+            assert!(!verified.ok);
+            assert!(verified.delivery_scenes.is_empty());
+            assert!(
+                verified.diagnostics.contains(&expected),
+                "{:?}",
+                verified.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn inspect_preserves_pinned_delivery_status_when_the_authored_scene_is_removed() {
+    use nara_cook::baked_scene::SceneFreshness;
+
+    let fixture = scene_project(SCENE);
+    let root = fixture.path();
+    let baked = bake_scene_fixture(root);
+    fs::write(
+        root.join("nara.toml"),
+        format!("[project]\nname = 'Fixture'\nversion = '1.0.0'\n[delivery]\nscenes = ['{baked}']\npinned_baked_scenes = ['{baked}']\n"),
+    )
+    .unwrap();
+    let source = root.join("assets/level.scene.ron");
+    fs::remove_file(&source).unwrap();
+    fs::remove_file(source.with_extension("ron.meta")).unwrap();
+
+    let report = inspect_scene(root, &baked.to_string()).unwrap();
+    assert!(report.ok, "{:?}", report.diagnostics);
+    assert_eq!(report.asset_id, baked);
+    assert!(report.entities.is_empty());
+    assert_eq!(report.prefab_expansion.expanded_entity_count, None);
+    let scene = report.delivery_scene.unwrap();
+    assert_eq!(scene.entry_uuid, baked);
+    assert_eq!(scene.freshness, SceneFreshness::Pinned);
+    assert_eq!(scene.source_digest, None);
+    assert_eq!(scene.authored_scene_path, "assets/level.scene.ron");
+    for code in [
+        "nara.delivery.pinned_baked_scene",
+        "nara.inspect.authored_scene_unavailable",
+    ] {
+        assert!(
+            report.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == code && diagnostic.asset_id == Some(baked)
+            })
+        );
+    }
+}
+
 #[test]
 fn multi_scene_verify_keeps_one_inventory_for_all_scene_selectors() {
     use crate::workflow::verify::{VerifyOptions, VerifySuite, verify_project};

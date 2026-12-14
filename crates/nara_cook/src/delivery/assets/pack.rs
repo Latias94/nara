@@ -4,7 +4,7 @@ use std::{
 };
 
 use nara_asset::{
-    AssetProductRef, AssetSourcePath, ImportedProduct,
+    AssetProductRef, AssetSourcePath, BAKED_SCENE_IMPORTER, ImportedProduct,
     cook::ImportCacheOptions,
     cooked::{
         MAX_NPAK_ENTRIES, NpakCompression, NpakEntryKind, NpakError, NpakInput,
@@ -112,6 +112,15 @@ impl Cooker {
                     }
                     error => error,
                 })?;
+                let source = if source.meta.importer() == BAKED_SCENE_IMPORTER
+                    && !self.delivery_scene_indices.contains_key(&id)
+                {
+                    self.record_delivery_scene(id)?;
+                    DeliveryError::check_baked_scenes(&self.delivery_scenes)?;
+                    self.asset(id)?
+                } else {
+                    source
+                };
                 let (bundle, hit) = self.cook_asset(
                     source,
                     inputs.as_deref_mut(),

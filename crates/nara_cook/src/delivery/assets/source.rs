@@ -83,6 +83,7 @@ impl Cooker {
                 asset.record.path(),
                 asset.id,
                 adapter.version(),
+                context.target(),
                 dependencies.as_ref(),
             );
         }

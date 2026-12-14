@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use nara_asset::AssetProductRef;
-use nara_cook::baked_scene::DeliveryScene;
+use nara_cook::baked_scene::{DeliveryScene, SceneFreshness};
 use nara_core::{AssetId, DocumentId, EntityUuid};
 use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId};
 use nara_scene::authoring::{
@@ -13,8 +13,8 @@ use serde::Serialize;
 pub(super) use nara_cook::source::{load_prefab, read_scene_document, schema_expansion_error};
 
 use super::{
-    Diagnostic, INSPECT_SCHEMA_VERSION, IndexedAsset, InspectError, Inspection, InspectionContext,
-    diagnostics_ok,
+    Diagnostic, DiagnosticSeverity, INSPECT_SCHEMA_VERSION, IndexedAsset, InspectError, Inspection,
+    InspectionContext, diagnostics_ok,
 };
 
 #[derive(Debug, Serialize)]
@@ -74,26 +74,57 @@ pub(in crate::workflow) fn inspect_scene_with_context(
 ) -> Result<SceneInspection, InspectError> {
     let index = &context.index;
     let asset = index.resolve(target)?;
-    let pinned = context
-        .manifest
-        .delivery
-        .as_ref()
-        .map_or(&[][..], |profile| profile.pinned_baked_scenes.as_slice());
     let delivery_scene = matches!(
         asset.meta().importer(),
         nara_asset::SCENE_IMPORTER | nara_asset::BAKED_SCENE_IMPORTER
     )
-    .then(|| index.delivery_scene(asset, pinned))
+    .then(|| context.delivery_scene(asset))
     .transpose()?;
-    let asset = if asset.meta().importer() == nara_asset::BAKED_SCENE_IMPORTER {
-        let selected = index.select_scene(asset)?;
-        index.resolve_scoped(&selected.authored_asset.to_string())?
-    } else {
-        asset
-    };
     let mut diagnostics = index.diagnostics();
     diagnostics.extend(context.schema_diagnostics.iter().cloned());
     diagnostics.extend(delivery_scene.as_ref().and_then(DeliveryScene::diagnostic));
+    if let Some(scene) = &delivery_scene
+        && scene.freshness == SceneFreshness::Pinned
+        && scene.source_digest.is_none()
+        && let Some(document_id) = scene.authored_document_id
+    {
+        let mut skipped = Diagnostic::new(
+            "nara.inspect.authored_scene_unavailable",
+            DiagnosticSeverity::Info,
+            "scene",
+            "Authored analysis was skipped because the source of the pinned baked scene is unavailable.",
+        )
+        .at_path(&scene.authored_scene_path);
+        skipped.asset_id = Some(asset.id());
+        skipped.document_id = Some(document_id);
+        diagnostics.push(skipped);
+        return Ok(SceneInspection {
+            schema_version: INSPECT_SCHEMA_VERSION,
+            ok: diagnostics_ok(&diagnostics),
+            asset_id: asset.id(),
+            path: asset.path().into(),
+            importer: asset.meta().importer().into(),
+            document_id,
+            delivery_scene,
+            declared_assets: Vec::new(),
+            entities: Vec::new(),
+            prefab_expansion: PrefabExpansion {
+                expanded_entity_count: None,
+            },
+            diagnostics,
+        });
+    }
+    let asset = if asset.meta().importer() == nara_asset::BAKED_SCENE_IMPORTER {
+        match index
+            .select_scene(asset)
+            .and_then(|selected| index.resolve_scoped(&selected.authored_asset.to_string()))
+        {
+            Ok(authored) => authored,
+            Err(error) => return Err(error.with_context(diagnostics)),
+        }
+    } else {
+        asset
+    };
     let catalog = match context.catalog.as_deref() {
         Ok(catalog) => catalog,
         Err(error) => {

@@ -26,7 +26,10 @@ use thiserror::Error;
 use crate::{
     baked_scene::{DeliveryScene, SceneFiles},
     diagnostics::Diagnostic,
-    project::{AssetSelection, ProjectCheckError, read_manifest_config, select_asset},
+    project::{
+        AssetSelection, ProjectCheckError, read_manifest_config, resolve_delivery_asset,
+        select_asset,
+    },
     schema::{SCHEMA_CACHE_PATH, builtin_scene_catalog, read_schema_cache, scene_schema_refs},
 };
 
@@ -173,6 +176,26 @@ impl Inspection {
         self.resolve_with_options(target, false)
     }
 
+    /// Resolves a configured delivery entry with the same scope and diagnostics as Cook.
+    pub fn resolve_delivery(
+        &self,
+        field: &'static str,
+        entry: &DeliveryAsset,
+    ) -> Result<IndexedAsset<'_>, InspectError> {
+        let scope = AssetPathScope::under(self.asset_root.clone());
+        let id = resolve_delivery_asset(&self.scan.database, &scope, field, entry)
+            .map_err(|error| Diagnostic::from(&error))?;
+        self.record_for_id(id)
+            .and_then(|record| self.indexed_asset(record))
+            .ok_or_else(|| {
+                Diagnostic::from(&ProjectCheckError::UnknownDeliveryAsset {
+                    field,
+                    reference: entry.clone(),
+                })
+                .into()
+            })
+    }
+
     fn resolve_with_options(
         &self,
         target: &str,
@@ -250,9 +273,29 @@ impl Inspection {
         &self,
         asset: IndexedAsset<'_>,
         pinned_baked_scenes: &[AssetId],
+        catalog: Option<&ComponentSchemaCatalog>,
     ) -> Result<DeliveryScene, InspectError> {
-        SceneFiles::new(&self.directory, &self.scan.database)
-            .delivery_scene(asset, pinned_baked_scenes.contains(&asset.id()))
+        #[cfg(feature = "delivery")]
+        let live = {
+            use std::sync::OnceLock;
+
+            static TARGET: OnceLock<String> = OnceLock::new();
+            crate::baked_scene::BakeValidation {
+                catalog,
+                importers: crate::delivery::stock_importers()
+                    .map_err(|error| Diagnostic::from(&error))?,
+                target: TARGET.get_or_init(nara_asset::cook::host_import_target),
+                inspecting: true,
+            }
+        };
+        #[cfg(not(feature = "delivery"))]
+        let _ = catalog;
+        SceneFiles::new(&self.directory, &self.scan.database).delivery_scene(
+            asset,
+            pinned_baked_scenes.contains(&asset.id()),
+            #[cfg(feature = "delivery")]
+            live,
+        )
     }
 
     pub fn diagnostics(&self) -> Vec<Diagnostic> {
