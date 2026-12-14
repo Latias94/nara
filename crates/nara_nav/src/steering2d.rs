@@ -9,6 +9,8 @@ use crate::{
     MotionMode, NavAreaMask, NavMesh2dQuery, NavPath2d, NavQueryFilter, RepathBudget, nonnegative,
 };
 
+#[cfg(feature = "rollback")]
+mod rollback;
 mod simulation;
 pub use simulation::NavSteeringState2d;
 pub(crate) use simulation::update;
@@ -50,7 +52,8 @@ impl NavObstacle2d {
 
 /// A manual waypoint cursor or an autonomous world-space XY agent.
 /// Length defaults are sized for games using one scene unit per pixel.
-#[derive(Debug, Component)]
+#[derive(Clone, Debug, Component)]
+#[cfg_attr(feature = "rollback", derive(PartialEq))]
 #[require(Transform2d)]
 pub struct NavAgent2d {
     pub speed: f32,
@@ -76,7 +79,8 @@ pub struct NavAgent2d {
     motion_remainder: Option<(Vec2, DVec2)>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "rollback", derive(PartialEq))]
 struct Plan {
     generation: Arc<()>,
     area_mask: NavAreaMask,

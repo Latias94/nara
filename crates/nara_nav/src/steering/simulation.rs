@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use glam::{DVec3, Vec3Swizzles};
 use nara_app::FixedTime;
 use nara_core::Vec3;
-use nara_ecs::{DetectChangesMut, Entity, ParamSet, Query, Res, ResMut, Resource, With};
-use nara_scene::{WorldOriginRebasePoses3d, spatial::Transform3d};
+use nara_ecs::{DetectChangesMut, Entity, Local, ParamSet, Query, Res, ResMut, Resource, With};
+use nara_scene::{EntityIdentity, EntityOrderKey, WorldOriginRebasePoses3d, spatial::Transform3d};
 use rstar::{AABB, RTree};
 
 use crate::{
@@ -54,42 +54,46 @@ struct Motion {
     corridor: Option<CorridorCursor>,
 }
 
-#[derive(Default, Resource)]
+/// Position history and remaining replans for the fixed-step 3D steering solver.
+#[derive(Clone, Default, PartialEq, Resource)]
+#[require(nara_app::FixedCheckpointRequirement("NavSteeringState3d"))]
+pub struct NavSteeringState3d {
+    pub(crate) previous: HashMap<Entity, Vec3>,
+    pub(crate) budget: RepathBudget,
+}
+
+#[derive(Default)]
 pub(crate) struct SteeringScratch {
-    previous: HashMap<Entity, Vec3>,
     current: HashMap<Entity, Vec3>,
     poses: PoseCache,
-    budget: RepathBudget,
     entities: Vec<Entity>,
 }
 
-impl SteeringScratch {
+impl NavSteeringState3d {
     pub(crate) fn translate_origin(&mut self, poses: &WorldOriginRebasePoses3d, delta: Vec3) {
         for (&entity, previous) in &mut self.previous {
             *previous = poses.translate_position(entity, *previous, delta);
         }
-        self.poses.clear();
     }
 }
 
 pub(crate) fn update(
-    (time, origins): (Res<FixedTime>, Res<ObstacleOrigins>),
+    (time, origins, identities): (Res<FixedTime>, Res<ObstacleOrigins>, Query<&EntityIdentity>),
     mut nav: ResMut<NavMesh3dQuery>,
     tiled: Option<Res<TiledNavMesh3d>>,
     mut transforms: TransformAccess<'_, '_>,
     mut agents: Query<(Entity, &mut NavAgent3d), With<Transform3d>>,
     obstacles: Query<(Entity, &NavObstacle3d), With<Transform3d>>,
-    mut scratch: ResMut<SteeringScratch>,
+    (mut state, mut scratch): (ResMut<NavSteeringState3d>, Local<SteeringScratch>),
 ) {
     let dt = time.delta().as_secs_f64();
     if dt <= 0.0 {
         return;
     }
+    let NavSteeringState3d { previous, budget } = &mut *state;
     let SteeringScratch {
-        previous,
         current,
         poses: cache,
-        budget,
         entities,
     } = &mut *scratch;
     budget.begin_tick(time.tick());
@@ -102,6 +106,12 @@ pub(crate) fn update(
         .map_or_else(|| nav.filter(), TiledNavMesh3d::filter)
         .clone();
     let default_mask = filter.area_mask.0;
+    let order = |entity| {
+        (
+            EntityOrderKey::new(entity, identities.get(entity).ok()),
+            entity,
+        )
+    };
     {
         let poses = transforms.p0();
         cache.clear();
@@ -124,6 +134,7 @@ pub(crate) fn update(
             if tiled.is_some() {
                 shapes.push(ShapeBody {
                     entity,
+                    order: order(entity).0,
                     shape: world_shape,
                     velocity: velocity.xz(),
                     bounds: AABB::from_corners(
@@ -139,6 +150,7 @@ pub(crate) fn update(
                     let center = position.as_dvec3();
                     crowd.push(Body {
                         entity,
+                        order: order(entity).0,
                         position: center.xz(),
                         velocity: velocity.xz(),
                         radius,
@@ -159,7 +171,7 @@ pub(crate) fn update(
                 }
             }
         }
-        carves.sort_unstable_by_key(|(entity, _)| *entity);
+        carves.sort_unstable_by_key(|(entity, _)| order(*entity));
         if nav
             .bypass_change_detection()
             .set_carves(carves.into_iter().map(|(_, carve)| carve).collect())
@@ -169,7 +181,7 @@ pub(crate) fn update(
 
         entities.clear();
         entities.extend(agents.iter().map(|(entity, _)| entity));
-        entities.sort_unstable();
+        entities.sort_unstable_by_key(|&entity| order(entity));
         let mut ordered = agents.iter_many_mut(entities.iter().copied());
         while let Some(Ok((entity, mut agent))) = ordered.fetch_next() {
             let placement = agent
@@ -212,6 +224,7 @@ pub(crate) fn update(
                 };
                 Body {
                     entity,
+                    order: order(entity).0,
                     position: precise_position.xz(),
                     velocity: velocity.xz(),
                     radius,
@@ -316,7 +329,7 @@ pub(crate) fn update(
 
     // Every agent solves from the same snapshot. Convert destinations to local space using
     // the final parent pose, staging ancestors before descendants.
-    motions.sort_unstable_by_key(|motion| (motion.depth, motion.entity));
+    motions.sort_unstable_by_key(|motion| (motion.depth, order(motion.entity)));
     let mut staged = Vec::new();
     {
         let poses = transforms.p0();

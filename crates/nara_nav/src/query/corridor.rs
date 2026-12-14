@@ -12,9 +12,10 @@ use super::{
 };
 
 #[derive(Debug, Default)]
+#[cfg_attr(feature = "rollback", derive(Clone))]
 pub(super) struct OffMeshLinks {
     outgoing: HashMap<u32, Vec<DirectedLink>>,
-    entries: HashMap<OffMeshLinkId, ResolvedLink>,
+    pub(super) entries: HashMap<OffMeshLinkId, ResolvedLink>,
     budget: LinkBudget<3>,
     presented_keys: HashMap<LinkKey<3>, usize>,
 }

@@ -69,7 +69,7 @@ pub(crate) struct TiledCorridor {
     portals: Vec<PortalEdge>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct CorridorCursor {
     face: usize,
     crossing: Option<DVec2>,
@@ -88,7 +88,7 @@ impl TiledCorridor {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SearchWatch {
     endpoints: [Option<TileRange>; 2],
     reached: Option<TileRange>,
@@ -109,6 +109,51 @@ impl SearchWatch {
             self.reached
                 .map_or(bounds, |previous| previous.union(bounds)),
         );
+    }
+}
+
+#[cfg(feature = "rollback")]
+mod rollback {
+    use nara_input::replay::CanonicalDigest;
+
+    use crate::rollback::{DigestResult, dvec2, dvec3, optional};
+
+    use super::*;
+
+    impl TiledCorridor {
+        pub(crate) fn write_digest(&self, digest: &mut CanonicalDigest) -> DigestResult {
+            digest.push_u64(self.faces.len() as u64);
+            for (face, generation) in &self.faces {
+                face.tile.write_digest(digest);
+                digest.push_u32(face.triangle);
+                digest.push_u64(*generation);
+            }
+            digest.push_u64(self.portals.len() as u64);
+            for edge in &self.portals {
+                for point in edge.outgoing.into_iter().chain(edge.incoming) {
+                    dvec3(digest, point)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl CorridorCursor {
+        pub(crate) fn write_digest(self, digest: &mut CanonicalDigest) -> DigestResult {
+            digest.push_u64(self.face as u64);
+            optional(digest, self.crossing, dvec2)
+        }
+    }
+
+    impl SearchWatch {
+        pub(crate) fn write_digest(self, digest: &mut CanonicalDigest) {
+            for range in self.endpoints.into_iter().chain([self.reached]) {
+                digest.push_bool(range.is_some());
+                if let Some(range) = range {
+                    range.write_digest(digest);
+                }
+            }
+        }
     }
 }
 

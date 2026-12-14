@@ -54,19 +54,32 @@ impl NavMesh3dQuery {
         let binding = self.binding.as_ref()?;
         Some((binding.product, &binding.revision))
     }
+
+    pub(super) fn refresh_bound(
+        &mut self,
+        server: &AssetServer,
+        assets: &Assets<NavMesh3dAsset>,
+    ) -> Result<bool, NavMeshError> {
+        let Some((product, _)) = self.asset_binding() else {
+            return Ok(false);
+        };
+        self.refresh_from_assets(product, server, assets)
+    }
 }
 
 pub(crate) fn refresh_bound_mesh(
     mut query: ResMut<NavMesh3dQuery>,
     server: Res<AssetServer>,
     assets: Res<Assets<NavMesh3dAsset>>,
+    #[cfg(feature = "rollback")] pinned: Option<Res<crate::rollback::PinnedAssetBindings>>,
 ) {
-    let Some((product, _)) = query.asset_binding() else {
+    #[cfg(feature = "rollback")]
+    if pinned.is_some() {
         return;
-    };
+    }
     if query
         .bypass_change_detection()
-        .refresh_from_assets(product, &server, &assets)
+        .refresh_bound(&server, &assets)
         .is_ok_and(|changed| changed)
     {
         query.set_changed();

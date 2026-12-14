@@ -1,5 +1,6 @@
 use glam::DVec2;
 use nara_ecs::Entity;
+use nara_scene::EntityOrderKey;
 use rstar::{AABB, RTree, RTreeObject};
 
 #[cfg(feature = "3d")]
@@ -16,6 +17,7 @@ pub(crate) struct Intent {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Body {
     pub(crate) entity: Entity,
+    pub(crate) order: EntityOrderKey,
     pub(crate) position: DVec2,
     pub(crate) velocity: DVec2,
     pub(crate) radius: f64,
@@ -64,6 +66,7 @@ pub(crate) fn solve(
 #[derive(Clone, Copy)]
 pub(super) struct ShapeBody {
     pub(super) entity: Entity,
+    pub(super) order: EntityOrderKey,
     pub(super) shape: WorldShape,
     pub(super) velocity: DVec2,
     pub(super) bounds: AABB<[f64; 2]>,
@@ -107,7 +110,7 @@ pub(super) fn solve_with_shapes(
         })
         .collect();
     // A single world snapshot and stable constraint ordering keep pair updates reciprocal.
-    neighbors.sort_by_key(|other| (other.entity, other.intent.is_some()));
+    neighbors.sort_by_key(|other| (other.order, other.entity, other.intent.is_some()));
     let mut lines = Vec::with_capacity(neighbors.len());
     let mut passing_bias = 0.0_f64;
     let forward = intent.desired.normalize_or_zero();
@@ -139,7 +142,7 @@ pub(super) fn solve_with_shapes(
                 passing_bias = passing_bias.max(((alignment - 0.8) / 0.2).clamp(0.0, 1.0));
             }
         }
-        let tie = if body.entity < other.entity {
+        let tie = if (body.order, body.entity) < (other.order, other.entity) {
             DVec2::X
         } else {
             DVec2::NEG_X
@@ -181,7 +184,7 @@ pub(super) fn solve_with_shapes(
                         .is_none_or(|[base, top]| base < other.height[1] && other.height[0] < top)
             })
             .collect();
-        nearby.sort_unstable_by_key(|other| other.entity);
+        nearby.sort_unstable_by_key(|other| (other.order, other.entity));
         for other in nearby {
             let (outward, clearance) = other.shape.horizontal_clearance(body.position);
             if clearance > intent.neighbor_distance.max(body.radius) {

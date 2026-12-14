@@ -1,0 +1,117 @@
+use nara_asset::{AssetServer, Assets};
+use nara_ecs::{Mut, World};
+use nara_input::replay::CanonicalDigest;
+
+use crate::{
+    TiledNavMesh3d,
+    rollback::{DigestResult, dvec3, optional},
+};
+
+use super::*;
+
+impl NavMesh3dQuery {
+    pub(crate) fn resolve_binding(world: &mut World) {
+        if world.contains_resource::<Self>() {
+            world.resource_scope(|world, mut query: Mut<Self>| {
+                if let (Some(server), Some(assets)) = (
+                    world.get_resource::<AssetServer>(),
+                    world.get_resource::<Assets<NavMesh3dAsset>>(),
+                ) {
+                    let _ = query.refresh_bound(server, assets);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn checkpoint_eq(&self, other: &Self) -> bool {
+        self.binding == other.binding
+            && self.source_to_local == other.source_to_local
+            && Arc::ptr_eq(&self.revision, &other.revision)
+            && Arc::ptr_eq(&self.carve_revision, &other.carve_revision)
+    }
+
+    pub(crate) fn write_digest(&self, digest: &mut CanonicalDigest) -> DigestResult {
+        dvec3(digest, self.source_to_local)?;
+        self.filter.write_digest(digest)?;
+        optional(digest, self.surface.as_ref(), |digest, surface| {
+            digest.push_bytes(surface.asset.rollback_digest());
+            digest.push_u64(surface.areas.len() as u64);
+            for area in &surface.areas {
+                digest.push_u8(area.0);
+            }
+            digest.push_u64(surface.carves.len() as u64);
+            for carve in &surface.carves {
+                dvec3(digest, carve.base)?;
+                digest.push_f64(carve.radius)?;
+                digest.push_f64(carve.height)?;
+            }
+            let mut links: Vec<_> = surface.links.entries.iter().collect();
+            links.sort_unstable_by_key(|row| *row.0);
+            digest.push_u64(links.len() as u64);
+            for (_, link) in links {
+                let declaration = link.declaration.link;
+                digest.push_u32(declaration.tag);
+                digest.push_u8(declaration.area.0);
+                digest.push_bool(declaration.bidirectional);
+                digest.push_f32(declaration.cost_multiplier)?;
+                digest.push_f32(link.declaration.max_snap_distance)?;
+                for point in link.endpoints {
+                    dvec3(digest, point)?;
+                }
+                for anchor in [link.start, link.end] {
+                    dvec3(digest, anchor.position)?;
+                    digest.push_u32(anchor.triangle);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+impl NavPath3d {
+    pub(crate) fn same_generation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.surface_generation, &other.surface_generation)
+    }
+
+    pub(crate) fn write_digest(
+        &self,
+        query: Option<&NavMesh3dQuery>,
+        tiled: Option<&TiledNavMesh3d>,
+        digest: &mut CanonicalDigest,
+    ) -> DigestResult {
+        let surface = query
+            .and_then(|query| query.surface.as_ref())
+            .filter(|surface| surface.owns_path(self));
+        digest.push_bool(surface.is_some());
+        digest.push_bool(tiled.is_some_and(|grid| self.belongs_to(grid.identity())));
+        dvec3(digest, self.source_to_local)?;
+        digest.push_u64(self.source_points.len() as u64);
+        for &point in self.source_points.iter() {
+            dvec3(digest, point)?;
+        }
+        digest.push_u64(self.triangles.len() as u64);
+        for &triangle in &self.triangles {
+            digest.push_u32(triangle);
+        }
+        digest.push_u64(self.links.len() as u64);
+        for link in &self.links {
+            digest.push_u64(link.start_index as u64);
+            digest.push_u32(link.tag);
+            let index = surface.and_then(|surface| {
+                let entries = &surface.links.entries;
+                entries
+                    .contains_key(&link.id)
+                    .then(|| entries.keys().filter(|&&id| id < link.id).count())
+            });
+            digest.push_u64(index.map_or(u64::MAX, |index| index as u64));
+        }
+        digest.push_u64(self.tile_corridor.len() as u64);
+        for tile in &self.tile_corridor {
+            tile.coord.write_digest(digest);
+            digest.push_u64(tile.generation);
+        }
+        optional(digest, self.tiled.as_ref(), |digest, corridor| {
+            corridor.write_digest(digest)
+        })
+    }
+}

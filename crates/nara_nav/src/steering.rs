@@ -10,8 +10,11 @@ use crate::{MotionMode, NavAreaMask, NavObstacleShape3d, NavPath3d};
 
 mod planner;
 pub(crate) mod pose;
+#[cfg(feature = "rollback")]
+mod rollback;
 mod simulation;
-pub(crate) use simulation::{SteeringScratch, update};
+pub use simulation::NavSteeringState3d;
+pub(crate) use simulation::update;
 
 /// Runs carving, planning, avoidance, and motion in [`nara_app::FixedSimSet::NavPlan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
@@ -65,7 +68,8 @@ impl NavObstacle3d {
 /// Surface steps follow shared portals and use the mesh height. A committed off-mesh crossing
 /// interpolates between the anchors, then resumes surface steering. XZ crowd avoidance uses
 /// overlapping height spans and yields to the walkable surface boundary.
-#[derive(Debug, Component)]
+#[derive(Clone, Debug, Component)]
+#[cfg_attr(feature = "rollback", derive(PartialEq))]
 #[require(Transform3d)]
 pub struct NavAgent3d {
     /// Travel speed in scene units per second. Nonpositive or nonfinite values stop steering.
@@ -109,13 +113,15 @@ pub struct NavAgent3d {
     motion_remainder: Option<(Vec3, DVec3)>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "rollback", derive(PartialEq))]
 enum PlanStamp {
     Standalone(StandalonePlan),
     Tiled(TiledPlan),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "rollback", derive(PartialEq))]
 struct StandalonePlan {
     revision: Arc<()>,
     surface_revision: Arc<()>,
@@ -126,7 +132,8 @@ struct StandalonePlan {
     waiting_for_surface: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "rollback", derive(PartialEq))]
 struct TiledPlan {
     identity: Arc<()>,
     filter_revision: Arc<()>,

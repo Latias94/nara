@@ -10,9 +10,11 @@ description = "Transport-independent game replication and fixed-tick rollback fo
 [features]
 default = []
 ecs = ["dep:nara_ecs"]
-rollback = ["ecs", "dep:nara_app", "dep:nara_input", "dep:nara_scene_data"]
+rollback = ["ecs", "dep:nara_app", "dep:nara_input", "dep:nara_scene_data", "nara_nav?/rollback"]
 physics-2d = ["dep:nara_physics", "dep:nara_physics2d"]
 physics-3d = ["dep:nara_physics", "dep:nara_physics3d"]
+nav-2d = ["dep:nara_nav", "nara_nav/2d"]
+nav-3d = ["dep:nara_nav", "nara_nav/3d"]
 
 [dependencies]
 blake3.workspace = true
@@ -20,6 +22,7 @@ nara_app = { workspace = true, optional = true }
 nara_core.workspace = true
 nara_ecs = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true, features = ["replay", "serde"] }
+nara_nav = { workspace = true, optional = true }
 nara_physics = { workspace = true, optional = true }
 nara_physics2d = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
@@ -28,3 +31,7 @@ nara_scene_data = { workspace = true, optional = true }
 postcard = { workspace = true, features = ["use-std"] }
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+nara_asset = { workspace = true, features = ["runtime"] }
+nara_nav = { workspace = true, features = ["2d", "3d"] }

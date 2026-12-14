@@ -13,15 +13,13 @@ use nara_ecs::{
 use nara_scene::{WorldOriginOffset3d, WorldOriginRebaseEvent, WorldOriginRebasePoses3d};
 
 use crate::{
-    NavAgent3d, NavMesh3dQuery, NavObstacle3d, NavTileBakeFocus, TiledNavMesh3d,
-    steering::{
-        SteeringScratch,
-        pose::{PoseCache, PoseQuery, WorldPose},
-    },
+    NavAgent3d, NavMesh3dQuery, NavObstacle3d, NavSteeringState3d, NavTileBakeFocus,
+    TiledNavMesh3d,
+    steering::pose::{PoseCache, PoseQuery, WorldPose},
 };
 
-#[derive(Default, Resource)]
-pub(crate) struct ObstacleOrigins(HashMap<Entity, DVec3>);
+#[derive(Clone, Default, PartialEq, Resource)]
+pub(crate) struct ObstacleOrigins(pub(crate) HashMap<Entity, DVec3>);
 
 impl ObstacleOrigins {
     pub(crate) fn source_position(&self, pose: WorldPose, source_to_local: DVec3) -> DVec3 {
@@ -113,8 +111,8 @@ pub(crate) fn rebase_navigation(world: &mut World) {
     {
         *point += delta;
     }
-    world.resource_scope(|world, mut scratch: Mut<SteeringScratch>| {
-        scratch.translate_origin(world.resource::<WorldOriginRebasePoses3d>(), delta);
+    world.resource_scope(|world, mut state: Mut<NavSteeringState3d>| {
+        state.translate_origin(world.resource::<WorldOriginRebasePoses3d>(), delta);
     });
     let mut agents = QueryBuilder::<&mut NavAgent3d>::new(world);
     include_disabled(&mut agents);

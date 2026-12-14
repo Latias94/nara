@@ -20,6 +20,8 @@ mod origin;
 mod query;
 #[cfg(feature = "2d")]
 mod query2d;
+#[cfg(feature = "rollback")]
+pub mod rollback;
 mod search;
 #[cfg(feature = "3d")]
 mod steering;
@@ -49,7 +51,7 @@ pub use query2d::{
     NavMesh2dQuery, NavPath2d, NavPath2dResult, NavPathLink2d, NavRaycastHit2d, NavRaycastOutcome2d,
 };
 #[cfg(feature = "3d")]
-pub use steering::{Nav3dUpdateSet, NavAgent3d, NavObstacle3d};
+pub use steering::{Nav3dUpdateSet, NavAgent3d, NavObstacle3d, NavSteeringState3d};
 #[cfg(feature = "2d")]
 pub use steering2d::{Nav2dUpdateSet, NavAgent2d, NavObstacle2d, NavSteeringState2d};
 #[cfg(feature = "3d")]
@@ -159,7 +161,7 @@ fn install_steering(app: &mut App) -> Result<(), PluginError> {
         ParamBuilder,
     )
         .build_system(steering::update);
-    app.init_resource::<steering::SteeringScratch>()?
+    app.init_resource::<NavSteeringState3d>()?
         .init_resource::<origin::ObstacleOrigins>()?
         .add_systems(
             WorldOriginRebase,
@@ -281,7 +283,7 @@ pub enum MotionMode {
     Transform,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct RepathBudget {
     tick: Option<u64>,
     remaining: usize,

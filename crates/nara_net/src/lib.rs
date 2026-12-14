@@ -19,3 +19,11 @@ pub use protocol::{
     NET_PROTOCOL_DOMAIN, NET_PROTOCOL_VERSION, NetClientId, NetComponentId, NetDecodeLimits,
     NetEntityId, NetGeneration, NetHandshake, NetMessage, NetPacket, NetSessionId, NetTick,
 };
+
+/// Common rollback types for fixed simulation and shared-world presentation.
+#[cfg(feature = "rollback")]
+pub mod prelude {
+    pub use crate::rollback::{
+        RollbackConfig, RollbackLocal, RollbackSession, RollbackTracked, RollbackWorldRunner,
+    };
+}

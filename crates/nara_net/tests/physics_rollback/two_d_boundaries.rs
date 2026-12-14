@@ -1,4 +1,5 @@
 use nara_app::FixedTime;
+use nara_net::rollback::RollbackTracked;
 use nara_physics2d::{TileCollision2d, TilemapColliderGrid2d, TilemapColliders2d};
 use nara_scene_data::spatial::{ChildOf, GlobalTransform2d};
 
@@ -13,6 +14,7 @@ fn cancelling_a_collider_swap_preserves_existing_2d_spatial_components() {
     let spatial = world
         .spawn((
             identity(1),
+            RollbackTracked,
             new_pose,
             GlobalTransform2d::from_transform(new_pose),
         ))
@@ -152,6 +154,38 @@ fn replay_rehydrates_tick_zero_tiles_and_recovers_retained_children_after_edits(
     session.advance().unwrap();
     assert!(session.app().world().get_entity(edited).is_err());
     assert_eq!(map_child(&session, map, 0), original);
+}
+
+#[test]
+fn generated_tilemap_colliders_keep_the_map_pose_in_scope_until_retired() {
+    let mut app = App::new();
+    app.add_plugins((InputPlugin, Physics2dPlugin)).unwrap();
+    let pose = Transform2d::from_xy(2.0, 3.0);
+    let map = app.world_mut().unwrap().spawn((pose, grid(0))).id();
+    let mut runner = RollbackWorldRunner::new(app).unwrap();
+    runner.step(STEP, RecordedActions::default()).unwrap();
+    let world = runner.app_mut().world_mut().unwrap();
+    world.entity_mut(map).remove::<TilemapColliderGrid2d>();
+    let child = world.get::<TilemapColliders2d>(map).unwrap().entities()[0];
+    let checkpoint = runner.capture_checkpoint().unwrap();
+    let digest = runner.canonical_digest().unwrap();
+
+    let world = runner.app_mut().world_mut().unwrap();
+    world.get_mut::<Transform2d>(map).unwrap().translation.x = 30.0;
+    assert_ne!(runner.canonical_digest().unwrap(), digest);
+    runner.step(STEP, RecordedActions::default()).unwrap();
+    let world = runner.app().world();
+    assert!(world.get::<TilemapColliders2d>(map).is_none());
+
+    runner.restore_checkpoint(&checkpoint).unwrap();
+    let world = runner.app().world();
+    assert_eq!(world.get::<Transform2d>(map), Some(&pose));
+    assert_eq!(
+        world.get::<TilemapColliders2d>(map).unwrap().entities(),
+        &[child]
+    );
+    assert_eq!(world.get::<ChildOf>(child).unwrap().parent(), map);
+    assert_eq!(runner.canonical_digest().unwrap(), digest);
 }
 
 #[test]

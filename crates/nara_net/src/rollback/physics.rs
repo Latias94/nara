@@ -4,7 +4,8 @@ use crate::NetError;
 
 use super::{
     CanonicalDigest, RollbackWorldRunner,
-    digest::push_entity,
+    scope::EntityScope,
+    spatial,
     world::{SavedWorld, check_unique_keys},
 };
 
@@ -17,11 +18,15 @@ pub(super) fn register(runner: &mut RollbackWorldRunner) {
     three_d::register(runner);
 }
 
-pub(super) fn digest(world: &World, digest: &mut CanonicalDigest) -> Result<(), NetError> {
+pub(super) fn digest(
+    world: &World,
+    scope: &EntityScope,
+    digest: &mut CanonicalDigest,
+) -> Result<(), NetError> {
     #[cfg(feature = "physics-2d")]
-    two_d::digest(world, digest)?;
+    two_d::digest(world, scope, digest)?;
     #[cfg(feature = "physics-3d")]
-    three_d::digest(world, digest)?;
+    three_d::digest(world, scope, digest)?;
     Ok(())
 }
 
@@ -36,7 +41,6 @@ macro_rules! capture_components {
 #[cfg(feature = "physics-2d")]
 mod two_d {
     use nara_physics2d::{TilemapColliderCheckpoint2d, prelude::*};
-    use nara_scene_data::spatial::{GlobalTransform2d, Transform2d};
 
     use super::*;
 
@@ -45,21 +49,21 @@ mod two_d {
             return;
         }
         runner.support_checkpoint_resource::<PhysicsWorld2d>();
-        runner.add_capture(|world| {
+        runner.track_component::<TilemapColliders2d>();
+        runner.add_capture(|world, _| {
             let tiles = TilemapColliderCheckpoint2d::capture(world);
             SavedWorld {
                 entities: tiles.entities().collect(),
-                restore: Box::new(move |world| {
+                restore: Box::new(move |world, _| {
                     tiles
                         .restore(world)
                         .map_err(NetError::MissingCheckpointEntity)
                 }),
             }
         });
+        spatial::register_2d(runner);
         capture_components!(
             runner,
-            Transform2d,
-            GlobalTransform2d,
             TilemapColliderGrid2d,
             RigidBody2d,
             Collider2d,
@@ -90,13 +94,13 @@ mod two_d {
         runner.register_marker::<Ccd2d>();
         runner.register_marker::<Teleport2d>();
         runner.register_resource_capture::<Physics2dConfig>();
-        runner.add_capture(|world| {
+        runner.add_capture(|world, _| {
             let checkpoint = world
                 .get_resource::<PhysicsWorld2d>()
                 .map(PhysicsWorld2d::capture_checkpoint);
             SavedWorld {
                 entities: Vec::new(),
-                restore: Box::new(move |world| {
+                restore: Box::new(move |world, _| {
                     if let Some(checkpoint) = &checkpoint {
                         world.init_resource::<PhysicsWorld2d>();
                         world
@@ -112,19 +116,24 @@ mod two_d {
         });
     }
 
-    pub(super) fn digest(world: &World, digest: &mut CanonicalDigest) -> Result<(), NetError> {
+    pub(super) fn digest(
+        world: &World,
+        scope: &EntityScope,
+        digest: &mut CanonicalDigest,
+    ) -> Result<(), NetError> {
         let Some(physics) = world.get_resource::<PhysicsWorld2d>() else {
             return Ok(());
         };
         digest.push_str("physics-2d");
         digest.push_vec2(physics.gravity())?;
         digest.push_f32(physics.pixels_per_meter())?;
-        let bodies = physics.committed_bodies();
+        let mut bodies = physics.committed_bodies();
+        bodies.retain(|body| scope.ordinal(body.entity).is_some());
         let order = |entity| physics.body_order_key(entity);
         check_unique_keys(bodies.iter().map(|body| order(body.entity)))?;
         let push_body = |digest: &mut CanonicalDigest, entity| {
             let (owner, tile) = order(entity);
-            push_entity(digest, owner);
+            scope.push_entity(digest, owner);
             digest.push_bool(tile.is_some());
             if let Some(tile) = tile {
                 digest.push_u64(tile as u64);
@@ -156,7 +165,10 @@ mod two_d {
                 }
             }
         }
-        let contacts = physics.committed_contacts();
+        let mut contacts = physics.committed_contacts();
+        contacts.retain(|contact| {
+            scope.ordinal(contact.a).is_some() && scope.ordinal(contact.b).is_some()
+        });
         digest.push_u64(contacts.len() as u64);
         for contact in contacts {
             push_body(digest, contact.a);
@@ -176,7 +188,7 @@ mod three_d {
     use nara_scene_data::{
         SpatialDiscontinuity,
         components::{Collider3dSource, MeshCollider3d, ModelScene3dSource},
-        spatial::{GlobalTransform3d, Transform3d, WorldOriginOffset3d},
+        spatial::WorldOriginOffset3d,
     };
 
     use super::*;
@@ -187,13 +199,12 @@ mod three_d {
             return;
         }
         runner.support_checkpoint_resource::<PhysicsWorld3d>();
+        spatial::register_3d(runner);
+        runner.register_scoped_capture::<SpatialDiscontinuity>(PartialEq::eq);
+        runner.register_scoped_capture::<ModelScene3dSource>(PartialEq::eq);
         capture_components!(
             runner,
-            Transform3d,
-            GlobalTransform3d,
-            SpatialDiscontinuity,
             Collider3dSource,
-            ModelScene3dSource,
             AuthoredCollider,
             RigidBody3d,
             Collider3d,
@@ -232,13 +243,13 @@ mod three_d {
             a.mode == b.mode && std::sync::Arc::ptr_eq(&a.mesh, &b.mesh)
         });
         runner.register_resource_capture::<WorldOriginOffset3d>();
-        runner.add_capture(|world| {
+        runner.add_capture(|world, _| {
             let checkpoint = world
                 .get_resource::<PhysicsWorld3d>()
                 .map(PhysicsWorld3d::capture_checkpoint);
             SavedWorld {
                 entities: Vec::new(),
-                restore: Box::new(move |world| {
+                restore: Box::new(move |world, _| {
                     if let Some(checkpoint) = &checkpoint {
                         world.init_resource::<PhysicsWorld3d>();
                         world
@@ -254,17 +265,22 @@ mod three_d {
         });
     }
 
-    pub(super) fn digest(world: &World, digest: &mut CanonicalDigest) -> Result<(), NetError> {
+    pub(super) fn digest(
+        world: &World,
+        scope: &EntityScope,
+        digest: &mut CanonicalDigest,
+    ) -> Result<(), NetError> {
         let Some(physics) = world.get_resource::<PhysicsWorld3d>() else {
             return Ok(());
         };
         digest.push_str("physics-3d");
         digest.push_vec3(physics.gravity())?;
-        let bodies = physics.committed_bodies();
+        let mut bodies = physics.committed_bodies();
+        bodies.retain(|body| scope.ordinal(body.entity).is_some());
         check_unique_keys(bodies.iter().map(|body| entity_order(world, body.entity)))?;
         digest.push_u64(bodies.len() as u64);
         for body in bodies {
-            push_entity(digest, entity_order(world, body.entity));
+            scope.push_entity(digest, entity_order(world, body.entity));
             digest.push_vec3(body.pose.translation)?;
             digest.push_quat(body.pose.rotation)?;
             digest.push_vec3(body.velocity.linear)?;
@@ -290,11 +306,14 @@ mod three_d {
                 }
             }
         }
-        let contacts = physics.committed_contacts();
+        let mut contacts = physics.committed_contacts();
+        contacts.retain(|contact| {
+            scope.ordinal(contact.a).is_some() && scope.ordinal(contact.b).is_some()
+        });
         digest.push_u64(contacts.len() as u64);
         for contact in contacts {
-            push_entity(digest, entity_order(world, contact.a));
-            push_entity(digest, entity_order(world, contact.b));
+            scope.push_entity(digest, entity_order(world, contact.a));
+            scope.push_entity(digest, entity_order(world, contact.b));
             digest.push_bool(contact.is_sensor);
             digest.push_vec3(contact.point)?;
             digest.push_vec3(contact.normal)?;

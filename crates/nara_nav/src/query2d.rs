@@ -60,14 +60,17 @@ pub struct NavPath2dResult {
 
 /// Planar pathfinding over a cooked mesh, with weighted portals and directed links.
 #[derive(Debug, Default, Resource)]
+#[cfg_attr(feature = "rollback", derive(Clone))]
 pub struct NavMesh2dQuery {
     mesh: Option<Arc<NavMesh2dAsset>>,
-    links: HashMap<OffMeshLinkId, usize>,
-    outgoing: HashMap<u32, Vec<DirectedLink>>,
+    links: Arc<HashMap<OffMeshLinkId, usize>>,
+    outgoing: Arc<HashMap<u32, Vec<DirectedLink>>>,
     link_bound: f64,
     generation: Arc<()>,
     binding: Option<AssetBinding>,
     bound_handle: Option<(Handle<NavMesh2dAsset>, Option<AssetSlotRevision>)>,
+    #[cfg(feature = "rollback")]
+    rollback_digest: std::sync::OnceLock<[u8; 32]>,
 }
 
 impl NavMesh2dQuery {
@@ -76,15 +79,17 @@ impl NavMesh2dQuery {
             link_bound: 1.0,
             ..Self::default()
         };
+        let mut links = HashMap::new();
+        let mut outgoing = HashMap::<_, Vec<_>>::new();
         for (index, link) in mesh.resolved_links().iter().enumerate() {
             let id = OffMeshLinkId::allocate()?;
             nav.link_bound = nav
                 .link_bound
                 .min(f64::from(link.declaration.cost_multiplier));
-            nav.links.insert(id, index);
+            links.insert(id, index);
             let mut add_direction = |anchor: &LinkAnchor2d, reverse| {
                 for &face in anchor.faces.iter() {
-                    nav.outgoing
+                    outgoing
                         .entry(face)
                         .or_default()
                         .push(DirectedLink { id, reverse });
@@ -95,6 +100,8 @@ impl NavMesh2dQuery {
                 add_direction(&link.end, true);
             }
         }
+        nav.links = Arc::new(links);
+        nav.outgoing = Arc::new(outgoing);
         nav.mesh = Some(mesh);
         Ok(nav)
     }
@@ -167,6 +174,18 @@ impl NavMesh2dQuery {
         self.binding
             .as_ref()
             .map(|binding| (binding.product, &binding.revision))
+    }
+
+    fn refresh_bound(
+        &mut self,
+        server: &AssetServer,
+        assets: &Assets<NavMesh2dAsset>,
+    ) -> Result<bool, NavMeshError> {
+        if let Some((product, _)) = self.asset_binding() {
+            self.refresh_from_assets(product, server, assets)
+        } else {
+            self.refresh_handle(assets)
+        }
     }
 
     /// Finds the nearest point on triangles whose area passes `filter`.
@@ -424,15 +443,20 @@ pub(crate) fn refresh_bound_mesh(
     mut query: ResMut<NavMesh2dQuery>,
     server: Res<AssetServer>,
     assets: Res<Assets<NavMesh2dAsset>>,
+    #[cfg(feature = "rollback")] pinned: Option<Res<crate::rollback::PinnedAssetBindings>>,
 ) {
-    let changed = if let Some((product, _)) = query.asset_binding() {
-        query
-            .bypass_change_detection()
-            .refresh_from_assets(product, &server, &assets)
-    } else {
-        query.bypass_change_detection().refresh_handle(&assets)
-    };
-    if changed.is_ok_and(|changed| changed) {
+    #[cfg(feature = "rollback")]
+    if pinned.is_some() {
+        return;
+    }
+    if query
+        .bypass_change_detection()
+        .refresh_bound(&server, &assets)
+        .is_ok_and(|changed| changed)
+    {
         query.set_changed();
     }
 }
+
+#[cfg(feature = "rollback")]
+mod rollback;

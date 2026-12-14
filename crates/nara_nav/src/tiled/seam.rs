@@ -17,6 +17,7 @@ use super::{NavTileBounds, NavTileCoord, NavTileError, TiledNavMesh3d};
 /// An indexed surface and its outward half-edges. Install the tile into a grid to classify its
 /// edges against the tile bounds and obtain its published generation.
 #[derive(Debug)]
+#[cfg_attr(feature = "rollback", derive(Clone))]
 pub struct NavMeshTile3d {
     pub(super) mesh: NavMesh3dAsset,
     pub(super) generation: u64,
@@ -37,6 +38,7 @@ pub(super) enum SeamSource {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "rollback", derive(Clone))]
 struct SourceSeams {
     identity: Arc<()>,
     edges: Vec<[Option<SeamSource>; 3]>,
@@ -137,6 +139,62 @@ impl PortalId {
 }
 
 impl NavMeshTile3d {
+    #[cfg(feature = "rollback")]
+    pub(super) fn write_digest(
+        &self,
+        digest: &mut nara_input::replay::CanonicalDigest,
+        mut source_index: impl FnMut(&Arc<()>) -> u64,
+    ) -> crate::rollback::DigestResult {
+        use crate::rollback::{dvec3, optional};
+
+        digest.push_bytes(self.mesh.rollback_digest());
+        digest.push_u64(self.generation);
+        digest.push_u64(self.obstacle_revision);
+        digest.push_bool(self.clipped);
+        let mut blocked: Vec<_> = self.blocked.iter().copied().collect();
+        blocked.sort_unstable();
+        digest.push_u64(blocked.len() as u64);
+        for face in blocked {
+            digest.push_u32(face);
+        }
+        optional(digest, self.source.as_ref(), |digest, source| {
+            digest.push_u64(source_index(&source.identity));
+            digest.push_u64(source.edges.len() as u64);
+            for edge in source.edges.iter().flatten() {
+                match edge {
+                    None => digest.push_u8(0),
+                    Some(SeamSource::Face(face)) => {
+                        digest.push_u8(1);
+                        digest.push_u64(*face as u64);
+                    }
+                    Some(SeamSource::Edge([a, b])) => {
+                        digest.push_u8(2);
+                        digest.push_u32(*a);
+                        digest.push_u32(*b);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        for side in &self.seams {
+            let mut edges: Vec<_> = side.iter().collect();
+            edges.sort_unstable_by_key(|row| *row.0);
+            digest.push_u64(edges.len() as u64);
+            for (&edge, portals) in edges {
+                digest.push_u64(edge as u64);
+                digest.push_u64(portals.len() as u64);
+                for portal in portals {
+                    portal.to.tile.write_digest(digest);
+                    digest.push_u32(portal.to.triangle);
+                    for point in portal.outgoing.into_iter().chain(portal.incoming) {
+                        dvec3(digest, point)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn set_source_to_local(&mut self, translation: DVec3) {
         if self.mesh.source_to_local() != translation {
             self.mesh.set_source_to_local(translation);

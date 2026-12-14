@@ -1,3 +1,4 @@
+use nara_net::rollback::RollbackTracked;
 use nara_physics3d::AuthoredCollider;
 use nara_scene_data::{
     SpatialDiscontinuity,
@@ -16,6 +17,7 @@ fn cancelling_a_collider_swap_preserves_existing_3d_spatial_components() {
     let spatial = world
         .spawn((
             identity(1),
+            RollbackTracked,
             new_pose,
             GlobalTransform3d::from_transform(new_pose),
         ))

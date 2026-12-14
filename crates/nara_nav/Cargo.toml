@@ -12,6 +12,7 @@ nara_app.workspace = true
 nara_asset = { workspace = true, features = ["runtime"] }
 nara_core.workspace = true
 nara_ecs.workspace = true
+nara_input = { workspace = true, optional = true, features = ["replay"] }
 nara_physics3d = { workspace = true, optional = true }
 nara_reflect = { workspace = true, optional = true }
 nara_render_core = { workspace = true, optional = true, features = ["runtime", "debug-draw"] }
@@ -27,6 +28,7 @@ thiserror.workspace = true
 default = ["2d", "3d"]
 2d = []
 3d = ["nara_app/tasks"]
+rollback = ["dep:nara_input"]
 debug-draw = ["dep:nara_render_core"]
 bake-2d = ["2d", "dep:ron", "dep:serde", "dep:spade", "nara_asset/authoring"]
 bake-3d = [
