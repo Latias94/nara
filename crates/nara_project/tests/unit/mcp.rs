@@ -118,7 +118,7 @@ fn bake_lighting_input_schema_matches_options() {
 
 #[test]
 fn shot_schema_declares_require_gi() {
-    let schema = tools::definition(Tool::Shot, &McpOptions::default());
+    let schema = Tool::Shot.definition(&McpOptions::default()).unwrap();
     let properties = schema["inputSchema"]["properties"].as_object().unwrap();
     assert_eq!(properties["require_gi"]["type"], "boolean");
     assert_eq!(properties["require_gi"]["default"], false);
