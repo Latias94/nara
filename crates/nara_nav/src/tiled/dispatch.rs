@@ -14,7 +14,7 @@ use nara_ecs::{
     Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource, With,
     bevy_ecs::system::{ParamBuilder, SystemParamBuilder},
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::{EntityIdentity, EntityOrderKey, spatial::Transform3d};
 
 use crate::{
     Nav3dPlugin, Nav3dUpdateSet, NavMesh3dQuery, NavObstacle3d, SolveNavigation, origin,
@@ -46,6 +46,7 @@ impl NavTileBakeRequest {
 }
 
 /// A per-tile baker with shared static geometry. Return `Ok(None)` to publish an empty tile.
+/// For deterministic fixed steps, the same geometry and request must produce the same result.
 pub trait NavTileBaker: Send + Sync + 'static {
     fn bake(
         &self,
@@ -78,6 +79,7 @@ pub enum NavTileBakeError {
 }
 
 /// Re-bake counters updated after dispatch. The last failure is retained for diagnostics.
+/// These counters include work repeated during resimulation.
 #[derive(Debug, Default, Resource)]
 pub struct TiledNavMeshStats {
     pub active_tiles: usize,
@@ -91,7 +93,7 @@ pub struct TiledNavMeshStats {
 }
 
 /// Optional world-space priority point. Only XZ is used. Equal priorities retain FIFO order.
-#[derive(Clone, Copy, Debug, Default, Resource)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Resource)]
 pub struct NavTileBakeFocus(pub Option<Vec3>);
 
 /// Tile bake limits and obstacle tracking settings, read on every dispatch pass.
@@ -202,6 +204,7 @@ impl Plugin for TiledNavMesh3dPlugin {
                     ParamBuilder,
                     ParamBuilder,
                     ParamBuilder,
+                    ParamBuilder,
                     pose_query_builder(),
                 )
                     .build_system(dispatch_bakes::<false>)
@@ -210,6 +213,7 @@ impl Plugin for TiledNavMesh3dPlugin {
             .add_systems(
                 CoreStage::FixedUpdate,
                 (
+                    ParamBuilder,
                     ParamBuilder,
                     ParamBuilder,
                     ParamBuilder,
@@ -233,6 +237,7 @@ impl Plugin for TiledNavMesh3dPlugin {
     }
 }
 
+#[cfg_attr(feature = "rollback", derive(Clone))]
 pub(super) struct BakeSource(pub(super) Arc<dyn NavTileBaker>);
 
 impl fmt::Debug for BakeSource {
@@ -245,6 +250,16 @@ impl fmt::Debug for BakeSource {
 struct BakeState {
     poses: PoseCache,
     in_flight: Vec<(BakeStamp, BakeTask)>,
+}
+
+#[cfg(feature = "rollback")]
+pub(super) fn bakes_are_checkpointable(world: &nara_ecs::World) -> bool {
+    world.get_resource::<BakeState>().is_none_or(|state| {
+        state.in_flight.is_empty()
+            && world
+                .get_resource::<TiledNavMeshBakeSettings>()
+                .is_some_and(|settings| settings.deterministic)
+    })
 }
 
 type BakeResult = Result<Option<NavMeshTile3d>, NavTileBakeError>;
@@ -311,6 +326,7 @@ fn dispatch_bakes<const FIXED: bool>(
     resources: BakeResources<'_>,
     mut state: ResMut<BakeState>,
     obstacles: Query<(Entity, &NavObstacle3d), With<Transform3d>>,
+    identities: Query<&EntityIdentity>,
     poses: PoseQuery<'_, '_>,
 ) {
     let BakeResources {
@@ -342,22 +358,36 @@ fn dispatch_bakes<const FIXED: bool>(
         )
     });
     grid.track_obstacles(settings.obstacle_change_epsilon.max(0.0), obstacles);
-    state.run_frame(
+    state.run_frame_ordered(
         &mut grid,
         &mut stats,
         &settings,
         *focus,
+        |entity| EntityOrderKey::new(entity, identities.get(entity).ok()),
         |baker, coord, request| BakeTask::spawn(baker, coord, request, settings.deterministic),
     );
 }
 
 impl BakeState {
+    #[cfg(test)]
     fn run_frame(
         &mut self,
         grid: &mut TiledNavMesh3d,
         stats: &mut TiledNavMeshStats,
         settings: &TiledNavMeshBakeSettings,
         focus: NavTileBakeFocus,
+        spawn: impl FnMut(Arc<dyn NavTileBaker>, NavTileCoord, NavTileBakeRequest) -> BakeTask,
+    ) {
+        self.run_frame_ordered(grid, stats, settings, focus, EntityOrderKey::Runtime, spawn);
+    }
+
+    fn run_frame_ordered(
+        &mut self,
+        grid: &mut TiledNavMesh3d,
+        stats: &mut TiledNavMeshStats,
+        settings: &TiledNavMeshBakeSettings,
+        focus: NavTileBakeFocus,
+        order: impl Fn(Entity) -> EntityOrderKey,
         mut spawn: impl FnMut(Arc<dyn NavTileBaker>, NavTileCoord, NavTileBakeRequest) -> BakeTask,
     ) {
         let focus = focus
@@ -402,7 +432,8 @@ impl BakeState {
                     .intersecting(bounds.expanded(grid.source_config.tile_border).into())
                     .filter_map(SourceObstacle::snapshot)
                     .collect();
-                obstacles.sort_unstable_by_key(|obstacle| obstacle.entity);
+                obstacles
+                    .sort_unstable_by_key(|obstacle| (order(obstacle.entity), obstacle.entity));
                 let mut task = spawn(
                     Arc::clone(&baker),
                     coord,

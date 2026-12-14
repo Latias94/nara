@@ -22,6 +22,12 @@ impl NavTileCoord {
         Self { x, z }
     }
 
+    #[cfg(feature = "rollback")]
+    pub(crate) fn write_digest(self, digest: &mut nara_input::replay::CanonicalDigest) {
+        digest.push_i32(self.x);
+        digest.push_i32(self.z);
+    }
+
     pub(super) fn index_point(self) -> [f64; 2] {
         [f64::from(self.x), f64::from(self.z)]
     }
@@ -264,6 +270,12 @@ pub(crate) struct TileRange {
 }
 
 impl TileRange {
+    #[cfg(feature = "rollback")]
+    pub(super) fn write_digest(self, digest: &mut nara_input::replay::CanonicalDigest) {
+        self.min.write_digest(digest);
+        self.max.write_digest(digest);
+    }
+
     pub(super) fn around(coord: NavTileCoord) -> Self {
         Self {
             min: NavTileCoord::new(coord.x.saturating_sub(1), coord.z.saturating_sub(1)),

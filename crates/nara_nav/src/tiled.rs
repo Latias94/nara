@@ -15,6 +15,8 @@ pub(crate) mod grid;
 mod obstacle;
 pub(crate) mod query;
 mod queue;
+#[cfg(feature = "rollback")]
+pub(crate) mod rollback;
 mod seam;
 pub(crate) mod shape;
 
@@ -40,6 +42,7 @@ pub struct NavTileRevision {
 /// A sparse XZ grid of walkable 3D surfaces. Published geometry and its indices stay in the
 /// source basis. Queries and public mesh views use the current local basis.
 #[derive(Debug, Resource)]
+#[cfg_attr(feature = "rollback", derive(Clone))]
 #[component(on_insert = crate::origin::sync_inserted_grid)]
 pub struct TiledNavMesh3d {
     source_config: NavTileConfig,

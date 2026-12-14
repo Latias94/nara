@@ -1,0 +1,73 @@
+use nara_input::replay::CanonicalDigest;
+
+use crate::rollback::{DigestResult, dvec2, optional, write_mode};
+
+use super::*;
+
+impl NavAgent2d {
+    /// Compares native state, including the generation tokens used for replanning.
+    #[must_use]
+    pub fn checkpoint_eq(&self, other: &Self) -> bool {
+        self == other
+            && self
+                .plan
+                .as_ref()
+                .zip(other.plan.as_ref())
+                .is_none_or(|(a, b)| Arc::ptr_eq(&a.generation, &b.generation))
+            && self
+                .path
+                .as_ref()
+                .zip(other.path.as_ref())
+                .is_none_or(|(a, b)| a.same_generation(b))
+    }
+
+    /// Writes the agent's fixed-step state with plan validity relative to the installed query.
+    pub fn write_checkpoint_digest(
+        &self,
+        query: Option<&NavMesh2dQuery>,
+        digest: &mut CanonicalDigest,
+    ) -> DigestResult {
+        for value in [
+            self.speed,
+            self.acceleration,
+            self.arrival_distance,
+            self.radius,
+            self.max_snap_distance,
+            self.neighbor_distance,
+            self.time_horizon,
+        ] {
+            digest.push_f32(value)?;
+        }
+        digest.push_u64(self.area_mask.0);
+        digest.push_u8(self.avoidance_priority);
+        write_mode(digest, self.motion_mode);
+        for value in [self.auto_repath, self.enabled, self.partial] {
+            digest.push_bool(value);
+        }
+        digest.push_u64(self.next as u64);
+        digest.push_vec2(self.velocity)?;
+        digest.push_vec2(self.desired_velocity)?;
+        optional(digest, self.target, CanonicalDigest::push_vec2)?;
+        optional(
+            digest,
+            self.motion_remainder,
+            |digest, (applied, remainder)| {
+                digest.push_vec2(applied)?;
+                dvec2(digest, remainder)
+            },
+        )?;
+        optional(digest, self.path.as_ref(), |digest, path| {
+            path.write_digest(query, digest)
+        })?;
+        optional(digest, self.plan.as_ref(), |digest, plan| {
+            digest.push_bool(
+                query.is_some_and(|query| Arc::ptr_eq(&plan.generation, query.generation())),
+            );
+            digest.push_u64(plan.area_mask.0);
+            digest.push_f32(plan.snap)?;
+            digest.push_bool(plan.auto_repath);
+            digest.push_bool(plan.waiting_for_surface);
+            Ok(())
+        })
+    }
+}

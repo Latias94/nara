@@ -487,3 +487,43 @@ fn runner_refuses_an_installed_solver_without_a_checkpoint_hook() {
         ))
     ));
 }
+
+#[derive(Resource)]
+#[require(FixedCheckpointRequirement("custom fixed solver"))]
+struct CustomFixedSolver(u64);
+
+#[test]
+fn custom_required_resource_registers_its_checkpoint_before_startup_validation() {
+    let mut app = app_with_input();
+    app.insert_resource(CustomFixedSolver(6)).unwrap();
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        |mut solver: nara_ecs::ResMut<CustomFixedSolver>| {
+            solver.0 *= 2;
+        },
+    )
+    .unwrap();
+    let mut runner = RollbackWorldRunner::new_with(app, |runner| {
+        runner.register_resource_checkpoint(
+            "custom.doubling-solver",
+            |solver: &CustomFixedSolver| solver.0,
+            |world, &value| {
+                world.insert_resource(CustomFixedSolver(value));
+            },
+            |solver, digest| {
+                digest.push_u64(solver.0);
+                Ok(())
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let checkpoint = runner.capture_checkpoint().unwrap();
+    runner.step(STEP, RecordedActions::default()).unwrap();
+    assert_eq!(runner.app().world().resource::<CustomFixedSolver>().0, 12);
+    let expected = runner.canonical_digest().unwrap();
+    runner.restore_checkpoint(&checkpoint).unwrap();
+    assert_eq!(runner.app().world().resource::<CustomFixedSolver>().0, 6);
+    runner.step(STEP, RecordedActions::default()).unwrap();
+    assert_eq!(runner.canonical_digest().unwrap(), expected);
+}

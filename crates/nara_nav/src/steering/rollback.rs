@@ -1,0 +1,129 @@
+use nara_input::replay::CanonicalDigest;
+
+use crate::{
+    NavMesh3dQuery, TiledNavMesh3d,
+    rollback::{DigestResult, dvec3, optional, write_mode},
+};
+
+use super::*;
+
+impl NavAgent3d {
+    /// Compares native state, including the generation tokens used for replanning.
+    #[must_use]
+    pub fn checkpoint_eq(&self, other: &Self) -> bool {
+        self == other
+            && self
+                .path
+                .as_ref()
+                .zip(other.path.as_ref())
+                .is_none_or(|(a, b)| a.same_generation(b))
+            && match (&self.plan, &other.plan) {
+                (Some(PlanStamp::Standalone(a)), Some(PlanStamp::Standalone(b))) => {
+                    Arc::ptr_eq(&a.revision, &b.revision)
+                        && Arc::ptr_eq(&a.surface_revision, &b.surface_revision)
+                }
+                (Some(PlanStamp::Tiled(a)), Some(PlanStamp::Tiled(b))) => {
+                    Arc::ptr_eq(&a.identity, &b.identity)
+                        && Arc::ptr_eq(&a.filter_revision, &b.filter_revision)
+                }
+                _ => true,
+            }
+    }
+
+    /// Writes the agent's fixed-step state, comparing cached plans with the installed surfaces.
+    pub fn write_checkpoint_digest(
+        &self,
+        query: Option<&NavMesh3dQuery>,
+        tiled: Option<&TiledNavMesh3d>,
+        digest: &mut CanonicalDigest,
+    ) -> DigestResult {
+        for value in [
+            self.speed,
+            self.acceleration,
+            self.turn_speed,
+            self.stopping_distance,
+            self.radius,
+            self.height,
+            self.neighbor_distance,
+            self.time_horizon,
+            self.max_snap_distance,
+        ] {
+            digest.push_f32(value)?;
+        }
+        digest.push_u64(self.area_mask.0);
+        digest.push_u8(self.avoidance_priority);
+        write_mode(digest, self.motion_mode);
+        for value in [
+            self.enabled,
+            self.auto_repath,
+            self.partial,
+            self.unreachable,
+            self.traversing_link,
+        ] {
+            digest.push_bool(value);
+        }
+        digest.push_u64(self.next as u64);
+        digest.push_vec3(self.velocity)?;
+        digest.push_vec3(self.desired_velocity)?;
+        optional(digest, self.target, dvec3)?;
+        optional(
+            digest,
+            self.motion_remainder,
+            |digest, (applied, remainder)| {
+                digest.push_vec3(applied)?;
+                dvec3(digest, remainder)
+            },
+        )?;
+        self.corridor.write_digest(digest)?;
+        optional(digest, self.external_step, |digest, (expected, cursor)| {
+            digest.push_vec3(expected)?;
+            cursor.write_digest(digest)
+        })?;
+        optional(digest, self.path.as_ref(), |digest, path| {
+            path.write_digest(query, tiled, digest)
+        })?;
+        match &self.plan {
+            None => digest.push_u8(0),
+            Some(PlanStamp::Standalone(plan)) => {
+                digest.push_u8(1);
+                digest.push_bool(
+                    query.is_some_and(|query| Arc::ptr_eq(&plan.revision, query.revision())),
+                );
+                digest.push_bool(query.is_some_and(|query| {
+                    Arc::ptr_eq(&plan.surface_revision, query.carve_revision())
+                }));
+                digest.push_bool(plan.has_mesh);
+                digest.push_u64(plan.area_mask.0);
+                digest.push_f32(plan.max_snap_distance)?;
+                digest.push_bool(plan.auto_repath);
+                digest.push_bool(plan.waiting_for_surface);
+            }
+            Some(PlanStamp::Tiled(plan)) => {
+                digest.push_u8(2);
+                digest.push_bool(
+                    tiled.is_some_and(|tiled| Arc::ptr_eq(&plan.identity, tiled.identity())),
+                );
+                digest.push_bool(tiled.is_some_and(|tiled| {
+                    Arc::ptr_eq(&plan.filter_revision, tiled.filter_revision())
+                }));
+                digest.push_u64(plan.surface_revision);
+                digest.push_u64(plan.area_mask.0);
+                digest.push_f32(plan.max_snap_distance)?;
+                digest.push_bool(plan.auto_repath);
+                digest.push_bool(plan.needs_search);
+                digest.push_bool(plan.waiting_for_surface);
+                plan.watch.write_digest(digest);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl NavObstacle3d {
+    pub fn write_checkpoint_digest(&self, digest: &mut CanonicalDigest) -> DigestResult {
+        digest.push_bool(self.enabled);
+        digest.push_bool(self.carve);
+        digest.push_f32(self.padding)?;
+        self.shape.write_digest(digest)
+    }
+}

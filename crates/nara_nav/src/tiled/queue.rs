@@ -8,6 +8,7 @@ use super::{NavTileBounds, NavTileConfig, NavTileCoord, grid::SourceBounds};
 /// Pending and running rebuilds for one mesh. A pending tile keeps its place across edits
 /// and stores one rectangle enclosing the footprints that changed in that tile.
 #[derive(Debug, Default)]
+#[cfg_attr(feature = "rollback", derive(Clone))]
 pub struct DirtyNavTiles {
     pending: HashMap<NavTileCoord, PendingTile>,
     running: HashMap<NavTileCoord, PendingTile>,
@@ -43,6 +44,45 @@ impl PendingTile {
 }
 
 impl DirtyNavTiles {
+    #[cfg(feature = "rollback")]
+    pub(super) fn write_digest(
+        &self,
+        digest: &mut nara_input::replay::CanonicalDigest,
+    ) -> crate::rollback::DigestResult {
+        use crate::rollback::{dvec2, dvec3, optional};
+
+        digest.push_u64(self.frame);
+        digest.push_bool(self.last_fixed_tick.is_some());
+        if let Some(tick) = self.last_fixed_tick {
+            digest.push_u64(tick);
+        }
+        dvec3(digest, self.source_to_local)?;
+        for entries in [&self.pending, &self.running] {
+            let mut entries: Vec<_> = entries.iter().collect();
+            entries.sort_unstable_by_key(|row| *row.0);
+            digest.push_u64(entries.len() as u64);
+            for (coord, entry) in entries {
+                coord.write_digest(digest);
+                for value in [
+                    entry.epoch,
+                    entry.generation,
+                    entry.sequence,
+                    entry.enqueued_at,
+                    entry.ready_at,
+                ] {
+                    digest.push_u64(value);
+                }
+                digest.push_u32(entry.retries);
+                dvec3(digest, entry.local_to_source)?;
+                optional(digest, entry.footprint, |digest, bounds| {
+                    dvec2(digest, bounds.min)?;
+                    dvec2(digest, bounds.max)
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn enter_fixed_tick(&mut self, tick: u64) -> bool {
         self.last_fixed_tick.replace(tick) != Some(tick)
     }

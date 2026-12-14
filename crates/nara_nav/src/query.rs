@@ -18,6 +18,8 @@ use crate::{
 mod binding;
 mod corridor;
 pub(crate) mod funnel;
+#[cfg(feature = "rollback")]
+mod rollback;
 mod surface;
 
 pub(crate) use binding::refresh_bound_mesh;
@@ -112,6 +114,7 @@ pub struct NavPath3dResult {
 /// Indexed portals and explicit links connect the surfaces. The query starts with cooked areas
 /// and links. Runtime edits and obstacle carves belong to the query.
 #[derive(Debug, Default, Resource)]
+#[cfg_attr(feature = "rollback", derive(Clone))]
 #[component(on_insert = crate::origin::sync_inserted_query)]
 pub struct NavMesh3dQuery {
     surface: Option<SurfaceQuery>,
@@ -123,6 +126,7 @@ pub struct NavMesh3dQuery {
 }
 
 #[derive(Debug)]
+#[cfg_attr(feature = "rollback", derive(Clone))]
 struct SurfaceQuery {
     asset: Arc<NavMesh3dAsset>,
     links: OffMeshLinks,

@@ -30,6 +30,31 @@ impl Default for NavObstacleShape3d {
 }
 
 impl NavObstacleShape3d {
+    #[cfg(feature = "rollback")]
+    pub(crate) fn write_digest(
+        self,
+        digest: &mut nara_input::replay::CanonicalDigest,
+    ) -> crate::rollback::DigestResult {
+        match self {
+            Self::Box { half_extents } => {
+                digest.push_u8(0);
+                digest.push_vec3(half_extents)
+            }
+            Self::Cylinder {
+                radius,
+                half_height,
+            } => {
+                digest.push_u8(1);
+                digest.push_f32(radius)?;
+                digest.push_f32(half_height)
+            }
+            Self::Sphere { radius } => {
+                digest.push_u8(2);
+                digest.push_f32(radius)
+            }
+        }
+    }
+
     fn world_extent(self, affine: Affine3A) -> Option<Vec3> {
         let support = |row: Vec3| match self {
             Self::Box { half_extents } if half_extents.cmpgt(Vec3::ZERO).all() => {
@@ -158,6 +183,7 @@ impl SourceObstacle {
 }
 
 #[derive(Debug, Default)]
+#[cfg_attr(feature = "rollback", derive(Clone))]
 pub(super) struct ObstacleTracking {
     active: BTreeMap<Entity, (SourceObstacle, u64)>,
     index: RTree<GeomWithData<Rectangle<[f64; 2]>, Entity>>,
@@ -165,6 +191,35 @@ pub(super) struct ObstacleTracking {
 }
 
 impl ObstacleTracking {
+    #[cfg(feature = "rollback")]
+    pub(super) fn write_digest(
+        &self,
+        digest: &mut nara_input::replay::CanonicalDigest,
+        ordinal: &impl Fn(Entity) -> Option<u64>,
+    ) -> crate::rollback::DigestResult {
+        use crate::rollback::dvec3;
+
+        digest.push_u64(self.revision);
+        let mut rows: Vec<_> = self
+            .active
+            .iter()
+            .filter_map(|(&entity, row)| Some((ordinal(entity)?, row)))
+            .collect();
+        rows.sort_unstable_by_key(|row| row.0);
+        digest.push_u64(rows.len() as u64);
+        for (ordinal, (obstacle, revision)) in rows {
+            digest.push_u64(ordinal);
+            digest.push_u64(*revision);
+            obstacle.obstacle.write_checkpoint_digest(digest)?;
+            for coordinate in obstacle.affine.to_cols_array() {
+                digest.push_f32(coordinate)?;
+            }
+            dvec3(digest, obstacle.center)?;
+            dvec3(digest, obstacle.extent)?;
+        }
+        Ok(())
+    }
+
     fn update(
         &mut self,
         config: NavTileConfig,

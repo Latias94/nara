@@ -7,7 +7,7 @@ use nara_ecs::{
     ChildOf, DetectChangesMut, Entity, Local, Mut, ParamSet, Query, Res, ResMut, Resource, With,
     bevy_ecs::{entity_disabling::Disabled, query::Allow},
 };
-use nara_scene::spatial::Transform2d;
+use nara_scene::{EntityIdentity, EntityOrderKey, spatial::Transform2d};
 use rstar::RTree;
 
 use crate::{
@@ -113,10 +113,11 @@ struct MovingAgent {
 }
 
 /// Position history and remaining replans for a fixed-step XY navigation snapshot.
-#[derive(Clone, Default, Resource)]
+#[derive(Clone, Default, PartialEq, Resource)]
+#[require(nara_app::FixedCheckpointRequirement("NavSteeringState2d"))]
 pub struct NavSteeringState2d {
-    previous: HashMap<Entity, Vec2>,
-    budget: RepathBudget,
+    pub(crate) previous: HashMap<Entity, Vec2>,
+    pub(crate) budget: RepathBudget,
 }
 
 #[derive(Default)]
@@ -133,7 +134,7 @@ pub(crate) fn update(
     mut agents: Query<(Entity, &mut NavAgent2d), With<Transform2d>>,
     obstacles: Query<(Entity, &NavObstacle2d), With<Transform2d>>,
     mut state: ResMut<NavSteeringState2d>,
-    mut scratch: Local<Scratch>,
+    (mut scratch, identities): (Local<Scratch>, Query<&EntityIdentity>),
 ) {
     let dt = time.delta().as_secs_f64();
     if dt == 0.0 {
@@ -151,6 +152,12 @@ pub(crate) fn update(
     let mut crowd = Vec::new();
     let mut moving = Vec::new();
     let mut filter = NavQueryFilter::default();
+    let order = |entity| {
+        (
+            EntityOrderKey::new(entity, identities.get(entity).ok()),
+            entity,
+        )
+    };
     {
         let poses = transforms.p0();
         for (entity, obstacle) in &obstacles {
@@ -163,6 +170,7 @@ pub(crate) fn update(
                 current.insert(entity, position);
                 crowd.push(Body {
                     entity,
+                    order: order(entity).0,
                     position: position.as_dvec2(),
                     radius,
                     velocity: observed_velocity(previous, entity, position, dt),
@@ -173,7 +181,7 @@ pub(crate) fn update(
         }
         entities.clear();
         entities.extend(agents.iter().map(|(entity, _)| entity));
-        entities.sort_unstable();
+        entities.sort_unstable_by_key(|&entity| order(entity));
         let mut ordered = agents.iter_many_mut(entities.iter().copied());
         while let Some(Ok((entity, mut agent))) = ordered.fetch_next() {
             let Some(pose) = agent
@@ -208,6 +216,7 @@ pub(crate) fn update(
             let radius = nonnegative(agent.radius);
             let body = (radius > 0.0).then(|| Body {
                 entity,
+                order: order(entity).0,
                 position: agent.precise_position(position),
                 radius,
                 height_span: None,
@@ -290,7 +299,7 @@ pub(crate) fn update(
 
     // Solve from one snapshot. Convert world-space destinations using final parent poses,
     // including ancestors separated by entities without local transforms.
-    motions.sort_unstable_by_key(|motion| (motion.depth, motion.entity));
+    motions.sort_unstable_by_key(|motion| (motion.depth, order(motion.entity)));
     let mut staged = Vec::new();
     {
         let poses = transforms.p0();

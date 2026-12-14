@@ -63,6 +63,18 @@ impl Default for NavQueryFilter {
 }
 
 impl NavQueryFilter {
+    #[cfg(all(feature = "3d", feature = "rollback"))]
+    pub(crate) fn write_digest(
+        &self,
+        digest: &mut nara_input::replay::CanonicalDigest,
+    ) -> crate::rollback::DigestResult {
+        digest.push_u64(self.area_mask.0);
+        for cost in self.overrides {
+            crate::rollback::optional(digest, cost, nara_input::replay::CanonicalDigest::push_f32)?;
+        }
+        Ok(())
+    }
+
     pub fn set_area_cost(&mut self, area: NavAreaId, cost: f32) -> Result<(), NavQueryError> {
         let slot = self
             .overrides

@@ -29,7 +29,7 @@ pub(crate) use two_d::{LinkAnchor2d, ResolvedLink2d};
 #[cfg(feature = "2d")]
 pub use two_d::{NavMesh2dAsset, OffMeshLink2d};
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AssetBinding {
     pub(crate) product: AssetProductRef,
     pub(crate) revision: AssetSlotRevision,
@@ -53,6 +53,8 @@ pub struct NavMesh3dAsset {
     triangle_areas: Arc<[NavAreaId]>,
     area_costs: [f32; AREA_COUNT],
     links: Arc<[ResolvedLink]>,
+    #[cfg(feature = "rollback")]
+    rollback_digest: OnceLock<[u8; 32]>,
 }
 
 #[cfg(feature = "3d")]
@@ -119,6 +121,21 @@ pub enum NavMeshError {
 
 #[cfg(feature = "3d")]
 impl NavMesh3dAsset {
+    #[cfg(feature = "rollback")]
+    pub(crate) fn rollback_digest(&self) -> &[u8; 32] {
+        self.rollback_digest.get_or_init(|| {
+            let mut digest = nara_input::replay::CanonicalDigest::new("nara.nav.mesh3d.v1");
+            digest.push_bytes(&self.encode_cooked());
+            // Clipped tile vertices retain source precision beyond the cooked f32 payload.
+            for vertex in self.source_vertices.iter() {
+                for coordinate in vertex.to_array() {
+                    digest.push_u64(coordinate.to_bits());
+                }
+            }
+            digest.finish()
+        })
+    }
+
     /// Validates a walkable triangle mesh. Winding is normalized to counterclockwise in XZ.
     /// Use the same vertex indices on both sides of a traversable edge.
     pub fn new(vertices: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Result<Self, NavMeshError> {
@@ -163,6 +180,8 @@ impl NavMesh3dAsset {
             triangle_areas,
             area_costs: DEFAULT_AREA_COSTS,
             links: Arc::default(),
+            #[cfg(feature = "rollback")]
+            rollback_digest: OnceLock::new(),
         })
     }
 
@@ -197,6 +216,8 @@ impl NavMesh3dAsset {
         self.triangle_areas = triangle_areas.into();
         self.area_costs = area_costs;
         self.links = links;
+        #[cfg(feature = "rollback")]
+        self.rollback_digest.take();
         Ok(self)
     }
 
@@ -345,6 +366,7 @@ impl<const AXES: usize> LinkKey<AXES> {
 }
 
 /// Counts each declaration once on every incident face, including inbound-only faces.
+#[cfg_attr(all(feature = "3d", feature = "rollback"), derive(Clone))]
 #[derive(Debug, Default)]
 pub(crate) struct LinkBudget<const AXES: usize> {
     keys: HashSet<LinkKey<AXES>>,

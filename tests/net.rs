@@ -126,3 +126,93 @@ fn ecs_replication_uses_only_the_facade() {
     assert!(client.entities().is_empty());
     assert!(world.get_entity(entity).is_err());
 }
+
+#[cfg(all(feature = "net-rollback", any(feature = "nav-2d", feature = "nav-3d")))]
+fn verify_navigation_rollback(mut app: nara::app::App) {
+    use nara::{
+        input::{ActionContext, ActionId, ActionValue, InputPlugin, InputSeatId, RecordedActions},
+        net::rollback::{RollbackConfig, RollbackSession, RollbackWorldRunner},
+    };
+
+    app.add_plugins(InputPlugin).unwrap();
+    let config = RollbackConfig {
+        fixed_dt: std::time::Duration::from_millis(100),
+        max_rollback_ticks: 8,
+        input_delay_ticks: 0,
+        seat_count: 1,
+    };
+    let mut session = RollbackSession::new(config, RollbackWorldRunner::new(app).unwrap()).unwrap();
+    let seat = InputSeatId::PRIMARY;
+    let input = RecordedActions::from_parts(
+        [(
+            seat,
+            ActionId::new("late").unwrap(),
+            ActionContext::gameplay(),
+            ActionValue::pressed(),
+        )],
+        [],
+        [],
+    )
+    .unwrap();
+    session.advance().unwrap();
+    assert_eq!(
+        session.submit_input(seat, NetTick(1), input).unwrap(),
+        Some(NetTick(1))
+    );
+    let record = session.digest_record(NetTick(1)).unwrap();
+    assert!(record.confirmed.is_some());
+    assert_eq!(record.predicted, record.confirmed);
+}
+
+#[cfg(all(feature = "net-rollback", feature = "nav-2d"))]
+#[test]
+fn headless_facade_installs_2d_navigation_checkpoints() {
+    use nara::{
+        app::App,
+        asset::AssetPlugin,
+        nav::{Nav2dPlugin, NavAgent2d, NavMesh2dAsset, NavMesh2dQuery},
+        scene::spatial::Transform2d,
+    };
+
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+    let mesh = NavMesh2dAsset::new(
+        vec![Vec2::ZERO, Vec2::X * 8., Vec2::Y * 8.],
+        vec![[0, 1, 2]],
+    )
+    .unwrap();
+    app.insert_resource(NavMesh2dQuery::new(Arc::new(mesh)).unwrap())
+        .unwrap();
+    app.world_mut().unwrap().spawn((
+        Transform2d::from_xy(1., 1.),
+        NavAgent2d::autonomous(Vec2::new(4., 1.)).with_acceleration(3.),
+    ));
+    verify_navigation_rollback(app);
+}
+
+#[cfg(all(feature = "net-rollback", feature = "nav-3d"))]
+#[test]
+fn headless_facade_installs_3d_navigation_checkpoints() {
+    use nara::{
+        app::App,
+        asset::AssetPlugin,
+        core::Vec3,
+        nav::{Nav3dPlugin, NavAgent3d, NavMesh3dAsset, NavMesh3dQuery},
+        scene::spatial::Transform3d,
+    };
+
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav3dPlugin)).unwrap();
+    let mesh = NavMesh3dAsset::new(
+        vec![Vec3::ZERO, Vec3::X * 8., Vec3::Z * 8.],
+        vec![[0, 1, 2]],
+    )
+    .unwrap();
+    app.insert_resource(NavMesh3dQuery::new(Arc::new(mesh)).unwrap())
+        .unwrap();
+    app.world_mut().unwrap().spawn((
+        Transform3d::from_xyz(1., 0., 1.),
+        NavAgent3d::autonomous(Vec3::new(4., 0., 1.)).with_acceleration(3.),
+    ));
+    verify_navigation_rollback(app);
+}
