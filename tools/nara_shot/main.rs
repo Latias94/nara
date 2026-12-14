@@ -39,7 +39,7 @@ fn main() -> std::process::ExitCode {
 
     let arguments: Vec<_> = env::args_os().skip(1).collect();
     let machine = arguments.iter().any(|arg| arg == "--json");
-    let (report, code): (capture::Report, u8) =
+    let (report, code): (wire::CaptureReport, u8) =
         match secure_library_search().map(|()| args::parse(arguments)) {
             Err(error) => (
                 failure("nara.shot.library_search_failed", &error.to_string()),
@@ -76,7 +76,7 @@ fn main() -> std::process::ExitCode {
             },
             Ok(Ok(args::Command::Capture(options, out))) => match capture::run(&options, &out) {
                 Ok(report) => {
-                    let code = u8::from(!report.base.ok);
+                    let code = u8::from(!report.ok);
                     (report, code)
                 }
                 Err(error) => (failure(error.code(), &error.to_string()), error.exit_code()),
@@ -91,7 +91,7 @@ fn main() -> std::process::ExitCode {
             3 => Some("tool"),
             _ => None,
         };
-        let encoded = report.to_json().and_then(|mut payload| {
+        let encoded = serde_json::to_value(&report).and_then(|mut payload| {
             if let Some(kind) = kind {
                 payload["failure_kind"] = kind.into();
             }
@@ -105,7 +105,7 @@ fn main() -> std::process::ExitCode {
             return ExitCode::from(3);
         }
     } else {
-        if let Some(evidence) = report.base.evidence {
+        if let Some(evidence) = report.evidence {
             for view in evidence.views {
                 println!(
                     "Captured {} × {} to {}.",
@@ -113,7 +113,7 @@ fn main() -> std::process::ExitCode {
                 );
             }
         }
-        for entry in report.base.diagnostics {
+        for entry in report.diagnostics {
             eprintln!(
                 "{}[{}]: {}",
                 entry.severity.name(),
@@ -146,14 +146,13 @@ fn secure_library_search() -> std::io::Result<()> {
 }
 
 #[cfg(any(unix, windows))]
-fn failure(code: &str, message: &str) -> capture::Report {
+fn failure(code: &str, message: &str) -> wire::CaptureReport {
     wire::CaptureReport {
         schema_version: 1,
         ok: false,
         diagnostics: vec![diagnostic(code, wire::CaptureSeverity::Error, message)],
         evidence: None,
     }
-    .into()
 }
 
 #[cfg(any(unix, windows))]

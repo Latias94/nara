@@ -7,9 +7,12 @@ use nara::{
         cooked::{NpakCompression, NpakInput},
         model::{Material3dAsset, Material3dDescriptor},
     },
-    core::{Color, Mat4, Quat, UVec3, Vec3},
+    core::{Color, Mat4, Quat, UVec3, Vec2, Vec3},
     render_data::HdrSettings,
-    render3d::{DdgiCascade3d, DdgiVolume3d, NotShadowCaster, SscsSettings, geometry},
+    render3d::{
+        DdgiCascade3d, DdgiVolume3d, Lightmap3dSource, NotShadowCaster, SscsSettings, SsilSettings,
+        SsrSettings, TaaSettings, geometry,
+    },
     scene::{
         authoring::{SceneDocument, SceneEntity},
         components::{AmbientLight, Camera3dSource, DirectionalLight, Mesh3d, StandardMaterial},
@@ -187,7 +190,7 @@ fn captures_sscs_and_ddgi_with_visible_contact_shadows_and_bounce() {
             ],
         )
         .unwrap();
-        let json = report.to_json().unwrap();
+        let json = serde_json::to_value(&report).unwrap();
         if cleanup.is_none() {
             serde_json::to_writer_pretty(
                 fs::File::create(folder.join(format!("{label}.json"))).unwrap(),
@@ -195,7 +198,7 @@ fn captures_sscs_and_ddgi_with_visible_contact_shadows_and_bounce() {
             )
             .unwrap();
         }
-        (report.base, json, image::open(out).unwrap().into_rgba8())
+        (report, json, image::open(out).unwrap().into_rgba8())
     };
     let (off_report, off_json, off) = capture("off", false, true, "13");
     let (on_report, on_json, on) = capture("on", true, true, "13");
@@ -265,4 +268,159 @@ fn captures_sscs_and_ddgi_with_visible_contact_shadows_and_bounce() {
     assert!(degraded.diagnostics.iter().any(|entry| {
         entry.code == "nara.shot.inactive_sscs" && entry.severity == CaptureSeverity::Error
     }));
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn strict_capture_distinguishes_ssil_history_exhaustion_from_warmup() {
+    let (folder, _cleanup) = smoke_output("nara-shot-ssil-history-");
+    let archive = folder.join("scene.npak");
+    let mut scene = SceneDocument::new(SCENE_ID.parse().unwrap());
+    let mut settings = vec![
+        "--width",
+        "32",
+        "--height",
+        "32",
+        "--steps",
+        "0",
+        "--backend",
+        "vulkan",
+        "--default-light",
+        "--require-gi",
+    ];
+    // Each view needs two post-process history pairs and three SSIL pairs.
+    let names: Vec<_> = (0..14).map(|index| format!("Camera {index}")).collect();
+    for (index, name) in names.iter().enumerate() {
+        let id = format!("0193f300-657f-7000-8000-{:012x}", index + 0x100);
+        let mut camera = SceneEntity::new(id.parse().unwrap(), name.as_str());
+        camera.set(&Camera3dSource::default()).unwrap();
+        camera.set(&Transform3d::from_xyz(0.0, 0.0, 4.0)).unwrap();
+        camera.set(&SsilSettings::default()).unwrap();
+        camera.set(&TaaSettings::default()).unwrap();
+        camera.set(&SsrSettings::default()).unwrap();
+        scene.entities.push(camera);
+    }
+    let mut receiver = SceneEntity::new(super::FIRST_QUAD.parse().unwrap(), "SSIL receiver");
+    receiver
+        .set(&Mesh3d::product(AssetProductRef::primary(
+            MESH_ID.parse().unwrap(),
+        )))
+        .unwrap();
+    receiver.set(&Transform3d::IDENTITY).unwrap();
+    scene.entities.push(receiver);
+    write_quad_archive(&archive, &scene);
+
+    settings.extend(["--camera", &names[0]]);
+    let warmup = capture_archive(&archive, &folder.join("warmup.png"), &settings).unwrap();
+    assert!(warmup.ok, "{:?}", warmup.diagnostics);
+    let warmup = warmup.evidence.unwrap();
+    assert!(warmup.pixel_summary.non_black_pixels > 0);
+    let status = warmup.views[0].gi_status.as_ref().unwrap();
+    assert!(status.ssil);
+    assert!(status.issues.is_empty());
+
+    for name in &names[1..] {
+        settings.extend(["--camera", name]);
+    }
+    let degraded = capture_archive(&archive, &folder.join("exhausted.png"), &settings).unwrap();
+    assert!(!degraded.ok);
+    let views = degraded.evidence.unwrap().views;
+    let exhausted = views
+        .iter()
+        .filter(|view| {
+            let status = view.gi_status.as_ref().unwrap();
+            if status.ssil {
+                assert!(status.issues.is_empty());
+                false
+            } else {
+                assert_eq!(status.issues, ["ssil_history_exhausted"]);
+                true
+            }
+        })
+        .count();
+    assert!((1..views.len()).contains(&exhausted));
+    assert_eq!(degraded.diagnostics.len(), exhausted);
+    assert!(degraded.diagnostics.iter().all(|entry| {
+        entry.code == "render3d.gi.ssil_history_exhausted"
+            && entry.severity == CaptureSeverity::Error
+    }));
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn reports_unresolved_explicit_lightmaps_only_on_visible_meshes() {
+    let (folder, _cleanup) = smoke_output("nara-shot-unresolved-lightmap-");
+    let archive = folder.join("scene.npak");
+    let mut scene = SceneDocument::new(SCENE_ID.parse().unwrap());
+    let mut camera = SceneEntity::new(MAIN_CAMERA.parse().unwrap(), "Main");
+    camera.set(&Camera3dSource::default()).unwrap();
+    camera.set(&Transform3d::from_xyz(0.0, 0.0, 4.0)).unwrap();
+    let without_atlas = camera.id;
+    scene.entities.push(camera);
+    for (index, x, atlas) in [
+        (1, -0.5, Some(without_atlas)),
+        (2, 0.5, None),
+        (3, 100.0, Some(without_atlas)),
+    ] {
+        let id = format!("0193f300-657f-7000-8000-{:012x}", index + 0x100);
+        let mut mesh = SceneEntity::new(id.parse().unwrap(), "Lightmap receiver");
+        mesh.set(&Mesh3d::product(AssetProductRef::primary(
+            MESH_ID.parse().unwrap(),
+        )))
+        .unwrap();
+        mesh.set(&Transform3d::from_xyz(x, 0.0, 0.0)).unwrap();
+        mesh.set(&Lightmap3dSource {
+            atlas,
+            ..Default::default()
+        })
+        .unwrap();
+        scene.entities.push(mesh);
+    }
+    write_quad_archive(&archive, &scene);
+
+    let mut settings = vec![
+        "--width",
+        "32",
+        "--height",
+        "32",
+        "--steps",
+        "0",
+        "--backend",
+        "vulkan",
+        "--default-light",
+    ];
+    for severity in [CaptureSeverity::Warning, CaptureSeverity::Error] {
+        if severity == CaptureSeverity::Error {
+            settings.push("--require-gi");
+        }
+        let report = capture_archive(&archive, &folder.join("quad.png"), &settings).unwrap();
+        assert_eq!(
+            report.ok,
+            severity == CaptureSeverity::Warning,
+            "{:?}",
+            report.diagnostics
+        );
+        let evidence = report.evidence.unwrap();
+        assert!(evidence.pixel_summary.non_black_pixels > 0);
+        let atlas = evidence.light_atlas.unwrap();
+        assert_eq!(atlas.unresolved_lightmaps, Some(1));
+        assert_eq!(atlas.admitted_sources, 0);
+        assert_eq!(report.diagnostics.len(), 1);
+        assert_eq!(report.diagnostics[0].code, "nara.shot.unresolved_lightmaps");
+        assert_eq!(report.diagnostics[0].severity, severity);
+    }
+}
+
+fn write_quad_archive(path: &Path, scene: &SceneDocument) {
+    let quad = geometry::quad(Vec2::ONE).unwrap().encode_cooked().unwrap();
+    write_scene_archive(
+        path,
+        scene,
+        &[NpakInput::new(
+            MESH_ID.parse().unwrap(),
+            NpakEntryKind::Mesh,
+            &quad,
+            NpakCompression::None,
+        )],
+    );
 }

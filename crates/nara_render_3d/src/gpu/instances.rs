@@ -148,6 +148,7 @@ pub(super) struct Draw {
     pub(super) no_decal_receiver: bool,
     pub(super) transform: Affine3A,
     pub(super) lightmap: Option<DrawLightmap>,
+    pub(super) unresolved_lightmap: bool,
     pub(super) multi: Option<MultiDraw>,
     uncertain_winding: bool,
 }
@@ -159,6 +160,10 @@ impl Draw {
 
     pub(super) fn instance_ordinal(&self) -> Option<usize> {
         self.multi.map(|multi| multi.ordinal)
+    }
+
+    pub(super) fn has_lightmap_request(&self) -> bool {
+        self.lightmap.is_some() || self.unresolved_lightmap
     }
 }
 
@@ -477,8 +482,9 @@ impl InstanceTable {
         // Scene capture follows the last admitted scene-color route. Its replacement can
         // change that route only after the current submission has finished recording.
         let route = MaterialRoute::new(&material, self.last_good.get(&entity.id()).copied());
+        let mut unresolved_lightmap = false;
         let lightmap = if route.pbr && has_lightmaps(world) {
-            draw_lightmap(world, entity).filter(|map| {
+            draw_lightmap(world, entity, &mut unresolved_lightmap).filter(|map| {
                 map.uv_rect.is_valid() && map.intensity.is_finite() && map.intensity >= 0.0
             })
         } else {
@@ -503,6 +509,7 @@ impl InstanceTable {
             draw.no_shadow_caster = no_shadow_caster;
             draw.no_decal_receiver = no_decal_receiver;
             draw.lightmap = lightmap;
+            draw.unresolved_lightmap = unresolved_lightmap;
             draw.multi = multi;
             let flags = &mut self.data[slot].flags;
             if (*flags & NO_SHADOW_RECEIVER != 0) != no_shadow_receiver {
@@ -622,6 +629,7 @@ impl InstanceTable {
             no_decal_receiver,
             transform,
             lightmap,
+            unresolved_lightmap,
             multi,
             uncertain_winding,
         };

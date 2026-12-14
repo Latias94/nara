@@ -20,6 +20,7 @@ use crate::{
         GPU_TIMEOUT, VERIFY_FRAMES, WARMUP_FRAMES, offscreen_scene, save_capture, verify_image,
     },
     scene::{self, Ocean, Preset, REBASE_METRES, SceneHandles},
+    showcase_verify::submission_timeout,
     trace::PerfettoProbe,
 };
 
@@ -82,7 +83,8 @@ impl FrameReadback {
         );
         let submission = gpu.submit([encoder.finish()], std::slice::from_ref(image))?;
         let mapping = gpu.map_buffer(&submission, &self.staging, wgpu::MapMode::Read)?;
-        poll_gpu(gpu, None, GPU_TIMEOUT)?;
+        let timeout = submission_timeout(gpu.adapter().get_info().device_type, GPU_TIMEOUT);
+        poll_gpu(gpu, None, timeout)?;
         let status = mapping.status(gpu.epoch());
         if status != GpuWorkStatus::Complete {
             return Err(format!("archipelago readback map did not complete: {status:?}").into());

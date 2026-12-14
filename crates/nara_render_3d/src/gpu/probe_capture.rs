@@ -93,7 +93,7 @@ impl Gpu3dPass {
         }
         for index in batches.mesh_slots(&self.draws.instances) {
             let draw = &self.scene.instances.draws[index];
-            if draw.lightmap.is_some()
+            if draw.has_lightmap_request()
                 && draw
                     .bounds
                     .is_none_or(|bounds| batches.frustum.intersects_aabb(bounds))
@@ -151,7 +151,7 @@ impl Gpu3dPass {
                         .iter()
                         .any(|(_, frustum)| face_sees(&self.scene, index, origin, frustum))
                 {
-                    if self.scene.instances.draws[index].lightmap.is_some() {
+                    if self.scene.instances.draws[index].has_lightmap_request() {
                         lightmaps.add_draw(index, false);
                     }
                     materials.add(&self.scene, index, DrawPass::Probe, (false, false));

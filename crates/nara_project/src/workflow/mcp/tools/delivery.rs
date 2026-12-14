@@ -109,6 +109,8 @@ pub(super) struct ShotArgs {
     probes: Vec<String>,
     #[serde(default)]
     default_light: bool,
+    #[serde(default)]
+    require_gi: bool,
     color_conversion: Option<String>,
     backend: Option<String>,
     compare: Option<PathBuf>,
@@ -132,6 +134,7 @@ impl ShotArgs {
         };
         let mut settings = CaptureSettings::default();
         settings.default_light = self.default_light;
+        settings.require_gi = self.require_gi;
         settings.compare = self.compare.map(|path| project.join(path));
         for (flag, value) in [
             ("--width", text(self.width)),

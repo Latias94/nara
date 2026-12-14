@@ -1,3 +1,12 @@
+use crate::{
+    args::Options,
+    diagnostic,
+    scene_meshes::MaterialProbePass,
+    wire::{
+        CaptureDiagnostic, CaptureGiStatus, CaptureLightAtlasDrops, CaptureLightAtlasEvidence,
+        CaptureSeverity, VisualProbe,
+    },
+};
 use nara::{
     ecs::{Component, World},
     render_core::{ExtractedView, ViewDimension, ViewPipelineId},
@@ -7,14 +16,6 @@ use nara::{
         Camera3d, CameraShading3d, DdgiVolume3d, Gi3dIssue, Gi3dViewStatus, Gpu3dPass,
         LightAtlasFallback, Lightmap3d, Lightmap3dSource, SscsSettings,
     },
-};
-use serde_json::{Value, json};
-
-use crate::{
-    args::Options,
-    diagnostic,
-    scene_meshes::MaterialProbePass,
-    wire::{CaptureDiagnostic, CaptureSeverity, VisualProbe},
 };
 
 fn stock_pass<'a>(renderer: &'a mut Renderer, options: &Options) -> Option<&'a Gpu3dPass> {
@@ -37,7 +38,7 @@ pub(super) fn view_status(
     view: &ExtractedView,
     index: usize,
     diagnostics: &mut Vec<CaptureDiagnostic>,
-) -> Option<Value> {
+) -> Option<CaptureGiStatus> {
     if view.dimension() != ViewDimension::ThreeD {
         return None;
     }
@@ -81,7 +82,7 @@ fn encode_status(
     index: usize,
     severity: CaptureSeverity,
     diagnostics: &mut Vec<CaptureDiagnostic>,
-) -> Value {
+) -> CaptureGiStatus {
     let issues: Vec<_> = status
         .issues
         .iter()
@@ -105,6 +106,10 @@ fn encode_status(
                     "ddgi_history_budget",
                     "DDGI could not reserve all probe or opaque radiance history textures.",
                 ),
+                Gi3dIssue::SsilHistoryExhausted => (
+                    "ssil_history_exhausted",
+                    "SSIL could not reserve its opaque radiance, depth, and indirect history textures.",
+                ),
                 _ => (
                     "unknown",
                     "The renderer reported an unrecognized GI degradation.",
@@ -115,7 +120,7 @@ fn encode_status(
                 severity,
                 &format!("View {index}. {message}"),
             ));
-            code
+            code.to_owned()
         })
         .collect();
     if sscs_requested
@@ -143,13 +148,13 @@ fn encode_status(
             &format!("View {index} requested DDGI but the submitted frame did not use it."),
         ));
     }
-    json!({
-        "ssil": status.ssil_active,
-        "sscs": status.contact_shadows_active,
-        "ddgi": status.diffuse_probes_active,
-        "ambient_cubes": status.ambient_cube_grids,
-        "issues": issues,
-    })
+    CaptureGiStatus {
+        ssil: status.ssil_active,
+        sscs: status.contact_shadows_active,
+        ddgi: status.diffuse_probes_active,
+        ambient_cubes: status.ambient_cube_grids,
+        issues,
+    }
 }
 
 pub(super) fn light_atlas(
@@ -157,21 +162,34 @@ pub(super) fn light_atlas(
     options: &Options,
     world: &World,
     diagnostics: &mut Vec<CaptureDiagnostic>,
-) -> Option<Value> {
+) -> Option<CaptureLightAtlasEvidence> {
     let atlas = stock_pass(renderer, options)?.light_atlas_admission()?;
-    let (mut missing_baked, mut omitted_baked, mut unmodulated) = (0, 0, 0);
+    let mut dropped = CaptureLightAtlasDrops::default();
     for drop in &atlas.dropped {
         match drop.fallback {
-            LightAtlasFallback::MissingBakedIrradiance => missing_baked += 1,
-            LightAtlasFallback::OmitBakedContribution => omitted_baked += 1,
-            LightAtlasFallback::UnmodulatedLight => unmodulated += 1,
+            LightAtlasFallback::MissingBakedIrradiance => dropped.missing_baked_irradiance += 1,
+            LightAtlasFallback::OmitBakedContribution => dropped.omit_baked_contribution += 1,
+            LightAtlasFallback::UnmodulatedLight => dropped.unmodulated_light += 1,
         }
     }
+    let missing_baked = dropped.missing_baked_irradiance;
+    let omitted_baked = dropped.omit_baked_contribution;
+    let severity = gi_severity(options.require_gi);
     if missing_baked + omitted_baked > 0 {
         diagnostics.push(diagnostic(
             "nara.shot.lightmap_budget",
-            gi_severity(options.require_gi),
+            severity,
             &format!("The shared light atlas dropped {missing_baked} IBL-replacing and {omitted_baked} additive lightmap bindings."),
+        ));
+    }
+    if atlas.unresolved_lightmaps > 0 {
+        diagnostics.push(diagnostic(
+            "nara.shot.unresolved_lightmaps",
+            severity,
+            &format!(
+                "{} visible meshes reference an unresolved lightmap atlas.",
+                atlas.unresolved_lightmaps
+            ),
         ));
     }
 
@@ -186,16 +204,13 @@ pub(super) fn light_atlas(
     } else {
         None
     };
-    Some(json!({
-        "lightmap": lightmap,
-        "admitted_sources": atlas.admitted_sources,
-        "resident_bytes": atlas.resident_bytes,
-        "dropped": {
-            "missing_baked_irradiance": missing_baked,
-            "omit_baked_contribution": omitted_baked,
-            "unmodulated_light": unmodulated,
-        },
-    }))
+    Some(CaptureLightAtlasEvidence {
+        lightmap,
+        admitted_sources: atlas.admitted_sources,
+        resident_bytes: atlas.resident_bytes,
+        dropped,
+        unresolved_lightmaps: Some(atlas.unresolved_lightmaps),
+    })
 }
 
 fn component_count<T: Component>(world: &World) -> usize {
@@ -220,8 +235,9 @@ fn gi_severity(require_gi: bool) -> CaptureSeverity {
 #[cfg(test)]
 #[test]
 fn gi_status_records_effects_and_degradations_with_the_selected_severity() {
+    use serde_json::json;
+
     let status = Gi3dViewStatus {
-        ssil_active: true,
         ambient_cube_grids: 2,
         issues: vec![
             Gi3dIssue::MissingContactShadowsFeature,
@@ -229,12 +245,13 @@ fn gi_status_records_effects_and_degradations_with_the_selected_severity() {
             Gi3dIssue::InvalidAmbientCubeGrid,
             Gi3dIssue::AmbientCubeBudget,
             Gi3dIssue::DdgiHistoryBudget,
+            Gi3dIssue::SsilHistoryExhausted,
         ],
         ..Default::default()
     };
     for require_gi in [false, true] {
         let mut diagnostics = Vec::new();
-        let json = encode_status(
+        let evidence = encode_status(
             &status,
             [true; 2],
             1,
@@ -242,21 +259,18 @@ fn gi_status_records_effects_and_degradations_with_the_selected_severity() {
             &mut diagnostics,
         );
         assert_eq!(
-            json,
+            serde_json::to_value(&evidence).unwrap(),
             json!({
-                "ssil": true,
+                "ssil": false,
                 "sscs": false,
                 "ddgi": false,
                 "ambient_cubes": 2,
-                "issues": ["missing_sscs", "missing_ddgi", "invalid_ambient_grid", "ambient_grid_budget", "ddgi_history_budget"],
+                "issues": ["missing_sscs", "missing_ddgi", "invalid_ambient_grid", "ambient_grid_budget", "ddgi_history_budget", "ssil_history_exhausted"],
             })
         );
         assert_eq!(diagnostics.len(), status.issues.len());
-        for (diagnostic, issue) in diagnostics.iter().zip(json["issues"].as_array().unwrap()) {
-            assert_eq!(
-                diagnostic.code,
-                format!("render3d.gi.{}", issue.as_str().unwrap())
-            );
+        for (diagnostic, issue) in diagnostics.iter().zip(&evidence.issues) {
+            assert_eq!(diagnostic.code, format!("render3d.gi.{issue}"));
             assert_eq!(diagnostic.severity, gi_severity(require_gi));
         }
     }

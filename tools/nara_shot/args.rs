@@ -46,7 +46,6 @@ pub enum Command {
 pub struct Options {
     pub archive: PathBuf,
     pub scene: Option<String>,
-    pub require_gi: bool,
     settings: CaptureSettings,
 }
 
@@ -85,7 +84,7 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
             return Err(format!("repeated option {flag}"));
         }
         match flag.as_str() {
-            "--json" | "--strict" | "--require-gi" => continue,
+            "--json" | "--strict" => continue,
             "--budget" => budget = true,
             "--archive" | "--out" | "--scene" => {
                 let value = arguments
@@ -114,7 +113,6 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
     }
     settings.validate()?;
     let strict = seen.contains("--strict");
-    let require_gi = seen.contains("--require-gi");
     if strict && !budget {
         return Err("--strict requires --budget".into());
     }
@@ -122,7 +120,7 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
         if !seen.contains("--json") {
             return Err("--budget requires --json".into());
         }
-        if require_gi {
+        if settings.require_gi {
             return Err("--require-gi requires a PNG capture".into());
         }
         if out.is_some()
@@ -139,7 +137,6 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
             Box::new(Options {
                 archive: archive.unwrap_or_else(|| PathBuf::from(".nara/game.npak")),
                 scene,
-                require_gi,
                 settings,
             }),
             strict,
@@ -149,7 +146,6 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
         Box::new(Options {
             archive: archive.ok_or("capture requires --archive <path.npak>")?,
             scene,
-            require_gi,
             settings,
         }),
         out.ok_or("capture requires --out <image.png>")?,

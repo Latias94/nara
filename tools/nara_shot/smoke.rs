@@ -61,7 +61,7 @@ fn capture_archive(
     archive: &Path,
     out: &Path,
     settings: &[&str],
-) -> Result<capture::Report, capture::CaptureError> {
+) -> Result<CaptureReport, capture::CaptureError> {
     let arguments = [
         "--archive".into(),
         archive.as_os_str().to_owned(),
@@ -222,8 +222,8 @@ fn captures_authored_lightmaps_on_meshes_and_model_ancestors() {
         &["--width", "96", "--height", "48", "--steps", "0"],
     )
     .unwrap();
-    assert!(report.base.ok, "{:?}", report.base.diagnostics);
-    let report = report.to_json().unwrap();
+    assert!(report.ok, "{:?}", report.diagnostics);
+    let report = serde_json::to_value(report).unwrap();
     assert_eq!(report["light_atlas"]["lightmap"], true);
     assert_eq!(report["light_atlas"]["admitted_sources"], 2);
     let image = image::open(out).unwrap().into_rgba8();
@@ -375,8 +375,8 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
     };
     let report = capture::run(&options, &out)
         .unwrap_or_else(|error| crate::failure(error.code(), &error.to_string()));
-    assert!(report.base.ok, "{:?}", report.base.diagnostics);
-    let json = report.to_json().unwrap();
+    assert!(report.ok, "{:?}", report.diagnostics);
+    let json = serde_json::to_value(report).unwrap();
     if cleanup.is_none() {
         let file = fs::File::create(folder.join("report.json")).unwrap();
         serde_json::to_writer_pretty(file, &json).unwrap();
@@ -523,8 +523,8 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
         panic!("expected capture");
     };
     let flat = capture::run(&flat, &flat_out).unwrap();
-    assert!(flat.base.ok);
-    let flat = flat.to_json().unwrap();
+    assert!(flat.ok);
+    let flat = serde_json::to_value(flat).unwrap();
     assert_eq!(flat["out"], evidence.primary.out);
     assert!(flat.get("som_mapping").is_none());
     assert!(flat["views"][0].get("som_index").is_none());
@@ -733,9 +733,9 @@ fn missing_material_probe_preserves_taa_and_dynamic_reflection_lods() {
         ];
         settings.extend_from_slice(probe);
         let report = capture_archive(&archive, &out, &settings).unwrap();
-        assert!(report.base.ok, "{:?}", report.base.diagnostics);
+        assert!(report.ok, "{:?}", report.diagnostics);
         (
-            report.base.evidence.unwrap(),
+            report.evidence.unwrap(),
             image::open(out).unwrap().into_rgba8(),
         )
     };
@@ -837,8 +837,8 @@ fn entity_id_matches_sloped_scene_depth_through_a_halton_cycle() {
             ],
         )
         .unwrap();
-        assert!(report.base.ok, "{:?}", report.base.diagnostics);
-        let evidence = report.base.evidence.unwrap();
+        assert!(report.ok, "{:?}", report.diagnostics);
+        let evidence = report.evidence.unwrap();
         assert_eq!(evidence.som_mapping.len(), 1);
         for ((view, hashes), msaa) in evidence
             .views

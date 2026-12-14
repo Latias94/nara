@@ -42,22 +42,17 @@ impl OpaqueHistory {
         view: &ExtractedView,
         temporal: ViewTemporalContext,
         neutral: &wgpu::TextureView,
-    ) -> Result<PreviousLighting, WgpuRenderError> {
+    ) -> Result<Option<PreviousLighting>, WgpuRenderError> {
         // The core rebases prev_origin and only supplies history from consecutive submissions.
         let reset = temporal.reset_lighting;
         let requests =
             history_descriptors(context.target.extent).map(|(slot, desc)| (slot, desc, reset));
         match context.prepare_history_group(view.id, requests) {
-            Ok(pairs) => Ok(PreviousLighting {
+            Ok(pairs) => Ok(Some(PreviousLighting {
                 valid: !reset && pairs.iter().all(|pair| pair.history_valid),
                 views: pairs.map(|pair| pair.prev.unwrap_or(neutral).clone()),
-            }),
-            Err(WgpuRenderError::Capacity(_) | WgpuRenderError::TargetsBusy) => {
-                Ok(PreviousLighting {
-                    valid: false,
-                    views: std::array::from_fn(|_| neutral.clone()),
-                })
-            }
+            })),
+            Err(WgpuRenderError::Capacity(_) | WgpuRenderError::TargetsBusy) => Ok(None),
             Err(error) => Err(error),
         }
     }

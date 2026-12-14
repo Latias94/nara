@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nara_app::diagnostics::emit_diagnostic_to_tracing;
 use nara_asset::image::{ImageAsset, ImageContentHash};
@@ -87,6 +87,8 @@ pub struct LightAtlasAdmission {
     pub admitted_sources: usize,
     pub resident_bytes: u64,
     pub dropped: Vec<LightAtlasDrop>,
+    /// Visible mesh entities whose explicit atlas reference failed to resolve.
+    pub unresolved_lightmaps: usize,
 }
 
 #[derive(Default)]
@@ -169,9 +171,15 @@ impl LightmapCache {
             return;
         }
         let mut pages = HashMap::new();
+        let mut unresolved = HashSet::new();
         for (&index, &camera) in &views.draws {
             let draw = &instances.draws[index];
-            let map = draw.lightmap.as_ref().expect("requested lightmap");
+            if draw.unresolved_lightmap {
+                unresolved.insert(draw.entity);
+            }
+            let Some(map) = &draw.lightmap else {
+                continue;
+            };
             let priority = (!camera, !map.replaces_diffuse_ibl, draw.entity);
             let page = LightAtlasSource::page(map);
             let entry = pages.entry(page).or_insert((priority, &map.atlas));
@@ -349,10 +357,22 @@ impl LightmapCache {
                 location: None,
             });
         }
+        let unresolved_lightmaps = unresolved.len();
+        if unresolved_lightmaps > 0 && unresolved_lightmaps != self.report.unresolved_lightmaps {
+            emit_diagnostic_to_tracing(&Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                code: Some("render3d.light_atlas.unresolved_lightmaps".into()),
+                message: format!(
+                    "{unresolved_lightmaps} visible meshes reference an unresolved lightmap atlas."
+                ),
+                location: None,
+            });
+        }
         self.report = LightAtlasAdmission {
             admitted_sources: self.regions.len(),
             resident_bytes: array_bytes(size),
             dropped,
+            unresolved_lightmaps,
         };
     }
 

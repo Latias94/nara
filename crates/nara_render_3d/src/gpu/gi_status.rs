@@ -16,6 +16,7 @@ pub enum Gi3dIssue {
     InvalidAmbientCubeGrid,
     AmbientCubeBudget,
     DdgiHistoryBudget,
+    SsilHistoryExhausted,
 }
 
 impl Gi3dIssue {
@@ -41,6 +42,10 @@ impl Gi3dIssue {
                 "ddgi_history_budget",
                 "DDGI could not reserve all probe or opaque radiance history textures",
             ),
+            Self::SsilHistoryExhausted => (
+                "ssil_history_exhausted",
+                "SSIL could not reserve its opaque radiance, depth, and indirect history textures",
+            ),
         };
         Diagnostic {
             severity: DiagnosticSeverity::Warning,
@@ -54,6 +59,7 @@ impl Gi3dIssue {
 /// Effects recorded for a view's latest submitted frame and reasons for degraded lighting.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Gi3dViewStatus {
+    /// SSIL has reserved its history textures and can accumulate across submissions.
     pub ssil_active: bool,
     pub contact_shadows_active: bool,
     pub diffuse_probes_active: bool,
