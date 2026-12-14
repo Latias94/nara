@@ -43,10 +43,9 @@ fn vs_mesh(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(inst
     return mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip, view.camera_world_origin.xyz, AuxVertex(), false);
 }
 
-@if(!CUSTOM_MATERIAL)
 @vertex
-fn vs_mesh_indirect(base: Vertex, @location(8) draw_slot: u32) -> Varyings {
-    return mesh_varyings(base, 0u, draw_slot, view.world_to_clip, view.camera_world_origin.xyz, AuxVertex(), false);
+fn vs_mesh_indirect(base: Vertex, @location(8) draw_slot: u32, @builtin(vertex_index) vertex_index: u32) -> Varyings {
+    return mesh_varyings(base, vertex_index, draw_slot, view.world_to_clip, view.camera_world_origin.xyz, AuxVertex(), false);
 }
 
 @vertex
@@ -58,6 +57,11 @@ fn vs_shadow(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(in
 @vertex
 fn vs_mesh_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
     return mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip, view.camera_world_origin.xyz, aux, true);
+}
+
+@vertex
+fn vs_mesh_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) draw_slot: u32, @builtin(vertex_index) vertex_index: u32) -> Varyings {
+    return mesh_varyings(base, vertex_index, draw_slot, view.world_to_clip, view.camera_world_origin.xyz, aux, true);
 }
 
 @vertex

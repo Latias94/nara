@@ -204,7 +204,8 @@ impl PipelineCompiler {
             PassPipeline::Sky(..) => false,
         };
         let vertex = match (vertex, indirect, has_aux) {
-            ("vs_mesh", true, _) => "vs_mesh_indirect",
+            ("vs_mesh", true, true) => "vs_mesh_indirect_aux",
+            ("vs_mesh", true, false) => "vs_mesh_indirect",
             ("vs_mesh", false, true) => "vs_mesh_aux",
             ("vs_shadow", _, true) => "vs_shadow_aux",
             ("vs", _, true) => "vs_aux",

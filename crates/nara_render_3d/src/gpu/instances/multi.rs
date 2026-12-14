@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
-use nara_render_data::MultiMesh3d;
+use nara_render_data::{MultiMesh3d, MultiMeshLod3d};
 
 use super::{
     CachedQuery, Deformation, DrawRequest, DrawSource, Entity, EntityRef, GlobalTransform3d,
@@ -36,6 +36,18 @@ type Query = (
 pub(super) struct MultiExtractor {
     query: CachedQuery<Query>,
     revisions: HashMap<Entity, (Affine3A, u64)>,
+    lods: HashMap<Entity, [Option<ResolvedLod>; 2]>,
+}
+
+pub(in crate::gpu) struct ResolvedLod {
+    pub(in crate::gpu) mesh: MeshKey,
+    pub(in crate::gpu) transition: [f32; 2],
+}
+
+impl InstanceTable {
+    pub(in crate::gpu) fn multi_lods(&self, entity: Entity) -> impl Iterator<Item = &ResolvedLod> {
+        self.multi.lods.get(&entity).into_iter().flatten().flatten()
+    }
 }
 
 impl MultiExtractor {
@@ -44,6 +56,7 @@ impl MultiExtractor {
         world: &World,
         table: &mut InstanceTable,
     ) -> Result<(), &'static str> {
+        self.lods.clear();
         self.revisions
             .retain(|entity, _| world.get::<MultiMesh3d>(*entity).is_some());
         for (entity, multi, transform, visibility) in self.query.iter(world) {
@@ -53,6 +66,44 @@ impl MultiExtractor {
             }
             let Some(mesh) = table.mesh_snapshots.resolve(world, &multi.mesh) else {
                 continue;
+            };
+            let mut bounds = mesh.bounds();
+            let mut has_lods = false;
+            if !has_deformation(&mesh) && MultiMeshLod3d::valid_levels(&multi.lods) {
+                let mut levels = [None, None];
+                for (slot, level) in levels.iter_mut().zip(&multi.lods) {
+                    let Some(lod) =
+                        table
+                            .mesh_snapshots
+                            .resolve(world, &level.mesh)
+                            .filter(|lod| {
+                                !has_deformation(lod)
+                                    && !lod.indices().is_empty()
+                                    && lod.topology() == mesh.topology()
+                                    && lod.aux().is_some() == mesh.aux().is_some()
+                            })
+                    else {
+                        break;
+                    };
+                    bounds = union_bounds(bounds, lod.bounds());
+                    *slot = Some(ResolvedLod {
+                        mesh: MeshKey(lod),
+                        transition: [
+                            level.min_distance,
+                            level.max_screen_fraction.unwrap_or(f32::INFINITY),
+                        ],
+                    });
+                }
+                if levels[0].is_some() {
+                    self.lods.insert(entity.id(), levels);
+                    has_lods = true;
+                }
+            }
+            let padding = multi.displacement_margin;
+            let padding = if padding.is_finite() {
+                padding.max(0.0)
+            } else {
+                0.0
             };
             let material = multi
                 .material
@@ -129,7 +180,14 @@ impl MultiExtractor {
                         multi: Some(MultiSource {
                             draw: MultiDraw {
                                 ordinal,
-                                local_bounds: record.bounds,
+                                local_bounds: if padding > 0.0 || has_lods {
+                                    let bounds = record
+                                        .bounds
+                                        .map_or(bounds, |custom| union_bounds(bounds, custom));
+                                    super::pad_vertex_bounds(bounds, padding)
+                                } else {
+                                    record.bounds
+                                },
                                 receive_shadows: multi.receive_shadows,
                                 history,
                             },
@@ -143,4 +201,8 @@ impl MultiExtractor {
         }
         Ok(())
     }
+}
+
+fn union_bounds(a: Aabb3d, b: Aabb3d) -> Aabb3d {
+    Aabb3d::new(a.min().min(b.min()), a.max().max(b.max())).expect("finite AABB union")
 }

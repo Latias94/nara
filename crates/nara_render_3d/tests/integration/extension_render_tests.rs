@@ -8,6 +8,7 @@ mod binding_limits;
 mod hook_coverage;
 mod lod_presentation;
 mod lod_render_tests;
+mod multimesh_lod;
 #[cfg(feature = "shader-wesl")]
 mod per_light_material;
 mod scale;

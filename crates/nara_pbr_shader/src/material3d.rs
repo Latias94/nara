@@ -327,6 +327,8 @@ pub enum ShaderCompileError {
 /// returns screen-space visibility. Binding 14 is `screen_indirect_ao` (RGB irradiance, A
 /// visibility). The helpers read the opaque surface's lighting at the fragment's pixel, including
 /// from scene-color hooks. Layouts without the binding return zero irradiance and full visibility.
+/// `surface_override` can also read the shared view uniform, including the climate weights in
+/// `view.globals`. The camera, depth and shadow passes bind the same environment snapshot.
 /// Hook shaders require error-level `derivative_uniformity` diagnostics.
 pub fn compile_material_3d(
     source: &str,
@@ -707,7 +709,10 @@ impl Hook {
     const fn allows_binding(self, group: u32, binding: u32) -> bool {
         match self {
             Self::Vertex => matches!((group, binding), (1, 0 | 1 | 4..=6) | (3, 0 | 1 | 4..)),
-            Self::Surface => matches!((group, binding), (1, 0 | 3) | (2, _) | (3, 0 | 1 | 4..)),
+            Self::Surface => matches!(
+                (group, binding),
+                (0, 0) | (1, 0 | 3) | (2, _) | (3, 0 | 1 | 4..)
+            ),
             Self::DirectLight | Self::IndirectLight | Self::Lighting => match group {
                 0 => !matches!(binding, 2 | 3 | 6),
                 3 => true,

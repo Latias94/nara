@@ -59,7 +59,11 @@ pub use surface_accumulation::SurfaceAccumulationFeature3d;
 pub use terrain::Terrain3d;
 #[cfg(feature = "render")]
 pub use terrain::TerrainFeature3d;
-pub use trees::{GeneratedTreeLods, ProceduralTree3d, TreeGenerationError, TreeParams, TreePreset};
+pub use trees::{
+    BranchSkeleton, CanopyCluster, GeneratedTreeLods, PART_BARK, PART_BLOSSOM, PART_LEAF,
+    PhenologyCurve, PhenologyState3d, ProceduralTree3d, TreeBranch, TreeGenerationError,
+    TreeParams, TreePreset, TreeSpecies3d,
+};
 #[cfg(feature = "render")]
 pub use trees::{
     PreparedTreeAssets, ProceduralTreeInstance3d, TreeSpawnError, TreeSpawnOptions,

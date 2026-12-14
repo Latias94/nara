@@ -570,7 +570,11 @@ fn stage_access_matches_depth_shadow_and_main_layouts() {
             ..
         })
     ));
-    let unavailable_to_surface = SURFACE.replace("input.base_color.rgb", "view.eye.xyz");
+    let uses_environment =
+        SURFACE.replace("input.base_color.rgb", "view.globals.climate_weights.xyz");
+    material(&uses_environment).unwrap();
+    let unavailable_to_surface =
+        SURFACE.replace("input.base_color.rgb", "vec3f(f32(instance_draws[0]))");
     assert!(matches!(
         material(&unavailable_to_surface),
         Err(ShaderCompileError::HookResource {
@@ -720,7 +724,12 @@ fn hook_resources_are_reachable_from_the_expected_passes() {
             .collect();
         used.sort_unstable();
         let expected: &[u32] = match entry.name.as_str() {
-            "vs_mesh" | "vs_shadow" | "vs_mesh_aux" | "vs_shadow_aux" => &[1],
+            "vs_mesh"
+            | "vs_mesh_aux"
+            | "vs_mesh_indirect"
+            | "vs_mesh_indirect_aux"
+            | "vs_shadow"
+            | "vs_shadow_aux" => &[1],
             "fs_opaque" | "fs_opaque_lod" | "fs_mask" | "fs_mask_lod" | "fs_blend"
             | "fs_blend_lod" => &[0, 2],
             "fs_shadow_mask"

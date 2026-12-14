@@ -14,10 +14,173 @@ use crate::MsaaSamples;
 
 use super::{
     batch::{IndirectBatch, ViewBatches, ViewDraws},
+    instances::Draw,
     scene::Scene,
 };
 
-mod cull;
+mod cull {
+    include!("gpu_driven/cull.rs");
+
+    impl CullScratch {
+        pub(super) fn fill_views(
+            &mut self,
+            context: &mut RenderPassContext<'_>,
+            (batches, scene, slots): (&ViewBatches, &Scene, &[u32]),
+            (pool, vertices): (&mut MeshPool, &mut Vec<Vertex>),
+            extra: &mut super::LodCommands,
+            camera: nara_core::Vec3,
+        ) -> Result<(), WgpuRenderError> {
+            extra.clear();
+            let batches_iter = || {
+                batches
+                    .opaque()
+                    .iter()
+                    .filter_map(|batch| batch.indirect.map(|id| (batch, id)))
+            };
+            if !batches_iter().any(|(batch, _)| {
+                super::standalone_indirect(scene, &scene.instances.draws[batch.draw])
+            }) {
+                return self.fill(context, (batches, scene, slots), (pool, vertices));
+            }
+            self.bounds.clear();
+            self.templates.clear();
+            let mut next_slot = batches_iter()
+                .map(|(batch, _)| batch.instances.len() as u32)
+                .sum();
+            // Preserve the reserved base passes; append LOD commands and their transition data.
+            let mut next_arg = batches.indirect_arguments;
+            for (batch, id) in batches_iter() {
+                let draw = &scene.instances.draws[batch.draw];
+                let pooled = if super::standalone_indirect(scene, draw) {
+                    None
+                } else {
+                    Some(
+                        pool.upload(context, &draw.mesh, vertices)?
+                            .ok_or(missing_cull_data())?,
+                    )
+                };
+                let instances =
+                    &slots[batch.instances.start as usize..batch.instances.end as usize];
+                let levels = scene.instances.multi_lods(draw.entity);
+                let has_lods = scene.instances.multi_lods(draw.entity).next().is_some();
+                let mut levels = std::iter::once((&draw.mesh, [0.0, f32::INFINITY]))
+                    .chain(levels.map(|level| (&level.mesh, level.transition)))
+                    .peekable();
+                let mut lod = 0;
+                while let Some((mesh, minimum)) = levels.next() {
+                    let submeshes = index_ranges(&mesh.0).count() as u32;
+                    let current = if lod == 0 {
+                        id
+                    } else {
+                        let id = super::IndirectBatch {
+                            argument: next_arg,
+                            instance_base: next_slot,
+                        };
+                        next_arg += submeshes;
+                        next_slot += instances.len() as u32;
+                        extra.entry(batch.draw).or_insert([None, None])[lod - 1] = Some(id);
+                        id
+                    };
+                    if pooled.is_none() {
+                        context.mesh_buffers(&mesh.0)?;
+                    }
+                    let padding = if has_lods {
+                        let maximum = levels
+                            .peek()
+                            .map_or([f32::INFINITY, 0.0], |(_, maximum)| *maximum);
+                        next_arg += 1;
+                        self.templates
+                            .resize(next_arg as usize, DrawTemplate::zeroed());
+                        self.templates[next_arg as usize - 1] = DrawTemplate {
+                            index_count: minimum[0].to_bits(),
+                            first_index: minimum[1].to_bits(),
+                            base_vertex: maximum[0].to_bits() as i32,
+                            instance_base: maximum[1].to_bits(),
+                            ..DrawTemplate::zeroed()
+                        };
+                        next_arg
+                    } else {
+                        0
+                    };
+                    let start = current.instance_base as usize;
+                    let end = start + instances.len();
+                    self.bounds
+                        .resize(self.bounds.len().max(end), InstanceBounds::zeroed());
+                    for (row, &slot) in self.bounds[start..end].iter_mut().zip(instances) {
+                        let bounds = scene.instances.draws[slot as usize]
+                            .bounds
+                            .ok_or(missing_cull_data())?;
+                        *row = InstanceBounds {
+                            minimum: bounds.min().to_array(),
+                            maximum: bounds.max().to_array(),
+                            draw_slot: slot,
+                            padding,
+                        };
+                    }
+                    let offsets = pooled
+                        .as_ref()
+                        .map_or((0, 0), |mesh| (mesh.first_index(), mesh.base_vertex()));
+                    self.write_commands(&mesh.0, current, instances.len() as u32, offsets);
+                    lod += 1;
+                }
+            }
+            if !extra.is_empty() {
+                let [x, y, z] = camera.to_array().map(f32::to_bits);
+                self.templates.push(DrawTemplate {
+                    index_count: x,
+                    first_index: y,
+                    base_vertex: z as i32,
+                    ..DrawTemplate::zeroed()
+                });
+            }
+            Ok(())
+        }
+
+        fn write_commands(
+            &mut self,
+            mesh: &nara_asset::model::MeshAsset,
+            id: super::IndirectBatch,
+            count: u32,
+            (base, vertex): (u32, i32),
+        ) {
+            let submeshes = index_ranges(mesh).count();
+            let start = id.argument as usize;
+            self.templates.resize(
+                self.templates.len().max(start + submeshes),
+                DrawTemplate::zeroed(),
+            );
+            for (index, range) in index_ranges(mesh).enumerate() {
+                self.templates[start + index] = DrawTemplate {
+                    index_count: range.end - range.start,
+                    first_index: base + range.start,
+                    base_vertex: vertex,
+                    instance_base: id.instance_base,
+                    instance_count: count,
+                    submesh_count: if index == 0 { submeshes as u32 } else { 0 },
+                };
+            }
+        }
+
+        pub(super) fn argument_count(&self) -> u32 {
+            self.templates.len() as u32
+        }
+    }
+
+    impl CullPipeline {
+        pub(super) fn with_lod(mut self, device: &wgpu::Device) -> Self {
+            let source = lod_source();
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("nara_3d_lod_culling"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
+            });
+            self.main = compute_pipeline(device, &shader, &self.layout, "cull_lod");
+            self
+        }
+    }
+    pub(super) fn lod_source() -> String {
+        format!("{PBR_CULL}{}", super::LOD_CULL)
+    }
+}
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/gpu/gpu_driven/render_tests.rs"]
 mod render_tests;
@@ -49,9 +212,22 @@ pub(super) struct CullLimits {
     pub(super) pool: PageCapacity,
     pub(super) arguments: usize,
     pub(super) instances: usize,
+    vertex_buffers: u32,
+    attributes: u32,
+    combined: u32,
+    groups: u32,
 }
 
 impl CullLimits {
+    pub(super) fn standalone(self, aux: bool, custom: bool) -> bool {
+        let buffers = 2 + u32::from(aux);
+        let groups = 3 + u32::from(custom);
+        self.vertex_buffers >= buffers
+            && self.attributes >= if aux { 12 } else { 9 }
+            && self.groups >= groups
+            && self.combined >= buffers + groups
+    }
+
     fn new(
         limits: &wgpu::Limits,
         flags: wgpu::DownlevelFlags,
@@ -98,6 +274,10 @@ impl CullLimits {
                 pool: PageCapacity::new(limits),
                 arguments,
                 instances,
+                vertex_buffers: limits.max_vertex_buffers,
+                attributes: limits.max_vertex_attributes,
+                combined: limits.max_bind_groups_plus_vertex_buffers,
+                groups: limits.max_bind_groups,
             })
     }
 }
@@ -108,6 +288,49 @@ fn active_mode(mode: GpuDrivenMode, limits: Option<CullLimits>) -> GpuDrivenMode
         _ => GpuDrivenMode::Indirect,
     }
 }
+
+type LodCommands = HashMap<usize, [Option<IndirectBatch>; 2]>;
+
+pub(super) fn standalone_indirect(scene: &Scene, draw: &Draw) -> bool {
+    draw.mesh.0.aux().is_some()
+        || scene
+            .instances
+            .materials
+            .get(draw.material)
+            .custom
+            .is_some()
+        || scene.instances.multi_lods(draw.entity).next().is_some()
+}
+
+const LOD_CULL: &str = r"
+fn meets_transition(distance_to_camera: f32, footprint: f32, distance_limit: f32, screen_limit: f32) -> bool {
+    return distance_to_camera >= distance_limit && footprint <= screen_limit;
+}
+
+@compute @workgroup_size(64)
+fn cull_lod(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) groups: vec3u) {
+    let slot = id.x + id.y * groups.x * 64u;
+    if slot >= params.instance_count { return; }
+    let aabb = bounds[slot];
+    // A candidate belongs to one distance/screen interval. Compaction preserves its draw slot.
+    if aabb.padding != 0u {
+        let level = templates[aabb.padding - 1u];
+        let center = aabb.minimum * 0.5 + aabb.maximum * 0.5;
+        let diameter = length(aabb.maximum - aabb.minimum);
+        let eye = templates[params.argument_count - 1u];
+        let origin = vec3f(bitcast<f32>(eye.index_count), bitcast<f32>(eye.first_index), bitcast<f32>(eye.base_vertex));
+        let distance_to_camera = distance(center, origin);
+        let clip_w = (params.current_clip * vec4f(center, 1.0)).w;
+        let footprint = diameter * length(row(params.current_clip, 1u).xyz) * 0.5 / max(clip_w, 1e-6);
+        let start = meets_transition(distance_to_camera, footprint, bitcast<f32>(level.index_count), bitcast<f32>(level.first_index));
+        let end = meets_transition(distance_to_camera, footprint, bitcast<f32>(level.base_vertex), bitcast<f32>(level.instance_base));
+        if !start || end { flags[slot] = 0u; return; }
+    }
+    let visible = !outside_frustum(aabb, params.current_clip);
+    let occluded = visible && params.previous_valid != 0u && hidden(aabb, params.previous_clip);
+    flags[slot] = select(0u, MAIN, visible && !occluded) | select(0u, OCCLUDED, occluded);
+}
+";
 
 type ViewKey = (RenderTarget, RenderViewId);
 
@@ -167,6 +390,7 @@ struct CullView {
     buffers: Option<CullBuffers>,
     instance_count: u32,
     argument_count: u32,
+    lod_commands: LodCommands,
 }
 
 #[derive(Default)]
@@ -296,7 +520,20 @@ impl GpuDriven {
         let mut stats = self.empty_stats();
         for view in frame.views() {
             if let Ok(batches) = draws.view(view.id) {
-                stats.eligible_indirect_draws = batches.indirect_arguments as usize;
+                stats.eligible_indirect_draws = batches.indirect_arguments as usize
+                    + batches
+                        .opaque()
+                        .iter()
+                        .filter(|batch| batch.indirect.is_some())
+                        .flat_map(|batch| {
+                            scene
+                                .instances
+                                .multi_lods(scene.instances.draws[batch.draw].entity)
+                        })
+                        .map(|lod| {
+                            nara_render_core::gpu::mesh_asset::index_ranges(&lod.mesh.0).count()
+                        })
+                        .sum::<usize>();
                 stats.cpu_fallback_draws = batches.direct_draws(scene);
                 let entry = self
                     .views
@@ -352,9 +589,12 @@ impl GpuDriven {
         vertices: &mut Vec<Vertex>,
     ) -> Result<(), WgpuRenderError> {
         let device = context.device;
-        let (cull, hiz) = self
-            .pipelines
-            .get_or_insert_with(|| (CullPipeline::new(device), HizPipelines::new(device)));
+        let (cull, hiz) = self.pipelines.get_or_insert_with(|| {
+            (
+                CullPipeline::new(device).with_lod(device),
+                HizPipelines::new(device),
+            )
+        });
         let key = HistoryKey {
             source: context.frame.source_generation(),
             camera: view.camera_entity,
@@ -386,10 +626,18 @@ impl GpuDriven {
             .filter(|metadata| metadata.temporal.reset_geometry)
             .map_or_else(|| entry.history.previous_clip(key, basis), |_| None);
         let pyramid = entry.pyramid.as_ref().ok_or(missing_cull_data())?;
-        self.scratch
-            .fill(context, (batches, scene, slots), (&mut self.pool, vertices))?;
+        self.scratch.fill_views(
+            context,
+            (batches, scene, slots),
+            (&mut self.pool, vertices),
+            &mut entry.lod_commands,
+            metadata.map_or_else(
+                || batches.camera.relative_origin(None),
+                |data| data.camera_position,
+            ),
+        )?;
         let instance_count = self.scratch.bounds.len() as u32;
-        let argument_count = batches.indirect_arguments;
+        let argument_count = self.scratch.argument_count();
         let buffers =
             CullBuffers::fit(&mut entry.buffers, context, instance_count, argument_count)?;
         buffers.upload(
@@ -492,7 +740,7 @@ impl GpuDriven {
             arguments: entry.argument_count,
             instances: entry.instance_count,
             clear_custom_group: context.device.limits().max_bind_groups > 3,
-            clear_instance_stream: context.device.limits().max_bind_groups_plus_vertex_buffers == 5,
+            lod_commands: &entry.lod_commands,
             multi_draw: context
                 .device
                 .features()
@@ -508,7 +756,7 @@ pub(super) struct IndirectView<'a> {
     arguments: u32,
     instances: u32,
     pub(super) clear_custom_group: bool,
-    clear_instance_stream: bool,
+    pub(super) lod_commands: &'a LodCommands,
     multi_draw: bool,
 }
 
@@ -545,9 +793,7 @@ impl IndirectView<'_> {
             }
             submeshes as usize
         };
-        if self.clear_instance_stream {
-            pass.set_vertex_buffer(1, None);
-        }
+        pass.set_vertex_buffer(1, None);
         draws
     }
 }

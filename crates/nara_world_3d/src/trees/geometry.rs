@@ -4,15 +4,41 @@ use nara_asset::{
     image::{
         ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent, ImageFlags, ImageFormat,
     },
-    model::{MeshAsset, MeshAssetError, MeshAttributes},
+    model::{AuxVertexStream3d, MeshAsset, MeshAttributes, MeshAuxVertex},
 };
 use nara_core::{DeterministicRng, Vec2, Vec3, Vec4};
 
-use super::{CANOPY_ALPHA_CUTOFF, TreeParams, TreePreset, color_vec};
+use nara_render_data::geometry::{EllipsoidNormalProxy3d, MeshBuilder3d};
+
+use super::{
+    CANOPY_ALPHA_CUTOFF, TreeGenerationError, TreeParams, TreePreset, TreeSpecies3d, color_vec,
+    phenology::{canopy_colors, is_needle},
+};
+
+pub const PART_BARK: u32 = 1;
+pub const PART_LEAF: u32 = 2;
+pub const PART_BLOSSOM: u32 = 4;
+
+/// Seeded branch curves and canopy groups shared by all three mesh resolutions.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BranchSkeleton {
+    pub branches: Vec<TreeBranch>,
+    pub clusters: Vec<CanopyCluster>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanopyCluster {
+    pub cluster_id: u32,
+    pub part_flags: u32,
+    pub branch: usize,
+    pub center: Vec3,
+    pub outward: Vec3,
+    pub radius: f32,
+    seed: u64,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Detail {
-    reduction: u32,
     tube_sides: u32,
     trunk_steps: u32,
     limb_steps: u32,
@@ -22,25 +48,22 @@ pub(super) struct Detail {
 impl Detail {
     pub(super) const LEVELS: [Self; 3] = [
         Self {
-            reduction: 1,
             tube_sides: 10,
             trunk_steps: 12,
             limb_steps: 6,
             fronds: 7,
         },
         Self {
-            reduction: 2,
             tube_sides: 7,
             trunk_steps: 8,
             limb_steps: 4,
-            fronds: 5,
+            fronds: 4,
         },
         Self {
-            reduction: 3,
             tube_sides: 5,
             trunk_steps: 5,
             limb_steps: 2,
-            fronds: 3,
+            fronds: 2,
         },
     ];
 }
@@ -60,6 +83,16 @@ impl Crown {
             TreePreset::Ash => (0.43, 0.89, 0.20, 0.69),
             TreePreset::Aspen => (0.40, 0.93, 0.12, 0.80),
             TreePreset::Sakura => (0.30, 0.80, -0.34, 0.90),
+            TreePreset::Species(species) => match species {
+                TreeSpecies3d::Oak => return Self::for_preset(TreePreset::Oak),
+                TreeSpecies3d::Pine => return Self::for_preset(TreePreset::Pine),
+                TreeSpecies3d::Ash => return Self::for_preset(TreePreset::Ash),
+                TreeSpecies3d::Birch => return Self::for_preset(TreePreset::Aspen),
+                TreeSpecies3d::Yamazakura => (0.29, 0.83, -0.20, 0.90),
+                TreeSpecies3d::Momiji => (0.27, 0.79, -0.17, 0.94),
+                TreeSpecies3d::Sugi => (0.18, 0.95, 0.09, 0.57),
+                TreeSpecies3d::Willow => (0.43, 0.92, -0.82, 0.52),
+            },
         };
         Self {
             start,
@@ -70,16 +103,20 @@ impl Crown {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Branch {
-    base: Vec3,
-    span: Vec3,
-    bend: Vec3,
-    radii: Vec2,
+/// Quadratic branch centerline and the radii at its endpoints, in meters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TreeBranch {
+    pub parent: Option<usize>,
+    pub cluster_id: u32,
+    pub base: Vec3,
+    pub span: Vec3,
+    pub bend: Vec3,
+    pub radii: Vec2,
+    seed: u64,
 }
 
-impl Branch {
-    fn point(self, t: f32) -> Vec3 {
+impl TreeBranch {
+    pub fn point(self, t: f32) -> Vec3 {
         self.base + (self.span + self.bend * t) * t
     }
 
@@ -92,44 +129,43 @@ impl Branch {
     }
 }
 
-pub(super) fn build(
-    params: &TreeParams,
-    detail: Detail,
-) -> Result<(MeshAsset, MeshAsset), MeshAssetError> {
-    let mut builder = TreeBuilder {
+pub(super) fn grow(params: &TreeParams) -> BranchSkeleton {
+    let mut growth = Growth {
         params,
         crown: Crown::for_preset(params.preset),
-        detail,
-        bark: MeshBuilder::default(),
-        canopy: MeshBuilder::default(),
+        skeleton: BranchSkeleton {
+            branches: Vec::new(),
+            clusters: Vec::new(),
+        },
     };
-    let rng = DeterministicRng::from_seed(params.seed);
-    builder.grow(rng);
-    Ok((builder.bark.finish()?, builder.canopy.finish()?))
+    growth.grow(DeterministicRng::from_seed(params.seed));
+    growth.skeleton
 }
 
-struct TreeBuilder<'a> {
+struct Growth<'a> {
     params: &'a TreeParams,
     crown: Crown,
-    detail: Detail,
-    bark: MeshBuilder,
-    canopy: MeshBuilder,
+    skeleton: BranchSkeleton,
 }
 
-impl TreeBuilder<'_> {
+impl Growth<'_> {
     fn grow(&mut self, rng: DeterministicRng) {
         let p = self.params;
         let mut leader = rng.fork_label("leader");
         let azimuth = leader.next_f32_unit();
         let bend = radial(azimuth) * (p.height * p.gnarliness * leader.range_f32(0.07, 0.22));
-        let trunk = Branch {
+        let trunk = TreeBranch {
+            parent: None,
+            cluster_id: cluster_id(p.seed, 0, PART_BARK),
+            seed: p.seed,
             base: Vec3::ZERO,
             span: Vec3::Y * p.height,
             bend,
             radii: Vec2::new(p.trunk_radius, p.trunk_radius * (1.0 - p.trunk_taper)),
         };
-        self.tube(trunk, true, leader);
+        self.skeleton.branches.push(trunk);
         self.cluster(
+            0,
             trunk.point(0.99),
             Vec3::Y,
             p.leaf_cluster_size * 0.77,
@@ -137,12 +173,9 @@ impl TreeBuilder<'_> {
         );
 
         let total = p.branch_count;
-        let keep = total.div_ceil(self.detail.reduction);
-        for ordinal in 0..keep {
-            // Thin the same skeleton at each LOD, with limbs distributed up the trunk.
-            let index = ordinal * total / keep;
+        for index in 0..total {
             let mut branch_rng = rng.fork_u64(u64::from(index));
-            let (fraction, mut turn) = if p.preset == TreePreset::Pine {
+            let (fraction, mut turn) = if is_needle(p.preset) {
                 let whorl = index / 4;
                 let whorls = total.div_ceil(4);
                 (
@@ -163,13 +196,26 @@ impl TreeBuilder<'_> {
                 TreePreset::Ash => 0.23 + fraction * (0.21 - 0.30 * fraction),
                 TreePreset::Aspen => 0.19 - 0.11 * fraction,
                 TreePreset::Sakura => 0.44 - 0.23 * fraction,
+                TreePreset::Species(TreeSpecies3d::Yamazakura | TreeSpecies3d::Momiji) => {
+                    0.43 - 0.20 * fraction
+                }
+                TreePreset::Species(TreeSpecies3d::Sugi) => 0.25 - 0.225 * fraction,
+                TreePreset::Species(TreeSpecies3d::Pine) => 0.32 - 0.28 * fraction,
+                TreePreset::Species(TreeSpecies3d::Birch) => 0.19 - 0.11 * fraction,
+                TreePreset::Species(TreeSpecies3d::Ash) => {
+                    0.23 + fraction * (0.21 - 0.30 * fraction)
+                }
+                TreePreset::Species(_) => 0.32 + fraction * (0.25 - 0.45 * fraction),
             };
             let length = p.height * reach * branch_rng.range_f32(0.83, 1.13);
             let angle = p.branch_angle_deg + branch_rng.range_f32(-9.0, 9.0) * p.gnarliness;
             let (spread, rise) = sin_cos_turns(angle.clamp(3.0, 90.0) / 360.0);
             let outward = radial(turn);
             let radius = (trunk.radius(t) * branch_rng.range_f32(0.44, 0.65)).min(length * 0.19);
-            let limb = Branch {
+            let limb = TreeBranch {
+                parent: Some(0),
+                cluster_id: 0,
+                seed: 0,
                 base: trunk.point(t),
                 span: (outward * spread + Vec3::Y * rise) * length,
                 bend: (Vec3::Y * self.crown.bend
@@ -181,17 +227,21 @@ impl TreeBuilder<'_> {
         }
     }
 
-    fn grow_limb(&mut self, branch: Branch, depth: u32, rng: DeterministicRng) {
-        self.tube(branch, false, rng.fork_label("bark"));
+    fn grow_limb(&mut self, mut branch: TreeBranch, depth: u32, rng: DeterministicRng) {
+        let branch_index = self.skeleton.branches.len();
+        branch.cluster_id = cluster_id(self.params.seed, branch_index as u32, PART_BARK);
+        branch.seed = rng.fork_label("bark").next_u64();
+        self.skeleton.branches.push(branch);
         let mut leaf_rng = rng.fork_label("foliage");
         let density = self.params.canopy_density;
-        let clusters = (1 + (density * 3.0) as u32).div_ceil(self.detail.reduction);
+        let clusters = 1 + (density * 3.0) as u32;
         let size = self.params.leaf_cluster_size * [1.0, 0.98, 0.79, 0.58][depth as usize];
         for index in 0..clusters {
             let u = (index as f32 + 1.0) / clusters as f32;
             let t = 0.42 + 0.60 * u + leaf_rng.range_f32(-0.06, 0.06);
             let outward = (branch.velocity(t).normalize() + Vec3::Y * 0.55).normalize_or(Vec3::Y);
             self.cluster(
+                branch_index,
                 branch.point(t),
                 outward,
                 size * leaf_rng.range_f32(0.75, 1.20),
@@ -199,18 +249,11 @@ impl TreeBuilder<'_> {
             );
         }
 
-        let max_depth = self
-            .params
-            .branch_levels
-            .saturating_sub(self.detail.reduction - 1)
-            .max(1);
-        if depth >= max_depth {
+        if depth >= self.params.branch_levels {
             return;
         }
         let total: u32 = if depth == 1 { 4 } else { 3 };
-        let keep = total.div_ceil(self.detail.reduction);
-        for ordinal in 0..keep {
-            let index = ordinal * total / keep;
+        for index in 0..total {
             let mut fork = rng.fork_u64(u64::from(index));
             let t = 0.36 + (index as f32 + fork.range_f32(0.25, 0.65)) * (0.59 / total as f32);
             let direction = branch.velocity(t).normalize();
@@ -225,7 +268,10 @@ impl TreeBuilder<'_> {
                 (direction * 0.64 + lateral * 0.73 + Vec3::Y * rise).normalize_or(lateral);
             let length = branch.span.length() * fork.range_f32(0.32, 0.53);
             let radius = (branch.radius(t) * fork.range_f32(0.44, 0.62)).min(length * 0.18);
-            let twig = Branch {
+            let twig = TreeBranch {
+                parent: Some(branch_index),
+                cluster_id: 0,
+                seed: 0,
                 base: branch.point(t),
                 span: heading * length,
                 bend: (Vec3::Y * self.crown.bend + lateral * (self.params.gnarliness * 0.14))
@@ -236,7 +282,137 @@ impl TreeBuilder<'_> {
         }
     }
 
-    fn tube(&mut self, branch: Branch, trunk: bool, mut rng: DeterministicRng) {
+    fn cluster(
+        &mut self,
+        branch: usize,
+        center: Vec3,
+        outward: Vec3,
+        radius: f32,
+        mut rng: DeterministicRng,
+    ) {
+        let cluster = CanopyCluster {
+            cluster_id: cluster_id(
+                self.params.seed,
+                self.skeleton.clusters.len() as u32,
+                PART_LEAF,
+            ),
+            part_flags: PART_LEAF,
+            branch,
+            center,
+            outward,
+            radius,
+            seed: rng.next_u64(),
+        };
+        self.skeleton.clusters.push(cluster.clone());
+        if self.params.preset == TreePreset::Species(TreeSpecies3d::Yamazakura) {
+            self.skeleton.clusters.push(CanopyCluster {
+                cluster_id: cluster_id(
+                    self.params.seed,
+                    self.skeleton.clusters.len() as u32,
+                    PART_BLOSSOM,
+                ),
+                part_flags: PART_BLOSSOM,
+                center: center + outward * (radius * 0.14),
+                radius: radius * 1.08,
+                seed: rng.next_u64(),
+                ..cluster
+            });
+        }
+    }
+}
+
+fn cluster_id(seed: u64, ordinal: u32, part: u32) -> u32 {
+    // The finalizer is bijective on u32. The packed part/ordinal pairs are unique within a tree.
+    let value = seed as u32 ^ (seed >> 32) as u32 ^ (ordinal << 3 | part);
+    let value = (value ^ (value >> 16)).wrapping_mul(0x7feb_352d);
+    let value = (value ^ (value >> 15)).wrapping_mul(0x846c_a68b);
+    value ^ (value >> 16)
+}
+
+pub(super) fn build(
+    params: &TreeParams,
+    skeleton: &BranchSkeleton,
+    detail: Detail,
+) -> Result<(MeshAsset, MeshAsset), TreeGenerationError> {
+    let mut tree = TreeBuilder {
+        detail,
+        bark: MeshBuilder::default(),
+        height: params.height,
+    };
+    for &branch in &skeleton.branches {
+        tree.tube(
+            branch,
+            branch.parent.is_none(),
+            DeterministicRng::from_seed(branch.seed),
+        );
+    }
+    let bark = MeshBuilder3d::from_mesh(&tree.bark.finish()?)?.build()?;
+    let mut canopy = MeshBuilder3d::new();
+    let aspect = Crown::for_preset(params.preset).frond_aspect;
+    let crown = EllipsoidNormalProxy3d {
+        center: Vec3::Y * params.height * 0.74,
+        radii: Vec3::new(0.38, 0.43, 0.38) * params.height,
+    };
+    for cluster in &skeleton.clusters {
+        let mut part = MeshBuilder::default();
+        part.cluster(cluster, detail.fronds, aspect, params.height);
+        let part = part.finish()?;
+        let mut proxy = MeshBuilder3d::from_mesh(&part)?;
+        proxy.transfer_normals_from_ellipsoids(
+            &[
+                crown,
+                EllipsoidNormalProxy3d {
+                    center: cluster.center,
+                    radii: Vec3::splat(cluster.radius),
+                },
+            ],
+            0.88,
+        )?;
+        let proxy = proxy.build()?;
+        let mut attributes = part.attributes().clone();
+        let mut aux = part
+            .aux()
+            .expect("generated canopy auxiliary data")
+            .to_vec();
+        for (vertex, normal) in aux
+            .iter_mut()
+            .zip(proxy.attributes().normals.as_ref().unwrap())
+        {
+            vertex.geo_normal = normal.to_array();
+            vertex.accumulation_weight = normal.y.max(0.0);
+        }
+        // The shared fragment coverage hook reads UV1 in color, depth, and shadow passes.
+        attributes.tex_coords_1 = Some(aux.iter().map(coverage_payload).collect());
+        let mesh = MeshAsset::from_streams(
+            part.positions().to_vec(),
+            part.indices().clone(),
+            attributes,
+            part.topology(),
+            part.submeshes().to_vec(),
+        )?
+        .with_aux(Some(aux))?;
+        canopy.add_mesh(&mesh, nara_core::Affine3A::IDENTITY, cluster.part_flags)?;
+    }
+    Ok((bark, canopy.build()?))
+}
+
+fn coverage_payload(aux: &MeshAuxVertex) -> Vec2 {
+    // The cluster is constant on each triangle; the fractional thickness can interpolate.
+    let cluster = (aux.cluster_id >> 20) as f32;
+    Vec2::new(
+        cluster + 0.25 + aux.thickness * 0.5,
+        aux.part_flags as f32 + aux.accumulation_weight * 0.75,
+    )
+}
+
+struct TreeBuilder {
+    detail: Detail,
+    bark: MeshBuilder,
+    height: f32,
+}
+
+impl TreeBuilder {
+    fn tube(&mut self, branch: TreeBranch, trunk: bool, mut rng: DeterministicRng) {
         let sides = self.detail.tube_sides;
         let steps = if trunk {
             self.detail.trunk_steps
@@ -272,6 +448,7 @@ impl TreeBuilder<'_> {
                     Vec2::new(u, seed_turn + center.distance(branch.base)),
                     Vec3::splat(shade).extend(1.0),
                 );
+                self.bark.bark_aux(branch, normal, self.height, t);
             }
         }
         for row in 0..steps {
@@ -287,7 +464,7 @@ impl TreeBuilder<'_> {
         }
     }
 
-    fn cap(&mut self, branch: Branch, rim: u32, reference: Vec3, t: f32) {
+    fn cap(&mut self, branch: TreeBranch, rim: u32, reference: Vec3, t: f32) {
         let sides = self.detail.tube_sides;
         let axis = branch.velocity(t).normalize_or(branch.span.normalize());
         let tip = t > 0.0;
@@ -302,6 +479,7 @@ impl TreeBuilder<'_> {
             Vec2::splat(0.5),
             Vec3::splat(0.85).extend(1.0),
         );
+        self.bark.bark_aux(branch, normal, self.height, t);
         for side in 0..sides {
             let (sin, cos) = sin_cos_turns(side as f32 / sides as f32);
             let index = (rim + side) as usize;
@@ -312,6 +490,7 @@ impl TreeBuilder<'_> {
                 Vec2::new(cos, if tip { sin } else { -sin }) * 0.5 + 0.5,
                 self.bark.colors[index],
             );
+            self.bark.bark_aux(branch, normal, self.height, t);
             let a = center + 1 + side;
             let b = center + 1 + (side + 1) % sides;
             self.bark
@@ -319,10 +498,20 @@ impl TreeBuilder<'_> {
                 .push(if tip { [center, a, b] } else { [center, b, a] });
         }
     }
+}
 
-    fn cluster(&mut self, center: Vec3, outward: Vec3, radius: f32, mut rng: DeterministicRng) {
+impl MeshBuilder {
+    fn cluster(&mut self, cluster: &CanopyCluster, fronds: u32, aspect: f32, height: f32) {
+        let &CanopyCluster {
+            center,
+            outward,
+            radius,
+            seed,
+            ..
+        } = cluster;
+        let mut rng = DeterministicRng::from_seed(seed);
         let start = rng.next_f32_unit();
-        for frond in 0..self.detail.fronds {
+        for frond in 0..fronds {
             let mut rng = rng.fork_u64(u64::from(frond));
             let along = radial(start + frond as f32 * 0.381_966);
             let spread =
@@ -331,14 +520,18 @@ impl TreeBuilder<'_> {
                 (Vec3::Y * 0.79 + spread * 1.08 + along.cross(Vec3::Y) * rng.range_f32(-0.6, 0.6))
                     .normalize_or(Vec3::Y);
             let blend = (spread.y * 0.34 + rng.range_f32(0.28, 0.69)).clamp(0.0, 1.0);
-            self.canopy.frond(Frond {
-                center: center + spread * (radius * rng.range_f32(0.12, 0.79)),
-                outward: spread,
-                normal,
-                radius: radius * rng.range_f32(0.66, 1.08),
-                aspect: self.crown.frond_aspect,
-                color: Vec3::splat(0.63 + 0.37 * blend).extend(1.0),
-            });
+            self.frond(
+                Frond {
+                    center: center + spread * (radius * rng.range_f32(0.12, 0.79)),
+                    outward: spread,
+                    normal,
+                    radius: radius * rng.range_f32(0.66, 1.08),
+                    aspect,
+                    color: Vec3::splat(0.63 + 0.37 * blend).extend(1.0),
+                },
+                cluster,
+                height,
+            );
         }
     }
 }
@@ -358,7 +551,8 @@ struct MeshBuilder {
     normals: Vec<Vec3>,
     tangents: Vec<Vec4>,
     uv: Vec<Vec2>,
-    flutter: Vec<Vec2>,
+    secondary_uv: Vec<Vec2>,
+    aux: AuxVertexStream3d,
     colors: Vec<Vec4>,
     indices: Vec<[u32; 3]>,
 }
@@ -372,7 +566,24 @@ impl MeshBuilder {
         self.colors.push(color.clamp(Vec4::ZERO, Vec4::ONE));
     }
 
-    fn frond(&mut self, leaf: Frond) {
+    fn bark_aux(&mut self, branch: TreeBranch, normal: Vec3, height: f32, t: f32) {
+        let position = self.positions.last().unwrap();
+        let accumulation = normal.y.max(0.0);
+        let aux = MeshAuxVertex {
+            geo_normal: normal.to_array(),
+            wind_bend_weight: (position.y / height).clamp(0.0, 1.0).powi(2),
+            wind_tip_weight: if branch.parent.is_some() { t * t } else { 0.0 },
+            wind_phase: (branch.cluster_id >> 8) as f32 * (1.0 / 16_777_216.0),
+            accumulation_weight: accumulation,
+            cluster_id: branch.cluster_id,
+            part_flags: PART_BARK,
+            ..Default::default()
+        };
+        self.secondary_uv.push(coverage_payload(&aux));
+        self.aux.push(aux);
+    }
+
+    fn frond(&mut self, leaf: Frond, cluster: &CanopyCluster, height: f32) {
         let down = (leaf.outward * -1.0 + leaf.normal * leaf.outward.dot(leaf.normal))
             .normalize_or(perpendicular(leaf.normal));
         let across = down.cross(leaf.normal);
@@ -391,7 +602,19 @@ impl MeshBuilder {
                     Vec2::new(edge, length) * 0.5 + 0.5,
                     leaf.color,
                 );
-                self.flutter.push(Vec2::new(0.45 + 0.55 * edge.abs(), 0.0));
+                let threshold = (cluster.cluster_id >> 8) as f32 * (1.0 / 16_777_216.0);
+                let accumulation = normal.y.max(0.0);
+                let thickness = 0.33 + 0.14 * (1.0 - edge.abs());
+                self.aux.push(MeshAuxVertex {
+                    geo_normal: normal.to_array(),
+                    thickness,
+                    wind_bend_weight: (leaf.center.y / height).clamp(0.0, 1.0).powi(2),
+                    wind_tip_weight: 0.45 + 0.55 * edge.abs(),
+                    wind_phase: threshold,
+                    accumulation_weight: accumulation,
+                    cluster_id: cluster.cluster_id,
+                    part_flags: cluster.part_flags,
+                });
             }
         }
         for a in [first, first + 2] {
@@ -400,24 +623,25 @@ impl MeshBuilder {
         }
     }
 
-    fn finish(mut self) -> Result<MeshAsset, MeshAssetError> {
+    fn finish(mut self) -> Result<MeshAsset, TreeGenerationError> {
         // Thin twig radii can disappear when added to the final f32 vertex positions.
         self.indices.retain(|triangle| {
             let [a, b, c] = triangle.map(|index| self.positions[index as usize]);
             (b - a).cross(c - a).length_squared() > 0.0
         });
-        MeshAsset::new(
+        Ok(MeshAsset::new(
             self.positions,
             self.indices.into_flattened(),
             MeshAttributes {
                 normals: Some(self.normals),
                 tangents: Some(self.tangents),
                 tex_coords_0: Some(self.uv),
-                tex_coords_1: (!self.flutter.is_empty()).then_some(self.flutter),
+                tex_coords_1: (!self.secondary_uv.is_empty()).then_some(self.secondary_uv),
                 colors: Some(self.colors),
                 ..Default::default()
             },
-        )
+        )?
+        .with_aux(Some(self.aux))?)
     }
 }
 
@@ -465,14 +689,21 @@ fn bark_texels(params: &TreeParams, seed: u32) -> (Vec<Vec4>, Vec<Vec4>) {
     let base = color_vec(params.bark_color).truncate();
     let mut height = Vec::with_capacity(size * size);
     let mut albedo = Vec::with_capacity(size * size);
+    let preset = match params.preset {
+        TreePreset::Species(TreeSpecies3d::Pine | TreeSpecies3d::Sugi) => TreePreset::Pine,
+        TreePreset::Species(TreeSpecies3d::Birch) => TreePreset::Aspen,
+        TreePreset::Species(TreeSpecies3d::Ash) => TreePreset::Ash,
+        TreePreset::Species(TreeSpecies3d::Yamazakura) => TreePreset::Sakura,
+        preset => preset,
+    };
     for y in 0..size {
         for x in 0..size {
             let uv = (Vec2::new(x as f32, y as f32) + 0.5) / size as f32;
             let warp = periodic_noise(uv, [7, 5], seed) - 0.5;
             let fiber = periodic_noise(uv, [47, 9], seed ^ 0x8f04_7a11);
             let grain = periodic_noise(uv, [96, 107], seed ^ 0x43e2_a9b3);
-            let (relief, shade) = match params.preset {
-                TreePreset::Oak => {
+            let (relief, shade) = match preset {
+                TreePreset::Oak | TreePreset::Species(_) => {
                     let furrow = fold(14.0 * uv.x + 1.1 * warp + 0.20 * fiber);
                     let plate = smooth(0.035, 0.53, furrow) * (0.77 + 0.23 * fiber);
                     (0.78 * plate, 0.19 + 0.92 * plate)
@@ -575,8 +806,9 @@ struct CanopyTexture {
 
 impl CanopyTexture {
     fn new(params: &TreeParams) -> Self {
-        let leaf = color_vec(params.leaf_color).truncate();
-        let tip = color_vec(params.leaf_tip_color).truncate();
+        let (leaf, tip) = canopy_colors(params.preset, params.leaf_color, params.leaf_tip_color);
+        let leaf = color_vec(leaf).truncate();
+        let tip = color_vec(tip).truncate();
         Self {
             pixels: vec![leaf.lerp(tip, 0.38).extend(0.0); TEXTURE_SIZE * TEXTURE_SIZE],
             preset: params.preset,
@@ -592,7 +824,7 @@ impl CanopyTexture {
             let start = root.lerp(tip, rng.range_f32(0.01, 0.25));
             let along = (tip - start).normalize();
             let across = Vec2::new(-along.y, along.x);
-            let pine = self.preset == TreePreset::Pine;
+            let pine = is_needle(self.preset);
             let stem = self.leaf.lerp(self.tip, 0.15) * 0.67;
             self.stem(start, tip, if pine { 1.8 } else { 1.25 }, stem);
             let pairs = if pine { 12 } else { 5 };
@@ -639,7 +871,11 @@ impl CanopyTexture {
                 TreePreset::Oak => {
                     length * 0.32 * profile.sqrt() * (0.79 + 0.21 * sin_cos_turns(t * 3.4).1)
                 }
-                TreePreset::Pine => (0.9 + 0.028 * length) * (1.0 - t).sqrt(),
+                preset if is_needle(preset) => (0.9 + 0.028 * length) * (1.0 - t).sqrt(),
+                TreePreset::Species(TreeSpecies3d::Willow) => length * 0.13 * profile.sqrt(),
+                TreePreset::Species(TreeSpecies3d::Momiji) => {
+                    length * 0.46 * profile.sqrt() * (0.70 + 0.30 * sin_cos_turns(t * 3.5).1)
+                }
                 TreePreset::Ash => length * 0.18 * profile * (0.93 + 0.07 * fold(t * 9.0)),
                 _ => length * 0.38 * profile.sqrt() * (1.05 - 0.54 * t),
             };
