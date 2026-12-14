@@ -171,8 +171,14 @@ impl ImportDependencyIo {
 
     /// Resolves a registered asset-root-relative path and tracks its identity, sidecar, and bytes.
     pub fn resolve_path(&self, path: &str) -> io::Result<AssetId> {
+        self.resolve_path_with_meta(path).map(|meta| meta.id())
+    }
+
+    /// Resolves a dependency and returns the sidecar from the same verified read.
+    pub fn resolve_path_with_meta(&self, path: &str) -> io::Result<crate::AssetMeta> {
         let result = self.source.path(path).and_then(|path| {
-            let (file, mut fingerprint) = self.source.inspect(self.source.record(&path)?)?;
+            let (file, meta, mut fingerprint) =
+                self.source.inspect_with_meta(self.source.record(&path)?)?;
             let limit = DEFAULT_SOURCE_LIMIT as u64;
             let mut hash = blake3::Hasher::new();
             let len = io::copy(&mut file.take(limit + 1), &mut hash)?;
@@ -183,7 +189,7 @@ impl ImportDependencyIo {
                 len,
                 hash: hash.finalize(),
             });
-            Ok((fingerprint.id, path, fingerprint))
+            Ok((meta, path, fingerprint))
         });
         self.observe(result, None)
     }

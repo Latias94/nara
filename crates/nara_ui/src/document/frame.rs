@@ -239,7 +239,7 @@ impl UiDocument {
                     runtime.flush_with_bundles([], [&mut **mount], |_, _, _, _| {})
                 }
                 #[cfg(feature = "fret-source")]
-                DocumentMount::Source(_) => Ok(()),
+                DocumentMount::Source(mount) => runtime.flush([&mut **mount]),
             },
             |(), _| Ok(None),
         )?;

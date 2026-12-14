@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use fret_data::{patch::CompiledModule, runtime::BundleError};
+use fret_data::runtime::BundleError;
 use nara_app::{App, CoreStage, PluginError};
 use nara_asset::{
     AssetError, AssetLoadContext, AssetLoadError, AssetLoader, AssetProductRef, AssetSlotRevision,
@@ -62,7 +62,9 @@ impl AssetLoader for BundleLoader {
         let program = BundleProgram {
             image: load_fret_bundle(&document)?,
             bindings: Arc::new(document.bindings().clone()),
+            internal_row_entries: Arc::from(document.internal_row_entries()),
         };
+        program.validate_host_bindings()?;
         let mut resources = UiResources::default();
         for (path, bytes) in document.embedded() {
             if let Some(name) = path.as_str().strip_prefix("@fret_ui/app/") {
@@ -156,6 +158,16 @@ pub enum UiAssetError {
     MissingBundle,
     #[error("the Fret bundle requires an explicit template name")]
     TemplateRequired,
+    #[error("'{0}' is not a public template in the Fret bundle")]
+    UnknownTemplate(String),
+    #[error(
+        "Fret extern '{0}' is absent from the bundle host bus. Use the authored extern's host key."
+    )]
+    UnknownExtern(String),
+    #[error(
+        "Fret action '{0}' is absent from the bundle host bus. Use the authored action's host key."
+    )]
+    UnknownAction(String),
     #[error("a Fret document bundle links to itself")]
     SelfReference,
     #[error("Fret atlas '{name}' declares a different extent for page {page}")]
@@ -199,23 +211,10 @@ pub(crate) fn instantiate(
     template: Option<&str>,
 ) -> Result<(UiDocument, MountedAsset), UiAssetError> {
     let bundle = assets.get(handle).ok_or(UiAssetError::MissingBundle)?;
-    let module;
-    let template = if let Some(template) = template {
-        template
-    } else {
-        module = CompiledModule::from_verified_bundle(
-            bundle.program.image.clone(),
-            fret_base::CONTROL_TAGS,
-        )?;
-        let entries = module.entry_template_names();
-        let [entry] = entries.as_slice() else {
-            return Err(UiAssetError::TemplateRequired);
-        };
-        *entry
-    };
+    let template = bundle.program.select_template(template)?;
     let document = UiDocument::with_resources(
         bundle.program.clone(),
-        template,
+        &template,
         Arc::clone(&bundle.resources),
     )?;
     let slot = MountedAsset {
@@ -251,7 +250,7 @@ pub(crate) struct UiBundlePatch {
 }
 
 impl UiBundlePatch {
-    pub(crate) fn apply(self, document: &mut UiDocument) -> Result<(), BundleError> {
+    pub(crate) fn apply(self, document: &mut UiDocument) -> Result<(), UiAssetError> {
         document.patch_bundle(self.program, self.resources)
     }
 }

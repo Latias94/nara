@@ -356,6 +356,48 @@ fn cook_collects_only_packs_obsoleted_by_a_successful_publication() {
     assert_eq!(fs::read(manifest_path).unwrap(), new.manifest.encode());
 }
 
+#[test]
+fn pack_pruning_keeps_manual_names_and_active_packs() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let mut source = SourceDirectory::open_root(path).unwrap();
+    let pack = two_scene_pack(b"current");
+    let scenes = scene_ids();
+    let active = publish_packs(
+        Grouping::boot(&pack, &scenes, &[]).complete(&scenes),
+        &source,
+        false,
+        &mut || false,
+    )
+    .unwrap()
+    .manifest;
+    let preserved = [
+        "manual.npak".into(),
+        format!("{}.npak", "A".repeat(64)),
+        format!("{}A.npak", "a".repeat(63)),
+        format!("{}.NPAK", "b".repeat(64)),
+    ];
+    for name in &preserved {
+        fs::write(path.join(name), "keep").unwrap();
+    }
+    let obsolete = path.join(format!("{}.npak", "c".repeat(64)));
+    fs::write(&obsolete, "obsolete").unwrap();
+    let subdirectory = path.join(format!("{}.npak", "d".repeat(64)));
+    fs::create_dir(&subdirectory).unwrap();
+    prune_packs(&mut source, &active);
+    for name in preserved {
+        assert_eq!(fs::read(path.join(name)).unwrap(), b"keep");
+    }
+    for pack in std::iter::once(active.boot()).chain(active.segments()) {
+        assert!(
+            path.join(format!("{}.npak", pack.digest.to_hex()))
+                .is_file()
+        );
+    }
+    assert!(subdirectory.is_dir());
+    assert!(!obsolete.exists());
+}
+
 fn scene_ids() -> [AssetId; 2] {
     [key(1).source_id(), key(2).source_id()]
 }

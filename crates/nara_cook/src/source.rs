@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
     fmt::Display,
     io::{self, Read as _},
     path::Path,
@@ -71,6 +72,7 @@ pub struct Inspection {
     directory: DirAssetSource,
     scan: AssetScanReport,
     asset_root: AssetSourcePath,
+    document_hashes: BTreeMap<AssetId, Result<blake3::Hash, InspectError>>,
 }
 
 impl Inspection {
@@ -111,7 +113,46 @@ impl Inspection {
             directory,
             scan,
             asset_root,
+            document_hashes: BTreeMap::new(),
         })
+    }
+
+    /// Pins scene and prefab contents to the inventory's byte counts for a Verify run.
+    pub fn pin_scene_documents(&mut self) {
+        self.document_hashes = self
+            .scan
+            .database
+            .records()
+            .filter_map(IndexedAsset::new)
+            .filter(|asset| matches!(asset.meta().importer(), SCENE_IMPORTER | PREFAB_IMPORTER))
+            .map(|asset| {
+                (
+                    asset.id(),
+                    self.read_counted_document(asset)
+                        .map(|bytes| blake3::hash(&bytes)),
+                )
+            })
+            .collect();
+    }
+
+    fn read_counted_document(&self, asset: IndexedAsset<'_>) -> Result<Vec<u8>, InspectError> {
+        let bytes = read_document_bytes(self, asset)?;
+        if self.scan.byte_size(asset.record().path()) != Some(bytes.len() as u64) {
+            return Err(stale_document(asset));
+        }
+        Ok(bytes)
+    }
+
+    fn document_bytes(&self, asset: IndexedAsset<'_>) -> Result<Vec<u8>, InspectError> {
+        let Some(expected) = self.document_hashes.get(&asset.id()) else {
+            return read_document_bytes(self, asset);
+        };
+        let expected = expected.as_ref().map_err(Clone::clone)?;
+        let bytes = self.read_counted_document(asset)?;
+        if blake3::hash(&bytes) != *expected {
+            return Err(stale_document(asset));
+        }
+        Ok(bytes)
     }
 
     pub fn record_for_id(&self, id: AssetId) -> Option<&AssetRecord> {
@@ -453,15 +494,7 @@ fn read_document(
     asset: IndexedAsset<'_>,
     schemas: &[ComponentSchema],
 ) -> Result<SceneDocument, InspectError> {
-    let bytes = asset
-        .read(&index.source(), DOCUMENT_BYTE_LIMIT)
-        .map_err(|error| {
-            asset.locate(Diagnostic::error(
-                "nara.scene.read",
-                "scene",
-                error.to_string(),
-            ))
-        })?;
+    let bytes = index.document_bytes(asset)?;
     let text = std::str::from_utf8(&bytes).map_err(|error| {
         asset.locate(Diagnostic::error(
             "nara.scene.invalid_utf8",
@@ -471,6 +504,30 @@ fn read_document(
     })?;
     SceneDocument::parse_with(text, schemas)
         .map_err(|error| asset.locate(Diagnostic::from(&error)).into())
+}
+
+fn read_document_bytes(
+    index: &Inspection,
+    asset: IndexedAsset<'_>,
+) -> Result<Vec<u8>, InspectError> {
+    asset
+        .read(&index.source(), DOCUMENT_BYTE_LIMIT)
+        .map_err(|error| {
+            asset
+                .locate(Diagnostic::error(
+                    "nara.scene.read",
+                    "scene",
+                    error.to_string(),
+                ))
+                .into()
+        })
+}
+
+fn stale_document(asset: IndexedAsset<'_>) -> InspectError {
+    asset.locate(Diagnostic::error(
+        "nara.scene.stale_source", "scene",
+        "Scene or prefab changed during verification. Rerun Verify to measure the current file.",
+    )).into()
 }
 
 pub fn load_prefab(

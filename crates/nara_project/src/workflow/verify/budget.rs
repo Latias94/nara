@@ -14,14 +14,11 @@ use std::{
 use nara_cook::process::capture_stdout_with_timeout;
 use nara_core::AssetId;
 use nara_dev_protocol::visual_verification::CaptureAdapter;
-use nara_manifest::BudgetLimits;
+use nara_manifest::{BudgetLimits, ProjectManifest};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{
-    play::ProjectTrust,
-    workflow::{ProjectCheckError, read_manifest_config, shot::find_helper},
-};
+use crate::{play::ProjectTrust, workflow::shot::find_helper};
 
 pub use evidence::BudgetSnapshot;
 use evidence::{BudgetEvidence, JsonObject};
@@ -223,6 +220,7 @@ pub(super) fn run(
     project: &Path,
     options: &VerifyOptions,
     inputs: BudgetInputs<'_>,
+    (manifest, limits): (Option<&ProjectManifest>, &BudgetLimits),
     report: &mut VerifyReport,
     stop: &mut impl FnMut() -> bool,
     output: &mut impl FnMut(OutputLine),
@@ -230,38 +228,12 @@ pub(super) fn run(
     let Some(budget) = &options.budget else {
         return;
     };
-    let manifest = match read_manifest_config(project) {
-        Ok(manifest) => Some(manifest),
-        Err(ProjectCheckError::Read { source, .. })
-            if budget.report_file.is_some()
-                && source.kind() == io::ErrorKind::NotFound
-                && project.is_dir()
-                && options
-                    .scene
-                    .as_deref()
-                    .is_none_or(|scene| scene.parse::<AssetId>().is_ok()) =>
-        {
-            None
-        }
-        Err(error) => {
-            report.diagnostics.push(Diagnostic::from(&error));
-            return;
-        }
-    };
-    let defaults = manifest
-        .as_ref()
-        .and_then(|manifest| manifest.verify.as_ref())
-        .and_then(|verify| verify.budget.clone())
-        .unwrap_or_default();
-    let limits = match resolve_limits(defaults, budget) {
-        Ok(limits) => limits,
-        Err(error) => {
-            report
-                .diagnostics
-                .push(error.diagnostic(budget.config_file.as_deref()));
-            return;
-        }
-    };
+    if let Err(error) = validate_runtime_limits(limits) {
+        report
+            .diagnostics
+            .push(error.diagnostic(budget.config_file.as_deref()));
+        return;
+    }
     let trace = match inputs.trace {
         Ok(trace) => trace,
         Err(error) => {
@@ -280,7 +252,7 @@ pub(super) fn run(
             return;
         }
     };
-    let scene = if let Some(manifest) = &manifest
+    let scene = if let Some(manifest) = manifest
         && (matches!(source, EvidenceSource::Probe(_)) || options.scene.is_some())
     {
         let mut diagnostics = Vec::new();
@@ -356,7 +328,7 @@ pub(super) fn run(
                 .push(Diagnostic::error(code, "verify", message));
         }
     }
-    let result = evaluate(&mut evidence, &limits);
+    let result = evaluate(&mut evidence, limits);
     report.diagnostics.append(&mut evidence.diagnostics);
     for check in result.checks.iter().filter(|check| !check.ok) {
         let mut diagnostic = match check.observed {
@@ -392,15 +364,25 @@ pub(super) fn run(
     report.budget = Some(result);
 }
 
-fn resolve_limits(
-    defaults: BudgetLimits,
-    options: &BudgetOptions,
+pub(super) fn resolve_limits(
+    manifest: Option<&ProjectManifest>,
+    options: Option<&BudgetOptions>,
 ) -> Result<BudgetLimits, BudgetError> {
+    let defaults = manifest
+        .and_then(|manifest| manifest.verify.as_ref())
+        .and_then(|verify| verify.budget.clone())
+        .unwrap_or_default();
+    let Some(options) = options else {
+        return Ok(defaults);
+    };
     let limits = match &options.config_file {
         Some(path) => defaults.override_with(&read_limits(path)?),
         None => defaults,
     };
-    let limits = limits.override_with(&options.limits);
+    Ok(limits.override_with(&options.limits))
+}
+
+fn validate_runtime_limits(limits: &BudgetLimits) -> Result<(), BudgetError> {
     for (name, value) in [
         ("max_vram_mb", limits.max_vram_mb),
         ("max_frame_p95_ms", limits.max_frame_p95_ms),
@@ -419,10 +401,10 @@ fn resolve_limits(
     {
         return Err(BudgetError::NoLimits);
     }
-    Ok(limits)
+    Ok(())
 }
 
-pub(super) fn read_limits(path: &Path) -> Result<BudgetLimits, BudgetError> {
+fn read_limits(path: &Path) -> Result<BudgetLimits, BudgetError> {
     let source = read_limited(path, MAX_CONFIG_BYTES).map_err(BudgetError::ConfigRead)?;
     let invalid = BudgetError::ConfigInvalid;
     match path.extension().and_then(|extension| extension.to_str()) {

@@ -1,5 +1,6 @@
 """Check the v2 dependency boundaries and keep retired patterns out of new Rust code."""
 
+from argparse import ArgumentParser
 from collections import defaultdict
 from pathlib import Path
 import ast
@@ -17,8 +18,9 @@ LOCKFILES = (
     "reference-game-3d/Cargo.lock",
     "examples/shared-viewport/Cargo.lock",
 )
-FRET_REVISION = "c97e9fdea88aa21dc079809726994ac1c667b88f"
+FRET_REVISION = "ea50feda538ae84d25c1aa9584bd2469c0c521f0"
 FRET_SOURCE = f"git+https://github.com/fret-ui/fret?rev={FRET_REVISION}#{FRET_REVISION}"
+WORKSPACE_ADR = Path("docs/architecture/adr/ADR-001-workspace-and-dependency-law.md")
 SHIPPING_PROFILES = ("headless", "2d", "3d", "full-2d", "full-3d")
 EDITOR_PACKAGE_PATTERN = (
     r"(?:open[-_]gpui|gpui)(?:[-_]|$)|nara[-_](?:editor|tooling)(?:[-_]|$)|dear[-_]imgui"
@@ -318,6 +320,12 @@ def check_fret_authoring():
         "nara_ui", re.compile(r"^(?:wgpu|winit)$"),
         "--no-default-features", "--features", "fret-authoring", "--target", "all",
     )
+
+
+def check_fret_adr(path=WORKSPACE_ADR):
+    contract = path.read_text(encoding="utf-8")
+    if not re.search(rf"(?<![0-9a-fA-F]){FRET_REVISION}(?![0-9a-fA-F])", contract):
+        raise SystemExit(f"{path} must reference the active Fret revision {FRET_REVISION}")
 
 
 def check_headless_physics_2d():
@@ -744,7 +752,11 @@ def check_linux_audio():
         raise SystemExit("Linux audio-pipewire must include PipeWire and its ALSA fallback")
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--skip-webgpu-tests", action="store_true",
+                        help="Skip the WebGPU shader unit-test build and run")
+    args = parser.parse_args(argv)
     check_core_dependency_boundaries()
     check_network_boundaries()
     check_tooling_boundaries()
@@ -754,7 +766,8 @@ if __name__ == "__main__":
     check_camera_and_picking_boundaries()
     check_vfx_3d_runtime()
     check_pbr_ownership()
-    check_webgpu_binding_budgets()
+    if not args.skip_webgpu_tests:
+        check_webgpu_binding_budgets()
     check_dev_2d()
     check_dev_3d()
     fret = r"fret(?:[-_]|$)"
@@ -848,6 +861,7 @@ if __name__ == "__main__":
         "--features", "desktop",
     )
     check_fret_authoring()
+    check_dependencies("nara_ui", SHIPPING_BANS, "--no-default-features", "--features", "runtime", "--target", "all")
     check_dependencies("nara_animation", re.compile(r"^(?:wgpu|winit|nara_render_data)$"), "--all-features", "--target", "all")
     check_dependencies("nara_scene_data", re.compile(r"^(?:nara_animation|spade|wgpu|winit)$"), "--all-features", "--target", "all")
     check_dependencies("nara_shader_build", re.compile(r"^(?:wgpu|winit|nara_ecs|bevy_ecs)$"), "--all-features")
@@ -879,6 +893,7 @@ if __name__ == "__main__":
         if not editor_packages.match(package) and package not in (*TOOLING_PACKAGES, "nara_import_baozi"):
             check_dependencies(package, DEPENDENCY_BANS, "--all-features", "--target", "all")
     check_locked_versions()
+    check_fret_adr()
     check_tool_targets()
     check_rust_sources()
     check_source_size()
@@ -889,3 +904,7 @@ if __name__ == "__main__":
     if lines > 100:
         print(f"Warning: {first_game} has {lines} lines, above the 100-line target")
     print("Dependency and source boundaries passed.")
+
+
+if __name__ == "__main__":
+    main()

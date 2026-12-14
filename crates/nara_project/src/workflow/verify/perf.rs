@@ -27,7 +27,7 @@ pub struct PerfBudgets {
 }
 
 impl PerfBudgets {
-    fn with_defaults(&self, defaults: BudgetLimits) -> Self {
+    fn with_defaults(&self, defaults: &BudgetLimits) -> Self {
         Self {
             max_entities: self.max_entities.or(defaults.max_entities),
             max_assets: self.max_assets.or(defaults.max_assets),
@@ -65,7 +65,7 @@ pub struct PerfReport {
 
 pub(super) fn run(
     project: &Path,
-    options: &VerifyOptions,
+    (options, limits): (&VerifyOptions, &BudgetLimits),
     context: &InspectionContext,
     inventory: &ProjectInspection,
     scenes: &[String],
@@ -76,31 +76,13 @@ pub(super) fn run(
         &mut impl FnMut(OutputLine),
     ),
 ) {
-    let mut defaults = context
-        .manifest
-        .verify
-        .as_ref()
-        .and_then(|verify| verify.budget.clone())
-        .unwrap_or_default();
-    if let Some(budget) = &options.budget {
-        if let Some(path) = &budget.config_file {
-            match super::budget::read_limits(path) {
-                Ok(file_limits) => defaults = defaults.override_with(&file_limits),
-                Err(error) => {
-                    report.diagnostics.push(error.diagnostic(Some(path)));
-                    return;
-                }
-            }
-        }
-        defaults = defaults.override_with(&budget.limits);
-    }
     let mut metrics = PerfReport {
         authored_assets: inventory.assets.len() as u64,
         source_bytes: inventory
             .assets
             .iter()
             .fold(0_u64, |bytes, asset| bytes.saturating_add(asset.byte_size)),
-        budgets: options.budgets.with_defaults(defaults),
+        budgets: options.budgets.with_defaults(limits),
         ..PerfReport::default()
     };
     #[cfg(feature = "delivery")]

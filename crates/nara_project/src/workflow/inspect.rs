@@ -207,6 +207,13 @@ pub(super) struct InspectionContext {
 impl InspectionContext {
     pub(super) fn open(project: &Path) -> Result<Self, InspectError> {
         let manifest = read_manifest_config(project).map_err(|error| Diagnostic::from(&error))?;
+        Self::from_manifest(project, manifest)
+    }
+
+    pub(super) fn from_manifest(
+        project: &Path,
+        manifest: ProjectManifest,
+    ) -> Result<Self, InspectError> {
         let index = Inspection::scan(project, &manifest)?;
         let mut schema_diagnostics = Vec::new();
         let cached = cached_schema(project, &mut schema_diagnostics);
@@ -227,6 +234,11 @@ impl InspectionContext {
             #[cfg(feature = "replay")]
             importers: inspection_importers().map_err(|error| Diagnostic::from(&error))?,
         })
+    }
+
+    #[cfg(feature = "replay")]
+    pub(super) fn pin_scene_documents(&mut self) {
+        self.index.pin_scene_documents();
     }
 
     #[cfg(feature = "replay")]

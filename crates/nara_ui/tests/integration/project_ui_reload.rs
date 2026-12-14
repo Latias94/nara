@@ -385,6 +385,80 @@ export component Hud() {
 }
 
 #[test]
+fn world_panel_selects_its_only_public_template_and_rejects_an_internal_row()
+-> Result<(), Box<dyn Error>> {
+    use nara_asset::load_asset_product_sync;
+    use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
+    use nara_ui::{Extent2d, UiAssetError, UiDocumentAsset, WorldUiMount};
+
+    let project = tempfile::tempdir()?;
+    let assets = project.path().join("assets");
+    fs::create_dir_all(assets.join("panels"))?;
+    write_fixture(
+        &assets,
+        HUD_FILE,
+        HUD_ID,
+        "nara.fret",
+        r#"@fret(1)
+import { Row } from "./panels/status.fret"
+export component Hud() {
+    tree_view(key: "outline", row_height: 20, row_template: "Row", row_capacity: 4) {
+        scroll_view(w: 80px, h: 60px, axis: .y) {
+            host_slot(key: "rows") as export part content
+        }
+    }
+}"#,
+    )?;
+    write_fixture(
+        &assets,
+        STATUS_FILE,
+        STATUS_ID,
+        "nara.fret",
+        r#"@fret(1)
+export component Row() {
+    frame(w: 80px, h: 20px) as export part item
+}"#,
+    )?;
+    let mut app = watch_project(project.path())?;
+    app.add_plugin(Spatial3dPlugin)?;
+    let world = app.world_mut()?;
+    let reference = AssetProductRef::primary(HUD_ID.parse()?);
+    let handle = load_asset_product_sync::<UiDocumentAsset>(world, reference)?;
+    let panel = WorldUiMount::from_document(
+        handle,
+        nara_core::Vec2::ONE,
+        Extent2d::new(100, 100).unwrap(),
+    );
+    let automatic = world.spawn((panel.clone(), Transform3d::default())).id();
+    let explicit = world
+        .spawn((
+            panel.0,
+            panel.1.with_template("Row"),
+            Transform3d::default(),
+        ))
+        .id();
+    app.update_with_delta(Duration::ZERO)?;
+    let ui = app.world().non_send::<Ui>();
+    let id = ui.world_ui_id(automatic).unwrap_or_else(|| {
+        panic!(
+            "the public entry should mount: {:?}",
+            ui.world_ui_mount_error(automatic)
+        )
+    });
+    let document = ui.document(id).unwrap();
+    assert!(
+        document
+            .tree()
+            .find_by_key(document.root(), "outline")
+            .is_some()
+    );
+    assert!(
+        matches!(ui.world_ui_mount_error(explicit), Some(UiAssetError::UnknownTemplate(name)) if name == "Row")
+    );
+    Ok(())
+}
+
+#[test]
 fn project_watch_rebinds_an_imported_document_with_a_broken_previous_shader()
 -> Result<(), Box<dyn Error>> {
     const OLD: &str = "previous.ui.wgsl";

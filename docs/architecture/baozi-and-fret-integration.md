@@ -137,19 +137,27 @@ material. PLY validates and skips extra declared elements and list properties.
 
 ## Fret
 
-`presentation-ui` installs the hostless overlay in a normal game. `UiDocument` mounts an exported
-`@fret(1)` component and retains its state. `mount_ui_asset` loads the admitted Fret package
-(`NUID`) and its typed resources from an NPAK. During development, enable `ui-authoring` and
+`presentation-ui` installs the hostless overlay in a game. `UiDocument::from_fretb` mounts an
+exported component from a verified Fret v1 image and retains its state. Code that embeds an image
+can supply authored host keys via `FretHostBindings`. `mount_ui_asset` loads a cooked Fret package
+(`NUID`) with its binding metadata and typed resources from an NPAK. `full-2d`, `full-3d`,
+`nara_ui/runtime`, and shipping reference games link zero `fret-compiler` or `fret-syntax`.
+For source preview, enable `ui-source` directly or through `dev-2d` and `dev-3d`.
+For development import and hot reload, enable `ui-authoring` and
 `asset-watch`, register the Fret importers on the project source, and install
 `ProjectImportWatchPlugin` after `AssetPlugin`. A sprite with `texture: asset("ui.atlas.json/panel")`
 resolves to a region and its nine-slice insets in the cooked UI atlas (`NUIA`). Use a portable
 relative sprite name after the atlas path. `@material("pulse.ui.wgsl")` and its `.ui.wesl`
-counterpart use the Fret custom quad interface. Project documents can import the bundled App Kit
+counterpart use the Fret custom quad interface. Cook requires an existing Fret shader for every
+`@material` and accepts empty parameter lists. Project documents can import the bundled App Kit
 from `@fret_ui/app` and its icons from `@fret_ui/icons`.
 
-Development reloads reuse the live node tree when the mount already admits the material bindings
-required by the new revision. Adding a material name admits a new mount, which resets node
-identity, focus, and IME composition. Resource admission must succeed before publication.
+Development reloads settle controller outputs with the live state and locale on a detached
+candidate. After resource admission, successful reloads retain compatible nodes and their input state.
+
+Check embedded examples, HUDs, and runtime fixtures with
+`cargo run --locked -p nara_ui --features fret-authoring --example rebuild_fretb -- --check`.
+Pass `--write` to rebuild them after editing the matching `.fret` sources.
 
 [First game](../../examples/first_game.rs)
 [Fret authoring](../../crates/nara_ui/src/authoring.rs)
@@ -159,13 +167,14 @@ identity, focus, and IME composition. Resource admission must succeed before pub
 `nara_ui` records into Nara's final render pass using the same device, queue, and encoder.
 Cargo identifies a package by its source as well as its name and version. The old WGPU Git
 pin also lacked the `TextureFormat::is_srgb()` method Fret calls. Nara and the companion
-Open-GPUI integration resolve the crates.io `wgpu 30.0.2` release. The Fret v1 revision pins the
-compiler, hostless runtime, atlas parser, and shared quad ABI used by Cook.
+Open-GPUI integration resolve the crates.io `wgpu 30.0.2` release. The active Fret v1 revision
+`ea50feda538ae84d25c1aa9584bd2469c0c521f0` pins the compiler, hostless runtime, atlas parser,
+and shared quad ABI used by Cook.
 [Dependency contract](adr/ADR-001-workspace-and-dependency-law.md)
-[Fret revision](https://github.com/fret-ui/fret/commit/364cc9d56b99ee1f994ab8652cbf97d5542233e4)
+[Fret revision](https://github.com/fret-ui/fret/commit/ea50feda538ae84d25c1aa9584bd2469c0c521f0)
 
-The previous Fret revision uploaded instance data when preparing an unchanged nonempty draw
-list, so the host cached preparation. Fret now tracks the draw-list identity and revision, render
+Earlier Fret integrations uploaded instance data when preparing an unchanged nonempty draw
+list, so the host cached preparation. The current renderer tracks the draw-list identity and revision, render
 target, queue, and renderer resources. The game UI retains its draw list when layout or paint
 invalidation produces the same commands and glyphs, as when the pointer hovers over static text.
 It retains one pass state per target and calls Fret's preparation each frame. DX12 and Vulkan each

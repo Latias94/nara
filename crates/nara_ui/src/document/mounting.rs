@@ -6,7 +6,7 @@ use fret_core::{
     layout::{EdgeInsets, Length, SafeEdge},
 };
 use fret_data::{
-    BlueprintError, DataStore, SurfaceEnvironment,
+    BlueprintError, DataStore, PathPrivacy, SurfaceEnvironment,
     runtime::{BundleError, BundleMaterialBinding, BundleMountOptions, FretBundle},
 };
 #[cfg(feature = "fret-source")]
@@ -17,12 +17,12 @@ use fret_data::{
 use fret_render::DrawList;
 
 use super::{BundleProgram, DocumentMount, UiDocument, UiDocumentInner};
-use crate::{FretHostBindings, mounted_asset::UiResources};
+use crate::{FretHostBindings, UiAssetError, mounted_asset::UiResources};
 
 // Each Fret owner has its own allocation so construction and reload staging can
 // move these handles without materializing a large aggregate on the caller's stack.
 pub(super) struct DocumentState {
-    tree: Box<UiTree>,
+    pub(super) tree: Box<UiTree>,
     pub(super) data: Box<DataStore>,
     controls: Box<BaseRuntime>,
 }
@@ -40,6 +40,41 @@ impl DocumentState {
 }
 
 impl BundleProgram {
+    pub(crate) fn validate_host_bindings(&self) -> Result<(), UiAssetError> {
+        if !self.bindings.externs.is_empty() {
+            let externs = self.image.externs()?;
+            for name in &self.bindings.externs {
+                if !externs.iter().any(|external| external.name == name) {
+                    return Err(UiAssetError::UnknownExtern(name.clone()));
+                }
+            }
+        }
+        for name in &self.bindings.actions {
+            if self.image.action_descriptor(name).is_none() {
+                return Err(UiAssetError::UnknownAction(name.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn select_template(&self, requested: Option<&str>) -> Result<String, UiAssetError> {
+        let mut entries = self.image.entry_names()?;
+        entries.retain(|entry| {
+            !self
+                .internal_row_entries
+                .iter()
+                .any(|row| row == entry.as_str())
+        });
+        match requested {
+            Some(name) if entries.iter().any(|entry| entry == name) => Ok(name.to_owned()),
+            Some(name) => Err(UiAssetError::UnknownTemplate(name.to_owned())),
+            None => match entries.as_slice() {
+                [only] => Ok(only.to_string()),
+                _ => Err(UiAssetError::TemplateRequired),
+            },
+        }
+    }
+
     fn with_options<T>(
         &self,
         data: &mut DataStore,
@@ -47,12 +82,27 @@ impl BundleProgram {
         environment: Option<SurfaceEnvironment>,
         apply: impl FnOnce(&mut DataStore, BundleMountOptions<'_>) -> Result<T, BundleError>,
     ) -> Result<T, BundleError> {
-        let extern_paths = self
-            .bindings
-            .externs
-            .iter()
-            .map(|name| data.path(name))
-            .collect::<Vec<_>>();
+        let mut extern_paths = Vec::new();
+        if !self.bindings.externs.is_empty() {
+            for external in self.image.externs()? {
+                if !self
+                    .bindings
+                    .externs
+                    .iter()
+                    .any(|name| name == external.name)
+                {
+                    continue;
+                }
+                let path = data.find_path(external.name).unwrap_or_else(|| {
+                    let path = data.path(external.name);
+                    if external.is_secret() {
+                        let _ = data.set_privacy(path, PathPrivacy::Secret);
+                    }
+                    path
+                });
+                extern_paths.push(path);
+            }
+        }
         let actions = self
             .bindings
             .actions
@@ -102,6 +152,10 @@ impl UiDocument {
     }
 
     /// Verifies and mounts a named template from a precompiled Fret v1 image.
+    ///
+    /// Use this in `nara`'s `full-2d` and `full-3d` profiles or with `nara_ui/runtime`.
+    /// Use [`Self::from_fretb_with_bindings`] to connect named host data and actions.
+    /// Cook carries those bindings and asset links for [`crate::mount_ui_asset`].
     pub fn from_fretb(bytes: &[u8], template: &str) -> Result<Self, BundleError> {
         let bundle = FretBundle::from_fretb(bytes, &Default::default())?;
         Self::from_bundle(&bundle, template)
@@ -113,6 +167,7 @@ impl UiDocument {
             BundleProgram {
                 image: bundle.clone(),
                 bindings: Arc::default(),
+                internal_row_entries: Arc::default(),
             },
             template,
             Arc::default(),
@@ -120,19 +175,20 @@ impl UiDocument {
     }
 
     /// Mounts a precompiled image with explicit names for host data and actions.
+    /// Every supplied name must match its authored host key in the image. Supply the
+    /// bindings the host uses. Secret extern paths take their privacy from the image.
     pub fn from_fretb_with_bindings(
         bytes: &[u8],
         template: &str,
         bindings: FretHostBindings,
-    ) -> Result<Self, BundleError> {
-        Self::with_resources(
-            BundleProgram {
-                image: FretBundle::from_fretb(bytes, &Default::default())?,
-                bindings: Arc::new(bindings),
-            },
-            template,
-            Arc::default(),
-        )
+    ) -> Result<Self, UiAssetError> {
+        let program = BundleProgram {
+            image: FretBundle::from_fretb(bytes, &Default::default())?,
+            bindings: Arc::new(bindings),
+            internal_row_entries: Arc::default(),
+        };
+        program.validate_host_bindings()?;
+        Ok(Self::with_resources(program, template, Arc::default())?)
     }
 
     pub(crate) fn with_resources(
@@ -277,27 +333,51 @@ impl UiDocument {
         &mut self,
         next: BundleProgram,
         resources: Arc<UiResources>,
-    ) -> Result<(), BundleError> {
+    ) -> Result<(), UiAssetError> {
+        // Settle controller outputs on a detached copy before reconciling retained live nodes.
+        self.bundle_candidate(next.clone(), &resources)?;
+        self.reload_bundle(next, resources)
+    }
+
+    pub(crate) fn bundle_candidate(
+        &self,
+        program: BundleProgram,
+        resources: &Arc<UiResources>,
+    ) -> Result<Self, UiAssetError> {
+        let mut candidate = self.detached()?;
+        candidate.reload_bundle(program, Arc::clone(resources))?;
+        Ok(candidate)
+    }
+
+    fn reload_bundle(
+        &mut self,
+        next: BundleProgram,
+        resources: Arc<UiResources>,
+    ) -> Result<(), UiAssetError> {
         let inner = &mut self.inner;
         let Some(DocumentMount::Bundle { program, mount }) = inner.mount.as_mut() else {
             return Err(BundleError::Mount {
                 code: "E410",
                 message: "binary patches require a bundle-mounted document",
-            });
+            }
+            .into());
         };
+        next.select_template(Some(&inner.template))?;
         next.with_options(&mut inner.data, &resources, None, |data, options| {
             mount.reload(&next.image, &inner.template, &mut inner.tree, data, options)
         })?;
         inner
             .controls
             .reconcile_bundle(&mut inner.tree, &mut inner.data, mount);
+        inner
+            .controls
+            .flush_bundle(&mut inner.tree, &mut inner.data, mount)?;
         *program = next;
         self.replace_resources(resources);
         Ok(())
     }
 }
 
-#[cfg(any(feature = "fret-source", feature = "wgpu"))]
 pub(super) fn bundle_error(error: BundleError) -> BlueprintError {
     BlueprintError::new(Default::default(), error.to_string())
 }

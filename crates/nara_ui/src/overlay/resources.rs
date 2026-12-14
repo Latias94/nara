@@ -300,10 +300,11 @@ impl SurfaceGpu {
         patch: Option<&UiBundlePatch>,
     ) -> Result<(), WgpuRenderError> {
         let mut candidate = match patch {
-            Some(patch) => document.bundle_candidate(patch.program.clone(), &patch.resources),
-            None => document.detached(),
-        }
-        .map_err(validation)?;
+            Some(patch) => document
+                .bundle_candidate(patch.program.clone(), &patch.resources)
+                .map_err(validation)?,
+            None => document.detached().map_err(validation)?,
+        };
         if let Some(textures) = staged
             .as_deref()
             .and_then(|staged| staged.textures.as_ref())

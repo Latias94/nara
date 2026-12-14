@@ -2,4 +2,5 @@
 
 export component Hud() {
     sprite(key: "warm", w: 48px, h: 48px, texture: asset("color.png"))
+    button(key: "focus", w: 16px, h: 16px)
 }

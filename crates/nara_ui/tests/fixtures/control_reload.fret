@@ -1,0 +1,13 @@
+@fret(1)
+
+extern readonly rows: List<Int>
+extern readonly label: String
+action pulse() = "hud.pulse"
+
+export component Hud() {
+    row {
+        button(key: "previous", label: label, w: 80px, h: 30px) {
+            on click => emit pulse()
+        }
+    }
+}

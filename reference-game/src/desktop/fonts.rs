@@ -95,6 +95,7 @@ mod tests {
 
         for (sample, expected_font) in [("夜间中继", &sc), ("ひらがなカタカナ", &jp), ("𠮷", &jp)]
         {
+            // Rebuild with the nara_ui example `rebuild_fretb -- --write`.
             let mut document = UiDocument::from_fretb_with_bindings(
                 include_bytes!("fonts.fretb"),
                 "Test",

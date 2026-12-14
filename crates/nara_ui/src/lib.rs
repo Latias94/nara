@@ -1,4 +1,10 @@
 //! Fret documents, game surfaces, input, and asset delivery on the Nara runtime.
+//!
+//! `runtime` mounts verified `.fretb` and cooked UI assets without `fret-compiler` or
+//! `fret-syntax`. Nara's `full-2d` and `full-3d` use this runtime. `fret-source`
+//! (`nara/ui-source`, included in `dev-2d` and `dev-3d`) enables source preview,
+//! and `fret-authoring` (`nara/ui-authoring`) adds Cook importers. Use `FretHostBindings`
+//! for embedded images or load Cook's binding and resource metadata with `mount_ui_asset`.
 
 #![forbid(unsafe_code)]
 
@@ -42,6 +48,7 @@ fn test_bundle(bytes: &[u8]) -> document::BundleProgram {
     document::BundleProgram {
         image: fret_data::runtime::FretBundle::from_fretb(bytes, &Default::default()).unwrap(),
         bindings: Default::default(),
+        internal_row_entries: Default::default(),
     }
 }
 

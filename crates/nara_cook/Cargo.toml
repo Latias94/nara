@@ -16,7 +16,6 @@ schema-3d = ["dep:nara_physics3d", "nara_camera_rig/3d", "nara_animation/skeleta
 source-preview = ["delivery", "nara_scene/hot-reload"]
 web-export = ["delivery", "dep:brotli", "dep:flate2", "dep:wasmparser"]
 delivery = [
-    "dep:blake3",
     "dep:nara_animation",
     "dep:nara_render_core",
     "dep:nara_ui",
@@ -30,7 +29,7 @@ delivery = [
 ]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
-blake3 = { workspace = true, optional = true }
+blake3.workspace = true
 brotli = { version = "9", optional = true }
 flate2 = { version = "1", optional = true }
 nara_animation = { workspace = true, optional = true, features = ["cook"] }

@@ -15,6 +15,7 @@ use crate::{
 
 use super::settings::Settings;
 
+// Rebuild with the nara_ui example `rebuild_fretb -- --write`.
 const HUD: &[u8] = include_bytes!("hud.fretb");
 const DEFAULT_CONTROLS: &str =
     "WASD / ARROWS   Fly               R / ENTER   Restart               ESC   Quit";

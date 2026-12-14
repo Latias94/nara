@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[[example]]
+name = "rebuild_fretb"
+required-features = ["fret-authoring"]
+
 [dependencies]
 blake3.workspace = true
 fret-a11y = { workspace = true, optional = true }

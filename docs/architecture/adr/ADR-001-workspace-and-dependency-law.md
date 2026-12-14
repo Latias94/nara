@@ -18,7 +18,7 @@ dependencies. Shared textures require Cargo to resolve the same WGPU package ide
 | `nara` | Own the engine, reference games, and workflows. Use Rust Edition 2024 and MSRV `1.100.0`. |
 | `baozi` | Import GLB, glTF, OBJ, PLY, and STL through the authoring-only `nara_import_baozi`. Use crates.io `baozi = "0.2"`, currently locked to `0.2.2`. |
 | `dockspace` | Use the crates.io `0.1.0` release as the docking session engine. `fret-host` integrates it directly for M15B. |
-| `fret` | Pin every `fret-*` package, including hostless `fret-base`, to `364cc9d56b99ee1f994ab8652cbf97d5542233e4` from `https://github.com/fret-ui/fret` across the active lockfiles. |
+| `fret` | Pin every `fret-*` package, including hostless `fret-base`, to `ea50feda538ae84d25c1aa9584bd2469c0c521f0` from `https://github.com/fret-ui/fret` across the active lockfiles. |
 
 Dependencies point inward toward a dimension-independent, GPU- and window-free core. Runtime
 crates own game services. `nara_scene_data` owns scene authoring documents, built-in component
@@ -60,6 +60,9 @@ executable from the `nara_shot` workspace member. See [the workspace map](../ove
 Keep editor, project tooling, Open-GPUI, `dockspace`, `fret-host`, `bevy_reflect`, model parsers,
 authoring codecs and watchers, `nara_dev_protocol`, and `tempfile` outside all five shipping profiles.
 Fret's runtime PNG decoder is limited to bitmap font rasterization through `fret-render`.
+`full-2d`, `full-3d`, `nara_ui/runtime`, and both reference-game shipping `desktop` profiles
+mount `.fretb` and cooked UI with zero `fret-compiler` or `fret-syntax` dependencies.
+Source authoring uses `ui-source` (included in `dev-2d` and `dev-3d`) or `ui-authoring` for Cook.
 Project tooling includes `nara_manifest`, `nara_cook`, `nara_bake_lighting`, `nara_project`, `nara_cli`,
 and `nara_shot`. The headless tooling crates stay free of WGPU and Winit. `nara_manifest` also excludes
 Rapier, Recast, and `nara_audio`. The isolated `nara_cook/2d` graph excludes Rapier 3D, Recast,
@@ -102,8 +105,8 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
   and explicit `-p nara`. Cargo metadata verifies repository tool target references.
   These graphs also exclude development Play features and, where rendering is enabled, runtime
   WESL (`edges="normal"`). Native full profiles and native reference-game `desktop` graphs exclude
-  `web-sys`. The script enforces one registry WGPU identity per lockfile, the shared Fret Git pin,
-  and aligned package versions. `nara_ui` with only `fret-authoring` stays free of `wgpu` and
+  `web-sys`. The script enforces one registry WGPU identity per lockfile, the shared Fret Git pin
+  and its presence in this ADR, and aligned package versions. `nara_ui` with only `fret-authoring` stays free of `wgpu` and
   `winit` across all targets. `nara_animation`, `nara_render_data`, `nara_project`, and
   `nara_import_baozi` stay GPU- and window-free. `nara_animation/runtime` excludes Spade and RON,
   and all features of `nara_scene` exclude Spade. Rapier 2D uses Spade through Parry in 2D profiles.

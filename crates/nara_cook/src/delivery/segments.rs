@@ -301,8 +301,13 @@ fn prune_packs(directory: &mut SourceDirectory, manifest: &AssetBuildManifest) {
         let Some(name) = entry.name.to_str() else {
             continue;
         };
-        let normalized = name.to_ascii_lowercase();
-        if normalized.ends_with(".npak") && !active.contains(&normalized) {
+        if let Some(digest) = name.strip_suffix(".npak")
+            && digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            && !active.contains(name)
+        {
             // Readers can still hold a file from an older generation. Retry any
             // file the platform is unable to unlink on the next successful Cook.
             let _ = remove_if_present(directory, name);

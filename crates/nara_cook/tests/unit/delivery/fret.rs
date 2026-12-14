@@ -121,6 +121,54 @@ export component Panel() {
 }
 
 #[test]
+fn cooked_password_input_binds_the_secret_extern_privately() {
+    use nara_ui::{UiDocument, UiValue, core::layout::ViewportMetrics, data::PathPrivacy};
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    fixture(project);
+    select_asset(project, HUD);
+    write(
+        &project.join("assets"),
+        "login.fret",
+        HUD,
+        "nara.fret",
+        r#"@fret(1)
+import { PasswordInput } from "@fret_ui/app"
+extern password: Secret<String> = "login.password"
+export component Login() {
+    PasswordInput(value <=> password)
+}"#,
+    );
+    let report = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    let archive = NpakArchive::from_bytes(fs::read(report.archive).unwrap()).unwrap();
+    let cooked = archive
+        .read_kind(HUD.parse().unwrap(), NpakEntryKind::FretBundle)
+        .unwrap();
+    let asset = FretDocumentAsset::from_cooked(&cooked).unwrap();
+    assert_eq!(asset.bindings().externs, ["login.password"]);
+    let mut document =
+        UiDocument::from_fretb_with_bindings(asset.fretb(), "Login", asset.bindings().clone())
+            .unwrap();
+    let path = document.data().find_path("login.password").unwrap();
+    let secret = UiValue::Str("fixture-password".into());
+    assert_eq!(document.data().privacy(path), Some(PathPrivacy::Secret));
+    assert!(document.data_mut().set(path, secret.clone()));
+    document
+        .prepare(ViewportMetrics::new([320.0, 120.0]), 1.0, 0.0)
+        .unwrap();
+    assert!(
+        document
+            .tree()
+            .find_by_key(document.root(), "password_input")
+            .is_some()
+    );
+    assert_eq!(document.data().get(path), Some(&secret));
+    assert_eq!(document.data().public_value(path), None);
+    assert_eq!(document.data().snapshot(), Default::default());
+}
+
+#[test]
 fn cook_rejects_shader_and_fret_authoring_sources_marked_raw() {
     for file in [
         "hud.FRET",
