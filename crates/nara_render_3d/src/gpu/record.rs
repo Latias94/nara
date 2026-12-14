@@ -1,19 +1,19 @@
-use crate::{DecalTargets3d, EffectView3d};
-use nara_render_core::gpu::ViewStepId;
 use nara_render_core::{
     ExtractedView, ViewLoadOp,
     gpu::{
-        RenderPassContext, SubmissionPassContext, ViewFrameContext3d, ViewPassResources,
-        WgpuRenderError, begin_color_pass,
+        GraphResourceKey, RenderPassContext, SubmissionPassContext, ViewFrameContext3d,
+        ViewPassResources, ViewStepId, WgpuRenderError, begin_color_pass, begin_raster_pass,
+        color_attachment, depth_attachment,
     },
 };
 
 use crate::{
-    FeatureHook, MsaaSamples, ProjectedLightMask, Render3dShared, ViewBlackboard, WindField3d,
+    DecalTargets3d, EffectView3d, FeatureHook, MsaaSamples, ProjectedLightMask, Render3dShared,
+    ViewBlackboard, WindField3d,
 };
 
 use super::{
-    FeatureViewBase, FrameData, Gpu3dPass, GtaoPipelines, MsaaPipelines, ViewRecord, auto_exposure,
+    FeatureViewBase, FrameData, Gpu3dPass, GtaoPipelines, ViewRecord, auto_exposure,
     begin_depth_pass, begin_depth_pass_with_load, color_load, feature_csm_requested,
     gtao::SsilHistoryAdmission,
     motion,
@@ -170,17 +170,14 @@ impl Gpu3dPass {
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
             let preserve_outside =
                 pass.has_read(nara_render_core::gpu::GraphResourceKey::SCENE_COLOR);
-            return gpu
-                .msaa
-                .get_or_insert_with(|| MsaaPipelines::new(context.device))
-                .clear_viewport_color(
-                    context,
-                    target,
-                    view.viewport,
-                    color,
-                    preserve_outside,
-                    self.frame,
-                );
+            return gpu.raster_msaa(context.device).clear_viewport_color(
+                context,
+                target,
+                view.viewport,
+                color,
+                preserve_outside,
+                self.frame,
+            );
         }
         if step == schedule::DEPTH_COPY {
             let source = pass
@@ -358,6 +355,59 @@ impl Gpu3dPass {
             fog_uniform: bytemuck::cast(self.scene.view_fog(view.id, batches.camera)),
             active_cascades,
         };
+        if let Some((output, label, _)) = schedule::SURFACES
+            .into_iter()
+            .find(|(_, label, _)| step == ViewStepId::new(label))
+        {
+            use crate::FeatureSurfaceOutputs::*;
+            if output == Velocity && temporal.reset_geometry {
+                return Ok(());
+            }
+            let key = GraphResourceKey::new("nara.3d", label);
+            let target = pass.write(key)?.target;
+            let depth = pass.read(texture::DEPTH)?;
+            let mut attachments = feature_base.build(target.format, None, None, None);
+            attachments.sample_count = 1;
+            attachments.raster_depth = Some(depth.target.view);
+            attachments.raster_depth_residency = depth.allocation_id;
+            let cascades = active_cascades.is_some();
+            let active = |f: &&mut Box<dyn crate::RenderFeature3d>| {
+                schedule::surface_feature(f.as_ref(), view, cascades)
+            };
+            let mut prepare = feature_prepare(context);
+            for feature in self.features.iter_mut().flatten().filter(active) {
+                feature.prepare_surface_output(output, &mut prepare, &attachments)?;
+            }
+            let preserve = pass.has_read(key);
+            let load = if preserve {
+                wgpu::LoadOp::Load
+            } else {
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            };
+            if output == ReactiveMask && preserve {
+                let gpu = self.gpu.as_mut().expect("initialized");
+                gpu.raster_msaa(context.device).clear_viewport_color(
+                    context,
+                    target,
+                    view.viewport,
+                    nara_core::Color::BLACK,
+                    true,
+                    self.frame,
+                )?;
+            }
+            let depth = depth_attachment(depth.target.view, None, wgpu::StoreOp::Store);
+            let mut raster = begin_raster_pass(
+                context.encoder,
+                label,
+                &[color_attachment(target.view, load, None)],
+                Some(depth),
+            );
+            for feature in self.features.iter_mut().flatten().filter(active) {
+                set_viewport(&mut raster, view.viewport);
+                feature.draw_surface_output(output, &mut raster, &attachments)?;
+            }
+            return Ok(());
+        }
         let input_hook = match step {
             schedule::ATLAS => Some(FeatureHook::LocalShadow),
             schedule::CULL_MAIN => Some(FeatureHook::Cull),
@@ -367,11 +417,7 @@ impl Gpu3dPass {
         };
         if let Some(hook) = input_hook {
             let feature_view = feature_base.build(context.target.format, None, None, None);
-            let mut gpu = crate::RenderFeature3dPrepare {
-                context,
-                scratch: None,
-                scene_lighting_layout: None,
-            };
+            let mut gpu = feature_prepare(context);
             for stage in &mut self.features {
                 for (index, feature) in stage.iter_mut().enumerate().filter(|(_, feature)| {
                     feature
@@ -410,11 +456,7 @@ impl Gpu3dPass {
             );
             feature_view.opaque_depth_residency = depth.and_then(|read| read.allocation_id);
             super::screen_lighting::feature_inputs(&mut feature_view, pass)?;
-            let mut gpu = crate::RenderFeature3dPrepare {
-                context,
-                scratch: None,
-                scene_lighting_layout: None,
-            };
+            let mut gpu = feature_prepare(context);
             for &(stage, index) in &shared_plan.order {
                 let feature = &mut self.features[stage][index];
                 let mut board = ViewBlackboard::new(
@@ -611,26 +653,21 @@ impl Gpu3dPass {
                 return Ok(());
             }
             schedule::MSAA_SEED | schedule::SCENE_COLOR_COPY => {
-                return gpu
-                    .msaa
-                    .get_or_insert_with(|| MsaaPipelines::new(context.device))
-                    .copy_color(
-                        context,
-                        pass.read(texture::COPY_SOURCE)?.target,
-                        pass.write(texture::COPY_DESTINATION)?.target,
-                        if step == schedule::MSAA_SEED { 4 } else { 1 },
-                        self.frame,
-                    );
+                return gpu.raster_msaa(context.device).copy_color(
+                    context,
+                    pass.read(texture::COPY_SOURCE)?.target,
+                    pass.write(texture::COPY_DESTINATION)?.target,
+                    if step == schedule::MSAA_SEED { 4 } else { 1 },
+                    self.frame,
+                );
             }
             schedule::DEPTH_RESOLVE | schedule::DEPTH_RESOLVE_LOAD => {
-                gpu.msaa
-                    .get_or_insert_with(|| MsaaPipelines::new(context.device))
-                    .resolve_depth(
-                        context,
-                        pass.read(texture::DEPTH)?.target,
-                        pass.write(texture::DEPTH)?.target,
-                        step == schedule::DEPTH_RESOLVE_LOAD,
-                    );
+                gpu.raster_msaa(context.device).resolve_depth(
+                    context,
+                    pass.read(texture::DEPTH)?.target,
+                    pass.write(texture::DEPTH)?.target,
+                    step == schedule::DEPTH_RESOLVE_LOAD,
+                );
                 return Ok(());
             }
             schedule::NORMAL | schedule::NORMAL_LOAD => {
@@ -647,17 +684,18 @@ impl Gpu3dPass {
                 return gpu.resolve_surface_replay(context, view, pass, output, self.frame);
             }
             schedule::OUTLINE_CLEAR => {
-                gpu.msaa
-                    .get_or_insert_with(|| MsaaPipelines::new(context.device))
-                    .clear_outline(context, pass.write(texture::OUTLINE)?.target, view.viewport);
+                gpu.raster_msaa(context.device).clear_outline(
+                    context,
+                    pass.write(texture::OUTLINE)?.target,
+                    view.viewport,
+                );
                 return Ok(());
             }
             _ => {}
         }
 
         let depth_clear = (step == schedule::DEPTH_LOAD).then(|| {
-            gpu.msaa
-                .get_or_insert_with(|| MsaaPipelines::new(context.device))
+            gpu.raster_msaa(context.device)
                 .depth_clear(context.device)
                 .clone()
         });
@@ -865,5 +903,15 @@ impl Gpu3dPass {
             }
             _ => Err(WgpuRenderError::InvalidTarget("unknown 3D graph step")),
         }
+    }
+}
+
+fn feature_prepare<'a, 'frame>(
+    context: &'a mut RenderPassContext<'frame>,
+) -> crate::RenderFeature3dPrepare<'a, 'frame> {
+    crate::RenderFeature3dPrepare {
+        context,
+        scratch: None,
+        scene_lighting_layout: None,
     }
 }

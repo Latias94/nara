@@ -63,7 +63,7 @@ impl Render3dShared {
     /// 1× `Rgba16Float`, readable as `texture_2d<f32>`.
     /// RGB is a signed, camera-facing view-space unit normal (+X right, +Y up, +Z back).
     /// Opaque and alpha-masked meshes supply their material shading normals. For depth
-    /// written by other draws, normals are reconstructed from reverse-Z depth.
+    /// written by other draws, normals are reconstructed unless a feature supplies an override.
     /// Alpha is zero for background and one for a covered pixel.
     pub const NORMAL_LABEL: &str = nara_render_core::gpu::post_process::NORMAL_LABEL;
 
@@ -92,6 +92,17 @@ impl Render3dShared {
     /// A 4× view takes velocity from the closest depth sample. Scope consumers to the
     /// cameras with enabled [`crate::MotionVectors3d`].
     pub const VELOCITY_LABEL: &str = nara_render_core::gpu::post_process::VELOCITY_LABEL;
+    /// On-demand 1× `R8Unorm`. Zero is stable and one is fully reactive.
+    pub const REACTIVE_MASK_LABEL: &str = "3d.reactive_mask";
+}
+
+/// Single-sample outputs drawn against the final, read-only reverse-Z depth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeatureSurfaceOutputs {
+    Normals,
+    Velocity,
+    /// Write reactivity in the red channel. Use max blending for overlapping contributions.
+    ReactiveMask,
 }
 
 /// An insertion point for submission work or view draws.
@@ -224,6 +235,7 @@ bitflags::bitflags! {
         const OPAQUE_HISTORY = 1 << 12;
         /// Draw depth into each active local-light shadow tile.
         const CAST_LOCAL_SHADOWS = 1 << 13;
+        const WRITE_SURFACE_OUTPUTS = 1 << 14;
     }
 }
 
@@ -702,6 +714,26 @@ fn missing_feature_pipeline(pipeline: ViewPipelineId) -> PluginError {
 /// color with premultiplied alpha and keep draws within the view's viewport.
 /// An error rejects the frame through the renderer's normal error path.
 pub trait RenderFeature3d: Send + Sync + 'static {
+    /// Prepares the requested attachment using its format and camera data.
+    fn prepare_surface_output(
+        &mut self,
+        _output: FeatureSurfaceOutputs,
+        _gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        _view: &RenderFeature3dView<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
+
+    /// Draw visible feature coverage with depth writes disabled.
+    fn draw_surface_output(
+        &mut self,
+        _output: FeatureSurfaceOutputs,
+        _pass: &mut wgpu::RenderPass<'_>,
+        _view: &RenderFeature3dView<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
+
     /// Stages frame-wide resource retirement against the admitted destination set.
     fn begin_frame_extraction(
         &mut self,

@@ -21,6 +21,7 @@ use nara_input::InputSet;
 use super::{
     CommitOrigins, TransactionId, UiBindable, UiBindingResult, UiCommit, UiCommitError, UiValue,
     dispatch::{EditBaseline, EditControl, apply, apply_commits},
+    live::{LiveEdits, UiLivePreviewMode, UiTransactionOutcome, flush_live_edits},
 };
 use crate::{UI_PLUGIN_ID, Ui, UiActionEvent, UiId};
 
@@ -45,6 +46,15 @@ pub trait UiBindingAppExt {
         &mut self,
         ui: UiId,
         prefix: &str,
+    ) -> Result<&mut Self, PluginError> {
+        self.bind_ui_resource_with_mode::<R>(ui, prefix, UiLivePreviewMode::CommitOnly)
+    }
+
+    fn bind_ui_resource_with_mode<R: Resource<Mutability = Mutable> + UiBindable>(
+        &mut self,
+        ui: UiId,
+        prefix: &str,
+        mode: UiLivePreviewMode,
     ) -> Result<&mut Self, PluginError>;
 
     fn bind_ui_component<C: Component<Mutability = Mutable> + UiBindable>(
@@ -52,14 +62,25 @@ pub trait UiBindingAppExt {
         ui: UiId,
         entity: Entity,
         prefix: &str,
+    ) -> Result<&mut Self, PluginError> {
+        self.bind_ui_component_with_mode::<C>(ui, entity, prefix, UiLivePreviewMode::CommitOnly)
+    }
+
+    fn bind_ui_component_with_mode<C: Component<Mutability = Mutable> + UiBindable>(
+        &mut self,
+        ui: UiId,
+        entity: Entity,
+        prefix: &str,
+        mode: UiLivePreviewMode,
     ) -> Result<&mut Self, PluginError>;
 }
 
 impl UiBindingAppExt for App {
-    fn bind_ui_resource<R: Resource<Mutability = Mutable> + UiBindable>(
+    fn bind_ui_resource_with_mode<R: Resource<Mutability = Mutable> + UiBindable>(
         &mut self,
         ui: UiId,
         prefix: &str,
+        mode: UiLivePreviewMode,
     ) -> Result<&mut Self, PluginError> {
         let fields = binding_fields(prefix, R::ui_fields())?;
         install(
@@ -69,6 +90,8 @@ impl UiBindingAppExt for App {
             TypeId::of::<R>(),
             project_resources::<R>,
             BoundSource {
+                mode,
+                type_id: TypeId::of::<R>(),
                 target: BindingSource::Resource,
                 edit: |world, _, field, commit, baseline| {
                     apply(
@@ -85,11 +108,12 @@ impl UiBindingAppExt for App {
         )
     }
 
-    fn bind_ui_component<C: Component<Mutability = Mutable> + UiBindable>(
+    fn bind_ui_component_with_mode<C: Component<Mutability = Mutable> + UiBindable>(
         &mut self,
         ui: UiId,
         entity: Entity,
         prefix: &str,
+        mode: UiLivePreviewMode,
     ) -> Result<&mut Self, PluginError> {
         let fields = binding_fields(prefix, C::ui_fields())?;
         install(
@@ -99,6 +123,8 @@ impl UiBindingAppExt for App {
             TypeId::of::<C>(),
             project_components::<C>,
             BoundSource {
+                mode,
+                type_id: TypeId::of::<C>(),
                 target: BindingSource::Component(entity),
                 edit: |world, target, field, commit, baseline| {
                     let target =
@@ -175,6 +201,8 @@ impl BindingSource {
 
 #[derive(Clone, Copy)]
 pub(super) struct BoundSource {
+    pub(super) mode: UiLivePreviewMode,
+    pub(super) type_id: TypeId,
     pub(super) target: BindingSource,
     pub(super) edit: Edit,
     pub(super) read: fn(&World, Option<Entity>, &str) -> Option<UiValue>,
@@ -278,10 +306,15 @@ fn install<M>(
             )?
             .add_systems(
                 FrameIntent,
-                apply_commits
+                (apply_commits, flush_live_edits)
+                    .chain()
                     .after(InputSet::RouteWorldUi)
                     .in_set(FrameIntentSet::Prepare),
             )?;
+    }
+    if source.mode == UiLivePreviewMode::Live && !app.world().contains_resource::<LiveEdits>() {
+        app.init_resource::<LiveEdits>()?
+            .add_message::<UiTransactionOutcome>()?;
     }
     let binding_type = (type_id, source.target.kind());
     if !app

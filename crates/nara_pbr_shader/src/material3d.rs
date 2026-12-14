@@ -9,7 +9,8 @@ use naga::{
 
 use crate::builtin::{
     PBR_FALLBACK_FULL, PBR_MATERIAL_FULL, PBR_MATERIAL_FULL_DEFAULT_HOOKS,
-    PBR_MATERIAL_FULL_RESERVED_NAMES, PBR_MATERIAL_LEAN, PBR_MATERIAL_LEAN_RESERVED_NAMES,
+    PBR_MATERIAL_FULL_RESERVED_NAMES, PBR_MATERIAL_FULL_SCENE,
+    PBR_MATERIAL_FULL_SCENE_RESERVED_NAMES, PBR_MATERIAL_LEAN, PBR_MATERIAL_LEAN_RESERVED_NAMES,
     PBR_MATERIAL_UNLIT, PBR_MATERIAL_UNLIT_RESERVED_NAMES, PBR_VIEW_UNLIT, PBR_VIEW_UNLIT_WIND,
 };
 use nara_render_core::shader::wgsl;
@@ -95,7 +96,12 @@ impl MaterialLayoutTier {
 #[cfg(all(feature = "authoring", feature = "shader-wesl", any(unix, windows)))]
 pub(crate) fn material_3d_bases_fingerprint() -> blake3::Hash {
     let mut fingerprint = blake3::Hasher::new();
-    for base in [PBR_MATERIAL_FULL, PBR_MATERIAL_LEAN, PBR_MATERIAL_UNLIT] {
+    for base in [
+        PBR_MATERIAL_FULL,
+        PBR_MATERIAL_FULL_SCENE,
+        PBR_MATERIAL_LEAN,
+        PBR_MATERIAL_UNLIT,
+    ] {
         fingerprint.update(blake3::hash(base.as_bytes()).as_bytes());
     }
     for &(name, source) in PBR_MATERIAL_FULL_DEFAULT_HOOKS {
@@ -111,8 +117,22 @@ pub struct Material3dOptions {
     pub tier: MaterialLayoutTier,
     /// Finite nonnegative world-space expansion of the mesh's culling bounds.
     pub vertex_bounds_padding: f32,
-    /// Reserves group 3 bindings 2 and 3 for `lighting_custom` to sample the opaque scene.
+    /// Reserves group 3 bindings 2 and 3 for scene sampling and enables Full PBR transmission.
     pub uses_scene_color: bool,
+}
+
+impl Material3dOptions {
+    fn supports_transmission(self) -> bool {
+        self.uses_scene_color && self.tier == MaterialLayoutTier::FullPbr
+    }
+
+    fn shader_base(self) -> &'static str {
+        if self.supports_transmission() {
+            PBR_MATERIAL_FULL_SCENE
+        } else {
+            self.tier.shader_base()
+        }
+    }
 }
 
 /// The authored hooks in a material. Omitted hooks are supplied by the stock shader.
@@ -235,17 +255,30 @@ impl CompiledMaterial3d {
             self.options.tier,
             cloud_shadow || self.view_resources.cloud_shadow,
             self.view_resources.wind_field,
+            self.options.supports_transmission(),
         ) {
-            (MaterialLayoutTier::FullPbr, false, false) => lit_view!("PBR_VIEW_FULL"),
-            (MaterialLayoutTier::FullPbr, true, false) => lit_view!("PBR_VIEW_FULL_CLOUD"),
-            (MaterialLayoutTier::FullPbr, false, true) => lit_view!("PBR_VIEW_FULL_WIND"),
-            (MaterialLayoutTier::FullPbr, true, true) => lit_view!("PBR_VIEW_FULL_CLOUD_WIND"),
-            (MaterialLayoutTier::LeanPbr, _, false) => lit_view!("PBR_VIEW_LEAN"),
-            (MaterialLayoutTier::LeanPbr, _, true) => lit_view!("PBR_VIEW_LEAN_WIND"),
-            (MaterialLayoutTier::UnlitCustom, _, false) => PBR_VIEW_UNLIT,
-            (MaterialLayoutTier::UnlitCustom, _, true) => PBR_VIEW_UNLIT_WIND,
+            (MaterialLayoutTier::FullPbr, false, false, false) => lit_view!("PBR_VIEW_FULL"),
+            (MaterialLayoutTier::FullPbr, true, false, false) => lit_view!("PBR_VIEW_FULL_CLOUD"),
+            (MaterialLayoutTier::FullPbr, false, true, false) => lit_view!("PBR_VIEW_FULL_WIND"),
+            (MaterialLayoutTier::FullPbr, true, true, false) => {
+                lit_view!("PBR_VIEW_FULL_CLOUD_WIND")
+            }
+            (MaterialLayoutTier::FullPbr, false, false, true) => lit_view!("PBR_VIEW_FULL_SCENE"),
+            (MaterialLayoutTier::FullPbr, true, false, true) => {
+                lit_view!("PBR_VIEW_FULL_CLOUD_SCENE")
+            }
+            (MaterialLayoutTier::FullPbr, false, true, true) => {
+                lit_view!("PBR_VIEW_FULL_WIND_SCENE")
+            }
+            (MaterialLayoutTier::FullPbr, true, true, true) => {
+                lit_view!("PBR_VIEW_FULL_CLOUD_WIND_SCENE")
+            }
+            (MaterialLayoutTier::LeanPbr, _, false, _) => lit_view!("PBR_VIEW_LEAN"),
+            (MaterialLayoutTier::LeanPbr, _, true, _) => lit_view!("PBR_VIEW_LEAN_WIND"),
+            (MaterialLayoutTier::UnlitCustom, _, false, _) => PBR_VIEW_UNLIT,
+            (MaterialLayoutTier::UnlitCustom, _, true, _) => PBR_VIEW_UNLIT_WIND,
         };
-        let suffix = &self.source[self.options.tier.shader_base().len()..];
+        let suffix = &self.source[self.options.shader_base().len()..];
         [base, suffix].concat()
     }
 }
@@ -322,7 +355,7 @@ pub enum ShaderCompileError {
 /// the branch that selects lit shading can vary across a fragment quad.
 /// `lighting_custom` can also access the main pass's view and lighting resources, including
 /// `scene_color_image` and `scene_color_sampler` when enabled. Its `screen_uv` is normalized
-/// to the attachment. Use `clamp_scene_color_uv` after applying any UV offset.
+/// to the attachment, or to the viewport when evaluating the transmission lobe.
 /// `nara_screen_indirect(input)` returns diffuse irradiance and `nara_ambient_occlusion(input)`
 /// returns screen-space visibility. Binding 14 is `screen_indirect_ao` (RGB irradiance, A
 /// visibility). The helpers read the opaque surface's lighting at the fragment's pixel, including
@@ -394,7 +427,12 @@ fn compile(
     let mut hooks = Material3dHooks::default();
     for (declaration, name, offset) in tokens::declarations(authored) {
         // Preserve the stock sampling name across the switch to explicit POM gradients.
-        if name == "textureSample" || options.tier.reserved_names().binary_search(&name).is_ok() {
+        let reserved = if options.supports_transmission() {
+            PBR_MATERIAL_FULL_SCENE_RESERVED_NAMES
+        } else {
+            options.tier.reserved_names()
+        };
+        if name == "textureSample" || reserved.binary_search(&name).is_ok() {
             return Err(ShaderCompileError::ReservedName {
                 name: name.to_owned(),
                 location: authored_location(offset),
@@ -404,7 +442,7 @@ fn compile(
             hooks.record(name);
         }
     }
-    let base = options.tier.shader_base();
+    let base = options.shader_base();
     let mut count =
         SourceByteCount::new(base.len() + authored.len() + MAX_MATERIAL_3D_SOURCE_BYTES);
     write_shader(
@@ -412,7 +450,7 @@ fn compile(
         authored,
         base,
         layout,
-        options.uses_scene_color,
+        options.uses_scene_color && !options.supports_transmission(),
         hooks,
     )
     .map_err(|_| ShaderCompileError::TooLarge)?;
@@ -422,7 +460,7 @@ fn compile(
         authored,
         base,
         layout,
-        options.uses_scene_color,
+        options.uses_scene_color && !options.supports_transmission(),
         hooks,
     )
     .map_err(|_| ShaderCompileError::TooLarge)?;

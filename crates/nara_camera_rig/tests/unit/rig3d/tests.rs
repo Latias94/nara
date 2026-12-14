@@ -29,6 +29,129 @@ const OTHER_WINDOW: InputWindowId = InputWindowId::new(12);
 const SEAT: InputSeatId = InputSeatId::new(3);
 const STEP: Duration = Duration::from_millis(40);
 
+#[test]
+fn lens_optics_mix_focal_length_aperture_and_focus_with_projection() {
+    use super::{CameraLens3d, CameraShot3d};
+    use nara_core::Affine3A;
+    use nara_render_data::Projection3d;
+
+    let a = CameraLens3d::default();
+    assert!((a.fov_y().to_degrees() - 37.849_29).abs() < 0.0001);
+    let b = CameraLens3d {
+        focal_length_mm: 140.0,
+        f_stop: 16.0,
+        focus_distance: 48.0,
+        ..a
+    };
+    let projection = Projection3d::Perspective {
+        fov_y: 1.0,
+        near: 0.2,
+        far: Some(130.0),
+    };
+    let from = CameraShot3d::new(Affine3A::IDENTITY, projection).with_lens(a);
+    let to = CameraShot3d::new(Affine3A::from_translation(Vec3::X * 2.0), projection).with_lens(b);
+    let middle = CameraShot3d::mix(from, to, 0.5);
+    let lens = middle.lens.unwrap();
+    assert!((lens.focal_length_mm - 70.0).abs() < 1e-4);
+    assert!((lens.focus_distance - 24.0).abs() < 1e-4);
+    assert!((lens.f_stop - 8.0).abs() < 1e-4);
+    assert_eq!(Vec3::from(middle.pose.translation), Vec3::X);
+    assert_eq!(
+        middle.projection,
+        Projection3d::Perspective {
+            fov_y: lens.fov_y(),
+            near: 0.2,
+            far: Some(130.0)
+        }
+    );
+    assert_eq!(CameraShot3d::mix(from, to, f32::NAN).lens, Some(a));
+    assert_eq!(CameraShot3d::mix(from, to, 1.0).lens, Some(b));
+    let invalid = CameraLens3d {
+        focal_length_mm: f32::NAN,
+        focus_distance: f32::INFINITY,
+        sensor_height_mm: 0.0,
+        f_stop: -1.0,
+    };
+    assert_eq!(from.with_lens(invalid).lens, Some(a));
+}
+
+#[test]
+fn lens_track_updates_camera_fov_and_thin_lens_settings_before_extraction() {
+    use super::{CameraBrain3d, CameraLens3d, LensTrack3d, VirtualCamera3d};
+    use nara_render_data::{DepthOfFieldSettings, Projection3d};
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let lens = CameraLens3d {
+        focal_length_mm: 70.0,
+        f_stop: 2.0,
+        ..Default::default()
+    };
+    let target = world
+        .spawn(Transform3d::from_translation(Vec3::new(3.0, 4.0, -9.0)))
+        .id();
+    let track = LensTrack3d {
+        focus_target: Some(target),
+    };
+    let dof = DepthOfFieldSettings {
+        max_blur_px: 23.0,
+        ..Default::default()
+    };
+    let camera = world.spawn((Camera3d::default(), lens, track, dof)).id();
+    let directed = world.spawn((CameraBrain3d::new(2), dof)).id();
+    world.spawn((
+        VirtualCamera3d {
+            channel: 2,
+            ..Default::default()
+        },
+        lens,
+        track,
+        Transform3d::from_translation(Vec3::Z),
+    ));
+    app.update_with_delta(STEP).unwrap();
+    let Projection3d::Perspective { fov_y, .. } =
+        app.world().get::<Camera3d>(camera).unwrap().projection
+    else {
+        panic!("perspective")
+    };
+    assert_eq!(fov_y, lens.fov_y());
+    let read_dof = |app: &App, camera| *app.world().get::<DepthOfFieldSettings>(camera).unwrap();
+    assert_eq!(
+        read_dof(&app, camera),
+        DepthOfFieldSettings {
+            focus_distance: 9.0,
+            aperture_f_stop: 2.0,
+            focal_length_mm: 70.0,
+            ..dof
+        }
+    );
+    assert_eq!(read_dof(&app, directed).focus_distance, 10.0);
+    assert_eq!(
+        app.world()
+            .get::<CameraBrain3d>(directed)
+            .unwrap()
+            .current_shot()
+            .unwrap()
+            .lens
+            .unwrap()
+            .focus_distance,
+        10.0
+    );
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(target)
+        .unwrap()
+        .translation
+        .z = -17.0;
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(read_dof(&app, camera).focus_distance, 17.0);
+    assert_eq!(read_dof(&app, directed).focus_distance, 18.0);
+    app.world_mut().unwrap().despawn(target);
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(read_dof(&app, camera).focus_distance, lens.focus_distance);
+    assert_eq!(read_dof(&app, directed).focus_distance, lens.focus_distance);
+}
+
 #[derive(Component)]
 struct SuspendedCamera;
 

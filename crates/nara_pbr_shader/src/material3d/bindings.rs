@@ -68,11 +68,17 @@ pub(super) fn reflect(
     let mut bindings = BTreeMap::new();
     let mut parameters = None;
     for (handle, global) in module.global_variables.iter() {
-        if module
-            .global_variables
-            .get_span(handle)
-            .to_range()
-            .is_some_and(|range| range.end <= base_len)
+        let stock_scene_color = options.supports_transmission()
+            && global
+                .binding
+                .as_ref()
+                .is_some_and(|binding| binding.group == 3 && matches!(binding.binding, 2 | 3));
+        if !stock_scene_color
+            && module
+                .global_variables
+                .get_span(handle)
+                .to_range()
+                .is_some_and(|range| range.end <= base_len)
         {
             continue;
         }

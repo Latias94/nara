@@ -1,6 +1,7 @@
 //! Camera controllers for root [`Camera3d`] entities.
 
 mod fly;
+mod lens;
 mod orbit;
 mod settings;
 mod shake;
@@ -9,6 +10,7 @@ mod spring_arm;
 mod virtual_camera;
 
 pub use fly::{FlyCamera3d, FlyCameraCommand3d};
+pub use lens::{CameraLens3d, LensTrack3d, LensTracks, sync_lens_to_camera};
 pub use orbit::OrbitCameraState3d;
 pub use settings::{CameraShake3d, OrbitCamera3d, SpringArm3d, SpringArmSweep3d};
 pub use shake::CameraShake3dState;
@@ -172,6 +174,7 @@ impl Plugin for CameraRig3dPlugin {
                     .chain()
                     .run_if(camera_frame_unprepared),
                 shake::maintain_shake_state,
+                sync_lens_to_camera,
                 prepare_overrides,
             )
                 .chain()
@@ -187,7 +190,7 @@ impl Plugin for CameraRig3dPlugin {
 
 macro_rules! visit_schemas {
     ($visit:ident $(, $args:expr)*) => {
-        $visit!(OrbitCamera3d, SpringArm3d, CameraShake3d, CameraBrain3d, VirtualCamera3d; $($args),*)
+        $visit!(OrbitCamera3d, SpringArm3d, CameraShake3d, CameraBrain3d, VirtualCamera3d, CameraLens3d; $($args),*)
     };
 }
 use visit_schemas;

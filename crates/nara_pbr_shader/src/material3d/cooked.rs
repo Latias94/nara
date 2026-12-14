@@ -159,7 +159,7 @@ impl Material3dShaderAsset {
             return Err(Error::Format);
         }
         let authored = source.get(authored_offset..).ok_or(Error::Format)?;
-        if !source.starts_with(options.tier.shader_base()) {
+        if !source.starts_with(options.shader_base()) {
             return Err(Error::Metadata);
         }
         let compiled = compile_material_3d(authored, generated, options)?;

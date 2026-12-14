@@ -34,6 +34,10 @@ mod depth;
 pub(super) use depth::DepthPhase;
 
 impl DeviceData {
+    pub(super) fn raster_msaa(&mut self, device: &wgpu::Device) -> &mut MsaaPipelines {
+        self.msaa.get_or_insert_with(|| MsaaPipelines::new(device))
+    }
+
     pub(super) fn record_opaque<'a>(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -66,18 +70,16 @@ impl DeviceData {
         )?;
         attachments.preserve_color = later_color || record.has_decals;
         let viewport_clear = match record.view.load {
-            ViewLoadOp::ClearViewport(color) => Some(
-                self.msaa
-                    .get_or_insert_with(|| MsaaPipelines::new(context.device))
-                    .prepare_clear_color(
-                        context,
-                        attachments.color.format,
-                        record.samples.count(),
-                        true,
-                        color,
-                        record.frame,
-                    )?,
-            ),
+            ViewLoadOp::ClearViewport(color) => {
+                Some(self.raster_msaa(context.device).prepare_clear_color(
+                    context,
+                    attachments.color.format,
+                    record.samples.count(),
+                    true,
+                    color,
+                    record.frame,
+                )?)
+            }
             _ => None,
         };
         let wireframe = record.batches.shading == CameraShading3d::Wireframe;
@@ -395,14 +397,14 @@ impl DeviceData {
                     record.view.viewport,
                 )?;
                 let draw = &record.scene.instances.draws[glass[0].draw];
-                let depth_write = record
-                    .scene
-                    .instances
-                    .materials
-                    .get(draw.material)
-                    .alpha
-                    .blend()
-                    .is_none();
+                let material = record.scene.instances.materials.get(draw.material);
+                let depth_write = material.alpha.blend().is_none();
+                let mips = Some(mips.target.view);
+                let scene_color = if material.custom.is_some() {
+                    (mips, None)
+                } else {
+                    (snapshot, mips)
+                };
                 self.record_color(
                     context,
                     record,
@@ -415,7 +417,7 @@ impl DeviceData {
                         batches: glass,
                         vfx: None,
                         until: f32::NEG_INFINITY,
-                        scene_color: (snapshot, Some(mips.target.view)),
+                        scene_color,
                     },
                     None,
                 )?;

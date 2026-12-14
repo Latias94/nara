@@ -1,0 +1,440 @@
+use std::{cell::Cell, rc::Rc};
+
+use nara_render_3d::{
+    FeatureDescriptor, FeatureFlags, FeatureSurfaceOutputs, MotionVectors3d, PsoPrewarmTarget,
+    RenderFeature3dView,
+};
+use nara_render_core::{
+    RenderFrameTarget,
+    gpu::{OffscreenRunner, RasterPipeline, depth_state, write_rgba8_png},
+};
+
+use super::*;
+
+fn vulkan() -> GpuContext {
+    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let adapter = gpu.adapter().get_info();
+    assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+    eprintln!("{} ({:?})", adapter.name, adapter.backend);
+    gpu
+}
+
+#[derive(Default)]
+struct Feature {
+    opaque: Option<wgpu::RenderPipeline>,
+    surface: [Option<wgpu::RenderPipeline>; 3],
+}
+
+impl Feature {
+    fn pipeline(
+        gpu: &RenderFeature3dPrepare<'_, '_>,
+        view: &RenderFeature3dView<'_>,
+        fragment: &str,
+        writes_depth: bool,
+    ) -> wgpu::RenderPipeline {
+        let shader = gpu
+            .device()
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("analytical feature outputs"),
+                source: wgpu::ShaderSource::Wgsl(
+                    r"
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let vertices = array<vec2f, 6>(vec2f(-0.5, -0.5), vec2f(0.5, -0.5), vec2f(-0.5, 0.5),
+        vec2f(-0.5, 0.5), vec2f(0.5, -0.5), vec2f(0.5, 0.5));
+    return vec4f(vertices[i], 0.75, 1.0);
+}
+@fragment fn opaque() -> @location(0) vec4f { return vec4f(0.25, 0.2, 0.1, 1.0); }
+@fragment fn normal() -> @location(0) vec4f { return vec4f(0.0, 1.0, 0.0, 1.0); }
+@fragment fn velocity() -> @location(0) vec2f { return vec2f(0.125, -0.25); }
+@fragment fn reactive() -> @location(0) f32 { return 0.75; }
+"
+                    .into(),
+                ),
+            });
+        RasterPipeline {
+            vertex: (&shader, "vs_main"),
+            samples: view.sample_count,
+            depth: Some(depth_state(
+                view.depth_format,
+                writes_depth,
+                wgpu::CompareFunction::GreaterEqual,
+            )),
+            ..RasterPipeline::fullscreen(
+                "analytical feature outputs",
+                &shader,
+                fragment,
+                &[Some(view.color_format.into())],
+            )
+        }
+        .create(gpu.device())
+    }
+}
+
+impl RenderFeature3d for Feature {
+    fn descriptor(&self) -> FeatureDescriptor {
+        FeatureDescriptor {
+            flags: FeatureFlags::WRITE_SURFACE_OUTPUTS,
+            ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.opaque
+            .get_or_insert_with(|| Self::pipeline(gpu, board.attachments(), "opaque", true));
+        Ok(())
+    }
+
+    fn draw(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        _: &mut nara_render_3d::ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        pass.set_pipeline(self.opaque.as_ref().unwrap());
+        pass.draw(0..6, 0..1);
+        Ok(())
+    }
+
+    fn prepare_surface_output(
+        &mut self,
+        output: FeatureSurfaceOutputs,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        view: &RenderFeature3dView<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.surface[output as usize].get_or_insert_with(|| {
+            Self::pipeline(
+                gpu,
+                view,
+                ["normal", "velocity", "reactive"][output as usize],
+                false,
+            )
+        });
+        Ok(())
+    }
+
+    fn draw_surface_output(
+        &mut self,
+        output: FeatureSurfaceOutputs,
+        pass: &mut wgpu::RenderPass<'_>,
+        _: &RenderFeature3dView<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        pass.set_pipeline(self.surface[output as usize].as_ref().unwrap());
+        pass.draw(0..6, 0..1);
+        Ok(())
+    }
+}
+
+struct SurfaceProbe {
+    buffer: wgpu::Buffer,
+    reactive: Rc<Cell<bool>>,
+}
+
+impl PostProcessPass for SurfaceProbe {
+    fn required_view_transients(&self) -> &[&'static str] {
+        let labels = &[
+            Render3dShared::NORMAL_LABEL,
+            Render3dShared::VELOCITY_LABEL,
+            Render3dShared::REACTIVE_MASK_LABEL,
+        ];
+        &labels[..if self.reactive.get() { 3 } else { 2 }]
+    }
+
+    fn record(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        graph: GraphPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        for (index, format) in [
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Rg16Float,
+            wgpu::TextureFormat::R8Unorm,
+        ]
+        .into_iter()
+        .take(self.required_view_transients().len())
+        .enumerate()
+        {
+            let texture = graph.read(index + 1)?.texture.unwrap();
+            assert_eq!(texture.format(), format);
+            assert_eq!(texture.sample_count(), 1);
+            assert_eq!((texture.width(), texture.height()), (32, 32));
+            for (sample, x) in [16, 4].into_iter().enumerate() {
+                context.encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        origin: wgpu::Origin3d { x, y: 16, z: 0 },
+                        ..texture.as_image_copy()
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &self.buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: (index * 16 + sample * 8) as u64,
+                            ..Default::default()
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn feature_surface_outputs_are_analytical_and_reactive_mask_is_on_demand() {
+    let gpu = vulkan();
+    for samples in SAMPLE_MODES {
+        let image = image_target(32, 32);
+        let mut world = scene_world();
+        let camera = world
+            .spawn((
+                Camera3d {
+                    msaa: samples,
+                    ..Default::default()
+                },
+                MotionVectors3d { enabled: true },
+            ))
+            .id();
+        let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
+        let mut pass = Gpu3dPass::default();
+        pass.register_feature(Feature::default());
+        let mut renderer = renderer(&gpu, pass);
+        let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("analytical feature output readback"),
+            size: 48,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let reactive = Rc::new(Cell::new(false));
+        renderer
+            .passes_mut()
+            .register_post_process(
+                PassId("test.feature_surface_outputs"),
+                PostProcessStage::BeforeToneMapping,
+                SurfaceProbe {
+                    buffer: buffer.clone(),
+                    reactive: reactive.clone(),
+                },
+            )
+            .unwrap();
+        let input = RenderInput::capture(&world, packet);
+        let (_, report) = renderer.render_to_image(&world, &input).unwrap();
+        let scheduled = |report: &RenderReport| {
+            report
+                .pass_ids(RenderFrameTarget::Image(image))
+                .contains(&PassId(Render3dShared::REACTIVE_MASK_LABEL))
+        };
+        assert!(!scheduled(&report));
+        reactive.set(true);
+        for frame in 0..8 {
+            let (_, report) = renderer.render_to_image(&world, &input).unwrap();
+            assert!(scheduled(&report));
+            if frame >= 4 {
+                assert_allocation_free(&report);
+            }
+        }
+        let slice = buffer.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            sender.send(result).unwrap()
+        });
+        gpu.device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        receiver.recv().unwrap().unwrap();
+        let bytes = slice.get_mapped_range().unwrap();
+        let half =
+            |offset: usize, bits: u16| assert_eq!(&bytes[offset..offset + 2], &bits.to_le_bytes());
+        // Binary16 for (0, 1, 0, 1) and (0.125, -0.25).
+        for (channel, bits) in [0, 0x3c00, 0, 0x3c00].into_iter().enumerate() {
+            half(channel * 2, bits);
+        }
+        half(16, 0x3000);
+        half(18, 0xb400);
+        assert_eq!(&bytes[8..16], &[0; 8]);
+        for channel in bytes[24..28].as_chunks::<2>().0 {
+            assert_eq!(u16::from_le_bytes(*channel) & 0x7fff, 0);
+        }
+        assert_eq!((bytes[32], bytes[40]), (191, 0));
+        eprintln!(
+            "{samples:?}: exact normal, motion and mask; zero allocations in 4 steady frames"
+        );
+        renderer.check_errors().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn custom_transmission_refracts_background_with_stylized_pbr_hooks() {
+    use nara_pbr_shader::{PsoManifest, PsoManifestEntry, PsoPassMask, compile_material_3d};
+    use nara_render_3d::{DirectionalLight, Material3d, Material3dOptions, Material3dShaderAsset};
+
+    let gpu = vulkan();
+    let image = image_target(192, 192).with_post_process_mode(PostProcessMode::Disabled);
+    let extent = image.extent();
+    let readback = ImageReadback::new(&gpu, extent);
+    let mut world = scene_world();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
+    world.spawn((
+        DirectionalLight {
+            intensity: 1.0,
+            ..Default::default()
+        },
+        Transform3d::default(),
+    ));
+    for (x, color) in [
+        (-0.5, Color::rgb(0.0, 0.8, 0.05)),
+        (0.5, Color::rgb(0.0, 0.03, 0.85)),
+    ] {
+        spawn_quad(
+            &mut world,
+            Vec2::new(0.5, 1.0),
+            Vec3::new(x, 0.0, -6.0),
+            unlit(color, AlphaMode::Opaque),
+        );
+    }
+    let glass = spawn_quad(
+        &mut world,
+        Vec2::new(0.76, 0.68),
+        Vec3::NEG_Z * 3.0,
+        StandardMaterial::default(),
+    );
+    world.get_mut::<Transform3d>(glass).unwrap().rotation = Quat::from_rotation_y(0.6);
+    let source = r"
+fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
+    return SurfaceOverrideOutput(vec4f(0.1, 0.85, 0.6, 1.0), input.world_normal,
+        input.metallic, input.roughness, input.ao, input.emissive, input.alpha_cutoff);
+}
+fn direct_light_custom(input: DirectLightingInput) -> DirectLightingOutput {
+    return DirectLightingOutput(vec3f(0.13, 0.0, 0.0) * input.light_radiance, vec3f(0.0));
+}
+fn indirect_light_custom(input: IndirectLightingInput) -> IndirectLightingOutput {
+    return IndirectLightingOutput(vec3f(0.0), input.stock_specular);
+}
+";
+    let shader = Material3dShaderAsset::from_compiled(
+        compile_material_3d(
+            source,
+            None,
+            Material3dOptions {
+                uses_scene_color: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let reference = nara_asset::AssetProductRef::primary(
+        "77777777-0000-4000-a000-000000000004".parse().unwrap(),
+    );
+    let manifest = PsoManifest::new([PsoManifestEntry {
+        tier: shader.compiled().options().tier,
+        uses_scene_color: true,
+        custom_shader: Some(reference),
+        shader_digest: Some(shader.compiled().digest()),
+        double_sided: false,
+        topology: nara_asset::model::MeshTopology::TriangleList,
+        alpha: nara_pbr_shader::PsoAlphaMode::Opaque,
+        passes: PsoPassMask::MESH | PsoPassMask::SHADOW,
+    }])
+    .unwrap();
+    let mut pass = Gpu3dPass::default();
+    let target = PsoPrewarmTarget {
+        color_formats: vec![wgpu::TextureFormat::Rgba16Float],
+        sample_counts: SAMPLE_MODES.to_vec(),
+    };
+    let first = pass
+        .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
+        .unwrap();
+    assert!(first.compiled > 0);
+    assert_eq!((first.skipped, first.failed), (0, 0));
+    let second = pass
+        .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
+        .unwrap();
+    assert_eq!(
+        (
+            second.compiled,
+            second.cache_hits,
+            second.skipped,
+            second.failed
+        ),
+        (0, first.compiled, 0, 0)
+    );
+    propagate_scene(&mut world);
+    let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
+    let mut renderer = renderer(&gpu, pass);
+    for samples in SAMPLE_MODES {
+        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        let mut draw = |ior, stylized| {
+            if stylized {
+                world
+                    .entity_mut(glass)
+                    .insert(Material3d::from_cooked(&shader));
+            } else {
+                world.entity_mut(glass).remove::<Material3d>();
+            }
+            world
+                .entity_mut(glass)
+                .insert(StandardMaterial::from_asset(Arc::new(
+                    Material3dAsset::new(Material3dDescriptor {
+                        transmission_factor: 0.92,
+                        thickness_factor: 0.85,
+                        ior,
+                        roughness: 0.12,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                )));
+            let (output, report) = renderer
+                .render_to_image(&world, &RenderInput::capture(&world, packet.clone()))
+                .unwrap();
+            assert!(
+                report
+                    .pass_ids(RenderFrameTarget::Image(image))
+                    .contains(&PassId("3d.scene_color_mips"))
+            );
+            (
+                readback.read(&gpu, &output),
+                report.work.created_pipeline_calls,
+            )
+        };
+        draw(1.5, false);
+        let (straight, cold_pipelines) = draw(1.0, true);
+        assert_eq!(
+            cold_pipelines, 0,
+            "custom transmission must use its prewarmed PSO"
+        );
+        let (refracted, _) = draw(1.5, true);
+        let sample = |pixels: &[[u8; 4]], x| raster_pixel(pixels, extent, x, 96);
+        let straight_edge = sample(&straight, 104);
+        let refracted_edge = sample(&refracted, 104);
+        let opposite = sample(&refracted, 142);
+        eprintln!("{samples:?}: {straight_edge:?} -> {refracted_edge:?}, opposite {opposite:?}");
+        assert!(straight_edge[2] > straight_edge[1] + 30);
+        assert!(refracted_edge[1] > refracted_edge[2] + 30);
+        assert!(opposite[0] > 45 && sample(&refracted, 180)[0] < 5);
+        assert!(
+            (140..=200).contains(&opposite[2]),
+            "surface tint: {opposite:?}"
+        );
+        if samples == MsaaSamples::X4
+            && let Some(path) = std::env::var_os("NARA_CUSTOM_TRANSMISSION_PNG")
+        {
+            write_rgba8_png(
+                path,
+                extent.width,
+                extent.height,
+                bytemuck::cast_slice(&refracted),
+            )
+            .unwrap();
+        }
+        renderer.check_errors().unwrap();
+    }
+}

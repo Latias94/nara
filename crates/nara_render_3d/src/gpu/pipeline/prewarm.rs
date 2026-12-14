@@ -52,7 +52,9 @@ impl Pipelines {
             return report;
         }
         for entry in manifest.entries() {
-            let transmission = entry.custom_shader.is_none() && entry.uses_scene_color;
+            let transmission = entry.uses_scene_color
+                && (entry.custom_shader.is_none()
+                    || entry.tier == super::MaterialLayoutTier::FullPbr);
             let passes = expand(entry, target, indirect, transmission);
             let fallback = MaterialPipelineKey {
                 tier: entry.tier,
@@ -193,6 +195,9 @@ fn expand(
             if entry.passes.contains(PsoPassMask::SHADOW) {
                 let alpha = crate::gpu::shadows::coverage_alpha(mesh.alpha, transmission);
                 add(DrawPass::Shadow, MeshPipeline { alpha, ..mesh }, false);
+                if transmission && entry.custom_shader.is_some() && alpha != mesh.alpha {
+                    add(DrawPass::Shadow, mesh, false);
+                }
             }
             let wireframe = entry.passes.contains(PsoPassMask::WIREFRAME);
             for &samples in &target.sample_counts {

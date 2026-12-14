@@ -31,9 +31,10 @@ import package::pbr::hooks::SurfaceOverrideOutput;
 @if(PBR_FULL) import package::pbr::layers::{coat_layer, direct_sheen, sheen_layer};
 @if(PBR_LIT) import package::pbr::light_cookie::light_cookie;
 @if(PBR_FULL) import package::pbr::tier2::{anisotropic_lobe, anisotropic_reflection, direct_tier2, subsurface_lobe, tier2_specular_environment};
-@if(PBR_TRANSMISSION) import package::pbr::transmission::transmit_scene;
+@if(PBR_TRANSMISSION) import package::pbr::transmission::{transmit_scene, transmission_amount};
+@if(PBR_TRANSMISSION && MATERIAL_HOOKS) import package::pbr::transmission::transmission_uv;
 @if(PBR_TRANSMISSION) import package::pbr::surface_view::nara_surface_fog;
-@if(PBR_FULL && !CUSTOM_MATERIAL) import package::pbr::transmission::transmission_amount;
+@if(PBR_FULL && !CUSTOM_MATERIAL && !PBR_TRANSMISSION) import package::pbr::transmission::transmission_amount;
 @if(PBR_LIT) import package::pbr::reflections::probe_data;
 @if(PBR_LIT) import package::pbr::shadows::{directional_shadow, local_shadow};
 import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings};
@@ -69,7 +70,7 @@ fn vs_shadow_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_ind
     return mesh_varyings(base, vertex_index, instance, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, aux, true);
 }
 
-@if(PBR_LIT && !PBR_TRANSMISSION)
+@if(PBR_LIT && (!PBR_TRANSMISSION || CUSTOM_MATERIAL))
 @group(0) @binding(14) var screen_indirect_ao: texture_2d<f32>;
 
 @if(PBR_LIT)
@@ -90,7 +91,7 @@ fn specular_occlusion(no_v: f32, visibility: f32, roughness: f32) -> f32 {
 
 fn load_screen_indirect_ao(pixel: vec2f, opaque_depth: bool) -> vec4f {
     // Resolved opaque depth does not describe translucent surfaces.
-    @if(PBR_LIT && !PBR_TRANSMISSION) if opaque_depth {
+    @if(PBR_LIT && (!PBR_TRANSMISSION || CUSTOM_MATERIAL)) if opaque_depth {
         let maximum = textureDimensions(screen_indirect_ao) - vec2u(1u);
         return textureLoad(screen_indirect_ao, vec2i(min(vec2u(pixel), maximum)), 0);
     }
@@ -105,6 +106,22 @@ fn nara_screen_indirect(input: LightingCustomInput) -> vec3f {
 @if(MATERIAL_HOOKS)
 fn nara_ambient_occlusion(input: LightingCustomInput) -> f32 {
     return input.screen_lighting.a;
+}
+
+@if(MATERIAL_HOOKS)
+fn evaluate_lighting_hook(input: Varyings, raw_uv: vec4f, surface: SurfaceOverrideOutput, v: vec3f,
+    shaded: vec3f, uv: vec2f, opaque_depth: bool, screen: vec4f,
+) -> vec3f {
+    // The hook can sample lighting on the opaque surface behind this fragment.
+    var hook_screen = screen;
+    if !opaque_depth {
+        hook_screen = load_screen_indirect_ao(input.position.xy, true);
+    }
+    return lighting_custom(LightingCustomInput(
+        input.world, surface.world_normal, v, raw_uv.xy, raw_uv.zw, surface.base_color.rgb,
+        surface.base_color.a, shaded, surface.roughness, surface.metallic, surface.ao, surface.emissive, uv,
+        view.globals.wind_motion.z, draws[input.draw_index].custom, hook_screen,
+    ));
 }
 
 fn shade(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool, opaque_depth: bool) -> vec3f {
@@ -124,22 +141,16 @@ fn shade(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOve
     @if(PBR_LIT) var shaded = surface.base_color.rgb;
     @if(PBR_LIT) if (stock.flags.w & MATERIAL_UNLIT) == 0u {
         let lit = shade_lit(input, raw_uv, stock, surface, g, front, v, screen, opaque_depth);
-        @if(PBR_TRANSMISSION) return lit;
-        @if(!PBR_TRANSMISSION) shaded = lit;
+        @if(PBR_TRANSMISSION && !CUSTOM_MATERIAL) return lit;
+        @if(PBR_TRANSMISSION && CUSTOM_MATERIAL) if stock.transmission.x > 0.0 {
+            return lit;
+        }
+        @if(!PBR_TRANSMISSION || CUSTOM_MATERIAL) shaded = lit;
     }
     @if(!PBR_LIT) var shaded = surface.base_color.rgb + surface.emissive;
-    @if(MATERIAL_HOOKS) let uv = clamp_scene_color_uv(input.position.xy * view.attachment_inverse_size.xy);
     @if(MATERIAL_HOOKS) {
-        // A custom hook can read the opaque surface's lighting underneath its fragment.
-        var hook_screen = screen;
-        if !opaque_depth {
-            hook_screen = load_screen_indirect_ao(input.position.xy, true);
-        }
-        shaded = lighting_custom(LightingCustomInput(
-            input.world, surface.world_normal, v, raw_uv.xy, raw_uv.zw, surface.base_color.rgb,
-            surface.base_color.a, shaded, surface.roughness, surface.metallic, surface.ao, surface.emissive, uv,
-            view.globals.wind_motion.z, draws[input.draw_index].custom, hook_screen,
-        ));
+        let uv = clamp_scene_color_uv(input.position.xy * view.attachment_inverse_size.xy);
+        shaded = evaluate_lighting_hook(input, raw_uv, surface, v, shaded, uv, opaque_depth, screen);
     }
     return apply_fog(shaded, input.relative);
 }
@@ -352,7 +363,11 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
     @if(PBR_FULL) let coat_fresnel = fresnel(vec3f(0.04), clamp(dot(coat.normal, v), 0.0, 1.0)).r;
     @if(PBR_FULL) let coat_weight = 1.0 - coat.amount * coat_fresnel;
     @if(PBR_FULL) outgoing = outgoing * coat_weight + coat_light * coat.amount;
-    @if(PBR_TRANSMISSION) {
+    @if(PBR_TRANSMISSION) if stock.transmission.x > 0.0 {
+        @if(MATERIAL_HOOKS) {
+            let uv = transmission_uv(input.position.xy * view.attachment_inverse_size.xy);
+            outgoing = evaluate_lighting_hook(input, raw_uv, surface, v, outgoing, uv, opaque_depth, screen);
+        }
         let fog = nara_surface_fog(input);
         let scatter = fog.rgb * view.fog.near_center.w;
         var color = apply_fog(outgoing, input.relative) * fog.a + scatter;
@@ -363,7 +378,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
         }
         return color;
     }
-    @if(!PBR_TRANSMISSION) return outgoing;
+    return outgoing;
 }
 
 fn opaque_color(input: Varyings, front: bool) -> vec4f {
@@ -472,7 +487,7 @@ fn fs_shadow_mask(input: Varyings, @builtin(front_facing) front: bool) {
     @if(!PBR_FULL) let mapped = input;
     let surface = material_surface(mapped, input.uv, stock, g, front);
     clip_alpha(surface);
-    @if(PBR_FULL && !CUSTOM_MATERIAL) if stock.transmission.x > 0.0 && (stock.flags.w & MATERIAL_UNLIT) == 0u {
+    @if(PBR_TRANSMISSION || (PBR_FULL && !CUSTOM_MATERIAL)) if stock.transmission.x > 0.0 && (stock.flags.w & MATERIAL_UNLIT) == 0u {
         let transmitted = transmission_amount(mapped, stock, g) * (1.0 - surface.metallic);
         if coverage_threshold(input.position.xy) < transmitted {
             discard;

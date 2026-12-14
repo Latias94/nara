@@ -14,13 +14,40 @@ use super::{
     scene::Background,
     shadows, validate_viewport,
 };
-use crate::{MsaaSamples, Outline3d, Render3dShared, RenderFeature3d, RenderFeature3dStage};
+use crate::{
+    FeatureFlags, FeatureSurfaceOutputs, MsaaSamples, Outline3d, Render3dShared, RenderFeature3d,
+    RenderFeature3dStage,
+};
 
 mod attachments;
 mod features;
 mod resources;
 
 pub(super) use resources::*;
+
+pub(super) type SurfaceOutput = (FeatureSurfaceOutputs, &'static str, wgpu::TextureFormat);
+const REACTIVE: SurfaceOutput = (
+    FeatureSurfaceOutputs::ReactiveMask,
+    Render3dShared::REACTIVE_MASK_LABEL,
+    wgpu::TextureFormat::R8Unorm,
+);
+pub(super) const SURFACES: [SurfaceOutput; 3] = [
+    reflectance::FEATURE_NORMALS,
+    super::motion::FEATURE_VELOCITY,
+    REACTIVE,
+];
+
+pub(super) fn surface_feature(
+    feature: &dyn RenderFeature3d,
+    view: &ExtractedView,
+    has_csm: bool,
+) -> bool {
+    feature
+        .descriptor()
+        .flags
+        .contains(FeatureFlags::WRITE_SURFACE_OUTPUTS)
+        && raster_feature_active(feature, view, has_csm)
+}
 
 use attachments::{
     depth_descriptor, needs_gtao, plan_attachment, plan_depth, plan_depth_resolve, plan_gtao,
@@ -133,7 +160,25 @@ pub(super) fn plan(
     let shading_normals = publish_normal
         && batches.shading != crate::CameraShading3d::Wireframe
         && !batches.all_opaque().is_empty();
-    let needs_final_depth = keep_depth || publish_depth || publish_normal;
+    let reactive = graph.has_shared_transient_consumer(REACTIVE.1);
+    let features = feature_stages
+        .into_iter()
+        .flatten()
+        .any(|f| surface_feature(f.as_ref(), view, has_csm));
+    let surface_depth = publish_depth || publish_normal || reactive || features && motion;
+    let needs_final_depth = keep_depth || surface_depth;
+    let plan_surface = |graph: &mut ViewGraph<'_>,
+                        depth,
+                        (output, label, format): SurfaceOutput|
+     -> Result<(), WgpuRenderError> {
+        let key = GraphResourceKey::new("nara.3d", label);
+        let descriptor = PooledTextureDescriptor::target(graph.extent(), format);
+        let preserve = output != FeatureSurfaceOutputs::ReactiveMask || preserves_outside;
+        let (target, prior) = plan_attachment(graph, label, key, descriptor, true, preserve)?;
+        let reads: Vec<_> = std::iter::once(depth).chain(prior).collect();
+        graph.add_pass(PassId(label), ViewStepId::new(label), &reads, &[target]);
+        Ok(())
+    };
     let prior_scene = graph.scene_color();
     let replace_outline = (matches!(view.load, ViewLoadOp::ClearViewport(_))
         || preserves_outside && background.is_some_and(Background::is_opaque))
@@ -196,13 +241,16 @@ pub(super) fn plan(
             let depth = plan_depth(
                 graph,
                 MsaaSamples::Off,
-                publish_depth || publish_normal,
+                surface_depth,
                 publish_depth,
                 preserves_outside,
                 (Vec::new(), Vec::new()),
             )?;
             if publish_normal {
                 plan_normals(graph, depth, preserves_outside)?;
+            }
+            if reactive {
+                plan_surface(graph, depth, REACTIVE)?;
             }
             if keep_depth {
                 graph.set_view_depth(depth);
@@ -290,8 +338,7 @@ pub(super) fn plan(
             || feature_needs_opaque_depth
             || composite.active
             || reflectance
-            || publish_depth
-            || publish_normal
+            || surface_depth
             || motion,
         !multisampled && publish_depth,
         preserves_outside,
@@ -316,7 +363,7 @@ pub(super) fn plan(
             depth,
             needs_screen_depth
                 || opaque_history && !after_opaque
-                || !resolve_final && (publish_depth || publish_normal),
+                || !resolve_final && surface_depth,
             publish_depth && !resolve_final,
             preserves_outside,
         )?
@@ -768,7 +815,7 @@ pub(super) fn plan(
         plan_depth_resolve(
             graph,
             raster_depth,
-            publish_depth || publish_normal,
+            surface_depth,
             publish_depth,
             preserves_outside,
         )?
@@ -824,6 +871,15 @@ pub(super) fn plan(
             false,
             &renderer.draws.instances,
         );
+    }
+    for (output, enabled) in
+        SURFACES
+            .into_iter()
+            .zip([features && publish_normal, features && motion, reactive])
+    {
+        if enabled {
+            plan_surface(graph, final_depth, output)?;
+        }
     }
     materials.capture(
         &renderer.scene,

@@ -28,6 +28,11 @@ use super::{
 };
 
 pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+pub(super) const FEATURE_VELOCITY: super::schedule::SurfaceOutput = (
+    crate::FeatureSurfaceOutputs::Velocity,
+    crate::Render3dShared::VELOCITY_LABEL,
+    FORMAT,
+);
 pub(super) const VIEW_BINDING: u32 = 18;
 pub(super) const POSE_BINDING: u32 = 19;
 pub(super) const JOINT_BINDING: u32 = 20;

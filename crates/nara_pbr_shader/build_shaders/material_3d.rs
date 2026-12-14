@@ -43,10 +43,11 @@ const fn features(
 const fn lit_view(
     tier: [bool; 2],
     view: [bool; 3],
+    transmission: bool,
     direct: bool,
     indirect: bool,
 ) -> [(&'static str, bool); 10] {
-    let mut flags = features(tier, HOOKS, false, view);
+    let mut flags = features(tier, HOOKS, transmission, view);
     flags[8].1 = direct;
     flags[9].1 = indirect;
     flags
@@ -80,6 +81,11 @@ pub(super) const SHADERS: &[BuiltinShader] = &[
         "PBR_MATERIAL_FULL",
         &features(FULL, HOOKS, false, COOKED),
         ReservedNamesAndDefaults,
+    ),
+    mesh(
+        "PBR_MATERIAL_FULL_SCENE",
+        &features(FULL, HOOKS, true, COOKED),
+        ReservedNames,
     ),
     mesh(
         "PBR_MATERIAL_LEAN",
@@ -134,25 +140,26 @@ pub(super) const SHADERS: &[BuiltinShader] = &[
 ];
 
 macro_rules! lit_view_variants {
-    ($name:literal, $tier:ident, $cloud:literal, $wind:literal) => {{
+    ($name:literal, $tier:ident, $cloud:literal, $wind:literal $(, $transmission:literal)?) => {{
         const VIEW: [bool; 3] = sparse($cloud, $wind);
+        const TRANSMISSION: bool = false $(|| $transmission)?;
         [
             mesh(
                 concat!($name, "_STOCK_LIGHTING"),
-                &lit_view($tier, VIEW, false, false),
+                &lit_view($tier, VIEW, TRANSMISSION, false, false),
                 None,
             ),
             mesh(
                 concat!($name, "_DIRECT_LIGHT"),
-                &lit_view($tier, VIEW, true, false),
+                &lit_view($tier, VIEW, TRANSMISSION, true, false),
                 None,
             ),
             mesh(
                 concat!($name, "_INDIRECT_LIGHT"),
-                &lit_view($tier, VIEW, false, true),
+                &lit_view($tier, VIEW, TRANSMISSION, false, true),
                 None,
             ),
-            mesh($name, &lit_view($tier, VIEW, true, true), None),
+            mesh($name, &lit_view($tier, VIEW, TRANSMISSION, true, true), None),
         ]
     }};
 }
@@ -162,6 +169,10 @@ pub(super) const LIT_VIEW_VARIANTS: &[[BuiltinShader; 4]] = &[
     lit_view_variants!("PBR_VIEW_FULL_CLOUD", FULL, true, false),
     lit_view_variants!("PBR_VIEW_FULL_WIND", FULL, false, true),
     lit_view_variants!("PBR_VIEW_FULL_CLOUD_WIND", FULL, true, true),
+    lit_view_variants!("PBR_VIEW_FULL_SCENE", FULL, false, false, true),
+    lit_view_variants!("PBR_VIEW_FULL_CLOUD_SCENE", FULL, true, false, true),
+    lit_view_variants!("PBR_VIEW_FULL_WIND_SCENE", FULL, false, true, true),
+    lit_view_variants!("PBR_VIEW_FULL_CLOUD_WIND_SCENE", FULL, true, true, true),
     lit_view_variants!("PBR_VIEW_LEAN", LEAN, false, false),
     lit_view_variants!("PBR_VIEW_LEAN_WIND", LEAN, false, true),
 ];
