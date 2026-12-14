@@ -113,7 +113,23 @@ fn gpu_particle_shader_and_storage_layouts_agree() {
         ("camera_high", offset_of!(Params, camera_high)),
         ("camera_low", offset_of!(Params, camera_low)),
         ("emitter_low", offset_of!(Params, emitter_low)),
-        ("wind_phase", offset_of!(Params, wind_phase)),
+        ("gust_origin", offset_of!(Params, gust_origin)),
+        ("curl_origin", offset_of!(Params, curl_origin)),
+        ("angular_min", offset_of!(Params, angular_min)),
+        ("angular_max", offset_of!(Params, angular_max)),
+        ("aerodynamics", offset_of!(Params, aerodynamics)),
+        ("world_control", offset_of!(Params, world_control)),
+        ("rest", offset_of!(Params, rest)),
+        ("terrain_uv", offset_of!(Params, terrain_uv)),
+        ("hydrology_uv", offset_of!(Params, hydrology_uv)),
+        ("accumulation_uv", offset_of!(Params, accumulation_uv)),
+        ("field_heights", offset_of!(Params, field_heights)),
+        ("globals", offset_of!(Params, globals)),
+        ("mesh_scale", offset_of!(Params, mesh_scale)),
+        ("sun_direction", offset_of!(Params, sun_direction)),
+        ("sun_radiance", offset_of!(Params, sun_radiance)),
+        ("ambient", offset_of!(Params, ambient)),
+        ("atlas", offset_of!(Params, atlas)),
     ];
     assert!(
         members
@@ -131,6 +147,13 @@ fn gpu_particle_shader_and_storage_layouts_agree() {
         panic!("GPU particle indirect state must be a struct");
     };
     assert_eq!(u64::from(*span), INDIRECT_BYTES);
+    assert!(
+        members
+            .iter()
+            .take(5)
+            .map(|field| field.offset)
+            .eq([0, 4, 8, 12, 16])
+    );
     assert_eq!(
         u64::from(
             members

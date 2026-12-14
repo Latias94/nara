@@ -23,12 +23,14 @@ use crate::vfx::{
     Billboard3d, BillboardAlignment3d, Decal3d, DecalCoverage3d, DecalMaterial3d, LifetimeCurve,
     ParticleEmitter3d, ParticleSettings3d, ParticleShape3d, Trail3d, TrailSettings3d,
 };
+use crate::{GpuParticleAtlas3d, GpuParticleEmitter3d, GpuParticleMesh3d, GpuParticleRenderer3d};
 
 pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
     register_model_asset_loaders(app)?;
     register_scene_dependency_kinds(app, Billboard3dSource::visit_asset_links)?;
     register_scene_dependency_kinds(app, ParticleEmitter3dSource::visit_asset_links)?;
     register_scene_dependency_kinds(app, Trail3dSource::visit_asset_links)?;
+    register_scene_dependency_kinds(app, GpuParticleEmitter3d::visit_asset_links)?;
     app.add_systems(
         CoreStage::TaskUpdate,
         sync_effects
@@ -127,7 +129,37 @@ pub(super) fn hydrate(world: &mut World, meshes: &mut AssetSnapshots<MeshAsset>)
         },
         |live, next| live.settings = next.settings,
     );
+    let mut meshes = Vec::new();
+    let mut images = Vec::new();
+    for (emitter, mesh, atlas) in world
+        .query::<(
+            &GpuParticleEmitter3d,
+            Option<&GpuParticleMesh3d>,
+            Option<&GpuParticleAtlas3d>,
+        )>()
+        .iter(world)
+    {
+        match emitter.renderer {
+            GpuParticleRenderer3d::Billboard => {}
+            GpuParticleRenderer3d::Mesh => {
+                meshes.extend(particle_slot(mesh.map(|mesh| &mesh.0), emitter.mesh))
+            }
+            GpuParticleRenderer3d::Atlas { .. } => images.extend(particle_slot(
+                atlas.map(|atlas| &atlas.0),
+                emitter.atlas_texture,
+            )),
+        }
+    }
+    request_assets(world, meshes);
+    request_assets(world, images);
     request_textures(world);
+}
+
+pub(crate) fn particle_slot<T: nara_asset::Asset>(
+    runtime: Option<&AssetSlot<T>>,
+    product: Option<nara_asset::AssetProductRef>,
+) -> Option<AssetSlot<T>> {
+    runtime.cloned().or_else(|| product.map(AssetSlot::product))
 }
 
 fn request_textures(world: &mut World) {
@@ -156,8 +188,12 @@ fn request_textures(world: &mut World) {
             .iter(world)
             .filter_map(|effect| effect.texture.clone()),
     );
+    request_assets(world, textures);
+}
+
+fn request_assets<T: nara_asset::Asset>(world: &mut World, slots: Vec<AssetSlot<T>>) {
     let mut seen = BTreeSet::new();
-    for slot in textures {
+    for slot in slots {
         if let Some(product) = world
             .get_resource::<AssetServer>()
             .and_then(|server| AssetResolver::product_reference(&slot, server))

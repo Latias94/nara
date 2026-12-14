@@ -2,6 +2,7 @@ use nara_pbr_shader::binding_budget::{assert_webgpu_core, assert_webgpu_core_cou
 use wgpu::{BindingType, BufferBindingType, ShaderStages};
 
 use super::{gpu_particles::particle_layout_entries, pipeline};
+use crate::shader::builtin::GPU_PARTICLES;
 
 #[test]
 fn webgpu_core_vfx_layouts() {
@@ -50,6 +51,40 @@ fn webgpu_core_vfx_layouts() {
                 counts[category] += entry.count.map_or(1, |count| count.get());
             }
             assert_webgpu_core_counts(&format!("{label}/{stage:?}"), counts);
+            if label.starts_with("GPU particle") {
+                println!("{label}/{stage:?}: {counts:?}");
+            }
+        }
+    }
+    // The stock mesh, billboard and atlas pipelines share the draw layout. Check every
+    // statically used shader binding is visible to its entry point on that actual layout.
+    let module = naga::front::wgsl::parse_str(GPU_PARTICLES).unwrap();
+    let validated = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .unwrap();
+    for (index, entry) in module.entry_points.iter().enumerate() {
+        let (stage, layout) = match entry.stage {
+            naga::ShaderStage::Compute => (ShaderStages::COMPUTE, &compute[..]),
+            naga::ShaderStage::Vertex => (ShaderStages::VERTEX, &draw[..]),
+            naga::ShaderStage::Fragment => (ShaderStages::FRAGMENT, &draw[..]),
+            other => panic!("unexpected particle shader stage {other:?}"),
+        };
+        let info = validated.get_entry_point(index);
+        for (handle, var) in module.global_variables.iter() {
+            if let Some(binding) = var.binding.filter(|_| !info[handle].is_empty()) {
+                assert_eq!(binding.group, 0, "{}", entry.name);
+                assert!(
+                    layout
+                        .iter()
+                        .any(|slot| slot.binding == binding.binding
+                            && slot.visibility.contains(stage)),
+                    "{} is missing stage visibility for {binding:?}",
+                    entry.name
+                );
+            }
         }
     }
 }

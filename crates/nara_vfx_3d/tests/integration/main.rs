@@ -3,3 +3,4 @@
 #[path = "../common/mod.rs"]
 mod common;
 mod decal_render_tests;
+mod mesh_particles;

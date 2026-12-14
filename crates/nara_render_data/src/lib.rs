@@ -52,7 +52,10 @@ pub use gpu_particle_playback::{
 pub use gpu_particles2d::{
     GpuParticleEmitter2d, GpuParticleSpawnShape2d, MAX_GPU_PARTICLES_PER_EMITTER_2D,
 };
-pub use gpu_particles3d::{GpuParticleEmitter3d, GpuParticleSpawnShape3d, VfxBlendMode};
+pub use gpu_particles3d::{
+    GpuParticleAtlas3d, GpuParticleEmitter3d, GpuParticleMesh3d, GpuParticleRenderer3d,
+    GpuParticleSpawnShape3d, GpuParticleWorldInteraction3d, VfxBlendMode,
+};
 pub use heightfield_sources::{
     FoliageField3dSource, FoliageSettings3d, Terrain3dSource, TerrainLayer3d, TerrainMaterialSet3d,
     TerrainMaterialSplat3d, TerrainSettings3d, TerrainSplatTexel3d,

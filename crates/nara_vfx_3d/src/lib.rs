@@ -16,6 +16,10 @@ mod vfx;
 #[cfg(feature = "wgpu")]
 pub use gpu::{Vfx3dRenderPlugin, install_vfx_3d};
 #[cfg(feature = "runtime")]
+pub use nara_render_data::{
+    GpuParticleAtlas3d, GpuParticleMesh3d, GpuParticleRenderer3d, GpuParticleWorldInteraction3d,
+};
+#[cfg(feature = "runtime")]
 pub use vfx::{
     Billboard3d, BillboardAlignment3d, Decal3d, DecalCoverage3d, DecalMaterial3d, EmissionShape3d,
     GpuParticleEmitter3d, GpuParticlePlayback, GpuParticlePlaybackMode, GpuParticleSpawnShape3d,
@@ -82,9 +86,10 @@ pub mod prelude {
     pub use crate::Vfx3dRenderPlugin;
     pub use crate::{
         Billboard3d, BillboardAlignment3d, Decal3d, DecalCoverage3d, DecalMaterial3d,
-        EmissionShape3d, GpuParticleEmitter3d, GpuParticlePlayback, GpuParticlePlaybackMode,
-        GpuParticleSpawnShape3d, LifetimeCurve, NotDecalReceiver, ParticleEmitter3d,
-        ParticleSettings3d, ParticleShape3d, Trail3d, TrailSettings3d, Vfx3dSimulationPlugin,
-        VfxBlend3d, VfxBlendMode, VfxSimulationSet,
+        EmissionShape3d, GpuParticleAtlas3d, GpuParticleEmitter3d, GpuParticleMesh3d,
+        GpuParticlePlayback, GpuParticlePlaybackMode, GpuParticleRenderer3d,
+        GpuParticleSpawnShape3d, GpuParticleWorldInteraction3d, LifetimeCurve, NotDecalReceiver,
+        ParticleEmitter3d, ParticleSettings3d, ParticleShape3d, Trail3d, TrailSettings3d,
+        Vfx3dSimulationPlugin, VfxBlend3d, VfxBlendMode, VfxSimulationSet,
     };
 }
