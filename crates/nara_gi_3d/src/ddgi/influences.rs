@@ -3,8 +3,8 @@ use std::cmp::Ordering;
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat3, Vec3};
 use nara_ecs::{Entity, World};
+use nara_render_3d::prelude::{GlobalTransform3d, InheritedVisibility};
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::{
     DdgiVolume3d, GiDirtyRegion3d, GiDirtyRegionShape3d, GiEmissiveProxy3d, GiEmissiveProxyShape3d,

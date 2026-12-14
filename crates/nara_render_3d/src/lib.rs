@@ -198,7 +198,9 @@ pub mod prelude {
         ColorGradingLut, ColorGradingSettings, FxaaSettings, HdrSettings, SharpenSettings,
     };
     #[cfg(feature = "runtime")]
-    pub use nara_scene::spatial::{GlobalTransform3d, Transform3d, Visibility};
+    pub use nara_scene::spatial::{
+        GlobalTransform3d, InheritedVisibility, Transform3d, Visibility,
+    };
 }
 
 #[doc(hidden)]
