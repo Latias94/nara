@@ -7,7 +7,6 @@ use std::{
 use nara_animation::BoneSocket;
 use nara_asset::{
     AssetProductRef, NpakEntryKind,
-    cooked::NpakArchive,
     image::{ImageAsset, ImageFlags, ImageFormat},
     model::{
         Material3dAsset, Material3dDescriptor, MeshAsset, MeshTopology, ShadingModel3d,
@@ -16,9 +15,8 @@ use nara_asset::{
 };
 #[cfg(feature = "baozi-importer")]
 use nara_asset::{ImportedBundle, MODEL_IMPORTER};
-#[cfg(feature = "baozi-importer")]
-use nara_core::AssetId;
-use nara_core::{Affine3A, EntityUuid, Vec2, Vec3, Vec4};
+use nara_cook::{baked_scene::BakeDependencies, delivery::BakeArchive};
+use nara_core::{Affine3A, AssetId, EntityUuid, Vec2, Vec3, Vec4};
 use nara_reflect::Schema;
 use nara_render_data::{
     AmbientCubeGrid3d, AreaLight3d, IrradianceProbe3d, LightCookie3d, Lightmap3dSource,
@@ -48,9 +46,10 @@ pub(super) struct Products<'a> {
     project: PathBuf,
     asset_root: PathBuf,
     stop: &'a dyn Fn() -> bool,
-    archive: Option<NpakArchive>,
+    archive: Option<BakeArchive>,
     #[cfg(feature = "baozi-importer")]
-    bundles: BTreeMap<AssetId, ImportedBundle>,
+    bundles: BTreeMap<AssetId, (ImportedBundle, BakeDependencies)>,
+    used_sources: BTreeSet<AssetId>,
     meshes: BTreeMap<AssetProductRef, Arc<MeshAsset>>,
     materials: BTreeMap<AssetProductRef, Arc<Material3dAsset>>,
     images: BTreeMap<AssetProductRef, Arc<ImageAsset>>,
@@ -67,11 +66,35 @@ impl<'a> Products<'a> {
             archive: None,
             #[cfg(feature = "baozi-importer")]
             bundles: BTreeMap::new(),
+            used_sources: BTreeSet::new(),
             meshes: BTreeMap::new(),
             materials: BTreeMap::new(),
             images: BTreeMap::new(),
             cookie_images: BTreeMap::new(),
         }
+    }
+
+    pub(super) fn begin_scene(&mut self) {
+        self.used_sources.clear();
+    }
+
+    pub(super) fn record_dependencies(
+        &self,
+        inputs: &mut BakeDependencies,
+    ) -> Result<(), BakeError> {
+        for &id in &self.used_sources {
+            #[cfg(feature = "baozi-importer")]
+            if let Some((_, dependencies)) = self.bundles.get(&id) {
+                inputs.extend(dependencies).map_err(invalid)?;
+                continue;
+            }
+            self.archive
+                .as_ref()
+                .ok_or_else(|| invalid("missing cooked archive"))?
+                .record_dependencies(id, inputs)
+                .map_err(BakeError::Archive)?;
+        }
+        Ok(())
     }
 
     pub(super) fn product<T>(
@@ -92,16 +115,11 @@ impl<'a> Products<'a> {
                 .and_then(|row| self.index.indexed_asset(row))
                 .filter(|asset| asset.meta().importer() == MODEL_IMPORTER)
             {
-                let bundle = match self.bundles.entry(id) {
+                let (bundle, _) = match self.bundles.entry(id) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                        nara_cook::source::import_model(
-                            &self.index.source(),
-                            self.index.asset_root(),
-                            asset,
-                            |_| {},
-                        )?
-                        .bundle,
+                        nara_cook::delivery::import_bake_model(self.index, asset)
+                            .map_err(BakeError::Archive)?,
                     ),
                 };
                 let product = bundle
@@ -113,35 +131,36 @@ impl<'a> Products<'a> {
                             asset.path()
                         ))
                     })?;
+                self.used_sources.insert(id);
                 return decode(&product.bytes);
             }
         }
         if self.archive.is_none() {
-            let archive = nara_cook::delivery::verify_bake_archive_interruptible(
-                &self.project,
-                &self.asset_root,
-                self.stop,
-            )
-            .map_err(|error| {
-                if error.is_interrupted() {
-                    BakeError::Interrupted
-                } else {
-                    BakeError::Archive(error)
-                }
-            })?;
+            let archive =
+                nara_cook::delivery::open_bake_archive(&self.project, &self.asset_root, self.stop)
+                    .map_err(|error| {
+                        if error.is_interrupted() {
+                            BakeError::Interrupted
+                        } else {
+                            BakeError::Archive(error)
+                        }
+                    })?;
             self.archive = Some(archive);
         }
         let bytes = self
             .archive
             .as_ref()
             .ok_or_else(|| invalid("missing cooked archive"))?
+            .archive()
             .read_product_kind(reference, kind)
             .map_err(invalid)?;
+        self.used_sources.insert(reference.source_id());
         decode(&bytes)
     }
 
     pub(super) fn mesh(&mut self, reference: AssetProductRef) -> Result<Arc<MeshAsset>, BakeError> {
         if let Some(mesh) = self.meshes.get(&reference) {
+            self.used_sources.insert(reference.source_id());
             return Ok(Arc::clone(mesh));
         }
         let mesh = self.product(reference, NpakEntryKind::Mesh, |bytes| {
@@ -153,6 +172,7 @@ impl<'a> Products<'a> {
 
     fn material(&mut self, reference: AssetProductRef) -> Result<Arc<Material3dAsset>, BakeError> {
         if let Some(material) = self.materials.get(&reference) {
+            self.used_sources.insert(reference.source_id());
             return Ok(Arc::clone(material));
         }
         let material = self.product(reference, NpakEntryKind::Material3d, |bytes| {
@@ -169,6 +189,7 @@ impl<'a> Products<'a> {
         reference: AssetProductRef,
     ) -> Result<Arc<ImageAsset>, BakeError> {
         if let Some(image) = self.images.get(&reference) {
+            self.used_sources.insert(reference.source_id());
             return Ok(Arc::clone(image));
         }
         let image = self.product(reference, NpakEntryKind::Image, |bytes| {
@@ -196,6 +217,7 @@ impl<'a> Products<'a> {
             return Ok(None);
         };
         let image = if let Some(image) = self.cookie_images.get(&reference) {
+            self.used_sources.insert(reference.source_id());
             image.clone()
         } else {
             let image = self.product(reference, NpakEntryKind::Image, |bytes| {

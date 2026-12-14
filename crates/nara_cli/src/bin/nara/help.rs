@@ -121,13 +121,15 @@ Example: nara shot --scene main.scene.ron --out shot.png --cook --trusted
 
 Usage: nara bake-lighting [project | --project <dir>] [--scene <path|uuid>] [--samples <n>] [--bounces <n>]
        [--atlas-size <n>] [--output-dir <dir>] [--mode <indirect|static|mixed-shadowmask>]
-       [--directional] [--include-direct] [--dry-run] [--json]
+       [--directional] [--include-direct] [--pin-baked] [--dry-run] [--json]
 
 Outputs default to <assets>/baked-lighting. --dry-run computes coverage without writing files.
 Indirect mode bakes bounce lighting and retains live lights. Static mode strips baked lights
 when all their render layers are covered. --include-direct selects static mode.
 Mixed-shadowmask mode bakes static shadow visibility and retains live lights.
 --directional stores signed L1 directional lightmaps.
+--pin-baked keeps the published snapshot eligible for Cook after its inputs change.
+List an existing baked UUID in [delivery].pinned_baked_scenes to pin that snapshot.
 Example: nara bake-lighting --scene main.scene.ron --dry-run --json
 ",
         _ => return None,

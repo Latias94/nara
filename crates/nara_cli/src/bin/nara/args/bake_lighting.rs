@@ -42,6 +42,7 @@ pub(super) fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Str
             }
             Some("--directional") => options.directional_lightmaps = true,
             Some("--include-direct") => options.include_direct = true,
+            Some("--pin-baked") => options.pin_baked = true,
             Some("--dry-run") => options.dry_run = true,
             Some("--json") => json = true,
             _ => return Err(unknown_option(&arg)),

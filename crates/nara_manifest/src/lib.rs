@@ -361,6 +361,8 @@ pub enum EditorPlayMode {
 pub struct ProjectDelivery<A = DeliveryAsset> {
     /// Scenes to deliver. The first scene is the entry point.
     pub scenes: Vec<A>,
+    /// Baked scene UUIDs whose snapshots can be delivered after their authored inputs change.
+    pub pinned_baked_scenes: Vec<AssetId>,
     /// Additional assets to cook even when no scene refers to them.
     pub assets: Vec<A>,
     /// Additional roots to pack into the boot segment with the first scene.
@@ -392,6 +394,7 @@ impl<A> Default for ProjectDelivery<A> {
     fn default() -> Self {
         Self {
             scenes: Vec::new(),
+            pinned_baked_scenes: Vec::new(),
             assets: Vec::new(),
             boot_assets: Vec::new(),
             features: Vec::new(),

@@ -23,12 +23,13 @@ use nara_scene::{
 use serde::Serialize;
 
 use nara_cook::{
+    baked_scene::{BakeDependencies, BakeRecipe, BakedSceneFreshness, SceneFreshness},
     delivery::DeliveryError,
     diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, FailureKind, diagnostics_ok},
     project::read_manifest_config,
     source::{
-        IndexedAsset, InspectError, Inspection, inspection_catalog, load_prefab,
-        read_scene_document,
+        IndexedAsset, InspectError, Inspection, inspection_catalog, load_prefab_with_digest,
+        read_scene_document_with_digest,
     },
 };
 
@@ -42,18 +43,7 @@ mod texture;
 mod trace;
 
 pub use environment::UnbakedEnvironment;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BakeLightingMode {
-    /// Bake diffuse bounce and retain live direct lighting.
-    #[default]
-    Indirect,
-    /// Bake diffuse bounce and direct diffuse light, then strip the baked lights.
-    Static,
-    /// Bake diffuse bounce and static visibility while retaining live direct lighting.
-    MixedShadowmask,
-}
+pub use nara_cook::baked_scene::BakeLightingMode;
 
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -68,6 +58,8 @@ pub struct BakeLightingOptions {
     pub directional_lightmaps: bool,
     /// Select static lighting when the mode is indirect. Used by the CLI's `--include-direct`.
     pub include_direct: bool,
+    /// Keep this snapshot eligible for delivery after its authored inputs change.
+    pub pin_baked: bool,
     pub dry_run: bool,
 }
 
@@ -82,6 +74,7 @@ impl Default for BakeLightingOptions {
             mode: BakeLightingMode::Indirect,
             directional_lightmaps: false,
             include_direct: false,
+            pin_baked: false,
             dry_run: false,
         }
     }
@@ -131,6 +124,11 @@ pub struct BakedLightingScene {
     pub output: PathBuf,
     pub meta: PathBuf,
     pub content_hash: Option<String>,
+    pub entry_uuid: AssetId,
+    pub authored_scene_id: AssetId,
+    pub authored_scene_digest: String,
+    pub baked_output_digest: Option<String>,
+    pub freshness_status: &'static str,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -277,11 +275,12 @@ fn bake(
         vec![index.resolve_scoped(&selector)?]
     } else if let Some(delivery) = manifest
         .delivery
+        .as_ref()
         .filter(|delivery| !delivery.scenes.is_empty())
     {
         delivery
             .scenes
-            .into_iter()
+            .iter()
             .map(|id| index.resolve_scoped(&id.to_string()))
             .collect::<Result<Vec<_>, _>>()?
     } else {
@@ -329,15 +328,41 @@ fn bake(
                 .strip_prefix(&project)
                 .unwrap_or(output)
                 .to_path_buf();
-            let (scene, bytes) = bake_scene(asset, &catalog, &mut products, report, stop)?;
-            let content_hash = if let Some(bytes) = bytes {
+            let scene = bake_scene(asset, &catalog, &mut products, report, stop)?;
+            let pinned = options.pin_baked
+                || manifest
+                    .delivery
+                    .as_ref()
+                    .is_some_and(|delivery| delivery.pinned_baked_scenes.contains(&baked_id));
+            let (content_hash, freshness) = if let Some(bytes) = scene.bytes {
                 if stop() {
                     return Err(BakeError::Interrupted);
                 }
-                destination.publish(&meta, asset.id(), baked_id, &bytes)?;
-                Some(blake3::hash(&bytes).to_hex().to_string())
+                let freshness = BakedSceneFreshness::new(
+                    asset,
+                    scene.source_digest,
+                    scene.dependencies,
+                    BakeRecipe {
+                        mode: report.mode,
+                        directional: report.directional_lightmaps,
+                        samples: report.samples,
+                        bounces: report.bounces,
+                        atlas_size: report.atlas_size,
+                    },
+                    &bytes,
+                    options.pin_baked,
+                );
+                destination.publish(&meta, baked_id, &bytes, &freshness)?;
+                (
+                    Some(freshness.baked_output_digest),
+                    if pinned {
+                        SceneFreshness::Pinned
+                    } else {
+                        SceneFreshness::Fresh
+                    },
+                )
             } else {
-                None
+                (None, SceneFreshness::Unverified)
             };
             Ok(BakedLightingScene {
                 scene: asset.path().into(),
@@ -349,6 +374,11 @@ fn bake(
                 atlas_texel_coverage: scene.atlas_texel_coverage,
                 atlas_pages: scene.atlas_pages,
                 unbaked_environments: scene.unbaked_environments,
+                entry_uuid: baked_id,
+                authored_scene_id: asset.id(),
+                authored_scene_digest: scene.source_digest.to_hex().to_string(),
+                baked_output_digest: content_hash.clone(),
+                freshness_status: freshness.as_str(),
                 content_hash,
             })
         })();
@@ -393,12 +423,14 @@ fn bake_diagnostic(error: BakeError, fallback: &str) -> Diagnostic {
     }
 }
 
-#[derive(Default)]
 struct SceneBake {
+    source_digest: blake3::Hash,
+    dependencies: BakeDependencies,
     probe_count: usize,
     atlas_texel_coverage: usize,
     atlas_pages: usize,
     unbaked_environments: Vec<UnbakedEnvironment>,
+    bytes: Option<Vec<u8>>,
 }
 
 fn bake_scene(
@@ -407,10 +439,18 @@ fn bake_scene(
     products: &mut input::Products<'_>,
     report: &BakeLightingReport,
     stop: &impl Fn() -> bool,
-) -> Result<(SceneBake, Option<Vec<u8>>), BakeError> {
-    let document = read_scene_document(products.index, asset, catalog)?;
-    let mut document = expand_prefabs(&document, catalog, |id| {
-        load_prefab(products.index, id, catalog.components())
+) -> Result<SceneBake, BakeError> {
+    products.begin_scene();
+    let (document, source_digest) =
+        read_scene_document_with_digest(products.index, asset, catalog)?;
+    let mut dependencies = BakeDependencies::default();
+    let mut document = expand_prefabs(&document, catalog, |id| -> Result<_, BakeError> {
+        let (prefab, document, digest) =
+            load_prefab_with_digest(products.index, id, catalog.components())?;
+        dependencies
+            .record_prefab(prefab, digest)
+            .map_err(invalid)?;
+        Ok(document)
     })
     .map_err(invalid)?
     .document;
@@ -450,8 +490,13 @@ fn bake_scene(
         .sum();
     atlas::check_budget(report.atlas_size, atlas_pages)?;
     let mut summary = SceneBake {
+        source_digest,
+        dependencies,
         atlas_pages,
-        ..Default::default()
+        probe_count: 0,
+        atlas_texel_coverage: 0,
+        unbaked_environments: Vec::new(),
+        bytes: None,
     };
     let mut environments = HashMap::new();
     let receiver_layers = bindings
@@ -466,6 +511,7 @@ fn bake_scene(
             entry.insert(views.resolve(layers, products, &mut summary.unbaked_environments)?);
         }
     }
+    products.record_dependencies(&mut summary.dependencies)?;
     let (probes, unbaked_probes): (Vec<_>, Vec<_>) = probes
         .into_iter()
         .partition(|probe| environments[&probe.layers].replaces_diffuse_ibl());
@@ -536,7 +582,7 @@ fn bake_scene(
         }
     }
     if report.dry_run {
-        return Ok((summary, None));
+        return Ok(summary);
     }
     let stripped_layers = if report.include_direct {
         baked_layers
@@ -620,7 +666,8 @@ fn bake_scene(
             "baked scene exceeds the Cook entry limit; use a smaller atlas",
         ));
     }
-    Ok((summary, Some(cooked.bytes)))
+    summary.bytes = Some(cooked.bytes);
+    Ok(summary)
 }
 
 fn insert_atlas(

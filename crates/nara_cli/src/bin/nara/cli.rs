@@ -21,6 +21,7 @@ use nara_bake_lighting::bake_project_lighting;
 #[cfg(feature = "delivery")]
 use nara_cook::delivery::{DeliveryError, DeliveryReport, cook_project, export_project_for_target};
 use nara_cook::{
+    baked_scene::DeliveryScene,
     cargo::{BuildDiagnostic, BuildError, BuildEvent, BuildRequest, build_interruptible},
     check::check_project_with_options,
     diagnostics::{
@@ -109,9 +110,10 @@ Delivery:
   nara cook [project] [--trusted] [--json]
   nara bake-lighting [project | --project <dir>] [--scene <path|uuid>] [--samples <u32>] [--bounces <u32>]
     [--atlas-size <u32>] [--output-dir <dir>] [--mode <indirect|static|mixed-shadowmask>]
-    [--directional] [--include-direct] [--dry-run] [--json]
+    [--directional] [--include-direct] [--pin-baked] [--dry-run] [--json]
     Bakes HDR scenes to <assets>/baked-lighting by default. Relative paths use the project directory.
     --directional stores signed L1 lightmaps. --include-direct selects static mode.
+    --pin-baked keeps the snapshot eligible for Cook after its inputs change.
   nara shot [project] --out <image.png> [--scene <path|uuid>] [--archive <path.npak> | --cook [--trusted]] [--helper <path>] [--timeout-secs <seconds>] [--json]
     Capture options: --width, --height, --steps, --frames, --fixed-dt-ms, --camera-3d,
     --camera-2d, --camera <uuid|name|2d:override|3d:override> (repeatable),
@@ -378,6 +380,7 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             } else {
                 console.finish(&interrupted);
                 print_diagnostics(&report.diagnostics)?;
+                print_delivery_scenes(&report.delivery_scenes)?;
                 if report.ok {
                     writeln!(io::stdout().lock(), "Verification passed.")?;
                 }
@@ -408,6 +411,20 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
                         report.atlas_texel_coverage,
                         report.scenes.len()
                     )?;
+                }
+                for scene in &report.scenes {
+                    writeln!(
+                        io::stdout().lock(),
+                        "Bake {} ({}) from {} ({}), source BLAKE3 {}.",
+                        scene.entry_uuid,
+                        scene.freshness_status,
+                        scene.scene,
+                        scene.authored_scene_id,
+                        scene.authored_scene_digest
+                    )?;
+                    if let Some(digest) = &scene.baked_output_digest {
+                        writeln!(io::stdout().lock(), "  Baked output BLAKE3 {digest}.")?;
+                    }
                 }
             }
             return Ok(ExitCode::from(report.exit_code()));
@@ -578,7 +595,7 @@ fn show_inspection(
     let failure = match target {
         InspectTarget::Project => {
             let report = inspect_project(project)?;
-            print_inspection(&report, json, &report.diagnostics, || {
+            let failure = print_inspection(&report, json, &report.diagnostics, || {
                 format!(
                     "{} {} ({}). {} assets under {}. Cached schema: {}.",
                     report.name,
@@ -592,11 +609,15 @@ fn show_inspection(
                         "unavailable".into()
                     },
                 )
-            })?
+            })?;
+            if !json {
+                print_delivery_scenes(&report.delivery_scenes)?;
+            }
+            failure
         }
         InspectTarget::Scene(target) => {
             let report = inspect_scene(project, &target)?;
-            print_inspection(&report, json, &report.diagnostics, || {
+            let failure = print_inspection(&report, json, &report.diagnostics, || {
                 format!(
                     "{} ({}). {} authored entities, {} declared assets. Expanded entities: {}.",
                     report.path,
@@ -608,7 +629,11 @@ fn show_inspection(
                         .expanded_entity_count
                         .map_or_else(|| "unavailable".into(), |count| count.to_string()),
                 )
-            })?
+            })?;
+            if !json {
+                print_delivery_scenes(report.delivery_scene.as_slice())?;
+            }
+            failure
         }
         InspectTarget::Asset(target) => {
             let report = inspect_asset(project, &target)?;
@@ -700,6 +725,27 @@ fn print_diagnostics(diagnostics: &[Diagnostic]) -> io::Result<()> {
     Ok(())
 }
 
+fn print_delivery_scenes(scenes: &[DeliveryScene]) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    for scene in scenes {
+        writeln!(
+            stdout,
+            "Delivery scene {} ({}) from {} ({}).",
+            scene.entry_uuid,
+            scene.freshness.as_str(),
+            scene.authored_scene_path,
+            scene.authored_scene_id
+        )?;
+        if let Some(digest) = &scene.source_digest {
+            writeln!(stdout, "  Source BLAKE3 {digest}.")?;
+        }
+        if let (Some(id), Some(digest)) = (scene.baked_asset_id, &scene.baked_digest) {
+            writeln!(stdout, "  Baked asset {id}, BLAKE3 {digest}.")?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "delivery")]
 fn deliver(
     json: bool,
@@ -738,15 +784,39 @@ fn show_delivery(
         Err(error) => {
             diagnostics.insert(0, Diagnostic::from(&error));
             let kind = FailureKind::from_diagnostics(&diagnostics).unwrap_or(FailureKind::Domain);
-            return if json {
+            if let DeliveryError::StaleBakedScene {
+                delivery_scenes, ..
+            } = &error
+            {
+                if json {
+                    #[derive(Serialize)]
+                    struct StaleDelivery<'a> {
+                        #[serde(flatten)]
+                        status: OperationStatus<'a>,
+                        delivery_scenes: &'a [DeliveryScene],
+                    }
+                    write_report(
+                        &StaleDelivery {
+                            status: OperationStatus::new(&diagnostics),
+                            delivery_scenes,
+                        },
+                        Some(kind),
+                    )?;
+                } else {
+                    print_diagnostics(&diagnostics)?;
+                    print_delivery_scenes(delivery_scenes)?;
+                }
+            } else if json {
                 write_report(&OperationStatus::new(&diagnostics), Some(kind))?;
-                Ok(exit_code(Some(kind)))
             } else {
                 print_diagnostics(&diagnostics)?;
-                Ok(exit_code(Some(kind)))
-            };
+            }
+            return Ok(exit_code(Some(kind)));
         }
     };
+    diagnostics.extend(report.diagnostics);
+    diagnostics.sort_unstable();
+    diagnostics.dedup();
     let failure = FailureKind::from_diagnostics(&diagnostics);
     if json {
         #[derive(Serialize)]
@@ -766,6 +836,7 @@ fn show_delivery(
             assets: usize,
             cache_hits: usize,
             cache_misses: usize,
+            delivery_scenes: &'a [DeliveryScene],
         }
         let segmented = report.segmented.as_ref();
         write_report(
@@ -785,6 +856,7 @@ fn show_delivery(
                 assets: report.assets,
                 cache_hits: report.cache_hits,
                 cache_misses: report.cache_misses,
+                delivery_scenes: &report.delivery_scenes,
             },
             failure,
         )?;
@@ -793,6 +865,8 @@ fn show_delivery(
     if failure.is_some() {
         return Ok(exit_code(failure));
     }
+    print_diagnostics(&diagnostics)?;
+    print_delivery_scenes(&report.delivery_scenes)?;
     let stdout = &mut io::stdout().lock();
     writeln!(
         stdout,

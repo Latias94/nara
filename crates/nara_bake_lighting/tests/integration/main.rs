@@ -12,7 +12,7 @@ use nara_bake_lighting::{
     BakeLightingMode, BakeLightingOptions, BakeLightingReport, bake_project_lighting,
 };
 use nara_cook::{
-    delivery::{cook_project_with_importers, default_importers},
+    delivery::{DeliveryError, DeliveryReport, cook_project_with_importers, default_importers},
     process::ProjectTrust,
     schema::builtin_subsystem_schemas,
 };
@@ -33,6 +33,7 @@ use nara_scene::{
 use serde_json::Value;
 
 mod archive_freshness;
+mod freshness_review;
 #[path = "bake_lighting/transport.rs"]
 mod transport;
 #[path = "bake_lighting/workflow.rs"]
@@ -649,6 +650,10 @@ fn write_product(root: &Path, label: &str, id: u8, bytes: &[u8]) {
 }
 
 fn cook(root: &Path) {
+    try_cook(root).unwrap();
+}
+
+fn try_cook(root: &Path) -> Result<DeliveryReport, DeliveryError> {
     let mut importers = default_importers().unwrap();
     for (label, kind) in [
         ("mesh", NpakEntryKind::Mesh),
@@ -672,7 +677,6 @@ fn cook(root: &Path) {
             .unwrap();
     }
     cook_project_with_importers(root, ProjectTrust::Untrusted, importers, || false, |_| {})
-        .unwrap();
 }
 
 fn image(pixel: [u8; 4]) -> Vec<u8> {

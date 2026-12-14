@@ -1,17 +1,18 @@
 use std::{fs, path::Path};
 
 use nara_asset::{
-    AssetProductRef, ImportDependencyIo, ImportError, ImportedBundle, NpakEntryKind,
+    AssetProductRef, ImportContext, ImportDependencyIo, ImportError, ImportedBundle, NpakEntryKind,
     cooked::{NpakCompression, NpakInput, encode_npak},
     model::{MeshAsset, MeshAttributes},
 };
 use nara_bake_lighting::{BakeLightingOptions, bake_project_lighting};
 use nara_cook::{
-    delivery::{DeliveryReport, cook_project_with_importers, default_importers},
+    baked_scene::SceneFreshness,
+    delivery::{DeliveryError, DeliveryReport, cook_project_with_importers, default_importers},
     process::ProjectTrust,
     schema::builtin_subsystem_schemas,
 };
-use nara_core::{Vec2, Vec3};
+use nara_core::{AssetId, Vec2, Vec3};
 use nara_render_data::{Lightmap3dSource, LightmapUvRect};
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity, builtin_component_schemas},
@@ -106,25 +107,41 @@ fn cook_observing(
     root: &Path,
     after_companion: impl Fn(&ImportDependencyIo) + Send + Sync + 'static,
 ) -> DeliveryReport {
+    try_cook(root, after_companion).unwrap()
+}
+
+fn try_cook(
+    root: &Path,
+    after_companion: impl Fn(&ImportDependencyIo) + Send + Sync + 'static,
+) -> Result<DeliveryReport, DeliveryError> {
+    cook_with_mesh_importer(root, move |context| {
+        let io = context
+            .dependency_io()
+            .ok_or(ImportError::NoProjectSource)?;
+        let (_, bytes) = io
+            .read_path_with_extensions("geometry", &["mesh", "alternate"], 1024 * 1024)
+            .map_err(ImportError::adapter)?;
+        after_companion(&io);
+        Ok(bytes)
+    })
+}
+
+fn cook_with_mesh_importer(
+    root: &Path,
+    import_mesh: impl Fn(&ImportContext<'_>) -> Result<Vec<u8>, ImportError> + Send + Sync + 'static,
+) -> Result<DeliveryReport, DeliveryError> {
     let mut importers = default_importers().unwrap();
     importers
         .register_adapter("fixture.mesh", "1", move |_, context| {
-            let io = context
-                .dependency_io()
-                .ok_or(ImportError::NoProjectSource)?;
-            let (_, bytes) = io
-                .read_path_with_extensions("geometry", &["mesh", "alternate"], 1024 * 1024)
-                .map_err(ImportError::adapter)?;
-            after_companion(&io);
             Ok(ImportedBundle::primary_only(
                 context.source_id(),
                 NpakEntryKind::Mesh,
-                bytes,
+                import_mesh(context)?,
                 Vec::new(),
             ))
         })
         .unwrap();
-    cook_project_with_importers(root, ProjectTrust::Untrusted, importers, || false, |_| {}).unwrap()
+    cook_project_with_importers(root, ProjectTrust::Untrusted, importers, || false, |_| {})
 }
 
 fn assert_bake(root: &Path, error: Option<&str>) {
@@ -206,6 +223,94 @@ fn warm_cook_receipt_keeps_companion_content_and_stem_observations() {
     )
     .unwrap();
     assert_bake(root, Some("companion lookup changed"));
+}
+
+fn bake(root: &Path) -> AssetId {
+    let baked = bake_project_lighting(
+        root,
+        &BakeLightingOptions {
+            samples: 1,
+            atlas_size: 64,
+            ..Default::default()
+        },
+        || false,
+    );
+    assert!(baked.ok, "{:?}", baked.diagnostics);
+    baked.scenes[0].entry_uuid
+}
+
+#[test]
+fn bake_carries_cached_import_companions_and_stem_lookups_into_delivery_validation() {
+    let project = fixture();
+    let root = project.path();
+    cook(root);
+    assert_eq!(cook(root).cache_hits, 2);
+    let baked = bake(root);
+    fs::write(root.join("nara.toml"), format!("[project]\nname = 'Archive freshness'\nversion = '0.1.0'\n[paths]\nassets = 'content'\n[delivery]\nscenes = ['{baked}']\n")).unwrap();
+    cook(root);
+    let file = "content/geometry.mesh";
+    let assert_stale = |expected: &str| {
+        let error = try_cook(root, |_| {}).unwrap_err();
+        assert!(
+            matches!(&error, DeliveryError::StaleBakedScene { first_changed_dependency, reason, .. } if first_changed_dependency == file && reason.contains(expected)),
+            "{error:?}"
+        );
+    };
+    fs::write(root.join(file), b"different companion").unwrap();
+    assert_stale("source bytes changed");
+    fs::write(root.join(file), mesh()).unwrap();
+    fs::write(root.join("content/geometry.alternate"), mesh()).unwrap();
+    fs::write(
+        root.join("content/geometry.alternate.meta"),
+        sidecar(OTHER, "nara.raw", "()"),
+    )
+    .unwrap();
+    assert_stale("companion lookup changed");
+}
+
+#[test]
+fn bake_ignores_companion_bytes_only_read_by_unrelated_imports() {
+    let project = fixture();
+    let root = project.path();
+    let manifest = root.join("nara.toml");
+    let config = fs::read_to_string(&manifest).unwrap();
+    let config = format!("{config}assets = ['{COMPANION}']\n");
+    fs::write(&manifest, &config).unwrap();
+
+    let cook = || {
+        cook_with_mesh_importer(root, |context| {
+            assert_eq!(
+                context.resolve_relative_path("geometry.mesh")?,
+                COMPANION.parse().unwrap()
+            );
+            Ok(mesh())
+        })
+    };
+    cook().unwrap();
+    let baked = bake(root);
+    fs::write(&manifest, config.replace(SCENE, &baked.to_string())).unwrap();
+
+    fs::write(
+        root.join("content/geometry.mesh"),
+        b"new raw asset contents",
+    )
+    .unwrap();
+    assert_eq!(
+        cook().unwrap().delivery_scenes[0].freshness,
+        SceneFreshness::Fresh
+    );
+
+    let meta = "content/geometry.mesh.meta";
+    fs::write(
+        root.join(meta),
+        sidecar(COMPANION, "nara.raw", "(changed: true)"),
+    )
+    .unwrap();
+    let error = cook().unwrap_err();
+    assert!(
+        matches!(&error, DeliveryError::StaleBakedScene { first_changed_dependency, .. } if first_changed_dependency == meta),
+        "{error:?}"
+    );
 }
 
 #[test]

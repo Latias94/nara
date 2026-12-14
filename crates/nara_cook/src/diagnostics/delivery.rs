@@ -51,6 +51,7 @@ impl From<&DeliveryError> for Diagnostic {
                 ("missing_component_schema", "schema")
             }
             Delivery::MissingAsset(_) => ("missing_asset", "assets"),
+            Delivery::StaleBakedScene { .. } => ("stale_baked_scene", "scene"),
             Delivery::MissingProduct { .. } => ("missing_product", "cook"),
             Delivery::AssetImporter { .. } => ("asset_importer", "assets"),
             Delivery::WrongProductKind { .. } => ("wrong_product_kind", "cook"),
@@ -118,6 +119,16 @@ impl From<&DeliveryError> for Diagnostic {
                 diagnostic.asset_id = Some(*id);
             }
             Delivery::MissingAsset(id) => diagnostic.asset_id = Some(*id),
+            Delivery::StaleBakedScene {
+                id,
+                authored_scene_path,
+                first_changed_dependency,
+                ..
+            } => {
+                diagnostic.asset_id = Some(*id);
+                diagnostic.path = Some(first_changed_dependency.clone());
+                diagnostic.owner_path = Some(authored_scene_path.clone());
+            }
             Delivery::MissingDeliveryProfile
             | Delivery::BitmaskLabels(_)
             | Delivery::WebBootRequiresStaticDir

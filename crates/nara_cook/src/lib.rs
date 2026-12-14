@@ -2,6 +2,7 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
+pub mod baked_scene;
 pub mod cargo;
 pub mod check;
 #[cfg(feature = "delivery")]

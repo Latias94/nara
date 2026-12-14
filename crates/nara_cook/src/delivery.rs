@@ -11,6 +11,8 @@ mod tests;
 #[cfg(feature = "web-export")]
 mod web;
 
+#[cfg(feature = "baozi-importer")]
+pub use freshness::import_bake_model;
 pub use segments::with_cook_snapshot;
 
 use std::{
@@ -37,6 +39,7 @@ use self::freshness::CookInputs;
 use nara_manifest::{BitmaskLabelError, DeliveryAsset, ProjectDelivery, ProjectManifest};
 
 use crate::{
+    baked_scene::{BakeDependencies, DeliveryScene, SceneFreshness, StaleBakedScene},
     cargo::{
         BuildError, BuildEvent, BuildRequest, LockfilePolicy, build_interruptible_in_profile,
         cargo_executable, rustc_version, workspace_metadata,
@@ -86,8 +89,38 @@ pub fn verify_bake_archive(
 pub fn verify_bake_archive_interruptible(
     project: &Path,
     asset_root: &Path,
-    mut stop: impl FnMut() -> bool,
+    stop: impl FnMut() -> bool,
 ) -> Result<NpakArchive, DeliveryError> {
+    open_bake_archive(project, asset_root, stop).map(|verified| verified.archive)
+}
+
+/// A verified archive and the import observations from the same Cook generation.
+pub struct BakeArchive {
+    archive: NpakArchive,
+    inputs: CookInputs,
+}
+
+impl BakeArchive {
+    pub fn archive(&self) -> &NpakArchive {
+        &self.archive
+    }
+
+    pub fn record_dependencies(
+        &self,
+        id: AssetId,
+        bake: &mut BakeDependencies,
+    ) -> Result<(), DeliveryError> {
+        self.inputs
+            .record_bake_dependencies(id, bake)
+            .map_err(DeliveryError::RecookRequired)
+    }
+}
+
+pub fn open_bake_archive(
+    project: &Path,
+    asset_root: &Path,
+    mut stop: impl FnMut() -> bool,
+) -> Result<BakeArchive, DeliveryError> {
     let (receipt, archive) =
         segments::read_snapshot(project, &mut stop, freshness::open).map_err(|error| {
             if error.kind() == io::ErrorKind::Interrupted {
@@ -97,10 +130,13 @@ pub fn verify_bake_archive_interruptible(
             }
         })?;
     check_stop(&mut stop)?;
-    let file = freshness::verify(project, asset_root, receipt, archive)
+    let (file, inputs) = freshness::verify(project, asset_root, receipt, archive)
         .map_err(DeliveryError::RecookRequired)?;
     check_stop(&mut stop)?;
-    NpakArchive::from_file(file).map_err(DeliveryError::Archive)
+    Ok(BakeArchive {
+        archive: NpakArchive::from_file(file)?,
+        inputs,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -187,6 +223,8 @@ pub struct DeliveryReport {
     pub assets: usize,
     pub cache_hits: usize,
     pub cache_misses: usize,
+    pub delivery_scenes: Vec<DeliveryScene>,
+    pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -344,6 +382,14 @@ pub enum DeliveryError {
     AssetScan(#[from] AssetScanError),
     #[error("asset {0} is not in the project asset database")]
     MissingAsset(AssetId),
+    #[error("{}", StaleBakedScene { id: *id, authored_scene_path, first_changed_dependency, reason })]
+    StaleBakedScene {
+        id: AssetId,
+        authored_scene_path: String,
+        first_changed_dependency: String,
+        reason: String,
+        delivery_scenes: Vec<DeliveryScene>,
+    },
     #[error(
         "missing product {reference}{source_asset}{requested_by}. Check the source and update any stale product reference",
         source_asset = .source_path.as_ref().map(|path| format!(" from '{path}'")).unwrap_or_default(),
@@ -421,6 +467,28 @@ pub fn default_importers() -> Result<ImporterRegistry, ImportError> {
 }
 
 impl DeliveryError {
+    fn check_baked_scenes(delivery_scenes: &[DeliveryScene]) -> Result<(), Self> {
+        if let Some(error) = delivery_scenes.iter().find_map(|scene| {
+            let SceneFreshness::Stale {
+                first_changed_dependency,
+                reason,
+            } = &scene.freshness
+            else {
+                return None;
+            };
+            Some(Self::StaleBakedScene {
+                id: scene.entry_uuid,
+                authored_scene_path: scene.authored_scene_path.clone(),
+                first_changed_dependency: first_changed_dependency.clone(),
+                reason: reason.clone(),
+                delivery_scenes: delivery_scenes.to_vec(),
+            })
+        }) {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn is_interrupted(&self) -> bool {
         matches!(
