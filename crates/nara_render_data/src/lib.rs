@@ -37,6 +37,7 @@ mod projection3d;
 mod reflection_capture3d;
 mod skeleton2d;
 mod sprite;
+mod surface_accumulation;
 mod volumetric_fog3d;
 pub mod world3d;
 mod world_ui;
@@ -53,7 +54,8 @@ pub use gpu_particles2d::{
 };
 pub use gpu_particles3d::{GpuParticleEmitter3d, GpuParticleSpawnShape3d, VfxBlendMode};
 pub use heightfield_sources::{
-    FoliageField3dSource, FoliageSettings3d, Terrain3dSource, TerrainLayer3d, TerrainSettings3d,
+    FoliageField3dSource, FoliageSettings3d, Terrain3dSource, TerrainLayer3d, TerrainMaterialSet3d,
+    TerrainMaterialSplat3d, TerrainSettings3d, TerrainSplatTexel3d,
 };
 pub use lightmap3d::{
     IrradianceProbe3d, IrradianceSh3d, Lightmap3d, Lightmap3dSource, LightmapAtlas3d,
@@ -87,6 +89,10 @@ pub use reflection_capture3d::{
     ReflectionCapture3d, ReflectionCaptureError, ReflectionCaptureMode,
 };
 pub use skeleton2d::{Bone2d, MeshSkin2d, Skeleton2d, SkeletonEntity2d, SkinWeight2d};
+pub use surface_accumulation::{
+    SurfaceAccumulation3d, SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d,
+    SurfaceAccumulationWarmSource3d,
+};
 pub use volumetric_fog3d::{
     FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d, VolumetricFog3d,
 };
@@ -188,6 +194,10 @@ macro_rules! render_components {
             WorldInteractor3d,
             WaterFloater3d,
             Terrain3dSource,
+            SurfaceAccumulation3d,
+            SurfaceAccumulationOverrides3d,
+            SurfaceAccumulationShelter3d,
+            SurfaceAccumulationWarmSource3d,
             FoliageField3dSource,
             Lightmap3dSource,
             LightmapAtlas3d,

@@ -1,0 +1,702 @@
+use std::{
+    path::Path,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+
+use nara_app::VirtualTime;
+use nara_asset::{
+    AssetProductRef, AssetServer, Assets,
+    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
+};
+use nara_core::{Color, Quat, Vec2, Vec3, Vec4, ViewMapping3d};
+use nara_ecs::{Entity, World};
+use nara_render_3d::{
+    AmbientLight, Camera3d, DirectionalLight, FeatureDescriptor, FeatureFlags, FeatureHook,
+    FeatureTextureRead, Gpu3dPass, Projection3d, RenderFeature3d, RenderFeature3dPrepare,
+    RenderFeature3dStage, ViewBlackboard, WorldAccumulationFieldMetadata, WorldFieldBounds3d,
+    WorldFieldShared, WorldTerrainHeightFieldMetadata,
+};
+use nara_render_core::{
+    Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
+    RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewPipelineId, ViewportRect,
+    build_image_render_frame_packet,
+    gpu::{
+        GpuContext, RenderInput, Renderer, SteadyStateBudget, WgpuNativeWorkStats, WgpuRenderError,
+        poll_gpu, readback_rgba8, write_rgba8_png,
+    },
+};
+use nara_scene::{
+    EnvironmentFrame3d, EnvironmentHistory3d, SurfaceAccumulationTargets3d,
+    spatial::{GlobalTransform3d, Transform3d},
+};
+use nara_world_3d::{
+    Heightfield3dAsset, SurfaceAccumulation3d, SurfaceAccumulationShelter3d,
+    SurfaceAccumulationWarmSource3d, Terrain3d, TerrainLayer3d, TerrainMaterialSet3d,
+    TerrainMaterialSplat3d, TerrainSplatTexel3d, WorldInteractor3d, install_world_3d_features,
+};
+
+const SIZE: u32 = 512;
+const TIMEOUT: Duration = Duration::from_secs(15);
+const OPEN: Vec2 = Vec2::new(0.6, -2.2);
+const SHELTERED: Vec2 = Vec2::new(-4.5, 0.2);
+const HEARTH: Vec2 = Vec2::new(4.5, 0.2);
+const HEIGHT_POINTS: [Vec2; 4] = [
+    OPEN,
+    Vec2::new(4.1, 6.1),
+    Vec2::new(-10.0, -9.5),
+    Vec2::new(0.25, 0.96),
+];
+const COVERAGE_POINTS: [Vec2; 3] = [OPEN, SHELTERED, HEARTH];
+
+struct Capture {
+    staging: wgpu::Buffer,
+    reject: AtomicBool,
+}
+
+struct FieldProbe(Arc<Capture>);
+
+impl RenderFeature3d for FieldProbe {
+    fn descriptor(&self) -> FeatureDescriptor {
+        FeatureDescriptor {
+            flags: FeatureFlags::COMPUTE_ONLY | FeatureFlags::EARLY_COMPUTE,
+            shared_reads: &[
+                FeatureTextureRead {
+                    key: WorldFieldShared::ACCUMULATION,
+                    hook: FeatureHook::Compute,
+                    optional: false,
+                },
+                FeatureTextureRead {
+                    key: WorldFieldShared::TERRAIN_HEIGHT,
+                    hook: FeatureHook::Compute,
+                    optional: false,
+                },
+            ],
+            ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+        }
+    }
+
+    fn compute(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        let coverage = board
+            .submission_field(WorldFieldShared::ACCUMULATION)?
+            .unwrap();
+        let height = board
+            .submission_field(WorldFieldShared::TERRAIN_HEIGHT)?
+            .unwrap();
+        let cascades = *board.get::<WorldAccumulationFieldMetadata>().unwrap();
+        let bounds = board
+            .get::<WorldTerrainHeightFieldMetadata>()
+            .unwrap()
+            .bounds;
+        assert_eq!(
+            coverage.texture.texture.unwrap().depth_or_array_layers(),
+            cascades.cascade_count
+        );
+        assert_eq!(coverage.dirty_tiles, &[0, 1]);
+        assert_eq!(height.dirty_tiles, &[0]);
+        assert_eq!(coverage.generation, height.generation);
+        for (i, point) in COVERAGE_POINTS.into_iter().enumerate() {
+            copy_texel(
+                gpu,
+                &self.0.staging,
+                coverage.texture.texture.unwrap(),
+                cascades.cascades[0],
+                point,
+                i,
+            );
+        }
+        for (i, point) in HEIGHT_POINTS.into_iter().enumerate() {
+            copy_texel(
+                gpu,
+                &self.0.staging,
+                height.texture.texture.unwrap(),
+                bounds,
+                point,
+                i + COVERAGE_POINTS.len(),
+            );
+        }
+        if self.0.reject.load(Ordering::Relaxed) {
+            return Err(WgpuRenderError::Validation(
+                "reject staged test fields".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn texel(bounds: WorldFieldBounds3d, width: u32, height: u32, point: Vec2) -> ([u32; 2], Vec2) {
+    let [x, z] = bounds.min_xz.map(|v| v as f32);
+    let min = Vec2::new(x, z);
+    let pitch = Vec2::from_array(bounds.extent_xz) / Vec2::new(width as f32, height as f32);
+    let indices = ((point - min) / pitch).floor();
+    (
+        [indices.x as u32, indices.y as u32],
+        min + (indices + 0.5) * pitch,
+    )
+}
+
+fn copy_texel(
+    gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    buffer: &wgpu::Buffer,
+    texture: &wgpu::Texture,
+    bounds: WorldFieldBounds3d,
+    point: Vec2,
+    index: usize,
+) {
+    let [x, y] = texel(bounds, texture.width(), texture.height(), point).0;
+    gpu.encoder().copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            origin: wgpu::Origin3d { x, y, z: 0 },
+            ..texture.as_image_copy()
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: index as u64 * 8,
+                ..Default::default()
+            },
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+impl Capture {
+    fn new(gpu: &GpuContext) -> Self {
+        Self {
+            staging: gpu.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("surface coverage and terrain height readback"),
+                size: ((COVERAGE_POINTS.len() + HEIGHT_POINTS.len()) * 8) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+            reject: AtomicBool::new(false),
+        }
+    }
+
+    fn read(&self, gpu: &GpuContext) -> Vec<[f32; 4]> {
+        let slice = self.staging.slice(..);
+        let (send, receive) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            send.send(result).unwrap()
+        });
+        poll_gpu(gpu, None, TIMEOUT).unwrap();
+        receive.recv_timeout(TIMEOUT).unwrap().unwrap();
+        let mapped = slice.get_mapped_range().unwrap();
+        let values = mapped
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|texel| {
+                std::array::from_fn(|i| {
+                    decode_half(u16::from_le_bytes([texel[i * 2], texel[i * 2 + 1]]))
+                })
+            })
+            .collect();
+        drop(mapped);
+        self.staging.unmap();
+        values
+    }
+}
+
+fn decode_half(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
+    let fraction = f32::from(bits & 1023) / 1024.0;
+    match (bits >> 10) & 31 {
+        0 => sign * fraction * 2.0_f32.powi(-14),
+        31 => f32::NAN,
+        exponent => sign * (1.0 + fraction) * 2.0_f32.powi(i32::from(exponent) - 15),
+    }
+}
+
+struct Scene {
+    world: World,
+    gpu: GpuContext,
+    renderer: Renderer,
+    camera: Entity,
+    image: RenderImagePacket,
+    generation: RenderFrameSourceGeneration,
+    view: RenderViewId,
+    mapping: ViewMapping3d,
+    frame: u64,
+}
+
+fn vulkan() -> GpuContext {
+    static GPU: OnceLock<GpuContext> = OnceLock::new();
+    GPU.get_or_init(|| {
+        let gpu = GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+            }),
+            None,
+        )
+        .expect("native Vulkan adapter");
+        let info = gpu.adapter().get_info();
+        assert_eq!(info.backend, wgpu::Backend::Vulkan);
+        eprintln!("World fields adapter: {} ({:?})", info.name, info.backend);
+        gpu
+    })
+    .clone()
+}
+
+impl Scene {
+    fn new(gpu: GpuContext, capture: Option<Arc<Capture>>) -> Self {
+        let mut world = World::new();
+        let pose = Transform3d::from_translation(Vec3::new(0.0, 23.0, 15.0))
+            .with_looking_to(Vec3::new(0.0, -23.0, -15.0), Vec3::Y);
+        let projection = Projection3d::Orthographic {
+            viewport_height: 24.0,
+            near: 0.1,
+            far: 60.0,
+        };
+        let camera = world
+            .spawn((
+                Camera3d {
+                    projection,
+                    ..Default::default()
+                },
+                GlobalTransform3d::from_transform(pose),
+            ))
+            .id();
+        world.spawn(AmbientLight {
+            color: Color::WHITE,
+            intensity: 0.36,
+        });
+        world.spawn((
+            DirectionalLight {
+                intensity: 1.7,
+                ..Default::default()
+            },
+            GlobalTransform3d::from_transform(
+                Transform3d::default().with_looking_to(Vec3::new(0.45, -1.0, -0.65), Vec3::Y),
+            ),
+        ));
+        let mut renderer = Renderer::new(gpu.clone());
+        let mut pass = Gpu3dPass::default();
+        install_world_3d_features(&mut pass);
+        if let Some(capture) = capture {
+            pass.register_feature(FieldProbe(capture));
+        }
+        renderer
+            .passes_mut()
+            .register_view_pass(ViewPipelineId::RENDER_3D, pass)
+            .unwrap();
+        let extent = Extent2d::new(SIZE, SIZE).unwrap();
+        let image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+        let mapping = projection
+            .view_mapping(
+                pose.affine().into(),
+                ViewportRect::from_extent(extent).unwrap(),
+            )
+            .unwrap();
+        Self {
+            world,
+            gpu,
+            renderer,
+            camera,
+            image,
+            generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+            view: RenderViewId::try_acquire().unwrap(),
+            mapping,
+            frame: 0,
+        }
+    }
+
+    fn render(&mut self, seconds: u64) -> Result<(Vec<u8>, WgpuNativeWorkStats), WgpuRenderError> {
+        self.frame += 1;
+        self.world.insert_resource(VirtualTime {
+            delta: Duration::from_secs(1),
+            elapsed: Duration::from_secs(seconds),
+            frame: self.frame,
+        });
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            id: self.view,
+            camera_entity: self.camera,
+            target: RenderTarget::Image(self.image.image()),
+            order: 0,
+            viewport: ViewportRect::from_extent(self.image.extent()).unwrap(),
+            mapping: self.mapping.into(),
+            load: ViewLoadOp::Clear(Color::rgb(0.06, 0.08, 0.11)),
+        });
+        let packet =
+            build_image_render_frame_packet(self.generation, self.frame, &views, self.image)
+                .unwrap()
+                .unwrap();
+        let input = RenderInput::capture(&self.world, packet);
+        let (output, report) = self.renderer.render_to_image(&self.world, &input)?;
+        let pixels = readback_rgba8(&self.gpu, output.native_texture().unwrap()).unwrap();
+        self.renderer.check_errors()?;
+        Ok((pixels, report.work))
+    }
+
+    fn pixel(&self, pixels: &[u8], point: Vec3) -> [u8; 4] {
+        let ndc = self.mapping.project(point).unwrap();
+        let x = ((ndc.x * 0.5 + 0.5) * SIZE as f32) as usize;
+        let y = ((0.5 - ndc.y * 0.5) * SIZE as f32) as usize;
+        let offset = (y * SIZE as usize + x) * 4;
+        pixels[offset..offset + 4].try_into().unwrap()
+    }
+}
+
+fn save(name: &str, pixels: &[u8]) {
+    if let Some(directory) = std::env::var_os("NARA_WORLD_3D_TEST_CAPTURES") {
+        std::fs::create_dir_all(&directory).unwrap();
+        write_rgba8_png(Path::new(&directory).join(name), SIZE, SIZE, pixels).unwrap();
+    }
+}
+
+fn terrain() -> Terrain3d {
+    Terrain3d::new(
+        Heightfield3dAsset::from_fn(65, 65, Vec2::splat(22.0), 1.0, |x, z| {
+            0.07 * x + 0.10 * (z * 0.6).sin() * (x * 0.65).cos() + 0.015 * z
+        })
+        .unwrap(),
+    )
+}
+
+fn terrain_height(terrain: &Terrain3d, point: Vec2) -> Vec3 {
+    Vec3::new(
+        point.x,
+        terrain.sample_height(point.x, point.y).unwrap(),
+        point.y,
+    )
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn surface_accumulation_shelter_hearth_reprojection_and_height_readback() {
+    let gpu = vulkan();
+    let capture = Arc::new(Capture::new(&gpu));
+    let mut scene = Scene::new(gpu, Some(capture.clone()));
+    let mut terrain = terrain();
+    terrain.settings.layers[0].base_color = Color::rgb(0.115, 0.071, 0.033);
+    scene
+        .world
+        .spawn((terrain.clone(), GlobalTransform3d::default()));
+    let config = scene
+        .world
+        .spawn((
+            SurfaceAccumulation3d {
+                cascade_extents_m: [28.0, 56.0, 0.0],
+                accumulation_seconds: Vec4::splat(1.5),
+                melt_dry_seconds: Vec4::splat(25.0),
+                altitude_snowline_m: -80.0,
+                ..Default::default()
+            },
+            GlobalTransform3d::default(),
+        ))
+        .id();
+    let shelter_pose = Transform3d {
+        translation: Vec3::new(SHELTERED.x, 2.3, SHELTERED.y),
+        rotation: Quat::from_rotation_y(0.28),
+        ..Default::default()
+    };
+    scene.world.spawn((
+        SurfaceAccumulationShelter3d {
+            half_extents: Vec3::new(2.5, 0.18, 2.8),
+            feather: 0.45,
+            ..Default::default()
+        },
+        GlobalTransform3d::from_transform(shelter_pose),
+    ));
+    let climate = EnvironmentFrame3d {
+        temperature_c: -9.0,
+        moisture: 0.85,
+        precipitation: 1.0,
+        surface_targets: SurfaceAccumulationTargets3d {
+            snow: 1.0,
+            wetness: 0.42,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    scene
+        .world
+        .insert_resource(EnvironmentHistory3d::new(climate));
+    for seconds in 1..=7 {
+        scene.render(seconds).unwrap();
+    }
+    let before = capture.read(&scene.gpu);
+    assert!(before[0][0] > 0.95 && before[2][0] > 0.95, "{before:?}");
+    assert!(before[1][0] < 0.015 && before[1][1] < 0.015, "{before:?}");
+    scene.world.spawn((
+        SurfaceAccumulationWarmSource3d {
+            radius: 3.4,
+            snow_melt_rate: 22.0,
+            dry_rate: 22.0,
+            ..Default::default()
+        },
+        GlobalTransform3d::from_transform(Transform3d::from_translation(
+            terrain_height(&terrain, HEARTH) + Vec3::Y * 0.2,
+        )),
+    ));
+    let (pixels, _) = scene.render(8).unwrap();
+    let after = capture.read(&scene.gpu);
+    assert!(
+        after[0][0] > 0.96 && after[1][0] < 0.015 && after[2][0] < 0.04,
+        "{after:?}"
+    );
+    assert!(
+        after[0][1] > 0.38 && after[1][1] < 0.015 && after[2][1] < 0.025,
+        "{after:?}"
+    );
+    let (min_height, max_height) = terrain.heightfield.height_range();
+    let origin_y = f64::midpoint(f64::from(min_height), f64::from(max_height));
+    let bounds = WorldFieldBounds3d {
+        min_xz: [-11.0; 2],
+        extent_xz: [22.0; 2],
+        height_origin_y: origin_y,
+    };
+    for (point, sample) in HEIGHT_POINTS
+        .into_iter()
+        .zip(&after[COVERAGE_POINTS.len()..])
+    {
+        let p = texel(bounds, 256, 256, point).1;
+        let height = f64::from(sample[0]) + origin_y;
+        let expected = f64::from(terrain.sample_height(p.x, p.y).unwrap());
+        assert!(
+            (height - expected).abs() < 0.001,
+            "{p:?}: {height} vs {expected}"
+        );
+        let normal = terrain.heightfield.sample_normal(p.x, p.y).unwrap();
+        assert!(
+            (sample[1] - normal.x).abs() < 0.001 && (sample[2] - normal.z).abs() < 0.001,
+            "normal at {p:?}: {sample:?} vs {normal:?}"
+        );
+        assert_eq!(sample[3], 1.0);
+    }
+    let open = scene.pixel(&pixels, terrain_height(&terrain, OPEN));
+    for point in [SHELTERED, HEARTH] {
+        let covered = scene.pixel(&pixels, terrain_height(&terrain, point));
+        assert!(
+            u16::from(open[1]) > u16::from(covered[1]) + 55,
+            "{open:?} vs {covered:?}"
+        );
+    }
+    save("accumulation_shelter_melt.png", &pixels);
+
+    let shift_anchor = |scene: &mut Scene, x| {
+        scene
+            .world
+            .entity_mut(config)
+            .insert(GlobalTransform3d::from_transform(
+                Transform3d::from_translation(Vec3::new(x, 0.0, 0.0)),
+            ));
+    };
+    shift_anchor(&mut scene, 2.27);
+    scene.render(8).unwrap(); // Zero elapsed time: compare recycled texels directly.
+    assert_eq!(after, capture.read(&scene.gpu));
+    capture.reject.store(true, Ordering::Relaxed);
+    shift_anchor(&mut scene, 6.0);
+    scene
+        .world
+        .insert_resource(EnvironmentHistory3d::new(EnvironmentFrame3d::default()));
+    assert!(
+        scene
+            .render(900)
+            .unwrap_err()
+            .to_string()
+            .contains("reject staged test fields")
+    );
+    capture.reject.store(false, Ordering::Relaxed);
+    scene
+        .world
+        .insert_resource(EnvironmentHistory3d::new(climate));
+    shift_anchor(&mut scene, -1.35);
+    scene.render(8).unwrap();
+    assert_eq!(after, capture.read(&scene.gpu));
+
+    let camera = scene.world.get::<GlobalTransform3d>(scene.camera).unwrap();
+    scene.mapping = Projection3d::Orthographic {
+        viewport_height: 10.0,
+        near: 0.1,
+        far: 60.0,
+    }
+    .view_mapping(
+        camera.affine().into(),
+        ViewportRect::from_extent(scene.image.extent()).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        scene
+            .mapping
+            .project(terrain_height(&terrain, HEIGHT_POINTS[2]))
+            .unwrap()
+            .x
+            .abs()
+            > 1.0
+    );
+    scene.world.spawn((
+        WorldInteractor3d {
+            velocity_override: Some(Vec3::X * 6.0),
+            ..Default::default()
+        },
+        GlobalTransform3d::from_transform(Transform3d::from_translation(
+            terrain_height(&terrain, OPEN) + Vec3::X * 1.2,
+        )),
+    ));
+    scene.render(9).unwrap();
+    let tracked = capture.read(&scene.gpu);
+    assert!(
+        tracked[0][0] < 0.06,
+        "swept contact did not clear the snow: {tracked:?}"
+    );
+    assert_eq!(
+        tracked[COVERAGE_POINTS.len()..],
+        after[COVERAGE_POINTS.len()..]
+    );
+}
+
+fn image(world: &mut World, id: u128, space: ImageColorSpace, rgba: [u8; 4]) -> AssetProductRef {
+    let reference = AssetProductRef::primary(
+        format!("0188f990-1111-7000-8000-{id:012x}")
+            .parse()
+            .unwrap(),
+    );
+    let handle = world
+        .resource_mut::<AssetServer>()
+        .reserve_product::<ImageAsset>(reference)
+        .unwrap();
+    world.resource_mut::<Assets<ImageAsset>>().insert(
+        handle,
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            space,
+            rgba.to_vec(),
+        )
+        .unwrap(),
+    );
+    reference
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn terrain_multilayer_height_blend_and_eight_allocation_free_frames() {
+    let mut scene = Scene::new(vulkan(), None);
+    scene.world.init_resource::<AssetServer>();
+    scene.world.init_resource::<Assets<ImageAsset>>();
+    let colors = [
+        [73, 89, 126, 255],
+        [100, 145, 52, 255],
+        [194, 147, 79, 255],
+        [166, 73, 56, 255],
+        [82, 138, 148, 255],
+        [114, 72, 150, 255],
+    ];
+    let layers = colors
+        .into_iter()
+        .enumerate()
+        .map(|(i, color)| TerrainLayer3d {
+            base_color: Color::WHITE,
+            base_color_texture: Some(image(
+                &mut scene.world,
+                i as u128 + 1,
+                ImageColorSpace::Srgb,
+                color,
+            )),
+            roughness_ao_texture: Some(image(
+                &mut scene.world,
+                i as u128 + 10,
+                ImageColorSpace::Linear,
+                [230, 255, if i.is_multiple_of(2) { 40 } else { 220 }, 255],
+            )),
+            ..Default::default()
+        })
+        .collect();
+    let set = TerrainMaterialSet3d {
+        layers,
+        height_blend_sharpness: 10.0,
+        splat: Some(TerrainMaterialSplat3d::new(
+            12,
+            1,
+            (0..12).map(|i| TerrainSplatTexel3d {
+                indices: [i / 2, 0, 0, 0],
+                weights: [255, 0, 0, 0],
+            }),
+        )),
+    };
+    let terrain = terrain().with_material_set(set);
+    let entity = scene
+        .world
+        .spawn((terrain.clone(), GlobalTransform3d::default()))
+        .id();
+    // Enable clean accumulation as well, so the terrain draw alternates its field binding.
+    scene.world.spawn((
+        SurfaceAccumulation3d::default(),
+        GlobalTransform3d::default(),
+    ));
+    for seconds in 1..=6 {
+        scene.render(seconds).unwrap();
+    }
+    let budget = SteadyStateBudget {
+        max_buffer_creations: 0,
+        max_texture_creations: 0,
+        max_bind_group_creations: 0,
+        ..Default::default()
+    };
+    let mut captured = Vec::new();
+    for frame in 7..15 {
+        let (pixels, work) = scene.render(frame).unwrap();
+        budget.check(frame, work).unwrap();
+        captured = pixels;
+    }
+    let points: Vec<_> = (0..6)
+        .map(|i| terrain_height(&terrain, Vec2::new(-10.0 + i as f32 * 4.0, 0.0)))
+        .collect();
+    let pixels: Vec<_> = points
+        .iter()
+        .map(|&point| scene.pixel(&captured, point))
+        .collect();
+    for (i, pixel) in pixels.iter().enumerate() {
+        assert!(pixel[..3].iter().any(|&v| v > 45), "layer {i}: {pixel:?}");
+        for previous in &pixels[..i] {
+            assert!(
+                pixel
+                    .iter()
+                    .zip(previous)
+                    .map(|(a, b)| u32::from(a.abs_diff(*b)))
+                    .sum::<u32>()
+                    > 18,
+                "six distinct layers: {pixels:?}"
+            );
+        }
+    }
+    let transition = terrain_height(&terrain, Vec2::new(8.0, 0.0));
+    let sharp = scene.pixel(&captured, transition);
+    scene
+        .world
+        .get_mut::<Terrain3d>(entity)
+        .unwrap()
+        .settings
+        .height_blend_sharpness = 0.0;
+    let (plain, _) = scene.render(15).unwrap();
+    let mix = scene.pixel(&plain, transition);
+    let raised = pixels[5];
+    let color_error = |sample: [u8; 4]| {
+        sample
+            .iter()
+            .zip(raised)
+            .map(|(a, b)| u32::from(a.abs_diff(b)))
+            .sum::<u32>()
+    };
+    assert!(
+        color_error(sharp) + 20 < color_error(mix),
+        "raised layer {sharp:?}, plain splat {mix:?}, layer five {raised:?}"
+    );
+    save("terrain_multilayer.png", &captured);
+}

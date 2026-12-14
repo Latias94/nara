@@ -9,6 +9,17 @@ import package::world3d::lighting::{
 struct Layer {
     color_roughness: vec4f,
     params: vec4f, // Metallic, repeats per unit, triplanar sharpness, slope threshold.
+    receptivity_bias: vec4f,
+    projection: vec4f,
+}
+
+struct Accumulation {
+    cascades: array<vec4f, 3>,
+    snow: vec4f,
+    litter: vec4f,
+    frost: vec4f,
+    wet: vec4f, // Darkening, roughness scale, active cascades.
+    scales: vec4f,
 }
 
 struct Terrain {
@@ -20,8 +31,11 @@ struct Terrain {
     terrain: vec4f, // XZ extent, height scale, skirt depth.
     slope: vec4f, // Cliff layer, slope start/end, has splat grid.
     rings: array<vec4f, 11>, // Snapped source-grid center and XZ step per ring.
-    layers: array<Layer, 4>,
-    texture_masks: vec4u,
+    layers: array<Layer, 16>,
+    texture_masks: array<vec4u, 4>,
+    material_grid: vec4u, // Indexed grid columns/rows, palette length.
+    blend: vec4f,
+    accumulation: Accumulation,
 }
 
 @group(0) @binding(0) var<uniform> surface: Terrain;
@@ -31,6 +45,7 @@ struct Terrain {
 @group(0) @binding(4) var layer_normal: texture_2d_array<f32>;
 @group(0) @binding(5) var layer_roughness_ao: texture_2d_array<f32>;
 @group(0) @binding(6) var layer_sampler: sampler;
+@group(0) @binding(7) var accumulation_field: texture_2d_array<f32>;
 
 fn last_sample() -> vec2f {
     return vec2f(surface.grid.xy - 1u);
@@ -68,6 +83,122 @@ fn splat(p: vec2f) -> vec4f {
     return select(fallback, weights / max(total, 1.0e-20), total > 0.0);
 }
 
+fn palette_weights(p: vec2f, slope: f32) -> array<f32, 16> {
+    var weights: array<f32, 16>;
+    let count = surface.material_grid.z;
+    if surface.material_grid.x == 0u {
+        let rgba = splat(p);
+        for (var i = 0u; i < min(count, 4u); i += 1u) {
+            weights[i] = rgba[i];
+        }
+    } else {
+        let shape = surface.material_grid.xy;
+        let grid = p / last_sample() * vec2f(shape - 1u);
+        let a = vec2u(grid);
+        let b = min(a + 1u, shape - 1u);
+        let f = fract(grid);
+        let corners = array<vec2u, 4>(a, vec2u(b.x, a.y), vec2u(a.x, b.y), b);
+        let bilinear = vec4f((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+        for (var corner = 0u; corner < 4u; corner += 1u) {
+            let xy = corners[corner];
+            let offset = 2u * (xy.y * shape.x + xy.x);
+            let indices = splats[offset];
+            let local_weights = unpack4x8unorm(splats[offset + 1u]);
+            var valid = vec4f(0.0);
+            for (var i = 0u; i < 4u; i += 1u) {
+                let index = (indices >> (i * 8u)) & 255u;
+                valid[i] = select(0.0, local_weights[i], index < count);
+            }
+            let total = dot(valid, vec4f(1.0));
+            if total > 0.0 {
+                for (var i = 0u; i < 4u; i += 1u) {
+                    let index = (indices >> (i * 8u)) & 255u;
+                    if valid[i] > 0.0 {
+                        weights[index] += bilinear[corner] * valid[i] / total;
+                    }
+                }
+            } else {
+                weights[0] += bilinear[corner];
+            }
+        }
+    }
+    if surface.slope.x >= 0.0 {
+        let start = surface.slope.y;
+        let end = surface.slope.z;
+        let amount = select(smoothstep(start, max(end, start + 0.00001), slope), step(start, slope), end == start);
+        for (var i = 0u; i < count; i += 1u) {
+            weights[i] *= 1.0 - amount;
+        }
+        weights[u32(surface.slope.x)] += amount;
+    }
+    return weights;
+}
+
+struct TopLayers {
+    indices: vec4u,
+    weights: vec4f,
+}
+
+fn top_layers(weights: array<f32, 16>, count: u32) -> TopLayers {
+    var result = TopLayers(vec4u(0u), vec4f(0.0));
+    for (var i = 0u; i < count; i += 1u) {
+        var weight = weights[i];
+        var index = i;
+        for (var slot = 0u; slot < 4u; slot += 1u) {
+            if weight > result.weights[slot] || (weight > 0.0 && weight == result.weights[slot] && index < result.indices[slot]) {
+                let old_weight = result.weights[slot];
+                let old_index = result.indices[slot];
+                result.weights[slot] = weight;
+                result.indices[slot] = index;
+                weight = old_weight;
+                index = old_index;
+            }
+        }
+    }
+    let total = dot(result.weights, vec4f(1.0));
+    result.weights = select(vec4f(1.0, 0.0, 0.0, 0.0), result.weights / max(total, 1e-20), total > 0.0);
+    return result;
+}
+
+// Shift the log scores before exponentiating so zero weights stay zero even at high contrast.
+fn height_weights(weights: vec4f, heights: vec4f, sharpness: f32) -> vec4f {
+    let scores = select(vec4f(-1e6), log2(max(weights, vec4f(1e-20))) + heights * sharpness, weights > vec4f(0.0));
+    let peak = max(max(scores.x, scores.y), max(scores.z, scores.w));
+    let adjusted = exp2(scores - peak);
+    return adjusted / dot(adjusted, vec4f(1.0));
+}
+
+// Bilinear sampling with explicit edge clamping, shared by vertex, shadow and color stages.
+fn coverage_layer(uv: vec2f, layer: u32, dimensions: vec2i) -> vec4f {
+    let texel = uv * vec2f(dimensions) - 0.5;
+    let base = vec2i(floor(texel));
+    let a = clamp(base, vec2i(0), dimensions - 1);
+    let b = clamp(base + 1, vec2i(0), dimensions - 1);
+    let f = fract(texel);
+    let north = mix(textureLoad(accumulation_field, a, layer, 0), textureLoad(accumulation_field, vec2i(b.x, a.y), layer, 0), f.x);
+    let south = mix(textureLoad(accumulation_field, vec2i(a.x, b.y), layer, 0), textureLoad(accumulation_field, b, layer, 0), f.x);
+    return mix(north, south, f.y);
+}
+
+fn coverage_at(position: vec2f) -> vec4f {
+    let count = u32(surface.accumulation.wet.z);
+    if count == 0u {
+        return vec4f(0.0);
+    }
+    let dimensions = vec2i(textureDimensions(accumulation_field));
+    var result = vec4f(0.0);
+    for (var i = count; i > 0u; i -= 1u) {
+        let cascade = surface.accumulation.cascades[i - 1u];
+        let uv = (position - cascade.xy) * cascade.zw;
+        let centered = abs(uv - 0.5);
+        let blend = 1.0 - smoothstep(0.42, 0.5, max(centered.x, centered.y));
+        if blend > 0.0 {
+            result = mix(result, coverage_layer(uv, i - 1u, dimensions), blend);
+        }
+    }
+    return clamp(result * surface.accumulation.scales, vec4f(0.0), vec4f(1.0));
+}
+
 // The coarse inner edge uses the fine ring's center. Evaluate its triangular surface
 // after clipping the endpoints so the entire shared edge lies on the same coarse segment.
 fn coarse_height(p: vec2f, ring: vec4f) -> f32 {
@@ -89,6 +220,7 @@ struct TerrainVertex {
     @location(0) world: vec3f,
     @location(1) grid_position: vec2f,
     @location(2) local_height: f32,
+    @location(3) field_position: vec2f,
 }
 
 @vertex fn vs_main(@builtin(vertex_index) index: u32, @builtin(instance_index) level: u32) -> TerrainVertex {
@@ -127,9 +259,23 @@ struct TerrainVertex {
         y -= surface.terrain.w;
     }
     let xz = (p / last_sample() - 0.5) * surface.terrain.xy;
-    let local = vec4f(xz.x, y, xz.y, 1.0);
+    let field_position = (surface.world_from_local * vec4f(xz.x, y, xz.y, 0.0)).xz;
+    var local = vec4f(xz.x, y, xz.y, 1.0);
+    if surface.accumulation.wet.z > 0.0 {
+        let n = terrain_normal(p);
+        let up = normalize(surface.normal_from_local[1]);
+        let slope = clamp(dot(normalize(surface.normal_from_local * n), up), 0.0, 1.0);
+        let palette = top_layers(palette_weights(p, 1.0 - slope), surface.material_grid.z);
+        var receptive = 0.0;
+        for (var i = 0u; i < 4u; i += 1u) {
+            receptive += palette.weights[i] * surface.layers[palette.indices[i]].receptivity_bias.x;
+        }
+        let thickness = 0.04 * coverage_at(field_position).x * slope * slope * receptive;
+        let lift = vec4f(0.0, thickness / max(length(surface.world_from_local[1].xyz), 0.0001), 0.0, 0.0);
+        local += lift;
+    }
     let world = surface.world_from_local * local;
-    return TerrainVertex(surface.clip_from_local * local, world.xyz, p, y);
+    return TerrainVertex(surface.clip_from_local * local, world.xyz, p, y, field_position);
 }
 
 fn terrain_normal(p: vec2f) -> vec3f {
@@ -141,17 +287,17 @@ fn terrain_normal(p: vec2f) -> vec3f {
     return unit(vec3f(-x / span.x, 1.0, -z / span.y), vec3f(0.0, 1.0, 0.0));
 }
 
-fn projection_weights(normal: vec3f, sharpness: f32, threshold: f32) -> vec3f {
+fn projection_weights(normal: vec3f, sharpness: f32, threshold: f32, cliff_weight: f32) -> vec3f {
     let slope = 1.0 - clamp(normal.y, 0.0, 1.0);
     let blend = smoothstep(max(0.0, threshold - 0.10), min(1.0, threshold + 0.10), slope);
     let weights = pow(abs(normal), vec3f(sharpness));
-    return mix(vec3f(0.0, 1.0, 0.0), weights / dot(weights, vec3f(1.0)), blend);
+    return mix(vec3f(0.0, 1.0, 0.0), weights / dot(weights, vec3f(1.0)), blend * cliff_weight);
 }
 
 struct LayerSample {
     albedo: vec3f,
     normal_offset: vec3f,
-    roughness_ao: vec2f,
+    roughness_ao_height: vec3f,
 }
 
 fn world_projection_basis(local: mat3x3f) -> mat3x3f {
@@ -169,7 +315,7 @@ fn sample_layer(
     layer: i32, flags: u32, geometric_normal: vec3f, axes: array<mat3x3f, 3>, weights: vec3f,
     position: vec3f, dx: vec3f, dy: vec3f,
 ) -> LayerSample {
-    var sampled = LayerSample(vec3f(0.0), vec3f(0.0), vec2f(0.0));
+    var sampled = LayerSample(vec3f(0.0), vec3f(0.0), vec3f(0.0));
     for (var axis = 0u; axis < 3u; axis += 1u) {
         let weight = weights[axis];
         if weight == 0.0 {
@@ -194,7 +340,7 @@ fn sample_layer(
             sampled.normal_offset += weight * (world_basis * vec3f(detail, axial * (detail_z - 1.0)));
         }
         if (flags & 4u) != 0u {
-            sampled.roughness_ao += weight * textureSampleGrad(layer_roughness_ao, layer_sampler, uv, layer, du, dv).rg;
+            sampled.roughness_ao_height += weight * textureSampleGrad(layer_roughness_ao, layer_sampler, uv, layer, du, dv).rgb;
         }
     }
     return sampled;
@@ -206,16 +352,8 @@ fn sample_layer(
     let terrain_up = unit(surface.normal_from_local[1], vec3f(0.0, 1.0, 0.0));
     let geometric_normal = unit(surface.normal_from_local * local_normal, terrain_up);
     let v = to_eye(surface.view, input.world);
-    var weights = splat(p);
-    if surface.slope.x >= 0.0 {
-        let slope = 1.0 - clamp(dot(geometric_normal, terrain_up), 0.0, 1.0);
-        let start = surface.slope.y;
-        let end = surface.slope.z;
-        let amount = select(smoothstep(start, max(end, start + 0.00001), slope), step(start, slope), end == start);
-        let cliff = u32(surface.slope.x);
-        weights *= 1.0 - amount;
-        weights[cliff] += amount;
-    }
+    let up = clamp(dot(geometric_normal, terrain_up), 0.0, 1.0);
+    let layers = top_layers(palette_weights(p, 1.0 - up), surface.material_grid.z);
     let xz = (p / last_sample() - 0.5) * surface.terrain.xy;
     let position = vec3f(xz.x, input.local_height, xz.y);
     let dx = dpdx(position);
@@ -234,23 +372,27 @@ fn sample_layer(
     var occlusion = 0.0;
     var metal = 0.0;
     var normal_offset = vec3f(0.0);
-    for (var layer = 0u; layer < 4u; layer += 1u) {
-        let weight = weights[layer];
-        if weight == 0.0 {
+    var colors: array<vec3f, 4>;
+    var normals: array<vec3f, 4>;
+    var properties: array<vec3f, 4>;
+    var raised: vec4f;
+    for (var i = 0u; i < 4u; i += 1u) {
+        if layers.weights[i] == 0.0 {
             continue;
         }
+        let layer = layers.indices[i];
         let material = surface.layers[layer];
         let scale = material.params.y;
-        let flags = surface.texture_masks[layer];
+        let flags = surface.texture_masks[layer / 4u][layer % 4u];
         var albedo = vec3f(1.0);
-        var roughness_ao = vec2f(1.0);
+        var roughness_ao_height = vec3f(1.0, 1.0, 0.5);
         if flags != 0u {
-            let triplanar = projection_weights(local_normal, material.params.z, material.params.w);
+            let triplanar = projection_weights(local_normal, material.params.z, material.params.w, material.projection.x);
             let sample = sample_layer(i32(layer), flags, geometric_normal, axes, triplanar,
                 position * scale, dx * scale, dy * scale);
             albedo = select(albedo, sample.albedo, (flags & 1u) != 0u);
-            roughness_ao = select(roughness_ao, sample.roughness_ao, (flags & 4u) != 0u);
-            normal_offset += weight * sample.normal_offset;
+            roughness_ao_height = select(roughness_ao_height, sample.roughness_ao_height, (flags & 4u) != 0u);
+            normals[i] = sample.normal_offset;
         }
         if (flags & 1u) == 0u {
             let uv = xz * scale;
@@ -258,13 +400,48 @@ fn sample_layer(
             let detail = 1.0 + 0.13 * mask * sin(dot(uv, vec2f(6.1, 4.7))) * sin(dot(uv, vec2f(-3.7, 7.3)));
             albedo *= detail;
         }
-        base += weight * material.color_roughness.rgb * albedo;
-        roughness += weight * max(material.color_roughness.w * roughness_ao.r, 0.045);
-        occlusion += weight * roughness_ao.g;
-        metal += weight * material.params.x;
+        colors[i] = material.color_roughness.rgb * albedo;
+        properties[i] = vec3f(max(material.color_roughness.w * roughness_ao_height.r, 0.045), roughness_ao_height.g, material.params.x);
+        raised[i] = roughness_ao_height.b + material.receptivity_bias.w;
     }
+    var weights = layers.weights;
+    if surface.blend.x > 0.0 {
+        weights = height_weights(weights, raised, surface.blend.x);
+    }
+    var receptivity = vec3f(0.0);
+    for (var i = 0u; i < 4u; i += 1u) {
+        let weight = weights[i];
+        base += weight * colors[i];
+        roughness += weight * properties[i].x;
+        occlusion += weight * properties[i].y;
+        metal += weight * properties[i].z;
+        normal_offset += weight * normals[i];
+        receptivity += weight * surface.layers[layers.indices[i]].receptivity_bias.xyz;
+    }
+    let coverage = coverage_at(input.field_position);
+    let snow = coverage.x * receptivity.x * smoothstep(0.28, 0.80, up);
+    let wet = coverage.y * receptivity.y;
+    let leaf_uv = vec2f(dot(xz, vec2f(14.2, 8.3)), dot(xz, vec2f(-8.3, 14.2)));
+    let leaf_seed = fract(52.9829189 * fract(dot(floor(leaf_uv), vec2f(0.06711056, 0.00583715))));
+    let leaf = (fract(leaf_uv) - vec2f(0.32 + 0.36 * leaf_seed, 0.5)) * vec2f(3.6, 2.2);
+    let leaf_shape = (1.0 - smoothstep(0.65, 1.0, length(leaf))) * step(0.28, leaf_seed);
+    let litter_pattern = mix(leaf_shape, 0.2, smoothstep(0.008, 0.03, footprint));
+    let litter = coverage.z * receptivity.z * up * up * mix(0.55, 1.0, litter_pattern);
+    let frost = coverage.w * (1.0 - snow);
+    let grazing = pow(1.0 - clamp(dot(geometric_normal, v), 0.0, 1.0), 4.0);
+    let grain = fract(52.9829189 * fract(dot(floor(xz * 95.0), vec2f(0.06711056, 0.00583715))));
+    let sparkle = step(0.985, grain) * (1.0 - smoothstep(0.005, 0.02, footprint)) * 0.12;
+    base *= 1.0 - wet * surface.accumulation.wet.x;
+    base = mix(base, surface.accumulation.litter.rgb, litter);
+    base = mix(base, surface.accumulation.frost.rgb, frost * (0.16 + 0.28 * grazing));
+    base = mix(base, surface.accumulation.snow.rgb + sparkle, snow);
+    roughness *= mix(1.0, surface.accumulation.wet.y, wet);
+    roughness = mix(roughness, 0.32, frost * 0.22);
+    roughness = clamp(mix(roughness, surface.accumulation.snow.w, snow), 0.045, 1.0);
+    metal *= (1.0 - snow) * (1.0 - litter);
     let n = unit(geometric_normal + normal_offset, geometric_normal);
-    let f0 = mix(vec3f(0.04), base, metal);
+    let frost_sheen = surface.accumulation.frost.rgb * (frost * grazing * 0.03);
+    let f0 = mix(vec3f(0.04) + frost_sheen, base, metal);
     let world_axes = mat3x3f(surface.world_from_local[0].xyz, surface.world_from_local[1].xyz,
         surface.world_from_local[2].xyz);
     let relative = world_axes * position + (surface.world_from_local[3].xyz - world_cookie_view.camera_world_origin.xyz);

@@ -3,10 +3,10 @@ use crate::RenderLayers;
 use nara_asset::AssetProductRef;
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
-use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
+use nara_reflect::{ComponentCodecError, PackedU32, Schema, SchemaValue};
 use nara_scene::spatial::Transform3d;
 
-/// One material in the terrain's four-channel splat map.
+/// One material in a terrain palette.
 ///
 /// PNGs imported by `nara.image` use `compression: Rgba8` by default. Set `srgb: false`
 /// for data maps and `normal_map: true` for normal-map mip filtering. Cooked container
@@ -27,7 +27,7 @@ pub struct TerrainLayer3d {
     /// Optional linear RGBA8 image with tangent-space normals in RGB.
     #[schema(default)]
     pub normal_texture: Option<AssetProductRef>,
-    /// Optional linear RGBA8 image. R multiplies `roughness`, and G attenuates indirect light.
+    /// Optional linear RGBA8 image with roughness multiplier, AO, and blend height in RGB.
     #[schema(default)]
     pub roughness_ao_texture: Option<AssetProductRef>,
     /// Exponent shaping the triplanar projection weights.
@@ -36,6 +36,18 @@ pub struct TerrainLayer3d {
     /// Center of the blend from XZ to triplanar, measured as `1 - normal.y` in terrain space.
     #[schema(default = 0.35)]
     pub triplanar_slope_threshold: f32,
+    /// Maximum triplanar projection contribution on cliffs.
+    #[schema(default = 1.0)]
+    pub triplanar_cliff_weight: f32,
+    /// Adds to the blend height before height contrast is applied.
+    #[schema(default)]
+    pub height_blend_bias: f32,
+    #[schema(default = 1.0)]
+    pub snow_receptivity: f32,
+    #[schema(default = 1.0)]
+    pub wetness_receptivity: f32,
+    #[schema(default = 1.0)]
+    pub litter_receptivity: f32,
 }
 
 impl Default for TerrainLayer3d {
@@ -50,8 +62,138 @@ impl Default for TerrainLayer3d {
             roughness_ao_texture: None,
             triplanar_blend_sharpness: 4.0,
             triplanar_slope_threshold: 0.35,
+            triplanar_cliff_weight: 1.0,
+            height_blend_bias: 0.0,
+            snow_receptivity: 1.0,
+            wetness_receptivity: 1.0,
+            litter_receptivity: 1.0,
         }
     }
+}
+
+/// One indexed splat sample. Byte weights are relative and normalized when sampled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerrainSplatTexel3d {
+    pub indices: [u8; 4],
+    pub weights: [u8; 4],
+}
+
+/// An independent, row-major grid covering the entire terrain footprint. Each sample stores
+/// two words containing four palette indices and four weights, low byte first.
+#[derive(Clone, Debug, PartialEq, SchemaValue)]
+pub struct TerrainMaterialSplat3d {
+    pub columns: u32,
+    pub rows: u32,
+    pub texels: PackedU32,
+}
+
+impl TerrainMaterialSplat3d {
+    pub fn new(
+        columns: u32,
+        rows: u32,
+        samples: impl IntoIterator<Item = TerrainSplatTexel3d>,
+    ) -> Self {
+        Self {
+            columns,
+            rows,
+            texels: PackedU32(
+                samples
+                    .into_iter()
+                    .flat_map(|sample| {
+                        [
+                            u32::from_le_bytes(sample.indices),
+                            u32::from_le_bytes(sample.weights),
+                        ]
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    pub fn has_valid_dimensions(&self) -> bool {
+        self.columns > 0
+            && self.rows > 0
+            && self
+                .columns
+                .checked_mul(self.rows)
+                .and_then(|count| count.checked_mul(2))
+                .is_some_and(|words| words <= 65_536 && words as usize == self.texels.0.len())
+    }
+}
+
+/// A reusable indexed terrain material palette. Apply it to the terrain's settings with
+/// [`TerrainSettings3d::with_material_set`].
+#[derive(Clone, Debug, PartialEq, Schema)]
+#[schema(id = "nara.TerrainMaterialSet3d", version = 1, default, validate = Self::validate)]
+pub struct TerrainMaterialSet3d {
+    pub layers: Vec<TerrainLayer3d>,
+    /// Zero uses normalized splat weights. Higher values favor raised material features.
+    pub height_blend_sharpness: f32,
+    #[schema(default)]
+    pub splat: Option<TerrainMaterialSplat3d>,
+}
+
+impl Default for TerrainMaterialSet3d {
+    fn default() -> Self {
+        Self {
+            layers: vec![TerrainLayer3d::default(); 4],
+            height_blend_sharpness: 0.0,
+            splat: None,
+        }
+    }
+}
+
+impl TerrainMaterialSet3d {
+    pub const MAX_LAYERS: usize = 16;
+
+    pub fn validate(&self) -> Result<(), ComponentCodecError> {
+        validate_materials(
+            self.layers.len(),
+            self.height_blend_sharpness,
+            self.splat.as_ref(),
+        )
+    }
+}
+
+fn validate_materials(
+    layers: usize,
+    sharpness: f32,
+    splat: Option<&TerrainMaterialSplat3d>,
+) -> Result<(), ComponentCodecError> {
+    if !(1..=TerrainMaterialSet3d::MAX_LAYERS).contains(&layers) {
+        return Err(ComponentCodecError::invalid_field(
+            "layers",
+            "one through 16 layers",
+        ));
+    }
+    if !(0.0..=32.0).contains(&sharpness) {
+        return Err(ComponentCodecError::invalid_field(
+            "height_blend_sharpness",
+            "0 through 32",
+        ));
+    }
+    if let Some(splat) = splat
+        && (!splat.has_valid_dimensions()
+            || splat
+                .texels
+                .0
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|[indices, weights]| {
+                    indices
+                        .to_le_bytes()
+                        .into_iter()
+                        .zip(weights.to_le_bytes())
+                        .any(|(index, weight)| weight != 0 && usize::from(index) >= layers)
+                }))
+    {
+        return Err(ComponentCodecError::invalid_field(
+            "splat",
+            "a complete grid with palette indices in range",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Component, Schema, Default)]
@@ -72,8 +214,13 @@ pub struct Terrain3dSource {
 
 #[derive(Clone, Debug, PartialEq, SchemaValue)]
 pub struct TerrainSettings3d {
-    /// Exactly four material layers, in heightfield splat channel order.
+    /// One to 16 layers. The first four map to the heightfield's RGBA splat channels.
     pub layers: Vec<TerrainLayer3d>,
+    #[schema(default)]
+    pub height_blend_sharpness: f32,
+    /// When present, this grid supplies the blend weights across the entire palette.
+    #[schema(default)]
+    pub material_splat: Option<TerrainMaterialSplat3d>,
     pub slope_layer: Option<u8>,
     /// Start of the cliff blend, measured as `1 - dot(normal, terrain_up)`.
     pub slope_start: f32,
@@ -89,10 +236,32 @@ pub struct TerrainSettings3d {
 
 impl Terrain3dSource {
     pub fn validate(&self) -> Result<(), ComponentCodecError> {
-        if self.settings.layers.len() != 4 {
+        self.settings.validate()
+    }
+}
+
+impl TerrainSettings3d {
+    #[must_use]
+    pub fn with_material_set(mut self, set: TerrainMaterialSet3d) -> Self {
+        self.layers = set.layers;
+        self.height_blend_sharpness = set.height_blend_sharpness;
+        self.material_splat = set.splat;
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), ComponentCodecError> {
+        validate_materials(
+            self.layers.len(),
+            self.height_blend_sharpness,
+            self.material_splat.as_ref(),
+        )?;
+        if self
+            .slope_layer
+            .is_some_and(|layer| usize::from(layer) >= self.layers.len())
+        {
             return Err(ComponentCodecError::invalid_field(
-                "settings.layers",
-                "four terrain layers",
+                "slope_layer",
+                "a palette index in range",
             ));
         }
         Ok(())
@@ -103,6 +272,8 @@ impl Default for TerrainSettings3d {
     fn default() -> Self {
         Self {
             layers: vec![TerrainLayer3d::default(); 4],
+            height_blend_sharpness: 0.0,
+            material_splat: None,
             slope_layer: None,
             slope_start: 0.15,
             slope_end: 0.45,

@@ -19,6 +19,8 @@ mod gpu;
 #[cfg(feature = "render")]
 mod heightfield;
 pub mod interactors;
+#[cfg(feature = "render")]
+mod surface_accumulation;
 mod terrain;
 mod trees;
 #[cfg(feature = "render")]
@@ -47,6 +49,13 @@ pub use nara_render_data::{
     VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d, WaterSurfaceSample,
     WaterWaveModel,
 };
+pub use nara_render_data::{
+    SurfaceAccumulation3d, SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d,
+    SurfaceAccumulationWarmSource3d, TerrainMaterialSet3d, TerrainMaterialSplat3d,
+    TerrainSplatTexel3d,
+};
+#[cfg(feature = "render")]
+pub use surface_accumulation::SurfaceAccumulationFeature3d;
 pub use terrain::Terrain3d;
 #[cfg(feature = "render")]
 pub use terrain::TerrainFeature3d;
@@ -180,6 +189,7 @@ fn install_render(app: &mut App) -> Result<(), PluginError> {
 #[cfg(feature = "render")]
 pub fn install_world_3d_features(pass: &mut Gpu3dPass) {
     let heightfield_buffers = heightfield::SharedHeightfieldBuffers::default();
+    SurfaceAccumulationFeature3d::default().register(pass);
     pass.register_feature(TerrainFeature3d::with_heightfield_buffers(
         heightfield_buffers.clone(),
     ));
