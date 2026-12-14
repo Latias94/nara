@@ -1,15 +1,473 @@
-//! Transactional `UiLivePreviewMode::LivePreview` Fret HUD (`hud.fret` / `hud.fretb`) for
-//! continuous season scrubbing (`0.0..4.0`), target seasons, transition speed, time-of-day,
-//! camera shots, painterly/ink raw-PBR toggles, plus keyboard shortcuts.
-//!
-//! Owned by Wave 21D Track 2.
+//! Transactional Fret season controls and keyboard shortcuts.
 
-#![allow(dead_code)]
+use nara::{
+    input::{ButtonTransitionPhase, InputEdgeKind},
+    prelude::*,
+    ui::{
+        FretHostBindings,
+        binding::{UiEditPhase, UiLivePreviewMode, UiTransactionOutcome},
+    },
+};
 
-use nara::prelude::*;
+use crate::{
+    DemoResult,
+    seasons::{SeasonController, SeasonId, TimeOfDay, TransitionSpeed},
+    world_layout::CameraShotKind,
+};
 
-use crate::DemoResult;
+const ACTIONS: &[(&str, Control)] = &[
+    ("ghibli.spring", Control::Season(SeasonId::Spring)),
+    ("ghibli.summer", Control::Season(SeasonId::Summer)),
+    ("ghibli.autumn", Control::Season(SeasonId::Autumn)),
+    ("ghibli.winter", Control::Season(SeasonId::Winter)),
+    ("ghibli.fast", Control::Speed(TransitionSpeed::Stress1s)),
+    ("ghibli.normal", Control::Speed(TransitionSpeed::Default12s)),
+    ("ghibli.slow", Control::Speed(TransitionSpeed::Cinema60s)),
+    ("ghibli.cycle", Control::Auto),
+    ("ghibli.noon", Control::Time(TimeOfDay::Noon)),
+    ("ghibli.golden", Control::Time(TimeOfDay::GoldenHour)),
+    ("ghibli.blue_hour", Control::Time(TimeOfDay::BlueHour)),
+    ("ghibli.moonlight", Control::Time(TimeOfDay::Moonlight)),
+    (
+        "ghibli.panorama",
+        Control::Shot(CameraShotKind::HeroPanorama),
+    ),
+    ("ghibli.creek", Control::Shot(CameraShotKind::CreekWalk)),
+    (
+        "ghibli.closeup",
+        Control::Shot(CameraShotKind::IntimateCloseup),
+    ),
+    (
+        "ghibli.witness",
+        Control::Shot(CameraShotKind::SeasonWitness),
+    ),
+    ("ghibli.orbit", Control::Shot(CameraShotKind::FreeOrbit)),
+    ("ghibli.painterly", Control::Painterly),
+    ("ghibli.ink", Control::Ink),
+];
 
-pub fn install_hud(_app: &mut App) -> DemoResult<()> {
+#[derive(Clone, Copy)]
+enum Control {
+    Season(SeasonId),
+    Speed(TransitionSpeed),
+    Time(TimeOfDay),
+    Shot(CameraShotKind),
+    Painterly,
+    Ink,
+    Auto,
+    Nudge(f32),
+    NextTime,
+    Pause,
+}
+
+impl Control {
+    fn apply(self, ctrl: &mut SeasonController) {
+        match self {
+            Self::Season(season) => ctrl.set_target_season(season.season_t()),
+            Self::Speed(speed) => ctrl.speed = speed,
+            Self::Time(time) => ctrl.time_of_day = time,
+            Self::Shot(shot) => ctrl.active_shot = shot,
+            Self::Painterly => ctrl.painterly_enabled = !ctrl.painterly_enabled,
+            Self::Ink => ctrl.ink_enabled = !ctrl.ink_enabled,
+            Self::Auto => ctrl.auto_cycle = !ctrl.auto_cycle,
+            Self::Nudge(delta) => ctrl.set_target_season(ctrl.target_season_t + delta),
+            Self::NextTime => {
+                ctrl.time_of_day =
+                    TimeOfDay::ALL[(ctrl.time_of_day as usize + 1) % TimeOfDay::ALL.len()]
+            }
+            Self::Pause => ctrl.paused = !ctrl.paused,
+        }
+    }
+}
+
+#[derive(Default, Resource, UiBindable)]
+pub(crate) struct GhibliHudModel {
+    season_t: f32,
+    season: String,
+    time: String,
+    shot: String,
+    weather: String,
+    cycle_label: String,
+    painterly_label: String,
+    ink_label: String,
+}
+
+#[derive(Resource)]
+pub(crate) struct HudState {
+    id: UiId,
+    baseline: Option<SeasonController>,
+}
+
+pub fn install_hud(app: &mut App) -> DemoResult<()> {
+    let document = UiDocument::from_fretb_with_bindings(
+        include_bytes!("hud.fretb"),
+        "GhibliHud",
+        FretHostBindings {
+            externs: GhibliHudModel::FIELDS
+                .iter()
+                .map(|field| format!("ghibli.{field}"))
+                .collect(),
+            actions: ACTIONS.iter().map(|(name, _)| (*name).into()).collect(),
+            ..Default::default()
+        },
+    )?;
+    let overlay = UiOverlay::new(document);
+    let id = overlay.id();
+    app.world_mut()?.spawn(overlay);
+    let mut model = GhibliHudModel::default();
+    model.refresh(app.world().resource::<SeasonController>(), false);
+    app.insert_resource(model)?
+        .insert_resource(HudState { id, baseline: None })?
+        .bind_ui_resource_with_mode::<GhibliHudModel>(id, "ghibli", UiLivePreviewMode::Live)?
+        .add_systems(
+            CoreStage::First,
+            route_autumn_shortcut
+                .after(InputSet::ProjectInput)
+                .before(InputSet::CaptureInput),
+        )?;
     Ok(())
+}
+
+fn route_autumn_shortcut(
+    mut frame: ResMut<InputFrame>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut ctrl: ResMut<SeasonController>,
+    hud: Res<HudState>,
+) {
+    // Reserve unmodified F3 for Autumn before the engine metrics HUD routes F3.
+    if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
+        return;
+    }
+    for index in 0..frame.edges().len() {
+        if matches!(
+            frame.edges()[index].kind,
+            InputEdgeKind::Key {
+                key: KeyCode::F3,
+                phase: ButtonTransitionPhase::Pressed,
+            }
+        ) && frame.consume(index)
+        {
+            apply_control(
+                Control::Season(SeasonId::Autumn),
+                &mut ctrl,
+                hud.baseline.is_some(),
+            );
+        }
+    }
+}
+
+pub(crate) fn apply_controls(
+    mut ctrl: ResMut<SeasonController>,
+    mut hud: ResMut<HudState>,
+    model: Res<GhibliHudModel>,
+    mut actions: MessageReader<UiActionEvent>,
+    mut edits: MessageReader<UiTransactionOutcome>,
+    keys: Res<ButtonInput<KeyCode>>,
+) {
+    let id = hud.id;
+    for edit in edits.read().filter(|edit| edit.ui == id) {
+        match (edit.phase, &edit.outcome) {
+            (UiEditPhase::Preview, Ok(true)) => {
+                hud.baseline.get_or_insert_with(|| ctrl.clone());
+                scrub(&mut ctrl, model.season_t);
+            }
+            (UiEditPhase::Commit, Ok(_)) => {
+                if edit.outcome == Ok(true) || hud.baseline.is_some() {
+                    scrub(&mut ctrl, model.season_t);
+                }
+                hud.baseline = None;
+            }
+            (UiEditPhase::Cancel | UiEditPhase::Commit, _) => {
+                if let Some(baseline) = hud.baseline.take() {
+                    ctrl.season_t = baseline.season_t;
+                    ctrl.target_season_t = baseline.target_season_t;
+                    ctrl.auto_cycle = baseline.auto_cycle;
+                    ctrl.velocity = baseline.velocity;
+                    ctrl.snow_state = baseline.snow_state;
+                    ctrl.wetness_state = baseline.wetness_state;
+                    ctrl.litter_state = baseline.litter_state;
+                    ctrl.frost_state = baseline.frost_state;
+                }
+            }
+            (UiEditPhase::Preview, _) => {}
+        }
+    }
+    for event in actions.read().filter(|event| event.ui == id) {
+        if let Some((_, control)) = ACTIONS
+            .iter()
+            .find(|(name, _)| event.name.as_deref() == Some(name))
+        {
+            apply_control(*control, &mut ctrl, hud.baseline.is_some());
+        }
+    }
+    for (index, key) in [
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if keys.just_pressed(key) {
+            Control::Shot(CameraShotKind::from_index(index)).apply(&mut ctrl);
+        }
+    }
+    let shortcuts = [
+        (KeyCode::F1, Control::Season(SeasonId::Spring)),
+        (KeyCode::F2, Control::Season(SeasonId::Summer)),
+        (KeyCode::F4, Control::Season(SeasonId::Winter)),
+        (KeyCode::KeyQ, Control::Nudge(-0.1)),
+        (KeyCode::KeyE, Control::Nudge(0.1)),
+        (KeyCode::KeyT, Control::NextTime),
+        (KeyCode::KeyP, Control::Painterly),
+        (KeyCode::KeyI, Control::Ink),
+        (KeyCode::KeyC, Control::Auto),
+        (KeyCode::Space, Control::Pause),
+    ];
+    for (key, control) in shortcuts {
+        if keys.just_pressed(key) {
+            apply_control(control, &mut ctrl, hud.baseline.is_some());
+        }
+    }
+}
+
+fn apply_control(control: Control, ctrl: &mut SeasonController, scrubbing: bool) {
+    if !scrubbing
+        || !matches!(
+            control,
+            Control::Season(_) | Control::Nudge(_) | Control::Auto
+        )
+    {
+        control.apply(ctrl);
+    }
+}
+
+fn scrub(ctrl: &mut SeasonController, season_t: f32) {
+    ctrl.auto_cycle = false;
+    ctrl.snap_to(season_t, ctrl.time_of_day);
+}
+
+pub(crate) fn refresh_readout(
+    ctrl: Res<SeasonController>,
+    hud: Res<HudState>,
+    mut model: ResMut<GhibliHudModel>,
+) {
+    model.refresh(&ctrl, hud.baseline.is_some());
+}
+
+impl GhibliHudModel {
+    fn refresh(&mut self, ctrl: &SeasonController, scrubbing: bool) {
+        let climate = ctrl.climate();
+        if !scrubbing && self.season_t.rem_euclid(4.0) != ctrl.season_t {
+            self.season_t = ctrl.season_t;
+        }
+        let season = SeasonId::ALL[ctrl.season_t.round() as usize % SeasonId::ALL.len()];
+        self.season = format!("{}  {:.2}", season.label(), self.season_t);
+        self.time = ctrl.time_of_day.label().into();
+        self.shot = ctrl.active_shot.label().into();
+        self.weather = format!(
+            "Snow {:.0}%  /  Frost {:.0}%   ·   Wind {:.1} m/s",
+            ctrl.snow_state * 100.0,
+            ctrl.frost_state * 100.0,
+            climate.wind.speed
+        );
+        let on_off = |value| if value { "ON" } else { "OFF" };
+        self.cycle_label = format!("Cycle {}", on_off(ctrl.auto_cycle));
+        self.painterly_label = format!("Painterly {}", on_off(ctrl.painterly_enabled));
+        self.ink_label = format!("Ink {}", on_off(ctrl.ink_enabled));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use nara::ui::{
+        UiPlugin,
+        core::{InputEvent, KeyStroke, PointerButton, PointerId, layout::ViewportMetrics},
+    };
+
+    use super::*;
+
+    #[test]
+    fn capture_hud_for_visual_review() -> DemoResult<()> {
+        use nara::{
+            render_core::RenderTarget,
+            render_wgpu::{OffscreenRunner, OffscreenRunnerConfig, write_rgba8_png},
+        };
+        let gpu = OffscreenRunner::request_gpu(None, None)?;
+        let extent = Extent2d::new(1280, 720).unwrap();
+        let mut app = App::new();
+        app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
+        let mut builder = OffscreenRunner::builder(gpu, app, extent, OffscreenRunnerConfig::default())?;
+        let target = RenderTarget::Image(builder.primary_image().image());
+        crate::setup_world(
+            builder.app_mut(),
+            target,
+            Extent2d::new(640, 360).unwrap(),
+            SeasonController::default(),
+            false,
+        )?;
+        install_hud(builder.app_mut())?;
+        let world = builder.app_mut().world_mut()?;
+        world.query::<&mut UiOverlay>().single_mut(world)?.target = target;
+        let mut runner = builder.start()?;
+        let output = runner.step_frames(16, FixedTime::DEFAULT_TIMESTEP)?;
+        let pixels = runner.readback_primary(&output)?;
+        write_rgba8_png(std::path::Path::new(&std::env::var("GHIBLI_HUD_CAPTURE")?), extent.width, extent.height, &pixels)?;
+        Ok(runner.finish()?)
+    }
+
+    #[test]
+    fn f3_selects_autumn_and_shift_f3_toggles_metrics() -> DemoResult<()> {
+        use nara::render_core::gpu::RenderDiagnostics;
+
+        let mut app = App::new();
+        app.add_plugins((
+            nara::asset::AssetPlugin,
+            InputPlugin,
+            UiPlugin,
+            UiDebugHudPlugin,
+        ))?;
+        app.insert_resource(SeasonController::default())?;
+        install_hud(&mut app)?;
+        let edge = |key, phase| {
+            InputEdge::new(
+                InputWindowId::PRIMARY,
+                InputSeatId::PRIMARY,
+                InputEdgeKind::Key { key, phase },
+            )
+        };
+        let pressed = ButtonTransitionPhase::Pressed;
+        let released = ButtonTransitionPhase::Released;
+        app.world_mut()?.write_message(edge(KeyCode::F3, pressed));
+        app.update_with_delta(Duration::ZERO)?;
+        assert_eq!(
+            app.world().resource::<SeasonController>().target_season_t,
+            SeasonId::Autumn.season_t()
+        );
+        assert!(!app.world().resource::<RenderDiagnostics>().is_enabled());
+
+        app.world_mut()?
+            .resource_mut::<SeasonController>()
+            .set_target_season(0.0);
+        for input in [
+            edge(KeyCode::F3, released),
+            edge(KeyCode::ShiftLeft, pressed),
+            edge(KeyCode::F3, pressed),
+        ] {
+            app.world_mut()?.write_message(input);
+        }
+        app.update_with_delta(Duration::ZERO)?;
+        assert_eq!(
+            app.world().resource::<SeasonController>().target_season_t,
+            0.0
+        );
+        assert!(app.world().resource::<RenderDiagnostics>().is_enabled());
+        Ok(())
+    }
+
+    fn dispatch(app: &mut App, id: UiId, input: InputEvent) -> DemoResult<()> {
+        let world = app.world_mut()?;
+        let actions = {
+            let mut ui = world.non_send_mut::<Ui>();
+            let mut document = ui.document_mut(id).unwrap();
+            document.prepare(ViewportMetrics::new([1280.0, 720.0]), 1.0, 0.0)?;
+            document.dispatch(input);
+            document
+                .publish_actions()?
+                .into_actions()
+                .collect::<Vec<_>>()
+        };
+        for action in actions {
+            world.write_message(UiActionEvent {
+                ui: id,
+                name: None,
+                action,
+            });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn season_slider_previews_rolls_back_and_commits() -> DemoResult<()> {
+        let mut app = App::new();
+        app.add_plugins((nara::asset::AssetPlugin, nara::input::InputPlugin, UiPlugin))?;
+        let mut baseline = SeasonController::at(0.5, TimeOfDay::Noon);
+        baseline.set_target_season(1.0);
+        baseline.auto_cycle = true;
+        app.insert_resource(baseline.clone())?;
+        install_hud(&mut app)?;
+        app.add_systems(Update, (apply_controls, refresh_readout).chain())?;
+        app.update_with_delta(Duration::ZERO)?;
+        let id = app.world().resource::<HudState>().id;
+        let point = {
+            let mut ui = app.world_mut()?.non_send_mut::<Ui>();
+            let mut document = ui.document_mut(id).unwrap();
+            document.prepare(ViewportMetrics::new([1280.0, 720.0]), 1.0, 0.0)?;
+            let tree = document.tree();
+            let thumb = tree.find_by_key(document.root(), "season-thumb").unwrap();
+            let bounds = tree.bounds(thumb).unwrap();
+            [
+                bounds.x + bounds.width * 0.5,
+                bounds.y + bounds.height * 0.5,
+            ]
+        };
+        let to = [point[0] + 150.0, point[1]];
+        for cancel in [true, false] {
+            dispatch(
+                &mut app,
+                id,
+                InputEvent::PointerDown {
+                    id: PointerId::Mouse,
+                    point,
+                    button: PointerButton::Primary,
+                },
+            )?;
+            dispatch(
+                &mut app,
+                id,
+                InputEvent::PointerMove {
+                    id: PointerId::Mouse,
+                    point: to,
+                    delta: [150.0, 0.0],
+                },
+            )?;
+            app.update_with_delta(Duration::ZERO)?;
+            let preview = app.world().resource::<SeasonController>().season_t;
+            assert!(preview > baseline.season_t + 0.5, "preview was {preview}");
+
+            let finish = if cancel {
+                InputEvent::KeyDown {
+                    stroke: KeyStroke::logical(nara::ui::core::KeyCode::Escape, Default::default()),
+                    repeat: false,
+                }
+            } else {
+                InputEvent::PointerUp {
+                    id: PointerId::Mouse,
+                    point: to,
+                    button: PointerButton::Primary,
+                }
+            };
+            dispatch(&mut app, id, finish)?;
+            app.update_with_delta(Duration::ZERO)?;
+            let ctrl = app.world().resource::<SeasonController>();
+            assert_eq!(
+                ctrl.season_t,
+                if cancel { baseline.season_t } else { preview }
+            );
+            assert_eq!(
+                ctrl.target_season_t,
+                if cancel {
+                    baseline.target_season_t
+                } else {
+                    preview
+                }
+            );
+            assert_eq!(ctrl.auto_cycle, cancel);
+        }
+        Ok(())
+    }
 }

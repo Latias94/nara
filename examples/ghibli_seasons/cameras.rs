@@ -1,53 +1,157 @@
-//! Five curated camera shots (`HeroPanorama` 28mm, `CreekWalk` 40mm, `IntimateCloseup` 85mm
-//! with `LensTrack3d` shallow DoF autofocus, `SeasonWitness` 35mm locked exposure, `FreeOrbit`
-//! `OrbitCamera3d`) and smooth shot switching.
-//!
-//! Owned by Wave 21D Track 2.
+//! Virtual shots, autofocus, and the interactive orbit camera.
 
-#![allow(dead_code)]
-
-use nara::{prelude::*, render_core::RenderTarget};
+use nara::{prelude::*, render_core::RenderTarget, scene::Easing};
 
 use crate::{
-    DemoResult,
-    seasons::{SeasonClimate, SeasonController},
+    seasons::SeasonController,
     terrain_river::WATER_RENDER_LAYER,
+    world_layout::{CameraShotKind, WATERWHEEL_HUB},
 };
 
 #[derive(Resource)]
 pub struct ShowcaseCameraRig {
     pub camera_entity: Entity,
+    shots: [Entity; CameraShotKind::ALL.len()],
+    active: CameraShotKind,
+    interactive: bool,
 }
 
-pub fn spawn_cameras(
-    world: &mut World,
-    target: RenderTarget,
-    ctrl: &SeasonController,
-    _climate: &SeasonClimate,
-) -> DemoResult<Entity> {
-    let (eye, focus, focal_mm) = ctrl.active_shot.pose();
-    let fov_y = 2.0 * (12.0_f32 / focal_mm.max(12.0)).atan();
-    let transform = Transform3d::from_translation(eye)
-        .try_looking_at(focus, Vec3::Y)
-        .unwrap_or_else(|| Transform3d::from_translation(eye));
+pub fn spawn_cameras(world: &mut World, target: RenderTarget, ctrl: &SeasonController) -> Entity {
+    let interactive = target == RenderTarget::PrimaryWindow;
+    let focus_anchor = world
+        .spawn(Transform3d::from_translation(
+            WATERWHEEL_HUB + Vec3::new(-0.23, 0.35, 0.55),
+        ))
+        .id();
+    let shots = CameraShotKind::ALL.map(|kind| {
+        let (transform, shot) = authored_shot(kind);
+        let mut entity = world.spawn((
+            transform,
+            VirtualCamera3d {
+                enabled: kind == ctrl.active_shot
+                    && !(interactive && kind == CameraShotKind::FreeOrbit),
+                projection: Some(shot.projection),
+                ..Default::default()
+            },
+            shot.lens.expect("authored shot lens"),
+        ));
+        if kind == CameraShotKind::IntimateCloseup {
+            entity.insert(LensTrack3d {
+                focus_target: Some(focus_anchor),
+            });
+        }
+        entity.id()
+    });
+    let (transform, shot) = authored_shot(ctrl.active_shot);
     let camera_entity = world
         .spawn((
             Camera3d {
                 target,
-                projection: Projection3d::Perspective {
-                    fov_y,
-                    near: 0.15,
-                    far: None,
-                },
+                projection: shot.projection,
                 ..Default::default()
             },
+            CameraBrain3d::new(0).with_default_blend(0.85, Easing::SineInOut),
             RenderLayers::DEFAULT.with(WATER_RENDER_LAYER),
             transform,
-            GlobalTransform3d::IDENTITY,
         ))
         .id();
-    world.insert_resource(ShowcaseCameraRig { camera_entity });
-    Ok(camera_entity)
+    if interactive {
+        let kind = CameraShotKind::FreeOrbit;
+        let (eye, focus, _) = kind.pose();
+        let offset = eye - focus;
+        // The engine routes orbit input through the physical camera. Its rig pose becomes
+        // the brain's fallback shot when the four authored virtual cameras are disabled.
+        world.entity_mut(camera_entity).insert((
+            authored_shot(kind).1.lens.expect("orbit lens"),
+            OrbitCamera3d::default()
+                .with_input_seat((ctrl.active_shot == kind).then_some(InputSeatId::PRIMARY))
+                .with_focus(focus)
+                .with_distance_range(5.0, 95.0)
+                .with_distance(offset.length())
+                .with_angles(
+                    offset.x.atan2(offset.z),
+                    (offset.y / offset.length()).asin(),
+                )
+                .with_orbit_damping(16.0),
+        ));
+    }
+    world.insert_resource(ShowcaseCameraRig {
+        camera_entity,
+        shots,
+        active: ctrl.active_shot,
+        interactive,
+    });
+    camera_entity
 }
 
-pub fn sync_cameras(_world: &mut World, _ctrl: &SeasonController, _climate: &SeasonClimate) {}
+fn authored_shot(kind: CameraShotKind) -> (Transform3d, CameraShot3d) {
+    let (eye, mut focus, focal_length_mm) = kind.pose();
+    if kind == CameraShotKind::CreekWalk {
+        // Keep a forward center ray in the reflected camera's oblique frustum.
+        focus.y = 2.1;
+    }
+    let transform = Transform3d::from_translation(eye).looking_at(focus, Vec3::Y);
+    let shot = CameraShot3d::new(
+        transform.affine(),
+        Projection3d::Perspective {
+            fov_y: 0.8,
+            near: 0.15,
+            far: None,
+        },
+    )
+    .with_lens(CameraLens3d {
+        focal_length_mm,
+        f_stop: match kind {
+            CameraShotKind::CreekWalk => 5.6,
+            CameraShotKind::IntimateCloseup => 2.0,
+            _ => 8.0,
+        },
+        focus_distance: eye.distance(focus),
+        ..Default::default()
+    });
+    (transform, shot)
+}
+
+pub fn sync_cameras(world: &mut World, ctrl: &SeasonController, snap: bool) {
+    world.resource_scope(|world, mut rig: Mut<ShowcaseCameraRig>| {
+        let changed = rig.active != ctrl.active_shot;
+        if changed {
+            for (kind, entity) in CameraShotKind::ALL.into_iter().zip(rig.shots) {
+                let selected = kind == ctrl.active_shot;
+                world
+                    .get_mut::<VirtualCamera3d>(entity)
+                    .expect("showcase shot")
+                    .enabled = selected && !(rig.interactive && kind == CameraShotKind::FreeOrbit);
+            }
+            rig.active = ctrl.active_shot;
+        }
+        let camera = rig.camera_entity;
+        let live_orbit = rig.interactive && ctrl.active_shot == CameraShotKind::FreeOrbit;
+        if changed && let Some(mut orbit) = world.get_mut::<OrbitCamera3d>(camera) {
+            orbit.input_seat = live_orbit.then_some(InputSeatId::PRIMARY);
+        }
+        world
+            .get_mut::<DepthOfFieldSettings>(camera)
+            .expect("showcase optics")
+            .enabled = ctrl.active_shot == CameraShotKind::IntimateCloseup;
+        if snap && !live_orbit {
+            let shot = rig.shots[ctrl.active_shot as usize];
+            world
+                .get_mut::<CameraBrain3d>(camera)
+                .expect("showcase brain")
+                .blend_state_mut()
+                .queue_cut(shot, 0.0);
+            if changed {
+                world
+                    .get_mut::<Camera3d>(camera)
+                    .expect("showcase camera")
+                    .reset_history();
+            }
+        } else if changed {
+            world
+                .get_mut::<CameraBrain3d>(camera)
+                .expect("showcase brain")
+                .clear_timeline_override();
+        }
+    });
+}
