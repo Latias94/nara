@@ -117,6 +117,14 @@ fn bake_lighting_input_schema_matches_options() {
 }
 
 #[test]
+fn shot_schema_declares_require_gi() {
+    let schema = tools::definition(Tool::Shot, &McpOptions::default());
+    let properties = schema["inputSchema"]["properties"].as_object().unwrap();
+    assert_eq!(properties["require_gi"]["type"], "boolean");
+    assert_eq!(properties["require_gi"]["default"], false);
+}
+
+#[test]
 fn repeated_infrastructure_failures_back_off_but_budget_violations_retry() {
     use nara_scene::authoring::SceneDocument;
 
