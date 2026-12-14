@@ -165,6 +165,12 @@ pub struct HydrologySample3d {
 
 impl HydrologySample3d {
     pub const SOLID_ICE_THICKNESS: f32 = 0.08;
+    pub const ICE_FREEBOARD_RATIO: f32 = 0.1;
+
+    /// Fraction of the animated surface displacement retained through the ice.
+    pub fn wave_transmission(self) -> f32 {
+        1.0 - (self.ice_thickness / 0.18).clamp(0.0, 1.0)
+    }
 
     pub fn apply_freeze(&mut self, potential: f32, bias: f32) {
         let stillness = (1.0 - self.flow_velocity.length() / 1.2).clamp(0.0, 1.0);
@@ -196,20 +202,56 @@ impl WaterSurfaceQuery for HydrologyWaterBody3d {
 }
 
 impl HydrologyWaterBody3d {
+    /// Uses the authored water column without displacement or orbital velocity.
+    pub fn calm(self) -> Self {
+        Self {
+            water: crate::Water3d {
+                wave_model: crate::WaterWaveModel::Gerstner,
+                wave_amplitude: 0.0,
+                ..self.water
+            },
+            seconds: 0.0,
+            wind: None,
+            ..self
+        }
+    }
+
+    fn sample_frozen(self, world: [f64; 3], potential: f32) -> Option<(HydrologySample3d, f32)> {
+        let frozen = (potential > 0.0)
+            .then(|| {
+                let mut mean = self.calm().sample_water(world)?;
+                mean.apply_freeze(potential, 0.5);
+                (mean.ice_thickness > 0.0).then_some(mean)
+            })
+            .flatten();
+        let Some(mut sample) = frozen else {
+            return self.evaluate(world).map(|(mut sample, wave)| {
+                sample.flow_velocity *= 1.0 - 0.6 * potential;
+                (sample, wave.velocity.y)
+            });
+        };
+        let transmission = sample.wave_transmission();
+        let mut vertical_speed = 0.0;
+        if let Some((_, wave)) = self.evaluate_wave(world) {
+            let animated_y = f64::from(wave.height) + self.origin_offset[1];
+            sample.surface_y += (animated_y - sample.surface_y) * f64::from(transmission);
+            sample.flow_velocity += Vec2::new(wave.velocity.x, wave.velocity.z)
+                * ((1.0 - 0.6 * potential) * transmission);
+            vertical_speed = wave.velocity.y * transmission;
+        }
+        sample.surface_y +=
+            f64::from(sample.ice_thickness) * f64::from(HydrologySample3d::ICE_FREEBOARD_RATIO);
+        sample.submerged = world[1] <= sample.surface_y;
+        Some((sample, vertical_speed))
+    }
+
     /// Also returns wave geometry and vertical velocity for physics probes.
     pub fn evaluate(
         &self,
         world: [f64; 3],
     ) -> Option<(HydrologySample3d, crate::WaterSurfaceSample)> {
-        if !self.water.has_surface() {
-            return None;
-        }
-        let [x, y, z] = self.origin_offset;
-        let xz = Vec2::new((world[0] - x) as f32, (world[2] - z) as f32);
-        let (local, wave) =
-            self.water
-                .evaluate_surface(self.world_from_local, xz, self.seconds, self.wind)?;
-        let surface_y = f64::from(wave.height) + y;
+        let (local, wave) = self.evaluate_wave(world)?;
+        let surface_y = f64::from(wave.height) + self.origin_offset[1];
         let distance = self.water.size * 0.5 - local.abs();
         let x = horizontal(self.world_from_local.transform_vector3(Vec3::X));
         let z = horizontal(self.world_from_local.transform_vector3(Vec3::Z));
@@ -238,12 +280,23 @@ impl HydrologyWaterBody3d {
             wave,
         ))
     }
+    fn evaluate_wave(&self, world: [f64; 3]) -> Option<(Vec2, crate::WaterSurfaceSample)> {
+        if !self.water.has_surface() {
+            return None;
+        }
+        let [x, _, z] = self.origin_offset;
+        let xz = Vec2::new((world[0] - x) as f32, (world[2] - z) as f32);
+        self.water
+            .evaluate_surface(self.world_from_local, xz, self.seconds, self.wind)
+    }
 }
 
 /// XZ grid of channel candidates. Queries evaluate the channel at the requested coordinates.
 #[derive(Clone, Debug, Default, Resource)]
 pub struct HydrologyField3d {
-    segments: Vec<[RiverControlPoint3d; 2]>,
+    segments: Vec<RiverSegment>,
+    ends: Vec<RiverEnds>,
+    river_layers: crate::RenderLayers,
     bodies: Vec<HydrologyWaterBody3d>,
     cells: Vec<Vec<usize>>,
     min: Vec2,
@@ -260,6 +313,8 @@ impl HydrologyField3d {
         frame: EnvironmentFrame3d,
     ) {
         self.segments.clear();
+        self.ends.clear();
+        self.river_layers = crate::RenderLayers::NONE;
         self.bodies.clear();
         self.bodies.extend(bodies);
         self.potential = freeze_potential(frame);
@@ -269,13 +324,26 @@ impl HydrologyField3d {
             let Some(points) = river.stations() else {
                 continue;
             };
+            let first_segment = self.segments.len();
             for pair in points.windows(2) {
-                let segment = [pair[0], pair[1]];
-                if let Some((min, max)) = segment_bounds(segment) {
-                    self.min = self.min.min(min);
-                    self.max = self.max.max(max);
+                if let Some(segment) = RiverSegment::new([pair[0], pair[1]], self.ends.len()) {
+                    self.min = self.min.min(segment.min);
+                    self.max = self.max.max(segment.max);
                     self.segments.push(segment);
                 }
+            }
+            if let Some(first) = self.segments.get(first_segment) {
+                let last = self.segments.last().unwrap();
+                let start = horizontal(points[0].position);
+                let end = horizontal(points[points.len() - 1].position);
+                self.ends.push(RiverEnds {
+                    start,
+                    end,
+                    start_dir: (horizontal(points[1].position) - start).normalize_or(first.dir),
+                    end_dir: (end - horizontal(points[points.len() - 2].position))
+                        .normalize_or(last.dir),
+                });
+                self.river_layers = self.river_layers.union(river.render_layers);
             }
         }
         self.resolution = if self.segments.is_empty() { 0 } else { 32 };
@@ -283,9 +351,8 @@ impl HydrologyField3d {
             .resize_with(self.resolution * self.resolution, Vec::new);
         self.cells.iter_mut().for_each(Vec::clear);
         for (index, &segment) in self.segments.iter().enumerate() {
-            let (min, max) = segment_bounds(segment).expect("validated channel bounds");
-            let [x0, z0] = self.cell(min);
-            let [x1, z1] = self.cell(max);
+            let [x0, z0] = self.cell(segment.min);
+            let [x1, z1] = self.cell(segment.max);
             for z in z0..=z1 {
                 for x in x0..=x1 {
                     self.cells[z * self.resolution + x].push(index);
@@ -296,6 +363,10 @@ impl HydrologyField3d {
 
     pub fn river_bounds(&self) -> Option<[Vec2; 2]> {
         (self.resolution != 0).then_some([self.min, self.max])
+    }
+
+    pub fn river_render_layers(&self) -> crate::RenderLayers {
+        self.river_layers
     }
 
     fn cell(&self, xz: Vec2) -> [usize; 2] {
@@ -313,11 +384,18 @@ impl HydrologyField3d {
         let [x, z] = self.cell(point);
         let mut nearest: Option<(f32, HydrologySample3d)> = None;
         for &index in &self.cells[z * self.resolution + x] {
-            let [a, b] = self.segments[index];
+            let segment = self.segments[index];
+            let ends = self.ends[segment.river];
+            if (point - ends.start).dot(ends.start_dir) < 0.0
+                || (point - ends.end).dot(ends.end_dir) > 0.0
+            {
+                continue;
+            }
+            let [a, b] = segment.points;
             let start = horizontal(a.position);
-            let delta = horizontal(b.position) - start;
-            let t = ((point - start).dot(delta) / delta.length_squared()).clamp(0.0, 1.0);
-            let distance = point.distance(start + t * delta);
+            let offset = point - start;
+            let t = (offset.dot(segment.dir) * segment.inv_len).clamp(0.0, 1.0);
+            let distance = point.distance(start + t * segment.delta);
             let lerp = |a: f32, b: f32| (1.0 - t) * a + t * b;
             let width = lerp(a.half_width, b.half_width).max(0.01);
             if distance > width || nearest.is_some_and(|(best, _)| distance >= best) {
@@ -332,7 +410,7 @@ impl HydrologyField3d {
                 surface_y,
                 depth: lerp(a.bed_depth, b.bed_depth).max(0.0) * profile,
                 bank_distance: width - distance,
-                flow_velocity: delta.normalize() * lerp(a.flow_speed, b.flow_speed) * profile,
+                flow_velocity: segment.dir * (lerp(a.flow_speed, b.flow_speed) * profile),
                 ..Default::default()
             };
             sample.apply_freeze(
@@ -344,19 +422,37 @@ impl HydrologyField3d {
         nearest.map(|(_, sample)| sample)
     }
 
-    /// Includes the vertical surface speed of animated water bodies for buoyancy.
-    pub fn sample_with_vertical_speed(&self, world: [f64; 3]) -> Option<(HydrologySample3d, f32)> {
+    /// Evaluates the calm column used to construct the renderer's hydrology field.
+    pub fn sample_mean_water(&self, world: [f64; 3]) -> Option<HydrologySample3d> {
         if !world.into_iter().all(f64::is_finite) {
             return None;
         }
         self.bodies
             .iter()
             .filter_map(|body| {
-                let (mut sample, wave) = body.evaluate(world)?;
+                let mut sample = body.calm().sample_water(world)?;
                 sample.apply_freeze(self.potential, 0.5);
-                Some((sample, wave.velocity.y))
+                Some(sample)
             })
-            .chain(self.sample_river(world).map(|sample| (sample, 0.0)))
+            .chain(self.sample_river(world))
+            .max_by(|a, b| a.surface_y.total_cmp(&b.surface_y))
+    }
+
+    /// Includes the vertical surface speed of animated water bodies for buoyancy.
+    pub fn sample_with_vertical_speed(&self, world: [f64; 3]) -> Option<(HydrologySample3d, f32)> {
+        if !world.into_iter().all(f64::is_finite) {
+            return None;
+        }
+        let river = self.sample_river(world).map(|mut sample| {
+            sample.surface_y +=
+                f64::from(sample.ice_thickness) * f64::from(HydrologySample3d::ICE_FREEBOARD_RATIO);
+            sample.submerged = world[1] <= sample.surface_y;
+            (sample, 0.0)
+        });
+        self.bodies
+            .iter()
+            .filter_map(|body| body.sample_frozen(world, self.potential))
+            .chain(river)
             .max_by(|(a, _), (b, _)| a.surface_y.total_cmp(&b.surface_y))
     }
 }
@@ -368,8 +464,46 @@ impl WaterSurfaceQuery for HydrologyField3d {
     }
 }
 
-fn segment_bounds([a, b]: [RiverControlPoint3d; 2]) -> Option<(Vec2, Vec2)> {
-    let (start, end) = (horizontal(a.position), horizontal(b.position));
-    let pad = a.half_width.max(b.half_width).max(0.01);
-    (start != end).then_some((start.min(end) - pad, start.max(end) + pad))
+#[derive(Clone, Copy, Debug)]
+struct RiverEnds {
+    start: Vec2,
+    end: Vec2,
+    start_dir: Vec2,
+    end_dir: Vec2,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RiverSegment {
+    points: [RiverControlPoint3d; 2],
+    river: usize,
+    delta: Vec2,
+    dir: Vec2,
+    inv_len: f32,
+    min: Vec2,
+    max: Vec2,
+}
+
+impl RiverSegment {
+    fn new(points: [RiverControlPoint3d; 2], river: usize) -> Option<Self> {
+        let [a, b] = points;
+        let (start, end) = (horizontal(a.position), horizontal(b.position));
+        let delta = end - start;
+        let len_squared = delta.length_squared();
+        if !len_squared.is_finite() || len_squared <= 1.0e-12 {
+            return None;
+        }
+        let inv_len = len_squared.sqrt().recip();
+        let pad = a.half_width.max(b.half_width).max(0.01);
+        let min = start.min(end) - pad;
+        let max = start.max(end) + pad;
+        (min.is_finite() && max.is_finite()).then_some(Self {
+            points,
+            river,
+            delta,
+            dir: delta * inv_len,
+            inv_len,
+            min,
+            max,
+        })
+    }
 }

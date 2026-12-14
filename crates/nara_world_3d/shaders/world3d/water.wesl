@@ -361,8 +361,10 @@ fn river_vertex(local: vec3f, uv: vec2f, channel: vec4f, tint: vec4f) -> WaterVe
     let wake_height = water_wake(base, up).height;
     let delta = (surface.relative_from_local * vec4f(displacement, 0.0)).xyz + up * wake_height;
     let ice = field_ice(base, 0.0);
-    let relative = base + delta * horizon * (1.0 - clamp(ice / 0.18, 0.0, 1.0)) + up * (0.1 * ice);
-    return WaterVertex(pbr_view.world_to_clip * vec4f(relative, 1.0), relative, xz, dot(delta, up) * horizon,
+    let freeze_coverage = clamp(ice / 0.18, 0.0, 1.0);
+    let animated = delta * horizon * (1.0 - freeze_coverage);
+    let relative = base + animated + vec3f(0.0, 0.1 * ice, 0.0);
+    return WaterVertex(pbr_view.world_to_clip * vec4f(relative, 1.0), relative, xz, dot(animated, up),
         vec2f(0.0), vec4f(0.0), vec4f(0.0));
 }
 

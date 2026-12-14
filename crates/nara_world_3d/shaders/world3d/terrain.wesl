@@ -182,7 +182,7 @@ fn coverage_layer(uv: vec2f, layer: u32, dimensions: vec2i) -> vec4f {
 }
 
 fn coverage_at(position: vec2f) -> vec4f {
-    let count = u32(surface.accumulation.wet.z);
+    let count = min(u32(surface.accumulation.wet.z), min(3u, textureNumLayers(accumulation_field)));
     if count == 0u {
         return vec4f(0.0);
     }
@@ -200,20 +200,48 @@ fn coverage_at(position: vec2f) -> vec4f {
     return clamp(result * surface.accumulation.scales, vec4f(0.0), vec4f(1.0));
 }
 
+// Return both the material projection height and the snow-displaced geometry height.
+fn displaced_height(p: vec2f) -> vec2f {
+    let y = bilinear_height(p);
+    if surface.accumulation.wet.z <= 0.0 {
+        return vec2f(y);
+    }
+    let xz = (p / last_sample() - 0.5) * surface.terrain.xy;
+    let field_position = (surface.world_from_local * vec4f(xz.x, y, xz.y, 0.0)).xz;
+    let n = terrain_normal(p);
+    let up = normalize(surface.normal_from_local[1]);
+    let slope = clamp(dot(normalize(surface.normal_from_local * n), up), 0.0, 1.0);
+    let palette = top_layers(palette_weights(p, 1.0 - slope), surface.material_grid.z);
+    var bias: vec4f;
+    var receptivity: vec4f;
+    for (var i = 0u; i < 4u; i += 1u) {
+        let layer = surface.layers[palette.indices[i]].receptivity_bias;
+        receptivity[i] = layer.x;
+        bias[i] = layer.w;
+    }
+    var weights = palette.weights;
+    if surface.blend.x > 0.0 {
+        weights = height_weights(weights, bias, surface.blend.x);
+    }
+    let thickness = 0.04 * coverage_at(field_position).x * slope * slope * dot(weights, receptivity);
+    let lift = thickness / max(length(surface.world_from_local[1].xyz), 0.0001);
+    return vec2f(y, y + lift);
+}
+
 // The coarse inner edge uses the fine ring's center. Evaluate its triangular surface
 // after clipping the endpoints so the entire shared edge lies on the same coarse segment.
-fn coarse_height(p: vec2f, ring: vec4f) -> f32 {
+fn coarse_height(p: vec2f, ring: vec4f) -> vec2f {
     let step = ring.zw * 2.0;
     let base = floor((p - ring.xy) / step) * step + ring.xy;
     let a = clamp(base, vec2f(0.0), last_sample());
     let b = clamp(base + step, vec2f(0.0), last_sample());
     let f = (p - a) / max(b - a, vec2f(1.0));
-    let ne = bilinear_height(vec2f(b.x, a.y));
-    let sw = bilinear_height(vec2f(a.x, b.y));
+    let ne = displaced_height(vec2f(b.x, a.y));
+    let sw = displaced_height(vec2f(a.x, b.y));
     if f.x + f.y <= 1.0 {
-        return bilinear_height(a) * (1.0 - f.x - f.y) + ne * f.x + sw * f.y;
+        return displaced_height(a) * (1.0 - f.x - f.y) + ne * f.x + sw * f.y;
     }
-    return bilinear_height(b) * (f.x + f.y - 1.0) + ne * (1.0 - f.y) + sw * (1.0 - f.x);
+    return displaced_height(b) * (f.x + f.y - 1.0) + ne * (1.0 - f.y) + sw * (1.0 - f.x);
 }
 
 struct TerrainVertex {
@@ -222,9 +250,14 @@ struct TerrainVertex {
     @location(1) grid_position: vec2f,
     @location(2) local_height: f32,
     @location(3) field_position: vec2f,
+    @location(4) lifted_height: f32,
 }
 
 @vertex fn vs_main(@builtin(vertex_index) index: u32, @builtin(instance_index) level: u32) -> TerrainVertex {
+    return terrain_vertex(index, level);
+}
+
+fn terrain_vertex(index: u32, level: u32) -> TerrainVertex {
     let resolution = surface.grid.z;
     let stride = resolution + 1u;
     let on_skirt = index >= stride * stride;
@@ -252,31 +285,18 @@ struct TerrainVertex {
     }
     // Fully outside triangles collapse onto a footprint edge (or a corner).
     let p = clamp(source, vec2f(0.0), last_sample());
-    var y = bilinear_height(p);
+    var height = displaced_height(p);
     if level + 1u < surface.grid.w && edge > 0.75 {
-        y = mix(y, coarse_height(p, ring), smoothstep(0.75, 1.0, edge));
+        height = mix(height, coarse_height(p, ring), smoothstep(0.75, 1.0, edge));
     }
     if on_skirt {
-        y -= surface.terrain.w;
+        height -= surface.terrain.w;
     }
     let xz = (p / last_sample() - 0.5) * surface.terrain.xy;
-    let field_position = (surface.world_from_local * vec4f(xz.x, y, xz.y, 0.0)).xz;
-    var local = vec4f(xz.x, y, xz.y, 1.0);
-    if surface.accumulation.wet.z > 0.0 {
-        let n = terrain_normal(p);
-        let up = normalize(surface.normal_from_local[1]);
-        let slope = clamp(dot(normalize(surface.normal_from_local * n), up), 0.0, 1.0);
-        let palette = top_layers(palette_weights(p, 1.0 - slope), surface.material_grid.z);
-        var receptive = 0.0;
-        for (var i = 0u; i < 4u; i += 1u) {
-            receptive += palette.weights[i] * surface.layers[palette.indices[i]].receptivity_bias.x;
-        }
-        let thickness = 0.04 * coverage_at(field_position).x * slope * slope * receptive;
-        let lift = vec4f(0.0, thickness / max(length(surface.world_from_local[1].xyz), 0.0001), 0.0, 0.0);
-        local += lift;
-    }
+    let field_position = (surface.world_from_local * vec4f(xz.x, height.x, xz.y, 0.0)).xz;
+    let local = vec4f(xz.x, height.y, xz.y, 1.0);
     let world = surface.world_from_local * local;
-    return TerrainVertex(surface.clip_from_local * local, world.xyz, p, y, field_position);
+    return TerrainVertex(surface.clip_from_local * local, world.xyz, p, height.x, field_position, height.y);
 }
 
 fn terrain_normal(p: vec2f) -> vec3f {
@@ -445,8 +465,9 @@ fn sample_layer(
     let f0 = mix(vec3f(0.04) + frost_sheen, base, metal);
     let world_axes = mat3x3f(surface.world_from_local[0].xyz, surface.world_from_local[1].xyz,
         surface.world_from_local[2].xyz);
-    let relative = world_axes * position + (surface.world_from_local[3].xyz - world_cookie_view.camera_world_origin.xyz);
-    let radiance = world_directional_radiance(surface.view, relative, world_axes * dx, world_axes * dy);
+    let lifted = vec3f(xz.x, input.lifted_height, xz.y);
+    let relative = world_axes * lifted + (surface.world_from_local[3].xyz - world_cookie_view.camera_world_origin.xyz);
+    let radiance = world_directional_radiance(surface.view, relative, world_axes * dpdx(lifted), world_axes * dpdy(lifted));
     var direct = direct_brdf(base, f0, metal, roughness, n, v, surface.view.sun_direction.xyz)
         * (radiance.sun * world_cloud_visibility(surface.view, input.world, surface.view.sun_direction.xyz))
         + direct_brdf(base, f0, metal, roughness, n, v, surface.view.caster_direction.xyz) * radiance.caster * world_visibility(surface.view, input.world, geometric_normal, input.position.xy);

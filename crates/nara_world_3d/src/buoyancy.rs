@@ -72,13 +72,7 @@ fn apply_water_forces(
                         continue;
                     };
                     let solid = surface.ice_thickness >= HydrologySample3d::SOLID_ICE_THICKNESS;
-                    let top = surface.surface_y
-                        + if solid {
-                            f64::from(surface.ice_thickness) * 0.1
-                        } else {
-                            0.0
-                        };
-                    let submerged = ((top - world_point[1]) as f32).clamp(0.0, depth);
+                    let submerged = ((surface.surface_y - world_point[1]) as f32).clamp(0.0, depth);
                     if submerged <= 0.0 {
                         continue;
                     }

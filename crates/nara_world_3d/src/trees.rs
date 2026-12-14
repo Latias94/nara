@@ -526,6 +526,12 @@ pub struct PreparedTreeAssets<'a> {
 pub enum TreeSpawnError {
     #[error("spawning a procedural tree requires the AssetPlugin")]
     MissingAssetServer,
+    #[error("tree draw entity {0} no longer exists")]
+    MissingDrawEntity(Entity),
+    #[error("tree draw entity {0} is missing Material3d")]
+    MissingDrawMaterial(Entity),
+    #[error(transparent)]
+    MaterialBinding(#[from] MaterialBindingError),
     #[error("tree assets are registered in a different world")]
     WrongWorld,
     #[cfg(not(feature = "physics"))]
@@ -619,22 +625,22 @@ impl ProceduralTree3d {
         instance: ProceduralTreeInstance3d,
         world: &mut World,
         curve: PhenologyCurve,
-    ) -> Result<(), MaterialBindingError> {
-        let parameters = TreePhenologyParameters::from(curve);
-        let edits = [instance.bark, instance.canopy].map(|entity| {
-            world
-                .get::<Material3d>(entity)
+    ) -> Result<(), TreeSpawnError> {
+        let material = |entity| {
+            let draw = world
+                .get_entity(entity)
+                .map_err(|_| TreeSpawnError::MissingDrawEntity(entity))?;
+            draw.get::<Material3d>()
                 .cloned()
-                .map(|mut material| {
-                    material.set_parameters(&parameters)?;
-                    Ok::<_, MaterialBindingError>((entity, material))
-                })
-                .transpose()
-        });
-        let [bark, canopy] = edits;
-        for (entity, material) in [bark?, canopy?].into_iter().flatten() {
-            world.entity_mut(entity).insert(material);
-        }
+                .ok_or(TreeSpawnError::MissingDrawMaterial(entity))
+        };
+        let mut bark = material(instance.bark)?;
+        let mut canopy = material(instance.canopy)?;
+        let parameters = TreePhenologyParameters::from(curve);
+        bark.set_parameters(&parameters)?;
+        canopy.set_parameters(&parameters)?;
+        world.entity_mut(instance.bark).insert(bark);
+        world.entity_mut(instance.canopy).insert(canopy);
         Ok(())
     }
 
@@ -1135,4 +1141,35 @@ mod wind_render_tests {
             );
         }
     }
+}
+
+#[cfg(all(test, feature = "render"))]
+#[test]
+fn missing_canopy_keeps_phenology_update_atomic() {
+    let mut world = World::new();
+    let tree = ProceduralTree3d::new(&TreeParams::from_preset(TreePreset::Oak, 12)).unwrap();
+    let (bark_material, _) = tree.lods.wind_sway_materials().unwrap();
+    let generation = bark_material.material_gen();
+    let root = world.spawn_empty().id();
+    let bark = world.spawn(bark_material).id();
+    let canopy = world.spawn_empty().id();
+    let instance = ProceduralTreeInstance3d { root, bark, canopy };
+    let update = |world: &mut World| {
+        ProceduralTree3d::set_phenology(
+            instance,
+            world,
+            PhenologyCurve::for_preset(TreePreset::Pine),
+        )
+    };
+    assert!(
+        matches!(update(&mut world), Err(TreeSpawnError::MissingDrawMaterial(entity)) if entity == canopy)
+    );
+    world.despawn(canopy);
+    assert!(
+        matches!(update(&mut world), Err(TreeSpawnError::MissingDrawEntity(entity)) if entity == canopy)
+    );
+    assert_eq!(
+        world.get::<Material3d>(bark).unwrap().material_gen(),
+        generation
+    );
 }

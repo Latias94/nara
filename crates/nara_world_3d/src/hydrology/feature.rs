@@ -1,4 +1,7 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 use nara_core::{Vec2, Vec3};
 use nara_ecs::{
@@ -10,41 +13,70 @@ use nara_render_3d::{
     WorldFieldBounds3d, WorldFieldShared, WorldHydrologyFieldMetadata,
 };
 use nara_render_core::{
-    Extent2d, ExtractedView, RenderFramePacket,
+    Extent2d, ExtractedView, RenderFramePacket, RenderViewId,
     gpu::{
-        GpuAllocationId, PooledTextureDescriptor, SubmissionPassContext, SubmissionPassPlan,
-        WgpuRenderError, bind_group, binding, create_compute_pipeline, texture_binding,
+        GpuAllocationId, GpuEpoch, PooledTextureDescriptor, SubmissionPassContext,
+        SubmissionPassPlan, WgpuRenderError, bind_group, binding, create_compute_pipeline,
+        texture_binding,
     },
 };
 use nara_render_data::{HydrologyWaterBody3d, RenderLayers};
 use nara_scene::spatial::wind3d::EnvironmentSnapshot3d;
 use nara_scene::{
-    WorldOriginOffset3d,
+    EnvironmentFrame3d, WorldOriginOffset3d,
     spatial::{GlobalTransform3d, InheritedVisibility},
 };
 
-use crate::{HydrologyField3d, River3d, Water3d, WaterSurfaceQuery, WaterWaveModel};
+use crate::{HydrologyField3d, River3d, Water3d, gpu::camera_position};
 
 const SIDE: u32 = 256;
 const LABEL: &str = "nara_hydrology_field_3d";
 const KEY: nara_render_core::gpu::GraphResourceKey = WorldFieldShared::HYDROLOGY;
 
 type Bodies = (
+    Entity,
     &'static Water3d,
     &'static GlobalTransform3d,
     &'static InheritedVisibility,
 );
 
-/// Publishes a camera-independent water field before view visibility and shading.
+#[derive(Clone, Copy)]
+struct FieldContent {
+    metadata: WorldHydrologyFieldMetadata,
+    sources: u64,
+    fingerprint: u64,
+}
+
+#[derive(Clone, Copy)]
+struct FieldVersion {
+    fingerprint: u64,
+    allocation: GpuAllocationId,
+}
+
+/// Publishes the calm water column before view visibility and shading.
 #[derive(Default)]
 pub struct HydrologyFeature3d {
     world: Option<WorldId>,
     rivers: Option<QueryState<(Entity, &'static River3d)>>,
     waters: Option<QueryState<Bodies>>,
+    view_layers: HashMap<RenderViewId, RenderLayers>,
     field: HydrologyField3d,
-    bounds: Option<WorldFieldBounds3d>,
+    content: Option<FieldContent>,
+    confirmed: Option<FieldVersion>,
+    submitted: Option<FieldVersion>,
+    recorded: Option<FieldVersion>,
     texels: Vec<[f32; 4]>,
     gpu: Option<Producer>,
+}
+
+impl HydrologyFeature3d {
+    fn reuses_committed(&self, fingerprint: u64) -> bool {
+        self.confirmed.is_some_and(|version| {
+            version.fingerprint == fingerprint && version.allocation.is_live()
+        }) && self
+            .submitted
+            .is_none_or(|version| version.fingerprint == fingerprint)
+    }
 }
 
 impl RenderFeature3d for HydrologyFeature3d {
@@ -56,25 +88,39 @@ impl RenderFeature3d for HydrologyFeature3d {
     }
 
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
-        self.bounds = None;
-        let layers = frames
-            .iter()
-            .flat_map(|frame| frame.views())
-            .filter(|view| view.mapping_3d().is_some())
-            .map(|view| {
-                world
-                    .get::<RenderLayers>(view.camera_entity)
-                    .copied()
-                    .unwrap_or_default()
-            })
-            .fold(RenderLayers::NONE, RenderLayers::union);
-        if layers.is_empty() {
-            return;
-        }
+        let last_content = self.content.take();
         if self.world != Some(world.id()) {
             self.rivers = None;
             self.waters = None;
+            self.confirmed = None;
+            self.submitted = None;
             self.world = Some(world.id());
+        }
+        self.view_layers.clear();
+        let cameras: Vec<_> = frames
+            .iter()
+            .flat_map(|frame| frame.views().iter().map(|view| (*frame, view)))
+            .filter_map(|(frame, view)| {
+                let position = camera_position(world, view)?;
+                let layers = world
+                    .get::<RenderLayers>(view.camera_entity)
+                    .copied()
+                    .unwrap_or_default();
+                self.view_layers.insert(view.id, layers);
+                let origin = frame.world_origin_offset();
+                Some((
+                    layers,
+                    std::array::from_fn(|i| origin[i] + f64::from(position[i])),
+                ))
+            })
+            .collect();
+        let layers = self
+            .view_layers
+            .values()
+            .copied()
+            .fold(RenderLayers::NONE, RenderLayers::union);
+        if layers.is_empty() {
+            return;
         }
         self.rivers = self.rivers.take().or_else(|| QueryState::try_new(world));
         self.waters = self.waters.take().or_else(|| QueryState::try_new(world));
@@ -89,100 +135,144 @@ impl RenderFeature3d for HydrologyFeature3d {
             .copied()
             .unwrap_or_default();
         let environment = EnvironmentSnapshot3d::capture(world).current(0.0);
-        let rivers = self
+        let mut rivers: Vec<_> = self
             .rivers
             .iter()
             .flat_map(|query| query.iter_manual(world))
-            .map(|(_, river)| river)
-            .filter(|river| layers.intersects(river.render_layers));
-        let mut min = [f64::INFINITY; 2];
-        let mut max = [f64::NEG_INFINITY; 2];
-        let mut height = None;
-        let mut include = |world: [f64; 3]| {
-            if !world.into_iter().all(f64::is_finite) {
-                return;
-            }
-            height.get_or_insert(world[1]);
-            min[0] = min[0].min(world[0]);
-            min[1] = min[1].min(world[2]);
-            max[0] = max[0].max(world[0]);
-            max[1] = max[1].max(world[2]);
-        };
-        let body_center = frames
-            .iter()
-            .flat_map(|frame| frame.views())
-            .find_map(|view| view.mapping_3d()?.camera_world_position())
-            .unwrap_or(Vec3::ZERO);
-        let bodies = self
+            .filter(|(_, river)| layers.intersects(river.render_layers))
+            .collect();
+        rivers.sort_unstable_by_key(|(entity, _)| *entity);
+        let mut waters: Vec<_> = self
             .waters
             .iter()
             .flat_map(|query| query.iter_manual(world))
-            .filter_map(|(water, transform, visibility)| {
-                if !visibility.get()
-                    || !water.has_surface()
-                    || !layers.intersects(water.render_layers)
-                {
-                    return None;
+            .filter(|(_, water, _, visibility)| {
+                visibility.get() && water.has_surface() && layers.intersects(water.render_layers)
+            })
+            .collect();
+        waters.sort_unstable_by_key(|(entity, ..)| *entity);
+
+        let mut hash = DefaultHasher::new();
+        hash_environment(&mut hash, environment, origin);
+        rivers.len().hash(&mut hash);
+        for (_, river) in &rivers {
+            river.render_layers.bits().hash(&mut hash);
+            river.points.len().hash(&mut hash);
+            for point in &river.points {
+                point.position.to_array().map(f32::to_bits).hash(&mut hash);
+                [
+                    point.half_width,
+                    point.bed_depth,
+                    point.flow_speed,
+                    point.shoreline_ice_bias,
+                    point.rapids,
+                    point.tint.r,
+                    point.tint.g,
+                    point.tint.b,
+                    point.clarity,
+                ]
+                .map(f32::to_bits)
+                .hash(&mut hash);
+            }
+        }
+        let mut bounds = FieldBounds::default();
+        let mut contributing_layers = RenderLayers::NONE;
+        let mut ocean_layers = RenderLayers::NONE;
+        let mut ocean_height = f64::INFINITY;
+        let mut bodies = Vec::with_capacity(waters.len());
+        for (_, water, transform, _) in waters {
+            let affine = transform.affine();
+            let determinant = affine.matrix3.determinant();
+            let x = affine.matrix3.x_axis;
+            let z = affine.matrix3.z_axis;
+            let horizontal_determinant = Vec2::new(x.x, x.z).perp_dot(Vec2::new(z.x, z.z));
+            if !affine.is_finite()
+                || !determinant.is_finite()
+                || determinant.abs() <= 1.0e-7
+                || !horizontal_determinant.is_finite()
+                || horizontal_determinant.abs() <= 1.0e-7
+            {
+                continue;
+            }
+            if water.infinite_ocean {
+                ocean_layers = ocean_layers.union(water.render_layers);
+                ocean_height = ocean_height
+                    .min(origin.accumulated_offset[1] + f64::from(transform.translation().y));
+            } else {
+                let half = water.size * 0.5;
+                for [x, z] in [[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]] {
+                    bounds.include(origin.local_to_world_f64(affine.transform_point3(Vec3::new(
+                        x * half.x,
+                        0.0,
+                        z * half.y,
+                    ))));
                 }
-                let affine = transform.affine();
-                if water.infinite_ocean {
-                    for side in [-128.0, 128.0] {
-                        include(origin.local_to_world_f64(Vec3::new(
-                            body_center.x + side,
-                            transform.translation().y,
-                            body_center.z + side,
-                        )));
-                    }
-                } else {
-                    let half = water.size * 0.5;
-                    for [x, z] in [[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]] {
-                        include(origin.local_to_world_f64(affine.transform_point3(Vec3::new(
-                            x * half.x,
-                            0.0,
-                            z * half.y,
-                        ))));
-                    }
-                }
-                // Publish the mean column; renderer and buoyancy add their own resolved wave displacement.
-                Some(HydrologyWaterBody3d {
-                    water: Water3d {
-                        wave_model: WaterWaveModel::Gerstner,
-                        wave_amplitude: 0.0,
-                        ..*water
-                    },
+            }
+            contributing_layers = contributing_layers.union(water.render_layers);
+            affine.to_cols_array().map(f32::to_bits).hash(&mut hash);
+            water.size.to_array().map(f32::to_bits).hash(&mut hash);
+            water.infinite_ocean.hash(&mut hash);
+            water.render_layers.bits().hash(&mut hash);
+            bodies.push(
+                HydrologyWaterBody3d {
+                    water: *water,
                     world_from_local: affine,
                     origin_offset: origin.accumulated_offset,
                     seconds: 0.0,
                     wind: None,
-                })
-            });
-        self.field.rebuild(rivers.clone(), bodies, environment);
+                }
+                .calm(),
+            );
+        }
+        if !ocean_layers.is_empty() {
+            let [min, max] = ocean_bounds(&cameras, ocean_layers);
+            bounds.include([min[0], ocean_height, min[1]]);
+            bounds.include([max[0], ocean_height, max[1]]);
+        }
+        bodies.len().hash(&mut hash);
+        bounds.hash(&mut hash);
+        let sources = hash.finish();
+        if last_content.is_some_and(|content| content.sources == sources) {
+            self.content = last_content;
+            return;
+        }
+        self.field
+            .rebuild(rivers.iter().map(|(_, river)| *river), bodies, environment);
         if let Some([start, end]) = self.field.river_bounds() {
             let y = rivers
-                .flat_map(|river| &river.points)
-                .find(|point| point.position.is_finite())
-                .map_or(0.0, |point| f64::from(point.position.y));
-            include([f64::from(start.x), y, f64::from(start.y)]);
-            include([f64::from(end.x), y, f64::from(end.y)]);
+                .iter()
+                .flat_map(|(_, river)| &river.points)
+                .map(|point| point.position.y)
+                .filter(|y| y.is_finite())
+                .min_by(f32::total_cmp)
+                .unwrap_or_default();
+            bounds.include([f64::from(start.x), f64::from(y), f64::from(start.y)]);
+            bounds.include([f64::from(end.x), f64::from(y), f64::from(end.y)]);
+            contributing_layers = contributing_layers.union(self.field.river_render_layers());
         }
-        if let Some(height_origin_y) = height {
-            let span = std::array::from_fn(|i| (max[i] - min[i]).max(0.01) as f32);
-            if Vec2::from_array(span).is_finite() {
-                self.bounds = Some(WorldFieldBounds3d {
-                    min_xz: min,
-                    extent_xz: span,
-                    height_origin_y,
-                });
-            }
+        if let Some(bounds) = bounds.finish() {
+            bounds.min_xz.map(f64::to_bits).hash(&mut hash);
+            bounds.extent_xz.map(f32::to_bits).hash(&mut hash);
+            bounds.height_origin_y.to_bits().hash(&mut hash);
+            self.content = Some(FieldContent {
+                metadata: WorldHydrologyFieldMetadata {
+                    bounds,
+                    render_layers: contributing_layers,
+                },
+                sources,
+                fingerprint: hash.finish(),
+            });
         }
     }
 
-    fn publish_view_metadata(&self, _: &ExtractedView, metadata: &mut ViewMetadata) {
-        if let Some(bounds) = self.bounds {
-            metadata.insert(WorldHydrologyFieldMetadata {
-                bounds,
-                render_layers: RenderLayers::ALL,
-            });
+    fn publish_view_metadata(&self, view: &ExtractedView, metadata: &mut ViewMetadata) {
+        if let Some(content) = self.content
+            && self
+                .view_layers
+                .get(&view.id)
+                .is_some_and(|layers| layers.intersects(content.metadata.render_layers))
+        {
+            metadata.insert(content.metadata);
         }
     }
 
@@ -190,12 +280,17 @@ impl RenderFeature3d for HydrologyFeature3d {
         &self,
         pass: &mut SubmissionPassPlan<'_>,
     ) -> Result<(), WgpuRenderError> {
-        if self.bounds.is_some() {
+        if let Some(content) = self.content {
+            if self.reuses_committed(content.fingerprint) {
+                return pass.publish_committed(KEY);
+            }
             pass.write_texture(
                 KEY,
                 PooledTextureDescriptor {
                     usage: wgpu::TextureUsages::STORAGE_BINDING
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
                     view_dimension: Some(wgpu::TextureViewDimension::D2),
                     ..PooledTextureDescriptor::target(
                         Extent2d::new(SIDE, SIDE).unwrap(),
@@ -211,9 +306,68 @@ impl RenderFeature3d for HydrologyFeature3d {
         &mut self,
         pass: &mut SubmissionPassContext<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let Some(bounds) = self.bounds else {
+        let Some(content) = self.content else {
             return Ok(());
         };
+        if self.reuses_committed(content.fingerprint) {
+            return Ok(());
+        }
+        let bounds = content.metadata.bounds;
+        let previous = pass.previous(KEY)?;
+        let previous_id = previous.and_then(|field| field.texture.allocation_id);
+        self.confirmed = [self.submitted.take(), self.confirmed]
+            .into_iter()
+            .flatten()
+            .find(|version| Some(version.allocation) == previous_id);
+        let dst = pass.write(KEY)?;
+        let allocation = dst.allocation_id.ok_or(WgpuRenderError::DeviceLost)?;
+        let copy = self
+            .confirmed
+            .is_some_and(|version| version.fingerprint == content.fingerprint);
+        if copy {
+            // Planning cannot inspect the verified version. Preserve it through this first
+            // matching update, then publish it directly on subsequent unchanged submissions.
+            let source = previous
+                .and_then(|field| field.texture.texture)
+                .ok_or(WgpuRenderError::DeviceLost)?
+                .clone();
+            let destination = dst.texture.ok_or(WgpuRenderError::DeviceLost)?.clone();
+            pass.encoder.copy_texture_to_texture(
+                source.as_image_copy(),
+                destination.as_image_copy(),
+                destination.size(),
+            );
+        } else {
+            self.update_texture(pass, bounds)?;
+        }
+        pass.publish_write(KEY, &[0])?;
+        self.recorded = Some(FieldVersion {
+            fingerprint: content.fingerprint,
+            allocation,
+        });
+        Ok(())
+    }
+
+    fn finish_frame_extraction(&mut self, submitted: bool) {
+        if let Some(recorded) = self.recorded.take().filter(|_| submitted) {
+            self.submitted = Some(recorded);
+        }
+    }
+
+    fn clear_caches(&mut self) {
+        self.gpu = None;
+        self.confirmed = None;
+        self.submitted = None;
+        self.recorded = None;
+    }
+}
+
+impl HydrologyFeature3d {
+    fn update_texture(
+        &mut self,
+        pass: &mut SubmissionPassContext<'_>,
+        bounds: WorldFieldBounds3d,
+    ) -> Result<(), WgpuRenderError> {
         self.texels.clear();
         self.texels.extend((0..SIDE * SIDE).map(|i| {
             let [x, z] = [i % SIDE, i / SIDE];
@@ -225,7 +379,7 @@ impl RenderFeature3d for HydrologyFeature3d {
                     + (f64::from(z) + 0.5) * f64::from(bounds.extent_xz[1]) / f64::from(SIDE),
             ];
             self.field
-                .sample_water(world)
+                .sample_mean_water(world)
                 // Reserve the lowest finite half-float height for dry texels.
                 .map_or(
                     [WorldFieldShared::HYDROLOGY_DRY_HEIGHT, 0.0, 0.0, 0.0],
@@ -240,7 +394,15 @@ impl RenderFeature3d for HydrologyFeature3d {
                     },
                 )
         }));
-        let state = self.gpu.get_or_insert_with(|| Producer::new(pass.device()));
+        let epoch = pass.gpu_context().epoch();
+        if self
+            .gpu
+            .as_ref()
+            .is_none_or(|producer| producer.epoch != epoch)
+        {
+            self.gpu = Some(Producer::new(pass.device(), epoch));
+        }
+        let state = self.gpu.as_mut().unwrap();
         let source = pass.upload_buffer(
             LABEL,
             wgpu::BufferUsages::COPY_SRC,
@@ -270,15 +432,95 @@ impl RenderFeature3d for HydrologyFeature3d {
             compute.set_bind_group(0, &*group, &[]);
             compute.dispatch_workgroups(SIDE.div_ceil(8), SIDE.div_ceil(8), 1);
         }
-        pass.publish_write(KEY, &[0])
-    }
-
-    fn clear_caches(&mut self) {
-        self.gpu = None;
+        Ok(())
     }
 }
 
+struct FieldBounds {
+    min: [f64; 2],
+    max: [f64; 2],
+    height: f64,
+}
+
+impl Default for FieldBounds {
+    fn default() -> Self {
+        Self {
+            min: [f64::INFINITY; 2],
+            max: [f64::NEG_INFINITY; 2],
+            height: f64::INFINITY,
+        }
+    }
+}
+
+impl FieldBounds {
+    fn include(&mut self, [x, y, z]: [f64; 3]) {
+        if [x, y, z].into_iter().all(f64::is_finite) {
+            self.height = self.height.min(y);
+            for (axis, value) in [x, z].into_iter().enumerate() {
+                self.min[axis] = self.min[axis].min(value);
+                self.max[axis] = self.max[axis].max(value);
+            }
+        }
+    }
+
+    fn hash(&self, hash: &mut DefaultHasher) {
+        self.min.map(f64::to_bits).hash(hash);
+        self.max.map(f64::to_bits).hash(hash);
+        self.height.to_bits().hash(hash);
+    }
+
+    fn finish(self) -> Option<WorldFieldBounds3d> {
+        let span = std::array::from_fn(|i| (self.max[i] - self.min[i]).max(0.01) as f32);
+        (self.height.is_finite() && Vec2::from_array(span).is_finite()).then_some(
+            WorldFieldBounds3d {
+                min_xz: self.min,
+                extent_xz: span,
+                height_origin_y: self.height,
+            },
+        )
+    }
+}
+
+fn hash_environment(
+    hash: &mut DefaultHasher,
+    frame: EnvironmentFrame3d,
+    origin: WorldOriginOffset3d,
+) {
+    [
+        frame.temperature_c,
+        frame.surface_targets.frost,
+        frame.cyclic_phase,
+    ]
+    .map(f32::to_bits)
+    .hash(hash);
+    frame.climate_weights.map(f32::to_bits).hash(hash);
+    origin.accumulated_offset.map(f64::to_bits).hash(hash);
+    origin.generation.hash(hash);
+}
+
+fn ocean_bounds(cameras: &[(RenderLayers, [f64; 3])], layers: RenderLayers) -> [[f64; 2]; 2] {
+    let mut bounds = FieldBounds::default();
+    for &(camera_layers, position) in cameras {
+        if layers.intersects(camera_layers) {
+            bounds.include(position);
+        }
+    }
+    if !bounds.height.is_finite() {
+        return [[-128.0; 2], [128.0; 2]];
+    }
+    let mut min = bounds.min;
+    let mut max = bounds.max;
+    for axis in 0..2 {
+        let center = min[axis].midpoint(max[axis]);
+        let radius = ((max[axis] - min[axis]) * 0.5 + 128.0).min(1024.0);
+        min[axis] = center - radius;
+        max[axis] = center + radius;
+    }
+    [min, max]
+}
+
 struct Producer {
+    epoch: GpuEpoch,
     data: wgpu::Buffer,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
@@ -312,7 +554,7 @@ fn hydrology_layout_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
 }
 
 impl Producer {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, epoch: GpuEpoch) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(LABEL),
             entries: &hydrology_layout_entries(),
@@ -345,6 +587,7 @@ impl Producer {
             mapped_at_creation: false,
         });
         Self {
+            epoch,
             data,
             layout,
             pipeline,
