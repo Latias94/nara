@@ -39,13 +39,14 @@ with zero external 3D models or texture files and **0 steady-state GPU buffer/te
 | ![Archipelago Stress — Starry Night](docs/images/showcase/archipelago-starry-night.webp)<br>**`archipelago_stress` (24h Starry Night)** — Sidereal starfield, procedural Milky Way with dark dust rifts, high-altitude cirrus, `AutoExposure3d` luminance histogram adaptation, and warm beacon/boat lanterns. | ![Painterly World — Night Cafe](docs/images/showcase/painterly-night-cafe.webp)<br>**`painterly_world` (Night Cafe Mode)** — Lantern-swirled Anisotropic Kuwahara oil brushstrokes, Prussian-blue twilight grading, starry sky shimmer, and glowing shoji pavilion lights (plus Ghibli Toon & Watercolor modes). |
 | ![Render Foundry — 128-Light PBR & 3D UI](docs/images/showcase/render-foundry-pbr.webp)<br>**`render_foundry` (Production PBR & WESL)** — 128 Clustered Forward local lights, Clearcoat/Sheen/custom WESL materials, 4× MSAA + GTAO, live RTT monitor, and depth-tested `WorldUi3d` Fret panels. | ![Toon Shrine — Custom L4 Cel Pipeline](docs/images/showcase/toon-shrine-noon.webp)<br>**`toon_shrine` (Custom L4 Toon Pipeline)** — Multi-pass `RenderViewPass` anime cel shading, welded-normal inverted-hull outlines, shared depth/normal ink creases, comic halftone mode, and Fret HUD. |
 
-Run any showcase interactively (add `-- --verify --out-dir ./shots` for headless verification & PNG capture):
+Run any showcase interactively. Add `-- --verify --output-dir ./shots` for headless verification and PNG capture.
 
 ```text
-cargo run --release --locked --example archipelago_stress --features "desktop-winit,world-3d,physics-3d,presentation-ui,gpu-timestamps,debug-hud"
-cargo run --release --locked --example painterly_world --features "desktop-winit,world-3d,physics-3d,presentation-ui,gpu-timestamps,debug-hud"
-cargo run --release --locked --example render_foundry --features "desktop-winit,world-3d,presentation-ui,shader-wesl,gpu-timestamps,debug-hud"
-cargo run --release --locked --example toon_shrine --features "desktop-winit,render-3d,presentation-ui,gpu-timestamps,debug-hud"
+cargo run --locked --example archipelago_stress --no-default-features --features dev-3d
+cargo run --locked --example painterly_world --no-default-features --features dev-3d
+cargo run --locked --example render_foundry --no-default-features --features dev-3d
+cargo run --locked --example toon_shrine --no-default-features --features dev-3d
+cargo run --locked --example character_physics_showcase --no-default-features --features dev-3d
 ```
 
 ## 2D showcase

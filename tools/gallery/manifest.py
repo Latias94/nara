@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 
-from tools.ci.cargo_commands import CargoCatalog, REPO, enabled_features, parse_command
+from tools.ci.cargo_commands import CargoCatalog, REPO, parse_command
 
 
 DEFAULT_MANIFEST = REPO / "examples/gallery.toml"
@@ -134,7 +134,7 @@ def validate_targets(entries: list[Entry], root: Path) -> None:
     for entry in entries:
         try:
             command = parse_command(entry.run)
-            if command.words[1:2] != ["run"] or "--locked" not in command.words:
+            if command.subcommand != "run" or "--locked" not in command.words:
                 raise ValueError("run must be a locked Cargo run command")
             if command.features != entry.features:
                 raise ValueError("run features must match the features field")
@@ -152,11 +152,6 @@ def validate_targets(entries: list[Entry], root: Path) -> None:
                 raise ValueError("binary must be from a reference game manifest")
             if entry.automated and ("example" not in target["kind"] or "--" in entry.run.split()):
                 raise ValueError("automated captures need a Cargo example with no runtime arguments")
-            package = next(package for package in catalog.workspace(manifest)["packages"]
-                           if target in package["targets"])
-            missing = set(target.get("required-features", [])) - enabled_features(package, command)
-            if missing:
-                raise ValueError(f"missing required features {', '.join(sorted(missing))}")
             if entry.prepare:
                 catalog.validate(parse_command(entry.prepare))
         except ValueError as error:

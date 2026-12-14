@@ -3,7 +3,10 @@
 mod acoustics;
 mod characters;
 mod navigation;
-#[expect(dead_code, reason = "Kinetic Field Lab has no benchmark mode")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Kinetic Field Lab has no benchmark mode")
+)]
 #[path = "../common/showcase_cli.rs"]
 mod showcase_cli;
 #[path = "../common/showcase_verify.rs"]
@@ -159,7 +162,9 @@ fn main() -> DemoResult {
     let help = format!(
         "{TITLE}\n\nUsage:\n  character_physics_showcase [--verify [--output-dir DIR]]\n  character_physics_showcase --help\n\n{CONTROLS}"
     );
-    match showcase_cli::parse(&help, false, |_, _| Ok(false)) {
+    match showcase_cli::parse(&help, showcase_cli::Options::default(), |_, _| {
+        unreachable!("no showcase-specific options")
+    }) {
         Some(Mode::Verify { output_dir }) => verify::run(output_dir.as_deref()),
         Some(Mode::Interactive) => interactive(),
         Some(Mode::Bench { .. }) => unreachable!("benchmarks are disabled"),

@@ -17,7 +17,7 @@ mod showcase_verify;
 use std::error::Error;
 
 use nara::{prelude::*, render_core::RenderTarget};
-use showcase_cli::Mode;
+use showcase_cli::{Mode, Options};
 
 const HELP: &str = "Neon Foundry
 
@@ -29,18 +29,22 @@ Usage:
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut custom_pipeline = false;
-    let Some(mode) = showcase_cli::parse(HELP, true, |flag, _| {
-        if flag == "--custom-pipeline" {
-            custom_pipeline = true;
-            return Ok(true);
-        }
-        Ok(false)
+    let options = Options {
+        benchmark_warmup: Some(runner::WARMUP_FRAMES),
+        scene_flags: &["--custom-pipeline"],
+        ..Options::default()
+    };
+    let Some(mode) = showcase_cli::parse(HELP, options, |_, _| {
+        custom_pipeline = true;
+        Ok(())
     }) else {
         return Ok(());
     };
     match mode {
         Mode::Verify { output_dir } => runner::run_verify(output_dir.as_deref()),
-        Mode::Bench { extent, frames } => runner::run_bench(extent, frames, custom_pipeline),
+        Mode::Bench { extent, frames } => {
+            runner::run_bench(extent, u64::from(frames), custom_pipeline)
+        }
         Mode::Interactive => {
             let title = if custom_pipeline {
                 "Neon Foundry | L4 Custom Toon"

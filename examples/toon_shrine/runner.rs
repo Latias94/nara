@@ -14,7 +14,7 @@ use crate::{
     scene::setup_shrine,
 };
 
-const WARMUP_FRAMES: u64 = 12;
+pub const WARMUP_FRAMES: u64 = 12;
 
 pub fn run_verify(out_dir: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
     let extent = Extent2d::new(1280, 720).expect("valid 720p extent");
@@ -68,10 +68,11 @@ pub fn run_verify(out_dir: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
 
 pub fn run_bench(
     extent: Extent2d,
-    measured_frames: u64,
+    measured_frames: u32,
     style: ToonStyle,
     time_of_day: TimeOfDay,
 ) -> Result<(), Box<dyn Error>> {
+    let total_frames = crate::showcase_cli::benchmark_frame_count(WARMUP_FRAMES, measured_frames)?;
     println!(
         "=== Benchmarking Toon Shrine ({} / {}) at {}x{} ({measured_frames} steady frames) ===",
         style.label(),
@@ -79,13 +80,7 @@ pub fn run_bench(
         extent.width,
         extent.height,
     );
-    let _ = run_offscreen_session(
-        extent,
-        WARMUP_FRAMES + measured_frames,
-        style,
-        time_of_day,
-        false,
-    )?;
+    let _ = run_offscreen_session(extent, total_frames, style, time_of_day, false)?;
     Ok(())
 }
 

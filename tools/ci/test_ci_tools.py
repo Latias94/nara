@@ -8,8 +8,8 @@ import unittest
 from unittest.mock import patch
 
 from tools.ci import check_wasm_budget
-from tools.ci.cargo_commands import CargoCatalog, parse_command
-from tools.ci.check_doc_commands import check_documents, fenced_commands
+from tools.ci.cargo_commands import CargoCatalog, REPO, parse_command
+from tools.ci.check_doc_commands import check_documents, documented_commands
 
 
 class CiToolsTest(unittest.TestCase):
@@ -32,11 +32,22 @@ exclude = ["standalone"]
 name = "engine"
 version = "0.1.0"
 edition = "2021"
+[dependencies]
+support = { package = "tool", path = "crates/tool", optional = true }
 [features]
 desktop = []
+dev = ["desktop", "dep:support", "support?/diagnostics"]
+[[test]]
+name = "runtime"
+required-features = ["desktop", "support/diagnostics"]
+[[bench]]
+name = "timing"
+required-features = ["desktop"]
 ''')
         self.write("src/lib.rs", "")
         self.write("examples/hello.rs", "fn main() {}")
+        self.write("tests/runtime.rs", "")
+        self.write("benches/timing.rs", "")
         self.write("crates/tool/Cargo.toml", '''[package]
 name = "tool"
 version = "0.1.0"
@@ -56,9 +67,9 @@ web = []
 ''')
         self.write("standalone/src/main.rs", "fn main() {}")
 
-    def test_shell_fences_and_line_continuations(self):
+    def test_shell_lines_fences_and_line_continuations(self):
         text = '\n'.join([
-            'cargo check --example ignored',
+            'RUST_LOG=debug CARGO_TARGET_DIR="build output" cargo test --test runtime --all-features',
             '```sh',
             '$ cargo run --example hello \\',
             '  --features "desktop automation" # note',
@@ -68,10 +79,11 @@ web = []
             '  --manifest-path standalone\\Cargo.toml --features=web',
             '~~~',
         ])
-        commands = list(fenced_commands(text))
-        self.assertEqual([command[0] for command in commands], [3, 7])
-        self.assertEqual(parse_command(commands[0][1]).features, ["desktop", "automation"])
-        self.assertEqual(parse_command(commands[1][1], powershell=True).options["manifests"],
+        commands = list(documented_commands(text))
+        self.assertEqual([command[0] for command in commands], [1, 3, 7])
+        self.assertEqual(parse_command(commands[0][1]).options["tests"], ["runtime"])
+        self.assertEqual(parse_command(commands[1][1]).features, ["desktop", "automation"])
+        self.assertEqual(parse_command(commands[2][1], powershell=True).options["manifests"],
                          ["standalone\\Cargo.toml"])
 
     def test_selectors_support_short_and_long_flags_and_ignore_runtime_arguments(self):
@@ -91,13 +103,41 @@ web = []
             "cargo check --manifest-path standalone/Cargo.toml --features web --bin game",
             "cargo install --path crates/tool --bin tool",
             "cargo check --workspace --features tool/diagnostics",
+            "CARGO_LOG=debug cargo +1.100.0 test --test runtime --features desktop,support/diagnostics",
+            "cargo nextest run --test=runtime --no-default-features --all-features",
+            "cargo test --test runtime --features engine/dev,support?/diagnostics",
+            "cargo bench --bench timing --features desktop",
         ):
             with self.subTest(command=command):
                 catalog.validate(parse_command(command))
 
+    def test_rejects_missing_dependency_and_target_features(self):
+        self.make_repository()
+        catalog = CargoCatalog(self.root)
+        for command, diagnostic in (
+            ("cargo test --test runtime --features desktop,support?/diagnostics", "missing required features support/diagnostics"),
+            ("cargo test --test runtime --features desktop,support/missing", "unknown Cargo feature"),
+            ("cargo check --features tool/diagnostics", "unknown Cargo feature"),
+            ("cargo bench --bench timing", "missing required features desktop"),
+            ("cargo test --test missing --all-features", "unknown Cargo test"),
+        ):
+            with self.subTest(command=command), self.assertRaisesRegex(ValueError, diagnostic):
+                catalog.validate(parse_command(command))
+
+    def test_old_showcase_commands_fail_required_features_check(self):
+        catalog = CargoCatalog(REPO)
+        for command, diagnostic in (
+            ('cargo run --locked --example render_foundry --features "desktop-winit,world-3d,presentation-ui,shader-wesl,gpu-timestamps,debug-hud"', 'missing required features.*ui-source'),
+            ('cargo run --locked --example toon_shrine --features "desktop-winit,render-3d,presentation-ui,gpu-timestamps,debug-hud"', 'missing required features.*ui-source'),
+            ('cargo run --locked --example render_foundry --features "desktop-winit,world-3d,presentation-ui,gpu-timestamps,debug-hud,ui-source"', 'missing required features.*shader-wesl'),
+            ('cargo run --locked --example toon_shrine --features desktop,dev-3d', "unknown Cargo feature 'desktop'"),
+        ):
+            with self.subTest(command=command), self.assertRaisesRegex(ValueError, diagnostic):
+                catalog.validate(parse_command(command))
+
     def test_documents_report_each_invalid_selector_at_the_starting_line(self):
         self.make_repository()
-        self.write("README.md", "cargo check --example not_scanned\n```sh\ncargo check --example nowhere\n```\n")
+        self.write("README.md", "RUST_LOG=debug cargo check --example nowhere\n```sh\ncargo check --example hello\n```\n")
         self.write("AGENTS.md", "```powershell\ncargo check -p incorrect\n```\n")
         self.write("docs/guides/configure.md", '''```sh
 cargo check --features missing
@@ -107,10 +147,10 @@ cargo run --manifest-path standalone/Cargo.toml --features web --bin game -- --f
 ```
 ''')
         count, errors = check_documents(self.root)
-        self.assertEqual(count, 6)
+        self.assertEqual(count, 7)
         self.assertEqual(len(errors), 5)
         for error, expected in zip(errors, (
-            "README.md:3: unknown Cargo example",
+            "README.md:1: unknown Cargo example",
             "AGENTS.md:2: unknown Cargo package",
             "docs/guides/configure.md:2: unknown Cargo feature",
             "docs/guides/configure.md:3: Cargo manifest does not exist",

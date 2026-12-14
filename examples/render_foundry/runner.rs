@@ -17,7 +17,7 @@ use crate::{
     scene::{FoundryHudState, setup_foundry},
 };
 
-const WARMUP_FRAMES: u64 = 56;
+pub const WARMUP_FRAMES: u64 = 56;
 const STEADY_FRAMES: u64 = 8;
 
 pub fn run_verify(out_dir: Option<&Path>) -> Result<(), Box<dyn Error>> {

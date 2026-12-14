@@ -78,7 +78,7 @@ jobs:
         with:
           tool: cargo-deny@0.19.9
           fallback: none
-      - run: cargo deny --locked check --hide-inclusion-graph
+      - run: cargo deny --workspace --locked check --hide-inclusion-graph
 
   boundaries-and-profiles:
     name: Boundaries, profiles, and starters
@@ -189,6 +189,10 @@ jobs:
           workspaces: . -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
+      - uses: *python
+        if: runner.os != 'Linux'
+        with:
+          python-version: 3.13.17
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: >-
@@ -203,6 +207,16 @@ jobs:
           git -C ../open-gpui -c core.longpaths=true checkout --quiet --detach FETCH_HEAD
       - name: Check the standalone shared viewport
         run: cargo check --locked --manifest-path examples/shared-viewport/Cargo.toml --all-targets
+      - name: Check host dependency and source boundaries
+        if: runner.os != 'Linux'
+        run: python ci/check_boundaries.py --skip-webgpu-tests
+      - name: Run core native profile smoke tests
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          for profile in full-2d full-3d; do
+            cargo test --locked -p nara --test runtime_profiles --no-default-features --features "$profile"
+          done
       - name: Resolve a single WGPU package
         run: cargo tree --locked --workspace --all-features --invert wgpu --depth 1
       - name: Check the standalone platformer example
@@ -591,7 +605,9 @@ jobs:
 
   wasm-size:
     name: Web bundle sizes (${{ matrix.project }})
-    if: github.event_name != 'pull_request' && (github.event_name != 'push' || github.ref == 'refs/heads/main')
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.event_name != 'push' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -654,7 +670,9 @@ jobs:
 
   showcases-gpu:
     name: Showcase capture (${{ matrix.showcase }}, software Vulkan)
-    if: github.event_name != 'pull_request' && (github.event_name != 'push' || github.ref == 'refs/heads/main')
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.event_name != 'push' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -681,6 +699,10 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
           libasound2-dev libudev-dev mesa-vulkan-drivers pkg-config
+      - name: Test showcase argument validation
+        env:
+          SHOWCASE: ${{ matrix.showcase }}
+        run: cargo test --locked --no-default-features --features dev-3d --example "$SHOWCASE" -- showcase_cli::tests
       - name: Capture and compare the showcase
         env:
           SHOWCASE: ${{ matrix.showcase }}

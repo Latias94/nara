@@ -15,7 +15,7 @@ mod showcase_verify;
 use std::error::Error;
 
 use nara::{prelude::*, render_core::RenderTarget};
-use showcase_cli::Mode;
+use showcase_cli::{Mode, Options};
 
 use crate::{
     pipeline::{TimeOfDay, ToonStyle},
@@ -33,7 +33,12 @@ Usage:
 fn main() -> Result<(), Box<dyn Error>> {
     let mut style = ToonStyle::AnimeCel;
     let mut time_of_day = TimeOfDay::Noon;
-    let Some(mode) = showcase_cli::parse(HELP, true, |flag, args| {
+    let options = Options {
+        benchmark_warmup: Some(runner::WARMUP_FRAMES),
+        scene_flags: &["--style", "--preset"],
+        ..Options::default()
+    };
+    let Some(mode) = showcase_cli::parse(HELP, options, |flag, args| {
         match flag {
             "--style" => {
                 style = match args.text(flag)?.as_str() {
@@ -61,9 +66,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                 };
             }
-            _ => return Ok(false),
+            _ => unreachable!("undeclared showcase option {flag}"),
         }
-        Ok(true)
+        Ok(())
     }) else {
         return Ok(());
     };
