@@ -2,6 +2,8 @@
 mod compute_graph;
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 mod offscreen_runner;
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+mod persistent_fields;
 mod render_graph;
 #[cfg(all(feature = "wgpu", feature = "runtime", not(target_family = "wasm")))]
 mod renderer;

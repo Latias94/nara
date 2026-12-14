@@ -27,6 +27,7 @@ pub(super) fn plan_motion(
     depth: Option<(GraphTextureHandle, MsaaSamples)>,
     scene_color: Option<GraphTextureHandle>,
     preserves_outside: bool,
+    mut reads: Vec<GraphTextureHandle>,
 ) -> Result<(), WgpuRenderError> {
     let descriptor = PooledTextureDescriptor::target(graph.extent(), motion::FORMAT);
     let (velocity, prior) = plan_attachment(
@@ -46,7 +47,7 @@ pub(super) fn plan_motion(
         );
         return Ok(());
     };
-    let mut reads = vec![depth];
+    reads.push(depth);
     reads.extend(scene_color);
     if samples == MsaaSamples::X4 {
         let multisampled = graph.transient(

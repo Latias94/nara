@@ -1,4 +1,5 @@
 mod context;
+mod fields;
 mod registry;
 mod resources;
 mod traits;
@@ -6,6 +7,8 @@ mod view_frame_context_3d;
 mod view_history;
 
 pub use context::{RenderPassContext, begin_color_pass};
+pub(in crate::gpu) use fields::FieldTextureBinding;
+pub use fields::SubmissionFieldTexture;
 pub use registry::RenderPassRegistry;
 pub(super) use resources::create_sampled_texture;
 pub use resources::{

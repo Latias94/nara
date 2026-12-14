@@ -10,8 +10,8 @@ use nara_window::WindowId;
 use crate::{
     Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, RenderViewId,
     gpu::{
-        GpuContext, GpuTelemetry, PooledTextureDescriptor, RenderShaderErrors, ViewGraph,
-        ViewPassResources, ViewStepId, WgpuRenderError,
+        GpuContext, GpuTelemetry, PooledTextureDescriptor, RenderShaderErrors, SubmissionGraph,
+        SubmissionPassContext, ViewGraph, ViewPassResources, ViewStepId, WgpuRenderError,
     },
 };
 
@@ -85,6 +85,20 @@ pub trait RenderViewPass: Any {
     /// Advances frame-local state and captures submission-wide data before graph planning.
     /// Each packet contains only the views routed to this pipeline.
     fn begin_frame(&mut self, _world: &World, _frames: &[&RenderFramePacket]) {}
+
+    /// Plans submission-wide work after extraction for a pipeline with admitted views.
+    fn plan_submission(&self, _graph: &mut SubmissionGraph<'_>) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
+
+    /// Records a compiled submission step before the encoder records any destination.
+    fn record_submission(
+        &mut self,
+        _context: &mut SubmissionPassContext<'_>,
+        _step: usize,
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
 
     /// Selects the already-extracted data for a destination before recording its view steps.
     fn begin_target(&mut self, _target: crate::RenderFrameTarget) {}

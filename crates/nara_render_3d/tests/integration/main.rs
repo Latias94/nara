@@ -25,6 +25,7 @@ mod outline_render_tests;
 #[cfg(not(target_family = "wasm"))]
 mod pbr_tier2;
 mod pose_ik;
+mod previsibility_fields;
 mod procedural_geometry;
 #[cfg(not(target_family = "wasm"))]
 mod shading_render_tests;

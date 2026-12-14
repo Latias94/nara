@@ -32,12 +32,14 @@ use super::timing::{
     TimestampRecording,
 };
 use super::{
-    GpuContext, GpuFrameResources, GpuSubmission, GpuTelemetry, PooledTextureDescriptor,
-    RenderPassContext, RenderPassRegistry, RenderShaderErrors, RenderTargetView, TextureCache,
-    TextureCacheStats, WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError,
+    GpuContext, GpuFrameResources, GpuSubmission, GpuTelemetry, GraphResourceKey,
+    PooledTextureDescriptor, RenderPassContext, RenderPassRegistry, RenderShaderErrors,
+    RenderTargetView, SubmissionPassContext, TextureCache, TextureCacheStats, WgpuImageOutput,
+    WgpuNativeWorkStats, WgpuRenderError,
     canvas::CanvasPipelines,
     frame_graph::{FrameDeclaration, FrameNode, FramePlan, GraphBindings},
     post_process::{CameraPostProcess, SceneComposite},
+    submission::{SubmissionBindings, SubmissionPlan},
 };
 
 /// Immutable view packet and captured stock camera settings for one destination.
@@ -147,6 +149,22 @@ impl SubmissionRecording<'_> {
         let _ = grouped;
         record(self)
     }
+
+    fn record_pass<R>(
+        &mut self,
+        id: crate::graph::PassId,
+        record: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        #[cfg(feature = "gpu-timestamps")]
+        {
+            timing::record_scope(self, GpuScopeKind::Pass(id), record)
+        }
+        #[cfg(not(feature = "gpu-timestamps"))]
+        {
+            let _ = id;
+            record(self)
+        }
+    }
 }
 
 #[cfg(feature = "gpu-timestamps")]
@@ -172,12 +190,18 @@ pub struct RenderReport {
     /// Raw index for callers performing explicit native diagnostics. The engine tracks `ticket`.
     pub submission: wgpu::SubmissionIndex,
     pub work: WgpuNativeWorkStats,
+    submission_passes: Vec<crate::graph::PassId>,
     targets: Vec<TargetReport>,
     #[cfg(feature = "winit")]
     pub(super) needs_fresh_extraction: HashSet<RenderTarget>,
 }
 
 impl RenderReport {
+    /// Passes recorded once, in encoder order, before all destination passes.
+    pub fn submission_passes(&self) -> &[crate::graph::PassId] {
+        &self.submission_passes
+    }
+
     /// Whether this destination was recorded and can be presented.
     pub fn includes_target(&self, target: RenderFrameTarget) -> bool {
         self.target(target).is_some()
@@ -314,6 +338,11 @@ impl Renderer {
         &mut self.passes
     }
 
+    /// Releases a named world field. GPU submissions retain their leases through completion.
+    pub fn retire_submission_field(&mut self, key: GraphResourceKey) -> bool {
+        self.resources.submission_fields.retire(key)
+    }
+
     /// Installs pending plugin registrations in order. Conflicts leave both registries intact.
     pub fn adopt_passes(&mut self, world: &mut World) -> Result<(), WgpuRenderError> {
         if let Some(mut pending) = world.get_non_send_mut::<RenderPassRegistry>() {
@@ -332,6 +361,7 @@ impl Renderer {
         let result = (|| {
             let owner = self.context.owner()?;
             let status = self.context.poll_owned(&owner)?;
+            self.resources.submission_fields.settle();
             if self.resources.settle_in_flight_history() {
                 self.context.collect(&owner)?;
             }
@@ -463,6 +493,10 @@ impl Renderer {
     }
 
     fn discard_caches(&mut self) {
+        // Recoverable device errors clear view caches. Confirmed fields belong to the live epoch.
+        if self.context.callbacks().check_live().is_err() {
+            self.resources.submission_fields = Default::default();
+        }
         self.resources.discard_caches();
         self.canvas = CanvasPipelines::default();
         self.post_process = SceneComposite::default();
@@ -652,14 +686,31 @@ impl Renderer {
         Ok(())
     }
 
+    #[cfg(test)]
     fn compile_frame_plan(
         &mut self,
         world: &World,
         frame: &RenderInput,
         format: wgpu::TextureFormat,
     ) -> Result<TargetPlan, WgpuRenderError> {
-        let declaration =
-            FrameDeclaration::new(world, frame, &self.context, format, &mut self.passes)?;
+        self.compile_target_plan(world, frame, format, None)
+    }
+
+    fn compile_target_plan(
+        &mut self,
+        world: &World,
+        frame: &RenderInput,
+        format: wgpu::TextureFormat,
+        submission: Option<&SubmissionPlan>,
+    ) -> Result<TargetPlan, WgpuRenderError> {
+        let declaration = FrameDeclaration::new(
+            world,
+            frame,
+            &self.context,
+            format,
+            &mut self.passes,
+            submission,
+        )?;
         if let Some(plan) = self
             .plans
             .iter()
@@ -686,7 +737,7 @@ impl Renderer {
         world: &World,
         frame: &RenderInput,
         target: Option<RenderTargetView<'_>>,
-        plan: &TargetPlan,
+        (plan, submission): (&TargetPlan, &SubmissionBindings),
         images: &mut Vec<(RenderImagePacket, WgpuImageOutput)>,
         recording: &mut SubmissionRecording<'_>,
     ) -> Result<(usize, usize), WgpuRenderError> {
@@ -714,7 +765,7 @@ impl Renderer {
         let target = target
             .or_else(|| output.as_ref().and_then(|(_, output)| output.target()))
             .ok_or(WgpuRenderError::DeviceLost)?;
-        let bindings = GraphBindings::new(&plan.frame, &slots, target);
+        let bindings = GraphBindings::new(&plan.frame, &slots, target, submission);
         let scene_target = bindings.scene_target()?;
         let views = frame.packet.views();
         let mut pipeline_frames = HashMap::new();
@@ -957,10 +1008,11 @@ impl Renderer {
         // Validate every graph and the combined lease budget before preparing overlays or
         // recording any commands. View passes retain the CPU snapshots used in these plans.
         let plans = (|| {
+            let submission = self.passes.plan_submission(world, &frames)?;
             let mut plans = Vec::with_capacity(jobs.len());
             for (frame, target) in &jobs {
                 let format = target.map_or(WgpuImageOutput::FORMAT, |target| target.format);
-                let plan = self.compile_frame_plan(world, frame, format)?;
+                let plan = self.compile_target_plan(world, frame, format, Some(&submission))?;
                 leases.include_target(plan.frame.graph.slot_descriptors());
                 if leases.count > TextureCache::MAX_ACTIVE {
                     return Err(WgpuRenderError::Capacity("render frame texture leases"));
@@ -974,9 +1026,9 @@ impl Renderer {
                     .iter()
                     .flat_map(|plan| &plan.frame.declaration.history),
             )?;
-            Ok(plans)
+            Ok((submission, plans))
         })();
-        let plans = match plans {
+        let (submission_plan, plans) = match plans {
             Ok(plans) => plans,
             Err(error) => {
                 let error = self
@@ -1024,6 +1076,9 @@ impl Renderer {
         self.resources
             .set_asset_source(world.get_resource::<RuntimeAssetSource>());
         self.resources.begin_frame(context.epoch());
+        self.resources
+            .submission_fields
+            .begin(world.id(), context.epoch());
         self.passes.begin_overlays();
         self.post_process.begin_frame();
         let mut work = WgpuNativeWorkStats::default();
@@ -1056,6 +1111,25 @@ impl Renderer {
                 .is_some_and(|layers| layers.shadow_frustums),
         };
         let encoded = recording.record_frame(!isolate_targets, |recording| {
+            submission_plan.prepare(&mut self.resources, context, recording.work)?;
+            for pass in submission_plan.graph.passes() {
+                recording.record_pass(pass.id, |recording| {
+                    self.passes.record_submission(&mut SubmissionPassContext {
+                        encoder: recording.encoder,
+                        gpu: context,
+                        resources: &mut self.resources,
+                        work: recording.work,
+                        plan: &submission_plan,
+                        pass,
+                    })
+                })?;
+            }
+            let fields = submission_plan.bindings(&self.resources)?;
+            if isolate_targets && !submission_plan.graph.passes().is_empty() {
+                // Recoverable target retries can discard their encoder independently.
+                let next = context.device().create_command_encoder(&Default::default());
+                commands.push(std::mem::replace(recording.encoder, next).finish());
+            }
             for ((frame, target), plan) in jobs.iter().zip(&plans) {
                 let target = *target;
                 if isolate_targets
@@ -1111,7 +1185,14 @@ impl Renderer {
                     debug_shadows: recording.debug_shadows,
                 };
                 let result = target_recording.record_frame(isolate_targets, |recording| {
-                    self.record_target(world, &frame, target, plan, &mut images, recording)
+                    self.record_target(
+                        world,
+                        &frame,
+                        target,
+                        (plan, &fields),
+                        &mut images,
+                        recording,
+                    )
                 });
                 let (world_instances, draw_calls) = match result {
                     Ok(recorded) => recorded,
@@ -1190,6 +1271,7 @@ impl Renderer {
                 retained.push(Box::new(images.clone()) as Box<dyn Send + Sync>);
             }
             self.resources.retain_transients(&mut retained);
+            submission_plan.retain(&self.resources, &mut retained);
             #[cfg(feature = "gpu-timestamps")]
             let submitted_at = timing
                 .as_ref()
@@ -1232,6 +1314,12 @@ impl Renderer {
                 ticket,
                 submission,
                 work,
+                submission_passes: submission_plan
+                    .graph
+                    .passes()
+                    .iter()
+                    .map(|pass| pass.id)
+                    .collect(),
                 targets,
                 #[cfg(feature = "winit")]
                 needs_fresh_extraction,

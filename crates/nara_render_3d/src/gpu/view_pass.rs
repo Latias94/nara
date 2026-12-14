@@ -11,7 +11,8 @@ use nara_render_core::{
     RenderTarget, RenderViewId,
     gpu::{
         GpuContext, GpuTelemetry, RenderPassContext, RenderPresentationHook, RenderShaderErrors,
-        RenderViewPass, ViewGraph, ViewPassResources, WgpuRenderError,
+        RenderViewPass, SubmissionGraph, SubmissionPassContext, ViewGraph, ViewPassResources,
+        WgpuRenderError,
     },
 };
 use nara_render_data::RenderLayers;
@@ -273,7 +274,7 @@ impl RenderViewPass for Gpu3dPass {
     ) {
         self.gi.pending.clear();
         self.gi.prune_dead(world);
-        for feature in self.features_mut() {
+        for feature in self.submission_features_mut() {
             feature.begin_frame_extraction(world, frames, complete);
         }
         self.mesh_presentation.set_enabled(world);
@@ -338,7 +339,7 @@ impl RenderViewPass for Gpu3dPass {
             self.lod_views.capture(world, frames, false);
             self.scene.instances.begin_extraction();
         }
-        for feature in self.features_mut() {
+        for feature in self.submission_features_mut() {
             feature.extract(world, frames);
         }
 
@@ -388,7 +389,7 @@ impl RenderViewPass for Gpu3dPass {
         self.view_jitters.lock().finish_retirements(submitted);
         self.motion.history.finish_retirements(submitted);
         self.driven.finish_retirements(submitted);
-        for feature in self.features_mut() {
+        for feature in self.submission_features_mut() {
             feature.finish_frame_extraction(submitted);
         }
     }
@@ -473,6 +474,18 @@ impl RenderViewPass for Gpu3dPass {
                     || view.ssil.is_some()
                     || matches!(view.background, Some(Background::Atmosphere(_)))
             })
+    }
+
+    fn plan_submission(&self, graph: &mut SubmissionGraph<'_>) -> Result<(), WgpuRenderError> {
+        schedule::plan_pre_visibility(graph, &self.pre_visibility)
+    }
+
+    fn record_submission(
+        &mut self,
+        context: &mut SubmissionPassContext<'_>,
+        step: usize,
+    ) -> Result<(), WgpuRenderError> {
+        self.record_pre_visibility(context, step)
     }
 
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {

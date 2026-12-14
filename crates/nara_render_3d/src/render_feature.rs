@@ -12,7 +12,8 @@ use nara_render_core::{
     ExtractedView, RenderFramePacket, ViewPipelineId,
     gpu::{
         GraphResourceKey, GraphTexture, PooledTextureDescriptor, RenderPassRegistry,
-        ViewFrameContext3d, ViewPassResources, WgpuRenderError,
+        SubmissionFieldTexture, SubmissionPassContext, SubmissionPassPlan, ViewFrameContext3d,
+        ViewPassResources, WgpuRenderError,
     },
 };
 
@@ -93,7 +94,7 @@ impl Render3dShared {
     pub const VELOCITY_LABEL: &str = nara_render_core::gpu::post_process::VELOCITY_LABEL;
 }
 
-/// An insertion point for draws that can update scene color and reverse-Z depth.
+/// An insertion point for submission work or view draws.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RenderFeature3dStage {
     /// Inside the opaque raster pass after the sky and opaque/masked meshes, before decals,
@@ -111,6 +112,9 @@ pub enum RenderFeature3dStage {
     /// After transparent meshes and VFX, before single-sample depth publication and view overlays.
     /// The pass loads the same color and depth attachments at the camera's sample count.
     AfterTransparent,
+    /// Once per submission, before any destination's shadows, culling, depth, or shading.
+    /// Uses `plan_pre_visibility` and `record_pre_visibility` with submission-scoped fields.
+    PreVisibility,
 }
 
 /// The hook that accesses a feature's shared texture.
@@ -123,6 +127,14 @@ pub enum FeatureHook {
     Compute,
     Prepare,
     Draw,
+    /// Preparation inside the local shadow atlas node.
+    LocalShadow,
+    /// Preparation inside the main GPU cull node.
+    Cull,
+    /// Preparation inside the motion-vector geometry node.
+    Motion,
+    /// Preparation inside the stock transparent node.
+    Transparent,
 }
 
 /// A shared texture input at a specific hook. Optional inputs can be absent for a view.
@@ -213,7 +225,8 @@ bitflags::bitflags! {
     }
 }
 
-/// Static graph contract for a feature. Shared textures belong to one view.
+/// Static graph contract for a feature. View hooks can read submission fields by name.
+/// `PreVisibility` uses submission declarations in `RenderFeature3d::plan_pre_visibility`.
 #[derive(Clone, Copy, Debug)]
 pub struct FeatureDescriptor {
     pub stage: RenderFeature3dStage,
@@ -377,11 +390,20 @@ impl<'a, 'scope> ViewBlackboard<'a, 'scope> {
         if !self.declares_read(key, true) {
             return Err(self.error(key, FeatureTextureErrorKind::UndeclaredAccess));
         }
-        self.metadata
-            .producers
-            .contains_key(&key)
+        (self.metadata.producers.contains_key(&key) || self.graph.submission_field(key).is_some())
             .then(|| self.read_input(key, true))
             .transpose()
+    }
+
+    /// Returns the generation and dirty tiles of a world field declared as a hook input.
+    pub fn submission_field(
+        &self,
+        key: GraphResourceKey,
+    ) -> Result<Option<SubmissionFieldTexture<'a>>, FeatureTextureError> {
+        if !self.declares_read(key, false) && !self.declares_read(key, true) {
+            return Err(self.error(key, FeatureTextureErrorKind::UndeclaredAccess));
+        }
+        Ok(self.graph.submission_field(key))
     }
 
     /// Borrows the allocation to be initialized by the current producer hook.
@@ -673,6 +695,7 @@ pub trait RenderFeature3d: Send + Sync + 'static {
     ) {
     }
 
+    /// Settles CPU extraction at submission admission. World-field writes settle on the GPU ticket.
     fn finish_frame_extraction(&mut self, _submitted: bool) {}
 
     /// Commits or discards results recorded for this destination.
@@ -697,6 +720,32 @@ pub trait RenderFeature3d: Send + Sync + 'static {
 
     fn name(&self) -> &'static str {
         std::any::type_name::<Self>()
+    }
+
+    /// Declares this `PreVisibility` feature's named field dependencies after extraction.
+    fn plan_pre_visibility(
+        &self,
+        _pass: &mut SubmissionPassPlan<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
+
+    /// Encodes this `PreVisibility` feature's compute, copy, or raster work once per submission.
+    fn record_pre_visibility(
+        &mut self,
+        _gpu: &mut SubmissionPassContext<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
+
+    /// Prepares declared inputs inside a local shadow, cull, motion, or transparent graph node.
+    fn prepare_pass_inputs(
+        &mut self,
+        _hook: FeatureHook,
+        _gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        _board: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
     }
 
     /// Declares scratch used within the feature's color stage. Compute or copy into it during

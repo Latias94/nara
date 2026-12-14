@@ -1,6 +1,6 @@
 use std::{
     any::Any,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Weak},
 };
 
@@ -12,8 +12,10 @@ use crate::{
     ExtractedView, RenderFramePacket, RenderFrameTarget, RenderImage2d, RenderImageRegistration,
     RenderPresentationStamp, ViewDimension, ViewPipelineId,
     gpu::{
-        GpuContext, GraphPass, PostProcessPass, PostProcessStage, TextureCache, TextureLease,
-        ViewPassResources, ViewStepId, WgpuImageOutput, WgpuRenderError,
+        GpuContext, GraphPass, PostProcessPass, PostProcessStage, SubmissionGraph,
+        SubmissionPassContext, TextureCache, TextureLease, ViewPassResources, ViewStepId,
+        WgpuImageOutput, WgpuRenderError,
+        submission::{SubmissionDeclaration, SubmissionPlan},
     },
     graph::{GraphError, PassId},
 };
@@ -463,6 +465,40 @@ impl RenderPassRegistry {
                 pass.begin_target(frame.target());
             }
         }
+    }
+
+    pub(in crate::gpu) fn plan_submission(
+        &self,
+        world: &World,
+        frames: &[&RenderFramePacket],
+    ) -> Result<SubmissionPlan, WgpuRenderError> {
+        let mut declaration = SubmissionDeclaration::default();
+        let mut seen = HashSet::new();
+        for view in frames.iter().flat_map(|frame| frame.views()) {
+            let pipeline = view.pipeline(world);
+            if seen.insert(pipeline)
+                && let Some(pass) = self.view_renderer(pipeline)
+            {
+                pass.plan_submission(&mut SubmissionGraph {
+                    declaration: &mut declaration,
+                    pipeline,
+                })?;
+            }
+        }
+        declaration.compile()
+    }
+
+    pub(in crate::gpu) fn record_submission(
+        &mut self,
+        context: &mut SubmissionPassContext<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let node = context.pass.node;
+        self.views
+            .get_mut(&node.pipeline)
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "unregistered renderer in the submission graph",
+            ))?
+            .record_submission(context, node.step)
     }
 
     pub(in crate::gpu) fn begin_overlays(&mut self) {

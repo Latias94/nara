@@ -41,6 +41,8 @@ pub mod post_process;
 mod readback;
 mod renderer;
 mod scene_color_mips;
+#[path = "gpu/graph/submission.rs"]
+mod submission;
 #[cfg(all(
     feature = "winit",
     any(
@@ -101,9 +103,10 @@ pub use offscreen::{
 pub use output::WgpuImageOutput;
 pub use pass::{
     GpuFrameResources, PersistentTextureKey, PersistentTexturePair, RenderPass, RenderPassContext,
-    RenderPassRegistry, RenderPresentationHook, RenderViewPass, TargetPresentation,
-    TargetPresentations, ViewFrameContext3d, ViewHistory, ViewTemporalCamera, ViewTemporalContext,
-    ViewTemporalCuts, begin_color_pass, sampler_layout_entry, texture_layout_entry,
+    RenderPassRegistry, RenderPresentationHook, RenderViewPass, SubmissionFieldTexture,
+    TargetPresentation, TargetPresentations, ViewFrameContext3d, ViewHistory, ViewTemporalCamera,
+    ViewTemporalContext, ViewTemporalCuts, begin_color_pass, sampler_layout_entry,
+    texture_layout_entry,
 };
 pub use pipeline_cache::PersistentPipelineCache;
 pub use post_process::{
@@ -118,6 +121,7 @@ pub use readback::{ReadbackError, encode_rgba8_png};
 pub use readback::{TextureReadback, poll_gpu, readback_rgba8, write_rgba8_png};
 pub use renderer::{GpuTimingState, RenderFrameOutput, RenderInput, RenderReport, Renderer};
 pub use scene_color_mips::SceneColorMips;
+pub use submission::{SubmissionGraph, SubmissionPassContext, SubmissionPassPlan};
 #[cfg(all(
     feature = "winit",
     any(

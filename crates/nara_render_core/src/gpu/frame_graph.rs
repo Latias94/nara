@@ -10,13 +10,14 @@ use crate::{
 
 use super::{
     GpuContext, PersistentTextureKey, PooledTextureDescriptor, PostProcessInvocation,
-    PostProcessStage, RenderInput, RenderPassRegistry, RenderTargetView, TextureLease,
-    WgpuImageOutput, WgpuRenderError,
+    PostProcessStage, RenderInput, RenderPassRegistry, RenderTargetView, SubmissionFieldTexture,
+    TextureLease, WgpuImageOutput, WgpuRenderError,
     pass::HistoryGroup,
     post_process::{
         COLOR_GRADING_PASS, CameraPostProcess, FXAA_PASS, PostProcessStep, SceneComposite,
         VELOCITY_LABEL,
     },
+    submission::{SubmissionBindings, SubmissionPlan},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +56,7 @@ pub(super) struct FrameDeclaration {
     output: ResourceId,
     shared_transients: Vec<SharedTransient>,
     view_keys: Vec<GraphResourceKey>,
+    submission_textures: Vec<(GraphResourceKey, ResourceId)>,
     pub(super) history: Vec<HistoryGroup>,
 }
 
@@ -72,6 +74,7 @@ impl FrameDeclaration {
         gpu: &GpuContext,
         target_format: wgpu::TextureFormat,
         passes: &mut RenderPassRegistry,
+        submission: Option<&SubmissionPlan>,
     ) -> Result<Self, WgpuRenderError> {
         let packet = frame.packet();
         let target_extent = packet.target().extent();
@@ -117,7 +120,7 @@ impl FrameDeclaration {
                 passes,
                 candidates,
                 &shared_consumers,
-                &target_consumers,
+                (&target_consumers, submission),
             )
         };
         let mut views = declare(
@@ -139,6 +142,7 @@ impl FrameDeclaration {
             mut graph,
             shared_transients,
             view_keys,
+            submission_textures,
             history,
             scene,
             output,
@@ -202,6 +206,7 @@ impl FrameDeclaration {
             output,
             shared_transients,
             view_keys,
+            submission_textures,
             history,
         })
     }
@@ -228,6 +233,7 @@ struct DeclaredViews {
     graph: RenderGraph<PooledTextureDescriptor, FrameNode>,
     shared_transients: Vec<SharedTransient>,
     view_keys: Vec<GraphResourceKey>,
+    submission_textures: Vec<(GraphResourceKey, ResourceId)>,
     scene: ResourceId,
     output: ResourceId,
     color: ResourceId,
@@ -246,7 +252,7 @@ fn declare_views(
     passes: &RenderPassRegistry,
     effects: &[EffectCandidate],
     shared_consumers: &[Vec<&'static str>],
-    target_consumers: &[&'static str],
+    (target_consumers, submission): (&[&'static str], Option<&SubmissionPlan>),
 ) -> Result<DeclaredViews, WgpuRenderError> {
     let packet = frame.packet();
     let canvas = packet.world_canvas();
@@ -261,6 +267,7 @@ fn declare_views(
     let mut graph = RenderGraph::new();
     let mut shared_transients = Vec::new();
     let mut view_keys = Vec::new();
+    let mut submission_textures = Vec::new();
     let mut history = Vec::new();
     let output = graph.import("target.color");
     let scene = if linear || canvas.is_some() {
@@ -349,6 +356,8 @@ fn declare_views(
                     target_consumers,
                     effects,
                     history: &mut history,
+                    submission,
+                    submission_textures: &mut submission_textures,
                     isolated,
                     color: raster,
                     last,
@@ -433,6 +442,8 @@ fn declare_views(
                     target_consumers,
                     effects,
                     history: &mut history,
+                    submission,
+                    submission_textures: &mut submission_textures,
                     isolated,
                     color,
                     last,
@@ -444,6 +455,7 @@ fn declare_views(
         graph,
         shared_transients,
         view_keys,
+        submission_textures,
         scene,
         output,
         color,
@@ -466,6 +478,8 @@ struct ViewDescription<'a> {
     target_consumers: &'a [&'static str],
     effects: &'a [EffectCandidate],
     history: &'a mut Vec<HistoryGroup>,
+    submission: Option<&'a SubmissionPlan>,
+    submission_textures: &'a mut Vec<(GraphResourceKey, ResourceId)>,
     isolated: bool,
     color: ResourceId,
     last: Option<PassIndex>,
@@ -491,6 +505,8 @@ fn declare_one_view(
         target_consumers,
         effects,
         history,
+        submission,
+        submission_textures,
         isolated,
         color,
         last,
@@ -504,6 +520,8 @@ fn declare_one_view(
         target_consumers,
         effects,
         history,
+        submission,
+        submission_textures,
         packet,
         isolated,
         scene: color,
@@ -950,6 +968,8 @@ pub struct ViewGraph<'a> {
     target_consumers: &'a [&'static str],
     effects: &'a [EffectCandidate],
     history: &'a mut Vec<HistoryGroup>,
+    submission: Option<&'a SubmissionPlan>,
+    submission_textures: &'a mut Vec<(GraphResourceKey, ResourceId)>,
     packet: &'a RenderFramePacket,
     isolated: bool,
     scene: ResourceId,
@@ -986,6 +1006,32 @@ fn history_group(
 }
 
 impl ViewGraph<'_> {
+    /// Whether a compiled submission pass publishes this texture before destination recording.
+    pub fn has_submission_texture(&self, key: GraphResourceKey) -> bool {
+        self.submission.is_some_and(|plan| plan.has_texture(key))
+    }
+
+    pub fn has_submission_textures(&self) -> bool {
+        self.submission.is_some_and(|plan| !plan.is_empty())
+    }
+
+    /// Imports a published texture as a read-only input to this destination's graph.
+    pub fn submission_texture(&mut self, key: GraphResourceKey) -> Option<GraphTextureHandle> {
+        if !self.has_submission_texture(key) {
+            return None;
+        }
+        let resource = if let Some(&(_, resource)) =
+            self.submission_textures.iter().find(|entry| entry.0 == key)
+        {
+            resource
+        } else {
+            let resource = self.graph.import_read_only(key.name);
+            self.submission_textures.push((key, resource));
+            resource
+        };
+        Some(GraphTextureHandle { resource, key })
+    }
+
     /// Declares a group of ping-pong histories required by this view's nodes.
     /// Optional groups are admitted together and may fall back without temporal accumulation.
     pub fn history_textures(
@@ -1269,6 +1315,7 @@ pub(super) struct GraphBindings<'a> {
     slots: &'a [Arc<TextureLease>],
     output_root: ResourceId,
     output: RenderTargetView<'a>,
+    submission: &'a SubmissionBindings,
 }
 
 impl<'a> GraphBindings<'a> {
@@ -1276,12 +1323,14 @@ impl<'a> GraphBindings<'a> {
         plan: &'a FramePlan,
         slots: &'a [Arc<TextureLease>],
         output: RenderTargetView<'a>,
+        submission: &'a SubmissionBindings,
     ) -> Self {
         Self {
             plan,
             slots,
             output_root: plan.declaration.output,
             output,
+            submission,
         }
     }
 
@@ -1305,11 +1354,23 @@ impl<'a> GraphBindings<'a> {
                 texture: Some(self.output.view.texture()),
                 allocation_id: None,
             })
+        } else if let Some(field) = self.submission_field(id) {
+            Ok(field.texture)
         } else {
             Err(WgpuRenderError::InvalidTarget(
                 "render graph resource has no bound texture",
             ))
         }
+    }
+
+    fn submission_field(self, id: ResourceId) -> Option<SubmissionFieldTexture<'a>> {
+        let (key, _) = self
+            .plan
+            .declaration
+            .submission_textures
+            .iter()
+            .find(|entry| entry.1 == id)?;
+        Some(self.submission.get(key)?.view())
     }
 
     pub fn pass(self, node: &'a CompiledPass<FrameNode>) -> GraphPass<'a> {
@@ -1372,6 +1433,12 @@ impl<'a> ViewPassResources<'a> {
     pub fn has_write(self, key: GraphResourceKey) -> bool {
         self.writes.contains(&key)
     }
+
+    /// Returns the world field behind a declared read, including its published metadata.
+    pub fn submission_field(self, key: GraphResourceKey) -> Option<SubmissionFieldTexture<'a>> {
+        let index = self.reads.iter().position(|&candidate| candidate == key)?;
+        self.pass.bindings.submission_field(self.pass.reads[index])
+    }
 }
 
 /// The native texture and default attachment view bound to a pass's declared resource.
@@ -1415,8 +1482,7 @@ impl<'a> GraphPass<'a> {
     /// The token expires when the texture pool retires the allocation.
     pub fn read_residency(self, index: usize) -> Option<GpuAllocationId> {
         let id = *self.reads.get(index)?;
-        let slot = self.bindings.plan.graph.slot(id)?;
-        Some(self.bindings.slots.get(slot)?.allocation_id())
+        self.bindings.bind(id).ok()?.allocation_id
     }
 
     /// Tracks the backing allocation of a pooled write across graph submissions.
