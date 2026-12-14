@@ -701,7 +701,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        showcase: [render_foundry, toon_shrine, archipelago_stress, painterly_world, character_physics_showcase]
+        showcase: [render_foundry, toon_shrine, archipelago_stress, painterly_world, ghibli_seasons, character_physics_showcase]
     env:
       WGPU_BACKEND: vulkan
       NARA_WGPU_FORCE_FALLBACK: "1"

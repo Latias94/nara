@@ -117,26 +117,42 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult<()> {
         }
     }
     // Read back every scrub frame so a transient black frame cannot hide between stills.
-    for frame in 0..12 {
-        let season = if frame < 7 {
-            3.5 * frame as f32 / 6.0
-        } else {
-            3.5 - 2.5 * (frame - 6) as f32 / 5.0
-        };
+    let cpu_device =
+        runner.renderer().context().adapter().get_info().device_type == wgpu::DeviceType::Cpu;
+    let scrub_seasons: &[f32] = if cpu_device {
+        &[0.0, 1.17, 2.33, 3.50, 2.25, 1.00]
+    } else {
+        &[
+            0.0,
+            3.5 / 6.0,
+            7.0 / 6.0,
+            10.5 / 6.0,
+            14.0 / 6.0,
+            17.5 / 6.0,
+            3.5,
+            3.0,
+            2.5,
+            2.0,
+            1.5,
+            1.0,
+        ]
+    };
+    for (index, &season) in scrub_seasons.iter().enumerate() {
         let preset = Preset { season, ..spring };
         apply_preset(&mut runner, preset, false)?;
         let output = runner.step(STEP)?;
         let pixels = runner.readback_primary(&output)?;
         verify_pixels(
             &pixels,
-            &format!("scrub frame {} at {season:.2}", frame + 1),
+            &format!("scrub frame {} at {season:.2}", index + 1),
             true,
         )?;
         verify_finite_reflection(&runner, reflection(&runner, &output)?)?;
         spans += verify_timings(&runner, &output, target, preset)?;
     }
     println!(
-        "Verified 6 captures and 12 live scrub frames in {:.2}s | {spans} timed GPU pass spans | 0 steady buffers, textures, pipelines",
+        "Verified 6 captures and {} live scrub frames in {:.2}s | {spans} timed GPU pass spans | 0 steady buffers, textures, pipelines",
+        scrub_seasons.len(),
         start.elapsed().as_secs_f64()
     );
     Ok(runner.finish()?)

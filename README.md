@@ -42,6 +42,7 @@ with zero external 3D models or texture files and **0 steady-state GPU buffer/te
 Run any showcase interactively. Add `-- --verify --output-dir ./shots` for headless verification and PNG capture.
 
 ```text
+cargo run --locked --example ghibli_seasons --no-default-features --features dev-3d
 cargo run --locked --example archipelago_stress --no-default-features --features dev-3d
 cargo run --locked --example painterly_world --no-default-features --features dev-3d
 cargo run --locked --example render_foundry --no-default-features --features dev-3d

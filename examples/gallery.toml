@@ -32,6 +32,19 @@ automated = true
 web_export = false
 
 [[example]]
+slug = "ghibli_seasons"
+title = "The Mill of Four Winds"
+category = "World & Atmosphere"
+description = "A stylized PBR and Ghibli four-season valley with a rotating paper-mill waterwheel, planar-reflected creek, snow accumulation, hero clouds, responsive DDGI, and a live season scrubber."
+run = "cargo run --locked --example ghibli_seasons --no-default-features --features dev-3d"
+features = ["dev-3d"]
+primary_capture = "ghibli_spring_panorama.png"
+secondary_captures = ["ghibli_summer_creek.png", "ghibli_autumn_maple.png", "ghibli_winter_twilight.png", "ghibli_transition_autumn_winter.png", "ghibli_raw_pbr.png"]
+capture_size = [1280, 720]
+automated = true
+web_export = false
+
+[[example]]
 slug = "archipelago_stress"
 title = "Tropical Archipelago"
 category = "World & Atmosphere"
