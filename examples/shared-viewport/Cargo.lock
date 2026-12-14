@@ -2948,7 +2948,7 @@ dependencies = [
  "open-gpui",
  "open-gpui-platform",
  "open-gpui-wgpu",
- "pollster 0.4.0",
+ "pollster 1.0.3",
  "wgpu",
 ]
 
