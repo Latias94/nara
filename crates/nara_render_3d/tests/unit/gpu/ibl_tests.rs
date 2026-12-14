@@ -9,6 +9,21 @@ use crate::shader::builtin::IBL_BAKE;
 mod render;
 
 #[test]
+fn webgpu_core_atmospheric_cloud_ibl_bindings() {
+    let entries = nara_pbr_shader::binding_budget::assert_webgpu_core(
+        "Atmospheric IBL",
+        crate::shader::builtin::IBL_ATMOSPHERIC_PROJECT,
+        false,
+    );
+    let (name, counts) = entries
+        .iter()
+        .find(|(name, _)| name == "Atmospheric IBL/project_atmospheric_sky")
+        .unwrap();
+    eprintln!("{name}: {counts:?}");
+    assert_eq!(*counts, [0, 0, 0, 1, 1]);
+}
+
+#[test]
 fn ibl_bake_entry_points_match_dispatch_and_binding_layouts() {
     let expected: [(&str, &[u32]); 7] = [
         ("project_hdr", &[0, 1]),

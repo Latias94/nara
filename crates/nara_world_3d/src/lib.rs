@@ -46,6 +46,9 @@ pub use interactors::{
 };
 pub use nara_asset::{Heightfield3dAsset, Heightfield3dLoader, HeightfieldError};
 pub use nara_render_data::{
+    CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d, HeroCloudVolume3d,
+};
+pub use nara_render_data::{
     DepthOfFieldSettings, FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d,
     FoliageField3dSource, FoliageSettings3d, MotionBlurSettings, OceanSpectrumConfig, SsrSettings,
     TaaSettings, Terrain3dSource, TerrainLayer3d, TerrainSettings3d, VolumetricClouds3d,
@@ -74,7 +77,11 @@ pub use trees::{
     spawn_procedural_tree,
 };
 #[cfg(feature = "render")]
-pub use water::{WaterFeature3d, WaterPlanarReflection, WaterPlanarReflections};
+pub use water::{
+    PlanarReflectionError, PlanarReflectionGuard, PlanarReflectionView3d, WaterFeature3d,
+    WaterPlanarReflection, WaterPlanarReflectionRig3d, WaterPlanarReflections,
+    plan_planar_reflection_view,
+};
 
 /// Terrain, foliage, water, and volumetric components for authoring 3D worlds.
 pub mod prelude {
@@ -94,11 +101,13 @@ pub mod prelude {
         WaterSurfaceQuery, WaterSurfaceSample, WaterWaveModel, World3dSimulationPlugin,
         WorldInteractor3d, WorldInteractorState3d,
     };
+    pub use crate::{CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d, HeroCloudVolume3d};
     #[cfg(feature = "render")]
     pub use crate::{
-        PreparedTreeAssets, ProceduralTreeInstance3d, TreeSpawnError, TreeSpawnOptions,
-        WaterPlanarReflection, WaterPlanarReflections, World3dPlugin, World3dRenderPlugin,
-        spawn_procedural_tree,
+        PlanarReflectionError, PlanarReflectionGuard, PlanarReflectionView3d, PreparedTreeAssets,
+        ProceduralTreeInstance3d, TreeSpawnError, TreeSpawnOptions, WaterPlanarReflection,
+        WaterPlanarReflectionRig3d, WaterPlanarReflections, World3dPlugin, World3dRenderPlugin,
+        plan_planar_reflection_view, spawn_procedural_tree,
     };
 }
 

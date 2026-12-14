@@ -12,7 +12,15 @@ const IBL_TAU: f32 = 2.0 * PI;
 @group(0) @binding(4) var input_sampler: sampler;
 @group(0) @binding(5) var<storage, read_write> output_brdf: array<vec2u>;
 @group(0) @binding(6) var<storage, read_write> output_irradiance: array<vec4f, IRRADIANCE_TERMS>;
-@if(ATMOSPHERIC_IBL) @group(0) @binding(7) var<uniform> atmosphere: AtmosphereParams;
+@if(ATMOSPHERIC_IBL)
+struct BakeAtmosphereParams {
+    sky: AtmosphereParams,
+    sunlit_coverage: vec4f,
+    shadow_altitude: vec4f,
+    directions: array<vec4f, 4>,
+    weights: array<vec4f, 4>,
+}
+@if(ATMOSPHERIC_IBL) @group(0) @binding(7) var<uniform> atmosphere: BakeAtmosphereParams;
 @group(0) @binding(8) var capture_faces: texture_2d_array<f32>;
 const BRDF_LUT_SIZE: u32 = 128u;
 
@@ -208,10 +216,32 @@ fn project_atmospheric_sky(@builtin(global_invocation_id) id: vec3u) {
     let step = 2.0 / f32(size.x);
     let footprint = step * inverseSqrt(1.0 + dot(uv, uv));
     let texel_area = step * step * cube_jacobian(uv);
-    let sun = cube_disk_filter(id, direction, texel_area, size.x, atmosphere.sun);
-    let moon = cube_disk_filter(id, direction, texel_area, size.x, atmosphere.moon);
-    let radiance = atmospheric_sky(direction, atmosphere, footprint, sun, moon);
-    textureStore(output_cube, id.xy, id.z, vec4f(radiance, 1.0));
+    let sky = atmosphere.sky;
+    let sun = cube_disk_filter(id, direction, texel_area, size.x, sky.sun);
+    let moon = cube_disk_filter(id, direction, texel_area, size.x, sky.moon);
+    var radiance = atmospheric_sky(direction, sky, footprint, sun, moon);
+    let horizon = smoothstep(0.0, 0.10, direction.y);
+    let altitude = atmosphere.shadow_altitude.w;
+    let sunlight = smoothstep(-0.12, 0.18, sky.sun.y);
+    let sunward = 0.5 + 0.5 * dot(direction, sky.sun.xyz);
+    let light = mix(atmosphere.shadow_altitude.rgb, atmosphere.sunlit_coverage.rgb,
+        sunlight * smoothstep(0.15, 0.95, sunward));
+    let solar_energy = min(4.0, sky.sun_light.w / 8.0);
+    let illumination = (0.012 + solar_energy * sunlight * (0.32 + 0.40 * max(sky.sun.y, 0.0))) * exp2(sky.appearance.w);
+    let broad_deck = 0.68 + 0.32 * cos(dot(direction.xz, vec2f(4.0, 3.0)) + 1.7);
+    let deck = horizon * broad_deck * atmosphere.sunlit_coverage.w
+        * mix(1.0 - 0.45 * direction.y, 0.62 + 0.38 * direction.y, altitude);
+    radiance = mix(radiance, light * illumination, deck);
+    for (var i = 0u; i < 4u; i += 1u) {
+        let lobe = atmosphere.directions[i];
+        let weight = atmosphere.weights[i];
+        if weight.a > 0.0 {
+            let radius = max(lobe.w, footprint);
+            let angular = smoothstep(cos(radius), cos(0.35 * radius), dot(direction, lobe.xyz));
+            radiance = mix(radiance, light * (1.4 * illumination) * weight.rgb, horizon * angular * weight.a);
+        }
+    }
+    textureStore(output_cube, id.xy, id.z, vec4f(min(radiance, vec3f(65504.0)), 1.0));
 }
 
 @if(!ATMOSPHERIC_IBL)

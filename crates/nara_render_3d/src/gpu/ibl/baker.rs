@@ -80,10 +80,19 @@ impl Baker {
                 );
             }
             IblSource::Atmospheric(sky) => {
+                #[repr(C)]
+                #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+                struct BakeAtmosphereParams {
+                    sky: AtmosphereParams,
+                    clouds: CloudIblParams,
+                }
                 let uniform = context.upload_buffer(
                     "nara_ibl_atmosphere",
                     wgpu::BufferUsages::UNIFORM,
-                    bytemuck::bytes_of(&sky.params),
+                    bytemuck::bytes_of(&BakeAtmosphereParams {
+                        sky: sky.params,
+                        clouds: sky.clouds,
+                    }),
                 )?;
                 let project = self.project_atmospheric.get_or_insert_with(|| {
                     let device = context.device;
