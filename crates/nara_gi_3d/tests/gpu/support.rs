@@ -211,6 +211,26 @@ impl Frame {
         }
     }
 
+    pub(super) fn save_side_by_side(&self, right: &Self, name: &str) {
+        let Some(directory) = std::env::var_os("NARA_GI_TEST_CAPTURES") else {
+            return;
+        };
+        assert_eq!(self.extent, right.extent);
+        let stride = self.extent.width as usize * 4;
+        let mut pixels = Vec::new();
+        for (a, b) in self
+            .pixels
+            .chunks_exact(stride)
+            .zip(right.pixels.chunks_exact(stride))
+        {
+            pixels.extend_from_slice(a);
+            pixels.extend_from_slice(&[16, 16, 16, 255].repeat(4));
+            pixels.extend_from_slice(b);
+        }
+        let file = Path::new(&directory).join(format!("{name}.png"));
+        write_rgba8_png(file, self.extent.width * 2 + 4, self.extent.height, &pixels).unwrap();
+    }
+
     pub(super) fn passes(&self) -> Vec<&str> {
         self.report
             .pass_ids(self.target)

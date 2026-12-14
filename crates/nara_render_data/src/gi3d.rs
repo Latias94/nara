@@ -1,6 +1,9 @@
-use nara_core::{UVec3, Vec3};
+use nara_core::{Color, UVec3, Vec3};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, PackedU32, Schema, SchemaValue};
+use nara_scene::spatial::Transform3d;
+
+use crate::RenderLayers;
 
 /// Per-camera screen-space diffuse bounce from the last committed opaque frame.
 #[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
@@ -190,6 +193,150 @@ pub struct DdgiCascade3d {
     pub counts: UVec3,
 }
 
+/// Local-space bounds of a diffuse probe refresh region.
+#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
+pub enum GiDirtyRegionShape3d {
+    #[schema(discriminant = 0)]
+    Sphere { radius: f32 },
+    #[schema(discriminant = 1)]
+    Box { half_extents: Vec3 },
+}
+
+/// Refreshes matching diffuse probes every frame while enabled. Bounds follow the world transform.
+#[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
+#[require(Transform3d)]
+#[schema(id = "nara.GiDirtyRegion3d", version = 1, group = "Lighting", default, authoring_initial, validate = Self::validate)]
+pub struct GiDirtyRegion3d {
+    pub enabled: bool,
+    pub shape: GiDirtyRegionShape3d,
+    /// Interpolates between the camera hysteresis and `min_hysteresis`.
+    pub urgency: f32,
+    /// History weight at full urgency, capped by the camera hysteresis.
+    pub min_hysteresis: f32,
+    pub render_layers: RenderLayers,
+}
+
+impl Default for GiDirtyRegion3d {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            shape: GiDirtyRegionShape3d::Sphere { radius: 1.0 },
+            urgency: 0.75,
+            min_hysteresis: 0.45,
+            render_layers: RenderLayers::ALL,
+        }
+    }
+}
+
+impl GiDirtyRegion3d {
+    /// Checks authored parameters, including values assigned directly in code.
+    pub fn validate(&self) -> Result<(), ComponentCodecError> {
+        validate_shape(match self.shape {
+            GiDirtyRegionShape3d::Sphere { radius } => Vec3::splat(radius),
+            GiDirtyRegionShape3d::Box { half_extents } => half_extents,
+        })?;
+        validate_interval("urgency", self.urgency, 1.0, "a value in 0..=1")?;
+        validate_interval(
+            "min_hysteresis",
+            self.min_hysteresis,
+            0.98,
+            "a value in 0..=0.98",
+        )
+    }
+}
+
+/// Local-space surface intersected by diffuse probe rays.
+#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
+pub enum GiEmissiveProxyShape3d {
+    #[schema(discriminant = 0)]
+    Sphere { radius: f32 },
+    #[schema(discriminant = 1)]
+    Box { half_extents: Vec3 },
+}
+
+/// Analytic emissive geometry for diffuse probes, independent of direct lights and raster meshes.
+#[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
+#[require(Transform3d)]
+#[schema(id = "nara.GiEmissiveProxy3d", version = 1, group = "Lighting", default, authoring_initial, validate = Self::validate)]
+pub struct GiEmissiveProxy3d {
+    pub enabled: bool,
+    pub shape: GiEmissiveProxyShape3d,
+    /// Linear RGB tint. Alpha is ignored by ray tracing.
+    pub color: Color,
+    pub intensity: f32,
+    /// Maximum world-space distance from a probe to the proxy's hit surface.
+    pub range: f32,
+    pub render_layers: RenderLayers,
+}
+
+impl Default for GiEmissiveProxy3d {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            shape: GiEmissiveProxyShape3d::Sphere { radius: 0.5 },
+            color: Color::WHITE,
+            intensity: 1.0,
+            range: 8.0,
+            render_layers: RenderLayers::ALL,
+        }
+    }
+}
+
+impl GiEmissiveProxy3d {
+    /// Checks authored parameters, including values assigned directly in code.
+    pub fn validate(&self) -> Result<(), ComponentCodecError> {
+        validate_shape(match self.shape {
+            GiEmissiveProxyShape3d::Sphere { radius } => Vec3::splat(radius),
+            GiEmissiveProxyShape3d::Box { half_extents } => half_extents,
+        })?;
+        validate_interval(
+            "intensity",
+            self.intensity,
+            f32::MAX,
+            "a finite nonnegative multiplier",
+        )?;
+        if !self.range.is_finite() || self.range <= 0.0 {
+            return Err(ComponentCodecError::invalid_field(
+                "range",
+                "a finite positive distance",
+            ));
+        }
+        if !self.color.a.is_finite()
+            || ![self.color.r, self.color.g, self.color.b]
+                .into_iter()
+                .all(|channel| channel.is_finite() && channel >= 0.0)
+        {
+            return Err(ComponentCodecError::invalid_field(
+                "color",
+                "finite nonnegative linear RGB and finite alpha",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn validate_shape(extents: Vec3) -> Result<(), ComponentCodecError> {
+    if !extents.is_finite() || extents.min_element() <= 0.0 {
+        return Err(ComponentCodecError::invalid_field(
+            "shape",
+            "finite positive dimensions",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_interval(
+    field: &str,
+    value: f32,
+    max: f32,
+    expected: &str,
+) -> Result<(), ComponentCodecError> {
+    if !(0.0..=max).contains(&value) {
+        return Err(ComponentCodecError::invalid_field(field, expected));
+    }
+    Ok(())
+}
+
 /// Optional camera-centered diffuse probes. Each cascade tracks an absolute world lattice.
 #[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
 #[schema(
@@ -197,7 +344,8 @@ pub struct DdgiCascade3d {
     version = 1,
     group = "Lighting",
     default,
-    authoring_initial
+    authoring_initial,
+    validate = Self::validate_schema
 )]
 pub struct DdgiVolume3d {
     pub enabled: bool,
@@ -209,6 +357,9 @@ pub struct DdgiVolume3d {
     pub normal_bias: f32,
     pub view_bias: f32,
     pub intensity: f32,
+    /// Reduces history weight when new irradiance differs substantially in luminance or chroma.
+    #[schema(default = 0.55)]
+    pub adaptive_hysteresis_strength: f32,
 }
 
 impl Default for DdgiVolume3d {
@@ -229,11 +380,21 @@ impl Default for DdgiVolume3d {
             normal_bias: 0.15,
             view_bias: 0.08,
             intensity: 0.75,
+            adaptive_hysteresis_strength: 0.55,
         }
     }
 }
 
 impl DdgiVolume3d {
+    fn validate_schema(&self) -> Result<(), ComponentCodecError> {
+        validate_interval(
+            "adaptive_hysteresis_strength",
+            self.adaptive_hysteresis_strength,
+            1.0,
+            "a value in 0..=1",
+        )
+    }
+
     pub fn sanitized(self) -> Self {
         let cascade = |value: DdgiCascade3d, minimum: f32| DdgiCascade3d {
             spacing: bounded(value.spacing, minimum, 2048.0),
@@ -251,6 +412,7 @@ impl DdgiVolume3d {
             normal_bias: bounded(self.normal_bias, 0.0, near.spacing * 0.5),
             view_bias: bounded(self.view_bias, 0.0, near.spacing * 0.5),
             intensity: bounded(self.intensity, 0.0, 4.0),
+            adaptive_hysteresis_strength: bounded(self.adaptive_hysteresis_strength, 0.0, 1.0),
         }
     }
 }

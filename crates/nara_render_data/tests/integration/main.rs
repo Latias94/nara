@@ -1,4 +1,5 @@
 mod environment_3d;
+mod gi3d;
 mod lighting3d;
 mod mesh2d;
 mod mesh_builder_3d;
