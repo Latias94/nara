@@ -90,7 +90,9 @@ impl PipelineKey {
 
 pub(crate) struct SurfacePipeline {
     pub(crate) bindings: wgpu::BindGroupLayout,
+    world_lighting: Option<wgpu::BindGroupLayout>,
     layout: wgpu::PipelineLayout,
+    scene_lighting_layout: Option<wgpu::PipelineLayout>,
     depth_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
@@ -139,7 +141,9 @@ impl SurfacePipeline {
         });
         Self {
             bindings,
+            world_lighting: lighting.cloned(),
             layout,
+            scene_lighting_layout: None,
             depth_layout,
             shader,
             pipelines: HashMap::new(),
@@ -153,21 +157,48 @@ impl SurfacePipeline {
         label: &str,
         key: PipelineKey,
     ) -> wgpu::RenderPipeline {
+        self.pipeline_with_scene_lighting(device, label, key, None)
+    }
+
+    pub(crate) fn pipeline_with_scene_lighting(
+        &mut self,
+        device: &wgpu::Device,
+        label: &str,
+        key: PipelineKey,
+        scene_lighting: Option<&wgpu::BindGroupLayout>,
+    ) -> wgpu::RenderPipeline {
+        if key.color.is_some()
+            && let Some(scene_lighting) = scene_lighting
+        {
+            let bindings = &self.bindings;
+            let world_lighting = self.world_lighting.as_ref();
+            self.scene_lighting_layout.get_or_insert_with(|| {
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(label),
+                    bind_group_layouts: &[
+                        Some(bindings),
+                        world_lighting,
+                        None,
+                        Some(scene_lighting),
+                    ],
+                    immediate_size: 0,
+                })
+            });
+        }
+        let layout = if key.color.is_some() {
+            if scene_lighting.is_some() {
+                self.scene_lighting_layout.as_ref().unwrap_or(&self.layout)
+            } else {
+                &self.layout
+            }
+        } else {
+            &self.depth_layout
+        };
+        let shader = &self.shader;
+        let blend = self.blend;
         self.pipelines
             .entry(key)
-            .or_insert_with(|| {
-                key.create(
-                    device,
-                    label,
-                    &self.shader,
-                    if key.color.is_some() {
-                        &self.layout
-                    } else {
-                        &self.depth_layout
-                    },
-                    self.blend,
-                )
-            })
+            .or_insert_with(|| key.create(device, label, shader, layout, blend))
             .clone()
     }
 }

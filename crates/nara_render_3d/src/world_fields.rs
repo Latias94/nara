@@ -20,8 +20,16 @@ impl WorldFieldShared {
 
     /// World-space hydrology & winter ice `D2` (`Rgba16Float`):
     /// channels encode `[water_surface_y_relative_to_origin_y, flow_vx, flow_vz, ice_thickness]`.
+    /// Dry (non-water) texels store [`Self::HYDROLOGY_DRY_HEIGHT`]; valid water surface heights
+    /// are clamped to `[Self::HYDROLOGY_MIN_VALID_HEIGHT, 65504.0]`.
     pub const HYDROLOGY: GraphResourceKey =
         GraphResourceKey::new("nara.world_3d", "hydrology_field");
+
+    /// Sentinel stored in channel 0 (`water_surface_y`) of [`Self::HYDROLOGY`] for dry texels.
+    pub const HYDROLOGY_DRY_HEIGHT: f32 = -65504.0;
+
+    /// Lowest valid channel-0 height for wet texels in [`Self::HYDROLOGY`].
+    pub const HYDROLOGY_MIN_VALID_HEIGHT: f32 = -65472.0;
 }
 
 /// World-space horizontal bounds mapping XZ positions into `[0, 1]^2` UV coordinates for a

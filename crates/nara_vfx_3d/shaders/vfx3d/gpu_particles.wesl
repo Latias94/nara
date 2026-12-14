@@ -324,7 +324,7 @@ fn sample_surface(relative: vec3f) -> Surface {
         let water = textureLoad(hydrology_field, field_texel(hydro_uv, textureDimensions(hydrology_field)), 0);
         let ice = water.w > 0.0 && water.w >= p.rest.w;
         let height = water.x + p.field_heights.y + select(0.0, water.w, ice);
-        if abs(water.x) <= 65504.0 && (!terrain_valid || height >= surface.height) {
+        if water.x >= -65472.0 && water.x <= 65504.0 && (!terrain_valid || height >= surface.height) {
             surface = Surface(select(FLOATING_WATER, SETTLED_ICE, ice), height, up, water.yz);
         }
     }
@@ -530,7 +530,7 @@ fn quad_vertex(index: u32, particle: Particle) -> Vertex {
     let center = relative_center(particle);
     let offset = (p.right.xyz * uv.x + p.up.xyz * uv.y) * size;
     let clip = project(center) + p.view_proj * vec4f(offset, 0.0);
-    return Vertex(clip, uv, particle_tint(particle, life), center + offset, vec3f(0.0), 0u);
+    return Vertex(clip, uv, particle_tint(particle, life), center + offset, vec3f(0.0), u32(is_settled(particle.state_flags)) << 31u);
 }
 
 @vertex fn vs_quad(@builtin(vertex_index) index: u32, @builtin(instance_index) instance: u32) -> Vertex {
@@ -544,7 +544,7 @@ fn quad_vertex(index: u32, particle: Particle) -> Vertex {
     let frames = grid.x * grid.y;
     let start = select(0u, particle.frame_seed % frames, p.atlas.z != 0u);
     let advance = u32(floor(particle.offset_age.w * bitcast<f32>(p.atlas.w)) % f32(frames));
-    quad.frame = (start + advance) % frames;
+    quad.frame = ((start + advance) % frames) | (u32(is_settled(particle.state_flags)) << 31u);
     return quad;
 }
 
@@ -558,10 +558,13 @@ fn quad_vertex(index: u32, particle: Particle) -> Vertex {
     let center = relative_center(particle);
     let clip = project(center) + p.view_proj * vec4f(offset, 0.0);
     let surface_normal = rotate(particle.orientation, normal / scale);
-    return Vertex(clip, vec2f(0.0), tint * particle_tint(particle, life), center + offset, surface_normal, 0u);
+    return Vertex(clip, vec2f(0.0), tint * particle_tint(particle, life), center + offset, surface_normal, u32(is_settled(particle.state_flags)) << 31u);
 }
 
 fn soft_fade(input: Vertex, opaque: f32) -> f32 {
+    if (input.frame & 0x80000000u) != 0u {
+        return 1.0;
+    }
     if opaque > 0.0 && p.collision.w > 0.0 {
         let surface = unproject(input.position.xy, opaque);
         return clamp(distance(surface, input.relative) / p.collision.w, 0.0, 1.0);
@@ -587,7 +590,8 @@ fn shade_particle(input: Vertex, rgb: vec3f, alpha: f32) -> vec4f {
 
 @fragment fn fs_atlas(input: Vertex) -> @location(0) vec4f {
     let grid = p.atlas.xy;
-    let cell = vec2u(input.frame % grid.x, input.frame / grid.x);
+    let frame = input.frame & 0x7fffffffu;
+    let cell = vec2u(frame % grid.x, frame / grid.x);
     let size = textureDimensions(atlas_image);
     let first = vec2f(cell * size / grid) + 0.5;
     let last = vec2f((cell + 1u) * size / grid) - 0.5;

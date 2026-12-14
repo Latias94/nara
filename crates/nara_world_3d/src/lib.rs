@@ -81,13 +81,18 @@ pub mod prelude {
     #[cfg(feature = "physics")]
     pub use crate::TerrainCollider3d;
     pub use crate::{
-        FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d, FoliageField3d,
-        FoliageField3dSource, FoliageSettings3d, GeneratedTreeLods, Heightfield3dAsset,
-        Heightfield3dLoader, HeightfieldError, InteractorShape3d, OceanSpectrumConfig,
-        ProceduralTree3d, Terrain3d, Terrain3dSource, TerrainLayer3d, TerrainSettings3d,
-        TreeGenerationError, TreeParams, TreePreset, VolumetricClouds3d, VolumetricFog3d,
-        VolumetricGodrays3d, Water3d, WaterFloater3d, WaterSurfaceSample, WaterWaveModel,
-        World3dSimulationPlugin, WorldInteractor3d, WorldInteractorState3d,
+        BranchSkeleton, CanopyCluster, FogGridDimensions, FogVolume3d, FogVolumeBlend3d,
+        FogVolumeShape3d, FoliageField3d, FoliageField3dSource, FoliageSettings3d,
+        GeneratedTreeLods, Heightfield3dAsset, Heightfield3dLoader, HeightfieldError,
+        HydrologyField3d, HydrologySample3d, InteractorShape3d, OceanSpectrumConfig,
+        PhenologyCurve, PhenologyState3d, ProceduralTree3d, River3d, RiverControlPoint3d,
+        SurfaceAccumulation3d, SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d,
+        SurfaceAccumulationWarmSource3d, Terrain3d, Terrain3dSource, TerrainLayer3d,
+        TerrainMaterialSet3d, TerrainMaterialSplat3d, TerrainSettings3d, TerrainSplatTexel3d,
+        TreeBranch, TreeGenerationError, TreeParams, TreePreset, TreeSpecies3d, VolumetricClouds3d,
+        VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d, WaterPhase3d,
+        WaterSurfaceQuery, WaterSurfaceSample, WaterWaveModel, World3dSimulationPlugin,
+        WorldInteractor3d, WorldInteractorState3d,
     };
     #[cfg(feature = "render")]
     pub use crate::{

@@ -224,15 +224,18 @@ impl RenderFeature3d for HydrologyFeature3d {
             self.field
                 .sample_water(world)
                 // Reserve the lowest finite half-float height for dry texels.
-                .map_or([-65504.0, 0.0, 0.0, 0.0], |sample| {
-                    [
-                        ((sample.surface_y - bounds.height_origin_y) as f32)
-                            .clamp(-65472.0, 65504.0),
-                        sample.flow_velocity.x,
-                        sample.flow_velocity.y,
-                        sample.ice_thickness,
-                    ]
-                })
+                .map_or(
+                    [WorldFieldShared::HYDROLOGY_DRY_HEIGHT, 0.0, 0.0, 0.0],
+                    |sample| {
+                        [
+                            ((sample.surface_y - bounds.height_origin_y) as f32)
+                                .clamp(WorldFieldShared::HYDROLOGY_MIN_VALID_HEIGHT, 65504.0),
+                            sample.flow_velocity.x,
+                            sample.flow_velocity.y,
+                            sample.ice_thickness,
+                        ]
+                    },
+                )
         }));
         let state = self.gpu.get_or_insert_with(|| Producer::new(pass.device()));
         let source = pass.upload_buffer(

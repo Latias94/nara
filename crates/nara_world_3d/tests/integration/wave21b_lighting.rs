@@ -425,3 +425,125 @@ fn foliage_receives_warm_point_light_and_feature_atlas_shadow() {
     );
     renderer.capture("foliage_local_lighting", &shadow);
 }
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn terrain_receives_local_lights_and_casts_local_shadows() {
+    let mut world = World::new();
+    world.insert_resource(ShadowConfig3d {
+        local_shadow_budget: 2,
+        local_shadow_resolution: 512,
+        ..Default::default()
+    });
+    let camera = world.spawn(Camera3d::default()).id();
+    let pose = Transform3d::from_xyz(0.0, 12.5, 11.5)
+        .try_looking_at(Vec3::new(0.0, 0.5, 0.0), Vec3::Y)
+        .unwrap();
+    world.spawn((AmbientLight {
+        color: Color::rgb(0.24, 0.30, 0.45),
+        intensity: 0.16,
+    },));
+
+    let cols = 65usize;
+    let rows = 65usize;
+    let mut flat_heights = vec![0.0f32; cols * rows];
+    let flat_field = Heightfield3dAsset::new(
+        cols,
+        rows,
+        Vec2::new(20.0, 20.0),
+        1.0,
+        flat_heights.clone().into(),
+    )
+    .unwrap();
+    for z in 0..rows {
+        for x in 0..cols {
+            let wx = (x as f32 / (cols - 1) as f32 - 0.5) * 20.0;
+            let wz = (z as f32 / (rows - 1) as f32 - 0.5) * 20.0;
+            // Smooth central ridge blocking a low-angle spotlight shining from +X toward -X.
+            let ridge = (1.0 - ((wx - 1.2).abs() / 1.4).clamp(0.0, 1.0)).powi(2)
+                * (1.0 - (wz.abs() / 4.2).clamp(0.0, 1.0));
+            flat_heights[z * cols + x] = ridge * 2.6;
+        }
+    }
+    let ridge_field =
+        Heightfield3dAsset::new(cols, rows, Vec2::new(20.0, 20.0), 1.0, flat_heights.into())
+            .unwrap();
+    let mut terrain = Terrain3d::new(Arc::new(flat_field));
+    terrain.settings.layers[0] = TerrainLayer3d {
+        base_color: Color::rgb(0.62, 0.62, 0.60),
+        roughness: 0.88,
+        ..Default::default()
+    };
+    let terrain_entity = world
+        .spawn((
+            terrain.clone(),
+            GlobalTransform3d::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ))
+        .id();
+
+    let mut renderer = Offscreen::new(640, 480).without_post_processing();
+    let projection = Projection3d::Orthographic {
+        viewport_height: 15.0,
+        near: 0.1,
+        far: 60.0,
+    };
+    let (ambient, _) = renderer.render(&world, camera, pose, projection);
+
+    // Warm lantern point light on the left half of the terrain.
+    world.spawn((
+        PointLight {
+            color: Color::rgb(1.0, 0.48, 0.14),
+            intensity: 56.0,
+            range: 9.0,
+            shadows_enabled: false,
+        },
+        GlobalTransform3d::from_transform(Transform3d::from_xyz(-4.5, 2.2, 1.2)),
+    ));
+    let (warm, _) = renderer.render(&world, camera, pose, projection);
+    assert!(
+        brightest_increase(&ambient, &warm, 0) > 30,
+        "point light failed to illuminate TerrainFeature3d"
+    );
+
+    // Cool spotlight shining from +X across x=1.2 toward the flat receiving plain on x < 0.
+    let spot_pose = Transform3d::looking_to(
+        Vec3::new(6.2, 2.8, 0.0),
+        Vec3::new(-1.0, -0.34, 0.0).normalize(),
+        Vec3::Y,
+    )
+    .unwrap();
+    world.spawn((
+        SpotLight {
+            color: Color::rgb(0.32, 0.78, 1.0),
+            intensity: 240.0,
+            range: 18.0,
+            inner_angle: 0.32,
+            outer_angle: 0.68,
+            shadows_enabled: true,
+        },
+        GlobalTransform3d::from_transform(spot_pose),
+    ));
+    let (unoccluded, _) = renderer.render(&world, camera, pose, projection);
+
+    // Raise the terrain ridge and confirm TerrainFeature3d casts a crisp local shadow behind it.
+    world
+        .get_mut::<Terrain3d>(terrain_entity)
+        .unwrap()
+        .heightfield = Arc::new(ridge_field);
+    for _ in 0..4 {
+        renderer.render(&world, camera, pose, projection);
+    }
+    let (shadowed, steady_work) = renderer.render(&world, camera, pose, projection);
+    assert_steady(steady_work);
+    let occluded = unoccluded
+        .iter()
+        .zip(&shadowed)
+        .filter(|(open, dark)| open[2].saturating_sub(dark[2]) > 24)
+        .count();
+    assert!(
+        occluded > 600,
+        "terrain ridge failed to cast a local shadow: only {occluded} pixels darkened"
+    );
+    renderer.capture("terrain_local_lighting", &shadowed);
+}

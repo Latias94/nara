@@ -104,8 +104,8 @@ impl ViewUniform {
     }
 }
 
-pub(crate) fn shadow_view<'a>(
-    cascade: &RenderFeature3dShadowCasterView<'a>,
+pub(crate) fn shadow_view<'a, const LOCAL: bool>(
+    cascade: &RenderFeature3dShadowCasterView<'a, LOCAL>,
 ) -> RenderFeature3dView<'a> {
     let mut view = cascade.camera.clone();
     view.raster_relative_world_to_clip = cascade.clip_from_origin(view.raster_origin());

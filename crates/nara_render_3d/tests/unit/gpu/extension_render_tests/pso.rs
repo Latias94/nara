@@ -256,7 +256,10 @@ fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
     let retried = pass
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
         .unwrap();
-    assert_eq!((retried.compiled, retried.cache_hits), (per_group, per_group));
+    assert_eq!(
+        (retried.compiled, retried.cache_hits),
+        (per_group, per_group)
+    );
 }
 
 #[test]
