@@ -11,6 +11,7 @@ use std::{
 };
 
 use nara_asset::{AssetId, SCENE_IMPORTER};
+use nara_cook::{baked_scene::DeliveryScene, source::Inspection};
 use nara_dev_protocol::editor_ipc::VerifyBadgesWire;
 use nara_manifest::ProjectManifest;
 use serde::{Deserialize, Serialize};
@@ -26,7 +27,7 @@ use super::{
         DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, DiagnosticSeverity, FailureKind, diagnostics_ok,
     },
     inspect::{
-        InspectionContext, ProjectInspection, StaticSpatialVerification,
+        InspectionContext, ProjectInspection, StaticSpatialVerification, delivery_scenes,
         verify_static_spatial_with_context,
     },
     read_manifest_config,
@@ -125,6 +126,7 @@ pub struct VerifyReport {
     pub ok: bool,
     pub diagnostics: Vec<Diagnostic>,
     pub badges: VerifyBadgesWire,
+    pub delivery_scenes: Vec<DeliveryScene>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub static_scenes: Option<Vec<StaticSpatialVerification>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -171,6 +173,7 @@ pub fn verify_project(
         ok: false,
         diagnostics: Vec::new(),
         badges: VerifyBadgesWire::default(),
+        delivery_scenes: Vec::new(),
         static_scenes: None,
         gameplay: None,
         perf: None,
@@ -212,17 +215,21 @@ pub fn verify_project(
             });
         match inspection {
             Ok((context, inventory)) => {
+                report
+                    .delivery_scenes
+                    .clone_from(&inventory.delivery_scenes);
                 if run_static {
                     match context.check(project) {
                         Ok(diagnostics) => report.diagnostics.extend(diagnostics),
                         Err(error) => report.diagnostics.push(Diagnostic::from(&error)),
                     }
                 }
-                if report.failure_kind() != Some(FailureKind::Tool) {
+                let check_failed = report.failure_kind() == Some(FailureKind::Tool);
+                report
+                    .diagnostics
+                    .extend(inventory.diagnostics.iter().cloned());
+                if !check_failed {
                     let scenes = scene_selectors(&inventory, options.scene.as_deref());
-                    report
-                        .diagnostics
-                        .extend(inventory.diagnostics.iter().cloned());
                     if run_static {
                         static_suite(&context, &scenes, &mut report, &mut stop);
                     }
@@ -245,6 +252,18 @@ pub fn verify_project(
             Err(error) => {
                 report.diagnostics.extend_from_slice(error.diagnostics());
             }
+        }
+    } else if let Ok(Some(manifest)) = &manifest
+        && manifest
+            .delivery
+            .as_ref()
+            .is_some_and(|delivery| !delivery.scenes.is_empty())
+    {
+        match Inspection::scan(project, manifest) {
+            Ok(index) => {
+                report.delivery_scenes = delivery_scenes(&index, manifest, &mut report.diagnostics)
+            }
+            Err(error) => report.diagnostics.extend_from_slice(error.diagnostics()),
         }
     }
     if let Some(baseline) = gameplay_log.as_deref()
@@ -300,11 +319,15 @@ fn verify_manifest(
     options: &VerifyOptions,
     needs_inspection: bool,
 ) -> Result<Option<ProjectManifest>, ProjectCheckError> {
-    if !needs_inspection && options.budget.is_none() {
-        return Ok(None);
-    }
     match read_manifest_config(project) {
         Ok(manifest) => Ok(Some(manifest)),
+        Err(ProjectCheckError::Read { source, .. })
+            if !needs_inspection
+                && options.budget.is_none()
+                && source.kind() == io::ErrorKind::NotFound =>
+        {
+            Ok(None)
+        }
         Err(ProjectCheckError::Read { source, .. })
             if !needs_inspection
                 && options

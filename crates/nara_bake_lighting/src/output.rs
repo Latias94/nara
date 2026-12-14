@@ -8,7 +8,11 @@ use nara_asset::{
     AssetMeta, BAKED_SCENE_IMPORTER,
     source::{SourceDirectory, StagedSourceFile},
 };
-use nara_cook::{process::wait_for_lock, source::baked_scene_provenance};
+use nara_cook::{
+    baked_scene::{BakedSceneFreshness, freshness_filename},
+    process::wait_for_lock,
+    source::baked_scene_provenance,
+};
 use nara_core::{AssetId, vfs::write_atomic};
 
 use super::{BakeError, Inspection, invalid, io_at};
@@ -135,12 +139,24 @@ impl Destination {
     pub(super) fn publish(
         self,
         meta: &Path,
+        baked: AssetId,
+        bytes: &[u8],
+        freshness: &BakedSceneFreshness,
+    ) -> Result<(), BakeError> {
+        let manifest = freshness.encode(baked).map_err(invalid)?;
+        self.publish_files(meta, freshness.authored_scene_id, baked, bytes, &manifest)
+    }
+
+    fn publish_files(
+        self,
+        meta: &Path,
         authored: AssetId,
         baked: AssetId,
         bytes: &[u8],
+        manifest: &[u8],
     ) -> Result<(), BakeError> {
         let sidecar = format!(
-            "AssetMeta(id: \"{baked}\", importer: \"{BAKED_SCENE_IMPORTER}\", settings: (authored_scene: \"{authored}\"))\n"
+            "AssetMeta(id: \"{baked}\", importer: \"{BAKED_SCENE_IMPORTER}\", settings: (authored_scene: \"{authored}\", freshness: true))\n"
         );
         if let Some((directory, missing)) = self.confined {
             let mut resolved = directory;
@@ -158,9 +174,11 @@ impl Destination {
                     .ensure_authored_dir(&part)
                     .map_err(io_at(path, "create the bake output directory"))?;
             }
-            return publish_confined(&resolved, &self.path, authored, baked, bytes, &sidecar);
+            return publish_confined(
+                &resolved, &self.path, authored, baked, bytes, &sidecar, manifest,
+            );
         }
-        publish_explicit(&self.path, meta, authored, baked, bytes, &sidecar)
+        publish_explicit(&self.path, meta, authored, baked, bytes, &sidecar, manifest)
     }
 }
 
@@ -203,23 +221,54 @@ fn publish_confined(
     baked: AssetId,
     bytes: &[u8],
     sidecar: &str,
+    manifest: &[u8],
 ) -> Result<(), BakeError> {
     let existing = check_confined_pair(directory, path, authored, baked)?;
     let mut scene = stage(directory, path, bytes)?;
     let meta_path = path.with_extension("nscn.meta");
-    let staged_meta = if existing {
-        None
-    } else {
-        let mut staged = stage(directory, &meta_path, sidecar.as_bytes())?;
-        staged
-            .publish(filename(&meta_path)?, false)
-            .map_err(io_at(&meta_path, "publish the baked sidecar"))?;
-        Some(staged)
+    let manifest_name = freshness_filename(baked);
+    let manifest_path = path.with_file_name(&manifest_name);
+    let replace_manifest = match directory.open_file(&manifest_name) {
+        Ok(_) if existing => true,
+        Ok(_) => {
+            return Err(invalid(format!(
+                "freshness manifest already exists at {}",
+                manifest_path.display()
+            )));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(io_at(&manifest_path, "open the baked freshness manifest")(
+                error,
+            ));
+        }
     };
-    if let Err(error) = scene.publish(filename(path)?, existing) {
-        if let Some(meta) = staged_meta {
-            meta.remove()
+    let mut staged_manifest = stage(directory, &manifest_path, manifest)?;
+    let mut staged_meta = stage(directory, &meta_path, sidecar.as_bytes())?;
+    // Publish the sidecar marker first so an interrupted upgrade fails validation.
+    staged_meta
+        .publish(filename(&meta_path)?, existing)
+        .map_err(io_at(&meta_path, "publish the baked sidecar"))?;
+    if let Err(error) = staged_manifest.publish(&manifest_name, replace_manifest) {
+        if !existing {
+            staged_meta
+                .remove()
                 .map_err(io_at(&meta_path, "remove the uncommitted baked sidecar"))?;
+        }
+        return Err(io_at(
+            &manifest_path,
+            "publish the baked freshness manifest",
+        )(error));
+    }
+    if let Err(error) = scene.publish(filename(path)?, existing) {
+        if !existing {
+            staged_meta
+                .remove()
+                .map_err(io_at(&meta_path, "remove the uncommitted baked sidecar"))?;
+            staged_manifest.remove().map_err(io_at(
+                &manifest_path,
+                "remove the uncommitted baked freshness manifest",
+            ))?;
         }
         return Err(io_at(path, "publish the baked scene")(error));
     }
@@ -252,13 +301,18 @@ fn publish_explicit(
     baked: AssetId,
     bytes: &[u8],
     sidecar: &str,
+    manifest: &[u8],
 ) -> Result<(), BakeError> {
-    if check_pair(output, meta, authored, baked)? {
-        return write_atomic(output, bytes).map_err(io_at(output, "replace the baked scene"));
-    }
     let bundle = output
         .parent()
         .ok_or_else(|| invalid("missing baked scene directory"))?;
+    if check_pair(output, meta, authored, baked)? {
+        let directory = SourceDirectory::open_root(bundle)
+            .map_err(io_at(bundle, "open the bake output directory"))?;
+        return publish_confined(
+            &directory, output, authored, baked, bytes, sidecar, manifest,
+        );
+    }
     let directory = bundle
         .parent()
         .ok_or_else(|| invalid("missing bake output directory"))?;
@@ -274,7 +328,12 @@ fn publish_explicit(
         sidecar.as_bytes(),
     )
     .map_err(io_at(meta, "stage the baked sidecar"))?;
-    // A directory rename publishes both files together. An already published pair is nonempty.
+    let manifest_name = freshness_filename(baked);
+    write_atomic(&staged.path().join(&manifest_name), manifest).map_err(io_at(
+        &bundle.join(manifest_name),
+        "stage the baked freshness manifest",
+    ))?;
+    // A directory rename publishes the files together. An already published bundle is nonempty.
     fs::rename(staged.path(), bundle).map_err(io_at(bundle, "publish the baked output directory"))
 }
 
@@ -401,7 +460,13 @@ mod tests {
             path: path.clone(),
             confined: Some((directory, vec!["baked-lighting".into(), baked.to_string()])),
         }
-        .publish(&path.with_extension("nscn.meta"), authored, baked, b"scene")
+        .publish_files(
+            &path.with_extension("nscn.meta"),
+            authored,
+            baked,
+            b"scene",
+            b"manifest",
+        )
         .unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&bundle), mode(&reference));

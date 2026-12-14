@@ -53,6 +53,9 @@ impl Cooker {
             .resolve(asset.meta)
             .map_err(|error| asset.error(error))?;
         let bytes = self.read(asset, adapter.source_limit(), inputs.as_deref_mut())?;
+        if importer == BAKED_SCENE_IMPORTER {
+            self.check_baked_bytes(asset.id, asset.record.path(), &bytes)?;
+        }
         let source = ProjectAssetSource::new(&self.source, &self.database);
         let context = ImportContext::new(asset.meta, &self.platform);
         let context = if adapter.uses_source_path() {
@@ -73,8 +76,15 @@ impl Cooker {
                 .map(|(bundle, dependencies)| (bundle, dependencies, false))
                 .map_err(|error| asset.import_error(error))?,
         };
-        if let Some(inputs) = inputs {
-            inputs.record_dependencies(asset.record.path(), dependencies.as_ref());
+        if let Some(inputs) = inputs
+            && importer != BAKED_SCENE_IMPORTER
+        {
+            inputs.record_dependencies(
+                asset.record.path(),
+                asset.id,
+                adapter.version(),
+                dependencies.as_ref(),
+            );
         }
         Ok((bundle, hit))
     }

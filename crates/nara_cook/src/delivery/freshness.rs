@@ -14,6 +14,7 @@ use nara_core::{AssetId, vfs::DirAssetSource};
 use serde::{Deserialize, Serialize};
 
 use super::GAME_ARCHIVE;
+use crate::baked_scene::{BakeDependencies, BakeDependency, StemResolution};
 
 pub(super) const ARCHIVE_RECEIPT: &str = "game.npak.receipt.json";
 const RECEIPT_VERSION: u32 = 1;
@@ -23,7 +24,11 @@ const MAX_RECEIPT_BYTES: u64 = 256 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 pub(super) struct CookInputs {
     files: BTreeMap<AssetSourcePath, ObservedFile>,
+    // Version 1 receipts written before baked scene tracking stored only the union of stems.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     stems: BTreeSet<StemResolution>,
+    #[serde(default)]
+    imports: BTreeMap<AssetId, ObservedImport>,
     incomplete: Option<AssetSourcePath>,
 }
 
@@ -35,12 +40,14 @@ struct ObservedFile {
     content: Option<FileDigest>,
 }
 
-#[derive(Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StemResolution {
-    stem: AssetSourcePath,
-    extensions: Vec<String>,
-    resolved: AssetSourcePath,
+struct ObservedImport {
+    entry: AssetSourcePath,
+    version: String,
+    // The value indicates whether this import observed the companion's content.
+    companions: BTreeMap<AssetSourcePath, bool>,
+    stems: BTreeSet<StemResolution>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -94,6 +101,8 @@ impl CookInputs {
     pub(super) fn record_dependencies(
         &mut self,
         entry: &AssetSourcePath,
+        id: AssetId,
+        version: &str,
         dependencies: Option<&DependencyManifest>,
     ) {
         let Some(dependencies) = dependencies else {
@@ -103,13 +112,70 @@ impl CookInputs {
         for (path, fingerprint) in dependencies.files() {
             self.record_file(path, *fingerprint);
         }
-        for (stem, extensions, resolved) in dependencies.stem_resolutions() {
-            self.stems.insert(StemResolution {
-                stem: stem.clone(),
-                extensions: extensions.to_vec(),
-                resolved: resolved.clone(),
-            });
+        self.imports.insert(
+            id,
+            ObservedImport {
+                entry: entry.clone(),
+                version: version.into(),
+                companions: dependencies
+                    .files()
+                    .iter()
+                    .map(|(path, file)| (path.clone(), file.content.is_some()))
+                    .collect(),
+                stems: dependencies
+                    .stem_resolutions()
+                    .map(|(stem, extensions, resolved)| StemResolution {
+                        stem: stem.clone(),
+                        extensions: extensions.to_vec(),
+                        resolved: resolved.clone(),
+                    })
+                    .collect(),
+            },
+        );
+    }
+
+    pub(super) fn record_bake_dependencies(
+        &self,
+        id: AssetId,
+        bake: &mut BakeDependencies,
+    ) -> io::Result<()> {
+        if let Some(path) = &self.incomplete {
+            return Err(invalid(format!(
+                "could not fingerprint all inputs for '{path}'"
+            )));
         }
+        let import = self
+            .imports
+            .get(&id)
+            .ok_or_else(|| invalid(format!("Cook receipt has no import observations for {id}")))?;
+        let companions = import
+            .companions
+            .iter()
+            .map(|(path, &observed_content)| (path, observed_content));
+        for (path, observed_content) in std::iter::once((&import.entry, true)).chain(companions) {
+            let file = self
+                .files
+                .get(path)
+                .ok_or_else(|| invalid(format!("Cook receipt has no observed file '{path}'")))?;
+            let digest = if observed_content {
+                let content = file.content.as_ref().ok_or_else(|| {
+                    invalid(format!("Cook receipt has no content digest for '{path}'"))
+                })?;
+                Some(content.hash.clone())
+            } else {
+                None
+            };
+            bake.record(BakeDependency {
+                path: path.clone(),
+                asset_id: file.id,
+                digest,
+                sidecar_digest: file.sidecar_hash.clone(),
+                importer_version: (path == &import.entry).then(|| import.version.clone()),
+            })
+            .map_err(invalid)?;
+        }
+        bake.stems.extend(import.stems.iter().cloned());
+        Ok(())
     }
 
     fn record_file(&mut self, path: &AssetSourcePath, fingerprint: DependencyFingerprint) {
@@ -177,36 +243,66 @@ impl CookInputs {
                 return Err(invalid(format!("source bytes changed for '{path}'")));
             }
         }
-        if !self.stems.is_empty() {
-            let paths: BTreeSet<_> = scan
-                .database
-                .records()
-                .map(|row| row.path().as_str())
-                .collect();
-            for lookup in &self.stems {
-                let prefix = format!("{}.", lookup.stem);
-                let mut matches = paths
-                    .range::<&str, _>(prefix.as_str()..)
-                    .copied()
-                    .map_while(|path| path.strip_prefix(&prefix).map(|suffix| (path, suffix)))
-                    .filter(|&(_, suffix)| {
-                        lookup
-                            .extensions
-                            .iter()
-                            .any(|ext| suffix.eq_ignore_ascii_case(ext))
-                    });
-                if matches.next().map(|(path, _)| path) != Some(lookup.resolved.as_str())
-                    || matches.next().is_some()
-                {
-                    return Err(invalid(format!(
-                        "companion lookup changed for '{}'",
-                        lookup.stem
-                    )));
-                }
+        for lookup in self
+            .stems
+            .iter()
+            .chain(self.imports.values().flat_map(|import| &import.stems))
+        {
+            if !lookup.matches(&scan.database) {
+                return Err(invalid(format!(
+                    "companion lookup changed for '{}'",
+                    lookup.stem
+                )));
             }
         }
         Ok(())
     }
+}
+
+/// Runs a live Baozi import with the same companion tracking as the Cook cache.
+#[cfg(feature = "baozi-importer")]
+pub fn import_bake_model(
+    index: &crate::source::Inspection,
+    asset: crate::source::IndexedAsset<'_>,
+) -> Result<(nara_asset::ImportedBundle, BakeDependencies), super::DeliveryError> {
+    use super::DeliveryError;
+    use nara_asset::{AssetPathScope, ImportContext, ImporterRegistry};
+
+    let error = |error: nara_asset::ImportError| DeliveryError::AssetImport {
+        id: asset.id(),
+        path: asset.path().into(),
+        source: Box::new(error),
+    };
+    let mut importers = ImporterRegistry::new();
+    nara_import_baozi::register(&mut importers)?;
+    let adapter = importers.resolve(asset.meta()).map_err(error)?;
+    let source = index.source();
+    let bytes = asset
+        .read(&source, adapter.source_limit() as u64)
+        .map_err(|source| DeliveryError::AssetIo {
+            id: asset.id(),
+            path: asset.path().into(),
+            source,
+        })?;
+    let platform = nara_asset::cook::host_import_target();
+    let context = ImportContext::new(asset.meta(), &platform)
+        .with_project_source(&source, AssetPathScope::under(index.asset_root().clone()));
+    let (bundle, dependencies) = importers
+        .import_with_dependencies(&bytes, &context)
+        .map_err(error)?;
+    let path = asset.record().path();
+    let mut inputs = CookInputs::default();
+    inputs.record_source(path, asset.id(), asset.meta().as_ron(), &bytes);
+    inputs.record_dependencies(path, asset.id(), adapter.version(), dependencies.as_ref());
+    let mut bake = BakeDependencies::default();
+    inputs
+        .record_bake_dependencies(asset.id(), &mut bake)
+        .map_err(|error| DeliveryError::Asset {
+            id: asset.id(),
+            path: asset.path().into(),
+            message: error.to_string(),
+        })?;
+    Ok((bundle, bake))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -271,7 +367,7 @@ pub(super) fn verify(
     asset_root: &Path,
     file: File,
     mut archive: File,
-) -> io::Result<File> {
+) -> io::Result<(File, CookInputs)> {
     if file.metadata()?.len() > MAX_RECEIPT_BYTES {
         return Err(invalid("Cook freshness receipt is too large"));
     }
@@ -297,7 +393,7 @@ pub(super) fn verify(
         ));
     }
     archive.rewind()?;
-    Ok(archive)
+    Ok((archive, receipt.cook.inputs))
 }
 
 fn relative_asset_root(project: &Path, asset_root: &Path) -> io::Result<AssetSourcePath> {

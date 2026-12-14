@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use nara_asset::AssetProductRef;
+use nara_cook::baked_scene::DeliveryScene;
 use nara_core::{AssetId, DocumentId, EntityUuid};
 use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId};
 use nara_scene::authoring::{
@@ -24,6 +25,8 @@ pub struct SceneInspection {
     pub path: String,
     pub importer: String,
     pub document_id: DocumentId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery_scene: Option<DeliveryScene>,
     pub declared_assets: Vec<DeclaredAssetInspection>,
     pub entities: Vec<EntityInspection>,
     pub prefab_expansion: PrefabExpansion,
@@ -71,6 +74,17 @@ pub(in crate::workflow) fn inspect_scene_with_context(
 ) -> Result<SceneInspection, InspectError> {
     let index = &context.index;
     let asset = index.resolve(target)?;
+    let pinned = context
+        .manifest
+        .delivery
+        .as_ref()
+        .map_or(&[][..], |profile| profile.pinned_baked_scenes.as_slice());
+    let delivery_scene = matches!(
+        asset.meta().importer(),
+        nara_asset::SCENE_IMPORTER | nara_asset::BAKED_SCENE_IMPORTER
+    )
+    .then(|| index.delivery_scene(asset, pinned))
+    .transpose()?;
     let asset = if asset.meta().importer() == nara_asset::BAKED_SCENE_IMPORTER {
         let selected = index.select_scene(asset)?;
         index.resolve_scoped(&selected.authored_asset.to_string())?
@@ -79,6 +93,7 @@ pub(in crate::workflow) fn inspect_scene_with_context(
     };
     let mut diagnostics = index.diagnostics();
     diagnostics.extend(context.schema_diagnostics.iter().cloned());
+    diagnostics.extend(delivery_scene.as_ref().and_then(DeliveryScene::diagnostic));
     let catalog = match context.catalog.as_deref() {
         Ok(catalog) => catalog,
         Err(error) => {
@@ -116,6 +131,7 @@ pub(in crate::workflow) fn inspect_scene_with_context(
         path: asset.path().into(),
         importer: asset.meta().importer().into(),
         document_id: document.id,
+        delivery_scene,
         declared_assets,
         entities: document
             .entities

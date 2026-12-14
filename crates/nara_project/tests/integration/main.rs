@@ -1,6 +1,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 #[cfg(feature = "baozi-importer")]
+mod baked_scene_workflow;
+#[cfg(feature = "baozi-importer")]
 mod baozi_inspection;
 #[cfg(feature = "workflow")]
 mod fixture_target;

@@ -181,6 +181,7 @@ fn resolve_manifest_delivery(
 ) -> Result<ProjectDelivery<AssetId>, ProjectCheckError> {
     let ProjectDelivery {
         scenes,
+        pinned_baked_scenes,
         assets,
         boot_assets,
         features,
@@ -207,6 +208,7 @@ fn resolve_manifest_delivery(
     };
     Ok(ProjectDelivery {
         scenes: resolve("scenes", scenes)?,
+        pinned_baked_scenes,
         assets: resolve("assets", assets)?,
         boot_assets: resolve("boot_assets", boot_assets)?,
         features,

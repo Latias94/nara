@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use nara_asset::{
-    AssetPathScope, AssetScanError, AssetSourcePath, BAKED_SCENE_IMPORTER, ImporterRegistry,
-    ProjectAssetDatabase, SCENE_IMPORTER, cook::ImportCache,
+    AssetPathScope, AssetScanError, AssetSourcePath, ImporterRegistry, ProjectAssetDatabase,
+    cook::ImportCache,
 };
 use nara_core::{AssetId, vfs::DirAssetSource};
 use nara_manifest::{DeliveryAsset, ProjectDelivery, ProjectPaths};
@@ -11,7 +11,12 @@ use nara_reflect::ComponentSchemaCatalog;
 use super::{
     CookPolicy, DeliveryError, DeliveryReport, ExportTarget, PSO_MANIFEST, PSO_MANIFEST_COOKED,
 };
-use crate::{project::resolve_delivery_asset, schema::scene_schemas};
+use crate::{
+    baked_scene::{DeliveryScene, SceneFiles, SceneFreshness},
+    project::resolve_delivery_asset,
+    schema::scene_schemas,
+    source::IndexedAsset,
+};
 
 pub(super) use nara_asset::cook::host_import_target as host_platform;
 pub(super) use pack::Pack;
@@ -38,6 +43,8 @@ pub(super) struct Cooker {
     platform: String,
     cache_hits: usize,
     cache_misses: usize,
+    scan_error: Option<AssetScanError>,
+    delivery_scenes: Vec<DeliveryScene>,
 }
 
 pub(super) struct DeliveryRoots {
@@ -65,16 +72,15 @@ impl Cooker {
         )?;
         // Unindexed files outside the delivery closure need no sidecars. A referenced source
         // must still resolve through the asset database. Collisions and bad sidecars are errors.
-        for error in scan.errors {
-            if !matches!(
+        // Keep the scan failure until selected bakes can diagnose a missing dependency.
+        let scan_error = scan.errors.into_iter().find(|error| {
+            !matches!(
                 error,
                 AssetScanError::MissingSidecar { .. }
                     | AssetScanError::AmbiguousImporter { .. }
                     | AssetScanError::UnsupportedDiscovery { .. }
-            ) {
-                return Err(error.into());
-            }
-        }
+            )
+        });
         let catalog = ComponentSchemaCatalog::from_components(scene_schemas(&project_schemas)?)?;
         let cache = policy
             .use_import_cache
@@ -92,11 +98,13 @@ impl Cooker {
             platform: target.platform(),
             cache_hits: 0,
             cache_misses: 0,
+            scan_error,
+            delivery_scenes: Vec::new(),
         })
     }
 
     pub(super) fn resolve_roots(
-        &self,
+        &mut self,
         profile: &ProjectDelivery,
     ) -> Result<DeliveryRoots, DeliveryError> {
         let resolve = |field, assets: &[DeliveryAsset]| {
@@ -105,24 +113,23 @@ impl Cooker {
                 .map(|asset| resolve_delivery_asset(&self.database, &self.scope, field, asset))
                 .collect::<Result<Vec<_>, _>>()
         };
-        let scenes = resolve("scenes", &profile.scenes)?
-            .into_iter()
-            .map(|id| {
+        let scenes = resolve("scenes", &profile.scenes)?;
+        let files = SceneFiles::new(&self.source, &self.database);
+        self.delivery_scenes = scenes
+            .iter()
+            .map(|&id| {
                 let source = self.asset(id)?;
-                // Custom importers select their product kind when they run.
-                if !matches!(
-                    source.meta.importer(),
-                    SCENE_IMPORTER | BAKED_SCENE_IMPORTER
-                ) {
-                    return Ok(id);
-                }
-                let asset = crate::source::IndexedAsset::new(source.record)
-                    .ok_or(DeliveryError::MissingAsset(id))?;
-                crate::source::resolve_scene_selection(&self.database, asset)
-                    .map(|selection| selection.delivery_product.source_id())
+                let asset =
+                    IndexedAsset::new(source.record).ok_or(DeliveryError::MissingAsset(id))?;
+                files
+                    .delivery_scene(asset, profile.pinned_baked_scenes.contains(&id))
                     .map_err(|error| source.error(error))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        DeliveryError::check_baked_scenes(&self.delivery_scenes)?;
+        if let Some(error) = self.scan_error.take() {
+            return Err(error.into());
+        }
         let boot_assets = resolve("boot_assets", &profile.boot_assets)?;
         let mut assets = resolve("assets", &profile.assets)?;
         assets.extend(&boot_assets);
@@ -133,13 +140,49 @@ impl Cooker {
         })
     }
 
-    pub(super) fn report(
+    fn check_baked_bytes(
         &self,
+        id: AssetId,
+        path: &AssetSourcePath,
+        bytes: &[u8],
+    ) -> Result<(), DeliveryError> {
+        let Some(scene) = self
+            .delivery_scenes
+            .iter()
+            .find(|scene| scene.baked_asset_id == Some(id))
+        else {
+            return Ok(());
+        };
+        let digest = blake3::hash(bytes).to_hex();
+        if scene.baked_digest.as_deref() != Some(digest.as_str()) {
+            let mut scenes = self.delivery_scenes.clone();
+            for scene in scenes
+                .iter_mut()
+                .filter(|scene| scene.baked_asset_id == Some(id))
+            {
+                scene.baked_digest = Some(digest.to_string());
+                scene.freshness = SceneFreshness::Stale {
+                    first_changed_dependency: path.to_string(),
+                    reason: "baked output changed during Cook".into(),
+                };
+            }
+            return DeliveryError::check_baked_scenes(&scenes);
+        }
+        Ok(())
+    }
+
+    pub(super) fn report(
+        self,
         archive: PathBuf,
         executable: Option<PathBuf>,
         bytes: u64,
         assets: usize,
     ) -> DeliveryReport {
+        let diagnostics = self
+            .delivery_scenes
+            .iter()
+            .filter_map(DeliveryScene::diagnostic)
+            .collect();
         DeliveryReport {
             pso_manifest: cfg!(feature = "3d").then(|| archive.with_file_name(PSO_MANIFEST)),
             pso_manifest_cooked: cfg!(feature = "3d")
@@ -153,6 +196,8 @@ impl Cooker {
             bytes,
             cache_hits: self.cache_hits,
             cache_misses: self.cache_misses,
+            delivery_scenes: self.delivery_scenes,
+            diagnostics,
         }
     }
 }

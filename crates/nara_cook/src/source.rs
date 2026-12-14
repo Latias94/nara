@@ -24,6 +24,7 @@ use nara_scene::authoring::SceneDocument;
 use thiserror::Error;
 
 use crate::{
+    baked_scene::{DeliveryScene, SceneFiles},
     diagnostics::Diagnostic,
     project::{AssetSelection, ProjectCheckError, read_manifest_config, select_asset},
     schema::{SCHEMA_CACHE_PATH, builtin_scene_catalog, read_schema_cache, scene_schema_refs},
@@ -244,6 +245,16 @@ impl Inspection {
         self.select_scene(self.resolve_scoped(target)?)
     }
 
+    /// Reports delivery provenance without requiring the authored source of a pinned bake.
+    pub fn delivery_scene(
+        &self,
+        asset: IndexedAsset<'_>,
+        pinned_baked_scenes: &[AssetId],
+    ) -> Result<DeliveryScene, InspectError> {
+        SceneFiles::new(&self.directory, &self.scan.database)
+            .delivery_scene(asset, pinned_baked_scenes.contains(&asset.id()))
+    }
+
     pub fn diagnostics(&self) -> Vec<Diagnostic> {
         self.scan.errors.iter().map(Diagnostic::from).collect()
     }
@@ -356,8 +367,10 @@ pub struct SceneSelection {
 }
 
 #[derive(serde::Deserialize)]
-struct BakedSceneSettings {
-    authored_scene: AssetId,
+pub(crate) struct BakedSceneSettings {
+    pub(crate) authored_scene: AssetId,
+    #[serde(default)]
+    pub(crate) freshness: bool,
 }
 
 pub fn baked_scene_id(authored: AssetId) -> Option<AssetId> {
@@ -367,19 +380,26 @@ pub fn baked_scene_id(authored: AssetId) -> Option<AssetId> {
 
 /// Reads the baked scene sidecar and verifies the derived identity of its published scene.
 pub fn baked_scene_provenance(meta: &AssetMeta, baked: AssetId) -> Result<AssetId, String> {
+    Ok(baked_scene_settings(meta, baked)?.authored_scene)
+}
+
+pub(crate) fn baked_scene_settings(
+    meta: &AssetMeta,
+    baked: AssetId,
+) -> Result<BakedSceneSettings, String> {
     if meta.importer() != BAKED_SCENE_IMPORTER || meta.id() != baked {
         return Err(format!("asset UUID {baked} belongs to a different source"));
     }
-    let authored = meta
+    let settings = meta
         .settings::<BakedSceneSettings>()
-        .map_err(|error| error.to_string())?
-        .authored_scene;
+        .map_err(|error| error.to_string())?;
+    let authored = settings.authored_scene;
     if baked_scene_id(authored) != Some(baked) {
         return Err(format!(
             "invalid authored scene identity {authored} for baked scene {baked}"
         ));
     }
-    Ok(authored)
+    Ok(settings)
 }
 
 pub fn resolve_scene_selection(
@@ -474,6 +494,20 @@ pub fn read_scene_document(
     asset: IndexedAsset<'_>,
     catalog: &ComponentSchemaCatalog,
 ) -> Result<SceneDocument, InspectError> {
+    check_scene_importer(asset)?;
+    read_document(index, asset, catalog.components())
+}
+
+pub fn read_scene_document_with_digest(
+    index: &Inspection,
+    asset: IndexedAsset<'_>,
+    catalog: &ComponentSchemaCatalog,
+) -> Result<(SceneDocument, blake3::Hash), InspectError> {
+    check_scene_importer(asset)?;
+    read_document_with_digest(index, asset, catalog.components())
+}
+
+fn check_scene_importer(asset: IndexedAsset<'_>) -> Result<(), InspectError> {
     if !matches!(asset.meta.importer(), SCENE_IMPORTER | PREFAB_IMPORTER) {
         return Err(asset
             .locate(Diagnostic::error(
@@ -486,7 +520,7 @@ pub fn read_scene_document(
             ))
             .into());
     }
-    read_document(index, asset, catalog.components())
+    Ok(())
 }
 
 fn read_document(
@@ -495,7 +529,25 @@ fn read_document(
     schemas: &[ComponentSchema],
 ) -> Result<SceneDocument, InspectError> {
     let bytes = index.document_bytes(asset)?;
-    let text = std::str::from_utf8(&bytes).map_err(|error| {
+    parse_document(asset, schemas, &bytes)
+}
+
+fn read_document_with_digest(
+    index: &Inspection,
+    asset: IndexedAsset<'_>,
+    schemas: &[ComponentSchema],
+) -> Result<(SceneDocument, blake3::Hash), InspectError> {
+    let bytes = index.document_bytes(asset)?;
+    let document = parse_document(asset, schemas, &bytes)?;
+    Ok((document, blake3::hash(&bytes)))
+}
+
+fn parse_document(
+    asset: IndexedAsset<'_>,
+    schemas: &[ComponentSchema],
+    bytes: &[u8],
+) -> Result<SceneDocument, InspectError> {
+    let text = std::str::from_utf8(bytes).map_err(|error| {
         asset.locate(Diagnostic::error(
             "nara.scene.invalid_utf8",
             "scene",
@@ -535,6 +587,20 @@ pub fn load_prefab(
     id: AssetId,
     schema: &[ComponentSchema],
 ) -> Result<SceneDocument, InspectError> {
+    read_document(index, prefab_asset(index, id)?, schema)
+}
+
+pub fn load_prefab_with_digest<'a>(
+    index: &'a Inspection,
+    id: AssetId,
+    schema: &[ComponentSchema],
+) -> Result<(IndexedAsset<'a>, SceneDocument, blake3::Hash), InspectError> {
+    let asset = prefab_asset(index, id)?;
+    let (document, digest) = read_document_with_digest(index, asset, schema)?;
+    Ok((asset, document, digest))
+}
+
+fn prefab_asset(index: &Inspection, id: AssetId) -> Result<IndexedAsset<'_>, InspectError> {
     let Some(asset) = index
         .record_for_id(id)
         .and_then(|record| index.indexed_asset(record))
@@ -559,7 +625,7 @@ pub fn load_prefab(
             ))
             .into());
     }
-    read_document(index, asset, schema)
+    Ok(asset)
 }
 
 #[cfg(feature = "baozi-importer")]

@@ -15,6 +15,7 @@ use std::{borrow::Cow, collections::BTreeMap, path::Path};
 #[cfg(feature = "replay")]
 use nara_asset::ImporterRegistry;
 use nara_asset::{AssetProductRef, MODEL_IMPORTER, NpakEntryKind};
+use nara_cook::baked_scene::DeliveryScene;
 #[cfg(feature = "replay")]
 use nara_cook::check::{check_inventory, inspection_importers};
 use nara_cook::schema::SCHEMA_CACHE_PATH;
@@ -59,6 +60,7 @@ pub struct ProjectInspection {
     pub editor: ProjectEditor,
     #[serde(serialize_with = "serialize_delivery")]
     pub delivery: Option<ProjectDelivery>,
+    pub delivery_scenes: Vec<DeliveryScene>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub plugin_ids: Vec<String>,
     pub schema_cache: SchemaCacheInspection,
@@ -73,6 +75,8 @@ fn serialize_delivery<S: Serializer>(
     #[derive(Serialize)]
     struct DeliveryInspection<'a> {
         scenes: &'a [DeliveryAsset],
+        #[serde(skip_serializing_if = "<[AssetId]>::is_empty")]
+        pinned_baked_scenes: &'a [AssetId],
         assets: &'a [DeliveryAsset],
         #[serde(skip_serializing_if = "<[DeliveryAsset]>::is_empty")]
         boot_assets: &'a [DeliveryAsset],
@@ -90,6 +94,7 @@ fn serialize_delivery<S: Serializer>(
         .as_ref()
         .map(|profile| DeliveryInspection {
             scenes: &profile.scenes,
+            pinned_baked_scenes: &profile.pinned_baked_scenes,
             assets: &profile.assets,
             boot_assets: &profile.boot_assets,
             features: &profile.features,
@@ -255,6 +260,7 @@ impl InspectionContext {
         let cargo = CargoPackage::read(project).map_err(|error| Diagnostic::from(&error))?;
         let mut diagnostics = index.diagnostics();
         diagnostics.extend(self.schema_diagnostics.iter().cloned());
+        let delivery_scenes = delivery_scenes(index, manifest, &mut diagnostics);
         Ok(ProjectInspection {
             schema_version: INSPECT_SCHEMA_VERSION,
             ok: diagnostics_ok(&diagnostics),
@@ -265,6 +271,7 @@ impl InspectionContext {
             default_binary: cargo.default_binary().into(),
             editor: manifest.editor.clone(),
             delivery: manifest.delivery.clone(),
+            delivery_scenes,
             plugin_ids: manifest.plugins.keys().cloned().collect(),
             schema_cache: self.schema_cache.clone(),
             assets: index
@@ -285,6 +292,34 @@ impl InspectionContext {
             diagnostics,
         })
     }
+}
+
+pub(super) fn delivery_scenes(
+    index: &Inspection,
+    manifest: &ProjectManifest,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<DeliveryScene> {
+    let Some(profile) = &manifest.delivery else {
+        return Vec::new();
+    };
+    profile
+        .scenes
+        .iter()
+        .filter_map(|entry| {
+            // Unresolved selections belong to the inventory and manifest checks.
+            let asset = index.resolve_scoped(&entry.to_string()).ok()?;
+            match index.delivery_scene(asset, &profile.pinned_baked_scenes) {
+                Ok(scene) => {
+                    diagnostics.extend(scene.diagnostic());
+                    Some(scene)
+                }
+                Err(error) => {
+                    diagnostics.extend_from_slice(error.diagnostics());
+                    None
+                }
+            }
+        })
+        .collect()
 }
 
 /// Reads project metadata and inventories all admissible assets, with diagnostics for rejected entries.

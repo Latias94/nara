@@ -5,7 +5,7 @@ use std::{
 };
 
 use nara_bake_lighting::{BakeLightingOptions, bake_project_lighting};
-use nara_cook::delivery::cook_project;
+use nara_cook::delivery::{DeliveryError, cook_project};
 use nara_dev_protocol::visual_verification::CaptureSettings;
 use serde::Deserialize;
 use serde_json::json;
@@ -47,9 +47,19 @@ pub(super) fn cook(project: &Path, control: &ToolControl<'_>) -> ToolOutput {
             diagnostics.push(Diagnostic::from(&error));
             diagnostics.sort_unstable();
             diagnostics.dedup();
+            if let DeliveryError::StaleBakedScene {
+                delivery_scenes, ..
+            } = error
+            {
+                return ToolOutput::report(
+                    &json!({ "delivery_scenes": delivery_scenes }),
+                    &diagnostics,
+                );
+            }
             return ToolOutput::from_diagnostics(&diagnostics);
         }
     };
+    diagnostics.extend(report.diagnostics);
     diagnostics.sort_unstable();
     let segmented = report.segmented.as_ref();
     ToolOutput::report(
@@ -64,6 +74,7 @@ pub(super) fn cook(project: &Path, control: &ToolControl<'_>) -> ToolOutput {
             "assets": report.assets,
             "cache_hits": report.cache_hits,
             "cache_misses": report.cache_misses,
+            "delivery_scenes": report.delivery_scenes,
         }),
         &diagnostics,
     )

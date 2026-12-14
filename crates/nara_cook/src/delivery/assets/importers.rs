@@ -37,7 +37,7 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
         &mut importers,
         BAKED_SCENE_IMPORTER,
         BAKED_SCENE_EXTENSIONS,
-        "nara.baked-scene.nscn.v1",
+        crate::baked_scene::BAKED_SCENE_IMPORT_VERSION,
         MAX_NPAK_ENTRY_BYTES,
         NpakEntryKind::Scene,
         |bytes, _| {

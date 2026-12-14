@@ -217,6 +217,7 @@ fn delivery_profiles() -> [ProjectDelivery; 2] {
         ProjectDelivery::default(),
         toml::from_str(
             "scenes = ['f2ccaa32-1010-7000-8000-000000000001']\n\
+             pinned_baked_scenes = ['f2ccaa32-1010-7000-8000-000000000002']\n\
              web_features = ['web']\n\
              web_static_dir = 'public'\n\
              web_boot_module = 'scripts/start.js'\n\
