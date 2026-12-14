@@ -285,11 +285,13 @@ fn dirty_range(before: &[u8], after: &[u8]) -> Option<std::ops::Range<usize>> {
 }
 
 impl CustomBindings {
-    pub(super) fn begin_frame(&mut self, frame: u64) {
+    pub(super) fn begin_frame(&mut self, world: &nara_ecs::World, frame: u64) {
         self.groups
-            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 3);
-        self.uniforms
-            .retain(|_, slot| frame.saturating_sub(slot.used) <= 3);
+            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 120);
+        self.uniforms.retain(|key, slot| {
+            let idle = frame.saturating_sub(slot.used);
+            idle <= 3 || (idle <= 600 && world.get::<Material3d>(key.entity).is_some())
+        });
     }
 
     pub(super) fn prepare_previous(

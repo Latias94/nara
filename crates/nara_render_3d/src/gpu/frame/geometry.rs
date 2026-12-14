@@ -26,7 +26,7 @@ impl GeometryBindings {
 
     fn prune(&mut self) {
         self.entries.retain(|entry| {
-            self.frame.saturating_sub(entry.used) <= 3 && entry.residency.is_live()
+            self.frame.saturating_sub(entry.used) <= 120 && entry.residency.is_live()
         });
     }
 

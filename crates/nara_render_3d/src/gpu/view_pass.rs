@@ -354,7 +354,7 @@ impl RenderViewPass for Gpu3dPass {
             gpu.normal.prune(self.frame);
             gpu.prune_surface_resolve_groups(self.frame);
             gpu.images.begin_frame(self.frame);
-            gpu.custom_bindings.begin_frame(self.frame);
+            gpu.custom_bindings.begin_frame(world, self.frame);
             gpu.ibl.begin_frame();
             gpu.lightmaps.begin_frame();
             gpu.color_bindings = None;

@@ -476,11 +476,11 @@ impl ImageBindings {
         self.views.clear();
         self.pending.clear();
         self.packed
-            .retain(|_, entry| frame.saturating_sub(entry.used) <= 3);
+            .retain(|_, entry| frame.saturating_sub(entry.used) <= 120);
         self.storage
-            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 3);
+            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 120);
         self.materials.retain(|_, binding| {
-            frame.saturating_sub(binding.used) <= 3
+            frame.saturating_sub(binding.used) <= 120
                 && binding
                     .packed
                     .as_ref()

@@ -351,7 +351,14 @@ mod native {
                 return Ok(());
             };
             if world.resource::<UiState>().presented.is_none() {
-                let pixels = pixels.read_timeout(&gpu, Duration::from_secs(5))?;
+                let timeout = if gpu.adapter().get_info().device_type
+                    == nara::render_wgpu::wgpu::DeviceType::Cpu
+                {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::from_secs(5)
+                };
+                let pixels = pixels.read_timeout(&gpu, timeout)?;
                 check_pixels(&pixels);
             }
 
