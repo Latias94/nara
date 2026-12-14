@@ -16,6 +16,7 @@ struct CameraPost {
 @group(0) @binding(4) var auxiliary: texture_2d<f32>;
 // View-local color history for TAA tile velocities for motion blur, or RGB F0 and reflectance weight for SSR.
 @group(0) @binding(5) var scratch: texture_2d<f32>;
+// Reactive mask for TAA, or environment specular buffer for SSR.
 @group(0) @binding(6) var specular_environment_buffer: texture_2d<f32>;
 
 fn clamp_pixel(pixel: vec2i) -> vec2i {
@@ -38,6 +39,10 @@ fn depth_at(pixel: vec2i) -> f32 {
 
 fn aux_at(pixel: vec2i) -> vec4f {
     return textureLoad(auxiliary, clamp_pixel(pixel), 0);
+}
+
+fn reactive_at(pixel: vec2i) -> f32 {
+    return textureLoad(specular_environment_buffer, clamp_pixel(pixel), 0).r;
 }
 
 // Solve the actual reverse-Z projection for positive view-axis distance. This also

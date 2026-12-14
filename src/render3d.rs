@@ -10,9 +10,14 @@
 //! Inspect a submitted view's active effects and fallbacks with [`Gpu3dPass::gi_status`].
 
 #[cfg(feature = "gi-3d")]
-pub use nara_gi_3d::{DdgiCascade3d, DdgiVolume3d, Gi3dPlugin, SscsSettings, install_gi_3d};
+pub use nara_gi_3d::{
+    DdgiCascade3d, DdgiVolume3d, Gi3dPlugin, GiDirtyRegion3d, GiDirtyRegionShape3d,
+    GiEmissiveProxy3d, GiEmissiveProxyShape3d, SscsSettings, install_gi_3d,
+};
 #[cfg(feature = "render-3d")]
-pub use nara_post_process_3d::PostProcess3dPlugin;
+pub use nara_post_process_3d::{
+    InkCreasePass3d, InkCreaseSettings3d, PainterlyPass3d, PainterlySettings3d, PostProcess3dPlugin,
+};
 pub use nara_render_3d::*;
 
 /// Installs the stock 3D renderer and its per-camera post-process effects.
@@ -35,8 +40,14 @@ impl nara_app::PluginGroup for Render3dPlugin {
 
 pub mod prelude {
     #[cfg(feature = "gi-3d")]
-    pub use super::{DdgiCascade3d, DdgiVolume3d, Gi3dPlugin, SscsSettings, install_gi_3d};
+    pub use super::{
+        DdgiCascade3d, DdgiVolume3d, Gi3dPlugin, GiDirtyRegion3d, GiDirtyRegionShape3d,
+        GiEmissiveProxy3d, GiEmissiveProxyShape3d, SscsSettings, install_gi_3d,
+    };
     #[cfg(feature = "render-3d")]
-    pub use super::{PostProcess3dPlugin, Render3dPlugin};
+    pub use super::{
+        InkCreasePass3d, InkCreaseSettings3d, PainterlyPass3d, PainterlySettings3d,
+        PostProcess3dPlugin, Render3dPlugin,
+    };
     pub use nara_render_3d::prelude::*;
 }

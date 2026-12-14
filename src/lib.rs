@@ -331,7 +331,9 @@ pub mod prelude {
         FontFace, FretAction, FretHostBindings, Ui, UiActionEvent, UiDocument, UiDocumentAsset,
         UiId, UiOverlay, UiSafeAreaMode, UiSurfaceMode, UiValue, WorldUi3d, WorldUiBillboard,
         WorldUiMount, WorldUiResolution, WorldUiSource,
-        binding::{UiBindable, UiBindingAppExt},
+        binding::{
+            UiBindable, UiBindingAppExt, UiEditPhase, UiLivePreviewMode, UiTransactionOutcome,
+        },
         mount_ui_asset,
     };
     #[cfg(feature = "presentation-ui")]

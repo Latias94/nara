@@ -156,10 +156,10 @@ camera_pass!(
     |settings| settings.enabled
         && (bounded(settings.blend_factor, 0.0, 0.99) > 0.0
             || bounded(settings.sharpen_strength, 0.0, 1.0) > 0.0),
-    2,
+    3,
     Taa,
-    [depth, velocity],
-    [depth, velocity]
+    [depth, velocity, reactive],
+    [depth, velocity, reactive]
 );
 
 const TAA_HISTORY: &str = "nara.taa.color";
@@ -183,6 +183,7 @@ impl TaaPass {
         let scene = graph.read(0)?.target.view;
         let depth = graph.read(1)?.target.view;
         let velocity = graph.read(2)?.target.view;
+        let reactive = graph.read(3)?.target.view;
         let (current, previous, valid) = {
             let [pair] = context.prepare_history_group(
                 id,
@@ -217,7 +218,7 @@ impl TaaPass {
                 depth,
                 velocity,
                 previous.as_ref().unwrap_or(scene),
-                scene,
+                reactive,
             ],
         );
         kernel.draw(

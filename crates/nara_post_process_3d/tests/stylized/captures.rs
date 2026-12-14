@@ -441,3 +441,249 @@ fn stylized_camera_settings_validate_ranges_and_fades() {
         .is_err()
     );
 }
+
+#[derive(Default)]
+struct RightHalfReactiveFeature {
+    pipeline: Option<wgpu::RenderPipeline>,
+}
+
+impl nara_render_3d::RenderFeature3d for RightHalfReactiveFeature {
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        nara_render_3d::FeatureDescriptor {
+            flags: nara_render_3d::FeatureFlags::WRITE_SURFACE_OUTPUTS,
+            ..nara_render_3d::FeatureDescriptor::new(
+                nara_render_3d::RenderFeature3dStage::AfterOpaque,
+            )
+        }
+    }
+
+    fn prepare_surface_output(
+        &mut self,
+        output: nara_render_3d::FeatureSurfaceOutputs,
+        gpu: &mut nara_render_3d::RenderFeature3dPrepare<'_, '_>,
+        view: &nara_render_3d::RenderFeature3dView<'_>,
+    ) -> Result<(), nara_render_core::gpu::WgpuRenderError> {
+        if output != nara_render_3d::FeatureSurfaceOutputs::ReactiveMask {
+            return Ok(());
+        }
+        self.pipeline.get_or_insert_with(|| {
+            let shader = gpu
+                .device()
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("right_half_reactive_mask"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        r"
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let vertices = array<vec2f, 6>(
+        vec2f(0.0, -1.0), vec2f(1.0, -1.0), vec2f(0.0, 1.0),
+        vec2f(0.0, 1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0),
+    );
+    return vec4f(vertices[i], 0.5, 1.0);
+}
+@fragment fn fs_main() -> @location(0) f32 { return 1.0; }
+"
+                        .into(),
+                    ),
+                });
+            nara_render_core::gpu::RasterPipeline {
+                vertex: (&shader, "vs_main"),
+                samples: view.sample_count,
+                depth: Some(nara_render_core::gpu::depth_state(
+                    view.depth_format,
+                    false,
+                    wgpu::CompareFunction::Always,
+                )),
+                ..nara_render_core::gpu::RasterPipeline::fullscreen(
+                    "right_half_reactive_mask",
+                    &shader,
+                    "fs_main",
+                    &[Some(view.color_format.into())],
+                )
+            }
+            .create(gpu.device())
+        });
+        Ok(())
+    }
+
+    fn draw_surface_output(
+        &mut self,
+        output: nara_render_3d::FeatureSurfaceOutputs,
+        pass: &mut wgpu::RenderPass<'_>,
+        _: &nara_render_3d::RenderFeature3dView<'_>,
+    ) -> Result<(), nara_render_core::gpu::WgpuRenderError> {
+        if output == nara_render_3d::FeatureSurfaceOutputs::ReactiveMask
+            && let Some(pipeline) = &self.pipeline
+        {
+            pass.set_pipeline(pipeline);
+            pass.draw(0..6, 0..1);
+        }
+        Ok(())
+    }
+}
+
+fn checkerboard_material(invert: bool) -> StandardMaterial {
+    let side = 128u32;
+    let mut texels = Vec::with_capacity((side * side * 4) as usize);
+    for y in 0..side {
+        for x in 0..side {
+            let bright = ((x + y) % 2 == 0) ^ invert;
+            let v = if bright { 235u8 } else { 25u8 };
+            texels.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let texture = ImageAsset::new(
+        ImageExtent::new(side, side),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        texels,
+    )
+    .unwrap();
+    StandardMaterial::matte(Color::WHITE, 0.9)
+        .with_base_color_texture(TextureBinding3d {
+            texture: texture.into(),
+            sampler: SamplerDescriptor::NEAREST_CLAMP,
+            uv_set: TextureUvSet::Uv0,
+            uv_transform: UvTransform2d::IDENTITY,
+        })
+        .unwrap()
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn reactive_mask_attenuates_taa_ghosting_and_protects_painterly_region() {
+    use nara_render_3d::Gpu3dPass;
+    use nara_render_core::gpu::RenderPassRegistry;
+
+    let mut builder = fixture();
+    {
+        let world = builder.app_mut().world_mut().unwrap();
+        world
+            .get_non_send_mut::<RenderPassRegistry>()
+            .unwrap()
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+            .unwrap()
+            .register_feature(RightHalfReactiveFeature::default());
+    }
+    let world = builder.app_mut().world_mut().unwrap();
+    let extent = Extent2d {
+        width: 192,
+        height: 128,
+    };
+    let target = image(world, extent);
+    let camera = world
+        .spawn((
+            Camera3d {
+                clear_color: Some(Color::rgb(0.05, 0.05, 0.05)),
+                viewport_clear: false,
+                ..camera(
+                    target,
+                    Projection3d::Orthographic {
+                        viewport_height: 4.0,
+                        near: 0.1,
+                        far: 20.0,
+                    },
+                )
+            },
+            Transform3d::from_translation(Vec3::new(0.0, 0.0, 6.0))
+                .try_looking_at(Vec3::ZERO, Vec3::Y)
+                .unwrap(),
+            HdrSettings::linear(),
+            TaaSettings {
+                enabled: true,
+                blend_factor: 0.90,
+                variance_gamma: 4.0,
+                sharpen_strength: 0.0,
+            },
+            TemporalJitter3d {
+                enabled: false,
+                ..Default::default()
+            },
+            PainterlySettings3d::default(),
+        ))
+        .id();
+    world.spawn(AmbientLight {
+        intensity: 1.0,
+        ..Default::default()
+    });
+    let wall = world
+        .spawn(cuboid(
+            Vec3::new(8.0, 5.0, 0.4),
+            Vec3::ZERO,
+            checkerboard_material(false),
+        ))
+        .id();
+    // Seed TAA history on phase A checkerboard (every 3x3 neighborhood spans both dark and bright).
+    let mut runner = builder.start().unwrap();
+    let (_, phase_a) = screenshot(&mut runner, target);
+    let _ = screenshot(&mut runner, target);
+    // Flip checkerboard to inverted phase B without moving geometry; reactive right half must snap cleanly.
+    change(&mut runner, |world| {
+        *world.get_mut::<StandardMaterial>(wall).unwrap() = checkerboard_material(true);
+    });
+    let (_, after_flip) = screenshot(&mut runner, target);
+    let mut left_change = 0u64;
+    let mut right_change = 0u64;
+    for y in 24..104 {
+        for x in 24..72 {
+            left_change += u64::from(difference(&phase_a.at(x, y), &after_flip.at(x, y)));
+        }
+        for x in 120..168 {
+            right_change += u64::from(difference(&phase_a.at(x, y), &after_flip.at(x, y)));
+        }
+    }
+    assert!(
+        right_change > left_change * 2,
+        "reactive mask did not suppress TAA history ghosting (left_change={left_change}, right_change={right_change})"
+    );
+
+    // Now test Painterly protection using a textured wall across both halves and high HDR threshold.
+    change(&mut runner, |world| {
+        *world.get_mut::<StandardMaterial>(wall).unwrap() =
+            painted_wood(Color::rgb(0.45, 0.36, 0.24));
+        world.get_mut::<TaaSettings>(camera).unwrap().enabled = false;
+    });
+    let (_, raw_wall) = screenshot(&mut runner, target);
+    change(&mut runner, |world| {
+        *world.get_mut::<PainterlySettings3d>(camera).unwrap() = PainterlySettings3d {
+            enabled: true,
+            strength: 1.0,
+            brush_radius: 4.5,
+            anisotropy: 0.9,
+            sharpness: 8.0,
+            highlight_threshold: 50.0,
+            highlight_protection: 1.0,
+            distance_fade_start: 100.0,
+            distance_fade_end: 200.0,
+        };
+    });
+    let (_, painterly_wall) = screenshot(&mut runner, target);
+    let mut left_diff = 0u64;
+    let mut right_diff = 0u64;
+    for y in 24..104 {
+        for x in 24..72 {
+            left_diff += u64::from(difference(&raw_wall.at(x, y), &painterly_wall.at(x, y)));
+        }
+        for x in 120..168 {
+            right_diff += u64::from(difference(&raw_wall.at(x, y), &painterly_wall.at(x, y)));
+        }
+    }
+    assert!(
+        left_diff > 5_000,
+        "non-reactive left half was not smoothed by painterly pass (diff={left_diff})"
+    );
+    assert_eq!(
+        right_diff, 0,
+        "reactive right half was altered by painterly pass (diff={right_diff})"
+    );
+    // Warm up ring/history bind-group caches and verify 0 steady GPU allocations with both TAA and Painterly enabled.
+    change(&mut runner, |world| {
+        world.get_mut::<TaaSettings>(camera).unwrap().enabled = true;
+    });
+    for _ in 0..5 {
+        screenshot(&mut runner, target);
+    }
+    for _ in 0..4 {
+        let (output, _) = screenshot(&mut runner, target);
+        zero_gpu_work(&output);
+    }
+}

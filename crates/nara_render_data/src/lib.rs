@@ -181,6 +181,8 @@ macro_rules! render_components {
             SsilSettings,
             SscsSettings,
             DdgiVolume3d,
+            GiDirtyRegion3d,
+            GiEmissiveProxy3d,
             AmbientCubeGrid3d,
             HdrSettings,
             SharpenSettings,

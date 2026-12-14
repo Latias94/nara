@@ -2297,11 +2297,15 @@ mod gpu {
                 * if bark { 0.0 } else { 1.0 };
             let ripple = amplitude * angle.sin();
             let branch_sway = if bark {
-                sway * 0.12 * aux.wind_tip_weight * (sway_phase + aux.wind_phase * std::f32::consts::TAU).sin()
+                sway * 0.12
+                    * aux.wind_tip_weight
+                    * (sway_phase + aux.wind_phase * std::f32::consts::TAU).sin()
             } else {
                 0.0
             };
-            let position = local + along * (sway * aux.wind_bend_weight + branch_sway) + lateral * (ripple * h);
+            let position = local
+                + along * (sway * aux.wind_bend_weight + branch_sway)
+                + lateral * (ripple * h);
             if local.y == 0.0 && aux.wind_bend_weight == 0.0 && branch_sway == 0.0 {
                 assert_eq!(position, local);
             }

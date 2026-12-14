@@ -12,11 +12,17 @@ use nara_render_data::{InkCreaseSettings3d, PainterlySettings3d};
 
 use crate::multi_pass::{MultiPassEffect, MultiPassInput, MultiPassScratchSpec, MultiPassStage};
 
-const LABELS: &[&str] = &[Render3dShared::DEPTH_LABEL, Render3dShared::NORMAL_LABEL];
+const PAINTERLY_LABELS: &[&str] = &[
+    Render3dShared::DEPTH_LABEL,
+    Render3dShared::NORMAL_LABEL,
+    Render3dShared::REACTIVE_MASK_LABEL,
+];
+const INK_LABELS: &[&str] = &[Render3dShared::DEPTH_LABEL, Render3dShared::NORMAL_LABEL];
 const FLOAT: wgpu::TextureSampleType = wgpu::TextureSampleType::Float { filterable: true };
 const COLOR: MultiPassInput = MultiPassInput::GraphRead(0, FLOAT);
 const DEPTH: MultiPassInput = MultiPassInput::GraphRead(1, wgpu::TextureSampleType::Depth);
 const NORMAL: MultiPassInput = MultiPassInput::GraphRead(2, FLOAT);
+const REACTIVE: MultiPassInput = MultiPassInput::GraphRead(3, FLOAT);
 const HALF_TENSOR: MultiPassScratchSpec = MultiPassScratchSpec {
     half_resolution: true,
     format: wgpu::TextureFormat::Rgba16Float,
@@ -34,7 +40,7 @@ pub(super) const PAINTERLY: &[MultiPassStage] = &[
     },
     MultiPassStage {
         fragment_entry: "fs_painterly",
-        inputs: &[COLOR, DEPTH, NORMAL, MultiPassInput::Scratch(1)],
+        inputs: &[COLOR, DEPTH, NORMAL, MultiPassInput::Scratch(1), REACTIVE],
         output: None,
     },
 ];
@@ -58,7 +64,7 @@ struct StylizedUniform {
 pub(super) const UNIFORM_SIZE: u64 = size_of::<StylizedUniform>() as u64;
 
 macro_rules! stylized_pass {
-    ($(#[$doc:meta])* $pass:ident, $settings:ident, $name:literal, $scratch:expr, $stages:expr,
+    ($(#[$doc:meta])* $pass:ident, $settings:ident, $name:literal, $labels:expr, $scratch:expr, $stages:expr,
         $active:expr, $parameters:expr) => {
         $(#[$doc])*
         pub struct $pass {
@@ -88,7 +94,7 @@ macro_rules! stylized_pass {
             }
 
             fn required_view_transients(&self) -> &[&'static str] {
-                LABELS
+                $labels
             }
 
             fn plan_view_with_gpu(
@@ -142,6 +148,7 @@ stylized_pass!(
     PainterlyPass3d,
     PainterlySettings3d,
     "nara_painterly",
+    PAINTERLY_LABELS,
     &[HALF_TENSOR; 2],
     PAINTERLY,
     |settings: &PainterlySettings3d| settings.strength > 0.0,
@@ -167,6 +174,7 @@ stylized_pass!(
     InkCreasePass3d,
     InkCreaseSettings3d,
     "nara_ink_crease",
+    INK_LABELS,
     &[],
     INK_CREASE,
     |settings: &InkCreaseSettings3d| settings.opacity * settings.ink_color.a > 0.0

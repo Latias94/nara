@@ -17,6 +17,7 @@ struct Settings {
 @group(0) @binding(3) var depth: texture_depth_2d;
 @group(0) @binding(4) var normals: texture_2d<f32>;
 @group(0) @binding(5) var orientation: texture_2d<f32>;
+@group(0) @binding(6) var reactive_mask: texture_2d<f32>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4f {
@@ -115,7 +116,8 @@ fn fs_painterly(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let z = textureLoad(depth, geometry, 0);
     let distance = view_distance(z);
     let normal = textureLoad(normals, geometry, 0);
-    let highlight = highlight_mask(luminance(center.rgb), 0.0);
+    let reactive = textureLoad(reactive_mask, geometry, 0).r;
+    let highlight = highlight_mask(luminance(center.rgb), reactive);
     let fade = select(distance_fade(distance), 1.0, z == 0.0);
     let blend = settings.parameters.x * fade * (1.0 - settings.extra.y * highlight);
     if blend <= 0.0001 || center.a <= 0.0 {
@@ -153,7 +155,8 @@ fn fs_painterly(@builtin(position) position: vec4f) -> @location(0) vec4f {
             }
             let sample_color = scene_at(tap);
             let sample_luma = luminance(sample_color.rgb);
-            let sample_highlight = highlight_mask(sample_luma, 0.0);
+            let sample_reactive = textureLoad(reactive_mask, geometry_pixel(tap), 0).r;
+            let sample_highlight = highlight_mask(sample_luma, sample_reactive);
             let spill = abs(highlight - sample_highlight);
             let highlight_weight = 1.0 - settings.extra.y * spill;
             let weight = exp(-2.0 * radius_squared) * surface * highlight_weight * highlight_weight;

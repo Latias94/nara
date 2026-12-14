@@ -13,10 +13,10 @@ use super::{
     WgpuRenderError,
 };
 
-const MAX_IDLE_TEXTURES: usize = 24;
+const MAX_IDLE_TEXTURES: usize = 32;
 // Split-screen and independent RTT views can use separate MSAA surfaces at two extents.
-// Keep room for isolated camera layers and their post-processing scratch in the same frame.
-const MAX_ACTIVE_TEXTURES: usize = 40;
+// Keep room for isolated camera layers, planar reflections, reactive masks, and multi-pass scratch.
+const MAX_ACTIVE_TEXTURES: usize = 64;
 
 /// Cumulative checkout statistics for pooled render targets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

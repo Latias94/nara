@@ -116,7 +116,7 @@ pub fn register_camera_post_process(
             pipeline,
             PassId("nara.3d.taa"),
             stage,
-            TaaPass::new([depth, velocity]),
+            TaaPass::new([depth, velocity, Render3dShared::REACTIVE_MASK_LABEL]),
         )
         .map_err(WgpuRenderError::from)?;
     effects

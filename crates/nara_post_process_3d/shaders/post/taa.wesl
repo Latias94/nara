@@ -1,5 +1,5 @@
 import package::post::camera_inputs::{aux_at, camera, clamp_pixel, depth_at, linear_sampler,
-    luma, scene, scene_at, scene_sample, scratch};
+    luma, reactive_at, scene, scene_at, scene_sample, scratch};
 
 fn to_ycocg(rgb: vec3f) -> vec3f {
     return vec3f(dot(rgb, vec3f(0.25, 0.5, 0.25)), 0.5 * (rgb.r - rgb.b),
@@ -91,7 +91,8 @@ fn resolve_taa(local: vec2f) -> vec4f {
     let history = max(from_ycocg(clamp(center + delta / scale, box_min, box_max)), vec3f(0.0));
 
     // Karis weights reduce isolated HDR highlights without folding display tone mapping into history.
-    let blend = camera.parameters.x / (1.0 + 0.04 * dot(motion, motion));
+    let reactive = clamp(max(reactive_at(pixel), reactive_at(closest)), 0.0, 1.0);
+    let blend = camera.parameters.x * (1.0 - reactive) / (1.0 + 0.04 * dot(motion, motion));
     let wc = (1.0 - blend) / (1.0 + max(luma(current.rgb), 0.0));
     let wh = blend / (1.0 + luma(history));
     return vec4f((current.rgb * wc + history * wh) / (wc + wh),

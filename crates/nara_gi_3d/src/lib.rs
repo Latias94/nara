@@ -33,23 +33,8 @@ impl Plugin for Gi3dPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.add_render_feature_3d(ViewPipelineId::RENDER_3D, sscs::ContactShadows::default())?;
         app.add_render_feature_3d(ViewPipelineId::RENDER_3D, ddgi::DiffuseProbes::default())?;
-        register_schemas(app)
+        Ok(())
     }
-
-    fn finish(&self, app: &mut App) -> Result<(), PluginError> {
-        register_schemas(app)
-    }
-}
-
-fn register_schemas(app: &mut App) -> Result<(), PluginError> {
-    use nara_scene::register_builtin_scene_component;
-
-    register_builtin_scene_component::<GiDirtyRegion3d>(app)
-        .and_then(|()| register_builtin_scene_component::<GiEmissiveProxy3d>(app))
-        .map_err(|error| PluginError::SetupFailed {
-            plugin: ID,
-            message: error.to_string(),
-        })
 }
 
 /// Installs GI on a custom or offscreen 3D view pipeline.
