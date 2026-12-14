@@ -3,6 +3,7 @@
 //! consumers without introducing reverse crate dependencies.
 
 use nara_render_core::gpu::GraphResourceKey;
+use nara_render_data::RenderLayers;
 
 /// Submission-scoped world field texture keys produced in [`crate::RenderFeature3dStage::PreVisibility`].
 pub struct WorldFieldShared;
@@ -30,6 +31,9 @@ impl WorldFieldShared {
 
     /// Lowest valid channel-0 height for wet texels in [`Self::HYDROLOGY`].
     pub const HYDROLOGY_MIN_VALID_HEIGHT: f32 = -65472.0;
+
+    /// Fraction of `ice_thickness` rising above mean water surface (shared by water, buoyancy, and VFX).
+    pub const ICE_FREEBOARD_RATIO: f32 = 0.1;
 }
 
 /// World-space horizontal bounds mapping XZ positions into `[0, 1]^2` UV coordinates for a
@@ -77,16 +81,22 @@ pub struct WorldAccumulationFieldMetadata {
     /// Active cascade bounds ordered from finest (layer 0) to coarsest.
     pub cascades: [WorldFieldBounds3d; 3],
     pub cascade_count: u32,
+    /// Render layers covered by this published field.
+    pub render_layers: RenderLayers,
 }
 
 /// Published in [`crate::ViewMetadata`] for [`WorldFieldShared::TERRAIN_HEIGHT`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorldTerrainHeightFieldMetadata {
     pub bounds: WorldFieldBounds3d,
+    /// Render layers of the terrain represented by this field.
+    pub render_layers: RenderLayers,
 }
 
 /// Published in [`crate::ViewMetadata`] for [`WorldFieldShared::HYDROLOGY`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WorldHydrologyFieldMetadata {
     pub bounds: WorldFieldBounds3d,
+    /// Render layers of the water/river sources represented by this field.
+    pub render_layers: RenderLayers,
 }

@@ -291,6 +291,7 @@ fn cascade_bounds(
     WorldAccumulationFieldMetadata {
         cascades,
         cascade_count: spans.into_iter().filter(|&v| v > 0.0).count() as u32,
+        render_layers: nara_render_data::RenderLayers::ALL,
     }
 }
 
@@ -342,6 +343,7 @@ impl HeightFrame {
                 extent_xz: [span.x, span.z],
                 height_origin_y: y + half_y,
             },
+            render_layers: surface.component.settings.render_layers,
         };
         let mut transform = surface.world_from_local;
         transform.translation = (Vec3::from(transform.translation) - center).into();

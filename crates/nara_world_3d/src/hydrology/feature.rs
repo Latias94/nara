@@ -179,7 +179,10 @@ impl RenderFeature3d for HydrologyFeature3d {
 
     fn publish_view_metadata(&self, _: &ExtractedView, metadata: &mut ViewMetadata) {
         if let Some(bounds) = self.bounds {
-            metadata.insert(WorldHydrologyFieldMetadata { bounds });
+            metadata.insert(WorldHydrologyFieldMetadata {
+                bounds,
+                render_layers: RenderLayers::ALL,
+            });
         }
     }
 

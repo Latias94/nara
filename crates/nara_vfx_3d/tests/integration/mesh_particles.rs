@@ -135,15 +135,22 @@ impl RenderFeature3d for FieldMetadata {
     fn publish_view_metadata(&self, _view: &ExtractedView, metadata: &mut ViewMetadata) {
         match self.0 {
             Field::Terrain => {
-                metadata.insert(WorldTerrainHeightFieldMetadata { bounds: BOUNDS });
+                metadata.insert(WorldTerrainHeightFieldMetadata {
+                    bounds: BOUNDS,
+                    render_layers: nara_render_data::RenderLayers::ALL,
+                });
             }
             Field::River => {
-                metadata.insert(WorldHydrologyFieldMetadata { bounds: BOUNDS });
+                metadata.insert(WorldHydrologyFieldMetadata {
+                    bounds: BOUNDS,
+                    render_layers: nara_render_data::RenderLayers::ALL,
+                });
             }
             Field::Accumulation => {
                 metadata.insert(WorldAccumulationFieldMetadata {
                     cascades: [BOUNDS; 3],
                     cascade_count: 1,
+                    render_layers: nara_render_data::RenderLayers::ALL,
                 });
             }
         }
