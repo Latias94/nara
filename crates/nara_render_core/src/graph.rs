@@ -31,6 +31,7 @@ struct Resource<D> {
     previous: Option<ResourceId>,
     root: Option<usize>,
     descriptor: Option<D>,
+    read_only: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -56,6 +57,13 @@ impl<D, N> RenderGraph<D, N> {
     /// Declares a caller-owned attachment. Reads use its initial contents when there is no writer.
     pub fn import(&mut self, label: &'static str) -> ResourceId {
         self.resource(label, None, None)
+    }
+
+    /// Imports a resource whose producer lives outside this graph. Its versions are read-only.
+    pub fn import_read_only(&mut self, label: &'static str) -> ResourceId {
+        let id = self.import(label);
+        self.resources[id.0].read_only = true;
+        id
     }
 
     /// Declares a temporary resource whose descriptor encodes physical slot compatibility.
@@ -97,6 +105,7 @@ impl<D, N> RenderGraph<D, N> {
             previous,
             root,
             descriptor,
+            read_only: false,
         });
         id
     }
@@ -145,7 +154,7 @@ impl<D: Clone + Eq, N: Clone> RenderGraph<D, N> {
         can_reuse: impl Fn(&D) -> bool,
     ) -> Result<CompiledRenderGraph<D, N>, GraphError> {
         let roots = self.attachment_roots()?;
-        let order = self.schedule()?;
+        let order = self.schedule(&roots)?;
         Ok(self.allocate_slots(&order, &roots, can_reuse))
     }
 
@@ -175,7 +184,7 @@ impl<D: Clone + Eq, N: Clone> RenderGraph<D, N> {
             .is_some_and(|resource| resource.label == id.1)
     }
 
-    fn schedule(&self) -> Result<Vec<usize>, GraphError> {
+    fn schedule(&self, roots: &[usize]) -> Result<Vec<usize>, GraphError> {
         let resource_index = |pass, resource: ResourceId| {
             if self.contains(resource) {
                 Ok(resource.0)
@@ -192,6 +201,12 @@ impl<D: Clone + Eq, N: Clone> RenderGraph<D, N> {
             }
             for &resource in &pass.writes {
                 let index = resource_index(pass.id, resource)?;
+                if self.resources[roots[index]].read_only {
+                    return Err(GraphError::ReadOnlyWrite {
+                        pass: pass.id,
+                        resource,
+                    });
+                }
                 if let Some(first) = producers[index]
                     && first != pass_index
                 {
@@ -427,6 +442,8 @@ pub enum GraphError {
     UndeclaredResource { pass: PassId, resource: ResourceId },
     #[error("render pass {:?} reads resource version {resource:?} without a producer", .pass.0)]
     MissingProducer { pass: PassId, resource: ResourceId },
+    #[error("render pass {:?} writes read-only resource {resource:?}", .pass.0)]
+    ReadOnlyWrite { pass: PassId, resource: ResourceId },
     #[error("render resource version {resource:?} has multiple producers {:?} and {:?}", .first.0, .second.0)]
     MultipleProducers {
         resource: ResourceId,

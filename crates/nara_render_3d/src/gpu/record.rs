@@ -3,7 +3,8 @@ use nara_render_core::gpu::ViewStepId;
 use nara_render_core::{
     ExtractedView, ViewLoadOp,
     gpu::{
-        RenderPassContext, ViewFrameContext3d, ViewPassResources, WgpuRenderError, begin_color_pass,
+        RenderPassContext, SubmissionPassContext, ViewFrameContext3d, ViewPassResources,
+        WgpuRenderError, begin_color_pass,
     },
 };
 
@@ -23,6 +24,19 @@ use super::{
 };
 
 impl Gpu3dPass {
+    pub(super) fn record_pre_visibility(
+        &mut self,
+        context: &mut SubmissionPassContext<'_>,
+        step: usize,
+    ) -> Result<(), WgpuRenderError> {
+        self.pre_visibility
+            .get_mut(step)
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "missing PreVisibility feature in the submission graph",
+            ))?
+            .record_pre_visibility(context)
+    }
+
     fn prepare_view_metadata(
         &self,
         context: &mut RenderPassContext<'_>,
@@ -346,6 +360,45 @@ impl Gpu3dPass {
             fog_uniform: bytemuck::cast(self.scene.view_fog(view.id, batches.camera)),
             active_cascades,
         };
+        let input_hook = match step {
+            schedule::ATLAS => Some(FeatureHook::LocalShadow),
+            schedule::CULL_MAIN => Some(FeatureHook::Cull),
+            schedule::MOTION | schedule::MOTION_LOAD => Some(FeatureHook::Motion),
+            schedule::TRANSPARENT => Some(FeatureHook::Transparent),
+            _ => None,
+        };
+        if let Some(hook) = input_hook {
+            let feature_view = feature_base.build(context.target.format, None, None, None);
+            let mut gpu = crate::RenderFeature3dPrepare {
+                context,
+                scratch: None,
+                scene_lighting_layout: None,
+            };
+            for stage in &mut self.features {
+                for (index, feature) in stage.iter_mut().enumerate().filter(|(_, feature)| {
+                    feature
+                        .descriptor()
+                        .shared_reads
+                        .iter()
+                        .any(|read| read.hook == hook)
+                        && schedule::feature_active(
+                            feature.as_ref(),
+                            view,
+                            active_cascades.is_some(),
+                        )
+                }) {
+                    let mut board = ViewBlackboard::new(
+                        &mut shared_plan.metadata,
+                        pass,
+                        &feature_view,
+                        feature.as_ref(),
+                        index,
+                        hook,
+                    );
+                    feature.prepare_pass_inputs(hook, &mut gpu, &mut board)?;
+                }
+            }
+        }
         if step == schedule::SHARED_PREPARE {
             let depth = pass
                 .has_read(texture::DEPTH)

@@ -29,15 +29,26 @@ impl FeatureLocation {
             FeatureHook::DepthPrepare | FeatureHook::DepthDraw => DEPTH,
             FeatureHook::Compute => SHARED_PREPARE,
             FeatureHook::Prepare | FeatureHook::Draw => COLOR_STEPS[self.stage as usize],
+            FeatureHook::LocalShadow => ATLAS,
+            FeatureHook::Cull => CULL_MAIN,
+            FeatureHook::Motion => MOTION,
+            FeatureHook::Transparent => TRANSPARENT,
         }
     }
 
     fn execution_order(self) -> (usize, FeatureHook, RenderFeature3dStage, usize) {
         let phase = match self.step() {
             CSM => 0,
-            DEPTH => 1,
-            SHARED_PREPARE => 2,
-            _ => 3 + self.stage as usize,
+            ATLAS => 1,
+            CULL_MAIN => 2,
+            DEPTH => 3,
+            SHARED_PREPARE => 4,
+            OPAQUE => 5,
+            BEFORE_TRANSPARENT => 6,
+            OPAQUE_COMPOSITE => 7,
+            TRANSPARENT => 8,
+            AFTER_TRANSPARENT => 9,
+            _ => 10,
         };
         (phase, self.hook, self.stage, self.index)
     }
@@ -46,6 +57,7 @@ impl FeatureLocation {
 #[derive(Default)]
 pub(in crate::gpu) struct SharedPlan {
     outputs: Vec<(GraphResourceKey, PooledTextureDescriptor)>,
+    submission_textures: Vec<GraphResourceKey>,
     reads: Vec<(ViewStepId, GraphResourceKey)>,
     pub(in crate::gpu) metadata: crate::ViewMetadata,
     pub(in crate::gpu) order: Vec<(usize, usize)>,
@@ -59,6 +71,15 @@ impl SharedPlan {
         stages: [&[Box<dyn RenderFeature3d>]; 4],
         view: &ExtractedView,
         has_csm: bool,
+    ) -> Result<Self, WgpuRenderError> {
+        Self::with_submission_textures(stages, view, has_csm, |_| false)
+    }
+
+    pub(super) fn with_submission_textures(
+        stages: [&[Box<dyn RenderFeature3d>]; 4],
+        view: &ExtractedView,
+        has_csm: bool,
+        published: impl Fn(GraphResourceKey) -> bool,
     ) -> Result<Self, WgpuRenderError> {
         let mut plan = Self {
             stages: stages.map(|features| StageNeeds::new(features, view, has_csm)),
@@ -90,7 +111,13 @@ impl SharedPlan {
                     let producer = location(output.hook);
                     if matches!(
                         output.hook,
-                        FeatureHook::ShadowDraw | FeatureHook::DepthDraw | FeatureHook::Draw
+                        FeatureHook::ShadowDraw
+                            | FeatureHook::DepthDraw
+                            | FeatureHook::Draw
+                            | FeatureHook::LocalShadow
+                            | FeatureHook::Cull
+                            | FeatureHook::Motion
+                            | FeatureHook::Transparent
                     ) {
                         return Err(plan
                             .metadata
@@ -100,7 +127,7 @@ impl SharedPlan {
                     let Some(descriptor) = feature.texture_descriptor(view, output.key) else {
                         continue;
                     };
-                    if plan.metadata.producers.contains_key(&output.key) {
+                    if plan.metadata.producers.contains_key(&output.key) || published(output.key) {
                         return Err(plan
                             .metadata
                             .texture_error(output.key, producer, ErrorKind::DuplicateProducer)
@@ -127,6 +154,13 @@ impl SharedPlan {
         let mut compute_dependencies = Vec::new();
         for (input, consumer) in inputs {
             let Some(&producer) = plan.metadata.producers.get(&input.key) else {
+                if published(input.key) {
+                    if !plan.submission_textures.contains(&input.key) {
+                        plan.submission_textures.push(input.key);
+                    }
+                    plan.reads.push((consumer.step(), input.key));
+                    continue;
+                }
                 if input.optional {
                     continue;
                 }
@@ -228,11 +262,21 @@ impl SharedPlan {
     pub(super) fn declare(
         &self,
         graph: &mut ViewGraph<'_>,
-    ) -> Vec<(GraphResourceKey, GraphTextureHandle)> {
-        self.outputs
+    ) -> Result<Vec<(GraphResourceKey, GraphTextureHandle)>, WgpuRenderError> {
+        let mut handles: Vec<_> = self
+            .outputs
             .iter()
             .map(|&(key, descriptor)| (key, graph.transient(key, descriptor)))
-            .collect()
+            .collect();
+        for &key in &self.submission_textures {
+            let handle = graph
+                .submission_texture(key)
+                .ok_or(WgpuRenderError::InvalidTarget(
+                    "missing world field in the submission graph",
+                ))?;
+            handles.push((key, handle));
+        }
+        Ok(handles)
     }
 
     pub(super) fn bindings(
@@ -242,9 +286,12 @@ impl SharedPlan {
     ) -> (Vec<GraphTextureHandle>, Vec<GraphTextureHandle>) {
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
         for &(key, handle) in shared {
-            if self.metadata.producers[&key].step() == step {
+            let producer = self.metadata.producers.get(&key);
+            if producer.is_some_and(|producer| producer.step() == step) {
                 writes.push(handle);
-            } else if self.reads.contains(&(step, key)) || self.stock_reads(step, key) {
+            } else if self.reads.contains(&(step, key))
+                || producer.is_some() && self.stock_reads(step, key)
+            {
                 reads.push(handle);
             }
         }

@@ -122,6 +122,7 @@ pub struct Gpu3dPass {
     startup_prewarm: Option<StartupPrewarm>,
     redraw_waker: Option<Waker>,
     features: [Vec<Box<dyn RenderFeature3d>>; 4],
+    pre_visibility: Vec<Box<dyn RenderFeature3d>>,
 }
 
 impl Gpu3dPass {
@@ -301,6 +302,10 @@ impl Gpu3dPass {
     /// A custom host can configure its pass before registration.
     pub fn register_feature(&mut self, feature: impl RenderFeature3d) {
         let descriptor = feature.descriptor();
+        if descriptor.stage == crate::RenderFeature3dStage::PreVisibility {
+            self.pre_visibility.push(Box::new(feature));
+            return;
+        }
         let features = &mut self.features[descriptor.stage as usize];
         let index = if descriptor.flags.contains(FeatureFlags::LATE_DRAW) {
             features.len()
@@ -343,8 +348,14 @@ impl Gpu3dPass {
         self.features.iter_mut().flatten()
     }
 
+    fn submission_features_mut(&mut self) -> impl Iterator<Item = &mut Box<dyn RenderFeature3d>> {
+        self.pre_visibility
+            .iter_mut()
+            .chain(self.features.iter_mut().flatten())
+    }
+
     fn clear_feature_caches(&mut self) {
-        for feature in self.features_mut() {
+        for feature in self.submission_features_mut() {
             feature.clear_caches();
         }
     }

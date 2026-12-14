@@ -19,6 +19,8 @@ use crate::gpu::{
     work::GpuBoundary,
 };
 
+use super::fields::SubmissionFields;
+
 const HISTORY_IDLE_FRAMES: u64 = 4;
 const MAX_HISTORY_PAIRS: usize = 64;
 
@@ -268,16 +270,17 @@ impl TemporalSample {
 
 /// GPU resources reused by all passes on a renderer.
 pub struct GpuFrameResources {
-    pub(super) uploads: FrameRingBuffer,
+    pub(in crate::gpu) uploads: FrameRingBuffer,
     pub(super) images: GpuImageCache,
     pub(super) samplers: SamplerCache,
     pub(super) meshes: Option<GpuMeshCache<MeshKey>>,
     pub(super) mesh_vertices: Vec<Vertex>,
-    pub(super) residency_bind_groups: ResidencyBindGroupCache,
+    pub(in crate::gpu) residency_bind_groups: ResidencyBindGroupCache,
     pub(super) frame: u64,
     pub(in crate::gpu) view_frame_context_3d: HashMap<RenderViewId, ViewFrameContext3d>,
     pub(in crate::gpu) textures: TextureCache,
     persistent_textures: TextureCache,
+    pub(in crate::gpu) submission_fields: SubmissionFields,
     transients: Vec<Arc<TextureLease>>,
     retained: Vec<Box<dyn Send + Sync>>,
     committed_frames: u64,
@@ -304,6 +307,7 @@ impl GpuFrameResources {
             view_frame_context_3d: HashMap::new(),
             textures: frame_texture_cache(context.adapter().get_info().backend),
             persistent_textures: TextureCache::with_max_active(2 * MAX_HISTORY_PAIRS),
+            submission_fields: SubmissionFields::default(),
             transients: Vec::new(),
             retained: Vec::new(),
             committed_frames: 0,
@@ -345,7 +349,10 @@ impl GpuFrameResources {
     pub(in crate::gpu) fn texture_residency(&self) -> (u64, usize) {
         let (frame_idle, frame_active) = self.textures.residency();
         let (history_idle, history_active) = self.persistent_textures.residency();
-        (frame_idle + history_idle, frame_active + history_active)
+        (
+            frame_idle + history_idle,
+            frame_active + history_active + self.submission_fields.active_textures(),
+        )
     }
 
     pub(in crate::gpu) fn set_idle_texture_budget_bytes(&self, budget_bytes: u64) {
@@ -443,6 +450,7 @@ impl GpuFrameResources {
         }
         self.transients.clear();
         self.retained.clear();
+        self.submission_fields.finish(submission);
         self.finish_history(submission);
         self.planned_history.clear();
         self.skipped_history.clear();

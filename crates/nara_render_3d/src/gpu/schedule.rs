@@ -2,8 +2,8 @@ use nara_render_core::gpu::multisampled_color_descriptor;
 use nara_render_core::{
     Extent2d, ExtractedView, ViewLoadOp,
     gpu::{
-        GraphResourceKey, GraphTextureHandle, PooledTextureDescriptor, SceneColorMips, ViewGraph,
-        ViewStepId, WgpuRenderError,
+        GraphResourceKey, GraphTextureHandle, PooledTextureDescriptor, SceneColorMips,
+        SubmissionGraph, ViewGraph, ViewStepId, WgpuRenderError,
     },
     graph::PassId,
 };
@@ -31,6 +31,31 @@ pub(super) use features::{
     SharedPlan, StageNeeds, feature_active, feature_stage, raster_feature_active,
 };
 
+pub(super) fn plan_pre_visibility(
+    graph: &mut SubmissionGraph<'_>,
+    features: &[Box<dyn RenderFeature3d>],
+) -> Result<(), WgpuRenderError> {
+    for (index, feature) in features.iter().enumerate() {
+        let descriptor = feature.descriptor();
+        if !descriptor.shared_reads.is_empty()
+            || !descriptor.shared_writes.is_empty()
+            || !descriptor
+                .flags
+                .difference(crate::FeatureFlags::COMPUTE_ONLY)
+                .is_empty()
+        {
+            return Err(WgpuRenderError::Validation(format!(
+                "{} declares view hooks in PreVisibility",
+                feature.name()
+            )));
+        }
+        graph.add_pass(PassId("3d.pre_visibility"), index, |pass| {
+            feature.plan_pre_visibility(pass)
+        })?;
+    }
+    Ok(())
+}
+
 pub(super) fn plan(
     renderer: &Gpu3dPass,
     graph: &mut ViewGraph<'_>,
@@ -57,7 +82,13 @@ pub(super) fn plan(
         .any(|features| raster::feature_uses_directional_cookies(features, view, has_csm));
     renderer.plan_lightmaps(batches, directional_cookies);
     let feature_stages = renderer.feature_stages();
-    let shared_plan = SharedPlan::new(feature_stages, view, has_csm)?;
+    let shared_plan = if graph.has_submission_textures() {
+        SharedPlan::with_submission_textures(feature_stages, view, has_csm, |key| {
+            graph.has_submission_texture(key)
+        })?
+    } else {
+        SharedPlan::new(feature_stages, view, has_csm)?
+    };
     for feature in feature_stages.into_iter().flatten() {
         if feature_active(feature.as_ref(), view, has_csm) {
             feature.declare_history(view, graph);
@@ -176,7 +207,7 @@ pub(super) fn plan(
             && !(matches!(view.load, ViewLoadOp::Load)
                 && graph.has_shared_transient_producer(Render3dShared::VELOCITY_LABEL))
         {
-            plan_motion(graph, None, None, preserves_outside)?;
+            plan_motion(graph, None, None, preserves_outside, Vec::new())?;
         }
         renderer
             .shared_plans
@@ -185,7 +216,7 @@ pub(super) fn plan(
         return Ok(());
     }
 
-    let shared = shared_plan.declare(graph);
+    let shared = shared_plan.declare(graph)?;
     let mut csm = None;
     let mut atlas = None;
     if has_csm {
@@ -216,7 +247,8 @@ pub(super) fn plan(
                 (graph.transient(texture::ATLAS, descriptor), true)
             };
             if first {
-                graph.add_pass(PassId("3d.shadow_atlas"), ATLAS, &[], &[map]);
+                let (reads, _) = shared_plan.bindings(ATLAS, &shared);
+                graph.add_pass(PassId("3d.shadow_atlas"), ATLAS, &reads, &[map]);
             }
             atlas = Some(map);
         }
@@ -237,7 +269,8 @@ pub(super) fn plan(
     let resolve_early = multisampled && (needs_screen_depth || needs_final_depth && !resolve_final);
     let indirect = batches.indirect_arguments != 0;
     if indirect {
-        graph.add_pass(PassId("3d.cull_main"), CULL_MAIN, &[], &[]);
+        let (reads, _) = shared_plan.bindings(CULL_MAIN, &shared);
+        graph.add_pass(PassId("3d.cull_main"), CULL_MAIN, &reads, &[]);
     }
     let mut depth = plan_depth(
         graph,
@@ -774,6 +807,7 @@ pub(super) fn plan(
             Some((raster_depth, samples)),
             opaque_snapshot,
             preserves_outside,
+            shared_plan.bindings(MOTION, &shared).0,
         )?;
         materials.capture_opaque_replay(
             &renderer.scene,
