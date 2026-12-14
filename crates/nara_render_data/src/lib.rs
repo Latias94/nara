@@ -47,6 +47,7 @@ pub use atmosphere3d::{AtmosphericSky3d, DayNightClock, DayNightCycle3d, DayNigh
 pub use auto_exposure3d::AutoExposure3d;
 pub use canvas_group_2d::{CanvasBlendMode2d, CanvasGroup2d, ClipMask2d};
 pub use gi3d::{AmbientCubeGrid3d, DdgiCascade3d, DdgiVolume3d, SscsSettings, SsilSettings};
+pub use gi3d::{GiDirtyRegion3d, GiDirtyRegionShape3d, GiEmissiveProxy3d, GiEmissiveProxyShape3d};
 pub use gpu_particle_playback::{
     GpuParticleDimension, GpuParticlePlayback, GpuParticlePlaybackMode,
 };

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use nara_core::UVec3;
-use nara_render_core::gpu::GpuContext;
+use nara_render_core::gpu::{GpuContext, bind_group, buffer_binding, texture_binding};
 
 use super::*;
 
@@ -104,6 +104,12 @@ fn gpu_ddgi_seeds_every_entered_slot_across_signed_scroll_and_full_wrap() {
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    let influences = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: size_of::<Influences>() as u64,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
     let groups = [0, 1].map(|i| {
         bind_group(
             device,
@@ -123,6 +129,7 @@ fn gpu_ddgi_seeds_every_entered_slot_across_signed_scroll_and_full_wrap() {
                 texture_binding(5, &depth),
                 texture_binding(6, &neutral.indirect),
                 texture_binding(7, &neutral.indirect),
+                buffer_binding(8, &influences, 0, None),
             ],
         )
     });

@@ -5,8 +5,17 @@ use nara_render_3d::{Gpu3dPass, RenderFeature3dAppExt};
 use nara_render_core::ViewPipelineId;
 
 pub use nara_render_data::{
-    AmbientCubeGrid3d, DdgiCascade3d, DdgiVolume3d, SscsSettings, SsilSettings,
+    AmbientCubeGrid3d, DdgiCascade3d, DdgiVolume3d, GiDirtyRegion3d, GiDirtyRegionShape3d,
+    GiEmissiveProxy3d, GiEmissiveProxyShape3d, SscsSettings, SsilSettings,
 };
+
+pub mod prelude {
+    pub use super::{
+        AmbientCubeGrid3d, DdgiCascade3d, DdgiVolume3d, Gi3dPlugin, GiDirtyRegion3d,
+        GiDirtyRegionShape3d, GiEmissiveProxy3d, GiEmissiveProxyShape3d, SscsSettings,
+        SsilSettings, install_gi_3d,
+    };
+}
 
 const ID: PluginId = PluginId::new("nara.gi.3d");
 
@@ -24,8 +33,23 @@ impl Plugin for Gi3dPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.add_render_feature_3d(ViewPipelineId::RENDER_3D, sscs::ContactShadows::default())?;
         app.add_render_feature_3d(ViewPipelineId::RENDER_3D, ddgi::DiffuseProbes::default())?;
-        Ok(())
+        register_schemas(app)
     }
+
+    fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+        register_schemas(app)
+    }
+}
+
+fn register_schemas(app: &mut App) -> Result<(), PluginError> {
+    use nara_scene::register_builtin_scene_component;
+
+    register_builtin_scene_component::<GiDirtyRegion3d>(app)
+        .and_then(|()| register_builtin_scene_component::<GiEmissiveProxy3d>(app))
+        .map_err(|error| PluginError::SetupFailed {
+            plugin: ID,
+            message: error.to_string(),
+        })
 }
 
 /// Installs GI on a custom or offscreen 3D view pipeline.
@@ -61,14 +85,17 @@ fn compute_pipeline(
         bind_group_layouts: &[Some(&group)],
         immediate_size: 0,
     });
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(label),
-        layout: Some(&layout),
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    })
+    nara_render_core::gpu::create_compute_pipeline(
+        device,
+        &wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: Some(&layout),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        },
+    )
 }
 
 const fn compute_entry(binding: u32, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
@@ -107,18 +134,40 @@ const fn storage(format: wgpu::TextureFormat) -> wgpu::BindingType {
 #[cfg(test)]
 #[test]
 fn webgpu_core_gi_binding_budget() {
-    for (name, entries) in [
-        ("SSCS", &sscs::ENTRIES[..]),
-        ("DDGI update", &ddgi::UPDATE_ENTRIES[..]),
-        ("DDGI resolve", &ddgi::RESOLVE_ENTRIES[..]),
-    ] {
+    let layouts = [
+        (&sscs::ENTRIES[..], [1, 0, 0, 1, 1]),
+        (&ddgi::UPDATE_ENTRIES[..], [5, 0, 1, 2, 1]),
+        (&ddgi::RESOLVE_ENTRIES[..], [6, 0, 0, 1, 1]),
+    ];
+    assert_eq!(layouts.len(), shader::ALL_BUILTINS.len());
+    for (&(name, wgsl), (entries, expected)) in shader::ALL_BUILTINS.iter().zip(layouts) {
         nara_render_3d::assert_webgpu_core_layout(name, &[entries]);
-    }
-    for &(name, wgsl) in shader::ALL_BUILTINS {
-        for (entry, counts) in
-            nara_pbr_shader::binding_budget::assert_webgpu_core(name, wgsl, false)
-        {
-            eprintln!("{entry} {counts:?}");
+        let mut layout = [0; 5];
+        for entry in entries {
+            use wgpu::{BindingType, BufferBindingType};
+
+            assert_eq!(entry.visibility, wgpu::ShaderStages::COMPUTE, "{name}");
+            assert_eq!(entry.count, None, "{name}");
+            let index = match entry.ty {
+                BindingType::Texture { .. } => 0,
+                BindingType::Sampler(_) => 1,
+                BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: true },
+                    ..
+                } => 2,
+                BindingType::StorageTexture { .. } => 3,
+                BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    ..
+                } => 4,
+                _ => panic!("{name}: unexpected binding {entry:?}"),
+            };
+            layout[index] += 1;
         }
+        let reflected = nara_pbr_shader::binding_budget::assert_webgpu_core(name, wgsl, false);
+        assert_eq!(reflected.len(), 1);
+        assert_eq!(layout, expected, "{name} layout");
+        assert_eq!(reflected[0].1, expected, "{name} reflection");
+        eprintln!("{name} {layout:?}");
     }
 }

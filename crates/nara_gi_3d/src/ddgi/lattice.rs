@@ -54,6 +54,12 @@ pub(super) struct LatticeUniform {
     blending: [f32; 4],
 }
 
+impl LatticeUniform {
+    pub(super) fn set_adaptive_strength(&mut self, strength: f32) {
+        self.blending[2] = strength;
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct State {
     pub(super) layout: Layout,

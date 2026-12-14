@@ -21,6 +21,20 @@ struct Update {
 @group(0) @binding(6) var previous_scene: texture_2d<f32>;
 @group(0) @binding(7) var previous_scene_depth: texture_2d<f32>;
 
+struct Volume {
+    center_box: vec4f,
+    inverse_axes: array<vec4f, 3>,
+    parameters: vec4f,
+}
+
+struct Influences {
+    counts: vec4u,
+    dirty: array<Volume, 16>,
+    proxies: array<Volume, 32>,
+}
+
+@group(0) @binding(8) var<storage, read> influences: Influences;
+
 const RAYS = 64u;
 const TRACE_STEPS = 12u;
 // 2 KiB. One workgroup shares probe rays across every texel in both octahedra.
@@ -51,7 +65,7 @@ fn scene_bounce(point: vec3f, normal: vec3f) -> vec3f {
     return mix(analytic, min(textureLoad(previous_scene, pixel, 0).rgb, vec3f(8.0)), 0.65);
 }
 
-fn trace(origin: vec3f, direction: vec3f) -> vec4f {
+fn trace_screen(origin: vec3f, direction: vec3f) -> vec4f {
     let spacing = view.lattice.first_probe_spacing.w;
     let max_distance = view.lattice.blending.y;
     let thickness = spacing * 0.26;
@@ -72,12 +86,112 @@ fn trace(origin: vec3f, direction: vec3f) -> vec4f {
         let gap = dot(position - hit, view.camera.forward.xyz);
         let normal = facing_normal(view.camera, resolved_depth, pixel, z, hit);
         if gap >= 0.0 && gap <= thickness && previous_gap < 0.0 && dot(-direction, normal) > 0.03 {
-            return vec4f(scene_bounce(hit, normal), clamp(length(hit - origin) / max_distance, 0.001, 1.0));
+            return vec4f(scene_bounce(hit, normal), length(hit - origin));
         }
         previous_gap = gap;
     }
     // Misses reserve the static diffuse environment for the material's GI fallback.
-    return vec4f(0.0, 0.0, 0.0, 1.0);
+    return vec4f(0.0, 0.0, 0.0, -1.0);
+}
+
+fn to_unit_shape(volume: Volume, vector: vec3f) -> vec3f {
+    return vec3f(dot(volume.inverse_axes[0].xyz, vector), dot(volume.inverse_axes[1].xyz, vector), dot(volume.inverse_axes[2].xyz, vector));
+}
+
+fn dirty_override(origin: vec3f, base: f32) -> vec2f {
+    var result = vec2f(base, 0.0);
+    for (var i = 0u; i < influences.counts.x; i += 1u) {
+        let region = influences.dirty[i];
+        let p = to_unit_shape(region, origin - region.center_box.xyz);
+        if select(dot(p, p) <= 1.0, all(abs(p) <= vec3f(1.0)), region.center_box.w != 0.0) {
+            let weight = mix(base, min(region.parameters.y, base), region.parameters.x);
+            result = vec2f(min(result.x, weight), 1.0);
+        }
+    }
+    return result;
+}
+
+fn box_hit(origin: vec3f, direction: vec3f, limit: f32) -> f32 {
+    var enter = -limit;
+    var leave = 2.0 * limit;
+    for (var axis = 0u; axis < 3u; axis += 1u) {
+        let o = origin[axis];
+        let d = direction[axis];
+        if d == 0.0 {
+            if abs(o) > 1.0 {
+                return -1.0;
+            }
+        } else {
+            let a = (-1.0 - o) / d;
+            let b = (1.0 - o) / d;
+            enter = max(enter, min(a, b));
+            leave = min(leave, max(a, b));
+        }
+    }
+    if leave < enter {
+        return -1.0;
+    }
+    return select(leave, enter, enter > 0.0);
+}
+
+fn sphere_hit(origin: vec3f, direction: vec3f) -> f32 {
+    let speed = length(direction);
+    if speed <= 0.0 {
+        return -1.0;
+    }
+    let axis = direction / speed;
+    let nearest = -dot(origin, axis);
+    let cross_ray = origin + nearest * axis;
+    let discriminant = 1.0 - dot(cross_ray, cross_ray);
+    if discriminant < 0.0 {
+        return -1.0;
+    }
+    let offset = sqrt(discriminant);
+    let enter = nearest - offset;
+    return select(nearest + offset, enter, enter > 0.0) / speed;
+}
+
+fn trace(origin: vec3f, direction: vec3f) -> vec4f {
+    let max_distance = view.lattice.blending.y;
+    let screen = trace_screen(origin, direction);
+    var closest = screen.w;
+    var radiance = screen.rgb;
+    for (var i = 0u; i < influences.counts.y; i += 1u) {
+        let proxy = influences.proxies[i];
+        let p = to_unit_shape(proxy, origin - proxy.center_box.xyz);
+        let d = to_unit_shape(proxy, direction);
+        let limit = min(select(max_distance, closest, closest >= 0.0), proxy.parameters.w);
+        var distance: f32;
+        if proxy.center_box.w == 0.0 {
+            distance = sphere_hit(p, d);
+        } else {
+            distance = box_hit(p, d, limit);
+        }
+        if distance > 0.0 && distance <= proxy.parameters.w && distance <= max_distance && (closest < 0.0 || distance < closest) {
+            closest = distance;
+            radiance = proxy.parameters.rgb;
+        }
+    }
+    return vec4f(radiance, clamp(select(max_distance, closest, closest >= 0.0) / max_distance, 0.001, 1.0));
+}
+
+fn adaptive_hysteresis(sample: vec3f, history: vec3f, base: f32) -> f32 {
+    let strength = view.lattice.blending.z;
+    if strength == 0.0 {
+        return base;
+    }
+    // Compare perceptually compressed luminance and opponent colors. The denominator
+    // stabilizes very dark texels, and the smooth thresholds suppress small fluctuations.
+    let a = sqrt(max(sample, vec3f(0.0)));
+    let b = sqrt(max(history, vec3f(0.0)));
+    let luma = vec3f(0.2126, 0.7152, 0.0722);
+    let luminance_a = dot(a, luma);
+    let luminance_b = dot(b, luma);
+    let delta = a - b;
+    let chroma = max(abs(delta.r - delta.g), abs(delta.b - delta.g));
+    let scale = max(luminance_a, luminance_b) + 0.15;
+    let change = max(abs(luminance_a - luminance_b), 0.5 * chroma) / scale;
+    return base * (1.0 - strength * smoothstep(0.12, 0.65, change));
 }
 
 fn irradiance(texel: vec2u, oct: u32) -> vec4f {
@@ -87,7 +201,7 @@ fn irradiance(texel: vec2u, oct: u32) -> vec4f {
         let weight = max(dot(normal, ray_directions[ray].xyz), 0.0);
         value += ray_results[ray].rgb * weight;
     }
-    return vec4f(value * (4.0 / f32(RAYS)), 1.0);
+    return vec4f(min(value * (4.0 / f32(RAYS)), vec3f(65504.0)), 1.0);
 }
 
 fn distance_moments(texel: vec2u, oct: u32) -> vec4f {
@@ -112,15 +226,16 @@ fn main(@builtin(workgroup_id) slot: vec3u, @builtin(local_invocation_index) lan
     let previous_local = vec3i(local) + lattice.shift.xyz;
     let retained = lattice.oct_phase_valid.w != 0u && all(previous_local >= vec3i(0)) && all(previous_local < vec3i(counts));
     let index = (slot.z * counts.y + slot.y) * counts.x + slot.x;
+    let origin = lattice.first_probe_spacing.xyz + vec3f(local) * lattice.first_probe_spacing.w;
+    let dirty = dirty_override(origin, lattice.blending.x);
     // A new toroidal slot must be valid before the resolve can interpolate across it.
-    let refresh = !retained || index % 4u == lattice.oct_phase_valid.z;
+    let refresh = !retained || dirty.y != 0.0 || index % 4u == lattice.oct_phase_valid.z;
     if refresh {
         let y = 1.0 - 2.0 * (f32(lane) + 0.5) / f32(RAYS);
         let phase = fract(f32(index) * 0.75487766) * 6.2831853;
         let angle = f32(lane) * 2.39996323 + phase;
         let r = sqrt(max(0.0, 1.0 - y * y));
         let direction = vec3f(r * cos(angle), y, r * sin(angle));
-        let origin = lattice.first_probe_spacing.xyz + vec3f(local) * lattice.first_probe_spacing.w;
         ray_directions[lane] = vec4f(direction, 0.0);
         ray_results[lane] = trace(origin, direction);
     }
@@ -137,7 +252,9 @@ fn main(@builtin(workgroup_id) slot: vec3u, @builtin(local_invocation_index) lan
             value = textureLoad(previous_irradiance, pixel, 0);
         }
         if refresh {
-            value = mix(irradiance(texel, ir_oct), value, lattice.blending.x * value.a);
+            let sample = irradiance(texel, ir_oct);
+            let adaptive = adaptive_hysteresis(sample.rgb, value.rgb, lattice.blending.x);
+            value = mix(sample, value, min(adaptive, dirty.x) * value.a);
         }
         textureStore(current_irradiance, pixel, value);
     }
@@ -149,7 +266,7 @@ fn main(@builtin(workgroup_id) slot: vec3u, @builtin(local_invocation_index) lan
             value = textureLoad(previous_distance, pixel, 0);
         }
         if refresh {
-            value = mix(distance_moments(texel, distance_oct), value, lattice.blending.x * value.a);
+            value = mix(distance_moments(texel, distance_oct), value, dirty.x * value.a);
         }
         textureStore(current_distance, pixel, value);
     }
