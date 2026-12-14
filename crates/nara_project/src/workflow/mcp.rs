@@ -49,6 +49,8 @@ pub fn serve(project: &Path, options: &McpOptions) -> io::Result<()> {
 }
 
 /// Serves a single MCP session over caller-supplied streams.
+/// On an output error the input thread is joined. As with any blocking `BufRead`, an
+/// in-progress read must finish or observe EOF before the join can finish.
 ///
 /// When `editor_ipc_dir` is `Some`, editor tools read the private `nara-editor-control` discovery
 /// directory under that absolute runtime parent instead of `NARA_EDITOR_IPC_DIR`.
@@ -73,26 +75,37 @@ pub fn serve_io(
         cooldowns: BTreeMap::new(),
     };
     let (send, receive) = mpsc::sync_channel(16);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let reader_shutdown = Arc::clone(&shutdown);
     let reader = thread::Builder::new()
         .name("nara-mcp-input".into())
-        .spawn(move || read_calls(input, send))?;
-    for (call, cancelled) in receive {
-        match call {
-            Ok(call) => session.handle(call, &cancelled, &mut output)?,
-            Err(error) => rpc::send_error(&mut output, &Value::Null, error)?,
-        }
-    }
-    reader
+        .spawn(move || read_calls(input, send, &reader_shutdown))?;
+    let result = receive.iter().try_for_each(|(call, cancelled)| match call {
+        Ok(call) => session.handle(call, &cancelled, &mut output),
+        Err(error) => rpc::send_error(&mut output, &Value::Null, error),
+    });
+    shutdown.store(true, Ordering::Relaxed);
+    // Dropping the receiver releases the reader even if the input queue was full.
+    drop(receive);
+    let reader_result = reader
         .join()
-        .map_err(|_| io::Error::other("MCP input reader panicked"))?
+        .map_err(|_| io::Error::other("MCP input reader panicked"))
+        .and_then(|result| result);
+    result.and(reader_result)
 }
 
 type IncomingCall = (Result<Call, RpcError>, Arc<AtomicBool>);
 
-fn read_calls(mut input: impl BufRead, send: mpsc::SyncSender<IncomingCall>) -> io::Result<()> {
+fn read_calls(
+    mut input: impl BufRead,
+    send: mpsc::SyncSender<IncomingCall>,
+    shutdown: &AtomicBool,
+) -> io::Result<()> {
     let mut pending = HashMap::<Value, Weak<AtomicBool>>::new();
     let mut line = Vec::new();
-    while let Some(fits) = rpc::read_line(&mut input, &mut line)? {
+    while !shutdown.load(Ordering::Relaxed)
+        && let Some(fits) = rpc::read_line(&mut input, &mut line)?
+    {
         let call = if fits {
             serde_json::from_slice(&line)
                 .map_err(|_| RpcError::new(-32700, "Parse error"))

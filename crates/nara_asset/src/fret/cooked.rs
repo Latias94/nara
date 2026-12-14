@@ -5,7 +5,7 @@ use super::{
 };
 
 const DOCUMENT_MAGIC: &[u8; 4] = b"NUID";
-const DOCUMENT_VERSION: u16 = 2;
+const DOCUMENT_VERSION: u16 = 1;
 pub(super) const HEADER_BYTES: usize = 6;
 pub(super) const LINK_BYTES: usize = 32;
 
@@ -69,7 +69,7 @@ impl FretDocumentAsset {
 
     /// Decodes a cooked UI document (`NUID`).
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, FretAssetError> {
-        let (mut reader, version) = Reader::open(bytes, DOCUMENT_MAGIC, DOCUMENT_VERSION)?;
+        let mut reader = Reader::open(bytes, DOCUMENT_MAGIC, DOCUMENT_VERSION)?;
         let file_count = reader.u16()? as usize;
         let resource_count = reader.u16()? as usize;
         check_limit(file_count, MAX_FRET_DOCUMENT_FILES, "embedded file count")?;
@@ -114,11 +114,7 @@ impl FretDocumentAsset {
                 return Err(FretAssetError::DuplicateUri(path));
             }
         }
-        let internal_row_entries = if version >= 2 {
-            reader.names()?
-        } else {
-            Vec::new()
-        };
+        let internal_row_entries = reader.names()?;
         reader.finish()?;
         Self::new(fretb, bindings, embedded, resources)?
             .with_internal_row_entries(internal_row_entries)
@@ -163,18 +159,18 @@ impl<'a> Reader<'a> {
     pub(super) fn open(
         bytes: &'a [u8],
         magic: &[u8; 4],
-        max_version: u16,
-    ) -> Result<(Self, u16), FretAssetError> {
+        expected_version: u16,
+    ) -> Result<Self, FretAssetError> {
         check_limit(bytes.len(), MAX_FRET_PRODUCT_BYTES, "product bytes")?;
         let mut reader = Self(bytes);
         if &reader.array::<4>()? != magic {
             return Err(FretAssetError::Invalid("incorrect magic"));
         }
         let version = reader.u16()?;
-        if !(1..=max_version).contains(&version) {
+        if version != expected_version {
             return Err(FretAssetError::UnsupportedVersion(version));
         }
-        Ok((reader, version))
+        Ok(reader)
     }
 
     fn take(&mut self, length: usize) -> Result<&'a [u8], FretAssetError> {

@@ -198,7 +198,7 @@ impl PrefabPreparation<'_> {
 
 impl<'a> CookedPrefab<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, CookedSceneError> {
-        let mut reader = Reader::new(bytes);
+        let mut reader = Reader::product(bytes)?;
         reader.versioned(wire::PREFAB_MAGIC)?;
         let count = reader.read_u32()? as usize;
         let root_slot = reader.read_u32()? as usize;
@@ -211,8 +211,8 @@ impl<'a> CookedPrefab<'a> {
         }
         let (assets, deferred_assets) = reader.asset_tables()?;
         reader.expect_minimum(count, SLOT_BYTES)?;
-        let mut entities = Vec::<EntityRow>::with_capacity(count);
-        let mut slots = Vec::with_capacity(count);
+        let mut entities = wire::reserved::<EntityRow>(count)?;
+        let mut slots = wire::reserved(count)?;
         let mut segments = BTreeSet::new();
         for slot in 0..count {
             let id = reader.read_uuid()?;
@@ -248,11 +248,18 @@ impl<'a> CookedPrefab<'a> {
             });
         }
 
-        wire::hierarchy_order(count, |slot| entities[slot].parent)
-            .map_err(|slot| CookedSceneError::HierarchyCycle(entities[slot].id))?;
-        let order = wire::hierarchy_order(count, |slot| slots[slot].parent)
-            .map_err(|slot| CookedSceneError::NamespaceCycle(entities[slot].id))?;
-        let mut depths = vec![0; count];
+        wire::hierarchy_order(
+            count,
+            |slot| entities[slot].parent,
+            |slot| CookedSceneError::HierarchyCycle(entities[slot].id),
+        )?;
+        let order = wire::hierarchy_order(
+            count,
+            |slot| slots[slot].parent,
+            |slot| CookedSceneError::NamespaceCycle(entities[slot].id),
+        )?;
+        let mut depths = wire::reserved(count)?;
+        depths.resize(count, 0);
         for &slot in &order {
             if let Some(parent) = slots[slot].parent {
                 depths[slot] = depths[parent] + 1;

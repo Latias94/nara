@@ -259,6 +259,14 @@ impl Inspection {
         Err(InspectError::from(missing).with_context(context))
     }
 
+    /// Selects the runtime product without opening the editable source document.
+    pub fn select_scene_product(
+        &self,
+        asset: IndexedAsset<'_>,
+    ) -> Result<AssetProductRef, InspectError> {
+        Ok(scene_selection(asset)?.delivery_product)
+    }
+
     /// Resolves both products of a scene selection from the same indexed snapshot.
     pub fn select_scene(&self, asset: IndexedAsset<'_>) -> Result<SceneSelection, InspectError> {
         resolve_scene_selection(&self.scan.database, asset)
@@ -449,6 +457,28 @@ pub fn resolve_scene_selection(
     database: &ProjectAssetDatabase,
     asset: IndexedAsset<'_>,
 ) -> Result<SceneSelection, InspectError> {
+    let selected = scene_selection(asset)?;
+    if selected.provenance == SceneProvenance::Baked
+        && database
+            .record_for_stable_id(selected.authored_asset)
+            .and_then(AssetRecord::meta)
+            .is_none_or(|meta| meta.importer() != SCENE_IMPORTER)
+    {
+        return Err(asset
+            .locate(Diagnostic::error(
+                "nara.scene.baked_provenance",
+                "scene",
+                format!(
+                    "baked scene refers to missing or invalid authored scene {}",
+                    selected.authored_asset
+                ),
+            ))
+            .into());
+    }
+    Ok(selected)
+}
+
+fn scene_selection(asset: IndexedAsset<'_>) -> Result<SceneSelection, InspectError> {
     let delivery_product = AssetProductRef::primary(asset.id());
     let (authored_asset, provenance) = match asset.meta().importer() {
         SCENE_IMPORTER => (asset.id(), SceneProvenance::Authored),
@@ -461,16 +491,6 @@ pub fn resolve_scene_selection(
                 ))
             };
             let authored = baked_scene_provenance(asset.meta(), asset.id()).map_err(invalid)?;
-            if database
-                .record_for_stable_id(authored)
-                .and_then(AssetRecord::meta)
-                .is_none_or(|meta| meta.importer() != SCENE_IMPORTER)
-            {
-                return Err(invalid(format!(
-                    "baked scene refers to missing or invalid authored scene {authored}"
-                ))
-                .into());
-            }
             (authored, SceneProvenance::Baked)
         }
         importer => {

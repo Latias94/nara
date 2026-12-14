@@ -264,6 +264,7 @@ fn verify(scene: Value) -> Value {
             "budget_report": { "type": "string", "description": "Snapshot or trace path relative to the project or absolute" },
             "budget_file": { "type": "string", "description": "JSON or RON runtime budget limits" },
             "trace_out": { "type": "string", "description": "Optional annotated trace destination" },
+            "strict": { "type": "boolean", "default": false, "description": "Require evidence that no components or dependencies were skipped" },
             "budget_limits": object(json!({
                 "max_vram_mb": { "type": "number", "minimum": 0 },
                 "max_steady_gpu_allocs": nonnegative_integer(),

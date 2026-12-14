@@ -144,9 +144,13 @@ fn optimize(
     let optimized = temporary.path().join(GAME_WASM);
     let size_flag = if opt_level == Some("z") { "-Oz" } else { "-Os" };
     let arguments = [
-        wasm.as_os_str().into(),
+        nara_asset::source::strip_verbatim_prefix(wasm)
+            .as_os_str()
+            .into(),
         "-o".into(),
-        optimized.as_os_str().into(),
+        nara_asset::source::strip_verbatim_prefix(&optimized)
+            .as_os_str()
+            .into(),
         size_flag.into(),
         "--enable-bulk-memory".into(),
         "--enable-nontrapping-float-to-int".into(),

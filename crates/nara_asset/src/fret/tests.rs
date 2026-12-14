@@ -32,9 +32,9 @@ fn cooked_document_bundle_preserves_uris_bytes_and_typed_resources() {
     .unwrap()
     .with_internal_row_entries(vec!["DetailRow".into()])
     .unwrap();
-    let bytes = bundle.encode_cooked().unwrap();
+    let mut bytes = bundle.encode_cooked().unwrap();
     assert_eq!(bytes.len(), bundle.encoded_len());
-    assert_eq!(&bytes[..6], b"NUID\x02\x00");
+    assert_eq!(&bytes[..6], b"NUID\x01\x00");
     let decoded = FretDocumentAsset::from_cooked(&bytes).unwrap();
     assert_eq!(decoded, bundle);
     assert_eq!(decoded.fretb(), fretb);
@@ -48,12 +48,11 @@ fn cooked_document_bundle_preserves_uris_bytes_and_typed_resources() {
     for end in 0..bytes.len() {
         assert!(FretDocumentAsset::from_cooked(&bytes[..end]).is_err());
     }
-    let mut v1 = bytes[..bytes.len() - 4 - "DetailRow".len()].to_vec();
-    v1[4] = 1;
-    let legacy = FretDocumentAsset::from_cooked(&v1).unwrap();
-    assert!(legacy.internal_row_entries().is_empty());
-    assert_eq!(legacy.fretb(), fretb);
-    assert_eq!(legacy.bindings(), bundle.bindings());
+    bytes[4] = 2;
+    assert!(matches!(
+        FretDocumentAsset::from_cooked(&bytes),
+        Err(FretAssetError::UnsupportedVersion(2))
+    ));
 }
 
 #[test]

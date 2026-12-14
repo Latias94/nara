@@ -21,7 +21,7 @@ fn cargo_config_override_controls_wasm_opt_arguments() {
     )
     .unwrap();
     fs::write(
-        project.join(".cargo/config.toml"),
+        project.join(".cargo").join("config.toml"),
         "[profile.wasm-release]\nopt-level = 'z'\n",
     )
     .unwrap();

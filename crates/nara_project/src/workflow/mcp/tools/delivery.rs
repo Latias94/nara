@@ -22,8 +22,12 @@ use crate::{
 pub(super) fn bake_lighting(
     project: &Path,
     options: BakeLightingOptions,
+    explicit_mode: bool,
     control: &ToolControl<'_>,
 ) -> ToolOutput {
+    if let Err(error) = options.validate_mode(explicit_mode) {
+        return ToolOutput::invalid(error);
+    }
     let report = bake_project_lighting(project, &options, || control.stop());
     ToolOutput::report(&report, &report.diagnostics)
 }

@@ -109,8 +109,12 @@ Usage: nara shot [project] --out <image.png> [--scene <path|uuid>] [--archive <f
        [--helper <path>] [--timeout-secs <seconds>] [--json]
 
 Capture options: --width, --height, --steps, --frames, --fixed-dt-ms, --camera-2d, --camera-3d,
---camera, --default-light, --backend, --color-conversion. Repeat --camera, --aov, or --probe
-to capture several views or layers. --compare and its tolerance flags compare a baseline PNG.
+--camera, --default-light, --backend, --color-conversion, --require-gi.
+--require-gi makes missing or degraded GI contributions fail the capture.
+--aov <3d.depth|3d.normal|entity_id> writes a separate attachment for each requested layer.
+--probe <zfight|missing_mat|luma_hist> includes visual measurements in the report.
+Repeat --camera, --aov, or --probe to request several views, layers, or measurements.
+--compare and its tolerance flags compare a baseline PNG.
 --camera-2d x,y[:zoom] (e.g. 0,0:2)
 --camera-3d px,py,pz:tx,ty,tz[:fov_deg] (e.g. 5,4,6:0,1,0:45)
 --camera <uuid|name|2d:x,y[:zoom]|3d:px,py,pz:tx,ty,tz[:fov_deg]>

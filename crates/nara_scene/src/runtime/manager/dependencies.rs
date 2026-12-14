@@ -62,6 +62,7 @@ impl Prefetches {
 struct Requirement {
     expected: Option<NpakEntryKind>,
     linked: bool,
+    embedded_checked: bool,
     handle: Option<AssetHandleId>,
     slot_revision: Option<AssetSlotRevision>,
     skipped: Option<NpakEntryKind>,
@@ -233,6 +234,13 @@ impl SceneDependencies {
                 let expected = requirement.expected.or(edge.expected_kind);
                 let linked = requirement.linked || new_link;
                 let changed = requirement.expected != expected || requirement.linked != linked;
+                if !requirement.linked && linked {
+                    // Publishing a typed load can add outgoing edges. Take the typed snapshot
+                    // after the loader finishes, even if the bytes were already visited.
+                    requirement.expanded = None;
+                } else if requirement.expected != expected {
+                    requirement.embedded_checked = false;
+                }
                 requirement.expected = expected;
                 requirement.linked = linked;
                 Ok(changed)
@@ -428,8 +436,9 @@ impl Requirement {
                     }
                 }
                 (nara_asset::AssetResidency::Unknown, _) => {
-                    if self.expanded.is_none() {
+                    if !self.embedded_checked {
                         source.require_resident(reference, self.expected)?;
+                        self.embedded_checked = true;
                     }
                     Ok(true)
                 }

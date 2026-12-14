@@ -156,7 +156,7 @@ impl EditorProject {
         )?;
         let asset_prefix = AssetSourcePath::new(manifest.paths.assets.as_str())
             .map_err(|_| ProjectError::AssetDirectory(manifest.paths.assets.clone()))?;
-        let assets = directory.join(&manifest.paths.assets);
+        let assets = nara_asset::source::join_native_path(&directory, &manifest.paths.assets);
         let settings = read_settings(&directory)?;
         let entry_asset: Option<AssetId> =
             settings.scene_id.as_deref().map(str::parse).transpose()?;
@@ -454,7 +454,7 @@ impl EditorProject {
             .as_str()
             .rsplit_once('/')
             .unwrap_or(("", path.as_str()));
-        let parent = root.root().join(parent).canonicalize()?;
+        let parent = nara_asset::source::join_native_path(root.root(), parent).canonicalize()?;
         within(&parent, root.root())?;
         let physical = parent.join(name);
         crate::document::check_document_file(&physical)?;
@@ -614,7 +614,8 @@ impl EditorProject {
             return Ok(());
         };
         if previous.path() != key {
-            let old_path = self.directory.join(previous.path().as_str());
+            let old_path =
+                nara_asset::source::join_native_path(&self.directory, previous.path().as_str());
             match old_path.canonicalize() {
                 Ok(actual) if actual != destination => return Ok(()),
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
@@ -1012,4 +1013,34 @@ impl AssetBrowserModel {
     pub fn entries(&self) -> &[AssetEntry] {
         &self.entries
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn document_path_resolves_nested_assets_and_scenes_from_a_verbatim_root() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    assert!(root.to_string_lossy().starts_with(r"\\?\"));
+    fs::write(
+        root.join("nara.toml"),
+        "[project]\nname = 'Fixture'\nversion = '1.0.0'\n[paths]\nassets = 'content/assets'\n",
+    )
+    .unwrap();
+    let zone = root
+        .join("content")
+        .join("assets")
+        .join("levels")
+        .join("zone1");
+    fs::create_dir_all(&zone).unwrap();
+    let path = zone.join("main.scene.ron");
+    SceneDocument::new("f2ccaa32-1010-7000-8000-000000000001".parse().unwrap())
+        .write(&path)
+        .unwrap();
+    let project = EditorProject::open(&root).unwrap();
+    assert_eq!(
+        project
+            .document_path(&VfsPath::new("levels/zone1/main.scene.ron").unwrap())
+            .unwrap(),
+        path
+    );
 }

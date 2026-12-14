@@ -38,6 +38,8 @@ mod server;
 pub mod source;
 mod texture_ref;
 pub mod tilemap;
+#[cfg(feature = "cooked")]
+mod zstd_frame;
 /// Browser binding tools used by segmented game entry points.
 #[cfg(all(feature = "cooked", target_arch = "wasm32", target_os = "unknown"))]
 pub mod web {

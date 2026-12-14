@@ -281,7 +281,7 @@ fn decode_rows<T: Schema>(
     entry: &Entry,
     prefab: Option<&PrefabPreparation<'_>>,
 ) -> Result<Vec<(usize, T)>, CookedSceneError> {
-    let mut values = Vec::with_capacity(column.row_count);
+    let mut values = wire::reserved(column.row_count)?;
     let remap = prefab.and_then(|prefab| prefab.remap.as_ref());
     column.read_rows(scene.entities.len(), |index, payload| {
         let entity = scene.entities[index].id;

@@ -16,6 +16,12 @@ const PRODUCT_REF_LEN: usize = 32;
 const ENTITY_ROW_LEN: usize = UUID_LEN + 4;
 const COLUMN_HEADER_LEN: usize = 8 + 32 + 4 + 4;
 const COLUMN_ROW_HEADER_LEN: usize = 4 + 4;
+const MAX_PRODUCT_BYTES: usize = 256 * 1024 * 1024;
+const MAX_COMPONENT_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_COMPONENT_COLUMNS: usize = 16_384;
+const MAX_ASSET_REFS: usize = 1024 * 1024;
+const MAX_ANIMATION_SCOPES: usize = nara_scene_data::prefab_identity::MAX_EXPANDED_ENTITIES;
+const MAX_ANIMATION_BINDINGS: usize = 1024 * 1024;
 pub(crate) const ROOT_PARENT: i32 = -1;
 
 #[derive(Debug, Clone, Copy)]
@@ -46,6 +52,11 @@ impl Column<'_> {
             if entity >= entity_count || previous.is_some_and(|previous| previous >= entity) {
                 return Err(CookedSceneError::Format(
                     "invalid column entity order or index",
+                ));
+            }
+            if size > MAX_COMPONENT_PAYLOAD_BYTES {
+                return Err(CookedSceneError::Format(
+                    "component payload exceeds the byte limit",
                 ));
             }
             read(entity, data.take(size)?)?;
@@ -81,6 +92,15 @@ pub(crate) struct Reader<'a>(&'a [u8]);
 impl<'a> Reader<'a> {
     pub(crate) const fn new(bytes: &'a [u8]) -> Self {
         Self(bytes)
+    }
+
+    pub(super) fn product(bytes: &'a [u8]) -> Result<Self, CookedSceneError> {
+        if bytes.len() > MAX_PRODUCT_BYTES {
+            return Err(CookedSceneError::Format(
+                "cooked product exceeds the byte limit",
+            ));
+        }
+        Ok(Self::new(bytes))
     }
 
     pub(crate) fn versioned(&mut self, magic: &[u8; 4]) -> Result<(), CookedSceneError> {
@@ -168,8 +188,13 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn assets(&mut self) -> Result<Vec<AssetProductRef>, CookedSceneError> {
         let count = self.read_u32()? as usize;
+        if count > MAX_ASSET_REFS {
+            return Err(CookedSceneError::Format(
+                "too many asset product references",
+            ));
+        }
         self.expect_minimum(count, PRODUCT_REF_LEN)?;
-        let mut assets = Vec::with_capacity(count);
+        let mut assets = reserved(count)?;
         for _ in 0..count {
             let reference = AssetProductRef::from_bytes(self.read_array()?)
                 .map_err(|_| CookedSceneError::Format("invalid asset product reference"))?;
@@ -185,7 +210,7 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn entities(&mut self, count: usize) -> Result<Vec<EntityRow>, CookedSceneError> {
         self.expect_minimum(count, ENTITY_ROW_LEN)?;
-        let mut entities = Vec::<EntityRow>::with_capacity(count);
+        let mut entities = reserved::<EntityRow>(count)?;
         for _ in 0..count {
             let id = self.read_uuid()?;
             if entities.last().is_some_and(|previous| previous.id >= id) {
@@ -201,8 +226,11 @@ impl<'a> Reader<'a> {
             };
             entities.push(EntityRow { id, parent });
         }
-        hierarchy_order(count, |slot| entities[slot].parent)
-            .map_err(|slot| CookedSceneError::HierarchyCycle(entities[slot].id))?;
+        hierarchy_order(
+            count,
+            |slot| entities[slot].parent,
+            |slot| CookedSceneError::HierarchyCycle(entities[slot].id),
+        )?;
         Ok(entities)
     }
 
@@ -211,8 +239,11 @@ impl<'a> Reader<'a> {
         count: usize,
         entity_count: usize,
     ) -> Result<Vec<Column<'a>>, CookedSceneError> {
+        if count > MAX_COMPONENT_COLUMNS {
+            return Err(CookedSceneError::Format("too many component columns"));
+        }
         self.expect_minimum(count, COLUMN_HEADER_LEN)?;
-        let mut columns = Vec::<Column<'a>>::with_capacity(count);
+        let mut columns = reserved::<Column<'a>>(count)?;
         for _ in 0..count {
             let type_hash = u64::from_le_bytes(self.read_array()?);
             if columns
@@ -251,17 +282,23 @@ impl<'a> Reader<'a> {
         entity_count: usize,
     ) -> Result<AnimationTargetBindings, CookedSceneError> {
         let scope_count = self.read_u32()? as usize;
-        if scope_count > entity_count.saturating_mul(AnimationTargetBindings::MAX_SCOPES_PER_PLAYER)
+        if scope_count > MAX_ANIMATION_SCOPES
+            || scope_count
+                > entity_count.saturating_mul(AnimationTargetBindings::MAX_SCOPES_PER_PLAYER)
         {
             return Err(CookedSceneError::Format("too many animation target scopes"));
         }
         self.expect_minimum(scope_count, 4 + UUID_LEN * 2)?;
-        let mut scopes = Vec::with_capacity(scope_count);
+        let mut scopes = reserved(scope_count)?;
+        let mut remaining_bindings = MAX_ANIMATION_BINDINGS;
         for _ in 0..scope_count {
             let count = self.read_u32()? as usize;
             if count == 0 {
                 return Err(CookedSceneError::Format("empty animation target scope"));
             }
+            remaining_bindings = remaining_bindings
+                .checked_sub(count)
+                .ok_or(CookedSceneError::Format("too many animation bindings"))?;
             self.expect_minimum(count, UUID_LEN * 2)?;
             let mut scope = BTreeMap::new();
             for _ in 0..count {
@@ -311,19 +348,27 @@ impl<'a> Reader<'a> {
     }
 }
 
+pub(super) fn reserved<T>(count: usize) -> Result<Vec<T>, CookedSceneError> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(count)?;
+    Ok(values)
+}
+
 pub(super) fn hierarchy_order(
     count: usize,
     parent: impl Fn(usize) -> Option<usize>,
-) -> Result<Vec<usize>, usize> {
-    let mut visited_by = vec![usize::MAX; count];
-    let mut order = Vec::with_capacity(count);
+    cycle: impl Fn(usize) -> CookedSceneError,
+) -> Result<Vec<usize>, CookedSceneError> {
+    let mut visited_by = reserved(count)?;
+    visited_by.resize(count, usize::MAX);
+    let mut order = reserved(count)?;
     for origin in 0..count {
         let start = order.len();
         let mut next = Some(origin);
         while let Some(index) = next {
             let visitor = &mut visited_by[index];
             if *visitor == origin {
-                return Err(index);
+                return Err(cycle(index));
             }
             if *visitor != usize::MAX {
                 break;

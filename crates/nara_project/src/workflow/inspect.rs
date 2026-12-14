@@ -19,12 +19,15 @@ use std::{
 #[cfg(feature = "replay")]
 use nara_asset::ImporterRegistry;
 use nara_asset::{AssetProductRef, MODEL_IMPORTER, NpakEntryKind};
-use nara_cook::baked_scene::DeliveryScene;
 #[cfg(feature = "replay")]
 use nara_cook::check::{check_inventory, inspection_importers};
 use nara_cook::schema::SCHEMA_CACHE_PATH;
 pub use nara_cook::source::InspectError;
 use nara_cook::source::{IndexedAsset, Inspection, cached_schema, inspection_catalog_with_cache};
+use nara_cook::{
+    baked_scene::DeliveryScene,
+    project::{DeliveryField, delivery_entries},
+};
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::ComponentSchemaCatalog;
 use serde::{Serialize, Serializer};
@@ -313,16 +316,41 @@ impl InspectionContext {
         };
         let mut seen = BTreeSet::new();
         let mut scenes = Vec::new();
-        for entry in &profile.scenes {
-            match self.index.resolve_delivery("scenes", entry) {
-                Ok(asset) if seen.insert(asset.id()) => {
+        for (field, entry) in delivery_entries(profile) {
+            match self.index.resolve_delivery(field.as_str(), entry) {
+                Ok(asset)
+                    if field.checks_scene_freshness(asset.meta().importer())
+                        && seen.insert(asset.id()) =>
+                {
                     self.push_delivery_scene(asset, &mut scenes, diagnostics);
                 }
-                Ok(_) => {}
-                Err(error) => diagnostics.extend_from_slice(error.diagnostics()),
+                Err(error) if field == DeliveryField::Scenes => {
+                    diagnostics.extend_from_slice(error.diagnostics());
+                }
+                _ => {}
             }
         }
         scenes
+    }
+
+    #[cfg(feature = "replay")]
+    pub(super) fn entry_scene_selectors(&self) -> Option<Vec<String>> {
+        let profile = self
+            .manifest
+            .delivery
+            .as_ref()
+            .filter(|profile| !profile.scenes.is_empty())?;
+        let mut seen = BTreeSet::new();
+        Some(
+            profile
+                .scenes
+                .iter()
+                .filter_map(|entry| {
+                    let asset = self.index.resolve_delivery("scenes", entry).ok()?;
+                    seen.insert(asset.id()).then(|| asset.id().to_string())
+                })
+                .collect(),
+        )
     }
 
     fn push_delivery_scene(
@@ -438,7 +466,7 @@ pub(super) fn resolve_shot_scene(
     let inspection = Inspection::scan(project_dir, manifest)?;
     let asset = inspection.resolve_scoped(selector)?;
     diagnostics.extend(inspection.path_diagnostics(asset.record().path()));
-    Ok(inspection.select_scene(asset)?.delivery_product.source_id())
+    Ok(inspection.select_scene_product(asset)?.source_id())
 }
 
 fn entry_scene(manifest: &ProjectManifest) -> Option<&DeliveryAsset> {

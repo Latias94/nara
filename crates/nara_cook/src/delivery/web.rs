@@ -158,10 +158,14 @@ pub(super) fn stage(
         "web".into(),
         "--no-typescript".into(),
         "--out-dir".into(),
-        staging.as_os_str().to_owned(),
+        nara_asset::source::strip_verbatim_prefix(staging)
+            .as_os_str()
+            .to_owned(),
         "--out-name".into(),
         "game".into(),
-        executable.into_os_string(),
+        nara_asset::source::strip_verbatim_prefix(&executable)
+            .as_os_str()
+            .to_owned(),
     ];
     wait_for_tool("wasm-bindgen", stop, |stop| {
         let status = run_tool(project, bindgen, &arguments, stop, |line| {
@@ -383,7 +387,11 @@ fn dependency_version(
     ]
     .map(OsString::from)
     .to_vec();
-    arguments.push(manifest.into_os_string());
+    arguments.push(
+        nara_asset::source::strip_verbatim_prefix(&manifest)
+            .as_os_str()
+            .to_owned(),
+    );
     arguments.push(format!("--package={}", request.package).into());
     arguments.push(format!("--target={TARGET}").into());
     request.append_resolution_arguments(&mut arguments);

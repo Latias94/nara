@@ -1,6 +1,10 @@
 use std::{collections::TryReserveError, io};
 
-use crate::{ProductCompression, cooked::MAX_NPAK_LZ4_BYTES};
+use crate::{
+    ProductCompression,
+    cooked::MAX_NPAK_LZ4_BYTES,
+    zstd_frame::{self, invalid as invalid_zstd},
+};
 
 use super::{
     ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent, ImageFlags, ImageFormat,
@@ -483,14 +487,8 @@ fn encode_portable_zstd(input: &[u8]) -> Vec<u8> {
 
 #[cfg(not(target_family = "wasm"))]
 fn decode_zstd(encoded: &[u8], output: &mut [u8]) -> io::Result<usize> {
-    use zstd::zstd_safe;
-
     zstd_frame_window(encoded, output.len())?;
-    let error = |code| invalid_zstd(zstd_safe::get_error_name(code));
-    if zstd_safe::find_frame_compressed_size(encoded).map_err(error)? != encoded.len() {
-        return Err(invalid_zstd("expected exactly one Zstd frame"));
-    }
-    zstd_safe::decompress(output, encoded).map_err(error)
+    zstd_frame::decode_native(encoded, output)
 }
 
 #[cfg(target_family = "wasm")]
@@ -498,76 +496,21 @@ use decode_portable_zstd as decode_zstd;
 
 #[cfg(any(target_family = "wasm", test))]
 fn decode_portable_zstd(encoded: &[u8], output: &mut [u8]) -> io::Result<usize> {
-    use ruzstd::decoding::StreamingDecoder;
-    use std::io::Read;
-
     let window = zstd_frame_window(encoded, output.len())?;
-    let mut decoder =
-        StreamingDecoder::new_with_max_window_size(encoded, window).map_err(io::Error::other)?;
-    // Drain output in chunks so the portable decoder keeps a bounded history buffer.
-    for chunk in output.chunks_mut(64 * 1024) {
-        decoder.read_exact(chunk)?;
-    }
-    if decoder.read(&mut [0])? != 0 {
-        return Err(invalid_zstd("Zstd output exceeds the mip size"));
-    }
-    if !decoder.get_ref().is_empty() {
-        return Err(invalid_zstd("expected exactly one Zstd frame"));
-    }
-    if decoder
-        .decoder
-        .get_checksum_from_data()
-        .is_some_and(|checksum| decoder.decoder.get_calculated_checksum() != Some(checksum))
-    {
-        return Err(invalid_zstd("invalid Zstd frame checksum"));
-    }
-    Ok(output.len())
+    zstd_frame::decode_portable(encoded, output, window)
 }
 
 fn zstd_frame_window(encoded: &[u8], expected: usize) -> io::Result<u64> {
-    // RFC 8878 frame header. Check the window before constructing either decoder.
-    let fields = encoded
-        .strip_prefix(b"\x28\xb5\x2f\xfd")
-        .ok_or_else(|| invalid_zstd("expected a standard Zstd frame"))?;
-    let Some((&descriptor, mut fields)) = fields.split_first() else {
-        return Err(invalid_zstd("truncated Zstd frame header"));
-    };
-    if descriptor & 0x08 != 0 {
-        return Err(invalid_zstd("reserved Zstd frame bit is set"));
+    let header = zstd_frame::header(encoded)?;
+    if header
+        .content_size
+        .is_some_and(|size| size != expected as u64)
+    {
+        return Err(invalid_zstd(
+            "Zstd frame content size does not match the mip",
+        ));
     }
-    let single_segment = descriptor & 0x20 != 0;
-    let window = if single_segment {
-        None
-    } else {
-        let (&byte, rest) = fields
-            .split_first()
-            .ok_or_else(|| invalid_zstd("missing Zstd window"))?;
-        fields = rest;
-        let base = 1u64 << (10 + (byte >> 3));
-        Some(base + (base / 8) * u64::from(byte & 7))
-    };
-    let dictionary_len = [0, 1, 2, 4][usize::from(descriptor & 3)];
-    let (dictionary, fields) = fields
-        .split_at_checked(dictionary_len)
-        .ok_or_else(|| invalid_zstd("truncated Zstd dictionary ID"))?;
-    if dictionary.iter().any(|&byte| byte != 0) {
-        return Err(invalid_zstd("Zstd dictionaries are unsupported"));
-    }
-    let size_len = [usize::from(single_segment), 2, 4, 8][usize::from(descriptor >> 6)];
-    if size_len != 0 {
-        let size = fields
-            .get(..size_len)
-            .ok_or_else(|| invalid_zstd("truncated Zstd frame content size"))?;
-        let mut field = [0; 8];
-        field[..size_len].copy_from_slice(size);
-        let declared = u64::from_le_bytes(field) + if size_len == 2 { 256 } else { 0 };
-        if declared != expected as u64 {
-            return Err(invalid_zstd(
-                "Zstd frame content size does not match the mip",
-            ));
-        }
-    }
-    let window = window.unwrap_or(expected as u64);
+    let window = header.window;
     if window > MAX_NIMG_ZSTD_WINDOW_BYTES {
         return Err(invalid_zstd("Zstd window exceeds the NIMG 8 MiB limit"));
     }
@@ -576,10 +519,6 @@ fn zstd_frame_window(encoded: &[u8], expected: usize) -> io::Result<u64> {
         return Err(invalid_zstd("Zstd window exceeds the mip limit"));
     }
     Ok(window)
-}
-
-fn invalid_zstd(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

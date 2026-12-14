@@ -315,21 +315,9 @@ fn publication_states(world: &World) -> Result<&AssetStates, AssetLoadError> {
 }
 
 #[cfg(all(feature = "authoring", any(unix, windows)))]
-pub(crate) struct ProjectImport {
-    pub(crate) bundle: crate::ImportedBundle,
-    pub(crate) inputs: Arc<ProjectImportInputs>,
-    pub(crate) dependency_edges: BTreeMap<AssetProductRef, Vec<AssetDependencyEdge>>,
-}
-
-#[cfg(all(feature = "authoring", any(unix, windows)))]
-#[cfg_attr(feature = "hot-reload", derive(PartialEq, Eq))]
-pub(crate) struct ProjectImportInputs {
-    #[cfg(feature = "hot-reload")]
-    pub(crate) mount: crate::revision::RevisionIdentity,
-    pub(crate) content: blake3::Hash,
-    pub(crate) sidecar: blake3::Hash,
-    pub(crate) dependencies: Option<crate::importer::project_dependencies::DependencyManifest>,
-}
+use crate::source::ProjectImport;
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+use crate::source::ProjectImportInputs;
 
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 #[derive(Default, nara_ecs::Resource)]

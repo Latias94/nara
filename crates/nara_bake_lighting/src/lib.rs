@@ -63,6 +63,16 @@ pub struct BakeLightingOptions {
     pub dry_run: bool,
 }
 
+impl BakeLightingOptions {
+    /// Validates the static-mode alias when a caller supplied a mode explicitly.
+    pub fn validate_mode(&self, explicit_mode: bool) -> Result<(), &'static str> {
+        if self.include_direct && explicit_mode && self.mode != BakeLightingMode::Static {
+            return Err("include_direct requires static when mode is specified");
+        }
+        Ok(())
+    }
+}
+
 impl Default for BakeLightingOptions {
     fn default() -> Self {
         Self {
@@ -92,6 +102,7 @@ pub struct BakeLightingReport {
     pub samples: u32,
     pub bounces: u32,
     pub atlas_size: u32,
+    pub effective_atlas_size: u32,
     pub elapsed_ms: u128,
     pub probe_count: usize,
     pub atlas_texel_coverage: usize,
@@ -101,13 +112,6 @@ pub struct BakeLightingReport {
 
 impl BakeLightingReport {
     pub fn exit_code(&self) -> u8 {
-        if self
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.code == "nara.bake_lighting.io")
-        {
-            return 2;
-        }
         FailureKind::from_diagnostics(&self.diagnostics).map_or(0, FailureKind::exit_code)
     }
 }
@@ -122,6 +126,8 @@ pub struct BakedLightingScene {
     pub atlas_pages: usize,
     pub unbaked_environments: Vec<UnbakedEnvironment>,
     pub output: PathBuf,
+    pub selected_for_delivery: bool,
+    pub next_step: String,
     pub meta: PathBuf,
     pub content_hash: Option<String>,
     pub entry_uuid: AssetId,
@@ -196,6 +202,7 @@ pub fn bake_project_lighting(
         BakeLightingMode::Indirect if options.include_direct => BakeLightingMode::Static,
         mode => mode,
     };
+    let effective_atlas_size = options.atlas_size.clamp(64, 2048).next_power_of_two();
     let mut report = BakeLightingReport {
         schema_version: DIAGNOSTICS_SCHEMA_VERSION,
         ok: false,
@@ -206,13 +213,25 @@ pub fn bake_project_lighting(
         include_direct: mode == BakeLightingMode::Static,
         samples: options.samples,
         bounces: options.bounces,
-        atlas_size: options.atlas_size.clamp(64, 2048).next_power_of_two(),
+        atlas_size: effective_atlas_size,
+        effective_atlas_size,
         elapsed_ms: 0,
         probe_count: 0,
         atlas_texel_coverage: 0,
         scenes: Vec::new(),
         diagnostics: Vec::new(),
     };
+    if options.atlas_size != effective_atlas_size {
+        report.diagnostics.push(Diagnostic::new(
+            "nara.bake_lighting.atlas_size_adjusted",
+            nara_cook::diagnostics::DiagnosticSeverity::Info,
+            "lighting",
+            format!(
+                "Requested atlas size {} adjusted to {} (power of two within 64 to 2048).",
+                options.atlas_size, effective_atlas_size
+            ),
+        ));
+    }
     match bake(project, options, &stop, &mut report) {
         Ok(()) => {}
         Err(BakeError::Interrupted) => {
@@ -357,11 +376,29 @@ fn bake(
             } else {
                 (None, "unverified")
             };
+            let baked_selector = baked_id.to_string().parse().map_err(invalid)?;
+            let selected_for_delivery = manifest.delivery.as_ref().is_some_and(|delivery| {
+                delivery.scenes.iter().any(|entry| {
+                    *entry == baked_selector
+                        || index
+                            .resolve_delivery("scenes", entry)
+                            .is_ok_and(|scene| scene.id() == baked_id)
+                })
+            });
+            let next_step = if options.dry_run {
+                "Run nara bake-lighting without --dry-run to write this snapshot.".into()
+            } else if selected_for_delivery {
+                "Run nara cook to update the delivery archive with this snapshot.".into()
+            } else {
+                format!("Add {baked_id} to [delivery].scenes in nara.toml, then run nara cook.")
+            };
             Ok(BakedLightingScene {
                 scene: asset.path().into(),
                 asset_id: asset.id(),
                 baked_asset_id: baked_id,
                 output,
+                selected_for_delivery,
+                next_step,
                 meta: meta.strip_prefix(&project).unwrap_or(&meta).into(),
                 probe_count: scene.probe_count,
                 atlas_texel_coverage: scene.atlas_texel_coverage,
@@ -489,7 +526,7 @@ fn bake_scene(
         .iter()
         .map(|layout| layout.pages_per_set() as usize)
         .sum();
-    atlas::check_budget(report.atlas_size, atlas_pages)?;
+    atlas::check_budget(report.effective_atlas_size, atlas_pages)?;
     let mut summary = SceneBake {
         source_digest,
         atlas_pages,
@@ -532,7 +569,7 @@ fn bake_scene(
             &tracer,
             &faces,
             &environments,
-            report.atlas_size,
+            report.effective_atlas_size,
             report.dry_run,
             layout,
             stop,
@@ -676,7 +713,7 @@ fn bake_scene(
             directional: report.directional_lightmaps,
             samples: report.samples,
             bounces: report.bounces,
-            atlas_size: report.atlas_size,
+            atlas_size: report.effective_atlas_size,
         },
         &cooked.bytes,
         pinned,

@@ -118,7 +118,7 @@ Delivery:
     Capture options: --width, --height, --steps, --frames, --fixed-dt-ms, --camera-3d,
     --camera-2d, --camera <uuid|name|2d:override|3d:override> (repeatable),
     --aov <3d.depth|3d.normal|entity_id> and --probe <zfight|missing_mat|luma_hist> (repeatable),
-    --default-light, --color-conversion, --backend, --compare, --channel-tolerance,
+    --default-light, --require-gi, --color-conversion, --backend, --compare, --channel-tolerance,
     --max-channel-diff, --max-mean-abs-error, --max-outlier-ratio.
   nara export [project] [--target <host|web>] --out <new directory> --trusted [--force] [--unlocked] [--json]
 
@@ -412,6 +412,11 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
                         report.scenes.len()
                     )?;
                 }
+                writeln!(
+                    io::stdout().lock(),
+                    "Effective atlas size {}.",
+                    report.effective_atlas_size
+                )?;
                 for scene in &report.scenes {
                     writeln!(
                         io::stdout().lock(),
@@ -422,6 +427,13 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
                         scene.authored_scene_id,
                         scene.authored_scene_digest
                     )?;
+                    writeln!(
+                        io::stdout().lock(),
+                        "  Output {} (selected for delivery: {}).",
+                        scene.output.display(),
+                        scene.selected_for_delivery
+                    )?;
+                    writeln!(io::stdout().lock(), "  {}", scene.next_step)?;
                     if let Some(digest) = &scene.baked_output_digest {
                         writeln!(io::stdout().lock(), "  Baked output BLAKE3 {digest}.")?;
                     }
@@ -716,11 +728,24 @@ fn print_diagnostics(diagnostics: &[Diagnostic]) -> io::Result<()> {
             DiagnosticSeverity::Warning => "warning",
             DiagnosticSeverity::Info => "info",
         };
-        writeln!(
+        write!(
             stderr,
             "{level}[{}]: {}",
             diagnostic.code, diagnostic.message
         )?;
+        for (field, value) in [
+            ("path", diagnostic.path.as_deref()),
+            ("slot", diagnostic.slot.as_deref()),
+            ("owner_path", diagnostic.owner_path.as_deref()),
+        ] {
+            if let Some(value) = value {
+                write!(stderr, " {field}={value:?}")?;
+            }
+        }
+        if let Some(product) = diagnostic.product_ref {
+            write!(stderr, " product_ref={product}")?;
+        }
+        writeln!(stderr)?;
     }
     Ok(())
 }

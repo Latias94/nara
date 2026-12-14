@@ -1017,6 +1017,92 @@ fn shot_is_supervised_in_the_helper_directory_and_json_survives_backpressure() {
             "the invocation-owned archive survived helper exit"
         );
     }
+
+    let baked = cli(root)
+        .args([
+            "bake-lighting",
+            "--scene",
+            SELECTED,
+            "--samples",
+            "1",
+            "--atlas-size",
+            "65",
+            "--pin-baked",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let baked = payload(&baked, true);
+    assert_eq!(baked["atlas_size"], 128);
+    assert_eq!(baked["effective_atlas_size"], 128);
+    assert_eq!(baked["scenes"][0]["selected_for_delivery"], false);
+    assert!(
+        baked["scenes"][0]["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("[delivery].scenes")
+    );
+    let baked_id = baked["scenes"][0]["baked_asset_id"].as_str().unwrap();
+    fs::write(root.join("nara.toml"), format!(
+        "[project]\nname = 'CLI fixture'\nversion = '0.1.0'\n[delivery]\nscenes = ['{baked_id}']\n[verify.budget]\nmax_entities = 1\n"
+    )).unwrap();
+    fs::remove_file(root.join("assets/chosen.scene.ron")).unwrap();
+    assert!(root.join("assets/chosen.scene.ron.meta").exists());
+    let cook = cli(root).args(["cook", "--json"]).output().unwrap();
+    assert_eq!(
+        payload(&cook, true)["delivery_scenes"][0]["freshness"],
+        "pinned"
+    );
+    for cook in [false, true] {
+        let mut command = cli(root);
+        command.args([
+            "shot",
+            ".",
+            "--out",
+            "cooked.png",
+            "--helper",
+            &helper_path,
+            "--json",
+        ]);
+        if cook {
+            command.arg("--cook");
+        }
+        let shot = command.output().unwrap();
+        let report = payload(&shot, false);
+        let diagnostics = report["diagnostics"].as_array().unwrap();
+        // The fixture helper answers only after opening the archive it was given.
+        assert!(
+            diagnostics
+                .iter()
+                .any(|row| row["code"] == "nara.shot.fixture")
+        );
+        if cook {
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|row| row["code"] == "nara.delivery.pinned_baked_scene")
+            );
+        }
+    }
+    fs::write(
+        root.join("budget.json"),
+        format!(r#"{{"scene_id":"{baked_id}","snapshots":[{{"entity_count":0}}]}}"#),
+    )
+    .unwrap();
+    let budget = cli(root)
+        .args([
+            "verify",
+            "--suite",
+            "budget",
+            "--scene",
+            baked_id,
+            "--budget-report",
+            "budget.json",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(payload(&budget, true)["budget"]["ok"], true);
 }
 
 #[cfg(feature = "delivery")]

@@ -9,7 +9,7 @@ use std::{path::Path, sync::OnceLock};
 use crate::{
     ImportContext, ImportedBundle, ImporterRegistry, ProjectAssetDatabase,
     importer::project_dependencies::DependencyManifest,
-    runtime::{ProjectImport, ProjectImportInputs, catch_asset_load},
+    runtime::catch_asset_load,
     source::{ProjectAssetSource, open_indexed_source, read_bounded},
 };
 
@@ -17,12 +17,15 @@ use crate::{
 use crate::cook::{ImportCache, ImportCacheError};
 
 #[cfg(feature = "cook")]
+#[path = "project_imports/idle_gc.rs"]
 mod idle_gc;
 
 #[cfg(feature = "cook")]
 use idle_gc::IdleCacheGc;
 
-use super::{AssetId, AssetLoadError, AssetProductRef, ProjectBackend};
+use super::{
+    AssetId, AssetLoadError, AssetProductRef, ProjectBackend, ProjectImport, ProjectImportInputs,
+};
 
 pub(super) struct ProjectImports {
     registry: ImporterRegistry,
@@ -143,6 +146,8 @@ impl ProjectBackend {
     ) -> Option<ProjectAssetDatabase> {
         use std::{fs, io};
 
+        use crate::source::join_native_path;
+
         for path in paths {
             if conflicts.contains(path)
                 || conflicts.range(path.clone()..).next().is_some_and(|entry| {
@@ -177,12 +182,12 @@ impl ProjectBackend {
                 // Temporary files without sidecars have no catalogue entry. A new directory
                 // or registered pair requires the normal inventory and collision checks.
                 let root = self.directory.root();
-                match fs::symlink_metadata(root.join(path.as_str())) {
+                match fs::symlink_metadata(join_native_path(root, path.as_str())) {
                     Ok(meta) if meta.is_file() && !crate::scan::is_link(&meta) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     _ => return None,
                 }
-                if !matches!(fs::symlink_metadata(root.join(path.meta_path())), Err(error) if error.kind() == io::ErrorKind::NotFound)
+                if !matches!(fs::symlink_metadata(join_native_path(root, path.meta_path())), Err(error) if error.kind() == io::ErrorKind::NotFound)
                 {
                     return None;
                 }
@@ -224,11 +229,13 @@ impl ProjectBackend {
             let context = ImportContext::new(&meta, &imports.target)
                 .with_source(&source)
                 .with_project_source(&source, self.scope.clone());
+            let source_path = importer.uses_source_path().then(|| record.path().clone());
             if cache_outputs
                 && let Some(cached) = cached.as_ref().filter(|cached| {
                     let inputs = &cached.inputs;
                     inputs.content == content
                         && inputs.sidecar == sidecar
+                        && inputs.source_path == source_path
                         && inputs
                             .dependencies
                             .as_ref()
@@ -262,6 +269,7 @@ impl ProjectBackend {
                     mount: imports.mount.clone(),
                     content,
                     sidecar,
+                    source_path,
                     dependencies,
                 }),
             });

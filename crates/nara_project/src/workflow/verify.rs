@@ -76,6 +76,8 @@ pub struct VerifyOptions {
     /// Capture helper. With live budgeting and capture limits, it must support both protocols.
     pub helper: Option<PathBuf>,
     pub budgets: PerfBudgets,
+    /// Optional limits file shared by the perf and runtime budget gates.
+    pub budget_file: Option<PathBuf>,
     /// Runs the runtime budget gate. Use `VerifySuite::Budget` for a budget-only run.
     pub budget: Option<BudgetOptions>,
 }
@@ -95,6 +97,12 @@ impl VerifyOptions {
             return Err("performance options require the perf or all suite".into());
         }
         Ok(())
+    }
+
+    fn budget_file(&self) -> Option<&Path> {
+        self.budget_file
+            .as_deref()
+            .or_else(|| self.budget.as_ref()?.config_file.as_deref())
     }
 
     fn perf_helper(&self) -> Option<&Path> {
@@ -199,10 +207,13 @@ pub fn verify_project(
     if let Err(error) = &manifest {
         report.diagnostics.push(Diagnostic::from(error));
     }
-    let limits = manifest
-        .as_ref()
-        .ok()
-        .map(|manifest| budget::resolve_limits(manifest.as_ref(), options.budget.as_ref()));
+    let limits = manifest.as_ref().ok().map(|manifest| {
+        budget::resolve_limits(
+            manifest.as_ref(),
+            options.budget_file(),
+            options.budget.as_ref(),
+        )
+    });
     let budget_inputs = budget::prepare_inputs(project, options, gameplay_log.as_deref());
     if (run_static || run_perf)
         && let Ok(Some(manifest)) = &manifest
@@ -236,7 +247,7 @@ pub fn verify_project(
                     );
                 }
                 if !check_failed {
-                    let scenes = scene_selectors(&inventory, options.scene.as_deref());
+                    let scenes = scene_selectors(&context, &inventory, options.scene.as_deref());
                     if run_static {
                         static_suite(&context, &scenes, &mut report, &mut stop);
                     }
@@ -261,11 +272,11 @@ pub fn verify_project(
             }
         }
     } else if let Ok(Some(manifest)) = &manifest
-        && (manifest
-            .delivery
-            .as_ref()
-            .is_some_and(|delivery| !delivery.scenes.is_empty())
-            || options.scene.is_some())
+        && (manifest.delivery.as_ref().is_some_and(|delivery| {
+            nara_cook::project::delivery_entries(delivery)
+                .next()
+                .is_some()
+        }) || options.scene.is_some())
     {
         match InspectionContext::from_manifest(project, manifest.clone()) {
             Ok(context) => {
@@ -317,11 +328,9 @@ pub fn verify_project(
         );
     }
     if let Some(Err(error)) = limits {
-        let budget_file = options
-            .budget
-            .as_ref()
-            .and_then(|budget| budget.config_file.as_deref());
-        report.diagnostics.push(error.diagnostic(budget_file));
+        report
+            .diagnostics
+            .push(error.diagnostic(options.budget_file()));
     }
     if stop() {
         report.error("nara.verify.interrupted", "Verification was interrupted");
@@ -362,18 +371,16 @@ fn verify_manifest(
     }
 }
 
-fn scene_selectors(inventory: &ProjectInspection, scene: Option<&str>) -> Vec<String> {
+fn scene_selectors(
+    context: &InspectionContext,
+    inventory: &ProjectInspection,
+    scene: Option<&str>,
+) -> Vec<String> {
     if let Some(scene) = scene {
         return vec![scene.into()];
     }
-    if let Some(profile) = &inventory.delivery
-        && !profile.scenes.is_empty()
-    {
-        return inventory
-            .delivery_scenes
-            .iter()
-            .map(|scene| scene.entry_uuid.to_string())
-            .collect();
+    if let Some(entries) = context.entry_scene_selectors() {
+        return entries;
     }
     inventory
         .assets

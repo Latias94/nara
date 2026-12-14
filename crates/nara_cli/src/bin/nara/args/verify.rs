@@ -42,7 +42,7 @@ pub(super) fn parse_verify(
             "--baseline-draw-calls" => {
                 options.budgets.baseline_draw_calls = Some(limit(&mut arguments, flag)?)
             }
-            "--budget-file" => budget.config_file = Some(value_path(&mut arguments, flag)?),
+            "--budget-file" => options.budget_file = Some(value_path(&mut arguments, flag)?),
             "--budget-report" => budget.report_file = Some(value_path(&mut arguments, flag)?),
             "--strict" => budget.strict = true,
             "--max-vram-mb" => budget.limits.max_vram_mb = Some(float_limit(&mut arguments, flag)?),
@@ -68,7 +68,9 @@ pub(super) fn parse_verify(
             options.budgets.max_entities = None;
         }
         options.budget = Some(budget);
-    } else if budget != BudgetOptions::default() {
+    } else if budget != BudgetOptions::default()
+        || (options.budget_file.is_some() && options.suite != VerifySuite::Perf)
+    {
         return Err("runtime budget options require --budget or --suite budget".into());
     }
     options.validate()?;
