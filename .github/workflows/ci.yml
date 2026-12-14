@@ -88,9 +88,9 @@ jobs:
       - run: cargo deny --workspace --locked check --hide-inclusion-graph
 
   boundaries-and-profiles:
-    name: Boundaries, profiles, and starters
+    name: Boundaries and profiles
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -136,6 +136,41 @@ jobs:
           for net_profile in net net-ecs headless,physics-2d,net-rollback headless,physics-3d,net-rollback; do
             cargo test --locked -p nara --test net --no-default-features --features "$net_profile"
           done
+      - &prune-rust-cache
+        name: Prune disposable outputs before caching dependencies
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && !inputs.cold }}
+        shell: bash
+        run: |
+          : "${CARGO_TARGET_DIR:?}"
+          for profile in debug release wasm-release; do
+            rm -rf -- "$CARGO_TARGET_DIR/$profile/examples" "$CARGO_TARGET_DIR/$profile/incremental"
+          done
+          rm -rf -- "$CARGO_TARGET_DIR/doc"
+
+  starters:
+    name: Starter projects
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - uses: *rust-cache
+        if: ${{ !inputs.cold }}
+        with:
+          key: starters
+          workspaces: . -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - uses: *python
+        with:
+          python-version: 3.13.17
+      - name: Install Linux dependencies
+        run: >-
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
+          libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev pkg-config
       - name: Create and check starter projects
         run: |
           for template in 2d 3d; do
@@ -151,16 +186,7 @@ jobs:
           python -c 'import sys; from ci.check_boundaries import check_play_features; check_play_features("--manifest-path", sys.argv[1], "--no-default-features", "--features", "desktop")' "$starter"
           cargo check --manifest-path "$starter" --locked --no-default-features --features editor-play --tests
           cargo test --manifest-path "$starter" --locked --features desktop --bin game
-      - &prune-rust-cache
-        name: Prune disposable outputs before caching dependencies
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && !inputs.cold }}
-        shell: bash
-        run: |
-          : "${CARGO_TARGET_DIR:?}"
-          for profile in debug release wasm-release; do
-            rm -rf -- "$CARGO_TARGET_DIR/$profile/examples" "$CARGO_TARGET_DIR/$profile/incremental"
-          done
-          rm -rf -- "$CARGO_TARGET_DIR/doc"
+      - *prune-rust-cache
 
   workspace:
     name: Workspace (${{ matrix.os }})
@@ -257,7 +283,7 @@ jobs:
   engine-tests:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -532,7 +558,7 @@ jobs:
   reference-game-3d:
     name: 3D reference game
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:

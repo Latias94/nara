@@ -37,7 +37,8 @@ pub struct UiBindingSet;
 /// The built-in binding applies independent commits to ECS in message order before simulation.
 /// It accepts absolute values and vector channel deltas with a matching `Begin`. Projected row
 /// writes replace the declared list field with its updated value.
-/// Read [`UiBindingResult`] for commit outcomes and use [`UiCommitBatch`] for atomic host edits.
+/// Read [`UiBindingResult`] for commit outcomes and use [`UiCommitBatch`](super::UiCommitBatch)
+/// for atomic host edits.
 /// All [`UiActionEvent`] messages remain available to gameplay readers.
 pub trait UiBindingAppExt {
     fn bind_ui_resource<R: Resource<Mutability = Mutable> + UiBindable>(
