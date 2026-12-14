@@ -249,7 +249,7 @@ fn meadow_climate(world: &mut World, ids: [Entity; 3], c: &SeasonClimate) {
         };
         let mut next = field.settings;
         let height =
-            [0.35, 0.47, 0.91][index] * (1.0 + summer * 0.24 - snow * [0.87, 0.94, 0.64][index]);
+            [0.35, 0.47, 0.91][index] * (1.0 + summer * 0.24 - snow * [0.96, 0.98, 0.56][index]);
         next.blade_height_min = height * 0.38;
         next.blade_height_max = height;
         next.root_color = tint(Vec3::new(0.032, 0.079, 0.026));

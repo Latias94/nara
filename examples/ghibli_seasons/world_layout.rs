@@ -89,7 +89,7 @@ impl CameraShotKind {
     #[must_use]
     pub fn pose(self) -> (Vec3, Vec3, f32) {
         match self {
-            Self::HeroPanorama => (Vec3::new(-21.5, 8.4, 34.5), Vec3::new(3.2, 4.6, -4.5), 28.0),
+            Self::HeroPanorama => (Vec3::new(-21.0, 6.8, 33.8), Vec3::new(3.4, 6.0, -5.0), 28.0),
             Self::CreekWalk => (Vec3::new(-13.8, 3.0, 17.8), Vec3::new(5.2, 3.1, 0.8), 40.0),
             Self::IntimateCloseup => (Vec3::new(-2.4, 3.0, 6.2), Vec3::new(4.6, 2.9, -2.0), 85.0),
             Self::SeasonWitness => (Vec3::new(-18.5, 7.2, 29.5), Vec3::new(3.0, 4.0, -3.2), 35.0),
@@ -154,9 +154,11 @@ pub fn terrain_height(x: f32, z: f32) -> f32 {
     let half_w = river_half_width(z);
     let water_y = river_water_y(z);
 
-    // Gently rising valley walls away from the creek corridor.
+    // Gently rising pastoral valley walls away from the creek corridor, saturating cleanly
+    // so distant layered ridges and towering Ghibli cumulus clouds fill the upper skyline.
     let bank_dist = (dx - half_w).max(0.0);
-    let valley_slope = 0.055 * bank_dist + 0.00072 * bank_dist * bank_dist;
+    let valley_slope =
+        12.0 * smoothstep(0.0, 95.0, bank_dist) + 0.022 * bank_dist.min(180.0);
     let east_terrace = 1.6 * smoothstep(2.0, 20.0, x - rx);
     let west_meadow = 1.2 * smoothstep(2.0, 22.0, rx - x);
 
@@ -166,23 +168,30 @@ pub fn terrain_height(x: f32, z: f32) -> f32 {
         + 0.9 * (x * 0.068 + z * 0.057).cos();
     let hill_mask = smoothstep(half_w + 3.0, half_w + 26.0, dx);
 
-    // Five layered distant mountain ridges behind the workshop (z < -120) and flanking the valley.
-    let north_back = smoothstep(-90.0, -480.0, z);
+    // Five layered distant mountain ridges behind the workshop (z < -120) and flanking the valley,
+    // tapered smoothly inside the 1.2 km heightfield border so square terrain edges never cut the sky.
+    let edge_fade = (1.0 - smoothstep(440.0, 590.0, x.abs()))
+        * (1.0 - smoothstep(440.0, 590.0, z.abs()));
+    let north_back = smoothstep(-90.0, -420.0, z);
     let ridge_1 =
-        36.0 * (-((z + 165.0) / 52.0).powi(2)).exp() * (0.65 + 0.35 * (x * 0.016 + 0.6).cos());
+        20.0 * (-((z + 165.0) / 52.0).powi(2)).exp() * (0.65 + 0.35 * (x * 0.016 + 0.6).cos());
     let ridge_2 =
-        68.0 * (-((z + 295.0) / 68.0).powi(2)).exp() * (0.60 + 0.40 * (x * 0.011 - 0.9).sin());
+        36.0 * (-((z + 285.0) / 68.0).powi(2)).exp() * (0.60 + 0.40 * (x * 0.011 - 0.9).sin());
     let ridge_3 =
-        112.0 * (-((z + 445.0) / 86.0).powi(2)).exp() * (0.58 + 0.42 * (x * 0.0085 + 1.4).cos());
+        54.0 * (-((z + 405.0) / 82.0).powi(2)).exp() * (0.58 + 0.42 * (x * 0.0085 + 1.4).cos());
     let ridge_4 =
-        158.0 * (-((z + 550.0) / 96.0).powi(2)).exp() * (0.55 + 0.45 * (x * 0.007 - 0.3).sin());
+        74.0 * (-((z + 490.0) / 86.0).powi(2)).exp() * (0.55 + 0.45 * (x * 0.007 - 0.3).sin());
     let flank_walls =
-        54.0 * smoothstep(140.0, 420.0, x.abs()) * (0.68 + 0.32 * (z * 0.012 + x * 0.009).cos());
-    let mountains = (ridge_1 + ridge_2 + ridge_3 + ridge_4) * (0.35 + 0.65 * north_back)
-        + flank_walls * (0.4 + 0.6 * smoothstep(80.0, -240.0, z));
+        34.0 * smoothstep(140.0, 390.0, x.abs()) * (0.68 + 0.32 * (z * 0.012 + x * 0.009).cos());
+    let mountains = ((ridge_1 + ridge_2 + ridge_3 + ridge_4) * (0.35 + 0.65 * north_back)
+        + flank_walls * (0.4 + 0.6 * smoothstep(80.0, -240.0, z)))
+        * edge_fade;
 
-    let mut h =
-        water_y + 1.15 + east_terrace + west_meadow + valley_slope + hills * hill_mask + mountains;
+    let mut h = water_y
+        + 1.15
+        + (east_terrace + west_meadow + valley_slope + hills * hill_mask)
+            * (0.15 + 0.85 * edge_fade)
+        + mountains;
 
     // Level the east riverbank terrace for the paper workshop & drying courtyard.
     let mill_dist = (Vec2::new(x, z) - MILL_XZ).length();
@@ -235,15 +244,13 @@ pub fn is_forest_clear(x: f32, z: f32) -> bool {
     {
         return false;
     }
-    // Keep hero panorama foreground sightline open.
-    let cam = Vec2::new(-21.5, 34.5);
-    let focus = Vec2::new(3.2, -4.5);
+    // Keep hero panorama foreground sightline open without blocking the left creek bend.
+    let cam = Vec2::new(-20.8, 33.8);
+    let focus = Vec2::new(3.4, -5.0);
     let seg = focus - cam;
     let t = ((p - cam).dot(seg) / seg.length_squared()).clamp(0.0, 1.0);
-    if p.distance(cam + seg * t) < 7.5 && z > -6.0 {
-        return false;
-    }
-    true
+    let corridor = if z > 10.0 { 11.5 } else { 7.8 };
+    !(p.distance(cam + seg * t) < corridor && z > -6.0)
 }
 
 #[inline]

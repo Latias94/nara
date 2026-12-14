@@ -409,7 +409,7 @@ impl SeasonClimate {
         let precipitation = (w[0] * 0.14 + w[1] * 0.06 + w[2] * 0.18 + w[3] * 0.78).clamp(0.0, 1.0);
 
         let wind_speed = w[0] * 2.8 + w[1] * 2.1 + w[2] * 3.6 + w[3] * 3.2;
-        let wind_angle = (w[0] * 0.35 + w[1] * 0.85 + w[2] * -0.45 + w[3] * -0.95) as f32;
+        let wind_angle = w[0] * 0.35 + w[1] * 0.85 + w[2] * -0.45 + w[3] * -0.95;
         let wind = WorldWind3d {
             direction: Vec2::new(wind_angle.cos(), wind_angle.sin()).normalize_or(Vec2::X),
             speed: wind_speed,

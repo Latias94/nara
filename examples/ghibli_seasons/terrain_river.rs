@@ -200,8 +200,8 @@ pub fn spawn_terrain_and_river(
     let field = SurfaceAccumulation3d {
         cascade_extents_m: [48.0, 116.0, 240.0],
         resolution: 256,
-        accumulation_seconds: Vec4::new(0.58, 0.4, 0.63, 0.48),
-        melt_dry_seconds: Vec4::splat(0.66),
+        accumulation_seconds: Vec4::new(0.24, 0.22, 0.26, 0.22),
+        melt_dry_seconds: Vec4::splat(0.28),
         litter_color: LinearRgb::new(0.57, 0.245, 0.048),
         ..Default::default()
     };

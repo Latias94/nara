@@ -357,6 +357,8 @@ fn capture(
     out_dir: Option<&Path>,
 ) -> DemoResult<(Vec<u8>, usize)> {
     apply_preset(runner, preset)?;
+    // Advance surface accumulation toward seasonal equilibrium before the 60 Hz temporal settle.
+    runner.step_frames(4, Duration::from_millis(200))?;
     let output = runner.step_frames(SETTLE_FRAMES, STEP)?;
     reflection(&output)?;
     let pixels = runner.readback_primary(&output)?;

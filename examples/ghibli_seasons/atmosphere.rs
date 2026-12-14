@@ -15,16 +15,16 @@ use crate::{
     world_layout::{BRIDGE_XZ, CameraShotKind, LANTERN_ANCHORS, MILL_XZ},
 };
 
-// World-space silhouettes fan out along the northern ridge and overlap at their feet.
+// World-space silhouettes fan out across the northern ridge directly above the workshop skyline.
 const TOWERS: [(Vec3, Vec3); 8] = [
-    (Vec3::new(32.0, 133.0, -618.0), Vec3::new(83.0, 49.0, 64.0)),
-    (Vec3::new(120.0, 148.0, -615.0), Vec3::new(78.0, 54.0, 73.0)),
-    (Vec3::new(181.0, 137.0, -603.0), Vec3::new(89.0, 62.0, 76.0)),
-    (Vec3::new(244.0, 155.0, -620.0), Vec3::new(65.0, 74.0, 78.0)),
-    (Vec3::new(306.0, 130.0, -586.0), Vec3::new(72.0, 41.0, 62.0)),
-    (Vec3::new(445.0, 132.0, -606.0), Vec3::new(76.0, 48.0, 65.0)),
-    (Vec3::new(505.0, 152.0, -620.0), Vec3::new(74.0, 71.0, 72.0)),
-    (Vec3::new(576.0, 134.0, -600.0), Vec3::new(93.0, 52.0, 63.0)),
+    (Vec3::new(-40.0, 118.0, -560.0), Vec3::new(82.0, 56.0, 66.0)),
+    (Vec3::new(72.0, 140.0, -580.0), Vec3::new(86.0, 74.0, 74.0)),
+    (Vec3::new(165.0, 152.0, -570.0), Vec3::new(96.0, 86.0, 78.0)),
+    (Vec3::new(265.0, 168.0, -585.0), Vec3::new(88.0, 96.0, 82.0)),
+    (Vec3::new(360.0, 138.0, -560.0), Vec3::new(84.0, 68.0, 68.0)),
+    (Vec3::new(455.0, 146.0, -575.0), Vec3::new(86.0, 72.0, 70.0)),
+    (Vec3::new(540.0, 158.0, -590.0), Vec3::new(82.0, 82.0, 74.0)),
+    (Vec3::new(625.0, 132.0, -570.0), Vec3::new(90.0, 60.0, 66.0)),
 ];
 const IBL_OBSERVER: Vec3 = Vec3::new(MILL_XZ.x, 2.0, MILL_XZ.y);
 
@@ -299,13 +299,13 @@ pub fn sync_atmosphere_and_gi(
             },
             moon_direction: if moonlight { to_light } else { -to_light },
             moon_intensity: 0.3,
-            rayleigh_scattering: spring * Vec3::new(0.054, 0.112, 0.228)
-                + summer * Vec3::new(0.025, 0.083, 0.245)
-                + autumn * Vec3::new(0.069, 0.099, 0.185)
-                + winter * Vec3::new(0.030, 0.065, 0.232),
-            mie_scattering: 0.018 + 0.009 * spring + 0.024 * autumn + 0.006 * winter,
-            turbidity: 0.86 + 0.34 * spring + 0.52 * autumn + 0.22 * winter,
-            horizon_haze: 0.16 + 42.0 * climate.fog_density,
+            rayleigh_scattering: spring * Vec3::new(0.036, 0.098, 0.248)
+                + summer * Vec3::new(0.016, 0.072, 0.265)
+                + autumn * Vec3::new(0.058, 0.088, 0.195)
+                + winter * Vec3::new(0.022, 0.056, 0.248),
+            mie_scattering: 0.011 + 0.006 * spring + 0.018 * autumn + 0.005 * winter,
+            turbidity: 0.62 + 0.20 * spring + 0.36 * autumn + 0.16 * winter,
+            horizon_haze: 0.10 + 28.0 * climate.fog_density,
             ground_albedo: rgb(
                 as_vec3(climate.fog_color) * if twilight || moonlight { 0.15 } else { 0.28 }
             ),
@@ -427,21 +427,27 @@ fn tower(climate: &SeasonClimate, index: usize, radii: Vec3) -> HeroCloudVolume3
 }
 
 fn cloud_deck(climate: &SeasonClimate) -> VolumetricClouds3d {
+    let twilight_lift = match climate.time_of_day {
+        TimeOfDay::Noon => Vec3::new(1.75, 1.82, 1.95),
+        TimeOfDay::GoldenHour => Vec3::new(1.95, 1.38, 1.08),
+        TimeOfDay::BlueHour => Vec3::new(1.05, 1.18, 1.68),
+        TimeOfDay::Moonlight => Vec3::new(0.52, 0.68, 1.08),
+    };
     VolumetricClouds3d {
-        base_altitude: 157.0,
-        layer_thickness: 80.0,
-        coverage: climate.cloud_coverage * 0.8,
-        density: 0.028,
-        cloud_scale: 0.009,
-        weather_contrast: 1.16,
-        anvil_bias: 0.24 + 0.25 * climate.weights[1],
-        detail_erosion: 0.41,
+        base_altitude: 148.0,
+        layer_thickness: 84.0,
+        coverage: climate.cloud_coverage * 0.42,
+        density: 0.022,
+        cloud_scale: 0.0085,
+        weather_contrast: 1.48,
+        anvil_bias: 0.32 + 0.28 * climate.weights[1],
+        detail_erosion: 0.38,
         temporal_blend: 0.72,
         ray_steps: 36,
         light_steps: 5,
         shadow_extent: 1_200.0,
-        shadow_strength: 0.42,
-        ambient_tint: rgb(Vec3::splat(1.95).lerp(climate.sky_shadow_tint, 0.18)),
+        shadow_strength: 0.34,
+        ambient_tint: rgb(twilight_lift.lerp(climate.sky_shadow_tint * 2.3, 0.22)),
         ..Default::default()
     }
 }
