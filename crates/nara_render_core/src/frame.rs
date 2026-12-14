@@ -127,12 +127,23 @@ pub struct RenderFramePacket {
     explicit_image_inputs: Arc<[Handle<RenderImage2d>]>,
     image_input_packets: Arc<[RenderImagePacket]>,
     #[cfg(feature = "wgpu")]
-    recorded_images: Arc<[(RenderImagePacket, crate::gpu::WgpuImageOutput)]>,
+    recorded_images: RecordedFrameImages,
     world_canvas: Option<WorldCanvasFrame>,
     captured_time: Option<CapturedRenderTime>,
     #[cfg(feature = "wgpu")]
     pub(crate) fallback_virtual_time: Option<nara_app::VirtualTime>,
     pub(crate) world_origin_offset: Option<[f64; 3]>,
+}
+
+#[cfg(feature = "wgpu")]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RecordedFrameImages(Arc<[(RenderImagePacket, crate::gpu::WgpuImageOutput)]>);
+
+#[cfg(feature = "wgpu")]
+impl PartialEq for RecordedFrameImages {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
 }
 
 /// A presentation lease that expires when its submitting GPU epoch is retired.
@@ -302,6 +313,7 @@ impl RenderFramePacket {
         image: Handle<RenderImage2d>,
     ) -> Option<&crate::gpu::WgpuImageOutput> {
         self.recorded_images
+            .0
             .iter()
             .find(|(packet, _)| packet.image() == image)
             .map(|(_, output)| output)
@@ -312,7 +324,7 @@ impl RenderFramePacket {
         &mut self,
         images: &[(RenderImagePacket, crate::gpu::WgpuImageOutput)],
     ) {
-        self.recorded_images = images
+        self.recorded_images.0 = images
             .iter()
             .filter(|(packet, _)| self.image_inputs.contains(&packet.image()))
             .cloned()
@@ -452,7 +464,7 @@ pub fn build_window_overlay_frame_packet(
         explicit_image_inputs: Arc::default(),
         image_input_packets: Arc::default(),
         #[cfg(feature = "wgpu")]
-        recorded_images: Arc::default(),
+        recorded_images: RecordedFrameImages::default(),
         world_canvas: None,
         captured_time,
         #[cfg(feature = "wgpu")]
@@ -579,7 +591,7 @@ pub fn build_render_frame_packet_for_source<'a>(
         explicit_image_inputs: Arc::default(),
         image_input_packets: Arc::default(),
         #[cfg(feature = "wgpu")]
-        recorded_images: Arc::default(),
+        recorded_images: RecordedFrameImages::default(),
         world_canvas,
         captured_time,
         #[cfg(feature = "wgpu")]

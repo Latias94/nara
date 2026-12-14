@@ -309,7 +309,7 @@ impl<'a> RenderFrameBuilder<'a> {
                 explicit_image_inputs: Arc::default(),
                 image_input_packets: Arc::default(),
                 #[cfg(feature = "wgpu")]
-                recorded_images: Arc::default(),
+                recorded_images: RecordedFrameImages::default(),
                 world_canvas,
                 captured_time: self.views.captured_time(),
                 #[cfg(feature = "wgpu")]
