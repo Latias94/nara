@@ -1,4 +1,5 @@
 import package::core::particle_math::{PARTICLE_GROUP_SIZE, particle_prefix_sum, particle_random};
+import package::core::global_shader_params::GlobalShaderParams;
 import package::pbr::froxel_lut::nara_surface_sample_fog;
 
 struct Params {
@@ -25,7 +26,23 @@ struct Params {
     camera_high: vec4f,
     camera_low: vec4f,
     emitter_low: vec4f,
-    wind_phase: vec4f,
+    gust_origin: vec4f,
+    curl_origin: vec4f,
+    angular_min: vec4f,
+    angular_max: vec4f,
+    aerodynamics: vec4f, // Aerodynamic drag, flutter lift, curl strength and frequency.
+    world_control: vec4u, // Terrain collision, hydrology, accumulation cascade count, authored wind.
+    rest: vec4f, // Settled lifetime, contact alignment, flow drag, ice threshold.
+    terrain_uv: vec4f,
+    hydrology_uv: vec4f,
+    accumulation_uv: array<vec4f, 3>,
+    field_heights: vec4f, // Terrain origin Y, hydrology origin Y, warm-surface melting enabled.
+    globals: GlobalShaderParams,
+    mesh_scale: vec4f,
+    sun_direction: vec4f,
+    sun_radiance: vec4f,
+    ambient: vec4f,
+    atlas: vec4u, // Columns, rows, random start, frame rate (f32 bits).
 }
 
 struct Particle {
@@ -33,13 +50,18 @@ struct Particle {
     velocity_life: vec4f,
     birth_high: vec4f,
     birth_low: vec4f,
-    wind_phase: vec4f,
+    orientation: vec4f,
+    angular_velocity: vec3f,
+    state_flags: u32,
+    rest_timer: f32,
+    frame_seed: u32,
 }
 
 struct Indirect {
-    vertex_count: u32,
+    primitive_count: u32,
     instance_count: u32,
-    first_vertex: u32,
+    first_index_or_vertex: u32,
+    base_vertex: i32,
     first_instance: u32,
     frame: u32,
     emitted: u32,
@@ -47,7 +69,14 @@ struct Indirect {
     run: u32,
     last_elapsed: f32,
     sim_dt: f32,
+    initialized: u32,
 }
+
+const AIRBORNE: u32 = 0u;
+const SETTLED_TERRAIN: u32 = 1u;
+const FLOATING_WATER: u32 = 2u;
+const SETTLED_ICE: u32 = 3u;
+const TAU: f32 = 6.283185307;
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read_write> particles: array<Particle>;
@@ -58,10 +87,17 @@ struct Indirect {
 @group(0) @binding(6) var<storage, read> draw_particles: array<Particle>;
 @group(0) @binding(7) var<storage, read> draw_alive: array<u32>;
 @group(0) @binding(8) var froxel_lut: texture_storage_3d<rgba16float, read>;
+@group(0) @binding(9) var terrain_field: texture_2d<f32>;
+@group(0) @binding(10) var hydrology_field: texture_2d<f32>;
+@group(0) @binding(11) var accumulation_field: texture_2d_array<f32>;
+@group(0) @binding(12) var wind_field: texture_2d<f32>;
+@group(0) @binding(13) var wind_sampler: sampler;
+@group(0) @binding(14) var atlas_image: texture_2d<f32>;
+@group(0) @binding(15) var atlas_sampler: sampler;
 
 @compute @workgroup_size(1)
 fn cs_begin() {
-    let initialized = args.vertex_count == 6u;
+    let initialized = args.initialized != 0u;
     args.run = u32(!initialized || args.frame != p.counts.w);
     if args.run == 0u { return; }
     // New streams start at zero. Resized pools inherit the last submitted emission count.
@@ -79,7 +115,7 @@ fn cs_begin() {
     args.last_elapsed = p.time_wind.y;
     args.frame = p.counts.w;
     args.emitted = p.counts.y;
-    args.vertex_count = 6u;
+    args.initialized = 1u;
 }
 
 var<workgroup> spawning: u32;
@@ -94,7 +130,7 @@ fn cs_rank_dead(@builtin(global_invocation_id) id: vec3u, @builtin(local_invocat
     var dead = 0u;
     if id.x < p.counts.x {
         let particle = particles[id.x];
-        dead = u32(particle.offset_age.w + args.sim_dt >= particle.velocity_life.w);
+        dead = u32(expired(particle, args.sim_dt));
     }
     rank_slot(id.x, lane, group.x, dead);
 }
@@ -124,8 +160,23 @@ fn prefix_groups() -> u32 {
 
 fn translate_particle(particle: ptr<function, Particle>, step: vec3f) {
     (*particle).offset_age += vec4f(step, 0.0);
-    let phase = (*particle).wind_phase.xyz + step.zxy * 0.61;
-    (*particle).wind_phase = vec4f(phase % vec3f(6.283185307), 0.0);
+}
+
+fn rotate(q: vec4f, v: vec3f) -> vec3f {
+    let axis_cross = 2.0 * cross(q.xyz, v);
+    return v + q.w * axis_cross + cross(q.xyz, axis_cross);
+}
+
+fn quaternion_product(a: vec4f, b: vec4f) -> vec4f {
+    return vec4f(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+fn align_up(q: vec4f, normal: vec3f, amount: f32) -> vec4f {
+    let up = rotate(q, vec3f(0.0, 1.0, 0.0));
+    let w = 1.0 + dot(up, normal);
+    var correction = vec4f(rotate(q, vec3f(1.0, 0.0, 0.0)), 0.0);
+    if w > 1.0e-6 { correction = normalize(vec4f(cross(up, normal), w)); }
+    return normalize(mix(q, quaternion_product(correction, q), amount));
 }
 
 fn spawn(index: u32) -> Particle {
@@ -147,10 +198,12 @@ fn spawn(index: u32) -> Particle {
     }
     let local_velocity = p.initial_velocity.xyz + p.spread.xyz *
         (vec3f(particle_random(&seed), particle_random(&seed), particle_random(&seed)) * 2.0 - 1.0);
-    let axis_cross = 2.0 * cross(p.rotation.xyz, local_velocity);
-    let velocity = local_velocity + p.rotation.w * axis_cross + cross(p.rotation.xyz, axis_cross);
+    let velocity = rotate(p.rotation, local_velocity);
     let lifetime = mix(p.life_size.x, p.life_size.y, particle_random(&seed));
-    var particle = Particle(vec4f(0.0), vec4f(velocity, lifetime), p.emitter[3], p.emitter_low, p.wind_phase);
+    let angular = mix(p.angular_min.xyz, p.angular_max.xyz,
+        vec3f(particle_random(&seed), particle_random(&seed), particle_random(&seed)));
+    var particle = Particle(vec4f(0.0), vec4f(velocity, lifetime), p.emitter[3], p.emitter_low,
+        p.rotation, angular, AIRBORNE, 0.0, seed);
     translate_particle(&particle, (p.emitter * vec4f(offset, 0.0)).xyz);
     return particle;
 }
@@ -222,13 +275,185 @@ fn collide(particle: Particle, step: vec3f, velocity: ptr<function, vec3f>) -> v
     return collide_point(old, step, velocity, &hit);
 }
 
+fn is_settled(state: u32) -> bool {
+    return state == SETTLED_TERRAIN || state == SETTLED_ICE;
+}
+
+fn expired(particle: Particle, dt: f32) -> bool {
+    if particle.velocity_life.w <= 0.0 { return true; }
+    if is_settled(particle.state_flags) { return particle.rest_timer + dt >= p.rest.x; }
+    return particle.offset_age.w + dt >= particle.velocity_life.w;
+}
+
+fn field_uv(relative: vec3f, bounds: vec4f) -> vec2f {
+    if any(bounds.zw <= vec2f(0.0)) { return vec2f(-1.0); }
+    return (relative.xz - bounds.xy) * bounds.zw;
+}
+
+fn inside_field(uv: vec2f) -> bool {
+    return all(uv >= vec2f(0.0)) && all(uv <= vec2f(1.0));
+}
+
+fn field_texel(uv: vec2f, size: vec2u) -> vec2i {
+    return min(vec2i(uv * vec2f(size)), vec2i(size) - 1);
+}
+
+struct Surface {
+    state: u32,
+    height: f32,
+    normal: vec3f,
+    flow: vec2f,
+}
+
+fn sample_surface(relative: vec3f) -> Surface {
+    let up = vec3f(0.0, 1.0, 0.0);
+    var surface = Surface(AIRBORNE, 0.0, up, vec2f(0.0));
+    let terrain_uv = field_uv(relative, p.terrain_uv);
+    var terrain_valid = false;
+    if inside_field(terrain_uv) {
+        let terrain = textureLoad(terrain_field, field_texel(terrain_uv, textureDimensions(terrain_field)), 0);
+        if terrain.w > 0.0 && abs(terrain.x) <= 65504.0 {
+            terrain_valid = true;
+            surface.height = terrain.x + p.field_heights.x;
+            surface.normal = normalize(vec3f(terrain.y, sqrt(max(0.0, 1.0 - dot(terrain.yz, terrain.yz))), terrain.z));
+            surface.state = select(AIRBORNE, SETTLED_TERRAIN, p.world_control.x != 0u);
+        }
+    }
+    let hydro_uv = field_uv(relative, p.hydrology_uv);
+    if p.world_control.y != 0u && inside_field(hydro_uv) {
+        let water = textureLoad(hydrology_field, field_texel(hydro_uv, textureDimensions(hydrology_field)), 0);
+        let ice = water.w > 0.0 && water.w >= p.rest.w;
+        let height = water.x + p.field_heights.y + select(0.0, water.w, ice);
+        if abs(water.x) <= 65504.0 && (!terrain_valid || height >= surface.height) {
+            surface = Surface(select(FLOATING_WATER, SETTLED_ICE, ice), height, up, water.yz);
+        }
+    }
+    return surface;
+}
+
+fn surface_age_rate(relative: vec3f) -> f32 {
+    let warmth = p.globals.environment_scalars.y;
+    if p.field_heights.z == 0.0 || warmth <= 0.0 { return 1.0; }
+    var cover = 0.0;
+    for (var layer = 0u; layer < p.world_control.z; layer += 1u) {
+        let uv = field_uv(relative, p.accumulation_uv[layer]);
+        if inside_field(uv) && layer < textureNumLayers(accumulation_field) {
+            let size = textureDimensions(accumulation_field);
+            let accumulation = textureLoad(accumulation_field, field_texel(uv, size), i32(layer), 0);
+            cover = clamp(max(accumulation.x, accumulation.w), 0.0, 1.0);
+            break;
+        }
+    }
+    return 1.0 + min(warmth, 40.0) * 0.25 * (1.0 - cover);
+}
+
+fn wind_at(relative: vec3f) -> vec3f {
+    if p.time_wind.z == 0.0 { return vec3f(0.0); }
+    if p.world_control.w == 0u {
+        return sin(p.gust_origin.xyz + relative.zxy * 0.61 + p.time_wind.y * vec3f(0.81, 1.13, 0.94)) * p.time_wind.z;
+    }
+    let globals = p.globals;
+    let uv = globals.wind_tile.xy + relative.xz * globals.wind_tile.z;
+    let noise = textureSampleLevel(wind_field, wind_sampler, uv, 0.0) * 2.0 - 1.0;
+    let gust = dot(noise.xy, vec2f(0.75, 0.25)) * globals.wind_tile.w;
+    let direction = globals.wind.xy * (1.0 + gust) + noise.zw * globals.wind_motion.w;
+    return vec3f(direction.x, 0.0, direction.y) * (globals.wind.z * p.time_wind.z);
+}
+
+// Each wave's amplitude is perpendicular to its spatial frequency, so the sum is
+// divergence-free. Multiple axes and time phases give moving, three-dimensional eddies.
+fn curl_noise(relative: vec3f) -> vec3f {
+    let point = p.curl_origin.xyz + relative * p.aerodynamics.w;
+    let phase = p.globals.wind_motion.x * TAU;
+    let a = sin(dot(point, vec3f(1.0, 2.0, 0.0)) + phase);
+    let b = sin(dot(point, vec3f(0.0, 1.0, 2.0)) - phase * 2.0 + 2.0);
+    let c = sin(dot(point, vec3f(2.0, 0.0, 1.0)) + phase * 3.0 + 4.0);
+    return (a * vec3f(2.0, -1.0, 1.0) + b * vec3f(1.0, 2.0, -1.0) + c * vec3f(-1.0, 1.0, 2.0)) * 0.33;
+}
+
+fn advance_air(particle: ptr<function, Particle>, relative: vec3f, dt: f32) -> vec3f {
+    let spin = (*particle).angular_velocity;
+    let q = (*particle).orientation;
+    if any(spin != vec3f(0.0)) {
+        (*particle).orientation = normalize(q + 0.5 * dt * quaternion_product(vec4f(spin, 0.0), q));
+    }
+    let wind = wind_at(relative);
+    var acceleration = p.gravity_drag.xyz + wind;
+    if p.aerodynamics.z > 0.0 && p.aerodynamics.w > 0.0 {
+        acceleration += curl_noise(relative) * p.aerodynamics.z;
+    }
+    let flow = (*particle).velocity_life.xyz - wind;
+    var drag = 0.0;
+    if (p.aerodynamics.x > 0.0 || p.aerodynamics.y > 0.0) && dot(flow, flow) > 1.0e-10 {
+        let direction = normalize(flow);
+        let normal = rotate((*particle).orientation, vec3f(0.0, 1.0, 0.0));
+        let facing = dot(normal, direction);
+        drag = p.aerodynamics.x * mix(0.15, 1.0, abs(facing));
+        let lift = (normal - direction * facing) * (-facing * min(length(flow), 100.0));
+        acceleration += lift * p.aerodynamics.y;
+    }
+    let velocity = (*particle).velocity_life.xyz + acceleration * dt;
+    return (wind + (velocity - wind) * exp(-drag * dt)) * exp(-p.gravity_drag.w * dt);
+}
+
+fn advance_particle(particle: ptr<function, Particle>, dt: f32) {
+    let world_fields = p.terrain_uv.z > 0.0 || p.hydrology_uv.z > 0.0;
+    var old = vec3f(0.0);
+    if world_fields || p.time_wind.z > 0.0 || p.aerodynamics.z > 0.0 {
+        old = relative_center(*particle);
+    }
+    let previous = (*particle).state_flags;
+    var velocity = vec3f(0.0);
+    if previous == AIRBORNE {
+        velocity = advance_air(particle, old, dt);
+    } else if previous == FLOATING_WATER {
+        let surface = sample_surface(old);
+        let drift = mix((*particle).velocity_life.xz, surface.flow, 1.0 - exp(-p.rest.z * dt));
+        velocity = vec3f(drift.x, 0.0, drift.y);
+    }
+
+    var step = velocity * dt;
+    var age_rate = 1.0;
+    var state = AIRBORNE;
+    var use_depth = true;
+    if world_fields {
+        let next = old + step;
+        let surface = sample_surface(next);
+        use_depth = surface.state == AIRBORNE;
+        // Existing contacts follow changes in the same surface's elevation.
+        if surface.state != AIRBORNE && (next.y <= surface.height + 0.002 ||
+            previous == surface.state) {
+            state = surface.state;
+            step.y = surface.height + 0.002 - old.y;
+            age_rate = surface_age_rate(next);
+            if state != previous {
+                let alignment = select(p.rest.y, 1.0, state == FLOATING_WATER);
+                (*particle).orientation = align_up((*particle).orientation, surface.normal, alignment);
+            }
+            if is_settled(state) {
+                if state != previous { (*particle).rest_timer = 0.0; }
+                (*particle).rest_timer += dt * age_rate;
+                velocity = vec3f(0.0);
+            } else {
+                velocity.y = 0.0;
+            }
+        }
+    }
+    if use_depth && p.collision.x > 0.0 && previous == AIRBORNE {
+        step = collide(*particle, step, &velocity);
+    }
+    translate_particle(particle, step);
+    (*particle).velocity_life = vec4f(velocity, (*particle).velocity_life.w);
+    (*particle).state_flags = state;
+    if !is_settled(state) { (*particle).offset_age.w += dt * age_rate; }
+}
+
 @compute @workgroup_size(PARTICLE_GROUP_SIZE)
 fn cs_simulate(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) group: vec3u) {
     if id.x >= p.counts.x || args.run == 0u { return; }
     var particle = particles[id.x];
     let total_dt = args.sim_dt;
-    let age = particle.offset_age.w + total_dt;
-    if age >= particle.velocity_life.w {
+    if expired(particle, total_dt) {
         if args.spawn_count == 0u || ranks[id.x] + ranks[p.counts.x + group.x] >= args.spawn_count {
             particles[id.x].velocity_life.w = 0.0;
             return;
@@ -238,14 +463,12 @@ fn cs_simulate(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) 
         let steps = clamp(u32(ceil(total_dt / 0.0333333)), 1u, 16u);
         let dt = total_dt / f32(steps);
         for (var s = 0u; s < steps; s += 1u) {
-            let wind = sin(particle.wind_phase.xyz + vec3f(p.time_wind.y) * vec3f(0.81, 1.13, 0.94));
-            var velocity = (particle.velocity_life.xyz + (p.gravity_drag.xyz + wind * p.time_wind.z) * dt) * exp(-p.gravity_drag.w * dt);
-            var step = velocity * dt;
-            if p.collision.x > 0.0 { step = collide(particle, step, &velocity); }
-            translate_particle(&particle, step);
-            particle.velocity_life = vec4f(velocity, particle.velocity_life.w);
+            advance_particle(&particle, dt);
+            if expired(particle, 0.0) {
+                particle.velocity_life.w = 0.0;
+                break;
+            }
         }
-        particle.offset_age = vec4f(particle.offset_age.xyz, age);
     }
     particles[id.x] = particle;
 }
@@ -282,38 +505,112 @@ struct Vertex {
     @location(0) uv: vec2f,
     @location(1) color: vec4f,
     @location(2) relative: vec3f,
+    @location(3) normal: vec3f,
+    @location(4) @interpolate(flat) frame: u32,
 }
 
-@vertex fn vs_main(@builtin(vertex_index) index: u32, @builtin(instance_index) instance: u32) -> Vertex {
+fn life_fraction(particle: Particle) -> f32 {
+    return clamp(particle.offset_age.w / particle.velocity_life.w, 0.0, 1.0);
+}
+
+fn particle_tint(particle: Particle, life: f32) -> vec4f {
+    var color = mix(p.start_color, p.end_color, life);
+    if is_settled(particle.state_flags) {
+        color.a *= 1.0 - smoothstep(0.75, 1.0, particle.rest_timer / max(p.rest.x, 1.0e-6));
+    }
+    return color;
+}
+
+fn quad_vertex(index: u32, particle: Particle) -> Vertex {
     let corners = array(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0),
         vec2f(-1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0));
-    let particle = draw_particles[draw_alive[instance]];
-    let life = clamp(particle.offset_age.w / particle.velocity_life.w, 0.0, 1.0);
+    let life = life_fraction(particle);
     let uv = corners[index];
     let size = 0.5 * mix(p.life_size.z, p.life_size.w, life);
     let center = relative_center(particle);
     let offset = (p.right.xyz * uv.x + p.up.xyz * uv.y) * size;
     let clip = project(center) + p.view_proj * vec4f(offset, 0.0);
-    return Vertex(clip, uv, mix(p.start_color, p.end_color, life), center + offset);
+    return Vertex(clip, uv, particle_tint(particle, life), center + offset, vec3f(0.0), 0u);
 }
 
-@fragment fn fs_main(input: Vertex) -> @location(0) vec4f {
-    let texel = vec2i(input.position.xy);
-    let opaque = textureLoad(opaque_depth, texel, 0);
-    var fade = 1.0;
-    if opaque > 0.0 {
-        if input.position.z < opaque { discard; }
-        if p.collision.w > 0.0 {
-            let surface = unproject(input.position.xy, opaque);
-            fade = clamp(distance(surface, input.relative) / p.collision.w, 0.0, 1.0);
-        }
+@vertex fn vs_quad(@builtin(vertex_index) index: u32, @builtin(instance_index) instance: u32) -> Vertex {
+    return quad_vertex(index, draw_particles[draw_alive[instance]]);
+}
+
+@vertex fn vs_atlas(@builtin(vertex_index) index: u32, @builtin(instance_index) instance: u32) -> Vertex {
+    let particle = draw_particles[draw_alive[instance]];
+    var quad = quad_vertex(index, particle);
+    let grid = p.atlas.xy;
+    let frames = grid.x * grid.y;
+    let start = select(0u, particle.frame_seed % frames, p.atlas.z != 0u);
+    let advance = u32(floor(particle.offset_age.w * bitcast<f32>(p.atlas.w)) % f32(frames));
+    quad.frame = (start + advance) % frames;
+    return quad;
+}
+
+@vertex fn vs_mesh(@location(0) position: vec3f, @location(1) normal: vec3f,
+                   @location(5) tint: vec4f, @builtin(instance_index) instance: u32) -> Vertex {
+    let particle = draw_particles[draw_alive[instance]];
+    let life = life_fraction(particle);
+    let size = mix(p.life_size.z, p.life_size.w, life);
+    let scale = p.mesh_scale.xyz;
+    let offset = rotate(particle.orientation, position * scale * size);
+    let center = relative_center(particle);
+    let clip = project(center) + p.view_proj * vec4f(offset, 0.0);
+    let surface_normal = rotate(particle.orientation, normal / scale);
+    return Vertex(clip, vec2f(0.0), tint * particle_tint(particle, life), center + offset, surface_normal, 0u);
+}
+
+fn soft_fade(input: Vertex, opaque: f32) -> f32 {
+    if opaque > 0.0 && p.collision.w > 0.0 {
+        let surface = unproject(input.position.xy, opaque);
+        return clamp(distance(surface, input.relative) / p.collision.w, 0.0, 1.0);
     }
-    let coverage = 1.0 - smoothstep(0.6, 1.0, length(input.uv));
-    let alpha = input.color.a * coverage * fade;
+    return 1.0;
+}
+
+fn shade_particle(input: Vertex, rgb: vec3f, alpha: f32) -> vec4f {
     let uv = (input.position.xy - p.viewport.xy) / p.viewport.zw;
     let distance = dot(input.relative, p.depth_axis.xyz);
     let fog = nara_surface_sample_fog(froxel_lut, uv, distance, p.froxel_range);
     // Additive particles contribute only light attenuated along their own path.
     let scatter = select(fog.rgb, vec3f(0.0), p.control.w != 0u);
-    return vec4f((input.color.rgb * fog.a + scatter) * (alpha * p.time_wind.w), alpha);
+    return vec4f((rgb * fog.a + scatter) * (alpha * p.time_wind.w), alpha);
+}
+
+@fragment fn fs_billboard(input: Vertex) -> @location(0) vec4f {
+    let opaque = textureLoad(opaque_depth, vec2i(input.position.xy), 0);
+    if input.position.z < opaque { discard; }
+    let coverage = 1.0 - smoothstep(0.6, 1.0, length(input.uv));
+    return shade_particle(input, input.color.rgb, input.color.a * coverage * soft_fade(input, opaque));
+}
+
+@fragment fn fs_atlas(input: Vertex) -> @location(0) vec4f {
+    let grid = p.atlas.xy;
+    let cell = vec2u(input.frame % grid.x, input.frame / grid.x);
+    let size = textureDimensions(atlas_image);
+    let first = vec2f(cell * size / grid) + 0.5;
+    let last = vec2f((cell + 1u) * size / grid) - 0.5;
+    let uv = mix(first, last, input.uv * vec2f(0.5, -0.5) + 0.5) / vec2f(size);
+    let color = input.color * textureSampleLevel(atlas_image, atlas_sampler, uv, 0.0);
+    let opaque = textureLoad(opaque_depth, vec2i(input.position.xy), 0);
+    if input.position.z < opaque || color.a <= 0.0 { discard; }
+    return shade_particle(input, color.rgb, color.a * soft_fade(input, opaque));
+}
+
+@fragment fn fs_mesh(input: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let geometric = cross(dpdy(input.relative), dpdx(input.relative));
+    var normal = geometric * inverseSqrt(max(dot(geometric, geometric), 1.0e-20));
+    if dot(input.normal, input.normal) > 1.0e-20 {
+        normal = normalize(input.normal) * select(-1.0, 1.0, front);
+    }
+    let toward_sun = dot(normal, -p.sun_direction.xyz);
+    let diffuse = max(toward_sun, 0.0);
+    let transmitted = 0.45 * max(-toward_sun, 0.0);
+    let light = p.ambient.rgb + p.sun_radiance.rgb * (diffuse + transmitted);
+    var fade = 1.0;
+    if p.collision.w > 0.0 {
+        fade = soft_fade(input, textureLoad(opaque_depth, vec2i(input.position.xy), 0));
+    }
+    return shade_particle(input, input.color.rgb * light, input.color.a * fade);
 }

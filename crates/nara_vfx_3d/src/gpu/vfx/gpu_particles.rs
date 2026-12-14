@@ -6,36 +6,50 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 use nara_app::VirtualTime;
+use nara_asset::{
+    AssetSnapshots,
+    image::ImageAsset,
+    model::{MeshAsset, MeshTopology},
+};
 use nara_core::{Mat4, Vec3};
 use nara_ecs::{CachedQuery, Entity, EntityRef, World, bevy_ecs::world::WorldId};
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderTarget, RenderViewId, ViewDimension,
-    gpu::{RasterPipeline, WgpuRenderError, create_compute_pipeline, depth_state},
+    gpu::{
+        BindGroupKind, GpuMeshIndexBuffer, RasterPipeline, WgpuRenderError, bind_group_with_kind,
+        create_compute_pipeline, depth_state, mesh_asset::Vertex, sampler_binding,
+        sampler_layout_entry, texture_binding,
+    },
 };
 use nara_render_data::{
-    GpuParticleDimension, GpuParticlePlayback, GpuParticlePlaybackMode, RenderLayers,
-    gpu_particles3d::GpuParticleSpawnClock,
+    GlobalShaderParams, GpuParticleDimension, GpuParticlePlayback, GpuParticlePlaybackMode,
+    RenderLayers, gpu_particles3d::GpuParticleSpawnClock,
 };
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::{
+    GpuParticleAtlas3d, GpuParticleMesh3d, GpuParticleRenderer3d,
+    authored::particle_slot,
     shader::builtin::GPU_PARTICLES,
     vfx::{
         GpuParticleEmitter3d, GpuParticleSpawnShape3d, VfxBlendMode, nonnegative, visible_color,
     },
 };
 use nara_render_3d::{
-    RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView,
+    FeatureHook, FeatureTextureRead, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView,
+    WindField3d, WorldFieldShared,
     view_fog::{empty_froxel_lut, froxel_lut_entry, froxel_lut_layout},
 };
 
 use super::blend_state;
+mod fields;
+use fields::{Fields, uv_bounds};
 
 const LABEL: &str = "nara_gpu_particles_3d";
 use crate::shader::builtin::{GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE, dispatch};
-const PARTICLE_STRIDE: u64 = 80;
-const INDIRECT_BYTES: u64 = 40;
-const EMITTED_OFFSET: u64 = 5 * size_of::<u32>() as u64;
+const PARTICLE_STRIDE: u64 = 112;
+const INDIRECT_BYTES: u64 = 48;
+const EMITTED_OFFSET: u64 = 6 * size_of::<u32>() as u64;
 
 type EmitterQuery = (
     EntityRef<'static>,
@@ -56,6 +70,8 @@ pub(crate) struct GpuParticles {
     capture: u64,
     gpu: Option<DeviceParticles>,
     draws: Vec<Draw>,
+    meshes: AssetSnapshots<MeshAsset>,
+    images: AssetSnapshots<ImageAsset>,
 }
 
 struct Emitter {
@@ -67,6 +83,13 @@ struct Emitter {
     playing: bool,
     collision_view: Option<RenderViewId>,
     layers: RenderLayers,
+    geometry: ParticleGeometry,
+}
+
+enum ParticleGeometry {
+    Billboard,
+    Mesh(Option<Arc<MeshAsset>>),
+    Atlas(Option<Arc<ImageAsset>>),
 }
 
 fn claim_simulation(
@@ -83,14 +106,16 @@ fn claim_simulation(
 
 impl RenderFeature3d for GpuParticles {
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        const READS: &[FeatureTextureRead] = &[
+            optional_input(nara_render_3d::AtmosphereLut::TEXTURE),
+            optional_input(WorldFieldShared::TERRAIN_HEIGHT),
+            optional_input(WorldFieldShared::HYDROLOGY),
+            optional_input(WorldFieldShared::ACCUMULATION),
+        ];
         nara_render_3d::FeatureDescriptor {
             flags: nara_render_3d::FeatureFlags::OPAQUE_DEPTH
                 | nara_render_3d::FeatureFlags::LATE_DRAW,
-            shared_reads: &[nara_render_3d::FeatureTextureRead {
-                key: nara_render_3d::AtmosphereLut::TEXTURE,
-                hook: nara_render_3d::FeatureHook::Prepare,
-                optional: true,
-            }],
+            shared_reads: READS,
             ..nara_render_3d::FeatureDescriptor::new(
                 nara_render_3d::RenderFeature3dStage::AfterTransparent,
             )
@@ -140,11 +165,39 @@ impl RenderFeature3d for GpuParticles {
             |(entity, settings, clock, playback, transform)| {
                 let visibility = entity.get::<InheritedVisibility>();
                 let layers = entity.get::<RenderLayers>();
-                (playback.mode() != GpuParticlePlaybackMode::Stopped
-                    && settings.capacity() > 0
-                    && visibility.is_none_or(|visibility| visibility.get())
-                    && transform.affine().is_finite())
-                .then_some(Emitter {
+                if playback.mode() == GpuParticlePlaybackMode::Stopped
+                    || settings.capacity() == 0
+                    || visibility.is_some_and(|visibility| !visibility.get())
+                    || !transform.affine().is_finite()
+                {
+                    return None;
+                }
+                let geometry = match settings.renderer {
+                    GpuParticleRenderer3d::Billboard => ParticleGeometry::Billboard,
+                    GpuParticleRenderer3d::Mesh => {
+                        let slot = particle_slot(
+                            entity.get::<GpuParticleMesh3d>().map(|m| &m.0),
+                            settings.mesh,
+                        );
+                        ParticleGeometry::Mesh(
+                            slot.and_then(|slot| self.meshes.resolve(world, &slot))
+                                .filter(|mesh| {
+                                    mesh.topology() == MeshTopology::TriangleList
+                                        && !mesh.indices().is_empty()
+                                }),
+                        )
+                    }
+                    GpuParticleRenderer3d::Atlas { .. } => {
+                        let slot = particle_slot(
+                            entity.get::<GpuParticleAtlas3d>().map(|a| &a.0),
+                            settings.atlas_texture,
+                        );
+                        ParticleGeometry::Atlas(
+                            slot.and_then(|slot| self.images.resolve(world, &slot)),
+                        )
+                    }
+                };
+                Some(Emitter {
                     entity: entity.id(),
                     settings: *settings,
                     transform: *transform,
@@ -167,18 +220,24 @@ impl RenderFeature3d for GpuParticles {
                             .min()
                     }),
                     layers: layers.copied().unwrap_or_default(),
+                    geometry,
                 })
             },
         ));
+        self.meshes.prune();
+        self.images.prune();
         if let Some(gpu) = &mut self.gpu {
             gpu.emitters.retain(|&entity, state| {
-                state.views.retain(|_, view| {
-                    self.capture.wrapping_sub(view.used) <= 120
-                        && view.residency.as_ref().is_none_or(|token| token.is_live())
-                        && view
-                            .fog_residency
-                            .as_ref()
-                            .is_none_or(|token| token.is_live())
+                state.views.retain(|_, bindings| {
+                    bindings.retain(|binding| {
+                        self.capture.wrapping_sub(binding.used) <= 120
+                            && binding
+                                .residency
+                                .iter()
+                                .flatten()
+                                .all(|token| token.is_live())
+                    });
+                    !bindings.is_empty()
                 });
                 world.get::<GpuParticleEmitter3d>(entity).is_some()
                     && world
@@ -219,12 +278,19 @@ impl RenderFeature3d for GpuParticles {
         if self.gpu.as_ref().is_some_and(|gpu| gpu.device != *device) {
             self.gpu = None;
         }
-        let gpu = self.gpu.get_or_insert_with(|| DeviceParticles::new(device));
+        let gpu = self
+            .gpu
+            .get_or_insert_with(|| DeviceParticles::new(context));
         let fog = board.optional_read(nara_render_3d::AtmosphereLut::TEXTURE)?;
-        let (lut, fog_residency) = match fog {
-            Some((lut, id)) => (lut, Some(id)),
-            None => (&gpu.empty_froxel_lut, None),
-        };
+        let fields = Fields::read(board)?;
+        let wind = board.get::<WindField3d>();
+        let range = board
+            .get::<nara_render_3d::AtmosphereLut>()
+            .map_or([0.0; 4], |lut| lut.range);
+        let origin = view
+            .temporal
+            .world_position_f64(view.raster_origin())
+            .to_array();
         let mut draws = 0;
         for emitter in self
             .emitters
@@ -252,46 +318,83 @@ impl RenderFeature3d for GpuParticles {
                 *state = EmitterGpu::new(context, capacity, Arc::clone(&emitter.identity));
                 state.previous_indirect = Some(previous);
             }
-            let binding = state
-                .views
-                .entry(view.view.id)
-                .and_modify(|binding| {
-                    if binding.depth != *depth
-                        || binding.fog != *lut
-                        || binding.residency != view.opaque_depth_residency
-                        || binding.fog_residency != fog_residency
-                    {
-                        *binding = ViewBinding::new(
-                            device,
-                            &gpu.compute_layout,
-                            &gpu.draw_layout,
-                            binding.uniform.clone(),
-                            &state.storage,
-                            [depth, lut],
-                        );
-                    }
+            let image = match &emitter.geometry {
+                ParticleGeometry::Atlas(Some(image)) => Some(context.sampled_image(image)?),
+                _ => None,
+            };
+            let world = emitter.settings.world_interaction;
+            let terrain = fields
+                .terrain
+                .filter(|_| world.collide_terrain_field || world.float_on_hydrology);
+            let water = fields.hydrology.filter(|_| world.float_on_hydrology);
+            let accum = fields
+                .accumulation
+                .filter(|_| world.melt_on_warm_surface && (terrain.is_some() || water.is_some()));
+            let inputs = [
+                terrain.map(|(input, _)| input),
+                water.map(|(input, _)| input),
+                accum.map(|(input, _)| input),
+            ];
+            let wind_texture =
+                wind.filter(|wind| wind.authored && emitter.settings.wind_influence > 0.0);
+            let textures = [
+                depth,
+                fog.map_or(&gpu.empty_froxel_lut, |(texture, _)| texture),
+                inputs[0].map_or(&gpu.empty_field, |(texture, _)| texture),
+                inputs[1].map_or(&gpu.empty_field, |(texture, _)| texture),
+                inputs[2].map_or(&gpu.empty_accumulation, |(texture, _)| texture),
+                wind_texture.map_or(&gpu.empty_field, |wind| &wind.noise),
+                image.as_ref().unwrap_or(&gpu.empty_field),
+            ];
+            let residency = [
+                view.opaque_depth_residency,
+                fog.map(|(_, id)| id),
+                inputs[0].map(|(_, id)| id),
+                inputs[1].map(|(_, id)| id),
+                inputs[2].map(|(_, id)| id),
+                wind_texture.map(|wind| wind.noise_residency),
+                None,
+            ];
+            let bindings = state.views.entry(view.view.id).or_default();
+            let index = bindings
+                .iter()
+                .position(|binding| {
+                    binding.residency == residency && binding.textures.iter().eq(textures)
                 })
-                .or_insert_with(|| {
-                    ViewBinding::new(
+                .unwrap_or_else(|| {
+                    let uniform = buffer(
+                        context,
+                        size_of::<Params>() as u64,
+                        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    );
+                    bindings.push(ViewBinding::new(
                         device,
-                        &gpu.compute_layout,
-                        &gpu.draw_layout,
-                        buffer(
-                            context,
-                            size_of::<Params>() as u64,
-                            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        ),
+                        [&gpu.compute_layout, &gpu.draw_layout],
+                        [&gpu.wind_sampler, &gpu.atlas_sampler],
+                        uniform,
                         &state.storage,
-                        [depth, lut],
-                    )
+                        textures,
+                        residency,
+                    ));
+                    bindings.len() - 1
                 });
+            let binding = &mut bindings[index];
             binding.used = self.capture;
-            binding.residency = view.opaque_depth_residency;
-            binding.fog_residency = fog_residency;
-            let range = board
-                .get::<nara_render_3d::AtmosphereLut>()
-                .map_or([0.0; 4], |lut| lut.range);
-            let params = Params::new(view, emitter, self.time, range);
+            let mut params = Params::new(view, emitter, self.time, range, origin);
+            if let Some(image) = &image {
+                params.atlas[0] = params.atlas[0].min(image.texture().width());
+                params.atlas[1] = params.atlas[1].min(image.texture().height());
+            }
+            params.world_fields(
+                terrain.map(|(_, bounds)| bounds),
+                water.map(|(_, bounds)| bounds),
+                accum.map(|(_, metadata)| metadata),
+                origin,
+            );
+            if let Some(wind) = wind {
+                params.globals = wind.globals(origin);
+            }
+            params.world_control[3] = u32::from(wind_texture.is_some());
             context.write_buffer(&binding.uniform, 0, bytemuck::bytes_of(&params));
             if emitter.playing
                 && emitter.clock.delta_seconds > 0.0
@@ -321,11 +424,39 @@ impl RenderFeature3d for GpuParticles {
                     compute.dispatch_workgroups(count, 1, 1);
                 }
             }
+            let (geometry, draw_mesh, primitive_count) = match &emitter.geometry {
+                ParticleGeometry::Billboard => (DrawGeometry::Billboard, None, 6),
+                ParticleGeometry::Atlas(Some(_)) => (DrawGeometry::Atlas, None, 6),
+                ParticleGeometry::Mesh(Some(mesh)) => {
+                    let buffers = context.mesh_buffers(mesh)?;
+                    let indices = buffers.indices.ok_or(WgpuRenderError::InvalidTarget(
+                        "GPU particles require mesh indices",
+                    ))?;
+                    let count = indices.count;
+                    (
+                        DrawGeometry::Mesh,
+                        Some(DrawMesh {
+                            vertices: buffers.vertex_buffer,
+                            indices,
+                        }),
+                        count,
+                    )
+                }
+                ParticleGeometry::Mesh(None) | ParticleGeometry::Atlas(None) => continue,
+            };
+            // Both indirect commands start with the primitive and live-instance counts. All
+            // offsets are zero, including first_instance, for WebGPU Core indirect draws.
+            context.write_buffer(
+                &state.storage.indirect,
+                0,
+                bytemuck::bytes_of(&primitive_count),
+            );
             let key = DrawKey {
                 format: view.color_format,
                 depth: view.depth_format,
                 samples: view.sample_count,
                 blend: emitter.settings.blend,
+                geometry,
             };
             let pipeline = gpu
                 .draws
@@ -335,6 +466,7 @@ impl RenderFeature3d for GpuParticles {
                 pipeline: pipeline.clone(),
                 binding: binding.draw.clone(),
                 indirect: state.storage.indirect.clone(),
+                mesh: draw_mesh,
             });
             draws += 1;
         }
@@ -350,7 +482,13 @@ impl RenderFeature3d for GpuParticles {
         for draw in &self.draws {
             pass.set_pipeline(&draw.pipeline);
             pass.set_bind_group(0, &draw.binding, &[]);
-            pass.draw_indirect(&draw.indirect, 0);
+            if let Some(mesh) = &draw.mesh {
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                pass.set_index_buffer(mesh.indices.buffer.slice(..), mesh.indices.format);
+                pass.draw_indexed_indirect(&draw.indirect, 0);
+            } else {
+                pass.draw_indirect(&draw.indirect, 0);
+            }
         }
         self.draws.clear();
         Ok(())
@@ -359,6 +497,16 @@ impl RenderFeature3d for GpuParticles {
     fn clear_caches(&mut self) {
         self.draws.clear();
         self.gpu = None;
+        self.meshes = AssetSnapshots::default();
+        self.images = AssetSnapshots::default();
+    }
+}
+
+const fn optional_input(key: nara_render_core::gpu::GraphResourceKey) -> FeatureTextureRead {
+    FeatureTextureRead {
+        key,
+        hook: FeatureHook::Prepare,
+        optional: true,
     }
 }
 
@@ -373,6 +521,12 @@ struct Draw {
     pipeline: wgpu::RenderPipeline,
     binding: wgpu::BindGroup,
     indirect: wgpu::Buffer,
+    mesh: Option<DrawMesh>,
+}
+
+struct DrawMesh {
+    vertices: wgpu::Buffer,
+    indices: GpuMeshIndexBuffer,
 }
 
 struct DeviceParticles {
@@ -384,10 +538,44 @@ struct DeviceParticles {
     draws: HashMap<DrawKey, wgpu::RenderPipeline>,
     emitters: HashMap<Entity, EmitterGpu>,
     empty_froxel_lut: wgpu::TextureView,
+    empty_field: wgpu::TextureView,
+    empty_accumulation: wgpu::TextureView,
+    wind_sampler: wgpu::Sampler,
+    atlas_sampler: wgpu::Sampler,
 }
 
 impl DeviceParticles {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(context: &mut RenderFeature3dPrepare<'_, '_>) -> Self {
+        let device = context.device();
+        let empty = context.create_texture(&wgpu::TextureDescriptor {
+            label: Some(LABEL),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let empty_field = empty.create_view(&Default::default());
+        let empty_accumulation = empty.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let sampler = |address_mode| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some(LABEL),
+                address_mode_u: address_mode,
+                address_mode_v: address_mode,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            })
+        };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(LABEL),
             source: wgpu::ShaderSource::Wgsl(GPU_PARTICLES.into()),
@@ -433,13 +621,17 @@ impl DeviceParticles {
             draws: HashMap::new(),
             emitters: HashMap::new(),
             empty_froxel_lut: empty_froxel_lut(device),
+            empty_field,
+            empty_accumulation,
+            wind_sampler: sampler(wgpu::AddressMode::Repeat),
+            atlas_sampler: sampler(wgpu::AddressMode::ClampToEdge),
         }
     }
 }
 
 pub(super) fn particle_layout_entries() -> (
-    [wgpu::BindGroupLayoutEntry; 6],
-    [wgpu::BindGroupLayoutEntry; 5],
+    [wgpu::BindGroupLayoutEntry; 11],
+    [wgpu::BindGroupLayoutEntry; 7],
 ) {
     use wgpu::{BufferBindingType as Buffer, ShaderStages as Stages};
     let storage = Buffer::Storage { read_only: false };
@@ -465,6 +657,17 @@ pub(super) fn particle_layout_entries() -> (
             multisampled: false,
         },
     };
+    let sampled = |binding, visibility, view_dimension, filterable| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        count: None,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable },
+            view_dimension,
+            multisampled: false,
+        },
+    };
+    use wgpu::TextureViewDimension::{D2, D2Array};
     (
         [
             buffer(0, Stages::COMPUTE, Buffer::Uniform, uniform_size),
@@ -473,6 +676,14 @@ pub(super) fn particle_layout_entries() -> (
             buffer(3, Stages::COMPUTE, storage, None),
             buffer(4, Stages::COMPUTE, storage, None),
             depth(Stages::COMPUTE),
+            sampled(9, Stages::COMPUTE, D2, false),
+            sampled(10, Stages::COMPUTE, D2, false),
+            sampled(11, Stages::COMPUTE, D2Array, false),
+            sampled(12, Stages::COMPUTE, D2, true),
+            wgpu::BindGroupLayoutEntry {
+                visibility: Stages::COMPUTE,
+                ..sampler_layout_entry(13)
+            },
         ],
         [
             buffer(0, Stages::VERTEX_FRAGMENT, Buffer::Uniform, uniform_size),
@@ -480,6 +691,8 @@ pub(super) fn particle_layout_entries() -> (
             buffer(6, Stages::VERTEX, readonly, None),
             buffer(7, Stages::VERTEX, readonly, None),
             froxel_lut_layout(8),
+            sampled(14, Stages::FRAGMENT, D2, true),
+            sampler_layout_entry(15),
         ],
     )
 }
@@ -493,11 +706,19 @@ fn pipeline_layout(device: &wgpu::Device, group: &wgpu::BindGroupLayout) -> wgpu
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum DrawGeometry {
+    Billboard,
+    Mesh,
+    Atlas,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct DrawKey {
     format: wgpu::TextureFormat,
     depth: wgpu::TextureFormat,
     samples: u32,
     blend: VfxBlendMode,
+    geometry: DrawGeometry,
 }
 
 impl DrawKey {
@@ -507,8 +728,14 @@ impl DrawKey {
         shader: &wgpu::ShaderModule,
         group: &wgpu::BindGroupLayout,
     ) -> wgpu::RenderPipeline {
+        let (vertex, fragment, buffers): (_, _, &[_]) = match self.geometry {
+            DrawGeometry::Billboard => ("vs_quad", "fs_billboard", &[]),
+            DrawGeometry::Mesh => ("vs_mesh", "fs_mesh", &[Some(Vertex::LAYOUT)]),
+            DrawGeometry::Atlas => ("vs_atlas", "fs_atlas", &[]),
+        };
         RasterPipeline {
-            vertex: (shader, "vs_main"),
+            vertex: (shader, vertex),
+            buffers,
             layout: Some(&pipeline_layout(device, group)),
             depth: Some(depth_state(
                 self.depth,
@@ -519,7 +746,7 @@ impl DrawKey {
             ..RasterPipeline::fullscreen(
                 LABEL,
                 shader,
-                "fs_main",
+                fragment,
                 &[Some(wgpu::ColorTargetState {
                     blend: Some(blend_state(self.blend)),
                     ..self.format.into()
@@ -536,7 +763,7 @@ struct EmitterGpu {
     storage: Storage,
     // Keep the last submitted emission count until the new pool submits a simulation.
     previous_indirect: Option<wgpu::Buffer>,
-    views: HashMap<RenderViewId, ViewBinding>,
+    views: HashMap<RenderViewId, Vec<ViewBinding>>,
 }
 
 struct Storage {
@@ -591,23 +818,22 @@ fn buffer(
 
 struct ViewBinding {
     uniform: wgpu::Buffer,
-    depth: wgpu::TextureView,
-    fog: wgpu::TextureView,
+    textures: [wgpu::TextureView; 7],
     compute: wgpu::BindGroup,
     draw: wgpu::BindGroup,
     used: u64,
-    residency: Option<GpuAllocationId>,
-    fog_residency: Option<GpuAllocationId>,
+    residency: [Option<GpuAllocationId>; 7],
 }
 
 impl ViewBinding {
     fn new(
         device: &wgpu::Device,
-        compute: &wgpu::BindGroupLayout,
-        draw: &wgpu::BindGroupLayout,
+        [compute, draw]: [&wgpu::BindGroupLayout; 2],
+        [wind_sampler, atlas_sampler]: [&wgpu::Sampler; 2],
         uniform: wgpu::Buffer,
         storage: &Storage,
-        [depth, fog]: [&wgpu::TextureView; 2],
+        textures: [&wgpu::TextureView; 7],
+        residency: [Option<GpuAllocationId>; 7],
     ) -> Self {
         fn buffer(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry {
@@ -615,42 +841,48 @@ impl ViewBinding {
                 resource: buffer.as_entire_binding(),
             }
         }
-        let depth_entry = wgpu::BindGroupEntry {
-            binding: 5,
-            resource: wgpu::BindingResource::TextureView(depth),
-        };
-        let compute = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(LABEL),
-            layout: compute,
-            entries: &[
+        let [depth, fog, terrain, hydrology, accumulation, wind, image] = textures;
+        let compute = bind_group_with_kind(
+            device,
+            BindGroupKind::Geometry,
+            LABEL,
+            compute,
+            &[
                 buffer(0, &uniform),
                 buffer(1, &storage.particles),
                 buffer(2, &storage.alive),
                 buffer(3, &storage.indirect),
                 buffer(4, &storage.ranks),
-                depth_entry.clone(),
+                texture_binding(5, depth),
+                texture_binding(9, terrain),
+                texture_binding(10, hydrology),
+                texture_binding(11, accumulation),
+                texture_binding(12, wind),
+                sampler_binding(13, wind_sampler),
             ],
-        });
-        let draw = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(LABEL),
-            layout: draw,
-            entries: &[
+        );
+        let draw = bind_group_with_kind(
+            device,
+            BindGroupKind::Geometry,
+            LABEL,
+            draw,
+            &[
                 buffer(0, &uniform),
-                depth_entry,
+                texture_binding(5, depth),
                 buffer(6, &storage.particles),
                 buffer(7, &storage.alive),
                 froxel_lut_entry(8, fog),
+                texture_binding(14, image),
+                sampler_binding(15, atlas_sampler),
             ],
-        });
+        );
         Self {
             uniform,
-            depth: depth.clone(),
-            fog: fog.clone(),
+            textures: textures.map(Clone::clone),
             compute,
             draw,
             used: 0,
-            residency: None,
-            fog_residency: None,
+            residency,
         }
     }
 }
@@ -681,7 +913,23 @@ struct Params {
     camera_high: [f32; 4],
     camera_low: [f32; 4],
     emitter_low: [f32; 4],
-    wind_phase: [f32; 4],
+    gust_origin: [f32; 4],
+    curl_origin: [f32; 4],
+    angular_min: [f32; 4],
+    angular_max: [f32; 4],
+    aerodynamics: [f32; 4],
+    world_control: [u32; 4],
+    rest: [f32; 4],
+    terrain_uv: [f32; 4],
+    hydrology_uv: [f32; 4],
+    accumulation_uv: [[f32; 4]; 3],
+    field_heights: [f32; 4],
+    globals: GlobalShaderParams,
+    mesh_scale: [f32; 4],
+    sun_direction: [f32; 4],
+    sun_radiance: [f32; 4],
+    ambient: [f32; 4],
+    atlas: [u32; 4],
 }
 
 impl Params {
@@ -690,6 +938,7 @@ impl Params {
         emitter: &Emitter,
         time: VirtualTime,
         froxel_range: [f32; 4],
+        origin: [f64; 3],
     ) -> Self {
         let settings = emitter.settings;
         let clip = view.raster_relative_world_to_clip;
@@ -725,16 +974,31 @@ impl Params {
             .world_position_f64(emitter.transform.translation())
             .to_array();
         let [emitter_high, emitter_low] = split_position(emitter_position);
-        let [camera_high, camera_low] = split_position(
-            view.temporal
-                .world_position_f64(view.raster_origin())
-                .to_array(),
-        );
+        let [camera_high, camera_low] = split_position(origin);
         let mut emitter_matrix = Mat4::from(emitter.transform.affine()).to_cols_array_2d();
         emitter_matrix[3] = emitter_high;
-        let [world_x, world_y, world_z] = emitter_position;
-        let wind_phase = [world_z, world_x, world_y, 0.0]
-            .map(|axis| (axis * f64::from(0.61_f32)).rem_euclid(std::f64::consts::TAU) as f32);
+        let curl_scale = nonnegative(settings.curl_turbulence_scale).min(1.0e4);
+        let phase = |frequency: f32, [x, y, z]: [f64; 3]| {
+            [x, y, z, 0.0]
+                .map(|axis| (axis * f64::from(frequency)).rem_euclid(std::f64::consts::TAU) as f32)
+        };
+        let angular_min = sane_vec(settings.angular_velocity_min);
+        let angular_max = sane_vec(settings.angular_velocity_max);
+        let world = settings.world_interaction;
+        let atlas = match settings.renderer {
+            GpuParticleRenderer3d::Atlas {
+                columns,
+                rows,
+                random_frame,
+                frame_rate,
+            } => [
+                columns.max(1),
+                rows.max(1),
+                u32::from(random_frame),
+                nonnegative(frame_rate).min(1.0e6).to_bits(),
+            ],
+            _ => [1, 1, 0, 0],
+        };
         Self {
             view_proj: clip.to_cols_array_2d(),
             inv_view_proj: inverse.to_cols_array_2d(),
@@ -796,13 +1060,80 @@ impl Params {
             camera_high,
             camera_low,
             emitter_low,
-            wind_phase,
+            gust_origin: phase(0.61, [origin[2], origin[0], origin[1]]),
+            curl_origin: phase(curl_scale, origin),
+            angular_min: angular_min.min(angular_max).extend(0.0).to_array(),
+            angular_max: angular_min.max(angular_max).extend(0.0).to_array(),
+            aerodynamics: [
+                nonnegative(settings.aerodynamic_drag).min(1.0e4),
+                nonnegative(settings.flutter_lift).min(1.0e4),
+                nonnegative(settings.curl_turbulence_strength).min(1.0e4),
+                curl_scale,
+            ],
+            world_control: [
+                u32::from(world.collide_terrain_field),
+                u32::from(world.float_on_hydrology),
+                0,
+                0,
+            ],
+            rest: [
+                nonnegative(world.settle_lifetime_seconds),
+                nonnegative(world.rest_normal_align).min(1.0),
+                nonnegative(world.flow_drag),
+                nonnegative(world.ice_thickness_threshold),
+            ],
+            terrain_uv: [0.0; 4],
+            hydrology_uv: [0.0; 4],
+            accumulation_uv: [[0.0; 4]; 3],
+            field_heights: [0.0, 0.0, f32::from(world.melt_on_warm_surface), 0.0],
+            globals: GlobalShaderParams::default(),
+            mesh_scale: sane_vec(settings.mesh_scale)
+                .max(Vec3::splat(1.0e-5))
+                .extend(0.0)
+                .to_array(),
+            sun_direction: view.lighting.sun_direction.extend(0.0).to_array(),
+            sun_radiance: [
+                view.lighting.sun_radiance.r,
+                view.lighting.sun_radiance.g,
+                view.lighting.sun_radiance.b,
+                0.0,
+            ],
+            ambient: [
+                view.lighting.ambient_color.r,
+                view.lighting.ambient_color.g,
+                view.lighting.ambient_color.b,
+                0.0,
+            ],
+            atlas,
             depth_axis: (view.raster_relative_world_to_clip.row(3)
                 - view.raster_relative_world_to_clip.row(2))
             .truncate()
             .normalize_or_zero()
             .extend(0.0)
             .to_array(),
+        }
+    }
+
+    fn world_fields(
+        &mut self,
+        terrain: Option<nara_render_3d::WorldFieldBounds3d>,
+        hydrology: Option<nara_render_3d::WorldFieldBounds3d>,
+        accumulation: Option<nara_render_3d::WorldAccumulationFieldMetadata>,
+        origin: [f64; 3],
+    ) {
+        if let Some(bounds) = terrain.filter(|bounds| bounds.height_origin_y.is_finite()) {
+            self.terrain_uv = uv_bounds(bounds, origin);
+            self.field_heights[0] = bounds.camera_relative_height_offset(origin);
+        }
+        if let Some(bounds) = hydrology.filter(|bounds| bounds.height_origin_y.is_finite()) {
+            self.hydrology_uv = uv_bounds(bounds, origin);
+            self.field_heights[1] = bounds.camera_relative_height_offset(origin);
+        }
+        if let Some(accumulation) = accumulation {
+            self.world_control[2] = accumulation.cascade_count.min(3);
+            self.accumulation_uv = accumulation
+                .cascades
+                .map(|bounds| uv_bounds(bounds, origin));
         }
     }
 }
