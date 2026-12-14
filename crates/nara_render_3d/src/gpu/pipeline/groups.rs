@@ -9,7 +9,7 @@ use std::{
 };
 
 use nara_ecs::{Entity, World};
-use nara_pbr_shader::Material3dOptions;
+use nara_pbr_shader::{Material3dBindingKind, Material3dOptions};
 use nara_render_core::gpu::RenderPassContext;
 #[cfg(not(target_family = "wasm"))]
 use nara_render_core::{gpu::validate_custom_pipeline, shader::NativePipelineJob};
@@ -22,12 +22,14 @@ use super::{
     CompiledMaterial3d, CustomPipelineKey, MaterialLayoutTier, MaterialPipelineKey, PassPipeline,
     PbrViewLayoutKey, PipelineKey, Pipelines, PreparedPipeline, ReplayShaders, WgpuRenderError,
     compiler::PipelineCompiler,
+    custom_entry,
     promotion::{Promotion, ValidationState, resource_readiness},
     requests::{MaterialRequest, MaterialRequests},
 };
 use crate::gpu::{
     custom_bindings::{PreparedResourceKey, PreparedResources},
     material::ImageBindings,
+    motion::MotionMaterial,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,6 +37,7 @@ pub(in crate::gpu) enum FrameMaterial {
     Stock,
     Fallback(MaterialLayoutTier),
     Custom(u64),
+    Parameters(Entity),
 }
 
 #[derive(Clone)]
@@ -118,6 +121,7 @@ pub(in crate::gpu) struct DrawPipeline {
     pub layout: Option<wgpu::BindGroupLayout>,
     pub tier: MaterialLayoutTier,
     pub view: PbrViewLayoutKey,
+    pub previous_parameters: Option<u32>,
 }
 
 type ResourceResults =
@@ -258,6 +262,7 @@ impl Pipelines {
             if last_good
                 .resources
                 .matches(last_good.material.resource_layout(), requested)
+                && last_good.material.uniform_data() == requested.uniform_data()
             {
                 return Poll::Pending;
             }
@@ -338,17 +343,29 @@ impl Pipelines {
         Some(&self.material_selection.get(&entity)?.resources)
     }
 
-    pub(in crate::gpu) fn motion_material(
-        &self,
-        entity: Entity,
-    ) -> Option<([u8; 32], Arc<PreparedResourceKey>)> {
+    pub(in crate::gpu) fn selected_parameters(&self, entity: Entity) -> Option<&Arc<[u8]>> {
+        self.material_selection
+            .get(&entity)?
+            .material
+            .uniform_data()
+    }
+
+    pub(in crate::gpu) fn motion_material(&self, entity: Entity) -> Option<MotionMaterial> {
         let selected = self.material_selection.get(&entity)?;
-        selected.material.shader().hooks().vertex_displace.then(|| {
-            (
-                selected.material.digest(),
-                Arc::clone(selected.resources.key()),
-            )
-        })
+        selected
+            .material
+            .shader()
+            .hooks()
+            .vertex_displace
+            .then(|| MotionMaterial {
+                shader: selected.material.digest(),
+                resources: Arc::clone(selected.resources.key()),
+                parameters: selected
+                    .material
+                    .shader()
+                    .previous_parameters_binding()
+                    .and_then(|_| selected.material.uniform_data().cloned()),
+            })
     }
 
     pub(in crate::gpu) fn frame_material(
@@ -358,7 +375,15 @@ impl Pipelines {
     ) -> FrameMaterial {
         self.material_selection.get(&entity).map_or(
             FrameMaterial::Fallback(requested.options().tier),
-            |active| FrameMaterial::Custom(active.material.material_gen()),
+            |active| {
+                if active.material.resource_layout().uniform_size().is_some() {
+                    // A draw binds one entity's current values and motion replay values.
+                    // Instances within a MultiMesh3d still share that entity's slot.
+                    FrameMaterial::Parameters(entity)
+                } else {
+                    FrameMaterial::Custom(active.material.material_gen())
+                }
+            },
         )
     }
 
@@ -383,6 +408,7 @@ impl Pipelines {
                     layout: layout.clone(),
                     tier,
                     view: kind.view_key(tier, active.material.shader().view_resources(), false),
+                    previous_parameters: previous_parameters(kind, active.material.shader()),
                 });
             }
         }
@@ -392,6 +418,7 @@ impl Pipelines {
             layout,
             tier,
             view: kind.view_key(tier, Default::default(), false),
+            previous_parameters: None,
         })
     }
 
@@ -407,6 +434,7 @@ impl Pipelines {
             layout,
             tier,
             view: kind.view_key(tier, Default::default(), true),
+            previous_parameters: None,
         })
     }
 
@@ -658,7 +686,7 @@ impl Pipelines {
             #[cfg(test)]
             self.creations.set(self.creations.get() + missing.len());
             self.pipeline_compiler(group.material.tier)
-                .compile_custom(group, shader, views, layout);
+                .compile_custom(group, shader, views, layout)?;
         } else {
             let mut replays: [ReplayShaders; 2] = Default::default();
             for pass in missing {
@@ -704,7 +732,7 @@ impl Pipelines {
                     Some(layout) => Some(layout),
                     None => create_custom_layout(&compiler.device, shader.resource_layout())?,
                 };
-                compiler.compile_custom(&mut group, &shader, views, layout);
+                compiler.compile_custom(&mut group, &shader, views, layout)?;
                 Ok(Arc::new(group))
             })?
         })?;
@@ -715,7 +743,8 @@ impl Pipelines {
 
     fn publish_group(&mut self, group: &PipelineGroup, frame: u64) {
         for (&pass, prepared) in &group.passes {
-            if let Some(layout) = &prepared.1
+            if !matches!(pass, PassPipeline::Motion(..))
+                && let Some(layout) = &prepared.1
                 && let Some(custom) = &group.material.custom
                 && self.custom_layouts.len() < 1024
                 && let Entry::Vacant(entry) = self.custom_layouts.entry(custom.layout.clone())
@@ -738,6 +767,14 @@ impl Pipelines {
 
 type CustomView = (PassPipeline, PbrViewLayoutKey, wgpu::BindGroupLayout);
 
+fn previous_parameters(pass: PassPipeline, shader: &CompiledMaterial3d) -> Option<u32> {
+    if matches!(pass, PassPipeline::Motion(..)) {
+        shader.previous_parameters_binding()
+    } else {
+        None
+    }
+}
+
 impl PipelineCompiler {
     fn compile_custom(
         &self,
@@ -745,8 +782,9 @@ impl PipelineCompiler {
         shader: &CompiledMaterial3d,
         views: Vec<CustomView>,
         layout: Option<wgpu::BindGroupLayout>,
-    ) {
+    ) -> Result<(), WgpuRenderError> {
         let mut variants = [None, None];
+        let mut motion_layout = None;
         for (pass, key, view) in views {
             let (source, module, replays) = variants[usize::from(key.cloud_shadow)]
                 .get_or_insert_with(|| {
@@ -759,10 +797,54 @@ impl PipelineCompiler {
                         });
                     (source, module, ReplayShaders::default())
                 });
-            let replay = replays.for_pass(&self.device, pass, group.material.tier, source, false);
-            let pipeline = self.create(pass, &view, module, layout.as_ref(), replay);
-            group.passes.insert(pass, (pipeline, layout.clone()));
+            let (replay, layout) = if let PassPipeline::Motion(_, samples, _) = pass
+                && let Some(binding) = previous_parameters(pass, shader)
+            {
+                if motion_layout.is_none() {
+                    motion_layout = Some(self.create_motion_layout(shader, binding)?);
+                }
+                let replay = replays.parameter_motion(&self.device, shader, source, samples)?;
+                (Some(replay), motion_layout.as_ref())
+            } else {
+                let replay =
+                    replays.for_pass(&self.device, pass, group.material.tier, source, false);
+                (replay, layout.as_ref())
+            };
+            let pipeline = self.create(pass, &view, module, layout, replay);
+            group.passes.insert(pass, (pipeline, layout.cloned()));
         }
+        Ok(())
+    }
+
+    fn create_motion_layout(
+        &self,
+        shader: &CompiledMaterial3d,
+        binding: u32,
+    ) -> Result<wgpu::BindGroupLayout, WgpuRenderError> {
+        let resources = shader.resource_layout();
+        if binding >= self.device.limits().max_bindings_per_bind_group {
+            return Err(WgpuRenderError::Capacity(
+                "3D motion material bind group layout",
+            ));
+        }
+        let min_size = resources
+            .uniform_size()
+            .expect("motion parameters have a uniform");
+        let mut entries: Vec<_> = resources
+            .bindings()
+            .iter()
+            .map(|entry| custom_entry(entry.binding, entry.kind))
+            .collect();
+        entries.push(wgpu::BindGroupLayoutEntry {
+            visibility: wgpu::ShaderStages::VERTEX,
+            ..custom_entry(binding, Material3dBindingKind::Uniform { min_size })
+        });
+        Ok(self
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("nara_3d_material_motion"),
+                entries: &entries,
+            }))
     }
 }
 

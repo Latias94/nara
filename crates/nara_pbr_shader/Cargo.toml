@@ -8,7 +8,7 @@ links = "nara_pbr_shader_shaders"
 
 [dependencies]
 blake3.workspace = true
-naga.workspace = true
+naga = { workspace = true, features = ["wgsl-out"] }
 nara_asset.workspace = true
 nara_render_core = { workspace = true, features = ["material"] }
 serde = { workspace = true, optional = true }

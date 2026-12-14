@@ -11,7 +11,6 @@ use super::MaterialBindingError;
 
 #[derive(Clone, Debug)]
 pub(crate) enum CustomResource {
-    Uniform(Arc<[u8]>),
     Storage {
         bytes: Arc<[u8]>,
         digest: blake3::Hash,
@@ -31,14 +30,6 @@ impl CustomResource {
         kind: Material3dBindingKind,
     ) -> Result<(), MaterialBindingError> {
         match (kind, self) {
-            (Material3dBindingKind::Uniform { min_size }, Self::Uniform(bytes)) => {
-                if bytes.len() as u64 != min_size {
-                    return Err(MaterialBindingError::UniformSize {
-                        expected: min_size,
-                        actual: bytes.len() as u64,
-                    });
-                }
-            }
             (Material3dBindingKind::Storage { min_size }, Self::Storage { bytes, .. }) => {
                 if (bytes.len() as u64) < min_size || !bytes.len().is_multiple_of(4) {
                     return Err(MaterialBindingError::StorageSize {
@@ -75,7 +66,6 @@ impl CustomResource {
 
     const fn kind_name(&self) -> &'static str {
         match self {
-            Self::Uniform(_) => "material_parameters",
             Self::Storage { .. } => "material_storage",
             Self::Texture { .. } => "texture_2d<f32>",
             Self::ImageArray(_) => "texture_2d_array<f32>",
@@ -153,9 +143,6 @@ impl MaterialResources {
         for (&binding, resource) in &self.bindings {
             hash.update(&binding.to_le_bytes());
             match resource {
-                CustomResource::Uniform(bytes) => {
-                    hash.update(blake3::hash(bytes).as_bytes());
-                }
                 CustomResource::Storage { digest, .. } => {
                     hash.update(digest.as_bytes());
                 }
@@ -197,13 +184,12 @@ impl MaterialResources {
     pub(super) fn validate(
         &self,
         layout: &Material3dResourceLayout,
-        typed_uniform: bool,
     ) -> Result<(), MaterialBindingError> {
         for entry in layout.bindings() {
             match entry.kind {
-                Material3dBindingKind::SceneColorImage
+                Material3dBindingKind::Uniform { .. }
+                | Material3dBindingKind::SceneColorImage
                 | Material3dBindingKind::SceneColorSampler => continue,
-                Material3dBindingKind::Uniform { .. } if typed_uniform => continue,
                 _ => {}
             }
             self.get(entry.binding)

@@ -57,6 +57,54 @@ struct SurfaceOverrideOutput {
     alpha_cutoff: f32,
 };
 
+struct DirectLightingInput {
+    world_position: vec3f,
+    world_normal: vec3f,
+    geometric_normal: vec3f,
+    view_direction: vec3f,
+    light_direction: vec3f,
+    light_radiance: vec3f,
+    shadow_visibility: f32,
+    light_kind: u32,
+    base_color: vec3f,
+    metallic: f32,
+    roughness: f32,
+    ao: f32,
+    uv0: vec2f,
+    uv1: vec2f,
+    vertex_color: vec4f,
+    time_seconds: f32,
+    instance_custom: vec4f,
+    stock_diffuse: vec3f,
+    stock_specular: vec3f,
+};
+
+struct DirectLightingOutput {
+    diffuse: vec3f,
+    specular: vec3f,
+};
+
+struct IndirectLightingInput {
+    diffuse_irradiance: vec3f,
+    specular_radiance: vec3f,
+    ao: f32,
+    screen_lighting: vec4f,
+    world_normal: vec3f,
+    view_direction: vec3f,
+    base_color: vec3f,
+    metallic: f32,
+    roughness: f32,
+    instance_custom: vec4f,
+    time_seconds: f32,
+    stock_diffuse: vec3f,
+    stock_specular: vec3f,
+};
+
+struct IndirectLightingOutput {
+    diffuse: vec3f,
+    specular: vec3f,
+};
+
 struct LightingCustomInput {
     world_position: vec3f,
     world_normal: vec3f,
@@ -83,6 +131,14 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
 fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
     return SurfaceOverrideOutput(input.base_color, input.world_normal, input.metallic,
         input.roughness, input.ao, input.emissive, input.alpha_cutoff);
+}
+
+fn direct_light_custom(input: DirectLightingInput) -> DirectLightingOutput {
+    return DirectLightingOutput(input.stock_diffuse, input.stock_specular);
+}
+
+fn indirect_light_custom(input: IndirectLightingInput) -> IndirectLightingOutput {
+    return IndirectLightingOutput(input.stock_diffuse, input.stock_specular);
 }
 
 fn lighting_custom(input: LightingCustomInput) -> vec3f {

@@ -32,6 +32,8 @@ use nara_render_core::{
 };
 use nara_scene::spatial::{MorphWeights3d, Spatial3dPlugin, SpatialPlugin, Transform3d};
 
+#[path = "material_parameters.rs"]
+mod material_parameters;
 #[path = "multi_skin.rs"]
 mod multi_skin;
 
@@ -193,6 +195,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_config(OffscreenRunnerConfig::default())
+    }
+
+    fn with_config(config: OffscreenRunnerConfig) -> Self {
         let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
         let adapter = gpu.adapter().get_info();
         assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
@@ -219,8 +225,7 @@ impl Fixture {
             nara_post_process_3d::PostProcess3dPlugin,
         ))
         .unwrap();
-        let mut builder =
-            OffscreenRunner::builder(gpu, app, EXTENT, OffscreenRunnerConfig::default()).unwrap();
+        let mut builder = OffscreenRunner::builder(gpu, app, EXTENT, config).unwrap();
         let image = builder.primary_image();
         let observations = Rc::new(RefCell::new(Observations::default()));
         let world = builder.app_mut().world_mut().unwrap();

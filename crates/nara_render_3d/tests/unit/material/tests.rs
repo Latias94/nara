@@ -153,9 +153,12 @@ fn cooked_material_accepts_raw_matrix_bytes_without_a_typed_layout() {
     let mut material = Material3d::from_cooked(&shader);
     assert_eq!(material.digest(), shader.compiled().digest());
     let matrix = nara_core::Mat4::IDENTITY.to_cols_array();
+    material.set_uniform(&matrix).unwrap();
+    let initial = material.material_gen();
     material
-        .set_uniform_bytes(bytemuck::cast_slice(&matrix).to_vec())
+        .set_uniform_bytes(bytemuck::bytes_of(&matrix))
         .unwrap();
+    assert_eq!(material.material_gen(), initial);
     material.validate_resources().unwrap();
     assert!(matches!(
         Material3d::from_cooked_with_values(&shader, MaterialParameterValues::default()),

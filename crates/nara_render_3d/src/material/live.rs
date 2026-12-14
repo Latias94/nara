@@ -87,7 +87,7 @@ impl Material3d {
 
     pub(crate) fn validate_live_parameters(&self) -> Result<(), MaterialBindingError> {
         if self.live_shader.is_some()
-            && let Some(uniform) = &self.uniform
+            && let Ok(uniform) = self.uniform()
             && !self.shader.parameter_layout().is_some_and(|reflected| {
                 matching_parameters(&self.shader, reflected, &uniform.layout)
             })

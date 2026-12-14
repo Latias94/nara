@@ -51,6 +51,36 @@ fn webgpu_core_pbr_binding_budget() {
     }
 }
 
+#[test]
+fn webgpu_core_full_pbr_lighting_hooks_reuse_all_stock_bindings() {
+    let baseline = compile_material_3d(
+        "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color; }",
+        None,
+        Material3dOptions::default(),
+    )
+    .unwrap();
+    let hooks = compile_material_3d(
+        "fn direct_light_custom(input: DirectLightingInput) -> DirectLightingOutput {
+             return DirectLightingOutput(input.stock_diffuse + input.light_radiance * input.shadow_visibility, input.stock_specular);
+         }
+         fn indirect_light_custom(input: IndirectLightingInput) -> IndirectLightingOutput {
+             return IndirectLightingOutput(input.stock_diffuse + input.diffuse_irradiance, input.stock_specular + input.specular_radiance);
+         }",
+        None,
+        Material3dOptions::default(),
+    ).unwrap();
+    for cloud in [false, true] {
+        let stock = assert_webgpu_core("full", &baseline.gpu_source(cloud), true);
+        let stylized = assert_webgpu_core("full", &hooks.gpu_source(cloud), true);
+        assert_eq!(stock, stylized);
+        let (_, opaque) = stylized
+            .iter()
+            .find(|(entry, _)| entry == "full/fs_opaque")
+            .unwrap();
+        assert_eq!(opaque[..2], [13 + u32::from(cloud), 9]);
+    }
+}
+
 fn print_counts(name: &str, source: &str, material: bool) {
     for (entry, counts) in assert_webgpu_core(name, source, material) {
         eprintln!("{entry} {counts:?}");

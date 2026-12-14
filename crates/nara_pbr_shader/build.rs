@@ -13,6 +13,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=build_shaders");
     let core = dependency_shaders_dir("DEP_NARA_RENDER_CORE_SHADERS_SHADERS_DIR")?;
     let resolver = MultiRootResolver::new([shaders.clone(), core]);
-    write_builtins(&resolver, material_3d::SHADERS)?;
+    write_builtins(
+        &resolver,
+        material_3d::SHADERS
+            .iter()
+            .chain(material_3d::LIT_VIEW_VARIANTS.iter().flatten()),
+    )?;
     Ok(())
 }

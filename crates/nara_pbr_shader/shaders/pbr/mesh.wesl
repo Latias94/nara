@@ -23,6 +23,7 @@ import package::pbr::fragment::{
 @if(PBR_FULL) import package::pbr::fragment::facing_normal;
 import package::pbr::hooks::SurfaceOverrideOutput;
 @if(MATERIAL_HOOKS) import package::pbr::hooks::{LightingCustomInput, clamp_scene_color_uv, lighting_custom};
+@if(MATERIAL_HOOKS) import package::pbr::hooks::{DirectLightingInput, direct_light_custom, IndirectLightingInput, indirect_light_custom};
 @if(PBR_LIT) import package::pbr::gi::{HAS_LIGHTMAP, diffuse_gi, has_spatial_irradiance, mixed_shadow_visibility};
 @if(PBR_LIT) import package::pbr::ibl::{brdf_lookup, specular_environment};
 @if(PBR_FULL) import package::pbr::ibl::environment_radiance;
@@ -153,7 +154,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
         sheen_view_albedo = brdf_lookup(no_v, sheen.roughness).z;
         sheen_light = sheen.color * view.ambient.rgb * (sheen_view_albedo * ao * visibility);
     }
-    var indirect = view.ambient.rgb * base * ((1.0 - metal) * (1.0 - transmitted) * visibility);
+    var diffuse_light = view.ambient.rgb * base * ((1.0 - metal) * (1.0 - transmitted) * visibility);
     @if(PBR_FULL) var coat_light = vec3f(0.0);
     let draw = draws[input.draw_index];
     let has_lightmap = (draw.lightmap_meta.y & HAS_LIGHTMAP) != 0u;
@@ -161,12 +162,18 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
     let has_specular = view.counts.y != 0u || probe_data.header.reflection_count != 0u;
     var ks = vec3f(0.0);
     var specular_light = vec3f(0.0);
+    @if(MATERIAL_HOOKS) {
+        @if(INDIRECT_LIGHT_HOOK) var specular_radiance = vec3f(0.0);
+    }
     if has_specular {
         @if(PBR_FULL) let reflection = anisotropic_reflection(n, v, rough, anisotropy);
         @if(PBR_FULL) let specular = tier2_specular_environment(reflection, n, v, rough, f0, input.position.xy, input.world);
         @if(!PBR_FULL) let specular = specular_environment(n, v, rough, f0, input.position.xy, input.world);
         ks = clamp(specular.reflectance, vec3(0.0), vec3(1.0));
         specular_light = specular.radiance * ks * specular_occlusion(no_v, visibility, rough);
+        @if(MATERIAL_HOOKS) {
+            @if(INDIRECT_LIGHT_HOOK) specular_radiance = specular.radiance;
+        }
         @if(PBR_FULL) if coat.amount > 0.0 {
             let reflected = specular_environment(coat.normal, v, coat.roughness, vec3f(0.04), input.position.xy, input.world);
             let coat_no_v = clamp(dot(coat.normal, v), 0.0, 1.0);
@@ -181,13 +188,29 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
         let brdf = brdf_lookup(no_v, rough).xy;
         ks = clamp(f0 * brdf.x + brdf.y, vec3f(0.0), vec3f(1.0));
     }
+    @if(MATERIAL_HOOKS) {
+        @if(INDIRECT_LIGHT_HOOK) var diffuse_irradiance = view.ambient.rgb;
+    }
     if has_diffuse {
         let irradiance = diffuse_gi(draw, raw_uv.xy, raw_uv.zw, input.world, n, input.position.xy) + screen.rgb;
-        indirect += irradiance * base * (vec3f(1.0) - ks) * ((1.0 - metal) * (1.0 - transmitted) * visibility);
+        diffuse_light += irradiance * base * (vec3f(1.0) - ks) * ((1.0 - metal) * (1.0 - transmitted) * visibility);
+        @if(MATERIAL_HOOKS) {
+            @if(INDIRECT_LIGHT_HOOK) diffuse_irradiance += irradiance;
+        }
     }
-    indirect += specular_light;
-    @if(PBR_FULL) var outgoing = indirect * (ao * (1.0 - sheen_strength * sheen_view_albedo));
-    @if(!PBR_FULL) var outgoing = indirect * ao;
+    @if(PBR_FULL) let sheen_scale = 1.0 - sheen_strength * sheen_view_albedo;
+    @else let sheen_scale = 1.0;
+    @if(MATERIAL_HOOKS) {
+        @if(INDIRECT_LIGHT_HOOK) {
+            let indirect = indirect_light_custom(IndirectLightingInput(
+                diffuse_irradiance, specular_radiance, ao, screen, n, v, base, metal, rough,
+                draw.custom, view.globals.wind_motion.z, diffuse_light * ao, specular_light * ao,
+            ));
+            var outgoing = (indirect.diffuse + indirect.specular) * sheen_scale;
+        }
+        @else var outgoing = (diffuse_light + specular_light) * (ao * sheen_scale);
+    }
+    @else var outgoing = (diffuse_light + specular_light) * (ao * sheen_scale);
     let receives_shadows = (draw.flags & NO_SHADOW_RECEIVER) == 0u;
     let rotation = shadow_rotation(input.position.xy);
     let local_range = cluster_lights(input.position.xy, input.world);
@@ -204,8 +227,34 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
     for (var visit = 0u; visit < light_count; visit += 1u) {
         let index = clustered_light_index(visit, local_range.x);
         let light = lights[index];
-        let cookie = light_cookie(light, input.relative);
         let rectangle = light.kind == AREA;
+        var incident: vec4f;
+        if rectangle {
+            incident = vec4f(unit(light.position_range.xyz - input.relative, n), 0.0);
+        } else {
+            incident = toward_light_relative(light, input.relative);
+            if incident.w == 0.0 {
+                continue;
+            }
+        }
+        let cookie = light_cookie(light, input.relative);
+        var shadow = 1.0;
+        if receives_shadows {
+            let primary = view.counts.z == index + 1u;
+            if primary {
+                shadow = directional_shadow(input.relative, geometric, incident.xyz, rotation, light.shadow_filter.xyz, g);
+            } else if light.shadow_base != 0u {
+                shadow = local_shadow(light, input.relative, geometric, incident.xyz, rotation, g);
+            }
+            shadow = min(shadow, mixed_shadow_visibility(draw, raw_uv.xy, raw_uv.zw, light.shadowmask_key));
+            if primary && opaque_depth {
+                shadow *= contact_visibility(input.position.xy);
+            }
+            @if(PBR_FULL && VIEW_CLOUD_SHADOW) if light.kind == DIRECTIONAL
+                && all(abs(light.direction_outer.xyz - view.cloud_shadow_direction.xyz) <= vec3f(1e-5)) {
+                shadow *= cloud_visibility;
+            }
+        }
         var area_bounds = vec4f(0.0);
         if rectangle {
             area_bounds = area_sample_bounds(light, input.relative);
@@ -218,37 +267,27 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
             }
         }
         let samples = select(1u, AREA_SAMPLE_COUNT + 1u, rectangle);
+        @if(MATERIAL_HOOKS) {
+            @if(DIRECT_LIGHT_HOOK) {
+                var direct_diffuse = vec3f(0.0);
+                var direct_specular = vec3f(0.0);
+                var incident_weight = 0.0;
+                var contributes = false;
+            }
+        }
         for (var node = 0u; node < samples; node += 1u) {
             let rectangle_specular = rectangle && node == AREA_SAMPLE_COUNT;
-            var l: vec4f;
+            var l = incident;
             if rectangle_specular {
                 l = area_light_specular(light, input.relative, n, v, rough);
             } else if rectangle {
                 l = area_light_sample(light, input.relative, area_bounds, node);
-            } else {
-                l = toward_light_relative(light, input.relative);
             }
             if l.w == 0.0 {
                 continue;
             }
-            var visibility = 1.0;
-            if receives_shadows {
-                if view.counts.z == index + 1u {
-                    visibility = directional_shadow(input.relative, geometric, l.xyz, rotation, light.shadow_filter.xyz, g);
-                } else if light.shadow_base != 0u {
-                    visibility = local_shadow(light, input.relative, geometric, l.xyz, rotation, g);
-                }
-                visibility = min(visibility, mixed_shadow_visibility(draw, raw_uv.xy, raw_uv.zw, light.shadowmask_key));
-                if view.counts.z == index + 1u && opaque_depth {
-                    visibility *= contact_visibility(input.position.xy);
-                }
-                @if(PBR_FULL && VIEW_CLOUD_SHADOW) if light.kind == DIRECTIONAL
-                    && all(abs(light.direction_outer.xyz - view.cloud_shadow_direction.xyz) <= vec3f(1e-5)) {
-                    visibility *= cloud_visibility;
-                }
-            }
-            let radiance = light.radiance * (l.w * visibility) * cookie;
-            @if(PBR_FULL) var base_scale = 1.0;
+            let radiance = light.radiance * (l.w * shadow) * cookie;
+            var base_scale = 1.0;
             @if(PBR_FULL) if has_sheen {
                 let no_l = dot(n, l.xyz);
                 if no_l > 0.0 {
@@ -264,10 +303,32 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
             @if(!PBR_FULL) let brdf = brdf_terms(base, f0, metal, rough, n, v, l.xyz);
             let diffuse = select(brdf.diffuse, vec3f(0.0), rectangle_specular);
             let specular = select(brdf.specular, vec3f(0.0), rectangle && !rectangle_specular);
-            @if(PBR_FULL) outgoing += (diffuse + specular) * (radiance * base_scale);
-            @if(!PBR_FULL) outgoing += (diffuse + specular) * radiance;
+            let base_radiance = radiance * base_scale;
+            @if(MATERIAL_HOOKS) {
+                @if(DIRECT_LIGHT_HOOK) {
+                    contributes = true;
+                    if !rectangle_specular {
+                        incident_weight += l.w;
+                    }
+                    direct_diffuse += diffuse * base_radiance;
+                    direct_specular += specular * base_radiance;
+                }
+                @else outgoing += (diffuse + specular) * base_radiance;
+            }
+            @else outgoing += (diffuse + specular) * base_radiance;
             @if(PBR_FULL) if coat.amount > 0.0 && !rectangle {
                 coat_light += direct_brdf(vec3f(0.0), vec3f(0.04), 1.0, coat.roughness, coat.normal, v, l.xyz) * radiance;
+            }
+        }
+        @if(MATERIAL_HOOKS) {
+            @if(DIRECT_LIGHT_HOOK) if contributes {
+                let direction = select(n, incident.xyz, any(incident.xyz != vec3f(0.0)));
+                let direct = direct_light_custom(DirectLightingInput(
+                    input.world, n, geometric, v, direction, light.radiance * incident_weight * cookie,
+                    shadow, light.kind, base, metal, rough, ao, raw_uv.xy, raw_uv.zw, input.color,
+                    view.globals.wind_motion.z, draw.custom, direct_diffuse, direct_specular,
+                ));
+                outgoing += direct.diffuse + direct.specular;
             }
         }
     }

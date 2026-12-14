@@ -46,14 +46,14 @@ static NEXT_MATERIAL_GEN: AtomicU64 = AtomicU64::new(1);
 pub struct Material3d {
     shader: Arc<CompiledMaterial3d>,
     live_shader: Option<LiveShader>,
-    uniform: Option<Arc<MaterialUniform>>,
+    uniform: Option<UniformParameters>,
     resources: Arc<MaterialResources>,
     material_gen: u64,
 }
 
 impl Material3d {
-    /// Compiles WGSL containing at least one of `vertex_displace`, `surface_override`,
-    /// and `lighting_custom`. The default tier is [`MaterialLayoutTier::FullPbr`].
+    /// Compiles WGSL containing a vertex, surface, direct light, indirect light, or final lighting
+    /// hook. The default tier is [`MaterialLayoutTier::FullPbr`].
     pub fn from_wgsl(source: &str) -> Result<Self, ShaderCompileError> {
         Self::from_wgsl_with_options(source, Material3dOptions::default())
     }
@@ -190,7 +190,7 @@ impl Material3d {
         Self {
             shader: Arc::new(shader),
             live_shader: None,
-            uniform,
+            uniform: uniform.map(UniformParameters::Typed),
             resources: Arc::default(),
             material_gen: next_material_gen(),
         }
@@ -199,7 +199,7 @@ impl Material3d {
     /// Returns current values keyed by their stable semantic IDs, if parameters were supplied.
     #[must_use]
     pub fn parameter_values(&self) -> Option<&MaterialParameterValues> {
-        self.uniform.as_ref().map(|uniform| &uniform.values)
+        self.uniform().ok().map(|uniform| &uniform.values)
     }
 
     /// Reconstructs the supplied parameter layout as a typed Rust value.
@@ -209,7 +209,8 @@ impl Material3d {
         Ok(T::from_parameter_values(&uniform.values)?)
     }
 
-    /// Replaces the typed values for the admitted layout and keeps the same shader pipeline.
+    /// Updates the typed values for the admitted layout. Animated values reuse the material's
+    /// GPU bindings and displacement replays use the last submitted values of each view.
     pub fn set_parameters<T: MaterialParameters>(
         &mut self,
         parameters: &T,
@@ -217,8 +218,7 @@ impl Material3d {
         let uniform = self.uniform()?;
         uniform.check_layout::<T>()?;
         let replacement = MaterialUniform::from_typed(uniform.layout.clone(), parameters)?;
-        self.uniform = Some(Arc::new(replacement));
-        self.material_gen = next_material_gen();
+        self.update_uniform(UniformParameters::Typed(Arc::new(replacement)));
         Ok(())
     }
 
@@ -228,20 +228,39 @@ impl Material3d {
         values: MaterialParameterValues,
     ) -> Result<(), MaterialBindingError> {
         let replacement = MaterialUniform::new(self.uniform()?.layout.clone(), values)?;
-        self.uniform = Some(Arc::new(replacement));
-        self.material_gen = next_material_gen();
+        self.update_uniform(UniformParameters::Typed(Arc::new(replacement)));
         Ok(())
     }
 
-    /// Supplies bytes matching an authored `material_parameters` uniform.
+    /// Updates the bytes of an authored group 3 binding 0 uniform in place on the GPU.
+    /// The byte count and layout must match the shader's WGSL uniform layout.
     pub fn set_uniform_bytes(
         &mut self,
         bytes: impl Into<Arc<[u8]>>,
     ) -> Result<(), MaterialBindingError> {
-        if self.uniform.is_some() {
+        if matches!(self.uniform, Some(UniformParameters::Typed(_))) {
             return Err(MaterialBindingError::TypedUniform);
         }
-        self.set_resource(PARAMETERS_BINDING, CustomResource::Uniform(bytes.into()))
+        let bytes = bytes.into();
+        let expected = self
+            .resource_layout()
+            .uniform_size()
+            .ok_or(MaterialBindingError::UnknownBinding(PARAMETERS_BINDING))?;
+        check_uniform_size(expected, &bytes)?;
+        self.update_uniform(UniformParameters::Raw(bytes));
+        Ok(())
+    }
+
+    /// Updates an authored uniform from a plain Rust value with the matching WGSL layout.
+    pub fn set_uniform<T: bytemuck::Pod>(&mut self, value: &T) -> Result<(), MaterialBindingError> {
+        self.set_uniform_bytes(bytemuck::bytes_of(value))
+    }
+
+    fn update_uniform(&mut self, uniform: UniformParameters) {
+        if self.uniform_data() != Some(uniform.data()) {
+            self.uniform = Some(uniform);
+            self.material_gen = next_material_gen();
+        }
     }
 
     /// Supplies read-only storage bytes at group 3 binding 1.
@@ -290,8 +309,14 @@ impl Material3d {
 
     /// Checks that all required authored resources have been supplied.
     pub fn validate_resources(&self) -> Result<(), MaterialBindingError> {
-        self.resources
-            .validate(self.resource_layout(), self.uniform.is_some())
+        if let Some(expected) = self.resource_layout().uniform_size() {
+            let bytes = self.uniform_data().ok_or(MaterialBindingError::Missing {
+                binding: PARAMETERS_BINDING,
+                kind: "material_parameters",
+            })?;
+            check_uniform_size(expected, bytes)?;
+        }
+        self.resources.validate(self.resource_layout())
     }
 
     fn set_resource(
@@ -333,14 +358,10 @@ impl Material3d {
         self.material_gen
     }
 
-    /// Returns the exact optional uniform bytes. Cloning the `Arc` yields an owned key
-    /// whose equality and hash use the encoded bytes, including padding and signed zero.
+    /// Returns the exact optional uniform bytes. Clone the `Arc` to retain a value snapshot.
     #[must_use]
     pub fn uniform_data(&self) -> Option<&Arc<[u8]>> {
-        if let Some(CustomResource::Uniform(bytes)) = self.resource(PARAMETERS_BINDING) {
-            return Some(bytes);
-        }
-        self.uniform.as_ref().map(|uniform| &uniform.data)
+        self.uniform.as_ref().map(UniformParameters::data)
     }
 
     pub(crate) fn shader(&self) -> &CompiledMaterial3d {
@@ -384,10 +405,19 @@ impl Material3d {
     }
 
     fn uniform(&self) -> Result<&MaterialUniform, MaterialBindingError> {
-        self.uniform
-            .as_deref()
-            .ok_or(MaterialBindingError::MissingParameters)
+        match &self.uniform {
+            Some(UniformParameters::Typed(uniform)) => Ok(uniform),
+            _ => Err(MaterialBindingError::MissingParameters),
+        }
     }
+}
+
+fn check_uniform_size(expected: u64, bytes: &[u8]) -> Result<(), MaterialBindingError> {
+    let actual = bytes.len() as u64;
+    if expected != actual {
+        return Err(MaterialBindingError::UniformSize { expected, actual });
+    }
+    Ok(())
 }
 
 fn next_material_gen() -> u64 {
@@ -410,6 +440,21 @@ fn matching_parameters(
                 .iter()
                 .zip(provided.fields())
                 .all(|(a, b)| (a.name(), a.kind(), a.offset()) == (b.name(), b.kind(), b.offset()))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum UniformParameters {
+    Typed(Arc<MaterialUniform>),
+    Raw(Arc<[u8]>),
+}
+
+impl UniformParameters {
+    fn data(&self) -> &Arc<[u8]> {
+        match self {
+            Self::Typed(uniform) => &uniform.data,
+            Self::Raw(bytes) => bytes,
+        }
     }
 }
 

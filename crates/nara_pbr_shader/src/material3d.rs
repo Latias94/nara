@@ -10,9 +10,7 @@ use naga::{
 use crate::builtin::{
     PBR_FALLBACK_FULL, PBR_MATERIAL_FULL, PBR_MATERIAL_FULL_DEFAULT_HOOKS,
     PBR_MATERIAL_FULL_RESERVED_NAMES, PBR_MATERIAL_LEAN, PBR_MATERIAL_LEAN_RESERVED_NAMES,
-    PBR_MATERIAL_UNLIT, PBR_MATERIAL_UNLIT_RESERVED_NAMES, PBR_VIEW_FULL, PBR_VIEW_FULL_CLOUD,
-    PBR_VIEW_FULL_CLOUD_WIND, PBR_VIEW_FULL_WIND, PBR_VIEW_LEAN, PBR_VIEW_LEAN_WIND,
-    PBR_VIEW_UNLIT, PBR_VIEW_UNLIT_WIND,
+    PBR_MATERIAL_UNLIT, PBR_MATERIAL_UNLIT_RESERVED_NAMES, PBR_VIEW_UNLIT, PBR_VIEW_UNLIT_WIND,
 };
 use nara_render_core::shader::wgsl;
 #[cfg(feature = "shader-wesl")]
@@ -25,6 +23,7 @@ use nara_render_core::material::{
 
 mod bindings;
 mod cooked;
+mod replay;
 mod tokens;
 
 pub use bindings::{Material3dBinding, Material3dBindingKind, Material3dResourceLayout};
@@ -121,6 +120,8 @@ pub struct Material3dOptions {
 pub struct Material3dHooks {
     pub vertex_displace: bool,
     pub surface_override: bool,
+    pub direct_light_custom: bool,
+    pub indirect_light_custom: bool,
     pub lighting_custom: bool,
 }
 
@@ -129,6 +130,8 @@ impl Material3dHooks {
         match name {
             "vertex_displace" => self.vertex_displace = true,
             "surface_override" => self.surface_override = true,
+            "direct_light_custom" => self.direct_light_custom = true,
+            "indirect_light_custom" => self.indirect_light_custom = true,
             "lighting_custom" => self.lighting_custom = true,
             _ => {}
         }
@@ -138,6 +141,8 @@ impl Material3dHooks {
         match hook {
             Hook::Vertex => self.vertex_displace,
             Hook::Surface => self.surface_override,
+            Hook::DirectLight => self.direct_light_custom,
+            Hook::IndirectLight => self.indirect_light_custom,
             Hook::Lighting => self.lighting_custom,
         }
     }
@@ -155,6 +160,7 @@ pub struct CompiledMaterial3d {
     options: Material3dOptions,
     hooks: Material3dHooks,
     view_resources: Material3dViewResources,
+    previous_parameters_binding: Option<u32>,
 }
 
 /// Optional renderer bindings referenced by the validated authored declarations.
@@ -211,17 +217,31 @@ impl CompiledMaterial3d {
     /// Assembles the validated hook declarations with the build-time GPU view variant.
     #[must_use]
     pub fn gpu_source(&self, cloud_shadow: bool) -> String {
+        // Keep the Cook base canonical. The GPU bases omit the input and evaluation of
+        // each unauthored lighting hook, even when the material defines other hooks.
+        let lighting = usize::from(self.hooks.direct_light_custom)
+            + 2 * usize::from(self.hooks.indirect_light_custom);
+        macro_rules! lit_view {
+            ($name:literal) => {
+                [
+                    include_str!(concat!(env!("OUT_DIR"), "/", $name, "_STOCK_LIGHTING.wgsl")),
+                    include_str!(concat!(env!("OUT_DIR"), "/", $name, "_DIRECT_LIGHT.wgsl")),
+                    include_str!(concat!(env!("OUT_DIR"), "/", $name, "_INDIRECT_LIGHT.wgsl")),
+                    include_str!(concat!(env!("OUT_DIR"), "/", $name, ".wgsl")),
+                ][lighting]
+            };
+        }
         let base = match (
             self.options.tier,
             cloud_shadow || self.view_resources.cloud_shadow,
             self.view_resources.wind_field,
         ) {
-            (MaterialLayoutTier::FullPbr, false, false) => PBR_VIEW_FULL,
-            (MaterialLayoutTier::FullPbr, true, false) => PBR_VIEW_FULL_CLOUD,
-            (MaterialLayoutTier::FullPbr, false, true) => PBR_VIEW_FULL_WIND,
-            (MaterialLayoutTier::FullPbr, true, true) => PBR_VIEW_FULL_CLOUD_WIND,
-            (MaterialLayoutTier::LeanPbr, _, false) => PBR_VIEW_LEAN,
-            (MaterialLayoutTier::LeanPbr, _, true) => PBR_VIEW_LEAN_WIND,
+            (MaterialLayoutTier::FullPbr, false, false) => lit_view!("PBR_VIEW_FULL"),
+            (MaterialLayoutTier::FullPbr, true, false) => lit_view!("PBR_VIEW_FULL_CLOUD"),
+            (MaterialLayoutTier::FullPbr, false, true) => lit_view!("PBR_VIEW_FULL_WIND"),
+            (MaterialLayoutTier::FullPbr, true, true) => lit_view!("PBR_VIEW_FULL_CLOUD_WIND"),
+            (MaterialLayoutTier::LeanPbr, _, false) => lit_view!("PBR_VIEW_LEAN"),
+            (MaterialLayoutTier::LeanPbr, _, true) => lit_view!("PBR_VIEW_LEAN_WIND"),
             (MaterialLayoutTier::UnlitCustom, _, false) => PBR_VIEW_UNLIT,
             (MaterialLayoutTier::UnlitCustom, _, true) => PBR_VIEW_UNLIT_WIND,
         };
@@ -289,6 +309,17 @@ pub enum ShaderCompileError {
 /// and can read shared draw and surface buffers, stock material maps, and custom bindings.
 /// Finite alpha and cutoff values are clamped to `[0, 1]`. Non-finite values use alpha `0`
 /// and cutoff `1` in every pass.
+/// `direct_light_custom` evaluates each contributing light in the lit tiers. Light kinds 0–3
+/// denote directional, point, spot, and area lights. Radiance includes attenuation and cookies.
+/// Shadow visibility is separate and stock contributions already include it. For an area light,
+/// the direction points to the emitter center and radiance integrates the diffuse sample weights.
+/// The stock specular term includes the separate area specular sample.
+/// `indirect_light_custom` evaluates once per lit fragment. Its incoming irradiance combines
+/// ambient, environment, baked, and screen lighting. The stock terms include BRDF and occlusion.
+/// Both hooks return outgoing linear diffuse and specular radiance. The renderer still applies
+/// its clearcoat and sheen composition, emissive, final color hook, and fog.
+/// Sampling in these hooks requires explicit gradients, LOD, or loads. The clustered loop and
+/// the branch that selects lit shading can vary across a fragment quad.
 /// `lighting_custom` can also access the main pass's view and lighting resources, including
 /// `scene_color_image` and `scene_color_sampler` when enabled. Its `screen_uv` is normalized
 /// to the attachment. Use `clamp_scene_color_uv` after applying any UV offset.
@@ -438,8 +469,16 @@ fn compile(
     }
     if hooks == Material3dHooks::default() {
         return Err(ShaderCompileError::Invalid(
-            "material must define at least one of vertex_displace, surface_override, or lighting_custom"
+            "material must define at least one of vertex_displace, surface_override, \
+             direct_light_custom, indirect_light_custom, or lighting_custom"
                 .to_owned(),
+        ));
+    }
+    if options.tier == MaterialLayoutTier::UnlitCustom
+        && (hooks.direct_light_custom || hooks.indirect_light_custom)
+    {
+        return Err(ShaderCompileError::Invalid(
+            "direct_light_custom and indirect_light_custom require a lit material tier".to_owned(),
         ));
     }
     let (resource_layout, parameter_layout) =
@@ -479,9 +518,32 @@ fn compile(
             location: location(span),
         });
     }
+    let mut vertex_reads_parameters = false;
     for (hook, handle) in checked_hooks {
         hook.validate_resources(&module, &info[handle])?;
+        if hook == Hook::Vertex {
+            vertex_reads_parameters = module.global_variables.iter().any(|(global, var)| {
+                var.binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.group == 3 && binding.binding == 0)
+                    && !info[handle][global].is_empty()
+            });
+        }
     }
+    let previous_parameters_binding = vertex_reads_parameters.then(|| {
+        let mut free = 4;
+        for entry in resource_layout
+            .bindings()
+            .iter()
+            .filter(|entry| entry.binding >= 4)
+        {
+            if entry.binding != free {
+                break;
+            }
+            free += 1;
+        }
+        free
+    });
 
     let mut view_resources = Material3dViewResources::default();
     for (handle, global) in module.global_variables.iter() {
@@ -503,6 +565,8 @@ fn compile(
         u8::from(hooks.vertex_displace),
         u8::from(hooks.surface_override),
         u8::from(hooks.lighting_custom),
+        u8::from(hooks.direct_light_custom),
+        u8::from(hooks.indirect_light_custom),
     ]);
     hasher.update(&options.vertex_bounds_padding.to_le_bytes());
     hasher.update(source.as_bytes());
@@ -516,6 +580,7 @@ fn compile(
         options,
         hooks,
         view_resources,
+        previous_parameters_binding,
     })
 }
 
@@ -557,16 +622,26 @@ fn write_shader(
 enum Hook {
     Vertex,
     Surface,
+    DirectLight,
+    IndirectLight,
     Lighting,
 }
 
 impl Hook {
-    const ALL: [Self; 3] = [Self::Vertex, Self::Surface, Self::Lighting];
+    const ALL: [Self; 5] = [
+        Self::Vertex,
+        Self::Surface,
+        Self::DirectLight,
+        Self::IndirectLight,
+        Self::Lighting,
+    ];
 
     const fn name(self) -> &'static str {
         match self {
             Self::Vertex => "vertex_displace",
             Self::Surface => "surface_override",
+            Self::DirectLight => "direct_light_custom",
+            Self::IndirectLight => "indirect_light_custom",
             Self::Lighting => "lighting_custom",
         }
     }
@@ -575,6 +650,8 @@ impl Hook {
         let (input_name, output_name) = match self {
             Self::Vertex => ("VertexDisplaceInput", "VertexDisplacement"),
             Self::Surface => ("SurfaceOverrideInput", "SurfaceOverrideOutput"),
+            Self::DirectLight => ("DirectLightingInput", "DirectLightingOutput"),
+            Self::IndirectLight => ("IndirectLightingInput", "IndirectLightingOutput"),
             Self::Lighting => ("LightingCustomInput", "vec3f"),
         };
         if let Some((handle, function)) = module
@@ -587,9 +664,6 @@ impl Hook {
             && function.result.as_ref().is_some_and(|result| {
                 result.binding.is_none()
                     && match self {
-                        Self::Vertex | Self::Surface => {
-                            module.types[result.ty].name.as_deref() == Some(output_name)
-                        }
                         Self::Lighting => matches!(
                             module.types[result.ty].inner,
                             TypeInner::Vector {
@@ -597,6 +671,7 @@ impl Hook {
                                 scalar: Scalar::F32,
                             }
                         ),
+                        _ => module.types[result.ty].name.as_deref() == Some(output_name),
                     }
             })
         {
@@ -633,7 +708,7 @@ impl Hook {
         match self {
             Self::Vertex => matches!((group, binding), (1, 0 | 1 | 4..=6) | (3, 0 | 1 | 4..)),
             Self::Surface => matches!((group, binding), (1, 0 | 3) | (2, _) | (3, 0 | 1 | 4..)),
-            Self::Lighting => match group {
+            Self::DirectLight | Self::IndirectLight | Self::Lighting => match group {
                 0 => !matches!(binding, 2 | 3 | 6),
                 3 => true,
                 _ => Self::Surface.allows_binding(group, binding),

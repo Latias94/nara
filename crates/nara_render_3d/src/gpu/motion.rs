@@ -40,6 +40,7 @@ pub(super) struct MotionFrame {
     pub(super) history: nara_render_core::gpu::ViewHistory<Snapshot>,
     previous_morphs: HashMap<(RenderViewId, u32), [u32; 4]>,
     previous_poses: Vec<DrawData>,
+    previous_parameters: HashMap<Entity, Arc<[u8]>>,
     bytes: Vec<u8>,
 }
 
@@ -97,8 +98,27 @@ struct Pose {
     data: DrawData,
     teleport_generation: u64,
     multi_history: Option<(usize, usize, u64)>,
-    material: Option<([u8; 32], Arc<PreparedResourceKey>)>,
+    material: Option<MotionMaterial>,
     draw_index: u32,
+}
+
+pub(super) struct MotionMaterial {
+    pub(super) shader: [u8; 32],
+    pub(super) resources: Arc<PreparedResourceKey>,
+    pub(super) parameters: Option<Arc<[u8]>>,
+}
+
+fn compatible_material(
+    previous: Option<&MotionMaterial>,
+    current: Option<&MotionMaterial>,
+) -> bool {
+    match (previous, current) {
+        (Some(previous), Some(current)) => {
+            previous.shader == current.shader && previous.resources == current.resources
+        }
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -299,6 +319,7 @@ impl MotionFrame {
         );
         let previous = self.history.previous(context.frame, view, inputs.temporal);
         self.previous_poses.clear();
+        self.previous_parameters.clear();
         self.bytes.clear();
         let uniform = MotionUniform::new(inputs, previous, draws.map_or(0, |(_, _, first)| first));
         let uniform = append(&mut self.bytes, bytemuck::bytes_of(&uniform), 1)?;
@@ -323,8 +344,17 @@ impl MotionFrame {
                     if let Some(pose) = previous.and_then(|sample| sample.poses.get(&key)) {
                         if pose.teleport_generation == draw.teleport_generation
                             && pose.multi_history == multi_history
-                            && pose.material == material
+                            && compatible_material(pose.material.as_ref(), material.as_ref())
                         {
+                            if let Some(parameters) = pose
+                                .material
+                                .as_ref()
+                                .and_then(|old| old.parameters.as_ref())
+                            {
+                                self.previous_parameters
+                                    .entry(draw.entity)
+                                    .or_insert_with(|| Arc::clone(parameters));
+                            }
                             old = pose.data;
                             old.morph = self
                                 .previous_morphs
@@ -638,6 +668,12 @@ impl DeviceData {
         let upload = motion.upload(context, record.view, inputs, instances, &self.pipelines)?;
         let mut views = super::frame::PbrViewGroups::default();
         if let Some((poses, joints)) = upload.geometry {
+            self.custom_bindings.prepare_previous(
+                context,
+                record.view.id,
+                &motion.previous_parameters,
+                record.frame,
+            );
             let scene_color = (!record.batches.scene_color_opaque().is_empty())
                 .then(|| {
                     graph

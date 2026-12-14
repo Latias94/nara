@@ -1,6 +1,12 @@
 use nara_shader_build::build::{BuiltinCapabilities, BuiltinShader, HookMetadata};
 
-const HOOK_NAMES: &[&str] = &["vertex_displace", "surface_override", "lighting_custom"];
+const HOOK_NAMES: &[&str] = &[
+    "vertex_displace",
+    "surface_override",
+    "direct_light_custom",
+    "indirect_light_custom",
+    "lighting_custom",
+];
 const FULL: [bool; 2] = [true, true];
 const LEAN: [bool; 2] = [false, true];
 const UNLIT: [bool; 2] = [false, false];
@@ -19,7 +25,7 @@ const fn features(
     [custom, hooks]: [bool; 2],
     transmission: bool,
     [cloud, wind, cooked]: [bool; 3],
-) -> [(&'static str, bool); 8] {
+) -> [(&'static str, bool); 10] {
     [
         ("PBR_FULL", full),
         ("PBR_LIT", lit),
@@ -29,7 +35,21 @@ const fn features(
         ("VIEW_CLOUD_SHADOW", cloud),
         ("VIEW_WIND_FIELD", wind),
         ("COOK_MATERIAL_ABI", cooked),
+        ("DIRECT_LIGHT_HOOK", hooks),
+        ("INDIRECT_LIGHT_HOOK", hooks),
     ]
+}
+
+const fn lit_view(
+    tier: [bool; 2],
+    view: [bool; 3],
+    direct: bool,
+    indirect: bool,
+) -> [(&'static str, bool); 10] {
+    let mut flags = features(tier, HOOKS, false, view);
+    flags[8].1 = direct;
+    flags[9].1 = indirect;
+    flags
 }
 
 const fn mesh(
@@ -102,36 +122,6 @@ pub(super) const SHADERS: &[BuiltinShader] = &[
         None,
     ),
     mesh(
-        "PBR_VIEW_FULL",
-        &features(FULL, HOOKS, false, sparse(false, false)),
-        None,
-    ),
-    mesh(
-        "PBR_VIEW_FULL_CLOUD",
-        &features(FULL, HOOKS, false, sparse(true, false)),
-        None,
-    ),
-    mesh(
-        "PBR_VIEW_FULL_WIND",
-        &features(FULL, HOOKS, false, sparse(false, true)),
-        None,
-    ),
-    mesh(
-        "PBR_VIEW_FULL_CLOUD_WIND",
-        &features(FULL, HOOKS, false, sparse(true, true)),
-        None,
-    ),
-    mesh(
-        "PBR_VIEW_LEAN",
-        &features(LEAN, HOOKS, false, sparse(false, false)),
-        None,
-    ),
-    mesh(
-        "PBR_VIEW_LEAN_WIND",
-        &features(LEAN, HOOKS, false, sparse(false, true)),
-        None,
-    ),
-    mesh(
         "PBR_VIEW_UNLIT",
         &features(UNLIT, HOOKS, false, sparse(false, false)),
         None,
@@ -141,4 +131,37 @@ pub(super) const SHADERS: &[BuiltinShader] = &[
         &features(UNLIT, HOOKS, false, sparse(false, true)),
         None,
     ),
+];
+
+macro_rules! lit_view_variants {
+    ($name:literal, $tier:ident, $cloud:literal, $wind:literal) => {{
+        const VIEW: [bool; 3] = sparse($cloud, $wind);
+        [
+            mesh(
+                concat!($name, "_STOCK_LIGHTING"),
+                &lit_view($tier, VIEW, false, false),
+                None,
+            ),
+            mesh(
+                concat!($name, "_DIRECT_LIGHT"),
+                &lit_view($tier, VIEW, true, false),
+                None,
+            ),
+            mesh(
+                concat!($name, "_INDIRECT_LIGHT"),
+                &lit_view($tier, VIEW, false, true),
+                None,
+            ),
+            mesh($name, &lit_view($tier, VIEW, true, true), None),
+        ]
+    }};
+}
+
+pub(super) const LIT_VIEW_VARIANTS: &[[BuiltinShader; 4]] = &[
+    lit_view_variants!("PBR_VIEW_FULL", FULL, false, false),
+    lit_view_variants!("PBR_VIEW_FULL_CLOUD", FULL, true, false),
+    lit_view_variants!("PBR_VIEW_FULL_WIND", FULL, false, true),
+    lit_view_variants!("PBR_VIEW_FULL_CLOUD_WIND", FULL, true, true),
+    lit_view_variants!("PBR_VIEW_LEAN", LEAN, false, false),
+    lit_view_variants!("PBR_VIEW_LEAN_WIND", LEAN, false, true),
 ];

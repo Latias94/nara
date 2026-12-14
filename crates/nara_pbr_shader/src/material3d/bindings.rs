@@ -49,6 +49,14 @@ impl Material3dResourceLayout {
     pub fn bindings(&self) -> &[Material3dBinding] {
         &self.bindings
     }
+
+    #[must_use]
+    pub fn uniform_size(&self) -> Option<u64> {
+        self.bindings.first().and_then(|entry| match entry.kind {
+            Material3dBindingKind::Uniform { min_size } => Some(min_size),
+            _ => None,
+        })
+    }
 }
 
 pub(super) fn reflect(
