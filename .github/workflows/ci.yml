@@ -69,6 +69,13 @@ jobs:
       - uses: &python actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
         with:
           python-version: 3.13.17
+      - &fetch-open-gpui
+        name: Fetch the shared viewport's Open-GPUI dependency
+        shell: bash
+        run: |
+          git init --quiet ../open-gpui
+          git -C ../open-gpui fetch --quiet --depth=1 https://github.com/Latias94/open-gpui.git 13deaa38e412b1a33ca82f5b9ddea1e843e3144f
+          git -C ../open-gpui -c core.longpaths=true checkout --quiet --detach FETCH_HEAD
       - name: Check the gallery and documented Cargo commands
         run: |
           python -m unittest tools.gallery.test_gallery tools.ci.test_ci_tools
@@ -104,12 +111,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
           libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev pkg-config
-      - name: Fetch the shared viewport's Open-GPUI dependency
-        shell: bash
-        run: |
-          git init --quiet ../open-gpui
-          git -C ../open-gpui fetch --quiet --depth=1 https://github.com/Latias94/open-gpui.git 13deaa38e412b1a33ca82f5b9ddea1e843e3144f
-          git -C ../open-gpui -c core.longpaths=true checkout --quiet --detach FETCH_HEAD
+      - *fetch-open-gpui
       - name: Check dependency and source boundaries
         run: python ci/check_boundaries.py
       - name: Test dependency boundary checks
@@ -199,12 +201,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
           libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev pkg-config
-      - name: Fetch the shared viewport's Open-GPUI dependency
-        shell: bash
-        run: |
-          git init --quiet ../open-gpui
-          git -C ../open-gpui fetch --quiet --depth=1 https://github.com/Latias94/open-gpui.git 13deaa38e412b1a33ca82f5b9ddea1e843e3144f
-          git -C ../open-gpui -c core.longpaths=true checkout --quiet --detach FETCH_HEAD
+      - *fetch-open-gpui
       - name: Check the standalone shared viewport
         run: cargo check --locked --manifest-path examples/shared-viewport/Cargo.toml --all-targets
       - name: Check host dependency and source boundaries
