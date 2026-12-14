@@ -169,6 +169,7 @@ fn expand(
         reflected: false,
         double_sided: entry.double_sided,
         indirect: false,
+        has_aux: false,
     };
     let mut variants = HashSet::new();
     for reflected in [false, true] {

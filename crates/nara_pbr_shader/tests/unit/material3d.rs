@@ -720,7 +720,7 @@ fn hook_resources_are_reachable_from_the_expected_passes() {
             .collect();
         used.sort_unstable();
         let expected: &[u32] = match entry.name.as_str() {
-            "vs_mesh" | "vs_shadow" => &[1],
+            "vs_mesh" | "vs_shadow" | "vs_mesh_aux" | "vs_shadow_aux" => &[1],
             "fs_opaque" | "fs_opaque_lod" | "fs_mask" | "fs_mask_lod" | "fs_blend"
             | "fs_blend_lod" => &[0, 2],
             "fs_shadow_mask"

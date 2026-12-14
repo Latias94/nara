@@ -215,3 +215,92 @@ const SHADER: &str = r"
     return vec4f(textureSampleLevel(noise, repeat_linear, uv, 0.0).rgb, 1.0);
 }
 ";
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn custom_material_reads_environment_history_and_continuous_wind_uv() {
+    use nara_render_3d::{Material3d, Material3dOptions, MaterialLayoutTier};
+    use nara_scene::{EnvironmentFrame3d, EnvironmentHistory3d, SurfaceAccumulationTargets3d};
+
+    let gpu = request_gpu();
+    let image = image_target(128, 128).with_post_process_mode(PostProcessMode::Disabled);
+    let extent = image.extent();
+    let readback = ImageReadback::new(&gpu, extent);
+    let mut world = scene_world();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
+    let hook = Material3d::from_wgsl_with_options(
+        r"
+        fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+            let offset = vec3f(input.wind_uv.x, 0.0, 0.0);
+            return VertexDisplacement(offset, input.world_normal, input.world_tangent);
+        }
+        fn lighting_custom(input: LightingCustomInput) -> vec3f {
+            return vec3f(view.globals.climate_weights.z, view.globals.surface_targets.x,
+                view.globals.surface_targets.y);
+        }
+        ",
+        Material3dOptions {
+            tier: MaterialLayoutTier::UnlitCustom,
+            vertex_bounds_padding: 1.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    world.spawn((
+        quad(Vec2::splat(0.15)),
+        Transform3d::from_translation(Vec3::NEG_Z * 3.0),
+        unlit(Color::WHITE, AlphaMode::Opaque),
+        hook,
+    ));
+    propagate_scene(&mut world);
+    let mut environment = EnvironmentFrame3d::from_cyclic_phase(2.75);
+    environment.wind = WorldWind3d {
+        direction: Vec2::X,
+        speed: 2.0,
+        noise_scale: 64.0,
+        ..Default::default()
+    };
+    environment.surface_targets = SurfaceAccumulationTargets3d {
+        snow: 0.5,
+        wetness: 0.75,
+        ..Default::default()
+    };
+    let mut history = EnvironmentHistory3d::new(environment);
+    history.advance(10_003.0);
+    let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
+    let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    let mut sample = |world: &mut World, history: EnvironmentHistory3d| {
+        world.insert_resource(history);
+        let input = RenderInput::capture(world, packet.clone());
+        let (output, _) = renderer.render_to_image(world, &input).unwrap();
+        let pixels = readback.read(&gpu, &output);
+        renderer.check_errors().unwrap();
+        let columns: Vec<_> = (0..extent.width)
+            .filter(|&x| raster_pixel(&pixels, extent, x, 64)[0] > 100)
+            .collect();
+        let center = (*columns.first().unwrap() + *columns.last().unwrap()) as f32 * 0.5;
+        assert_srgb(
+            raster_pixel(&pixels, extent, center.round() as u32, 64),
+            Vec3::new(0.15625, 0.5, 0.75),
+            2,
+        );
+        center
+    };
+    let before = sample(&mut world, history);
+    let mut next = *history.current();
+    next.wind.speed = 8.0;
+    next.wind.gust_frequency = 3.0;
+    history.advance_with(next, 0.25);
+    let after = sample(&mut world, history);
+    let expected = 63.5
+        + 64.0
+            * history
+                .previous()
+                .wind_phase
+                .tile_uv(Default::default(), 64.0)
+                .x;
+    assert!((before - expected).abs() <= 0.5, "{before} vs {expected}");
+    assert!((before - after - 2.0).abs() <= 0.5, "{before} -> {after}");
+}

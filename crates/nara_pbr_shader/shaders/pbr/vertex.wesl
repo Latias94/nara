@@ -6,6 +6,12 @@ import package::pbr::hooks::{VertexDisplaceInput, vertex_displace};
 import package::pbr::morph::morph_vertex;
 import package::pbr::skin::{skin};
 
+struct AuxVertex {
+    @location(9) normal_thickness: vec4f,
+    @location(10) motion_accumulation: vec4f,
+    @location(11) cluster_flags: vec2u,
+};
+
 struct Varyings {
     @invariant @builtin(position) position: vec4<f32>,
     @location(0) world: vec3<f32>,
@@ -17,7 +23,7 @@ struct Varyings {
     @location(6) relative: vec3f, // Relative to the projection origin.
 };
 
-fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: mat4x4f, origin: vec3f) -> Varyings {
+fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: mat4x4f, origin: vec3f, aux: AuxVertex, has_aux: bool) -> Varyings {
     let draw = draws[draw_index];
     let vertex = morph_vertex(base, vertex_index, draw.morph);
     let pose = skin(vertex, draw);
@@ -47,11 +53,14 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
     let world_tangent = vec4f(unit(tangent, vec3f(0.0)), vertex.tangent.w * world_sign * skin_sign);
     // Stock and custom pipelines use the same position computation with an identity hook by default.
     let local_tangent = unit((pose * vec4f(vertex.tangent.xyz, 0.0)).xyz, vec3f(0.0));
+    let local_unit_normal = unit(local_normal, vec3f(0.0));
     let displaced = vertex_displace(VertexDisplaceInput(
-        local.xyz, unit(local_normal, vec3f(0.0)), vec4f(local_tangent, vertex.tangent.w * skin_sign),
+        local.xyz, local_unit_normal, vec4f(local_tangent, vertex.tangent.w * skin_sign),
         world, world_normal, world_tangent, vertex.uv0, vertex.uv1, vertex.color, vertex_index, draw_index,
         draw.custom, view.globals.wind_motion.z, view.globals.wind, view.globals.wind_motion,
         view.globals.wind_tile.xy + camera_relative.xz / max(view.globals.wind_motion.y, 0.001),
+        select(vec4f(local_unit_normal, 1.0), aux.normal_thickness, has_aux),
+        aux.motion_accumulation, aux.cluster_flags,
     ));
     let displaced_relative = relative + displaced.world_offset;
     return Varyings(

@@ -20,6 +20,9 @@ struct VertexDisplaceInput {
     // World-space periodic wind coordinates, including advection, evaluated without
     // adding a small local vertex offset to a large absolute world position.
     wind_uv: vec2f,
+    aux_normal_thickness: vec4f,
+    aux_motion_accumulation: vec4f,
+    aux_cluster_flags: vec2u,
 };
 
 struct VertexDisplacement {

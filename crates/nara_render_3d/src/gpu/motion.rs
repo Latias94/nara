@@ -13,8 +13,8 @@ use nara_render_core::{
     },
 };
 
+use crate::wind::ExtractedWind3d;
 use crate::{CameraShading3d, MsaaSamples, ViewJitter3d, ViewTemporalContext};
-use nara_scene::WorldWind3d;
 
 use super::{
     DeviceData, DrawPass, ViewDraws, ViewRecord,
@@ -127,7 +127,7 @@ pub(super) struct MotionInputs {
     origin: Vec3,
     jitter: ViewJitter3d,
     temporal: ViewTemporalContext,
-    wind: (WorldWind3d, f32),
+    wind: ExtractedWind3d,
 }
 
 impl MotionInputs {
@@ -136,7 +136,7 @@ impl MotionInputs {
         settings: Option<&ViewSettings>,
         jitter: ViewJitter3d,
         temporal: ViewTemporalContext,
-        wind: (WorldWind3d, f32),
+        wind: ExtractedWind3d,
     ) -> Self {
         Self {
             camera,
@@ -207,9 +207,8 @@ impl MotionUniform {
                 .to_array(),
             previous_globals: previous.map_or_else(
                 || {
-                    nara_render_data::GlobalShaderParams::new(
-                        inputs.wind.0,
-                        (temporal.time_seconds - temporal.delta_seconds).max(0.0),
+                    inputs.wind.previous_globals(
+                        temporal.delta_seconds,
                         temporal.world_position_f64(inputs.origin).to_array(),
                     )
                 },
@@ -312,11 +311,9 @@ impl MotionFrame {
         next.skin.clear();
         next.morph_weights.clear();
         next.material_origin = inputs.origin;
-        next.globals = nara_render_data::GlobalShaderParams::new(
-            inputs.wind.0,
-            inputs.wind.1,
-            inputs.temporal.world_position_f64(inputs.origin).to_array(),
-        );
+        next.globals = inputs
+            .wind
+            .globals(inputs.temporal.world_position_f64(inputs.origin).to_array());
         let previous = self.history.previous(context.frame, view, inputs.temporal);
         self.previous_poses.clear();
         self.previous_parameters.clear();

@@ -19,6 +19,9 @@ use crate::{
 
 pub const WARMUP_FRAMES: u64 = 56;
 const STEADY_FRAMES: u64 = 8;
+const ABLATION_WARMUP: u64 = 2;
+const FROXEL_WARMUP: u64 = 16;
+const ABLATION_STEADY: u64 = 2;
 
 pub fn run_verify(out_dir: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let extent = Extent2d::new(1280, 720).expect("valid 720p extent");
@@ -290,6 +293,7 @@ fn variant<C: Component + Clone>(
     image: RenderImagePacket,
     entity: Entity,
     name: &'static str,
+    warmup: u64,
     edit: impl FnOnce(C) -> Result<C, Box<dyn Error>>,
 ) -> Result<(Capture, RenderReport), Box<dyn Error>> {
     let original = runner
@@ -299,15 +303,12 @@ fn variant<C: Component + Clone>(
         .ok_or("missing gallery component for comparison")?
         .clone();
     set_component(runner, entity, edit(original.clone())?)?;
-    const WARMUP: u64 = 16;
-    runner.warm_up_again(WARMUP);
-    let output = runner.step_frames(WARMUP + STEADY_FRAMES, Duration::ZERO)?;
+    runner.warm_up_again(warmup);
+    let output = runner.step_frames(warmup + ABLATION_STEADY, Duration::ZERO)?;
     let pixels = capture(runner, &output, image, name)?;
     let RenderFrameOutput { report, images } = output;
     drop(images);
     set_component(runner, entity, original)?;
-    runner.warm_up_again(WARMUP);
-    runner.step_frames(WARMUP, Duration::ZERO)?;
     Ok((pixels, report))
 }
 
@@ -331,6 +332,7 @@ fn verify_gallery(
         image,
         gallery.floor,
         "obsidian tiles off",
+        ABLATION_WARMUP,
         |mut mesh: MultiMesh3d| {
             mesh.visible_count = Some(0);
             Ok(mesh)
@@ -354,6 +356,7 @@ fn verify_gallery(
         image,
         gallery.camera,
         "foundry_ssr_off.png",
+        ABLATION_WARMUP,
         |mut settings: SsrSettings| {
             settings.intensity = 0.0;
             Ok(settings)
@@ -364,6 +367,7 @@ fn verify_gallery(
         image,
         gallery.crystal,
         "foundry_refraction_off.png",
+        ABLATION_WARMUP,
         |glass: StandardMaterial| {
             let mut descriptor = glass.0.inline_asset().unwrap().descriptor().clone();
             descriptor.ior = 1.0;
@@ -375,30 +379,11 @@ fn verify_gallery(
         image,
         gallery.crystal,
         "crystal absorption off",
+        ABLATION_WARMUP,
         |glass: StandardMaterial| {
             let mut descriptor = glass.0.inline_asset().unwrap().descriptor().clone();
             descriptor.attenuation_distance = f32::INFINITY;
             material(descriptor)
-        },
-    )?;
-    let (no_fog, _) = variant(
-        runner,
-        image,
-        gallery.atmosphere,
-        "foundry_fog_off.png",
-        |mut fog: VolumetricFog3d| {
-            fog.extinction_scale = 0.0;
-            Ok(fog)
-        },
-    )?;
-    let (no_shaft, _) = variant(
-        runner,
-        image,
-        gallery.shaft,
-        "foundry_shaft_off.png",
-        |mut volume: FogVolume3d| {
-            volume.density = 0.0;
-            Ok(volume)
         },
     )?;
     let (no_cookie, _) = variant(
@@ -406,6 +391,7 @@ fn verify_gallery(
         image,
         gallery.gobo,
         "foundry_cookie_off.png",
+        ABLATION_WARMUP,
         |mut cookie: LightCookie3d| {
             cookie.intensity = 0.0;
             Ok(cookie)
@@ -416,6 +402,7 @@ fn verify_gallery(
         image,
         gallery.softbox,
         "foundry_softbox_off.png",
+        ABLATION_WARMUP,
         |mut light: AreaLight3d| {
             light.intensity = 0.0;
             Ok(light)
@@ -426,6 +413,7 @@ fn verify_gallery(
         image,
         gallery.crystal,
         "shield blend without crystal transmission",
+        ABLATION_WARMUP,
         |glass: StandardMaterial| {
             let mut descriptor = glass.0.inline_asset().unwrap().descriptor().clone();
             descriptor.transmission_factor = 0.0;
@@ -445,6 +433,28 @@ fn verify_gallery(
     println!(
         "Shield blend: 3d.transparent recorded after opaque composition and before after-transparent effects"
     );
+    let (no_fog, _) = variant(
+        runner,
+        image,
+        gallery.atmosphere,
+        "foundry_fog_off.png",
+        FROXEL_WARMUP,
+        |mut fog: VolumetricFog3d| {
+            fog.extinction_scale = 0.0;
+            Ok(fog)
+        },
+    )?;
+    let (no_shaft, _) = variant(
+        runner,
+        image,
+        gallery.shaft,
+        "foundry_shaft_off.png",
+        FROXEL_WARMUP,
+        |mut volume: FogVolume3d| {
+            volume.density = 0.0;
+            Ok(volume)
+        },
+    )?;
     for capture in [
         &no_ssr,
         &no_refraction,
@@ -516,7 +526,7 @@ fn verify_gallery(
             minimum_changed,
         )?;
     }
-    println!("Feature controls: {STEADY_FRAMES} steady frames each, 0 buffers / 0 textures");
+    println!("Feature controls: {ABLATION_STEADY} steady frames each, 0 buffers / 0 textures");
     Ok(())
 }
 

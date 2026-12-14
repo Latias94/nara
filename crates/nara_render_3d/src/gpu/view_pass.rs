@@ -173,9 +173,7 @@ impl Gpu3dPass {
         self.capture_draws(world, frame, outlines);
         *self.material_requests.get_mut() = MaterialRequests::default();
         self.shared_plans.get_mut().clear();
-        let authored_wind = nara_scene::WorldWind3d::from_world(world);
-        self.wind_authored = authored_wind.is_some();
-        self.wind = authored_wind.unwrap_or_default().sanitized();
+        self.wind = crate::wind::ExtractedWind3d::capture(world);
         self.csm_views.clear();
         self.normal_views.clear();
         for view in frame

@@ -18,15 +18,14 @@ pub fn declaration_ident(declaration: &GlobalDeclaration) -> Option<&Ident> {
 }
 
 pub fn visit_statements(declaration: &GlobalDeclaration, mut visit: impl FnMut(&StatementNode)) {
-    fn walk(node: &StatementNode, visit: &mut impl FnMut(&StatementNode)) {
-        visit(node);
-        for child in Visit::<StatementNode>::visit(node.node()) {
-            walk(child, visit);
-        }
-    }
-
-    for statement in Visit::<StatementNode>::visit(declaration) {
-        walk(statement, &mut visit);
+    let mut pending = Vec::new();
+    pending.extend(Visit::<StatementNode>::visit(declaration));
+    pending.reverse();
+    while let Some(statement) = pending.pop() {
+        visit(statement);
+        let first_child = pending.len();
+        pending.extend(Visit::<StatementNode>::visit(statement.node()));
+        pending[first_child..].reverse();
     }
 }
 

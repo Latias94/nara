@@ -44,6 +44,7 @@ fn mesh_variant(format: wgpu::TextureFormat, reflected: bool) -> PassPipeline {
             double_sided: false,
             reflected,
             indirect: false,
+            has_aux: false,
         },
         format,
         MsaaSamples::Off,

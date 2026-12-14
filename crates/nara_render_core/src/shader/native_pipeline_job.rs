@@ -13,22 +13,18 @@ type Work = Box<dyn FnOnce() + Send>;
 
 // Serialize native driver compilation and bound the number of queued candidates. Only the
 // worker waits for jobs. A discarded receiver lets the worker skip any queued work for it.
-fn queue() -> Result<SyncSender<Work>, WgpuRenderError> {
-    static QUEUE: Mutex<Option<SyncSender<Work>>> = Mutex::new(None);
-    let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(sender) = queue.as_ref() {
-        return Ok(sender.clone());
-    }
+static QUEUE: Mutex<Option<SyncSender<Work>>> = Mutex::new(None);
+
+fn start_worker() -> Result<SyncSender<Work>, WgpuRenderError> {
     let (sender, receiver) = sync_channel::<Work>(32);
     std::thread::Builder::new()
         .name("nara-pipeline-compiler".into())
         .spawn(move || {
             for work in receiver {
-                work();
+                let _ = catch_unwind(AssertUnwindSafe(work));
             }
         })
         .map_err(|error| WgpuRenderError::Device(format!("start shader compiler: {error}")))?;
-    *queue = Some(sender.clone());
     Ok(sender)
 }
 
@@ -95,7 +91,18 @@ impl<T: Send + 'static> NativePipelineJob<T> {
                 }
             }
         });
-        queue()?.try_send(work).map_err(|error| match error {
+        let sent = {
+            let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
+            if queue.is_none() {
+                *queue = Some(start_worker()?);
+            }
+            let sent = queue.as_ref().expect("compiler started").try_send(work);
+            if matches!(sent, Err(TrySendError::Disconnected(_))) {
+                *queue = None;
+            }
+            sent
+        };
+        sent.map_err(|error| match error {
             TrySendError::Full(_) => WgpuRenderError::TargetsBusy,
             TrySendError::Disconnected(_) => {
                 WgpuRenderError::Device("shader compiler stopped".into())

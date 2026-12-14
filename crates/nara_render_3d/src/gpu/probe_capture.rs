@@ -203,7 +203,7 @@ impl Gpu3dPass {
             .wind_noise
             .as_ref()
             .expect("3D wind texture initialized")
-            .view(self.wind, self.wind_authored, time_seconds);
+            .view(self.wind.at_time(time_seconds));
         gpu.lightmaps.prepare(
             context,
             &mut self.scene.instances,
@@ -497,11 +497,7 @@ fn capture_face(
         lights.directional_count as u32,
     ];
     data.set_scene_color_viewport(viewport, extent);
-    data.globals = nara_render_data::GlobalShaderParams::new(
-        wind.params,
-        wind.time_seconds,
-        request.absolute_origin,
-    );
+    data.globals = wind.globals(request.absolute_origin);
     let local = &lights.data[lights.directional_count..];
     let grid = ClusterGrid::new(camera, viewport, Default::default());
     data.cluster = grid.view;

@@ -463,13 +463,52 @@ impl CallbackIngress {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+mod native_retirement {
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::{LazyLock, mpsc},
+    };
+
+    type Retirement = Box<dyn FnOnce() + Send>;
+
+    struct RetirementWorker(mpsc::Sender<Retirement>);
+
+    impl RetirementWorker {
+        fn start() -> Option<Self> {
+            let (sender, receiver) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("nara-gpu-retirement".into())
+                .spawn(move || receiver.into_iter().for_each(run))
+                .ok()?;
+            Some(Self(sender))
+        }
+    }
+
+    fn run(retire: Retirement) {
+        let _ = catch_unwind(AssertUnwindSafe(retire));
+    }
+
+    pub(super) fn enqueue(retire: impl FnOnce() + Send + 'static) {
+        static WORKER: LazyLock<Option<RetirementWorker>> = LazyLock::new(RetirementWorker::start);
+        let retire = Box::new(retire);
+        if let Some(worker) = WORKER.as_ref() {
+            if let Err(mpsc::SendError(retire)) = worker.0.send(retire) {
+                run(retire);
+            }
+        } else {
+            run(retire);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn retire_on_worker(resource: impl Send + 'static) {
-    std::thread::spawn(move || drop(resource));
+    native_retirement::enqueue(move || drop(resource));
 }
 
 #[cfg(all(feature = "winit", any(target_os = "windows", target_os = "linux")))]
 pub(super) fn retire_on_worker_with(retire: impl FnOnce() + Send + 'static) {
-    std::thread::spawn(retire);
+    native_retirement::enqueue(retire);
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "winit"))]

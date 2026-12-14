@@ -42,6 +42,7 @@ pub(super) struct MeshPipeline {
     pub(super) double_sided: bool,
     pub(super) reflected: bool,
     pub(super) indirect: bool,
+    pub(super) has_aux: bool,
 }
 
 impl MeshPipeline {
@@ -52,6 +53,7 @@ impl MeshPipeline {
             double_sided: draw.double_sided,
             reflected: draw.reflected,
             indirect: false,
+            has_aux: draw.mesh.0.aux().is_some(),
             topology: primitive_topology(draw.mesh.0.topology()),
         }
     }
