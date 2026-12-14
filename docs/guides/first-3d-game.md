@@ -39,9 +39,8 @@ checkout, point that root at the same vendored `winit` used by the engine.
 winit = { path = "../nara/vendor/winit" }
 ```
 
-```rust
+```rust,no_run
 use nara::prelude::*;
-use nara::prelude::geometry::cuboid;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::new();
@@ -50,10 +49,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     world.spawn((
         Camera3d { msaa: MsaaSamples::X4, ..Default::default() },
         Transform3d::from_translation(Vec3::new(0.0, 0.0, 5.0)),
-        EnvironmentMap::equirectangular(2, 1, vec![[0.1, 0.12, 0.16]; 2])?,
+        EnvironmentMap::try_equirectangular(2, 1, vec![[0.1, 0.12, 0.16]; 2])?,
     ));
     world.spawn(DirectionalLight { shadows_enabled: true, ..Default::default() });
-    let mesh = Mesh3d::from_mesh(cuboid(Vec3::ONE)?);
+    let mesh = Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE)?);
     world.spawn((mesh, StandardMaterial::matte(Color::rgb(0.1, 0.5, 0.9), 0.65)));
     app.run()?;
     Ok(())
@@ -68,6 +67,16 @@ The default 3D tone mapper is AgX. See the [shader and rendering guide](shaders-
 for material hooks, post-processing, and custom passes.
 
 ## Import a model and ship it
+
+**Supported source formats.** Use PNG images, WAV, Ogg Vorbis (`.ogg`), or Opus (`.opus` or `.ogg`)
+audio, and GLB, glTF, OBJ, PLY, or STL models. KTX2 images require a custom importer. For HDR
+image-based lighting, use a procedural sky or pass linear RGB pixels to
+`EnvironmentMap::try_equirectangular`, for example from a custom HDR KTX2 decoder.
+
+Use `dev-3d` to prototype with `load_image`, `compile_material_3d_wesl`, and `UiDocument::new`.
+The starter's `source` feature enables project-asset preview. Shipping builds use `AssetServer`
+to resolve cooked assets and `mount_ui_asset` or `UiOverlay::from_asset` for cooked HUDs. Run
+`cargo check --no-default-features --features desktop` from the starter directory before exporting.
 
 Place a `.glb` under your project's `assets` directory. Register it in `model.glb.meta` with a
 stable UUID. Use its UUID in a `ModelScene3dSource` component. `[delivery]` roots in `nara.toml` can also use
@@ -107,6 +116,25 @@ To bake a 3D navigation surface, place a `.nav3d.ron` recipe in the asset direct
 `[delivery].assets` or `boot_assets`. Cook emits the NNAV product. With `nav-3d`, load it as
 `NavMesh3dAsset`, query a path through `NavMesh3dQuery`, and set the route on a `NavAgent3d`.
 [Relay Vault navigation recipe](../../reference-game-3d/assets/vault.nav3d.ron)
+
+## Persistent saves
+
+Register a typed slot during setup. Read `SaveManager<Progress>::snapshot()` to resume and call
+`checkpoint` to store a new snapshot. On WebGPU, call `nara::save::install_web_save_backend` before
+starting the app.
+
+```rust
+use nara::prelude::*;
+
+#[derive(Clone, Schema)]
+#[schema(id = "game.Progress", version = 1)]
+struct Progress { level: u32 }
+
+fn register_saves(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
+    app.register_save_slot(SaveManagerConfig::<Progress>::for_app("beacon", "progress")?)?;
+    Ok(())
+}
+```
 
 ## Animate a rig and morph targets
 

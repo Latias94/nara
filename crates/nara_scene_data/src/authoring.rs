@@ -36,7 +36,6 @@ use ron::value::RawValue;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-#[cfg(any(unix, windows))]
 const DOCUMENT_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// Hashes up to 64 MiB of raw scene or prefab bytes without decoding the RON.
@@ -131,6 +130,9 @@ impl SceneDocument {
         source: &str,
         schemas: &[ComponentSchema],
     ) -> Result<Self, SceneDocumentError> {
+        if source.len() as u64 > DOCUMENT_BYTE_LIMIT {
+            return Err(SceneDocumentError::DocumentTooLarge);
+        }
         let schemas = compact::Schemas::new(schemas)?;
         let document = wire::decode(source, &schemas)?;
         document.validate()?;
@@ -667,6 +669,8 @@ fn provider_schema<T: Schema>() -> Result<ComponentSchema, SceneComponentError> 
 
 #[derive(Debug, Error)]
 pub enum SceneDocumentError {
+    #[error("scene document exceeds 64 MiB")]
+    DocumentTooLarge,
     #[error("invalid flattened animation target bindings")]
     InvalidAnimationTargets,
     #[cfg(any(unix, windows))]
@@ -752,6 +756,20 @@ pub enum SceneDocumentError {
         #[source]
         source: CompactValueError,
     },
+}
+
+#[cfg(test)]
+#[test]
+fn parse_rejects_oversized_scene_documents_before_decoding() {
+    let source = " ".repeat(DOCUMENT_BYTE_LIMIT as usize + 1);
+    assert!(matches!(
+        SceneDocument::parse(&source),
+        Err(SceneDocumentError::DocumentTooLarge)
+    ));
+    assert!(matches!(
+        SceneDocument::parse_with(&source, &[]),
+        Err(SceneDocumentError::DocumentTooLarge)
+    ));
 }
 
 #[derive(Debug, Error)]

@@ -34,9 +34,6 @@ nara = {{ path = {checkout}, default-features = false, features = ["runtime-core
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 nara_cook = {{ path = {cook_path}, default-features = false, features = ["3d", "source-preview", "baozi-importer"], optional = true }}
 
-[target.'cfg(any(unix, windows))'.dev-dependencies]
-tempfile = "3.27"
-
 [[bin]]
 name = {game_binary}
 path = "src/main.rs"

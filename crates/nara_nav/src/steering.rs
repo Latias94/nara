@@ -25,6 +25,7 @@ pub struct Nav3dUpdateSet;
 /// Set `shape` for both standalone and tiled navigation. For a former base-anchored
 /// cylinder, use [`Self::cylinder`] and move its transform up by half the height.
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
+#[require(Transform3d)]
 pub struct NavObstacle3d {
     /// Enables carving. A tiled baker receives the shape and its world transform.
     pub carve: bool,
@@ -468,6 +469,13 @@ mod tests {
 
     use super::*;
     use crate::{NavMesh3dAsset, NavMesh3dQuery};
+
+    #[test]
+    fn obstacle_spawns_with_a_default_transform() {
+        let mut world = nara_ecs::World::new();
+        let obstacle = world.spawn(NavObstacle3d::default());
+        assert_eq!(obstacle.get::<Transform3d>(), Some(&Transform3d::default()));
+    }
 
     #[test]
     fn extreme_finite_positions_advance_without_overflow_or_skipping_waypoints() {

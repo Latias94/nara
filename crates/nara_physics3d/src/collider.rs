@@ -69,6 +69,41 @@ pub enum Collider3d {
 }
 
 impl Collider3d {
+    /// Creates a cuboid from its full size along each axis.
+    #[must_use]
+    pub fn cuboid(full_size: Vec3) -> Self {
+        Self::cuboid_half(full_size * 0.5)
+    }
+
+    /// Creates a cuboid from its half extents along each axis.
+    #[must_use]
+    pub const fn cuboid_half(half_extents: Vec3) -> Self {
+        Self::Cuboid { half_extents }
+    }
+
+    #[must_use]
+    pub const fn sphere(radius: f32) -> Self {
+        Self::Sphere { radius }
+    }
+
+    /// Creates a capsule with cap centers at `±half_height` on local Y.
+    #[must_use]
+    pub const fn capsule_y(half_height: f32, radius: f32) -> Self {
+        Self::CapsuleY {
+            half_height,
+            radius,
+        }
+    }
+
+    /// Creates a cylinder with a full height of `2 * half_height` on local Y.
+    #[must_use]
+    pub const fn cylinder_y(half_height: f32, radius: f32) -> Self {
+        Self::CylinderY {
+            half_height,
+            radius,
+        }
+    }
+
     pub(super) fn is_concave(&self) -> bool {
         matches!(self, Self::TriMesh { .. } | Self::Heightfield { .. })
     }
@@ -120,6 +155,30 @@ impl Collider3d {
         }
         Ok(shape)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn primitive_constructors_preserve_shape_dimensions() {
+    let half_extents = Vec3::new(1.0, 2.0, 3.0);
+    let cuboid = Collider3d::Cuboid { half_extents };
+    assert_eq!(Collider3d::cuboid(2.0 * half_extents), cuboid);
+    assert_eq!(Collider3d::cuboid_half(half_extents), cuboid);
+    assert_eq!(Collider3d::sphere(0.5), Collider3d::Sphere { radius: 0.5 });
+    assert_eq!(
+        Collider3d::capsule_y(1.5, 0.5),
+        Collider3d::CapsuleY {
+            half_height: 1.5,
+            radius: 0.5
+        }
+    );
+    assert_eq!(
+        Collider3d::cylinder_y(1.5, 0.5),
+        Collider3d::CylinderY {
+            half_height: 1.5,
+            radius: 0.5
+        }
+    );
 }
 
 /// Moves or rotates a collider relative to its body, in scene units without visual scale.

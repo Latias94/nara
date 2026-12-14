@@ -14,9 +14,9 @@ Run `nara export --out ../my-game-export --trusted` to build a release for the c
 platform. Open `game.exe` on Windows or `game` on macOS and Linux. Distribute the executable and
 `game.npak` together. The game opens the archive beside the executable, regardless of the working
 directory. The export builds with `--no-default-features --features desktop` and loads the cooked
-scene and texture. If you change the entry scene, update `[delivery].scenes` in `nara.toml` and
-`ENTRY_SCENE` in `src/main.rs`. List startup assets referenced by Rust code in `[delivery].boot_assets`
-to prefetch them in both desktop and web builds.
+scene and texture. Set the entry scene as the first item in `[delivery].scenes` in `nara.toml`.
+List startup assets referenced by Rust code in `[delivery].boot_assets` to prefetch them in both
+desktop and web builds.
 
 Run `nara export --target web --out ../my-game-web --trusted` to export for WebGPU. Install the
 `wasm32-unknown-unknown` Rust target and the `wasm-bindgen-cli` version reported by Export. Serve the
@@ -45,5 +45,3 @@ Run `cargo run --no-default-features --features schema --bin nara_schema` to pri
 directly.
 
 The Cargo manifest points at the local Nara checkout used to create this project.
-If you change the entry scene, update `[delivery].scenes` in `nara.toml` and the `ENTRY_SCENE`
-path and `ENTRY_SCENE_ID` UUID in `src/main.rs`.

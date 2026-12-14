@@ -117,6 +117,24 @@ impl Default for SharpenSettings {
     }
 }
 
+impl SharpenSettings {
+    #[must_use]
+    pub const fn mild() -> Self {
+        Self {
+            enabled: true,
+            sharpen_strength: 0.25,
+        }
+    }
+
+    #[must_use]
+    pub const fn strong() -> Self {
+        Self {
+            enabled: true,
+            sharpen_strength: 0.75,
+        }
+    }
+}
+
 /// Blurs the bright parts of the world and adds the light back within the scene's coverage.
 #[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
 #[schema(
@@ -391,13 +409,25 @@ pub struct ColorGradingSettings {
     pub lut: Option<ColorGradingLut>,
 }
 
-#[cfg(all(test, feature = "serde"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use nara_asset::AssetProductRef;
 
     #[test]
+    fn sharpening_presets_are_enabled_with_increasing_strength() {
+        let mild = SharpenSettings::mild();
+        let strong = SharpenSettings::strong();
+        assert!(mild.enabled && strong.enabled);
+        assert!(0.0 < mild.sharpen_strength);
+        assert!(mild.sharpen_strength < strong.sharpen_strength);
+        assert!(strong.sharpen_strength <= 1.0);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
     fn color_grading_preserves_the_product_lut_in_serde() {
+        use nara_asset::AssetProductRef;
+
         let product =
             AssetProductRef::primary("0193a100-1111-7000-8000-000000000001".parse().unwrap());
         let mut lut = ColorGradingLut::try_from_image(16, product).unwrap();

@@ -31,7 +31,10 @@ Set a conservative `vertex_bounds_padding` in meters. `surface_override` changes
 inputs to shading. `lighting_custom` changes the shaded RGB. Use `FullPbr` for all stock maps,
 `LeanPbr` for the common five maps, or `UnlitCustom` for base color and emissive.
 
-Pass the file contents to `beacon` during setup, for example with `include_str!("beacon.3d.wesl")`.
+`compile_material_3d_wesl` is a development and authoring API. Enable `shader-authoring` or
+`dev-3d` when compiling source WESL in a 3D build. Pass the file contents to `beacon` during
+setup, for example with `include_str!("beacon.3d.wesl")`. Shipping builds use `AssetServer` to
+load the cooked material shader product.
 
 ```rust
 use nara::prelude::*;
@@ -69,7 +72,7 @@ Insert the component for each effect on its camera. `HdrSettings` selects tone m
 camera without it uses AgX. Use `BloomSettings::hdr()` for HDR highlights or
 `BloomSettings::soft_2d()` for bright sprites with ordinary linear colors. Set
 `VignetteSettings.roundness` to shape the vignette, `ScreenFadeSettings.alpha` to blend the fade,
-and `SharpenSettings.sharpen_strength` to sharpen the image. `FxaaSettings` and
+and `SharpenSettings::mild()` or `SharpenSettings::strong()` to sharpen the image. `FxaaSettings` and
 `ColorGradingSettings` add antialiasing and color grading. Use `OutlineSettings3d` for outline
 color and width and `Outline3d::with_color` for individual objects. Each effect runs only when
 `enabled` is true and its settings produce an effect.
@@ -112,7 +115,6 @@ linear. To create the asset from plain WGSL, use `PostProcessShaderAsset::from_w
 
 ```rust
 use nara::prelude::*;
-use nara::render_core::shader::PostProcessShaderAsset;
 use nara::render_wgpu::{CustomPostProcess, PostProcessStage};
 
 fn install_scan(world: &mut World, camera: Entity, shader: Handle<PostProcessShaderAsset>) {

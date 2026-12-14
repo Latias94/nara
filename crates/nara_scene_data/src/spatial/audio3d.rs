@@ -16,6 +16,7 @@ use super::Transform3d;
         alias = "Audio Listener 3D"
     )
 )]
+#[require(Transform3d)]
 pub struct AudioListener3d;
 
 /// Spatial attenuation for an audio player. Sound is silent without valid world poses and
@@ -33,6 +34,7 @@ pub struct AudioListener3d;
         alias = "Spatial Audio 3D"
     )
 )]
+#[require(Transform3d)]
 pub struct SpatialAudio3d {
     #[cfg_attr(feature = "schema", schema(range(min_inclusive = 0.0)))]
     pub min_distance: f32,
@@ -155,6 +157,26 @@ impl Default for AudioDopplerSettings {
             speed_of_sound: 343.0,
             min_pitch_ratio: 0.5,
             max_pitch_ratio: 2.0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nara_ecs::World;
+
+    use super::*;
+
+    #[test]
+    fn listener_and_emitter_spawn_with_default_transforms() {
+        let mut world = World::new();
+        let listener = world.spawn(AudioListener3d).id();
+        let emitter = world.spawn(SpatialAudio3d::default()).id();
+        for entity in [listener, emitter] {
+            assert_eq!(
+                world.get::<Transform3d>(entity),
+                Some(&Transform3d::default())
+            );
         }
     }
 }
