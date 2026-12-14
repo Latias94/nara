@@ -79,50 +79,50 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Latias94/nara"
 
 [workspace.dependencies]
-nara_animation = { path = "crates/nara_animation" }
-nara_app = { path = "crates/nara_app" }
-nara_asset = { path = "crates/nara_asset" }
-nara_audio = { path = "crates/nara_audio" }
-nara_bake_lighting = { path = "crates/nara_bake_lighting", default-features = false }
-nara_content = { path = "crates/nara_content" }
-nara_cook = { path = "crates/nara_cook", default-features = false }
-nara_core = { path = "crates/nara_core" }
-nara_dev_protocol = { path = "crates/nara_dev_protocol" }
-nara_ecs = { path = "crates/nara_ecs" }
-nara_ecs_derive = { path = "crates/nara_ecs_derive" }
-nara_editor_core = { path = "crates/nara_editor_core" }
-nara_editor_ipc = { path = "crates/nara_editor_ipc" }
-nara_import_baozi = { path = "crates/nara_import_baozi" }
-nara_input = { path = "crates/nara_input" }
-nara_manifest = { path = "crates/nara_manifest" }
-nara_material_derive = { path = "crates/nara_material_derive" }
-nara_nav = { path = "crates/nara_nav", default-features = false }
-nara_net = { path = "crates/nara_net", default-features = false }
-nara_pbr_shader = { path = "crates/nara_pbr_shader" }
-nara_post_process_3d = { path = "crates/nara_post_process_3d" }
-nara_physics = { path = "crates/nara_physics" }
-nara_physics2d = { path = "crates/nara_physics2d" }
-nara_picking = { path = "crates/nara_picking" }
-nara_camera_rig = { path = "crates/nara_camera_rig" }
-nara_physics3d = { path = "crates/nara_physics3d" }
-nara_project = { path = "crates/nara_project", default-features = false }
-nara_reflect = { path = "crates/nara_reflect" }
-nara_reflect_derive = { path = "crates/nara_reflect_derive" }
-nara_render_2d = { path = "crates/nara_render_2d" }
-nara_render_3d = { path = "crates/nara_render_3d", default-features = false }
-nara_gi_3d = { path = "crates/nara_gi_3d" }
-nara_render_core = { path = "crates/nara_render_core" }
-nara_shader_build = { path = "crates/nara_shader_build" }
-nara_render_data = { path = "crates/nara_render_data" }
-nara_render_settings = { path = "crates/nara_render_settings" }
-nara_save = { path = "crates/nara_save" }
-nara_scene = { path = "crates/nara_scene" }
-nara_scene_data = { path = "crates/nara_scene_data" }
-nara_ui = { path = "crates/nara_ui", default-features = false }
-nara_ui_derive = { path = "crates/nara_ui_derive" }
-nara_vfx_3d = { path = "crates/nara_vfx_3d", default-features = false }
-nara_window = { path = "crates/nara_window" }
-nara_world_3d = { path = "crates/nara_world_3d", default-features = false }
+nara_animation = { version = "0.1.0", path = "crates/nara_animation" }
+nara_app = { version = "0.1.0", path = "crates/nara_app" }
+nara_asset = { version = "0.1.0", path = "crates/nara_asset" }
+nara_audio = { version = "0.1.0", path = "crates/nara_audio" }
+nara_bake_lighting = { version = "0.1.0", path = "crates/nara_bake_lighting", default-features = false }
+nara_content = { version = "0.1.0", path = "crates/nara_content" }
+nara_cook = { version = "0.1.0", path = "crates/nara_cook", default-features = false }
+nara_core = { version = "0.1.0", path = "crates/nara_core" }
+nara_dev_protocol = { version = "0.1.0", path = "crates/nara_dev_protocol" }
+nara_ecs = { version = "0.1.0", path = "crates/nara_ecs" }
+nara_ecs_derive = { version = "0.1.0", path = "crates/nara_ecs_derive" }
+nara_editor_core = { version = "0.1.0", path = "crates/nara_editor_core" }
+nara_editor_ipc = { version = "0.1.0", path = "crates/nara_editor_ipc" }
+nara_import_baozi = { version = "0.1.0", path = "crates/nara_import_baozi" }
+nara_input = { version = "0.1.0", path = "crates/nara_input" }
+nara_manifest = { version = "0.1.0", path = "crates/nara_manifest" }
+nara_material_derive = { version = "0.1.0", path = "crates/nara_material_derive" }
+nara_nav = { version = "0.1.0", path = "crates/nara_nav", default-features = false }
+nara_net = { version = "0.1.0", path = "crates/nara_net", default-features = false }
+nara_pbr_shader = { version = "0.1.0", path = "crates/nara_pbr_shader" }
+nara_post_process_3d = { version = "0.1.0", path = "crates/nara_post_process_3d" }
+nara_physics = { version = "0.1.0", path = "crates/nara_physics" }
+nara_physics2d = { version = "0.1.0", path = "crates/nara_physics2d" }
+nara_picking = { version = "0.1.0", path = "crates/nara_picking" }
+nara_camera_rig = { version = "0.1.0", path = "crates/nara_camera_rig" }
+nara_physics3d = { version = "0.1.0", path = "crates/nara_physics3d" }
+nara_project = { version = "0.1.0", path = "crates/nara_project", default-features = false }
+nara_reflect = { version = "0.1.0", path = "crates/nara_reflect" }
+nara_reflect_derive = { version = "0.1.0", path = "crates/nara_reflect_derive" }
+nara_render_2d = { version = "0.1.0", path = "crates/nara_render_2d" }
+nara_render_3d = { version = "0.1.0", path = "crates/nara_render_3d", default-features = false }
+nara_gi_3d = { version = "0.1.0", path = "crates/nara_gi_3d" }
+nara_render_core = { version = "0.1.0", path = "crates/nara_render_core" }
+nara_shader_build = { version = "0.1.0", path = "crates/nara_shader_build" }
+nara_render_data = { version = "0.1.0", path = "crates/nara_render_data" }
+nara_render_settings = { version = "0.1.0", path = "crates/nara_render_settings" }
+nara_save = { version = "0.1.0", path = "crates/nara_save" }
+nara_scene = { version = "0.1.0", path = "crates/nara_scene" }
+nara_scene_data = { version = "0.1.0", path = "crates/nara_scene_data" }
+nara_ui = { version = "0.1.0", path = "crates/nara_ui", default-features = false }
+nara_ui_derive = { version = "0.1.0", path = "crates/nara_ui_derive" }
+nara_vfx_3d = { version = "0.1.0", path = "crates/nara_vfx_3d", default-features = false }
+nara_window = { version = "0.1.0", path = "crates/nara_window" }
+nara_world_3d = { version = "0.1.0", path = "crates/nara_world_3d", default-features = false }
 
 bevy_ecs = { version = "=0.20.1", default-features = false, features = ["std"] }
 bevy_platform = { version = "=0.20.1", default-features = false }
@@ -132,15 +132,15 @@ bevy_macro_utils = "=0.20.1"
 blake3 = "1"
 bytemuck = { version = "1", features = ["derive"] }
 encase = "=0.13.0"
-fret-a11y = { git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
-fret-base = { git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
-fret-compiler = { git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
-fret-core = { git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f", features = ["complex-scripts"] }
-fret-data = { git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
-fret-devtools = { git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
-fret-render = { git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
-fret-syntax = { git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
-fret-wgpu = { git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
+fret-a11y = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
+fret-base = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
+fret-compiler = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
+fret-core = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f", features = ["complex-scripts"] }
+fret-data = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
+fret-devtools = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
+fret-render = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
+fret-syntax = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
+fret-wgpu = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "c97e9fdea88aa21dc079809726994ac1c667b88f" }
 glam = { version = "0.34", features = ["serde"] }
 getrandom = { version = "0.4.3", features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

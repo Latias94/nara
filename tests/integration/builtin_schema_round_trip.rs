@@ -24,10 +24,11 @@ use nara::{
     },
     render_core::RenderViewId,
     render_data::{
-        BloomSettings, ColorGradingSettings, FogVolume3d, FoliageField3dSource, FxaaSettings,
-        HdrSettings, Lightmap3dSource, MotionVectors3d, OutlineSettings3d, ScreenFadeSettings,
-        SharpenSettings, TemporalJitter3d, Terrain3dSource, VignetteSettings, VolumetricClouds3d,
-        VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d, WorldInteractor3d,
+        AmbientCubeGrid3d, BloomSettings, ColorGradingSettings, DdgiVolume3d, FogVolume3d,
+        FoliageField3dSource, FxaaSettings, HdrSettings, Lightmap3dSource, MotionVectors3d,
+        OutlineSettings3d, ScreenFadeSettings, SharpenSettings, SscsSettings, SsilSettings,
+        TemporalJitter3d, Terrain3dSource, VignetteSettings, VolumetricClouds3d, VolumetricFog3d,
+        VolumetricGodrays3d, Water3d, WaterFloater3d, WorldInteractor3d,
     },
     render2d::sprite_render::SpriteRenderPlugin,
     render3d::{LodSettings3d, ShadowLodPolicy},
@@ -239,6 +240,10 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         Lightmap3dSource,
         LightmapAtlas3d,
         IrradianceProbe3d,
+        SsilSettings,
+        SscsSettings,
+        DdgiVolume3d,
+        AmbientCubeGrid3d,
         AudioStreamPlayer,
         AudioOcclusion,
         AudioOcclusion3d,
@@ -270,7 +275,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         VehicleInput3d,
         Tags,
     );
-    assert_eq!(ids.len(), 112);
+    assert_eq!(ids.len(), 116);
 
     let scene_schemas = builtin_component_schemas().unwrap();
     for schema in catalog.components().iter().chain(&scene_schemas) {

@@ -80,6 +80,86 @@ jobs:
           fallback: none
       - run: cargo deny --locked check --hide-inclusion-graph
 
+  boundaries-and-profiles:
+    name: Boundaries, profiles, and starters
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - uses: *rust-cache
+        if: ${{ !inputs.cold }}
+        with:
+          key: boundaries-and-profiles
+          workspaces: . -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - uses: *python
+        with:
+          python-version: 3.13.17
+      - name: Install Linux dependencies
+        run: >-
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
+          libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev pkg-config
+      - name: Fetch the shared viewport's Open-GPUI dependency
+        shell: bash
+        run: |
+          git init --quiet ../open-gpui
+          git -C ../open-gpui fetch --quiet --depth=1 https://github.com/Latias94/open-gpui.git 13deaa38e412b1a33ca82f5b9ddea1e843e3144f
+          git -C ../open-gpui -c core.longpaths=true checkout --quiet --detach FETCH_HEAD
+      - name: Check dependency and source boundaries
+        run: python ci/check_boundaries.py
+      - name: Test dependency boundary checks
+        run: python -m unittest ci.test_check_boundaries
+      - name: Test Web Export bootstrap and WebGPU telemetry
+        run: node --test crates/nara_cook/src/delivery/web/boot.test.mjs tools/webgpu_e2e/telemetry.test.mjs
+      - name: Check development feature profiles
+        run: |
+          cargo check --locked -p nara --no-default-features --features dev-2d
+          cargo check --locked -p nara --no-default-features --features dev-3d
+      - name: Check 2D-only Cook
+        run: cargo check --locked -p nara_cook --no-default-features --features 2d
+      - name: Run native feature profile smoke tests
+        shell: bash
+        run: |
+          set -e
+          for profile in headless 2d 3d full-2d full-3d headless,physics-2d headless,ragdoll,world-3d-sim; do
+            cargo test --locked -p nara --test runtime_profiles --no-default-features --features "$profile"
+          done
+          cargo test --locked -p nara --test integration --no-default-features --features headless,physics-2d,scene-cooked scene_physics::
+          cargo test --locked -p nara --test runtime_profiles --no-default-features --features headless,animation-3d,supervised-play
+          for net_profile in net net-ecs headless,physics-2d,net-rollback headless,physics-3d,net-rollback; do
+            cargo test --locked -p nara --test net --no-default-features --features "$net_profile"
+          done
+      - name: Create and check starter projects
+        run: |
+          for template in 2d 3d; do
+            starter="$RUNNER_TEMP/smoke-game-$template"
+            cargo run --locked -p nara_cli --bin nara -- new "$starter" --package smoke-game --nara-checkout . --template "$template"
+            cargo run --locked -p nara_cli --bin nara -- check "$starter"
+            cargo check --manifest-path "$starter/Cargo.toml" --features desktop --all-targets
+            cargo check --manifest-path "$starter/Cargo.toml" --locked --no-default-features --features desktop --bin game
+            wgpu=$(cargo tree --manifest-path "$starter/Cargo.toml" --locked --target all --features desktop --invert wgpu --depth 0 --color never)
+            test "$wgpu" = 'wgpu v30.0.2'
+          done
+          starter="$RUNNER_TEMP/smoke-game-3d/Cargo.toml"
+          python -c 'import sys; from ci.check_boundaries import check_play_features; check_play_features("--manifest-path", sys.argv[1], "--no-default-features", "--features", "desktop")' "$starter"
+          cargo check --manifest-path "$starter" --locked --no-default-features --features editor-play --tests
+          cargo test --manifest-path "$starter" --locked --features desktop --bin game
+      - &prune-rust-cache
+        name: Prune disposable outputs before caching dependencies
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && !inputs.cold }}
+        shell: bash
+        run: |
+          : "${CARGO_TARGET_DIR:?}"
+          for profile in debug release wasm-release; do
+            rm -rf -- "$CARGO_TARGET_DIR/$profile/examples" "$CARGO_TARGET_DIR/$profile/incremental"
+          done
+          rm -rf -- "$CARGO_TARGET_DIR/doc"
+
   workspace:
     name: Workspace (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -109,9 +189,6 @@ jobs:
           workspaces: . -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-      - uses: *python
-        with:
-          python-version: 3.13.17
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: >-
@@ -124,37 +201,10 @@ jobs:
           git init --quiet ../open-gpui
           git -C ../open-gpui fetch --quiet --depth=1 https://github.com/Latias94/open-gpui.git 13deaa38e412b1a33ca82f5b9ddea1e843e3144f
           git -C ../open-gpui -c core.longpaths=true checkout --quiet --detach FETCH_HEAD
-      - name: Check dependency and source boundaries
-        run: python ci/check_boundaries.py
-      - name: Test dependency boundary checks
-        if: runner.os == 'Linux'
-        run: python -m unittest ci.test_check_boundaries
-      - name: Test Web Export bootstrap and WebGPU telemetry
-        if: runner.os == 'Linux'
-        run: node --test crates/nara_cook/src/delivery/web/boot.test.mjs tools/webgpu_e2e/telemetry.test.mjs
-      - name: Check development feature profiles
-        if: runner.os == 'Linux'
-        run: |
-          cargo check --locked -p nara --no-default-features --features dev-2d
-          cargo check --locked -p nara --no-default-features --features dev-3d
-      - name: Check 2D-only Cook
-        run: cargo check --locked -p nara_cook --no-default-features --features 2d
       - name: Check the standalone shared viewport
         run: cargo check --locked --manifest-path examples/shared-viewport/Cargo.toml --all-targets
       - name: Resolve a single WGPU package
         run: cargo tree --locked --workspace --all-features --invert wgpu --depth 1
-      - name: Run native feature profile smoke tests
-        shell: bash
-        run: |
-          set -e
-          for profile in headless 2d 3d full-2d full-3d headless,physics-2d headless,ragdoll,world-3d-sim; do
-            cargo test --locked -p nara --test runtime_profiles --no-default-features --features "$profile"
-          done
-          cargo test --locked -p nara --test integration --no-default-features --features headless,physics-2d,scene-cooked scene_physics::
-          cargo test --locked -p nara --test runtime_profiles --no-default-features --features headless,animation-3d,supervised-play
-          for net_profile in net net-ecs headless,physics-2d,net-rollback headless,physics-3d,net-rollback; do
-            cargo test --locked -p nara --test net --no-default-features --features "$net_profile"
-          done
       - name: Check the standalone platformer example
         run: >-
           cargo check --locked -p nara --example platformer_demo --no-default-features
@@ -171,22 +221,6 @@ jobs:
       - name: Check the PipeWire device feature
         if: runner.os == 'Linux'
         run: cargo check --locked -p nara_audio --features pipewire --all-targets
-      - name: Create and check starter projects
-        if: runner.os == 'Linux'
-        run: |
-          for template in 2d 3d; do
-            starter="$RUNNER_TEMP/smoke-game-$template"
-            cargo run --locked -p nara_cli --bin nara -- new "$starter" --package smoke-game --nara-checkout . --template "$template"
-            cargo run --locked -p nara_cli --bin nara -- check "$starter"
-            cargo check --manifest-path "$starter/Cargo.toml" --features desktop --all-targets
-            cargo check --manifest-path "$starter/Cargo.toml" --locked --no-default-features --features desktop --bin game
-            wgpu=$(cargo tree --manifest-path "$starter/Cargo.toml" --locked --target all --features desktop --invert wgpu --depth 0 --color never)
-            test "$wgpu" = 'wgpu v30.0.2'
-          done
-          starter="$RUNNER_TEMP/smoke-game-3d/Cargo.toml"
-          python -c 'import sys; from ci.check_boundaries import check_play_features; check_play_features("--manifest-path", sys.argv[1], "--no-default-features", "--features", "desktop")' "$starter"
-          cargo check --manifest-path "$starter" --locked --no-default-features --features editor-play --tests
-          cargo test --manifest-path "$starter" --locked --features desktop --bin game
       - uses: *install-tools
         if: runner.os == 'macOS'
         with:
@@ -207,16 +241,7 @@ jobs:
         run: >-
           cargo nextest run --locked -p nara_project --no-default-features --features workflow --lib
           -E 'test(/^play::tests::/)' --no-tests fail
-      - &prune-rust-cache
-        name: Prune disposable outputs before caching dependencies
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && !inputs.cold }}
-        shell: bash
-        run: |
-          : "${CARGO_TARGET_DIR:?}"
-          for profile in debug release wasm-release; do
-            rm -rf -- "$CARGO_TARGET_DIR/$profile/examples" "$CARGO_TARGET_DIR/$profile/incremental"
-          done
-          rm -rf -- "$CARGO_TARGET_DIR/doc"
+      - *prune-rust-cache
 
   engine-tests:
     name: ${{ matrix.name }}
