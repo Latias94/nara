@@ -38,6 +38,8 @@ use crate::{
     wire::{CaptureAovEvidence, CaptureCameraPose, CaptureReport},
 };
 
+mod gi;
+
 const SCENE_ID: &str = "0193f300-657f-7000-8000-000000000001";
 const MAIN_CAMERA: &str = "0193f300-657f-7000-8000-000000000002";
 const DETAIL_CAMERA: &str = "0193f300-657f-7000-8000-000000000003";
@@ -59,7 +61,7 @@ fn capture_archive(
     archive: &Path,
     out: &Path,
     settings: &[&str],
-) -> Result<CaptureReport, capture::CaptureError> {
+) -> Result<capture::Report, capture::CaptureError> {
     let arguments = [
         "--archive".into(),
         archive.as_os_str().to_owned(),
@@ -220,7 +222,10 @@ fn captures_authored_lightmaps_on_meshes_and_model_ancestors() {
         &["--width", "96", "--height", "48", "--steps", "0"],
     )
     .unwrap();
-    assert!(report.ok, "{:?}", report.diagnostics);
+    assert!(report.base.ok, "{:?}", report.base.diagnostics);
+    let report = report.to_json().unwrap();
+    assert_eq!(report["light_atlas"]["lightmap"], true);
+    assert_eq!(report["light_atlas"]["admitted_sources"], 2);
     let image = image::open(out).unwrap().into_rgba8();
     let direct = image.get_pixel(24, 24);
     let inherited = image.get_pixel(72, 24);
@@ -370,12 +375,12 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
     };
     let report = capture::run(&options, &out)
         .unwrap_or_else(|error| crate::failure(error.code(), &error.to_string()));
+    assert!(report.base.ok, "{:?}", report.base.diagnostics);
+    let json = report.to_json().unwrap();
     if cleanup.is_none() {
         let file = fs::File::create(folder.join("report.json")).unwrap();
-        serde_json::to_writer_pretty(file, &report).unwrap();
+        serde_json::to_writer_pretty(file, &json).unwrap();
     }
-    assert!(report.ok, "{:?}", report.diagnostics);
-    let json = serde_json::to_value(report).unwrap();
     assert_eq!(json["scene_id"], SCENE_ID);
     assert_eq!(json["camera"]["entity_id"], MAIN_CAMERA);
     assert_eq!(json["views"][1]["selector"], "name:Detail");
@@ -383,6 +388,11 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
     for view in json["views"].as_array().unwrap() {
         assert!(view.get("som_mapping").is_none());
     }
+    for view in &json["views"].as_array().unwrap()[..2] {
+        assert_eq!(view["gi_status"]["sscs"], false);
+        assert_eq!(view["gi_status"]["ddgi"], false);
+    }
+    assert!(json["views"][2].get("gi_status").is_none());
     let report: CaptureReport = serde_json::from_value(json).unwrap();
     let evidence = report.evidence.unwrap();
     assert_eq!(evidence.steps, 3);
@@ -513,8 +523,8 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
         panic!("expected capture");
     };
     let flat = capture::run(&flat, &flat_out).unwrap();
-    assert!(flat.ok);
-    let flat = serde_json::to_value(flat).unwrap();
+    assert!(flat.base.ok);
+    let flat = flat.to_json().unwrap();
     assert_eq!(flat["out"], evidence.primary.out);
     assert!(flat.get("som_mapping").is_none());
     assert!(flat["views"][0].get("som_index").is_none());
@@ -723,9 +733,9 @@ fn missing_material_probe_preserves_taa_and_dynamic_reflection_lods() {
         ];
         settings.extend_from_slice(probe);
         let report = capture_archive(&archive, &out, &settings).unwrap();
-        assert!(report.ok, "{:?}", report.diagnostics);
+        assert!(report.base.ok, "{:?}", report.base.diagnostics);
         (
-            report.evidence.unwrap(),
+            report.base.evidence.unwrap(),
             image::open(out).unwrap().into_rgba8(),
         )
     };
@@ -827,8 +837,8 @@ fn entity_id_matches_sloped_scene_depth_through_a_halton_cycle() {
             ],
         )
         .unwrap();
-        assert!(report.ok, "{:?}", report.diagnostics);
-        let evidence = report.evidence.unwrap();
+        assert!(report.base.ok, "{:?}", report.base.diagnostics);
+        let evidence = report.base.evidence.unwrap();
         assert_eq!(evidence.som_mapping.len(), 1);
         for ((view, hashes), msaa) in evidence
             .views

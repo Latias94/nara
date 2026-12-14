@@ -228,6 +228,10 @@ pub struct MaterialProbePass {
 }
 
 impl MaterialProbePass {
+    pub fn stock_pass(&self) -> &Gpu3dPass {
+        &self.renderer
+    }
+
     pub fn install(renderer: &mut Renderer) -> Result<(), WgpuRenderError> {
         let passes = renderer.passes_mut();
         let stock = passes

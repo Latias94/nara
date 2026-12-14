@@ -133,7 +133,7 @@ Choose a tier with `--no-default-features --features <profile>`.
 | Tier | Profiles | Use |
 | --- | --- | --- |
 | Development | `dev-2d`, `dev-3d` | Desktop iteration with Winit, audio, gamepads, cooked scenes, replay, hostless UI, `load_image`, WESL, live metrics (`F3`/`F12`), and GPU timestamps. `dev-2d` includes `nav-bake-2d`. `dev-3d` includes world rendering and `nav-bake-3d`. |
-| Full runtime | `full-2d`, `full-3d` | Lean shipping builds (desktop and WebGPU) with cooked scenes, Winit, hostless UI, saves, replay, audio, gamepads, and navigation—free of PNG/WESL/authoring compilers. `full-3d` also includes terrain, foliage, trees, ocean, clouds, and godrays. |
+| Full runtime | `full-2d`, `full-3d` | Lean shipping builds (desktop and WebGPU) with cooked scenes, Winit, hostless UI, saves, replay, audio, gamepads, and navigation. Shipping builds exclude project asset importers, the WESL runtime compiler, and Fret source compilers. Fret retains PNG decoding for OpenType bitmap glyphs. `full-3d` also includes terrain, foliage, trees, ocean, clouds, and godrays. |
 | Minimal rendering | `2d`, `3d` | Headless WGPU rendering, input, and Rapier for the selected dimension (no window or audio device; use `dev-*`/`full-*` or add `desktop-winit` to open a window). `3d` includes cooked scene loading. |
 | Simulation | `headless` | App, ECS, assets, and spatial state for tests and servers. Add `physics-2d` for Rapier 2D or `replay` for fixed input recording and playback. |
 

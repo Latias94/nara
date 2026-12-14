@@ -21,6 +21,7 @@ Usage: nara-shot --archive <path.npak> --out <image.png> [options]
   --aov <3d.depth|3d.normal|entity_id>
   --probe <zfight|missing_mat|luma_hist>
   --default-light                   Add neutral light to an unlit 3D scene.
+  --require-gi                      Fail capture on GI degradation or inactive SSCS/DDGI requested by a lit view.
   --color-conversion <srgb-straight|srgb-opaque>
   --backend <auto|dx12|vulkan|metal|gl>
   --compare <ref.png>                Compare the first view. Requires a --max-* budget.
@@ -28,7 +29,7 @@ Usage: nara-shot --archive <path.npak> --out <image.png> [options]
   --max-channel-diff <u8>
   --max-mean-abs-error <0..255>
   --max-outlier-ratio <0..1>
-  --json                            Write a versioned JSON report to stdout.
+  --json                            Write a versioned JSON report with per-view GI status to stdout.
   -h, --help                        Print this message.
   -V, --version                     Print the executable version.
 ";
@@ -45,6 +46,7 @@ pub enum Command {
 pub struct Options {
     pub archive: PathBuf,
     pub scene: Option<String>,
+    pub require_gi: bool,
     settings: CaptureSettings,
 }
 
@@ -83,7 +85,7 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
             return Err(format!("repeated option {flag}"));
         }
         match flag.as_str() {
-            "--json" | "--strict" => continue,
+            "--json" | "--strict" | "--require-gi" => continue,
             "--budget" => budget = true,
             "--archive" | "--out" | "--scene" => {
                 let value = arguments
@@ -112,12 +114,16 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
     }
     settings.validate()?;
     let strict = seen.contains("--strict");
+    let require_gi = seen.contains("--require-gi");
     if strict && !budget {
         return Err("--strict requires --budget".into());
     }
     if budget {
         if !seen.contains("--json") {
             return Err("--budget requires --json".into());
+        }
+        if require_gi {
+            return Err("--require-gi requires a PNG capture".into());
         }
         if out.is_some()
             || settings.compare.is_some()
@@ -133,6 +139,7 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
             Box::new(Options {
                 archive: archive.unwrap_or_else(|| PathBuf::from(".nara/game.npak")),
                 scene,
+                require_gi,
                 settings,
             }),
             strict,
@@ -142,6 +149,7 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
         Box::new(Options {
             archive: archive.ok_or("capture requires --archive <path.npak>")?,
             scene,
+            require_gi,
             settings,
         }),
         out.ok_or("capture requires --out <image.png>")?,
@@ -205,6 +213,23 @@ mod tests {
         assert!(capture(&["--compare", "ref.png"]).is_err());
         assert!(capture(&["--compare", "ref.png", "--channel-tolerance", "2"]).is_err());
         assert!(capture(&["--compare", "ref.png", "--max-channel-diff", "0"]).is_ok());
+    }
+
+    #[test]
+    fn require_gi_applies_only_to_png_captures() {
+        let Command::Capture(options, _) = capture(&["--require-gi"]).unwrap() else {
+            panic!("expected capture");
+        };
+        assert!(options.require_gi);
+        assert!(capture(&["--require-gi", "--require-gi"]).is_err());
+        assert!(
+            parse(
+                ["--budget", "--json", "--require-gi"]
+                    .map(Into::into)
+                    .to_vec()
+            )
+            .is_err()
+        );
     }
 
     #[test]

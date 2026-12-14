@@ -10,13 +10,14 @@ use nara::{
 use nara_dev_protocol::visual_verification::{
     Aov, CameraTarget, CaptureViewOutput, VisualProbe, validate_png_output,
 };
+use serde_json::Value;
 
 use crate::{
     aov::{self, CapturePass},
     args::Options,
     camera::{self, CameraBinding},
     capture::CaptureError,
-    diagnostic, pixels, probes, readback,
+    diagnostic, gi, pixels, probes, readback,
     scene_meshes::{MaterialProbePass, SceneMeshes},
     som,
     wire::{
@@ -50,13 +51,21 @@ impl ViewWriter<'_> {
         paths: &CaptureViewOutput,
         renderer: &mut Renderer,
         submitted: SubmittedView<'_>,
-    ) -> Result<CaptureViewEvidence, CaptureError> {
+    ) -> Result<(CaptureViewEvidence, Option<Value>), CaptureError> {
         let view_index = index + 1;
         let [view] = submitted.packet.views() else {
             return Err(CaptureError::NoCamera(view_index));
         };
         let camera = camera::describe(self.world, view, submitted.binding.override_pose)
             .ok_or(CaptureError::NoCamera(view_index))?;
+        let gi_status = gi::view_status(
+            renderer,
+            self.options,
+            self.world,
+            view,
+            view_index,
+            self.diagnostics,
+        );
         let buffers = renderer
             .passes_mut()
             .post_process_mut::<CapturePass>(aov::PASS)
@@ -184,7 +193,7 @@ impl ViewWriter<'_> {
             som::index(pixels, self.options.width, self.som_mapping)
         });
         let (out, image_blake3) = self.publish(&paths.out, &rgba, ExtendedColorType::Rgba8)?;
-        Ok(CaptureViewEvidence {
+        let evidence = CaptureViewEvidence {
             index: view_index as u32,
             selector: self.options.cameras.get(index).map(CameraTarget::argument),
             image: CaptureImageEvidence {
@@ -199,7 +208,8 @@ impl ViewWriter<'_> {
             som: buffers.som,
             som_index,
             probes,
-        })
+        };
+        Ok((evidence, gi_status))
     }
 
     fn zfight(&self, view: &ExtractedView, depth: Option<&[f32]>) -> CaptureZfightProbe {

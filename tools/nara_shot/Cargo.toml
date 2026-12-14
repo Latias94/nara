@@ -9,7 +9,7 @@ description = "Offscreen scene capture and visual verification for Nara."
 [target.'cfg(any(unix, windows))'.dependencies]
 blake3.workspace = true
 image.workspace = true
-nara = { version = "0.1.0", path = "../..", default-features = false, features = ["render-2d", "camera-rig-2d", "camera-rig-3d", "world-3d", "scene-cooked", "presentation-ui", "gpu-timestamps"] }
+nara = { version = "0.1.0", path = "../..", default-features = false, features = ["render-2d", "camera-rig-2d", "camera-rig-3d", "world-3d", "gi-3d", "scene-cooked", "presentation-ui", "gpu-timestamps"] }
 nara_dev_protocol.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
