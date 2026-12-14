@@ -1,6 +1,9 @@
 use nara_asset::BlendMode;
 use nara_pbr_shader::{CompiledMaterial3d, PsoAlphaMode};
-use nara_render_core::gpu::{WgpuRenderError, mesh_asset::Vertex};
+use nara_render_core::gpu::{
+    WgpuRenderError,
+    mesh_asset::{AuxVertex, Vertex},
+};
 use std::borrow::Cow;
 
 use super::{
@@ -190,7 +193,23 @@ impl PipelineCompiler {
             ),
         };
         let indirect = matches!(kind, PassPipeline::Mesh(key, ..) | PassPipeline::Depth(key, ..) if key.indirect);
-        let vertex = if indirect { "vs_mesh_indirect" } else { vertex };
+        let has_aux = match kind {
+            PassPipeline::Mesh(key, ..)
+            | PassPipeline::Depth(key, ..)
+            | PassPipeline::Wireframe(key, ..)
+            | PassPipeline::Motion(key, ..)
+            | PassPipeline::SurfaceReplay(key, ..)
+            | PassPipeline::Outline(key, ..)
+            | PassPipeline::Shadow(key) => key.has_aux,
+            PassPipeline::Sky(..) => false,
+        };
+        let vertex = match (vertex, indirect, has_aux) {
+            ("vs_mesh", true, _) => "vs_mesh_indirect",
+            ("vs_mesh", false, true) => "vs_mesh_aux",
+            ("vs_shadow", _, true) => "vs_shadow_aux",
+            ("vs", _, true) => "vs_aux",
+            _ => vertex,
+        };
         let replay_vertex = replay
             .filter(|_| matches!(kind, PassPipeline::Motion(..)))
             .map(|shader| format!("{}{}", shader.prefix, vertex));
@@ -202,14 +221,18 @@ impl PipelineCompiler {
         let fragment = replay_fragment.as_deref().or(fragment);
         let mesh_buffers = [
             Some(Vertex::LAYOUT),
-            Some(wgpu::VertexBufferLayout {
+            indirect.then_some(wgpu::VertexBufferLayout {
                 array_stride: size_of::<u32>() as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes: &wgpu::vertex_attr_array![8 => Uint32],
             }),
+            has_aux.then_some(AuxVertex::LAYOUT),
         ];
-        let vertex_count =
-            usize::from(!matches!(kind, PassPipeline::Sky(..))) + usize::from(indirect);
+        let vertex_count = if has_aux {
+            AuxVertex::BUFFER_SLOT as usize + 1
+        } else {
+            usize::from(!matches!(kind, PassPipeline::Sky(..))) + usize::from(indirect)
+        };
         let has_color = target.is_some();
         let targets = [target.clone(), target.clone(), target];
         let target_count = match kind {

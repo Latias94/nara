@@ -140,11 +140,7 @@ impl FoliageUniform {
         let gust =
             (phase * 0.61 - spatial_phase(gust_direction)).rem_euclid(std::f64::consts::TAU) as f32;
         let globals = if field.settings.use_world_wind {
-            nara_render_data::GlobalShaderParams::new(
-                wind_field.params,
-                wind_field.time_seconds,
-                world_camera.to_array(),
-            )
+            wind_field.globals(world_camera.to_array())
         } else {
             Default::default()
         };

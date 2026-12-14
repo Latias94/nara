@@ -26,6 +26,11 @@ struct HeightfieldBuffers {
 type SampleBuffers<T> = HashMap<(usize, usize), (Weak<[T]>, wgpu::Buffer)>;
 
 impl SharedHeightfieldBuffers {
+    pub(crate) fn clear(&self) {
+        let retired = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        drop(retired);
+    }
+
     pub(crate) fn get(
         &self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
@@ -95,3 +100,7 @@ fn resident_samples<T: Pod>(
     cache.insert(key, (weak, buffer.clone()));
     Ok(buffer)
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../tests/unit/heightfield_cache.rs"]
+mod gpu_tests;

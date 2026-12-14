@@ -269,7 +269,7 @@ impl Gpu3dPass {
                 settings,
                 jitter,
                 temporal,
-                (self.wind, temporal.time_seconds),
+                self.wind.at_time(temporal.time_seconds),
             );
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
             return gpu.record_motion_background(
@@ -330,11 +330,9 @@ impl Gpu3dPass {
         let cloud_shadow = shared_plan.metadata.get::<ProjectedLightMask>().is_some();
         let shared_plan = shared_plans.get_mut(&view.id).expect("planned view");
         if shared_plan.metadata.get::<WindField3d>().is_none() {
-            shared_plan.metadata.insert(wind_noise.view(
-                self.wind,
-                self.wind_authored,
-                temporal.time_seconds,
-            ));
+            shared_plan
+                .metadata
+                .insert(wind_noise.view(self.wind.at_time(temporal.time_seconds)));
             if let Some(mask) = shared_plan.metadata.get::<ProjectedLightMask>().copied() {
                 shared_plan
                     .metadata
@@ -709,7 +707,7 @@ impl Gpu3dPass {
                 (
                     instances,
                     &mut gpu.geometry,
-                    wind_noise.view(self.wind, self.wind_authored, temporal.time_seconds),
+                    wind_noise.view(self.wind.at_time(temporal.time_seconds)),
                     |view: &ExtractedView| {
                         self.csm_views.contains(&view.id)
                             || feature_csm_requested(
@@ -784,7 +782,7 @@ impl Gpu3dPass {
                     settings,
                     jitter,
                     temporal,
-                    (self.wind, temporal.time_seconds),
+                    self.wind.at_time(temporal.time_seconds),
                 );
                 gpu.record_motion(
                     context,

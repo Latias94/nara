@@ -21,7 +21,7 @@ nara_scene = { path = "../../crates/nara_scene" }
 open_gpui = { package = "open-gpui", path = "../../../open-gpui/crates/gpui", default-features = false }
 open_gpui_platform = { package = "open-gpui-platform", path = "../../../open-gpui/crates/gpui_platform" }
 open_gpui_wgpu = { package = "open-gpui-wgpu", path = "../../../open-gpui/crates/gpui_wgpu" }
-pollster = "0.4"
+pollster = "1.0"
 wgpu = "=30.0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]

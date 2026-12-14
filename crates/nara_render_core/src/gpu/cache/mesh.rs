@@ -17,7 +17,7 @@ pub struct GpuMeshUpload<'a> {
 #[derive(Clone, Debug)]
 pub struct GpuMesh {
     pub vertex_buffer: wgpu::Buffer,
-    /// Bind at slot 1 only when the pipeline declares [`AuxVertex::LAYOUT`].
+    /// Bind at slot 2 only when the pipeline declares [`AuxVertex::LAYOUT`].
     pub aux_buffer: Option<wgpu::Buffer>,
     pub vertex_count: u32,
     pub indices: Option<GpuMeshIndexBuffer>,

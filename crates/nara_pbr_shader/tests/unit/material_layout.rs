@@ -41,7 +41,10 @@ fn stock_variants_keep_default_limits_shared_coverage_and_invariant_projection()
         for (index, entry) in module.entry_points.iter().enumerate() {
             let name = entry.name.as_str();
             let entry_info = info.get_entry_point(index);
-            if matches!(name, "vs_mesh" | "vs_shadow") {
+            if matches!(
+                name,
+                "vs_mesh" | "vs_shadow" | "vs_mesh_aux" | "vs_shadow_aux"
+            ) {
                 let output = entry.function.result.as_ref().unwrap();
                 let TypeInner::Struct { members, .. } = &module.types[output.ty].inner else {
                     panic!()
@@ -166,8 +169,8 @@ fn assert_group_zero(
     }
     for (index, entry) in module.entry_points.iter().enumerate() {
         let mut expected = match entry.name.as_str() {
-            "vs_mesh" | "vs_mesh_indirect" => vec![0],
-            "vs_shadow" => vec![0, 6],
+            "vs_mesh" | "vs_mesh_indirect" | "vs_mesh_aux" => vec![0],
+            "vs_shadow" | "vs_shadow_aux" => vec![0, 6],
             "vs_sky" | "fs_depth_lod" | "fs_wireframe" | "fs_wireframe_lod" => vec![],
             "fs_sky" => vec![0, 2, 3, 10, 12, 16],
             "fs_depth_mask"
@@ -187,7 +190,12 @@ fn assert_group_zero(
             | "fs_blend_lod" => color.clone(),
             name => panic!("missing Group 0 contract for {name}"),
         };
-        if wind && matches!(entry.name.as_str(), "vs_mesh" | "vs_shadow") {
+        if wind
+            && matches!(
+                entry.name.as_str(),
+                "vs_mesh" | "vs_shadow" | "vs_mesh_aux" | "vs_shadow_aux"
+            )
+        {
             expected.extend([WIND_NOISE_BINDING, WIND_SAMPLER_BINDING]);
         }
         let entry_info = info.get_entry_point(index);

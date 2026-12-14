@@ -90,6 +90,8 @@ impl BatchScratch {
                 && instances != 0
                 && layer == DrawLayer::Opaque
                 && material.custom.is_none()
+                // The shared page has one vertex stream and uses page-relative base vertices.
+                && mesh.aux().is_none()
                 // Frame-image reads must be proven visible while planning target dependencies.
                 && material.images.targets().next().is_none()
                 && draw.bounds.is_some()

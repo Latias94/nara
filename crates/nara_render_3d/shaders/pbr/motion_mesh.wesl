@@ -4,7 +4,7 @@ import package::pbr::hooks::{VertexDisplaceInput, vertex_displace};
 import package::pbr::mesh::{clip_alpha, clip_lod, coverage_surface};
 import package::pbr::morph::morph_vertex;
 import package::pbr::motion_view::{nara_motion_surface_delta, nara_motion_view};
-import package::pbr::vertex::{Varyings, mesh_varyings};
+import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings};
 
 @group(0) @binding(19) var<storage, read> nara_motion_draws: array<DrawData>;
 @group(0) @binding(20) var<storage, read> nara_motion_joints: array<mat4x4f>;
@@ -48,7 +48,7 @@ fn nara_motion_skin(vertex: Vertex, draw: DrawData) -> mat4x4f {
     );
 }
 
-fn nara_motion_previous(base: Vertex, vertex_index: u32, current: Varyings, draw: DrawData) -> vec4f {
+fn nara_motion_previous(base: Vertex, vertex_index: u32, current: Varyings, draw: DrawData, aux: AuxVertex, has_aux: bool) -> vec4f {
     if draw.skin_offset == 0xfffffffeu {
         return vec4f(0.0);
     }
@@ -74,27 +74,39 @@ fn nara_motion_previous(base: Vertex, vertex_index: u32, current: Varyings, draw
     let tangent = (model * pose * vec4f(vertex.tangent.xyz, 0.0)).xyz;
     let local_tangent = (pose * vec4f(vertex.tangent.xyz, 0.0)).xyz;
     let wind_motion = nara_motion_view.previous_globals.wind_motion;
+    let local_normal = unit(normal, vec3f(0.0));
     let displaced = vertex_displace(VertexDisplaceInput(
-        local.xyz, unit(normal, vec3f(0.0)), vec4f(unit(local_tangent, vec3f(0.0)), vertex.tangent.w * skin_sign),
+        local.xyz, local_normal, vec4f(unit(local_tangent, vec3f(0.0)), vertex.tangent.w * skin_sign),
         relative + material_origin,
         unit((draw.local_from_world_rows * normal).xyz, vec3f(0.0)),
         vec4f(unit(tangent, vec3f(0.0)), vertex.tangent.w * model_sign * skin_sign),
         vertex.uv0, vertex.uv1, vertex.color, vertex_index, draw.morph.w,
         draw.custom, wind_motion.z, nara_motion_view.previous_globals.wind, wind_motion,
         nara_motion_view.previous_globals.wind_tile.xy + relative.xz / max(wind_motion.y, 0.001),
+        select(vec4f(local_normal, 1.0), aux.normal_thickness, has_aux),
+        aux.motion_accumulation, aux.cluster_flags,
     ));
     return nara_motion_view.previous_clip * vec4f(relative + displaced.world_offset, 1.0);
 }
 
 @vertex
 fn nara_motion_vs(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> nara_motion_varyings {
-    let current = mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip, view.camera_world_origin.xyz);
+    return nara_motion_vertex(base, vertex_index, instance, AuxVertex(), false);
+}
+
+@vertex
+fn nara_motion_vs_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> nara_motion_varyings {
+    return nara_motion_vertex(base, vertex_index, instance, aux, true);
+}
+
+fn nara_motion_vertex(base: Vertex, vertex_index: u32, instance: u32, aux: AuxVertex, has_aux: bool) -> nara_motion_varyings {
+    let current = mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip, view.camera_world_origin.xyz, aux, has_aux);
     let previous = nara_motion_draws[instance - nara_motion_view.first_instance_and_reset.x];
     return nara_motion_varyings(
         current.position, current.world, current.normal, current.tangent, current.uv,
         current.color, current.draw_index, current.relative,
         nara_motion_view.current_clip * vec4f(current.relative, 1.0),
-        nara_motion_previous(base, vertex_index, current, previous),
+        nara_motion_previous(base, vertex_index, current, previous, aux, has_aux),
     );
 }
 

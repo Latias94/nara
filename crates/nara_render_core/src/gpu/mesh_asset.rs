@@ -74,11 +74,11 @@ pub struct AuxVertex {
 }
 
 impl AuxVertex {
-    pub const BUFFER_SLOT: u32 = 1;
+    pub const BUFFER_SLOT: u32 = 2;
     pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
         array_stride: size_of::<Self>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &wgpu::vertex_attr_array![8 => Float32x4, 9 => Float32x4, 10 => Uint32x2],
+        attributes: &wgpu::vertex_attr_array![9 => Float32x4, 10 => Float32x4, 11 => Uint32x2],
     };
 }
 

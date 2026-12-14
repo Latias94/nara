@@ -3,6 +3,7 @@ use nara_vfx_3d::{Billboard3d, install_vfx_3d};
 include!("../common/extensions.rs");
 
 mod audit;
+mod aux_vertex;
 mod binding_limits;
 mod hook_coverage;
 mod lod_presentation;

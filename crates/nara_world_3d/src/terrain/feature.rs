@@ -462,6 +462,7 @@ impl TerrainFeature3d {
     }
 
     fn clear_gpu_caches(&mut self) {
+        self.heightfield_buffers.clear();
         self.clear_draws();
         self.gpu = None;
     }

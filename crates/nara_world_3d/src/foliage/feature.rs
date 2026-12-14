@@ -317,6 +317,7 @@ impl RenderFeature3d for FoliageFeature3d {
     }
 
     fn clear_caches(&mut self) {
+        self.heightfield_buffers.clear();
         self.stamp = None;
         self.recording_stamp = None;
         self.next_slot = 0;

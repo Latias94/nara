@@ -30,12 +30,12 @@ fn auxiliary_vertex_packing_preserves_float_and_integer_lanes_and_base_streams()
     };
     let packed = AuxVertex::from(&aux);
     let bytes = bytemuck::bytes_of(&packed);
-    assert_eq!(AuxVertex::BUFFER_SLOT, 1);
+    assert_eq!(AuxVertex::BUFFER_SLOT, 2);
     assert_eq!(AuxVertex::LAYOUT.array_stride, 40);
     assert_eq!(AuxVertex::LAYOUT.step_mode, wgpu::VertexStepMode::Vertex);
     assert_eq!(
         AuxVertex::LAYOUT.attributes,
-        wgpu::vertex_attr_array![8 => Float32x4, 9 => Float32x4, 10 => Uint32x2]
+        wgpu::vertex_attr_array![9 => Float32x4, 10 => Float32x4, 11 => Uint32x2]
     );
     assert_eq!(
         bytemuck::cast_slice::<_, f32>(&bytes[..32]),

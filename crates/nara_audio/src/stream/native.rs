@@ -5,8 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    thread,
-    time::Duration,
+    thread::{self, Thread},
 };
 
 use kira::{
@@ -35,6 +34,7 @@ pub(super) struct NativeWindow {
     requests: CommandWriter<ReadRequest>,
     batches: Consumer,
     running: Arc<AtomicBool>,
+    worker: Thread,
     previous: Option<Pcm>,
     current: Option<Pcm>,
 }
@@ -152,6 +152,7 @@ impl NativeWindow {
             let Some(batch) = self.batches.pop() else {
                 break;
             };
+            self.worker.unpark();
             if batch.generation != self.request.generation {
                 continue;
             }
@@ -179,7 +180,7 @@ impl SampleWindow for NativeWindow {
         let running = Arc::new(AtomicBool::new(true));
         let active = Arc::clone(&running);
         let shared = Arc::clone(shared);
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("nara-audio-stream".to_owned())
             .spawn(move || prefetch(window, send, read_requests, &active, &shared))
             .map_err(AudioStreamError::DecoderThread)?;
@@ -191,6 +192,7 @@ impl SampleWindow for NativeWindow {
             requests,
             batches,
             running,
+            worker: worker.thread().clone(),
             previous: None,
             current: None,
         })
@@ -205,6 +207,7 @@ impl SampleWindow for NativeWindow {
         self.current = None;
         self.batches.discard_published();
         self.requests.write(self.request);
+        self.worker.unpark();
     }
 
     fn sample(&mut self, offset: u64, fraction: f32) -> Result<Option<Frame>, DecodeFailure> {
@@ -214,7 +217,8 @@ impl SampleWindow for NativeWindow {
     }
 
     fn stop(&self) {
-        self.running.store(false, Ordering::Relaxed);
+        self.running.store(false, Ordering::Release);
+        self.worker.unpark();
     }
 }
 
@@ -235,7 +239,7 @@ fn prefetch(
     let mut offset = 0;
     let mut ended = false;
     let mut pending = None;
-    while running.load(Ordering::Relaxed) {
+    while running.load(Ordering::Acquire) {
         if let Some(request) = requests.read() {
             shared.discard_error();
             window.reset(request.range);
@@ -272,7 +276,9 @@ fn prefetch(
             pending = None;
             continue;
         }
-        thread::sleep(Duration::from_millis(1));
+        // The wake token survives a consume, reset or stop racing this wait.
+        // The callback only publishes state and signals the worker that owns the file.
+        thread::park();
     }
 }
 
@@ -281,7 +287,7 @@ mod tests {
     use std::{
         alloc::{GlobalAlloc, Layout, System},
         cell::Cell,
-        time::Instant,
+        time::{Duration, Instant},
     };
 
     use kira::{info::MockInfoBuilder, sound::Sound};
@@ -367,6 +373,7 @@ mod tests {
             requests,
             batches,
             running: Arc::new(AtomicBool::new(true)),
+            worker: thread::current(),
             previous: None,
             current: None,
         };
@@ -424,3 +431,7 @@ mod tests {
         assert!(handle.pop_error().is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/stream/native_retirement.rs"]
+mod retirement_tests;

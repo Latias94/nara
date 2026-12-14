@@ -1,5 +1,5 @@
 use nara_pbr_shader::PsoAlphaMode;
-use nara_render_core::gpu::mesh_asset::{PooledMesh, index_ranges};
+use nara_render_core::gpu::mesh_asset::{AuxVertex, PooledMesh, index_ranges};
 use std::ops::Range;
 
 use nara_render_core::gpu::{GpuMesh, RenderPassContext, WgpuRenderError};
@@ -53,7 +53,7 @@ impl DeviceData {
             .transpose()?;
         let wireframe_edges = matches!(pass, DrawPass::Wireframe(..) | DrawPass::Motion(_, true))
             && key.topology == wgpu::PrimitiveTopology::TriangleList;
-        let pooled = if wireframe_edges {
+        let pooled = if wireframe_edges || key.has_aux {
             None
         } else {
             pool.and_then(|pool| pool.resident(&draw.mesh))
@@ -168,6 +168,9 @@ impl DrawCommand {
                     return 0;
                 };
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                if let Some(aux) = &mesh.aux_buffer {
+                    pass.set_vertex_buffer(AuxVertex::BUFFER_SLOT, aux.slice(..));
+                }
                 pass.set_index_buffer(indices.buffer.slice(..), indices.format);
                 if self.wireframe_edges {
                     pass.draw_indexed(0..indices.count, 0, instances);

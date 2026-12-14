@@ -752,24 +752,25 @@ fn find_statement_span(block: &Block, mut matches: impl FnMut(&Statement) -> boo
 }
 
 fn visit_statements(block: &Block, visit: &mut impl FnMut(&Statement, Span)) {
-    for (statement, &span) in block.span_iter() {
+    let mut pending = vec![block.span_iter()];
+    while let Some(statements) = pending.last_mut() {
+        let Some((statement, &span)) = statements.next() else {
+            pending.pop();
+            continue;
+        };
         visit(statement, span);
         match statement {
-            Statement::Block(block) => visit_statements(block, visit),
+            Statement::Block(block) => pending.push(block.span_iter()),
             Statement::If { accept, reject, .. } => {
-                visit_statements(accept, visit);
-                visit_statements(reject, visit);
+                pending.extend([reject.span_iter(), accept.span_iter()]);
             }
             Statement::Switch { cases, .. } => {
-                for case in cases {
-                    visit_statements(&case.body, visit);
-                }
+                pending.extend(cases.iter().rev().map(|case| case.body.span_iter()));
             }
             Statement::Loop {
                 body, continuing, ..
             } => {
-                visit_statements(body, visit);
-                visit_statements(continuing, visit);
+                pending.extend([continuing.span_iter(), body.span_iter()]);
             }
             _ => {}
         }

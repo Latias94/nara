@@ -478,3 +478,25 @@ fn failed_staging_map_unblocks_verified_submission_and_failed_proof_unblocks_pen
     assert!(weak.upgrade().is_none());
     assert!(!queue.hub.has_pending_work());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn retirement_worker_reuses_its_thread_after_a_panicking_drop() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    struct Probe(mpsc::Sender<thread::ThreadId>, bool);
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.0.send(thread::current().id()).unwrap();
+            assert!(!self.1, "retired destructor panicked");
+        }
+    }
+
+    let (send, receive) = mpsc::channel();
+    retire_on_worker(Probe(send.clone(), true));
+    retire_on_worker(Probe(send, false));
+    let first = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_ne!(first, thread::current().id());
+    assert_eq!(first, receive.recv_timeout(Duration::from_secs(5)).unwrap());
+}

@@ -368,11 +368,7 @@ impl FrameData {
             } else {
                 None
             };
-            data.globals = nara_render_data::GlobalShaderParams::new(
-                wind.params,
-                temporal.time_seconds,
-                temporal.world_position_f64(origin).to_array(),
-            );
+            data.globals = wind.globals(temporal.world_position_f64(origin).to_array());
             if let Some(projection) = extensions(view)
                 .and_then(|board| board.get::<crate::ProjectedLightMask>())
                 .copied()

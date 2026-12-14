@@ -1959,3 +1959,115 @@ fn tone_wav(millis: u32) -> Vec<u8> {
     }
     wav
 }
+
+#[cfg(feature = "cooked")]
+#[test]
+fn authored_clip_waiters_resume_when_the_same_mount_becomes_resident() {
+    use nara_asset::{
+        AssetLoadError, AssetProductRef, AssetServer, LoadState, RuntimeAssetBackend,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct ColdClip {
+        ready: Arc<AtomicBool>,
+        bytes: Vec<u8>,
+    }
+
+    impl RuntimeAssetBackend for ColdClip {
+        fn mode(&self) -> RuntimeAssetMode {
+            RuntimeAssetMode::Cooked
+        }
+
+        fn read_asset(
+            &self,
+            id: AssetId,
+            _: Option<NpakEntryKind>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            self.probe_resident(AssetProductRef::primary(id), None)?;
+            Ok(self.bytes.clone())
+        }
+
+        fn probe_resident(
+            &self,
+            reference: AssetProductRef,
+            _: Option<NpakEntryKind>,
+        ) -> Result<(), AssetLoadError> {
+            assert_eq!(
+                reference,
+                AssetProductRef::primary(CLIP_ID.parse().unwrap())
+            );
+            if self.ready.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(AssetLoadError::NotResident { reference })
+            }
+        }
+    }
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, AudioPlugin::mock()))
+        .unwrap()
+        .set_asset_source(RuntimeAssetSource::new(ColdClip {
+            ready: ready.clone(),
+            bytes: cook_audio(&tone_wav(200)).unwrap(),
+        }))
+        .unwrap();
+    let generation = |world: &World| world.resource::<AssetServer>().runtime_source_generation();
+    let mount = generation(app.world());
+    let world = app.world_mut().unwrap();
+    let [autoplay, manual, idle] = [true, false, false].map(|autoplay| {
+        world
+            .spawn(AudioClipSource {
+                clip: CLIP_ID.parse().unwrap(),
+                bus: "sfx".to_owned(),
+                volume: 1.0,
+                looping: true,
+                autoplay,
+                spatial: false,
+            })
+            .id()
+    });
+    world.get_mut::<AudioPlayback>(manual).unwrap().play();
+    app.step_fixed(STEP).unwrap();
+    let clip = app.world().get::<AudioPlayer>(autoplay).unwrap().clip;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let load = app.world().resource::<AssetStates>().state(clip.id());
+        if load.is_some_and(|state| matches!(state.load_state(), LoadState::NotResident { .. })) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "clip load never deferred: {load:?}"
+        );
+        app.step_fixed(STEP).unwrap();
+        std::thread::yield_now();
+    }
+    for entity in [autoplay, manual] {
+        assert_eq!(state(app.world(), entity), PlaybackState::WaitingForClip);
+    }
+    assert_eq!(state(app.world(), idle), PlaybackState::Idle);
+
+    ready.store(true, Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while [autoplay, manual]
+        .into_iter()
+        .any(|entity| state(app.world(), entity) != PlaybackState::Playing)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "resident clip did not resume both waiters"
+        );
+        app.step_fixed(STEP).unwrap();
+        std::thread::yield_now();
+    }
+    assert_eq!(generation(app.world()), mount);
+    for entity in [autoplay, manual, idle] {
+        assert_eq!(app.world().get::<AudioPlayer>(entity).unwrap().clip, clip);
+    }
+    assert_eq!(state(app.world(), idle), PlaybackState::Idle);
+}

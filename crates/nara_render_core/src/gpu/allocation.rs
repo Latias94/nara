@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc, LazyLock, RwLock,
+        Arc, LazyLock, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -21,7 +21,10 @@ impl GpuAllocationId {
 
     /// Whether the renderer still owns the allocation. A cached binding does not keep it live.
     pub fn is_live(self) -> bool {
-        LIVE_ALLOCATIONS.read().unwrap().contains(&self)
+        LIVE_ALLOCATIONS
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&self)
     }
 }
 
@@ -38,7 +41,10 @@ impl Default for GpuAllocation {
                 })
                 .expect("GPU allocation ID space exhausted"),
         );
-        LIVE_ALLOCATIONS.write().unwrap().insert(id);
+        LIVE_ALLOCATIONS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id);
         Self(id)
     }
 }
@@ -51,7 +57,10 @@ impl GpuAllocation {
 
 impl Drop for GpuAllocation {
     fn drop(&mut self) {
-        LIVE_ALLOCATIONS.write().unwrap().remove(&self.0);
+        LIVE_ALLOCATIONS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
         RETIREMENTS.fetch_add(1, Ordering::Release);
     }
 }
@@ -153,7 +162,9 @@ impl ResidencyBindGroupCache {
     pub(super) fn prune(&mut self) {
         let retirements = RETIREMENTS.load(Ordering::Acquire);
         if self.retirements != retirements {
-            let live = LIVE_ALLOCATIONS.read().unwrap();
+            let live = LIVE_ALLOCATIONS
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
             self.layouts.retain(|_, groups| {
                 groups.retain(|ids, _| ids.iter().all(|id| live.contains(id)));
                 !groups.is_empty()

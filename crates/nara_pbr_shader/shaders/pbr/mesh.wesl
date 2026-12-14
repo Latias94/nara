@@ -36,22 +36,33 @@ import package::pbr::hooks::SurfaceOverrideOutput;
 @if(PBR_FULL && !CUSTOM_MATERIAL) import package::pbr::transmission::transmission_amount;
 @if(PBR_LIT) import package::pbr::reflections::probe_data;
 @if(PBR_LIT) import package::pbr::shadows::{directional_shadow, local_shadow};
-import package::pbr::vertex::{Varyings, mesh_varyings};
+import package::pbr::vertex::{AuxVertex, Varyings, mesh_varyings};
 
 @vertex
 fn vs_mesh(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
-    return mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip, view.camera_world_origin.xyz);
+    return mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip, view.camera_world_origin.xyz, AuxVertex(), false);
 }
 
 @if(!CUSTOM_MATERIAL)
 @vertex
 fn vs_mesh_indirect(base: Vertex, @location(8) draw_slot: u32) -> Varyings {
-    return mesh_varyings(base, 0u, draw_slot, view.world_to_clip, view.camera_world_origin.xyz);
+    return mesh_varyings(base, 0u, draw_slot, view.world_to_clip, view.camera_world_origin.xyz, AuxVertex(), false);
 }
 
 @vertex
 fn vs_shadow(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
-    return mesh_varyings(base, vertex_index, instance, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz);
+    return mesh_varyings(base, vertex_index, instance, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, AuxVertex(), false);
+}
+
+// Auxiliary vertex entry points share the same hooks and fragment stages as the base stream.
+@vertex
+fn vs_mesh_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
+    return mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip, view.camera_world_origin.xyz, aux, true);
+}
+
+@vertex
+fn vs_shadow_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> Varyings {
+    return mesh_varyings(base, vertex_index, instance, shadow_camera.relative_to_clip, shadow_camera.world_origin.xyz, aux, true);
 }
 
 @if(PBR_LIT && !PBR_TRANSMISSION)

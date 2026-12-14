@@ -91,8 +91,7 @@ use view_pass::TargetCaptures;
 #[derive(Default)]
 pub struct Gpu3dPass {
     frame: u64,
-    wind: nara_scene::WorldWind3d,
-    wind_authored: bool,
+    wind: crate::wind::ExtractedWind3d,
     wind_noise: Option<crate::wind::WindNoise>,
     extraction_started: bool,
     lod_views: LodViews,

@@ -5,7 +5,7 @@ use bevy_ecs::{
     system::Commands,
     world::{DeferredWorld, EntityWorldMut},
 };
-use nara_asset::{AssetServer, AssetStates, Assets, Handle, LoadState};
+use nara_asset::{AssetProductRef, AssetServer, AssetStates, Assets, Handle, LoadState};
 use nara_core::AssetId;
 use nara_reflect::Schema;
 
@@ -86,8 +86,23 @@ pub(super) fn hydrate_audio_sources(
                     matches!(state.load_state(), LoadState::Removed | LoadState::Loaded)
                 })
             });
-        let clip = if cached.is_none() || missing && (remounted || retired) {
-            let request = server.load_id(source.clip);
+        let deferred = missing
+            && previous.is_some_and(|clip| {
+                states
+                    .state(clip.id())
+                    .is_some_and(|state| server.can_resume_deferred_load(state.load_state()))
+            });
+        let clip = if cached.is_none() || missing && (remounted || retired || deferred) {
+            let request = if deferred && !remounted {
+                // Share the queue's resident retry and retain the same transport handle.
+                server.get_or_load_product(
+                    AssetProductRef::primary(source.clip),
+                    Some(&clips),
+                    Some(&states),
+                )
+            } else {
+                server.load_id(source.clip)
+            };
             let mut entity = commands.entity(entity);
             entity.try_insert(AudioClipRequest {
                 id: source.clip,
