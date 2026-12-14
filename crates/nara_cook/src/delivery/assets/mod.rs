@@ -4,11 +4,11 @@ use std::{
 };
 
 use nara_asset::{
-    AssetPathScope, AssetScanError, AssetSourcePath, BAKED_SCENE_IMPORTER, ImporterRegistry,
-    ProjectAssetDatabase, cook::ImportCache,
+    AssetPathScope, AssetScanError, AssetSourcePath, ImporterRegistry, ProjectAssetDatabase,
+    cook::ImportCache,
 };
 use nara_core::{AssetId, vfs::DirAssetSource};
-use nara_manifest::{DeliveryAsset, ProjectDelivery, ProjectPaths};
+use nara_manifest::{ProjectDelivery, ProjectPaths};
 use nara_reflect::ComponentSchemaCatalog;
 
 use super::{
@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     baked_scene::{BakeValidation, DeliveryScene, SceneFiles, SceneFreshness},
-    project::resolve_delivery_asset,
+    project::{DeliveryField, delivery_entries, resolve_delivery_asset},
     schema::scene_schemas,
     source::IndexedAsset,
 };
@@ -46,7 +46,7 @@ pub(super) struct Cooker {
     platform: String,
     cache_hits: usize,
     cache_misses: usize,
-    scan_error: Option<AssetScanError>,
+    scan_errors: Vec<AssetScanError>,
     delivery_scenes: Vec<DeliveryScene>,
     delivery_scene_indices: BTreeMap<AssetId, usize>,
     pinned_baked_scenes: BTreeSet<AssetId>,
@@ -75,17 +75,8 @@ impl Cooker {
             std::slice::from_ref(&root),
             &paths.into(),
         )?;
-        // Unindexed files outside the delivery closure need no sidecars. A referenced source
-        // must still resolve through the asset database. Collisions and bad sidecars are errors.
-        // Keep the scan failure until selected bakes can diagnose a missing dependency.
-        let scan_error = scan.errors.into_iter().find(|error| {
-            !matches!(
-                error,
-                AssetScanError::MissingSidecar { .. }
-                    | AssetScanError::AmbiguousImporter { .. }
-                    | AssetScanError::UnsupportedDiscovery { .. }
-            )
-        });
+        // A selected bake can give a more specific diagnostic than the inventory scan.
+        let scan_errors = scan.errors;
         let catalog = ComponentSchemaCatalog::from_components(scene_schemas(&project_schemas)?)?;
         let cache = policy
             .use_import_cache
@@ -103,7 +94,7 @@ impl Cooker {
             platform: target.platform(),
             cache_hits: 0,
             cache_misses: 0,
-            scan_error,
+            scan_errors,
             delivery_scenes: Vec::new(),
             delivery_scene_indices: BTreeMap::new(),
             pinned_baked_scenes: BTreeSet::new(),
@@ -114,27 +105,52 @@ impl Cooker {
         &mut self,
         profile: &ProjectDelivery,
     ) -> Result<DeliveryRoots, DeliveryError> {
-        let resolve = |field, assets: &[DeliveryAsset]| {
-            assets
-                .iter()
-                .map(|asset| resolve_delivery_asset(&self.database, &self.scope, field, asset))
-                .collect::<Result<Vec<_>, _>>()
-        };
-        let scenes = resolve("scenes", &profile.scenes)?;
-        let boot_assets = resolve("boot_assets", &profile.boot_assets)?;
-        let mut assets = resolve("assets", &profile.assets)?;
-        assets.extend(&boot_assets);
-        self.pinned_baked_scenes = profile.pinned_baked_scenes.iter().copied().collect();
-        for &id in &scenes {
-            self.record_delivery_scene(id)?;
-        }
-        for &id in &assets {
-            if self.asset(id)?.meta.importer() == BAKED_SCENE_IMPORTER {
-                self.record_delivery_scene(id)?;
+        let mut scenes = Vec::new();
+        let mut assets = Vec::new();
+        let mut boot_assets = Vec::new();
+        let mut freshness = Vec::new();
+        for (field, entry) in delivery_entries(profile) {
+            let id = resolve_delivery_asset(&self.database, &self.scope, field.as_str(), entry)?;
+            if field.checks_scene_freshness(self.asset(id)?.meta.importer()) {
+                freshness.push(id);
+            }
+            match field {
+                DeliveryField::Scenes => scenes.push(id),
+                DeliveryField::Assets => assets.push(id),
+                DeliveryField::BootAssets => {
+                    assets.push(id);
+                    boot_assets.push(id);
+                }
             }
         }
+        self.pinned_baked_scenes = profile.pinned_baked_scenes.iter().copied().collect();
+        for id in freshness {
+            self.record_delivery_scene(id)?;
+        }
         DeliveryError::check_baked_scenes(&self.delivery_scenes)?;
-        if let Some(error) = self.scan_error.take() {
+        let obsolete_sidecars = self
+            .delivery_scenes
+            .iter()
+            .filter(|scene| {
+                scene.freshness == SceneFreshness::Pinned && scene.source_digest.is_none()
+            })
+            .map(|scene| format!("{}.meta", scene.authored_scene_path))
+            .collect::<BTreeSet<_>>();
+        if let Some(error) = std::mem::take(&mut self.scan_errors)
+            .into_iter()
+            .find(|error| {
+                match error {
+                    AssetScanError::MissingSidecar { .. }
+                    | AssetScanError::AmbiguousImporter { .. }
+                    | AssetScanError::UnsupportedDiscovery { .. } => false,
+                    // A complete pinned snapshot can outlive its editable scene and sidecar pair.
+                    AssetScanError::OrphanSidecar { path } => {
+                        !obsolete_sidecars.contains(path.as_str())
+                    }
+                    _ => true,
+                }
+            })
+        {
             return Err(error.into());
         }
         Ok(DeliveryRoots {
@@ -195,6 +211,13 @@ impl Cooker {
         Ok(())
     }
 
+    pub(super) fn scene_diagnostics(&self) -> Vec<crate::diagnostics::Diagnostic> {
+        self.delivery_scenes
+            .iter()
+            .filter_map(DeliveryScene::diagnostic)
+            .collect()
+    }
+
     pub(super) fn report(
         self,
         archive: PathBuf,
@@ -202,11 +225,7 @@ impl Cooker {
         bytes: u64,
         assets: usize,
     ) -> DeliveryReport {
-        let diagnostics = self
-            .delivery_scenes
-            .iter()
-            .filter_map(DeliveryScene::diagnostic)
-            .collect();
+        let diagnostics = self.scene_diagnostics();
         DeliveryReport {
             pso_manifest: cfg!(feature = "3d").then(|| archive.with_file_name(PSO_MANIFEST)),
             pso_manifest_cooked: cfg!(feature = "3d")

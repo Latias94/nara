@@ -180,15 +180,16 @@ pub fn capture_project(
             .map_or_else(env::temp_dir, Path::to_path_buf);
         check_helper(&cwd, &helper, &mut stop, &mut helper_stderr).map_err(|error| vec![*error])?;
         let temporary_archive = if let ArchiveSelection::Cook(trust) = &options.archive {
-            Some(
+            let (archive, freshness) =
                 cook_capture_archive(project, manifest, scene, *trust, &mut stop, |event| {
                     if let BuildEvent::Diagnostic { diagnostic, .. } = &event {
                         collect_build_diagnostics(diagnostic, &mut diagnostics);
                     }
                     build_output(event);
                 })
-                .map_err(|error| vec![Diagnostic::from(&error)])?,
-            )
+                .map_err(|error| vec![Diagnostic::from(&error)])?;
+            diagnostics.extend(freshness);
+            Some(archive)
         } else if let Some((mut source, len)) = existing_archive {
             let mut snapshot = tempfile::Builder::new()
                 .prefix("nara-shot-")
@@ -360,7 +361,7 @@ fn copy_snapshot(
 }
 
 fn protect_project_packs(project: &Path, outputs: &CaptureOutputPlan) -> io::Result<()> {
-    let packs = match project.join(".nara/packs").canonicalize() {
+    let packs = match project.join(".nara").join("packs").canonicalize() {
         Ok(packs) => packs,
         // Every planned output already has an existing, canonical parent.
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -540,4 +541,22 @@ fn strict_gi_forwards_the_flag_and_preserves_failed_capture_evidence() {
     assert_eq!(report["ok"], false);
     assert_eq!(report["views"][0]["gi_status"], gi);
     assert_eq!(report["light_atlas"], atlas);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn capture_protects_nested_packs_under_a_verbatim_project_root() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    assert!(root.to_string_lossy().starts_with(r"\\?\"));
+    let packs = root.join(".nara").join("packs").join("nested");
+    std::fs::create_dir_all(&packs).unwrap();
+    let settings = CaptureSettings::default();
+    let inside = settings.output_plan(&packs.join("shot.png"), &[]).unwrap();
+    let outside = settings.output_plan(&root.join("shot.png"), &[]).unwrap();
+    assert_eq!(
+        protect_project_packs(&root, &inside).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    protect_project_packs(&root, &outside).unwrap();
 }

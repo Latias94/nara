@@ -7,7 +7,7 @@ fn cancellation_notification_targets_the_matching_request() {
         {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}\n\
         {\"jsonrpc\":\"2.0\",\"id\":\"next\",\"method\":\"tools/call\"}\n\
         {\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n");
-    read_calls(input, send).unwrap();
+    read_calls(input, send, &AtomicBool::new(false)).unwrap();
     let received: Vec<_> = receive.into_iter().collect();
     assert_eq!(received.len(), 2);
     assert!(received[0].1.load(Ordering::Relaxed));
@@ -184,6 +184,95 @@ fn repeated_infrastructure_failures_back_off_but_budget_violations_retry() {
         assert_eq!(
             reply.value["diagnostics"][0]["code"],
             "nara.verify.budget_exceeded"
+        );
+    }
+    let schema = Tool::Verify.definition(&options).unwrap();
+    assert_eq!(
+        schema["inputSchema"]["properties"]["strict"]["type"],
+        "boolean"
+    );
+    let strict = session.call_tool(
+        Tool::Verify,
+        json!({"suite": "budget", "budget_report": "report.json", "strict": true}),
+        &control,
+    );
+    assert!(
+        strict.value["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "nara.verify.budget_skip_counts_missing")
+    );
+}
+
+#[test]
+fn output_error_joins_the_input_reader() {
+    struct Input {
+        pending: std::io::Cursor<Vec<u8>>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl io::Read for Input {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            io::Read::read(&mut self.pending, bytes)
+        }
+    }
+    impl Drop for Input {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Relaxed);
+        }
+    }
+    struct Disconnected;
+    impl Write for Disconnected {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let input = BufReader::new(Input {
+        pending: std::io::Cursor::new(b"invalid request\n".repeat(128)),
+        dropped: Arc::clone(&dropped),
+    });
+    let result = serve_io(
+        Path::new("."),
+        &McpOptions::default(),
+        None,
+        input,
+        Disconnected,
+    );
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    assert!(dropped.load(Ordering::Relaxed));
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn bake_mode_conflicts_are_rejected_by_the_tool_before_project_io() {
+    let cancelled = AtomicBool::new(false);
+    let control = ToolControl::new(&cancelled, TOOL_TIMEOUT);
+    let options = McpOptions {
+        trusted: true,
+        ..Default::default()
+    };
+    let mut session = Session {
+        project: Path::new("missing-project"),
+        options: &options,
+        editor_ipc_dir: None,
+        lifecycle: Lifecycle::Ready,
+        cooldowns: BTreeMap::new(),
+    };
+    for mode in ["indirect", "mixed_shadowmask"] {
+        let report = session.call_tool(
+            Tool::BakeLighting,
+            json!({"mode": mode, "include_direct": true}),
+            &control,
+        );
+        assert_eq!(
+            report.value["diagnostics"][0]["message"],
+            "include_direct requires static when mode is specified"
         );
     }
 }

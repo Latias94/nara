@@ -209,8 +209,8 @@ impl SupervisedProcess {
         let (stdout, stdout_writer) = LinePipe::new(OutputStream::Stdout)?;
         let (stderr, stderr_writer) = LinePipe::new(OutputStream::Stderr)?;
         let child = native::spawn(
-            directory,
-            executable,
+            &nara_asset::source::strip_verbatim_prefix(directory),
+            &nara_asset::source::strip_verbatim_prefix(executable),
             arguments,
             environment,
             stdin,

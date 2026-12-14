@@ -192,12 +192,20 @@ fn memory_source() -> RuntimeAssetSource {
 }
 
 fn app(source: RuntimeAssetSource, register_hooks: impl FnOnce(&mut World)) -> App {
+    app_with_raw_loader(source, RawLoader, register_hooks)
+}
+
+fn app_with_raw_loader(
+    source: RuntimeAssetSource,
+    raw: impl AssetLoader<Asset = usize>,
+    register_hooks: impl FnOnce(&mut World),
+) -> App {
     let mut app = App::new();
     app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
         .unwrap();
     app.register_scene_component::<Sector>().unwrap();
     app.register_asset_loader(ImageLoader::default()).unwrap();
-    app.register_asset_loader(RawLoader).unwrap();
+    app.register_asset_loader(raw).unwrap();
     app.register_asset_loader(MaterialLoader).unwrap();
     app.set_asset_source(source).unwrap();
     register_hooks(app.world_mut().unwrap());
@@ -377,6 +385,91 @@ fn scene_closure_follows_registered_edges_of_an_embedded_product() {
             .get_product_handle::<usize>(product(EMBEDDED))
             .is_none()
     );
+}
+
+struct SharedDependencyLoader {
+    embedded_first: bool,
+}
+
+impl AssetLoader for SharedDependencyLoader {
+    type Asset = usize;
+    type Error = AssetLoadError;
+
+    fn cooked_kind(&self) -> Option<NpakEntryKind> {
+        Some(NpakEntryKind::Raw)
+    }
+
+    fn load(&self, bytes: &[u8], context: &mut AssetLoadContext<'_>) -> Result<usize, Self::Error> {
+        let embedded_bridge = if self.embedded_first { 3 } else { 6 };
+        match bytes {
+            [bridge] if *bridge == embedded_bridge => {
+                context.read_product_dependency(product(EMBEDDED), Some(NpakEntryKind::Raw))?;
+            }
+            [3 | 6] => context.record_dependency(AssetDependencyEdge::new(
+                product(EMBEDDED),
+                Some(NpakEntryKind::Raw),
+                AssetDependencyKind::Preload,
+            )),
+            [4] => context.record_dependency(AssetDependencyEdge::new(
+                product(EMBEDDED_LEAF),
+                Some(NpakEntryKind::Raw),
+                AssetDependencyKind::Hard,
+            )),
+            _ => {}
+        }
+        Ok(bytes.len())
+    }
+}
+
+fn assert_embedded_and_linked_closure(embedded_first: bool, warm: bool) {
+    let mut app = app_with_raw_loader(
+        memory_source(),
+        SharedDependencyLoader { embedded_first },
+        |_| {},
+    );
+    let world = app.world_mut().unwrap();
+    load_asset_sync::<Vec<u8>>(world, asset(SHARED)).unwrap();
+    world.resource_mut::<AssetServer>().set_dependencies(
+        product(SHARED),
+        [LEAF, RELOADED_LEAF].map(|id| {
+            AssetDependencyEdge::new(
+                product(id),
+                Some(NpakEntryKind::Raw),
+                AssetDependencyKind::Hard,
+            )
+        }),
+    );
+    if warm {
+        load_asset_sync::<usize>(world, asset(EMBEDDED)).unwrap();
+    }
+    let instance = switch_scene_sync(world, asset(B)).unwrap();
+    assert_eq!(
+        world
+            .resource::<SceneManager>()
+            .asset_lease(instance)
+            .unwrap()
+            .products(),
+        [B, SHARED, LEAF, EMBEDDED, EMBEDDED_LEAF, RELOADED_LEAF].map(product),
+    );
+    let server = world.resource::<AssetServer>();
+    for id in [EMBEDDED, EMBEDDED_LEAF] {
+        let handle = server.get_product_handle::<usize>(product(id)).unwrap();
+        assert!(world.resource::<Assets<usize>>().get(handle).is_some());
+    }
+}
+
+#[test]
+fn scene_upgrades_embedded_bytes_to_a_typed_dependency_cold_and_warm() {
+    for warm in [false, true] {
+        assert_embedded_and_linked_closure(true, warm);
+    }
+}
+
+#[test]
+fn scene_keeps_a_typed_dependency_when_it_is_later_read_as_bytes_cold_and_warm() {
+    for warm in [false, true] {
+        assert_embedded_and_linked_closure(false, warm);
+    }
 }
 
 #[test]

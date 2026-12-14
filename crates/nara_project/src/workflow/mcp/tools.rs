@@ -242,7 +242,10 @@ impl Tool {
             Self::Cook => with_args(args, |_: EmptyArgs| delivery::cook(project, control)),
             #[cfg(feature = "delivery")]
             Self::BakeLighting => {
-                with_args(args, |args| delivery::bake_lighting(project, args, control))
+                let explicit_mode = args.get("mode").is_some();
+                with_args(args, |args| {
+                    delivery::bake_lighting(project, args, explicit_mode, control)
+                })
             }
             #[cfg(not(feature = "delivery"))]
             Self::Shot | Self::Cook | Self::BakeLighting => ToolOutput::failed(Diagnostic::error(
@@ -372,6 +375,7 @@ struct VerifyArgs {
     budget_limits: BudgetLimits,
     budget_report: Option<PathBuf>,
     budget_file: Option<PathBuf>,
+    strict: Option<bool>,
     trace_out: Option<PathBuf>,
 }
 
@@ -381,6 +385,7 @@ impl VerifyArgs {
             || self.budget_limits != BudgetLimits::default()
             || self.budget_report.is_some()
             || self.budget_file.is_some()
+            || self.strict.unwrap_or_default()
             || self.trace_out.is_some()
     }
 }
@@ -391,14 +396,20 @@ fn verify(
     trust: ProjectTrust,
     control: &ToolControl<'_>,
 ) -> ToolOutput {
+    let budget_file = args
+        .budget_file
+        .map(|path| nara_asset::source::join_native_path(project, path));
     let budget = BudgetOptions {
         limits: args.budget_limits,
         report_file: args.budget_report.map(|path| project.join(path)),
-        config_file: args.budget_file.map(|path| project.join(path)),
+        config_file: None,
         trace_out: args.trace_out.map(|path| project.join(path)),
-        strict: false,
+        strict: args.strict.unwrap_or_default(),
     };
-    let budget = if args.suite == VerifySuite::Budget || budget != BudgetOptions::default() {
+    let budget = if args.suite == VerifySuite::Budget
+        || budget != BudgetOptions::default()
+        || (args.suite != VerifySuite::Perf && budget_file.is_some())
+    {
         Some(budget)
     } else {
         None
@@ -412,6 +423,7 @@ fn verify(
             replay_log: args.replay_log.map(|path| project.join(path)),
             helper: args.helper.map(|path| project.join(path)),
             budgets: args.budgets,
+            budget_file,
             budget,
             ..VerifyOptions::default()
         },

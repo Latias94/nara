@@ -69,6 +69,48 @@ fn load_pair(world: &mut World, source: &RuntimeAssetSource) -> [Handle<Vec<u8>>
 }
 
 #[test]
+fn moving_a_source_and_sidecar_reimports_relative_companions() {
+    let mut registry = ImporterRegistry::new();
+    registry
+        .register_adapter(IMPORTER, "1", |_, context| {
+            let companion = context.resolve_relative_path("companion.bin")?;
+            let bytes = context.read_dependency_source(companion, 16)?;
+            Ok(ImportedBundle::primary_only(
+                context.source_id(),
+                NpakEntryKind::Raw,
+                bytes,
+                vec![],
+            ))
+        })
+        .unwrap();
+    let (_project, entry, source) = project(registry, b"entry");
+    let id = ENTRY.parse().unwrap();
+    assert_eq!(source.backend().read_asset(id, None).unwrap(), b"external");
+
+    let moved = entry.parent().unwrap().join("moved");
+    fs::create_dir(&moved).unwrap();
+    fs::write(moved.join("companion.bin"), b"new directory").unwrap();
+    fs::write(
+        moved.join("companion.bin.meta"),
+        r#"(id: "0193a100-1111-7000-8000-000000000003", importer: "nara.raw", settings: ())"#,
+    )
+    .unwrap();
+    fs::rename(&entry, moved.join("entry.fixture")).unwrap();
+    fs::rename(
+        entry.with_file_name("entry.fixture.meta"),
+        moved.join("entry.fixture.meta"),
+    )
+    .unwrap();
+    source.publish_project_catalogue(source.read_project_catalogue(None).unwrap().unwrap());
+
+    // The original companion still exists, so the old dependency manifest still matches.
+    assert_eq!(
+        source.backend().read_asset(id, None).unwrap(),
+        b"new directory"
+    );
+}
+
+#[test]
 fn product_overlay_keeps_import_watching_for_siblings_and_pins_its_override() {
     let (_project, entry, source) = project(compound_registry(), b"saved|first");
     let id = ENTRY.parse().unwrap();

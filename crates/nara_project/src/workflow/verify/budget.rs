@@ -193,7 +193,7 @@ pub(super) fn prepare_inputs<'a>(
         Err(BudgetError::HelperUntrusted)
     };
     let manifest = project.join("nara.toml");
-    let archive = project.join(".nara/game.npak");
+    let archive = nara_cook::delivery::project_archive(project);
     let trace = budget
         .trace_out
         .as_deref()
@@ -203,7 +203,7 @@ pub(super) fn prepare_inputs<'a>(
                 &archive,
                 [
                     Some(manifest.as_path()),
-                    budget.config_file.as_deref(),
+                    options.budget_file(),
                     source.as_ref().ok().map(EvidenceSource::path),
                     options.helper.as_deref(),
                     replay_log,
@@ -231,7 +231,7 @@ pub(super) fn run(
     if let Err(error) = validate_runtime_limits(limits) {
         report
             .diagnostics
-            .push(error.diagnostic(budget.config_file.as_deref()));
+            .push(error.diagnostic(options.budget_file()));
         return;
     }
     let trace = match inputs.trace {
@@ -366,20 +366,21 @@ pub(super) fn run(
 
 pub(super) fn resolve_limits(
     manifest: Option<&ProjectManifest>,
+    path: Option<&Path>,
     options: Option<&BudgetOptions>,
 ) -> Result<BudgetLimits, BudgetError> {
     let defaults = manifest
         .and_then(|manifest| manifest.verify.as_ref())
         .and_then(|verify| verify.budget.clone())
         .unwrap_or_default();
-    let Some(options) = options else {
-        return Ok(defaults);
-    };
-    let limits = match &options.config_file {
+    let limits = match path {
         Some(path) => defaults.override_with(&read_limits(path)?),
         None => defaults,
     };
-    Ok(limits.override_with(&options.limits))
+    Ok(match options {
+        Some(options) => limits.override_with(&options.limits),
+        None => limits,
+    })
 }
 
 fn validate_runtime_limits(limits: &BudgetLimits) -> Result<(), BudgetError> {

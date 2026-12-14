@@ -45,7 +45,7 @@ fn bake_deadline_interrupts_the_publication_lock_wait() {
         scope.spawn(move || {
             let cancelled = AtomicBool::new(false);
             let control = ToolControl::new(&cancelled, Duration::from_millis(300));
-            let output = bake_lighting(root, BakeLightingOptions::default(), &control);
+            let output = bake_lighting(root, BakeLightingOptions::default(), false, &control);
             let _ = send.send(control.finish(Tool::BakeLighting, output));
         });
         let result = receive.recv_timeout(Duration::from_secs(5));

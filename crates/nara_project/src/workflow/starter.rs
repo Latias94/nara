@@ -257,7 +257,8 @@ fn cargo_manifest(
         return Err(StarterError::WrongCheckout);
     }
 
-    let winit_path = checkout.join(field("patch.crates-io.winit.path")?);
+    let winit_path =
+        nara_asset::source::join_native_path(&checkout, field("patch.crates-io.winit.path")?);
     fs::metadata(winit_path.join("Cargo.toml")).map_err(StarterError::CheckoutIo)?;
     let canonical_checkout = checkout.canonicalize().map_err(StarterError::CheckoutIo)?;
     let destination = path::absolute(destination).map_err(|source| StarterError::Create {
@@ -282,7 +283,7 @@ fn cargo_manifest(
                 schema_binary = toml_string(SCHEMA_BINARY),
                 desktop_feature = toml_string(DESKTOP_FEATURE),
                 checkout = portable_path(&canonical_checkout)?,
-                cook_path = portable_path(&canonical_checkout.join("crates/nara_cook"))?,
+                cook_path = portable_path(&canonical_checkout.join("crates").join("nara_cook"))?,
                 winit_path = portable_path(
                     &winit_path
                         .canonicalize()
@@ -321,14 +322,9 @@ fn relative_from(base: &Path, target: &Path) -> Option<PathBuf> {
 }
 
 fn toml_path(path: &Path) -> Result<String, StarterError> {
+    let path = nara_asset::source::strip_verbatim_prefix(path);
     path.to_str()
-        .map(|value| {
-            if path.is_relative() {
-                toml_string(&value.replace(std::path::MAIN_SEPARATOR, "/"))
-            } else {
-                toml_string(value)
-            }
-        })
+        .map(|value| toml_string(&value.replace(std::path::MAIN_SEPARATOR, "/")))
         .ok_or_else(|| StarterError::NonUtf8Checkout(path.to_path_buf()))
 }
 
@@ -350,7 +346,7 @@ fn write_project(
     let mut written = Vec::new();
     let result = (|| {
         for directory in ["assets", "src", "src/bin"] {
-            let path = destination.join(directory);
+            let path = nara_asset::source::join_native_path(destination, directory);
             fs::create_dir(&path)?;
             directories.push(path);
         }
@@ -359,7 +355,7 @@ fn write_project(
             ("Cargo.toml", cargo.as_bytes()),
         ];
         for (name, contents) in files.iter().copied().chain(common) {
-            let path = destination.join(name);
+            let path = nara_asset::source::join_native_path(destination, name);
             let mut file = File::create_new(&path)?;
             written.push(path);
             file.write_all(contents)?;
@@ -376,4 +372,21 @@ fn write_project(
         let _ = fs::remove_dir(destination);
     }
     result.map_err(create_error)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn starter_toml_paths_omit_verbatim_prefix_and_mixed_slashes() {
+    assert_eq!(
+        toml_path(Path::new(r"\\?\D:\checkout\crates\nara_cook")).unwrap(),
+        r#""D:/checkout/crates/nara_cook""#
+    );
+    assert_eq!(
+        toml_path(Path::new(r"\\?\UNC\server\share\nara")).unwrap(),
+        r#""//server/share/nara""#
+    );
+    assert_eq!(
+        toml_path(Path::new(r"..\checkout/crates\nara_cook")).unwrap(),
+        r#""../checkout/crates/nara_cook""#
+    );
 }

@@ -54,9 +54,11 @@ pub(super) fn destination(
     authored: AssetId,
     baked: AssetId,
 ) -> Result<Destination, BakeError> {
-    let asset_root = project.join(index.asset_root().as_str());
+    let asset_root = nara_asset::source::join_native_path(project, index.asset_root().as_str());
     let directory = match explicit {
-        Some(directory) => canonical_or_pending(&project.join(directory))?,
+        Some(directory) => {
+            canonical_or_pending(&nara_asset::source::join_native_path(project, directory))?
+        }
         None => asset_root.join("baked-lighting"),
     };
     let candidate = directory
@@ -77,7 +79,7 @@ pub(super) fn destination(
         .record_for_id(baked)
         .and_then(|row| index.indexed_asset(row))
     {
-        let existing = project.join(record.path());
+        let existing = nara_asset::source::join_native_path(project, record.path());
         if explicit.is_none() || existing == path || existing.parent() == Some(directory.as_path())
         {
             check_meta(record.meta(), authored, baked)?;
@@ -341,7 +343,12 @@ fn check_meta(meta: &AssetMeta, authored: AssetId, baked: AssetId) -> Result<(),
 fn canonical_or_pending(path: &Path) -> Result<PathBuf, BakeError> {
     for ancestor in path.ancestors() {
         match ancestor.canonicalize() {
-            Ok(parent) => return Ok(parent.join(path.strip_prefix(ancestor).map_err(invalid)?)),
+            Ok(parent) => {
+                return Ok(nara_asset::source::join_native_path(
+                    &parent,
+                    path.strip_prefix(ancestor).map_err(invalid)?,
+                ));
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(io_at(ancestor, "resolve the bake output directory")(error)),
         }

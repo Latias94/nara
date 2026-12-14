@@ -116,6 +116,42 @@ pub fn resolve_delivery_asset(
     }
 }
 
+/// The delivery field that selected a root product.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryField {
+    Scenes,
+    Assets,
+    BootAssets,
+}
+
+impl DeliveryField {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scenes => "scenes",
+            Self::Assets => "assets",
+            Self::BootAssets => "boot_assets",
+        }
+    }
+
+    /// Entry scenes always have a scene report. Other roots need one for baked provenance.
+    pub fn checks_scene_freshness(self, importer: &str) -> bool {
+        self == Self::Scenes || importer == nara_asset::BAKED_SCENE_IMPORTER
+    }
+}
+
+/// Walks the configured roots in delivery order for Cook and inspection.
+pub fn delivery_entries(
+    profile: &ProjectDelivery,
+) -> impl Iterator<Item = (DeliveryField, &DeliveryAsset)> {
+    [
+        (DeliveryField::Scenes, &profile.scenes),
+        (DeliveryField::Assets, &profile.assets),
+        (DeliveryField::BootAssets, &profile.boot_assets),
+    ]
+    .into_iter()
+    .flat_map(|(field, entries)| entries.iter().map(move |entry| (field, entry)))
+}
+
 pub fn read_manifest_config(project_dir: &Path) -> Result<ProjectManifest, ProjectCheckError> {
     read_manifest(project_dir, "nara.toml")
 }
@@ -258,11 +294,13 @@ impl CargoPackage {
         self.targets.iter().any(|target| target.name == binary)
             || (self.package.autobins.unwrap_or(true)
                 && (directory
-                    .join("src/bin")
+                    .join("src")
+                    .join("bin")
                     .join(format!("{binary}.rs"))
                     .is_file()
                     || directory
-                        .join("src/bin")
+                        .join("src")
+                        .join("bin")
                         .join(binary)
                         .join("main.rs")
                         .is_file()))
@@ -313,4 +351,23 @@ fn read_manifest<T: serde::de::DeserializeOwned>(
             source,
         },
     })
+}
+
+#[cfg(all(test, windows, feature = "delivery"))]
+#[test]
+fn autobins_resolve_both_layouts_under_a_verbatim_project_root() {
+    use std::fs;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path().canonicalize().unwrap();
+    assert!(project.to_string_lossy().starts_with(r"\\?\"));
+    fs::write(project.join("Cargo.toml"), "[package]\nname = 'fixture'").unwrap();
+    let bin = project.join("src").join("bin");
+    fs::create_dir_all(bin.join("nested")).unwrap();
+    fs::write(bin.join("flat.rs"), "fn main() {}").unwrap();
+    fs::write(bin.join("nested").join("main.rs"), "fn main() {}").unwrap();
+    let package = CargoPackage::read(&project).unwrap();
+    assert!(package.has_binary(&project, "flat"));
+    assert!(package.has_binary(&project, "nested"));
+    assert!(!package.has_binary(&project, "missing"));
 }

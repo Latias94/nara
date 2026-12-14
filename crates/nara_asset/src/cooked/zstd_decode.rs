@@ -1,6 +1,6 @@
 use std::io;
 
-use crate::AssetProductRef;
+use crate::{AssetProductRef, zstd_frame};
 
 use super::{NpakError, resize_bytes};
 
@@ -10,26 +10,11 @@ pub(super) fn decode(
     expected: usize,
     reference: AssetProductRef,
 ) -> Result<Vec<u8>, NpakError> {
-    use zstd::zstd_safe;
-
-    let zstd_error = |code| decompress_error(reference, zstd_safe::get_error_name(code));
-    if !encoded.starts_with(b"\x28\xb5\x2f\xfd")
-        || zstd_safe::find_frame_compressed_size(encoded).map_err(zstd_error)? != encoded.len()
-    {
-        return Err(decompress_error(
-            reference,
-            "expected one standard Zstd frame",
-        ));
-    }
-    let declared = zstd_safe::get_frame_content_size(encoded)
-        .map_err(|_| decompress_error(reference, "invalid Zstd frame content size"))?
-        .ok_or_else(|| decompress_error(reference, "Zstd frame has no content size"))?;
-    check_declared_size(declared, expected, reference)?;
     frame_window(encoded, expected, reference)?;
     let mut decoded = Vec::new();
     resize_bytes(&mut decoded, expected)?;
-    // The native decoder uses the checked output slice as its history buffer.
-    let actual = zstd_safe::decompress(decoded.as_mut_slice(), encoded).map_err(zstd_error)?;
+    let actual = zstd_frame::decode_native(encoded, &mut decoded)
+        .map_err(|source| NpakError::DecompressZstd { reference, source })?;
     check_decoded_size(actual, expected, reference)?;
     Ok(decoded)
 }
@@ -42,48 +27,14 @@ fn frame_window(
     expected: usize,
     reference: AssetProductRef,
 ) -> Result<usize, NpakError> {
-    // RFC 8878 frame header. Inspect it before constructing a decoder or reserving its history.
-    let invalid = |reason| decompress_error(reference, reason);
-    if !encoded.starts_with(b"\x28\xb5\x2f\xfd") {
-        return Err(invalid("expected one standard Zstd frame"));
-    }
-    let Some((&descriptor, mut fields)) = encoded[4..].split_first() else {
-        return Err(invalid("truncated Zstd frame header"));
-    };
-    if descriptor & 0x08 != 0 {
-        return Err(invalid("reserved Zstd frame header bit is set"));
-    }
-    let single_segment = descriptor & 0x20 != 0;
-    let window = if single_segment {
-        None
-    } else {
-        let (&byte, rest) = fields
-            .split_first()
-            .ok_or_else(|| invalid("missing Zstd window"))?;
-        fields = rest;
-        let base = 1u64 << (10 + (byte >> 3));
-        Some(base + (base / 8) * u64::from(byte & 7))
-    };
-    let dictionary_len = [0, 1, 2, 4][usize::from(descriptor & 3)];
-    let (dictionary, fields) = fields
-        .split_at_checked(dictionary_len)
-        .ok_or_else(|| invalid("truncated Zstd dictionary ID"))?;
-    if dictionary.iter().any(|&byte| byte != 0) {
-        return Err(invalid("Zstd dictionaries are unsupported"));
-    }
-    let size_len = [usize::from(single_segment), 2, 4, 8][usize::from(descriptor >> 6)];
-    if size_len == 0 {
-        return Err(invalid("Zstd frame has no content size"));
-    }
-    let size = fields
-        .get(..size_len)
-        .ok_or_else(|| invalid("truncated Zstd frame content size"))?;
-    let mut field = [0; 8];
-    field[..size_len].copy_from_slice(size);
-    let declared = u64::from_le_bytes(field) + if size_len == 2 { 256 } else { 0 };
+    let header = zstd_frame::header(encoded)
+        .map_err(|source| NpakError::DecompressZstd { reference, source })?;
+    let declared = header
+        .content_size
+        .ok_or_else(|| decompress_error(reference, "Zstd frame has no content size"))?;
     check_declared_size(declared, expected, reference)?;
     let limit = expected.max(1024) as u64;
-    let window = window.unwrap_or(declared);
+    let window = header.window;
     if window > limit {
         return Err(decompress_error(
             reference,
@@ -110,10 +61,6 @@ pub(super) fn staged_workspace(
 
 #[cfg(any(target_family = "wasm", test))]
 mod portable {
-    use std::io::Read;
-
-    use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
-
     use super::*;
 
     pub(in crate::cooked) fn decode(
@@ -122,49 +69,11 @@ mod portable {
         reference: AssetProductRef,
     ) -> Result<Vec<u8>, NpakError> {
         let window = frame_window(encoded, expected, reference)?;
-        let mut frame = FrameDecoder::new();
-        frame.set_max_window_size(window as u64);
-        let mut decoder = StreamingDecoder::new_with_decoder(encoded, frame)
-            .map_err(|error| decompress_error(reference, error))?;
-
         let mut decoded = Vec::new();
         resize_bytes(&mut decoded, expected)?;
-        let mut actual = 0;
-        while actual < expected {
-            // Keep each read small so the decoder drains output as it consumes the frame.
-            let end = (actual + 64 * 1024).min(expected);
-            let read = decoder
-                .read(&mut decoded[actual..end])
-                .map_err(|error| decompress_error(reference, error))?;
-            if read == 0 {
-                break;
-            }
-            actual += read;
-        }
+        let actual = zstd_frame::decode_portable(encoded, &mut decoded, window as u64)
+            .map_err(|source| NpakError::DecompressZstd { reference, source })?;
         check_decoded_size(actual, expected, reference)?;
-        if decoder
-            .read(&mut [0])
-            .map_err(|error| decompress_error(reference, error))?
-            != 0
-        {
-            return Err(decompress_error(
-                reference,
-                "Zstd frame exceeds the declared NPAK entry size",
-            ));
-        }
-        if !decoder.get_ref().is_empty() {
-            return Err(decompress_error(
-                reference,
-                "expected one standard Zstd frame",
-            ));
-        }
-        if decoder
-            .decoder
-            .get_checksum_from_data()
-            .is_some_and(|checksum| decoder.decoder.get_calculated_checksum() != Some(checksum))
-        {
-            return Err(decompress_error(reference, "invalid Zstd frame checksum"));
-        }
         Ok(decoded)
     }
 }

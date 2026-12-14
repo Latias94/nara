@@ -7,6 +7,7 @@ use std::{
     process::ExitStatus,
 };
 
+use nara_asset::source::{join_native_path, strip_verbatim_prefix};
 use nara_core::{Diagnostic, DiagnosticSeverity, SourceLoc};
 use serde::{Deserialize, Deserializer};
 use thiserror::Error;
@@ -65,7 +66,7 @@ impl<'paths> BuildRequest<'paths> {
     }
 
     pub fn canonical_manifest(&self, directory: &Path) -> Result<PathBuf, BuildError> {
-        let manifest = directory.join(self.manifest_path).canonicalize()?;
+        let manifest = join_native_path(directory, self.manifest_path).canonicalize()?;
         if !manifest.starts_with(directory) {
             return Err(BuildError::ManifestOutsideProject);
         }
@@ -237,7 +238,7 @@ pub(crate) fn build_interruptible_in_profile(
         "--message-format=json".into(),
         format!("--target={target}").into(),
         "--manifest-path".into(),
-        manifest.as_os_str().to_owned(),
+        strip_verbatim_prefix(&manifest).as_os_str().to_owned(),
         format!("--package={}", request.package).into(),
         format!("--bin={}", request.binary).into(),
     ];
@@ -263,6 +264,7 @@ pub(crate) fn build_interruptible_in_profile(
         let build_dir = metadata
             .build_directory
             .unwrap_or(metadata.target_directory);
+        let build_dir = strip_verbatim_prefix(&build_dir);
         let build_dir = build_dir.to_str().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -273,7 +275,7 @@ pub(crate) fn build_interruptible_in_profile(
         arguments.push(format!("--config=build.build-dir={setting}").into());
         arguments.extend([
             OsString::from("--target-dir"),
-            artifacts.as_os_str().to_owned(),
+            strip_verbatim_prefix(artifacts).as_os_str().to_owned(),
         ]);
     }
     if !rustc_args.is_empty() {
@@ -336,7 +338,7 @@ pub(crate) fn workspace_metadata(
     ]
     .map(OsString::from)
     .to_vec();
-    arguments.push(manifest.as_os_str().to_owned());
+    arguments.push(strip_verbatim_prefix(manifest).as_os_str().to_owned());
     lockfile.append_argument(&mut arguments);
     let mut interrupted = false;
     let (status, output) = crate::process::capture_stdout(

@@ -244,7 +244,7 @@ fn bake_filesystem_failure_preserves_the_diagnostic_and_exit_code() {
     .unwrap();
     fs::write(root.join(".nara"), "occupied").unwrap();
     let output = run(root, &[]);
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(3));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["ok"], false);
     assert_eq!(report["failure_kind"], "tool");
@@ -261,7 +261,7 @@ fn bake_filesystem_failure_preserves_the_diagnostic_and_exit_code() {
         .arg("bake-lighting")
         .output()
         .unwrap();
-    assert_eq!(text.status.code(), Some(2));
+    assert_eq!(text.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&text.stderr).contains("open the project state directory"));
 }
 

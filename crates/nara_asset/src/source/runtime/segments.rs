@@ -134,7 +134,7 @@ struct CancellationState {
 impl SegmentCancellation {
     pub fn cancel(&self) {
         let waiters = {
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             state.cancelled = true;
             std::mem::take(&mut state.waiters)
         };
@@ -144,11 +144,14 @@ impl SegmentCancellation {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.lock().unwrap().cancelled
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cancelled
     }
 
     fn register(&self, waiter: &Arc<Waiter>) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if state.cancelled {
             drop(state);
             waiter.cancel();
@@ -230,7 +233,7 @@ impl SegmentSink {
     pub fn copy_chunk(&self, len: usize, copy: impl FnOnce(&mut [u8])) -> Result<(), SegmentError> {
         let inner = self.inner.upgrade().ok_or(SegmentError::Cancelled)?;
         let checked = {
-            let mut storage = inner.storage.lock().unwrap();
+            let mut storage = inner.storage.lock().unwrap_or_else(PoisonError::into_inner);
             let flight = storage
                 .inflight
                 .get_mut(&self.segment)
@@ -264,7 +267,7 @@ impl SegmentSink {
             staging.digest.update(&staging.bytes[start..end]);
         }
         let restored = {
-            let mut storage = inner.storage.lock().unwrap();
+            let mut storage = inner.storage.lock().unwrap_or_else(PoisonError::into_inner);
             storage
                 .inflight
                 .get_mut(&self.segment)
@@ -308,7 +311,7 @@ impl SegmentSink {
             return;
         };
         let (staging, transport) = {
-            let mut storage = inner.storage.lock().unwrap();
+            let mut storage = inner.storage.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(flight) = storage
                 .inflight
                 .get_mut(&self.segment)
@@ -333,7 +336,7 @@ impl SegmentSink {
         let verified = result.and_then(|()| inner.verify(self.segment, &staging, &self.generation));
         drop(staging);
         let (flight, result) = {
-            let mut storage = inner.storage.lock().unwrap();
+            let mut storage = inner.storage.lock().unwrap_or_else(PoisonError::into_inner);
             if !storage
                 .inflight
                 .get(&self.segment)
@@ -359,7 +362,7 @@ impl SegmentSink {
     ) -> Result<(), SegmentError> {
         let inner = self.inner.upgrade().ok_or(SegmentError::Cancelled)?;
         let result = {
-            let mut storage = inner.storage.lock().unwrap();
+            let mut storage = inner.storage.lock().unwrap_or_else(PoisonError::into_inner);
             let flight = storage
                 .inflight
                 .get_mut(&self.segment)
@@ -422,7 +425,7 @@ struct WaiterState {
 impl Waiter {
     fn finish(&self, result: Result<(), SegmentError>) {
         let waker = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.result.is_some() {
                 return;
             }
@@ -437,7 +440,7 @@ impl Waiter {
     fn cancel(self: &Arc<Self>) {
         if let Some(inner) = self.inner.upgrade() {
             let abandoned = {
-                let mut storage = inner.storage.lock().unwrap();
+                let mut storage = inner.storage.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(flight) = storage.inflight.get_mut(&self.segment) {
                     flight.waiters.retain(|waiter| !Arc::ptr_eq(waiter, self));
                     if flight.waiters.is_empty() {
@@ -687,7 +690,11 @@ impl SegmentedAssetBackend {
         });
         let subscription = Subscription(waiter.clone());
         let start = {
-            let mut storage = self.0.storage.lock().unwrap();
+            let mut storage = self
+                .0
+                .storage
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if storage.resident.contains_key(&id) {
                 return Ok(());
             }
@@ -723,7 +730,7 @@ impl SegmentedAssetBackend {
             self.start(request, sink);
         }
         let result = poll_fn(|context| {
-            let mut state = waiter.state.lock().unwrap();
+            let mut state = waiter.state.lock().unwrap_or_else(PoisonError::into_inner);
             match &state.result {
                 Some(result) => Poll::Ready(result.clone()),
                 None => {
@@ -767,7 +774,7 @@ impl SegmentedAssetBackend {
             .0
             .storage
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .inflight
             .get(&sink.segment)
             .is_some_and(|flight| Arc::ptr_eq(&flight.generation, &sink.generation))
@@ -776,7 +783,11 @@ impl SegmentedAssetBackend {
         }
         match self.0.transport.get(request, sink.clone()) {
             Ok(handle) => {
-                let mut storage = self.0.storage.lock().unwrap();
+                let mut storage = self
+                    .0
+                    .storage
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 if let Some(flight) = storage.inflight.get_mut(&sink.segment).filter(|flight| {
                     Arc::ptr_eq(&flight.generation, &sink.generation)
                         && flight.state.needs_transport()
@@ -825,7 +836,11 @@ impl SegmentedAssetBackend {
         let Some(product) = self.manifest().index().get(&reference) else {
             return Err(AssetLoadError::NotFound { reference });
         };
-        let storage = self.0.storage.lock().unwrap();
+        let storage = self
+            .0
+            .storage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let resident = storage
             .resident
             .get(&product.segment)

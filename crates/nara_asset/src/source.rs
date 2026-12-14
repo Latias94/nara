@@ -1,5 +1,8 @@
 //! Stable asset IDs in a flat virtual byte source.
 
+mod native_path;
+pub use native_path::{join_native_path, strip_verbatim_prefix};
+
 use std::io;
 
 pub use nara_core::vfs::MemoryAssetSource;
@@ -96,6 +99,10 @@ mod runtime;
     any(unix, windows)
 ))]
 pub(crate) use runtime::ProjectCatalogueUpdate;
+#[cfg(all(feature = "runtime", feature = "authoring", any(unix, windows)))]
+pub(crate) use runtime::ProjectImport;
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+pub(crate) use runtime::ProjectImportInputs;
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 pub(crate) use runtime::ProjectInput;
 #[cfg(feature = "runtime")]

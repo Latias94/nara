@@ -325,7 +325,7 @@ fn cache_path(project_dir: &Path, cache: &str) -> io::Result<PathBuf> {
             "the Schema cache directory must be a direct project directory",
         ));
     }
-    Ok(root.join(cache))
+    Ok(nara_asset::source::join_native_path(&root, cache))
 }
 
 #[cfg(test)]
@@ -416,7 +416,7 @@ mod tests {
     fn only_successful_valid_producer_output_replaces_the_schema_cache() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let cache_path = root.join(SCHEMA_CACHE_PATH);
+        let cache_path = nara_asset::source::join_native_path(root, SCHEMA_CACHE_PATH);
         let success = ExitStatus::from_raw(0);
         let failure = ExitStatus::from_raw(256);
         let catalog = ComponentSchemaCatalog::default();

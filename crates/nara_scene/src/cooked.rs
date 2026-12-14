@@ -105,9 +105,14 @@ struct CookedRows<'a> {
 impl<'a> CookedScene<'a> {
     /// Validates framing, identity tables, hierarchy, column ordering, and the schema-set digest.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, CookedSceneError> {
-        let mut reader = Reader::new(bytes);
+        let mut reader = Reader::product(bytes)?;
         reader.versioned(wire::MAGIC)?;
         let entity_count = reader.read_u32()? as usize;
+        if entity_count > nara_scene_data::prefab_identity::MAX_EXPANDED_ENTITIES {
+            return Err(CookedSceneError::Format(
+                "scene entity count exceeds the limit",
+            ));
+        }
         let column_count = reader.read_u32()? as usize;
         let digest = reader.read_array()?;
         let (assets, deferred_assets) = reader.asset_tables()?;
@@ -579,6 +584,8 @@ pub enum CookedSceneError {
     UnsupportedVersion(u16),
     #[error("unsupported cooked scene or prefab flags {0:#06x}")]
     UnsupportedFlags(u16),
+    #[error("could not reserve storage for cooked scene or prefab")]
+    Allocation(#[from] std::collections::TryReserveError),
     #[error("invalid cooked scene or prefab framing: {0}")]
     Format(&'static str),
     #[error("cooked entity {entity} has invalid parent index {parent}")]

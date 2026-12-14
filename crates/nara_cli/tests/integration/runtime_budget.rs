@@ -1340,18 +1340,11 @@ fn cli_perf_suite_merges_budget_file_and_skips_capture_without_capture_budgets()
     // --budget-file must feed perf budgets even when nara.toml has no [verify.budget].
     let failed = verify(
         root,
-        &[
-            "--suite",
-            "perf",
-            "--budget",
-            "--budget-file",
-            "perf-limits.json",
-            "--budget-report",
-            "snapshot.json",
-        ],
+        &["--suite", "perf", "--budget-file", "perf-limits.json"],
         1,
     );
     assert_eq!(failed["perf"]["budgets"]["max_assets"], 1);
+    assert!(failed.get("budget").is_none());
     assert!(
         failed["diagnostics"]
             .as_array()

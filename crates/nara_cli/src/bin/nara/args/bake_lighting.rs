@@ -48,12 +48,7 @@ pub(super) fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, Str
             _ => return Err(unknown_option(&arg)),
         }
     }
-    if options.include_direct
-        && seen.contains(std::ffi::OsStr::new("--mode"))
-        && options.mode != BakeLightingMode::Static
-    {
-        return Err("--include-direct requires --mode static when --mode is specified".into());
-    }
+    options.validate_mode(seen.contains(std::ffi::OsStr::new("--mode")))?;
     if options.samples == 0 {
         return Err("--samples must be positive".into());
     }

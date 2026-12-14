@@ -191,6 +191,33 @@ fn verify_checks_explicitly_selected_baked_scene_once() {
 }
 
 #[test]
+fn verify_checks_non_entry_bakes_without_adding_spatial_runs() {
+    use crate::workflow::verify::{VerifyOptions, verify_project};
+    let fixture = scene_project(SCENE);
+    let root = fixture.path();
+    let baked = bake_scene_fixture(root);
+    for field in ["assets", "boot_assets"] {
+        fs::write(root.join("nara.toml"), format!(
+            "[project]\nname = 'Fixture'\nversion = '1.0.0'\n[delivery]\nscenes = ['{SCENE}']\n{field} = ['{baked}']\n"
+        )).unwrap();
+        let inspected = inspect_project(root).unwrap();
+        assert_eq!(inspected.delivery_scenes.len(), 2);
+        assert_eq!(inspected.delivery_scenes[1].entry_uuid, baked);
+        let report = verify_project(root, &VerifyOptions::default(), || false, |_| {}, |_| {});
+        assert!(report.ok, "{:?}", report.diagnostics);
+        assert_eq!(report.delivery_scenes.len(), 2);
+        assert_eq!(report.static_scenes.unwrap().len(), 1);
+    }
+    let path = root.join("assets/level.scene.ron");
+    let previous = fs::read_to_string(&path).unwrap();
+    fs::write(path, format!("{previous}\n// modified")).unwrap();
+    let report = verify_project(root, &VerifyOptions::default(), || false, |_| {}, |_| {});
+    assert!(report.diagnostics.iter().any(|diagnostic| diagnostic.code
+        == "nara.delivery.stale_baked_scene"
+        && diagnostic.asset_id == Some(baked)));
+}
+
+#[test]
 fn inspect_and_verify_report_cook_delivery_resolution_errors() {
     use crate::{
         play::ProjectTrust,
@@ -583,7 +610,7 @@ fn baked_delivery_entry_resolves_to_authored_preview_snapshot_and_verification()
     let manifest = read_manifest_config(root).unwrap();
     let shot = resolve_shot_scene(root, &manifest, None, false, &mut Vec::new()).unwrap();
     assert_eq!(shot, baked);
-    let archive = cook_capture_archive(
+    let (archive, diagnostics) = cook_capture_archive(
         root,
         manifest,
         shot,
@@ -592,6 +619,11 @@ fn baked_delivery_entry_resolves_to_authored_preview_snapshot_and_verification()
         |_| {},
     )
     .unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "nara.delivery.unverified_baked_scene")
+    );
     assert_eq!(
         NpakArchive::open(&archive).unwrap().read(shot).unwrap(),
         baked_bytes

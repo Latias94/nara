@@ -565,7 +565,7 @@ pub fn cook_capture_archive(
     trust: ProjectTrust,
     mut stop: impl FnMut() -> bool,
     mut emit: impl FnMut(BuildEvent),
-) -> Result<tempfile::TempPath, DeliveryError> {
+) -> Result<(tempfile::TempPath, Vec<crate::diagnostics::Diagnostic>), DeliveryError> {
     let project = project.canonicalize()?;
     let profile = manifest
         .delivery
@@ -602,7 +602,7 @@ pub fn cook_capture_archive(
         &[],
         archive.as_file(),
     )?;
-    Ok(archive.into_temp_path())
+    Ok((archive.into_temp_path(), cooker.scene_diagnostics()))
 }
 
 fn cook_with_policy(
@@ -984,7 +984,7 @@ fn load_schemas(
                 produced.publish(&cache(), &mut *stop)?;
                 // Seed authoring schema cache if absent so fresh projects/MCP cook expose schemas,
                 // without overwriting an existing dev-feature authoring cache with release-only types.
-                if !project.join(SCHEMA_CACHE_PATH).try_exists()? {
+                if !nara_asset::source::join_native_path(project, SCHEMA_CACHE_PATH).try_exists()? {
                     produced.publish(SCHEMA_CACHE_PATH, stop)?;
                 }
             }
