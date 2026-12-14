@@ -21,6 +21,7 @@ use super::{NavTileBounds, NavTileCoord, NavTileError, TiledNavMesh3d};
 pub struct NavMeshTile3d {
     pub(super) mesh: NavMesh3dAsset,
     pub(super) generation: u64,
+    pub(super) publication: u64,
     pub(super) obstacle_revision: u64,
     pub(super) blocked: HashSet<u32>,
     edges: Vec<BoundaryEdge>,
@@ -208,6 +209,7 @@ impl NavMeshTile3d {
         Self {
             mesh,
             generation: 0,
+            publication: 0,
             obstacle_revision: 0,
             blocked: HashSet::new(),
             edges: Vec::new(),

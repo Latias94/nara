@@ -8,7 +8,6 @@ use super::{
     CanonicalDigest, RollbackWorldRunner,
     digest::entity_order,
     scope::EntityScope,
-    spatial,
     world::{SavedWorld, check_unique_keys},
 };
 
@@ -39,6 +38,23 @@ pub(super) fn register(runner: &mut RollbackWorldRunner) -> Result<(), NetError>
     Ok(())
 }
 
+pub(super) fn validate_local(world: &World) -> Result<(), NetError> {
+    super::scope::reject_local_components(
+        world,
+        &[
+            #[cfg(feature = "nav-2d")]
+            world.component_id::<nara_nav::NavAgent2d>(),
+            #[cfg(feature = "nav-2d")]
+            world.component_id::<nara_nav::NavObstacle2d>(),
+            #[cfg(feature = "nav-3d")]
+            world.component_id::<nara_nav::NavAgent3d>(),
+            #[cfg(feature = "nav-3d")]
+            world.component_id::<nara_nav::NavObstacle3d>(),
+        ],
+        "RollbackLocal entities cannot carry navigation agents or obstacles",
+    )
+}
+
 #[cfg(feature = "nav-3d")]
 pub(super) fn validate(world: &World) -> Result<(), NetError> {
     if !nara_nav::rollback::tiled_bakes_are_checkpointable(world) {
@@ -55,8 +71,11 @@ fn register_2d(runner: &mut RollbackWorldRunner) -> Result<(), NetError> {
         NavAgent2d, NavMesh2dQuery, NavObstacle2d, NavSteeringState2d, rollback::NavCheckpoint2d,
     };
 
+    runner.support_checkpoint_resource_id(NavCheckpoint2d::requirement());
     runner.support_checkpoint_resource::<NavSteeringState2d>();
-    spatial::register_2d(runner);
+    runner.add_scope_source(|world, entities| {
+        entities.extend(NavCheckpoint2d::history_entities(world))
+    });
     runner.register_component_capture::<NavAgent2d>(NavAgent2d::checkpoint_eq);
     runner.register_component_capture::<NavObstacle2d>(PartialEq::eq);
     runner.add_capture(|world, scope| {
@@ -91,11 +110,11 @@ fn register_3d(runner: &mut RollbackWorldRunner) -> Result<(), NetError> {
         NavAgent3d, NavMesh3dQuery, NavObstacle3d, NavSteeringState3d, TiledNavMesh3d,
         rollback::NavCheckpoint3d,
     };
-    use nara_scene_data::spatial::WorldOriginOffset3d;
-
+    runner.support_checkpoint_resource_id(NavCheckpoint3d::requirement());
     runner.support_checkpoint_resource::<NavSteeringState3d>();
-    spatial::register_3d(runner);
-    runner.register_resource_capture::<WorldOriginOffset3d>();
+    runner.add_scope_source(|world, entities| {
+        entities.extend(NavCheckpoint3d::history_entities(world))
+    });
     runner.register_component_capture::<NavAgent3d>(NavAgent3d::checkpoint_eq);
     runner.register_component_capture::<NavObstacle3d>(PartialEq::eq);
     runner.add_capture(|world, scope| {
@@ -112,15 +131,6 @@ fn register_3d(runner: &mut RollbackWorldRunner) -> Result<(), NetError> {
         let world = app.world();
         let query = world.get_resource::<NavMesh3dQuery>();
         let tiled = world.get_resource::<TiledNavMesh3d>();
-        let origin = world.get_resource::<WorldOriginOffset3d>();
-        digest.push_bool(origin.is_some());
-        if let Some(origin) = origin {
-            digest.push_u64(origin.generation);
-            digest.push_vec3(origin.last_delta)?;
-            for value in origin.accumulated_offset {
-                digest.push_f64(value)?;
-            }
-        }
         NavCheckpoint3d::write_digest(world, |entity| scope.ordinal(entity), digest)?;
         write_rows(world, scope, digest, |agent: &NavAgent3d, digest| {
             Ok(agent.write_checkpoint_digest(query, tiled, digest)?)

@@ -56,7 +56,6 @@ struct Motion {
 
 /// Position history and remaining replans for the fixed-step 3D steering solver.
 #[derive(Clone, Default, PartialEq, Resource)]
-#[require(nara_app::FixedCheckpointRequirement("NavSteeringState3d"))]
 pub struct NavSteeringState3d {
     pub(crate) previous: HashMap<Entity, Vec3>,
     pub(crate) budget: RepathBudget,

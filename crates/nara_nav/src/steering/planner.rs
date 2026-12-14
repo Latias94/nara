@@ -181,7 +181,8 @@ impl NavAgent3d {
         let replan = plan.is_none_or(|plan| {
             plan.waiting_for_surface
                 || plan.area_mask != self.area_mask
-                || plan.max_snap_distance.to_bits() != self.max_snap_distance.to_bits()
+                || canonical_f32_bits(plan.max_snap_distance)
+                    != canonical_f32_bits(self.max_snap_distance)
                 || (self.auto_repath
                     && (!plan.auto_repath
                         || revised
@@ -246,6 +247,7 @@ impl NavAgent3d {
                 identity: Arc::clone(nav.identity()),
                 filter_revision: Arc::clone(nav.filter_revision()),
                 surface_revision: nav.surface_revision(),
+                surface_publication: Arc::clone(nav.surface_publication()),
                 area_mask: self.area_mask,
                 max_snap_distance: self.max_snap_distance,
                 auto_repath: self.auto_repath,
@@ -257,9 +259,12 @@ impl NavAgent3d {
         let scene_changed = !Arc::ptr_eq(&plan.identity, nav.identity());
         let filter_changed = !Arc::ptr_eq(&plan.filter_revision, nav.filter_revision())
             || plan.area_mask != self.area_mask;
-        let snap_changed = plan.max_snap_distance.to_bits() != self.max_snap_distance.to_bits();
-        let changed =
-            scene_changed || filter_changed || plan.surface_revision != nav.surface_revision();
+        let snap_changed = canonical_f32_bits(plan.max_snap_distance)
+            != canonical_f32_bits(self.max_snap_distance);
+        let revision_changed = plan.surface_revision != nav.surface_revision();
+        let publication_changed =
+            !Arc::ptr_eq(&plan.surface_publication, nav.surface_publication());
+        let changed = scene_changed || filter_changed || revision_changed || publication_changed;
         let invalid = changed
             && self
                 .path
@@ -275,8 +280,10 @@ impl NavAgent3d {
                 || snap_changed
                 || (!plan.auto_repath && self.path.is_none())
                 || (self.path.is_none()
-                    && nav
-                        .changed_since(plan.surface_revision, |coord| plan.watch.observes(coord)));
+                    && (publication_changed && !revision_changed
+                        || nav.changed_since(plan.surface_revision, |coord| {
+                            plan.watch.observes(coord)
+                        })));
         }
         if plan.needs_search || plan.waiting_for_surface {
             plan.waiting_for_surface =
@@ -302,6 +309,7 @@ impl NavAgent3d {
         plan.identity = Arc::clone(nav.identity());
         plan.filter_revision = Arc::clone(nav.filter_revision());
         plan.surface_revision = nav.surface_revision();
+        plan.surface_publication = Arc::clone(nav.surface_publication());
         plan.area_mask = self.area_mask;
         plan.max_snap_distance = self.max_snap_distance;
         plan.auto_repath = self.auto_repath;
@@ -314,6 +322,10 @@ impl NavAgent3d {
             plan.needs_search = self.auto_repath;
         }
     }
+}
+
+fn canonical_f32_bits(value: f32) -> u32 {
+    if value == 0.0 { 0 } else { value.to_bits() }
 }
 
 fn waypoint_reached(waypoint: Vec3, position: DVec3) -> bool {
@@ -342,6 +354,54 @@ mod tests {
         )
         .unwrap();
         nav.insert_tile(coord, NavMeshTile3d::new(mesh)).unwrap();
+    }
+
+    #[test]
+    fn signed_zero_snap_distance_preserves_existing_plans_and_search_budget() {
+        let mut tiled = TiledNavMesh3d::default();
+        let coord = NavTileCoord::new(0, 0);
+        insert_flat_tile(&mut tiled, coord);
+        let query =
+            NavMesh3dQuery::new(Arc::new(tiled.tile(coord).unwrap().mesh().clone())).unwrap();
+        let start = Vec3::new(1.0, 0.0, 2.0);
+        let goal = Vec3::new(5.0, 0.0, 3.0);
+        let filter = NavQueryFilter::default();
+
+        for grid in [None, Some(&tiled)] {
+            let mut agent = NavAgent3d::autonomous(goal);
+            let mut budget = RepathBudget::default();
+            let plan = |agent: &mut NavAgent3d, budget: &mut RepathBudget| {
+                if let Some(grid) = grid {
+                    agent.update_tiled_plan(grid, &filter, start, goal, budget);
+                } else {
+                    agent.update_plan(&query, &filter, start, goal, budget);
+                }
+            };
+            agent.max_snap_distance = 0.0;
+            budget.begin_tick(1);
+            plan(&mut agent, &mut budget);
+            assert!(agent.has_path());
+            #[cfg(feature = "rollback")]
+            let saved = agent.clone();
+
+            agent.max_snap_distance = -0.0;
+            budget.begin_tick(2);
+            let capacity = budget.remaining;
+            plan(&mut agent, &mut budget);
+            assert_eq!(budget.remaining, capacity);
+            #[cfg(feature = "rollback")]
+            {
+                let digest = |agent: &NavAgent3d| {
+                    let mut digest = nara_input::replay::CanonicalDigest::new("signed-zero-snap");
+                    agent
+                        .write_checkpoint_digest(Some(&query), grid, &mut digest)
+                        .unwrap();
+                    digest.finish()
+                };
+                assert!(agent.checkpoint_eq(&saved));
+                assert_eq!(digest(&agent), digest(&saved));
+            }
+        }
     }
 
     #[test]

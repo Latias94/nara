@@ -78,11 +78,11 @@ fn out_of_order_publications_preserve_the_load_epoch_with_two_slots() {
     let mut driver = Driver::default();
     let mut grid = TiledNavMesh3d::default().with_baker(ShapeBake(0.0));
     grid.insert_tile(WEST, tile(WEST, 0.0)).unwrap();
-    let old = grid.mark_dirty(WEST).unwrap();
+    let old = grid.mark_dirty(WEST).unwrap().generation();
     driver.frame(&mut grid, 2);
     grid.remove_tile(WEST).unwrap();
     grid.insert_tile(WEST, tile(WEST, 1.0)).unwrap();
-    let new = grid.mark_dirty(WEST).unwrap();
+    let new = grid.mark_dirty(WEST).unwrap().generation();
     assert!(new > grid.tile_generation(WEST).unwrap());
     driver.frame(&mut grid, 2);
     driver.complete(new, Some(tile(WEST, 2.0)));
@@ -98,10 +98,10 @@ fn out_of_order_publications_preserve_the_load_epoch_with_two_slots() {
 fn replacing_the_baker_requeues_running_tiles_and_discards_their_old_results() {
     let mut driver = Driver::default();
     let mut grid = TiledNavMesh3d::default().with_baker(ShapeBake(0.0));
-    let west = grid.mark_dirty(WEST).unwrap();
-    let east = grid.mark_dirty(EAST).unwrap();
+    let west = grid.mark_dirty(WEST).unwrap().generation();
+    let east = grid.mark_dirty(EAST).unwrap().generation();
     driver.frame(&mut grid, 2);
-    let latest = grid.mark_dirty(WEST).unwrap();
+    let latest = grid.mark_dirty(WEST).unwrap().generation();
 
     grid = grid.with_baker(ShapeBake(5.0));
     let new_east = Arc::new(Mutex::new(None));
@@ -149,8 +149,8 @@ fn replacing_the_baker_requeues_running_tiles_and_discards_their_old_results() {
 fn rebasing_keeps_queued_and_in_flight_bakes_in_the_source_frame() {
     let mut driver = Driver::default();
     let mut grid = TiledNavMesh3d::default().with_baker(ShapeBake(0.0));
-    let west = grid.mark_dirty(WEST).unwrap();
-    let east = grid.mark_dirty(EAST).unwrap();
+    let west = grid.mark_dirty(WEST).unwrap().generation();
+    let east = grid.mark_dirty(EAST).unwrap().generation();
     driver.frame(&mut grid, 1);
     let source_bounds = grid.config().tile_bounds(EAST).unwrap();
     let delta = Vec3::new(-50_000.0, -5.0, 13.0);
@@ -177,7 +177,7 @@ fn queued_and_in_flight_requests_cannot_resurrect_unloaded_tiles_or_cross_scenes
     let mut driver = Driver::default();
     let mut grid = TiledNavMesh3d::default().with_baker(ShapeBake(0.0));
     grid.insert_tile(WEST, tile(WEST, 0.0)).unwrap();
-    let running = grid.mark_dirty(WEST).unwrap();
+    let running = grid.mark_dirty(WEST).unwrap().generation();
     let queued = grid.mark_dirty(EAST).unwrap();
     driver.frame(&mut grid, 1);
     grid.remove_tile(EAST);
@@ -189,11 +189,11 @@ fn queued_and_in_flight_requests_cannot_resurrect_unloaded_tiles_or_cross_scenes
     assert!(grid.slots.is_empty());
     assert!(
         !grid
-            .publish_dirty_tile(EAST, queued, Some(tile(EAST, 0.0)))
+            .publish_dirty_tile(EAST, &queued, Some(tile(EAST, 0.0)))
             .unwrap()
     );
 
-    let running = grid.mark_dirty(WEST).unwrap();
+    let running = grid.mark_dirty(WEST).unwrap().generation();
     grid.mark_dirty(EAST).unwrap();
     driver.frame(&mut grid, 1);
     let mut replacement = TiledNavMesh3d::default();
@@ -255,7 +255,7 @@ fn queued_bake_uses_fractional_source_grid_without_inverting_the_local_config() 
         .with_baker(ShapeBake(0.0));
     let mut driver = Driver::default();
     let source_bounds = config.tile_bounds(WEST).unwrap();
-    let generation = grid.mark_dirty(WEST).unwrap();
+    let generation = grid.mark_dirty(WEST).unwrap().generation();
     let translation = DVec3::new(-50_000.0, -6.0, -50_000.0);
     grid.set_source_to_local(translation);
     assert_ne!(grid.config().origin, config.origin);
@@ -323,16 +323,16 @@ fn a_streamed_publication_supersedes_an_older_bake_in_the_same_load() {
     let mut driver = Driver::default();
     let mut grid = TiledNavMesh3d::default().with_baker(ShapeBake(0.0));
     grid.insert_tile(WEST, tile(WEST, 0.0)).unwrap();
-    let first = grid.mark_dirty(WEST).unwrap();
+    let first = grid.mark_dirty(WEST).unwrap().generation();
     driver.frame(&mut grid, 1);
     let latest = grid.mark_dirty(WEST).unwrap();
     assert!(
-        grid.publish_dirty_tile(WEST, latest, Some(tile(WEST, 2.0)))
+        grid.publish_dirty_tile(WEST, &latest, Some(tile(WEST, 2.0)))
             .unwrap()
     );
     driver.complete(first, Some(tile(WEST, 1.0)));
     driver.frame(&mut grid, 1);
-    assert_eq!(grid.tile_generation(WEST), Some(latest));
+    assert_eq!(grid.tile_generation(WEST), Some(latest.generation()));
     assert_eq!(driver.stats.discarded_stale_bakes, 1);
 }
 
@@ -414,14 +414,14 @@ fn avoidance_only_motion_leaves_the_restoration_ticket_unchanged() {
     track(&mut grid, 0.0, [avoidance_only(2.0)]);
     assert_eq!(grid.dirty.queued(), 0);
     track(&mut grid, 0.0, [door(entity, 3.0)]);
-    let carved = grid.dirty.desired_generation(WEST).unwrap();
+    let carved = grid.dirty.pending_ticket(WEST).unwrap();
     assert!(
-        grid.publish_dirty_tile(WEST, carved, Some(tile(WEST, 0.0)))
+        grid.publish_dirty_tile(WEST, &carved, Some(tile(WEST, 0.0)))
             .unwrap()
     );
     track(&mut grid, 0.0, [avoidance_only(4.0)]);
     let restored = grid.dirty.desired_generation(WEST).unwrap();
-    assert!(restored > carved);
+    assert!(restored > carved.generation());
     track(&mut grid, 0.0, [avoidance_only(5.0)]);
     assert_eq!(grid.dirty.desired_generation(WEST), Some(restored));
 }
@@ -485,9 +485,9 @@ fn a_giant_obstacle_only_queues_loaded_coverage_and_footprints_stay_bounded() {
             max: Vec2::splat(8_000.0)
         }]
     );
-    let version = grid.dirty.desired_generation(WEST).unwrap();
+    let version = grid.dirty.pending_ticket(WEST).unwrap();
     assert!(
-        grid.publish_dirty_tile(WEST, version, Some(tile(WEST, 1.0)))
+        grid.publish_dirty_tile(WEST, &version, Some(tile(WEST, 1.0)))
             .unwrap()
     );
     assert_eq!(grid.dirty.queued(), 0);

@@ -5,7 +5,6 @@ use crate::NetError;
 use super::{
     CanonicalDigest, RollbackWorldRunner,
     scope::EntityScope,
-    spatial,
     world::{SavedWorld, check_unique_keys},
 };
 
@@ -30,6 +29,14 @@ pub(super) fn digest(
     Ok(())
 }
 
+pub(super) fn validate_local(world: &World) -> Result<(), NetError> {
+    #[cfg(feature = "physics-2d")]
+    two_d::validate_local(world)?;
+    #[cfg(feature = "physics-3d")]
+    three_d::validate_local(world)?;
+    Ok(())
+}
+
 // The native checkpoint and ECS inputs must be restored as one boundary. Capture physics
 // components even if their entity is disabled or hasn't registered with Rapier yet.
 macro_rules! capture_components {
@@ -43,6 +50,22 @@ mod two_d {
     use nara_physics2d::{TilemapColliderCheckpoint2d, prelude::*};
 
     use super::*;
+
+    pub(super) fn validate_local(world: &World) -> Result<(), NetError> {
+        crate::rollback::scope::reject_local_components(
+            world,
+            &[
+                world.component_id::<RigidBody2d>(),
+                world.component_id::<Collider2d>(),
+                world.component_id::<ColliderShape2d>(),
+                world.component_id::<CompoundCollider2d>(),
+                world.component_id::<TilemapColliders2d>(),
+                world.component_id::<TilemapColliderGrid2d>(),
+                world.component_id::<CharacterMotor2d>(),
+            ],
+            "RollbackLocal entities cannot carry 2D solver or tilemap collider components",
+        )
+    }
 
     pub(super) fn register(runner: &mut RollbackWorldRunner) {
         if !runner.app().world().contains_resource::<PhysicsWorld2d>() {
@@ -61,7 +84,6 @@ mod two_d {
                 }),
             }
         });
-        spatial::register_2d(runner);
         capture_components!(
             runner,
             TilemapColliderGrid2d,
@@ -188,20 +210,53 @@ mod three_d {
     use nara_scene_data::{
         SpatialDiscontinuity,
         components::{Collider3dSource, MeshCollider3d, ModelScene3dSource},
-        spatial::WorldOriginOffset3d,
     };
 
     use super::*;
     use crate::rollback::digest::entity_order;
+
+    pub(super) fn validate_local(world: &World) -> Result<(), NetError> {
+        use crate::rollback::{
+            RollbackLocal,
+            scope::{entities_with, reject_local_components},
+        };
+
+        reject_local_components(
+            world,
+            &[
+                world.component_id::<RigidBody3d>(),
+                world.component_id::<Collider3d>(),
+                world.component_id::<Collider3dSource>(),
+                world.component_id::<MeshCollider3d>(),
+                world.component_id::<CompoundCollider3d>(),
+                world.component_id::<AuthoredCollider>(),
+                world.component_id::<CharacterMotor3d>(),
+            ],
+            "RollbackLocal entities cannot carry 3D solver components",
+        )?;
+        if entities_with::<ModelScene3dSource>(world).any(|entity| {
+            world.get::<RollbackLocal>(entity).is_some()
+                && world
+                    .get::<ModelScene3dSource>(entity)
+                    .is_some_and(ModelScene3dSource::uses_convex_hull_set)
+        }) {
+            return Err(NetError::InvalidConfig(
+                "RollbackLocal models cannot produce convex-hull colliders",
+            ));
+        }
+        Ok(())
+    }
 
     pub(super) fn register(runner: &mut RollbackWorldRunner) {
         if !runner.app().world().contains_resource::<PhysicsWorld3d>() {
             return;
         }
         runner.support_checkpoint_resource::<PhysicsWorld3d>();
-        spatial::register_3d(runner);
         runner.register_scoped_capture::<SpatialDiscontinuity>(PartialEq::eq);
-        runner.register_scoped_capture::<ModelScene3dSource>(PartialEq::eq);
+        runner.register_conditional_component_capture::<ModelScene3dSource>(
+            PartialEq::eq,
+            ModelScene3dSource::uses_convex_hull_set,
+        );
         capture_components!(
             runner,
             Collider3dSource,
@@ -242,7 +297,6 @@ mod three_d {
         runner.register_component_capture::<MeshCollider3d>(|a, b| {
             a.mode == b.mode && std::sync::Arc::ptr_eq(&a.mesh, &b.mesh)
         });
-        runner.register_resource_capture::<WorldOriginOffset3d>();
         runner.add_capture(|world, _| {
             let checkpoint = world
                 .get_resource::<PhysicsWorld3d>()

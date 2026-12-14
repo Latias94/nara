@@ -13,10 +13,14 @@ use nara_input::{
     FixedInputOverride, RecordedActions, replay::FixedInputReplay,
 };
 use nara_reflect::Schema;
+use nara_scene_data::spatial::WorldOriginOffset3d;
 
 use super::{
-    CanonicalDigest, RollbackLocal, RollbackTracked, digest::entity_order, input_queue::next_tick,
-    scope::EntityScope,
+    CanonicalDigest, RollbackLocal, RollbackTracked,
+    digest::entity_order,
+    input_queue::next_tick,
+    scope::{EntityScope, ScopeSource},
+    spatial,
 };
 
 /// The deterministic random stream owned by the simulation. Fixed systems can use it directly
@@ -30,10 +34,17 @@ impl Default for RollbackRng {
     }
 }
 
-type RestoreWorld = Box<dyn Fn(&mut World, &[Entity]) -> Result<(), NetError> + Send + Sync>;
+type RestoreWorld =
+    Box<dyn Fn(&mut World, &RestoreEntities<'_>) -> Result<(), NetError> + Send + Sync>;
 type Capture = Box<dyn Fn(&World, &EntityScope) -> SavedWorld>;
 type WriteDigest = Box<dyn Fn(&App, &EntityScope, &mut CanonicalDigest) -> Result<(), NetError>>;
 type ResolveComponent = fn(&World) -> Option<ComponentId>;
+
+pub(super) struct RestoreEntities<'a> {
+    checkpoint: &'a [Entity],
+    extra: &'a [Entity],
+    tracked: &'a HashMap<TypeId, ResolveComponent>,
+}
 
 pub(super) struct SavedWorld {
     pub(super) entities: Vec<Entity>,
@@ -46,6 +57,7 @@ pub struct RollbackCheckpoint {
     rng: RollbackRng,
     actions: RecordedActions,
     buffer: ActionBufferSnapshot,
+    origin: Option<WorldOriginOffset3d>,
     entities: Vec<Entity>,
     saved: Vec<SavedWorld>,
 }
@@ -63,9 +75,11 @@ pub struct RollbackCheckpoint {
 pub struct RollbackWorldRunner {
     app: App,
     captures: Vec<Capture>,
+    spatial_captures: Vec<Capture>,
     digests: BTreeMap<(&'static str, &'static str), WriteDigest>,
     components: HashSet<TypeId>,
     tracked_components: HashMap<TypeId, ResolveComponent>,
+    scope_sources: Vec<ScopeSource>,
     checkpoint_resources: HashSet<TypeId>,
 }
 
@@ -95,12 +109,15 @@ impl RollbackWorldRunner {
         let mut runner = Self {
             app,
             captures: Vec::new(),
+            spatial_captures: Vec::new(),
             digests: BTreeMap::new(),
             components: HashSet::new(),
             tracked_components: HashMap::new(),
+            scope_sources: Vec::new(),
             checkpoint_resources: HashSet::new(),
         };
         runner.register_component_capture::<RollbackTracked>(PartialEq::eq);
+        spatial::register(&mut runner);
         #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
         super::physics::register(&mut runner);
         #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
@@ -110,6 +127,7 @@ impl RollbackWorldRunner {
             TypeId::of::<RollbackRng>(),
             TypeId::of::<ActionBuffer>(),
             TypeId::of::<FixedActionState>(),
+            TypeId::of::<WorldOriginOffset3d>(),
         ]);
         configure(&mut runner)?;
         runner.validate_checkpoint_resources()?;
@@ -282,45 +300,47 @@ impl RollbackWorldRunner {
     pub fn capture_checkpoint(&self) -> Result<RollbackCheckpoint, NetError> {
         self.validate_checkpoint_resources()?;
         let world = self.app.world();
-        let scope = self.entity_scope();
+        let scope = self.entity_scope()?;
         Ok(RollbackCheckpoint {
             timeline: self.app.capture_fixed_timeline()?,
             rng: *required::<RollbackRng>(world)?,
             actions: required::<FixedActionState>(world)?.snapshot(),
             buffer: required::<ActionBuffer>(world)?.snapshot(),
+            origin: world.get_resource::<WorldOriginOffset3d>().copied(),
             entities: scope.entities().to_vec(),
             saved: self
                 .captures
                 .iter()
+                .chain(&self.spatial_captures)
                 .map(|capture| capture(world, &scope))
                 .collect(),
         })
     }
 
     pub fn restore_checkpoint(&mut self, checkpoint: &RollbackCheckpoint) -> Result<(), NetError> {
-        let live_scope = self.entity_scope();
-        let world = self.app.world_mut()?;
+        let world = self.app.world();
         let saved_entities = checkpoint.saved.iter().flat_map(|part| &part.entities);
         for &entity in checkpoint.entities.iter().chain(saved_entities) {
             if !world.entities().contains_spawned(entity) {
                 return Err(NetError::MissingCheckpointEntity(entity));
             }
         }
-        // Membership must be tested before any restore hook removes a collider or other
-        // component that made an entity eligible in the live world.
-        let mut scope: Vec<_> = live_scope
-            .entities()
-            .iter()
-            .chain(&checkpoint.entities)
-            .copied()
-            .filter(|&entity| world.get::<RollbackLocal>(entity).is_none())
-            .collect();
-        scope.sort_unstable_by_key(|&entity| (entity_order(world, entity), entity));
-        scope.dedup();
+        let saved: HashSet<_> = checkpoint.entities.iter().copied().collect();
+        let mut extra = self.scope_seeds();
+        extra.retain(|entity| !saved.contains(entity));
+        extra.sort_unstable_by_key(|&entity| (entity_order(world, entity), entity));
+        extra.dedup();
+        let scope = RestoreEntities {
+            checkpoint: &checkpoint.entities,
+            extra: &extra,
+            tracked: &self.tracked_components,
+        };
         required::<FixedActionState>(world)?;
         required::<ActionBuffer>(world)?;
         self.app.restore_fixed_timeline(&checkpoint.timeline)?;
         let world = self.app.world_mut()?;
+        let live_origin = world.get_resource::<WorldOriginOffset3d>().copied();
+        restore_resource(world, checkpoint.origin.as_ref());
         restore_resource(world, Some(&checkpoint.rng));
         if world.resource::<FixedActionState>().snapshot() != checkpoint.actions {
             world
@@ -335,6 +355,7 @@ impl RollbackWorldRunner {
         for part in &checkpoint.saved {
             (part.restore)(world, &scope)?;
         }
+        spatial::restore_host_origin(world, &saved, live_origin, checkpoint.origin);
         Ok(())
     }
 
@@ -405,7 +426,7 @@ impl RollbackWorldRunner {
     pub fn canonical_digest(&self) -> Result<[u8; 32], NetError> {
         self.validate_checkpoint_resources()?;
         let world = self.app.world();
-        let scope = self.entity_scope();
+        let scope = self.entity_scope()?;
         let clock = self.app.capture_fixed_clock()?;
         let time = clock.time();
         let mut digest = CanonicalDigest::new("nara.net.rollback.v1");
@@ -425,14 +446,8 @@ impl RollbackWorldRunner {
         }
         #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
         super::physics::digest(world, &scope, &mut digest)?;
-        #[cfg(any(feature = "physics-2d", feature = "nav-2d"))]
-        if self.has_capture::<nara_scene_data::spatial::GlobalTransform2d>() {
-            super::spatial::digest_2d(world, &scope, &mut digest)?;
-        }
-        #[cfg(any(feature = "physics-3d", feature = "nav-3d"))]
-        if self.has_capture::<nara_scene_data::spatial::GlobalTransform3d>() {
-            super::spatial::digest_3d(world, &scope, &mut digest)?;
-        }
+        scope.write_digest(world, &mut digest)?;
+        spatial::write_digest(world, &scope, &mut digest)?;
         let tracked: Vec<_> = scope.rows::<RollbackTracked>(world).collect();
         if !tracked.is_empty() {
             digest.push_str("rollback-tracked");
@@ -452,14 +467,33 @@ impl RollbackWorldRunner {
         Ok(digest.finish())
     }
 
-    fn entity_scope(&self) -> EntityScope {
+    fn entity_scope(&self) -> Result<EntityScope, NetError> {
+        EntityScope::collect(self.app.world(), self.scope_seeds())
+    }
+
+    fn scope_seeds(&self) -> Vec<Entity> {
         let world = self.app.world();
-        EntityScope::collect(
+        let mut entities: Vec<_> = EntityScope::direct_entities(
             world,
             self.tracked_components
                 .values()
                 .filter_map(|resolve| resolve(world)),
         )
+        .collect();
+        let mut related = Vec::new();
+        for source in &self.scope_sources {
+            source(world, &mut related);
+        }
+        entities.extend(related.into_iter().filter(|&entity| {
+            world.entities().contains_spawned(entity)
+                && world.get::<RollbackLocal>(entity).is_none()
+        }));
+        entities
+    }
+
+    #[cfg(any(feature = "physics-3d", feature = "nav-2d", feature = "nav-3d"))]
+    pub(super) fn add_scope_source(&mut self, source: impl Fn(&World, &mut Vec<Entity>) + 'static) {
+        self.scope_sources.push(Box::new(source));
     }
 
     pub(super) fn add_capture(
@@ -474,7 +508,28 @@ impl RollbackWorldRunner {
         equal: fn(&T, &T) -> bool,
     ) {
         self.track_component::<T>();
-        self.register_scoped_capture(equal);
+        if self.components.insert(TypeId::of::<T>()) {
+            self.add_capture(move |world, scope| save_components::<T>(world, scope, equal, None));
+        }
+    }
+
+    #[cfg(feature = "physics-3d")]
+    pub(super) fn register_conditional_component_capture<T: Component + Clone>(
+        &mut self,
+        equal: fn(&T, &T) -> bool,
+        tracks: fn(&T) -> bool,
+    ) {
+        if self.components.insert(TypeId::of::<T>()) {
+            self.add_scope_source(move |world, entities| {
+                entities.extend(
+                    super::scope::entities_with::<T>(world)
+                        .filter(|&entity| world.get::<T>(entity).is_some_and(tracks)),
+                );
+            });
+            self.add_capture(move |world, scope| {
+                save_components::<T>(world, scope, equal, Some(tracks))
+            });
+        }
     }
 
     /// Includes the owner of a component already captured by a subsystem's checkpoint.
@@ -483,23 +538,17 @@ impl RollbackWorldRunner {
             .insert(TypeId::of::<T>(), World::component_id::<T>);
     }
 
+    /// Runs after component and resource restores so required components cannot repopulate
+    /// spatial state that was absent at the checkpoint.
     pub(super) fn register_scoped_capture<T: Component + Clone>(
         &mut self,
         equal: fn(&T, &T) -> bool,
     ) {
         if self.components.insert(TypeId::of::<T>()) {
-            self.add_capture(move |world, scope| save_components::<T>(world, scope, equal));
+            self.spatial_captures.push(Box::new(move |world, scope| {
+                save_components::<T>(world, scope, equal, None)
+            }));
         }
-    }
-
-    #[cfg(any(
-        feature = "physics-2d",
-        feature = "physics-3d",
-        feature = "nav-2d",
-        feature = "nav-3d"
-    ))]
-    fn has_capture<T: Component>(&self) -> bool {
-        self.components.contains(&TypeId::of::<T>())
     }
 
     #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
@@ -528,7 +577,11 @@ impl RollbackWorldRunner {
     }
 
     pub(super) fn support_checkpoint_resource<R: Resource>(&mut self) {
-        self.checkpoint_resources.insert(TypeId::of::<R>());
+        self.support_checkpoint_resource_id(TypeId::of::<R>());
+    }
+
+    pub(super) fn support_checkpoint_resource_id(&mut self, resource: TypeId) {
+        self.checkpoint_resources.insert(resource);
     }
 
     fn validate_checkpoint_resources(&self) -> Result<(), NetError> {
@@ -547,6 +600,11 @@ impl RollbackWorldRunner {
         }
         #[cfg(feature = "nav-3d")]
         super::navigation::validate(world)?;
+        #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
+        super::navigation::validate_local(world)?;
+        #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
+        super::physics::validate_local(world)?;
+        spatial::validate_local(world)?;
         Ok(())
     }
 }
@@ -566,6 +624,7 @@ fn save_components<T: Component + Clone>(
     world: &World,
     scope: &EntityScope,
     equal: fn(&T, &T) -> bool,
+    tracks: Option<fn(&T) -> bool>,
 ) -> SavedWorld {
     let rows: Vec<_> = scope
         .rows::<T>(world)
@@ -575,12 +634,24 @@ fn save_components<T: Component + Clone>(
     SavedWorld {
         entities: Vec::new(),
         restore: Box::new(move |world, scope| {
-            for &entity in scope {
+            for &entity in scope.checkpoint {
                 if world.get::<RollbackLocal>(entity).is_none()
                     && world.get::<T>(entity).is_some()
                     && !saved.contains(&entity)
                 {
                     world.entity_mut(entity).remove::<T>();
+                }
+            }
+            let tracked = scope.tracked.contains_key(&TypeId::of::<T>());
+            if tracked || tracks.is_some() {
+                for &entity in scope.extra {
+                    if world.get::<RollbackLocal>(entity).is_none()
+                        && world.get::<T>(entity).is_some_and(|value| {
+                            tracked || tracks.is_some_and(|tracks| tracks(value))
+                        })
+                    {
+                        world.entity_mut(entity).remove::<T>();
+                    }
                 }
             }
             for (entity, value) in &rows {

@@ -44,6 +44,7 @@ pub struct RerecastTileBaker {
     triangles: Arc<TriangleIndex>,
     settings: NavBake3dSettings,
     cell_size: f32,
+    fingerprint: [u8; 32],
 }
 
 impl RerecastTileBaker {
@@ -74,11 +75,13 @@ impl RerecastTileBaker {
         if cell_size <= 0.0 || !cell_size.recip().is_finite() {
             return Err(NavBakeError::InvalidSettings);
         }
+        let fingerprint = baker_fingerprint(&geometry, settings);
         Ok(Self {
             geometry: Arc::new(geometry),
             triangles: Arc::new(triangles),
             settings,
             cell_size,
+            fingerprint,
         })
     }
 
@@ -230,6 +233,55 @@ impl NavTileBaker for RerecastTileBaker {
     fn obstacle_clearance_height(&self) -> f32 {
         self.settings.agent_height
     }
+
+    fn fingerprint(&self) -> Option<[u8; 32]> {
+        Some(self.fingerprint)
+    }
+}
+
+fn baker_fingerprint(geometry: &NavBake3dGeometry, settings: NavBake3dSettings) -> [u8; 32] {
+    fn floats(bytes: &mut Vec<u8>, values: impl IntoIterator<Item = f32>) {
+        for value in values {
+            let value = if value == 0.0 { 0.0 } else { value };
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    let NavBake3dSettings {
+        agent_radius,
+        agent_height,
+        max_slope_degrees,
+        max_step_height,
+    } = settings;
+    let mut bytes = b"nara.nav.rerecast-tile-baker.v1".to_vec();
+    floats(
+        &mut bytes,
+        [
+            agent_radius,
+            agent_height,
+            max_slope_degrees,
+            max_step_height,
+        ],
+    );
+    bytes.extend_from_slice(&(geometry.vertices.len() as u64).to_le_bytes());
+    floats(
+        &mut bytes,
+        geometry
+            .vertices
+            .iter()
+            .flat_map(|vertex| vertex.to_array()),
+    );
+    bytes.extend_from_slice(&(geometry.indices.len() as u64).to_le_bytes());
+    for index in geometry.indices.iter().flat_map(|face| face.to_array()) {
+        bytes.extend_from_slice(&index.to_le_bytes());
+    }
+    floats(&mut bytes, geometry.areas.costs);
+    bytes.extend_from_slice(&(geometry.areas.regions.len() as u64).to_le_bytes());
+    for region in &geometry.areas.regions {
+        floats(&mut bytes, region.min.into_iter().chain(region.max));
+        bytes.push(region.area);
+    }
+    nara_asset::source::content_digest(&bytes)
 }
 
 fn carve_spans(field: &mut CompactHeightfield, obstacles: &[NavTileObstacle]) {

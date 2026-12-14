@@ -71,6 +71,11 @@ impl NavMesh3dQuery {
 impl NavPath3d {
     pub(crate) fn same_generation(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.surface_generation, &other.surface_generation)
+            && self
+                .tiled
+                .as_ref()
+                .zip(other.tiled.as_ref())
+                .is_none_or(|(left, right)| left.same_publication(right))
     }
 
     pub(crate) fn write_digest(
@@ -83,7 +88,8 @@ impl NavPath3d {
             .and_then(|query| query.surface.as_ref())
             .filter(|surface| surface.owns_path(self));
         digest.push_bool(surface.is_some());
-        digest.push_bool(tiled.is_some_and(|grid| self.belongs_to(grid.identity())));
+        let tiled = tiled.filter(|grid| self.belongs_to(grid.identity()));
+        digest.push_bool(tiled.is_some());
         dvec3(digest, self.source_to_local)?;
         digest.push_u64(self.source_points.len() as u64);
         for &point in self.source_points.iter() {
@@ -111,7 +117,7 @@ impl NavPath3d {
             digest.push_u64(tile.generation);
         }
         optional(digest, self.tiled.as_ref(), |digest, corridor| {
-            corridor.write_digest(digest)
+            corridor.write_digest(tiled, digest)
         })
     }
 }

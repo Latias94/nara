@@ -114,7 +114,6 @@ struct MovingAgent {
 
 /// Position history and remaining replans for a fixed-step XY navigation snapshot.
 #[derive(Clone, Default, PartialEq, Resource)]
-#[require(nara_app::FixedCheckpointRequirement("NavSteeringState2d"))]
 pub struct NavSteeringState2d {
     pub(crate) previous: HashMap<Entity, Vec2>,
     pub(crate) budget: RepathBudget,

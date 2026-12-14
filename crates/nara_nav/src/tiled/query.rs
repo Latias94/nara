@@ -7,7 +7,7 @@ use glam::{DVec2, DVec3, Vec3Swizzles};
 use nara_core::Vec3;
 
 use crate::{
-    NavAreaId, NavPath3d, NavQueryFilter, NavReachability,
+    NavPath3d, NavQueryFilter, NavReachability,
     query::{
         SurfaceTriangle,
         funnel::{self, PortalEdge},
@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    NavTileCoord, NavTileRevision, TiledNavMesh3d,
+    NavMeshTile3d, NavTileCoord, NavTileRevision, TiledNavMesh3d,
     grid::TileRange,
     seam::{FaceId, Portal, PortalId},
 };
@@ -63,10 +63,20 @@ struct Trace {
     corridor: Option<Vec<PortalId>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct TiledCorridor {
     faces: Vec<(FaceId, u64)>,
     portals: Vec<PortalEdge>,
+}
+
+impl PartialEq for TiledCorridor {
+    fn eq(&self, other: &Self) -> bool {
+        self.faces
+            .iter()
+            .map(|(face, _)| face)
+            .eq(other.faces.iter().map(|(face, _)| face))
+            && self.portals == other.portals
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -121,12 +131,22 @@ mod rollback {
     use super::*;
 
     impl TiledCorridor {
-        pub(crate) fn write_digest(&self, digest: &mut CanonicalDigest) -> DigestResult {
+        pub(crate) fn same_publication(&self, other: &Self) -> bool {
+            self.faces == other.faces
+        }
+
+        pub(crate) fn write_digest(
+            &self,
+            grid: Option<&TiledNavMesh3d>,
+            digest: &mut CanonicalDigest,
+        ) -> DigestResult {
             digest.push_u64(self.faces.len() as u64);
-            for (face, generation) in &self.faces {
+            for &(face, publication) in &self.faces {
                 face.tile.write_digest(digest);
                 digest.push_u32(face.triangle);
-                digest.push_u64(*generation);
+                digest.push_bool(
+                    grid.is_some_and(|grid| grid.published_face(face, publication).is_some()),
+                );
             }
             digest.push_u64(self.portals.len() as u64);
             for edge in &self.portals {
@@ -365,14 +385,16 @@ impl TiledNavMesh3d {
         filter: &NavQueryFilter,
     ) -> bool {
         path.belongs_to(&self.identity)
-            && path.tiled_corridor().is_some_and(|corridor| {
-                corridor.faces[cursor.face..]
-                    .iter()
-                    .all(|&(face, version)| {
-                        self.tile_generation(face.tile) == Some(version)
-                            && self.walkable(face, filter)
-                    })
-            })
+            && path
+                .tiled_corridor()
+                .and_then(|corridor| corridor.faces.get(cursor.face..))
+                .is_some_and(|faces| {
+                    !faces.is_empty()
+                        && faces.iter().all(|&(face, publication)| {
+                            self.published_face(face, publication).is_some()
+                                && self.walkable(face, filter)
+                        })
+                })
     }
 
     pub(crate) fn constrain_step(
@@ -382,7 +404,15 @@ impl TiledNavMesh3d {
         start: DVec3,
         step: SurfaceStep,
     ) -> Option<(DVec3, CorridorCursor, bool)> {
+        if !path.belongs_to(&self.identity) {
+            return None;
+        }
         let corridor = path.tiled_corridor()?;
+        let triangle_at = |index| {
+            let &(face, publication) = corridor.faces.get(index)?;
+            let tile = self.published_face(face, publication)?;
+            Some(SurfaceTriangle::new(&tile.mesh, face.triangle))
+        };
         let mut position = start - self.source_to_local;
         let mut budget = step.distance;
         let maximum_snap = f64::from(step.max_snap_distance);
@@ -396,7 +426,9 @@ impl TiledNavMesh3d {
                         .all())
         };
         if let Some(crossing) = cursor.crossing {
-            let portal = corridor.portals[cursor.face];
+            triangle_at(cursor.face)?;
+            triangle_at(cursor.face + 1)?;
+            let portal = *corridor.portals.get(cursor.face)?;
             let [outgoing, incoming] = portal_at(portal, crossing)?;
             let anchor = outgoing.with_y(
                 position
@@ -416,7 +448,7 @@ impl TiledNavMesh3d {
             return Some((position + self.source_to_local, cursor, false));
         }
 
-        let triangle = self.triangle(corridor.faces[cursor.face].0);
+        let triangle = triangle_at(cursor.face)?;
         let rounding = rounding_3d(position + self.source_to_local);
         let anchor = triangle
             .vertical_point(position.xz(), rounding.xz())
@@ -443,7 +475,7 @@ impl TiledNavMesh3d {
         let fraction_tolerance = tolerance / direction.length().max(tolerance);
         let mut entry = 0.0;
         let clamped = loop {
-            let triangle = self.triangle(corridor.faces[cursor.face].0);
+            let triangle = triangle_at(cursor.face)?;
             let exit = segment_exit(&triangle, origin, end, entry, tolerance);
             let crossing = corridor.portals.get(cursor.face).and_then(|&portal| {
                 let [left, right] = portal.outgoing.map(|point| point.xz());
@@ -466,6 +498,7 @@ impl TiledNavMesh3d {
                 );
                 break reached_edge && exit < 1.0;
             };
+            triangle_at(cursor.face + 1)?;
             if !advance(&mut position, outgoing, &mut budget) {
                 break false;
             }
@@ -658,16 +691,30 @@ impl TiledNavMesh3d {
     }
 
     fn walkable(&self, face: FaceId, filter: &NavQueryFilter) -> bool {
-        filter.area_mask.contains(self.area(face))
-            && !self.tiles[&face.tile].blocked.contains(&face.triangle)
+        self.tile(face.tile).is_some_and(|tile| {
+            tile.mesh
+                .triangle_areas()
+                .get(face.triangle as usize)
+                .is_some_and(|&area| {
+                    filter.area_mask.contains(area) && !tile.blocked.contains(&face.triangle)
+                })
+        })
     }
 
-    fn area(&self, face: FaceId) -> NavAreaId {
-        self.tiles[&face.tile].mesh.triangle_areas()[face.triangle as usize]
+    fn published_face(&self, face: FaceId, publication: u64) -> Option<&NavMeshTile3d> {
+        self.tile(face.tile).filter(|tile| {
+            tile.publication == publication
+                && (face.triangle as usize) < tile.mesh.triangles().len()
+        })
     }
 
     fn cost(&self, face: FaceId, filter: &NavQueryFilter) -> f64 {
-        filter.cost(self.area(face), self.tiles[&face.tile].mesh.area_costs())
+        self.tile(face.tile)
+            .and_then(|tile| {
+                let &area = tile.mesh.triangle_areas().get(face.triangle as usize)?;
+                Some(filter.cost(area, tile.mesh.area_costs()))
+            })
+            .unwrap_or(f64::INFINITY)
     }
 
     fn portal(&self, id: PortalId) -> Portal {
@@ -691,7 +738,7 @@ impl TiledNavMesh3d {
             }
         };
         stamp(start.face.tile);
-        let mut faces = vec![(start.face, self.tiles[&start.face.tile].generation)];
+        let mut faces = vec![(start.face, self.tiles[&start.face.tile].publication)];
         let portals: Vec<_> = ids
             .into_iter()
             .map(|id| {
@@ -701,7 +748,7 @@ impl TiledNavMesh3d {
                     incoming,
                 } = self.portal(id);
                 stamp(to.tile);
-                faces.push((to, self.tiles[&to.tile].generation));
+                faces.push((to, self.tiles[&to.tile].publication));
                 PortalEdge { outgoing, incoming }
             })
             .collect();
@@ -853,7 +900,82 @@ fn midpoint([first, second]: [DVec3; 2]) -> DVec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NavMesh3dAsset, NavMeshTile3d};
+    use crate::{NavAreaId, NavMesh3dAsset, NavMeshTile3d};
+
+    #[cfg(feature = "rollback")]
+    #[test]
+    fn discarded_paths_reject_reused_generations_and_out_of_bounds_faces() {
+        let coord = NavTileCoord::new(0, 0);
+        let mut world = nara_ecs::World::new();
+        world.insert_resource(TiledNavMesh3d::default());
+        let saved = crate::rollback::NavCheckpoint3d::capture(&world, |_| true);
+        let triangle = [Vec3::ZERO, Vec3::X * 4.0, Vec3::Z * 4.0];
+        let start = Vec3::new(3.0, 0.0, 3.0);
+        let goal = Vec3::new(3.5, 0.0, 3.5);
+        let path = {
+            let mut grid = world.resource_mut::<TiledNavMesh3d>();
+            let mesh = NavMesh3dAsset::new(
+                vec![
+                    triangle[0],
+                    triangle[1],
+                    triangle[2],
+                    Vec3::new(4.0, 0.0, 4.0),
+                ],
+                vec![[0, 1, 2], [1, 3, 2]],
+            )
+            .unwrap();
+            grid.insert_tile(coord, NavMeshTile3d::new(mesh)).unwrap();
+            let path = grid.find_path(start, goal, 0.0).unwrap();
+            assert_eq!(path.tiled_corridor().unwrap().faces[0].0.triangle, 1);
+            assert!(grid.is_path_current(&path));
+            path
+        };
+
+        saved.restore(&mut world);
+        let mesh = NavMesh3dAsset::new(triangle.to_vec(), vec![[0, 1, 2]]).unwrap();
+        let replacement = NavMeshTile3d::new(mesh);
+        let mut grid = world.resource_mut::<TiledNavMesh3d>();
+        grid.insert_tile(coord, replacement.clone()).unwrap();
+        let mut independent = TiledNavMesh3d::default();
+        independent.insert_tile(coord, replacement).unwrap();
+        let step = || SurfaceStep {
+            end: goal.as_dvec3().xz(),
+            target: goal.as_dvec3(),
+            distance: 1.0,
+            max_snap_distance: 0.0,
+        };
+        for grid in [&*grid, &independent] {
+            assert_eq!(
+                grid.tile_generation(coord),
+                Some(path.tile_corridor()[0].generation)
+            );
+            assert!(!grid.is_path_current(&path));
+            assert!(
+                grid.constrain_step(&path, CorridorCursor::default(), start.as_dvec3(), step())
+                    .is_none()
+            );
+        }
+
+        let mut corridor = path.tiled_corridor().unwrap().clone();
+        corridor.faces[0].1 = grid.tile(coord).unwrap().publication;
+        let invalid = NavPath3d::tiled(
+            vec![start.as_dvec3(), goal.as_dvec3()],
+            DVec3::ZERO,
+            Arc::clone(grid.identity()),
+            path.tile_corridor().to_vec(),
+            corridor,
+        );
+        assert!(!grid.is_path_current(&invalid));
+        assert!(
+            grid.constrain_step(
+                &invalid,
+                CorridorCursor::default(),
+                start.as_dvec3(),
+                step()
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn minimum_cost_uses_only_resident_area_ids_including_filter_overrides() {

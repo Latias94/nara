@@ -58,6 +58,11 @@ pub trait NavTileBaker: Send + Sync + 'static {
     fn obstacle_clearance_height(&self) -> f32 {
         0.0
     }
+
+    /// A stable digest of the immutable geometry and settings used by this baker, if available.
+    fn fingerprint(&self) -> Option<[u8; 32]> {
+        None
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -267,7 +272,7 @@ type BakeResult = Result<Option<NavMeshTile3d>, NavTileBakeError>;
 type DeferredResult = Arc<std::sync::Mutex<Option<BakeResult>>>;
 
 struct BakeStamp {
-    grid: Arc<()>,
+    publication_epoch: Arc<()>,
     baker_generation: u64,
     coord: NavTileCoord,
     entry: PendingTile,
@@ -412,7 +417,7 @@ impl BakeState {
                     break;
                 };
                 let stamp = BakeStamp {
-                    grid: Arc::clone(&grid.identity),
+                    publication_epoch: Arc::clone(grid.dirty.publication_epoch()),
                     baker_generation: grid.baker_generation,
                     coord,
                     entry,
@@ -475,7 +480,8 @@ fn publish_bake(
     result: BakeResult,
 ) {
     let coord = stamp.coord;
-    if !Arc::ptr_eq(&stamp.grid, &grid.identity) || stamp.baker_generation != grid.baker_generation
+    if !Arc::ptr_eq(&stamp.publication_epoch, grid.dirty.publication_epoch())
+        || stamp.baker_generation != grid.baker_generation
     {
         stats.discarded_stale_bakes += 1;
         return;

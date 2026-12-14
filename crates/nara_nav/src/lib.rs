@@ -57,9 +57,10 @@ pub use steering2d::{Nav2dUpdateSet, NavAgent2d, NavObstacle2d, NavSteeringState
 #[cfg(feature = "3d")]
 pub use tiled::{
     DirtyNavTiles, NavMeshTile3d, NavObstacleShape3d, NavTileBakeError, NavTileBakeFocus,
-    NavTileBakeRequest, NavTileBaker, NavTileBounds, NavTileConfig, NavTileCoord, NavTileError,
-    NavTileObstacle, NavTilePortalEdge, NavTileRevision, TiledNavMesh3d, TiledNavMesh3dPlugin,
-    TiledNavMeshBakeSettings, TiledNavMeshStats, TiledNavRaycastHit, TiledNavRaycastOutcome,
+    NavTileBakeRequest, NavTileBakeTicket, NavTileBaker, NavTileBounds, NavTileConfig,
+    NavTileCoord, NavTileError, NavTileObstacle, NavTilePortalEdge, NavTileRevision,
+    TiledNavMesh3d, TiledNavMesh3dPlugin, TiledNavMeshBakeSettings, TiledNavMeshStats,
+    TiledNavRaycastHit, TiledNavRaycastOutcome,
 };
 
 /// Path queries, steering, and plugins for the selected navigation dimensions.
@@ -149,6 +150,11 @@ impl Plugin for Nav3dPlugin {
 }
 
 #[cfg(feature = "3d")]
+#[derive(nara_ecs::Resource)]
+#[require(nara_app::FixedCheckpointRequirement("NavSteeringState3d"))]
+struct Nav3dRollbackGuard;
+
+#[cfg(feature = "3d")]
 fn install_steering(app: &mut App) -> Result<(), PluginError> {
     use nara_scene::{WorldOriginRebase, WorldOriginRebaseSet};
     let steering = (
@@ -162,6 +168,7 @@ fn install_steering(app: &mut App) -> Result<(), PluginError> {
     )
         .build_system(steering::update);
     app.init_resource::<NavSteeringState3d>()?
+        .insert_resource(Nav3dRollbackGuard)?
         .init_resource::<origin::ObstacleOrigins>()?
         .add_systems(
             WorldOriginRebase,
@@ -215,6 +222,11 @@ impl AssetLoader for NavMesh3dLoader {
 }
 
 #[cfg(feature = "2d")]
+#[derive(nara_ecs::Resource)]
+#[require(nara_app::FixedCheckpointRequirement("NavSteeringState2d"))]
+struct Nav2dRollbackGuard;
+
+#[cfg(feature = "2d")]
 /// Installs typed cooked XY loading and fixed-step steering.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Nav2dPlugin;
@@ -232,6 +244,7 @@ impl Plugin for Nav2dPlugin {
         app.register_asset_loader(NavMesh2dLoader)?
             .init_resource::<NavMesh2dQuery>()?
             .init_resource::<NavSteeringState2d>()?
+            .insert_resource(Nav2dRollbackGuard)?
             .configure_sets(
                 CoreStage::FixedUpdate,
                 Nav2dUpdateSet.in_set(FixedSimSet::NavPlan),

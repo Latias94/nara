@@ -2,11 +2,175 @@ use nara_net::rollback::RollbackTracked;
 use nara_physics3d::AuthoredCollider;
 use nara_scene_data::{
     SpatialDiscontinuity,
-    components::Collider3dSource,
+    components::{Collider3dSource, ModelScene3dSource},
     spatial::{ChildOf, GlobalTransform3d},
 };
 
 use super::*;
+
+fn install_convex_model(app: &mut App) -> ModelScene3dSource {
+    use nara_asset::{
+        AssetAppExt, AssetProductRef, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
+        convex_hull::{
+            ConvexHull3d, ConvexHullSetAsset, convex_collision_kind, convex_collision_product,
+        },
+        load_asset_product_sync,
+        model::{MeshAsset, MeshAttributes, ModelAsset, ModelNode, ModelPrimitive},
+        source::{MemoryAssetSource, asset_product_path},
+    };
+    use nara_core::{Affine3A, AssetId};
+
+    let source: AssetId = "56b73c8c-c4d9-4cc6-a908-ea86c1306626".parse().unwrap();
+    let model_ref = AssetProductRef::primary(source);
+    let mesh_ref = AssetProductRef::named(source, "tetrahedron").unwrap();
+    let hull_ref = convex_collision_product(mesh_ref);
+    let vertices = vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+    let indices = vec![0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3];
+    let mesh =
+        MeshAsset::new(vertices.clone(), indices.clone(), MeshAttributes::default()).unwrap();
+    let hulls =
+        ConvexHullSetAsset::new(vec![ConvexHull3d::new(vertices, indices).unwrap()]).unwrap();
+    let model = ModelAsset::new(vec![ModelNode {
+        id: identity(1).0,
+        name: "Tetrahedron".into(),
+        parent: None,
+        local_transform: Affine3A::IDENTITY,
+        primitives: vec![ModelPrimitive {
+            mesh: mesh_ref,
+            material: None,
+        }],
+        skin: None,
+        morph_weights: None,
+        camera: None,
+        light: None,
+    }])
+    .unwrap();
+    let mut files = MemoryAssetSource::new();
+    let products = [
+        (
+            model_ref,
+            NpakEntryKind::Model,
+            model.encode_cooked().unwrap(),
+        ),
+        (mesh_ref, NpakEntryKind::Mesh, mesh.encode_cooked().unwrap()),
+        (hull_ref, convex_collision_kind(), hulls.encode_cooked()),
+    ]
+    .map(|(reference, kind, bytes)| {
+        files.insert(&asset_product_path(reference), bytes).unwrap();
+        (reference, kind)
+    });
+    app.set_asset_source(RuntimeAssetSource::from_memory_products(
+        RuntimeAssetMode::Cooked,
+        files,
+        products,
+    ))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    load_asset_product_sync::<ModelAsset>(world, model_ref).unwrap();
+    load_asset_product_sync::<ConvexHullSetAsset>(world, hull_ref).unwrap();
+    ModelScene3dSource {
+        model: model_ref,
+        material: None,
+        enable_cameras: false,
+        enable_shadows: false,
+        animation_root: None,
+        collider: "convex_hull_set".into(),
+    }
+}
+
+#[test]
+fn late_input_rehydrates_model_convex_hulls_from_tick_zero() {
+    let run = |late: bool| {
+        let mut app = App::new();
+        app.add_plugins((nara_asset::AssetPlugin, InputPlugin, Physics3dPlugin))
+            .unwrap();
+        let source = install_convex_model(&mut app);
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn((source.clone(), Transform3d::from_xyz(3.0, 0.0, 0.0)))
+            .id();
+        app.add_systems(
+            CoreStage::FixedUpdate,
+            (move |world: &mut World| {
+                world.get_mut::<Transform3d>(entity).unwrap().translation.x += 1.0;
+            })
+            .in_set(FixedSimSet::GameplayIntent),
+        )
+        .unwrap();
+        let mut session = short_session(app);
+        assert_eq!(session.current_tick(), NetTick(0));
+        assert!(
+            session
+                .app()
+                .world()
+                .get::<AuthoredCollider>(entity)
+                .is_none()
+        );
+        assert!(
+            session
+                .app()
+                .world()
+                .get::<CompoundCollider3d>(entity)
+                .is_none()
+        );
+        session
+            .submit_local_input(LOCAL, RecordedActions::default())
+            .unwrap();
+        if !late {
+            session
+                .submit_input(REMOTE, NetTick(1), correction("model"))
+                .unwrap();
+        }
+        session.advance().unwrap();
+        assert!(
+            session
+                .app()
+                .world()
+                .get::<AuthoredCollider>(entity)
+                .is_some()
+        );
+        assert!(
+            session
+                .app()
+                .world()
+                .get::<CompoundCollider3d>(entity)
+                .is_some()
+        );
+        if late {
+            session
+                .app_mut()
+                .world_mut()
+                .unwrap()
+                .entity_mut(entity)
+                .remove::<ModelScene3dSource>();
+            assert_eq!(
+                session
+                    .submit_input(REMOTE, NetTick(1), correction("model"))
+                    .unwrap(),
+                Some(NetTick(1))
+            );
+        }
+        let world = session.app().world();
+        assert_eq!(world.get::<ModelScene3dSource>(entity), Some(&source));
+        assert_eq!(
+            world.get::<Transform3d>(entity),
+            Some(&Transform3d::from_xyz(4.0, 0.0, 0.0))
+        );
+        assert!(world.get::<AuthoredCollider>(entity).is_some());
+        assert!(world.get::<CompoundCollider3d>(entity).is_some());
+        assert_eq!(
+            world.resource::<PhysicsWorld3d>().committed_bodies().len(),
+            1
+        );
+        session
+            .digest_record(NetTick(1))
+            .unwrap()
+            .confirmed
+            .unwrap()
+    };
+    assert_eq!(run(false), run(true));
+}
 
 #[test]
 fn cancelling_a_collider_swap_preserves_existing_3d_spatial_components() {

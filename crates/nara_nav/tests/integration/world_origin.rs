@@ -124,7 +124,7 @@ fn public_tile_tickets_keep_their_input_basis_and_reject_stale_generations() {
     assert!(
         grid.publish_dirty_tile(
             TILE,
-            ticket,
+            &ticket,
             Some(NavMeshTile3d::new(rectangle(source, 4.0)))
         )
         .unwrap()
@@ -134,13 +134,13 @@ fn public_tile_tickets_keep_their_input_basis_and_reject_stale_generations() {
         ..east_input
     };
     assert!(matches!(
-        grid.publish_dirty_tile(east, east_ticket, Some(NavMeshTile3d::new(rectangle(outside, 4.0 - shift.y)))),
+        grid.publish_dirty_tile(east, &east_ticket, Some(NavMeshTile3d::new(rectangle(outside, 4.0 - shift.y)))),
         Err(NavTileError::OutsideTile(coord)) if coord == east
     ));
     assert!(
         grid.publish_dirty_tile(
             east,
-            east_ticket,
+            &east_ticket,
             Some(NavMeshTile3d::new(rectangle(east_input, 4.0 - shift.y)))
         )
         .unwrap()
@@ -150,24 +150,24 @@ fn public_tile_tickets_keep_their_input_basis_and_reject_stale_generations() {
     assert_eq!(grid.find_nearest_point(to + Vec3::Y, 1.0), Some(to));
     assert_eq!(grid.raycast(from, to), TiledNavRaycastOutcome::Clear);
     assert_eq!(grid.find_path(from, to, 0.0).unwrap().points(), &[from, to]);
-    assert_eq!(grid.tile_generation(TILE), Some(ticket));
-    assert_eq!(grid.tile_generation(east), Some(east_ticket));
+    assert_eq!(grid.tile_generation(TILE), Some(ticket.generation()));
+    assert_eq!(grid.tile_generation(east), Some(east_ticket.generation()));
 
     let older = grid.mark_dirty(TILE).unwrap();
     let newer = grid.mark_dirty(TILE).unwrap();
-    assert!(!grid.publish_dirty_tile(TILE, older, None).unwrap());
+    assert!(!grid.publish_dirty_tile(TILE, &older, None).unwrap());
     let local_bounds = grid.config().tile_bounds(TILE).unwrap();
     grid.insert_tile(TILE, NavMeshTile3d::new(rectangle(local_bounds, from.y)))
         .unwrap();
     let replacement = grid.tile_generation(TILE);
-    assert!(!grid.publish_dirty_tile(TILE, newer, None).unwrap());
+    assert!(!grid.publish_dirty_tile(TILE, &newer, None).unwrap());
     assert_eq!(grid.tile_generation(TILE), replacement);
     let unloaded = grid.mark_dirty(TILE).unwrap();
     grid.remove_tile(TILE).unwrap();
-    assert!(!grid.publish_dirty_tile(TILE, unloaded, None).unwrap());
+    assert!(!grid.publish_dirty_tile(TILE, &unloaded, None).unwrap());
     let mut new_grid = TiledNavMesh3d::new(config).unwrap();
     new_grid.mark_dirty(TILE).unwrap();
-    assert!(!new_grid.publish_dirty_tile(TILE, unloaded, None).unwrap());
+    assert!(!new_grid.publish_dirty_tile(TILE, &unloaded, None).unwrap());
 }
 
 #[derive(Component)]

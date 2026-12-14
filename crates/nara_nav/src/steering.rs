@@ -138,6 +138,7 @@ struct TiledPlan {
     identity: Arc<()>,
     filter_revision: Arc<()>,
     surface_revision: u64,
+    surface_publication: Arc<()>,
     area_mask: NavAreaMask,
     max_snap_distance: f32,
     auto_repath: bool,
