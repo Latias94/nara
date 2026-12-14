@@ -57,7 +57,21 @@ pub(super) struct PbrLightingBindings {
     pub(super) screen_indirect_ao: wgpu::TextureView,
     pub(super) contact_shadows: wgpu::TextureView,
     pub(super) cloud_shadow: Option<wgpu::TextureView>,
+    pub(super) residency: [Option<GpuAllocationId>; 6],
 }
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum CachedBindingKey {
+    Buffer(wgpu::Buffer, u64, Option<wgpu::BufferSize>),
+    TextureView(wgpu::TextureView),
+    Sampler(wgpu::Sampler),
+}
+
+pub(super) type PbrViewGroupKey = (
+    PbrViewLayoutKey,
+    Vec<(u32, CachedBindingKey)>,
+    [Option<GpuAllocationId>; 9],
+);
 
 #[derive(Default)]
 pub(super) struct PbrViewGroups(HashMap<PbrViewLayoutKey, wgpu::BindGroup>);
@@ -456,15 +470,17 @@ impl FrameData {
         pipelines: &Pipelines,
         id: RenderViewId,
         key: PbrViewLayoutKey,
-        fog: &wgpu::TextureView,
+        fog: (&wgpu::TextureView, Option<GpuAllocationId>),
         lighting: Option<&PbrLightingBindings>,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let view = self.view_bindings(id)?;
         let mut entries = vec![view.main.entry(0, &self.buffer)];
+        let mut residency = [None; 9];
         let mut cloud_fallback = None;
         if key.lit() {
             let light =
                 lighting.ok_or(WgpuRenderError::InvalidTarget("missing 3D view lighting"))?;
+            residency[3..].copy_from_slice(&light.residency);
             entries.extend([
                 view.lighting.data.entry(1, &self.buffer),
                 texture_binding(4, &light.shadows[0]),
@@ -490,12 +506,13 @@ impl FrameData {
             }
         }
         if key.lit() || key.pass == PbrViewPass::Unlit {
+            residency[2] = fog.1;
             entries.extend([
-                froxel_lut_entry(21, fog),
+                froxel_lut_entry(21, fog.0),
                 view.surface.entry(SURFACE_VIEW_BINDING, &self.buffer),
             ]);
         }
-        Ok(self.bind_view(context.device, pipelines, key, entries))
+        Ok(self.bind_view(context.device, pipelines, key, entries, residency))
     }
 
     pub(super) fn camera_view(
@@ -514,7 +531,7 @@ impl FrameData {
                 wgpu::BufferSize::new(SHADOW_UNIFORM_SIZE),
             ));
         }
-        Ok(self.bind_view(device, pipelines, key, entries))
+        Ok(self.bind_view(device, pipelines, key, entries, [None; 9]))
     }
 
     fn bind_view<'a>(
@@ -523,16 +540,60 @@ impl FrameData {
         pipelines: &Pipelines,
         key: PbrViewLayoutKey,
         mut entries: Vec<wgpu::BindGroupEntry<'a>>,
+        mut residency: [Option<GpuAllocationId>; 9],
     ) -> wgpu::BindGroup {
+        residency[0] = Some(self.buffer_residency);
         if key.wind_field {
             entries.extend(self.wind.entries());
+            residency[1] = Some(self.wind.residency);
         }
-        bind_group(
-            device,
-            "nara_3d_pbr_view",
-            pipelines.view_layout(key),
-            &entries,
-        )
+        let create = || {
+            bind_group(
+                device,
+                "nara_3d_pbr_view",
+                pipelines.view_layout(key),
+                &entries,
+            )
+        };
+        if !residency.iter().flatten().all(|id| id.is_live()) {
+            return create();
+        }
+        let resources = entries
+            .iter()
+            .map(|entry| {
+                let resource = match entry.resource {
+                    wgpu::BindingResource::Buffer(ref buffer) => {
+                        CachedBindingKey::Buffer(buffer.buffer.clone(), buffer.offset, buffer.size)
+                    }
+                    wgpu::BindingResource::TextureView(view) => {
+                        CachedBindingKey::TextureView(view.clone())
+                    }
+                    wgpu::BindingResource::Sampler(sampler) => {
+                        CachedBindingKey::Sampler(sampler.clone())
+                    }
+                    _ => unreachable!("unexpected PBR view binding resource"),
+                };
+                (entry.binding, resource)
+            })
+            .collect();
+        let key = (key, resources, residency);
+        let frame = pipelines.view_group_frame;
+        let mut groups = pipelines.view_groups.borrow_mut();
+        if let Some((group, used)) = groups.get_mut(&key) {
+            *used = frame;
+            return group.clone();
+        }
+        if groups.len() == 128
+            && let Some(oldest) = groups
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| key.clone())
+        {
+            groups.remove(&oldest);
+        }
+        let group = create();
+        groups.insert(key, (group.clone(), frame));
+        group
     }
 
     pub(super) fn sky_view(

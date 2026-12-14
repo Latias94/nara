@@ -18,6 +18,8 @@ use super::{
     scene::Scene,
 };
 
+pub(super) const INDIRECT_INSTANCE_STRIDE: u64 = size_of::<[u32; 2]>() as u64;
+
 mod cull {
     include!("gpu_driven/cull.rs");
 
@@ -120,7 +122,7 @@ mod cull {
                     let offsets = pooled
                         .as_ref()
                         .map_or((0, 0), |mesh| (mesh.first_index(), mesh.base_vertex()));
-                    self.write_commands(&mesh.0, current, instances.len() as u32, offsets);
+                    self.write_commands(&mesh.0, current, batch.instances.clone(), offsets);
                     lod += 1;
                 }
             }
@@ -140,7 +142,7 @@ mod cull {
             &mut self,
             mesh: &nara_asset::model::MeshAsset,
             id: super::IndirectBatch,
-            count: u32,
+            instances: std::ops::Range<u32>,
             (base, vertex): (u32, i32),
         ) {
             let submeshes = index_ranges(mesh).count();
@@ -155,8 +157,9 @@ mod cull {
                     first_index: base + range.start,
                     base_vertex: vertex,
                     instance_base: id.instance_base,
-                    instance_count: count,
+                    instance_count: instances.len() as u32,
                     submesh_count: if index == 0 { submeshes as u32 } else { 0 },
+                    view_instance_base: instances.start,
                 };
             }
         }
@@ -773,8 +776,10 @@ impl IndirectView<'_> {
         let slot = region * self.instances + batch.instance_base;
         pass.set_vertex_buffer(
             1,
-            self.slots
-                .slice(u64::from(slot) * 4..u64::from(slot + instances) * 4),
+            self.slots.slice(
+                u64::from(slot) * INDIRECT_INSTANCE_STRIDE
+                    ..u64::from(slot + instances) * INDIRECT_INSTANCE_STRIDE,
+            ),
         );
         let base = region * self.arguments + batch.argument;
         let draws = if self.multi_draw && submeshes > 1 {

@@ -9,7 +9,7 @@ use nara_app::VirtualTime;
 use nara_asset::{
     AssetSnapshots,
     image::ImageAsset,
-    model::{MeshAsset, MeshTopology},
+    model::{Indices, MeshAsset, MeshTopology},
 };
 use nara_core::{Mat4, Vec3};
 use nara_ecs::{CachedQuery, Entity, EntityRef, World, bevy_ecs::world::WorldId};
@@ -17,8 +17,8 @@ use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderTarget, RenderViewId, ViewDimension,
     gpu::{
         BindGroupKind, GpuMeshIndexBuffer, RasterPipeline, WgpuRenderError, bind_group_with_kind,
-        create_compute_pipeline, depth_state, mesh_asset::Vertex, sampler_binding,
-        sampler_layout_entry, texture_binding,
+        create_compute_pipeline, depth_state, mesh_asset::Vertex, post_process::BindingCache,
+        sampler_binding, sampler_layout_entry, texture_binding,
     },
 };
 use nara_render_data::{
@@ -227,6 +227,7 @@ impl RenderFeature3d for GpuParticles {
         self.meshes.prune();
         self.images.prune();
         if let Some(gpu) = &mut self.gpu {
+            gpu.compact_indices.prune(self.capture);
             gpu.emitters.retain(|&entity, state| {
                 state.views.retain(|_, bindings| {
                     bindings.retain(|binding| {
@@ -282,7 +283,7 @@ impl RenderFeature3d for GpuParticles {
             .gpu
             .get_or_insert_with(|| DeviceParticles::new(context));
         let fog = board.optional_read(nara_render_3d::AtmosphereLut::TEXTURE)?;
-        let fields = Fields::read(board)?;
+        let fields = Fields::read(board, layers)?;
         let wind = board.get::<WindField3d>();
         let range = board
             .get::<nara_render_3d::AtmosphereLut>()
@@ -325,11 +326,16 @@ impl RenderFeature3d for GpuParticles {
             let world = emitter.settings.world_interaction;
             let terrain = fields
                 .terrain
+                .filter(|(_, field)| emitter.layers.intersects(field.render_layers))
                 .filter(|_| world.collide_terrain_field || world.float_on_hydrology);
-            let water = fields.hydrology.filter(|_| world.float_on_hydrology);
-            let accum = fields
-                .accumulation
-                .filter(|_| world.melt_on_warm_surface && (terrain.is_some() || water.is_some()));
+            let water = fields
+                .hydrology
+                .filter(|(_, field)| emitter.layers.intersects(field.render_layers))
+                .filter(|_| world.float_on_hydrology);
+            let accum = fields.accumulation.filter(|(_, field)| {
+                emitter.layers.intersects(field.render_layers)
+                    && (terrain.is_some() || world.melt_on_warm_surface && water.is_some())
+            });
             let inputs = [
                 terrain.map(|(input, _)| input),
                 water.map(|(input, _)| input),
@@ -386,8 +392,8 @@ impl RenderFeature3d for GpuParticles {
                 params.atlas[1] = params.atlas[1].min(image.texture().height());
             }
             params.world_fields(
-                terrain.map(|(_, bounds)| bounds),
-                water.map(|(_, bounds)| bounds),
+                terrain.map(|(_, field)| field.bounds),
+                water.map(|(_, field)| field.bounds),
                 accum.map(|(_, metadata)| metadata),
                 origin,
             );
@@ -429,9 +435,21 @@ impl RenderFeature3d for GpuParticles {
                 ParticleGeometry::Atlas(Some(_)) => (DrawGeometry::Atlas, None, 6),
                 ParticleGeometry::Mesh(Some(mesh)) => {
                     let buffers = context.mesh_buffers(mesh)?;
-                    let indices = buffers.indices.ok_or(WgpuRenderError::InvalidTarget(
+                    let mut indices = buffers.indices.ok_or(WgpuRenderError::InvalidTarget(
                         "GPU particles require mesh indices",
                     ))?;
+                    let selected = mesh
+                        .draw_index_ranges()
+                        .map(|range| range.len())
+                        .sum::<usize>();
+                    if selected != indices.count as usize {
+                        indices = gpu
+                            .compact_indices
+                            .get_or_create(&indices.buffer, self.capture, || {
+                                upload_selected_indices(context, mesh, selected)
+                            })
+                            .clone();
+                    }
                     let count = indices.count;
                     (
                         DrawGeometry::Mesh,
@@ -529,6 +547,43 @@ struct DrawMesh {
     indices: GpuMeshIndexBuffer,
 }
 
+fn upload_selected_indices(
+    context: &mut RenderFeature3dPrepare<'_, '_>,
+    mesh: &MeshAsset,
+    count: usize,
+) -> GpuMeshIndexBuffer {
+    let (format, mut bytes) = match mesh.indices() {
+        Indices::U16(indices) => (
+            wgpu::IndexFormat::Uint16,
+            mesh.draw_index_ranges()
+                .flat_map(|range| bytemuck::cast_slice::<u16, u8>(&indices[range]))
+                .copied()
+                .collect::<Vec<_>>(),
+        ),
+        Indices::U32(indices) => (
+            wgpu::IndexFormat::Uint32,
+            mesh.draw_index_ranges()
+                .flat_map(|range| bytemuck::cast_slice::<u32, u8>(&indices[range]))
+                .copied()
+                .collect(),
+        ),
+    };
+    let size = (bytes.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+    bytes.resize(size as usize, 0);
+    let buffer = context.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nara_gpu_particles_selected_indices"),
+        size,
+        usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    context.write_buffer(&buffer, 0, &bytes);
+    GpuMeshIndexBuffer {
+        buffer,
+        format,
+        count: count as u32,
+    }
+}
+
 struct DeviceParticles {
     device: wgpu::Device,
     shader: wgpu::ShaderModule,
@@ -536,6 +591,7 @@ struct DeviceParticles {
     draw_layout: wgpu::BindGroupLayout,
     compute: [wgpu::ComputePipeline; 7],
     draws: HashMap<DrawKey, wgpu::RenderPipeline>,
+    compact_indices: BindingCache<wgpu::Buffer, GpuMeshIndexBuffer>,
     emitters: HashMap<Entity, EmitterGpu>,
     empty_froxel_lut: wgpu::TextureView,
     empty_field: wgpu::TextureView,
@@ -619,6 +675,7 @@ impl DeviceParticles {
             draw_layout,
             compute,
             draws: HashMap::new(),
+            compact_indices: BindingCache::default(),
             emitters: HashMap::new(),
             empty_froxel_lut: empty_froxel_lut(device),
             empty_field,

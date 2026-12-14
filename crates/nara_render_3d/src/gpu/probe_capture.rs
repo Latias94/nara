@@ -371,7 +371,7 @@ impl DeviceData {
         let fallback = self.screen_fallbacks.get_or_insert_with(|| {
             crate::ScreenLightingFallbacks::new(context.device, context.queue)
         });
-        let lightmaps = self.lightmaps.view(context, true).0.clone();
+        let (lightmaps, lightmap_id) = self.lightmaps.view(context, true);
         let shadow = self
             .shadow_fallback
             .get_or_insert_with(|| ShadowFallback::new(context));
@@ -379,10 +379,11 @@ impl DeviceData {
             ibl,
             probes,
             shadows: [shadow.cascades.clone(), shadow.atlas.clone()],
-            lightmaps,
+            lightmaps: lightmaps.clone(),
             screen_indirect_ao: fallback.indirect.clone(),
             contact_shadows: fallback.contact_shadows.clone(),
             cloud_shadow: None,
+            residency: [None, None, None, None, None, Some(lightmap_id)],
         };
         for face in faces {
             data.views.insert(view, face.view);
@@ -405,7 +406,7 @@ impl DeviceData {
                     &self.pipelines,
                     view,
                     key,
-                    &self.empty_froxel_lut,
+                    (&self.empty_froxel_lut, None),
                     Some(&lighting),
                 )
             })?;

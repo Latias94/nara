@@ -133,9 +133,9 @@ pub use nara_render_core::gpu::{ViewFrameContext3d, ViewTemporalContext};
 pub use nara_render_data::{
     AmbientCubeGrid3d, AreaLight3d, DepthOfFieldSettings, GtaoSettings, LightCookie3d,
     MaterialInstanceData3d, MotionBlurSettings, MotionVectors3d, MultiMesh3d, MultiMesh3dInstance,
-    MultiMesh3dInstances, MultiMesh3dInstancesError, OutlineSettings3d, ReflectionCapture3d,
-    ReflectionCaptureError, ReflectionCaptureMode, RenderLayers, SsilSettings, SsrSettings,
-    TaaSettings, TemporalJitter3d, builtin_render_data_schemas,
+    MultiMesh3dInstances, MultiMesh3dInstancesError, MultiMeshLod3d, OutlineSettings3d,
+    ReflectionCapture3d, ReflectionCaptureError, ReflectionCaptureMode, RenderLayers, SsilSettings,
+    SsrSettings, TaaSettings, TemporalJitter3d, builtin_render_data_schemas,
 };
 #[cfg(feature = "wgpu")]
 pub use nara_scene::components::MeshColliderMode;
@@ -177,8 +177,8 @@ pub mod prelude {
         Material3dShaderAsset, MaterialInstanceData3d, MaterialLayoutTier, Mesh3d,
         MeshColliderMode, ModelAnimations, ModelNode3d, ModelScene3d, ModelSceneOverrides,
         MorphTargetNames3d, MotionVectors3d, MultiMesh3d, MultiMesh3dInstance,
-        MultiMesh3dInstances, NotShadowCaster, NotShadowReceiver, Outline3d, PointLight,
-        ProceduralSky, ProjectedLightMask, ReflectionCapture3d, ReflectionCaptureMode,
+        MultiMesh3dInstances, MultiMeshLod3d, NotShadowCaster, NotShadowReceiver, Outline3d,
+        PointLight, ProceduralSky, ProjectedLightMask, ReflectionCapture3d, ReflectionCaptureMode,
         ReflectionProbe3d, Render3dCorePlugin, Render3dShared, RenderFeature3d,
         RenderFeature3dAppExt, RenderFeature3dCascades, RenderFeature3dLighting,
         RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView, RenderLayers,

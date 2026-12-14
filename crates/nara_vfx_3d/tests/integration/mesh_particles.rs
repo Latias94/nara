@@ -1,10 +1,10 @@
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use nara_app::App;
 use nara_asset::{
     AssetPlugin, AssetSlot, Assets, allocate_anonymous_handle,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
-    model::{MeshAsset, MeshAttributes},
+    model::{Indices, MeshAsset, MeshAttributes, MeshTopology, SubMeshRange},
 };
 use nara_core::{Color, Mat4, Quat, Vec2, Vec3, Vec4, camera::rh::view::look_at_mat4};
 use nara_ecs::Entity;
@@ -24,7 +24,7 @@ use nara_render_core::{
         post_process::HdrSettings, write_rgba8_png,
     },
 };
-use nara_render_data::geometry::MeshBuilder3d;
+use nara_render_data::{RenderLayers, geometry::MeshBuilder3d};
 use nara_scene::{
     EnvironmentFrame3d, EnvironmentHistory3d, WorldWind3d,
     spatial::{Spatial3dPlugin, SpatialPlugin, Transform3d},
@@ -122,7 +122,7 @@ impl RenderFeature3d for Field {
     }
 }
 
-struct FieldMetadata(Field);
+struct FieldMetadata(Field, RenderLayers);
 
 impl RenderFeature3d for FieldMetadata {
     fn descriptor(&self) -> FeatureDescriptor {
@@ -137,20 +137,20 @@ impl RenderFeature3d for FieldMetadata {
             Field::Terrain => {
                 metadata.insert(WorldTerrainHeightFieldMetadata {
                     bounds: BOUNDS,
-                    render_layers: nara_render_data::RenderLayers::ALL,
+                    render_layers: self.1,
                 });
             }
             Field::River => {
                 metadata.insert(WorldHydrologyFieldMetadata {
                     bounds: BOUNDS,
-                    render_layers: nara_render_data::RenderLayers::ALL,
+                    render_layers: self.1,
                 });
             }
             Field::Accumulation => {
                 metadata.insert(WorldAccumulationFieldMetadata {
                     cascades: [BOUNDS; 3],
                     cascade_count: 1,
-                    render_layers: nara_render_data::RenderLayers::ALL,
+                    render_layers: self.1,
                 });
             }
         }
@@ -171,6 +171,18 @@ struct Probe {
 
 impl Probe {
     fn new(samples: MsaaSamples, fields: &[Field], wind: Option<WorldWind3d>) -> Self {
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|&field| FieldMetadata(field, RenderLayers::ALL))
+            .collect();
+        Self::with_field_layers(samples, fields, wind)
+    }
+
+    fn with_field_layers(
+        samples: MsaaSamples,
+        fields: Vec<FieldMetadata>,
+        wind: Option<WorldWind3d>,
+    ) -> Self {
         let gpu = GpuContext::request(
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
             None,
@@ -224,9 +236,9 @@ impl Probe {
             .insert(handle, leaf_mesh());
         let mut renderer = Renderer::new(gpu.clone());
         let mut pass = pass_with_vfx();
-        for &field in fields {
+        for field in fields {
+            pass.register_feature(field.0);
             pass.register_feature(field);
-            pass.register_feature(FieldMetadata(field));
         }
         renderer
             .passes_mut()
@@ -250,12 +262,16 @@ impl Probe {
         }
     }
 
-    fn emitter(&mut self, origin: Vec3, settings: GpuParticleEmitter3d) {
-        self.app.world_mut().unwrap().spawn((
-            settings,
-            self.leaf.clone(),
-            Transform3d::from_translation(origin),
-        ));
+    fn emitter(&mut self, origin: Vec3, settings: GpuParticleEmitter3d) -> Entity {
+        self.app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                settings,
+                self.leaf.clone(),
+                Transform3d::from_translation(origin),
+            ))
+            .id()
     }
 
     fn surface(&mut self, x: [f32; 2], y: f32, z: [f32; 2], color: Color) {
@@ -613,7 +629,13 @@ fn mesh_particles_drift_on_water_and_stay_put_on_ice() {
         [-4.0, 4.0],
         Color::rgb(0.019, 0.18, 0.26),
     );
-    probe.surface([0.0, 9.0], 0.49, [-4.0, 4.0], Color::rgb(0.13, 0.31, 0.37));
+    let ice_surface = 0.25 + 0.25 * WorldFieldShared::ICE_FREEBOARD_RATIO;
+    probe.surface(
+        [0.0, 9.0],
+        ice_surface,
+        [-4.0, 4.0],
+        Color::rgb(0.13, 0.31, 0.37),
+    );
     for z in [-2.2, -1.0, 0.2, 1.4, 2.6] {
         probe.surface(
             [-8.0, -0.35],
@@ -656,7 +678,10 @@ fn mesh_particles_drift_on_water_and_stay_put_on_ice() {
                 upstream = drifting;
                 frozen = resting;
                 assert!(upstream.distance(pixel(river.with_y(0.25), 0.0)) < 32.0);
-                assert!(frozen.distance(pixel(ice.with_y(0.5), 0.0)) < 20.0);
+                assert!(
+                    frozen.distance(pixel(ice.with_y(ice_surface), 0.0)) < 10.0,
+                    "{frozen:?}"
+                );
             } else {
                 let expected_flow = pixel(Vec3::new(1.6, 0.0, 0.4), 0.0) - pixel(Vec3::ZERO, 0.0);
                 assert!(
@@ -705,6 +730,150 @@ fn warm_terrain_melts_settled_particles_faster_than_snow_covered_terrain() {
             let pixels = read_image(&probe.gpu, &output);
             assert_eq!(color_stats(&pixels, true).1 > 100, frame == 5);
             assert_eq!(color_stats(&pixels, false).1 > 100, frame != 43);
+        }
+    }
+    probe.renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn mesh_particles_use_snow_lift_and_only_fields_on_matching_layers() {
+    let terrain = RenderLayers::layer(1);
+    let snow = RenderLayers::layer(2);
+    let mut probe = Probe::with_field_layers(
+        MsaaSamples::Off,
+        vec![
+            FieldMetadata(Field::Terrain, terrain),
+            FieldMetadata(Field::Accumulation, snow),
+            FieldMetadata(Field::River, RenderLayers::layer(3)),
+        ],
+        None,
+    );
+    let matching = RenderLayers::from_bits(terrain.bits() | snow.bits());
+    probe
+        .app
+        .world_mut()
+        .unwrap()
+        .entity_mut(probe.camera)
+        .insert(RenderLayers::from_bits(
+            matching.bits() | RenderLayers::DEFAULT.bits(),
+        ));
+    let origin = Vec3::new(2.1, 1.25, 0.0);
+    let orange = Color::rgb(1.0, 0.27, 0.064);
+    let green = Color::rgb(0.24, 0.96, 0.048);
+    let settings = GpuParticleEmitter3d {
+        initial_burst: 1,
+        spawn_shape: GpuParticleSpawnShape3d::Point,
+        velocity_spread: Vec3::ZERO,
+        start_size: 0.6,
+        end_size: 0.6,
+        angular_velocity_min: Vec3::ZERO,
+        angular_velocity_max: Vec3::ZERO,
+        world_interaction: GpuParticleWorldInteraction3d {
+            collide_terrain_field: true,
+            float_on_hydrology: true,
+            ..Default::default()
+        },
+        ..particles(orange)
+    };
+    let snowy = probe.emitter(origin, settings);
+    let bare = probe.emitter(
+        origin + Vec3::X,
+        GpuParticleEmitter3d {
+            start_color: green,
+            end_color: green,
+            ..settings
+        },
+    );
+    let world = probe.app.world_mut().unwrap();
+    world.entity_mut(snowy).insert(matching);
+    world.entity_mut(bare).insert(terrain);
+    let mut measured = Vec2::ZERO;
+    for frame in 0..=14 {
+        let (output, _) = probe.render(frame, 0.0);
+        if frame == 14 {
+            let pixels = read_image(&probe.gpu, &output);
+            measured = color_center(&pixels, true) - color_center(&pixels, false);
+            save("mesh_particles_snow_layers.png", &pixels);
+        }
+    }
+    let expected = pixel(origin.with_y(0.54), 0.0) - pixel((origin + Vec3::X).with_y(0.5), 0.0);
+    assert!(
+        measured.distance(expected) < 0.8,
+        "{measured:?} vs {expected:?}"
+    );
+    probe.renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn mesh_particles_draw_only_selected_submesh_index_ranges() {
+    let mut probe = Probe::new(MsaaSamples::Off, &[], None);
+    let positions = [-1.2, 0.0, 1.2]
+        .into_iter()
+        .flat_map(|x| {
+            [
+                Vec3::new(x - 0.35, 0.0, -0.35),
+                Vec3::new(x - 0.35, 0.0, 0.35),
+                Vec3::new(x + 0.35, 0.0, 0.35),
+                Vec3::new(x + 0.35, 0.0, -0.35),
+            ]
+        })
+        .collect();
+    let indices = Indices::U16(
+        (0..3)
+            .flat_map(|part| [0, 1, 2, 0, 2, 3].map(|i| part * 4 + i))
+            .collect(),
+    );
+    let mesh = MeshAsset::from_streams(
+        positions,
+        indices,
+        MeshAttributes::default(),
+        MeshTopology::TriangleList,
+        vec![
+            SubMeshRange {
+                first_index: 0,
+                index_count: 6,
+            },
+            SubMeshRange {
+                first_index: 12,
+                index_count: 6,
+            },
+        ],
+    )
+    .unwrap();
+    probe.leaf = GpuParticleMesh3d(AssetSlot::inline(Arc::new(mesh)));
+    let origin = Vec3::Y;
+    probe.emitter(
+        origin,
+        GpuParticleEmitter3d {
+            initial_burst: 1,
+            spawn_shape: GpuParticleSpawnShape3d::Point,
+            gravity: Vec3::ZERO,
+            velocity_spread: Vec3::ZERO,
+            angular_velocity_min: Vec3::ZERO,
+            angular_velocity_max: Vec3::ZERO,
+            start_size: 1.0,
+            end_size: 1.0,
+            mesh_scale: Vec3::ONE,
+            ..particles(Color::rgb(0.24, 0.96, 0.048))
+        },
+    );
+    for frame in 0..=6 {
+        let (output, report) = probe.render(frame, 0.0);
+        if frame >= 5 {
+            assert_eq!(report.work.created_buffer_calls, 0);
+            let pixels = read_image(&probe.gpu, &output);
+            for (x, visible) in [(-1.2, true), (0.0, false), (1.2, true)] {
+                let screen = pixel(origin + Vec3::X * x, 0.0);
+                let [red, green, _, _] =
+                    pixels[(screen.y as u32 * WIDTH + screen.x as u32) as usize];
+                assert_eq!(
+                    green > red.saturating_add(40),
+                    visible,
+                    "{x}: {red}, {green}"
+                );
+            }
         }
     }
     probe.renderer.check_errors().unwrap();

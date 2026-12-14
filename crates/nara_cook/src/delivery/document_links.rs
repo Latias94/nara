@@ -3,7 +3,9 @@ use nara_asset::{
     NpakEntryKind,
 };
 use nara_audio::AudioClipSource;
-use nara_render_data::{ColorGradingSettings, GpuParticleEmitter2d, MeshSkin2d};
+use nara_render_data::{
+    ColorGradingSettings, GpuParticleEmitter2d, GpuParticleEmitter3d, MeshSkin2d,
+};
 use nara_scene::{
     StreamingVolume3d, WorldPartitionGridSource,
     components::{
@@ -23,7 +25,8 @@ pub(crate) fn registry() -> Result<CookedRegistry, CookedSceneError> {
         .register::<AudioClipSource>()?
         .register::<ColorGradingSettings>()?
         .register::<MeshSkin2d>()?
-        .register::<GpuParticleEmitter2d>()?;
+        .register::<GpuParticleEmitter2d>()?
+        .register::<GpuParticleEmitter3d>()?;
     Ok(registry)
 }
 
@@ -65,6 +68,9 @@ pub(crate) fn visit_component_links(
             AssetProductRef::primary(source.clip),
             NpakEntryKind::Audio,
         );
+    }
+    if let Some(emitter) = row.get::<GpuParticleEmitter3d>() {
+        emitter.visit_asset_links(&mut immediate);
     }
     for image in [
         row.get::<ColorGradingSettings>()

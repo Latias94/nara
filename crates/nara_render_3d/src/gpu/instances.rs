@@ -565,16 +565,11 @@ impl InstanceTable {
                 | (u32::from(matches!(pose.winding, SkinWinding::UniformReflection(_)))
                     * REFLECTED_SKIN);
             data.morph = pose.morph;
-            let bounds = pose.bounds.and_then(|bounds| {
-                if let Some(custom) = local_bounds {
-                    Aabb3d::new(
-                        bounds.min().min(custom.min()),
-                        bounds.max().max(custom.max()),
-                    )
-                } else {
-                    Some(bounds)
-                }
-            });
+            let bounds = if multi.is_some() {
+                local_bounds
+            } else {
+                pose.bounds
+            };
             (bounds, pose.winding == SkinWinding::Uncertain)
         } else {
             data.skin_offset = 0;

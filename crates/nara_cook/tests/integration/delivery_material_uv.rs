@@ -5,7 +5,7 @@ use nara_asset::{
     convex_hull::{
         ConvexHull3d, ConvexHullSetAsset, convex_collision_kind, convex_collision_product,
     },
-    cooked::{AssetBuildManifest, SegmentId},
+    cooked::{AssetBuildManifest, NpakArchive, SegmentId},
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
     model::{
         Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, ModelAsset, ModelNode,
@@ -22,6 +22,7 @@ use nara_pbr_shader::{PsoManifest, PsoPassMask};
 use nara_reflect::{ComponentSchemaCatalog, Schema};
 use nara_render_data::{
     IrradianceProbe3d, LightCookie3d, LightmapAtlas3d, LodGroup3d, LodLevel3d, MultiMesh3d,
+    MultiMeshLod3d,
 };
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity},
@@ -34,6 +35,67 @@ const SCENE: &str = "0193a100-1111-7000-8000-000000000401";
 const MODEL: &str = "0193a100-1111-7000-8000-000000000402";
 const GEOMETRY: &str = "0193a100-1111-7000-8000-000000000403";
 const IMAGE: &str = "0193a100-1111-7000-8000-000000000404";
+
+#[test]
+fn cook_checks_multimesh_lod_kinds_and_includes_lod_only_products() {
+    let project = project();
+    let root = project.path();
+    let mut importers = default_importers().unwrap();
+    let base = primary(GEOMETRY);
+    let [middle, far, wrong] = ["middle", "far", "raw"].map(|name| named(base, name));
+    add_bundle(
+        root,
+        &mut importers,
+        "mesh-lods",
+        "1",
+        ImportedBundle::new(
+            mesh_product(base, false),
+            vec![
+                mesh_product(middle, false),
+                mesh_product(far, false),
+                ImportedProduct::new(wrong, NpakEntryKind::Raw, vec![0], vec![]),
+            ],
+        )
+        .unwrap(),
+    );
+    let mut multi = MultiMesh3d::new(base, Default::default());
+    multi.lods = [middle, far]
+        .into_iter()
+        .zip([10.0, 30.0])
+        .map(|(mesh, min_distance)| MultiMeshLod3d {
+            mesh: mesh.into(),
+            min_distance,
+            max_screen_fraction: None,
+        })
+        .collect();
+    let write = |multi: &MultiMesh3d| {
+        let mut row = row();
+        row.set(multi).unwrap();
+        write_scene(root, row);
+    };
+    write(&multi);
+    let report = cook(root, importers.clone()).unwrap();
+    let archive = NpakArchive::open(&report.archive).unwrap();
+    let bytes = archive
+        .read_product_kind(primary(SCENE), NpakEntryKind::Scene)
+        .unwrap();
+    let scene = CookedScene::parse(&bytes).unwrap();
+    for mesh in [middle, far] {
+        assert!(scene.asset_dependencies().contains(&mesh));
+        archive
+            .read_product_kind(mesh, NpakEntryKind::Mesh)
+            .unwrap();
+    }
+    multi.lods[1].mesh = wrong.into();
+    write(&multi);
+    let error = cook(root, importers).unwrap_err();
+    assert!(
+        matches!(error, DeliveryError::WrongProductKind {
+        owner, reference, expected: NpakEntryKind::Mesh, actual: NpakEntryKind::Raw,
+    } if owner == primary(SCENE) && reference == wrong),
+        "{error}"
+    );
+}
 
 #[test]
 fn scene_draws_validate_direct_lod_and_model_override_uv_sets() {
@@ -121,6 +183,16 @@ fn scene_draws_validate_direct_lod_and_model_override_uv_sets() {
         row.set(&multi).unwrap();
         check(row, needs_uv1);
     }
+    let mut multi = MultiMesh3d::new(with_uv, Default::default());
+    multi.material = Some(textured.into());
+    multi.lods.push(MultiMeshLod3d {
+        mesh: without_uv.into(),
+        min_distance: 8.0,
+        max_screen_fraction: None,
+    });
+    let mut lod_row = row();
+    lod_row.set(&multi).unwrap();
+    check(lod_row, true);
     for (base, level, needs_uv1) in [
         (textured, None, true),
         (plain, Some(textured), true),

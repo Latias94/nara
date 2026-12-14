@@ -679,6 +679,7 @@ fn generate_tree(preset: TreePreset, seed: u64) -> Result<ProceduralTree3d, Tree
             params.height = 6.9;
             params.leaf_cluster_size = 1.26;
         }
+        TreePreset::Species(_) => {}
     }
     ProceduralTree3d::new(&params)
 }

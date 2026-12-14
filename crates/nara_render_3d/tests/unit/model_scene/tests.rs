@@ -522,6 +522,40 @@ fn model_app(source: RuntimeAssetSource) -> App {
     app
 }
 
+#[test]
+fn multimesh_requests_products_used_only_by_its_lods() {
+    use crate::{MultiMesh3d, MultiMeshLod3d};
+
+    let source: AssetId = SOURCE.parse().unwrap();
+    let products = ["middle", "far"].map(|name| AssetProductRef::named(source, name).unwrap());
+    let quad = crate::geometry::quad(nara_core::Vec2::ONE).unwrap();
+    let bytes = quad.encode_cooked().unwrap();
+    let inputs = products.map(|product| {
+        NpakInput::for_product(product, NpakEntryKind::Mesh, &bytes, NpakCompression::None)
+    });
+    let archive = NpakArchive::from_bytes(encode_npak(&inputs).unwrap()).unwrap();
+    let mut app = model_app(RuntimeAssetSource::from_npak_archive(Arc::new(archive)));
+    let mut multi = MultiMesh3d::from_mesh(quad, Default::default());
+    multi.lods = products
+        .into_iter()
+        .zip([10.0, 25.0])
+        .map(|(product, min_distance)| MultiMeshLod3d {
+            mesh: product.into(),
+            min_distance,
+            max_screen_fraction: None,
+        })
+        .collect();
+    app.world_mut().unwrap().spawn(multi);
+    update_until(&mut app, |world| {
+        products.into_iter().all(|product| {
+            world
+                .resource::<AssetServer>()
+                .get_product_handle::<MeshAsset>(product)
+                .is_some_and(|handle| world.resource::<Assets<MeshAsset>>().get(handle).is_some())
+        })
+    });
+}
+
 fn update_until(app: &mut App, ready: impl Fn(&World) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

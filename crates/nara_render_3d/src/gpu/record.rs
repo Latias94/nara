@@ -728,7 +728,14 @@ impl Gpu3dPass {
         let indirect = (batches.indirect_arguments != 0
             && matches!(
                 step,
-                schedule::DEPTH | schedule::DEPTH_LOAD | schedule::DEPTH_RECOVER | schedule::OPAQUE
+                schedule::DEPTH
+                    | schedule::DEPTH_LOAD
+                    | schedule::DEPTH_RECOVER
+                    | schedule::OPAQUE
+                    | schedule::MOTION
+                    | schedule::MOTION_LOAD
+                    | schedule::REFLECTANCE
+                    | schedule::SHADING_NORMALS
             ))
         .then(|| self.driven.indirect(context, view.id))
         .transpose()?;

@@ -751,9 +751,7 @@ impl DeviceData {
                     pass.set_bind_group(0, views.get(command.view)?, &[]);
                     bound_view = Some(command.view);
                 }
-                // Indirect draws have already populated depth. Replaying the original
-                // instance ranges lets the equal-depth test select the visible surface.
-                draws += command.draw(&mut pass, record.scene, batch.instances.clone());
+                draws += command.draw_batch(&mut pass, record, batch, false);
             }
         }
         drop(pass);

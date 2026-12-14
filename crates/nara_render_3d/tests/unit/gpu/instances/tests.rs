@@ -442,6 +442,25 @@ fn multi_mesh_shares_deformation_and_encloses_authored_and_deformed_bounds() {
             .contains(host.translation + authored_corner)
     );
 
+    let unpadded = table.draws[0].bounds.unwrap();
+    let padding = 0.25;
+    world
+        .get_mut::<MultiMesh3d>(owner)
+        .unwrap()
+        .displacement_margin = padding;
+    refresh(&mut table, &world);
+    let padded = table.draws[0].bounds.unwrap();
+    assert!(
+        padded
+            .min()
+            .abs_diff_eq(unpadded.min() - Vec3::splat(padding), 2e-6)
+    );
+    assert!(
+        padded
+            .max()
+            .abs_diff_eq(unpadded.max() + Vec3::splat(padding), 2e-6)
+    );
+
     let updated = MultiMesh3dInstance {
         custom: Vec4::new(-0.0, 0.0, 0.0, 0.0),
         ..records[1]

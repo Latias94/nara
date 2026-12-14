@@ -180,7 +180,15 @@ impl MultiExtractor {
                         multi: Some(MultiSource {
                             draw: MultiDraw {
                                 ordinal,
-                                local_bounds: if padding > 0.0 || has_lods {
+                                local_bounds: if let Some(pose) = &deformation {
+                                    pose.bounds.and_then(|deformed| {
+                                        let combined = union_bounds(bounds, deformed);
+                                        let combined = record.bounds.map_or(combined, |custom| {
+                                            union_bounds(combined, custom)
+                                        });
+                                        super::pad_vertex_bounds(combined, padding)
+                                    })
+                                } else if padding > 0.0 || has_lods {
                                     let bounds = record
                                         .bounds
                                         .map_or(bounds, |custom| union_bounds(bounds, custom));

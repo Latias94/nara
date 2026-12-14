@@ -73,6 +73,7 @@ struct DrawTemplate {
     instance_base: u32,
     instance_count: u32,
     submesh_count: u32,
+    view_instance_base: u32,
 }
 
 #[derive(Default)]
@@ -124,6 +125,7 @@ impl CullScratch {
                     instance_base: indirect.instance_base,
                     instance_count: instances.len() as u32,
                     submesh_count: if submesh == 0 { submesh_count } else { 0 },
+                    view_instance_base: batch.instances.start,
                 }));
             for &instance in instances {
                 let bounds = scene.instances.draws[instance as usize]
@@ -248,7 +250,7 @@ impl CullBuffers {
                     make("nara_3d_cull_candidates", capacity.instances * 4, output),
                     make(
                         "nara_3d_cull_slots",
-                        capacity.instances * 8,
+                        capacity.instances * 2 * super::INDIRECT_INSTANCE_STRIDE,
                         output | wgpu::BufferUsages::VERTEX,
                     ),
                 )
@@ -399,7 +401,7 @@ impl CullPipeline {
                     wgpu::TextureSampleType::Float { filterable: false },
                     false,
                 ),
-                storage(6, false, 4),
+                storage(6, false, super::INDIRECT_INSTANCE_STRIDE),
             ],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {

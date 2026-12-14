@@ -29,6 +29,7 @@ struct DrawTemplate {
     instance_base: u32,
     instance_count: u32,
     submesh_count: u32,
+    view_instance_base: u32,
 }
 
 const OCCLUDED: u32 = 1u;
@@ -41,9 +42,9 @@ const RECOVERED: u32 = 4u;
 @group(0) @binding(3) var<storage, read_write> indirect: array<DrawIndexedIndirectArgs>;
 @group(0) @binding(4) var<storage, read_write> flags: array<u32>;
 @group(0) @binding(5) var hiz: texture_2d<f32>;
-@group(0) @binding(6) var<storage, read_write> draw_slots: array<u32>;
+@group(0) @binding(6) var<storage, read_write> draw_slots: array<vec2u>;
 
-var<workgroup> batch_info: vec3u;
+var<workgroup> batch_info: vec4u;
 var<workgroup> scan: array<vec2u, 64>;
 
 fn row(matrix: mat4x4f, index: u32) -> vec4f {
@@ -134,10 +135,10 @@ fn cull_recover(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroup
 
 fn compact(argument: u32, lane: u32, recover: bool) {
     if lane == 0u {
-        batch_info = vec3u(0u);
+        batch_info = vec4u(0u);
         if argument < params.argument_count {
             let head = templates[argument];
-            batch_info = vec3u(head.instance_base, head.instance_count, head.submesh_count);
+            batch_info = vec4u(head.instance_base, head.instance_count, head.submesh_count, head.view_instance_base);
         }
     }
     let batch = workgroupUniformLoad(&batch_info);
@@ -162,9 +163,13 @@ fn compact(argument: u32, lane: u32, recover: bool) {
             workgroupBarrier();
         }
         let prefix = counts + scan[lane];
-        if visible.x != 0u { draw_slots[batch.x + prefix.x - 1u] = bounds[slot].draw_slot; }
-        if visible.y != 0u {
-            draw_slots[params.instance_count + batch.x + prefix.y - 1u] = bounds[slot].draw_slot;
+        if visible.x != 0u {
+            // Keep the original view instance index for the motion history lookup.
+            let draw_instance = vec2u(bounds[slot].draw_slot, batch.w + member);
+            draw_slots[batch.x + prefix.x - 1u] = draw_instance;
+            if visible.y != 0u {
+                draw_slots[params.instance_count + batch.x + prefix.y - 1u] = draw_instance;
+            }
         }
         counts += scan[63u];
         workgroupBarrier();

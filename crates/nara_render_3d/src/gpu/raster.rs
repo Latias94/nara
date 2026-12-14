@@ -2,8 +2,8 @@ use crate::SortedTransparency3d;
 use nara_render_core::{
     ViewLoadOp,
     gpu::{
-        RenderPassContext, RenderTargetView, ViewPassResources, WgpuRenderError, begin_raster_pass,
-        color_attachment, depth_attachment,
+        GpuAllocationId, GraphTexture, RenderPassContext, RenderTargetView, ViewPassResources,
+        WgpuRenderError, begin_raster_pass, color_attachment, depth_attachment,
     },
 };
 
@@ -119,8 +119,7 @@ impl DeviceData {
                 let cloud_shadow = extensions
                     .get::<ProjectedLightMask>()
                     .map(|mask| graph.read(mask.texture))
-                    .transpose()?
-                    .map(|texture| texture.target.view.clone());
+                    .transpose()?;
                 lighting = Some(self.mesh_lighting(
                     context,
                     record,
@@ -143,7 +142,7 @@ impl DeviceData {
         }
         let mut bindings = ColorBindings {
             groups: PbrViewGroups::default(),
-            fog: self.empty_froxel_lut.clone(),
+            fog: (self.empty_froxel_lut.clone(), None),
             lighting,
         };
         if feature_lighting {
@@ -212,7 +211,7 @@ impl DeviceData {
         record: ViewRecord<'_>,
         graph: ViewPassResources<'_>,
         (ibl, probes): (IblBindings, ProbeBinding),
-        cloud_shadow: Option<wgpu::TextureView>,
+        cloud_shadow: Option<GraphTexture<'_>>,
     ) -> Result<PbrLightingBindings, WgpuRenderError> {
         let lit = record.batches.needs_lighting();
         let has_csm = !record.data.cascades(record.view.id).is_empty();
@@ -236,26 +235,32 @@ impl DeviceData {
         });
         let screen_indirect_ao = super::screen_lighting::indirect_key(graph)
             .map(|key| graph.read(key))
-            .transpose()?
-            .map_or(&fallback.indirect, |read| read.target.view)
-            .clone();
-        let contact_shadows = if graph.has_read(crate::Render3dShared::CONTACT_SHADOWS) {
-            graph
-                .read(crate::Render3dShared::CONTACT_SHADOWS)?
-                .target
-                .view
-        } else {
-            &fallback.contact_shadows
-        }
-        .clone();
+            .transpose()?;
+        let contact_shadows = graph
+            .has_read(crate::Render3dShared::CONTACT_SHADOWS)
+            .then(|| graph.read(crate::Render3dShared::CONTACT_SHADOWS))
+            .transpose()?;
+        let (lightmaps, lightmap_id) = self.lightmaps.view(context, lit);
         Ok(PbrLightingBindings {
             ibl,
             probes,
             shadows: maps.map(wgpu::TextureView::clone),
-            lightmaps: self.lightmaps.view(context, lit).0.clone(),
-            screen_indirect_ao,
-            contact_shadows,
-            cloud_shadow,
+            lightmaps: lightmaps.clone(),
+            screen_indirect_ao: screen_indirect_ao
+                .map_or(&fallback.indirect, |read| read.target.view)
+                .clone(),
+            contact_shadows: contact_shadows
+                .map_or(&fallback.contact_shadows, |read| read.target.view)
+                .clone(),
+            cloud_shadow: cloud_shadow.map(|read| read.target.view.clone()),
+            residency: [
+                csm.and_then(|read| read.allocation_id),
+                atlas.and_then(|read| read.allocation_id),
+                screen_indirect_ao.and_then(|read| read.allocation_id),
+                contact_shadows.and_then(|read| read.allocation_id),
+                cloud_shadow.and_then(|read| read.allocation_id),
+                Some(lightmap_id),
+            ],
         })
     }
 
@@ -305,7 +310,8 @@ impl DeviceData {
                 "3D transparent pass requires its opaque pass bindings",
             ))?;
         if graph.has_read(AtmosphereLut::TEXTURE) {
-            bindings.fog = graph.read(AtmosphereLut::TEXTURE)?.target.view.clone();
+            let fog = graph.read(AtmosphereLut::TEXTURE)?;
+            bindings.fog = (fog.target.view.clone(), fog.allocation_id);
             bindings.groups = PbrViewGroups::default();
         }
         let multisampled = record.samples == MsaaSamples::X4;
@@ -694,7 +700,7 @@ enum ColorLayer<'a> {
 pub(super) struct ColorBindings {
     pub(super) groups: PbrViewGroups,
     lighting: Option<PbrLightingBindings>,
-    fog: wgpu::TextureView,
+    fog: (wgpu::TextureView, Option<GpuAllocationId>),
 }
 
 impl ColorBindings {
@@ -711,7 +717,7 @@ impl ColorBindings {
                 pipelines,
                 record.view.id,
                 key,
-                &self.fog,
+                (&self.fog.0, self.fog.1),
                 self.lighting.as_ref(),
             )
         })

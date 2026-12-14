@@ -192,7 +192,8 @@ impl PipelineCompiler {
                 None,
             ),
         };
-        let indirect = matches!(kind, PassPipeline::Mesh(key, ..) | PassPipeline::Depth(key, ..) if key.indirect);
+        let indirect = matches!(kind, PassPipeline::Mesh(key, ..) | PassPipeline::Depth(key, ..)
+            | PassPipeline::Motion(key, ..) | PassPipeline::SurfaceReplay(key, ..) if key.indirect);
         let has_aux = match kind {
             PassPipeline::Mesh(key, ..)
             | PassPipeline::Depth(key, ..)
@@ -208,7 +209,9 @@ impl PipelineCompiler {
             ("vs_mesh", true, false) => "vs_mesh_indirect",
             ("vs_mesh", false, true) => "vs_mesh_aux",
             ("vs_shadow", _, true) => "vs_shadow_aux",
-            ("vs", _, true) => "vs_aux",
+            ("vs", true, true) => "vs_indirect_aux",
+            ("vs", true, false) => "vs_indirect",
+            ("vs", false, true) => "vs_aux",
             _ => vertex,
         };
         let replay_vertex = replay
@@ -223,9 +226,13 @@ impl PipelineCompiler {
         let mesh_buffers = [
             Some(Vertex::LAYOUT),
             indirect.then_some(wgpu::VertexBufferLayout {
-                array_stride: size_of::<u32>() as u64,
+                array_stride: crate::gpu::gpu_driven::INDIRECT_INSTANCE_STRIDE,
                 step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &wgpu::vertex_attr_array![8 => Uint32],
+                attributes: if matches!(kind, PassPipeline::Motion(..)) {
+                    &wgpu::vertex_attr_array![8 => Uint32x2]
+                } else {
+                    &wgpu::vertex_attr_array![8 => Uint32]
+                },
             }),
             has_aux.then_some(AuxVertex::LAYOUT),
         ];
