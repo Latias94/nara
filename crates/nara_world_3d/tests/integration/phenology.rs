@@ -1,0 +1,335 @@
+use std::collections::HashSet;
+
+use nara_core::Vec3;
+use nara_scene::EnvironmentFrame3d;
+use nara_world_3d::{
+    PART_BARK, PART_BLOSSOM, PART_LEAF, ProceduralTree3d, TreeParams, TreeSpecies3d,
+};
+
+#[test]
+fn skeleton_and_canopy_ids_are_shared_by_all_mesh_resolutions() {
+    for species in [
+        TreeSpecies3d::Yamazakura,
+        TreeSpecies3d::Momiji,
+        TreeSpecies3d::Sugi,
+        TreeSpecies3d::Oak,
+        TreeSpecies3d::Pine,
+        TreeSpecies3d::Birch,
+        TreeSpecies3d::Willow,
+        TreeSpecies3d::Ash,
+    ] {
+        let params = TreeParams::from_species(species, 141);
+        let tree = ProceduralTree3d::generate(&params).unwrap();
+        assert_eq!(
+            tree.skeleton,
+            ProceduralTree3d::generate(&params).unwrap().skeleton
+        );
+        assert_eq!(tree.skeleton.branches[0].parent, None);
+        assert!(
+            tree.skeleton
+                .branches
+                .iter()
+                .enumerate()
+                .skip(1)
+                .all(|(index, branch)| branch.parent.is_some_and(|parent| parent < index))
+        );
+        let mut ids = HashSet::new();
+        assert!(
+            tree.skeleton
+                .branches
+                .iter()
+                .all(|branch| ids.insert(branch.cluster_id))
+        );
+        assert!(
+            tree.skeleton
+                .clusters
+                .iter()
+                .all(|cluster| ids.insert(cluster.cluster_id)
+                    && cluster.branch < tree.skeleton.branches.len())
+        );
+        let expected: HashSet<_> = tree
+            .skeleton
+            .clusters
+            .iter()
+            .map(|cluster| (cluster.cluster_id, cluster.part_flags))
+            .collect();
+        assert_eq!(
+            expected.iter().any(|(_, part)| *part == PART_BLOSSOM),
+            species == TreeSpecies3d::Yamazakura
+        );
+        for mesh in tree.canopy() {
+            let aux = mesh.aux().unwrap();
+            assert_eq!(aux.len(), mesh.positions().len());
+            for (row, uv) in aux
+                .iter()
+                .zip(mesh.attributes().tex_coords_1.as_ref().unwrap())
+            {
+                assert_eq!(uv.x.floor() as u32, row.cluster_id >> 20);
+                assert!(((uv.x.fract() - 0.25) * 2.0 - row.thickness).abs() < 0.001);
+            }
+            assert!(
+                aux.iter()
+                    .zip(mesh.attributes().normals.as_ref().unwrap())
+                    .any(|(vertex, &normal)| Vec3::from_array(vertex.geo_normal).dot(normal) < 0.7)
+            );
+            assert_eq!(
+                aux.iter()
+                    .map(|row| (row.cluster_id, row.part_flags))
+                    .collect::<HashSet<_>>(),
+                expected
+            );
+            assert!(aux.iter().all(|row| {
+                (row.part_flags == PART_LEAF || row.part_flags == PART_BLOSSOM)
+                    && Vec3::from_array(row.geo_normal).is_normalized()
+                    && [
+                        row.thickness,
+                        row.wind_bend_weight,
+                        row.wind_tip_weight,
+                        row.wind_phase,
+                        row.accumulation_weight,
+                    ]
+                    .into_iter()
+                    .all(|weight| (0.0..=1.0).contains(&weight))
+            }));
+            assert!(
+                aux.iter()
+                    .map(|row| row.accumulation_weight)
+                    .any(|reception| reception > 0.9)
+            );
+        }
+        for mesh in tree.bark() {
+            assert!(
+                mesh.aux()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row.part_flags == PART_BARK)
+            );
+        }
+    }
+}
+
+#[test]
+fn climate_curves_blend_adjacent_seasons_and_wrap_smoothly() {
+    let cherry = TreeSpecies3d::Yamazakura.phenology();
+    let maple = TreeSpecies3d::Momiji.phenology();
+    let cedar = TreeSpecies3d::Sugi.phenology();
+    let at = |phase| EnvironmentFrame3d::from_cyclic_phase(phase);
+    assert_eq!(cherry.sample(&at(0.0)).blossom_density, 1.0);
+    assert_eq!(cherry.sample(&at(0.5)).blossom_density, 0.5);
+    assert_eq!(cherry.sample(&at(1.0)).leaf_density, 1.0);
+    assert_eq!(cherry.sample(&at(3.0)).leaf_density, 0.0);
+    assert_eq!(maple.sample(&at(3.0)).leaf_density, 0.0);
+    assert!(maple.sample(&at(2.0)).leaf_tint.x > maple.sample(&at(2.0)).leaf_tint.y * 10.0);
+    assert_eq!(cedar.sample(&at(3.0)).leaf_density, 1.0);
+    assert_eq!(cedar.sample(&at(3.0)).snow_cap_weight, 1.0);
+    assert!(cherry.sample(&at(3.999)).blossom_density > 0.999);
+    assert_eq!(cherry.sample(&at(4.0)), cherry.sample(&at(0.0)));
+}
+
+#[cfg(all(feature = "render", not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires native Vulkan"]
+fn same_tree_entities_render_four_seasons_without_mesh_uploads() {
+    use std::sync::Arc;
+
+    use nara_asset::{AssetServer, Assets, model::MeshAsset};
+    use nara_core::{Color, Vec2};
+    use nara_ecs::{Schedule, World};
+    use nara_render_3d::{
+        AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster,
+        Projection3d, ShadowConfig3d, StandardMaterial, geometry,
+    };
+    use nara_render_core::{
+        Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
+        RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewportRect,
+        build_image_render_frame_packet,
+        gpu::{GpuContext, RenderInput, Renderer, readback_rgba8, write_rgba8_png},
+    };
+    use nara_scene::{
+        EnvironmentHistory3d,
+        spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d},
+    };
+
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let adapter = gpu.adapter().get_info();
+    println!(
+        "Four-season capture on {} {:?}",
+        adapter.name, adapter.backend
+    );
+    let extent = Extent2d::new(800, 520).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent)
+        .unwrap()
+        .with_post_process_mode(PostProcessMode::Disabled);
+    let mut renderer = Renderer::new(gpu.clone());
+    Gpu3dPass::default()
+        .register(renderer.passes_mut())
+        .unwrap();
+    let mut world = World::new();
+    world.init_resource::<AssetServer>();
+    world.init_resource::<EnvironmentHistory3d>();
+    world.insert_resource(ShadowConfig3d {
+        shadow_distance: 40.0,
+        cascade_resolution: 1024,
+        ..Default::default()
+    });
+    let instances = [
+        (TreeSpecies3d::Yamazakura, -3.4, 58),
+        (TreeSpecies3d::Momiji, 3.45, 84),
+    ]
+    .map(|(species, x, seed)| {
+        let tree = ProceduralTree3d::new(&TreeParams::from_species(species, seed)).unwrap();
+        tree.spawn(&mut world, Transform3d::from_translation(Vec3::X * x))
+            .unwrap()
+    });
+    let meshes = instances.map(|tree| {
+        [tree.bark, tree.canopy].map(|entity| {
+            (
+                entity,
+                world
+                    .get::<Mesh3d>(entity)
+                    .unwrap()
+                    .0
+                    .inline_asset()
+                    .unwrap()
+                    .clone(),
+            )
+        })
+    });
+    let mesh_count = world.resource::<Assets<MeshAsset>>().len();
+    world.spawn(AmbientLight {
+        color: Color::rgb(0.77, 0.87, 1.0),
+        intensity: 0.55,
+    });
+    world.spawn((
+        DirectionalLight {
+            color: Color::rgb(1.0, 0.93, 0.83),
+            intensity: 3.2,
+            shadows_enabled: true,
+        },
+        Transform3d::looking_to(Vec3::ZERO, Vec3::new(0.43, -0.81, -0.31), Vec3::Y).unwrap(),
+    ));
+    world.spawn((
+        Mesh3d::from_mesh(geometry::plane(Vec2::splat(160.0)).unwrap()),
+        StandardMaterial::from_color(Color::rgb(0.25, 0.25, 0.25)),
+        Transform3d::IDENTITY,
+        NotShadowCaster,
+    ));
+    let camera = world
+        .spawn(Camera3d {
+            msaa: MsaaSamples::X4,
+            ..Default::default()
+        })
+        .id();
+    register_spatial_3d(&mut world);
+    let mut schedule = Schedule::default();
+    schedule.add_systems(propagate_spatial_3d);
+    schedule.run(&mut world);
+    let pose = Transform3d::from_translation(Vec3::new(1.5, 6.5, 18.0))
+        .try_looking_at(Vec3::new(0.0, 3.35, 0.0), Vec3::Y)
+        .unwrap();
+    let view = ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        camera,
+        RenderTarget::Image(image.image()),
+        viewport,
+        Projection3d::Orthographic {
+            viewport_height: 10.6,
+            near: 0.1,
+            far: 70.0,
+        }
+        .view_mapping(pose.affine().into(), viewport)
+        .unwrap(),
+        0,
+        Some(Color::rgb(0.55, 0.72, 0.88)),
+    );
+    let mut views = ExtractedViews::default();
+    views.push(view);
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut palette = Vec::new();
+    let mut shadow_coverage = Vec::new();
+    let mut frame = 0;
+    for (season, name) in ["spring", "summer", "autumn", "winter"]
+        .into_iter()
+        .enumerate()
+    {
+        world.increment_change_tick();
+        world.insert_resource(EnvironmentHistory3d::new(
+            EnvironmentFrame3d::from_cyclic_phase(season as f32),
+        ));
+        for _ in 0..if season == 0 { 8 } else { 2 } {
+            let packet = build_image_render_frame_packet(generation, frame, &views, image)
+                .unwrap()
+                .unwrap();
+            let (output, report) = renderer
+                .render_to_image(&world, &RenderInput::capture(&world, packet))
+                .unwrap();
+            if frame >= 6 {
+                assert_eq!(
+                    report.work.created_buffer_calls + report.work.created_texture_calls,
+                    0,
+                    "{name}: {:?}",
+                    report.work
+                );
+            }
+            frame += 1;
+            if season == 0 && frame != 8 || season > 0 && frame % 2 != 0 {
+                continue;
+            }
+            let pixels = readback_rgba8(&gpu, output.native_texture().unwrap()).unwrap();
+            renderer.check_errors().unwrap();
+            let mut colors = [0; 4];
+            let mut shadow_pixels = 0;
+            for (i, &[r, g, b, _]) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                let x = i % extent.width as usize;
+                let y = i / extent.width as usize;
+                if (375..455).contains(&y) && r < 123 && b > r.saturating_add(5) {
+                    shadow_pixels += 1;
+                }
+                if !(105..690).contains(&x) || !(65..325).contains(&y) {
+                    continue;
+                }
+                colors[0] += usize::from(r > g.saturating_add(20) && b > g.saturating_add(5));
+                colors[1] += usize::from(g > r.saturating_add(14) && g > b.saturating_add(18));
+                colors[2] += usize::from(r > g.saturating_add(36) && r > b.saturating_add(35));
+                colors[3] += usize::from(r > 148 && g > 148 && b > 148 && r.abs_diff(b) < 30);
+            }
+            palette.push(colors);
+            shadow_coverage.push(shadow_pixels);
+            if let Some(directory) = std::env::var_os("NARA_TEST_VEGETATION_DIR") {
+                write_rgba8_png(
+                    std::path::PathBuf::from(directory).join(format!("seasons_{name}.png")),
+                    extent.width,
+                    extent.height,
+                    &pixels,
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(world.resource::<Assets<MeshAsset>>().len(), mesh_count);
+        for (entity, mesh) in meshes.iter().flatten() {
+            assert!(Arc::ptr_eq(
+                mesh,
+                world
+                    .get::<Mesh3d>(*entity)
+                    .unwrap()
+                    .0
+                    .inline_asset()
+                    .unwrap()
+            ));
+        }
+    }
+    println!("Season color counts (pink/green/red/snow): {palette:?}");
+    assert!(palette[0][0] > 350);
+    assert!(palette[1][1] > 1500);
+    assert!(palette[2][2] > 1000);
+    assert!(palette[3][3] > palette[1][3] + 250);
+    assert!(palette[3][1] < palette[1][1] / 4);
+    println!("Ground pixels in cascade shadow by season: {shadow_coverage:?}");
+    assert!(shadow_coverage[1] > 2000);
+    assert!(shadow_coverage[3] < shadow_coverage[1] / 2);
+}

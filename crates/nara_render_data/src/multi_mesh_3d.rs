@@ -197,7 +197,43 @@ nara_reflect::__schema_postcard_methods! {
     }
 }
 
-/// Dense instances sharing one mesh, material, and deformation pose in the entity's local space.
+/// Transition to a coarser rigid mesh with the same vertex layout and topology.
+#[derive(Clone, Debug, PartialEq, SchemaValue)]
+pub struct MultiMeshLod3d {
+    pub mesh: AssetSlot<MeshAsset>,
+    /// Minimum world-space distance from the camera to the instance's bounds center.
+    #[schema(default)]
+    pub min_distance: f32,
+    /// Optional upper bound on the projected diameter as a fraction of the viewport height.
+    #[schema(default)]
+    pub max_screen_fraction: Option<f32>,
+}
+
+impl MultiMeshLod3d {
+    /// Up to two nested transitions, from the base mesh towards the coarsest detail.
+    #[must_use]
+    pub fn valid_levels(levels: &[Self]) -> bool {
+        let mut previous = (0.0, f32::INFINITY);
+        levels.len() <= 2
+            && levels.iter().all(|level| {
+                let start = (
+                    level.min_distance,
+                    level.max_screen_fraction.unwrap_or(f32::INFINITY),
+                );
+                let valid = start.0.is_finite()
+                    && start.0 >= previous.0
+                    && start.1 <= previous.1
+                    && level
+                        .max_screen_fraction
+                        .is_none_or(|fraction| (0.0..=1.0).contains(&fraction))
+                    && start != previous;
+                previous = start;
+                valid
+            })
+    }
+}
+
+/// Dense instances sharing materials and a deformation pose in the entity's local space.
 /// Attach a `StandardMaterial` or custom `Material3d` to use the renderer's usual material interface.
 #[derive(Clone, Debug, PartialEq, Component, Schema)]
 #[require(Transform3d)]
@@ -208,6 +244,12 @@ pub struct MultiMesh3d {
     pub material: Option<AssetSlot<Material3dAsset>>,
     #[schema(default)]
     pub instances: MultiMesh3dInstances,
+    /// Optional indirect LOD transitions. The base mesh is used on CPU-direct passes.
+    #[schema(default)]
+    pub lods: Vec<MultiMeshLod3d>,
+    /// Nonnegative mesh-local padding applied to all bounds before instance placement.
+    #[schema(default)]
+    pub displacement_margin: f32,
     /// Limits drawing and shadow casting to a prefix of the dense records.
     #[schema(default)]
     pub visible_count: Option<u32>,
@@ -236,6 +278,8 @@ impl MultiMesh3d {
         Self {
             mesh: mesh.into(),
             instances,
+            lods: Vec::new(),
+            displacement_margin: 0.0,
             material: None,
             visible_count: None,
             cast_shadows: true,

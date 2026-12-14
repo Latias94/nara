@@ -10,6 +10,7 @@ use super::{
     DeviceData, MeshPool, Scene, ViewRecord,
     batch::{DrawBatch, DrawLayer},
     custom_bindings::SceneColorViews,
+    gpu_driven::standalone_indirect,
     pipeline::{MeshPipeline, PassPipeline, PbrViewLayoutKey},
     shadows,
 };
@@ -53,11 +54,12 @@ impl DeviceData {
             .transpose()?;
         let wireframe_edges = matches!(pass, DrawPass::Wireframe(..) | DrawPass::Motion(_, true))
             && key.topology == wgpu::PrimitiveTopology::TriangleList;
-        let pooled = if wireframe_edges || key.has_aux {
-            None
-        } else {
-            pool.and_then(|pool| pool.resident(&draw.mesh))
-        };
+        let pooled =
+            if wireframe_edges || key.has_aux || (indirect && standalone_indirect(scene, draw)) {
+                None
+            } else {
+                pool.and_then(|pool| pool.resident(&draw.mesh))
+            };
         let mesh = if let Some(mesh) = pooled {
             CommandMesh::Pooled(mesh)
         } else {
@@ -75,6 +77,7 @@ impl DeviceData {
             custom_group,
             view: prepared.view,
             wireframe_edges,
+            lods: [None, None],
         })
     }
 
@@ -96,7 +99,7 @@ impl DeviceData {
             .filter(|batch| !recovery || batch.indirect.is_some())
         {
             let indirect = batch.indirect.is_some() && record.indirect.is_some();
-            let command = self.command(
+            let mut command = self.command(
                 context,
                 record.mesh_draw_context(),
                 batch.draw,
@@ -104,6 +107,19 @@ impl DeviceData {
                 scene_color,
                 indirect,
             )?;
+            if indirect {
+                let draw = &record.scene.instances.draws[batch.draw];
+                for (slot, lod) in command
+                    .lods
+                    .iter_mut()
+                    .zip(record.scene.instances.multi_lods(draw.entity))
+                {
+                    *slot = Some((
+                        context.mesh_buffers(&lod.mesh.0)?,
+                        index_ranges(&lod.mesh.0).count() as u32,
+                    ));
+                }
+            }
             self.commands.push(command);
         }
         Ok(())
@@ -146,6 +162,7 @@ pub(super) struct DrawCommand {
     custom_group: Option<wgpu::BindGroup>,
     pub(super) view: PbrViewLayoutKey,
     wireframe_edges: bool,
+    lods: [Option<(GpuMesh, u32)>; 2],
 }
 
 impl DrawCommand {
@@ -196,23 +213,30 @@ impl DrawCommand {
         let Some((indirect, first)) = record.indirect.zip(batch.indirect) else {
             return self.draw(pass, record.scene, batch.instances.clone());
         };
-        let CommandMesh::Pooled(mesh) = &self.mesh else {
-            return 0;
-        };
         self.bind_pipeline(pass);
-        if indirect.clear_custom_group {
+        if self.custom_group.is_none() && indirect.clear_custom_group {
             pass.set_bind_group(MATERIAL_BIND_GROUP, None, &[]);
         }
-        mesh.bind(pass, true);
+        let instances = batch.instances.len() as u32;
+        match &self.mesh {
+            CommandMesh::Pooled(mesh) => mesh.bind(pass, true),
+            CommandMesh::Standalone(mesh) => bind_indirect_mesh(pass, mesh),
+        }
         let submeshes =
             index_ranges(&record.scene.instances.draws[self.index].mesh.0).count() as u32;
-        indirect.draw(
-            pass,
-            first,
-            submeshes,
-            batch.instances.len() as u32,
-            recovery,
-        )
+        let mut draws = indirect.draw(pass, first, submeshes, instances, recovery);
+        if let Some(commands) = indirect.lod_commands.get(&batch.draw) {
+            for (&command, (mesh, count)) in
+                commands.iter().flatten().zip(self.lods.iter().flatten())
+            {
+                bind_indirect_mesh(pass, mesh);
+                draws += indirect.draw(pass, command, *count, instances, recovery);
+            }
+        }
+        if matches!(&self.mesh, CommandMesh::Standalone(mesh) if mesh.aux_buffer.is_some()) {
+            pass.set_vertex_buffer(AuxVertex::BUFFER_SLOT, None);
+        }
+        draws
     }
 
     fn bind_pipeline(&self, pass: &mut wgpu::RenderPass<'_>) {
@@ -223,5 +247,14 @@ impl DrawCommand {
         if let Some(custom) = &self.custom_group {
             pass.set_bind_group(MATERIAL_BIND_GROUP, custom, &[]);
         }
+    }
+}
+
+fn bind_indirect_mesh(pass: &mut wgpu::RenderPass<'_>, mesh: &GpuMesh) {
+    let index = mesh.indices.as_ref().expect("indirect mesh has index data");
+    pass.set_index_buffer(index.buffer.slice(..), index.format);
+    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+    if let Some(aux) = &mesh.aux_buffer {
+        pass.set_vertex_buffer(AuxVertex::BUFFER_SLOT, aux.slice(..));
     }
 }

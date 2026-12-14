@@ -1,4 +1,4 @@
-use crate::gpu::shadows::casts_shadow;
+use crate::gpu::{gpu_driven::standalone_indirect, shadows::casts_shadow};
 use std::{collections::HashSet, sync::Arc};
 
 use super::*;
@@ -86,22 +86,43 @@ impl BatchScratch {
                 .multi
                 .map(|_| (draw.entity, draw.double_sided, draw.reflected));
             let already_admitted = multi.is_some_and(|key| self.admitted_multis.contains(&key));
+            let lods = scene.instances.multi_lods(draw.entity);
+            let (lod_count, lod_args) = lods.fold((0, 0), |(count, args), lod| {
+                (count + 1, args + index_ranges(&lod.mesh.0).count())
+            });
+            let slot_cost = 1 + lod_count;
+            let argument_cost = index_ranges(mesh).count()
+                + lod_args
+                + if lod_count > 0 { lod_count + 2 } else { 0 };
+            let standalone = standalone_indirect(scene, draw);
             let indirect = shading != CameraShading3d::Wireframe
-                && instances != 0
                 && layer == DrawLayer::Opaque
-                && material.custom.is_none()
-                // The shared page has one vertex stream and uses page-relative base vertices.
-                && mesh.aux().is_none()
-                // Frame-image reads must be proven visible while planning target dependencies.
+                && !draw.route.stock_transmission
+                && instances >= slot_cost
                 && material.images.targets().next().is_none()
                 && draw.bounds.is_some()
-                && (already_admitted || index_ranges(mesh).count() <= arguments);
-            let indirect = if already_admitted && indirect {
-                true
-            } else if indirect && let Some(admission) = &mut culling {
-                admission
-                    .pool
-                    .admit(&draw.mesh, admission.limits.pool, admission.frame)?
+                && (already_admitted || argument_cost <= arguments);
+            let indirect = if indirect && let Some(admission) = &mut culling {
+                if standalone {
+                    multi.is_some()
+                        && !draw.no_decal_receiver
+                        && mesh.attributes().skin.is_none()
+                        && mesh.morph_targets().is_empty()
+                        && !mesh.indices().is_empty()
+                        && admission
+                            .limits
+                            .standalone(mesh.aux().is_some(), material.custom.is_some())
+                        && material.custom.as_ref().is_none_or(|material| {
+                            material.textures().all(|image| image.target().is_none())
+                        })
+                } else {
+                    already_admitted
+                        || admission.pool.admit(
+                            &draw.mesh,
+                            admission.limits.pool,
+                            admission.frame,
+                        )?
+                }
             } else {
                 false
             };
@@ -109,9 +130,9 @@ impl BatchScratch {
                 .bounds
                 .is_none_or(|bounds| frustum.intersects_aabb(bounds));
             if indirect {
-                instances -= 1;
+                instances -= slot_cost;
                 if !already_admitted {
-                    arguments -= index_ranges(mesh).count();
+                    arguments -= argument_cost;
                     if let Some(multi) = multi {
                         self.admitted_multis
                             .try_reserve(1)
@@ -129,7 +150,11 @@ impl BatchScratch {
             self.visible.push((
                 index,
                 layer,
-                camera.distance(draw.center),
+                if indirect {
+                    0.0
+                } else {
+                    camera.distance(draw.center)
+                },
                 indirect,
                 in_frustum,
             ));
@@ -153,7 +178,14 @@ impl BatchScratch {
         draw_indices: &mut Vec<u32>,
         batches: &mut Vec<DrawBatch>,
     ) -> Result<(), &'static str> {
-        self.visible.sort_unstable_by(
+        let mut direct = 0;
+        for index in 0..self.visible.len() {
+            if self.visible[index].3 {
+                self.visible.swap(index, direct);
+                direct += 1;
+            }
+        }
+        self.visible[direct..].sort_unstable_by(
             |&(first, first_layer, first_distance, _, first_visible),
              &(second, second_layer, second_distance, _, second_visible)| {
                 first_layer
@@ -182,10 +214,14 @@ impl BatchScratch {
                 .then(|| BatchKey {
                     mesh: Arc::as_ptr(&draw.mesh.0) as usize,
                     surface: material.surface_binding(),
-                    material: material
-                        .custom
-                        .as_ref()
-                        .map_or(FrameMaterial::Stock, |custom| select(draw.entity, custom)),
+                    material: if indirect && standalone_indirect(scene, draw) {
+                        FrameMaterial::Parameters(draw.entity)
+                    } else {
+                        material
+                            .custom
+                            .as_ref()
+                            .map_or(FrameMaterial::Stock, |custom| select(draw.entity, custom))
+                    },
                     layer,
                     double_sided: draw.double_sided,
                     reflected: draw.reflected,

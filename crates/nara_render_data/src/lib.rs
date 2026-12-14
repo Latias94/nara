@@ -70,6 +70,7 @@ pub use multi_mesh_2d::{
 };
 pub use multi_mesh_3d::{
     MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMesh3dInstancesError,
+    MultiMeshLod3d,
 };
 pub use nara_asset::{AlphaMode, BlendMode, RenderImage2d, TextureRef};
 pub use nara_render_settings::{

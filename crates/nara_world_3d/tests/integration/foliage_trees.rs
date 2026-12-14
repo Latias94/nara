@@ -151,9 +151,9 @@ fn every_preset_generates_deterministic_bark_and_canopy_at_three_resolutions() {
                     .iter()
                     .all(|color| color.w == 1.0)
             );
-            let flutter = mesh.attributes().tex_coords_1.as_ref().unwrap();
-            assert!(flutter.iter().any(|uv| uv.x > 0.9));
-            assert!(flutter.iter().any(|uv| uv.x < 0.6));
+            let flutter = mesh.aux().unwrap();
+            assert!(flutter.iter().any(|aux| aux.wind_tip_weight > 0.9));
+            assert!(flutter.iter().any(|aux| aux.wind_tip_weight < 0.6));
             for triangle in triangles(mesh) {
                 let [a, b, c] = triangle.map(|index| uv[index]);
                 let handedness = (b - a).perp_dot(c - a).signum();

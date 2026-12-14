@@ -218,33 +218,10 @@ fn expand(
             }
         }
     }
-    if indirect
-        && entry.tier == super::MaterialLayoutTier::FullPbr
-        && entry.custom_shader.is_none()
-        && !entry.uses_scene_color
-        && mesh.alpha.blend().is_none()
-    {
+    if indirect && !entry.uses_scene_color && mesh.alpha.blend().is_none() {
         let indirect_variants: Vec<_> = variants
             .iter()
-            .filter_map(|pass| match *pass {
-                PassPipeline::Mesh(mut mesh, format, samples, DrawLayer::Opaque, cloud)
-                    if !mesh.has_aux =>
-                {
-                    mesh.indirect = true;
-                    Some(PassPipeline::Mesh(
-                        mesh,
-                        format,
-                        samples,
-                        DrawLayer::Opaque,
-                        cloud,
-                    ))
-                }
-                PassPipeline::Depth(mut mesh, samples, false) if !mesh.has_aux => {
-                    mesh.indirect = true;
-                    Some(PassPipeline::Depth(mesh, samples, false))
-                }
-                _ => None,
-            })
+            .filter_map(|pass| pass.indirect_variant())
             .collect();
         variants.extend(indirect_variants);
     }

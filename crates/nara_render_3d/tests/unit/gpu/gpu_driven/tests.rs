@@ -293,3 +293,16 @@ fn frustum_and_reverse_z_bounds_are_conservative_at_clip_edges() {
     assert!(project_bounds(clip, bounds(0.0, 0.2, 0.3)).is_none());
     assert!(project_bounds(clip, bounds(1.1, -4.0, -2.0)).is_none());
 }
+
+#[test]
+fn webgpu_core_gpu_lod_shader_validates() {
+    let source = cull::lod_source();
+    let module = naga::front::wgsl::parse_str(&source)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+}

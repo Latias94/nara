@@ -4,7 +4,7 @@ use nara_pbr_shader::{MaterialLayoutTier, PsoAlphaMode};
 use super::*;
 
 #[test]
-fn expands_auxiliary_variants_only_for_direct_draws() {
+fn expands_auxiliary_variants_for_direct_and_indirect_draws() {
     let entry = PsoManifestEntry {
         tier: MaterialLayoutTier::FullPbr,
         alpha: PsoAlphaMode::Opaque,
@@ -39,10 +39,10 @@ fn expands_auxiliary_variants_only_for_direct_draws() {
             PassPipeline::Wireframe(key, ..) => (key, 4),
             _ => unreachable!(),
         };
-        assert!(!key.has_aux || !key.indirect);
+        assert!(!key.indirect || kind < 2);
         aux[kind] += usize::from(key.has_aux);
         indirect += usize::from(key.indirect);
     }
-    assert_eq!(aux, [8, 8, 2, 8, 2]);
-    assert_eq!(indirect, 12);
+    assert_eq!(aux, [16, 12, 2, 8, 2]);
+    assert_eq!(indirect, 24);
 }

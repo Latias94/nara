@@ -1,6 +1,10 @@
 //! Seeded tree geometry in meters, rooted at the local origin with Y up.
 
 mod geometry;
+mod phenology;
+
+pub use geometry::{BranchSkeleton, CanopyCluster, PART_BARK, PART_BLOSSOM, PART_LEAF, TreeBranch};
+pub use phenology::{PhenologyCurve, PhenologyState3d, TreeSpecies3d};
 
 use std::sync::Arc;
 #[cfg(feature = "render")]
@@ -21,10 +25,15 @@ use nara_ecs::{ChildOf, Entity, Mut, World, bevy_ecs::world::WorldId};
 #[cfg(feature = "render")]
 use nara_pbr_shader::{Material3dShaderAsset, ShaderCompileError, compile_material_3d};
 #[cfg(feature = "render")]
-use nara_render_3d::{Material3d, Material3dOptions, Mesh3d, StandardMaterial};
+use nara_render_3d::{
+    Material3d, Material3dOptions, Mesh3d, StandardMaterial,
+    material::{MaterialBindingError, MaterialBuildError, MaterialParameters},
+};
 use nara_render_data::{LodGroup3d, LodLevel3d, MaterialInstanceData3d};
 #[cfg(feature = "render")]
 use nara_scene::spatial::Transform3d;
+#[cfg(feature = "render")]
+use phenology::TreePhenologyParameters;
 
 const CANOPY_ALPHA_CUTOFF: f32 = 0.42;
 
@@ -35,6 +44,7 @@ pub enum TreePreset {
     Ash,
     Aspen,
     Sakura,
+    Species(TreeSpecies3d),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -138,7 +148,12 @@ impl TreeParams {
                 leaf_tip_color: Color::rgb(0.98, 0.59, 0.72),
                 ..oak
             },
+            TreePreset::Species(species) => species.params(seed),
         }
+    }
+
+    pub fn from_species(species: TreeSpecies3d, seed: u64) -> Self {
+        species.params(seed)
     }
 
     fn validate(&self) -> Result<(), TreeGenerationError> {
@@ -246,6 +261,8 @@ pub enum TreeGenerationError {
     InvalidScreenCoverage,
     #[error("invalid generated tree mesh: {0}")]
     Mesh(#[from] MeshAssetError),
+    #[error(transparent)]
+    MeshBuilder(#[from] nara_render_data::geometry::MeshBuilderError),
     #[error("invalid generated tree material: {0}")]
     Material(#[from] Material3dAssetError),
     #[error("invalid generated tree texture: {0}")]
@@ -255,6 +272,10 @@ pub enum TreeGenerationError {
 /// Separate bark and canopy meshes, ordered from the highest to the lowest detail.
 #[derive(Debug, Clone)]
 pub struct GeneratedTreeLods {
+    pub skeleton: BranchSkeleton,
+    phenology: PhenologyCurve,
+    #[cfg(feature = "render")]
+    seasonal_material: OnceLock<Material3d>,
     bark: [Arc<MeshAsset>; 3],
     canopy: [Arc<MeshAsset>; 3],
     bark_material: Arc<Material3dAsset>,
@@ -271,6 +292,10 @@ pub struct GeneratedTreeLods {
 }
 
 impl GeneratedTreeLods {
+    pub fn phenology(&self) -> &PhenologyCurve {
+        &self.phenology
+    }
+
     /// Returns the bark meshes from highest to lowest detail.
     pub fn bark(&self) -> &[Arc<MeshAsset>; 3] {
         &self.bark
@@ -381,15 +406,16 @@ impl GeneratedTreeLods {
         Ok(())
     }
 
-    /// Returns shared vertex hooks to attach alongside the bark and canopy `StandardMaterial`s.
+    /// Creates the shared bark and canopy hooks with this tree's climate keys.
     #[cfg(feature = "render")]
-    pub fn wind_sway_materials(&self) -> Result<(Material3d, Material3d), ShaderCompileError> {
-        static MATERIAL: OnceLock<Material3d> = OnceLock::new();
-        let material = if let Some(material) = MATERIAL.get() {
+    pub fn wind_sway_materials(&self) -> Result<(Material3d, Material3d), MaterialBuildError> {
+        let material = if let Some(material) = self.seasonal_material.get() {
             material
         } else {
             let shader = ProceduralTree3d::wind_sway_shader()?;
-            MATERIAL.get_or_init(|| Material3d::from_cooked(&shader))
+            let parameters = TreePhenologyParameters::from(self.phenology);
+            let material = Material3d::from_cooked_parameters(&shader, &parameters)?;
+            self.seasonal_material.get_or_init(|| material)
         };
         Ok((material.clone(), material.clone()))
     }
@@ -513,7 +539,7 @@ pub enum TreeSpawnError {
     #[error(transparent)]
     Assets(#[from] AssetError),
     #[error(transparent)]
-    WindShader(#[from] ShaderCompileError),
+    WindShader(#[from] MaterialBuildError),
 }
 
 /// Generates and spawns a tree with stock materials, wind sway, and three LODs.
@@ -587,6 +613,31 @@ impl ProceduralTree3d {
         })
     }
 
+    /// Updates climate keys on the existing draw entities. World climate weights are read on the GPU.
+    #[cfg(feature = "render")]
+    pub fn set_phenology(
+        instance: ProceduralTreeInstance3d,
+        world: &mut World,
+        curve: PhenologyCurve,
+    ) -> Result<(), MaterialBindingError> {
+        let parameters = TreePhenologyParameters::from(curve);
+        let edits = [instance.bark, instance.canopy].map(|entity| {
+            world
+                .get::<Material3d>(entity)
+                .cloned()
+                .map(|mut material| {
+                    material.set_parameters(&parameters)?;
+                    Ok::<_, MaterialBindingError>((entity, material))
+                })
+                .transpose()
+        });
+        let [bark, canopy] = edits;
+        for (entity, material) in [bark?, canopy?].into_iter().flatten() {
+            world.entity_mut(entity).insert(material);
+        }
+        Ok(())
+    }
+
     pub fn export_glb(&self) -> Result<Vec<u8>, GlbExportError> {
         self.lods.export_glb()
     }
@@ -599,7 +650,7 @@ impl ProceduralTree3d {
         self.lods.export_glb_to_path(path)
     }
 
-    /// Compiles the stock tree sway hook using the shipping WGSL material path.
+    /// Compiles the stock tree wind and seasonal hooks using the shipping material path.
     #[cfg(feature = "render")]
     pub fn wind_sway_shader() -> Result<Arc<Material3dShaderAsset>, ShaderCompileError> {
         static SHADER: OnceLock<Arc<Material3dShaderAsset>> = OnceLock::new();
@@ -607,8 +658,8 @@ impl ProceduralTree3d {
             return Ok(Arc::clone(shader));
         }
         let compiled = compile_material_3d(
-            TREE_SWAY_WGSL,
-            None,
+            include_str!("trees/seasonal.3d.wesl"),
+            Some(&TreePhenologyParameters::parameter_layout().expect("tree uniform layout")),
             Material3dOptions {
                 vertex_bounds_padding: 1.75,
                 ..Default::default()
@@ -622,9 +673,10 @@ impl ProceduralTree3d {
     pub fn generate(params: &TreeParams) -> Result<GeneratedTreeLods, TreeGenerationError> {
         params.validate()?;
         let [near, middle, far] = geometry::Detail::LEVELS;
-        let (bark0, canopy0) = geometry::build(params, near)?;
-        let (bark1, canopy1) = geometry::build(params, middle)?;
-        let (bark2, canopy2) = geometry::build(params, far)?;
+        let skeleton = geometry::grow(params);
+        let (bark0, canopy0) = geometry::build(params, &skeleton, near)?;
+        let (bark1, canopy1) = geometry::build(params, &skeleton, middle)?;
+        let (bark2, canopy2) = geometry::build(params, &skeleton, far)?;
         let radius = (bark0.bounds().max().max(canopy0.bounds().max())
             - bark0.bounds().min().min(canopy0.bounds().min()))
         .length()
@@ -649,6 +701,10 @@ impl ProceduralTree3d {
             ..Default::default()
         })?;
         Ok(GeneratedTreeLods {
+            skeleton,
+            phenology: PhenologyCurve::for_preset(params.preset),
+            #[cfg(feature = "render")]
+            seasonal_material: OnceLock::new(),
             bark: [bark0, bark1, bark2].map(Arc::new),
             canopy: [canopy0, canopy1, canopy2].map(Arc::new),
             bark_material: Arc::new(bark_material),
@@ -824,53 +880,6 @@ fn tree_glb_mesh<'a>(
         },
     })
 }
-
-#[cfg(feature = "render")]
-const TREE_SWAY_WGSL: &str = r"
-fn tree_direction(v: vec3f) -> vec3f {
-    return v * inverseSqrt(max(dot(v, v), 1.0e-8));
-}
-
-fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
-    let wind = input.wind_direction_speed;
-    let custom = input.instance_custom;
-    let valid_custom = custom.x == custom.x && custom.y == custom.y
-        && custom.z == custom.z && custom.w == custom.w;
-    if wind.z <= 1.0e-5 || !valid_custom {
-        return VertexDisplacement(vec3f(0.0), input.world_normal, input.world_tangent);
-    }
-    let height = max(custom.w, 0.5);
-    let y = input.local_position.y;
-    let h = clamp(y / height, 0.0, 1.0);
-    let response = min(wind.z * 0.25, 1.0);
-    let field = textureSampleLevel(world_wind_noise, world_wind_sampler, input.wind_uv, 0.0) * 2.0 - 1.0;
-    let turbulence = input.wind_motion.w;
-    let gust = 0.75 * field.x + 0.25 * field.y;
-    let base_phase = fract(clamp(custom.x, -1.0e6, 1.0e6) * 0.15915494) * 6.283185307;
-    let phase = input.wind_motion.x * 6.283185307 + base_phase + 0.35 * gust * wind.w;
-    let sway = clamp(custom.y, 0.0, 1.5) * response
-        * (0.25 + (0.5 + 0.25 * wind.w) * sin(phase));
-    let direction = wind.xy + field.zw * (0.35 * turbulence);
-    let along = tree_direction(vec3f(direction.x, 0.0, direction.y));
-
-    let flutter_phase = input.time_seconds * (10.0 + 12.0 * turbulence) + base_phase * 1.73
-        + dot(input.local_position, vec3f(2.4, 1.6, -1.9)) + field.y;
-    let flutter = clamp(custom.z, 0.0, 0.25) * response
-        * (0.4 + 0.6 * turbulence) * input.uv1.x;
-    let lateral = vec3f(-along.z * 0.96, 0.28, along.x * 0.96);
-    let ripple = flutter * sin(flutter_phase);
-    let offset = along * (sway * h * h) + lateral * (ripple * h);
-
-    let dh = select(0.0, 1.0 / height, y > 0.0 && y < height);
-    let slope = along * (2.0 * sway * h * dh)
-        + lateral * (ripple * dh + 1.6 * h * flutter * cos(flutter_phase));
-    let normal = tree_direction(input.world_normal
-        - vec3f(0.0, dot(slope, input.world_normal) / (1.0 + slope.y), 0.0));
-    let tangent = tree_direction(input.world_tangent.xyz + slope * input.world_tangent.y);
-    return VertexDisplacement(offset, normal,
-        vec4f(tangent, input.world_tangent.w));
-}
-";
 
 #[cfg(all(test, feature = "render", not(target_family = "wasm")))]
 mod wind_render_tests {

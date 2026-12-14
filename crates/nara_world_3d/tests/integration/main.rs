@@ -5,6 +5,7 @@ mod heightfield;
 mod heightfield_sources;
 mod interactors;
 mod ocean_volumetrics;
+mod phenology;
 #[cfg(feature = "physics")]
 mod physics;
 #[cfg(all(feature = "render", not(target_family = "wasm")))]
