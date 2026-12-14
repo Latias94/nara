@@ -314,7 +314,7 @@ fn publication_states(world: &World) -> Result<&AssetStates, AssetLoadError> {
         .ok_or(AssetLoadError::MissingPlugin)
 }
 
-#[cfg(all(feature = "authoring", any(unix, windows)))]
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 use crate::source::ProjectImport;
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 use crate::source::ProjectImportInputs;

@@ -193,7 +193,7 @@ pub(super) fn prepare_inputs<'a>(
         Err(BudgetError::HelperUntrusted)
     };
     let manifest = project.join("nara.toml");
-    let archive = nara_cook::delivery::project_archive(project);
+    let archive = nara_cook::project::project_archive(project);
     let trace = budget
         .trace_out
         .as_deref()

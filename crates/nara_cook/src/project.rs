@@ -17,6 +17,14 @@ use serde::Deserialize;
 use thiserror::Error;
 
 pub const GAME_BINARY: &str = "game";
+/// Cooked archive placed beside the host executable.
+pub const GAME_ARCHIVE: &str = "game.npak";
+pub(crate) const PROJECT_STATE: &str = ".nara";
+
+/// Returns the path to the project's Cook archive.
+pub fn project_archive(project: &Path) -> PathBuf {
+    project.join(PROJECT_STATE).join(GAME_ARCHIVE)
+}
 
 #[derive(Debug, Error)]
 pub enum ProjectCheckError {

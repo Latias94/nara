@@ -99,7 +99,7 @@ mod runtime;
     any(unix, windows)
 ))]
 pub(crate) use runtime::ProjectCatalogueUpdate;
-#[cfg(all(feature = "runtime", feature = "authoring", any(unix, windows)))]
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 pub(crate) use runtime::ProjectImport;
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 pub(crate) use runtime::ProjectImportInputs;

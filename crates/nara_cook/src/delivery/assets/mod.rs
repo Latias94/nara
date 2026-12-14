@@ -128,6 +128,25 @@ impl Cooker {
             self.record_delivery_scene(id)?;
         }
         DeliveryError::check_baked_scenes(&self.delivery_scenes)?;
+        let mut orphans = Vec::new();
+        for error in std::mem::take(&mut self.scan_errors) {
+            match error {
+                AssetScanError::MissingSidecar { .. }
+                | AssetScanError::AmbiguousImporter { .. }
+                | AssetScanError::UnsupportedDiscovery { .. } => {}
+                AssetScanError::OrphanSidecar { .. } => orphans.push(error),
+                _ => return Err(error.into()),
+            }
+        }
+        self.scan_errors = orphans;
+        Ok(DeliveryRoots {
+            scenes,
+            assets,
+            boot_assets,
+        })
+    }
+
+    fn check_orphan_sidecars(&self) -> Result<(), DeliveryError> {
         let obsolete_sidecars = self
             .delivery_scenes
             .iter()
@@ -136,28 +155,15 @@ impl Cooker {
             })
             .map(|scene| format!("{}.meta", scene.authored_scene_path))
             .collect::<BTreeSet<_>>();
-        if let Some(error) = std::mem::take(&mut self.scan_errors)
-            .into_iter()
-            .find(|error| {
-                match error {
-                    AssetScanError::MissingSidecar { .. }
-                    | AssetScanError::AmbiguousImporter { .. }
-                    | AssetScanError::UnsupportedDiscovery { .. } => false,
-                    // A complete pinned snapshot can outlive its editable scene and sidecar pair.
-                    AssetScanError::OrphanSidecar { path } => {
-                        !obsolete_sidecars.contains(path.as_str())
-                    }
-                    _ => true,
-                }
-            })
-        {
-            return Err(error.into());
+        // A complete pinned snapshot can outlive its editable scene and sidecar pair.
+        for issue in &self.scan_errors {
+            if let AssetScanError::OrphanSidecar { path } = issue
+                && !obsolete_sidecars.contains(path.as_str())
+            {
+                return Err(AssetScanError::OrphanSidecar { path: path.clone() }.into());
+            }
         }
-        Ok(DeliveryRoots {
-            scenes,
-            assets,
-            boot_assets,
-        })
+        Ok(())
     }
 
     fn record_delivery_scene(&mut self, id: AssetId) -> Result<(), DeliveryError> {
