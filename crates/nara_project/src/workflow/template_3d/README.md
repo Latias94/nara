@@ -45,6 +45,5 @@ on `PATH`. Set `NARA_WASM_OPT` to select a specific executable. The export inclu
 `game_bg.wasm` by negotiating `Accept-Encoding` and setting `Vary: Accept-Encoding`,
 `Content-Type: application/wasm`, and the matching `Content-Encoding` for compressed responses.
 
-If you change the entry scene, update `[delivery].scenes` in `nara.toml` and the `ENTRY_SCENE`
-path and `ENTRY_SCENE_ID` UUID in `src/main.rs`. List startup assets referenced by Rust code in
-`[delivery].boot_assets` to prefetch them in both desktop and web builds.
+Set the entry scene as the first item in `[delivery].scenes` in `nara.toml`. List startup assets
+referenced by Rust code in `[delivery].boot_assets` to prefetch them in both desktop and web builds.

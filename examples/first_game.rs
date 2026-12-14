@@ -1,6 +1,4 @@
-use nara::asset::add_asset;
 use nara::prelude::*;
-use nara::render2d::animation::{Clip, Frame, PlaybackMode};
 use std::{error::Error, time::Duration};
 
 // Rebuild with the nara_ui example `rebuild_fretb -- --write`.
@@ -25,7 +23,7 @@ pub(crate) fn configure(app: &mut App) -> Result<(), Box<dyn Error>> {
     let hud = UiDocument::from_fretb_with_bindings(
         FRETB,
         "GameHud",
-        nara::ui::FretHostBindings {
+        FretHostBindings {
             externs: vec!["game.wall_hits".into()],
             ..Default::default()
         },

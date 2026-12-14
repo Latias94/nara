@@ -1,5 +1,13 @@
 //! Public facade for code-first Nara games.
 
+#[cfg(all(doc, feature = "full-2d"))]
+#[doc = include_str!("../docs/guides/first-2d-game.md")]
+mod first_2d_game_guide {}
+
+#[cfg(all(doc, feature = "full-3d"))]
+#[doc = include_str!("../docs/guides/first-3d-game.md")]
+mod first_3d_game_guide {}
+
 #[cfg(all(doc, feature = "render-3d", feature = "shader-wesl"))]
 #[doc = include_str!("../docs/guides/shaders-and-rendering.md")]
 mod shaders_and_rendering_guide {}
@@ -159,12 +167,13 @@ pub mod prelude {
     pub use nara_app::{
         AddPluginsError, App, AppExit, AppExitRequests, AppRunError, CoreStage,
         CoreStage::{
-            Extract as RenderExtract, First, FixedUpdate, Last, PostUpdate, PreUpdate, Update,
+            Extract as RenderExtract, First, FixedUpdate, Last, PostUpdate, PreUpdate, TaskUpdate,
+            Update,
         },
-        FixedPreStep, FixedSimSet, FixedTime, FixedUpdateSet, FrameIntent, FrameIntentSet,
-        NextState, OnEnter, OnExit, Plugin, PluginCategory, PluginDeclaration, PluginError,
-        PluginGroup, PluginId, RealTime, RenderTime, RuntimeInstance, RuntimeState,
-        RuntimeTimeSettings, SimClock, StartupStage,
+        FixedMessage, FixedPreStep, FixedSimSet, FixedTime, FixedUpdateSet, FrameCleanup,
+        FrameIntent, FrameIntentSet, NextState, OnEnter, OnExit, Plugin, PluginCategory,
+        PluginDeclaration, PluginError, PluginGroup, PluginId, RealTime, RenderTime,
+        RuntimeInstance, RuntimeState, RuntimeTimeSettings, SimClock, StartupStage,
         StartupStage::Scene as Startup,
         State, StateTransition, States, VirtualTime, in_state,
     };
@@ -178,9 +187,14 @@ pub mod prelude {
     pub use nara_asset::image::{
         AddressMode, AnisotropyClamp, FilterMode, MipmapFilterMode, SamplerDescriptor,
     };
+    #[cfg(feature = "scene-3d")]
+    pub use nara_asset::model::{
+        MeshAsset, MeshAttributes, ModelAsset, ShadingModel3d, TextureBinding3d,
+    };
     pub use nara_asset::prelude::*;
     pub use nara_asset::{
         AssetDependencyEdge, AssetDependencyGraph, AssetDependencyKind, AssetHandleId, AssetLease,
+        BlendMode,
     };
     #[cfg(feature = "render-3d")]
     pub use nara_asset::{export_mesh_to_glb, export_scene_to_glb};
@@ -195,10 +209,11 @@ pub mod prelude {
     #[cfg(feature = "scene-3d")]
     pub use nara_core::{Aabb3d, BoundingSphere, Ray3d};
     pub use nara_core::{
-        AssetId, Color, DeterministicRng, DocumentId, Extent2d, IVec2, IVec3, InputSeatId,
-        LinearRgb, Mat4, Quat, RenderLayerMask, Stopwatch, Timer, TimerMode, UVec2, UVec3, Vec2,
-        Vec3, Vec4,
+        Affine3A, AssetId, Color, DeterministicRng, DocumentId, Extent2d, IVec2, IVec3,
+        InputSeatId, LinearRgb, Mat3, Mat4, Quat, RenderLayerMask, Stopwatch, Timer, TimerMode,
+        UVec2, UVec3, Vec2, Vec3, Vec4,
     };
+    pub use nara_ecs::bevy_ecs::schedule::common_conditions::on_message;
     pub use nara_ecs::prelude::*;
     #[cfg(feature = "runtime-input")]
     pub use nara_input::prelude::*;
@@ -231,6 +246,13 @@ pub mod prelude {
         feature = "material-authoring"
     ))]
     pub use nara_render_core::material::MaterialParameters;
+    #[cfg(any(
+        feature = "runtime-2d",
+        feature = "render-wgpu",
+        feature = "material-authoring",
+        feature = "shader-authoring"
+    ))]
+    pub use nara_render_core::shader::PostProcessShaderAsset;
     #[cfg(any(
         feature = "runtime-2d",
         feature = "presentation-ui",
@@ -292,6 +314,7 @@ pub mod prelude {
         Spline2d,
         prelude::*,
         spatial::{InheritedVisibility, SpatialSet},
+        spline::CatmullRomKind,
     };
     #[cfg(all(feature = "scene-3d", feature = "scene-cooked"))]
     pub use nara_scene::{
@@ -305,9 +328,11 @@ pub mod prelude {
     pub use nara_ui::parse_blueprint;
     #[cfg(feature = "runtime-ui")]
     pub use nara_ui::{
-        FontFace, Ui, UiActionEvent, UiDocument, UiId, UiOverlay, UiSafeAreaMode, UiSurfaceMode,
-        UiValue, WorldUi3d, WorldUiBillboard, WorldUiMount, WorldUiResolution, WorldUiSource,
+        FontFace, FretAction, FretHostBindings, Ui, UiActionEvent, UiDocument, UiDocumentAsset,
+        UiId, UiOverlay, UiSafeAreaMode, UiSurfaceMode, UiValue, WorldUi3d, WorldUiBillboard,
+        WorldUiMount, WorldUiResolution, WorldUiSource,
         binding::{UiBindable, UiBindingAppExt},
+        mount_ui_asset,
     };
     #[cfg(feature = "presentation-ui")]
     pub use nara_ui::{

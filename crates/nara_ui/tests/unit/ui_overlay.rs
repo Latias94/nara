@@ -73,3 +73,79 @@ fn commands_mount_retarget_hide_replace_and_despawn_an_overlay() {
     app.update_with_delta(Duration::ZERO).unwrap();
     assert!(app.world().non_send::<Ui>().document(replacement).is_none());
 }
+
+#[test]
+fn cooked_asset_and_reserved_handle_mount_independent_overlays() {
+    use std::time::Instant;
+
+    use nara_asset::{
+        AssetAppExt, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
+        fret::FretDocumentAsset,
+        source::{MemoryAssetSource, asset_id_path},
+    };
+
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, InputPlugin, UiPlugin))
+        .unwrap();
+    let asset_id = "ed887534-027e-4735-a0ff-871c4aeefaaf".parse().unwrap();
+    let reserved_id = "ed887534-027e-4735-a0ff-871c4aeefab0".parse().unwrap();
+    let bundle = FretDocumentAsset::new(
+        include_bytes!("../fixtures/simple.fretb").as_slice().into(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let mut source = MemoryAssetSource::new();
+    let bytes = bundle.encode_cooked().unwrap();
+    source
+        .insert(&asset_id_path(asset_id), bytes.clone())
+        .unwrap();
+    source.insert(&asset_id_path(reserved_id), bytes).unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
+        RuntimeAssetMode::Cooked,
+        source,
+        [asset_id, reserved_id].map(|id| (id, NpakEntryKind::FretBundle)),
+    ))
+    .unwrap();
+
+    let world = app.world_mut().unwrap();
+    let handle = world
+        .resource_mut::<AssetServer>()
+        .reserve_product(AssetProductRef::primary(reserved_id))
+        .unwrap();
+    let by_handle = UiOverlay::from_document(handle, "Hud");
+    let by_id = UiOverlay::from_asset(asset_id, "SmallPanelButton").with_order(7);
+    let (handle_ui, asset_ui) = (by_handle.id(), by_id.id());
+    let entity = world.spawn(by_handle).id();
+    world.spawn(by_id);
+    assert!(world.non_send::<Ui>().document(handle_ui).is_none());
+    assert!(world.non_send::<Ui>().document(asset_ui).is_none());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while [handle_ui, asset_ui]
+        .into_iter()
+        .any(|id| app.world().non_send::<Ui>().document(id).is_none())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "cooked UI documents did not mount"
+        );
+        app.update_with_delta(Duration::ZERO).unwrap();
+        std::thread::yield_now();
+    }
+    let ui = app.world().non_send::<Ui>();
+    assert_ne!(
+        ui.document(handle_ui).unwrap().tree().id(),
+        ui.document(asset_ui).unwrap().tree().id()
+    );
+    assert_eq!(ui.overlay_z_order(asset_ui), 7);
+    assert!(ui.surfaces.borrow()[&handle_ui].asset.is_some());
+    assert!(ui.surfaces.borrow()[&asset_ui].asset.is_some());
+
+    app.world_mut().unwrap().despawn(entity);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let ui = app.world().non_send::<Ui>();
+    assert!(ui.document(handle_ui).is_none());
+    assert!(ui.document(asset_ui).is_some());
+}

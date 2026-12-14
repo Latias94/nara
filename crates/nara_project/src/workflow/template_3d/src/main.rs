@@ -77,16 +77,7 @@ fn build_app(
     manifest: Option<PsoManifest>,
 ) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
-    use nara::asset::{AssetServer, Heightfield3dAsset, Heightfield3dLoader};
     app.add_plugins(DefaultPlugins::new(env!("CARGO_PKG_NAME")).with_process_owned_gamepad(true))?;
-    if !app
-        .world()
-        .resource::<AssetServer>()
-        .loader_registry()
-        .contains::<Heightfield3dAsset>()
-    {
-        app.register_asset_loader(Heightfield3dLoader)?;
-    }
     app.set_asset_source(source.clone())?;
     #[cfg(all(feature = "source", any(target_os = "linux", target_os = "macos", windows)))]
     app.add_plugin(nara::asset_watch::ProjectImportWatchPlugin)?
@@ -105,4 +96,16 @@ fn spin(time: Res<VirtualTime>, mut beacons: Query<(&mut Transform3d, &Turntable
         let angle = turntable.radians_per_second * time.delta_seconds();
         transform.rotation = Quat::from_rotation_y(angle) * transform.orientation();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn default_plugins_install_the_heightfield_loader() -> Result<(), Box<dyn Error>> {
+    use nara::asset::{AssetServer, Heightfield3dAsset};
+
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins::new("Starter smoke test"))?;
+    let server = app.world().resource::<AssetServer>();
+    assert!(server.loader_registry().contains::<Heightfield3dAsset>());
+    Ok(())
 }

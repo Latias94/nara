@@ -4,7 +4,6 @@ Place the Nara and Open-GPUI v2 checkouts next to each other, with the Open-GPUI
 `open-gpui`. From Nara, build and open the reference project with Rust 1.100.0.
 
 ```powershell
-$env:CARGO_BUILD_JOBS = '1'
 cargo +1.100.0 run --locked --manifest-path crates/nara_editor/Cargo.toml --target-dir target -- --project reference-game
 ```
 

@@ -202,6 +202,7 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     assert_eq!(cargo["lib"]["name"].as_str(), Some("game_components"));
     let dependencies = cargo["dependencies"].as_table().unwrap();
     assert_eq!(dependencies.len(), 1);
+    assert!(cargo.get("dev-dependencies").is_none());
     assert_eq!(
         dependencies["nara"]["path"].as_str(),
         Some("../engine with spaces")
@@ -258,6 +259,13 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     assert!(project.join("src/editor_play.rs").is_file());
     let cook = &cargo["target"]["cfg(any(target_os = \"linux\", target_os = \"macos\", windows))"]
         ["dependencies"]["nara_cook"];
+    assert!(
+        cargo["target"]
+            .as_table()
+            .unwrap()
+            .values()
+            .all(|target| target.get("dev-dependencies").is_none())
+    );
     assert_eq!(cook["default-features"].as_bool(), Some(false));
     assert_eq!(
         cook["features"].as_array().unwrap(),
@@ -379,6 +387,133 @@ fn starter_3d_generates_fresh_ids_and_cooks_cleanly() {
 }
 
 #[cfg(feature = "baozi-importer")]
+#[derive(nara_ecs::Component, Default, nara_reflect::Schema)]
+#[schema(id = "game.Turntable", version = 1, default, alias = "Turntable")]
+struct Turntable {
+    #[schema(alias = "Radians per second")]
+    radians_per_second: f32,
+}
+
+#[cfg(feature = "baozi-importer")]
+#[test]
+fn starter_3d_snapshot_cooks_the_prefab_schema_and_heightfield()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nara_app::App;
+    use nara_asset::{
+        AssetAppExt, AssetPlugin, AssetProductRef, AssetServer, Assets, HEIGHTFIELD_IMPORTER,
+        Heightfield3dAsset, Heightfield3dLoader, NpakEntryKind, RuntimeAssetMode,
+        model::register_model_asset_loaders,
+    };
+    use nara_physics3d::PhysicsMaterial3d;
+    use nara_reflect::{ComponentRegistryPlugin, ComponentTypeId, Schema};
+    use nara_render_data::Terrain3dSource;
+    use nara_scene::{
+        RegisterSceneComponent, SceneInstantiateOptions, ScenePlugin,
+        cooked::{CookedScene, UnknownComponentPolicy, skipped_component},
+        instantiate_scene_sync, register_builtin_scene_component,
+    };
+
+    let temp = tempfile::tempdir()?;
+    let project = temp.path().join("starter");
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    create_project_with_template(&project, "starter", &checkout, StarterTemplate::ThreeD)?;
+    let id: AssetId = "0193f990-1111-7000-8000-000000000001".parse()?;
+    let product = AssetProductRef::primary(id);
+    let assets = project.join("assets");
+    fs::write(
+        assets.join("hill.heightfield.ron"),
+        r#"(
+            version: 1,
+            size: (4.0, 2.0),
+            height_scale: 2.0,
+            data: Grid(rows: 2, columns: 2, heights: [0.0, 2.0, 1.0, 9.0]),
+        )"#,
+    )?;
+    fs::write(
+        assets.join("hill.heightfield.ron.meta"),
+        format!(r#"AssetMeta(id: "{id}", importer: "{HEIGHTFIELD_IMPORTER}", settings: ())"#),
+    )?;
+
+    let scene = fs::read_to_string(assets.join("main.scene.ron"))?;
+    let snapshot = project.join("snapshot.scene.ron");
+    fs::write(
+        &snapshot,
+        scene.replacen(
+            "entities: [",
+            &format!(
+                r#"entities: [(
+                    id: "0193f990-1111-7000-8000-000000000002", name: "Hill",
+                    components: {{
+                        "nara.Terrain3dSource": (heightfield: "{id}"),
+                        "nara.PhysicsMaterial3d": (friction: 0.875),
+                        "nara.AudioOcclusionProbe3d": (spread_radius: 0.25),
+                    }},
+                ),"#
+            ),
+            1,
+        ),
+    )?;
+    let catalog = ComponentSchemaCatalog::from_components([Turntable::type_schema()?])?;
+    let (source, entry) = nara_cook::preview::mount_scene_snapshot(&project, &snapshot, &catalog)?;
+    let payload = source
+        .backend()
+        .read_product(AssetProductRef::primary(entry), Some(NpakEntryKind::Scene))?;
+    assert_eq!(payload.mode, RuntimeAssetMode::Cooked);
+    assert!(
+        CookedScene::parse(&payload.bytes)?
+            .asset_dependencies()
+            .contains(&product)
+    );
+
+    let mut app = App::new();
+    app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))?
+        .register_scene_component::<Turntable>()?
+        .register_asset_loader(Heightfield3dLoader)?;
+    register_builtin_scene_component::<Terrain3dSource>(&mut app)?;
+    register_builtin_scene_component::<PhysicsMaterial3d>(&mut app)?;
+    register_model_asset_loaders(&mut app)?;
+    app.set_asset_source(source)?;
+    let world = app.world_mut()?;
+    instantiate_scene_sync(
+        world,
+        entry,
+        SceneInstantiateOptions {
+            unknown_components: UnknownComponentPolicy::Skip,
+            ..Default::default()
+        },
+    )?;
+
+    assert_eq!(
+        world
+            .query::<&Turntable>()
+            .single(world)?
+            .radians_per_second,
+        0.75
+    );
+    let (hill, terrain, material) = world
+        .query::<(nara_ecs::Entity, &Terrain3dSource, &PhysicsMaterial3d)>()
+        .single(world)?;
+    assert_eq!(terrain.heightfield, Some(product));
+    assert_eq!(material.friction, 0.875);
+    assert!(skipped_component(
+        world,
+        hill,
+        &ComponentTypeId::new("nara.AudioOcclusionProbe3d")
+    ));
+    let handle = world
+        .resource::<AssetServer>()
+        .get_product_handle(product)
+        .ok_or("heightfield dependency did not get a handle")?;
+    let heightfield = world
+        .resource::<Assets<Heightfield3dAsset>>()
+        .get(handle)
+        .ok_or("heightfield dependency was not published")?;
+    assert_eq!((heightfield.rows(), heightfield.columns()), (2, 2));
+    assert_eq!(heightfield.sample_height(0.0, 0.0), Some(3.0));
+    Ok(())
+}
+
+#[cfg(feature = "baozi-importer")]
 fn assert_starter_3d_cook(
     project: &Path,
     scene_asset: AssetId,
@@ -400,13 +535,6 @@ fn assert_starter_3d_cook(
         },
         switch_scene_path_sync,
     };
-
-    #[derive(nara_ecs::Component, Default, Schema)]
-    #[schema(id = "game.Turntable", version = 1, default, alias = "Turntable")]
-    struct Turntable {
-        #[schema(alias = "Radians per second")]
-        radians_per_second: f32,
-    }
 
     let catalog =
         ComponentSchemaCatalog::from_components([Turntable::type_schema().unwrap()]).unwrap();

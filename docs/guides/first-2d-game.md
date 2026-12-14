@@ -38,6 +38,11 @@ workspace root manifest. Cargo only applies patches declared at the consuming wo
 winit = { path = "../nara/vendor/winit" }
 ```
 
+Use `dev-2d` to prototype with `load_image` and `UiDocument::new`. In the generated starter,
+`source` enables project-asset preview. For shipping, Cook the assets, resolve them through
+`AssetServer`, and mount HUDs with `mount_ui_asset` or `UiOverlay::from_asset`. From the starter
+directory, run `cargo check --no-default-features --features desktop` before exporting.
+
 ## Edit the scene and prefab
 
 Open `assets/main.scene.ron` and change the `game.Spin` component's `radians_per_second` to `2.0`.
@@ -46,6 +51,9 @@ tint, starting transform, and PNG. Edit the prefab to change those defaults acro
 Keep a source file and its `.meta` sidecar together when renaming or moving it. The sidecar UUID
 is the identity used by scene and prefab components. Update `[delivery].scenes` if an entry uses
 the old path.
+
+**Supported source formats.** Use PNG images, WAV, Ogg Vorbis (`.ogg`), or Opus (`.opus` or `.ogg`)
+audio. KTX2 images require a custom importer. Author scenes and prefabs in RON and HUDs in `.fret`.
 
 ```text
 nara inspect --scene main.scene.ron --json
@@ -65,6 +73,10 @@ installing `DefaultPlugins`. `wasd` binds a two-dimensional move action. The sta
 carries `Spin`, so the filter limits movement to that entity.
 
 ```rust
+use nara::prelude::*;
+# #[derive(Component)]
+# struct Spin;
+
 fn add_controls(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     let mut bindings = ActionMapBuilder::gameplay();
     bindings.wasd("move")?.bind_key("reset", KeyCode::Space)?;
@@ -103,7 +115,43 @@ from the engine checkout. [Fixed-step example](../../examples/first_game.rs) ·
 [Platformer example](../../examples/platformer_demo.rs)
 
 ```text
-cargo run --locked --example platformer_demo --no-default-features --features scene-cooked,physics-2d,render-2d,desktop-winit
+cargo run --locked --example platformer_demo --no-default-features --features 2d,desktop-winit
+```
+
+Set `DefaultPlugins::with_physics_2d_ppm` before installing plugins when transforms and collider
+sizes are in pixels. `Lighting2d` defaults to white ambient. Lower the camera's ambient light
+when adding `PointLight2d` so local lights stand out.
+
+```rust
+use nara::prelude::*;
+
+# fn setup() -> Result<(), Box<dyn std::error::Error>> {
+let mut app = App::new();
+app.add_plugins(DefaultPlugins::new("My Game").with_physics_2d_ppm(32.0))?;
+let world = app.world_mut()?;
+world.spawn((Camera2d::default(), Lighting2d { ambient: Color::rgb(0.15, 0.15, 0.2) }));
+world.spawn((PointLight2d::default(), Transform2d::from_xy(64.0, 32.0)));
+# Ok(())
+# }
+```
+
+## Persistent saves
+
+Register a typed slot during setup. Read `SaveManager<Progress>::snapshot()` to resume and call
+`checkpoint` to store a new snapshot. On WebGPU, call `nara::save::install_web_save_backend` before
+starting the app.
+
+```rust
+use nara::prelude::*;
+
+#[derive(Clone, Schema)]
+#[schema(id = "game.Progress", version = 1)]
+struct Progress { level: u32 }
+
+fn register_saves(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
+    app.register_save_slot(SaveManagerConfig::<Progress>::for_app("my-game", "progress")?)?;
+    Ok(())
+}
 ```
 
 ## Choose startup assets and export

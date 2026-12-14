@@ -65,7 +65,7 @@ platforms for testing jump and landing. [First 2D game guide](docs/guides/first-
 
 ```text
 cargo run --locked --example first_game --no-default-features --features full-2d
-cargo run --locked --example platformer_demo --no-default-features --features scene-cooked,physics-2d,render-2d,desktop-winit
+cargo run --locked --example platformer_demo --no-default-features --features 2d,desktop-winit
 ```
 
 ## Why Nara
@@ -137,7 +137,7 @@ Choose a tier with `--no-default-features --features <profile>`.
 | Minimal rendering | `2d`, `3d` | Headless WGPU rendering, input, and Rapier for the selected dimension (no window or audio device; use `dev-*`/`full-*` or add `desktop-winit` to open a window). `3d` includes cooked scene loading. |
 | Simulation | `headless` | App, ECS, assets, and spatial state for tests and servers. Add `physics-2d` for Rapier 2D or `replay` for fixed input recording and playback. |
 
-Use `nara::prelude::*` for common game types and `nara::scene::prelude::*` for scene APIs.
+Use `nara::prelude::*` for common game types and scene APIs.
 The renderer modules are `nara::render2d` and `nara::render3d`. Use `nara::render_core` for shared
 frame types and `nara::render_wgpu` for GPU hosting. The five runtime profiles build for
 `wasm32-unknown-unknown`. The full profiles open a WebGPU canvas and enable Web Audio, browser
@@ -309,7 +309,7 @@ platforms. Move with **A/D** or the **arrow keys**, and jump with **Space**. Add
 replay a slope climb and one-way landing and exit after the window presents the result.
 
 ```text
-cargo run --locked --example platformer_demo --no-default-features --features scene-cooked,physics-2d,render-2d,desktop-winit
+cargo run --locked --example platformer_demo --no-default-features --features 2d,desktop-winit
 ```
 
 The [PBR demo](examples/pbr_demo.rs) compares six spheres under the same HDR studio lighting.
@@ -317,7 +317,7 @@ The top row is dielectric and the bottom row is metallic. Roughness increases fr
 right (0.06, 0.32, 0.85). The spheres share a base color and use material factors directly.
 
 ```text
-cargo run --locked --example pbr_demo --features render-3d,desktop-winit
+cargo run --locked --example pbr_demo --no-default-features --features 3d,desktop-winit
 ```
 
 Add `-- --verify-materials` to read back the material comparison. Use `-- --verify` with

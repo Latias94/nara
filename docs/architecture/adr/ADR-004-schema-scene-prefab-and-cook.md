@@ -56,8 +56,8 @@ entries and 256 MiB per decoded entry. Stored LZ4 blocks are capped at 15 MiB.
 
 `NpakEntryKind::Custom(u64)` reserves bit 63 for extensions. Derive the tag from the first eight
 BLAKE3 bytes of a portable dot-separated name, read little-endian, with bit 63 set. Built-in tags
-`1..=28` are deliverable (`Raw` tag `5` enforces general archive bounds; typed tags run
-format-specific validators), and decoders reject `0` and `29..(1 << 63)`. Tags
+`1..=29` are deliverable (`Raw` tag `5` enforces general archive bounds; typed tags run
+format-specific validators), and decoders reject `0` and `30..(1 << 63)`. Tags
 `20..=28` identify `NPRF`, `NAGR`, `Material3dShader`, `NLOC`, `NTBL`, `NTML`, `NMS2`, `NAMX`,
 and the `NTER` heightfield, respectively. `ProductCompression` carries the feature-independent
 import hint `Auto` (0), `None` (1), `Lz4` (2), or `Zstd` (3) through `NIC1` and Cook. Archive rows

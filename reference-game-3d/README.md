@@ -12,7 +12,7 @@ the gate to the exit.
 | **F** or click **Activate relay** | Use the world terminal after collecting the power cell |
 | **Esc** | Pause or resume |
 | **R** | Restart the run |
-| **F3** | Open developer controls, including navigation geometry and active routes |
+| **F3** | Open developer controls, including navigation geometry and active routes (build with `--features debug-hud`) |
 
 ## Play from the repository
 
@@ -82,7 +82,7 @@ The model spawner assembles the rig, materials, and animation targets from the c
 With a mounted archive and `DefaultPlugins`, a game can request and spawn the same model in two lines.
 
 ```rust
-use nara::{asset::model::ModelAsset, prelude::*};
+use nara::prelude::*;
 
 let model = world.resource_mut::<AssetServer>().load_id::<ModelAsset>(robot_id)?;
 let robot = world.spawn(ModelScene3d::new(model)).id();

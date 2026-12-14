@@ -90,8 +90,15 @@ impl Transform3d {
     /// retain the current rotation.
     #[must_use]
     pub fn looking_at(self, target: Vec3, up: Vec3) -> Self {
-        self.try_looking_at(target, up).unwrap_or_else(|| {
-            let direction = target - self.translation;
+        self.with_looking_to(target - self.translation, up)
+    }
+
+    /// Rotates local `-Z` along `direction`, preserving translation and scale. Uses a
+    /// perpendicular reference axis when `up` is invalid or nearly parallel. A zero or
+    /// nonfinite direction retains the current rotation.
+    #[must_use]
+    pub fn with_looking_to(self, direction: Vec3, up: Vec3) -> Self {
+        self.try_looking_to(direction, up).unwrap_or_else(|| {
             let fallback = if direction.x.abs() <= direction.y.abs()
                 && direction.x.abs() <= direction.z.abs()
             {
@@ -101,14 +108,20 @@ impl Transform3d {
             } else {
                 Vec3::Z
             };
-            self.try_looking_at(target, fallback).unwrap_or(self)
+            self.try_looking_to(direction, fallback).unwrap_or(self)
         })
     }
 
     /// Rotates local `-Z` toward `target`, returning `None` for a degenerate direction or up axis.
     #[must_use]
-    pub fn try_looking_at(mut self, target: Vec3, up: Vec3) -> Option<Self> {
-        self.look_at(target, up).then_some(self)
+    pub fn try_looking_at(self, target: Vec3, up: Vec3) -> Option<Self> {
+        self.try_looking_to(target - self.translation, up)
+    }
+
+    /// Rotates local `-Z` along `direction`, returning `None` for a degenerate direction or up axis.
+    #[must_use]
+    pub fn try_looking_to(mut self, direction: Vec3, up: Vec3) -> Option<Self> {
+        self.look_to(direction, up).then_some(self)
     }
 
     /// Builds a unit-scale pose with local `-Z` aligned to `direction`, using `up` to set roll.
@@ -428,6 +441,8 @@ mod tests {
         assert_eq!(oriented.scale, original.scale);
         assert!(oriented.forward().abs_diff_eq(Vec3::X, 1e-6));
         assert_eq!(original.looking_at(target, Vec3::Y), oriented);
+        assert_eq!(original.try_looking_to(Vec3::X, Vec3::Y), Some(oriented));
+        assert_eq!(original.with_looking_to(Vec3::X, Vec3::Y), oriented);
     }
 
     #[test]
@@ -444,5 +459,11 @@ mod tests {
         assert!(fallback.forward().abs_diff_eq(Vec3::Y, 1e-6));
         assert_eq!(fallback.translation, original.translation);
         assert_eq!(fallback.scale, original.scale);
+        assert_eq!(original.try_looking_to(Vec3::Y, Vec3::Y), None);
+        assert_eq!(original.with_looking_to(Vec3::Y, Vec3::Y), fallback);
+        for direction in [Vec3::ZERO, Vec3::NAN] {
+            assert_eq!(original.try_looking_to(direction, Vec3::Y), None);
+            assert_eq!(original.with_looking_to(direction, Vec3::Y), original);
+        }
     }
 }
