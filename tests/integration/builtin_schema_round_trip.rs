@@ -25,10 +25,13 @@ use nara::{
     render_core::RenderViewId,
     render_data::{
         AmbientCubeGrid3d, BloomSettings, ColorGradingSettings, DdgiVolume3d, FogVolume3d,
-        FoliageField3dSource, FxaaSettings, HdrSettings, Lightmap3dSource, MotionVectors3d,
-        OutlineSettings3d, ScreenFadeSettings, SharpenSettings, SscsSettings, SsilSettings,
-        TemporalJitter3d, Terrain3dSource, VignetteSettings, VolumetricClouds3d, VolumetricFog3d,
-        VolumetricGodrays3d, Water3d, WaterFloater3d, WorldInteractor3d,
+        FoliageField3dSource, FxaaSettings, HdrSettings, InkCreaseSettings3d, Lightmap3dSource,
+        MotionVectors3d, OutlineSettings3d, PainterlySettings3d, River3d, ScreenFadeSettings,
+        SharpenSettings, SscsSettings, SsilSettings, SurfaceAccumulation3d,
+        SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d,
+        SurfaceAccumulationWarmSource3d, TemporalJitter3d, Terrain3dSource, VignetteSettings,
+        VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d,
+        WorldInteractor3d,
     },
     render2d::sprite_render::SpriteRenderPlugin,
     render3d::{LodSettings3d, ShadowLodPolicy},
@@ -211,6 +214,8 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         MotionBlurSettings,
         SsrSettings,
         TaaSettings,
+        PainterlySettings3d,
+        InkCreaseSettings3d,
         VolumetricFog3d,
         FogVolume3d,
         EnvironmentSettings3d,
@@ -222,6 +227,11 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         AutoExposure3d,
         GpuParticleEmitter3d,
         Water3d,
+        River3d,
+        SurfaceAccumulation3d,
+        SurfaceAccumulationOverrides3d,
+        SurfaceAccumulationShelter3d,
+        SurfaceAccumulationWarmSource3d,
         VolumetricClouds3d,
         VolumetricGodrays3d,
         WorldInteractor3d,
@@ -275,7 +285,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         VehicleInput3d,
         Tags,
     );
-    assert_eq!(ids.len(), 116);
+    assert_eq!(ids.len(), 123);
 
     let scene_schemas = builtin_component_schemas().unwrap();
     for schema in catalog.components().iter().chain(&scene_schemas) {

@@ -2158,14 +2158,26 @@ mod gpu {
         save_capture("trees-sway-rest", capture.extent, &still[0]);
         save_capture("trees-sway-displaced", capture.extent, &moved[0]);
 
-        let control = Material3d::from_wgsl_with_options(
-            "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
-                return VertexDisplacement(vec3f(0.0), input.world_normal, input.world_tangent);
-            }",
-            ProceduralTree3d::wind_sway_shader()
-                .unwrap()
-                .compiled()
-                .options(),
+        let seasonal_source = include_str!("../../src/trees/seasonal.3d.wesl");
+        let after_displace = seasonal_source
+            .find("fn tree_blend(")
+            .expect("seasonal tree shader should define tree_blend after vertex_displace");
+        let control_source = format!(
+            "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {{\n\
+                return VertexDisplacement(vec3f(0.0), input.world_normal, input.world_tangent);\n\
+            }}\n\n{}",
+            &seasonal_source[after_displace..]
+        );
+        let sway_shader = ProceduralTree3d::wind_sway_shader().unwrap();
+        let control_compiled = nara_pbr_shader::compile_material_3d(
+            &control_source,
+            sway_shader.compiled().parameter_layout(),
+            sway_shader.compiled().options(),
+        )
+        .unwrap();
+        let control = Material3d::from_cooked_with_values(
+            &nara_pbr_shader::Material3dShaderAsset::from_compiled(control_compiled),
+            canopy_sway.parameter_values().unwrap().clone(),
         )
         .unwrap();
         for ((pair, custom), x) in trees.into_iter().zip(data).zip([-4.2_f32, 4.2]) {
@@ -2255,11 +2267,13 @@ mod gpu {
             (phase.clamp(-1.0e6, 1.0e6) * 0.159_154_94).rem_euclid(1.0) * std::f32::consts::TAU;
         let cycles = (time * wind.gust_frequency).rem_euclid(1.0);
         let attrs = mesh.attributes();
+        let aux_stream = mesh.aux();
         let mut displaced = Vec::new();
         let mut normals = Vec::new();
         let mut tangents = Vec::new();
         for (i, &local) in mesh.positions().iter().enumerate() {
-            let flex = attrs.tex_coords_1.as_ref().map_or(0.0, |uv| uv[i].x);
+            let aux = aux_stream.map_or_else(Default::default, |slice| slice[i]);
+            let bark = (aux.part_flags & 1) != 0;
             let h = (local.y / height).clamp(0.0, 1.0);
             let field = sample_wind_field(wind, origin_xz + Vec2::new(local.x, local.z), time);
             let gust = 0.75 * field[0] + 0.25 * field[1];
@@ -2271,15 +2285,24 @@ mod gpu {
             let dir = wind.direction + Vec2::new(field[2], field[3]) * (0.35 * wind.turbulence);
             let along = Vec3::new(dir.x, 0.0, dir.y).normalize();
             let lateral = Vec3::new(-along.z * 0.96, 0.28, along.x * 0.96);
-            let angle = time * (10.0 + 12.0 * wind.turbulence)
+            let angle = aux.wind_phase * std::f32::consts::TAU
+                + time * (10.0 + 12.0 * wind.turbulence)
                 + base_phase * 1.73
                 + local.dot(Vec3::new(2.4, 1.6, -1.9))
                 + field[1];
-            let amplitude =
-                flutter_scale.clamp(0.0, 0.25) * response * (0.4 + 0.6 * wind.turbulence) * flex;
+            let amplitude = flutter_scale.clamp(0.0, 0.25)
+                * response
+                * (0.4 + 0.6 * wind.turbulence)
+                * aux.wind_tip_weight
+                * if bark { 0.0 } else { 1.0 };
             let ripple = amplitude * angle.sin();
-            let position = local + along * (sway * h * h) + lateral * (ripple * h);
-            if local.y == 0.0 {
+            let branch_sway = if bark {
+                sway * 0.12 * aux.wind_tip_weight * (sway_phase + aux.wind_phase * std::f32::consts::TAU).sin()
+            } else {
+                0.0
+            };
+            let position = local + along * (sway * aux.wind_bend_weight + branch_sway) + lateral * (ripple * h);
+            if local.y == 0.0 && aux.wind_bend_weight == 0.0 && branch_sway == 0.0 {
                 assert_eq!(position, local);
             }
             displaced.push(position);
@@ -2290,7 +2313,11 @@ mod gpu {
             };
             let slope = along * (2.0 * sway * h * dh)
                 + lateral * (ripple * dh + 1.6 * h * amplitude * angle.cos());
-            let n = attrs.normals.as_ref().unwrap()[i];
+            let n = if (aux.part_flags & 6) != 0 {
+                Vec3::from_array(aux.geo_normal).normalize()
+            } else {
+                attrs.normals.as_ref().unwrap()[i]
+            };
             let t = attrs.tangents.as_ref().unwrap()[i];
             normals.push((n - Vec3::Y * (slope.dot(n) / (1.0 + slope.y))).normalize());
             tangents.push((t.truncate() + slope * t.y).normalize().extend(t.w));
@@ -2305,6 +2332,8 @@ mod gpu {
                     ..attrs.clone()
                 },
             )
+            .unwrap()
+            .with_aux(aux_stream.map(<[_]>::to_vec))
             .unwrap(),
         ))
     }

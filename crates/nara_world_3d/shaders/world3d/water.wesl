@@ -627,13 +627,16 @@ fn shallow_caustics(bottom: vec3f, up: vec3f, column: f32, pixel: vec2f) -> vec3
     let angle = lattice * (2.0 * PI / 256.0);
     let warp = vec2f(sin(dot(angle, vec2f(38.0, 14.0)) + phase.x), cos(dot(angle, vec2f(-14.0, 32.0)) + phase.y));
     let p = lattice + warp * (0.22 + column * 0.17);
-    let filter_width = clamp(max(length(dpdx(p)), length(dpdy(p))), 0.015, 0.35);
+    let dpx = length(dpdx(p));
+    let dpy = length(dpdy(p));
+    let filter_width = clamp(min(dpx, dpy), 0.015, 0.45);
+    let max_width = max(dpx, dpy);
     let a = caustic_cells(p, phase);
     let b = caustic_cells(vec2f(p.x - p.y, p.x + p.y), -phase.yx + 2.1);
-    let primary = 1.0 - smoothstep(0.02, 0.12 + filter_width, a);
-    let secondary = 1.0 - smoothstep(0.02, 0.11 + filter_width, b);
-    let focus = (0.30 * primary * primary + 0.70 * primary * secondary)
-        * (1.0 - smoothstep(0.12, 0.35, filter_width));
+    let primary = 1.0 - smoothstep(0.02, 0.14 + filter_width * 0.45, a);
+    let secondary = 1.0 - smoothstep(0.02, 0.13 + filter_width * 0.45, b);
+    let focus = (0.48 * primary * primary + 0.30 * secondary * secondary + 0.60 * primary * secondary)
+        * (1.0 - smoothstep(0.95, 2.6, max_width));
     let shallows = (1.0 - smoothstep(0.3, 4.0, column)) * smoothstep(0.0, 0.10, column);
     return light.radiance * cookie * vec3f(0.56, 0.95, 0.87) *
         (surface.wave.z * elevation * shallows * focus * visibility);

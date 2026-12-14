@@ -154,8 +154,8 @@ fn colored_outline_and_uuid_camera_targets_round_trip_through_scene_cook() {
 }
 
 #[test]
-fn terrain_source_requires_four_splat_layers() {
-    for count in [0, 3, 5] {
+fn terrain_source_requires_one_to_sixteen_layers() {
+    for count in [0, 17] {
         let source = Terrain3dSource {
             settings: TerrainSettings3d {
                 layers: vec![TerrainLayer3d::default(); count],
@@ -165,6 +165,17 @@ fn terrain_source_requires_four_splat_layers() {
         };
         assert!(source.encode_component().is_err());
         assert!(source.encode_postcard().is_err());
+    }
+    for count in [1, 4, 16] {
+        let source = Terrain3dSource {
+            settings: TerrainSettings3d {
+                layers: vec![TerrainLayer3d::default(); count],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(source.encode_component().is_ok());
+        assert!(source.encode_postcard().is_ok());
     }
 }
 

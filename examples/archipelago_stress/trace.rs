@@ -260,6 +260,10 @@ fn verify_trace(bytes: &[u8], cpu_p95_budget_ms: f64) -> DemoResult {
         while events.peek().is_some_and(|event| event.cat == "gpu") {
             let gpu = events.next().ok_or("missing GPU span")?;
             let duration = gpu.dur.ok_or("missing GPU span duration")?;
+            let required_pass = REQUIRED_PASSES.contains(&gpu.name.as_str());
+            let valid_args = matches!(&gpu.args, EventArgs::Gpu { frame_index, target }
+                if *frame_index == frame
+                    && (target.starts_with("Image(") || (!required_pass && target.is_empty())));
             if gpu.pid != 1
                 || gpu.tid != 0
                 || gpu.ph != 'X'
@@ -268,10 +272,13 @@ fn verify_trace(bytes: &[u8], cpu_p95_budget_ms: f64) -> DemoResult {
                     .ts
                     .checked_add(duration)
                     .is_none_or(|gpu_end| gpu_end > end)
-                || !matches!(gpu.args, EventArgs::Gpu { frame_index, target }
-                    if frame_index == frame && target.starts_with("Image("))
+                || !valid_args
             {
-                return Err(format!("invalid GPU span in trace frame {frame}").into());
+                return Err(format!(
+                    "invalid GPU span '{}' in trace frame {frame} (ts={}, dur={duration}, cpu={}..={end})",
+                    gpu.name, gpu.ts, cpu.ts
+                )
+                .into());
             }
             for (label, seen) in REQUIRED_PASSES.into_iter().zip(&mut seen) {
                 *seen |= label == gpu.name && duration > 0;
