@@ -55,9 +55,16 @@ mod skin;
 mod sky;
 #[cfg(feature = "wgpu")]
 mod wind;
+#[cfg(feature = "wgpu")]
+mod world_fields;
 
 #[cfg(feature = "wgpu")]
 pub use wind::WindField3d;
+#[cfg(feature = "wgpu")]
+pub use world_fields::{
+    WorldAccumulationFieldMetadata, WorldFieldBounds3d, WorldFieldShared,
+    WorldHydrologyFieldMetadata, WorldTerrainHeightFieldMetadata,
+};
 
 #[cfg(feature = "wgpu")]
 mod auto_exposure;

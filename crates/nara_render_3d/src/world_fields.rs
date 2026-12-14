@@ -1,0 +1,84 @@
+//! Neutral submission-scoped world field keys and coordinate metadata shared across
+//! `nara_world_3d` producers and downstream `nara_vfx_3d` / `nara_gi_3d` / `nara_render_3d`
+//! consumers without introducing reverse crate dependencies.
+
+use nara_render_core::gpu::GraphResourceKey;
+
+/// Submission-scoped world field texture keys produced in [`crate::RenderFeature3dStage::PreVisibility`].
+pub struct WorldFieldShared;
+
+impl WorldFieldShared {
+    /// Cascaded world-space surface accumulation `D2Array` (`Rgba16Float` or `Rgba8Unorm`):
+    /// channels encode `[snow, wetness, litter, frost]`, each in `[0, 1]`.
+    pub const ACCUMULATION: GraphResourceKey =
+        GraphResourceKey::new("nara.world_3d", "surface_accumulation");
+
+    /// World-space terrain height & surface normal `D2` (`Rgba16Float`):
+    /// channels encode `[height_m_relative_to_origin_y, normal_x, normal_z, valid_mask]`.
+    pub const TERRAIN_HEIGHT: GraphResourceKey =
+        GraphResourceKey::new("nara.world_3d", "terrain_height");
+
+    /// World-space hydrology & winter ice `D2` (`Rgba16Float`):
+    /// channels encode `[water_surface_y_relative_to_origin_y, flow_vx, flow_vz, ice_thickness]`.
+    pub const HYDROLOGY: GraphResourceKey =
+        GraphResourceKey::new("nara.world_3d", "hydrology_field");
+}
+
+/// World-space horizontal bounds mapping XZ positions into `[0, 1]^2` UV coordinates for a
+/// neutral world field texture, with `f64` origins for floating-origin precision.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldFieldBounds3d {
+    /// World-space minimum corner `(min_x, min_z)` in meters.
+    pub min_xz: [f64; 2],
+    /// Positive horizontal span `(size_x, size_z)` in meters.
+    pub extent_xz: [f32; 2],
+    /// Reference Y origin in meters subtracted from stored world heights.
+    pub height_origin_y: f64,
+}
+
+impl WorldFieldBounds3d {
+    /// Converts absolute bounds to camera-relative `[rel_min_x, rel_min_z, inv_size_x, inv_size_z]`
+    /// for GPU shaders whose positions are relative to `camera_origin`.
+    #[must_use]
+    pub fn camera_relative_uv_params(self, camera_origin: [f64; 3]) -> [f32; 4] {
+        let rel_min_x = (self.min_xz[0] - camera_origin[0]) as f32;
+        let rel_min_z = (self.min_xz[1] - camera_origin[2]) as f32;
+        let inv_x = if self.extent_xz[0] > 0.0 {
+            self.extent_xz[0].recip()
+        } else {
+            0.0
+        };
+        let inv_z = if self.extent_xz[1] > 0.0 {
+            self.extent_xz[1].recip()
+        } else {
+            0.0
+        };
+        [rel_min_x, rel_min_z, inv_x, inv_z]
+    }
+
+    /// Relative Y offset `(height_origin_y - camera_origin_y)` added to sampled heights.
+    #[must_use]
+    pub fn camera_relative_height_offset(self, camera_origin: [f64; 3]) -> f32 {
+        (self.height_origin_y - camera_origin[1]) as f32
+    }
+}
+
+/// Published in [`crate::ViewMetadata`] for [`WorldFieldShared::ACCUMULATION`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldAccumulationFieldMetadata {
+    /// Active cascade bounds ordered from finest (layer 0) to coarsest.
+    pub cascades: [WorldFieldBounds3d; 3],
+    pub cascade_count: u32,
+}
+
+/// Published in [`crate::ViewMetadata`] for [`WorldFieldShared::TERRAIN_HEIGHT`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldTerrainHeightFieldMetadata {
+    pub bounds: WorldFieldBounds3d,
+}
+
+/// Published in [`crate::ViewMetadata`] for [`WorldFieldShared::HYDROLOGY`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldHydrologyFieldMetadata {
+    pub bounds: WorldFieldBounds3d,
+}
