@@ -14,7 +14,7 @@ use super::{
     ColorGradingSettings, FxaaSettings, GraphPass, LutDomain, PooledTextureDescriptor,
     PostProcessInvocation, PostProcessPass, PostProcessViewScope, RenderPassContext,
     SceneComposite, WgpuRenderError,
-    pipeline::{BindingCache, FullscreenPipeline, bind_group, binding, buffer_layout},
+    pipeline::{BindingCache, FullscreenPipeline, binding, buffer_layout},
     scene_effects::{finite_or, unit},
 };
 
@@ -704,7 +704,6 @@ impl EffectState {
             viewport_uniform: viewport_uniform.cloned(),
         };
         let group = native.bindings.get_or_create(&key, self.frame, || {
-            context.record_post_process_bind_group_creation();
             use wgpu::BindingResource::{Buffer, Sampler, TextureView};
 
             let mut entries = Vec::with_capacity(6);
@@ -734,7 +733,13 @@ impl EffectState {
             if let Some(viewport) = viewport_uniform {
                 entries.push(binding(6, viewport.as_entire_binding()));
             }
-            bind_group(device, effect.entry().0, &native.layout, &entries)
+            crate::gpu::bind_group_with_kind(
+                device,
+                crate::gpu::BindGroupKind::PostProcess,
+                effect.entry().0,
+                &native.layout,
+                &entries,
+            )
         });
         let mut pass = context.begin_color_pass(
             effect.entry().0,

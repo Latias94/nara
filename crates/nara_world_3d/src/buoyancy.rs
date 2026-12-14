@@ -8,8 +8,9 @@ use nara_ecs::{
 use nara_physics3d::{
     MassProperties3d, Physics3dSet, PhysicsWorld3d, RigidBody3d, StepForce3d, Velocity3d,
 };
-use nara_scene::WorldWind3d;
+use nara_scene::spatial::wind3d::EnvironmentSnapshot3d;
 use nara_scene::spatial::{GlobalTransform3d, propagate_spatial_3d};
+use nara_scene::{EnvironmentHistory3d, WindPhase3d, WorldWind3d};
 
 use crate::{WORLD_3D_SIMULATION_PLUGIN_ID, Water3d, WaterFloater3d, WaterSurfaceSample};
 
@@ -41,12 +42,16 @@ struct FloaterBody {
 fn apply_water_forces(
     mut commands: Commands,
     time: Res<FixedTime>,
+    history: Option<Res<EnvironmentHistory3d>>,
+    phase: Option<Res<WindPhase3d>>,
     authored_wind: Query<(Entity, &WorldWind3d)>,
     waters: Query<(Entity, &Water3d, &GlobalTransform3d)>,
     mut hulls: Query<FloaterBody>,
 ) {
     let seconds = time.elapsed().as_secs_f64();
-    let world_wind = WorldWind3d::select(authored_wind.iter());
+    let environment = EnvironmentSnapshot3d::resolve(history.as_deref(), phase.as_deref(), || {
+        WorldWind3d::select(authored_wind.iter())
+    });
     for hull in &mut hulls {
         let floater = hull.floater;
         let mut force = Vec3::ZERO;
@@ -67,7 +72,8 @@ fn apply_water_forces(
                 let weight = density / floater.sample_points.len() as f32;
                 for &local in &floater.sample_points {
                     let point = transform.transform_point3(local);
-                    let Some(surface) = highest_surface(&waters, point, seconds, world_wind) else {
+                    let Some(surface) = highest_surface(&waters, point, seconds, environment)
+                    else {
                         continue;
                     };
                     let submerged = (surface.height - point.y).clamp(0.0, depth);
@@ -112,7 +118,7 @@ fn highest_surface(
     waters: &Query<(Entity, &Water3d, &GlobalTransform3d)>,
     point: Vec3,
     time: f64,
-    wind: Option<WorldWind3d>,
+    environment: EnvironmentSnapshot3d,
 ) -> Option<WaterSurfaceSample> {
     if !point.is_finite() {
         return None;
@@ -124,6 +130,7 @@ fn highest_surface(
             {
                 return None;
             }
+            let (time, wind) = water.environment_inputs(environment, time);
             let (xz, sample) = water.evaluate_surface(
                 transform.affine(),
                 Vec2::new(point.x, point.z),
@@ -152,6 +159,56 @@ mod tests {
 
     use super::*;
     use nara_scene::spatial::Transform3d;
+
+    #[test]
+    fn fft_buoyancy_samples_the_resolved_wind_and_integrated_clock() {
+        use nara_core::Affine3A;
+        use nara_ecs::{World, bevy_ecs::system::SystemState};
+        use nara_scene::EnvironmentFrame3d;
+
+        let mut world = World::new();
+        let water = Water3d {
+            infinite_ocean: true,
+            wave_model: crate::WaterWaveModel::FftSpectrum(crate::OceanSpectrumConfig::default()),
+            ..Default::default()
+        };
+        let point = Vec3::new(0.5, 0.0, 1.25);
+        let wind = WorldWind3d {
+            direction: Vec2::X,
+            speed: 8.0,
+            ..Default::default()
+        };
+        let phase = WindPhase3d::at_time(&wind, 3.0);
+        world.spawn((water, GlobalTransform3d::IDENTITY));
+        world.spawn(wind);
+        world.insert_resource(phase);
+        let mut query =
+            SystemState::<Query<(Entity, &Water3d, &GlobalTransform3d)>>::new(&mut world);
+        for (speed, seconds) in [(8.0, 3.0), (4.0, 7.0)] {
+            let expected_wind = WorldWind3d { speed, ..wind };
+            if speed != wind.speed {
+                world.insert_resource(EnvironmentHistory3d::new(EnvironmentFrame3d {
+                    wind: expected_wind,
+                    wind_phase: WindPhase3d::at_time(&expected_wind, seconds),
+                    ..Default::default()
+                }));
+            }
+            let sample = highest_surface(
+                &query.get(&world).unwrap(),
+                point,
+                99.0,
+                EnvironmentSnapshot3d::capture(&world),
+            );
+            let expected = water.sample_transformed_surface_with_wind(
+                Affine3A::IDENTITY,
+                Vec2::new(point.x, point.z),
+                seconds,
+                Some(expected_wind),
+            );
+            assert!(sample.is_some());
+            assert_eq!(sample, expected);
+        }
+    }
 
     fn run_hull(
         water: Water3d,

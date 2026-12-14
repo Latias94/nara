@@ -10,10 +10,12 @@ use fret_core::{
 };
 use fret_data::PathOrigin;
 use nara_ecs::{
-    Commands, DetectChangesMut, Entity, Mut, NonSend, Res, ResMut, Resource, World,
+    Commands, DetectChangesMut, Entity, Mut, NonSend, Query, Res, ResMut, Resource, World,
     bevy_ecs::{
         self,
+        entity_disabling::Disabled,
         message::{Message, MessageId, Messages},
+        query::Allow,
     },
 };
 
@@ -22,7 +24,7 @@ use super::{
     commit::{canonical_edit_path, row_field_mut, row_index, validate_mode},
     ecs::{Bindings, publish_value},
 };
-use crate::{Ui, UiActionEvent, UiId};
+use crate::{Ui, UiActionEvent, UiId, UiOverlay};
 
 /// Outcome of an individual gameplay commit. `Ok(false)` follows [`UiBindable::set_ui_field`].
 #[derive(Debug, Message)]
@@ -79,11 +81,13 @@ fn retire_edit(
 }
 
 impl Bindings {
-    pub(super) fn prune(&mut self, host: &Ui) {
+    fn prune(&mut self, host: &Ui, overlays: &Query<&UiOverlay, Allow<Disabled>>) {
         let mounted = |ui| host.surface_mode(ui).is_some();
-        self.documents.retain(|&ui, _| mounted(ui));
+        let owned: std::collections::HashSet<_> = overlays.iter().map(UiOverlay::id).collect();
+        let live = |ui| mounted(ui) || owned.contains(&ui);
+        self.documents.retain(|&ui, _| live(ui));
         self.projected.retain(|_, projections| {
-            projections.retain(|projection| mounted(projection.ui));
+            projections.retain(|projection| live(projection.ui));
             !projections.is_empty()
         });
         self.retired.retain(|(key, _)| mounted(key.ui));
@@ -112,10 +116,11 @@ pub(super) fn apply_commits(
     mut origins: ResMut<CommitOrigins>,
     messages: Res<Messages<UiActionEvent>>,
     host: Option<NonSend<Ui>>,
+    overlays: Query<&UiOverlay, Allow<Disabled>>,
     mut commands: Commands,
 ) {
     if let Some(host) = host.as_deref() {
-        bindings.prune(host);
+        bindings.prune(host, &overlays);
     }
     let Bindings {
         documents,

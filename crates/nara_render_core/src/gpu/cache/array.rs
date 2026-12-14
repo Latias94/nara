@@ -35,7 +35,6 @@ impl GpuImageCache {
         frame: u64,
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
         self.check_upload_epoch(context)?;
-        self.report_strip_writes(work);
         let (first, layer_count) = validate_layers(layers, &context.device().limits())?;
         let key = ImageArrayKey::new(first, layers);
         if let Some(view) = self.arrays.resident(&key, frame) {
@@ -99,8 +98,7 @@ impl GpuImageCache {
             };
             staged.used_at = frame;
             let advanced =
-                self.advance_strips(&staged.texture, &staged.image, &mut staged.progress);
-            self.report_strip_writes(work);
+                self.advance_strips(&staged.texture, &staged.image, &mut staged.progress, work);
             if !advanced? {
                 self.pending_arrays.insert(key, staged);
                 return Err(WgpuRenderError::TargetsBusy);
@@ -112,7 +110,11 @@ impl GpuImageCache {
             .get_or_try_create(key, frame, || Ok(array_texture_view(&texture)))
     }
 
-    pub(super) fn advance_previous_arrays(&mut self, previous: u64) {
+    pub(super) fn advance_previous_arrays(
+        &mut self,
+        previous: u64,
+        work: &mut WgpuNativeWorkStats,
+    ) {
         if self.pending_arrays.is_empty() {
             return;
         }
@@ -129,7 +131,7 @@ impl GpuImageCache {
             let Some(mut staged) = self.pending_arrays.remove(&key) else {
                 continue;
             };
-            match self.advance_strips(&staged.texture, &staged.image, &mut staged.progress) {
+            match self.advance_strips(&staged.texture, &staged.image, &mut staged.progress, work) {
                 Ok(true) if !self.unavailable.load(Ordering::Acquire) => {
                     let _ = self.arrays.get_or_try_create(key, staged.used_at, || {
                         Ok(array_texture_view(&staged.texture))

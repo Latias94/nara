@@ -69,7 +69,7 @@ impl AssetImporter for DocumentImporter {
 
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> =
-            LazyLock::new(|| format!("nara.fret.v1.ea50feda53.{}", crate::kit::fingerprint()));
+            LazyLock::new(|| format!("nara.fret.v2.ea50feda53.{}", crate::kit::fingerprint()));
         VERSION.as_str()
     }
 

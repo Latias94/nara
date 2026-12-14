@@ -937,6 +937,23 @@ fn random_open(value: u32) -> f32 {
 }
 
 impl Water3d {
+    /// Resolves the time and wind shared by rendering and buoyancy on this surface.
+    pub fn environment_inputs(
+        &self,
+        snapshot: nara_scene::spatial::wind3d::EnvironmentSnapshot3d,
+        seconds: f64,
+    ) -> (f64, Option<WorldWind3d>) {
+        if self.use_world_wind
+            && let Some(wind) = snapshot.authored_wind()
+        {
+            return (
+                snapshot.current(seconds).wind_phase.virtual_seconds(),
+                Some(wind),
+            );
+        }
+        (seconds, None)
+    }
+
     pub fn has_surface(&self) -> bool {
         self.infinite_ocean || (self.size.is_finite() && self.size.min_element() > 0.0)
     }

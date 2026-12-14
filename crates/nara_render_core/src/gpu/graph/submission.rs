@@ -161,6 +161,16 @@ impl SubmissionPlan {
         gpu: &GpuContext,
         work: &mut WgpuNativeWorkStats,
     ) -> Result<(), WgpuRenderError> {
+        resources
+            .submission_fields
+            .reserve_updates(
+                self.fields
+                    .iter()
+                    .filter_map(|(&key, field)| match field.mode {
+                        Some(Publication::Update(descriptor)) => Some((key, descriptor)),
+                        _ => None,
+                    }),
+            )?;
         for (&key, field) in &self.fields {
             if let Some(Publication::Update(descriptor)) = field.mode {
                 resources

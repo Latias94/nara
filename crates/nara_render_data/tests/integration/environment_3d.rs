@@ -2,8 +2,10 @@ use std::mem::{align_of, offset_of, size_of};
 
 use nara_core::Vec2;
 use nara_render_data::GlobalShaderParams;
+use nara_scene::spatial::wind3d::EnvironmentSnapshot3d;
 use nara_scene::{
-    EnvironmentFrame3d, EnvironmentHistory3d, SurfaceAccumulationTargets3d, WorldWind3d,
+    EnvironmentFrame3d, EnvironmentHistory3d, SurfaceAccumulationTargets3d, WindPhase3d,
+    WorldWind3d,
 };
 
 #[test]
@@ -63,4 +65,32 @@ fn shader_handoff_preserves_continuous_wind_and_a_shared_world_tile() {
     assert_eq!(old.wind_tile[0] - current.wind_tile[0], 2.0 / 64.0);
     assert_eq!(current, second_view);
     assert_eq!(history.previous().wind.speed, 2.0);
+}
+
+#[test]
+fn integrated_tree_gust_does_not_snap_when_frequency_changes() {
+    let mut wind = WorldWind3d {
+        gust_frequency: 0.25,
+        ..Default::default()
+    };
+    let phase = WindPhase3d::at_time(&wind, 9.0);
+    let original = EnvironmentSnapshot3d::resolve(None, Some(&phase), || Some(wind));
+    let before = GlobalShaderParams::from_environment(&original.current(50.0), [0.0; 3]);
+    wind.gust_frequency = 1.5;
+    let changed = EnvironmentSnapshot3d::resolve(None, Some(&phase), || Some(wind));
+    let after = GlobalShaderParams::from_environment(&changed.current(50.0), [0.0; 3]);
+    assert_eq!(before, after);
+    assert_eq!(after.wind_motion[0], 0.25);
+    let mut advanced = phase;
+    advanced.advance(&wind, 0.125);
+    let mut history = EnvironmentHistory3d::new(original.current(50.0));
+    history.advance_with(changed.current(50.0), 0.125);
+    let standalone = EnvironmentSnapshot3d::resolve(None, Some(&advanced), || Some(wind));
+    let unified = EnvironmentSnapshot3d::resolve(Some(&history), Some(&phase), || unreachable!());
+    let current = GlobalShaderParams::from_environment(&unified.current(50.0), [0.0; 3]);
+    assert_eq!(
+        current,
+        GlobalShaderParams::from_environment(&standalone.current(50.0), [0.0; 3])
+    );
+    assert_eq!(current.wind_motion[0], 0.4375);
 }

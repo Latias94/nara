@@ -290,7 +290,7 @@ impl NativeScene {
         let layout = self.pipelines.multi_mesh_layout.as_ref().ok_or_else(|| {
             WgpuRenderError::Validation("the MultiMesh2d view layout is missing".into())
         })?;
-        let (binding, created) = self.multi_mesh_uniforms.bind_counted(
+        let binding = self.multi_mesh_uniforms.bind_with_kind(
             ctx.device,
             layout,
             wgpu::BufferBinding {
@@ -300,10 +300,8 @@ impl NativeScene {
             },
             Vec::new(),
             self.frame,
+            nara_render_core::gpu::BindGroupKind::Geometry,
         );
-        if created {
-            ctx.record_geometry_bind_group_creation();
-        }
         Ok(Draw {
             source: DrawSource::Aux(index),
             pipeline: color,

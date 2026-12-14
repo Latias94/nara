@@ -16,6 +16,7 @@ struct VertexDisplaceInput {
     instance_custom: vec4f,
     time_seconds: f32,
     wind_direction_speed: vec4f,
+    // Integrated gust phase in turns, noise tile size, virtual seconds, and turbulence.
     wind_motion: vec4f,
     // World-space periodic wind coordinates, including advection, evaluated without
     // adding a small local vertex offset to a large absolute world position.

@@ -114,8 +114,9 @@ impl Layouts {
         device: &wgpu::Device,
         view: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
-        bind_group(
+        crate::gpu::bind_group_with_kind(
             device,
+            crate::gpu::BindGroupKind::PostProcess,
             "nara_post_unfiltered_texture",
             &self.unfiltered_textures,
             &[binding(0, wgpu::BindingResource::TextureView(view))],
@@ -123,8 +124,9 @@ impl Layouts {
     }
 
     fn bind_texture(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
-        bind_group(
+        crate::gpu::bind_group_with_kind(
             device,
+            crate::gpu::BindGroupKind::PostProcess,
             "nara_post_texture",
             &self.textures,
             &[
@@ -140,8 +142,9 @@ impl Layouts {
             offset: 0,
             size: SETTINGS_SIZE,
         });
-        bind_group(
+        crate::gpu::bind_group_with_kind(
             device,
+            crate::gpu::BindGroupKind::PostProcess,
             "nara_post_settings",
             &self.uniforms,
             &[binding(0, resource)],
@@ -186,7 +189,6 @@ impl PostProcessBindings {
     ) -> wgpu::BindGroup {
         self.textures
             .get_or_create(view, self.frame, || {
-                context.record_post_process_bind_group_creation();
                 self.layouts.bind_texture(context.device, view)
             })
             .clone()
@@ -199,7 +201,6 @@ impl PostProcessBindings {
     ) -> wgpu::BindGroup {
         self.unfiltered_textures
             .get_or_create(view, self.frame, || {
-                context.record_post_process_bind_group_creation();
                 self.layouts.bind_unfiltered_texture(context.device, view)
             })
             .clone()
@@ -212,7 +213,6 @@ impl PostProcessBindings {
     ) -> wgpu::BindGroup {
         self.uniforms
             .get_or_create(buffer, self.frame, || {
-                context.record_post_process_bind_group_creation();
                 self.layouts.bind_uniform(context.device, buffer)
             })
             .clone()
@@ -232,7 +232,6 @@ impl PostProcessBindings {
                         mip_level_count: Some(1),
                         ..Default::default()
                     });
-                    context.record_post_process_bind_group_creation();
                     let group = self.layouts.bind_texture(context.device, &view);
                     BoundMip { view, group }
                 })

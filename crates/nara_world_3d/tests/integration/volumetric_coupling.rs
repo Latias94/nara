@@ -314,6 +314,15 @@ fn integrated_environment_keeps_cloud_phase_across_rate_changes_in_two_views() {
 
     let mut render = Offscreen::new(cameras, poses);
     let before = render.draw(&world);
+    world.remove_resource::<EnvironmentHistory3d>();
+    let active = world.spawn(wind).id();
+    world.insert_resource(history.current().wind_phase);
+    let standalone = render.draw(&world);
+    for view in 0..2 {
+        assert!(mean_rgb_delta(&before, view, &standalone, view, 0..HEIGHT) < 0.01);
+    }
+    world.despawn(active);
+    world.insert_resource(history);
     let mut next = *history.current();
     next.wind.speed = 8.0;
     next.wind.gust_frequency = 0.75;

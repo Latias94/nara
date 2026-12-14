@@ -24,7 +24,7 @@ use crate::gpu::{
     ComponentQuery, GpuInitialization, VolumeAtmospheres, VolumeInputs, VolumePass, VolumeView,
     VolumeWind, bounded_celestial_radiance, compute_pipeline, copy_uniform, repeat_linear_sampler,
     rgb, sampler_entry, sampler_layout, shader_module, texture_entry, texture_layout,
-    uniform_entry, virtual_elapsed, volume_extent, volume_texture,
+    uniform_entry, virtual_elapsed, volume_extent, volume_texture, volume_wind,
 };
 
 /// A world-wide cloud layer. The enabled layer with the lowest entity index is used.
@@ -547,7 +547,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
                 self.elapsed,
                 view,
                 None,
-                (self.atmospheres.wind(wind_field), light_mask),
+                (volume_wind(wind_field), light_mask),
             );
             if let Some(projection) = board.get::<nara_render_3d::ProjectedLightMask>().copied() {
                 // The raymarch travels from the receiver toward the selected emitter.
@@ -611,7 +611,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             self.elapsed,
             view,
             self.atmospheres.get(view),
-            (self.atmospheres.wind(wind_field), light_mask),
+            (volume_wind(wind_field), light_mask),
         );
         let state = self.gpu.get_or_insert_with(|| CloudGpu::new(gpu));
         state.generate_noise(gpu);

@@ -8,8 +8,8 @@ use nara_ecs::Entity;
 use nara_render_core::{
     ExtractedView, RenderViewId,
     gpu::{
-        RenderPassContext, ViewPassResources, WgpuRenderError, begin_raster_pass, bind_group,
-        color_attachment, depth_attachment, texture_binding,
+        BindGroupKind, RenderPassContext, ViewPassResources, WgpuRenderError, begin_raster_pass,
+        bind_group_with_kind, color_attachment, depth_attachment, texture_binding,
     },
 };
 
@@ -507,12 +507,12 @@ impl MotionBindings {
             cached.used = frame;
             return cached.group.clone();
         }
-        let group = bind_group(context.device, label, layout, entries);
-        if label == "nara_3d_motion_geometry" {
-            context.record_geometry_bind_group_creation();
+        let kind = if label == "nara_3d_motion_geometry" {
+            BindGroupKind::Geometry
         } else {
-            context.record_post_process_bind_group_creation();
-        }
+            BindGroupKind::PostProcess
+        };
+        let group = bind_group_with_kind(context.device, kind, label, layout, entries);
         if residency.iter().flatten().all(|token| token.is_live()) {
             self.entries.insert(
                 key,

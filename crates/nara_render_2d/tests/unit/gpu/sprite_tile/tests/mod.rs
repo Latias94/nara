@@ -131,14 +131,36 @@ fn recording_reuses_each_targets_planned_lighting() {
     let capture =
         |pass: &SpriteTilePass| pass.view_lighting[0].snapshot.as_ref().unwrap().ambient();
     let mut pass = SpriteTilePass::default();
+    use nara_scene::{EnvironmentFrame3d, EnvironmentHistory3d, WindPhase3d, WorldWind3d};
+    let wind = WorldWind3d {
+        direction: Vec2::X,
+        speed: 8.0,
+        ..Default::default()
+    };
+    let phase = WindPhase3d::at_time(&wind, 3.0);
+    world.spawn(wind);
+    world.insert_resource(phase);
     pass.begin_frame_extraction(&world, &[&first, &second], true);
-    for (packet, channel) in [(&first, 0.25), (&second, 0.5)] {
+    for (index, (packet, channel)) in [(&first, 0.25), (&second, 0.5)].into_iter().enumerate() {
+        let mut environment = EnvironmentFrame3d {
+            wind,
+            wind_phase: phase,
+            ..Default::default()
+        };
+        if index == 1 {
+            environment.wind.speed = 2.0;
+            world.insert_resource(EnvironmentHistory3d::new(environment));
+        }
         let mut batches = SpriteBatches::default();
         batches.replace(vec![batch(&packet.views()[0], 0, Color::WHITE, None)]);
         world.insert_resource(batches);
         update_ambient(&mut world, Color::rgb(channel, 0.0, 0.0));
         pass.extract(&world, packet, &|_, _| false);
         assert_eq!(capture(&pass).x, channel);
+        assert_eq!(
+            pass.globals,
+            nara_render_data::GlobalShaderParams::from_environment(&environment, [0.0; 3])
+        );
     }
     pass.finish_frame_extraction(true);
 }

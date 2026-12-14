@@ -29,31 +29,77 @@ impl WgpuNativeWorkStats {
     }
 }
 
+/// The renderer budget charged for a bind group allocation.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum BindGroupKind {
+    Geometry,
+    PostProcess,
+    #[default]
+    Other,
+}
+
 // Shared descriptor helpers take a device and are used by passes in several crates. Attribute
 // their calls to the active render submission on its recording thread, including cache misses.
 thread_local! {
-    static FRAME_WORK: RefCell<Option<(wgpu::Device, WgpuNativeWorkStats)>> = const { RefCell::new(None) };
+    static FRAME_WORK: RefCell<Option<ObservedWork>> = const { RefCell::new(None) };
 }
 
-pub(super) struct FrameWorkScope(Option<(wgpu::Device, WgpuNativeWorkStats)>);
+struct ObservedWork {
+    device: wgpu::Device,
+    stats: WgpuNativeWorkStats,
+    next_kind: BindGroupKind,
+}
+
+pub(super) struct FrameWorkScope(Option<ObservedWork>);
 
 impl FrameWorkScope {
     pub(super) fn begin(device: &wgpu::Device) -> Self {
-        Self(FRAME_WORK.replace(Some((device.clone(), WgpuNativeWorkStats::default()))))
+        Self(FRAME_WORK.replace(Some(ObservedWork {
+            device: device.clone(),
+            stats: WgpuNativeWorkStats::default(),
+            next_kind: BindGroupKind::Other,
+        })))
     }
 
     pub(super) fn collect(self, work: &mut WgpuNativeWorkStats) {
-        let observed = FRAME_WORK.with_borrow(|active| active.as_ref().unwrap().1);
-        // The stock geometry and post-process passes already classify their helper calls.
-        work.created_other_bind_group_calls = observed
-            .created_other_bind_group_calls
-            .saturating_sub(work.total_bind_group_calls());
-        work.created_pipeline_calls = observed.created_pipeline_calls;
+        let observed = FRAME_WORK.with_borrow(|active| active.as_ref().unwrap().stats);
+        work.created_geometry_bind_group_calls += observed.created_geometry_bind_group_calls;
+        work.created_post_process_bind_group_calls +=
+            observed.created_post_process_bind_group_calls;
+        work.created_other_bind_group_calls += observed.created_other_bind_group_calls;
+        work.created_pipeline_calls += observed.created_pipeline_calls;
+        work.issued_texture_write_calls += observed.issued_texture_write_calls;
         work.total_uploaded_bytes = work
             .total_uploaded_bytes
-            .saturating_add(observed.total_uploaded_bytes)
-            .saturating_add(work.draw_data_uploaded_bytes);
+            .saturating_add(observed.total_uploaded_bytes);
     }
+}
+
+pub(super) fn classify_next_bind_group(device: &wgpu::Device, kind: BindGroupKind) {
+    FRAME_WORK.with_borrow_mut(|active| {
+        if let Some(active) = active.as_mut().filter(|active| &active.device == device) {
+            active.next_kind = kind;
+        }
+    });
+}
+
+pub(super) fn next_bind_group(device: &wgpu::Device) -> BindGroupKind {
+    FRAME_WORK.with_borrow_mut(|active| {
+        active
+            .as_mut()
+            .filter(|active| &active.device == device)
+            .map_or(BindGroupKind::Other, |active| {
+                std::mem::take(&mut active.next_kind)
+            })
+    })
+}
+
+pub(super) fn observe_bind_group(device: &wgpu::Device, kind: BindGroupKind) {
+    observe_work(device, |work| match kind {
+        BindGroupKind::Geometry => work.created_geometry_bind_group_calls += 1,
+        BindGroupKind::PostProcess => work.created_post_process_bind_group_calls += 1,
+        BindGroupKind::Other => work.created_other_bind_group_calls += 1,
+    });
 }
 
 impl Drop for FrameWorkScope {
@@ -64,10 +110,8 @@ impl Drop for FrameWorkScope {
 
 pub(super) fn observe_work(device: &wgpu::Device, record: impl FnOnce(&mut WgpuNativeWorkStats)) {
     FRAME_WORK.with_borrow_mut(|active| {
-        if let Some((owner, stats)) = active.as_mut()
-            && device == owner
-        {
-            record(stats);
+        if let Some(active) = active.as_mut().filter(|active| &active.device == device) {
+            record(&mut active.stats);
         }
     });
 }

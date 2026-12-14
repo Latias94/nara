@@ -1,5 +1,5 @@
 use nara_render_core::gpu::GpuAllocationId;
-use nara_render_core::gpu::{RenderPassContext, bind_group, binding};
+use nara_render_core::gpu::{BindGroupKind, RenderPassContext, bind_group_with_kind, binding};
 
 use super::Binding;
 
@@ -54,8 +54,9 @@ impl GeometryBindings {
             return entry.group.clone();
         }
         let [joints, instances, surfaces, morph] = ranges;
-        let group = bind_group(
+        let group = bind_group_with_kind(
             context.device,
+            BindGroupKind::Geometry,
             "nara_3d_geometry",
             layout,
             &[
@@ -66,7 +67,6 @@ impl GeometryBindings {
                 morph.entry(4, buffer),
             ],
         );
-        context.record_geometry_bind_group_creation();
         if residency.is_live() {
             self.entries.push(GeometryBinding {
                 buffer: buffer.clone(),

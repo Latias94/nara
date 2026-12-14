@@ -23,6 +23,47 @@ const LEVELS: [[u8; 4]; 4] = [
 ];
 const ROW_BYTES: u64 = 4 * 16;
 
+#[test]
+#[ignore = "requires a native WGPU adapter without BC enabled"]
+fn retain_charges_bc_strips_even_when_the_submission_never_requests_an_image() {
+    use crate::gpu::work::FrameWorkScope;
+
+    let gpu = no_bc_gpu();
+    let image = ImageAsset::new(
+        ImageExtent::new(4, 4),
+        ImageFormat::Bc4,
+        ImageColorSpace::Linear,
+        vec![0; 8],
+    )
+    .unwrap();
+    let mut cache = GpuImageCache::new(&gpu, "retain accounting", 1)
+        .with_staging_bytes_per_frame(2 * bc::ROW_ALIGNMENT);
+    let mut first = WgpuNativeWorkStats::default();
+    assert!(matches!(
+        cache.view(&gpu, &mut first, &image, 1),
+        Err(WgpuRenderError::TargetsBusy)
+    ));
+    assert_eq!(
+        (first.issued_texture_write_calls, first.total_uploaded_bytes),
+        (1, 512)
+    );
+    let scope = FrameWorkScope::begin(gpu.device());
+    cache.retain(|_, _| true);
+    let mut second = WgpuNativeWorkStats::default();
+    scope.collect(&mut second);
+    assert_eq!(
+        (
+            second.issued_texture_write_calls,
+            second.total_uploaded_bytes
+        ),
+        (1, 512)
+    );
+    let mut third = WgpuNativeWorkStats::default();
+    cache.view(&gpu, &mut third, &image, 3).unwrap();
+    assert_eq!(third, WgpuNativeWorkStats::default());
+    gpu.queue().submit([]);
+}
+
 const SAMPLER: &str = r"
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read_write> pixels: array<vec4f, 4>;

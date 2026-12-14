@@ -73,10 +73,10 @@ pub use compute::{
 #[cfg(feature = "debug-draw")]
 pub use debug::{DebugDrawDeveloperSet, DebugDrawLayers, DebugDrawPlugin, DeveloperDebugGeometry};
 pub use descriptor::{
-    RasterPipeline, begin_depth_pass_with_load, begin_raster_pass, bind_group, binding,
-    buffer_binding, color_attachment, compute_pipeline, depth_attachment, depth_state,
-    dispatch_compute, material_blend_state, sampled_texture_layout, sampler_binding, set_viewport,
-    texture_binding, validate_viewport,
+    RasterPipeline, begin_depth_pass_with_load, begin_raster_pass, bind_group,
+    bind_group_with_kind, binding, buffer_binding, color_attachment, compute_pipeline,
+    depth_attachment, depth_state, dispatch_compute, material_blend_state, sampled_texture_layout,
+    sampler_binding, set_viewport, texture_binding, validate_viewport,
 };
 pub use device::{
     GpuContext, GpuDeviceErrors, GpuDeviceRequirements, GpuMapBuffer, SharedGpuErrorObserver,
@@ -140,6 +140,7 @@ pub use timing::{
     GpuFrameTiming, GpuPassTiming, GpuPassTimings, GpuProfilerConfig, GpuScopeKind,
     GpuScopeTimings, GpuTimestampProfiler, GpuTimingScope, MAX_PROFILED_SCOPES,
 };
+pub use work::BindGroupKind;
 pub use work::{
     DeviceLifecycle, DeviceLifecycleState, GpuCallbackHub, GpuEpoch, GpuMap, GpuSubmission,
     GpuWorkStatus, SubmissionTicket, WgpuNativeWorkStats, create_compute_pipeline,

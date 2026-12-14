@@ -363,6 +363,81 @@ impl EnvironmentHistory3d {
     }
 }
 
+/// Captures the environment sources once for simulation or render extraction.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EnvironmentSnapshot3d {
+    history: Option<EnvironmentHistory3d>,
+    wind: Option<WorldWind3d>,
+    phase: Option<WindPhase3d>,
+}
+
+impl EnvironmentSnapshot3d {
+    pub fn capture(world: &World) -> Self {
+        let history = world.get_resource::<EnvironmentHistory3d>();
+        Self::resolve(history, world.get_resource::<WindPhase3d>(), || {
+            WorldWind3d::from_world(world)
+        })
+    }
+
+    /// Resolves the same sources in an ECS system that borrows wind through a query.
+    pub fn resolve(
+        history: Option<&EnvironmentHistory3d>,
+        phase: Option<&WindPhase3d>,
+        active_wind: impl FnOnce() -> Option<WorldWind3d>,
+    ) -> Self {
+        if let Some(history) = history {
+            return Self {
+                history: Some(*history),
+                ..Self::default()
+            };
+        }
+        let wind = active_wind().map(WorldWind3d::sanitized);
+        Self {
+            history: None,
+            wind,
+            phase: wind.and(phase.copied()),
+        }
+    }
+
+    pub fn authored_wind(self) -> Option<WorldWind3d> {
+        self.history
+            .map(|history| history.current().wind)
+            .or(self.wind)
+    }
+
+    /// Uses the caller's clock to seed a constant wind when there is no integrated clock.
+    pub fn current(self, seconds: f64) -> EnvironmentFrame3d {
+        if let Some(history) = self.history {
+            return *history.current();
+        }
+        let wind = self.wind.unwrap_or_default();
+        EnvironmentFrame3d {
+            wind,
+            wind_phase: self
+                .phase
+                .unwrap_or_else(|| WindPhase3d::at_time(&wind, seconds)),
+            ..EnvironmentFrame3d::default()
+        }
+    }
+
+    /// Without history, estimates the prior integrated sample using the active rates.
+    pub fn previous(self, seconds: f64, delta: f64) -> EnvironmentFrame3d {
+        if let Some(history) = self.history {
+            return *history.previous();
+        }
+        if let Some(mut phase) = self.phase {
+            let wind = self.wind.unwrap_or_default();
+            phase.integrate(&wind, -delta.clamp(0.0, phase.virtual_seconds().max(0.0)));
+            return Self {
+                phase: Some(phase),
+                ..self
+            }
+            .current(seconds);
+        }
+        self.current((seconds - delta).max(0.0))
+    }
+}
+
 pub const SIZE: i32 = 256;
 
 pub fn texel(x: i32, y: i32) -> [u8; 4] {

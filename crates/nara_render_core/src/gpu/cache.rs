@@ -50,8 +50,6 @@ pub struct GpuImageCache {
     staging_bytes_per_frame: usize,
     staging_frame: Option<u64>,
     remaining: usize,
-    unreported_strip_writes: u64,
-    unreported_strip_bytes: u64,
 }
 
 struct StagedImage<I = ImageAsset> {
@@ -89,8 +87,6 @@ impl GpuImageCache {
             staging_bytes_per_frame: DEFAULT_STAGING_BYTES_PER_FRAME,
             staging_frame: None,
             remaining: 0,
-            unreported_strip_writes: 0,
-            unreported_strip_bytes: 0,
         }
     }
 
@@ -127,8 +123,6 @@ impl GpuImageCache {
         self.white = None;
         self.pending.clear();
         self.pending_arrays.clear();
-        self.unreported_strip_writes = 0;
-        self.unreported_strip_bytes = 0;
         self.strip = bc::StripDecoder::default();
     }
 
@@ -143,7 +137,6 @@ impl GpuImageCache {
         frame: u64,
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
         self.check_upload_epoch(context)?;
-        self.report_strip_writes(work);
         let hash = image.content_hash();
         if let Some(view) = self.images.resident(&hash, frame) {
             return Ok(view);
@@ -210,21 +203,14 @@ impl GpuImageCache {
             &staged.texture,
             std::slice::from_ref(&staged.image),
             &mut staged.progress,
+            work,
         );
-        self.report_strip_writes(work);
         if advanced? {
             Ok(staged.texture.create_view(&Default::default()))
         } else {
             self.pending.insert(hash, staged);
             Err(WgpuRenderError::TargetsBusy)
         }
-    }
-
-    fn report_strip_writes(&mut self, work: &mut WgpuNativeWorkStats) {
-        work.issued_texture_write_calls += std::mem::take(&mut self.unreported_strip_writes);
-        work.total_uploaded_bytes = work
-            .total_uploaded_bytes
-            .saturating_add(std::mem::take(&mut self.unreported_strip_bytes));
     }
 
     fn start_strip_upload(
@@ -250,6 +236,7 @@ impl GpuImageCache {
         texture: &wgpu::Texture,
         layers: &[ImageAsset],
         progress: &mut StripProgress,
+        work: &mut WgpuNativeWorkStats,
     ) -> Result<bool, WgpuRenderError> {
         for image in layers.iter().skip(progress.layer as usize) {
             for mip in image.mips().skip(progress.level as usize) {
@@ -286,8 +273,8 @@ impl GpuImageCache {
                             depth_or_array_layers: 1,
                         },
                     );
-                    self.unreported_strip_writes += 1;
-                    self.unreported_strip_bytes += strip.bytes.len() as u64;
+                    work.issued_texture_write_calls += 1;
+                    work.record_upload(strip.bytes.len());
                     self.remaining -= strip.bytes.len();
                     progress.row += strip.rows;
                 }
@@ -300,7 +287,7 @@ impl GpuImageCache {
         Ok(true)
     }
 
-    fn advance_previous_frame(&mut self) {
+    fn advance_previous_frame(&mut self, work: &mut WgpuNativeWorkStats) {
         let Some(previous) = self.staging_frame else {
             return;
         };
@@ -309,11 +296,11 @@ impl GpuImageCache {
         if self.images.capacity == 0 {
             return;
         }
-        self.advance_previous_images(previous);
-        self.advance_previous_arrays(previous);
+        self.advance_previous_images(previous, work);
+        self.advance_previous_arrays(previous, work);
     }
 
-    fn advance_previous_images(&mut self, previous: u64) {
+    fn advance_previous_images(&mut self, previous: u64, work: &mut WgpuNativeWorkStats) {
         if self.pending.is_empty() {
             return;
         }
@@ -332,6 +319,7 @@ impl GpuImageCache {
                 &staged.texture,
                 std::slice::from_ref(&staged.image),
                 &mut staged.progress,
+                work,
             ) {
                 Ok(true) if !self.unavailable.load(Ordering::Acquire) => {
                     let view = staged.texture.create_view(&Default::default());
@@ -370,7 +358,6 @@ impl GpuImageCache {
         _frame: u64,
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
         self.check_upload_epoch(context)?;
-        self.report_strip_writes(work);
         if let Some(white) = &self.white {
             return Ok(white.clone());
         }
@@ -409,6 +396,7 @@ impl GpuImageCache {
     /// A renderer calls this once at the frame boundary, before recording passes. Surviving
     /// uploads requested in the preceding frame get first use of the new strip budget.
     pub fn retain(&mut self, mut keep: impl FnMut(Option<ImageContentHash>, u64) -> bool) {
+        let mut work = WgpuNativeWorkStats::default();
         self.images.retain(|hash, frame| keep(Some(*hash), frame));
         self.arrays
             .retain(|key, frame| keep(Some(key.first_layer), frame));
@@ -419,8 +407,14 @@ impl GpuImageCache {
                 .retain(|hash, staged| keep(Some(*hash), staged.used_at));
             self.pending_arrays
                 .retain(|key, staged| keep(Some(key.first_layer), staged.used_at));
-            self.advance_previous_frame();
+            self.advance_previous_frame(&mut work);
         }
+        super::work::observe_work(&self.device, |active| {
+            active.issued_texture_write_calls += work.issued_texture_write_calls;
+            active.total_uploaded_bytes = active
+                .total_uploaded_bytes
+                .saturating_add(work.total_uploaded_bytes);
+        });
     }
 }
 

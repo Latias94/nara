@@ -426,14 +426,13 @@ impl CustomBindings {
                     .iter()
                     .map(|(binding, resource)| resource.entry(*binding))
                     .collect::<Vec<_>>();
-                let group = context
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("nara_3d_material_custom"),
-                        layout,
-                        entries: &entries,
-                    });
-                context.record_geometry_bind_group_creation();
+                let group = nara_render_core::gpu::bind_group_with_kind(
+                    context.device,
+                    nara_render_core::gpu::BindGroupKind::Geometry,
+                    "nara_3d_material_custom",
+                    layout,
+                    &entries,
+                );
                 #[cfg(test)]
                 {
                     self.creations += 1;
