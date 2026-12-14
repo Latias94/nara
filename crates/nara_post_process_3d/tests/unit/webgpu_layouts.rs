@@ -8,13 +8,36 @@ fn webgpu_core_post_process_layouts() {
     for &(name, source) in crate::builtin::ALL_BUILTINS {
         assert_webgpu_core(name, source, false);
     }
-    for (label, entries) in [
+    let display = assert_webgpu_core(
+        "stock color grading and other display effects",
+        nara_render_core::shader::builtin::POST_EFFECTS,
+        false,
+    );
+    assert_eq!(
+        display
+            .iter()
+            .find(|(entry, _)| entry.ends_with("/fs_color_grading"))
+            .unwrap()
+            .1,
+        [3, 1, 0, 0, 1],
+    );
+    let layouts = [
         (
             "TAA, motion blur and depth of field",
-            &input_layout(ShaderStages::FRAGMENT)[..],
+            input_layout(ShaderStages::FRAGMENT).to_vec(),
         ),
-        ("SSR", &ssr_layout_entries()[..]),
-    ] {
+        ("SSR", ssr_layout_entries().to_vec()),
+    ];
+    let stylized = crate::stylized::PAINTERLY
+        .iter()
+        .chain(crate::stylized::INK_CREASE)
+        .map(|stage| {
+            (
+                stage.fragment_entry,
+                stage.layout_entries(crate::stylized::UNIFORM_SIZE),
+            )
+        });
+    for (label, entries) in layouts.into_iter().chain(stylized) {
         for stage in [
             ShaderStages::VERTEX,
             ShaderStages::FRAGMENT,
@@ -42,6 +65,19 @@ fn webgpu_core_post_process_layouts() {
                 counts[category] += entry.count.map_or(1, |count| count.get());
             }
             assert_webgpu_core_counts(&format!("{label}/{stage:?}"), counts);
+            eprintln!("{label}/{stage:?}: {counts:?}");
         }
     }
+}
+
+#[test]
+fn webgpu_core_multi_pass_rejects_excess_texture_bindings() {
+    use crate::{MultiPassEffect, MultiPassInput, MultiPassStage};
+
+    const OVER_BUDGET: &[MultiPassStage] = &[MultiPassStage {
+        fragment_entry: "fs_main",
+        inputs: &[MultiPassInput::GraphRead(0, wgpu::TextureSampleType::Depth); 17],
+        output: None,
+    }];
+    assert!(MultiPassEffect::new("over_budget", "", 16, &[], OVER_BUDGET).is_err());
 }

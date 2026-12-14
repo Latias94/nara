@@ -407,6 +407,12 @@ pub struct ColorGradingSettings {
     pub tint: f32,
     #[schema(default)]
     pub lut: Option<ColorGradingLut>,
+    /// Second lookup table, prepared even at a blend of zero.
+    #[schema(default)]
+    pub secondary_lut: Option<ColorGradingLut>,
+    /// Display-linear interpolation weight for the secondary LUT, clamped to `0..=1`.
+    #[schema(default)]
+    pub lut_blend: f32,
 }
 
 #[cfg(test)]
@@ -455,11 +461,40 @@ impl Default for ColorGradingSettings {
             temperature: 0.0,
             tint: 0.0,
             lut: None,
+            secondary_lut: None,
+            lut_blend: 0.0,
         }
     }
 }
 
 impl ColorGradingSettings {
+    /// Creates neutral grading with a pair of LUTs and a blend weight.
+    #[must_use]
+    pub fn with_lut_blend(
+        primary: ColorGradingLut,
+        secondary: ColorGradingLut,
+        blend: f32,
+    ) -> Self {
+        let mut settings = Self {
+            lut: Some(primary),
+            secondary_lut: Some(secondary),
+            lut_blend: blend,
+            ..Self::default()
+        };
+        settings.lut_blend = settings.lut_blend_weight();
+        settings
+    }
+
+    /// Returns the weight used by the renderer, including for directly edited settings.
+    #[must_use]
+    pub fn lut_blend_weight(&self) -> f32 {
+        if self.lut_blend.is_nan() {
+            0.0
+        } else {
+            self.lut_blend.clamp(0.0, 1.0)
+        }
+    }
+
     /// Returns the authored LUT image product, if one is configured.
     pub fn lut_product(&self) -> Option<nara_asset::AssetProductRef> {
         self.lut.as_ref()?.image().product_ref()

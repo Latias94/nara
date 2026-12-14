@@ -1,0 +1,391 @@
+//! Pooled, ordered fullscreen stages for a camera-scoped post-process pass.
+
+use std::collections::HashMap;
+
+use nara_render_core::{
+    Extent2d,
+    gpu::{
+        GpuAllocationId, GpuEpoch, GraphPass, GraphTexture, PooledTextureDescriptor,
+        RasterPipeline, RenderPassContext, WgpuRenderError, begin_color_pass, bind_group, binding,
+        post_process::BindingCache, sampler_layout_entry,
+    },
+};
+use wgpu::{TextureFormat, TextureSampleType};
+
+/// A viewport-local intermediate. Half resolution rounds odd dimensions up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MultiPassScratchSpec {
+    pub half_resolution: bool,
+    /// One of `Rgba16Float`, `Rg16Float` or `R8Unorm`.
+    pub format: TextureFormat,
+}
+
+impl MultiPassScratchSpec {
+    pub fn descriptor(self, extent: Extent2d) -> PooledTextureDescriptor {
+        let extent = if self.half_resolution {
+            Extent2d {
+                width: extent.width.div_ceil(2),
+                height: extent.height.div_ceil(2),
+            }
+        } else {
+            extent
+        };
+        PooledTextureDescriptor::target(extent, self.format)
+    }
+}
+
+/// A texture bound to one fullscreen stage.
+#[derive(Clone, Copy, Debug)]
+pub enum MultiPassInput {
+    /// The post-process graph's read index and the texture's shader sample type.
+    GraphRead(usize, TextureSampleType),
+    /// A previously written intermediate. Scratch textures are filterable floats.
+    Scratch(usize),
+}
+
+/// A fullscreen draw. Group 0 contains a fragment uniform at binding 0, a filtering
+/// sampler at binding 1 and the ordered input textures beginning at binding 2.
+#[derive(Clone, Copy, Debug)]
+pub struct MultiPassStage {
+    pub fragment_entry: &'static str,
+    pub inputs: &'static [MultiPassInput],
+    /// Index of the scratch output, or `None` to composite into the camera output.
+    pub output: Option<usize>,
+}
+
+impl MultiPassStage {
+    pub(super) fn layout_entries(self, uniform_size: u64) -> Vec<wgpu::BindGroupLayoutEntry> {
+        let visibility = wgpu::ShaderStages::FRAGMENT;
+        let mut entries = vec![
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(uniform_size),
+                },
+                count: None,
+            },
+            sampler_layout_entry(1),
+        ];
+        entries.extend(self.inputs.iter().enumerate().map(|(index, input)| {
+            let sample_type = match *input {
+                MultiPassInput::GraphRead(_, sample_type) => sample_type,
+                MultiPassInput::Scratch(_) => TextureSampleType::Float { filterable: true },
+            };
+            wgpu::BindGroupLayoutEntry {
+                binding: 2 + index as u32,
+                visibility,
+                ty: wgpu::BindingType::Texture {
+                    sample_type,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }
+        }));
+        entries
+    }
+}
+
+/// Records a chain inside one `PostProcessPass` invocation. Use [`Self::plan`] in
+/// `plan_view_with_gpu` with the selected viewport's extent and forward `begin_frame`
+/// and `clear_caches`. The WGSL module provides a fullscreen `vs_main` and one fragment
+/// entry per stage. Intermediate fragment positions are viewport-local. The final stage
+/// uses the active viewport's scissor and raster coordinates on the full attachment.
+pub struct MultiPassEffect {
+    label: &'static str,
+    shader: &'static str,
+    uniform_size: u64,
+    scratch: &'static [MultiPassScratchSpec],
+    stages: &'static [MultiPassStage],
+    gpu: Option<EffectGpu>,
+    frame: u64,
+}
+
+impl MultiPassEffect {
+    /// Validates the ordered scratch dependencies and WebGPU Core binding counts.
+    /// `uniform_size` is the size of the shared WGSL uniform, including padding.
+    pub fn new(
+        label: &'static str,
+        shader: &'static str,
+        uniform_size: u64,
+        scratch: &'static [MultiPassScratchSpec],
+        stages: &'static [MultiPassStage],
+    ) -> Result<Self, WgpuRenderError> {
+        let invalid = |reason| WgpuRenderError::InvalidTarget(reason);
+        if uniform_size == 0 || uniform_size > 65_536 || !uniform_size.is_multiple_of(4) {
+            return Err(invalid("invalid multi-pass uniform size"));
+        }
+        if !matches!(stages.last(), Some(stage) if stage.output.is_none()) {
+            return Err(invalid(
+                "multi-pass effect must end with a camera output stage",
+            ));
+        }
+        if scratch.iter().any(|spec| {
+            !matches!(
+                spec.format,
+                TextureFormat::Rgba16Float | TextureFormat::Rg16Float | TextureFormat::R8Unorm
+            )
+        }) {
+            return Err(invalid("unsupported multi-pass scratch format"));
+        }
+        let mut written = vec![false; scratch.len()];
+        for (index, stage) in stages.iter().enumerate() {
+            if stage.inputs.len() > 16 {
+                return Err(invalid(
+                    "multi-pass stage exceeds WebGPU Core sampled texture limit",
+                ));
+            }
+            for input in stage.inputs {
+                if let MultiPassInput::Scratch(slot) = *input
+                    && written.get(slot) != Some(&true)
+                {
+                    return Err(invalid("multi-pass stage reads unwritten scratch"));
+                }
+            }
+            if let Some(slot) = stage.output {
+                let ready = written
+                    .get_mut(slot)
+                    .filter(|ready| !**ready)
+                    .ok_or_else(|| invalid("multi-pass scratch must have exactly one writer"))?;
+                *ready = true;
+            } else if index + 1 != stages.len() {
+                return Err(invalid(
+                    "only the final multi-pass stage can write camera output",
+                ));
+            }
+        }
+        if written.contains(&false) {
+            return Err(invalid("multi-pass effect declares unwritten scratch"));
+        }
+        Ok(Self {
+            label,
+            shader,
+            uniform_size,
+            scratch,
+            stages,
+            gpu: None,
+            frame: 0,
+        })
+    }
+
+    /// Produces the camera-local graph descriptors in write order, after the scene output.
+    pub fn plan(&self, extent: Extent2d) -> Vec<PooledTextureDescriptor> {
+        self.scratch
+            .iter()
+            .map(|spec| spec.descriptor(extent))
+            .collect()
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.frame = self.frame.saturating_add(1);
+        if let Some(gpu) = &mut self.gpu {
+            for stage in &mut gpu.stages {
+                stage.bindings.prune(self.frame);
+            }
+        }
+    }
+
+    pub fn clear_caches(&mut self) {
+        self.gpu = None;
+    }
+
+    /// Uploads one uniform for this invocation and encodes the ordered fullscreen draws.
+    pub fn record(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        graph: GraphPass<'_>,
+        uniform: &[u8],
+    ) -> Result<(), WgpuRenderError> {
+        if uniform.len() as u64 != self.uniform_size {
+            return Err(WgpuRenderError::InvalidTarget(
+                "wrong multi-pass uniform size",
+            ));
+        }
+        let viewport = context
+            .active_viewport()
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "multi-pass effect requires an active view",
+            ))?;
+        if self
+            .gpu
+            .as_ref()
+            .is_some_and(|gpu| gpu.epoch != context.epoch)
+        {
+            self.clear_caches();
+        }
+        let device = context.device;
+        let label = self.label;
+        let gpu = self.gpu.get_or_insert_with(|| {
+            EffectGpu::new(
+                device,
+                context.epoch,
+                label,
+                self.shader,
+                self.uniform_size,
+                self.stages,
+            )
+        });
+        let (uniform, uniform_id) =
+            context.upload_buffer_with_allocation(label, wgpu::BufferUsages::UNIFORM, uniform)?;
+        for (stage, native) in self.stages.iter().zip(&mut gpu.stages) {
+            let output = graph.write(stage.output.map_or(0, |slot| 1 + slot))?.target;
+            let textures = stage
+                .inputs
+                .iter()
+                .map(|input| match *input {
+                    MultiPassInput::GraphRead(index, _) => graph.read(index),
+                    MultiPassInput::Scratch(slot) => graph.write(1 + slot),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let key = StageBindings {
+                format: output.format,
+                uniform: uniform_id,
+                textures: textures.iter().copied().map(TextureKey::from).collect(),
+            };
+            let pipeline = native.pipelines.entry(output.format).or_insert_with(|| {
+                RasterPipeline {
+                    vertex: (&gpu.shader, "vs_main"),
+                    layout: Some(&native.pipeline_layout),
+                    ..RasterPipeline::fullscreen(
+                        label,
+                        &gpu.shader,
+                        stage.fragment_entry,
+                        &[Some(output.format.into())],
+                    )
+                }
+                .create(device)
+            });
+            let group = native.bindings.get_or_create(&key, self.frame, || {
+                let mut entries = vec![
+                    binding(
+                        0,
+                        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &uniform,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(self.uniform_size),
+                        }),
+                    ),
+                    binding(1, wgpu::BindingResource::Sampler(&gpu.sampler)),
+                ];
+                entries.extend(textures.iter().enumerate().map(|(index, input)| {
+                    binding(
+                        2 + index as u32,
+                        wgpu::BindingResource::TextureView(input.target.view),
+                    )
+                }));
+                context.record_post_process_bind_group_creation();
+                bind_group(device, label, &native.layout, &entries)
+            });
+            let mut pass = begin_color_pass(
+                context.encoder,
+                output.view,
+                label,
+                if stage.output.is_some() {
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                } else {
+                    wgpu::LoadOp::Load
+                },
+            );
+            if stage.output.is_none() {
+                pass.set_scissor_rect(
+                    viewport.physical_x,
+                    viewport.physical_y,
+                    viewport.physical_width,
+                    viewport.physical_height,
+                );
+            }
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.draw(0..3, 0..1);
+            drop(pass);
+            context.record_draw_calls(1);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum TextureKey {
+    Pooled(GpuAllocationId),
+    External(wgpu::TextureView),
+}
+
+impl From<GraphTexture<'_>> for TextureKey {
+    fn from(texture: GraphTexture<'_>) -> Self {
+        match texture.allocation_id {
+            Some(id) if id != GpuAllocationId::UNTRACKED => Self::Pooled(id),
+            _ => Self::External(texture.target.view.clone()),
+        }
+    }
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct StageBindings {
+    format: TextureFormat,
+    uniform: GpuAllocationId,
+    textures: Vec<TextureKey>,
+}
+
+struct StageGpu {
+    layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    pipelines: HashMap<TextureFormat, wgpu::RenderPipeline>,
+    bindings: BindingCache<StageBindings, wgpu::BindGroup>,
+}
+
+struct EffectGpu {
+    epoch: GpuEpoch,
+    shader: wgpu::ShaderModule,
+    sampler: wgpu::Sampler,
+    stages: Vec<StageGpu>,
+}
+
+impl EffectGpu {
+    fn new(
+        device: &wgpu::Device,
+        epoch: GpuEpoch,
+        label: &'static str,
+        shader: &'static str,
+        uniform_size: u64,
+        stages: &[MultiPassStage],
+    ) -> Self {
+        Self {
+            epoch,
+            shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(shader.into()),
+            }),
+            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some(label),
+                min_filter: wgpu::FilterMode::Linear,
+                mag_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
+            stages: stages
+                .iter()
+                .map(|stage| {
+                    let layout =
+                        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                            label: Some(label),
+                            entries: &stage.layout_entries(uniform_size),
+                        });
+                    let pipeline_layout =
+                        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                            label: Some(label),
+                            bind_group_layouts: &[Some(&layout)],
+                            immediate_size: 0,
+                        });
+                    StageGpu {
+                        layout,
+                        pipeline_layout,
+                        pipelines: HashMap::new(),
+                        bindings: BindingCache::default(),
+                    }
+                })
+                .collect(),
+        }
+    }
+}

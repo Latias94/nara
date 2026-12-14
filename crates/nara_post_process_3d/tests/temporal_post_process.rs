@@ -1808,3 +1808,6 @@ fn overlapping_pip_keeps_its_depth_and_color_out_of_fullscreen_history() {
         }
     }
 }
+
+#[path = "stylized/captures.rs"]
+mod stylized;

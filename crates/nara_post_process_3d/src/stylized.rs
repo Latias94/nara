@@ -1,0 +1,189 @@
+use bytemuck::{Pod, Zeroable};
+use nara_ecs::World;
+use nara_render_3d::Render3dShared;
+use nara_render_core::{
+    RenderFramePacket, ViewDimension,
+    gpu::{
+        GpuContext, GraphPass, PooledTextureDescriptor, RenderPassContext, WgpuRenderError,
+        post_process::{PostProcessInvocation, PostProcessPass, PostProcessViewScope},
+    },
+};
+use nara_render_data::{InkCreaseSettings3d, PainterlySettings3d};
+
+use crate::multi_pass::{MultiPassEffect, MultiPassInput, MultiPassScratchSpec, MultiPassStage};
+
+const LABELS: &[&str] = &[Render3dShared::DEPTH_LABEL, Render3dShared::NORMAL_LABEL];
+const FLOAT: wgpu::TextureSampleType = wgpu::TextureSampleType::Float { filterable: true };
+const COLOR: MultiPassInput = MultiPassInput::GraphRead(0, FLOAT);
+const DEPTH: MultiPassInput = MultiPassInput::GraphRead(1, wgpu::TextureSampleType::Depth);
+const NORMAL: MultiPassInput = MultiPassInput::GraphRead(2, FLOAT);
+const HALF_TENSOR: MultiPassScratchSpec = MultiPassScratchSpec {
+    half_resolution: true,
+    format: wgpu::TextureFormat::Rgba16Float,
+};
+pub(super) const PAINTERLY: &[MultiPassStage] = &[
+    MultiPassStage {
+        fragment_entry: "fs_structure_tensor",
+        inputs: &[COLOR],
+        output: Some(0),
+    },
+    MultiPassStage {
+        fragment_entry: "fs_tensor_blur",
+        inputs: &[MultiPassInput::Scratch(0)],
+        output: Some(1),
+    },
+    MultiPassStage {
+        fragment_entry: "fs_painterly",
+        inputs: &[COLOR, DEPTH, NORMAL, MultiPassInput::Scratch(1)],
+        output: None,
+    },
+];
+pub(super) const INK_CREASE: &[MultiPassStage] = &[MultiPassStage {
+    fragment_entry: "fs_ink_crease",
+    inputs: &[COLOR, DEPTH, NORMAL],
+    output: None,
+}];
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct StylizedUniform {
+    viewport: [f32; 4],
+    projection_z: [f32; 4],
+    jitter_and_fade: [f32; 4],
+    parameters: [f32; 4],
+    extra: [f32; 4],
+    ink: [f32; 4],
+}
+
+pub(super) const UNIFORM_SIZE: u64 = size_of::<StylizedUniform>() as u64;
+
+macro_rules! stylized_pass {
+    ($(#[$doc:meta])* $pass:ident, $settings:ident, $name:literal, $scratch:expr, $stages:expr,
+        $active:expr, $parameters:expr) => {
+        $(#[$doc])*
+        pub struct $pass {
+            effect: MultiPassEffect,
+            settings: $settings,
+        }
+
+        impl Default for $pass {
+            fn default() -> Self {
+                Self {
+                    effect: MultiPassEffect::new(
+                        $name, crate::builtin::STYLIZED, UNIFORM_SIZE, $scratch, $stages,
+                    ).expect("valid stock post-process stages"),
+                    settings: $settings::default(),
+                }
+            }
+        }
+
+        impl PostProcessPass for $pass {
+            fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
+                PostProcessViewScope::Views(frame.views().iter().filter(|view| {
+                    view.dimension() == ViewDimension::ThreeD
+                        && world.get::<$settings>(view.camera_entity).is_some_and(|settings| {
+                            settings.enabled && ($active)(settings) && settings.validate().is_ok()
+                        })
+                }).map(|view| view.id).collect())
+            }
+
+            fn required_view_transients(&self) -> &[&'static str] {
+                LABELS
+            }
+
+            fn plan_view_with_gpu(
+                &self,
+                _: &World,
+                _: &RenderFramePacket,
+                _: PooledTextureDescriptor,
+                _: &GpuContext,
+                invocation: PostProcessInvocation<'_>,
+            ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+                Ok(invocation.view.map(|view| self.effect.plan(view.viewport.extent())))
+            }
+
+            fn prepare_view(&mut self, world: &World, _: &RenderFramePacket, invocation: PostProcessInvocation<'_>) {
+                self.settings = invocation.view.and_then(|view| world.get::<$settings>(view.camera_entity))
+                    .copied().unwrap_or_default();
+            }
+
+            fn begin_frame(&mut self) {
+                self.effect.begin_frame();
+            }
+
+            fn record(&mut self, context: &mut RenderPassContext<'_>, graph: GraphPass<'_>) -> Result<(), WgpuRenderError> {
+                let Some(view) = context.active_view_id().and_then(|id| context.view_frame_context_3d(id)) else {
+                    return Ok(());
+                };
+                let viewport = view.viewport;
+                let [dx, dy] = if context.scene_color_dejittered() { view.jitter_pixels.to_array() } else { [0.0; 2] };
+                let projection = view.projection;
+                let (parameters, extra, ink) = ($parameters)(self.settings);
+                let uniform = StylizedUniform {
+                    viewport: [viewport.physical_x, viewport.physical_y, viewport.physical_width, viewport.physical_height].map(|pixel| pixel as f32),
+                    projection_z: [projection.z_axis.z, projection.z_axis.w, projection.w_axis.z, projection.w_axis.w],
+                    jitter_and_fade: [dx, dy, self.settings.distance_fade_start, self.settings.distance_fade_end],
+                    parameters,
+                    extra,
+                    ink,
+                };
+                self.effect.record(context, graph, bytemuck::bytes_of(&uniform))
+            }
+
+            fn clear_caches(&mut self) {
+                self.effect.clear_caches();
+            }
+        }
+    };
+}
+
+stylized_pass!(
+    /// Applies directional, edge-aware Kuwahara smoothing to linear HDR scene color.
+    PainterlyPass3d,
+    PainterlySettings3d,
+    "nara_painterly",
+    &[HALF_TENSOR; 2],
+    PAINTERLY,
+    |settings: &PainterlySettings3d| settings.strength > 0.0,
+    |settings: PainterlySettings3d| (
+        [
+            settings.strength,
+            settings.brush_radius,
+            settings.anisotropy,
+            settings.sharpness
+        ],
+        [
+            settings.highlight_threshold,
+            settings.highlight_protection,
+            0.0,
+            0.0
+        ],
+        [0.0; 4],
+    )
+);
+
+stylized_pass!(
+    /// Draws thin ink along visible depth silhouettes and view-space normal creases.
+    InkCreasePass3d,
+    InkCreaseSettings3d,
+    "nara_ink_crease",
+    &[],
+    INK_CREASE,
+    |settings: &InkCreaseSettings3d| settings.opacity * settings.ink_color.a > 0.0
+        && (settings.depth_weight > 0.0 || settings.crease_weight > 0.0),
+    |settings: InkCreaseSettings3d| (
+        [
+            settings.thickness,
+            settings.depth_threshold,
+            settings.normal_threshold,
+            settings.depth_weight
+        ],
+        [settings.crease_weight, 0.0, 0.0, 0.0],
+        [
+            settings.ink_color.r,
+            settings.ink_color.g,
+            settings.ink_color.b,
+            settings.opacity * settings.ink_color.a
+        ],
+    )
+);

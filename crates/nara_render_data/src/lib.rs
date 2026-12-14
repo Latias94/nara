@@ -91,9 +91,12 @@ pub use nara_render_settings::{
 };
 pub use nara_scene::render_assets::{Mesh3d, StandardMaterial};
 pub use post_process3d::{
-    DepthOfFieldSettings, MotionBlurSettings, MotionVectors3d, SsrSettings, TaaSettings,
-    TemporalJitter3d,
+    DepthOfFieldSettings, InkCreaseSettings3d, MotionBlurSettings, MotionVectors3d,
+    PainterlySettings3d, SsrSettings, TaaSettings, TemporalJitter3d,
 };
+pub mod prelude {
+    pub use crate::{InkCreaseSettings3d, PainterlySettings3d};
+}
 pub use projection3d::Projection3d;
 pub use reflection_capture3d::{
     ReflectionCapture3d, ReflectionCaptureError, ReflectionCaptureMode,
@@ -190,6 +193,8 @@ macro_rules! render_components {
             MotionBlurSettings,
             SsrSettings,
             TaaSettings,
+            PainterlySettings3d,
+            InkCreaseSettings3d,
             VolumetricFog3d,
             FogVolume3d,
             EnvironmentSettings3d,
@@ -242,6 +247,13 @@ pub fn register_render_data_schemas(
     nara_scene::register_scene_dependency_kinds(app, |settings: &ColorGradingSettings, visit| {
         if let Some(product) = settings.lut_product() {
             visit("lut", product, nara_asset::NpakEntryKind::Image);
+        }
+        if let Some(product) = settings
+            .secondary_lut
+            .as_ref()
+            .and_then(|lut| lut.image().product_ref())
+        {
+            visit("secondary_lut", product, nara_asset::NpakEntryKind::Image);
         }
     })
     .map_err(nara_scene::SceneError::from)?;
