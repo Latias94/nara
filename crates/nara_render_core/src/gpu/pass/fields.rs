@@ -133,6 +133,40 @@ impl SubmissionFields {
         self.fields.remove(&key).is_some()
     }
 
+    pub(in crate::gpu) fn reserve_updates(
+        &self,
+        updates: impl Iterator<Item = (GraphResourceKey, PooledTextureDescriptor)>,
+    ) -> Result<(), WgpuRenderError> {
+        let resident = self
+            .fields
+            .values()
+            .filter(|field| field.resident.is_some())
+            .count();
+        let mut replacements = 0;
+        let mut pending = false;
+        for (key, descriptor) in updates {
+            let field = self.fields.get(&key);
+            pending |= field.is_some_and(|field| field.pending.is_some());
+            let descriptor = descriptor.normalized();
+            let matches = |slot: &FieldTextureBinding| slot.lease.descriptor() == descriptor;
+            if !field.is_some_and(|field| {
+                field.committed().is_some_and(matches)
+                    || (field.resident.is_some()
+                        && field.pending.is_some()
+                        && field.staging().is_some_and(|pair| matches(pair.back())))
+            }) {
+                replacements += 1;
+            }
+        }
+        if resident + replacements > MAX_FIELD_PAIRS {
+            return Err(WgpuRenderError::Capacity("world field texture pairs"));
+        }
+        if pending {
+            return Err(WgpuRenderError::TargetsBusy);
+        }
+        self.textures.check_available(2 * replacements)
+    }
+
     pub(in crate::gpu) fn prepare(
         &mut self,
         gpu: &GpuContext,
@@ -141,15 +175,11 @@ impl SubmissionFields {
         descriptor: PooledTextureDescriptor,
     ) -> Result<(), WgpuRenderError> {
         let field = self.fields.entry(key).or_default();
-        if field.pending.is_some() {
-            return Err(WgpuRenderError::TargetsBusy);
-        }
         let descriptor = descriptor.normalized();
         if field
             .committed()
             .is_none_or(|slot| slot.lease.descriptor() != descriptor)
         {
-            self.textures.check_available(2)?;
             field.replacement = Some(FieldPair {
                 slots: [
                     FieldTextureBinding::new(self.textures.acquire(gpu, descriptor, work)?),
@@ -253,3 +283,7 @@ impl SubmissionFields {
 fn unavailable(key: GraphResourceKey) -> WgpuRenderError {
     WgpuRenderError::Validation(format!("world field {key:?} has no published version"))
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../../tests/unit/gpu/pass/fields.rs"]
+mod tests;

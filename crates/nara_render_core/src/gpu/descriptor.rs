@@ -73,7 +73,24 @@ pub fn bind_group(
     layout: &wgpu::BindGroupLayout,
     entries: &[wgpu::BindGroupEntry<'_>],
 ) -> wgpu::BindGroup {
-    super::work::observe_work(device, |work| work.created_other_bind_group_calls += 1);
+    bind_group_with_kind(
+        device,
+        super::work::next_bind_group(device),
+        label,
+        layout,
+        entries,
+    )
+}
+
+/// Creates a bind group and charges its allocation to the selected submission budget.
+pub fn bind_group_with_kind(
+    device: &wgpu::Device,
+    kind: super::BindGroupKind,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    entries: &[wgpu::BindGroupEntry<'_>],
+) -> wgpu::BindGroup {
+    super::work::observe_bind_group(device, kind);
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(label),
         layout,

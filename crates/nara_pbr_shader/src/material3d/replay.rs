@@ -64,14 +64,9 @@ impl CompiledMaterial3d {
                 }
             });
         }
-        let to_clone: Vec<_> = module
-            .functions
-            .iter()
-            .map(|(handle, _)| handle)
-            .filter(|handle| reachable[handle.index()])
-            .collect();
+        let functions: Vec<_> = module.functions.iter().map(|(handle, _)| handle).collect();
         let mut copies = vec![None; reachable.len()];
-        for handle in to_clone {
+        for &handle in functions.iter().filter(|handle| reachable[handle.index()]) {
             let mut copy = module.functions[handle].clone();
             copy.name = Some(format!("{prefix}history_{}", handle.index()));
             for (_, expression) in copy.expressions.iter_mut() {
@@ -86,18 +81,34 @@ impl CompiledMaterial3d {
         }
         let historical_evaluator = copies[evaluator.index()]
             .ok_or_else(|| invalid("motion evaluator does not read material parameters"))?;
+
+        // Naga stores callees before their callers. Rebuild callers in that order so both
+        // vertex entries can redirect the shared motion helper without changing its current pose.
+        copies.fill(None);
+        copies[evaluator.index()] = Some(historical_evaluator);
+        for handle in functions {
+            let function = &module.functions[handle];
+            let mut calls_replay = false;
+            visit_statements(&function.body, &mut |statement, _| {
+                if let Statement::Call { function, .. } = statement {
+                    calls_replay |= copies[function.index()].is_some();
+                }
+            });
+            if calls_replay {
+                let mut copy = function.clone();
+                copy.name = Some(format!("{prefix}replay_{}", handle.index()));
+                redirect_calls(&mut copy, |callee| copies[callee.index()]);
+                copies[handle.index()] = Some(module.functions.append(copy, Span::UNDEFINED));
+            }
+        }
         module
             .entry_points
             .retain(|entry| entry.name.starts_with(prefix));
-        let vertex_name = format!("{prefix}vs");
-        let vertex = module
-            .entry_points
-            .iter_mut()
-            .find(|entry| entry.name == vertex_name)
-            .ok_or_else(|| invalid("motion vertex entry point missing"))?;
-        redirect_calls(&mut vertex.function, |callee| {
-            (callee == evaluator).then_some(historical_evaluator)
-        });
+        for entry in &mut module.entry_points {
+            if entry.stage == naga::ShaderStage::Vertex {
+                redirect_calls(&mut entry.function, |callee| copies[callee.index()]);
+            }
+        }
 
         naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
         let info =

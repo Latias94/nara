@@ -139,7 +139,8 @@ fn vulkan_runner_records_churn_uploads_and_optional_mesh_buffers_after_warmup() 
     use nara_asset::model::{MeshAsset, MeshAuxVertex};
     use nara_core::Vec3;
     use nara_render_core::gpu::{
-        GpuTelemetry, bind_group, compute_pipeline, mesh_asset::AuxVertex,
+        BindGroupKind, GpuTelemetry, bind_group, bind_group_with_kind, compute_pipeline,
+        mesh_asset::AuxVertex,
     };
 
     struct Probe {
@@ -157,6 +158,25 @@ fn vulkan_runner_records_churn_uploads_and_optional_mesh_buffers_after_warmup() 
             assert_eq!(buffer.usage(), wgpu::BufferUsages::VERTEX);
 
             context.upload_buffer("tracked upload", wgpu::BufferUsages::UNIFORM, &[1; 16])?;
+            let buffer = context.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 8,
+                usage: wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            context.write_buffer(&buffer, 0, &[2; 8]);
+            context.record_draw_data_upload(8, 1);
+            let size = wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            };
+            let texture = context.create_sampled_texture(
+                "tracked texture",
+                size,
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            context.write_texture(texture.as_image_copy(), &[3; 4], Default::default(), size);
             let device = context.device;
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("steady work probe"),
@@ -167,8 +187,19 @@ fn vulkan_runner_records_churn_uploads_and_optional_mesh_buffers_after_warmup() 
                 source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}".into()),
             });
             compute_pipeline(device, &shader, &layout, "main");
+            let _group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("geometry group"),
+                layout: &layout,
+                entries: &[],
+            });
             context.record_geometry_bind_group_creation();
-            bind_group(device, "geometry group", &layout, &[]);
+            bind_group_with_kind(
+                device,
+                BindGroupKind::PostProcess,
+                "post group",
+                &layout,
+                &[],
+            );
             bind_group(device, "temporary group", &layout, &[]);
             Ok(())
         }
@@ -234,8 +265,12 @@ fn vulkan_runner_records_churn_uploads_and_optional_mesh_buffers_after_warmup() 
     let telemetry = runner.runtime().world().resource::<GpuTelemetry>();
     let (_, work) = telemetry.native_work.unwrap();
     assert_eq!(work.created_pipeline_calls, 1);
-    assert_eq!(work.total_uploaded_bytes, 16);
-    assert!(work.total_bind_group_calls() >= 2);
+    assert_eq!(work.total_uploaded_bytes, 28);
+    assert_eq!(work.draw_data_uploaded_bytes, 8);
+    assert_eq!(work.issued_texture_write_calls, 1);
+    assert_eq!(work.created_geometry_bind_group_calls, 1);
+    assert_eq!(work.created_post_process_bind_group_calls, 1);
+    assert_eq!(work.created_other_bind_group_calls, 1);
 }
 
 #[test]

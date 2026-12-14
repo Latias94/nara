@@ -17,7 +17,8 @@ use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderImage2d, RenderTarget, gpu::WgpuRenderError,
 };
 use nara_render_data::world3d::{Gerstner, ocean_time, wave_speed};
-use nara_scene::{WorldOriginOffset3d, WorldWind3d};
+use nara_scene::WorldOriginOffset3d;
+use nara_scene::spatial::wind3d::EnvironmentSnapshot3d;
 
 use crate::gpu::{Surface, SurfaceFrustum};
 use crate::gpu::{SurfaceExtraction, finite, padded_mat3, rgb};
@@ -35,7 +36,7 @@ use self::{
     reflection::{PlanarReflection, reflection_is_live},
 };
 
-use crate::{OceanSpectrumConfig, Water3d, WaterWaveModel};
+use crate::{OceanSpectrumConfig, Water3d};
 pub use reflection::{WaterPlanarReflection, WaterPlanarReflections};
 
 const CLIPMAP_RINGS: u32 = 10;
@@ -145,6 +146,7 @@ pub struct WaterFeature3d {
     visible: HashMap<nara_render_core::RenderViewId, VisibleWater>,
     reflections: HashMap<Entity, (Handle<RenderImage2d>, PlanarReflection)>,
     elapsed: f64,
+    environment: EnvironmentSnapshot3d,
     interactors: Vec<WorldInteractorSample>,
     gpu: Option<WaterGpu>,
     world_id: Option<WorldId>,
@@ -254,7 +256,7 @@ impl RenderFeature3d for WaterFeature3d {
         if !self.extraction.surfaces.is_empty() {
             self.interactors.extend(world_interactor_samples(world));
         }
-        let wind = WorldWind3d::from_world(world);
+        self.environment = EnvironmentSnapshot3d::capture(world);
         self.visible.clear();
         let mut foam_remaining = gpu::FOAM_LAYERS_PER_SUBMISSION;
         for view in frames.iter().flat_map(|frame| frame.views()) {
@@ -271,7 +273,12 @@ impl RenderFeature3d for WaterFeature3d {
                     mask.intersects(surface.component.render_layers)
                         && surface.component.has_surface()
                         && frustum.as_ref().is_none_or(|frustum| {
-                            water_visible(frustum, surface, wind, !self.interactors.is_empty())
+                            water_visible(
+                                frustum,
+                                surface,
+                                self.environment,
+                                !self.interactors.is_empty(),
+                            )
                         })
                 })
                 .collect::<Vec<_>>();
@@ -340,9 +347,6 @@ impl RenderFeature3d for WaterFeature3d {
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments();
-        let wind = board
-            .get::<nara_render_3d::WindField3d>()
-            .expect("wind field published for the view");
         self.pipeline = None;
         self.draws.clear();
         self.lighting = None;
@@ -394,8 +398,9 @@ impl RenderFeature3d for WaterFeature3d {
                     Some((reflection.output.native_view()?, reflection.exposure))
                 });
             let grid = GridKey::new(water);
-            let time = ocean_time(wave_speed(&water), self.elapsed);
-            let waves = Gerstner::new(&water, self.elapsed);
+            let (elapsed, wind) = water.environment_inputs(self.environment, self.elapsed);
+            let time = ocean_time(wave_speed(&water), elapsed);
+            let waves = Gerstner::new(&water, elapsed);
             let reflection_mode = if reflection.is_some() {
                 if water.planar_reflection_flip_x {
                     -1.0
@@ -405,25 +410,15 @@ impl RenderFeature3d for WaterFeature3d {
             } else {
                 0.0
             };
-            let spectrum = match water.wave_model {
-                WaterWaveModel::Gerstner => None,
-                WaterWaveModel::FftSpectrum(config) => {
-                    let config = config.sanitized();
-                    Some(if water.use_world_wind && wind.authored {
-                        config.with_world_wind(wind.params, surface.local_from_world)
-                    } else {
-                        config
-                    })
-                }
-            };
+            let spectrum = water.effective_spectrum(surface.world_from_local, wind);
             let patches = spectrum.map_or(Vec3::ZERO, |config| {
                 Vec3::from_array(config.bands().map(|[patch, _, _, _]| patch.recip()))
             });
             let drift = if let Some(config) = spectrum {
                 config.wind_direction * config.wind_speed
-            } else if water.use_world_wind && wind.authored {
-                let wind = OceanSpectrumConfig::default()
-                    .with_world_wind(wind.params, surface.local_from_world);
+            } else if let Some(wind) = wind {
+                let wind =
+                    OceanSpectrumConfig::default().with_world_wind(wind, surface.local_from_world);
                 wind.wind_direction * wind.wind_speed
             } else {
                 Vec2::ZERO
@@ -818,7 +813,7 @@ fn view_normal_matrix(view: &RenderFeature3dView<'_>) -> Mat3 {
 fn water_visible(
     frustum: &SurfaceFrustum,
     surface: &Surface<Water3d>,
-    wind: Option<WorldWind3d>,
+    environment: EnvironmentSnapshot3d,
     wakes: bool,
 ) -> bool {
     let water = &surface.component;
@@ -826,18 +821,13 @@ fn water_visible(
         return true;
     }
     let amplitude = Gerstner::new(water, 0.0).amplitude;
-    let fft = match water.wave_model {
-        WaterWaveModel::Gerstner => 0.0,
-        WaterWaveModel::FftSpectrum(config) => {
-            let config = wind.filter(|_| water.use_world_wind).map_or_else(
-                || config.sanitized(),
-                |wind| config.with_world_wind(wind, surface.local_from_world),
-            );
+    let fft = water
+        .effective_spectrum(surface.world_from_local, environment.authored_wind())
+        .map_or(0.0, |config| {
             // Leave room for outward rounding when the displacement is stored in RGBA16F.
             ocean::displacement_limit(config).mul_add(1.001, 0.000_001)
                 * nara_render_data::world3d::CASCADE_COUNT as f32
-        }
-    };
+        });
     let half = Vec3::new(water.size.x * 0.5, 0.0, water.size.y * 0.5)
         + Vec3::new(
             (amplitude * 0.5).max(fft),
@@ -893,12 +883,43 @@ mod culling_tests {
             world_from_local: transform,
             local_from_world: transform.inverse(),
         };
-        assert!(!water_visible(&frustum, &surface, None, false));
+        let environment = EnvironmentSnapshot3d::default();
+        assert!(!water_visible(&frustum, &surface, environment, false));
         surface.component.wave_amplitude = 1.0;
-        assert!(water_visible(&frustum, &surface, None, false));
+        assert!(water_visible(&frustum, &surface, environment, false));
         surface.world_from_local = Affine3A::from_translation(Vec3::X * 1_000.0);
-        assert!(!water_visible(&frustum, &surface, None, false));
+        assert!(!water_visible(&frustum, &surface, environment, false));
         surface.component.infinite_ocean = true;
-        assert!(water_visible(&frustum, &surface, None, false));
+        assert!(water_visible(&frustum, &surface, environment, false));
+
+        use nara_scene::{EnvironmentFrame3d, EnvironmentHistory3d, WindPhase3d, WorldWind3d};
+        surface.component.infinite_ocean = false;
+        surface.component.wave_amplitude = 0.0;
+        surface.component.wave_model =
+            crate::WaterWaveModel::FftSpectrum(OceanSpectrumConfig::default());
+        surface.world_from_local = transform;
+        let wind = WorldWind3d {
+            speed: 8.0,
+            ..Default::default()
+        };
+        let mut world = World::new();
+        world.spawn(wind);
+        world.insert_resource(WindPhase3d::at_time(&wind, 3.0));
+        assert!(water_visible(
+            &frustum,
+            &surface,
+            EnvironmentSnapshot3d::capture(&world),
+            false
+        ));
+        world.insert_resource(EnvironmentHistory3d::new(EnvironmentFrame3d {
+            wind: WorldWind3d { speed: 0.0, ..wind },
+            ..Default::default()
+        }));
+        assert!(!water_visible(
+            &frustum,
+            &surface,
+            EnvironmentSnapshot3d::capture(&world),
+            false
+        ));
     }
 }

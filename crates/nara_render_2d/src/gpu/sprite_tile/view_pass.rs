@@ -148,23 +148,11 @@ impl RenderViewPass for SpriteTilePass {
             .map(|captured| captured.virtual_time())
             .or_else(|| world.get_resource::<VirtualTime>().copied())
             .unwrap_or_default();
-        self.globals = world
-            .get_resource::<nara_scene::EnvironmentHistory3d>()
-            .map_or_else(
-                || {
-                    nara_render_data::GlobalShaderParams::new(
-                        nara_scene::WorldWind3d::from_world(world).unwrap_or_default(),
-                        self.particle_time.elapsed_seconds() as f32,
-                        [0.0; 3],
-                    )
-                },
-                |history| {
-                    nara_render_data::GlobalShaderParams::from_environment(
-                        history.current(),
-                        [0.0; 3],
-                    )
-                },
-            );
+        self.globals = nara_render_data::GlobalShaderParams::from_environment(
+            &nara_scene::spatial::wind3d::EnvironmentSnapshot3d::capture(world)
+                .current(self.particle_time.elapsed_seconds()),
+            [0.0; 3],
+        );
         {
             let particles = self.particle_device.prepared();
             self.particle_error = particles

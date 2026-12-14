@@ -560,6 +560,7 @@ impl<'a> RenderPassContext<'a> {
     pub fn write_buffer(&mut self, buffer: &wgpu::Buffer, offset: u64, bytes: &[u8]) {
         self.queue.write_buffer(buffer, offset, bytes);
         self.work.issued_buffer_write_calls += 1;
+        self.work.record_upload(bytes.len());
     }
 
     /// Records persistent 3D instance uploads in the submission's work report.
@@ -572,9 +573,12 @@ impl<'a> RenderPassContext<'a> {
         self.work.created_geometry_bind_group_calls += 1;
     }
 
-    /// Counts a new binding allocated by a post-process pass or its attachment producer.
+    /// Classifies the next [`crate::gpu::bind_group`] allocation as post-process work.
     pub fn record_post_process_bind_group_creation(&mut self) {
-        self.work.created_post_process_bind_group_calls += 1;
+        crate::gpu::work::classify_next_bind_group(
+            self.device,
+            crate::gpu::BindGroupKind::PostProcess,
+        );
     }
 
     pub fn create_sampled_texture(
@@ -598,6 +602,7 @@ impl<'a> RenderPassContext<'a> {
     ) {
         self.queue.write_texture(target, pixels, layout, extent);
         self.work.issued_texture_write_calls += 1;
+        self.work.record_upload(pixels.len());
     }
 }
 

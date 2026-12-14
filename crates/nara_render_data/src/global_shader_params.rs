@@ -9,7 +9,7 @@ use nara_scene::{EnvironmentFrame3d, WindPhase3d, WorldWind3d};
 pub struct GlobalShaderParams {
     /// Direction in world XZ, speed, and gust strength.
     pub wind: [f32; 4],
-    /// Gust frequency, noise tile size, virtual seconds, and turbulence.
+    /// Integrated gust phase in turns, noise tile size, virtual seconds, and turbulence.
     pub wind_motion: [f32; 4],
     /// Periodic UV at the view origin, reciprocal noise tile size, and current gust strength.
     pub wind_tile: [f32; 4],
@@ -52,7 +52,7 @@ impl GlobalShaderParams {
                 wind.gust_strength,
             ],
             wind_motion: [
-                wind.gust_frequency,
+                phase.gust_phase() as f32,
                 wind.noise_scale,
                 seconds,
                 wind.turbulence,

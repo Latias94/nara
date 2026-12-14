@@ -2,30 +2,19 @@ use nara_ecs::World;
 use nara_render_core::gpu::{GpuAllocation, GpuAllocationId};
 use nara_render_core::gpu::{GpuEpoch, RenderPassContext};
 use nara_render_data::GlobalShaderParams;
-use nara_scene::spatial::wind3d::{SIZE, texel};
-use nara_scene::{EnvironmentFrame3d, EnvironmentHistory3d, WorldWind3d};
+use nara_scene::spatial::wind3d::{EnvironmentSnapshot3d, SIZE, texel};
+use nara_scene::{EnvironmentFrame3d, WorldWind3d};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ExtractedWind3d {
-    params: WorldWind3d,
-    authored: bool,
     time_seconds: f32,
-    current: Option<EnvironmentFrame3d>,
-    previous: Option<EnvironmentFrame3d>,
+    snapshot: EnvironmentSnapshot3d,
 }
 
 impl ExtractedWind3d {
     pub(crate) fn capture(world: &World) -> Self {
-        let history = world.get_resource::<EnvironmentHistory3d>();
-        let current = history.map(|history| *history.current());
-        let wind = current
-            .map(|frame| frame.wind)
-            .or_else(|| WorldWind3d::from_world(world));
         Self {
-            params: wind.unwrap_or_default().sanitized(),
-            authored: wind.is_some(),
-            current,
-            previous: history.map(|history| *history.previous()),
+            snapshot: EnvironmentSnapshot3d::capture(world),
             ..Self::default()
         }
     }
@@ -38,7 +27,11 @@ impl ExtractedWind3d {
     }
 
     pub(crate) fn globals(self, origin: [f64; 3]) -> GlobalShaderParams {
-        self.sample(self.current.as_ref(), self.time_seconds, origin)
+        GlobalShaderParams::from_environment(&self.current(), origin)
+    }
+
+    fn current(self) -> EnvironmentFrame3d {
+        self.snapshot.current(f64::from(self.time_seconds))
     }
 
     pub(crate) fn previous_globals(
@@ -46,23 +39,10 @@ impl ExtractedWind3d {
         delta_seconds: f32,
         origin: [f64; 3],
     ) -> GlobalShaderParams {
-        self.sample(
-            self.previous.as_ref(),
-            (self.time_seconds - delta_seconds).max(0.0),
-            origin,
-        )
-    }
-
-    fn sample(
-        self,
-        environment: Option<&EnvironmentFrame3d>,
-        time: f32,
-        origin: [f64; 3],
-    ) -> GlobalShaderParams {
-        environment.map_or_else(
-            || GlobalShaderParams::new(self.params, time, origin),
-            |frame| GlobalShaderParams::from_environment(frame, origin),
-        )
+        let previous = self
+            .snapshot
+            .previous(f64::from(self.time_seconds), f64::from(delta_seconds));
+        GlobalShaderParams::from_environment(&previous, origin)
     }
 }
 
@@ -81,6 +61,11 @@ pub struct WindField3d {
 }
 
 impl WindField3d {
+    /// The same extracted environment used by material vertex displacement.
+    pub fn environment(&self) -> EnvironmentFrame3d {
+        self.wind.current()
+    }
+
     /// Packs the extracted environment at the supplied absolute view origin.
     pub fn globals(&self, origin: [f64; 3]) -> GlobalShaderParams {
         self.wind.globals(origin)
@@ -124,8 +109,8 @@ impl WindNoise {
 
     pub(crate) fn view(&self, wind: ExtractedWind3d) -> WindField3d {
         WindField3d {
-            params: wind.params,
-            authored: wind.authored,
+            params: wind.current().wind,
+            authored: wind.snapshot.authored_wind().is_some(),
             time_seconds: wind.time_seconds,
             wind,
             noise: self.view.clone(),

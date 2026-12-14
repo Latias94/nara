@@ -1,4 +1,4 @@
-use nara_asset::model::AlphaMode;
+use nara_asset::model::{AlphaMode, AuxVertexStream3d, MeshAuxVertex};
 use nara_render_3d::material::MaterialParameters;
 use nara_render_core::gpu::post_process::HdrSettings;
 
@@ -68,9 +68,15 @@ fn dynamic_material_parameters_reuse_gpu_slots_and_replay_submitted_vertex_displ
     )
     .unwrap();
     let centers = [Vec3::new(-1.25, 0.0, -4.0), Vec3::new(1.25, 0.0, -4.0)];
-    let entities = centers.map(|center| {
+    let auxiliary: AuxVertexStream3d = vec![MeshAuxVertex::default(); mesh.positions().len()];
+    let auxiliary = Arc::new((*mesh).clone().with_aux(Some(auxiliary)).unwrap());
+    let entities: [Entity; 2] = std::array::from_fn(|index| {
         let world = fixture.world();
-        let entity = spawn_mesh(world, Arc::clone(&mesh), center);
+        let entity = spawn_mesh(
+            world,
+            Arc::clone([&mesh, &auxiliary][index]),
+            centers[index],
+        );
         world.entity_mut(entity).insert((
             material.clone(),
             StandardMaterial::default().alpha_mode(AlphaMode::Mask { cutoff: 0.5 }),
@@ -113,7 +119,7 @@ fn dynamic_material_parameters_reuse_gpu_slots_and_replay_submitted_vertex_displ
             harness.runner.warm_up_again(1);
         }
         harness.change(|world| {
-            for (entity, direction) in entities.into_iter().zip([1.0, -1.0]) {
+            for (&entity, direction) in entities.iter().zip([1.0, -1.0]) {
                 world
                     .get_mut::<Material3d>(entity)
                     .unwrap()

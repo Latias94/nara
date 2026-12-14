@@ -180,37 +180,39 @@ fn expand(
                 ..mesh
             };
             let layer = DrawLayer::new(mesh.alpha, entry.uses_scene_color, false);
+            let mut add = |pass, key: MeshPipeline, occluded| {
+                for has_aux in [false, true] {
+                    variants.insert(PassPipeline::new(
+                        pass,
+                        MeshPipeline { has_aux, ..key },
+                        occluded,
+                        layer,
+                    ));
+                }
+            };
             if entry.passes.contains(PsoPassMask::SHADOW) {
                 let alpha = crate::gpu::shadows::coverage_alpha(mesh.alpha, transmission);
-                variants.insert(PassPipeline::new(
-                    DrawPass::Shadow,
-                    MeshPipeline { alpha, ..mesh },
-                    false,
-                    layer,
-                ));
+                add(DrawPass::Shadow, MeshPipeline { alpha, ..mesh }, false);
             }
-            let mut add = |pass, occluded| {
-                variants.insert(PassPipeline::new(pass, mesh, occluded, layer));
-            };
             let wireframe = entry.passes.contains(PsoPassMask::WIREFRAME);
             for &samples in &target.sample_counts {
                 if entry.passes.contains(PsoPassMask::DEPTH) {
-                    add(DrawPass::Depth(samples, false), false);
+                    add(DrawPass::Depth(samples, false), mesh, false);
                 }
                 if wireframe && mesh.alpha.blend().is_none() {
-                    add(DrawPass::Depth(samples, true), false);
+                    add(DrawPass::Depth(samples, true), mesh, false);
                 }
                 if entry.passes.contains(PsoPassMask::OUTLINE) {
                     for occluded in [false, true] {
-                        add(DrawPass::Outline(samples), occluded);
+                        add(DrawPass::Outline(samples), mesh, occluded);
                     }
                 }
                 for &format in &target.color_formats {
                     if entry.passes.contains(PsoPassMask::MESH) {
-                        add(DrawPass::Scene(format, samples), false);
+                        add(DrawPass::Scene(format, samples), mesh, false);
                     }
                     if wireframe {
-                        add(DrawPass::Wireframe(format, samples), false);
+                        add(DrawPass::Wireframe(format, samples), mesh, false);
                     }
                 }
             }
@@ -225,7 +227,9 @@ fn expand(
         let indirect_variants: Vec<_> = variants
             .iter()
             .filter_map(|pass| match *pass {
-                PassPipeline::Mesh(mut mesh, format, samples, DrawLayer::Opaque, cloud) => {
+                PassPipeline::Mesh(mut mesh, format, samples, DrawLayer::Opaque, cloud)
+                    if !mesh.has_aux =>
+                {
                     mesh.indirect = true;
                     Some(PassPipeline::Mesh(
                         mesh,
@@ -235,7 +239,7 @@ fn expand(
                         cloud,
                     ))
                 }
-                PassPipeline::Depth(mut mesh, samples, false) => {
+                PassPipeline::Depth(mut mesh, samples, false) if !mesh.has_aux => {
                     mesh.indirect = true;
                     Some(PassPipeline::Depth(mesh, samples, false))
                 }
@@ -255,3 +259,7 @@ fn expand(
     }
     variants
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/gpu/pipeline/prewarm.rs"]
+mod tests;

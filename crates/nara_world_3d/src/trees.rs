@@ -847,8 +847,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     let turbulence = input.wind_motion.w;
     let gust = 0.75 * field.x + 0.25 * field.y;
     let base_phase = fract(clamp(custom.x, -1.0e6, 1.0e6) * 0.15915494) * 6.283185307;
-    let cycles = fract(input.time_seconds * input.wind_motion.x);
-    let phase = cycles * 6.283185307 + base_phase + 0.35 * gust * wind.w;
+    let phase = input.wind_motion.x * 6.283185307 + base_phase + 0.35 * gust * wind.w;
     let sway = clamp(custom.y, 0.0, 1.5) * response
         * (0.25 + (0.5 + 0.25 * wind.w) * sin(phase));
     let direction = wind.xy + field.zw * (0.35 * turbulence);

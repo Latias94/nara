@@ -12,7 +12,7 @@ use nara_render_core::{
     gpu::{PooledTextureDescriptor, WgpuRenderError},
 };
 use nara_render_data::{DayNightSample, atmosphere3d::AtmosphereParams};
-use nara_scene::{EnvironmentFrame3d, EnvironmentHistory3d, WindPhase3d, WorldWind3d};
+use nara_scene::{WindPhase3d, WorldWind3d};
 
 use super::{
     pipeline::{SurfacePipeline, compute_pipeline},
@@ -25,17 +25,11 @@ use super::{
 #[derive(Default)]
 pub(crate) struct VolumeAtmospheres {
     skies: HashMap<nara_render_core::RenderViewId, DayNightSample>,
-    environment: Option<EnvironmentFrame3d>,
-    phase: Option<WindPhase3d>,
 }
 
 impl VolumeAtmospheres {
     pub(crate) fn capture(&mut self, world: &World, frames: &[&RenderFramePacket], enabled: bool) {
         self.skies.clear();
-        self.environment = world
-            .get_resource::<EnvironmentHistory3d>()
-            .map(|history| *history.current());
-        self.phase = world.get_resource::<WindPhase3d>().copied();
         if enabled {
             self.skies.extend(
                 frames
@@ -53,20 +47,11 @@ impl VolumeAtmospheres {
     pub(crate) fn get(&self, view: &RenderFeature3dView<'_>) -> Option<&DayNightSample> {
         self.skies.get(&view.view.id)
     }
+}
 
-    pub(crate) fn wind(&self, field: &WindField3d) -> (WorldWind3d, WindPhase3d) {
-        self.environment.map_or_else(
-            || {
-                (
-                    field.params,
-                    self.phase.unwrap_or_else(|| {
-                        WindPhase3d::at_time(&field.params, f64::from(field.time_seconds))
-                    }),
-                )
-            },
-            |frame| (frame.wind, frame.wind_phase),
-        )
-    }
+pub(crate) fn volume_wind(field: &WindField3d) -> (WorldWind3d, WindPhase3d) {
+    let environment = field.environment();
+    (environment.wind, environment.wind_phase)
 }
 
 #[repr(C)]

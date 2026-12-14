@@ -11,7 +11,7 @@ use nara_render_core::{ExtractedView, RenderFramePacket, ViewDimension, gpu::Wgp
 use crate::gpu::{
     CascadeUniform, ComponentQuery, VolumeAtmospheres, VolumeInputs, VolumePass, VolumeView,
     VolumeWind, bounded_celestial_radiance, repeat_linear_sampler, rgb, sampler_layout,
-    shader_module, texture_layout, volume_extent, volume_texture,
+    shader_module, texture_layout, volume_extent, volume_texture, volume_wind,
 };
 
 /// Directional light scattering through drifting atmospheric dust. The first enabled component in ECS
@@ -213,7 +213,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
             return Ok(());
         }
         let extent = volume_extent(view.view, rays.resolution_scale);
-        let wind = self.atmospheres.wind(wind_field);
+        let wind = volume_wind(wind_field);
         let phase = VolumeView::advected_phase(
             view,
             &wind.1,

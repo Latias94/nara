@@ -547,8 +547,8 @@ impl NativeScene {
         let binding = emitter
             .gpu
             .draw_binding(ctx.device, self.pipelines.particle_draw_layout(ctx.device));
-        let (view_binding, created) =
-            self.multi_mesh_uniforms.bind_counted(
+        let view_binding =
+            self.multi_mesh_uniforms.bind_with_kind(
                 ctx.device,
                 self.pipelines.particle_view_layout.as_ref().ok_or(
                     WgpuRenderError::InvalidTarget("missing 2D particle view layout"),
@@ -560,10 +560,8 @@ impl NativeScene {
                 },
                 Vec::new(),
                 self.frame,
+                nara_render_core::gpu::BindGroupKind::Geometry,
             );
-        if created {
-            ctx.record_geometry_bind_group_creation();
-        }
         Ok(Draw {
             source: DrawSource::Aux(index),
             pipeline: pipelines.color,

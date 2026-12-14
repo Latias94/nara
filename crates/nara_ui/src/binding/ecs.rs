@@ -382,8 +382,8 @@ fn project_components<C: Component + UiBindable>(
             && let Some(mut document) = host.document_mut(projection.ui)
         {
             publish_fields(document.data_mut(), &projection.fields, source.as_deref());
+            projection.previous = Some(current);
         }
-        projection.previous = Some(current);
     }
 }
 

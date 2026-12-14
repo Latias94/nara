@@ -1,6 +1,7 @@
 use nara_render_core::gpu::{
-    GpuAllocationId, GpuEpoch, RenderPassContext, ViewPassResources, WgpuRenderError,
-    begin_raster_pass, bind_group, color_attachment, depth_attachment, texture_binding,
+    BindGroupKind, GpuAllocationId, GpuEpoch, RenderPassContext, ViewPassResources,
+    WgpuRenderError, begin_raster_pass, bind_group_with_kind, color_attachment, depth_attachment,
+    texture_binding,
 };
 
 use super::schedule::texture;
@@ -178,10 +179,10 @@ impl DeviceData {
             *entry = texture_binding(index as u32 + 1, input.target.view);
         }
         let epoch = context.epoch;
-        let mut create = || {
-            context.record_post_process_bind_group_creation();
-            bind_group(
+        let create = || {
+            bind_group_with_kind(
                 device,
+                BindGroupKind::PostProcess,
                 LABEL,
                 &pipeline.get_bind_group_layout(0),
                 &entries[..=count],

@@ -28,7 +28,7 @@ use crate::{
 use super::{
     MOTION_VECTORS_DEMAND, PostProcessInvocation, PostProcessPass, PostProcessStage,
     PostProcessViewScope,
-    pipeline::{BindingCache, bind_group, binding, buffer_layout, create_fullscreen_pipeline},
+    pipeline::{BindingCache, binding, buffer_layout, create_fullscreen_pipeline},
 };
 use scene::SceneBindings;
 
@@ -1156,8 +1156,13 @@ impl CustomGpu {
                     ));
                 }
                 scene.append_entries(&mut entries);
-                context.record_post_process_bind_group_creation();
-                bind_group(context.device, LABEL, &self.layout, &entries)
+                crate::gpu::bind_group_with_kind(
+                    context.device,
+                    crate::gpu::BindGroupKind::PostProcess,
+                    LABEL,
+                    &self.layout,
+                    &entries,
+                )
             })
             .clone())
     }

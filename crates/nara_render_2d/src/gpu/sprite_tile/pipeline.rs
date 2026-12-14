@@ -10,7 +10,8 @@ use crate::shader::builtin::{
 use crate::sprite_render::PreparedTexture2d;
 use crate::sprite_render::batching::{SpriteBatch, SpriteBatchKind};
 use nara_render_core::gpu::{
-    GpuContext, GpuEpoch, RenderPipelineCache, WgpuRenderError, texture_layout_entry,
+    BindGroupKind, GpuContext, GpuEpoch, RenderPipelineCache, WgpuRenderError,
+    bind_group_with_kind, texture_layout_entry,
 };
 #[cfg(not(target_family = "wasm"))]
 use nara_render_core::{gpu::validate_custom_pipeline, shader::NativePipelineJob};
@@ -787,18 +788,25 @@ impl UniformBindings {
         textures: Vec<(u32, wgpu::TextureView)>,
         frame: u64,
     ) -> wgpu::BindGroup {
-        self.bind_counted(device, layout, uniform, textures, frame)
-            .0
+        self.bind_with_kind(
+            device,
+            layout,
+            uniform,
+            textures,
+            frame,
+            BindGroupKind::Other,
+        )
     }
 
-    pub(super) fn bind_counted(
+    pub(super) fn bind_with_kind(
         &mut self,
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         uniform: wgpu::BufferBinding<'_>,
         textures: Vec<(u32, wgpu::TextureView)>,
         frame: u64,
-    ) -> (wgpu::BindGroup, bool) {
+        kind: BindGroupKind,
+    ) -> wgpu::BindGroup {
         let key = UniformKey {
             layout: layout.clone(),
             buffer: uniform.buffer.clone(),
@@ -808,7 +816,7 @@ impl UniformBindings {
         };
         if let Some((group, used_at)) = self.entries.get_mut(&key) {
             *used_at = frame;
-            return (group.clone(), false);
+            return group.clone();
         }
         let mut entries = Vec::with_capacity(1 + key.textures.len());
         entries.push(wgpu::BindGroupEntry {
@@ -823,14 +831,10 @@ impl UniformBindings {
                     resource: wgpu::BindingResource::TextureView(view),
                 }),
         );
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nara_scene_uniforms"),
-            layout,
-            entries: &entries,
-        });
+        let group = bind_group_with_kind(device, kind, "nara_scene_uniforms", layout, &entries);
         if self.entries.len() < MAX_CACHED_UNIFORM_BINDINGS {
             self.entries.insert(key, (group.clone(), frame));
         }
-        (group, true)
+        group
     }
 }
