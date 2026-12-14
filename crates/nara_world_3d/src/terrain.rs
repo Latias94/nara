@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use nara_asset::AssetProductRef;
 use nara_ecs::Component;
-use nara_render_data::{Terrain3dSource, TerrainLayer3d, TerrainSettings3d};
+use nara_render_data::{Terrain3dSource, TerrainLayer3d, TerrainMaterialSet3d, TerrainSettings3d};
 use nara_scene::spatial::Transform3d;
 
 use crate::Heightfield3dAsset;
@@ -39,8 +39,23 @@ impl Terrain3d {
     }
 
     #[cfg(feature = "render")]
-    pub(crate) fn splat_layers(&self) -> [TerrainLayer3d; 4] {
-        std::array::from_fn(|index| self.settings.layers.get(index).copied().unwrap_or_default())
+    pub(crate) fn material_layers(&self) -> &[TerrainLayer3d] {
+        &self.settings.layers[..self
+            .settings
+            .layers
+            .len()
+            .min(TerrainMaterialSet3d::MAX_LAYERS)]
+    }
+
+    #[must_use]
+    pub fn with_material_set(mut self, set: TerrainMaterialSet3d) -> Self {
+        self.settings = self.settings.with_material_set(set);
+        self
+    }
+
+    /// Samples the exact source triangle in terrain-local coordinates.
+    pub fn sample_height(&self, local_x: f32, local_z: f32) -> Option<f32> {
+        self.heightfield.sample_height(local_x, local_z)
     }
 
     pub(crate) fn from_source(

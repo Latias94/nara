@@ -14,7 +14,7 @@ use nara_core::{Color, Diagnostic, DiagnosticSeverity};
 use nara_ecs::{IntoScheduleConfigs, Local, World};
 use nara_render_3d::RenderFeature3dPrepare;
 use nara_render_core::gpu::WgpuRenderError;
-use nara_render_data::resolve_image_product;
+use nara_render_data::{TerrainMaterialSet3d, resolve_image_product};
 
 use super::{Terrain3d, Terrain3dSource, TerrainLayer3d, layer_texture_refs};
 use crate::{
@@ -74,7 +74,7 @@ fn request_images(world: &mut World, mut requests: Local<ImageRequests>) {
         world
             .query::<&Terrain3d>()
             .iter(world)
-            .flat_map(|terrain| terrain.settings.layers.iter())
+            .flat_map(Terrain3d::material_layers)
             .flat_map(layer_texture_refs)
             .flatten(),
     );
@@ -93,6 +93,7 @@ fn request_images(world: &mut World, mut requests: Local<ImageRequests>) {
 }
 
 const MAX_LAYER_EDGE: u32 = 1024;
+const MAX_LAYERS: usize = TerrainMaterialSet3d::MAX_LAYERS;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum TextureSlot {
@@ -122,23 +123,23 @@ impl TextureSlot {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct ArrayKey {
     slot: TextureSlot,
-    layers: [Option<ImageContentHash>; 4],
+    layers: [Option<ImageContentHash>; MAX_LAYERS],
+    count: usize,
 }
 
 struct TextureArray {
     key: ArrayKey,
-    layers: [Option<ImageAsset>; 4],
+    layers: Vec<Option<ImageAsset>>,
 }
 
 pub(super) struct TerrainTextures([TextureArray; 3]);
 
 impl TerrainTextures {
-    pub(super) fn capture(world: &World, layers: &[TerrainLayer3d; 4]) -> Self {
-        let references = layers.each_ref().map(layer_texture_refs);
+    pub(super) fn capture(world: &World, palette: &[TerrainLayer3d]) -> Self {
         Self(std::array::from_fn(|index| {
             let slot = TextureSlot::ALL[index];
-            let layers = references.map(|layer| {
-                let product = layer[index]?;
+            let layers: Vec<_> = palette.iter().map(|layer| {
+                let product = layer_texture_refs(layer)[index]?;
                 let image = resolve_image_product(world, product)?;
                 if image.format() != ImageFormat::Rgba8 {
                     static WARN: Once = Once::new();
@@ -151,13 +152,17 @@ impl TerrainTextures {
                     return None;
                 }
                 (image.color_space() == slot.color_space()).then(|| image.clone())
-            });
+            }).collect();
             TextureArray {
                 key: ArrayKey {
                     slot,
-                    layers: layers
-                        .each_ref()
-                        .map(|image| image.as_ref().map(ImageAsset::content_hash)),
+                    layers: std::array::from_fn(|i| {
+                        layers
+                            .get(i)
+                            .and_then(Option::as_ref)
+                            .map(ImageAsset::content_hash)
+                    }),
+                    count: layers.len(),
                 },
                 layers,
             }
@@ -167,7 +172,7 @@ impl TerrainTextures {
 
 pub(super) struct TerrainTextureCache {
     pub(super) sampler: wgpu::Sampler,
-    fallback: wgpu::TextureView,
+    pub(super) fallback: wgpu::TextureView,
     arrays: HashMap<ArrayKey, CachedArray>,
     active: HashSet<ArrayKey>,
 }
@@ -275,9 +280,9 @@ impl TerrainTextureCache {
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         textures: Option<&TerrainTextures>,
-    ) -> Result<([wgpu::TextureView; 3], [u32; 4]), WgpuRenderError> {
+    ) -> Result<([wgpu::TextureView; 3], [u32; MAX_LAYERS]), WgpuRenderError> {
         let mut views = std::array::from_fn(|_| self.fallback.clone());
-        let mut masks = [0; 4];
+        let mut masks = [0; MAX_LAYERS];
         let Some(textures) = textures else {
             return Ok((views, masks));
         };

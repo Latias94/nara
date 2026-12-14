@@ -1,0 +1,543 @@
+use std::{collections::HashMap, sync::Arc};
+
+use bytemuck::{Pod, Zeroable};
+use nara_render_3d::WorldFieldShared;
+use nara_render_core::gpu::{
+    GpuAllocationId, GpuEpoch, SubmissionPassContext, WgpuRenderError, bind_group, binding,
+    texture_binding,
+};
+use wgpu::util::{BufferInitDescriptor, DeviceExt};
+
+use crate::gpu::{finite, texture_layout};
+
+use super::{AccumulationFrame, HeightFrame};
+
+const SHADER: &str = include_str!("../../shaders/world3d/surface_accumulation.wesl");
+const DIRTY_CASCADES: [u32; 3] = [0, 1, 2];
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct HeightParams {
+    pub local_from_world: [[f32; 4]; 4],
+    pub normal_from_local: [[f32; 4]; 3],
+    pub local_grid: [f32; 4],
+    pub world_grid: [f32; 4],
+    pub shape: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct Source {
+    pub local_from_field: [[f32; 4]; 4],
+    pub shape: [f32; 4],
+    pub params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct AccumulationParams {
+    cascades: [[f32; 4]; 3],
+    previous: [[f32; 4]; 3],
+    height_uv: [f32; 4],
+    rise: [f32; 4],
+    decay: [f32; 4],
+    targets: [f32; 4],
+    climate: [f32; 4],
+    terrain: [f32; 4],
+    wind: [f32; 4],
+    counts: [u32; 4],
+}
+
+fn buffer_layout(
+    binding: u32,
+    ty: wgpu::BufferBindingType,
+    size: usize,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: wgpu::BufferSize::new(size as u64),
+        },
+        count: None,
+    }
+}
+
+fn output_layout(
+    binding: u32,
+    view_dimension: wgpu::TextureViewDimension,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: wgpu::TextureFormat::Rgba16Float,
+            view_dimension,
+        },
+        count: None,
+    }
+}
+
+fn height_layout() -> [wgpu::BindGroupLayoutEntry; 3] {
+    [
+        buffer_layout(
+            0,
+            wgpu::BufferBindingType::Uniform,
+            size_of::<HeightParams>(),
+        ),
+        buffer_layout(
+            1,
+            wgpu::BufferBindingType::Storage { read_only: true },
+            size_of::<f32>(),
+        ),
+        output_layout(2, wgpu::TextureViewDimension::D2),
+    ]
+}
+
+fn accumulation_layout() -> [wgpu::BindGroupLayoutEntry; 5] {
+    let sampled = |binding, dimension| {
+        texture_layout(
+            binding,
+            wgpu::ShaderStages::COMPUTE,
+            wgpu::TextureSampleType::Float { filterable: false },
+            dimension,
+        )
+    };
+    [
+        buffer_layout(
+            0,
+            wgpu::BufferBindingType::Uniform,
+            size_of::<AccumulationParams>(),
+        ),
+        buffer_layout(
+            1,
+            wgpu::BufferBindingType::Storage { read_only: true },
+            size_of::<Source>(),
+        ),
+        sampled(2, wgpu::TextureViewDimension::D2Array),
+        sampled(3, wgpu::TextureViewDimension::D2),
+        output_layout(4, wgpu::TextureViewDimension::D2Array),
+    ]
+}
+
+struct Compute {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+    params: wgpu::Buffer,
+}
+
+impl Compute {
+    fn new(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        entry: &'static str,
+        entries: &[wgpu::BindGroupLayoutEntry],
+        param_size: usize,
+    ) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(entry),
+            entries,
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(entry),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&pipeline_layout),
+            module: shader,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let params = buffer(
+            device,
+            entry,
+            param_size as u64,
+            wgpu::BufferUsages::UNIFORM,
+        );
+        Self {
+            layout,
+            pipeline,
+            params,
+        }
+    }
+
+    fn dispatch(
+        &self,
+        gpu: &mut SubmissionPassContext<'_>,
+        group: &wgpu::BindGroup,
+        width: u32,
+        height: u32,
+        layers: u32,
+    ) {
+        let mut pass = gpu.encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, group, &[]);
+        pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), layers);
+    }
+}
+
+fn buffer(
+    device: &wgpu::Device,
+    label: &str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: usage | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn upload(
+    gpu: &mut SubmissionPassContext<'_>,
+    target: &wgpu::Buffer,
+    data: &[u8],
+) -> Result<(), WgpuRenderError> {
+    let upload = gpu.upload_buffer("world field parameters", wgpu::BufferUsages::COPY_SRC, data)?;
+    gpu.encoder
+        .copy_buffer_to_buffer(&upload, 0, target, 0, data.len() as u64);
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CoverageBinding {
+    previous: Option<GpuAllocationId>,
+    height: Option<GpuAllocationId>,
+    output: GpuAllocationId,
+}
+
+pub(super) struct AccumulationGpu {
+    pub epoch: GpuEpoch,
+    height: Compute,
+    accumulation: Compute,
+    empty_history: wgpu::TextureView,
+    empty_height: wgpu::TextureView,
+    source_buffer: wgpu::Buffer,
+    height_buffer: Option<(Arc<[f32]>, wgpu::Buffer)>,
+    height_groups: HashMap<GpuAllocationId, wgpu::BindGroup>,
+    coverage_groups: HashMap<CoverageBinding, wgpu::BindGroup>,
+    snapshots: HashMap<GpuAllocationId, AccumulationFrame>,
+}
+
+impl AccumulationGpu {
+    pub fn new(gpu: &SubmissionPassContext<'_>) -> Self {
+        let device = gpu.device();
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("world surface accumulation"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let height = Compute::new(
+            device,
+            &shader,
+            "export_height",
+            &height_layout(),
+            size_of::<HeightParams>(),
+        );
+        let accumulation = Compute::new(
+            device,
+            &shader,
+            "accumulate",
+            &accumulation_layout(),
+            size_of::<AccumulationParams>(),
+        );
+        let empty = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("empty world field"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        Self {
+            epoch: gpu.gpu_context().epoch(),
+            height,
+            accumulation,
+            empty_history: empty.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            }),
+            empty_height: empty.create_view(&Default::default()),
+            source_buffer: buffer(
+                device,
+                "surface accumulation sources",
+                size_of::<Source>() as u64,
+                wgpu::BufferUsages::STORAGE,
+            ),
+            height_buffer: None,
+            height_groups: HashMap::new(),
+            coverage_groups: HashMap::new(),
+            snapshots: HashMap::new(),
+        }
+    }
+
+    pub fn record(
+        &mut self,
+        gpu: &mut SubmissionPassContext<'_>,
+        height: Option<&HeightFrame>,
+        frame: Option<AccumulationFrame>,
+        sources: &[Source],
+    ) -> Result<(), WgpuRenderError> {
+        self.height_groups.retain(|id, _| id.is_live());
+        self.coverage_groups.retain(|key, _| {
+            key.output.is_live()
+                && key.previous.is_none_or(GpuAllocationId::is_live)
+                && key.height.is_none_or(GpuAllocationId::is_live)
+        });
+        let height_view = height
+            .map(|height| self.record_height(gpu, height))
+            .transpose()?;
+        if let Some(frame) = frame {
+            self.record_coverage(gpu, frame, sources, height.zip(height_view))?;
+        }
+        Ok(())
+    }
+
+    fn record_height(
+        &mut self,
+        gpu: &mut SubmissionPassContext<'_>,
+        height: &HeightFrame,
+    ) -> Result<(GpuAllocationId, wgpu::TextureView), WgpuRenderError> {
+        let source = height.asset.heights();
+        let device = gpu.device();
+        if self
+            .height_buffer
+            .as_ref()
+            .is_none_or(|(cached, _)| !Arc::ptr_eq(cached, source))
+        {
+            let contents = bytemuck::cast_slice(source);
+            let limits = device.limits();
+            if contents.len() as u64
+                > limits
+                    .max_storage_buffer_binding_size
+                    .min(limits.max_buffer_size)
+            {
+                return Err(WgpuRenderError::Capacity("terrain height export samples"));
+            }
+            let buffer = device.create_buffer_init(&BufferInitDescriptor {
+                label: Some("terrain height export samples"),
+                contents,
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            self.height_buffer = Some((source.clone(), buffer));
+            self.height_groups.clear();
+        }
+        upload(gpu, &self.height.params, bytemuck::bytes_of(&height.params))?;
+        let output = gpu.write(WorldFieldShared::TERRAIN_HEIGHT)?;
+        let id = output
+            .allocation_id
+            .expect("submission fields have allocation IDs");
+        let view = output.target.view.clone();
+        let group = self.height_groups.entry(id).or_insert_with(|| {
+            let samples = &self.height_buffer.as_ref().unwrap().1;
+            bind_group(
+                device,
+                "terrain height export",
+                &self.height.layout,
+                &[
+                    binding(0, self.height.params.as_entire_binding()),
+                    binding(1, samples.as_entire_binding()),
+                    texture_binding(2, &view),
+                ],
+            )
+        });
+        self.height
+            .dispatch(gpu, group, height.extent.width, height.extent.height, 1);
+        gpu.publish_write(WorldFieldShared::TERRAIN_HEIGHT, &[0])?;
+        Ok((id, view))
+    }
+
+    fn record_coverage(
+        &mut self,
+        gpu: &mut SubmissionPassContext<'_>,
+        frame: AccumulationFrame,
+        sources: &[Source],
+        height: Option<(&HeightFrame, (GpuAllocationId, wgpu::TextureView))>,
+    ) -> Result<(), WgpuRenderError> {
+        let previous = gpu.previous(WorldFieldShared::ACCUMULATION)?;
+        let previous_id = previous.and_then(|field| field.texture.allocation_id);
+        let snapshot = previous_id
+            .and_then(|id| self.snapshots.get(&id))
+            .copied()
+            .filter(|snapshot| snapshot.entity == frame.entity);
+        let height_frame = height.as_ref().map(|(frame, _)| *frame);
+        let generation = previous.map_or(0, |field| field.generation) as u32;
+        let params = AccumulationParams::new(
+            frame,
+            snapshot,
+            height_frame,
+            sources.len() as u32,
+            generation,
+        );
+        let history = previous
+            .filter(|_| snapshot.is_some())
+            .map(|field| field.texture.target.view.clone());
+        let device = gpu.device();
+        if !sources.is_empty() {
+            let data = bytemuck::cast_slice(sources);
+            let limits = device.limits();
+            let max = limits
+                .max_storage_buffer_binding_size
+                .min(limits.max_buffer_size);
+            let size = data.len() as u64;
+            if size > max {
+                return Err(WgpuRenderError::Capacity("surface accumulation sources"));
+            }
+            if size > self.source_buffer.size() {
+                self.source_buffer = buffer(
+                    device,
+                    "surface accumulation sources",
+                    size.next_power_of_two().min(max),
+                    wgpu::BufferUsages::STORAGE,
+                );
+                self.coverage_groups.clear();
+            }
+            upload(gpu, &self.source_buffer, data)?;
+        }
+        upload(gpu, &self.accumulation.params, bytemuck::bytes_of(&params))?;
+        let output = gpu.write(WorldFieldShared::ACCUMULATION)?;
+        let id = output
+            .allocation_id
+            .expect("submission fields have allocation IDs");
+        let key = CoverageBinding {
+            previous: previous_id.filter(|_| history.is_some()),
+            height: height.as_ref().map(|(_, (id, _))| *id),
+            output: id,
+        };
+        let group = self.coverage_groups.entry(key).or_insert_with(|| {
+            bind_group(
+                device,
+                "surface accumulation",
+                &self.accumulation.layout,
+                &[
+                    binding(0, self.accumulation.params.as_entire_binding()),
+                    binding(1, self.source_buffer.as_entire_binding()),
+                    texture_binding(2, history.as_ref().unwrap_or(&self.empty_history)),
+                    texture_binding(
+                        3,
+                        height
+                            .as_ref()
+                            .map_or(&self.empty_height, |(_, (_, view))| view),
+                    ),
+                    texture_binding(4, output.target.view),
+                ],
+            )
+        });
+        let resolution = frame.settings.resolution;
+        let layers = frame.metadata.cascade_count;
+        self.accumulation
+            .dispatch(gpu, group, resolution, resolution, layers);
+        gpu.publish_write(
+            WorldFieldShared::ACCUMULATION,
+            &DIRTY_CASCADES[..layers as usize],
+        )?;
+        // The committed allocation selects the matching coordinate snapshot on the next record.
+        // A rejected staging write can never replace the snapshot of the committed allocation.
+        self.snapshots.retain(|&id, _| Some(id) == previous_id);
+        self.snapshots.insert(id, frame);
+        Ok(())
+    }
+}
+
+impl AccumulationParams {
+    fn new(
+        frame: AccumulationFrame,
+        previous: Option<AccumulationFrame>,
+        height: Option<&HeightFrame>,
+        count: u32,
+        generation: u32,
+    ) -> Self {
+        let settings = frame.settings;
+        let env = frame.environment;
+        let dt = previous.map_or_else(
+            || frame.clock.delta_seconds(),
+            |old| (frame.clock.elapsed_seconds() - old.clock.elapsed_seconds()) as f32,
+        );
+        let targets = env.surface_targets;
+        Self {
+            cascades: frame.metadata.cascades.map(|bounds| {
+                let pitch = bounds.extent_xz[0] / settings.resolution as f32;
+                let [x, z, _, _] = bounds.camera_relative_uv_params(frame.basis);
+                [x, z, pitch, 0.0]
+            }),
+            previous: previous.map_or([[0.0; 4]; 3], |old| {
+                old.metadata
+                    .cascades
+                    .map(|bounds| bounds.camera_relative_uv_params(frame.basis))
+            }),
+            height_uv: height.map_or([0.0; 4], |height| {
+                height
+                    .metadata
+                    .bounds
+                    .camera_relative_uv_params(frame.basis)
+            }),
+            rise: settings
+                .accumulation_seconds
+                .to_array()
+                .map(|seconds| seconds.max(0.001).recip()),
+            decay: settings
+                .melt_dry_seconds
+                .to_array()
+                .map(|seconds| seconds.max(0.001).recip()),
+            targets: [targets.snow, targets.wetness, targets.litter, targets.frost],
+            climate: [
+                env.temperature_c,
+                env.precipitation,
+                env.moisture,
+                finite(dt, 0.0).clamp(0.0, 3600.0),
+            ],
+            terrain: [
+                finite(settings.slope_falloff, 2.0).clamp(0.0, 32.0),
+                height.map_or(0.0, |height| {
+                    height
+                        .metadata
+                        .bounds
+                        .camera_relative_height_offset(frame.basis)
+                }),
+                (f64::from(finite(settings.altitude_snowline_m, 0.0)) - frame.basis[1]) as f32,
+                f32::from(height.is_some()),
+            ],
+            wind: [
+                env.wind.direction.x,
+                env.wind.direction.y,
+                env.wind.speed,
+                (env.wind.speed / 12.0).clamp(0.0, 1.0),
+            ],
+            counts: [
+                previous.map_or(0, |old| old.metadata.cascade_count),
+                count,
+                generation,
+                0,
+            ],
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn webgpu_core_surface_accumulation_layout() {
+    for (name, layout) in [
+        ("export_height", height_layout().as_slice()),
+        ("accumulate", accumulation_layout().as_slice()),
+    ] {
+        nara_render_3d::assert_webgpu_core_layout(name, &[layout]);
+    }
+    for (entry, counts) in
+        nara_pbr_shader::binding_budget::assert_webgpu_core("surface accumulation", SHADER, false)
+    {
+        eprintln!("{entry} {counts:?}");
+    }
+}

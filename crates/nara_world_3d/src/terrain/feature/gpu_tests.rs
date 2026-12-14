@@ -24,6 +24,84 @@ use crate::Heightfield3dAsset;
 
 use super::{Terrain3d, TerrainFeature3d, TerrainUniform};
 
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn terrain_top_four_and_height_weights_match_scalar_reference() {
+    use std::time::Duration;
+
+    use nara_render_core::gpu::{
+        ComputeBindGroup, ComputeBinding, ComputeBuffer, ComputePassSpec, ComputePipelineSpec,
+        GpuComputeGraph, OffscreenRunner, readback_compute_buffer,
+    };
+
+    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let source = format!(
+        "{}\n{}",
+        super::TERRAIN_3D,
+        r#"
+@group(0) @binding(8) var<storage, read_write> result: array<vec4f, 5>;
+@compute @workgroup_size(1) fn test_blend() {
+    let weights = array<f32, 16>(0.05, 0.2, 0.1, 0.0, 0.25, 0.2, 0.15, 0.05,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let selected = top_layers(weights, 16u);
+    let heights = vec4f(0.1, 0.95, 0.5, 0.4);
+    result[0] = vec4f(selected.indices);
+    result[1] = selected.weights;
+    result[2] = height_weights(selected.weights, heights, 8.0);
+    result[3] = height_weights(vec4f(0.5, 0.0, 0.5, 0.0), vec4f(0.0, 1.0, 0.0, 1.0), 32.0);
+    result[4] = top_layers(array<f32, 16>(), 16u).weights;
+}
+"#
+    );
+    let pipeline = ComputePipelineSpec {
+        label: "terrain material blend math",
+        source: &source,
+        entry_point: "test_blend",
+    }
+    .compile(&gpu)
+    .unwrap();
+    let buffer = ComputeBuffer::new(
+        &gpu,
+        "terrain blend readback",
+        80,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    )
+    .unwrap();
+    let mut graph = GpuComputeGraph::new();
+    graph
+        .add_pass(
+            &gpu,
+            ComputePassSpec {
+                label: "terrain material blend math",
+                pipeline: &pipeline,
+                workgroups: [1, 1, 1],
+                bind_groups: &[ComputeBindGroup {
+                    group: 0,
+                    bindings: &[ComputeBinding::StorageBuffer {
+                        binding: 8,
+                        buffer: &buffer,
+                        read_only: false,
+                    }],
+                }],
+            },
+        )
+        .unwrap();
+    graph.submit(&gpu).unwrap();
+    let bytes = readback_compute_buffer(&gpu, &buffer, Duration::from_secs(10)).unwrap();
+    let [indices, splat, height, zero_weights, fallback]: [[f32; 4]; 5] =
+        bytemuck::pod_read_unaligned(&bytes);
+    assert_eq!(indices, [4.0, 1.0, 5.0, 6.0]);
+    let weights = [0.25f32, 0.2, 0.2, 0.15];
+    let raised =
+        std::array::from_fn::<_, 4, _>(|i| weights[i] * (8.0f32 * [0.1, 0.95, 0.5, 0.4][i]).exp2());
+    for i in 0..4 {
+        assert!((splat[i] - weights[i] / weights.iter().sum::<f32>()).abs() < 1e-6);
+        assert!((height[i] - raised[i] / raised.iter().sum::<f32>()).abs() < 1e-6);
+    }
+    assert_eq!(zero_weights, [0.5, 0.0, 0.5, 0.0]);
+    assert_eq!(fallback, [1.0, 0.0, 0.0, 0.0]);
+}
+
 #[derive(Default)]
 struct ObservedTerrain {
     terrain: TerrainFeature3d,

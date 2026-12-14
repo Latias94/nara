@@ -1,0 +1,450 @@
+mod gpu;
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use nara_app::VirtualTime;
+use nara_core::{Aabb3d, Mat3, Mat4, Vec3};
+use nara_ecs::{Entity, World};
+use nara_render_3d::{
+    FeatureDescriptor, FeatureFlags, Gpu3dPass, RenderFeature3d, RenderFeature3dStage,
+    ViewMetadata, WorldAccumulationFieldMetadata, WorldFieldBounds3d, WorldFieldShared,
+    WorldTerrainHeightFieldMetadata,
+};
+use nara_render_core::{
+    Extent2d, ExtractedView, RenderFramePacket,
+    gpu::{PooledTextureDescriptor, SubmissionPassContext, SubmissionPassPlan, WgpuRenderError},
+};
+use nara_scene::{
+    EnvironmentFrame3d, WorldOriginOffset3d,
+    spatial::{GlobalTransform3d, Transform3d, wind3d::EnvironmentSnapshot3d},
+};
+
+use crate::{
+    SurfaceAccumulation3d, SurfaceAccumulationShelter3d, SurfaceAccumulationWarmSource3d,
+    Terrain3d, WorldInteractor3d, WorldInteractorState3d,
+    gpu::{ComponentQuery, Surface, SurfaceExtraction, finite, padded_mat3},
+};
+
+use self::gpu::{AccumulationGpu, HeightParams, Source};
+
+#[derive(Clone, Copy, Default)]
+struct Published {
+    accumulation: Option<(WorldAccumulationFieldMetadata, SurfaceAccumulation3d)>,
+    height: Option<WorldTerrainHeightFieldMetadata>,
+}
+
+#[derive(Clone, Copy)]
+struct AccumulationFrame {
+    entity: Entity,
+    settings: SurfaceAccumulation3d,
+    metadata: WorldAccumulationFieldMetadata,
+    basis: [f64; 3],
+    environment: EnvironmentFrame3d,
+    clock: VirtualTime,
+}
+
+struct HeightFrame {
+    asset: Arc<crate::Heightfield3dAsset>,
+    entity: Entity,
+    params: HeightParams,
+    metadata: WorldTerrainHeightFieldMetadata,
+    extent: Extent2d,
+}
+
+/// Produces persistent surface coverage and a neutral terrain collision field once per submission.
+/// The height field covers the full footprint of the visible terrain nearest the anchor, even
+/// when the footprint extends beyond the camera frustum.
+#[derive(Default)]
+pub struct SurfaceAccumulationFeature3d {
+    config: ComponentQuery<SurfaceAccumulation3d>,
+    surfaces: SurfaceExtraction<Terrain3d>,
+    published: Arc<Mutex<Published>>,
+    accumulation: Option<AccumulationFrame>,
+    height: Option<HeightFrame>,
+    sources: Vec<Source>,
+    gpu: Option<AccumulationGpu>,
+}
+
+impl SurfaceAccumulationFeature3d {
+    /// Installs the submission producer and its view metadata publisher together.
+    pub fn register(self, pass: &mut Gpu3dPass) {
+        pass.register_feature(MetadataPublisher(self.published.clone()));
+        pass.register_feature(self);
+    }
+}
+
+struct MetadataPublisher(Arc<Mutex<Published>>);
+
+impl RenderFeature3d for MetadataPublisher {
+    fn descriptor(&self) -> FeatureDescriptor {
+        FeatureDescriptor {
+            flags: FeatureFlags::COMPUTE_ONLY,
+            ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+        }
+    }
+
+    fn publish_view_metadata(&self, _: &ExtractedView, metadata: &mut ViewMetadata) {
+        publish(
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner),
+            metadata,
+        );
+    }
+}
+
+fn publish(fields: Published, metadata: &mut ViewMetadata) {
+    if let Some((bounds, settings)) = fields.accumulation {
+        metadata.insert(bounds);
+        metadata.insert(settings);
+    }
+    if let Some(height) = fields.height {
+        metadata.insert(height);
+    }
+}
+
+impl RenderFeature3d for SurfaceAccumulationFeature3d {
+    fn descriptor(&self) -> FeatureDescriptor {
+        FeatureDescriptor {
+            flags: FeatureFlags::COMPUTE_ONLY,
+            ..FeatureDescriptor::new(RenderFeature3dStage::PreVisibility)
+        }
+    }
+
+    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.surfaces.capture(world, frames);
+        self.sources.clear();
+        self.height = None;
+        self.accumulation = None;
+
+        if let Some((frame, eye)) = frames.iter().find_map(|frame| {
+            frame
+                .views()
+                .iter()
+                .find_map(|view| {
+                    view.mapping_3d()?
+                        .camera_world_position()
+                        .filter(|eye| eye.is_finite())
+                })
+                .map(|eye| (*frame, eye))
+        }) {
+            let origin = world
+                .get_resource::<WorldOriginOffset3d>()
+                .copied()
+                .unwrap_or_default();
+            let eye = relative(frame.world_origin_offset(), origin.accumulated_offset) + eye;
+            let config = self
+                .config
+                .first_enabled(world, |s| s.enabled && s.validate().is_ok());
+            let anchor = config
+                .and_then(|(entity, _)| position(world, entity))
+                .unwrap_or(eye);
+            let absolute_anchor = origin.local_to_world_f64(anchor);
+            self.height =
+                self.surfaces
+                    .surfaces
+                    .iter()
+                    .filter(|surface| {
+                        self.surfaces.view_layers.values().any(|layers| {
+                            layers.intersects(surface.component.settings.render_layers)
+                        })
+                    })
+                    .filter_map(|surface| HeightFrame::new(surface, origin))
+                    .min_by(|a, b| {
+                        distance_to_bounds(a.metadata.bounds, absolute_anchor)
+                            .total_cmp(&distance_to_bounds(b.metadata.bounds, absolute_anchor))
+                            .then_with(|| a.entity.cmp(&b.entity))
+                    });
+            if let Some((entity, settings)) = config {
+                let clock = frame
+                    .captured_time()
+                    .map(|time| time.virtual_time())
+                    .or_else(|| world.get_resource::<VirtualTime>().copied())
+                    .unwrap_or_default();
+                let mut basis = absolute_anchor;
+                basis[1] = self
+                    .height
+                    .as_ref()
+                    .map_or(origin.accumulated_offset[1], |height| {
+                        height.metadata.bounds.height_origin_y
+                    });
+                let environment =
+                    EnvironmentSnapshot3d::capture(world).current(clock.elapsed_seconds());
+                let metadata = cascade_bounds(settings, basis);
+                capture_sources(
+                    world,
+                    relative(basis, origin.accumulated_offset),
+                    clock.delta_seconds(),
+                    &mut self.sources,
+                );
+                self.accumulation = Some(AccumulationFrame {
+                    entity,
+                    settings,
+                    metadata,
+                    basis,
+                    environment,
+                    clock,
+                });
+            }
+        }
+
+        *self
+            .published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Published {
+            accumulation: self
+                .accumulation
+                .map(|frame| (frame.metadata, frame.settings)),
+            height: self.height.as_ref().map(|height| height.metadata),
+        };
+    }
+
+    fn publish_view_metadata(&self, _: &ExtractedView, metadata: &mut ViewMetadata) {
+        publish(
+            *self
+                .published
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            metadata,
+        );
+    }
+
+    fn plan_pre_visibility(
+        &self,
+        plan: &mut SubmissionPassPlan<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        if let Some(height) = &self.height {
+            plan.write_texture(
+                WorldFieldShared::TERRAIN_HEIGHT,
+                field_descriptor(height.extent, None),
+            )?;
+        }
+        if let Some(frame) = &self.accumulation {
+            let extent =
+                Extent2d::new(frame.settings.resolution, frame.settings.resolution).unwrap();
+            plan.write_texture(
+                WorldFieldShared::ACCUMULATION,
+                field_descriptor(extent, Some(frame.metadata.cascade_count)),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn record_pre_visibility(
+        &mut self,
+        gpu: &mut SubmissionPassContext<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        if self.height.is_none() && self.accumulation.is_none() {
+            return Ok(());
+        }
+        if self
+            .gpu
+            .as_ref()
+            .is_none_or(|state| state.epoch != gpu.gpu_context().epoch())
+        {
+            self.gpu = Some(AccumulationGpu::new(gpu));
+        }
+        self.gpu.as_mut().unwrap().record(
+            gpu,
+            self.height.as_ref(),
+            self.accumulation,
+            &self.sources,
+        )
+    }
+
+    fn clear_caches(&mut self) {
+        self.gpu = None;
+    }
+}
+
+fn field_descriptor(extent: Extent2d, layers: Option<u32>) -> PooledTextureDescriptor {
+    let mut descriptor = PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba16Float);
+    descriptor.usage = wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::STORAGE_BINDING
+        | wgpu::TextureUsages::COPY_SRC;
+    if let Some(layers) = layers {
+        descriptor.size.depth_or_array_layers = layers;
+        descriptor.view_dimension = Some(wgpu::TextureViewDimension::D2Array);
+    }
+    descriptor
+}
+
+fn cascade_bounds(
+    settings: SurfaceAccumulation3d,
+    basis: [f64; 3],
+) -> WorldAccumulationFieldMetadata {
+    let [x, y, z] = basis;
+    let spans = settings.cascade_extents_m;
+    let cascades = spans.map(|size| {
+        let pitch = f64::from(size) / f64::from(settings.resolution);
+        let snap = |center: f64| {
+            if pitch > 0.0 {
+                (center / pitch).floor() * pitch - f64::from(size) * 0.5
+            } else {
+                center
+            }
+        };
+        WorldFieldBounds3d {
+            min_xz: [snap(x), snap(z)],
+            extent_xz: [size; 2],
+            height_origin_y: y,
+        }
+    });
+    WorldAccumulationFieldMetadata {
+        cascades,
+        cascade_count: spans.into_iter().filter(|&v| v > 0.0).count() as u32,
+    }
+}
+
+fn relative(world: [f64; 3], basis: [f64; 3]) -> Vec3 {
+    Vec3::from_array(std::array::from_fn(|i| (world[i] - basis[i]) as f32))
+}
+
+fn position(world: &World, entity: Entity) -> Option<Vec3> {
+    world
+        .get::<GlobalTransform3d>(entity)
+        .map(GlobalTransform3d::translation)
+        .or_else(|| {
+            world
+                .get::<Transform3d>(entity)
+                .map(|transform| transform.translation)
+        })
+        .filter(|position| position.is_finite())
+}
+
+fn distance_to_bounds(bounds: WorldFieldBounds3d, point: [f64; 3]) -> f64 {
+    [point[0], point[2]]
+        .iter()
+        .zip(bounds.min_xz)
+        .zip(bounds.extent_xz)
+        .map(|((&p, min), extent)| (p - p.clamp(min, min + f64::from(extent))).powi(2))
+        .sum()
+}
+
+impl HeightFrame {
+    fn new(surface: &Surface<Terrain3d>, origin: WorldOriginOffset3d) -> Option<Self> {
+        let field = &surface.component.heightfield;
+        let half = field.size() * 0.5;
+        let (low, high) = field.height_range();
+        let bounds = Aabb3d::new(
+            Vec3::new(-half.x, low, -half.y),
+            Vec3::new(half.x, high, half.y),
+        )?
+        .transformed(surface.world_from_local)?;
+        let span = bounds.max() - bounds.min();
+        if !span.is_finite() || span.x <= 0.0 || span.z <= 0.0 {
+            return None;
+        }
+        let center = bounds.center();
+        let [x, y, z] = origin.local_to_world_f64(bounds.min());
+        let half_y = f64::from(span.y) * 0.5;
+        let metadata = WorldTerrainHeightFieldMetadata {
+            bounds: WorldFieldBounds3d {
+                min_xz: [x, z],
+                extent_xz: [span.x, span.z],
+                height_origin_y: y + half_y,
+            },
+        };
+        let mut transform = surface.world_from_local;
+        transform.translation = (Vec3::from(transform.translation) - center).into();
+        let padding = (span.y * 1e-5).max(0.001);
+        let shape = [field.columns() as u32, field.rows() as u32, 0, 0];
+        let resolution = |samples: u32| samples.saturating_mul(2).clamp(256, 1024);
+        Some(Self {
+            asset: field.clone(),
+            entity: surface.entity,
+            params: HeightParams {
+                local_from_world: Mat4::from(transform.inverse()).to_cols_array_2d(),
+                normal_from_local: padded_mat3(
+                    Mat3::from(surface.local_from_world.matrix3).transpose(),
+                ),
+                local_grid: [
+                    field.size().x,
+                    field.size().y,
+                    field.height_scale(),
+                    span.y * 0.5 + padding,
+                ],
+                world_grid: [span.x, span.z, span.y + 2.0 * padding, 0.0],
+                shape,
+            },
+            metadata,
+            extent: Extent2d::new(resolution(shape[0]), resolution(shape[1]))?,
+        })
+    }
+}
+
+fn capture_sources(world: &World, basis: Vec3, dt: f32, sources: &mut Vec<Source>) {
+    if let Some(mut query) =
+        world.try_query::<(&SurfaceAccumulationShelter3d, &GlobalTransform3d)>()
+    {
+        sources.extend(query.iter(world).filter_map(|(shelter, transform)| {
+            let mut transform = transform.affine();
+            transform.translation = (Vec3::from(transform.translation) - basis).into();
+            let inverse = transform.inverse();
+            (inverse.is_finite()
+                && shelter.half_extents.is_finite()
+                && shelter.half_extents.min_element() > 0.0)
+                .then(|| Source {
+                    local_from_field: Mat4::from(inverse).to_cols_array_2d(),
+                    shape: shelter
+                        .half_extents
+                        .extend(finite(shelter.feather, 0.25).max(0.0))
+                        .to_array(),
+                    params: [
+                        unit(shelter.sky_occlusion),
+                        unit(shelter.wind_drift_bleed),
+                        0.0,
+                        0.0,
+                    ],
+                })
+        }));
+    }
+    if let Some(mut query) =
+        world.try_query::<(&SurfaceAccumulationWarmSource3d, &GlobalTransform3d)>()
+    {
+        sources.extend(query.iter(world).filter_map(|(source, transform)| {
+            let position = transform.translation() - basis;
+            (position.is_finite() && source.radius.is_finite() && source.radius > 0.0).then(|| {
+                Source {
+                    local_from_field: [[0.0; 4]; 4],
+                    shape: position.extend(source.radius).to_array(),
+                    params: [
+                        finite(source.snow_melt_rate, 0.0).clamp(0.0, 1000.0),
+                        finite(source.dry_rate, 0.0).clamp(0.0, 1000.0),
+                        unit(source.melt_strength),
+                        1.0,
+                    ],
+                }
+            })
+        }));
+    }
+    let mut fallback = WorldInteractorState3d::default();
+    let rows = if let Some(state) = world.get_resource::<WorldInteractorState3d>() {
+        state.rows()
+    } else if let Some(mut query) =
+        world.try_query::<(Entity, &WorldInteractor3d, &GlobalTransform3d)>()
+    {
+        fallback.extract(dt, WorldOriginOffset3d::default(), query.iter(world));
+        fallback.rows()
+    } else {
+        &[]
+    };
+    sources.extend(rows.iter().map(|row| {
+        let [x, y, z, radius] = row.position_radius;
+        let position = Vec3::new(x, y, z) - basis;
+        let [vx, vy, vz, bend] = row.velocity_strength;
+        let previous = position - Vec3::new(vx, vy, vz) * dt.clamp(0.0, 0.25);
+        Source {
+            local_from_field: [
+                previous.extend(0.0).to_array(),
+                row.axis_half_height,
+                [0.0; 4],
+                [0.0; 4],
+            ],
+            shape: position.extend(radius).to_array(),
+            params: [row.params[0].max(0.001), 0.0, unit(bend), 2.0],
+        }
+    }));
+}
+
+fn unit(value: f32) -> f32 {
+    finite(value, 0.0).clamp(0.0, 1.0)
+}
