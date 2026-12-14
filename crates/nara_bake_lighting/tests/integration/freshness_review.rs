@@ -130,6 +130,120 @@ fn control_recook_then_rebake_includes_new_entity() {
 }
 
 #[test]
+fn delivery_selection_tracks_the_published_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fixture(root);
+    let baked = nara_cook::source::baked_scene_id(SCENE.parse().unwrap()).unwrap();
+    select(root, &baked.to_string(), "");
+
+    let published = run(root, options());
+    assert!(published.ok, "{:?}", published.diagnostics);
+    let [project_scene] = &published.scenes[..] else {
+        panic!("expected one published scene");
+    };
+    assert!(project_scene.selected_for_delivery);
+    assert!(project_scene.next_step.contains("Run nara cook"));
+
+    select(
+        root,
+        &project_scene.output.to_str().unwrap().replace('\\', "/"),
+        "",
+    );
+    let report = run(root, options());
+    assert!(report.ok, "{:?}", report.diagnostics);
+    assert!(report.scenes[0].selected_for_delivery);
+
+    select(root, &baked.to_string(), "");
+    let report = run(
+        root,
+        BakeLightingOptions {
+            output_dir: Some(external.path().to_owned()),
+            ..options()
+        },
+    );
+    assert!(report.ok, "{:?}", report.diagnostics);
+    let [external_scene] = &report.scenes[..] else {
+        panic!("expected one external scene");
+    };
+    assert_eq!(external_scene.baked_asset_id, baked);
+    assert!(external_scene.output.is_file());
+    assert!(!external_scene.selected_for_delivery);
+    assert!(
+        external_scene
+            .next_step
+            .contains("into the project asset root before cooking")
+    );
+}
+
+#[test]
+fn cook_discovers_pinned_partition_cell_after_its_authored_scene_is_removed() {
+    use nara_scene::{WorldPartitionCellSource, WorldPartitionGridSource};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fixture(root);
+    let report = run(root, options());
+    assert!(report.ok, "{:?}", report.diagnostics);
+    let baked = report.scenes[0].baked_asset_id;
+    let baked_path = &report.scenes[0].output;
+    let bytes = fs::read(root.join(baked_path)).unwrap();
+    let entry = asset(98);
+    let path = root.join("assets/entry.scene.ron");
+    let mut document = SceneDocument::new(entry.to_string().parse().unwrap());
+    let mut grid = SceneEntity::new(entity(98), "Partition");
+    grid.set(&WorldPartitionGridSource {
+        cells: vec![WorldPartitionCellSource {
+            coord: nara_core::IVec3::ZERO,
+            scene: baked,
+            bounds: None,
+            priority: 0,
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    document.entities.push(grid);
+    document.write(&path).unwrap();
+    fs::write(
+        path.with_extension("ron.meta"),
+        format!(r#"AssetMeta(id: "{entry}", importer: "nara.scene", settings: ())"#),
+    )
+    .unwrap();
+    select(
+        root,
+        &entry.to_string(),
+        &format!("pinned_baked_scenes = ['{baked}']\n"),
+    );
+    fs::remove_file(root.join(SOURCE)).unwrap();
+    assert!(root.join(format!("{SOURCE}.meta")).is_file());
+
+    let cooked = try_cook(root).unwrap();
+    assert_eq!(cooked.delivery_scenes[1].entry_uuid, baked);
+    assert_eq!(cooked.delivery_scenes[1].freshness, SceneFreshness::Pinned);
+    assert!(cooked.delivery_scenes[1].source_digest.is_none());
+    let archive = NpakArchive::open(&cooked.archive).unwrap();
+    assert_eq!(
+        archive
+            .read_product_kind(AssetProductRef::primary(baked), NpakEntryKind::Scene)
+            .unwrap(),
+        bytes
+    );
+    drop(archive);
+
+    let unrelated = root.join("assets/unrelated.scene.ron.meta");
+    fs::copy(root.join(format!("{SOURCE}.meta")), &unrelated).unwrap();
+    assert!(
+        matches!(try_cook(root), Err(DeliveryError::AssetScan(nara_asset::AssetScanError::OrphanSidecar { path })) if path.as_str() == "assets/unrelated.scene.ron.meta")
+    );
+    fs::remove_file(unrelated).unwrap();
+    fs::write(root.join(baked_path), b"tampered snapshot").unwrap();
+    assert!(
+        matches!(try_cook(root), Err(DeliveryError::StaleBakedScene { id, .. }) if id == baked)
+    );
+}
+
+#[test]
 fn stale_or_tampered_bakes_fail_every_delivery_route() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

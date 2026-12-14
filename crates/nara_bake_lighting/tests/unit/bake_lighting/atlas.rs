@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn cooked_scene_round_trips_a_2048_rgba16f_lightmap() {
+    use nara_reflect::{ComponentSchemaCatalog, Schema};
+    use nara_scene::{
+        authoring::{SceneDocument, SceneEntity},
+        cook::cook_flattened_scene,
+        cooked::{CookedRegistry, CookedScene},
+    };
+
+    let extent = nara_asset::image::ImageExtent::new(2048, 2048);
+    let texel = [0.5, 1.0, 2.0, 1.0];
+    let atlas = LightmapAtlas3d::from_hdr_pixels(extent, vec![vec![texel; 2048 * 2048]]).unwrap();
+    let mut scene = SceneDocument::new("0193a100-1111-7000-8000-000000000251".parse().unwrap());
+    let id = "0193a100-1111-7000-8000-000000000252".parse().unwrap();
+    let mut entity = SceneEntity::new(id, "Atlas");
+    entity.set(&atlas).unwrap();
+    scene.entities.push(entity);
+    let catalog =
+        ComponentSchemaCatalog::from_components([LightmapAtlas3d::type_schema().unwrap()]).unwrap();
+    let cooked = cook_flattened_scene(&scene, &catalog).unwrap();
+    drop(scene);
+    assert!(cooked.bytes.len() > 32 * 1024 * 1024);
+
+    let mut registry = CookedRegistry::new();
+    registry
+        .register_builtins()
+        .unwrap()
+        .register::<LightmapAtlas3d>()
+        .unwrap();
+    let scene = CookedScene::parse(&cooked.bytes).unwrap();
+    let prepared = scene.prepare(&registry).unwrap();
+    let decoded = prepared.row(id).unwrap().get::<LightmapAtlas3d>().unwrap();
+    assert_eq!(decoded.extent(), extent);
+    assert_eq!(decoded.layer_count(), 1);
+    assert_eq!(decoded.half_pixels(0), atlas.half_pixels(0));
+}
+
+#[test]
 fn every_chart_requires_texel_center_coverage() {
     let faces = [
         UvTriangle {

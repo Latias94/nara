@@ -206,25 +206,33 @@ fn repeated_infrastructure_failures_back_off_but_budget_violations_retry() {
 }
 
 #[test]
-fn output_error_joins_the_input_reader() {
+fn output_error_returns_while_input_is_blocked() {
     struct Input {
-        pending: std::io::Cursor<Vec<u8>>,
-        dropped: Arc<AtomicBool>,
+        request: Option<&'static [u8]>,
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+        dropped: mpsc::Sender<()>,
     }
 
     impl io::Read for Input {
         fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-            io::Read::read(&mut self.pending, bytes)
+            if let Some(mut request) = self.request.take() {
+                return io::Read::read(&mut request, bytes);
+            }
+            self.entered.send(()).unwrap();
+            let _ = self.release.recv();
+            Ok(0)
         }
     }
     impl Drop for Input {
         fn drop(&mut self) {
-            self.dropped.store(true, Ordering::Relaxed);
+            let _ = self.dropped.send(());
         }
     }
-    struct Disconnected;
+    struct Disconnected(mpsc::Receiver<()>);
     impl Write for Disconnected {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            self.0.recv_timeout(Duration::from_secs(5)).unwrap();
             Err(io::ErrorKind::BrokenPipe.into())
         }
         fn flush(&mut self) -> io::Result<()> {
@@ -232,20 +240,34 @@ fn output_error_joins_the_input_reader() {
         }
     }
 
-    let dropped = Arc::new(AtomicBool::new(false));
+    let (entered, blocked) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let (dropped, stopped) = mpsc::channel();
+    let (result, finished) = mpsc::channel();
     let input = BufReader::new(Input {
-        pending: std::io::Cursor::new(b"invalid request\n".repeat(128)),
-        dropped: Arc::clone(&dropped),
+        request: Some(b"invalid request\n"),
+        entered,
+        release: gate,
+        dropped,
     });
-    let result = serve_io(
-        Path::new("."),
-        &McpOptions::default(),
-        None,
-        input,
-        Disconnected,
+    let server = thread::spawn(move || {
+        let response = serve_io(
+            Path::new("."),
+            &McpOptions::default(),
+            None,
+            input,
+            Disconnected(blocked),
+        );
+        result.send(response).unwrap();
+    });
+    let response = finished.recv_timeout(Duration::from_secs(5));
+    drop(release);
+    server.join().unwrap();
+    stopped.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        response.unwrap().unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
     );
-    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-    assert!(dropped.load(Ordering::Relaxed));
 }
 
 #[cfg(feature = "delivery")]

@@ -10,7 +10,8 @@ use std::{
 };
 
 use nara_asset::{
-    AssetProductRef, SCENE_IMPORTER, cooked::MAX_NPAK_ENTRY_BYTES, source::LinkedSourceEntry,
+    AssetProductRef, SCENE_IMPORTER,
+    source::{LinkedSourceEntry, join_native_path},
 };
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId, Schema};
@@ -19,6 +20,7 @@ use nara_scene::{
     authoring::{SceneEntity, prefab::expand_prefabs},
     components::{DirectionalLight, PointLight, SpotLight},
     cook::cook_flattened_scene,
+    cooked::CookedScene,
 };
 use serde::Serialize;
 
@@ -376,29 +378,13 @@ fn bake(
             } else {
                 (None, "unverified")
             };
-            let baked_selector = baked_id.to_string().parse().map_err(invalid)?;
-            let selected_for_delivery = manifest.delivery.as_ref().is_some_and(|delivery| {
-                delivery.scenes.iter().any(|entry| {
-                    *entry == baked_selector
-                        || index
-                            .resolve_delivery("scenes", entry)
-                            .is_ok_and(|scene| scene.id() == baked_id)
-                })
-            });
-            let next_step = if options.dry_run {
-                "Run nara bake-lighting without --dry-run to write this snapshot.".into()
-            } else if selected_for_delivery {
-                "Run nara cook to update the delivery archive with this snapshot.".into()
-            } else {
-                format!("Add {baked_id} to [delivery].scenes in nara.toml, then run nara cook.")
-            };
             Ok(BakedLightingScene {
                 scene: asset.path().into(),
                 asset_id: asset.id(),
                 baked_asset_id: baked_id,
                 output,
-                selected_for_delivery,
-                next_step,
+                selected_for_delivery: false,
+                next_step: String::new(),
                 meta: meta.strip_prefix(&project).unwrap_or(&meta).into(),
                 probe_count: scene.probe_count,
                 atlas_texel_coverage: scene.atlas_texel_coverage,
@@ -434,11 +420,72 @@ fn bake(
         report.atlas_texel_coverage += scene.atlas_texel_coverage;
         report.scenes.push(scene);
     }
+    let mut selected = BTreeSet::new();
+    if !report.scenes.is_empty()
+        && let Some(delivery) = &manifest.delivery
+        && !delivery.scenes.is_empty()
+    {
+        // A newly published bundle can satisfy a selector that was missing in the initial scan.
+        let published_index = (!options.dry_run)
+            .then(|| Inspection::scan(&project, &manifest))
+            .transpose()?;
+        let index = published_index.as_ref().unwrap_or(&index);
+        for entry in &delivery.scenes {
+            if let Ok(asset) = index.resolve_delivery("scenes", entry)
+                && let Ok(path) = join_native_path(&project, asset.path()).canonicalize()
+            {
+                selected.insert((asset.id(), path));
+            }
+        }
+    }
+    if !report.scenes.is_empty() {
+        report_delivery_selection(&project, &index, &selected, report)?;
+    }
     if stop() {
         Err(BakeError::Interrupted)
     } else {
         Ok(())
     }
+}
+
+fn report_delivery_selection(
+    project: &Path,
+    index: &Inspection,
+    selected: &BTreeSet<(AssetId, PathBuf)>,
+    report: &mut BakeLightingReport,
+) -> Result<(), BakeError> {
+    let asset_root = join_native_path(project, index.asset_root().as_str());
+    let asset_root = asset_root
+        .canonicalize()
+        .map_err(io_at(&asset_root, "resolve the asset root"))?;
+    for scene in &mut report.scenes {
+        let output = join_native_path(project, &scene.output);
+        if report.dry_run {
+            scene.selected_for_delivery = output.canonicalize().is_ok_and(|path| {
+                path.starts_with(&asset_root) && selected.contains(&(scene.baked_asset_id, path))
+            });
+            scene.next_step =
+                "Run nara bake-lighting without --dry-run to write this snapshot.".into();
+            continue;
+        }
+        let output = output
+            .canonicalize()
+            .map_err(io_at(&output, "resolve the baked scene"))?;
+        let in_asset_root = output.starts_with(&asset_root);
+        scene.selected_for_delivery =
+            in_asset_root && selected.contains(&(scene.baked_asset_id, output));
+        scene.next_step = if !in_asset_root {
+            "Copy or import this snapshot and its sidecar and freshness manifest into the project asset root before cooking.".into()
+        } else if scene.selected_for_delivery {
+            "Run nara cook to update the delivery archive with this snapshot.".into()
+        } else {
+            format!(
+                "Add {} to [delivery].scenes in nara.toml, then run nara cook.",
+                scene.baked_asset_id
+            )
+        };
+    }
+    Ok(())
 }
 
 fn bake_diagnostic(error: BakeError, fallback: &str) -> Diagnostic {
@@ -698,11 +745,7 @@ fn bake_scene(
     retained_lights.extend(stripped);
     model::finish(&mut document, expansions, &bound, &retained_lights);
     let cooked = cook_flattened_scene(&document, catalog).map_err(invalid)?;
-    if cooked.bytes.len() > MAX_NPAK_ENTRY_BYTES {
-        return Err(invalid(
-            "baked scene exceeds the Cook entry limit; use a smaller atlas",
-        ));
-    }
+    CookedScene::parse(&cooked.bytes).map_err(invalid)?;
     let freshness = BakedSceneFreshness::new(
         (asset, source_digest),
         &document,

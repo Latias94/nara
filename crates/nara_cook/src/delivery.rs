@@ -11,6 +11,7 @@ mod tests;
 #[cfg(feature = "web-export")]
 mod web;
 
+pub use crate::project::{GAME_ARCHIVE, project_archive};
 #[cfg(feature = "baozi-importer")]
 pub use freshness::import_bake_model;
 pub use segments::with_cook_snapshot;
@@ -46,15 +47,13 @@ use crate::{
         cargo_executable, rustc_version, workspace_metadata,
     },
     process::ProjectTrust,
-    project::{CargoPackage, ProjectCheckError, read_manifest_config},
+    project::{CargoPackage, PROJECT_STATE, ProjectCheckError, read_manifest_config},
     schema::{
         SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError, produce_schema, read_at,
         read_schema_cache, scene_schemas,
     },
 };
 
-/// Cooked archive placed beside the host executable.
-pub const GAME_ARCHIVE: &str = "game.npak";
 #[cfg(feature = "3d")]
 use nara_pbr_shader::{PSO_MANIFEST, PSO_MANIFEST_COOKED};
 // Reserve the 3D artifact names across profiles for publication and recovery.
@@ -62,11 +61,6 @@ use nara_pbr_shader::{PSO_MANIFEST, PSO_MANIFEST_COOKED};
 const PSO_MANIFEST: &str = "pso_manifest.json";
 #[cfg(not(feature = "3d"))]
 const PSO_MANIFEST_COOKED: &str = "pso_manifest.npso";
-const PROJECT_STATE: &str = ".nara";
-
-pub fn project_archive(project: &Path) -> PathBuf {
-    project.join(PROJECT_STATE).join(GAME_ARCHIVE)
-}
 
 pub fn open_project_archive(project: &Path) -> std::io::Result<std::fs::File> {
     with_cook_snapshot(project, |state| state.open_file(GAME_ARCHIVE))

@@ -24,10 +24,7 @@ use nara_cook::check::{check_inventory, inspection_importers};
 use nara_cook::schema::SCHEMA_CACHE_PATH;
 pub use nara_cook::source::InspectError;
 use nara_cook::source::{IndexedAsset, Inspection, cached_schema, inspection_catalog_with_cache};
-use nara_cook::{
-    baked_scene::DeliveryScene,
-    project::{DeliveryField, delivery_entries},
-};
+use nara_cook::{baked_scene::DeliveryScene, project::delivery_entries};
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::ComponentSchemaCatalog;
 use serde::{Serialize, Serializer};
@@ -324,7 +321,7 @@ impl InspectionContext {
                 {
                     self.push_delivery_scene(asset, &mut scenes, diagnostics);
                 }
-                Err(error) if field == DeliveryField::Scenes => {
+                Err(error) => {
                     diagnostics.extend_from_slice(error.diagnostics());
                 }
                 _ => {}

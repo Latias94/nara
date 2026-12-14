@@ -287,6 +287,49 @@ fn inspect_and_verify_report_cook_delivery_resolution_errors() {
 }
 
 #[test]
+fn inspect_and_verify_report_unknown_asset_and_boot_asset_roots() {
+    use crate::workflow::verify::{VerifyOptions, verify_project};
+    use nara_cook::project::{ProjectCheckError, read_manifest_config};
+    use nara_scene::authoring::SceneDocument;
+
+    let fixture = scene_project(SCENE);
+    let root = fixture.path();
+    let id = SCENE.parse().unwrap();
+    write_scene(
+        &root.join("assets/level.scene.ron"),
+        id,
+        &SceneDocument::new(SCENE.parse().unwrap()),
+    );
+    let unknown = "f2ccaa32-1010-7000-8000-000000000002";
+    let manifest_path = root.join("nara.toml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    fs::write(
+        &manifest_path,
+        format!("{manifest}assets = ['{unknown}']\nboot_assets = ['{unknown}']\n"),
+    )
+    .unwrap();
+    let delivery = read_manifest_config(root).unwrap().delivery.unwrap();
+    let inspected = inspect_project(root).unwrap();
+    let verified = verify_project(root, &VerifyOptions::default(), || false, |_| {}, |_| {});
+    assert!(!inspected.ok);
+    assert!(!verified.ok);
+    assert_eq!(inspected.delivery_scenes[0].entry_uuid, id);
+    assert_eq!(inspected.delivery_scenes.len(), 1);
+    assert_eq!(verified.static_scenes.unwrap().len(), 1);
+    for (field, reference) in [
+        ("assets", delivery.assets),
+        ("boot_assets", delivery.boot_assets),
+    ] {
+        let expected = Diagnostic::from(&ProjectCheckError::UnknownDeliveryAsset {
+            field,
+            reference: reference.into_iter().next().unwrap(),
+        });
+        assert!(inspected.diagnostics.contains(&expected));
+        assert!(verified.diagnostics.contains(&expected));
+    }
+}
+
+#[test]
 fn inspect_preserves_pinned_delivery_status_when_the_authored_scene_is_removed() {
     use nara_cook::baked_scene::SceneFreshness;
 

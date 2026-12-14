@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use nara_asset::AssetProductRef;
+use nara_asset::{AssetProductRef, cooked::MAX_NPAK_ENTRY_BYTES};
 use nara_core::EntityUuid;
 use uuid::Uuid;
 
@@ -11,17 +11,16 @@ use super::CookedSceneError;
 pub(crate) const MAGIC: &[u8; 4] = b"NSCN";
 pub(crate) const PREFAB_MAGIC: &[u8; 4] = b"NPRF";
 pub(crate) const VERSION: u16 = 1;
-const UUID_LEN: usize = 16;
-const PRODUCT_REF_LEN: usize = 32;
-const ENTITY_ROW_LEN: usize = UUID_LEN + 4;
-const COLUMN_HEADER_LEN: usize = 8 + 32 + 4 + 4;
-const COLUMN_ROW_HEADER_LEN: usize = 4 + 4;
-const MAX_PRODUCT_BYTES: usize = 256 * 1024 * 1024;
-const MAX_COMPONENT_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
-const MAX_COMPONENT_COLUMNS: usize = 16_384;
-const MAX_ASSET_REFS: usize = 1024 * 1024;
-const MAX_ANIMATION_SCOPES: usize = nara_scene_data::prefab_identity::MAX_EXPANDED_ENTITIES;
-const MAX_ANIMATION_BINDINGS: usize = 1024 * 1024;
+pub(crate) const UUID_LEN: usize = 16;
+pub(crate) const PRODUCT_REF_LEN: usize = 32;
+pub(crate) const ENTITY_ROW_LEN: usize = UUID_LEN + 4;
+pub(crate) const COLUMN_HEADER_LEN: usize = 8 + 32 + 4 + 4;
+pub(crate) const COLUMN_ROW_HEADER_LEN: usize = 4 + 4;
+pub(crate) const MAX_COMPONENT_COLUMNS: usize = 16_384;
+pub(crate) const MAX_ASSET_REFS: usize = 1024 * 1024;
+pub(crate) const MAX_ANIMATION_SCOPES: usize =
+    nara_scene_data::prefab_identity::MAX_EXPANDED_ENTITIES;
+pub(crate) const MAX_ANIMATION_BINDINGS: usize = 1024 * 1024;
 pub(crate) const ROOT_PARENT: i32 = -1;
 
 #[derive(Debug, Clone, Copy)]
@@ -54,11 +53,7 @@ impl Column<'_> {
                     "invalid column entity order or index",
                 ));
             }
-            if size > MAX_COMPONENT_PAYLOAD_BYTES {
-                return Err(CookedSceneError::Format(
-                    "component payload exceeds the byte limit",
-                ));
-            }
+            // The column is already bounded by the product slice and its byte budget.
             read(entity, data.take(size)?)?;
             previous = Some(entity);
         }
@@ -95,7 +90,7 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn product(bytes: &'a [u8]) -> Result<Self, CookedSceneError> {
-        if bytes.len() > MAX_PRODUCT_BYTES {
+        if bytes.len() > MAX_NPAK_ENTRY_BYTES {
             return Err(CookedSceneError::Format(
                 "cooked product exceeds the byte limit",
             ));
@@ -328,9 +323,10 @@ impl<'a> Reader<'a> {
             if !(1..=AnimationTargetBindings::MAX_SCOPES_PER_PLAYER).contains(&count) {
                 return Err(CookedSceneError::Format("invalid animation scope count"));
             }
-            let order = (0..count)
-                .map(|_| self.read_u32())
-                .collect::<Result<_, _>>()?;
+            let mut order = reserved(count)?;
+            for _ in 0..count {
+                order.push(self.read_u32()?);
+            }
             if players.insert(owner, order).is_some() {
                 return Err(CookedSceneError::Format("duplicate animation target owner"));
             }

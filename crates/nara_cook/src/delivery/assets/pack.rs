@@ -152,6 +152,7 @@ impl Cooker {
                 return Err(self.missing_product(reference, owner));
             }
         }
+        self.check_orphan_sidecars()?;
         links.finish(self, pack, stop)
     }
 }

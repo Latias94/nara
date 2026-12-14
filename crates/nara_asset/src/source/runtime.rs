@@ -27,7 +27,7 @@ use project::ProjectBackend;
     any(unix, windows)
 ))]
 pub(crate) use project::ProjectCatalogueUpdate;
-#[cfg(all(feature = "authoring", any(unix, windows)))]
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 pub(crate) use project::ProjectImport;
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 pub(crate) use project::{ProjectImportInputs, ProjectInput};

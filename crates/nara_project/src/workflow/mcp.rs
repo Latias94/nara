@@ -49,8 +49,8 @@ pub fn serve(project: &Path, options: &McpOptions) -> io::Result<()> {
 }
 
 /// Serves a single MCP session over caller-supplied streams.
-/// On an output error the input thread is joined. As with any blocking `BufRead`, an
-/// in-progress read must finish or observe EOF before the join can finish.
+/// On an output error the session returns immediately. The input thread can outlive the
+/// session until its current blocking read completes.
 ///
 /// When `editor_ipc_dir` is `Some`, editor tools read the private `nara-editor-control` discovery
 /// directory under that absolute runtime parent instead of `NARA_EDITOR_IPC_DIR`.
@@ -87,11 +87,10 @@ pub fn serve_io(
     shutdown.store(true, Ordering::Relaxed);
     // Dropping the receiver releases the reader even if the input queue was full.
     drop(receive);
-    let reader_result = reader
+    result?;
+    reader
         .join()
-        .map_err(|_| io::Error::other("MCP input reader panicked"))
-        .and_then(|result| result);
-    result.and(reader_result)
+        .map_err(|_| io::Error::other("MCP input reader panicked"))?
 }
 
 type IncomingCall = (Result<Call, RpcError>, Arc<AtomicBool>);

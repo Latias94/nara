@@ -5,7 +5,7 @@ use std::{
     fmt::Display,
 };
 
-use nara_asset::{AssetProductRef, AssetReferenceDemand};
+use nara_asset::{AssetProductRef, AssetReferenceDemand, cooked::MAX_NPAK_ENTRY_BYTES};
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{
     __macro_support::write_postcard_field, ComponentCodecError, ComponentRegistryError,
@@ -27,7 +27,9 @@ use crate::{
     },
     components::validate_builtin_component,
     cooked::wire,
-    prefab_identity::{PREFAB_LINEAGE_COMPONENTS, PrefabRootBindings, PrefabRootField},
+    prefab_identity::{
+        MAX_EXPANDED_ENTITIES, PREFAB_LINEAGE_COMPONENTS, PrefabRootBindings, PrefabRootField,
+    },
 };
 
 /// A cooked scene and its stable dependency inventory.
@@ -152,19 +154,31 @@ fn encode_flattened(
     schemas: &ComponentSchemaCatalog,
     prefab: Option<&PrefabCook>,
 ) -> Result<CookedSceneOutput, CookSceneError> {
+    let entity_count = source.entities.len();
+    if entity_count > MAX_EXPANDED_ENTITIES {
+        return Err(CookSceneError::Length("entity table"));
+    }
     source.validate()?;
-    let entity_count =
-        i32::try_from(source.entities.len()).map_err(|_| CookSceneError::Length("entity table"))?;
-    let mut entities: Vec<_> = source.entities.iter().collect();
+    let mut entities = Vec::new();
+    entities.try_reserve_exact(entity_count)?;
+    entities.extend(&source.entities);
     entities.sort_unstable_by_key(|row| row.id);
 
+    let mut remaining_bytes = MAX_NPAK_ENTRY_BYTES;
+    // Versioned header, dependency counts, and entity rows. NPRF adds a root slot and namespace rows.
+    let fixed_bytes = if prefab.is_some() {
+        36 + 8 + entity_count * (2 * wire::ENTITY_ROW_LEN)
+    } else {
+        32 + 8 + entity_count * wire::ENTITY_ROW_LEN
+    };
+    spend_product_bytes(&mut remaining_bytes, fixed_bytes)?;
     let names = Name::type_schema()?;
     let mut name_column = EncodedColumn::new(&names);
     let binding_schema = prefab
         .map(|_| PrefabRootBindings::type_schema())
         .transpose()?;
     let mut binding_column = binding_schema.as_ref().map(EncodedColumn::new);
-    let mut columns = BTreeMap::<&ComponentTypeId, EncodedColumn<'_>>::new();
+    let mut component_columns = BTreeMap::<&ComponentTypeId, EncodedColumn<'_>>::new();
     let mut assets = BTreeSet::new();
     let mut deferred_assets = BTreeSet::new();
     for (index, entity) in (0..entity_count as u32).zip(&entities) {
@@ -173,7 +187,7 @@ fn encode_flattened(
         }
         let mut name = Vec::new();
         write_postcard_field(&mut name, &entity.name, "value")?;
-        name_column.push(index, &name)?;
+        name_column.push(index, &name, &mut remaining_bytes)?;
         if let Some((prefab, column)) = prefab.zip(binding_column.as_mut()) {
             let mut fields = Vec::new();
             for (component, paths) in prefab.mount_bindings.entity_fields(entity.id) {
@@ -201,7 +215,7 @@ fn encode_flattened(
                     fields,
                     animation_fallback,
                 };
-                column.push(index, &bindings.encode_postcard()?)?;
+                column.push(index, &bindings.encode_postcard()?, &mut remaining_bytes)?;
             }
         }
         for (id, component) in &entity.components {
@@ -217,7 +231,7 @@ fn encode_flattened(
                 component: id.clone(),
                 version: component.version(),
             })?;
-            let column = match columns.entry(id) {
+            let column = match component_columns.entry(id) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
                     let schema = resolve_schema(schemas, id).ok_or_else(|| {
@@ -289,11 +303,23 @@ fn encode_flattened(
                     target,
                 });
             }
-            column.push(index, &payload)?;
+            column.push(index, &payload, &mut remaining_bytes)?;
         }
     }
 
-    let mut columns: Vec<_> = columns.into_values().collect();
+    let column_count = component_columns.len()
+        + usize::from(entity_count != 0)
+        + usize::from(
+            binding_column
+                .as_ref()
+                .is_some_and(|column| column.rows != 0),
+        );
+    if column_count > wire::MAX_COMPONENT_COLUMNS {
+        return Err(CookSceneError::Length("component columns"));
+    }
+    let mut columns = Vec::new();
+    columns.try_reserve_exact(column_count)?;
+    columns.extend(component_columns.into_values());
     if entity_count != 0 {
         columns.push(name_column);
     }
@@ -308,7 +334,13 @@ fn encode_flattened(
         }
     }
 
+    deferred_assets.retain(|asset| !assets.contains(asset));
+    let assets = encode_asset_table(assets, &mut remaining_bytes)?;
+    let deferred_assets = encode_asset_table(deferred_assets, &mut remaining_bytes)?;
+    let animation_targets =
+        encode_animation_targets(&source.valid_animation_targets(), &mut remaining_bytes)?;
     let mut bytes = Vec::new();
+    bytes.try_reserve_exact(MAX_NPAK_ENTRY_BYTES - remaining_bytes)?;
     bytes.extend_from_slice(if prefab.is_some() {
         wire::PREFAB_MAGIC
     } else {
@@ -330,13 +362,10 @@ fn encode_flattened(
             .map(|column| (column.type_hash, &column.schema_hash)),
     ));
 
-    deferred_assets.retain(|asset| !assets.contains(asset));
-    let assets: Vec<_> = assets.into_iter().collect();
     bytes.extend_from_slice(&length(assets.len(), "asset dependencies")?.to_le_bytes());
     for reference in &assets {
         bytes.extend_from_slice(&reference.to_bytes());
     }
-    let deferred_assets: Vec<_> = deferred_assets.into_iter().collect();
     bytes.extend_from_slice(
         &length(deferred_assets.len(), "deferred asset dependencies")?.to_le_bytes(),
     );
@@ -363,7 +392,7 @@ fn encode_flattened(
     let slots = paths.as_ref().map(|paths| {
         paths
             .iter()
-            .zip(0..entity_count)
+            .zip(0..entity_count as i32)
             .map(|(&path, slot)| (path, slot))
             .collect::<BTreeMap<_, _>>()
     });
@@ -398,7 +427,8 @@ fn encode_flattened(
         bytes.extend_from_slice(&length(column.bytes.len(), "component column")?.to_le_bytes());
         bytes.extend_from_slice(&column.bytes);
     }
-    encode_animation_targets(&mut bytes, &source.valid_animation_targets())?;
+    bytes.extend_from_slice(&animation_targets);
+    debug_assert_eq!(bytes.len(), MAX_NPAK_ENTRY_BYTES - remaining_bytes);
     Ok(CookedSceneOutput {
         bytes,
         asset_dependencies: assets,
@@ -407,19 +437,57 @@ fn encode_flattened(
     })
 }
 
+fn spend_product_bytes(remaining: &mut usize, bytes: usize) -> Result<(), CookSceneError> {
+    *remaining = remaining
+        .checked_sub(bytes)
+        .ok_or(CookSceneError::Length("product byte budget"))?;
+    Ok(())
+}
+
+fn encode_asset_table(
+    assets: BTreeSet<AssetProductRef>,
+    remaining_bytes: &mut usize,
+) -> Result<Vec<AssetProductRef>, CookSceneError> {
+    if assets.len() > wire::MAX_ASSET_REFS {
+        return Err(CookSceneError::Length("asset dependencies"));
+    }
+    spend_product_bytes(remaining_bytes, assets.len() * wire::PRODUCT_REF_LEN)?;
+    let mut ordered = Vec::new();
+    ordered.try_reserve_exact(assets.len())?;
+    ordered.extend(assets);
+    Ok(ordered)
+}
+
 fn encode_animation_targets(
-    bytes: &mut Vec<u8>,
     targets: &AnimationTargetBindings,
-) -> Result<(), CookSceneError> {
+    remaining_bytes: &mut usize,
+) -> Result<Vec<u8>, CookSceneError> {
+    if targets.scopes().len() > wire::MAX_ANIMATION_SCOPES {
+        return Err(CookSceneError::Length("animation scopes"));
+    }
     // Order shared maps by their first use, independent of expansion or snapshot merge order.
     let mut indices = BTreeMap::new();
     let mut scopes = Vec::new();
+    scopes.try_reserve_exact(targets.scopes().len())?;
+    let mut remaining_bindings = wire::MAX_ANIMATION_BINDINGS;
+    let mut size = 8;
     for &index in targets.players().values().flatten() {
         if let Entry::Vacant(entry) = indices.entry(index) {
             entry.insert(length(scopes.len(), "animation scopes")?);
-            scopes.push(&targets.scopes()[index as usize]);
+            let scope = &targets.scopes()[index as usize];
+            remaining_bindings = remaining_bindings
+                .checked_sub(scope.len())
+                .ok_or(CookSceneError::Length("animation bindings"))?;
+            size += 4 + scope.len() * 2 * wire::UUID_LEN;
+            scopes.push(scope);
         }
     }
+    for order in targets.players().values() {
+        size += wire::UUID_LEN + 4 + order.len() * 4;
+    }
+    spend_product_bytes(remaining_bytes, size)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size)?;
     bytes.extend_from_slice(&length(scopes.len(), "animation scopes")?.to_le_bytes());
     for scope in scopes {
         bytes.extend_from_slice(&length(scope.len(), "animation scope entries")?.to_le_bytes());
@@ -438,7 +506,7 @@ fn encode_animation_targets(
             bytes.extend_from_slice(&indices[index].to_le_bytes());
         }
     }
-    Ok(())
+    Ok(bytes)
 }
 
 fn resolve_schema<'a>(
@@ -475,10 +543,27 @@ impl<'a> EncodedColumn<'a> {
         }
     }
 
-    fn push(&mut self, index: u32, payload: &[u8]) -> Result<(), CookSceneError> {
+    fn push(
+        &mut self,
+        index: u32,
+        payload: &[u8],
+        remaining_bytes: &mut usize,
+    ) -> Result<(), CookSceneError> {
+        let payload_len = length(payload.len(), "component payload")?;
+        spend_product_bytes(remaining_bytes, payload.len())?;
+        spend_product_bytes(remaining_bytes, wire::COLUMN_ROW_HEADER_LEN)?;
+        if self.rows == 0 {
+            spend_product_bytes(remaining_bytes, wire::COLUMN_HEADER_LEN)?;
+        }
+        let additional = wire::COLUMN_ROW_HEADER_LEN + payload.len();
+        let required = self.bytes.len() + additional;
+        if required > self.bytes.capacity() {
+            let grown = (2 * self.bytes.capacity()).min(required + *remaining_bytes);
+            self.bytes
+                .try_reserve_exact(grown.max(required) - self.bytes.len())?;
+        }
         self.bytes.extend_from_slice(&index.to_le_bytes());
-        self.bytes
-            .extend_from_slice(&length(payload.len(), "component payload")?.to_le_bytes());
+        self.bytes.extend_from_slice(&payload_len.to_le_bytes());
         self.bytes.extend_from_slice(payload);
         self.rows += 1;
         Ok(())
@@ -497,6 +582,8 @@ pub enum CookSceneError {
     InvalidSchema(#[from] ComponentRegistryError),
     #[error("cooked {0} exceeds the format length limit")]
     Length(&'static str),
+    #[error("could not allocate cooked scene data: {0}")]
+    Allocation(#[from] std::collections::TryReserveError),
     #[error("Cook input still contains a prefab instance at entity {0}")]
     UnexpandedPrefab(EntityUuid),
     #[error("Cook reserves the component '{0}' for generated data")]
@@ -541,4 +628,68 @@ pub enum CookSceneError {
     },
     #[error("expanded prefab entities do not match their namespace layout")]
     PrefabLayout,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        authoring::SceneEntity,
+        cooked::{CookedScene, CookedSceneError},
+    };
+    use uuid::Uuid;
+
+    fn document(entity_count: usize) -> SceneDocument {
+        let mut document =
+            SceneDocument::new("0193a100-1111-7000-8000-000000000251".parse().unwrap());
+        document.entities.extend((1..=entity_count).map(|id| {
+            SceneEntity::new(
+                EntityUuid::try_from_uuid(Uuid::from_u128(id as u128)).unwrap(),
+                "",
+            )
+        }));
+        document
+    }
+
+    #[test]
+    fn flattened_encode_enforces_the_entity_limit() {
+        let mut scene = document(MAX_EXPANDED_ENTITIES + 1);
+        let schemas = ComponentSchemaCatalog::default();
+        assert!(matches!(
+            cook_flattened_scene(&scene, &schemas),
+            Err(CookSceneError::Length("entity table"))
+        ));
+        scene.entities.pop();
+        let cooked = cook_flattened_scene(&scene, &schemas).unwrap();
+        assert_eq!(
+            CookedScene::parse(&cooked.bytes).unwrap().entity_count(),
+            MAX_EXPANDED_ENTITIES
+        );
+    }
+
+    #[test]
+    fn column_framing_rejects_claims_beyond_the_remaining_product_bytes() {
+        let names = Name::type_schema().unwrap();
+        let mut column = EncodedColumn::new(&names);
+        let mut remaining = wire::COLUMN_HEADER_LEN + wire::COLUMN_ROW_HEADER_LEN + 1;
+        column.push(0, &[0], &mut remaining).unwrap();
+        assert_eq!(remaining, 0);
+        assert!(matches!(
+            column.push(1, &[0], &mut remaining),
+            Err(CookSceneError::Length("product byte budget"))
+        ));
+        assert_eq!(column.rows, 1);
+
+        let mut bytes = cook_flattened_scene(&document(1), &ComponentSchemaCatalog::default())
+            .unwrap()
+            .bytes;
+        let size_offset = 32 + 8 + wire::ENTITY_ROW_LEN + wire::COLUMN_HEADER_LEN + 4;
+        for size in [2, MAX_NPAK_ENTRY_BYTES as u32 + 1, u32::MAX] {
+            bytes[size_offset..size_offset + 4].copy_from_slice(&size.to_le_bytes());
+            assert!(matches!(
+                CookedScene::parse(&bytes),
+                Err(CookedSceneError::Truncated)
+            ));
+        }
+    }
 }
