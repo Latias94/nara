@@ -26,6 +26,8 @@ use crate::gpu::{
     rgb, sampler_entry, sampler_layout, shader_module, texture_entry, texture_layout,
     uniform_entry, virtual_elapsed, volume_extent, volume_texture, volume_wind,
 };
+mod authored;
+use authored::{AuthoredClouds, HeroUniform, Weather};
 
 /// A world-wide cloud layer. The enabled layer with the lowest entity index is used.
 pub use nara_render_data::VolumetricClouds3d;
@@ -46,6 +48,8 @@ struct CloudUniform {
     shape: [f32; 4],
     shadow: [f32; 4],
     steps: [u32; 4],
+    authored_weather: [f32; 4],
+    heroes: [HeroUniform; 8],
 }
 
 const CLOUD_LABEL: &str = "nara_volumetric_clouds";
@@ -69,6 +73,7 @@ impl CloudUniform {
         view: &RenderFeature3dView<'_>,
         atmosphere: Option<&DayNightSample>,
         (wind, light_mask): ((WorldWind3d, WindPhase3d), Option<ProjectedLightMask>),
+        authored: &AuthoredClouds,
     ) -> Self {
         let origin = VolumeView::origin(view);
         let altitude = view.temporal.world_position_f64(origin).y as f32;
@@ -114,6 +119,11 @@ impl CloudUniform {
             let corner = projection.origin_xz - Vec2::new(origin.x, origin.z);
             shadow = [corner.x, corner.y, projection.inv_extent.recip(), 0.0];
         }
+        let (heroes, count) = authored.uniforms(view.view.id, origin, altitude);
+        let authored_weather = authored.weather.as_ref().map_or([0.0; 4], |weather| {
+            shadow[3] = weather.blend;
+            weather.uniform(view)
+        });
         Self {
             view: VolumeView::new(
                 view,
@@ -151,7 +161,14 @@ impl CloudUniform {
                 clouds.silver_lining,
             ],
             shadow,
-            steps: [clouds.ray_steps, clouds.light_steps, altitude.to_bits(), 0],
+            steps: [
+                clouds.ray_steps,
+                clouds.light_steps,
+                altitude.to_bits(),
+                count,
+            ],
+            authored_weather,
+            heroes,
         }
     }
 }
@@ -168,6 +185,7 @@ struct CloudGpu {
     pass: VolumePass,
     noise: wgpu::TextureView,
     weather: wgpu::TextureView,
+    weather_override: Option<wgpu::TextureView>,
     sampler: wgpu::Sampler,
     generate: wgpu::ComputePipeline,
     noise_bindings: wgpu::BindGroup,
@@ -258,6 +276,7 @@ impl CloudGpu {
             pass,
             noise,
             weather,
+            weather_override: None,
             sampler,
             generate,
             noise_bindings,
@@ -265,6 +284,23 @@ impl CloudGpu {
             shadow,
             shadow_bindings: Vec::new(),
         }
+    }
+
+    fn select_weather(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        authored: Option<&Weather>,
+    ) -> Result<(), WgpuRenderError> {
+        let next = authored
+            .map(|weather| gpu.sampled_image(&weather.image))
+            .transpose()?;
+        if next != self.weather_override {
+            // VolumePass's shared key covers depth and history. Evict when its weather input changes.
+            self.pass.prune_bindings(false);
+            self.shadow_bindings.clear();
+            self.weather_override = next;
+        }
+        Ok(())
     }
 
     fn generate_noise(&self, gpu: &mut RenderFeature3dPrepare<'_, '_>) {
@@ -311,7 +347,7 @@ impl CloudGpu {
                     texture_entry(4, &self.noise),
                     sampler_entry(5, &self.sampler),
                     texture_entry(10, image),
-                    texture_entry(11, &self.weather),
+                    texture_entry(11, self.weather_override.as_ref().unwrap_or(&self.weather)),
                     texture_entry(12, &wind.noise),
                 ],
             });
@@ -422,6 +458,7 @@ impl CloudShadowLights {
 pub struct VolumetricCloudsFeature3d {
     query: ComponentQuery<VolumetricClouds3d>,
     config: Option<VolumetricClouds3d>,
+    authored: AuthoredClouds,
     atmospheres: VolumeAtmospheres,
     shadow_lights: CloudShadowLights,
     origin: WorldOriginOffset3d,
@@ -443,8 +480,9 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         }
     }
 
-    fn is_active_for_view(&self, _: &ExtractedView) -> bool {
-        self.config.is_some()
+    fn is_active_for_view(&self, view: &ExtractedView) -> bool {
+        self.config
+            .is_some_and(|clouds| clouds.density > 0.0 || self.authored.has_view_heroes(view.id))
     }
 
     fn scratch_texture(
@@ -548,18 +586,21 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
                 view,
                 None,
                 (volume_wind(wind_field), light_mask),
+                &self.authored,
             );
             if let Some(projection) = board.get::<nara_render_3d::ProjectedLightMask>().copied() {
                 // The raymarch travels from the receiver toward the selected emitter.
                 uniform.sun_direction = (-projection.light_direction).extend(0.0).to_array();
             }
             let state = self.gpu.get_or_insert_with(|| CloudGpu::new(gpu));
+            state.select_weather(gpu, self.authored.weather.as_ref())?;
             state.project_shadow(gpu, image, residency, wind_field, &uniform)?;
         }
         Ok(())
     }
 
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.authored.extract(world, frames);
         self.origin = world
             .get_resource::<WorldOriginOffset3d>()
             .copied()
@@ -568,7 +609,20 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             .query
             .first_enabled(world, |clouds| clouds.enabled)
             .map(|(_, settings)| settings.sanitized())
-            .filter(|clouds| clouds.coverage > 0.0 && clouds.density > 0.0);
+            .map(|mut clouds| {
+                if clouds.coverage == 0.0 && self.authored.weather.is_none() {
+                    clouds.density = 0.0;
+                }
+                clouds
+            })
+            .or_else(|| {
+                self.authored.has_heroes().then(|| VolumetricClouds3d {
+                    coverage: 0.0,
+                    density: 0.0,
+                    ..Default::default()
+                })
+            })
+            .filter(|clouds| clouds.density > 0.0 || self.authored.has_heroes());
         self.atmospheres
             .capture(world, frames, self.config.is_some());
         self.shadow_lights.capture(
@@ -582,6 +636,9 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         }
         if let Some(state) = &mut self.gpu {
             state.pass.prune_bindings(self.config.is_some());
+            if self.config.is_none() {
+                state.weather_override = None;
+            }
             if self
                 .config
                 .is_none_or(|clouds| clouds.shadow_strength == 0.0)
@@ -612,8 +669,10 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             view,
             self.atmospheres.get(view),
             (volume_wind(wind_field), light_mask),
+            &self.authored,
         );
         let state = self.gpu.get_or_insert_with(|| CloudGpu::new(gpu));
+        state.select_weather(gpu, self.authored.weather.as_ref())?;
         state.generate_noise(gpu);
         state.pass.prepare(
             view,
@@ -623,12 +682,14 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
                 depth,
                 source: &state.noise,
                 sampler: &state.sampler,
-                weather: Some(&state.weather),
+                weather: Some(state.weather_override.as_ref().unwrap_or(&state.weather)),
                 wind_sampler: None,
                 wind_field,
             },
             |valid| {
-                uniform.view = uniform.view.with_history(valid);
+                uniform.view = uniform
+                    .view
+                    .with_history(valid && !self.authored.weather_changed);
                 uniform
             },
         )

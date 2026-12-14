@@ -44,7 +44,10 @@ use self::{
 };
 
 use crate::{OceanSpectrumConfig, River3d, Water3d, WaterPhase3d};
-pub use reflection::{WaterPlanarReflection, WaterPlanarReflections};
+pub use reflection::{
+    PlanarReflectionError, PlanarReflectionGuard, PlanarReflectionView3d, WaterPlanarReflection,
+    WaterPlanarReflectionRig3d, WaterPlanarReflections, plan_planar_reflection_view,
+};
 
 const CLIPMAP_RINGS: u32 = 10;
 const CLIPMAP_DIAMETER: f32 = 16.0;

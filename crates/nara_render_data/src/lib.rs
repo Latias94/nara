@@ -43,7 +43,10 @@ mod volumetric_fog3d;
 pub mod world3d;
 mod world_ui;
 
-pub use atmosphere3d::{AtmosphericSky3d, DayNightClock, DayNightCycle3d, DayNightSample};
+pub use atmosphere3d::{
+    AtmosphericSky3d, CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d, DayNightClock,
+    DayNightCycle3d, DayNightSample, HeroCloudVolume3d,
+};
 pub use auto_exposure3d::AutoExposure3d;
 pub use canvas_group_2d::{CanvasBlendMode2d, CanvasGroup2d, ClipMask2d};
 pub use gi3d::{AmbientCubeGrid3d, DdgiCascade3d, DdgiVolume3d, SscsSettings, SsilSettings};
@@ -200,6 +203,8 @@ macro_rules! render_components {
             Water3d,
             River3d,
             VolumetricClouds3d,
+            CloudWeatherMap3d,
+            HeroCloudVolume3d,
             VolumetricGodrays3d,
             WorldInteractor3d,
             WaterFloater3d,
@@ -241,6 +246,16 @@ pub fn register_render_data_schemas(
     nara_scene::register_scene_dependency_kinds(app, |settings: &ColorGradingSettings, visit| {
         if let Some(product) = settings.lut_product() {
             visit("lut", product, nara_asset::NpakEntryKind::Image);
+        }
+    })
+    .map_err(nara_scene::SceneError::from)?;
+    nara_scene::register_scene_dependency_kinds(app, |map: &CloudWeatherMap3d, visit| {
+        if let Some(image) = map
+            .image
+            .as_ref()
+            .and_then(nara_asset::AssetSlot::product_ref)
+        {
+            visit("image", image, nara_asset::NpakEntryKind::Image);
         }
     })
     .map_err(nara_scene::SceneError::from)?;

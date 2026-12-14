@@ -15,6 +15,7 @@ use nara_render_core::{
         texture_layout_entry,
     },
 };
+use nara_render_data::CloudIblSummary3d;
 
 use crate::{
     AtmosphericSky3d,
@@ -100,8 +101,74 @@ const fn buffer_layout_entry(
 pub(super) struct AtmosphericEnvironment {
     camera: (WorldId, Entity),
     pub(super) params: AtmosphereParams,
+    clouds: CloudIblParams,
     interval: u64,
     displacement_squared: f32,
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct CloudIblParams {
+    sunlit_coverage: [f32; 4],
+    shadow_altitude: [f32; 4],
+    directions: [[f32; 4]; 4],
+    weights: [[f32; 4]; 4],
+}
+
+impl From<CloudIblSummary3d> for CloudIblParams {
+    fn from(summary: CloudIblSummary3d) -> Self {
+        let bounded = |v: f32, max| {
+            if v.is_finite() {
+                v.clamp(0.0, max)
+            } else {
+                0.0
+            }
+        };
+        let intensity = bounded(summary.intensity, 16.0);
+        let tint = |rgb: nara_core::LinearRgb| rgb.to_vec3().map(|v| bounded(v, 16.0) * intensity);
+        let mut params = <Self as bytemuck::Zeroable>::zeroed();
+        if intensity == 0.0 {
+            return params;
+        }
+        let coverage = bounded(summary.coverage, 1.0);
+        let lobes = summary.hero_lobes;
+        for (i, lobe) in lobes.into_iter().enumerate() {
+            let radius = bounded(lobe.direction_angular_radius[3], PI / 2.0);
+            let weight = bounded(lobe.radiance_weight[3], 1.0);
+            if let Some(direction) =
+                Vec3::from_slice(&lobe.direction_angular_radius).try_normalize()
+                && radius > 0.0
+                && weight > 0.0
+            {
+                params.directions[i] = direction.extend(radius).to_array();
+                params.weights[i] = Vec3::from_slice(&lobe.radiance_weight)
+                    .map(|v| bounded(v, 4.0))
+                    .extend(weight)
+                    .to_array();
+            }
+        }
+        if coverage > 0.0 || params.weights.iter().any(|rgba| rgba[3] > 0.0) {
+            params.sunlit_coverage = tint(summary.sunlit_tint).extend(coverage).to_array();
+            params.shadow_altitude = tint(summary.shadow_tint)
+                .extend(if coverage > 0.0 {
+                    bounded(summary.altitude_ratio, 1.0)
+                } else {
+                    0.0
+                })
+                .to_array();
+        }
+        params
+    }
+}
+
+impl CloudIblParams {
+    fn changed(self, previous: Self) -> bool {
+        let channels = |params| bytemuck::cast::<Self, [f32; 40]>(params);
+        channels(self)
+            .into_iter()
+            .zip(channels(previous))
+            .any(|(current, baked)| (current - baked).abs() > 0.01)
+    }
 }
 
 impl AtmosphericEnvironment {
@@ -115,6 +182,7 @@ impl AtmosphericEnvironment {
         Self {
             camera: (world, camera),
             params: sky.into(),
+            clouds: sky.cloud_ibl.into(),
             interval: u64::from(sky.ibl_update_interval_frames.max(1)),
             displacement_squared: (2.0 * (angle * 0.5).sin()).powi(2),
         }
@@ -145,6 +213,7 @@ impl AtmosphericEnvironment {
             distance > 0.0 && distance >= self.displacement_squared
         };
         self.radiance_key() != baked.radiance_key
+            || self.clouds.changed(baked.clouds)
             || moved(self.params.sun, baked.sun)
             || moved(self.params.moon, baked.moon)
     }
@@ -153,6 +222,7 @@ impl AtmosphericEnvironment {
 #[derive(Clone, Copy)]
 struct BakedAtmosphere {
     radiance_key: [i32; 40],
+    clouds: CloudIblParams,
     sun: Vec3,
     moon: Vec3,
     frame: u64,
@@ -413,6 +483,7 @@ impl IblCache {
         let atmosphere = match source {
             IblSource::Atmospheric(sky) => Some(BakedAtmosphere {
                 radiance_key: sky.radiance_key(),
+                clouds: sky.clouds,
                 sun: Vec3::from_slice(&sky.params.sun),
                 moon: Vec3::from_slice(&sky.params.moon),
                 frame: self.frame,

@@ -83,7 +83,7 @@ fn weather_noise(uv: vec2f, period: u32, seed: vec2i) -> f32 {
     return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
 }
 
-fn weather_fields(uv: vec2f) -> vec3f {
+public fn weather_fields(uv: vec2f) -> vec3f {
     let warp = vec2f(weather_noise(uv, 4u, vec2i(1, 2)), weather_noise(uv, 4u, vec2i(2, 3)));
     let p = uv + 0.16 * (warp - 0.5);
     let coverage = 0.63 * weather_noise(p, 4u, vec2i(0, 1))

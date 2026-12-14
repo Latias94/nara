@@ -1,6 +1,7 @@
 import package::core::scattering::henyey_greenstein;
 import package::pbr::fog_profile::{ViewFog, fog_path};
 import package::post::fullscreen::fullscreen_position;
+import package::world3d::clouds_noise::weather_fields;
 
 // The two volumes share depth sampling, camera-relative rays, and temporal reconstruction.
 public struct VolumeView {
@@ -226,6 +227,12 @@ public fn upsample_volume(
     return best_sample * scale;
 }
 
+struct HeroCloud {
+    center_density: vec4f,
+    radii_billow: vec4f,
+    anvil_rim: vec4f,
+}
+
 struct CloudUniform {
     view: VolumeView,
     sun_direction: vec4f,
@@ -238,8 +245,10 @@ struct CloudUniform {
     noise: vec4f, // Camera-relative base phase (XZ), frequency, erosion.
     weather: vec4f, // Camera-relative weather phase (XZ), frequency, contrast.
     shape: vec4f, // Planet radius, anvil bias, forward lobe, silver lining.
-    shadow: vec4f, // Camera-relative projection corner (XZ), extent.
-    steps: vec4u, // View steps and light steps.
+    shadow: vec4f, // Camera-relative projection corner (XZ), extent, authored weather blend.
+    steps: vec4u, // View steps, light steps, observer altitude bits, hero count.
+    authored_weather: vec4f, // Camera-relative UV origin and inverse repeat period.
+    heroes: array<HeroCloud, 8>,
 }
 
 @group(0) @binding(0) var<uniform> clouds: CloudUniform;
@@ -298,6 +307,9 @@ fn ground_hit(origin: vec3f, direction: vec3f) -> f32 {
 // Subtract the inner sphere and truncate at the near planet surface. A grazing ray
 // from above the deck may traverse both disjoint parts of the layer.
 fn cloud_range(origin: vec3f, direction: vec3f, limit: f32) -> vec4f {
+    if clouds.layer.w <= 0.0 {
+        return vec4f(0.0);
+    }
     let outer = sphere_range(origin, direction, clouds.layer.x + clouds.layer.y);
     let ground = ground_hit(origin, direction);
     let start = max(0.0, outer.x);
@@ -315,23 +327,40 @@ fn shell_distance(segment: vec4f, offset: f32) -> f32 {
     return select(segment.z + (offset - front), segment.x + offset, offset < front);
 }
 
-fn cloud_density(point: vec3f, footprint: f32) -> f32 {
+fn cloud_density(point: vec3f, footprint: f32) -> vec2f {
     let h = (radial_altitude(point) - clouds.layer.x) / clouds.layer.y;
     if h <= 0.0 || h >= 1.0 {
-        return 0.0;
+        return vec2f(0.0);
     }
     let position = point.xz - volume_wind_offset(clouds.wind, point.xz, footprint, wind_noise, noise_sampler);
     let weather_uv = position * clouds.weather.z + clouds.weather.xy;
     let weather_weight = 1.0 - smoothstep(0.025, 0.20, footprint * clouds.weather.z);
-    let field = mix(vec3f(0.5), textureSampleLevel(weather_map, noise_sampler, weather_uv, 0.0).rgb, weather_weight);
     let coverage = clouds.layer.z;
     let variation = 4.0 * coverage * (1.0 - coverage);
-    let local_coverage = clamp(coverage + (field.r - 0.5) * clouds.weather.w * variation, 0.0, 1.0);
-    let tall = smoothstep(0.37, 0.94, local_coverage + (field.g - 0.5) * 0.35 + clouds.shape.y * 0.22);
+    let blend = clouds.shadow.w;
+    var procedural = vec3f(0.5);
+    var authored = vec4f(0.0);
+    if blend > 0.0 {
+        let uv = clouds.authored_weather.xy + point.xz * clouds.authored_weather.zw;
+        let lod = log2(max(1.0, footprint * length(clouds.authored_weather.zw * vec2f(textureDimensions(weather_map)))));
+        authored = textureSampleLevel(weather_map, noise_sampler, uv, lod);
+        if blend < 1.0 && weather_weight > 0.0 {
+            // The sole weather slot now holds authored data. Evaluate the generator directly.
+            procedural = mix(vec3f(0.5), weather_fields(fract(weather_uv)), weather_weight);
+        }
+    } else {
+        procedural = mix(vec3f(0.5), textureSampleLevel(weather_map, noise_sampler, weather_uv, 0.0).rgb, weather_weight);
+    }
+    let procedural_coverage = clamp(coverage + (procedural.r - 0.5) * clouds.weather.w * variation, 0.0, 1.0);
+    let local_coverage = mix(procedural_coverage, authored.r, blend);
+    let field = mix(procedural, authored.rgb, blend);
+    let rain = authored.a * blend;
+    let procedural_tall = smoothstep(0.37, 0.94, procedural_coverage + (procedural.g - 0.5) * 0.35 + clouds.shape.y * 0.22);
+    let tall = mix(procedural_tall, authored.g, blend);
     let top = mix(0.62, 1.0, tall);
     let profile = smoothstep(0.0, mix(0.24, 0.12, tall), h) * (1.0 - smoothstep(top - 0.27, top, h));
     if profile <= 0.0 || local_coverage <= 0.0 {
-        return 0.0;
+        return vec2f(0.0);
     }
     let anvil = clouds.shape.y * tall * smoothstep(0.35, 0.82, h);
     let phase = clouds.noise.xy + 0.34 * (field.gb - 0.5) + anvil * vec2f(0.21, -0.11);
@@ -339,16 +368,68 @@ fn cloud_density(point: vec3f, footprint: f32) -> f32 {
         position.y * clouds.noise.z + phase.y);
     let threshold = mix(0.79, 0.19, local_coverage) - 0.12 * anvil;
     let mean_shape = smoothstep(threshold - 0.12, threshold + 0.36, 0.48);
-    let density = clouds.layer.w * profile * mix(0.65, 1.35, field.b);
+    let density = clouds.layer.w * profile * mix(mix(0.65, 1.35, procedural.b), 1.6 * authored.b, blend);
     let detail_weight = 1.0 - smoothstep(0.045, 0.28, footprint * clouds.noise.z);
     if detail_weight == 0.0 {
-        return density * mean_shape;
+        return (density * mean_shape) * vec2f(1.0, rain);
     }
     let detail = textureSampleLevel(noise_shape, noise_sampler, uvw, 0.0);
     let shape = smoothstep(threshold, threshold + 0.24, detail.r);
     let edge = dot(1.0 - detail.gba, vec3f(0.35, 0.40, 0.25));
     let erosion = clouds.noise.w * edge * (1.0 - shape);
-    return density * mix(mean_shape, max(shape - erosion, 0.0), detail_weight);
+    return density * mix(mean_shape, max(shape - erosion, 0.0), detail_weight) * vec2f(1.0, rain);
+}
+
+fn hero_range(hero: HeroCloud, origin: vec3f, direction: vec3f, limit: f32) -> vec2f {
+    let inverse = 1.0 / hero.radii_billow.xyz;
+    let eye = (origin - hero.center_density.xyz) * inverse;
+    let ray = direction * inverse;
+    let quadratic = dot(ray, ray);
+    let center = -dot(eye, ray) / quadratic;
+    let closest = eye + ray * center;
+    let discriminant = 1.0 - dot(closest, closest);
+    if discriminant <= 0.0 {
+        return vec2f(0.0);
+    }
+    let half_span = sqrt(discriminant / quadratic);
+    let start = max(0.0, center - half_span);
+    return vec2f(start, max(start, min(limit, center + half_span)));
+}
+
+fn hero_density(hero: HeroCloud, point: vec3f, footprint: f32) -> f32 {
+    let p = (point - hero.center_density.xyz) / hero.radii_billow.xyz;
+    let envelope = length(p);
+    if envelope >= 1.0 {
+        return 0.0;
+    }
+    let spread = hero.anvil_rim.x * smoothstep(0.18, 0.70, p.y);
+    let core = length(vec3f(p.x / (0.72 + 0.27 * spread), (p.y - 0.06) * (1.0 + 0.42 * spread),
+        p.z / (0.72 + 0.27 * spread)));
+    let lod = 1.0 - smoothstep(0.06, 0.26, footprint / min(hero.radii_billow.y, min(hero.radii_billow.x, hero.radii_billow.z)));
+    let wind = volume_wind_offset(clouds.wind, point.xz, footprint, wind_noise, noise_sampler);
+    let uv = p * vec3f(0.79, 1.06, 0.79) + vec3f(clouds.noise.x - wind.x * clouds.noise.z,
+        0.19, clouds.noise.y - wind.y * clouds.noise.z);
+    let cells = textureSampleLevel(noise_shape, noise_sampler, uv, 0.0).gba;
+    let billows = dot(cells, vec3f(0.65, 0.26, 0.09)) - 0.28;
+    let shape = 1.0 - smoothstep(0.68, 0.99, core - 1.28 * hero.radii_billow.w * lod * billows);
+    let base = smoothstep(-0.86, -0.52, p.y);
+    return hero.center_density.w * 0.018 * shape * base * (1.0 - smoothstep(0.91, 1.0, envelope));
+}
+
+fn hero_optical_depth(origin: vec3f, direction: vec3f, limit: f32, steps: u32, footprint: f32) -> f32 {
+    var depth = 0.0;
+    for (var i = 0u; i < clouds.steps.w; i += 1u) {
+        let hero = clouds.heroes[i];
+        let range = hero_range(hero, origin, direction, limit);
+        let stride = (range.y - range.x) / f32(steps);
+        if stride <= 0.0 { continue; }
+        for (var step = 0u; step < steps; step += 1u) {
+            let point = origin + direction * (range.x + (f32(step) + 0.5) * stride);
+            depth += hero_density(hero, point, max(stride, footprint)) * stride;
+            if depth > 10.0 { return depth; }
+        }
+    }
+    return depth;
 }
 
 fn optical_depth(point: vec3f, direction: vec3f, segment: vec4f, count: u32, footprint: f32) -> f32 {
@@ -359,7 +440,7 @@ fn optical_depth(point: vec3f, direction: vec3f, segment: vec4f, count: u32, foo
     var depth = 0.0;
     for (var i = 0u; i < count; i += 1u) {
         let distance = shell_distance(segment, (f32(i) + 0.5) * stride);
-        depth += cloud_density(point + direction * distance, max(stride, footprint)) * stride;
+        depth += cloud_density(point + direction * distance, max(stride, footprint)).x * stride;
         if depth > 10.0 {
             break;
         }
@@ -372,7 +453,8 @@ fn light_transmission(point: vec3f, direction: vec3f, footprint: f32) -> f32 {
         return 0.0;
     }
     let segment = cloud_range(point, direction, 1e20);
-    let depth = optical_depth(point, direction, segment, clouds.steps.y, footprint);
+    let depth = optical_depth(point, direction, segment, clouds.steps.y, footprint)
+        + hero_optical_depth(point, direction, 1e20, max(6u, clouds.steps.y), footprint);
     let beer = exp(-depth);
     let powder = 1.0 - exp(-2.0 * depth);
     return beer + 0.45 * exp(-0.35 * depth) * powder;
@@ -405,7 +487,9 @@ fn project_shadow(@builtin(global_invocation_id) id: vec3u) {
         let xz = clouds.shadow.xy + (vec2f(id.xy) + 0.5) * texel_size;
         let origin = vec3f(xz.x, 0.0, xz.y);
         let segment = cloud_range(origin, sun, 1e20);
-        let depth = optical_depth(origin, sun, segment, max(12u, 2u * clouds.steps.y), texel_size);
+        let count = max(12u, 2u * clouds.steps.y);
+        let depth = optical_depth(origin, sun, segment, count, texel_size)
+            + hero_optical_depth(origin, sun, 1e20, count, texel_size);
         visibility = mix(1.0, exp(-depth), smoothstep(0.0, 0.065, sun.y));
         // Fade inside the map boundary where receivers transition to unobstructed light.
         let uv = (vec2f(id.xy) + 0.5) / vec2f(size);
@@ -429,9 +513,23 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
     let sea_origin = ray.origin + vec3f(0.0, bitcast<f32>(clouds.steps.z), 0.0);
     let segment = cloud_range(sea_origin, ray.direction, limit);
     let step_length = shell_length(segment) / f32(clouds.steps.x);
+    // Partition the ray at volume boundaries. A small tower inside a deep deck still
+    // receives its own sample budget, and overlapping volumes integrate in depth order.
+    var spans: array<vec3f, 10>;
+    spans[0] = vec3f(segment.xy, step_length);
+    spans[1] = vec3f(segment.zw, step_length);
+    let ground = ground_hit(sea_origin, ray.direction);
+    let hero_limit = select(limit, min(limit, ground), ground >= 0.0);
+    var has_hero = false;
+    for (var i = 0u; i < clouds.steps.w; i += 1u) {
+        let range = hero_range(clouds.heroes[i], sea_origin, ray.direction, hero_limit);
+        let stride = (range.y - range.x) / f32(clamp(clouds.steps.x, 16u, 40u));
+        spans[i + 2u] = vec3f(range, stride);
+        has_hero = has_hero || stride > 0.0;
+    }
     var hit = -1.0;
     var result = vec4f(0.0);
-    if step_length > 0.0 {
+    if step_length > 0.0 || has_hero {
         let jitter = volume_jitter(clouds.view, texel);
         let sun = clouds.sun_direction.xyz;
         let moon = clouds.moon_direction.xyz;
@@ -442,18 +540,70 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
         var visible_opacity = 0.0;
         var transmittance = 1.0;
         var weighted_distance = 0.0;
-        for (var i = 0u; i < clouds.steps.x; i += 1u) {
-            let distance = shell_distance(segment, (f32(i) + jitter) * step_length);
+        var cursor = 0.0;
+        var start = -1.0;
+        // 64 deck steps, 8 × 40 hero steps, plus a transition at each boundary.
+        for (var i = 0u; i < 408u; i += 1u) {
+            var stride = step_length;
+            var deck = true;
+            var active_heroes = 0u;
+            var distance = 0.0;
+            if has_hero {
+                var boundary = hero_limit;
+                stride = hero_limit;
+                deck = false;
+                for (var j = 0u; j < clouds.steps.w + 2u; j += 1u) {
+                    let span = spans[j];
+                    if span.z <= 0.0 || span.y <= cursor { continue; }
+                    if cursor < span.x {
+                        boundary = min(boundary, span.x);
+                    } else {
+                        boundary = min(boundary, span.y);
+                        stride = min(stride, span.z);
+                        if j < 2u { deck = true; }
+                        else { active_heroes |= 1u << (j - 2u); }
+                    }
+                }
+                if boundary <= cursor { break; }
+                if !deck && active_heroes == 0u {
+                    cursor = boundary;
+                    continue;
+                }
+                let next = min(boundary, max(cursor + stride, cursor + 0.001));
+                stride = next - cursor;
+                distance = cursor + jitter * stride;
+                cursor = next;
+            } else {
+                if i >= clouds.steps.x { break; }
+                distance = shell_distance(segment, (f32(i) + jitter) * step_length);
+            }
             let point = sea_origin + ray.direction * distance;
-            let footprint = max(step_length, distance * 0.018);
-            let density = cloud_density(point, footprint);
+            let footprint = max(stride, distance * 0.018);
+            var deck_sample = vec2f(0.0);
+            if deck { deck_sample = cloud_density(point, footprint); }
+            var density = deck_sample.x;
+            var hero_rim = 0.0;
+            for (var j = 0u; active_heroes != 0u && j < clouds.steps.w; j += 1u) {
+                let bit = 1u << j;
+                if (active_heroes & bit) == 0u { continue; }
+                active_heroes &= ~bit;
+                let hero = clouds.heroes[j];
+                let sample_density = hero_density(hero, point, footprint);
+                density += sample_density;
+                hero_rim += hero.anvil_rim.y * sample_density;
+            }
             if density > 0.0 {
-                let step_transmittance = exp(-density * step_length);
+                if start < 0.0 { start = distance; }
+                let step_transmittance = exp(-density * stride);
                 let weight = transmittance * (1.0 - step_transmittance);
-                let rim_weight = 1.0 - clamp(density / clouds.layer.w, 0.0, 1.0);
-                let light = clouds.ambient.rgb
-                    + cloud_scattering(point, footprint, sunlight, sun, sun_phase, rim_weight)
-                    + cloud_scattering(point, footprint, clouds.moon_radiance.rgb, moon, moon_phase, rim_weight);
+                let rim_density = max(clouds.layer.w, select(1e-6, 0.035, has_hero));
+                let rim_weight = 1.0 - clamp(density / rim_density, 0.0, 1.0);
+                let hero_silver = 0.8 * hero_rim * pow(max(dot(ray.direction, sun), 0.0), 5.0) / density;
+                let light = (clouds.ambient.rgb
+                    + cloud_scattering(point, footprint, sunlight, sun,
+                        sun_phase + vec2f(0.0, hero_silver), rim_weight)
+                    + cloud_scattering(point, footprint, clouds.moon_radiance.rgb, moon, moon_phase, rim_weight))
+                    * (1.0 - 0.65 * deck_sample.y / density);
                 let relative = ray.origin + ray.direction * distance;
                 let fog_t = volume_fog_transmittance(clouds.view, relative);
                 color += (fog_t * clouds.view.fog.near_center.w) * light * weight;
@@ -468,8 +618,8 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
         let opacity = 1.0 - transmittance;
         if opacity > 1e-5 {
             hit = weighted_distance / opacity;
-            let start = shell_distance(segment, 0.0);
-            let fade = 1.0 - smoothstep(0.78, 1.0, start / clouds.view.reprojection.x);
+            let fade_start = select(shell_distance(segment, 0.0), start, has_hero);
+            let fade = 1.0 - smoothstep(0.78, 1.0, fade_start / clouds.view.reprojection.x);
             result = vec4f(min(color, vec3f(65504.0)), min(visible_opacity, opacity)) * fade;
         }
     }
@@ -501,7 +651,7 @@ fn resolve_history(@builtin(global_invocation_id) id: vec3u) {
     let ray = volume_ray(clouds.view, texel);
     let limit = volume_end(ray, textureLoad(opaque_depth, texel, 0), clouds.view.reprojection.x);
     let sea_origin = ray.origin + vec3f(0.0, bitcast<f32>(clouds.steps.z), 0.0);
-    if shell_length(cloud_range(sea_origin, ray.direction, limit)) <= 0.0 {
+    if clouds.steps.w == 0u && shell_length(cloud_range(sea_origin, ray.direction, limit)) <= 0.0 {
         return vec4f(0.0);
     }
     return upsample_volume(clouds.view, cloud_color, opaque_depth, pixel.xy, limit);

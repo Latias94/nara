@@ -1,9 +1,11 @@
 //! Shared atmospheric settings and CPU evaluation.
-use crate::EnvironmentSettings3d;
+use crate::{EnvironmentSettings3d, RenderLayers, VolumetricClouds3d};
 use bytemuck::{Pod, Zeroable};
-use nara_core::{Color, Vec2, Vec3};
+use nara_asset::{AssetSlot, image::ImageAsset};
+use nara_core::{Color, LinearRgb, Vec2, Vec3};
 use nara_ecs::Component;
 use nara_reflect::Schema;
+use nara_scene::spatial::Transform3d;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 const YEAR_DAYS: f32 = 365.2422;
 const SOLSTICE_DAY: f32 = 172.0;
@@ -12,6 +14,157 @@ const LUNAR_MONTH_DAYS: f32 = 29.53059;
 const CIRRUS_TILE_METRES: f64 = 262_144.0;
 pub const DEFAULT_IBL_SUN_ANGLE: f32 = 0.025;
 pub const MAX_RADIANCE: f32 = 65_504.0;
+
+/// World-space weather tile. Import the image as linear RGBA data.
+/// R controls coverage, G controls cloud type/height, B controls moisture, and A darkens rain.
+/// The resident, visible map with the lowest entity index is used.
+#[derive(Clone, Debug, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.CloudWeatherMap3d",
+    version = 1,
+    group = "World",
+    default,
+    authoring_initial
+)]
+pub struct CloudWeatherMap3d {
+    pub image: Option<AssetSlot<ImageAsset>>,
+    /// Repeat period along world X and Z, in meters.
+    pub world_extent: Vec2,
+    /// World XZ position of the tile's UV origin, in meters.
+    pub world_origin: Vec2,
+    #[schema(range(min_inclusive = 0.0, max_inclusive = 1.0))]
+    pub blend: f32,
+}
+
+impl Default for CloudWeatherMap3d {
+    fn default() -> Self {
+        Self {
+            image: None,
+            world_extent: Vec2::splat(8_000.0),
+            world_origin: Vec2::ZERO,
+            blend: 1.0,
+        }
+    }
+}
+
+/// An upright cloud sculpted around the transform's world translation.
+/// Radii are world-space half-extents in meters. The transform positions the cloud.
+#[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.HeroCloudVolume3d",
+    version = 1,
+    group = "World",
+    default,
+    authoring_initial
+)]
+#[require(Transform3d)]
+pub struct HeroCloudVolume3d {
+    pub enabled: bool,
+    pub radii: Vec3,
+    #[schema(range(min_inclusive = 0.0, max_inclusive = 4.0))]
+    pub density: f32,
+    #[schema(range(min_inclusive = 0.0, max_inclusive = 1.0))]
+    pub billow_strength: f32,
+    #[schema(range(min_inclusive = 0.0, max_inclusive = 1.0))]
+    pub anvil_flatten: f32,
+    #[schema(range(min_inclusive = 0.0, max_inclusive = 2.0))]
+    pub silver_lining_boost: f32,
+    pub render_layers: RenderLayers,
+}
+
+impl Default for HeroCloudVolume3d {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            radii: Vec3::new(650.0, 900.0, 550.0),
+            density: 1.2,
+            billow_strength: 0.8,
+            anvil_flatten: 0.45,
+            silver_lining_boost: 1.0,
+            render_layers: RenderLayers::DEFAULT,
+        }
+    }
+}
+
+/// Broad directional radiance from an art-directed cloud in the environment bake.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CloudIblLobe3d {
+    /// Unit world direction XYZ and angular radius in radians.
+    pub direction_angular_radius: [f32; 4],
+    /// Linear RGB radiance weights and blend weight in A.
+    pub radiance_weight: [f32; 4],
+}
+
+/// Low-frequency cloud lighting supplied to the atmospheric environment bake.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CloudIblSummary3d {
+    pub coverage: f32,
+    /// Cloud deck midpoint above sea level as a fraction of 12 km.
+    pub altitude_ratio: f32,
+    pub sunlit_tint: LinearRgb,
+    pub shadow_tint: LinearRgb,
+    pub intensity: f32,
+    pub hero_lobes: [CloudIblLobe3d; 4],
+}
+
+impl Default for CloudIblSummary3d {
+    fn default() -> Self {
+        Self::CLEAR
+    }
+}
+
+impl CloudIblSummary3d {
+    pub const CLEAR: Self = Self {
+        coverage: 0.0,
+        altitude_ratio: 0.0,
+        sunlit_tint: LinearRgb::WHITE,
+        shadow_tint: LinearRgb::new(0.40, 0.49, 0.64),
+        intensity: 1.0,
+        hero_lobes: [CloudIblLobe3d {
+            direction_angular_radius: [0.0; 4],
+            radiance_weight: [0.0; 4],
+        }; 4],
+    };
+
+    /// Reuses the authored cloud deck's coverage, height, density and ambient tint.
+    pub fn from_clouds(clouds: VolumetricClouds3d) -> Self {
+        let clouds = clouds.sanitized();
+        Self {
+            coverage: if clouds.enabled {
+                clouds.coverage * (1.0 - (-180.0 * clouds.density).exp())
+            } else {
+                0.0
+            },
+            altitude_ratio: ((clouds.base_altitude + 0.5 * clouds.layer_thickness) / 12_000.0)
+                .clamp(0.0, 1.0),
+            shadow_tint: LinearRgb::from(clouds.ambient_tint) * 0.55,
+            ..Self::CLEAR
+        }
+    }
+}
+
+impl HeroCloudVolume3d {
+    /// Projects this volume into a soft IBL lobe from a representative observer position.
+    pub fn ibl_lobe(self, observer_to_center: Vec3) -> CloudIblLobe3d {
+        let Some(direction) = observer_to_center.try_normalize() else {
+            return CloudIblLobe3d::default();
+        };
+        if !self.enabled || !self.radii.is_finite() || self.radii.min_element() <= 0.0 {
+            return CloudIblLobe3d::default();
+        }
+        let radius = self.radii.max_element().atan2(observer_to_center.length());
+        let boost = 1.0 + 0.25 * finite(self.silver_lining_boost, 0.0).clamp(0.0, 2.0);
+        CloudIblLobe3d {
+            direction_angular_radius: direction.extend(radius).to_array(),
+            radiance_weight: [
+                boost,
+                boost,
+                boost,
+                finite(self.density, 0.0).clamp(0.0, 1.0),
+            ],
+        }
+    }
+}
 
 /// Scene-linear, sea-level atmosphere for the camera on the same entity.
 /// The celestial directions are world-space vectors pointing toward each body.
@@ -60,6 +213,9 @@ pub struct AtmosphericSky3d {
     pub ibl_update_interval_frames: u32,
     /// Smallest celestial displacement from the baked directions that requests a new bake.
     pub ibl_sun_angle_threshold_rad: f32,
+    /// Runtime cloud contribution to baked environment lighting.
+    #[schema(skip)]
+    pub cloud_ibl: CloudIblSummary3d,
 }
 
 impl Default for AtmosphericSky3d {
@@ -95,6 +251,7 @@ impl AtmosphericSky3d {
         exposure: 0.0,
         ibl_update_interval_frames: 8,
         ibl_sun_angle_threshold_rad: DEFAULT_IBL_SUN_ANGLE,
+        cloud_ibl: CloudIblSummary3d::CLEAR,
     };
 
     /// A clear summer sky at solar noon.
