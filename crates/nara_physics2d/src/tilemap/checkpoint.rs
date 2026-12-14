@@ -6,11 +6,20 @@ pub struct TilemapColliderCheckpoint2d(BTreeMap<Entity, TilemapColliders2d>);
 
 impl TilemapColliderCheckpoint2d {
     pub fn capture(world: &World) -> Self {
+        let Some(tilemaps) = world.component_id::<TilemapColliders2d>() else {
+            return Self(BTreeMap::new());
+        };
         Self(
             world
-                .iter_entities()
-                .filter_map(|row| {
-                    Some((row.id(), row.get::<TilemapColliders2d>()?.checkpoint_copy()))
+                .archetypes()
+                .iter()
+                .filter(|arch| arch.contains(tilemaps))
+                .flat_map(|arch| arch.entities().iter().map(|row| row.id()))
+                .filter_map(|entity| {
+                    Some((
+                        entity,
+                        world.get::<TilemapColliders2d>(entity)?.checkpoint_copy(),
+                    ))
                 })
                 .collect(),
         )
@@ -33,9 +42,16 @@ impl TilemapColliderCheckpoint2d {
             return Err(missing);
         }
         let extra: Vec<_> = world
-            .iter_entities()
-            .filter(|row| row.contains::<TilemapColliders2d>() && !self.0.contains_key(&row.id()))
-            .map(|row| row.id())
+            .component_id::<TilemapColliders2d>()
+            .into_iter()
+            .flat_map(|tilemaps| {
+                world
+                    .archetypes()
+                    .iter()
+                    .filter(move |arch| arch.contains(tilemaps))
+                    .flat_map(|arch| arch.entities().iter().map(|row| row.id()))
+            })
+            .filter(|entity| !self.0.contains_key(entity))
             .collect();
         for entity in extra {
             world.entity_mut(entity).remove::<TilemapColliders2d>();
