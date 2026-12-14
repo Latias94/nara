@@ -201,6 +201,7 @@ function launch(executable, profile, overrides, stderrFile) {
   const windows = process.platform === "win32";
   const flags = ["--headless=new", "--no-first-run", "--no-default-browser-check",
     "--disable-crash-reporter", "--disable-background-networking",
+    "--disable-background-mode", "--disable-extensions", "--disable-component-update",
     `--window-size=${WIDTH},${HEIGHT}`, `--user-data-dir=${profile}`, "--remote-debugging-port=0"];
   if (!overrides.browserSandbox) flags.push("--no-sandbox");
   if (overrides.gpuSandboxDisabled) flags.push("--disable-gpu-sandbox");
@@ -237,7 +238,49 @@ function launch(executable, profile, overrides, stderrFile) {
   const raw = stderrFile && createWriteStream(stderrFile, { flags: "wx" });
   const rawFinished = raw && finished(raw).then(() => null, (error) => error);
   if (raw) child.stderr.pipe(raw);
+  let windowsDescendants = [];
+  const captureWindowsDescendants = async () => {
+    if (!windows || !child.pid) return;
+    const proc = spawn(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$root=[int]$env:NARA_E2E_ROOT_PID; $all=Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name; $byParent=@{}; foreach($p in $all){ $k=[int]$p.ParentProcessId; if(-not $byParent.ContainsKey($k)){ $byParent[$k]=@() }; $byParent[$k]+=$p }; $q=[System.Collections.Queue]::new(); $q.Enqueue($root); $out=@(); while($q.Count -gt 0){ $cur=$q.Dequeue(); if($byParent.ContainsKey($cur)){ foreach($c in $byParent[$cur]){ $out+=\"$($c.ProcessId):$($c.Name)\"; $q.Enqueue([int]$c.ProcessId) } } }; $out -join ','",
+      ],
+      { windowsHide: true, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, NARA_E2E_ROOT_PID: String(child.pid) } },
+    );
+    let out = "";
+    proc.stdout.setEncoding("utf8");
+    proc.stdout.on("data", (chunk) => { out += chunk; });
+    await deadline(once(proc, "exit"), 4000, "capture browser descendants").catch(() => {});
+    if (proc.pid && proc.exitCode === null && proc.signalCode === null) proc.kill();
+    proc.unref();
+    windowsDescendants = out.trim().split(",").filter(Boolean).map((item) => {
+      const [pid, ...name] = item.split(":");
+      return { pid: Number(pid), name: name.join(":") };
+    }).filter((item) => Number.isInteger(item.pid) && item.pid > 0 && item.name);
+  };
+  const reapWindowsDescendants = async () => {
+    if (!windows || !windowsDescendants.length) return;
+    const specs = windowsDescendants.map((item) => `${item.pid}:${item.name}`).join(",");
+    const reaper = spawn(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "foreach($pair in ($env:NARA_E2E_DESCENDANTS -split ',')){ $parts=$pair -split ':',2; if($parts.Count -eq 2){ $pidNum=[int]$parts[0]; $want=$parts[1]; $p=Get-CimInstance Win32_Process -Filter \"ProcessId=$pidNum\" -ErrorAction SilentlyContinue; if($p -and $p.Name -eq $want){ Stop-Process -Id $pidNum -Force -ErrorAction SilentlyContinue } } }",
+      ],
+      { windowsHide: true, stdio: "ignore", env: { ...process.env, NARA_E2E_DESCENDANTS: specs } },
+    );
+    await deadline(once(reaper, "exit"), 4000, "reap browser descendants").catch(() => {});
+    if (reaper.pid && reaper.exitCode === null && reaper.signalCode === null) reaper.kill();
+    reaper.unref();
+  };
   return {
+    reapWindowsDescendants,
     async cdp() {
       const port = await until(async () => {
         if (spawnError) throw spawnError;
@@ -259,6 +302,7 @@ function launch(executable, profile, overrides, stderrFile) {
     },
     async stop(browser) {
       try {
+        await captureWindowsDescendants();
         if (browser) {
           await deadline(browser.call("Browser.close"), 1500, "Browser.close").catch(() => {});
           browser.close();
@@ -606,12 +650,17 @@ async function run(args) {
         const resolved = await realpath(profile);
         if (path.dirname(resolved) !== scratch) throw new Error("Browser profile escaped scratch directory");
         const removeEnd = performance.now() + 15_000;
+        let reapedWindowsHelpers = false;
         while (true) {
           try {
             await deadline(rm(resolved, { recursive: true, force: true }), 5000, "browser profile removal");
             return;
           } catch (error) {
             if (!isTransientProfileRemovalError(error.code) || performance.now() >= removeEnd) throw error;
+            if (process.platform === "win32" && !reapedWindowsHelpers) {
+              reapedWindowsHelpers = true;
+              await child?.reapWindowsDescendants?.();
+            }
             await sleep(250);
           }
         }

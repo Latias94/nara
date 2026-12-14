@@ -16,25 +16,26 @@ skin HintSkin {
 }
 
 component Hud() {
-    row(
-        skin: HudSkin,
-        inset_start: $view.safe_start + 16px,
-        inset_end: $view.safe_end + 16px,
-        inset_top: $view.safe_top + 16px,
-    ) {
-        row(skin: HintSkin) {
-            text("WASD  /  Move into the wall to play a sound", font_size: 18px, color: #e2f7ff)
-        }
+    row(skin: HintSkin) {
+        text("WASD  /  Move into the wall to play a sound", font_size: 18px, color: #e2f7ff)
     }
 }
 
 export component GameHud() {
-    Hud()
-    text(
-        f"Wall hits {hits}",
-        skin: HintSkin,
-        inset_start: $view.safe_start + 16px,
-        inset_bottom: $view.safe_bottom + 16px,
-        color: #e2f7ff,
-    )
+    col(
+        skin: HudSkin,
+        w: .fill,
+        h: .fill,
+        align_y: .space_between,
+        align_x: .start,
+        pad_start: $view.safe_start + 16px,
+        pad_end: $view.safe_end + 16px,
+        pad_top: $view.safe_top + 16px,
+        pad_bottom: $view.safe_bottom + 16px,
+    ) {
+        Hud()
+        row(skin: HintSkin) {
+            text(f"Wall hits {hits}", font_size: 16px, color: #e2f7ff)
+        }
+    }
 }

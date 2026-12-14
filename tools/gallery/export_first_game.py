@@ -15,6 +15,7 @@ from tools.webgpu_e2e.qualify import CARGO, REPO, generate_project
 
 def export(cli: Path, scratch: Path, output: Path) -> None:
     scratch.mkdir(parents=True, exist_ok=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="gallery-web-", dir=scratch) as directory:
         project = Path(directory) / "first_game"
         generate_project(project, "first_game")
