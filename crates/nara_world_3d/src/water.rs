@@ -134,6 +134,7 @@ struct WaterDraw {
 
 struct PendingWater {
     entity: Entity,
+    is_river: bool,
     grid: GridKey,
     uniform: WaterUniform,
     foam: FoamUniform,
@@ -150,6 +151,7 @@ struct PendingWater {
 #[derive(Default)]
 pub struct WaterFeature3d {
     extraction: SurfaceExtraction<Water3d>,
+    surfaces: Vec<ExtractedWater>,
     foam_pose_path: FoamPosePath,
     foam_poses: Vec<FoamPose>,
     visible: HashMap<nara_render_core::RenderViewId, VisibleWater>,
@@ -167,6 +169,11 @@ pub struct WaterFeature3d {
     bytes: Vec<u8>,
     pending: Vec<PendingWater>,
     draws: Vec<WaterDraw>,
+}
+
+struct ExtractedWater {
+    surface: Surface<Water3d>,
+    is_river: bool,
 }
 
 struct VisibleWater {
@@ -255,15 +262,28 @@ impl RenderFeature3d for WaterFeature3d {
 
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.extraction.capture(world, frames);
+        self.surfaces.clear();
+        self.surfaces.extend(
+            self.extraction
+                .surfaces
+                .drain(..)
+                .map(|surface| ExtractedWater {
+                    surface,
+                    is_river: false,
+                }),
+        );
         let origin = world
             .get_resource::<WorldOriginOffset3d>()
             .copied()
             .unwrap_or_default();
         if self.world_id != Some(world.id()) {
-            self.river_query = QueryState::try_new(world);
+            self.river_query = None;
             self.rivers.clear();
             self.phase = WaterPhase3d::default();
             self.elapsed = 0.0;
+        }
+        if self.river_query.is_none() {
+            self.river_query = QueryState::try_new(world);
         }
         if let Some(query) = &mut self.river_query {
             query.update_archetypes(world);
@@ -281,8 +301,7 @@ impl RenderFeature3d for WaterFeature3d {
                     }
                 }
             }
-            self.extraction
-                .surfaces
+            self.surfaces
                 .extend(query.iter_manual(world).filter_map(|(entity, _)| {
                     let ribbon = self.rivers.get(&entity)?;
                     let anchor = origin.world_f64_to_local(ribbon.anchor.as_dvec3().to_array());
@@ -291,14 +310,17 @@ impl RenderFeature3d for WaterFeature3d {
                         ribbon.material(),
                         Affine3A::from_translation(anchor),
                     )
+                    .map(|surface| ExtractedWater {
+                        surface,
+                        is_river: true,
+                    })
                 }));
         }
         self.foam_poses.clear();
         self.foam_poses.extend(
-            self.extraction
-                .surfaces
+            self.surfaces
                 .iter()
-                .map(|surface| self.foam_pose_path.capture(world, surface, origin)),
+                .map(|entry| self.foam_pose_path.capture(world, &entry.surface, origin)),
         );
         let elapsed = water_elapsed_from_time(
             world,
@@ -306,7 +328,7 @@ impl RenderFeature3d for WaterFeature3d {
         );
         self.draws.clear();
         self.interactors.clear();
-        if !self.extraction.surfaces.is_empty() {
+        if !self.surfaces.is_empty() {
             self.interactors.extend(world_interactor_samples(world));
         }
         self.environment = EnvironmentSnapshot3d::capture(world);
@@ -325,15 +347,15 @@ impl RenderFeature3d for WaterFeature3d {
             };
             let frustum = SurfaceFrustum::new(view);
             let mut surfaces = self
-                .extraction
                 .surfaces
                 .iter()
                 .enumerate()
-                .filter(|(_, surface)| {
+                .filter(|(_, ExtractedWater { surface, is_river })| {
                     mask.intersects(surface.component.render_layers)
                         && surface.component.has_surface()
                         && frustum.as_ref().is_none_or(|frustum| {
-                            if let Some(ribbon) = self.rivers.get(&surface.entity) {
+                            if *is_river {
+                                let ribbon = &self.rivers[&surface.entity];
                                 return frustum.intersects(
                                     ribbon.bounds,
                                     surface.world_from_local,
@@ -363,19 +385,16 @@ impl RenderFeature3d for WaterFeature3d {
                         .as_dvec3()
                         .distance_squared(eye.as_dvec3())
                 };
-                self.rivers
-                    .contains_key(&a.entity)
-                    .cmp(&self.rivers.contains_key(&b.entity))
-                    .then_with(|| {
-                        distance(a)
-                            .total_cmp(&distance(b))
-                            .then_with(|| a.entity.cmp(&b.entity))
-                    })
+                a.is_river.cmp(&b.is_river).then_with(|| {
+                    distance(&a.surface)
+                        .total_cmp(&distance(&b.surface))
+                        .then_with(|| a.surface.entity.cmp(&b.surface.entity))
+                })
             });
             if !surfaces.is_empty() {
                 let foam_layers = surfaces
                     .iter()
-                    .take_while(|(_, surface)| !self.rivers.contains_key(&surface.entity))
+                    .take_while(|(_, surface)| !surface.is_river)
                     .count()
                     .min(gpu::FOAM_LAYERS_PER_VIEW.min(foam_remaining) as usize)
                     as u32;
@@ -401,7 +420,7 @@ impl RenderFeature3d for WaterFeature3d {
         self.world_id = Some(world.id());
         self.reflections.clear();
         if let Some(reflections) = world.get_resource::<WaterPlanarReflections>() {
-            for surface in &self.extraction.surfaces {
+            for ExtractedWater { surface, .. } in &self.surfaces {
                 if let Some(&WaterPlanarReflection(handle)) =
                     world.get::<WaterPlanarReflection>(surface.entity)
                     && let Some(reflection) = reflections.0.get(&handle)
@@ -470,10 +489,10 @@ impl RenderFeature3d for WaterFeature3d {
             return Ok(());
         };
         for &index in &visible.surfaces {
-            let surface = &self.extraction.surfaces[index];
+            let ExtractedWater { surface, is_river } = &self.surfaces[index];
+            let is_river = *is_river;
             let foam_pose = self.foam_poses[index];
             let water = surface.component;
-            let is_river = self.rivers.contains_key(&surface.entity);
             let reflection = self
                 .reflections
                 .get(&surface.entity)
@@ -670,6 +689,7 @@ impl RenderFeature3d for WaterFeature3d {
             };
             self.pending.push(PendingWater {
                 entity: surface.entity,
+                is_river,
                 grid,
                 uniform,
                 foam,
@@ -745,15 +765,14 @@ impl RenderFeature3d for WaterFeature3d {
         });
         for (ordinal, draw) in self.pending.drain(..).enumerate() {
             let offset = ordinal * layout.stride;
-            let (index, count, ring_start, vertices) =
-                if let Some(ribbon) = self.rivers.get_mut(&draw.entity) {
-                    let buffers = ribbon.buffers(gpu)?;
-                    (buffers.indices, buffers.count, 0, Some(buffers.vertices))
-                } else {
-                    let grid = state.grid(gpu, draw.grid)?;
-                    (grid.indices.clone(), grid.count, grid.ring_start, None)
-                };
-            let is_river = vertices.is_some();
+            let (index, count, ring_start, vertices) = if draw.is_river {
+                let buffers = self.rivers.get_mut(&draw.entity).unwrap().buffers(gpu)?;
+                (buffers.indices, buffers.count, 0, Some(buffers.vertices))
+            } else {
+                let grid = state.grid(gpu, draw.grid)?;
+                (grid.indices.clone(), grid.count, grid.ring_start, None)
+            };
+            let is_river = draw.is_river;
             self.pipelines[usize::from(is_river)]
                 .get_or_insert_with(|| state.pipeline(gpu.device(), view, is_river));
             let (displacement, normal) = if let Some(config) = draw.spectrum {
@@ -1043,5 +1062,46 @@ mod culling_tests {
             EnvironmentSnapshot3d::capture(&world),
             false
         ));
+    }
+
+    #[test]
+    fn late_river_is_extracted_and_keeps_its_own_surface_kind() {
+        let mut world = World::new();
+        let camera = world.spawn_empty().id();
+        let viewport = ViewportRect::new(0, 0, 32, 32).unwrap();
+        let mapping = Projection3d::Orthographic {
+            viewport_height: 24.0,
+            near: 0.1,
+            far: 50.0,
+        }
+        .view_mapping(
+            Mat4::from_translation(Vec3::Y * 15.0)
+                * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            viewport,
+        )
+        .unwrap();
+        let frame = crate::gpu::test_frame([(camera, mapping)]);
+        let entity = world
+            .spawn((
+                Water3d::default(),
+                nara_scene::spatial::GlobalTransform3d::IDENTITY,
+                nara_scene::spatial::InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let mut feature = WaterFeature3d::default();
+        feature.extract(&world, &[&frame]);
+        assert_eq!(feature.surfaces.len(), 1);
+        assert!(feature.river_query.is_none());
+        world.entity_mut(entity).insert(River3d::default());
+        feature.extract(&world, &[&frame]);
+        let entries: Vec<_> = feature.visible[&frame.views()[0].id]
+            .surfaces
+            .iter()
+            .map(|&index| {
+                let entry = &feature.surfaces[index];
+                (entry.surface.entity, entry.is_river)
+            })
+            .collect();
+        assert_eq!(entries, [(entity, false), (entity, true)]);
     }
 }

@@ -49,6 +49,7 @@ pub(crate) fn update_water(
     field.rebuild(
         rivers.iter(),
         waters.iter().map(|(water, transform)| {
+            // These inputs animate the buoyancy surface after the calm column determines ice.
             let (seconds, wind) = water.environment_inputs(environment, seconds);
             HydrologyWaterBody3d {
                 water: *water,

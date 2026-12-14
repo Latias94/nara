@@ -6,14 +6,14 @@ use nara_core::{Aabb3d, Mat3, Mat4, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
     FeatureHook, FeatureTextureRead, RenderFeature3d, RenderFeature3dPrepare,
-    RenderFeature3dShadowCasterView, RenderFeature3dView, WorldAccumulationFieldMetadata,
-    WorldFieldShared,
+    RenderFeature3dShadowCasterView, RenderFeature3dView, ViewBlackboard,
+    WorldAccumulationFieldMetadata, WorldFieldShared,
 };
 use nara_render_core::{
     ExtractedView, RenderFramePacket,
-    gpu::{GpuAllocationId, WgpuRenderError, bind_group},
+    gpu::{GpuAllocationId, SubmissionFieldTexture, WgpuRenderError, bind_group},
 };
-use nara_render_data::{TerrainMaterialSet3d, TerrainMaterialSplat3d};
+use nara_render_data::{RenderLayers, TerrainMaterialSet3d, TerrainMaterialSplat3d};
 
 use crate::{
     clipmap::{MAX_RINGS, RingIndices, effective_ring_count, ring_resolution, ring_transforms},
@@ -30,6 +30,35 @@ use super::{
     textures::{TerrainTextureCache, TerrainTextures},
 };
 use crate::{SurfaceAccumulation3d, SurfaceAccumulationOverrides3d};
+
+fn terrain_accumulation<'a>(
+    board: &'a ViewBlackboard<'_, '_>,
+    mask: RenderLayers,
+) -> Result<
+    (
+        Option<SubmissionFieldTexture<'a>>,
+        Option<&'a WorldAccumulationFieldMetadata>,
+    ),
+    WgpuRenderError,
+> {
+    let Some(metadata) = board
+        .get::<WorldAccumulationFieldMetadata>()
+        .filter(|metadata| mask.intersects(metadata.render_layers))
+    else {
+        return Ok((None, None));
+    };
+    let Some(field) = board.submission_field(WorldFieldShared::ACCUMULATION)? else {
+        return Ok((None, None));
+    };
+    let layers = field.texture.target.view.texture().depth_or_array_layers();
+    if metadata.cascade_count > 3 || metadata.cascade_count > layers {
+        return Err(WgpuRenderError::Validation(format!(
+            "terrain accumulation has {} cascades for a {layers}-layer texture (maximum 3)",
+            metadata.cascade_count,
+        )));
+    }
+    Ok((Some(field), Some(metadata)))
+}
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod gpu_tests;
@@ -840,13 +869,12 @@ impl TerrainFeature3d {
         let state = self
             .gpu
             .get_or_insert_with(|| TerrainGpu::new(gpu, self.submission));
-        let coverage = board.submission_field(WorldFieldShared::ACCUMULATION)?;
+        let (coverage, accumulation) = terrain_accumulation(board, mask)?;
         let coverage_id = coverage.and_then(|field| field.texture.allocation_id);
         let coverage_view = coverage.map_or_else(
             || state.textures.fallback.clone(),
             |field| field.texture.target.view.clone(),
         );
-        let accumulation = coverage.and_then(|_| board.get::<WorldAccumulationFieldMetadata>());
         let settings = board
             .get::<SurfaceAccumulation3d>()
             .copied()
@@ -986,13 +1014,12 @@ impl TerrainFeature3d {
         let state = self
             .gpu
             .get_or_insert_with(|| TerrainGpu::new(gpu, self.submission));
-        let coverage = board.submission_field(WorldFieldShared::ACCUMULATION)?;
+        let (coverage, accumulation) = terrain_accumulation(board, mask)?;
         let coverage_id = coverage.and_then(|field| field.texture.allocation_id);
         let coverage_view = coverage.map_or_else(
             || state.textures.fallback.clone(),
             |field| field.texture.target.view.clone(),
         );
-        let accumulation = coverage.and_then(|_| board.get::<WorldAccumulationFieldMetadata>());
         let settings = board
             .get::<SurfaceAccumulation3d>()
             .copied()
@@ -1095,3 +1122,7 @@ impl TerrainFeature3d {
         Ok(())
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../tests/unit/surface_terrain_seam.rs"]
+mod surface_terrain_seam;

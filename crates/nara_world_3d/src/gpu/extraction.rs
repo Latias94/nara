@@ -138,6 +138,38 @@ pub(crate) fn virtual_elapsed(world: &World, frames: &[&RenderFramePacket]) -> f
         .map_or(0.0, |time| time.elapsed_seconds())
 }
 
+pub(crate) fn camera_position(world: &World, view: &ExtractedView) -> Option<Vec3> {
+    let mapping = view.mapping_3d()?;
+    if let Some(eye) = mapping
+        .camera_world_position()
+        .filter(|eye| eye.is_finite())
+    {
+        return Some(eye);
+    }
+    let inverse = mapping.clip_to_world_matrix();
+    let position = if let Some(projection) = mapping.view_to_clip_matrix() {
+        (inverse * projection).w_axis
+    } else if inverse.z_axis.w != 0.0 {
+        // A perspective eye projects to the homogeneous direction of clip depth.
+        inverse.z_axis
+    } else {
+        // For an affine mapping, the camera's depth along the center ray is ambiguous.
+        // Prefer its ECS pose when it agrees with the captured center ray.
+        if let Some(eye) = world
+            .get::<GlobalTransform3d>(view.camera_entity)
+            .map(GlobalTransform3d::translation)
+            && mapping
+                .project(eye)
+                .is_some_and(|clip| clip.truncate().abs().max_element() <= 1.0e-4)
+        {
+            return Some(eye);
+        }
+        inverse.w_axis
+    };
+    let eye = position.truncate() / position.w;
+    Some(if eye.is_finite() { eye } else { Vec3::ZERO })
+}
+
 /// Frame-local culling uses camera-relative coordinates to preserve small bounds at large origins.
 pub(crate) struct SurfaceFrustum {
     clip: Frustum,
@@ -167,4 +199,39 @@ impl SurfaceFrustum {
             })
             .is_none_or(|bounds| self.clip.intersects_aabb(bounds))
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_frame(
+    cameras: impl IntoIterator<Item = (Entity, nara_core::ViewMapping3d)>,
+) -> RenderFramePacket {
+    use nara_core::Color;
+    use nara_render_core::{
+        Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
+        RenderTarget, RenderViewId, ViewLoadOp, ViewportRect, build_image_render_frame_packet,
+    };
+
+    let extent = Extent2d::new(32, 32).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let mut views = ExtractedViews::default();
+    for (order, (camera_entity, mapping)) in cameras.into_iter().enumerate() {
+        views.push(ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity,
+            viewport,
+            mapping: mapping.into(),
+            target: RenderTarget::Image(image.image()),
+            order: order as i32,
+            load: ViewLoadOp::Clear(Color::BLACK),
+        });
+    }
+    build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        0,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap()
 }

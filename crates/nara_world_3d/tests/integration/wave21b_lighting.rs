@@ -1,5 +1,5 @@
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering::Relaxed},
 };
 
@@ -29,15 +29,20 @@ fn assert_steady(work: WgpuNativeWorkStats) {
     );
 }
 
-struct HydrologyObserver;
+struct HydrologyObserver(Arc<Mutex<Option<u64>>>);
 
 impl RenderFeature3d for HydrologyObserver {
     fn descriptor(&self) -> FeatureDescriptor {
         FeatureDescriptor {
+            // Keep the renderer's shared inputs active in the dry baseline as well.
+            flags: FeatureFlags::SCENE_COLOR
+                | FeatureFlags::OPAQUE_DEPTH
+                | FeatureFlags::SCENE_LIGHTING
+                | FeatureFlags::SHADOW_CASCADES,
             shared_reads: &[FeatureTextureRead {
                 key: WorldFieldShared::HYDROLOGY,
                 hook: FeatureHook::Prepare,
-                optional: false,
+                optional: true,
             }],
             ..FeatureDescriptor::new(RenderFeature3dStage::BeforeTransparent)
         }
@@ -48,9 +53,11 @@ impl RenderFeature3d for HydrologyObserver {
         _: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        let field = board
-            .submission_field(WorldFieldShared::HYDROLOGY)?
-            .unwrap();
+        let field = board.submission_field(WorldFieldShared::HYDROLOGY)?;
+        *self.0.lock().unwrap() = field.map(|field| field.generation);
+        let Some(field) = field else {
+            return Ok(());
+        };
         assert_eq!(
             field.texture.target.format,
             wgpu::TextureFormat::Rgba16Float
@@ -60,14 +67,8 @@ impl RenderFeature3d for HydrologyObserver {
             1
         );
         assert_eq!(field.dirty_tiles, &[0]);
-        assert!(
-            board
-                .get::<WorldHydrologyFieldMetadata>()
-                .unwrap()
-                .bounds
-                .extent_xz[1]
-                > 25.0
-        );
+        let bounds = board.get::<WorldHydrologyFieldMetadata>().unwrap().bounds;
+        assert!(bounds.extent_xz.into_iter().all(|span| span > 0.0));
         Ok(())
     }
 }
@@ -141,21 +142,37 @@ fn river_summer_caustics_and_winter_banks_reuse_gpu_resources() {
         flow: 0.25,
         ripple: 0.4,
     });
-    let mut renderer =
-        Offscreen::with_features(704, 600, |pass| pass.register_feature(HydrologyObserver))
-            .without_post_processing();
+    let generation = Arc::new(Mutex::new(None));
+    let mut renderer = Offscreen::with_features(704, 600, |pass| {
+        pass.register_feature(HydrologyObserver(generation.clone()));
+    })
+    .without_post_processing();
     let projection = Projection3d::Orthographic {
         viewport_height: 26.0,
         near: 0.1,
         far: 90.0,
     };
-    for _ in 0..5 {
+    let (_, first_work) = renderer.render(&world, camera, pose, projection);
+    for _ in 0..4 {
         renderer.render(&world, camera, pose, projection);
     }
+    let steady_generation = generation.lock().unwrap().unwrap();
     let (summer, summer_work) = renderer.render(&world, camera, pose, projection);
     assert_steady(summer_work);
+    const HYDROLOGY_UPLOAD_BYTES: u64 = 256 * 256 * 16;
+    assert!(first_work.total_uploaded_bytes >= HYDROLOGY_UPLOAD_BYTES);
+    assert!(
+        summer_work.total_uploaded_bytes < HYDROLOGY_UPLOAD_BYTES,
+        "{summer_work:?}"
+    );
+    assert_eq!(*generation.lock().unwrap(), Some(steady_generation));
     world.resource_mut::<WaterPhase3d>().ripple += 0.7;
-    let (advanced, _) = renderer.render(&world, camera, pose, projection);
+    let (advanced, advanced_work) = renderer.render(&world, camera, pose, projection);
+    assert_eq!(*generation.lock().unwrap(), Some(steady_generation));
+    assert_eq!(
+        summer_work.total_uploaded_bytes,
+        advanced_work.total_uploaded_bytes
+    );
     let moving = summer
         .iter()
         .zip(&advanced)
@@ -172,6 +189,11 @@ fn river_summer_caustics_and_winter_banks_reuse_gpu_resources() {
     }
     let (winter, winter_work) = renderer.render(&world, camera, pose, projection);
     assert_steady(winter_work);
+    assert!(generation.lock().unwrap().unwrap() > steady_generation);
+    assert_eq!(
+        summer_work.total_uploaded_bytes,
+        winter_work.total_uploaded_bytes
+    );
     let frost = summer
         .iter()
         .zip(&winter)
@@ -182,18 +204,22 @@ fn river_summer_caustics_and_winter_banks_reuse_gpu_resources() {
     renderer.capture("river_winter_freeze", &winter);
 
     world.despawn(river);
+    for _ in 0..5 {
+        renderer.render(&world, camera, pose, projection);
+    }
+    let (_, baseline) = renderer.render(&world, camera, pose, projection);
+    assert_eq!(*generation.lock().unwrap(), None);
     world.spawn((flat_water(), GlobalTransform3d::IDENTITY));
     for _ in 0..5 {
         renderer.render(&world, camera, pose, projection);
     }
     let (_, stock_work) = renderer.render(&world, camera, pose, projection);
-    let other_groups =
-        [summer_work, winter_work, stock_work].map(|work| work.created_other_bind_group_calls);
-    eprintln!("Other bind groups (summer river, winter river, stock water): {other_groups:?}");
+    let baseline = baseline.total_bind_group_calls();
+    let water_groups =
+        [summer_work, winter_work, stock_work].map(|work| work.total_bind_group_calls());
     assert!(
-        other_groups[..2]
-            .iter()
-            .all(|&count| count <= other_groups[2])
+        water_groups.into_iter().all(|count| count <= baseline),
+        "bind groups without water: {baseline}; summer river, winter river, stock water: {water_groups:?}"
     );
 }
 

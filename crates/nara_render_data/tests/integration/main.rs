@@ -6,3 +6,5 @@ mod multi_mesh_3d;
 mod reflection_capture3d;
 mod subtree_components;
 mod surface_accumulation;
+
+mod hydrology3d;

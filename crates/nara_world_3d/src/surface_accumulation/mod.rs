@@ -1,19 +1,23 @@
 mod gpu;
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use nara_app::VirtualTime;
 use nara_core::{Aabb3d, Mat3, Mat4, Vec3};
-use nara_ecs::{Entity, World};
+use nara_ecs::{ChildOf, Entity, World};
 use nara_render_3d::{
     FeatureDescriptor, FeatureFlags, Gpu3dPass, RenderFeature3d, RenderFeature3dStage,
     ViewMetadata, WorldAccumulationFieldMetadata, WorldFieldBounds3d, WorldFieldShared,
     WorldTerrainHeightFieldMetadata,
 };
 use nara_render_core::{
-    Extent2d, ExtractedView, RenderFramePacket,
+    Extent2d, ExtractedView, RenderFramePacket, RenderViewId,
     gpu::{PooledTextureDescriptor, SubmissionPassContext, SubmissionPassPlan, WgpuRenderError},
 };
+use nara_render_data::RenderLayers;
 use nara_scene::{
     EnvironmentFrame3d, WorldOriginOffset3d,
     spatial::{GlobalTransform3d, Transform3d, wind3d::EnvironmentSnapshot3d},
@@ -22,13 +26,14 @@ use nara_scene::{
 use crate::{
     SurfaceAccumulation3d, SurfaceAccumulationShelter3d, SurfaceAccumulationWarmSource3d,
     Terrain3d, WorldInteractor3d, WorldInteractorState3d,
-    gpu::{ComponentQuery, Surface, SurfaceExtraction, finite, padded_mat3},
+    gpu::{ComponentQuery, Surface, SurfaceExtraction, camera_position, finite, padded_mat3},
 };
 
 use self::gpu::{AccumulationGpu, HeightParams, Source};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Published {
+    view_layers: HashMap<RenderViewId, RenderLayers>,
     accumulation: Option<(WorldAccumulationFieldMetadata, SurfaceAccumulation3d)>,
     height: Option<WorldTerrainHeightFieldMetadata>,
 }
@@ -83,21 +88,30 @@ impl RenderFeature3d for MetadataPublisher {
         }
     }
 
-    fn publish_view_metadata(&self, _: &ExtractedView, metadata: &mut ViewMetadata) {
-        publish(
-            *self.0.lock().unwrap_or_else(PoisonError::into_inner),
-            metadata,
-        );
+    fn publish_view_metadata(&self, view: &ExtractedView, metadata: &mut ViewMetadata) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .publish(view, metadata);
     }
 }
 
-fn publish(fields: Published, metadata: &mut ViewMetadata) {
-    if let Some((bounds, settings)) = fields.accumulation {
-        metadata.insert(bounds);
-        metadata.insert(settings);
-    }
-    if let Some(height) = fields.height {
-        metadata.insert(height);
+impl Published {
+    fn publish(&self, view: &ExtractedView, metadata: &mut ViewMetadata) {
+        let Some(layers) = self.view_layers.get(&view.id) else {
+            return;
+        };
+        if let Some((bounds, settings)) = self.accumulation
+            && layers.intersects(bounds.render_layers)
+        {
+            metadata.insert(bounds);
+            metadata.insert(settings);
+        }
+        if let Some(height) = self.height
+            && layers.intersects(height.render_layers)
+        {
+            metadata.insert(height);
+        }
     }
 }
 
@@ -115,29 +129,29 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
         self.height = None;
         self.accumulation = None;
 
-        if let Some((frame, eye)) = frames.iter().find_map(|frame| {
+        let config = self
+            .config
+            .first_enabled(world, |s| s.enabled && s.validate().is_ok());
+        let explicit_anchor = config.and_then(|(entity, _)| position(world, entity));
+        if let Some((frame, view)) = frames.iter().find_map(|frame| {
             frame
                 .views()
                 .iter()
-                .find_map(|view| {
-                    view.mapping_3d()?
-                        .camera_world_position()
-                        .filter(|eye| eye.is_finite())
-                })
-                .map(|eye| (*frame, eye))
+                .find(|view| view.mapping_3d().is_some())
+                .map(|view| (*frame, view))
         }) {
             let origin = world
                 .get_resource::<WorldOriginOffset3d>()
                 .copied()
                 .unwrap_or_default();
-            let eye = relative(frame.world_origin_offset(), origin.accumulated_offset) + eye;
-            let config = self
-                .config
-                .first_enabled(world, |s| s.enabled && s.validate().is_ok());
-            let anchor = config
-                .and_then(|(entity, _)| position(world, entity))
-                .unwrap_or(eye);
-            let absolute_anchor = origin.local_to_world_f64(anchor);
+            let absolute_anchor = explicit_anchor.map_or_else(
+                || {
+                    let eye = camera_position(world, view).unwrap_or_default();
+                    let offset = frame.world_origin_offset();
+                    std::array::from_fn(|i| offset[i] + f64::from(eye[i]))
+                },
+                |anchor| origin.local_to_world_f64(anchor),
+            );
             self.height =
                 self.surfaces
                     .surfaces
@@ -168,7 +182,22 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
                     });
                 let environment =
                     EnvironmentSnapshot3d::capture(world).current(clock.elapsed_seconds());
-                let metadata = cascade_bounds(settings, basis);
+                let anchor_layers = if explicit_anchor.is_some() {
+                    world
+                        .get::<RenderLayers>(entity)
+                        .copied()
+                        .unwrap_or_default()
+                } else {
+                    self.surfaces
+                        .view_layers
+                        .get(&view.id)
+                        .copied()
+                        .unwrap_or_default()
+                };
+                let layers = self.height.as_ref().map_or(anchor_layers, |height| {
+                    anchor_layers.union(height.metadata.render_layers)
+                });
+                let metadata = cascade_bounds(settings, basis, layers);
                 capture_sources(
                     world,
                     relative(basis, origin.accumulated_offset),
@@ -186,25 +215,22 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
             }
         }
 
-        *self
+        let mut published = self
             .published
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Published {
-            accumulation: self
-                .accumulation
-                .map(|frame| (frame.metadata, frame.settings)),
-            height: self.height.as_ref().map(|height| height.metadata),
-        };
+            .unwrap_or_else(PoisonError::into_inner);
+        published.view_layers.clone_from(&self.surfaces.view_layers);
+        published.accumulation = self
+            .accumulation
+            .map(|frame| (frame.metadata, frame.settings));
+        published.height = self.height.as_ref().map(|height| height.metadata);
     }
 
-    fn publish_view_metadata(&self, _: &ExtractedView, metadata: &mut ViewMetadata) {
-        publish(
-            *self
-                .published
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-            metadata,
-        );
+    fn publish_view_metadata(&self, view: &ExtractedView, metadata: &mut ViewMetadata) {
+        self.published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .publish(view, metadata);
     }
 
     fn plan_pre_visibility(
@@ -270,6 +296,7 @@ fn field_descriptor(extent: Extent2d, layers: Option<u32>) -> PooledTextureDescr
 fn cascade_bounds(
     settings: SurfaceAccumulation3d,
     basis: [f64; 3],
+    render_layers: RenderLayers,
 ) -> WorldAccumulationFieldMetadata {
     let [x, y, z] = basis;
     let spans = settings.cascade_extents_m;
@@ -291,7 +318,7 @@ fn cascade_bounds(
     WorldAccumulationFieldMetadata {
         cascades,
         cascade_count: spans.into_iter().filter(|&v| v > 0.0).count() as u32,
-        render_layers: nara_render_data::RenderLayers::ALL,
+        render_layers,
     }
 }
 
@@ -300,15 +327,18 @@ fn relative(world: [f64; 3], basis: [f64; 3]) -> Vec3 {
 }
 
 fn position(world: &World, entity: Entity) -> Option<Vec3> {
-    world
+    let local = world
+        .get::<Transform3d>(entity)
+        .map(|transform| transform.translation);
+    let global = world
         .get::<GlobalTransform3d>(entity)
-        .map(GlobalTransform3d::translation)
-        .or_else(|| {
-            world
-                .get::<Transform3d>(entity)
-                .map(|transform| transform.translation)
-        })
-        .filter(|position| position.is_finite())
+        .map(GlobalTransform3d::translation);
+    let position = if world.get::<ChildOf>(entity).is_some() {
+        global.or(local)
+    } else {
+        local.or(global)
+    };
+    position.filter(|position| position.is_finite())
 }
 
 fn distance_to_bounds(bounds: WorldFieldBounds3d, point: [f64; 3]) -> f64 {
@@ -325,28 +355,29 @@ impl HeightFrame {
         let field = &surface.component.heightfield;
         let half = field.size() * 0.5;
         let (low, high) = field.height_range();
+        let mut transform = surface.world_from_local;
+        let translation = origin.local_to_world_f64(transform.translation.into());
+        transform.translation = Vec3::ZERO.into();
         let bounds = Aabb3d::new(
             Vec3::new(-half.x, low, -half.y),
             Vec3::new(half.x, high, half.y),
         )?
-        .transformed(surface.world_from_local)?;
+        .transformed(transform)?;
         let span = bounds.max() - bounds.min();
         if !span.is_finite() || span.x <= 0.0 || span.z <= 0.0 {
             return None;
         }
-        let center = bounds.center();
-        let [x, y, z] = origin.local_to_world_f64(bounds.min());
-        let half_y = f64::from(span.y) * 0.5;
+        let min = bounds.min().as_dvec3();
+        let center = min + span.as_dvec3() * 0.5;
         let metadata = WorldTerrainHeightFieldMetadata {
             bounds: WorldFieldBounds3d {
-                min_xz: [x, z],
+                min_xz: [translation[0] + min.x, translation[2] + min.z],
                 extent_xz: [span.x, span.z],
-                height_origin_y: y + half_y,
+                height_origin_y: translation[1] + center.y,
             },
             render_layers: surface.component.settings.render_layers,
         };
-        let mut transform = surface.world_from_local;
-        transform.translation = (Vec3::from(transform.translation) - center).into();
+        transform.translation = (-center).as_vec3().into();
         let padding = (span.y * 1e-5).max(0.001);
         let shape = [field.columns() as u32, field.rows() as u32, 0, 0];
         let resolution = |samples: u32| samples.saturating_mul(2).clamp(256, 1024);
@@ -449,4 +480,78 @@ fn capture_sources(world: &World, basis: Vec3, dt: f32, sources: &mut Vec<Source
 
 fn unit(value: f32) -> f32 {
     finite(value, 0.0).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_core::{Affine3A, Vec2, ViewMapping3d};
+    use nara_scene::spatial::InheritedVisibility;
+
+    fn flat_terrain() -> Terrain3d {
+        Terrain3d::new(crate::Heightfield3dAsset::flat(4, 4, Vec2::splat(8.0), 0.25).unwrap())
+    }
+
+    #[test]
+    fn matrix_only_views_publish_fields_on_contributing_layers() {
+        let mut world = World::new();
+        let terrain_layers = RenderLayers::layer(2);
+        let anchor_layers = RenderLayers::layer(5);
+        let camera = world.spawn(terrain_layers).id();
+        let anchor_camera = world.spawn(anchor_layers).id();
+        let unrelated = world.spawn(RenderLayers::layer(7)).id();
+        let mut terrain = flat_terrain();
+        terrain.settings.render_layers = terrain_layers;
+        world.spawn((
+            terrain,
+            GlobalTransform3d::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+        let position = Vec3::new(24.0, 5.0, -48.0);
+        world.spawn((
+            SurfaceAccumulation3d::default(),
+            Transform3d::from_translation(position),
+            anchor_layers,
+        ));
+        let matrix = ViewMapping3d::new(Mat4::from_translation(Vec3::X * 400.0)).unwrap();
+        let frame = crate::gpu::test_frame([
+            (camera, matrix),
+            (anchor_camera, matrix),
+            (unrelated, matrix),
+        ]);
+        let mut producer = SurfaceAccumulationFeature3d::default();
+        producer.extract(&world, &[&frame]);
+        assert_eq!(producer.accumulation.unwrap().basis, [24.0, 0.25, -48.0]);
+        for view in frame.views() {
+            let mut metadata = ViewMetadata::default();
+            producer.publish_view_metadata(view, &mut metadata);
+            let height = metadata.get::<WorldTerrainHeightFieldMetadata>();
+            assert_eq!(
+                height.map(|height| height.render_layers),
+                (view.camera_entity == camera).then_some(terrain_layers)
+            );
+            let coverage = metadata.get::<WorldAccumulationFieldMetadata>();
+            assert_eq!(
+                coverage.map(|field| field.render_layers),
+                (view.camera_entity != unrelated).then_some(terrain_layers.union(anchor_layers))
+            );
+        }
+    }
+
+    #[test]
+    fn height_ray_and_metadata_share_submeter_center_at_large_translation() {
+        let surface = Surface::new(
+            Entity::PLACEHOLDER,
+            flat_terrain(),
+            Affine3A::from_translation(Vec3::Y * 8_388_608.0),
+        )
+        .unwrap();
+        let frame = HeightFrame::new(&surface, WorldOriginOffset3d::default()).unwrap();
+        assert_eq!(frame.metadata.bounds.height_origin_y, 8_388_608.25);
+        let local_from_world = Mat4::from_cols_array_2d(&frame.params.local_from_world);
+        assert_eq!(
+            local_from_world.transform_point3(Vec3::ZERO),
+            Vec3::Y * 0.25
+        );
+    }
 }
