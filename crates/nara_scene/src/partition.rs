@@ -7,7 +7,7 @@ use nara_asset::{AssetServer, AssetStates};
 use nara_core::{AssetId, Mat3};
 use nara_ecs::{
     DetectChanges, Entity, IntoScheduleConfigs, Query, Ref, Res, ResMut, Resource,
-    bevy_ecs::change_detection::Tick,
+    bevy_ecs::{change_detection::Tick, world::WorldId},
 };
 
 use crate::{
@@ -80,6 +80,16 @@ impl Chunk {
             inputs,
         };
     }
+
+    fn release(&self, manager: &mut SceneManager) {
+        match self.phase {
+            ChunkPhase::Preloading(preload) => {
+                manager.cancel_preload(preload);
+            }
+            ChunkPhase::Activating(instance) => manager.despawn_scene(instance),
+            ChunkPhase::Backoff { .. } => {}
+        }
+    }
 }
 
 /// Optional runtime limits for partition streaming. A `None` field uses the active grid's limit.
@@ -97,6 +107,7 @@ pub struct WorldPartitionBudget {
 pub struct WorldPartitionState {
     chunks: BTreeMap<AssetId, Chunk>,
     // PostUpdate and exact TaskUpdate use the same grid revisions, index, and demand.
+    world_id: Option<WorldId>,
     last_grid_tick: Option<Tick>,
     last_authored: Option<(Entity, Tick, WorldPartitionGrid)>,
     index: PartitionIndex,
@@ -109,6 +120,16 @@ pub struct WorldPartitionState {
 }
 
 impl WorldPartitionState {
+    /// Cancels preloads and queues partition instances for unload at the next scene update.
+    /// Pass the owning scene manager before replacing this resource or moving it to another world.
+    /// The next streaming update evaluates demand again and can request the same chunks.
+    pub fn reset(&mut self, manager: &mut SceneManager) {
+        for chunk in self.chunks.values() {
+            chunk.release(manager);
+        }
+        *self = Self::default();
+    }
+
     #[must_use]
     pub fn instance(&self, scene: AssetId) -> Option<SceneInstanceId> {
         match self.chunks.get(&scene)?.phase {
@@ -144,6 +165,7 @@ impl Demand {
 }
 
 type GridInputs<'w, 's> = (
+    WorldId,
     Res<'w, WorldPartitionGrid>,
     Query<'w, 's, (Entity, Ref<'static, WorldPartitionGridSource>)>,
     Option<Res<'w, WorldPartitionBudget>>,
@@ -203,7 +225,9 @@ impl CachedDemand {
                     #[cfg(test)]
                     &mut self.visited_cells,
                     |row, distance2| {
-                        let cell = &grid.cells[row];
+                        let Some(cell) = grid.cells.get(row) else {
+                            return;
+                        };
                         if distance2 > load2 && !chunks.contains_key(&cell.scene) {
                             return;
                         }
@@ -255,7 +279,7 @@ impl CachedDemand {
 }
 
 fn stream_chunks(
-    (grid, authored, budget): GridInputs,
+    (world_id, grid, authored, budget): GridInputs,
     origin: Res<WorldOriginOffset3d>,
     sources: Query<(Entity, &StreamingSource3d, &GlobalTransform3d)>,
     volumes: Volumes,
@@ -263,6 +287,18 @@ fn stream_chunks(
     mut state: ResMut<WorldPartitionState>,
     (server, asset_states): (Res<AssetServer>, Res<AssetStates>),
 ) {
+    if state.world_id != Some(world_id) {
+        if state.world_id.is_some() {
+            // Residency handles belong to the previous world's scene manager.
+            state.chunks.clear();
+            state.frame = 0;
+        }
+        state.world_id = Some(world_id);
+        state.last_grid_tick = None;
+        state.last_authored = None;
+        state.index = PartitionIndex::default();
+        state.demand = CachedDemand::default();
+    }
     let WorldPartitionState {
         chunks,
         last_grid_tick,
@@ -274,6 +310,7 @@ fn stream_chunks(
         index_build_count,
         #[cfg(test)]
         index_cell_comparisons,
+        ..
     } = &mut *state;
     *frame = frame.saturating_add(1);
     let frame = *frame;
@@ -347,13 +384,7 @@ fn stream_chunks(
     let mut preloads = 0;
     chunks.retain(|scene, chunk| {
         if !demand.desired.contains_key(scene) {
-            match chunk.phase {
-                ChunkPhase::Preloading(preload) => {
-                    manager.cancel_preload(preload);
-                }
-                ChunkPhase::Activating(instance) => manager.despawn_scene(instance),
-                ChunkPhase::Backoff { .. } => {}
-            }
+            chunk.release(&mut manager);
             return false;
         }
         match chunk.phase {

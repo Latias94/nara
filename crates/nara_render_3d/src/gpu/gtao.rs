@@ -48,6 +48,13 @@ pub(super) struct GtaoPipelines {
     history: history::OpaqueHistory,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SsilHistoryAdmission {
+    Disabled,
+    Reserved,
+    Exhausted,
+}
+
 impl GtaoPipelines {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -80,7 +87,7 @@ impl GtaoPipelines {
         (ao, ssil): (Option<GtaoSettings>, Option<SsilSettings>),
         (depth, raw): (RenderTargetView<'_>, RenderTargetView<'_>),
         neutral: &wgpu::TextureView,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> Result<SsilHistoryAdmission, WgpuRenderError> {
         self.clear_pending();
         validate_attachments(view.viewport, depth, None, raw)?;
         let mut uniform = GtaoView::for_reconstruction(
@@ -92,29 +99,39 @@ impl GtaoPipelines {
         .ok_or(WgpuRenderError::InvalidTarget(
             "3D screen-space lighting requires a valid camera",
         ))?;
-        let history = if let Some(settings) = ssil {
-            let history = self.history.previous(context, view, temporal, neutral)?;
-            if history.valid {
-                let previous = Mat4::from_translation(jitter.previous_ndc.extend(0.0))
-                    * temporal.prev_relative_world_to_clip;
-                let delta = (Vec3::from_array(uniform.origin).as_dvec3()
-                    - temporal.prev_origin.as_dvec3())
-                .as_vec3();
-                uniform.relative_to_prev =
-                    (previous * Mat4::from_translation(delta)).to_cols_array_2d();
-                uniform.prev_clip_to_relative = previous.inverse().to_cols_array_2d();
-                uniform.ssil = [
-                    settings.radius,
-                    settings.intensity,
-                    settings.max_radiance,
-                    settings.temporal_blend,
-                ];
-                uniform.bounce_limit = settings.bounce_limit / settings.intensity.max(1.0);
-            }
-            history.views
+        let history = if ssil.is_some() {
+            self.history.previous(context, view, temporal, neutral)?
         } else {
-            std::array::from_fn(|_| neutral.clone())
+            None
         };
+        if let (Some(settings), Some(history)) = (ssil, &history)
+            && history.valid
+        {
+            let previous = Mat4::from_translation(jitter.previous_ndc.extend(0.0))
+                * temporal.prev_relative_world_to_clip;
+            let delta = (Vec3::from_array(uniform.origin).as_dvec3()
+                - temporal.prev_origin.as_dvec3())
+            .as_vec3();
+            uniform.relative_to_prev =
+                (previous * Mat4::from_translation(delta)).to_cols_array_2d();
+            uniform.prev_clip_to_relative = previous.inverse().to_cols_array_2d();
+            uniform.ssil = [
+                settings.radius,
+                settings.intensity,
+                settings.max_radiance,
+                settings.temporal_blend,
+            ];
+            uniform.bounce_limit = settings.bounce_limit / settings.intensity.max(1.0);
+        }
+        let admission = match (ssil, &history) {
+            (None, _) => SsilHistoryAdmission::Disabled,
+            (Some(_), Some(_)) => SsilHistoryAdmission::Reserved,
+            (Some(_), None) => SsilHistoryAdmission::Exhausted,
+        };
+        let history = history.map_or_else(
+            || std::array::from_fn(|_| neutral.clone()),
+            |history| history.views,
+        );
         let uniform = context.upload_buffer(
             "nara_3d_gtao_view",
             wgpu::BufferUsages::UNIFORM,
@@ -135,7 +152,7 @@ impl GtaoPipelines {
         );
         // The graph records evaluate and then blur before advancing to the next view.
         self.pending = Some((view.id, uniform));
-        Ok(())
+        Ok(admission)
     }
 
     /// Filters visibility against the same depth, writing the input for indirect PBR lighting.

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use nara_asset::{
     AssetAppExt, AssetPlugin, RuntimeAssetSource,
@@ -38,6 +38,19 @@ fn grid_with_cell(x: i32) -> WorldPartitionGrid {
         }],
         ..Default::default()
     }
+}
+
+fn empty_scene_archive(scenes: &[AssetId]) -> Arc<NpakArchive> {
+    let mut bytes = wire::MAGIC.to_vec();
+    bytes.extend(wire::VERSION.to_le_bytes());
+    bytes.extend([0; 10]); // Header flags and the entity and column counts.
+    bytes.extend(wire::schema_digest([]));
+    bytes.extend([0; 16]); // Immediate/deferred dependencies and animation bindings.
+    let entries: Vec<_> = scenes
+        .iter()
+        .map(|&scene| NpakInput::new(scene, NpakEntryKind::Scene, &bytes, NpakCompression::None))
+        .collect();
+    Arc::new(NpakArchive::from_bytes(encode_npak(&entries).unwrap()).unwrap())
 }
 
 fn run_grid_switch(mixed: bool, start_near: bool) {
@@ -134,6 +147,138 @@ fn a_fresh_state_sees_the_unchanged_grid() {
             .resource::<WorldPartitionState>()
             .preload_count(),
         1
+    );
+}
+
+#[test]
+fn moving_state_rebuilds_the_index_when_grid_ticks_match() {
+    let mut first = app();
+    let mut second = app();
+    let mut grid = grid_with_cell(50);
+    grid.cells.push(grid_with_cell(0).cells[0]);
+    grid.max_concurrent_preloads = 0;
+    let first_scene = grid.cells[1].scene;
+    first.insert_resource(grid).unwrap();
+    first
+        .world_mut()
+        .unwrap()
+        .spawn(StreamingSource3d::default());
+
+    let second_scene = "0193f100-2222-7000-8000-000000000002".parse().unwrap();
+    let mut grid = grid_with_cell(0);
+    grid.cells[0].scene = second_scene;
+    grid.max_concurrent_preloads = 0;
+    second.insert_resource(grid).unwrap();
+    second.world_mut().unwrap().spawn((
+        StreamingSource3d::default(),
+        Transform3d::from_xyz(1.0, 0.0, 0.0),
+    ));
+
+    first.update_with_delta(Duration::ZERO).unwrap();
+    let state = first
+        .world_mut()
+        .unwrap()
+        .remove_resource::<WorldPartitionState>()
+        .unwrap();
+    assert_eq!(
+        state.demand.desired.keys().copied().collect::<Vec<_>>(),
+        [first_scene]
+    );
+    assert_eq!(
+        state.last_grid_tick,
+        second
+            .world()
+            .get_resource_change_ticks::<WorldPartitionGrid>()
+            .map(|ticks| ticks.changed)
+    );
+    second.insert_resource(state).unwrap();
+    second.update_with_delta(Duration::ZERO).unwrap();
+    let state = second.world().resource::<WorldPartitionState>();
+    assert_eq!(state.index_build_count, 2);
+    assert_eq!(
+        state.demand.desired.keys().copied().collect::<Vec<_>>(),
+        [second_scene]
+    );
+}
+
+#[test]
+fn reset_cancels_preloads_and_unloads_active_instances_before_reloading() {
+    let mut app = app();
+    let mut grid = grid_with_cell(0);
+    let active = grid.cells[0].scene;
+    let pending = "0193f100-2222-7000-8000-000000000002".parse().unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_npak_archive(empty_scene_archive(
+        &[active, pending],
+    )))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    for scene in [active, pending] {
+        load_asset_sync::<SceneAsset>(world, scene).unwrap();
+    }
+    world.insert_resource(grid.clone());
+    world.spawn(StreamingSource3d::default());
+    for _ in 0..4 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
+    let old = app
+        .world()
+        .resource::<WorldPartitionState>()
+        .instance(active)
+        .unwrap();
+    assert_eq!(
+        app.world().resource::<SceneManager>().state(old),
+        Some(&SceneLoadState::Ready)
+    );
+
+    grid.cells.push(WorldPartitionCell {
+        scene: pending,
+        ..grid.cells[0]
+    });
+    app.insert_resource(grid.clone()).unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    let ChunkPhase::Preloading(preload) =
+        world.resource::<WorldPartitionState>().chunks[&pending].phase
+    else {
+        panic!("second chunk should still be preloading");
+    };
+    assert!(
+        world
+            .resource::<SceneManager>()
+            .preload_progress(preload)
+            .is_some()
+    );
+    world.resource_scope(|world, mut state: nara_ecs::Mut<WorldPartitionState>| {
+        state.reset(&mut world.resource_mut::<SceneManager>());
+        assert!(state.chunks.is_empty());
+        assert!(state.demand.desired.is_empty());
+        assert_eq!(state.world_id, None);
+    });
+    assert!(
+        world
+            .resource::<SceneManager>()
+            .preload_progress(preload)
+            .is_none()
+    );
+
+    grid.cells.truncate(1);
+    app.insert_resource(grid).unwrap();
+    for _ in 0..4 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(app.world().resource::<SceneManager>().state(old).is_none());
+    }
+    let world = app.world();
+    let new = world
+        .resource::<WorldPartitionState>()
+        .instance(active)
+        .unwrap();
+    assert_ne!(old, new);
+    assert_eq!(
+        world
+            .resource::<SceneManager>()
+            .ready_instances()
+            .collect::<Vec<_>>(),
+        [(new, active)]
     );
 }
 
@@ -277,15 +422,7 @@ fn runtime_budget_changes_apply_without_comparing_cells_in_either_schedule() {
             .unwrap()
     });
     // Empty cooked scenes let both schedules advance ready preloads with only the runtime feature.
-    let mut bytes = wire::MAGIC.to_vec();
-    bytes.extend(wire::VERSION.to_le_bytes());
-    bytes.extend([0; 10]); // Header flags and the entity and column counts.
-    bytes.extend(wire::schema_digest([]));
-    bytes.extend([0; 16]); // Immediate/deferred dependencies and animation bindings.
-    let entries = scenes
-        .map(|scene| NpakInput::new(scene, NpakEntryKind::Scene, &bytes, NpakCompression::None));
-    let archive =
-        std::sync::Arc::new(NpakArchive::from_bytes(encode_npak(&entries).unwrap()).unwrap());
+    let archive = empty_scene_archive(&scenes);
 
     for authored in [false, true] {
         let mut app = app();

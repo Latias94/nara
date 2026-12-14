@@ -67,6 +67,27 @@ pub struct ShotReport {
     pub interrupted: bool,
 }
 
+impl ShotReport {
+    fn from_helper(report: CaptureReport, mut diagnostics: Vec<Diagnostic>) -> Self {
+        diagnostics.extend(report.diagnostics.into_iter().map(|entry| {
+            let severity = match entry.severity {
+                CaptureSeverity::Error => DiagnosticSeverity::Error,
+                CaptureSeverity::Warning => DiagnosticSeverity::Warning,
+            };
+            let mut diagnostic = Diagnostic::new(entry.code, severity, &entry.stage, entry.message);
+            diagnostic.asset_id = entry.asset_id.and_then(|id| id.parse().ok());
+            diagnostic
+        }));
+        Self {
+            schema_version: SCHEMA_VERSION,
+            ok: diagnostics_ok(&diagnostics),
+            diagnostics,
+            evidence: report.evidence,
+            interrupted: false,
+        }
+    }
+}
+
 pub fn capture_project(
     project: &Path,
     options: &ShotOptions,
@@ -244,17 +265,8 @@ pub fn capture_project(
     })();
     match result {
         Ok((report, status)) => {
-            diagnostics.extend(report.diagnostics.into_iter().map(|entry| {
-                let severity = match entry.severity {
-                    CaptureSeverity::Error => DiagnosticSeverity::Error,
-                    CaptureSeverity::Warning => DiagnosticSeverity::Warning,
-                };
-                let mut diagnostic =
-                    Diagnostic::new(entry.code, severity, &entry.stage, entry.message);
-                diagnostic.asset_id = entry.asset_id.and_then(|id| id.parse().ok());
-                diagnostic
-            }));
-            let kind = FailureKind::from_diagnostics(&diagnostics);
+            let mut report = ShotReport::from_helper(report, diagnostics);
+            let kind = FailureKind::from_diagnostics(&report.diagnostics);
             let recognized = match status.code() {
                 Some(0 | 1) => true,
                 Some(2) => kind == Some(FailureKind::Usage),
@@ -262,18 +274,13 @@ pub fn capture_project(
                 _ => false,
             };
             if !recognized {
-                diagnostics.push(failure(
+                report.ok = false;
+                report.diagnostics.push(failure(
                     "helper_failed",
                     format!("nara-shot exited with {status}"),
                 ));
             }
-            ShotReport {
-                schema_version: SCHEMA_VERSION,
-                ok: diagnostics_ok(&diagnostics),
-                diagnostics,
-                evidence: report.evidence,
-                interrupted: false,
-            }
+            report
         }
         Err(mut errors) => {
             let interrupted = stop();
@@ -465,3 +472,72 @@ fn failure(code: &str, message: impl Into<String>) -> Diagnostic {
 #[cfg(test)]
 #[path = "../../../tests/unit/capture.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn strict_gi_forwards_the_flag_and_preserves_failed_capture_evidence() {
+    use serde_json::json;
+
+    let mut settings = CaptureSettings::default();
+    settings.width = 16;
+    settings.height = 16;
+    let mut arguments = Vec::new();
+    settings.append_arguments(&mut arguments, None);
+    assert!(!arguments.iter().any(|arg| arg == "--require-gi"));
+    settings
+        .parse_option("--require-gi", &mut std::iter::empty())
+        .unwrap();
+    arguments.clear();
+    settings.append_arguments(&mut arguments, None);
+    assert_eq!(
+        arguments
+            .iter()
+            .filter(|arg| *arg == "--require-gi")
+            .count(),
+        1
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let outputs = settings
+        .output_plan(&directory.path().join("shot.png"), &[])
+        .unwrap();
+    let scene = "0193f300-657f-7000-8000-000000000001".parse().unwrap();
+    let matrix = [0; 16];
+    let mut image = json!({
+        "out": outputs.views[0].out.to_string_lossy(), "image_blake3": "1".repeat(64),
+        "camera": {"source": "authored", "order": 0, "dimension": "3d",
+            "viewport": {"x": 0, "y": 0, "width": 16, "height": 16},
+            "eye": [0, 0, 1], "target": [0, 0, 0], "forward": [0, 0, -1],
+            "world_from_camera": matrix, "world_to_clip": matrix, "clip_from_camera": matrix,
+            "projection": {"kind": "perspective", "fov_deg": 60, "near": 0.1},
+            "aspect_ratio": 1, "msaa": "Off"},
+        "pixel_summary": {"non_black_pixels": 10, "non_transparent_pixels": 10}
+    });
+    let gi = json!({"ssil": false, "sscs": false, "ddgi": true, "ambient_cubes": 0,
+        "issues": ["ssil_history_exhausted"]});
+    let atlas = json!({"lightmap": false, "admitted_sources": 0, "resident_bytes": 0,
+        "dropped": {"missing_baked_irradiance": 0, "omit_baked_contribution": 0, "unmodulated_light": 0},
+        "unresolved_lightmaps": 1});
+    let mut view = image.clone();
+    view["index"] = json!(1);
+    view["draw_calls"] = json!(1);
+    view["gi_status"] = gi.clone();
+    image.as_object_mut().unwrap().extend(json!({
+        "schema_version": 1, "ok": false, "diagnostics": [{"code": "render3d.gi.ssil_history_exhausted",
+            "stage": "shot", "severity": "error", "message": "SSIL history pool exhausted."}],
+        "scene_id": scene, "scene_path": "sample.nscn", "archive_blake3": "0".repeat(64),
+        "width": 16, "height": 16, "steps": 1, "frames": 1, "fixed_dt_ns": 16666667,
+        "color_conversion": "srgb-straight", "default_light_applied": false,
+        "adapter": {"name": "Fixture", "backend": "vulkan", "device_type": "DiscreteGpu",
+            "vendor_id": 0, "device_id": 0, "driver": "", "driver_info": ""},
+        "skipped_components": [], "views": [view], "light_atlas": atlas,
+        "frame_metrics": [{"frame_index": 1, "draw_calls": 1, "view_draw_calls": [1],
+            "world_instances": 1, "graph_passes": 1, "render_ns": 100}]
+    }).as_object().unwrap().clone());
+    let report: CaptureReport = serde_json::from_value(image).unwrap();
+    assert!(evidence::valid(&report, &outputs, scene, None, &settings));
+    let report = serde_json::to_value(ShotReport::from_helper(report, Vec::new())).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["views"][0]["gi_status"], gi);
+    assert_eq!(report["light_atlas"], atlas);
+}

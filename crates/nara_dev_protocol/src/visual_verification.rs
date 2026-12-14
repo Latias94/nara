@@ -166,6 +166,7 @@ pub struct CaptureSettings {
     pub aovs: BTreeSet<Aov>,
     pub probes: BTreeSet<VisualProbe>,
     pub default_light: bool,
+    pub require_gi: bool,
     pub conversion: ColorConversion,
     pub backend: Backend,
     pub compare: Option<PathBuf>,
@@ -186,6 +187,7 @@ impl Default for CaptureSettings {
             aovs: BTreeSet::new(),
             probes: BTreeSet::new(),
             default_light: false,
+            require_gi: false,
             conversion: ColorConversion::Straight,
             backend: Backend::Auto,
             compare: None,
@@ -271,11 +273,15 @@ impl CaptureSettings {
         flag: &str,
         arguments: &mut impl Iterator<Item = OsString>,
     ) -> Result<(), String> {
-        if flag == "--default-light" {
-            self.default_light = true;
-            return Ok(());
-        }
         match flag {
+            "--default-light" => {
+                self.default_light = true;
+                return Ok(());
+            }
+            "--require-gi" => {
+                self.require_gi = true;
+                return Ok(());
+            }
             "--width"
             | "--height"
             | "--steps"
@@ -456,6 +462,9 @@ impl CaptureSettings {
         }
         if self.default_light {
             arguments.push("--default-light".into());
+        }
+        if self.require_gi {
+            arguments.push("--require-gi".into());
         }
     }
 }
@@ -647,6 +656,8 @@ pub struct CaptureEvidence {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub som_mapping: Vec<CaptureSomMapping>,
     pub views: Vec<CaptureViewEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_atlas: Option<CaptureLightAtlasEvidence>,
 }
 
 impl std::ops::Deref for CaptureEvidence {
@@ -685,6 +696,40 @@ pub struct CaptureViewEvidence {
     pub som_index: Vec<CaptureSomIndexEntry>,
     #[serde(default, skip_serializing_if = "CaptureProbes::is_empty")]
     pub probes: CaptureProbes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gi_status: Option<CaptureGiStatus>,
+}
+
+/// GI effects recorded for the captured view and any degradation codes.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(crate = "serde")]
+pub struct CaptureGiStatus {
+    pub ssil: bool,
+    pub sscs: bool,
+    pub ddgi: bool,
+    pub ambient_cubes: usize,
+    pub issues: Vec<String>,
+}
+
+/// Shared light atlas admission for the captured submission.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(crate = "serde")]
+pub struct CaptureLightAtlasEvidence {
+    pub lightmap: Option<bool>,
+    pub admitted_sources: usize,
+    pub resident_bytes: u64,
+    pub dropped: CaptureLightAtlasDrops,
+    /// Helpers that report resolution failures include the number of affected visible meshes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unresolved_lightmaps: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(crate = "serde")]
+pub struct CaptureLightAtlasDrops {
+    pub missing_baked_irradiance: usize,
+    pub omit_baked_contribution: usize,
+    pub unmodulated_light: usize,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -1012,6 +1057,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn fixed_step_rejects_invalid_and_unrepresentable_durations() {
@@ -1023,6 +1069,57 @@ mod tests {
                 Err(InvalidCaptureDuration)
             );
             assert_eq!(settings.fixed_dt_ns(), 7_500_000);
+        }
+    }
+
+    #[test]
+    fn capture_report_round_trips_optional_gi_evidence() {
+        let matrix = [0; 16];
+        let mut report = json!({
+            "schema_version": 1, "ok": true, "diagnostics": [],
+            "scene_id": "0193f300-657f-7000-8000-000000000001",
+            "scene_path": "sample.nscn", "archive_blake3": "0".repeat(64),
+            "width": 16, "height": 16, "steps": 0, "frames": 1, "fixed_dt_ns": 16666667,
+            "color_conversion": "srgb-straight", "default_light_applied": false,
+            "adapter": {"name": "Fixture", "backend": "vulkan", "device_type": "Cpu",
+                "vendor_id": 0, "device_id": 0, "driver": "", "driver_info": ""},
+            "skipped_components": [], "frame_metrics": [],
+            "out": "sample.png", "image_blake3": "1".repeat(64), "comparison": null,
+            "camera": {"source": "authored", "entity_id": null, "order": 0,
+                "viewport": {"x": 0, "y": 0, "width": 16, "height": 16},
+                "dimension": "3d", "eye": [0, 0, 1], "target": [0, 0, 0], "forward": [0, 0, -1],
+                "world_from_camera": matrix, "world_to_clip": matrix, "clip_from_camera": matrix,
+                "projection": {"kind": "perspective", "fov_deg": 60, "near": 0.1, "far": null},
+                "aspect_ratio": 1, "msaa": "Off"},
+            "pixel_summary": {"non_black_pixels": 0, "non_transparent_pixels": 0}
+        });
+        report["views"] = json!([{
+            "index": 1, "selector": null, "draw_calls": 1,
+            "out": report["out"], "image_blake3": report["image_blake3"],
+            "comparison": null, "camera": report["camera"], "pixel_summary": report["pixel_summary"]
+        }]);
+        let round_trip = |json| {
+            let decoded = serde_json::from_value::<CaptureReport>(json).unwrap();
+            assert!(decoded.evidence.is_some());
+            serde_json::to_value(decoded).unwrap()
+        };
+        let legacy = round_trip(report.clone());
+        assert!(legacy.get("light_atlas").is_none());
+        assert!(legacy["views"][0].get("gi_status").is_none());
+
+        let gi_status = json!({"ssil": false, "sscs": true, "ddgi": false, "ambient_cubes": 1,
+            "issues": ["ssil_history_exhausted"]});
+        report["views"][0]["gi_status"] = gi_status.clone();
+        let mut atlas = json!({"lightmap": null, "admitted_sources": 1, "resident_bytes": 32,
+            "dropped": {"missing_baked_irradiance": 0, "omit_baked_contribution": 1, "unmodulated_light": 0}});
+        for unresolved in [None, Some(2)] {
+            if let Some(count) = unresolved {
+                atlas["unresolved_lightmaps"] = json!(count);
+            }
+            report["light_atlas"] = atlas.clone();
+            let decoded = round_trip(report.clone());
+            assert_eq!(decoded["views"][0]["gi_status"], gi_status);
+            assert_eq!(decoded["light_atlas"], atlas);
         }
     }
 }

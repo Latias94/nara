@@ -13,7 +13,9 @@ use crate::{
 
 use super::{
     FeatureViewBase, FrameData, Gpu3dPass, GtaoPipelines, MsaaPipelines, ViewRecord, auto_exposure,
-    begin_depth_pass, begin_depth_pass_with_load, color_load, feature_csm_requested, motion,
+    begin_depth_pass, begin_depth_pass_with_load, color_load, feature_csm_requested,
+    gtao::SsilHistoryAdmission,
+    motion,
     raster::{self, DepthPhase},
     reflectance::SurfaceReplay,
     schedule::{self, texture},
@@ -500,13 +502,10 @@ impl Gpu3dPass {
                     })?
                     .target;
                 return if step == schedule::GTAO {
-                    if let Some(status) = self.gi.pending.get_mut(&view.id) {
-                        status.ssil_active = settings.is_some_and(|view| view.ssil.is_some());
-                    }
                     let fallback = gpu.screen_fallbacks.get_or_insert_with(|| {
                         crate::ScreenLightingFallbacks::new(context.device, context.queue)
                     });
-                    pipelines.evaluate(
+                    let admission = pipelines.evaluate(
                         context,
                         (view, jitter, temporal),
                         (
@@ -515,7 +514,14 @@ impl Gpu3dPass {
                         ),
                         (depth, output),
                         &fallback.indirect,
-                    )
+                    )?;
+                    if let Some(status) = self.gi.pending.get_mut(&view.id) {
+                        status.ssil_active = admission == SsilHistoryAdmission::Reserved;
+                        if admission == SsilHistoryAdmission::Exhausted {
+                            status.degrade(crate::Gi3dIssue::SsilHistoryExhausted);
+                        }
+                    }
+                    Ok(())
                 } else {
                     pipelines.blur(
                         context,

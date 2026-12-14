@@ -10,7 +10,6 @@ use nara::{
 use nara_dev_protocol::visual_verification::{
     Aov, CameraTarget, CaptureViewOutput, VisualProbe, validate_png_output,
 };
-use serde_json::Value;
 
 use crate::{
     aov::{self, CapturePass},
@@ -51,7 +50,7 @@ impl ViewWriter<'_> {
         paths: &CaptureViewOutput,
         renderer: &mut Renderer,
         submitted: SubmittedView<'_>,
-    ) -> Result<(CaptureViewEvidence, Option<Value>), CaptureError> {
+    ) -> Result<CaptureViewEvidence, CaptureError> {
         let view_index = index + 1;
         let [view] = submitted.packet.views() else {
             return Err(CaptureError::NoCamera(view_index));
@@ -193,7 +192,7 @@ impl ViewWriter<'_> {
             som::index(pixels, self.options.width, self.som_mapping)
         });
         let (out, image_blake3) = self.publish(&paths.out, &rgba, ExtendedColorType::Rgba8)?;
-        let evidence = CaptureViewEvidence {
+        Ok(CaptureViewEvidence {
             index: view_index as u32,
             selector: self.options.cameras.get(index).map(CameraTarget::argument),
             image: CaptureImageEvidence {
@@ -208,8 +207,8 @@ impl ViewWriter<'_> {
             som: buffers.som,
             som_index,
             probes,
-        };
-        Ok((evidence, gi_status))
+            gi_status,
+        })
     }
 
     fn zfight(&self, view: &ExtractedView, depth: Option<&[f32]>) -> CaptureZfightProbe {

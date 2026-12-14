@@ -21,8 +21,12 @@ pub(in crate::gpu) fn has_lightmaps(world: &World) -> bool {
         || world.component_id::<Lightmap3dSource>().is_some()
 }
 
-pub(super) fn draw_lightmap(world: &World, entity: EntityRef<'_>) -> Option<DrawLightmap> {
-    if let Some(lightmap) = bound_lightmap(world, entity) {
+pub(super) fn draw_lightmap(
+    world: &World,
+    entity: EntityRef<'_>,
+    unresolved: &mut bool,
+) -> Option<DrawLightmap> {
+    if let Some(lightmap) = bound_lightmap(world, entity, unresolved) {
         return Some(lightmap);
     }
     let mut parent = entity.get::<ChildOf>();
@@ -30,7 +34,7 @@ pub(super) fn draw_lightmap(world: &World, entity: EntityRef<'_>) -> Option<Draw
         let ancestor = parent?.parent();
         let ancestor = world.get_entity(ancestor).ok()?;
         if (ancestor.contains::<ModelNode3d>() || ancestor.contains::<ModelScene3d>())
-            && let Some(lightmap) = bound_lightmap(world, ancestor)
+            && let Some(lightmap) = bound_lightmap(world, ancestor, unresolved)
         {
             return Some(lightmap);
         }
@@ -39,7 +43,11 @@ pub(super) fn draw_lightmap(world: &World, entity: EntityRef<'_>) -> Option<Draw
     None
 }
 
-fn bound_lightmap(world: &World, entity: EntityRef<'_>) -> Option<DrawLightmap> {
+fn bound_lightmap(
+    world: &World,
+    entity: EntityRef<'_>,
+    unresolved: &mut bool,
+) -> Option<DrawLightmap> {
     if let Some(map) = entity.get::<Lightmap3d>() {
         return Some(DrawLightmap {
             atlas: map.atlas.as_ref().clone(),
@@ -52,16 +60,24 @@ fn bound_lightmap(world: &World, entity: EntityRef<'_>) -> Option<DrawLightmap> 
         });
     }
     let map = entity.get::<Lightmap3dSource>()?;
-    let address = LiveEntityAddress {
-        instance: entity.get::<SceneMember>()?.0,
-        entity: map.atlas?,
+    let uuid = map.atlas?;
+    let resolved = entity.get::<SceneMember>().and_then(|member| {
+        let address = LiveEntityAddress {
+            instance: member.0,
+            entity: uuid,
+        };
+        let atlas = world
+            .get_resource::<SceneManager>()?
+            .resolve_live_entity(world, address)?;
+        Some((address.instance, world.get::<LightmapAtlas3d>(atlas)?))
+    });
+    let Some((instance, atlas)) = resolved else {
+        *unresolved = true;
+        return None;
     };
-    let atlas = world
-        .get_resource::<SceneManager>()?
-        .resolve_live_entity(world, address)?;
     Some(DrawLightmap {
-        atlas: world.get::<LightmapAtlas3d>(atlas)?.clone(),
-        instance: Some(address.instance),
+        atlas: atlas.clone(),
+        instance: Some(instance),
         layer: map.layer,
         uv_rect: map.uv_rect,
         uv_set: map.uv_set,

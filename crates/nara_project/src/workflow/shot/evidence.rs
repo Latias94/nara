@@ -111,7 +111,8 @@ pub(super) fn valid(
             _ => return false,
         }
     }
-    checks && report.ok == passed && visual_mismatch != passed
+    // Comparison evidence accounts for visual mismatch errors. Other diagnostics can also fail a capture.
+    checks && visual_mismatch != passed
 }
 
 fn valid_aovs(view: &CaptureViewEvidence, output: &CaptureViewOutput, pixels: u64) -> bool {

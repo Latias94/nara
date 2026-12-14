@@ -1276,8 +1276,12 @@ impl Capture {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = send.send(result);
         });
-        poll_gpu(gpu, None, READBACK_TIMEOUT)?;
-        receive.recv_timeout(READBACK_TIMEOUT)??;
+        let timeout = crate::showcase_verify::submission_timeout(
+            gpu.adapter().get_info().device_type,
+            READBACK_TIMEOUT,
+        );
+        poll_gpu(gpu, None, timeout)?;
+        receive.recv_timeout(timeout)??;
         let pixels = slice.get_mapped_range()?.to_vec();
         staging.unmap();
         Ok(Self { name, pixels })
