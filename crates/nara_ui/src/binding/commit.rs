@@ -280,6 +280,8 @@ pub enum UiCommitError {
     ReadOnlyPath(PathId),
     #[error("the bound ECS source is unavailable")]
     MissingSource,
+    #[error("the bound ECS field rejected the value or is read-only")]
+    FieldWriteRejected,
     #[error("the bound field is not a list")]
     ExpectedList,
     #[error("the edited row is absent from the current model")]

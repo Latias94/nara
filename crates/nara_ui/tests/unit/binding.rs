@@ -15,7 +15,7 @@ use fret_core::{
 use fret_data::{DataStore, PathOrigin, UiValueCodec, ValueKey, parse_blueprint};
 use nara_app::{App, CoreStage, FrameIntent, FrameIntentSet};
 use nara_ecs::{
-    Component, IntoScheduleConfigs, Res, ResMut, Resource, World,
+    Component, Disabled, IntoScheduleConfigs, Res, ResMut, Resource, World,
     bevy_ecs::message::{MessageCursor, MessageReader, Messages},
 };
 use nara_input::{InputPlugin, InputSet};
@@ -61,7 +61,7 @@ fn derived_bindings_flatten_nested_generic_fields_and_validate_edits() {
     assert_eq!(panel.ui_field("audio.volume"), None);
     assert_eq!(panel.ui_field("cached"), None);
     assert!(!panel.set_ui_field("sound.volume", &UiValue::I64(-1)));
-    assert!(!panel.set_ui_field("sound.volume", &UiValue::I64(10)));
+    assert!(panel.set_ui_field("sound.volume", &UiValue::I64(10)));
     assert!(panel.set_ui_field("sound.volume", &UiValue::I64(20)));
     assert!(panel.set_ui_field("sound.title", &UiValue::Str("After".into())));
     assert!(!panel.set_ui_field("enabled.child", &UiValue::Bool(false)));
@@ -101,9 +101,6 @@ impl UiBindable for Settings {
             _ => return false,
         };
         let value = value.clamp(0, 10);
-        if *target == value {
-            return false;
-        }
         *target = value;
         true
     }
@@ -120,9 +117,7 @@ impl UiBindable for Dial {
     }
 
     fn set_ui_field(&mut self, field: &str, value: &UiValue) -> bool {
-        let Some(enabled) =
-            bool::decode(value).filter(|enabled| field == "enabled" && self.0 != *enabled)
-        else {
+        let Some(enabled) = bool::decode(value).filter(|_| field == "enabled") else {
             return false;
         };
         self.0 = enabled;
@@ -259,9 +254,14 @@ impl UiBindable for Scrubber {
             "day" => ("day", &mut self.day),
             _ => return false,
         };
-        let value = i64::decode(value).unwrap();
-        self.writes.push((name, value));
-        std::mem::replace(field, value) != value
+        let Some(value) = i64::decode(value) else {
+            return false;
+        };
+        if *field != value {
+            self.writes.push((name, value));
+            *field = value;
+        }
+        true
     }
 }
 
@@ -416,6 +416,10 @@ fn live_component_cancel_uses_the_original_component_after_rebind() {
     send(&mut app, EditPhase::Live);
     app.update_with_delta(Duration::ZERO).unwrap();
     assert!(app.world().get::<Dial>(entity).unwrap().0);
+    let mut outcomes = app
+        .world()
+        .resource::<Messages<UiTransactionOutcome>>()
+        .get_cursor_current();
     app.world_mut()
         .unwrap()
         .non_send_mut::<Ui>()
@@ -424,6 +428,171 @@ fn live_component_cancel_uses_the_original_component_after_rebind() {
     app.update_with_delta(Duration::ZERO).unwrap();
     assert!(!app.world().get::<Dial>(entity).unwrap().0);
     assert!(app.world().get::<Dial>(replacement).unwrap().0);
+    let terminal = outcomes
+        .read(app.world().resource::<Messages<UiTransactionOutcome>>())
+        .map(|result| (result.transaction, result.phase, result.outcome.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(terminal, [(tx, UiEditPhase::Cancel, Ok(true))]);
+}
+
+#[test]
+fn stale_live_begin_retires_transaction_across_a_rebind() {
+    let mut app = App::new();
+    let ui = mount(&mut app);
+    declare_path(&mut app, ui, "enabled", PathOrigin::Host);
+    let world = app.world_mut().unwrap();
+    let original = world.spawn(Dial(false)).id();
+    let replacement = world.spawn(Dial(false)).id();
+    app.bind_ui_component_with_mode::<Dial>(ui, original, "", UiLivePreviewMode::Live)
+        .unwrap();
+    let tx = TransactionId::allocate();
+    let mut begin = edit_event(&app, ui, "enabled", EditPhase::Begin, UiValue::Bool(true));
+    if let UiAction::SetPath { tx: id, .. } = &mut begin.action {
+        *id = tx;
+    }
+    let world = app.world_mut().unwrap();
+    let generation = world.non_send::<Ui>().binding_generation(ui);
+    let message = world.write_message(begin).unwrap();
+    world
+        .resource_mut::<CommitOrigins>()
+        .record(message, generation);
+    assert!(
+        world
+            .non_send_mut::<Ui>()
+            .set_bound_entity(ui, Some(replacement))
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let mut results = app
+        .world()
+        .resource::<Messages<UiBindingResult>>()
+        .get_cursor_current();
+    let commit = |app: &mut App, tx| {
+        send_edit(
+            app,
+            ui,
+            "enabled",
+            tx,
+            EditPhase::Commit,
+            EditMode::Absolute(UiValue::Bool(true)),
+        )
+    };
+    commit(&mut app, tx);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(!app.world().get::<Dial>(original).unwrap().0);
+    assert!(!app.world().get::<Dial>(replacement).unwrap().0);
+    assert_eq!(
+        results
+            .read(app.world().resource::<Messages<UiBindingResult>>())
+            .next()
+            .unwrap()
+            .outcome,
+        Err(UiCommitError::MissingSource)
+    );
+
+    commit(&mut app, TransactionId::allocate());
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().get::<Dial>(replacement).unwrap().0);
+}
+
+#[test]
+fn live_commit_rolls_back_rejected_conversion_and_accepts_unchanged_preview() {
+    #[derive(Resource, UiBindable)]
+    struct Knob {
+        level: u8,
+    }
+
+    for (commit, expected, outcome) in [
+        (300, 10, Err(UiCommitError::FieldWriteRejected)),
+        (20, 20, Ok(false)),
+    ] {
+        let mut app = App::new();
+        let ui = mount(&mut app);
+        declare_path(&mut app, ui, "level", PathOrigin::Host);
+        app.insert_resource(Knob { level: 10 })
+            .unwrap()
+            .bind_ui_resource_with_mode::<Knob>(ui, "", UiLivePreviewMode::Live)
+            .unwrap();
+        let tx = TransactionId::allocate();
+        let send = |app: &mut App, phase, level| {
+            send_edit(
+                app,
+                ui,
+                "level",
+                tx,
+                phase,
+                EditMode::Absolute(UiValue::I64(level)),
+            )
+        };
+        send(&mut app, EditPhase::Begin, 10);
+        send(&mut app, EditPhase::Live, 20);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(app.world().resource::<Knob>().level, 20);
+
+        let mut transactions = app
+            .world()
+            .resource::<Messages<UiTransactionOutcome>>()
+            .get_cursor_current();
+        let mut results = app
+            .world()
+            .resource::<Messages<UiBindingResult>>()
+            .get_cursor_current();
+        send(&mut app, EditPhase::Commit, commit);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(app.world().resource::<Knob>().level, expected);
+        assert_eq!(
+            value(&app, ui, "level"),
+            Some(UiValue::I64(i64::from(expected)))
+        );
+        let terminal = transactions
+            .read(app.world().resource::<Messages<UiTransactionOutcome>>())
+            .map(|result| (result.transaction, result.phase, result.outcome.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(terminal, [(tx, UiEditPhase::Commit, outcome.clone())]);
+        assert_eq!(
+            results
+                .read(app.world().resource::<Messages<UiBindingResult>>())
+                .next()
+                .unwrap()
+                .outcome,
+            outcome
+        );
+    }
+}
+
+#[test]
+fn live_cancel_restores_component_while_entity_is_disabled() {
+    let mut app = App::new();
+    let ui = mount_scalar_slider(&mut app);
+    let entity = app.world_mut().unwrap().spawn(ScalarSlider(0.25)).id();
+    app.bind_ui_component_with_mode::<ScalarSlider>(ui, entity, "", UiLivePreviewMode::Live)
+        .unwrap();
+    let tx = TransactionId::allocate();
+    let send = |app: &mut App, phase, gain| {
+        send_edit(
+            app,
+            ui,
+            "gain",
+            tx,
+            phase,
+            EditMode::Absolute(UiValue::F64(gain)),
+        )
+    };
+    send(&mut app, EditPhase::Begin, 0.25);
+    send(&mut app, EditPhase::Live, 0.8);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().get::<ScalarSlider>(entity).unwrap().0, 0.8);
+
+    app.world_mut().unwrap().entity_mut(entity).insert(Disabled);
+    send(&mut app, EditPhase::Cancel, 0.8);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .remove::<Disabled>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().get::<ScalarSlider>(entity).unwrap().0, 0.25);
+    assert_eq!(value(&app, ui, "gain"), Some(UiValue::F64(0.25)));
 }
 
 #[test]
@@ -481,7 +650,7 @@ fn resource_projection_uses_ecs_changes_and_preserves_local_paths() {
             .resource::<Settings>()
             .projections
             .load(Ordering::Relaxed),
-        2
+        4
     );
 
     app.world_mut().unwrap().resource_mut::<Settings>().volume = 3;
@@ -493,7 +662,7 @@ fn resource_projection_uses_ecs_changes_and_preserves_local_paths() {
             .resource::<Settings>()
             .projections
             .load(Ordering::Relaxed),
-        3
+        5
     );
 }
 
@@ -803,8 +972,6 @@ fn rebinding_projects_unchanged_targets_and_commits_only_to_the_selected_entity(
 
 #[test]
 fn stale_commit_is_rejected_after_rebinding_or_disabling_entity() {
-    use nara_ecs::bevy_ecs::entity_disabling::Disabled;
-
     let mut app = App::new();
     let ui = mount(&mut app);
     let world = app.world_mut().unwrap();
@@ -871,7 +1038,7 @@ impl UiBindable for ScalarSlider {
     }
 
     fn set_ui_field(&mut self, _field: &str, value: &UiValue) -> bool {
-        let Some(value) = value.as_f64().filter(|value| *value != self.0) else {
+        let Some(value) = value.as_f64() else {
             return false;
         };
         self.0 = value;
@@ -1121,9 +1288,10 @@ impl UiBindable for Rows {
     fn set_ui_field(&mut self, field: &str, value: &UiValue) -> bool {
         if let UiValue::List(rows) = value
             && field == "rows"
-            && self.0 != *rows
         {
-            self.0 = Arc::clone(rows);
+            if self.0 != *rows {
+                self.0 = Arc::clone(rows);
+            }
             return true;
         }
         false
@@ -1440,9 +1608,6 @@ impl UiBindable for BoundPoint {
         let UiValue::Vec3(point) = value else {
             return false;
         };
-        if self.0 == *point {
-            return false;
-        }
         self.0 = *point;
         true
     }

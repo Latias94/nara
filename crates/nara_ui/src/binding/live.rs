@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
-use fret_core::{EditMode, EditPhase, NodeId, OccupantId, PathId, UiAction, value::VectorChannel};
+use fret_core::{EditMode, EditPhase, OccupantId, PathId, UiAction, value::VectorChannel};
 use nara_ecs::{
     Entity, Resource, World,
     bevy_ecs::{self, message::Message},
@@ -11,7 +11,7 @@ use crate::{Ui, UiId};
 use super::{
     TransactionId, UiBindingResult, UiCommit, UiCommitError, UiEditTarget, UiValue,
     commit::{row_index, row_value},
-    dispatch::{EditControl, publish_edit, retire_edit},
+    dispatch::{EditControl, publish_edit},
     ecs::BoundEdit,
 };
 
@@ -57,6 +57,20 @@ pub(super) struct LiveAction {
     pub stale: bool,
 }
 
+impl LiveAction {
+    fn address(&self, world: &World) -> Result<(&UiEditTarget, OccupantId), UiCommitError> {
+        if self.stale {
+            return Err(UiCommitError::MissingSource);
+        }
+        let target = self.target.as_ref().map_err(Clone::clone)?;
+        let occupant = self
+            .occupant
+            .filter(|&occupant| is_live(world, self.key, occupant, self.generation))
+            .ok_or(UiCommitError::MissingSource)?;
+        Ok((target, occupant))
+    }
+}
+
 struct LiveBaseline {
     tx: TransactionId,
     binding: BoundEdit,
@@ -80,16 +94,14 @@ impl LiveBaseline {
                 .ok_or(UiCommitError::InvalidVectorChannel)?,
             None => self.value,
         };
-        (self.binding.source.edit)(
+        self.binding.restore(
             world,
             self.entity,
-            &self.binding.relative,
             &UiCommit {
                 target: self.target,
                 mode: EditMode::Absolute(value),
                 channel: self.channel,
             },
-            None,
         )
     }
 
@@ -113,11 +125,20 @@ impl LiveBaseline {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retirement {
+    BeginRejected,
+    Settled,
+}
+
+type RetiredTransactions = HashMap<(EditControl, TransactionId), Retirement>;
+
 #[derive(Default, Resource)]
 pub(super) struct LiveEdits {
     pending: Vec<LiveAction>,
     active: HashMap<EditControl, LiveBaseline>,
-    retired: VecDeque<(EditControl, TransactionId)>,
+    // A late edit may arrive after any number of unrelated transactions on a mounted UI.
+    retired: HashMap<UiId, RetiredTransactions>,
 }
 
 impl LiveEdits {
@@ -125,55 +146,96 @@ impl LiveEdits {
         self.pending.push(action);
     }
 
-    fn apply(&mut self, world: &mut World, action: &LiveAction) -> Result<bool, UiCommitError> {
+    pub(super) fn reject_begin(&mut self, key: EditControl, tx: TransactionId) {
+        self.retired
+            .entry(key.ui)
+            .or_default()
+            .entry((key, tx))
+            .or_insert(Retirement::BeginRejected);
+    }
+
+    fn retirement(&self, key: EditControl, tx: TransactionId) -> Option<Retirement> {
+        self.retired.get(&key.ui)?.get(&(key, tx)).copied()
+    }
+
+    fn settle(&mut self, key: EditControl, tx: TransactionId) {
+        self.retired
+            .entry(key.ui)
+            .or_default()
+            .insert((key, tx), Retirement::Settled);
+    }
+
+    fn cancel(
+        &mut self,
+        world: &mut World,
+        key: EditControl,
+        baseline: LiveBaseline,
+    ) -> Result<bool, UiCommitError> {
+        let tx = baseline.tx;
+        let outcome = baseline.restore(world);
+        self.settle(key, tx);
+        world.write_message(UiTransactionOutcome {
+            ui: key.ui,
+            path: key.path,
+            transaction: tx,
+            phase: UiEditPhase::Cancel,
+            outcome: outcome.clone(),
+        });
+        outcome
+    }
+
+    fn begin(&mut self, world: &mut World, action: &LiveAction) -> Result<(), UiCommitError> {
         let key = action.key;
         let tx = action.tx;
-        if self.retired.contains(&(key, tx)) || action.stale {
-            return Err(UiCommitError::MissingSource);
-        }
-        let target = action.target.as_ref().map_err(Clone::clone)?;
-        let occupant = action
-            .occupant
-            .filter(|occupant| is_live(world, key.ui, key.source, *occupant, action.generation))
-            .ok_or(UiCommitError::MissingSource)?;
-
-        if action.phase == EditPhase::Begin {
-            if let Some(previous) = self.active.get(&key) {
-                if previous.tx.0 >= tx.0 {
-                    return Ok(false);
-                }
-                let previous = self.active.remove(&key).expect("active transaction");
-                retire_edit(&mut self.retired, key, previous.tx);
-                previous.restore(world)?;
+        let (target, occupant) = action.address(world)?;
+        if let Some(previous) = self.active.get(&key) {
+            if previous.tx == tx {
+                return Ok(());
             }
-            if self
-                .active
-                .values()
-                .any(|other| other.conflicts(action, target))
-            {
-                retire_edit(&mut self.retired, key, tx);
+            if previous.tx.0 > tx.0 {
                 return Err(UiCommitError::ConflictingLiveEdit);
             }
-            let value = read_leaf(world, action, target)?;
-            self.active.insert(
-                key,
-                LiveBaseline {
-                    tx,
-                    binding: action.binding.clone(),
-                    entity: action.entity,
-                    generation: action.generation,
-                    occupant,
-                    target: target.clone(),
-                    channel: action.channel,
-                    value,
-                    changed: false,
-                },
-            );
-            return Ok(false);
+            let previous = self.active.remove(&key).expect("active transaction");
+            self.cancel(world, key, previous)?;
         }
+        if self
+            .active
+            .values()
+            .any(|other| other.conflicts(action, target))
+        {
+            return Err(UiCommitError::ConflictingLiveEdit);
+        }
+        let value = read_leaf(world, action, target)?;
+        self.active.insert(
+            key,
+            LiveBaseline {
+                tx,
+                binding: action.binding.clone(),
+                entity: action.entity,
+                generation: action.generation,
+                occupant,
+                target: target.clone(),
+                channel: action.channel,
+                value,
+                changed: false,
+            },
+        );
+        Ok(())
+    }
 
-        if let Some(baseline) = self.active.get(&key) {
-            if baseline.tx != tx
+    fn apply(&mut self, world: &mut World, action: &LiveAction) -> Result<bool, UiCommitError> {
+        if self.retirement(action.key, action.tx).is_some() {
+            return Err(UiCommitError::MissingSource);
+        }
+        if action.phase == EditPhase::Cancel {
+            return self
+                .take_baseline(action)
+                .ok_or(UiCommitError::MissingEditBaseline)?
+                .restore(world);
+        }
+        let (target, occupant) = action.address(world)?;
+        if let Some(baseline) = self.active.get(&action.key) {
+            if baseline.tx != action.tx
                 || baseline.target != *target
                 || baseline.entity != action.entity
                 || baseline.generation != action.generation
@@ -191,14 +253,6 @@ impl LiveEdits {
             return Err(UiCommitError::ConflictingLiveEdit);
         }
 
-        if action.phase == EditPhase::Cancel {
-            retire_edit(&mut self.retired, key, tx);
-            return self
-                .active
-                .remove(&key)
-                .expect("matching transaction")
-                .restore(world);
-        }
         let UiAction::SetPath { mode, .. } = &action.action else {
             unreachable!()
         };
@@ -207,39 +261,35 @@ impl LiveEdits {
             mode: mode.clone(),
             channel: action.channel,
         };
-        let baseline = self.active.get_mut(&key);
-        let result = (action.binding.source.edit)(
+        let baseline = self.active.get_mut(&action.key);
+        let result = action.binding.apply(
             world,
             action.entity,
-            &action.binding.relative,
             &commit,
             baseline.as_deref().map(|edit| &edit.value),
         );
-        if action.phase == EditPhase::Commit {
-            retire_edit(&mut self.retired, key, tx);
-            if let Some(previous) = self.active.remove(&key)
-                && result.is_err()
-            {
-                previous.restore(world)?;
-            }
-        } else if let Some(baseline) = baseline {
+        if action.phase == EditPhase::Live
+            && let Some(baseline) = baseline
+        {
             baseline.changed |= matches!(result, Ok(true));
         }
         result
     }
+
+    fn take_baseline(&mut self, action: &LiveAction) -> Option<LiveBaseline> {
+        if self.active.get(&action.key)?.tx != action.tx {
+            return None;
+        }
+        self.active.remove(&action.key)
+    }
 }
 
-fn is_live(
-    world: &World,
-    ui: UiId,
-    source: NodeId,
-    occupant: OccupantId,
-    generation: Option<u64>,
-) -> bool {
+fn is_live(world: &World, key: EditControl, occupant: OccupantId, generation: Option<u64>) -> bool {
     world.get_non_send::<Ui>().is_some_and(|host| {
-        generation.is_none_or(|generation| host.binding_generation(ui) == generation)
-            && host.document(ui).is_some_and(|document| {
-                document.tree().occupant_id(source) == Some(occupant)
+        generation.is_none_or(|generation| host.binding_generation(key.ui) == generation)
+            && host.document(key.ui).is_some_and(|document| {
+                document.tree().surface_origin(key.surface.root) == key.surface
+                    && document.tree().occupant_id(key.source) == Some(occupant)
                     && occupant.is_live_in(document.tree())
             })
     })
@@ -266,29 +316,19 @@ fn read_leaf(
 pub(super) fn flush_live_edits(world: &mut World) {
     world.try_resource_scope(|world, mut edits: nara_ecs::Mut<LiveEdits>| {
         let edits = &mut *edits;
+        if let Some(host) = world.get_non_send::<Ui>() {
+            edits
+                .retired
+                .retain(|&ui, _| host.surface_mode(ui).is_some());
+        }
         for (key, baseline) in edits
             .active
             .extract_if(|key, baseline| {
-                !is_live(
-                    world,
-                    key.ui,
-                    key.source,
-                    baseline.occupant,
-                    baseline.generation,
-                )
+                !is_live(world, *key, baseline.occupant, baseline.generation)
             })
             .collect::<Vec<_>>()
         {
-            retire_edit(&mut edits.retired, key, baseline.tx);
-            let tx = baseline.tx;
-            let outcome = baseline.restore(world);
-            world.write_message(UiTransactionOutcome {
-                ui: key.ui,
-                path: key.path,
-                transaction: tx,
-                phase: UiEditPhase::Cancel,
-                outcome,
-            });
+            let _ = edits.cancel(world, key, baseline);
         }
         let pending = std::mem::take(&mut edits.pending);
         let mut seen = HashSet::new();
@@ -306,16 +346,35 @@ pub(super) fn flush_live_edits(world: &mut World) {
             }
         }
         for (action, _) in pending.into_iter().zip(keep).filter(|(_, keep)| *keep) {
-            let outcome = edits.apply(world, &action);
+            let retirement = edits.retirement(action.key, action.tx);
+            let settled = retirement == Some(Retirement::Settled);
             let phase = match action.phase {
-                EditPhase::Begin => continue,
+                EditPhase::Begin => {
+                    if retirement.is_none() && edits.begin(world, &action).is_err() {
+                        if let Some(baseline) = edits.take_baseline(&action) {
+                            let _ = edits.cancel(world, action.key, baseline);
+                        } else {
+                            edits.reject_begin(action.key, action.tx);
+                        }
+                    }
+                    continue;
+                }
+                EditPhase::Live | EditPhase::Cancel if settled => continue,
                 EditPhase::Live => UiEditPhase::Preview,
                 EditPhase::Commit => UiEditPhase::Commit,
                 EditPhase::Cancel => UiEditPhase::Cancel,
             };
+            let mut outcome = edits.apply(world, &action);
             let ui = action.key.ui;
             let path = action.key.path;
             let is_commit = phase == UiEditPhase::Commit;
+            if is_commit
+                && let Some(baseline) = edits.take_baseline(&action)
+                && outcome.is_err()
+                && let Err(error) = baseline.restore(world)
+            {
+                outcome = Err(error);
+            }
             let readback = world.get_non_send::<Ui>().map(|host| {
                 let entity = action.binding.source.target.entity(host, ui);
                 (action.binding.source.read)(world, entity, &action.binding.relative)
@@ -327,13 +386,18 @@ pub(super) fn flush_live_edits(world: &mut World) {
                 readback,
                 is_commit.then_some((&action.action, &outcome)),
             );
-            world.write_message(UiTransactionOutcome {
-                ui,
-                path,
-                transaction: action.tx,
-                phase,
-                outcome: outcome.clone(),
-            });
+            if !settled {
+                if phase != UiEditPhase::Preview {
+                    edits.settle(action.key, action.tx);
+                }
+                world.write_message(UiTransactionOutcome {
+                    ui,
+                    path,
+                    transaction: action.tx,
+                    phase,
+                    outcome: outcome.clone(),
+                });
+            }
             if is_commit {
                 world.write_message(UiBindingResult { ui, path, outcome });
             }

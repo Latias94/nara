@@ -38,10 +38,11 @@ pub trait UiBindable {
     /// Projects a field into the document. `None` publishes [`UiValue::Null`].
     fn ui_field(&self, field: &str) -> Option<UiValue>;
 
-    /// Applies a committed value and returns whether gameplay state changed.
+    /// Applies an edit and returns whether the field accepted the value.
     ///
-    /// Return `true` for every mutation to gameplay state. Rejected values, read-only fields,
-    /// and no-op edits return `false`.
+    /// Return `true` for accepted values, including those equal to the current value after
+    /// conversion. Return `false` without mutating state for invalid values or read-only fields.
+    /// Writable fields must project their canonical value through `ui_field` for change detection.
     fn set_ui_field(&mut self, _field: &str, _value: &UiValue) -> bool {
         false
     }

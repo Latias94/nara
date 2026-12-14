@@ -1,14 +1,18 @@
 //! HDR effects driven by camera components and the graph's resolved 3D attachments.
 
 mod kernel;
+#[cfg(test)]
+#[path = "../tests/unit/camera_optics.rs"]
+mod tests;
 
+use nara_core::Mat4;
 use nara_ecs::{Component, World};
 use nara_render_data::{
     DepthOfFieldSettings, MotionBlurSettings, MotionVectors3d, SsrSettings, TaaSettings,
 };
 
 use nara_render_core::{
-    Extent2d, RenderFramePacket, RenderViewId, ViewDimension,
+    Extent2d, RenderFramePacket, RenderViewId, ViewDimension, ViewportRect,
     gpu::{
         GpuContext, GraphPass, PooledTextureDescriptor, RenderPassContext, ViewFrameContext3d,
         WgpuRenderError,
@@ -332,6 +336,24 @@ camera_pass!(
     [depth]
 );
 
+fn coc_radius_scale(
+    projection: Mat4,
+    viewport: ViewportRect,
+    focal_length: f32,
+    focus: f32,
+    f_stop: f32,
+) -> f32 {
+    let sensor_height = 2.0 * focal_length / projection.y_axis.y;
+    let pixels_per_meter =
+        if projection.z_axis.w != 0.0 && sensor_height.is_finite() && sensor_height > 0.0 {
+            viewport.physical_height as f32 / sensor_height
+        } else {
+            viewport.physical_width as f32 / 0.036
+        };
+    // Convert the thin-lens circle's diameter in meters to a radius in physical pixels.
+    focal_length * focal_length * pixels_per_meter / (2.0 * f_stop * (focus - focal_length))
+}
+
 impl DepthOfFieldPass {
     fn record_view(
         &mut self,
@@ -345,9 +367,7 @@ impl DepthOfFieldPass {
         let focal_length = bounded(settings.focal_length_mm, 1.0, 1000.0) * 0.001;
         let focus = bounded(settings.focus_distance, focal_length + 0.001, 1e8);
         let f_stop = bounded(settings.aperture_f_stop, 0.5, 128.0);
-        // Convert the thin-lens circle's diameter in meters to a radius in physical pixels.
-        let sensor = view.viewport.physical_width as f32 / (2.0 * 0.036);
-        let scale = focal_length * focal_length * sensor / (f_stop * (focus - focal_length));
+        let scale = coc_radius_scale(view.projection, view.viewport, focal_length, focus, f_stop);
         let uniform = CameraUniform::new(view, [focus, scale, radius, 0.0], [0.0; 4]);
         let scene = graph.read(0)?.target.view;
         self.0.kernel.upload(context, &uniform)?.draw(

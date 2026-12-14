@@ -45,6 +45,15 @@ fn reactive_at(pixel: vec2i) -> f32 {
     return textureLoad(specular_environment_buffer, clamp_pixel(pixel), 0).r;
 }
 
+fn reactive_footprint(raster: vec2f) -> f32 {
+    // Scene sampling uses half-integer texel centers.
+    let index = raster - 0.5;
+    let lo = vec2i(floor(index));
+    let hi = vec2i(ceil(index));
+    return max(max(reactive_at(lo), reactive_at(vec2i(hi.x, lo.y))),
+        max(reactive_at(vec2i(lo.x, hi.y)), reactive_at(hi)));
+}
+
 // Solve the actual reverse-Z projection for positive view-axis distance. This also
 // covers orthographic and infinite-far perspective cameras.
 fn linear_depth(z: f32) -> f32 {

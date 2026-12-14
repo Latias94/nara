@@ -132,10 +132,18 @@ impl CameraShot3d {
     }
 
     pub fn mix(from: Self, to: Self, weight: f32) -> Self {
-        if !weight.is_finite() || weight <= 0.0 {
+        if weight.is_nan() || weight <= 0.0 {
             return from;
         }
-        let weight = weight.min(1.0);
+        if weight >= 1.0 {
+            return to;
+        }
+        Self::mix_in_progress(from, to, weight)
+    }
+
+    // CameraBlendState supplies the destination directly on completion. Its eased weight can
+    // round to 1.0 while the blend is still active, so hold projection mode and lens presence.
+    pub(super) fn mix_in_progress(from: Self, to: Self, weight: f32) -> Self {
         let pose = if weight == 1.0 {
             to.pose
         } else {

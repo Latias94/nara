@@ -191,6 +191,141 @@ fn rgba(pixels: &Pixels) -> &[[u8; 4]] {
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
+fn painterly_sharpness_sixteen_preserves_minimum_hdr_checkerboard_luma() {
+    let mut builder = fixture();
+    let world = builder.app_mut().world_mut().unwrap();
+    let extent = Extent2d {
+        width: 128,
+        height: 128,
+    };
+    let image = image(world, extent);
+    let camera = world
+        .spawn((camera(image, ORTHOGRAPHIC), HdrSettings::linear()))
+        .id();
+    world.spawn(AmbientLight {
+        intensity: 1.0,
+        ..Default::default()
+    });
+    let side = 32;
+    let texels = (0..side * side)
+        .flat_map(|index| {
+            let (x, y) = (index % side, index / side);
+            let bright = (4..28).contains(&x) && (4..28).contains(&y) && (x + y) % 2 == 0;
+            let level = if bright { 255 } else { 0 };
+            [level, level, level, 255]
+        })
+        .collect();
+    let texture = ImageAsset::new(
+        ImageExtent::new(side, side),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        texels,
+    )
+    .unwrap();
+    world.spawn(cuboid(
+        Vec3::new(4.0, 4.0, 0.2),
+        Vec3::NEG_Z * 5.0,
+        StandardMaterial::matte(Color::rgb(0.12, 0.12, 0.12), 1.0)
+            .emissive([32_000.0; 3])
+            .emissive_texture(TextureBinding3d {
+                texture: texture.into(),
+                sampler: SamplerDescriptor::NEAREST_CLAMP,
+                uv_set: TextureUvSet::Uv0,
+                uv_transform: UvTransform2d::IDENTITY,
+            }),
+    ));
+    let mut runner = builder.start().unwrap();
+    let (_, input) = screenshot(&mut runner, image);
+    change(&mut runner, |world| {
+        world.entity_mut(camera).insert(PainterlySettings3d {
+            enabled: true,
+            strength: 1.0,
+            brush_radius: 6.0,
+            anisotropy: 0.0,
+            sharpness: 16.0,
+            highlight_protection: 0.0,
+            ..Default::default()
+        });
+    });
+    let (_, output) = screenshot(&mut runner, image);
+    let min_luma = |pixels: &Pixels| rgba(pixels).iter().map(|pixel| pixel[0]).min().unwrap();
+    assert!(
+        (30..180).contains(&min_luma(&input)),
+        "input minimum {}",
+        min_luma(&input)
+    );
+    assert_eq!(input.at(66, 66)[0].max(input.at(70, 66)[0]), 255);
+    assert!(output.rgb_difference(&input) > 10_000);
+    assert!(
+        min_luma(&output).abs_diff(min_luma(&input)) <= 1,
+        "HDR checkerboard minimum luma {} -> {}",
+        min_luma(&input),
+        min_luma(&output)
+    );
+    capture(&input, "hdr_checkerboard_input.png");
+    capture(&output, "hdr_checkerboard_painterly.png");
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn depth_of_field_keeps_sensor_height_scale_across_viewport_aspects() {
+    let mut builder = fixture();
+    let world = builder.app_mut().world_mut().unwrap();
+    let focal_length = 0.1_f32;
+    let sensor_height = 0.020;
+    let projection = Projection3d::Perspective {
+        fov_y: 2.0 * (sensor_height / (2.0 * focal_length)).atan(),
+        near: 0.1,
+        far: Some(40.0),
+    };
+    let views = [96, 192].map(|width| {
+        let target = image(world, Extent2d { width, height: 128 });
+        let camera = world
+            .spawn((camera(target, projection), HdrSettings::linear()))
+            .id();
+        (target, camera)
+    });
+    world.spawn(cuboid(
+        Vec3::new(0.065, 0.065, 0.02),
+        Vec3::NEG_Z * 2.0,
+        StandardMaterial::unlit(Color::rgb(0.85, 0.0, 0.0)),
+    ));
+    let mut runner = builder.start().unwrap();
+    let output = frame(&mut runner);
+    let sharp = Pixels::read(&runner, &output, views[0].0);
+    change(&mut runner, |world| {
+        for (_, camera) in views {
+            world.entity_mut(camera).insert(DepthOfFieldSettings {
+                enabled: true,
+                focus_distance: 5.0,
+                aperture_f_stop: 1.0,
+                focal_length_mm: focal_length * 1000.0,
+                max_blur_px: 20.0,
+            });
+        }
+    });
+    let output = frame(&mut runner);
+    let [narrow, wide] = views.map(|(target, _)| Pixels::read(&runner, &output, target));
+    let mut blurred_pixels = 0;
+    for y in 32..96 {
+        for x in 16..80 {
+            let a = narrow.at(x, y);
+            let b = wide.at(x + 48, y);
+            // Display dithering at two different attachment coordinates can differ by two levels.
+            assert!(
+                difference(&a, &b) <= 2,
+                "different bokeh at ({x}, {y}): {a:?} vs {b:?}"
+            );
+            blurred_pixels += usize::from(sharp.at(x, y)[0] == 0 && a[0] > 10);
+        }
+    }
+    assert!(blurred_pixels > 80, "{blurred_pixels} bokeh pixels");
+    capture(&narrow, "dof_sensor_narrow.png");
+    capture(&wide, "dof_sensor_wide.png");
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
 fn painterly_protects_hdr_core_and_ink_excludes_the_sky() {
     let (mut runner, image, camera) = ochre_workshop();
     for _ in 0..5 {
@@ -595,7 +730,8 @@ fn reactive_mask_attenuates_taa_ghosting_and_protects_painterly_region() {
                 sharpen_strength: 0.0,
             },
             TemporalJitter3d {
-                enabled: false,
+                enabled: true,
+                sample_count: 3,
                 ..Default::default()
             },
             PainterlySettings3d::default(),
@@ -612,37 +748,75 @@ fn reactive_mask_attenuates_taa_ghosting_and_protects_painterly_region() {
             checkerboard_material(false),
         ))
         .id();
-    // Seed TAA history on phase A checkerboard (every 3x3 neighborhood spans both dark and bright).
+    // Warm the history, then flip immediately before the positive-X Halton phase.
     let mut runner = builder.start().unwrap();
-    let (_, phase_a) = screenshot(&mut runner, target);
-    let _ = screenshot(&mut runner, target);
-    // Flip checkerboard to inverted phase B without moving geometry; reactive right half must snap cleanly.
+    let jitter = |runner: &OffscreenRunner, output: &RenderFrameOutput| {
+        let view = output
+            .report
+            .presented_packet(RenderFrameTarget::Image(target))
+            .unwrap()
+            .views()[0]
+            .id;
+        runner
+            .runtime()
+            .world()
+            .resource::<ViewJitters3d>()
+            .get(view)
+            .unwrap()
+    };
+    let mut sample = frame(&mut runner);
+    for _ in 0..3 {
+        if jitter(&runner, &sample).sample_index == 1 {
+            break;
+        }
+        sample = frame(&mut runner);
+    }
     change(&mut runner, |world| {
         *world.get_mut::<StandardMaterial>(wall).unwrap() = checkerboard_material(true);
     });
-    let (_, after_flip) = screenshot(&mut runner, target);
-    let mut left_change = 0u64;
-    let mut right_change = 0u64;
-    for y in 24..104 {
-        for x in 24..72 {
-            left_change += u64::from(difference(&phase_a.at(x, y), &after_flip.at(x, y)));
+    let (output, after_flip) = screenshot(&mut runner, target);
+    let offset = jitter(&runner, &output).current_pixels;
+    assert!(offset.x > 0.0 && offset.x < 0.5, "{offset:?}");
+    let next_cycle = |runner: &mut OffscreenRunner| {
+        for _ in 0..2 {
+            frame(runner);
         }
-        for x in 120..168 {
-            right_change += u64::from(difference(&phase_a.at(x, y), &after_flip.at(x, y)));
-        }
-    }
+        let (output, pixels) = screenshot(runner, target);
+        assert_eq!(jitter(runner, &output).current_pixels, offset);
+        pixels
+    };
+    change(&mut runner, |world| {
+        // A positive weight keeps dejittering active, with a contribution below HDR precision.
+        world.get_mut::<TaaSettings>(camera).unwrap().blend_factor = 1e-7;
+    });
+    let current_only = next_cycle(&mut runner);
+    let error = |before: &Pixels, after: &Pixels, x_range: std::ops::Range<u32>| {
+        x_range
+            .flat_map(|x| (24..104).map(move |y| difference(&before.at(x, y), &after.at(x, y))))
+            .sum::<u32>()
+    };
     assert!(
-        right_change > left_change * 2,
-        "reactive mask did not suppress TAA history ghosting (left_change={left_change}, right_change={right_change})"
+        error(&after_flip, &current_only, 24..72) > 5_000,
+        "TAA history must affect the non-reactive interior"
     );
+    assert_eq!(
+        error(&after_flip, &current_only, 120..168),
+        0,
+        "reactive interior"
+    );
+    assert_eq!(
+        error(&after_flip, &current_only, 95..96),
+        0,
+        "fractional texel footprint next to the reactive region"
+    );
+    capture(&after_flip, "taa_reactive_fractional_jitter.png");
 
     // Now test Painterly protection using a textured wall across both halves and high HDR threshold.
     change(&mut runner, |world| {
         *world.get_mut::<StandardMaterial>(wall).unwrap() =
             painted_wood(Color::rgb(0.45, 0.36, 0.24));
-        world.get_mut::<TaaSettings>(camera).unwrap().enabled = false;
     });
-    let (_, raw_wall) = screenshot(&mut runner, target);
+    let raw_wall = next_cycle(&mut runner);
     change(&mut runner, |world| {
         *world.get_mut::<PainterlySettings3d>(camera).unwrap() = PainterlySettings3d {
             enabled: true,
@@ -656,28 +830,28 @@ fn reactive_mask_attenuates_taa_ghosting_and_protects_painterly_region() {
             distance_fade_end: 200.0,
         };
     });
-    let (_, painterly_wall) = screenshot(&mut runner, target);
-    let mut left_diff = 0u64;
-    let mut right_diff = 0u64;
-    for y in 24..104 {
-        for x in 24..72 {
-            left_diff += u64::from(difference(&raw_wall.at(x, y), &painterly_wall.at(x, y)));
-        }
-        for x in 120..168 {
-            right_diff += u64::from(difference(&raw_wall.at(x, y), &painterly_wall.at(x, y)));
-        }
-    }
+    let painterly_wall = next_cycle(&mut runner);
+    let left_diff = error(&raw_wall, &painterly_wall, 24..72);
     assert!(
         left_diff > 5_000,
         "non-reactive left half was not smoothed by painterly pass (diff={left_diff})"
     );
     assert_eq!(
-        right_diff, 0,
-        "reactive right half was altered by painterly pass (diff={right_diff})"
+        error(&raw_wall, &painterly_wall, 120..168),
+        0,
+        "reactive right half was altered by painterly pass"
     );
+    assert_eq!(
+        error(&raw_wall, &painterly_wall, 95..96),
+        0,
+        "fractional texel footprint next to the reactive region"
+    );
+    capture(&painterly_wall, "painterly_reactive_fractional_jitter.png");
     // Warm up ring/history bind-group caches and verify 0 steady GPU allocations with both TAA and Painterly enabled.
     change(&mut runner, |world| {
-        world.get_mut::<TaaSettings>(camera).unwrap().enabled = true;
+        let mut taa = world.get_mut::<TaaSettings>(camera).unwrap();
+        taa.blend_factor = 0.90;
+        taa.sharpen_strength = 0.0;
     });
     for _ in 0..5 {
         screenshot(&mut runner, target);

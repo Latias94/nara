@@ -255,7 +255,7 @@ fn advance_brain(
     let current = state.advance(
         if retargeted { 0.0 } else { delta },
         shot,
-        CameraShot3d::mix,
+        CameraShot3d::mix_in_progress,
     );
     timing.blend = if retargeted {
         (state.progress() == 0.0).then_some(BlendTiming {
@@ -370,7 +370,7 @@ pub(super) fn resample_active_brains(
         let tracked = timing.blend.as_mut().filter(|blend| blend.matches(&brain));
         let current = brain
             .blend_state_mut()
-            .advance(0.0, shot, CameraShot3d::mix);
+            .advance(0.0, shot, CameraShot3d::mix_in_progress);
         if let Some(blend) = tracked {
             blend.current = current;
         }

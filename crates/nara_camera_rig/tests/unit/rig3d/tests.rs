@@ -66,6 +66,12 @@ fn lens_optics_mix_focal_length_aperture_and_focus_with_projection() {
     );
     assert_eq!(CameraShot3d::mix(from, to, f32::NAN).lens, Some(a));
     assert_eq!(CameraShot3d::mix(from, to, 1.0).lens, Some(b));
+    let lensless = CameraShot3d::new(to.pose, Projection3d::default());
+    assert_eq!(CameraShot3d::mix(from, lensless, 0.0).lens, Some(a));
+    let end = CameraShot3d::mix(from, lensless, 1.0);
+    assert_eq!(end.lens, None);
+    assert_eq!(end.projection, lensless.projection);
+    assert_eq!(CameraShot3d::mix(lensless, to, 1.0).lens, Some(b));
     let invalid = CameraLens3d {
         focal_length_mm: f32::NAN,
         focus_distance: f32::INFINITY,
@@ -73,6 +79,118 @@ fn lens_optics_mix_focal_length_aperture_and_focus_with_projection() {
         f_stop: -1.0,
     };
     assert_eq!(from.with_lens(invalid).lens, Some(a));
+}
+
+#[test]
+fn switching_to_a_lensless_shot_restores_the_physical_cameras_dof() {
+    use super::{CameraBrain3d, CameraLens3d, VirtualCamera3d};
+    use nara_render_data::DepthOfFieldSettings;
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let dof = DepthOfFieldSettings {
+        enabled: true,
+        focus_distance: 23.0,
+        aperture_f_stop: 6.3,
+        focal_length_mm: 45.0,
+        max_blur_px: 18.0,
+    };
+    let camera = world.spawn((CameraBrain3d::default(), dof)).id();
+    let lens = CameraLens3d {
+        focus_distance: 2.0,
+        f_stop: 1.4,
+        focal_length_mm: 85.0,
+        ..Default::default()
+    };
+    let closeup = world
+        .spawn((
+            VirtualCamera3d {
+                priority: 1,
+                ..Default::default()
+            },
+            lens,
+        ))
+        .id();
+    let wide = world.spawn(VirtualCamera3d::default()).id();
+    app.update_with_delta(STEP).unwrap();
+    let read = |app: &App| *app.world().get::<DepthOfFieldSettings>(camera).unwrap();
+    assert_eq!(read(&app).focus_distance, 2.0);
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<VirtualCamera3d>(closeup)
+        .unwrap()
+        .enabled = false;
+    for _ in 0..10 {
+        app.update_with_delta(STEP).unwrap();
+    }
+    let brain = app.world().get::<CameraBrain3d>(camera).unwrap();
+    assert_eq!(brain.active(), Some(wide));
+    assert_eq!(brain.blend_progress(), 1.0);
+    assert_eq!(read(&app), dof);
+}
+
+#[test]
+fn lens_autofocus_uses_inverse_affine_view_depth() {
+    use super::{CameraBrain3d, CameraLens3d, LensTrack3d, VirtualCamera3d};
+    use nara_render_data::DepthOfFieldSettings;
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let target = world
+        .spawn(Transform3d::from_translation(Vec3::new(2.0, 0.0, -12.0)))
+        .id();
+    let shot = world
+        .spawn((
+            VirtualCamera3d::default(),
+            LensTrack3d {
+                focus_target: Some(target),
+            },
+            Transform3d {
+                scale: Vec3::new(2.0, 1.0, 3.0),
+                ..Transform3d::IDENTITY
+            },
+        ))
+        .id();
+    let camera = world
+        .spawn((CameraBrain3d::default(), DepthOfFieldSettings::default()))
+        .id();
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<DepthOfFieldSettings>(camera)
+            .unwrap()
+            .focus_distance,
+        4.0
+    );
+
+    // A singular pose cannot resolve a focal plane and the authored distance still applies.
+    let world = app.world_mut().unwrap();
+    let tracked = world
+        .spawn((
+            Camera3d::default(),
+            LensTrack3d {
+                focus_target: Some(target),
+            },
+            Transform3d {
+                scale: Vec3::new(0.0, 1.0, 3.0),
+                ..Transform3d::IDENTITY
+            },
+            DepthOfFieldSettings::default(),
+        ))
+        .id();
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<DepthOfFieldSettings>(tracked)
+            .unwrap()
+            .focus_distance,
+        CameraLens3d::default().focus_distance
+    );
+    assert_eq!(
+        app.world().get::<CameraBrain3d>(camera).unwrap().active(),
+        Some(shot)
+    );
 }
 
 #[test]
