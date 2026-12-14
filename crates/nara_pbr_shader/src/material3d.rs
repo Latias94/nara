@@ -355,7 +355,8 @@ pub enum ShaderCompileError {
 /// the branch that selects lit shading can vary across a fragment quad.
 /// `lighting_custom` can also access the main pass's view and lighting resources, including
 /// `scene_color_image` and `scene_color_sampler` when enabled. Its `screen_uv` is normalized
-/// to the attachment, or to the viewport when evaluating the transmission lobe.
+/// to the bound scene-color texture. `clamp_scene_color_uv` insets to the active viewport's
+/// texel centers for both the full attachment and the viewport-local transmission mip chain.
 /// `nara_screen_indirect(input)` returns diffuse irradiance and `nara_ambient_occlusion(input)`
 /// returns screen-space visibility. Binding 14 is `screen_indirect_ao` (RGB irradiance, A
 /// visibility). The helpers read the opaque surface's lighting at the fragment's pixel, including

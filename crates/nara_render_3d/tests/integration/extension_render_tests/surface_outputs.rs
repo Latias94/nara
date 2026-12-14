@@ -313,6 +313,7 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
     return SurfaceOverrideOutput(vec4f(0.1, 0.85, 0.6, 1.0), input.world_normal,
         input.metallic, input.roughness, input.ao, input.emissive, input.alpha_cutoff);
 }
+
 fn direct_light_custom(input: DirectLightingInput) -> DirectLightingOutput {
     return DirectLightingOutput(vec3f(0.13, 0.0, 0.0) * input.light_radiance, vec3f(0.0));
 }
@@ -432,6 +433,119 @@ fn indirect_light_custom(input: IndirectLightingInput) -> IndirectLightingOutput
                 extent.width,
                 extent.height,
                 bytemuck::cast_slice(&refracted),
+            )
+            .unwrap();
+        }
+        renderer.check_errors().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires native Vulkan"]
+fn custom_transmission_scene_color_uv_matches_offset_split_screen_viewports() {
+    use nara_render_3d::{Material3d, Material3dOptions};
+
+    let gpu = vulkan();
+    let side = 96;
+    let image = image_target(2 * side, side).with_post_process_mode(PostProcessMode::Disabled);
+    let extent = image.extent();
+    let readback = ImageReadback::new(&gpu, extent);
+    let mut world = scene_world();
+    let views = [0, side].map(|x| {
+        let camera = world
+            .spawn((Camera3d::default(), HdrSettings::linear()))
+            .id();
+        let viewport = ViewportRect::new(x, 0, side, side).unwrap();
+        ExtractedView::from_camera(
+            RenderViewId::try_acquire().unwrap(),
+            camera,
+            RenderTarget::Image(image.image()),
+            viewport,
+            ORTHOGRAPHIC.view_mapping(Mat4::IDENTITY, viewport).unwrap(),
+            x as i32,
+            (x == 0).then_some(Color::BLACK),
+        )
+    });
+    for (x, color) in [
+        (-0.5, Color::rgb(0.0, 0.8, 0.0)),
+        (0.5, Color::rgb(0.0, 0.0, 0.85)),
+    ] {
+        spawn_quad(
+            &mut world,
+            Vec2::new(0.5, 1.0),
+            Vec3::new(x, 0.0, -6.0),
+            unlit(color, AlphaMode::Opaque),
+        );
+    }
+    let prism = spawn_quad(
+        &mut world,
+        Vec2::ONE,
+        Vec3::NEG_Z * 3.0,
+        StandardMaterial::default(),
+    );
+    world.entity_mut(prism).insert(
+        Material3d::from_wgsl_with_options(
+            r"
+fn lighting_custom(input: LightingCustomInput) -> vec3f {
+    let offset = vec2f(-10.0, 0.0) / vec2f(textureDimensions(scene_color_image));
+    return textureSampleLevel(scene_color_image, scene_color_sampler,
+        clamp_scene_color_uv(input.screen_uv + offset), 0.0).rgb;
+}
+",
+            Material3dOptions {
+                uses_scene_color: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    propagate_scene(&mut world);
+    let packet = single_target(image, views);
+    let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    for transmission in [0.0, 1.0] {
+        world
+            .entity_mut(prism)
+            .insert(StandardMaterial::from_asset(Arc::new(
+                Material3dAsset::new(Material3dDescriptor {
+                    // The custom hook supplies the refraction, with the stock lobe contributing zero.
+                    metallic: 1.0,
+                    transmission_factor: transmission,
+                    ..Default::default()
+                })
+                .unwrap(),
+            )));
+        let (output, report) = renderer
+            .render_to_image(&world, &RenderInput::capture(&world, packet.clone()))
+            .unwrap();
+        assert_eq!(
+            report
+                .pass_ids(RenderFrameTarget::Image(image))
+                .contains(&PassId("3d.scene_color_mips")),
+            transmission > 0.0
+        );
+        let pixels = readback.read(&gpu, &output);
+        for x in [0, side] {
+            for (local_x, expected) in [
+                (2, Vec3::Y * 0.8),
+                (53, Vec3::Y * 0.8),
+                (63, Vec3::Z * 0.85),
+                (90, Vec3::Z * 0.85),
+            ] {
+                assert_srgb(
+                    raster_pixel(&pixels, extent, x + local_x, side / 2),
+                    expected,
+                    2,
+                );
+            }
+        }
+        if transmission > 0.0
+            && let Some(path) = std::env::var_os("NARA_SPLIT_TRANSMISSION_PNG")
+        {
+            write_rgba8_png(
+                path,
+                extent.width,
+                extent.height,
+                bytemuck::cast_slice(&pixels),
             )
             .unwrap();
         }

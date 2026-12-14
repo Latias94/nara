@@ -37,6 +37,18 @@ fn geometry_pixel(pixel: vec2i) -> vec2i {
     return clamp_pixel(vec2i(floor(vec2f(pixel) + 0.5 + settings.jitter_and_fade.xy)));
 }
 
+fn reactive_at(pixel: vec2i) -> f32 {
+    return textureLoad(reactive_mask, clamp_pixel(pixel), 0).r;
+}
+
+fn jittered_reactivity(pixel: vec2i) -> f32 {
+    let index = vec2f(pixel) + settings.jitter_and_fade.xy;
+    let lo = vec2i(floor(index));
+    let hi = vec2i(ceil(index));
+    return max(max(reactive_at(lo), reactive_at(vec2i(hi.x, lo.y))),
+        max(reactive_at(vec2i(lo.x, hi.y)), reactive_at(hi)));
+}
+
 fn view_distance(z: f32) -> f32 {
     let p = settings.projection_z;
     return clamp((p.z - z * p.w) / max(p.x - z * p.y, 1e-12), 1e-5, 1e8);
@@ -116,7 +128,7 @@ fn fs_painterly(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let z = textureLoad(depth, geometry, 0);
     let distance = view_distance(z);
     let normal = textureLoad(normals, geometry, 0);
-    let reactive = textureLoad(reactive_mask, geometry, 0).r;
+    let reactive = jittered_reactivity(p);
     let highlight = highlight_mask(luminance(center.rgb), reactive);
     let fade = select(distance_fade(distance), 1.0, z == 0.0);
     let blend = settings.parameters.x * fade * (1.0 - settings.extra.y * highlight);
@@ -155,7 +167,7 @@ fn fs_painterly(@builtin(position) position: vec4f) -> @location(0) vec4f {
             }
             let sample_color = scene_at(tap);
             let sample_luma = luminance(sample_color.rgb);
-            let sample_reactive = textureLoad(reactive_mask, geometry_pixel(tap), 0).r;
+            let sample_reactive = jittered_reactivity(tap);
             let sample_highlight = highlight_mask(sample_luma, sample_reactive);
             let spill = abs(highlight - sample_highlight);
             let highlight_weight = 1.0 - settings.extra.y * spill;
@@ -167,7 +179,7 @@ fn fs_painterly(@builtin(position) position: vec4f) -> @location(0) vec4f {
             luma_sum += sector * log_luma;
             luma_squared += sector * log_luma * log_luma;
             // Work in straight color; the output keeps the center's coverage.
-            let straight = sample_color.rgb / max(sample_color.a, 0.0001);
+            let straight = clamp(sample_color.rgb / max(sample_color.a, 0.0001), vec3f(0.0), vec3f(65504.0));
             for (var i = 0u; i < 4u; i += 1u) {
                 sums[i] += straight * sector[i];
             }
@@ -175,13 +187,15 @@ fn fs_painterly(@builtin(position) position: vec4f) -> @location(0) vec4f {
     }
     let mean = luma_sum / weights;
     let variance = max(luma_squared / weights - mean * mean, vec4f(0.0));
-    let confidence = pow(1.0 + variance * 16.0, vec4f(-settings.parameters.w));
+    let log_conf = -settings.parameters.w * log(1.0 + variance * 16.0);
+    let max_log = max(max(log_conf.x, log_conf.y), max(log_conf.z, log_conf.w));
+    let confidence = exp(log_conf - max_log);
     var filtered = vec3f(0.0);
     for (var i = 0u; i < 4u; i += 1u) {
         filtered += (sums[i] / weights[i]) * confidence[i];
     }
-    filtered = filtered / max(dot(confidence, vec4f(1.0)), 1e-12);
-    return vec4f(mix(center.rgb, filtered * center.a, blend), center.a);
+    filtered = filtered / dot(confidence, vec4f(1.0));
+    return sanitize_post_color(vec4f(mix(center.rgb, filtered * center.a, blend), center.a), 0.0);
 }
 
 fn depth_edge(tap_z: f32, opposite_z: f32, distance: f32) -> f32 {

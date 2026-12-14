@@ -1,4 +1,5 @@
 import package::pbr::bindings::view;
+@if(PBR_TRANSMISSION) import package::pbr::transmission::scene_color_image;
 
 struct VertexDisplaceInput {
     local_position: vec3f,
@@ -150,5 +151,14 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
 }
 
 fn clamp_scene_color_uv(uv: vec2f) -> vec2f {
+    @if(PBR_TRANSMISSION) {
+        // The same custom shader can receive an attachment snapshot or viewport-local mips.
+        let size = textureDimensions(scene_color_image);
+        let attachment_size = vec2u(round(1.0 / view.attachment_inverse_size.xy));
+        if any(size != attachment_size) {
+            let inset = 0.5 / vec2f(size);
+            return clamp(uv, inset, 1.0 - inset);
+        }
+    }
     return clamp(uv, view.scene_color_bounds.xy, view.scene_color_bounds.zw);
 }

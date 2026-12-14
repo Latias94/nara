@@ -1,5 +1,8 @@
-use nara_core::{Affine3A, Vec3};
-use nara_ecs::{Component, DetectChangesMut, Entity, Query, SystemParam};
+use nara_core::Affine3A;
+use nara_ecs::{
+    Component, DetectChangesMut, Entity, Local, Query, SystemParam,
+    bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponents},
+};
 use nara_reflect::Schema;
 use nara_render_3d::Camera3d;
 use nara_render_data::{DepthOfFieldSettings, Projection3d};
@@ -128,10 +131,14 @@ impl LensTracks<'_, '_> {
         let mut lens = lens.sanitized();
         if let Some(target) = track.and_then(|track| track.focus_target)
             && let Ok(target) = self.poses.get(target)
+            && pose.is_finite()
+            && let determinant = pose.matrix3.determinant()
+            && determinant.is_finite()
+            && determinant != 0.0
         {
-            let forward = -Vec3::from(pose.matrix3.z_axis).normalize_or_zero();
-            let distance = (target.translation() - Vec3::from(pose.translation)).dot(forward);
-            if distance.is_finite() && distance > 0.0 {
+            let inverse = pose.inverse();
+            let distance = -inverse.transform_point3(target.translation()).z;
+            if inverse.is_finite() && distance.is_finite() && distance > 0.0 {
                 lens.focus_distance = distance.clamp(lens.focal_length_mm * 0.001 + 0.001, 1e8);
             }
         }
@@ -141,7 +148,15 @@ impl LensTracks<'_, '_> {
 
 /// Applies lens optics to an active camera and its installed depth-of-field settings.
 /// A directed camera's projection is published through the camera shot override.
-pub fn sync_lens_to_camera(tracks: LensTracks, mut cameras: Query<LensCamera<'static>>) {
+pub fn sync_lens_to_camera(
+    tracks: LensTracks,
+    mut cameras: Query<LensCamera<'static>>,
+    mut baselines: Local<EntityHashMap<DepthOfFieldSettings>>,
+    mut removed: RemovedComponents<DepthOfFieldSettings>,
+) {
+    for entity in removed.read() {
+        baselines.remove(&entity);
+    }
     for (entity, camera, global, visibility, brain, dof) in &mut cameras {
         if !camera.enabled || !visibility.get() {
             continue;
@@ -153,14 +168,23 @@ pub fn sync_lens_to_camera(tracks: LensTracks, mut cameras: Query<LensCamera<'st
                 .map_unchanged(|camera| &mut camera.projection)
                 .set_if_neq(projection);
         }
-        if let Some(mut dof) = dof
-            && let Some(lens) = brain
+        if let Some(mut dof) = dof {
+            let lens = brain
                 .and_then(CameraBrain3d::current_shot)
                 .and_then(|shot| shot.lens)
-                .or(authored)
-        {
-            let settings = lens.dof(*dof);
-            dof.set_if_neq(settings);
+                .or(authored);
+            if let Some(lens) = lens {
+                baselines.entry(entity).or_insert(*dof);
+                let settings = lens.dof(*dof);
+                dof.set_if_neq(settings);
+            } else if let Some(baseline) = baselines.remove(&entity) {
+                dof.set_if_neq(DepthOfFieldSettings {
+                    focus_distance: baseline.focus_distance,
+                    aperture_f_stop: baseline.aperture_f_stop,
+                    focal_length_mm: baseline.focal_length_mm,
+                    ..*dof
+                });
+            }
         }
     }
 }

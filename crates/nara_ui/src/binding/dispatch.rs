@@ -27,7 +27,7 @@ use super::{
 };
 use crate::{Ui, UiActionEvent, UiId, UiOverlay};
 
-/// Outcome of an individual gameplay commit. `Ok(false)` follows [`UiBindable::set_ui_field`].
+/// Outcome of an individual gameplay commit. `Ok(false)` is an accepted, unchanged value.
 #[derive(Debug, Message)]
 pub struct UiBindingResult {
     pub ui: UiId,
@@ -53,7 +53,7 @@ pub(super) struct EditControl {
     pub(super) ui: UiId,
     pub(super) source: NodeId,
     seat: SeatId,
-    surface: SurfaceOrigin,
+    pub(super) surface: SurfaceOrigin,
     pub(super) path: PathId,
     channel: Option<VectorChannel>,
 }
@@ -198,6 +198,12 @@ pub(super) fn apply_commits(
         }
         let baseline = match phase {
             EditPhase::Begin => {
+                if binding.is_none()
+                    && store.origin(root_path) == Some(PathOrigin::Host)
+                    && let Some(live) = live.as_deref_mut()
+                {
+                    live.reject_begin(key, *tx);
+                }
                 if stale {
                     retire_edit(retired, key, *tx);
                 } else if (generation.is_some() || channel.is_some())
@@ -289,10 +295,9 @@ pub(super) fn apply_commits(
             } else {
                 edit.and_then(|commit| {
                     let binding = binding.as_ref().ok_or(UiCommitError::MissingSource)?;
-                    (binding.source.edit)(
+                    binding.apply(
                         world,
                         entity,
-                        &binding.relative,
                         &commit,
                         baseline.as_ref().and_then(|edit| edit.vector.as_ref()),
                     )
@@ -382,19 +387,18 @@ pub(super) fn apply<T: UiBindable>(
     }
     let stage = |latest: &UiValue| commit.apply_validated(baseline.unwrap_or(latest), latest);
     let model = source.bypass_change_detection();
-    let changed = match &commit.target {
+    let before = model.ui_field(field);
+    let value = match &commit.target {
         UiEditTarget::Field(_) => {
             let latest = if commit.channel.is_some() {
-                model
-                    .ui_field(field)
-                    .ok_or(UiCommitError::InvalidVectorChannel)?
+                before.as_ref().ok_or(UiCommitError::InvalidVectorChannel)?
             } else {
-                UiValue::Null
+                &UiValue::Null
             };
-            model.set_ui_field(field, &stage(&latest)?)
+            stage(latest)?
         }
         UiEditTarget::Row { hops, .. } => {
-            let mut list = model.ui_field(field).ok_or(UiCommitError::ExpectedList)?;
+            let mut list = before.clone().ok_or(UiCommitError::ExpectedList)?;
             let mut target = &mut list;
             for hop in hops {
                 let UiValue::List(rows) = target else {
@@ -403,14 +407,14 @@ pub(super) fn apply<T: UiBindable>(
                 let index = row_index(rows, hop)?;
                 target = row_field_mut(&mut Arc::make_mut(rows)[index], &hop.field)?;
             }
-            let value = stage(target)?;
-            if *target == value {
-                return Ok(false);
-            }
-            *target = value;
-            model.set_ui_field(field, &list)
+            *target = stage(target)?;
+            list
         }
     };
+    if !model.set_ui_field(field, &value) {
+        return Err(UiCommitError::FieldWriteRejected);
+    }
+    let changed = model.ui_field(field) != before;
     if changed {
         source.set_changed();
     }

@@ -33,15 +33,14 @@ impl<T: UiBindable> UiField for T {
     }
 }
 
-fn replace<T: PartialEq>(current: &mut T, value: Option<T>) -> bool {
-    if let Some(value) = value
-        && *current != value
-    {
+fn accept<T: PartialEq>(current: &mut T, value: Option<T>) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    if *current != value {
         *current = value;
-        true
-    } else {
-        false
     }
+    true
 }
 
 macro_rules! leaf {
@@ -52,7 +51,7 @@ macro_rules! leaf {
             }
 
             fn write(&mut self, child: &str, value: &UiValue) -> bool {
-                child.is_empty() && replace(self, Self::decode(value))
+                child.is_empty() && accept(self, Self::decode(value))
             }
         }
     )+};
@@ -81,7 +80,7 @@ macro_rules! small_integer {
             }
 
             fn write(&mut self, child: &str, value: &UiValue) -> bool {
-                child.is_empty() && replace(self, i64::decode(value).and_then(|value| value.try_into().ok()))
+                child.is_empty() && accept(self, i64::decode(value).and_then(|value| value.try_into().ok()))
             }
         }
     )+};
@@ -95,16 +94,13 @@ impl UiField for String {
     }
 
     fn write(&mut self, child: &str, value: &UiValue) -> bool {
-        if child.is_empty()
-            && let Some(value) = String::borrow(value)
-            && self != value
-        {
-            self.clear();
-            self.push_str(value);
-            true
-        } else {
-            false
+        let Some(value) = String::borrow(value).filter(|_| child.is_empty()) else {
+            return false;
+        };
+        if self != value {
+            self.replace_range(.., value);
         }
+        true
     }
 }
 
@@ -114,11 +110,12 @@ impl UiField for UiValue {
     }
 
     fn write(&mut self, child: &str, value: &UiValue) -> bool {
-        if child.is_empty() && self != value {
-            self.clone_from(value);
-            true
-        } else {
-            false
+        if !child.is_empty() {
+            return false;
         }
+        if self != value {
+            self.clone_from(value);
+        }
+        true
     }
 }

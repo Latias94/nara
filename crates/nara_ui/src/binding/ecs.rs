@@ -127,11 +127,9 @@ impl UiBindingAppExt for App {
                 type_id: TypeId::of::<C>(),
                 target: BindingSource::Component(entity),
                 edit: |world, target, field, commit, baseline| {
-                    let target =
-                        active_entity(world, target).ok_or(UiCommitError::MissingSource)?;
                     apply(
                         world
-                            .get_mut::<C>(target)
+                            .get_mut::<C>(target.ok_or(UiCommitError::MissingSource)?)
                             .ok_or(UiCommitError::MissingSource)?,
                         field,
                         commit,
@@ -204,7 +202,7 @@ pub(super) struct BoundSource {
     pub(super) mode: UiLivePreviewMode,
     pub(super) type_id: TypeId,
     pub(super) target: BindingSource,
-    pub(super) edit: Edit,
+    edit: Edit,
     pub(super) read: fn(&World, Option<Entity>, &str) -> Option<UiValue>,
 }
 
@@ -212,6 +210,33 @@ pub(super) struct BoundSource {
 pub(super) struct BoundEdit {
     pub(super) relative: Arc<str>,
     pub(super) source: BoundSource,
+}
+
+impl BoundEdit {
+    pub(super) fn apply(
+        &self,
+        world: &mut World,
+        entity: Option<Entity>,
+        commit: &UiCommit,
+        baseline: Option<&UiValue>,
+    ) -> Result<bool, UiCommitError> {
+        if self.source.target.kind() == BindingKind::Component
+            && active_entity(world, entity).is_none()
+        {
+            return Err(UiCommitError::MissingSource);
+        }
+        (self.source.edit)(world, entity, &self.relative, commit, baseline)
+    }
+
+    pub(super) fn restore(
+        &self,
+        world: &mut World,
+        entity: Option<Entity>,
+        commit: &UiCommit,
+    ) -> Result<bool, UiCommitError> {
+        // A rollback uses the captured entity generation even if the entity is now disabled.
+        (self.source.edit)(world, entity, &self.relative, commit, None)
+    }
 }
 
 pub(super) type BindingType = (TypeId, BindingKind);
