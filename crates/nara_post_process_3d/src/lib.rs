@@ -1,8 +1,17 @@
 //! Camera-space effects composed after each 3D view and before tone mapping.
 
 mod camera;
+pub mod multi_pass;
+mod stylized;
 
 pub use camera::{DepthOfFieldPass, MotionBlurPass, SsrPass, TaaPass};
+pub use multi_pass::{MultiPassEffect, MultiPassInput, MultiPassScratchSpec, MultiPassStage};
+pub use nara_render_data::{InkCreaseSettings3d, PainterlySettings3d};
+pub use stylized::{InkCreasePass3d, PainterlyPass3d};
+
+pub mod prelude {
+    pub use crate::{InkCreasePass3d, InkCreaseSettings3d, PainterlyPass3d, PainterlySettings3d};
+}
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_render_3d::{Gpu3dPass, RENDER_3D_CORE_PLUGIN_ID, Render3dShared};
 use nara_render_core::{
@@ -54,7 +63,7 @@ mod builtin {
     include!(concat!(env!("OUT_DIR"), "/builtins.rs"));
 }
 
-/// Installs SSR, depth of field, motion blur, and TAA in view order before tone mapping.
+/// Installs SSR, depth of field, motion blur, TAA, painterly filtering, and ink before tone mapping.
 /// The target pipeline must already be owned by a [`Gpu3dPass`]. Attach a settings component to a
 /// camera routed to that pipeline to opt in.
 /// [`nara_render_data::TaaSettings`] enables motion vectors and the default eight-sample [`nara_render_data::TemporalJitter3d`]
@@ -108,6 +117,22 @@ pub fn register_camera_post_process(
             PassId("nara.3d.taa"),
             stage,
             TaaPass::new([depth, velocity]),
+        )
+        .map_err(WgpuRenderError::from)?;
+    effects
+        .register_pipeline_post_process(
+            pipeline,
+            PassId("nara.3d.painterly"),
+            stage,
+            PainterlyPass3d::default(),
+        )
+        .map_err(WgpuRenderError::from)?;
+    effects
+        .register_pipeline_post_process(
+            pipeline,
+            PassId("nara.3d.ink_crease"),
+            stage,
+            InkCreasePass3d::default(),
         )
         .map_err(WgpuRenderError::from)?;
     registry.append(&mut effects)?;

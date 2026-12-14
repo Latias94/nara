@@ -112,13 +112,20 @@ impl PostProcessPass for Fxaa {
 #[derive(Default)]
 pub(in crate::gpu) struct ColorGrading {
     settings: ColorGradingSettings,
-    image: Option<ImageAsset>,
-    luts: HashMap<Option<RenderViewId>, (GradingLut, u64)>,
+    images: [Option<ImageAsset>; 2],
+    luts: HashMap<LutKey, (GradingLut, u64)>,
+    lut_use: u64,
     effect: EffectState,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum LutKey {
+    Empty,
+    Editable(u32, Option<RenderViewId>),
+    Resident(u32, ImageContentHash),
+}
+
 struct GradingLut {
-    device: wgpu::Device,
     view: wgpu::TextureView,
     uploaded: Option<ImageContentHash>,
 }
@@ -143,7 +150,6 @@ impl GradingLut {
             view_formats: &[],
         });
         Self {
-            device: context.device.clone(),
             view: texture.create_view(&Default::default()),
             uploaded: None,
         }
@@ -170,6 +176,59 @@ impl GradingLut {
     }
 }
 
+impl ColorGrading {
+    fn lut_view(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        index: usize,
+    ) -> (wgpu::TextureView, f32) {
+        let configured = if index == 0 {
+            &self.settings.lut
+        } else {
+            &self.settings.secondary_lut
+        };
+        let image = self.images[index].as_ref().filter(|image| {
+            image.extent().width <= context.device.limits().max_texture_dimension_3d
+        });
+        let lut = configured.as_ref().filter(|_| image.is_some());
+        let side = lut.map_or(1, |lut| lut.size());
+        let key = match image {
+            None => LutKey::Empty,
+            // A standalone LUT supports in-place hot editing. Keep blend sources immutable
+            // so multiple cameras and pairs can share their uploads within a submission.
+            Some(_) if self.settings.secondary_lut.is_none() => {
+                LutKey::Editable(side, context.active_view_id())
+            }
+            Some(image) => LutKey::Resident(side, image.content_hash()),
+        };
+        if self.luts.len() == 8 && !self.luts.contains_key(&key) {
+            let oldest = *self
+                .luts
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .unwrap()
+                .0;
+            let (evicted, _) = self.luts.remove(&oldest).unwrap();
+            if let Some(native) = &mut self.effect.native {
+                native
+                    .bindings
+                    .retain(|key| !key.extra.contains(&evicted.view));
+            }
+        }
+        self.lut_use += 1;
+        let (resident, used) = self
+            .luts
+            .entry(key)
+            .or_insert_with(|| (GradingLut::new(context, side), 0));
+        *used = self.lut_use;
+        if let Some(image) = image {
+            resident.upload(context, image);
+        }
+        let domain = lut.map_or(0.0, |lut| 1.0 + f32::from(lut.domain == LutDomain::Srgb));
+        (resident.view.clone(), domain)
+    }
+}
+
 impl PostProcessPass for ColorGrading {
     fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
         cameras(frame, |view| {
@@ -178,6 +237,7 @@ impl PostProcessPass for ColorGrading {
                 .is_some_and(|settings| {
                     settings.enabled
                         && (settings.lut.is_some()
+                            || settings.secondary_lut.is_some()
                             || finite_or(settings.exposure, 0.0) != 0.0
                             || finite_or(settings.contrast, 1.0) != 1.0
                             || finite_or(settings.saturation, 1.0) != 1.0
@@ -188,9 +248,12 @@ impl PostProcessPass for ColorGrading {
     }
 
     fn begin_frame(&mut self) {
-        self.effect.begin_frame();
-        self.luts
-            .retain(|_, (_, used)| self.effect.frame.saturating_sub(*used) <= 2);
+        self.effect.frame = self.effect.frame.saturating_add(1);
+        if let Some(native) = &mut self.effect.native {
+            native
+                .bindings
+                .retain(|key| key.allocations.iter().flatten().all(|id| id.is_live()));
+        }
     }
 
     fn prepare_view(
@@ -204,7 +267,8 @@ impl PostProcessPass for ColorGrading {
             .and_then(|view| world.get::<ColorGradingSettings>(view.camera_entity))
             .cloned()
             .unwrap_or_default();
-        self.image = self.settings.lut.as_ref().and_then(|lut| {
+        self.images = [&self.settings.lut, &self.settings.secondary_lut].map(|lut| {
+            let lut = lut.as_ref()?;
             AssetResolver::resolve(world, Some(lut.image()))
                 .value
                 .filter(|image| lut.accepts(image))
@@ -218,38 +282,31 @@ impl PostProcessPass for ColorGrading {
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
         let source = stock_source(context, pass)?;
-        let image = self.image.as_ref().filter(|image| {
-            image.extent().width <= context.device.limits().max_texture_dimension_3d
-        });
-        let configured_lut = self.settings.lut.as_ref().filter(|_| image.is_some());
-        let extent = configured_lut.map_or(1, |lut| lut.size());
-        let key = configured_lut.and_then(|_| context.active_view_id());
-        let (lut, used) = self
-            .luts
-            .entry(key)
-            .or_insert_with(|| (GradingLut::new(context, extent), self.effect.frame));
-        if &lut.device != context.device || lut.view.texture().width() != extent {
-            *lut = GradingLut::new(context, extent);
+        if self.effect.uses_another_device(context.device) {
+            self.clear_caches();
         }
-        *used = self.effect.frame;
-        if let Some(image) = image {
-            lut.upload(context, image);
-        }
+        let (primary, primary_domain) = self.lut_view(context, 0);
+        let (secondary, secondary_domain) = if self.images[1].is_some() {
+            self.lut_view(context, 1)
+        } else {
+            (primary.clone(), 0.0)
+        };
         let settings = &self.settings;
         self.effect.record(
             context,
             source,
             Effect::ColorGrading {
-                lut: &lut.view,
+                luts: [&primary, &secondary],
+                source_id: pass.read_residency(0),
                 parameters: [
                     finite_or(settings.exposure, 0.0).clamp(-16.0, 16.0).exp2(),
                     finite_or(settings.contrast, 1.0).clamp(0.0, 4.0),
                     finite_or(settings.saturation, 1.0).clamp(0.0, 4.0),
-                    0.0,
+                    settings.lut_blend_weight(),
                     finite_or(settings.temperature, 0.0).clamp(-1.0, 1.0),
                     finite_or(settings.tint, 0.0).clamp(-1.0, 1.0),
-                    f32::from(configured_lut.is_some_and(|lut| lut.domain == LutDomain::Srgb)),
-                    f32::from(configured_lut.is_some()),
+                    primary_domain,
+                    secondary_domain,
                 ],
             },
         )
@@ -563,7 +620,8 @@ fn validate_mask(
 enum Effect<'a> {
     Fxaa([f32; 8]),
     ColorGrading {
-        lut: &'a wgpu::TextureView,
+        luts: [&'a wgpu::TextureView; 2],
+        source_id: Option<crate::gpu::GpuAllocationId>,
         parameters: [f32; 8],
     },
     SelectionOutline {
@@ -601,26 +659,34 @@ impl Effect<'_> {
         }
     }
 
-    fn extra(&self) -> Option<(wgpu::BindGroupLayoutEntry, &wgpu::TextureView)> {
-        use wgpu::{BindingType, ShaderStages, TextureSampleType, TextureViewDimension};
-        let (binding, dimension, filterable, view) = match self {
-            Self::ColorGrading { lut, .. } => (3, TextureViewDimension::D3, true, *lut),
-            Self::SelectionOutline { mask, .. } => (4, TextureViewDimension::D2, false, *mask),
-            _ => return None,
+    fn extra(&self) -> impl Iterator<Item = (wgpu::BindGroupLayoutEntry, &wgpu::TextureView)> {
+        use wgpu::{BindingType, ShaderStages, TextureSampleType, TextureViewDimension as Dim};
+        let extras = match self {
+            Self::ColorGrading { luts, .. } => [
+                Some((3, Dim::D3, true, luts[0])),
+                Some((4, Dim::D3, true, luts[1])),
+            ],
+            Self::SelectionOutline { mask, .. } => [Some((7, Dim::D2, false, *mask)), None],
+            _ => [None, None],
         };
-        Some((
-            wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: ShaderStages::FRAGMENT,
-                ty: BindingType::Texture {
-                    sample_type: TextureSampleType::Float { filterable },
-                    view_dimension: dimension,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            view,
-        ))
+        extras
+            .into_iter()
+            .flatten()
+            .map(|(binding, dimension, filterable, view)| {
+                (
+                    wgpu::BindGroupLayoutEntry {
+                        binding,
+                        visibility: ShaderStages::FRAGMENT,
+                        ty: BindingType::Texture {
+                            sample_type: TextureSampleType::Float { filterable },
+                            view_dimension: dimension,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    view,
+                )
+            })
     }
 
     fn viewports(&self) -> Option<&OutlineViewports> {
@@ -665,7 +731,7 @@ impl EffectState {
         let native = self
             .native
             .get_or_insert_with(|| EffectGpu::new(device, &effect));
-        let uniform = context.upload_buffer(
+        let (uniform, uniform_id) = context.upload_buffer_with_allocation(
             "nara_post_effect_parameters",
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(effect.parameters()),
@@ -695,11 +761,14 @@ impl EffectState {
         } else {
             None
         };
-        let extra = effect.extra();
         let key = EffectBinding {
             source: source.clone(),
             uniform: uniform.clone(),
-            extra: extra.map(|(_, view)| view.clone()),
+            extra: effect.extra().map(|(_, view)| view.clone()).collect(),
+            allocations: match effect {
+                Effect::ColorGrading { source_id, .. } => [source_id, Some(uniform_id)],
+                _ => [None; 2],
+            },
             viewports: effect.viewports().cloned(),
             viewport_uniform: viewport_uniform.cloned(),
         };
@@ -719,7 +788,7 @@ impl EffectState {
                     size: std::num::NonZeroU64::new(32),
                 }),
             ));
-            if let Some((layout, texture)) = extra {
+            for (layout, texture) in effect.extra() {
                 entries.push(binding(layout.binding, TextureView(texture)));
             }
             if let Some(viewports) = effect.viewports() {
@@ -756,7 +825,8 @@ impl EffectState {
 struct EffectBinding {
     source: wgpu::TextureView,
     uniform: wgpu::Buffer,
-    extra: Option<wgpu::TextureView>,
+    extra: Vec<wgpu::TextureView>,
+    allocations: [Option<crate::gpu::GpuAllocationId>; 2],
     viewports: Option<OutlineViewports>,
     viewport_uniform: Option<wgpu::Buffer>,
 }

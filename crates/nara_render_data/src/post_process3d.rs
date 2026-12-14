@@ -1,5 +1,6 @@
+use nara_core::Color;
 use nara_ecs::Component;
-use nara_reflect::Schema;
+use nara_reflect::{ComponentCodecError, Schema};
 
 use crate::HdrSettings;
 
@@ -244,5 +245,160 @@ impl TemporalJitter3d {
         } else {
             0.0
         }
+    }
+}
+
+/// Stylizes stable linear HDR color with a depth- and normal-aware brush filter.
+#[derive(Clone, Copy, Debug, Component, PartialEq, Schema)]
+#[schema(id = "nara.PainterlySettings3d", version = 1, group = "Camera", default, authoring_initial, validate = Self::validate)]
+#[require(HdrSettings)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct PainterlySettings3d {
+    pub enabled: bool,
+    pub strength: f32,
+    /// Radius in physical pixels before directional stretching.
+    pub brush_radius: f32,
+    pub anisotropy: f32,
+    pub sharpness: f32,
+    pub highlight_protection: f32,
+    /// Linear HDR luminance at which highlight protection begins.
+    pub highlight_threshold: f32,
+    /// Positive view-axis distance in world units.
+    pub distance_fade_start: f32,
+    pub distance_fade_end: f32,
+}
+
+impl Default for PainterlySettings3d {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strength: 0.72,
+            brush_radius: 3.5,
+            anisotropy: 0.75,
+            sharpness: 8.0,
+            highlight_protection: 0.85,
+            highlight_threshold: 1.25,
+            distance_fade_start: 24.0,
+            distance_fade_end: 95.0,
+        }
+    }
+}
+
+impl PainterlySettings3d {
+    pub fn validate(&self) -> Result<(), ComponentCodecError> {
+        validate_ranges([
+            ("strength", self.strength, 0.0..=1.0),
+            ("brush_radius", self.brush_radius, 1.0..=8.0),
+            ("anisotropy", self.anisotropy, 0.0..=1.0),
+            ("sharpness", self.sharpness, 1.0..=16.0),
+            ("highlight_protection", self.highlight_protection, 0.0..=1.0),
+            (
+                "highlight_threshold",
+                self.highlight_threshold,
+                f32::MIN_POSITIVE..=f32::MAX,
+            ),
+        ])?;
+        validate_distance_fade(self.distance_fade_start, self.distance_fade_end)
+    }
+}
+
+/// Composites ink along visible silhouettes and view-space normal creases.
+#[derive(Clone, Copy, Debug, Component, PartialEq, Schema)]
+#[schema(id = "nara.InkCreaseSettings3d", version = 1, group = "Camera", default, authoring_initial, validate = Self::validate)]
+#[require(HdrSettings)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct InkCreaseSettings3d {
+    pub enabled: bool,
+    pub ink_color: Color,
+    pub opacity: f32,
+    /// Edge sampling width in physical pixels.
+    pub thickness: f32,
+    /// Relative difference between linearized depth samples.
+    pub depth_threshold: f32,
+    /// Difference from a unit normal dot product of one.
+    pub normal_threshold: f32,
+    pub depth_weight: f32,
+    pub crease_weight: f32,
+    pub distance_fade_start: f32,
+    pub distance_fade_end: f32,
+}
+
+impl Default for InkCreaseSettings3d {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ink_color: Color::rgb(0.08, 0.06, 0.05),
+            opacity: 0.65,
+            thickness: 1.0,
+            depth_threshold: 0.015,
+            normal_threshold: 0.38,
+            depth_weight: 1.0,
+            crease_weight: 0.7,
+            distance_fade_start: 24.0,
+            distance_fade_end: 95.0,
+        }
+    }
+}
+
+impl InkCreaseSettings3d {
+    pub fn validate(&self) -> Result<(), ComponentCodecError> {
+        validate_ranges([
+            ("opacity", self.opacity, 0.0..=1.0),
+            ("thickness", self.thickness, 0.5..=3.0),
+            (
+                "depth_threshold",
+                self.depth_threshold,
+                f32::MIN_POSITIVE..=1.0,
+            ),
+            (
+                "normal_threshold",
+                self.normal_threshold,
+                f32::MIN_POSITIVE..=2.0,
+            ),
+            ("depth_weight", self.depth_weight, 0.0..=1.0),
+            ("crease_weight", self.crease_weight, 0.0..=1.0),
+            ("ink_color.r", self.ink_color.r, 0.0..=1.0),
+            ("ink_color.g", self.ink_color.g, 0.0..=1.0),
+            ("ink_color.b", self.ink_color.b, 0.0..=1.0),
+            ("ink_color.a", self.ink_color.a, 0.0..=1.0),
+        ])?;
+        validate_distance_fade(self.distance_fade_start, self.distance_fade_end)
+    }
+}
+
+fn validate_ranges<const N: usize>(
+    fields: [(&'static str, f32, std::ops::RangeInclusive<f32>); N],
+) -> Result<(), ComponentCodecError> {
+    for (name, value, range) in fields {
+        if !range.contains(&value) {
+            return Err(ComponentCodecError::invalid_field(
+                name,
+                format!(
+                    "expected a finite value in {}..={}",
+                    range.start(),
+                    range.end()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_distance_fade(start: f32, end: f32) -> Result<(), ComponentCodecError> {
+    if start >= 0.0 && end.is_finite() && end > start {
+        Ok(())
+    } else {
+        Err(ComponentCodecError::invalid_field(
+            "distance_fade_end",
+            "expected finite distances with 0 <= start < end",
+        ))
     }
 }

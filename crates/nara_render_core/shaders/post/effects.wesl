@@ -12,7 +12,8 @@ struct EffectSettings {
 };
 @group(0) @binding(2) var<uniform> parameters: EffectSettings;
 @group(0) @binding(3) var color_lut: texture_3d<f32>;
-@group(0) @binding(4) var selection_mask: texture_2d<f32>;
+@group(0) @binding(4) var secondary_color_lut: texture_3d<f32>;
+@group(0) @binding(7) var selection_mask: texture_2d<f32>;
 @group(0) @binding(5) var<storage, read> selection_viewports: array<vec4u>;
 // Raster pixel bounds with an inclusive origin and exclusive end.
 @group(0) @binding(6) var<uniform> effect_viewport: vec4u;
@@ -44,17 +45,30 @@ fn fs_color_grading(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let warmth = parameters.secondary.x * 0.25;
     let tint = parameters.secondary.y * 0.25;
     graded = max(graded * vec3f(1.0 + warmth + tint, 1.0 - tint, 1.0 - warmth + tint), vec3f(0.0));
-    if parameters.secondary.w != 0.0 {
-        let size = vec3f(textureDimensions(color_lut));
-        let straight = clamp(graded, vec3f(0.0), vec3f(1.0));
-        let srgb_domain = parameters.secondary.z != 0.0;
-        let input = select(straight, linear_to_srgb(straight), srgb_domain);
-        let uvw = (input * (size - vec3f(1.0)) + vec3f(0.5)) / size;
-        let texel = textureSampleLevel(color_lut, linear_sampler, uvw, 0.0).rgb;
-        graded = select(texel, srgb_to_linear(texel), srgb_domain);
+    let primary_domain = parameters.secondary.z;
+    let secondary_domain = parameters.secondary.w;
+    if primary_domain != 0.0 && secondary_domain != 0.0 {
+        let primary = sample_lut(color_lut, graded, primary_domain);
+        let secondary = sample_lut(secondary_color_lut, graded, secondary_domain);
+        graded = mix(primary, secondary, parameters.primary.w);
+    } else if primary_domain != 0.0 {
+        graded = sample_lut(color_lut, graded, primary_domain);
+    } else if secondary_domain != 0.0 {
+        graded = sample_lut(secondary_color_lut, graded, secondary_domain);
     }
     graded = min(graded, vec3f(POST_HALF_FLOAT_MAX));
     return vec4f(graded * color.a, color.a);
+}
+
+// Domain codes: 0 = unavailable, 1 = linear, 2 = sRGB.
+fn sample_lut(lut: texture_3d<f32>, color: vec3f, domain: f32) -> vec3f {
+    let size = vec3f(textureDimensions(lut));
+    let straight = clamp(color, vec3f(0.0), vec3f(1.0));
+    let srgb_domain = domain == 2.0;
+    let input = select(straight, linear_to_srgb(straight), srgb_domain);
+    let uvw = (input * (size - vec3f(1.0)) + vec3f(0.5)) / size;
+    let texel = textureSampleLevel(lut, linear_sampler, uvw, 0.0).rgb;
+    return select(texel, srgb_to_linear(texel), srgb_domain);
 }
 
 @fragment
