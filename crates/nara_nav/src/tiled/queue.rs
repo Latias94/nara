@@ -1,15 +1,34 @@
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use glam::{DVec2, DVec3, Vec3Swizzles};
 use rstar::{RTree, primitives::GeomWithData};
 
 use super::{NavTileBounds, NavTileConfig, NavTileCoord, grid::SourceBounds};
 
+/// A request to publish a pending tile in the originating grid and timeline.
+#[derive(Clone, Debug)]
+pub struct NavTileBakeTicket {
+    epoch: Arc<()>,
+    generation: u64,
+}
+
+impl NavTileBakeTicket {
+    /// The logical generation, which can repeat across grids or rollback branches.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 /// Pending and running rebuilds for one mesh. A pending tile keeps its place across edits
 /// and stores one rectangle enclosing the footprints that changed in that tile.
 #[derive(Debug, Default)]
 #[cfg_attr(feature = "rollback", derive(Clone))]
 pub struct DirtyNavTiles {
+    publication_epoch: Arc<()>,
     pending: HashMap<NavTileCoord, PendingTile>,
     running: HashMap<NavTileCoord, PendingTile>,
     priority: RTree<ReadyTile>,
@@ -44,6 +63,39 @@ impl PendingTile {
 }
 
 impl DirtyNavTiles {
+    #[cfg(feature = "rollback")]
+    pub(super) fn renew_publication_epoch(&mut self) {
+        self.publication_epoch = Arc::new(());
+    }
+
+    pub(super) fn publication_epoch(&self) -> &Arc<()> {
+        &self.publication_epoch
+    }
+
+    pub(super) fn ticket(&self, generation: u64) -> NavTileBakeTicket {
+        NavTileBakeTicket {
+            epoch: Arc::clone(&self.publication_epoch),
+            generation,
+        }
+    }
+
+    /// Returns a publication ticket for a pending coordinate in the current timeline.
+    #[must_use]
+    pub fn pending_ticket(&self, coord: NavTileCoord) -> Option<NavTileBakeTicket> {
+        Some(self.ticket(self.pending(coord)?.generation))
+    }
+
+    pub(super) fn pending_for_ticket(
+        &self,
+        coord: NavTileCoord,
+        ticket: &NavTileBakeTicket,
+    ) -> Option<PendingTile> {
+        self.pending(coord).filter(|entry| {
+            Arc::ptr_eq(&ticket.epoch, &self.publication_epoch)
+                && entry.generation == ticket.generation
+        })
+    }
+
     #[cfg(feature = "rollback")]
     pub(super) fn write_digest(
         &self,

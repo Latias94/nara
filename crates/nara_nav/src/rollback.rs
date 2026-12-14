@@ -2,7 +2,7 @@
 //! components and checkpoint their spatial inputs at the same boundary as these resources.
 //! Entity ordinals supplied to the digest must follow the driver's stable entity order.
 
-use std::collections::HashMap;
+use std::{any::TypeId, collections::HashMap};
 
 use nara_ecs::{Entity, Resource, World, bevy_ecs::component::Mutable};
 use nara_input::replay::{CanonicalDigest, CanonicalDigestError};
@@ -45,11 +45,25 @@ pub struct NavCheckpoint2d {
 
 #[cfg(feature = "2d")]
 impl NavCheckpoint2d {
+    /// The plugin's private requirement for the complete navigation checkpoint.
     #[must_use]
-    pub fn capture(world: &World, tracked: impl Fn(Entity) -> bool) -> Self {
+    pub fn requirement() -> TypeId {
+        TypeId::of::<crate::Nav2dRollbackGuard>()
+    }
+
+    /// Includes entities that may rejoin steering before their last position is evicted.
+    pub fn history_entities(world: &World) -> impl Iterator<Item = Entity> {
+        world
+            .get_resource::<NavSteeringState2d>()
+            .into_iter()
+            .flat_map(|state| state.previous.keys().copied())
+    }
+
+    #[must_use]
+    pub fn capture(world: &World, live_simulated: impl Fn(Entity) -> bool) -> Self {
         let mut steering = world.get_resource::<NavSteeringState2d>().cloned();
         if let Some(state) = &mut steering {
-            state.previous.retain(|&entity, _| tracked(entity));
+            state.previous.retain(|&entity, _| live_simulated(entity));
         }
         Self {
             query: world.get_resource::<NavMesh2dQuery>().cloned(),
@@ -102,17 +116,43 @@ pub struct NavCheckpoint3d {
 
 #[cfg(feature = "3d")]
 impl NavCheckpoint3d {
+    /// The plugin's private requirement for the complete navigation checkpoint.
     #[must_use]
-    pub fn capture(world: &World, tracked: impl Fn(Entity) -> bool) -> Self {
+    pub fn requirement() -> TypeId {
+        TypeId::of::<crate::Nav3dRollbackGuard>()
+    }
+
+    /// Includes entities that may rejoin steering before their last position is evicted.
+    pub fn history_entities(world: &World) -> impl Iterator<Item = Entity> {
+        world
+            .get_resource::<NavSteeringState3d>()
+            .into_iter()
+            .flat_map(|state| state.previous.keys().copied())
+            .chain(
+                world
+                    .get_resource::<ObstacleOrigins>()
+                    .into_iter()
+                    .flat_map(|origins| origins.0.keys().copied()),
+            )
+    }
+
+    #[must_use]
+    pub fn capture(world: &World, live_simulated: impl Fn(Entity) -> bool) -> Self {
         let mut steering = world.get_resource::<NavSteeringState3d>().cloned();
         if let Some(state) = &mut steering {
-            state.previous.retain(|&entity, _| tracked(entity));
+            state.previous.retain(|&entity, _| live_simulated(entity));
+        }
+        let mut origins = world.get_resource::<ObstacleOrigins>().cloned();
+        if let Some(origins) = &mut origins {
+            origins.0.retain(|&entity, _| live_simulated(entity));
         }
         Self {
             query: world.get_resource::<NavMesh3dQuery>().cloned(),
             steering,
-            origins: world.get_resource::<ObstacleOrigins>().cloned(),
-            tiled: world.get_resource::<TiledNavMesh3d>().cloned(),
+            origins,
+            tiled: world
+                .get_resource::<TiledNavMesh3d>()
+                .map(TiledNavMesh3d::checkpoint_clone),
             focus: world.get_resource::<NavTileBakeFocus>().copied(),
             settings: world.get_resource::<TiledNavMeshBakeSettings>().copied(),
         }
@@ -122,7 +162,11 @@ impl NavCheckpoint3d {
         restore(world, self.query.as_ref(), NavMesh3dQuery::checkpoint_eq);
         restore(world, self.steering.as_ref(), PartialEq::eq);
         restore(world, self.origins.as_ref(), PartialEq::eq);
-        restore(world, self.tiled.as_ref(), |_, _| false);
+        if let Some(tiled) = &self.tiled {
+            tiled.restore_checkpoint(world);
+        } else {
+            world.remove_resource::<TiledNavMesh3d>();
+        }
         restore(world, self.focus.as_ref(), PartialEq::eq);
         restore(world, self.settings.as_ref(), PartialEq::eq);
     }

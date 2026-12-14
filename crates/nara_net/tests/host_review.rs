@@ -232,7 +232,7 @@ fn globally_registered_transform<T: Component + Schema + Clone + PartialEq + Deb
 
 #[cfg(feature = "physics-2d")]
 mod two_d {
-    use nara_physics2d::prelude::{Collider2d, Physics2dPlugin};
+    use nara_physics2d::prelude::{Collider2d, Physics2dPlugin, PhysicsWorld2d, RigidBody2d};
     use nara_scene_data::spatial::{GlobalTransform2d, Transform2d};
 
     use super::*;
@@ -278,6 +278,125 @@ mod two_d {
     #[test]
     fn a_disabled_2d_collider_keeps_its_checkpoint_ownership() {
         restore_disabled_body(Physics2dPlugin, pose, Collider2d::circle(0.5));
+    }
+
+    #[test]
+    fn a_host_entity_keeps_its_spatial_components_when_a_predicted_collider_is_removed() {
+        use nara_ecs::ChildOf;
+
+        let mut app = App::new();
+        app.add_plugins((InputPlugin, Physics2dPlugin)).unwrap();
+        let world = app.world_mut().unwrap();
+        let parent = world.spawn_empty().id();
+        let local = pose(3.0);
+        let global = GlobalTransform2d::from_transform(local);
+        let host = world.spawn((local, global, ChildOf(parent), Disabled)).id();
+        app.add_systems(
+            CoreStage::FixedUpdate,
+            (move |world: &mut World| {
+                if !world
+                    .resource::<FixedActionState>()
+                    .for_seat(SEAT)
+                    .pressed("keep")
+                {
+                    world.entity_mut(host).insert(Collider2d::circle(0.25));
+                }
+            })
+            .in_set(FixedSimSet::GameplayIntent),
+        )
+        .unwrap();
+
+        let mut session =
+            RollbackSession::new(CONFIG, RollbackWorldRunner::new(app).unwrap()).unwrap();
+        session.advance().unwrap();
+        assert!(session.app().world().get::<Collider2d>(host).is_some());
+        assert_eq!(
+            session
+                .submit_input(SEAT, NetTick(1), action("keep"))
+                .unwrap(),
+            Some(NetTick(1))
+        );
+        let world = session.app().world();
+        assert!(world.get::<Collider2d>(host).is_none());
+        assert_eq!(world.get::<Transform2d>(host), Some(&local));
+        assert_eq!(world.get::<GlobalTransform2d>(host), Some(&global));
+        assert_eq!(world.get::<ChildOf>(host).unwrap().parent(), parent);
+        assert!(world.get::<Disabled>(host).is_some());
+    }
+
+    #[test]
+    #[ignore = "release performance benchmark"]
+    fn rollback_presentation_entity_scaling() {
+        use std::time::Instant;
+
+        const BODIES: usize = 100;
+        const WARMUP: usize = 32;
+        const SAMPLES: usize = 256;
+
+        fn percentiles(samples: &mut [Duration]) -> [f64; 2] {
+            samples.sort_unstable();
+            [50, 95].map(|percentile| {
+                let rank = (samples.len() * percentile).div_ceil(100);
+                samples[rank - 1].as_secs_f64() * 1_000_000.0
+            })
+        }
+
+        let mut expected = None;
+        for presentation in [0, 10_000, 100_000] {
+            let mut app = App::new();
+            app.add_plugins((InputPlugin, Physics2dPlugin)).unwrap();
+            let world = app.world_mut().unwrap();
+            world.spawn_batch((0..BODIES).map(|body| {
+                (
+                    RigidBody2d::Dynamic,
+                    Collider2d::circle(0.25),
+                    Transform2d::from_xy(body as f32 * 2.0, 0.0),
+                )
+            }));
+            world.spawn_batch((0..presentation).map(|index| (pose(index as f32), RollbackLocal)));
+            let mut runner = RollbackWorldRunner::new(app).unwrap();
+            let mut captures = Vec::with_capacity(SAMPLES);
+            let mut replays = Vec::with_capacity(SAMPLES);
+            for frame in 0..WARMUP + SAMPLES {
+                let start = Instant::now();
+                let checkpoint = runner.capture_checkpoint().unwrap();
+                let capture = start.elapsed();
+
+                runner
+                    .step(CONFIG.fixed_dt, RecordedActions::default())
+                    .unwrap();
+                let start = Instant::now();
+                runner.restore_checkpoint(&checkpoint).unwrap();
+                runner
+                    .step(CONFIG.fixed_dt, RecordedActions::default())
+                    .unwrap();
+                let replay = start.elapsed();
+
+                if frame >= WARMUP {
+                    captures.push(capture);
+                    replays.push(replay);
+                }
+            }
+            assert_eq!(runner.tick().unwrap(), NetTick((WARMUP + SAMPLES) as u64));
+            assert_eq!(
+                runner
+                    .app()
+                    .world()
+                    .resource::<PhysicsWorld2d>()
+                    .committed_bodies()
+                    .len(),
+                BODIES
+            );
+            let digest = runner.canonical_digest().unwrap();
+            if let Some(expected) = expected.replace(digest) {
+                assert_eq!(digest, expected);
+            }
+            let [capture_p50, capture_p95] = percentiles(&mut captures);
+            let [replay_p50, replay_p95] = percentiles(&mut replays);
+            println!(
+                "{BODIES} bodies / {presentation} presentation ({WARMUP} warmup, {SAMPLES} samples, one replay tick): capture P50={capture_p50:.3} µs P95={capture_p95:.3} µs, restore+replay P50={replay_p50:.3} µs P95={replay_p95:.3} µs"
+            );
+        }
     }
 }
 

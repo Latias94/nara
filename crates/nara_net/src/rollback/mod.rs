@@ -13,12 +13,6 @@ mod navigation;
 mod physics;
 mod scope;
 mod session;
-#[cfg(any(
-    feature = "physics-2d",
-    feature = "physics-3d",
-    feature = "nav-2d",
-    feature = "nav-3d"
-))]
 mod spatial;
 mod world;
 

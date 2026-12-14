@@ -69,6 +69,34 @@ fn grid(column: i32) -> TilemapColliderGrid2d {
     TilemapColliderGrid2d::new(Vec2::ONE, [(column, 0, TileCollision2d::SOLID)])
 }
 
+#[test]
+fn local_tilemap_grid_and_generated_cache_are_rejected() {
+    use nara_net::{NetError, rollback::RollbackLocal};
+
+    let mut app = App::new();
+    app.add_plugins((InputPlugin, Physics2dPlugin)).unwrap();
+    let map = app
+        .world_mut()
+        .unwrap()
+        .spawn((RollbackLocal, grid(0)))
+        .id();
+    let mut runner = RollbackWorldRunner::new_with(app, |runner| {
+        assert!(matches!(runner.capture_checkpoint(), Err(NetError::InvalidConfig(message)) if message.contains("tilemap")));
+        runner.app_mut().world_mut()?.entity_mut(map).remove::<RollbackLocal>();
+        Ok(())
+    }).unwrap();
+    runner.step(STEP, RecordedActions::default()).unwrap();
+    let world = runner.app_mut().world_mut().unwrap();
+    assert!(world.get::<TilemapColliders2d>(map).is_some());
+    world
+        .entity_mut(map)
+        .remove::<TilemapColliderGrid2d>()
+        .insert(RollbackLocal);
+    assert!(
+        matches!(runner.capture_checkpoint(), Err(NetError::InvalidConfig(message)) if message.contains("tilemap"))
+    );
+}
+
 fn map_child(session: &RollbackSession, map: Entity, column: i32) -> Entity {
     let world = session.app().world();
     let children = world.get::<TilemapColliders2d>(map).unwrap().entities();

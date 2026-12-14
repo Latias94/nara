@@ -346,6 +346,32 @@ fn score_runner() -> (RollbackWorldRunner, nara_ecs::Entity) {
 }
 
 #[test]
+fn disabled_nonspatial_entities_have_distinct_digests_and_restore() {
+    use nara_ecs::Disabled;
+
+    let (mut runner, entity) = score_runner();
+    let enabled = runner.canonical_digest().unwrap();
+    runner
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .insert(Disabled);
+    let disabled = runner.canonical_digest().unwrap();
+    assert_ne!(disabled, enabled);
+    let checkpoint = runner.capture_checkpoint().unwrap();
+    runner
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .remove::<Disabled>();
+    assert_eq!(runner.canonical_digest().unwrap(), enabled);
+    runner.restore_checkpoint(&checkpoint).unwrap();
+    assert_eq!(runner.canonical_digest().unwrap(), disabled);
+}
+
+#[test]
 fn desync_reports_the_first_confirmed_divergence_when_digests_arrive_out_of_order() {
     let (local, _) = score_runner();
     let (remote, entity) = score_runner();

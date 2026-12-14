@@ -25,6 +25,7 @@ impl NavAgent3d {
                 (Some(PlanStamp::Tiled(a)), Some(PlanStamp::Tiled(b))) => {
                     Arc::ptr_eq(&a.identity, &b.identity)
                         && Arc::ptr_eq(&a.filter_revision, &b.filter_revision)
+                        && Arc::ptr_eq(&a.surface_publication, &b.surface_publication)
                 }
                 _ => true,
             }
@@ -107,6 +108,9 @@ impl NavAgent3d {
                     Arc::ptr_eq(&plan.filter_revision, tiled.filter_revision())
                 }));
                 digest.push_u64(plan.surface_revision);
+                digest.push_bool(tiled.is_some_and(|tiled| {
+                    Arc::ptr_eq(&plan.surface_publication, tiled.surface_publication())
+                }));
                 digest.push_u64(plan.area_mask.0);
                 digest.push_f32(plan.max_snap_distance)?;
                 digest.push_bool(plan.auto_repath);

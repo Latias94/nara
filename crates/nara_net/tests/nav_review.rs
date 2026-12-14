@@ -1,10 +1,15 @@
 //! The review's one-tick acceleration reproduction and the feature-off startup guard.
 #![cfg(feature = "rollback")]
 
+#[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
+#[path = "nav_review/boundaries.rs"]
+mod boundaries;
+
 #[cfg(any(not(feature = "nav-2d"), not(feature = "nav-3d")))]
 mod guard {
-    use nara_app::App;
+    use nara_app::{App, Plugin};
     use nara_asset::AssetPlugin;
+    use nara_ecs::Resource;
     use nara_input::InputPlugin;
     use nara_net::{NetError, rollback::RollbackWorldRunner};
 
@@ -30,6 +35,55 @@ mod guard {
             RollbackWorldRunner::new(app),
             Err(NetError::UnsupportedRollbackResource("NavSteeringState3d"))
         ));
+    }
+
+    fn assert_generic_registration_refused<R: Resource + Clone + PartialEq>(
+        plugin: impl Plugin + Clone,
+        requirement: &'static str,
+    ) {
+        for custom in [false, true] {
+            let mut app = App::new();
+            app.add_plugins((AssetPlugin, InputPlugin, plugin.clone()))
+                .unwrap();
+            let result = RollbackWorldRunner::new_with(app, |runner| {
+                if custom {
+                    runner.register_resource_checkpoint(
+                        "steering",
+                        R::clone,
+                        |world, state| world.insert_resource(state.clone()),
+                        |_, _| Ok(()),
+                    )?;
+                } else {
+                    runner.register_resource::<R>("steering", |_, _| Ok(()))?;
+                }
+                Ok(())
+            });
+            assert!(
+                matches!(result, Err(NetError::UnsupportedRollbackResource(name)) if name == requirement)
+            );
+        }
+    }
+
+    #[cfg(not(feature = "nav-2d"))]
+    #[test]
+    fn generic_resource_registration_does_not_satisfy_2d_navigation() {
+        assert_generic_registration_refused::<nara_nav::NavSteeringState2d>(
+            nara_nav::Nav2dPlugin,
+            "NavSteeringState2d",
+        );
+    }
+
+    #[cfg(not(feature = "nav-3d"))]
+    #[test]
+    fn generic_resource_registration_does_not_satisfy_standalone_or_tiled_3d_navigation() {
+        assert_generic_registration_refused::<nara_nav::NavSteeringState3d>(
+            nara_nav::Nav3dPlugin,
+            "NavSteeringState3d",
+        );
+        assert_generic_registration_refused::<nara_nav::NavSteeringState3d>(
+            nara_nav::TiledNavMesh3dPlugin::default().with_deterministic_bakes(true),
+            "NavSteeringState3d",
+        );
     }
 }
 

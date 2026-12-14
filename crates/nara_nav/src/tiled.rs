@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use glam::{DVec3, Vec3Swizzles};
@@ -27,7 +30,7 @@ pub use dispatch::{
 pub use grid::{NavTileBounds, NavTileConfig, NavTileCoord, NavTileError};
 pub use obstacle::{NavObstacleShape3d, NavTileObstacle};
 pub use query::{TiledNavRaycastHit, TiledNavRaycastOutcome};
-pub use queue::DirtyNavTiles;
+pub use queue::{DirtyNavTiles, NavTileBakeTicket};
 pub use seam::{NavMeshTile3d, NavTilePortalEdge};
 
 use self::{grid::SourceBounds, queue::PendingTile};
@@ -42,7 +45,6 @@ pub struct NavTileRevision {
 /// A sparse XZ grid of walkable 3D surfaces. Published geometry and its indices stay in the
 /// source basis. Queries and public mesh views use the current local basis.
 #[derive(Debug, Resource)]
-#[cfg_attr(feature = "rollback", derive(Clone))]
 #[component(on_insert = crate::origin::sync_inserted_grid)]
 pub struct TiledNavMesh3d {
     source_config: NavTileConfig,
@@ -60,6 +62,7 @@ pub struct TiledNavMesh3d {
     filter_revision: Arc<()>,
     tile_revision: u64,
     surface_revision: u64,
+    surface_publication: Arc<()>,
     surface_changes: VecDeque<(u64, NavTileCoord)>,
 }
 
@@ -117,6 +120,7 @@ impl TiledNavMesh3d {
             filter_revision: Arc::new(()),
             tile_revision: 0,
             surface_revision: 0,
+            surface_publication: Arc::new(()),
             surface_changes: VecDeque::new(),
         }
     }
@@ -202,30 +206,25 @@ impl TiledNavMesh3d {
         &self.dirty
     }
 
-    /// Requests a bake and returns a generation newer than the current publication.
-    /// An explicit request can bake a coordinate whose base tile has yet to be loaded. The
-    /// generation captures the current local basis for a call to [`Self::publish_dirty_tile`].
-    pub fn mark_dirty(&mut self, coord: NavTileCoord) -> Result<u64, NavTileError> {
+    /// Requests a bake, even for an unloaded coordinate. The ticket captures the current
+    /// local basis and publication epoch for a call to [`Self::publish_dirty_tile`].
+    pub fn mark_dirty(&mut self, coord: NavTileCoord) -> Result<NavTileBakeTicket, NavTileError> {
         if self.source_config.tile_bounds(coord).is_none() {
             return Err(NavTileError::InvalidBounds(coord));
         }
         self.queue_tile(coord, None)
     }
 
-    /// Publishes a streamed rebuild for a pending generation. Tile vertices use the local
+    /// Publishes a streamed rebuild for a pending ticket. Tile vertices use the local
     /// basis at which the ticket was issued, even if the origin has since changed.
     /// A stale completion returns false without changing the tile.
     pub fn publish_dirty_tile(
         &mut self,
         coord: NavTileCoord,
-        generation: u64,
+        ticket: &NavTileBakeTicket,
         tile: Option<NavMeshTile3d>,
     ) -> Result<bool, NavTileError> {
-        let Some(entry) = self
-            .dirty
-            .pending(coord)
-            .filter(|entry| entry.generation == generation)
-        else {
+        let Some(entry) = self.dirty.pending_for_ticket(coord, ticket) else {
             return Ok(false);
         };
         if !self.accepts_rebuild(coord, entry) {
@@ -235,7 +234,7 @@ impl TiledNavMesh3d {
             coord,
             tile,
             entry.local_to_source,
-            generation,
+            entry.generation,
             self.obstacles.revision(),
         )?;
         self.dirty.cancel(coord, self.source_config);
@@ -278,6 +277,10 @@ impl TiledNavMesh3d {
         self.surface_revision
     }
 
+    pub(crate) fn surface_publication(&self) -> &Arc<()> {
+        &self.surface_publication
+    }
+
     pub(crate) fn changed_since(
         &self,
         revision: u64,
@@ -300,7 +303,7 @@ impl TiledNavMesh3d {
         &mut self,
         coord: NavTileCoord,
         footprint: Option<SourceBounds>,
-    ) -> Result<u64, NavTileError> {
+    ) -> Result<NavTileBakeTicket, NavTileError> {
         let generation = self.next_tile_revision(coord)?;
         let epoch = if let Some(slot) = self.slots.get(&coord) {
             slot.epoch
@@ -316,7 +319,7 @@ impl TiledNavMesh3d {
         };
         self.dirty
             .mark(coord, self.source_config, epoch, generation, footprint);
-        Ok(generation)
+        Ok(self.dirty.ticket(generation))
     }
 
     fn next_tile_revision(&mut self, coord: NavTileCoord) -> Result<u64, NavTileError> {
@@ -409,6 +412,12 @@ impl TiledNavMesh3d {
                 input_to_source,
             )?;
             tile.set_source_to_local(self.source_to_local);
+            static NEXT_PUBLICATION: AtomicU64 = AtomicU64::new(1);
+            tile.publication = NEXT_PUBLICATION
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                    next.checked_add(1)
+                })
+                .map_err(|_| NavTileError::GenerationExhausted(coord))?;
             tile.generation = generation;
             tile.obstacle_revision = obstacle_revision;
             tile.blocked = self.obstacle_cover(bounds.into(), tile);
@@ -431,6 +440,7 @@ impl TiledNavMesh3d {
     fn record_surface_change(&mut self, coord: NavTileCoord) {
         const HISTORY_SIZE: usize = 256;
         self.surface_revision += 1;
+        self.surface_publication = Arc::new(());
         if self.surface_changes.len() == HISTORY_SIZE {
             self.surface_changes.pop_front();
         }
@@ -474,13 +484,13 @@ mod tests {
         let tile = NavTileCoord::new(0, 0);
         let second_tile = NavTileCoord::new(1, 0);
         assert_eq!(
-            first.mark_dirty(tile).unwrap(),
-            second.mark_dirty(tile).unwrap()
+            first.mark_dirty(tile).unwrap().generation(),
+            second.mark_dirty(tile).unwrap().generation()
         );
-        let next = first.mark_dirty(tile).unwrap();
+        let next = first.mark_dirty(tile).unwrap().generation();
         assert!(next > second.dirty_tiles().desired_generation(tile).unwrap());
-        assert_eq!(second.mark_dirty(tile).unwrap(), next);
+        assert_eq!(second.mark_dirty(tile).unwrap().generation(), next);
         first.mark_dirty(second_tile).unwrap();
-        assert_eq!(second.mark_dirty(tile).unwrap(), next + 1);
+        assert_eq!(second.mark_dirty(tile).unwrap().generation(), next + 1);
     }
 }
