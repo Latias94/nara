@@ -4,7 +4,7 @@ use nara_asset::{
 };
 use nara_audio::AudioClipSource;
 use nara_render_data::{
-    ColorGradingSettings, GpuParticleEmitter2d, GpuParticleEmitter3d, MeshSkin2d,
+    CloudWeatherMap3d, ColorGradingSettings, GpuParticleEmitter2d, GpuParticleEmitter3d, MeshSkin2d,
 };
 use nara_scene::{
     StreamingVolume3d, WorldPartitionGridSource,
@@ -23,6 +23,7 @@ pub(crate) fn registry() -> Result<CookedRegistry, CookedSceneError> {
     registry
         .register_builtins()?
         .register::<AudioClipSource>()?
+        .register::<CloudWeatherMap3d>()?
         .register::<ColorGradingSettings>()?
         .register::<MeshSkin2d>()?
         .register::<GpuParticleEmitter2d>()?
@@ -73,14 +74,19 @@ pub(crate) fn visit_component_links(
         emitter.visit_asset_links(&mut immediate);
     }
     for image in [
-        row.get::<ColorGradingSettings>()
-            .and_then(ColorGradingSettings::lut_product),
+        row.get::<CloudWeatherMap3d>()
+            .and_then(|map| map.image.as_ref()?.product_ref()),
         row.get::<MeshSkin2d>()
             .and_then(|skin| skin.normal_map.as_ref()?.product_ref()),
         row.get::<GpuParticleEmitter2d>()
             .and_then(|emitter| emitter.texture.as_ref().and_then(AssetSlot::product_ref)),
     ]
     .into_iter()
+    .chain(
+        row.get::<ColorGradingSettings>()
+            .into_iter()
+            .flat_map(ColorGradingSettings::lut_products),
+    )
     .flatten()
     {
         visit(image, NpakEntryKind::Image, AssetReferenceDemand::Immediate);

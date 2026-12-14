@@ -248,6 +248,7 @@ struct CloudUniform {
     shadow: vec4f, // Camera-relative projection corner (XZ), extent, authored weather blend.
     steps: vec4u, // View steps, light steps, observer altitude bits, hero count.
     authored_weather: vec4f, // Camera-relative UV origin and inverse repeat period.
+    hero_noise_phase: vec4f, // Wind-only phase in the hero's local detail field.
     heroes: array<HeroCloud, 8>,
 }
 
@@ -407,8 +408,8 @@ fn hero_density(hero: HeroCloud, point: vec3f, footprint: f32) -> f32 {
         p.z / (0.72 + 0.27 * spread)));
     let lod = 1.0 - smoothstep(0.06, 0.26, footprint / min(hero.radii_billow.y, min(hero.radii_billow.x, hero.radii_billow.z)));
     let wind = volume_wind_offset(clouds.wind, point.xz, footprint, wind_noise, noise_sampler);
-    let uv = p * vec3f(0.79, 1.06, 0.79) + vec3f(clouds.noise.x - wind.x * clouds.noise.z,
-        0.19, clouds.noise.y - wind.y * clouds.noise.z);
+    let uv = p * vec3f(0.79, 1.06, 0.79) + vec3f(clouds.hero_noise_phase.x - wind.x * clouds.noise.z,
+        0.19, clouds.hero_noise_phase.y - wind.y * clouds.noise.z);
     let cells = textureSampleLevel(noise_shape, noise_sampler, uv, 0.0).gba;
     let billows = dot(cells, vec3f(0.65, 0.26, 0.09)) - 0.28;
     let shape = 1.0 - smoothstep(0.68, 0.99, core - 1.28 * hero.radii_billow.w * lod * billows);

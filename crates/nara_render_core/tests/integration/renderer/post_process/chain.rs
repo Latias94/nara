@@ -1536,6 +1536,61 @@ fn srgb_identity_lut_preserves_dark_tones_and_reuses_texture_on_edit() {
     renderer.check_errors().unwrap();
 }
 
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn five_dual_lut_views_keep_ten_distinct_luts_resident() {
+    let extent = Extent2d::new(32, 32).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let mut renderer = gpu();
+    let mut world = World::new();
+    let mut views = ExtractedViews::default();
+    let images = std::array::from_fn::<_, 5, _>(|i| {
+        let lut = |value| ColorGradingLut::try_new(2, [[value, 0, 0, 255]; 8]).unwrap();
+        let settings =
+            ColorGradingSettings::with_lut_blend(lut(i as u8 * 2), lut(i as u8 * 2 + 1), 0.0);
+        let camera_entity = world.spawn(settings).id();
+        let image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+        views.push(ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity,
+            target: RenderTarget::Image(image.image()),
+            order: 0,
+            viewport,
+            mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport)
+                .unwrap()
+                .into(),
+            load: ViewLoadOp::Clear(Color::WHITE),
+        });
+        image
+    });
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    for index in 1..=8 {
+        let mut builder = RenderFrameBuilder::new(generation, index, &views);
+        for image in images {
+            builder.add_image(image);
+        }
+        let output = renderer
+            .render_frame(&world, &builder.build().unwrap(), &[])
+            .unwrap();
+        assert_eq!(output.images.len(), 5);
+        let work = output.report.work;
+        if index == 1 {
+            assert_eq!(work.issued_texture_write_calls, 10);
+        } else if index >= 4 {
+            assert_no_native_creates(work);
+            assert_eq!(work.issued_texture_write_calls, 0);
+        }
+        nara_render_core::gpu::poll_gpu(
+            renderer.context(),
+            Some(output.report.submission.clone()),
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+    }
+    renderer.check_errors().unwrap();
+}
+
 struct TestPattern {
     fragment: &'static str,
     target: Option<RenderTarget>,

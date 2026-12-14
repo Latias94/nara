@@ -143,17 +143,20 @@ impl VolumeView {
         self
     }
 
-    /// Phase at the camera origin in a periodic density field under horizontal world wind.
+    /// Phase at a camera origin, or the wind-only phase when no camera is supplied.
     pub(crate) fn advected_phase(
-        view: &RenderFeature3dView<'_>,
+        view: Option<&RenderFeature3dView<'_>>,
         wind_phase: &WindPhase3d,
         (local_wind, local_elapsed): (Vec2, f64),
         use_world_wind: bool,
         frequency: f64,
         period: f64,
     ) -> Vec2 {
-        let mut offset =
-            view.temporal.world_xz_f64(Self::origin(view)) - local_wind.as_dvec2() * local_elapsed;
+        let origin = view.map_or_else(
+            || Vec2::ZERO.as_dvec2(),
+            |view| view.temporal.world_xz_f64(Self::origin(view)),
+        );
+        let mut offset = origin - local_wind.as_dvec2() * local_elapsed;
         if use_world_wind {
             offset -= wind_phase.advection();
         }

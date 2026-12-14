@@ -49,6 +49,7 @@ struct CloudUniform {
     shadow: [f32; 4],
     steps: [u32; 4],
     authored_weather: [f32; 4],
+    hero_noise_phase: [f32; 4],
     heroes: [HeroUniform; 8],
 }
 
@@ -102,7 +103,7 @@ impl CloudUniform {
         let distance = (1.25 * (tangent(altitude.max(0.0)) + tangent(top))).max(20_000.0);
         // A small isotropic term approximates light scattered back into the layer.
         let ambient = sky_irradiance + 0.05 * (sun_radiance + moon_radiance);
-        let phase = |frequency| {
+        let phase = |view, frequency| {
             VolumeView::advected_phase(
                 view,
                 &wind.1,
@@ -112,8 +113,9 @@ impl CloudUniform {
                 1.0,
             )
         };
-        let noise = phase(clouds.cloud_scale);
-        let weather = phase(clouds.weather_scale);
+        let noise = phase(Some(view), clouds.cloud_scale);
+        let weather = phase(Some(view), clouds.weather_scale);
+        let hero_phase = phase(None, clouds.cloud_scale);
         let mut shadow = [0.0; 4];
         if let Some(projection) = light_mask {
             let corner = projection.origin_xz - Vec2::new(origin.x, origin.z);
@@ -168,6 +170,7 @@ impl CloudUniform {
                 count,
             ],
             authored_weather,
+            hero_noise_phase: [hero_phase.x, hero_phase.y, 0.0, 0.0],
             heroes,
         }
     }

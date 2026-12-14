@@ -252,15 +252,13 @@ pub fn register_render_data_schemas(
     }
     render_components!(register);
     nara_scene::register_scene_dependency_kinds(app, |settings: &ColorGradingSettings, visit| {
-        if let Some(product) = settings.lut_product() {
-            visit("lut", product, nara_asset::NpakEntryKind::Image);
-        }
-        if let Some(product) = settings
-            .secondary_lut
-            .as_ref()
-            .and_then(|lut| lut.image().product_ref())
+        for (field, product) in ["lut", "secondary_lut"]
+            .into_iter()
+            .zip(settings.lut_products())
         {
-            visit("secondary_lut", product, nara_asset::NpakEntryKind::Image);
+            if let Some(product) = product {
+                visit(field, product, nara_asset::NpakEntryKind::Image);
+            }
         }
     })
     .map_err(nara_scene::SceneError::from)?;

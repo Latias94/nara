@@ -1,73 +1,188 @@
 #![cfg(all(feature = "render", not(target_family = "wasm")))]
 
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 use nara_asset::{
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
-    model::{Material3dAsset, Material3dDescriptor, ShadingModel3d},
+    model::{Material3dDescriptor, ShadingModel3d},
 };
-use nara_core::{Color, LinearRgb, Mat4, Vec2, Vec3};
-use nara_ecs::{Entity, World};
-use nara_render_3d::{
-    AmbientLight, AtmosphericSky3d, Camera3d, DirectionalLight, Gpu3dPass, Mesh3d, Projection3d,
-    StandardMaterial, geometry,
-};
+use nara_core::{Color, LinearRgb, Vec2, Vec3};
+use nara_ecs::World;
+use nara_render_3d::{AmbientLight, AtmosphericSky3d, Camera3d, Mesh3d, Projection3d, geometry};
 use nara_render_core::{
-    Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderFrameTarget,
-    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewPipelineId, ViewportRect,
-    build_image_render_frame_packet,
-    gpu::{
-        GpuContext, RenderInput, RenderReport, Renderer, WgpuImageOutput, readback_rgba8,
-        write_rgba8_png,
-    },
-    graph::PassId,
+    Extent2d, ExtractedViews, PostProcessMode, RenderFrameBuilder, RenderFrameTarget, RenderViewId,
+    ViewLoadOp, graph::PassId,
 };
 use nara_render_data::{HdrSettings, RenderLayers};
 use nara_scene::spatial::{GlobalTransform3d, Transform3d};
 use nara_world_3d::{
     CloudIblSummary3d, CloudWeatherMap3d, Heightfield3dAsset, HeroCloudVolume3d,
     PlanarReflectionError, PlanarReflectionGuard, Terrain3d, VolumetricClouds3d, Water3d,
-    WaterPlanarReflectionRig3d, install_world_3d_features, plan_planar_reflection_view,
+    WaterPlanarReflectionRig3d, plan_planar_reflection_view,
 };
 
-fn pose(eye: Vec3, target: Vec3) -> Mat4 {
-    Transform3d::from_translation(eye)
-        .try_looking_at(target, Vec3::Y)
-        .unwrap()
-        .affine()
-        .into()
+#[path = "clouds_reflection/support.rs"]
+mod support;
+#[path = "clouds_reflection/temporal.rs"]
+mod temporal;
+
+use support::*;
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn planar_reflection_and_clouds_share_sixteen_consecutive_submissions() {
+    temporal::run("planar_reflection_hdr_clouds.png", |_| {});
 }
 
-fn image(extent: Extent2d) -> RenderImagePacket {
-    RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap()
-}
-
-fn perspective(fov_y: f32) -> Projection3d {
-    Projection3d::Perspective {
-        fov_y,
-        near: 0.1,
-        far: None,
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn hero_clouds_keep_the_same_density_on_coincident_world_rays() {
+    let mut scene = Scene::new(true);
+    let mut world = World::new();
+    world.spawn(VolumetricClouds3d {
+        density: 0.0,
+        cloud_scale: 0.013,
+        resolution_scale: 1.0,
+        ray_steps: 48,
+        shadow_strength: 0.0,
+        use_world_wind: false,
+        ..Default::default()
+    });
+    world.spawn((
+        HeroCloudVolume3d {
+            radii: Vec3::new(58.0, 72.0, 55.0),
+            density: 0.8,
+            billow_strength: 1.0,
+            ..Default::default()
+        },
+        GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::new(
+            0.0, 96.0, -80.0,
+        ))),
+    ));
+    let mut views = ExtractedViews::default();
+    let targets = [15.0, -20.0].map(|z| {
+        let eye = Vec3::new(0.0, 96.0, z);
+        let target = image(scene.destination.extent())
+            .with_hdr()
+            .with_post_process_mode(PostProcessMode::Disabled);
+        let camera = world.spawn(Camera3d::default()).id();
+        let sample = view(
+            camera,
+            target,
+            pose(eye, eye - Vec3::Z),
+            Projection3d::Orthographic {
+                viewport_height: 170.0,
+                near: 0.1,
+                far: 250.0,
+            },
+        );
+        views.push(nara_render_core::ExtractedView {
+            load: ViewLoadOp::Clear(Color::TRANSPARENT),
+            ..sample
+        });
+        target
+    });
+    let mut builder = RenderFrameBuilder::new(scene.generation, 1, &views);
+    for target in targets {
+        builder.add_image(target);
     }
+    let output = scene
+        .renderer
+        .render_frame(&world, &builder.build().unwrap(), &[])
+        .unwrap();
+    let a = scene.hdr_pixels(&output.images[0].1);
+    let b = scene.hdr_pixels(&output.images[1].1);
+    let visible = a.iter().filter(|pixel| pixel[3] >= 0x3000).count();
+    let different = a
+        .iter()
+        .zip(b)
+        .filter(|(a, b)| a[3].abs_diff(b[3]) > 4)
+        .count();
+    assert!(
+        visible > 100 && different <= 4,
+        "{visible} visible texels, {different} different alpha texels"
+    );
 }
 
-fn view(
-    camera: Entity,
-    image: RenderImagePacket,
-    world_from_camera: Mat4,
-    projection: Projection3d,
-) -> ExtractedView {
-    let viewport = ViewportRect::from_extent(image.extent()).unwrap();
-    ExtractedView::from_camera(
-        RenderViewId::try_acquire().unwrap(),
+#[test]
+fn planar_reflection_inherits_camera_environment_and_respects_overrides() {
+    use nara_render_3d::{EnvironmentMap, EnvironmentSettings3d, Fog3d, Skybox};
+    use nara_render_core::RenderFrameSourceGeneration;
+    use nara_world_3d::PlanarReflectionEnvironmentOverrides;
+
+    let mut world = World::new();
+    let sky = AtmosphericSky3d::noon();
+    let fog = Fog3d::default();
+    let settings = EnvironmentSettings3d::default();
+    let environment = EnvironmentMap::try_equirectangular(2, 1, vec![[1.0; 3]; 2]).unwrap();
+    let camera = world
+        .spawn((
+            Camera3d::default(),
+            sky,
+            Skybox::default(),
+            environment,
+            settings,
+            fog,
+        ))
+        .id();
+    let producer = world.spawn_empty().id();
+    let extent = Extent2d::new(64, 64).unwrap();
+    let rig = WaterPlanarReflectionRig3d {
+        plane_origin: Vec3::ZERO,
+        plane_normal: Vec3::Y,
+        reflection_layer_exclude: RenderLayers::NONE,
+        target: image(extent),
+        camera_entity: producer,
+        view_id: RenderViewId::try_acquire().unwrap(),
+    };
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let main = view(
         camera,
-        RenderTarget::Image(image.image()),
-        viewport,
-        projection
-            .view_mapping(world_from_camera, viewport)
-            .unwrap(),
-        0,
-        Some(Color::rgb(0.22, 0.39, 0.60)),
-    )
+        image(extent),
+        pose(Vec3::new(0.0, 3.0, 6.0), Vec3::ZERO),
+        perspective(0.7),
+    );
+    rig.prepare_reflection_view(&mut world, &main, generation, 1)
+        .unwrap();
+    assert_eq!(world.get::<AtmosphericSky3d>(producer), Some(&sky));
+    assert_eq!(world.get::<Fog3d>(producer), Some(&fog));
+    assert_eq!(
+        world.get::<EnvironmentSettings3d>(producer),
+        Some(&settings)
+    );
+    assert_eq!(
+        world.get::<EnvironmentMap>(producer).unwrap().extent(),
+        Some(ImageExtent::new(2, 1))
+    );
+    assert!(world.get::<Skybox>(producer).is_some());
+
+    let override_fog = Fog3d {
+        color: Color::BLACK,
+        ..fog
+    };
+    world.entity_mut(producer).insert((
+        override_fog,
+        PlanarReflectionEnvironmentOverrides {
+            fog: true,
+            ..Default::default()
+        },
+    ));
+    world.entity_mut(camera).remove::<(
+        AtmosphericSky3d,
+        Skybox,
+        EnvironmentMap,
+        EnvironmentSettings3d,
+        Fog3d,
+    )>();
+    let plan = rig
+        .prepare_reflection_view(&mut world, &main, generation, 2)
+        .unwrap();
+    assert_eq!(plan.view.load, ViewLoadOp::Clear(Color::TRANSPARENT));
+    assert_eq!(world.get::<Fog3d>(producer), Some(&override_fog));
+    assert!(world.get::<AtmosphericSky3d>(producer).is_none());
+    assert!(world.get::<Skybox>(producer).is_none());
+    assert!(world.get::<EnvironmentMap>(producer).is_none());
+    assert!(world.get::<EnvironmentSettings3d>(producer).is_none());
 }
 
 #[test]
@@ -139,134 +254,6 @@ fn planar_reflection_infinite_finite_and_orthographic_reverse_z() {
         ),
         Err(PlanarReflectionError::Recursion)
     ));
-}
-
-struct Scene {
-    renderer: Renderer,
-    destination: RenderImagePacket,
-    generation: RenderFrameSourceGeneration,
-    frame: u64,
-}
-
-impl Scene {
-    fn new(world_features: bool) -> Self {
-        let gpu = GpuContext::request(
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-            None,
-        )
-        .unwrap();
-        eprintln!("Adapter: {:?}", gpu.adapter().get_info());
-        let mut renderer = Renderer::new(gpu);
-        let mut pass = Gpu3dPass::default();
-        if world_features {
-            install_world_3d_features(&mut pass);
-        }
-        renderer
-            .passes_mut()
-            .register_view_pass(ViewPipelineId::RENDER_3D, pass)
-            .unwrap();
-        let (width, height) = if capture_dir().is_some() {
-            (960, 540)
-        } else {
-            (320, 180)
-        };
-        Self {
-            renderer,
-            destination: image(Extent2d::new(width, height).unwrap()),
-            generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
-            frame: 0,
-        }
-    }
-
-    fn render(&mut self, world: &World, view: ExtractedView) -> (WgpuImageOutput, RenderReport) {
-        self.frame += 1;
-        let mut views = ExtractedViews::default();
-        views.push(view);
-        let packet =
-            build_image_render_frame_packet(self.generation, self.frame, &views, self.destination)
-                .unwrap()
-                .unwrap();
-        let (output, report) = self
-            .renderer
-            .render_to_image(world, &RenderInput::capture(world, packet))
-            .unwrap();
-        self.renderer
-            .context()
-            .device()
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(report.submission.clone()),
-                timeout: Some(std::time::Duration::from_secs(30)),
-            })
-            .unwrap();
-        self.renderer.check_errors().unwrap();
-        (output, report)
-    }
-
-    fn pixels(&self, output: &WgpuImageOutput) -> Vec<u8> {
-        readback_rgba8(self.renderer.context(), output.native_texture().unwrap()).unwrap()
-    }
-
-    fn capture(&self, output: &WgpuImageOutput, filename: &str) -> Vec<u8> {
-        let pixels = self.pixels(output);
-        if let Some(dir) = capture_dir() {
-            std::fs::create_dir_all(&dir).unwrap();
-            let extent = output.extent();
-            write_rgba8_png(dir.join(filename), extent.width, extent.height, &pixels).unwrap();
-        }
-        pixels
-    }
-}
-
-fn capture_dir() -> Option<PathBuf> {
-    std::env::var_os("NARA_W21C2_CAPTURE_DIR").map(PathBuf::from)
-}
-
-fn light(world: &mut World, sun: Vec3, strength: f32) {
-    world.spawn((
-        DirectionalLight {
-            color: Color::rgb(1.0, 0.91, 0.75),
-            intensity: strength,
-            shadows_enabled: false,
-        },
-        GlobalTransform3d::from_transform(
-            Transform3d::looking_to(Vec3::ZERO, -sun, Vec3::Y).unwrap(),
-        ),
-    ));
-}
-
-fn material(descriptor: Material3dDescriptor) -> StandardMaterial {
-    StandardMaterial::from_asset(Arc::new(Material3dAsset::new(descriptor).unwrap()))
-}
-
-fn shape(world: &mut World, mesh: Mesh3d, position: Vec3, descriptor: Material3dDescriptor) {
-    world.spawn((
-        mesh,
-        material(descriptor),
-        GlobalTransform3d::from_transform(Transform3d::from_translation(position)),
-    ));
-}
-
-fn box_at(world: &mut World, position: Vec3, size: Vec3, color: Color) {
-    shape(
-        world,
-        Mesh3d::from_mesh(geometry::cuboid(size).unwrap()),
-        position,
-        Material3dDescriptor {
-            base_color: color,
-            roughness: 0.72,
-            ..Default::default()
-        },
-    );
-}
-
-fn sum_rgb(pixel: &[u8]) -> i32 {
-    pixel[..3].iter().map(|&channel| i32::from(channel)).sum()
-}
-
-fn assert_no_allocations(report: RenderReport) {
-    assert_eq!(report.work.created_buffer_calls, 0, "{:?}", report.work);
-    assert_eq!(report.work.created_texture_calls, 0, "{:?}", report.work);
-    assert_eq!(report.work.created_pipeline_calls, 0, "{:?}", report.work);
 }
 
 #[test]
@@ -519,48 +506,48 @@ fn planar_reflection_auto_renders_landmark_and_clips_submerged_object() {
         },
     );
     for _ in 0..6 {
-        let (mirror, _) = rig
-            .render_and_publish(
-                &mut world,
-                &mut scene.renderer,
-                &main,
-                scene.generation,
-                scene.frame + 1,
-            )
-            .unwrap();
-        drop(mirror);
-        let (result, _) = scene.render(&world, main);
-        scene.pixels(&result);
+        batch_with_reflection(&mut scene, &mut world, main, &rig);
     }
-    let (mirror, report) = rig
-        .render_and_publish(
-            &mut world,
-            &mut scene.renderer,
-            &main,
-            scene.generation,
-            scene.frame + 1,
-        )
+    let result = batch_with_reflection(&mut scene, &mut world, main, &rig);
+    assert_no_allocations(&result.report);
+    let mirror = result
+        .images
+        .iter()
+        .find(|(packet, _)| packet.image() == rig.target.image())
         .unwrap();
-    assert_no_allocations(report);
-    let pixels = scene.pixels(&mirror);
+    let pixels = scene.hdr_pixels(&mirror.1);
     assert!(
         pixels
-            .as_chunks::<4>()
-            .0
             .iter()
-            .filter(|p| p[0] > 145 && p[0] > p[1].saturating_add(42))
+            .filter(|p| p[0] > 0x3480 && p[0] > p[1].saturating_add(0x0400))
             .count()
             > 40
     );
     assert!(
         !pixels
-            .as_chunks::<4>()
-            .0
             .iter()
-            .any(|p| p[1] > 175 && p[0] < 25 && p[2] < 25)
+            .any(|p| p[1] > 0x3600 && p[0] < 0x2400 && p[2] < 0x2400)
     );
-    let (result, _) = scene.render(&world, main);
-    scene.capture(&result, "planar_reflection_auto.png");
+    let main_output = result
+        .images
+        .iter()
+        .find(|(packet, _)| packet.image() == scene.destination.image())
+        .unwrap();
+    let reflected = scene.capture(&main_output.1, "planar_reflection_auto.png");
+    drop(result);
+    let (fallback, _) = scene.render(&world, main);
+    let fallback = scene.pixels(&fallback);
+    let changed = reflected
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(fallback.as_chunks::<4>().0)
+        .filter(|(reflected, fallback)| reflected[0] > fallback[0].saturating_add(24))
+        .count();
+    assert!(
+        changed > 40,
+        "{changed} pixels received red radiance from the producer"
+    );
 }
 
 #[test]
@@ -640,7 +627,7 @@ fn ibl_cloud_reflection_and_diffuse_bounce() {
     assert!(report.pass_ids(target).contains(&bake));
     let cloudy = scene.capture(&cloudy_output, "ibl_cloud_reflection_cloudy.png");
     drop(cloudy_output);
-    assert_no_allocations(report);
+    assert_no_allocations(&report);
     let extent = scene.destination.extent();
     let center = (extent.width * (extent.height / 2) + extent.width / 2) as usize * 4;
     let ground = (extent.width * (extent.height - 12) + extent.width / 2) as usize * 4;
@@ -654,7 +641,7 @@ fn ibl_cloud_reflection_and_diffuse_bounce() {
     for _ in 0..7 {
         let (output, report) = scene.render(&world, main);
         assert!(!report.pass_ids(target).contains(&bake));
-        assert_no_allocations(report);
+        assert_no_allocations(&report);
         scene.pixels(&output);
     }
 }

@@ -25,7 +25,10 @@ use nara_cook::{
 };
 use nara_core::{AssetId, DocumentId, IVec3, Vec3, vfs::DirAssetSource};
 use nara_reflect::ComponentSchema;
-use nara_render_data::{GpuParticleEmitter2d, GpuParticleEmitter3d, MeshSkin2d};
+use nara_render_data::{
+    CloudWeatherMap3d, ColorGradingLut, ColorGradingSettings, GpuParticleEmitter2d,
+    GpuParticleEmitter3d, MeshSkin2d,
+};
 use nara_scene::{
     PrefabAssetLoader, SceneAsset, SceneAssetLoader, StreamingVolume3d, WorldPartitionCellSource,
     WorldPartitionGridSource,
@@ -41,6 +44,46 @@ const VOLUME: u8 = 5;
 const IMAGES: u8 = 6;
 const RAW: u8 = 7;
 const IMAGE_BUNDLE_IMPORTER: &str = "fixture.preview-images";
+
+#[test]
+fn cook_and_preview_require_weather_map_and_secondary_lut_images() {
+    let project = Project::new();
+    project.images();
+    let weather = image_product("normal");
+    let lut = image_product("particles");
+    let kind = project.entry(
+        false,
+        row_with("Weather and grading", |row| {
+            row.set(&CloudWeatherMap3d {
+                image: Some(weather.into()),
+                ..Default::default()
+            })
+            .unwrap();
+            row.set(&ColorGradingSettings {
+                secondary_lut: Some(ColorGradingLut::try_from_image(2, lut).unwrap()),
+                ..Default::default()
+            })
+            .unwrap();
+        }),
+    );
+    let archive = NpakArchive::open(&project.cook().unwrap().archive).unwrap();
+    let bytes = archive.read_product_kind(product(ENTRY), kind).unwrap();
+    let mut required = vec![weather, lut];
+    required.sort_unstable();
+    assert_eq!(wire_dependencies(kind, &bytes), (required, Vec::new()));
+    let preview = project
+        .preview()
+        .backend()
+        .read_product(product(ENTRY), Some(kind))
+        .unwrap();
+    for target in [weather, lut] {
+        assert!(preview.dependency_edges.iter().any(|edge| {
+            edge.target == target
+                && edge.expected_kind == Some(NpakEntryKind::Image)
+                && edge.kind == AssetDependencyKind::Hard
+        }));
+    }
+}
 
 #[test]
 fn cook_and_preview_require_mesh_and_atlas_products_for_3d_particles() {

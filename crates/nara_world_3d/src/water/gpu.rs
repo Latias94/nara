@@ -693,7 +693,7 @@ pub(super) fn foam_descriptor(layers: u32) -> PooledTextureDescriptor {
 pub(super) struct WaterBindings {
     // Color, depth, reflection, displacement, normal, current foam, previous foam and hydrology.
     textures: [wgpu::TextureView; 8],
-    pub(super) residency: [Option<GpuAllocationId>; 5],
+    pub(super) residency: [Option<GpuAllocationId>; 6],
     pub(super) group: wgpu::BindGroup,
     pub(super) foam: wgpu::BindGroup,
 }
@@ -704,7 +704,7 @@ impl WaterBindings {
         state: &WaterGpu,
         parameters: &wgpu::Buffer,
         textures: [wgpu::TextureView; 8],
-        residency: [Option<GpuAllocationId>; 5],
+        residency: [Option<GpuAllocationId>; 6],
     ) -> Self {
         let [
             color,
@@ -758,7 +758,7 @@ impl WaterBindings {
     pub(super) fn matches(
         &self,
         textures: &[wgpu::TextureView; 8],
-        residency: &[Option<GpuAllocationId>; 5],
+        residency: &[Option<GpuAllocationId>; 6],
     ) -> bool {
         self.textures == *textures
             && self

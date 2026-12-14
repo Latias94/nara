@@ -126,6 +126,8 @@ pub struct RenderFramePacket {
     image_inputs: Arc<[Handle<RenderImage2d>]>,
     explicit_image_inputs: Arc<[Handle<RenderImage2d>]>,
     image_input_packets: Arc<[RenderImagePacket]>,
+    #[cfg(feature = "wgpu")]
+    recorded_images: Arc<[(RenderImagePacket, crate::gpu::WgpuImageOutput)]>,
     world_canvas: Option<WorldCanvasFrame>,
     captured_time: Option<CapturedRenderTime>,
     #[cfg(feature = "wgpu")]
@@ -293,6 +295,30 @@ impl RenderFramePacket {
             .find(|packet| packet.image() == image)
     }
 
+    /// Borrows a declared producer output while recording the consuming target.
+    #[cfg(feature = "wgpu")]
+    pub fn frame_image_output(
+        &self,
+        image: Handle<RenderImage2d>,
+    ) -> Option<&crate::gpu::WgpuImageOutput> {
+        self.recorded_images
+            .iter()
+            .find(|(packet, _)| packet.image() == image)
+            .map(|(_, output)| output)
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn bind_recorded_images(
+        &mut self,
+        images: &[(RenderImagePacket, crate::gpu::WgpuImageOutput)],
+    ) {
+        self.recorded_images = images
+            .iter()
+            .filter(|(packet, _)| self.image_inputs.contains(&packet.image()))
+            .cloned()
+            .collect();
+    }
+
     /// The descriptor of a producer requested by an explicit target dependency.
     #[must_use]
     pub fn explicit_image_input(&self, image: Handle<RenderImage2d>) -> Option<RenderImagePacket> {
@@ -425,6 +451,8 @@ pub fn build_window_overlay_frame_packet(
         image_inputs: Arc::default(),
         explicit_image_inputs: Arc::default(),
         image_input_packets: Arc::default(),
+        #[cfg(feature = "wgpu")]
+        recorded_images: Arc::default(),
         world_canvas: None,
         captured_time,
         #[cfg(feature = "wgpu")]
@@ -550,6 +578,8 @@ pub fn build_render_frame_packet_for_source<'a>(
         image_inputs: Arc::default(),
         explicit_image_inputs: Arc::default(),
         image_input_packets: Arc::default(),
+        #[cfg(feature = "wgpu")]
+        recorded_images: Arc::default(),
         world_canvas,
         captured_time,
         #[cfg(feature = "wgpu")]

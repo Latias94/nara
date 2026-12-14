@@ -178,7 +178,7 @@ mod native {
 
     impl TextureReadback {
         /// Records a copy of mip zero of a single-layer, single-sample 2D texture.
-        /// The source needs `COPY_SRC` and an uncompressed color format with four bytes per texel.
+        /// The source needs `COPY_SRC` and an uncompressed four- or eight-byte color format.
         pub fn record(
             gpu: &GpuContext,
             encoder: &mut wgpu::CommandEncoder,
@@ -186,21 +186,22 @@ mod native {
         ) -> Result<Self, WgpuRenderError> {
             let extent = texture.size();
             let format = texture.format();
+            let texel_bytes = format.block_copy_size(None).unwrap_or_default();
             if texture.dimension() != wgpu::TextureDimension::D2
                 || extent.depth_or_array_layers != 1
                 || texture.sample_count() != 1
                 || !texture.usage().contains(wgpu::TextureUsages::COPY_SRC)
                 || format.is_depth_stencil_format()
                 || format.block_dimensions() != (1, 1)
-                || format.block_copy_size(None) != Some(4)
+                || !matches!(texel_bytes, 4 | 8)
             {
                 return Err(WgpuRenderError::InvalidTarget(
-                    "readback requires a single-sample 2D COPY_SRC texture with one layer and four-byte color texels",
+                    "readback requires a single-sample 2D COPY_SRC texture with one layer and four- or eight-byte color texels",
                 ));
             }
             let row_bytes = extent
                 .width
-                .checked_mul(4)
+                .checked_mul(texel_bytes)
                 .ok_or(WgpuRenderError::Capacity("texture readback row"))?;
             let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
             let row_stride = row_bytes

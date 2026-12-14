@@ -45,3 +45,41 @@ fn cloud_weather_map_and_hero_cloud_use_v1_schemas() {
     sky.cloud_ibl.hero_lobes[0] = cloud.ibl_lobe(Vec3::new(-10.0, 650.0, 1500.0));
     assert_eq!(sky.encode_component().unwrap(), clear);
 }
+
+#[test]
+fn cloud_authoring_rejects_invalid_dimensions() {
+    for world_extent in [
+        Vec2::new(0.009, 1.0),
+        Vec2::new(1.0, f32::INFINITY),
+        Vec2::new(f32::NAN, 1.0),
+    ] {
+        let map = CloudWeatherMap3d {
+            world_extent,
+            ..Default::default()
+        };
+        assert!(map.encode_component().is_err(), "{world_extent:?}");
+        #[cfg(feature = "cooked")]
+        assert!(map.encode_postcard().is_err(), "{world_extent:?}");
+    }
+    for radii in [
+        Vec3::new(1.0, 0.0, 1.0),
+        Vec3::new(-1.0, 1.0, 1.0),
+        Vec3::new(1.0, 1.0, f32::NAN),
+    ] {
+        let cloud = HeroCloudVolume3d {
+            radii,
+            ..Default::default()
+        };
+        assert!(cloud.encode_component().is_err(), "{radii:?}");
+        #[cfg(feature = "cooked")]
+        assert!(cloud.encode_postcard().is_err(), "{radii:?}");
+    }
+    assert!(
+        CloudWeatherMap3d {
+            world_extent: Vec2::splat(0.01),
+            ..Default::default()
+        }
+        .encode_component()
+        .is_ok()
+    );
+}

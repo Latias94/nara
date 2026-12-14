@@ -3,22 +3,21 @@ use std::collections::HashMap;
 use nara_asset::Handle;
 use nara_core::{Color, Mat4, Vec3, Vec4, ViewMapping3d, ViewportRect};
 use nara_ecs::{Component, Entity, QueryState, Resource, World};
-use nara_render_3d::{AutoExposure3d, Camera3d};
+use nara_render_3d::{
+    AtmosphericSky3d, AutoExposure3d, Camera3d, EnvironmentMap, EnvironmentSettings3d, Fog3d,
+    Skybox,
+};
 use nara_render_core::{
-    ExtractedView, ExtractedViews, PostProcessMode, RenderFramePacketError,
-    RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId,
-    build_image_render_frame_packet,
-    gpu::{
-        GpuContext, GpuWorkStatus, RenderInput, RenderReport, Renderer, WgpuImageOutput,
-        WgpuRenderError,
-    },
+    ExtractedView, PostProcessMode, RenderFramePacket, RenderFrameSourceGeneration, RenderImage2d,
+    RenderImagePacket, RenderTarget, RenderTargetDependency, RenderViewId,
+    gpu::{GpuContext, GpuWorkStatus, WgpuImageOutput, WgpuRenderError},
 };
 use nara_render_data::{RenderLayers, TemporalJitter3d};
 use thiserror::Error;
 
 use super::Water3d;
 
-/// Runtime binding to a mirrored camera's submitted image target.
+/// Runtime binding to a mirrored camera's image target.
 #[derive(Clone, Copy, Debug, Component)]
 #[require(Water3d)]
 pub struct WaterPlanarReflection(pub Handle<RenderImage2d>);
@@ -28,7 +27,7 @@ pub struct WaterPlanarReflection(pub Handle<RenderImage2d>);
 pub struct PlanarReflectionGuard;
 
 /// A persistent camera and image target for one planar reflection.
-/// Call [`Self::render_and_publish`] before rendering the consuming view.
+/// Call [`Self::prepare_reflection_view`] when assembling the consuming frame.
 #[derive(Clone, Copy, Debug)]
 pub struct WaterPlanarReflectionRig3d {
     pub plane_origin: Vec3,
@@ -44,10 +43,22 @@ pub struct WaterPlanarReflectionRig3d {
 pub struct PlanarReflectionView3d {
     pub view: ExtractedView,
     pub target: RenderImagePacket,
+    pub dependency: RenderTargetDependency,
     pub layers: RenderLayers,
     pub world_from_camera: Mat4,
     pub projection: Mat4,
     pub exposure_ev: f32,
+}
+
+/// Producer components to manage explicitly instead of inheriting them from the main camera.
+/// An opted-out component can also be omitted to suppress that input on the producer.
+#[derive(Clone, Copy, Debug, Default, Component)]
+pub struct PlanarReflectionEnvironmentOverrides {
+    pub atmospheric_sky: bool,
+    pub skybox: bool,
+    pub environment_map: bool,
+    pub environment_settings: bool,
+    pub fog: bool,
 }
 
 #[derive(Debug, Error)]
@@ -62,12 +73,6 @@ pub enum PlanarReflectionError {
     InvalidView,
     #[error("the water plane or its intersection with the reflected frustum is degenerate")]
     InvalidPlane,
-    #[error("planar reflection view did not produce an image packet")]
-    MissingPacket,
-    #[error(transparent)]
-    Frame(#[from] RenderFramePacketError),
-    #[error(transparent)]
-    Gpu(#[from] WgpuRenderError),
 }
 
 /// Mirrors a captured camera and clips the reflection to the water plane in reverse-Z.
@@ -192,9 +197,16 @@ pub fn plan_planar_reflection_view(
             viewport,
             mapping,
             0,
-            Some(main.load.clear_color().unwrap_or(Color::TRANSPARENT)),
+            Some(Color::TRANSPARENT),
         ),
-        target: rig.target.with_post_process_mode(PostProcessMode::Disabled),
+        target: rig
+            .target
+            .with_hdr()
+            .with_post_process_mode(PostProcessMode::Disabled),
+        dependency: RenderTargetDependency {
+            producer: rig.target.image(),
+            consumer: main.target,
+        },
         layers: RenderLayers::from_bits(layers.bits() & !exclude.bits()),
         world_from_camera,
         projection,
@@ -215,16 +227,19 @@ impl WaterPlanarReflectionRig3d {
         WaterPlanarReflection(self.target.image())
     }
 
-    /// Configures the dedicated producer camera, submits it to the existing renderer, and
-    /// publishes the leased image with the exact exposure used to shade it.
-    pub fn render_and_publish(
+    /// Configures the producer camera and records the exposure for the specified frame.
+    /// Add the returned view, image target, and dependency to the same batch as `main`.
+    /// On failure, omit all three from the batch so water falls back to its environment.
+    pub fn prepare_reflection_view(
         &self,
         world: &mut World,
-        renderer: &mut Renderer,
         main: &ExtractedView,
         generation: RenderFrameSourceGeneration,
         frame_index: u64,
-    ) -> Result<(WgpuImageOutput, RenderReport), PlanarReflectionError> {
+    ) -> Result<PlanarReflectionView3d, PlanarReflectionError> {
+        world
+            .get_resource_or_init::<WaterPlanarReflections>()
+            .remove(self.target.image());
         let plan = plan_planar_reflection_view(world, main, self)?;
         let main_camera = world
             .get::<Camera3d>(main.camera_entity)
@@ -246,34 +261,99 @@ impl WaterPlanarReflectionRig3d {
             PlanarReflectionGuard,
         ));
         producer.remove::<(AutoExposure3d, TemporalJitter3d)>();
-        let mut views = ExtractedViews::default();
-        views.push(plan.view);
-        let packet = build_image_render_frame_packet(generation, frame_index, &views, plan.target)?
-            .ok_or(PlanarReflectionError::MissingPacket)?;
-        let input = RenderInput::capture(world, packet);
-        let (output, report) = renderer.render_to_image(world, &input)?;
-        world
-            .get_resource_or_init::<WaterPlanarReflections>()
-            .publish_with_exposure(
-                plan.target.image(),
-                output.clone(),
-                renderer.context(),
-                plan.exposure_ev.exp2(),
-            )?;
-        Ok((output, report))
+        let overrides = producer
+            .get::<PlanarReflectionEnvironmentOverrides>()
+            .copied()
+            .unwrap_or_default();
+        let mut inherit = EnvironmentInheritance {
+            world,
+            main: main.camera_entity,
+            producer: self.camera_entity,
+        };
+        inherit.component::<AtmosphericSky3d>(overrides.atmospheric_sky);
+        inherit.component::<Skybox>(overrides.skybox);
+        inherit.component::<EnvironmentMap>(overrides.environment_map);
+        inherit.component::<EnvironmentSettings3d>(overrides.environment_settings);
+        inherit.component::<Fog3d>(overrides.fog);
+        world.resource_mut::<WaterPlanarReflections>().0.insert(
+            plan.target.image(),
+            PlanarReflection::Frame {
+                consumer: main.id,
+                generation,
+                frame_index,
+                exposure: plan.exposure_ev.exp2(),
+            },
+        );
+        Ok(plan)
+    }
+}
+
+struct EnvironmentInheritance<'a> {
+    world: &'a mut World,
+    main: Entity,
+    producer: Entity,
+}
+
+impl EnvironmentInheritance<'_> {
+    fn component<T: Component + Clone>(&mut self, overridden: bool) {
+        if !overridden {
+            let inherited = self.world.get::<T>(self.main).cloned();
+            let mut producer = self.world.entity_mut(self.producer);
+            if let Some(value) = inherited {
+                producer.insert(value);
+            } else {
+                producer.remove::<T>();
+            }
+        }
     }
 }
 
 #[derive(Clone)]
-pub(super) struct PlanarReflection {
-    pub(super) device: wgpu::Device,
-    pub(super) output: WgpuImageOutput,
-    pub(super) exposure: f32,
+pub(super) enum PlanarReflection {
+    Frame {
+        consumer: RenderViewId,
+        generation: RenderFrameSourceGeneration,
+        frame_index: u64,
+        exposure: f32,
+    },
+    Published {
+        device: wgpu::Device,
+        output: WgpuImageOutput,
+        exposure: f32,
+    },
 }
 
-/// Leases for planar reflection targets rendered by a mirrored camera on the same renderer.
-/// Publish its submitted output before rendering the water destination. When a target is missing
-/// or its device is retired, the feature uses the camera environment and local reflection probes.
+impl PlanarReflection {
+    pub(super) fn sample<'a>(
+        &'a self,
+        packet: &'a RenderFramePacket,
+        image: Handle<RenderImage2d>,
+        view: RenderViewId,
+        gpu: &wgpu::Device,
+    ) -> Option<(&'a WgpuImageOutput, f32)> {
+        match self {
+            Self::Frame {
+                consumer,
+                generation,
+                frame_index,
+                exposure,
+            } if (*consumer, *generation, *frame_index)
+                == (view, packet.source_generation(), packet.frame_index()) =>
+            {
+                Some((packet.frame_image_output(image)?, *exposure))
+            }
+            Self::Published {
+                device,
+                output,
+                exposure,
+            } if device == gpu && reflection_is_live(output) => Some((output, *exposure)),
+            _ => None,
+        }
+    }
+}
+
+/// Planar reflection inputs registered by a rig or supplied explicitly by the game.
+/// Water uses its environment and local reflection probes when an input is unavailable.
 #[derive(Default, Resource)]
 pub struct WaterPlanarReflections(pub(super) HashMap<Handle<RenderImage2d>, PlanarReflection>);
 
@@ -302,11 +382,12 @@ impl WaterPlanarReflections {
             .is_none_or(|producer| producer.ticket().epoch != gpu.epoch())
             || !reflection_is_live(&output)
         {
+            self.0.remove(&image);
             return Err(WgpuRenderError::StaleSubmission);
         }
         self.0.insert(
             image,
-            PlanarReflection {
+            PlanarReflection::Published {
                 device: gpu.device().clone(),
                 output,
                 exposure: if producer_exposure.is_normal() && producer_exposure > 0.0 {
@@ -320,11 +401,14 @@ impl WaterPlanarReflections {
     }
 
     pub fn remove(&mut self, image: Handle<RenderImage2d>) -> Option<WgpuImageOutput> {
-        self.0.remove(&image).map(|reflection| reflection.output)
+        match self.0.remove(&image)? {
+            PlanarReflection::Published { output, .. } => Some(output),
+            PlanarReflection::Frame { .. } => None,
+        }
     }
 }
 
-pub(super) fn reflection_is_live(output: &WgpuImageOutput) -> bool {
+fn reflection_is_live(output: &WgpuImageOutput) -> bool {
     output.native_view().is_some()
         && output.producer().is_some_and(|producer| {
             matches!(

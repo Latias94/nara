@@ -215,7 +215,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
         let extent = volume_extent(view.view, rays.resolution_scale);
         let wind = volume_wind(wind_field);
         let phase = VolumeView::advected_phase(
-            view,
+            Some(view),
             &wind.1,
             (Vec2::ZERO, 0.0),
             true,

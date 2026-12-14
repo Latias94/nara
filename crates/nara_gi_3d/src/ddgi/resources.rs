@@ -3,10 +3,12 @@ use nara_ecs::Entity;
 use nara_render_3d::RenderFeature3dPrepare;
 use nara_render_core::{
     RenderPresentationStamp,
-    gpu::{bind_group, buffer_binding, dispatch_compute, texture_binding},
+    gpu::{GpuAllocationId, bind_group, buffer_binding, dispatch_compute, texture_binding},
 };
 
 use super::{RESOLVE, Resolve, UPDATE, Update, influences::Influences};
+
+pub(super) type TextureBinding<'a> = (&'a wgpu::TextureView, Option<GpuAllocationId>);
 
 pub(super) struct ViewGpu {
     pub(super) camera: Entity,
@@ -65,13 +67,23 @@ impl ViewGpu {
         }
     }
 
+    pub(super) fn prune_bindings(&mut self) {
+        for groups in self
+            .update_groups
+            .iter_mut()
+            .chain([&mut self.resolve_groups])
+        {
+            groups.prune();
+        }
+    }
+
     pub(super) fn update(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         pipeline: &wgpu::ComputePipeline,
         cascade: usize,
         uniform: &Update,
-        textures: [&wgpu::TextureView; 7],
+        textures: [TextureBinding<'_>; 7],
         workgroups: [u32; 3],
     ) {
         let offset = self.stride * cascade as u64;
@@ -89,7 +101,7 @@ impl ViewGpu {
                 textures
                     .iter()
                     .enumerate()
-                    .map(|(i, view)| texture_binding(i as u32 + 1, view)),
+                    .map(|(i, (view, _))| texture_binding(i as u32 + 1, view)),
             );
             entries.push(buffer_binding(8, &self.influences, 0, None));
             bind_group(device, UPDATE, &pipeline.get_bind_group_layout(0), &entries)
@@ -102,7 +114,7 @@ impl ViewGpu {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         pipeline: &wgpu::ComputePipeline,
         uniform: &Resolve,
-        textures: [&wgpu::TextureView; 7],
+        textures: [TextureBinding<'_>; 7],
         workgroups: [u32; 3],
     ) {
         let offset = self.stride * 2;
@@ -120,7 +132,7 @@ impl ViewGpu {
                 textures
                     .iter()
                     .enumerate()
-                    .map(|(i, view)| texture_binding(i as u32 + 1, view)),
+                    .map(|(i, (view, _))| texture_binding(i as u32 + 1, view)),
             );
             bind_group(
                 device,
@@ -136,28 +148,49 @@ impl ViewGpu {
 /// Ping-pong histories and transient attachments can cycle through different physical views.
 /// Keep a bounded LRU keyed by the exact handles bound for this dispatch.
 #[derive(Default)]
-struct Groups(Vec<([wgpu::TextureView; 7], wgpu::BindGroup)>);
+struct Groups(Vec<Group>);
+
+struct Group {
+    views: [wgpu::TextureView; 7],
+    residency: [Option<GpuAllocationId>; 7],
+    binding: wgpu::BindGroup,
+}
 
 impl Groups {
+    fn prune(&mut self) {
+        self.0
+            .retain(|entry| entry.residency.iter().flatten().all(|id| id.is_live()));
+    }
+
     fn get(
         &mut self,
-        textures: [&wgpu::TextureView; 7],
+        textures: [TextureBinding<'_>; 7],
         create: impl FnOnce() -> wgpu::BindGroup,
     ) -> &wgpu::BindGroup {
         const CAPACITY: usize = 8;
+        let residency = textures.map(|(_, id)| id);
+        let views = textures.map(|(view, _)| view);
         let entry = if let Some(index) = self
             .0
             .iter()
-            .position(|(bound, _)| bound.iter().eq(textures))
+            .position(|entry| entry.residency == residency && entry.views.iter().eq(views))
         {
             self.0.remove(index)
         } else {
             if self.0.len() == CAPACITY {
                 self.0.remove(0);
             }
-            (textures.map(Clone::clone), create())
+            Group {
+                views: views.map(Clone::clone),
+                residency,
+                binding: create(),
+            }
         };
         self.0.push(entry);
-        &self.0.last().expect("just inserted").1
+        &self.0.last().expect("just inserted").binding
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../tests/unit/ddgi_residency.rs"]
+mod tests;

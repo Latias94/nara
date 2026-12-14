@@ -10,7 +10,7 @@ use nara_render_3d::{
 };
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId,
-    gpu::{GraphResourceKey, PooledTextureDescriptor, ViewGraph, WgpuRenderError},
+    gpu::{GpuAllocationId, GraphResourceKey, PooledTextureDescriptor, ViewGraph, WgpuRenderError},
 };
 use nara_render_data::RenderLayers;
 
@@ -28,7 +28,7 @@ mod probe_history;
 mod resources;
 use influences::{ExtractedInfluences, Influences};
 use lattice::{FORMAT, LatticeUniform, Layout, State};
-use resources::ViewGpu;
+use resources::{TextureBinding, ViewGpu};
 
 const UPDATE: &str = "nara_3d_ddgi_update";
 const RESOLVE: &str = "nara_3d_ddgi_resolve";
@@ -158,6 +158,7 @@ impl RenderFeature3d for DiffuseProbes {
         self.pending.clear();
         self.retired.clear();
         self.gpu_views.retain(|&(target, id), view| {
+            view.prune_bindings();
             world.get_entity(view.camera).is_ok()
                 && (!complete
                     || frames.iter().any(|frame| {
@@ -203,7 +204,8 @@ impl RenderFeature3d for DiffuseProbes {
         board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments().clone();
-        let output = board.write(Render3dShared::SCREEN_INDIRECT)?.0;
+        let (output, output_id) = board.write(Render3dShared::SCREEN_INDIRECT)?;
+        let output = (output, Some(output_id));
         let (volume, layers) = self.settings[&view.view.id];
         let key = (view.temporal.target, view.view.id);
         let pipelines = self.gpu.get_or_insert_with(|| Pipelines {
@@ -231,11 +233,13 @@ impl RenderFeature3d for DiffuseProbes {
         resources.stamp = stamp;
         let requests = textures(volume)
             .map(|(slot, descriptor)| (slot, descriptor, view.temporal.reset_lighting));
-        let neutral = &pipelines.neutral.indirect;
+        let neutral = (&pipelines.neutral.indirect, None);
         let (previous, current) = match gpu.prepare_history_group(view.view.id, requests) {
             Ok(history) => (
-                history.each_ref().map(|pair| pair.prev.cloned()),
-                history.map(|pair| pair.current.clone()),
+                history
+                    .each_ref()
+                    .map(|pair| pair.prev.cloned().zip(pair.prev_residency)),
+                history.map(|pair| (pair.current.clone(), Some(pair.current_residency))),
             ),
             Err(WgpuRenderError::Capacity(_) | WgpuRenderError::TargetsBusy) => {
                 board.report_ddgi_history_budget(false);
@@ -251,6 +255,7 @@ impl RenderFeature3d for DiffuseProbes {
             }
             Err(error) => return Err(error),
         };
+        let current = current.each_ref().map(|(view, id)| (view, *id));
         let scene_history = match scene_history(gpu, &view) {
             Ok(history) => history,
             Err(WgpuRenderError::Capacity(_) | WgpuRenderError::TargetsBusy) => {
@@ -291,10 +296,14 @@ impl RenderFeature3d for DiffuseProbes {
             lattice.set_adaptive_strength(volume.adaptive_hysteresis_strength);
             let maps = index * 2;
             let input = [
-                previous[maps].as_ref().unwrap_or(neutral),
-                previous[maps + 1].as_ref().unwrap_or(neutral),
-                &current[maps],
-                &current[maps + 1],
+                previous[maps]
+                    .as_ref()
+                    .map_or(neutral, |(view, id)| (view, Some(*id))),
+                previous[maps + 1]
+                    .as_ref()
+                    .map_or(neutral, |(view, id)| (view, Some(*id))),
+                current[maps],
+                current[maps + 1],
             ];
             update(
                 gpu,
@@ -305,7 +314,9 @@ impl RenderFeature3d for DiffuseProbes {
                     cascade: index,
                     lattice,
                     maps: input,
-                    scene: scene_history.as_ref(),
+                    scene: scene_history
+                        .as_ref()
+                        .map(|inputs| inputs.each_ref().map(|(view, id)| (view, *id))),
                     counts: layouts[index].cascade.counts.to_array(),
                 },
             )?;
@@ -318,7 +329,7 @@ impl RenderFeature3d for DiffuseProbes {
             resources,
             &view,
             output,
-            &current.each_ref(),
+            &current,
             (
                 pairs.map(|(_, uniform)| uniform),
                 [volume.normal_bias, volume.view_bias, volume.intensity, 0.0],
@@ -402,20 +413,24 @@ fn textures(volume: DdgiVolume3d) -> [(&'static str, PooledTextureDescriptor); 4
     [a, b, c, d]
 }
 
+type SceneHistory = [(wgpu::TextureView, Option<GpuAllocationId>); 2];
+
 fn scene_history(
     gpu: &mut RenderFeature3dPrepare<'_, '_>,
     view: &RenderFeature3dView<'_>,
-) -> Result<Option<[wgpu::TextureView; 2]>, WgpuRenderError> {
+) -> Result<Option<SceneHistory>, WgpuRenderError> {
     let requests = Render3dShared::opaque_history_descriptors(view.attachment_extent)
         .map(|(slot, descriptor)| (slot, descriptor, false));
     let [radiance, depth] = gpu.prepare_history_group(view.view.id, requests)?;
     if view.temporal.reset_lighting {
         return Ok(None);
     }
-    Ok(radiance
-        .prev
-        .zip(depth.prev)
-        .map(|(radiance, depth)| [radiance.clone(), depth.clone()]))
+    Ok(radiance.prev.zip(depth.prev).map(|(color, z)| {
+        [
+            (color.clone(), radiance.prev_residency),
+            (z.clone(), depth.prev_residency),
+        ]
+    }))
 }
 
 #[cfg(test)]
@@ -480,8 +495,8 @@ fn committed_probes_prune_destroyed_cameras_across_image_targets() {
 struct UpdateDispatch<'a> {
     cascade: usize,
     lattice: LatticeUniform,
-    maps: [&'a wgpu::TextureView; 4],
-    scene: Option<&'a [wgpu::TextureView; 2]>,
+    maps: [TextureBinding<'a>; 4],
+    scene: Option<[TextureBinding<'a>; 2]>,
     counts: [u32; 3],
 }
 
@@ -522,8 +537,7 @@ fn update(
         sky_zenith: lighting.sky_zenith.to_vec3().extend(0.0).to_array(),
         ambient: lighting.ambient_color.to_vec3().extend(0.0).to_array(),
     };
-    let [radiance, previous_depth] =
-        scene.map_or([&pipelines.neutral.indirect; 2], |scene| scene.each_ref());
+    let [radiance, previous_depth] = scene.unwrap_or([(&pipelines.neutral.indirect, None); 2]);
     resources.update(
         gpu,
         &pipelines.update,
@@ -534,7 +548,7 @@ fn update(
             maps[1],
             maps[2],
             maps[3],
-            depth,
+            (depth, view.opaque_depth_residency),
             radiance,
             previous_depth,
         ],
@@ -548,8 +562,8 @@ fn resolve(
     pipelines: &Pipelines,
     resources: &mut ViewGpu,
     view: &RenderFeature3dView<'_>,
-    output: &wgpu::TextureView,
-    maps: &[&wgpu::TextureView; 4],
+    output: TextureBinding<'_>,
+    maps: &[TextureBinding<'_>; 4],
     ([near, far], settings): ([LatticeUniform; 2], [f32; 4]),
 ) -> Result<(), WgpuRenderError> {
     let uniform = Resolve {
@@ -568,9 +582,12 @@ fn resolve(
         &pipelines.resolve,
         &uniform,
         [
-            depth,
-            view.screen_indirect_ao
-                .unwrap_or(&pipelines.neutral.indirect),
+            (depth, view.opaque_depth_residency),
+            (
+                view.screen_indirect_ao
+                    .unwrap_or(&pipelines.neutral.indirect),
+                view.screen_indirect_ao_residency,
+            ),
             maps[0],
             maps[1],
             maps[2],

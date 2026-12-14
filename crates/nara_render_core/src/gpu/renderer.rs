@@ -547,7 +547,7 @@ impl Renderer {
             .report)
     }
 
-    /// Draws into a leased sRGB image for sampling on the same queue, using caller-prepared overlays.
+    /// Draws into a leased image for sampling on the same queue, using caller-prepared overlays.
     /// Returns [`WgpuRenderError::TargetsBusy`] when the shared pool has no room for this target.
     pub fn render_to_image(
         &mut self,
@@ -755,7 +755,7 @@ impl Renderer {
             };
             let lease = self.resources.textures.acquire(
                 &self.context,
-                PooledTextureDescriptor::target(packet.extent(), WgpuImageOutput::FORMAT),
+                PooledTextureDescriptor::target(packet.extent(), packet.format()),
                 recording.work,
             )?;
             Some((packet, WgpuImageOutput::new(lease)?))
@@ -767,7 +767,11 @@ impl Renderer {
             .ok_or(WgpuRenderError::DeviceLost)?;
         let bindings = GraphBindings::new(&plan.frame, &slots, target, submission);
         let scene_target = bindings.scene_target()?;
-        let views = frame.packet.views();
+        let mut packet = frame.packet.clone();
+        if !packet.image_inputs().is_empty() {
+            packet.bind_recorded_images(images);
+        }
+        let views = packet.views();
         let mut pipeline_frames = HashMap::new();
         let routes = || views.iter().map(|view| view.pipeline(world));
         let mut pipelines = routes();
@@ -777,18 +781,17 @@ impl Renderer {
             for pipeline in routes() {
                 pipeline_frames
                     .entry(pipeline)
-                    .or_insert_with(|| frame.packet.for_pipeline(world, pipeline));
+                    .or_insert_with(|| packet.for_pipeline(world, pipeline));
             }
         }
         let mut context = RenderPassContext::new(
             &self.context,
             recording.encoder,
             scene_target,
-            frame.packet(),
+            &packet,
             recording.work,
             &mut self.resources,
-        )
-        .with_frame_images(images);
+        );
         #[cfg(feature = "gpu-timestamps")]
         context.set_recorders(
             recording.timing.as_deref_mut(),
@@ -844,7 +847,7 @@ impl Renderer {
                         step,
                         bindings.view_pass(compiled, keys_start),
                     );
-                    context.frame = frame.packet();
+                    context.frame = &packet;
                     result?;
                 }
                 FrameNode::ViewOverlay {
@@ -1011,7 +1014,13 @@ impl Renderer {
             let submission = self.passes.plan_submission(world, &frames)?;
             let mut plans = Vec::with_capacity(jobs.len());
             for (frame, target) in &jobs {
-                let format = target.map_or(WgpuImageOutput::FORMAT, |target| target.format);
+                let format = target.map_or_else(
+                    || match frame.packet.target() {
+                        RenderFrameTarget::Image(image) => image.format(),
+                        RenderFrameTarget::Window(_) => WgpuImageOutput::FORMAT,
+                    },
+                    |target| target.format,
+                );
                 let plan = self.compile_target_plan(world, frame, format, Some(&submission))?;
                 leases.include_target(plan.frame.graph.slot_descriptors());
                 if leases.count > TextureCache::MAX_ACTIVE {

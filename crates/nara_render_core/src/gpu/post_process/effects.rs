@@ -113,7 +113,7 @@ impl PostProcessPass for Fxaa {
 pub(in crate::gpu) struct ColorGrading {
     settings: ColorGradingSettings,
     images: [Option<ImageAsset>; 2],
-    luts: HashMap<LutKey, (GradingLut, u64)>,
+    luts: HashMap<LutKey, (GradingLut, (u64, u64))>,
     lut_use: u64,
     effect: EffectState,
 }
@@ -201,13 +201,16 @@ impl ColorGrading {
             }
             Some(image) => LutKey::Resident(side, image.content_hash()),
         };
-        if self.luts.len() == 8 && !self.luts.contains_key(&key) {
-            let oldest = *self
+        let frame = self.effect.frame;
+        while self.luts.len() >= 32 && !self.luts.contains_key(&key) {
+            let Some((&oldest, _)) = self
                 .luts
                 .iter()
+                .filter(|(_, (_, (used_frame, _)))| *used_frame != frame)
                 .min_by_key(|(_, (_, used))| *used)
-                .unwrap()
-                .0;
+            else {
+                break;
+            };
             let (evicted, _) = self.luts.remove(&oldest).unwrap();
             if let Some(native) = &mut self.effect.native {
                 native
@@ -219,8 +222,8 @@ impl ColorGrading {
         let (resident, used) = self
             .luts
             .entry(key)
-            .or_insert_with(|| (GradingLut::new(context, side), 0));
-        *used = self.lut_use;
+            .or_insert_with(|| (GradingLut::new(context, side), (0, 0)));
+        *used = (frame, self.lut_use);
         if let Some(image) = image {
             resident.upload(context, image);
         }

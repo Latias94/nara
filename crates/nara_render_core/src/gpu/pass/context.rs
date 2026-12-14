@@ -8,8 +8,7 @@ use nara_asset::{
 };
 
 use crate::{
-    Color, ExtractedView, RenderFramePacket, RenderImage2d, RenderImagePacket, RenderViewId,
-    ViewportRect,
+    Color, ExtractedView, RenderFramePacket, RenderImage2d, RenderViewId, ViewportRect,
     gpu::{
         GpuContext, GpuEpoch, GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GraphPass, GraphTexture,
         RenderTargetView, ResidencyBindGroupCache, ViewFrameContext3d, WgpuImageOutput,
@@ -36,7 +35,6 @@ pub struct RenderPassContext<'a> {
     pub encoder: &'a mut wgpu::CommandEncoder,
     pub target: RenderTargetView<'a>,
     pub frame: &'a RenderFramePacket,
-    frame_images: &'a [(RenderImagePacket, WgpuImageOutput)],
     work: &'a mut WgpuNativeWorkStats,
     resources: &'a mut GpuFrameResources,
     #[cfg(feature = "gpu-timestamps")]
@@ -71,7 +69,6 @@ impl<'a> RenderPassContext<'a> {
             encoder,
             target,
             frame,
-            frame_images: &[],
             work,
             resources,
             #[cfg(feature = "gpu-timestamps")]
@@ -190,24 +187,15 @@ impl<'a> RenderPassContext<'a> {
         self.scoped_post_process = view.is_some();
     }
 
-    /// Makes the frame's image outputs available to later targets through declared dependencies.
-    pub fn with_frame_images(mut self, images: &'a [(RenderImagePacket, WgpuImageOutput)]) -> Self {
-        self.frame_images = images;
-        self
-    }
-
     pub fn frame_image(&self, image: Handle<RenderImage2d>) -> Option<&'a wgpu::TextureView> {
         self.frame_image_output(image)?.native_view()
     }
 
     /// Borrows a declared image output, including its physical pool residency for binding caches.
     pub fn frame_image_output(&self, image: Handle<RenderImage2d>) -> Option<&'a WgpuImageOutput> {
-        if !self.frame.image_inputs().contains(&image) {
-            return None;
-        }
-        self.frame_images.iter().find_map(|(packet, output)| {
-            (packet.image() == image && output.0.is_live_on(self.gpu)).then_some(output)
-        })
+        self.frame
+            .frame_image_output(image)
+            .filter(|output| output.0.is_live_on(self.gpu))
     }
 
     /// Shares the stock packed mesh buffers with other passes on this renderer.
