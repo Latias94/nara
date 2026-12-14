@@ -4,8 +4,12 @@ use std::{
 };
 
 use nara_asset::{Handle, RenderImage2d, image::SamplerDescriptor};
+use nara_ecs::Entity;
 use nara_pbr_shader::{Material3dBindingKind, Material3dResourceLayout};
-use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
+use nara_render_core::{
+    RenderTarget, RenderViewId,
+    gpu::{RenderPassContext, WgpuRenderError},
+};
 
 use crate::{
     Material3d, MaterialBindingError,
@@ -39,7 +43,7 @@ impl DeviceData {
             let prepared = self.pipelines.transmission(kind, frame)?;
             let group = prepared.layout.as_ref().map(|layout| {
                 self.custom_bindings.cached_group(
-                    context.device,
+                    context,
                     layout,
                     vec![(2, BoundResource::Texture(mips.clone()))],
                     frame,
@@ -58,18 +62,27 @@ impl DeviceData {
             .selected_resources(draw.entity)
             .zip(prepared.layout.as_ref())
             .map(|(resources, layout)| {
-                self.custom_bindings
-                    .group(context, layout, resources, snapshot, frame)
-            });
+                self.custom_bindings.group(
+                    context,
+                    layout,
+                    resources,
+                    snapshot,
+                    draw.entity,
+                    self.pipelines.selected_parameters(draw.entity),
+                    prepared.previous_parameters,
+                    frame,
+                )
+            })
+            .transpose()?;
         Ok((prepared, group))
     }
 }
 
-/// Group 3 resource identity shared by shaders with the same layout and contents.
+/// Group 3 binding identity. Parameter values belong to persistent draw slots.
 #[derive(PartialEq, Eq, Hash)]
 pub(super) struct PreparedResourceKey {
     layout: Material3dResourceLayout,
-    uniform: Option<Arc<[u8]>>,
+    uniform_size: Option<u64>,
     resources: [u8; 32],
 }
 
@@ -77,10 +90,15 @@ impl PreparedResourceKey {
     pub(super) fn new(material: &Material3d) -> Self {
         Self {
             layout: material.resource_layout().clone(),
-            uniform: material.uniform_data().cloned(),
+            uniform_size: uniform_size(material.resource_layout(), material),
             resources: material.resource_digest(),
         }
     }
+}
+
+fn uniform_size(layout: &Material3dResourceLayout, material: &Material3d) -> Option<u64> {
+    layout.uniform_size()?;
+    material.uniform_data().map(|bytes| bytes.len() as u64)
 }
 
 /// Immutable resources retained by an admitted material, including during cache eviction.
@@ -98,7 +116,7 @@ impl PreparedResources {
 
     pub(super) fn matches(&self, layout: &Material3dResourceLayout, material: &Material3d) -> bool {
         self.key.layout == *layout
-            && self.key.uniform.as_ref() == material.uniform_data()
+            && self.key.uniform_size == uniform_size(layout, material)
             && self.key.resources == material.resource_digest()
     }
 
@@ -121,9 +139,7 @@ impl PreparedResources {
                 kind: binding_kind_name(entry.kind),
             };
             let resource = match entry.kind {
-                Material3dBindingKind::Uniform { .. } => {
-                    let bytes = material.uniform_data().ok_or_else(missing)?;
-                    let size = bytes.len() as u64;
+                Material3dBindingKind::Uniform { min_size: size } => {
                     let limit = limits
                         .max_uniform_buffer_binding_size
                         .min(limits.max_buffer_size);
@@ -135,14 +151,7 @@ impl PreparedResources {
                         }
                         .into());
                     }
-                    let buffer = context.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("nara_3d_material_uniform"),
-                        size,
-                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                    context.write_buffer(&buffer, 0, bytes);
-                    BoundResource::Buffer(buffer)
+                    continue;
                 }
                 Material3dBindingKind::SceneColorImage => {
                     // Depth and shadow coverage may run before the snapshot is available.
@@ -186,7 +195,6 @@ impl PreparedResources {
                     CustomResource::Sampler(sampler) => {
                         BoundResource::Sampler(context.image_sampler(*sampler))
                     }
-                    CustomResource::Uniform(_) => return Err(missing().into()),
                 },
             };
             entries.push((binding, resource));
@@ -221,6 +229,7 @@ impl BoundResource {
 #[derive(Default)]
 pub(super) struct CustomBindings {
     groups: HashMap<GroupKey, (wgpu::BindGroup, u64)>,
+    uniforms: HashMap<UniformKey, UniformSlot>,
     #[cfg(test)]
     pub(super) creations: usize,
 }
@@ -231,20 +240,119 @@ struct GroupKey {
     resources: Vec<(u32, BoundResource)>,
 }
 
+#[derive(PartialEq, Eq, Hash)]
+struct UniformKey {
+    entity: Entity,
+    // Queue writes run before the encoded passes. Keep different target captures and
+    // per-view motion histories in separate slots throughout a submission.
+    target: RenderTarget,
+    previous_view: Option<RenderViewId>,
+    size: usize,
+}
+
+struct UniformSlot {
+    buffer: wgpu::Buffer,
+    bytes: Arc<[u8]>,
+    used: u64,
+}
+
+impl UniformSlot {
+    fn update(&mut self, context: &mut RenderPassContext<'_>, bytes: &Arc<[u8]>, frame: u64) {
+        self.used = frame;
+        if Arc::ptr_eq(&self.bytes, bytes) {
+            return;
+        }
+        if let Some(range) = dirty_range(&self.bytes, bytes) {
+            context.write_buffer(&self.buffer, range.start as u64, &bytes[range]);
+        }
+        self.bytes = Arc::clone(bytes);
+    }
+}
+
+fn dirty_range(before: &[u8], after: &[u8]) -> Option<std::ops::Range<usize>> {
+    let start = before
+        .iter()
+        .zip(after)
+        .position(|(before, after)| before != after)?;
+    let trailing = before
+        .iter()
+        .rev()
+        .zip(after.iter().rev())
+        .take_while(|(before, after)| before == after)
+        .count();
+    let alignment = wgpu::COPY_BUFFER_ALIGNMENT as usize;
+    Some(start / alignment * alignment..(after.len() - trailing).next_multiple_of(alignment))
+}
+
 impl CustomBindings {
     pub(super) fn begin_frame(&mut self, frame: u64) {
         self.groups
             .retain(|_, (_, used)| frame.saturating_sub(*used) <= 3);
+        self.uniforms
+            .retain(|_, slot| frame.saturating_sub(slot.used) <= 3);
     }
 
-    pub(super) fn group(
+    pub(super) fn prepare_previous(
         &mut self,
-        context: &RenderPassContext<'_>,
+        context: &mut RenderPassContext<'_>,
+        view: RenderViewId,
+        parameters: &HashMap<Entity, Arc<[u8]>>,
+        frame: u64,
+    ) {
+        for (&entity, bytes) in parameters {
+            let key = UniformKey {
+                entity,
+                target: context.frame.temporal_target(),
+                previous_view: Some(view),
+                size: bytes.len(),
+            };
+            self.uniform_buffer(context, key, bytes, frame);
+        }
+    }
+
+    fn uniform_buffer(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        key: UniformKey,
+        bytes: &Arc<[u8]>,
+        frame: u64,
+    ) -> wgpu::Buffer {
+        let slot = match self.uniforms.entry(key) {
+            Entry::Occupied(entry) => {
+                let slot = entry.into_mut();
+                slot.update(context, bytes, frame);
+                slot
+            }
+            Entry::Vacant(entry) => {
+                let buffer = context.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("nara_3d_material_uniform"),
+                    size: bytes.len() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                context.write_buffer(&buffer, 0, bytes);
+                entry.insert(UniformSlot {
+                    buffer,
+                    bytes: Arc::clone(bytes),
+                    used: frame,
+                })
+            }
+        };
+        slot.buffer.clone()
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn group(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
         layout: &wgpu::BindGroupLayout,
         resources: &PreparedResources,
         scene_color: Option<&wgpu::TextureView>,
+        entity: Entity,
+        parameters: Option<&Arc<[u8]>>,
+        previous_binding: Option<u32>,
         frame: u64,
-    ) -> wgpu::BindGroup {
+    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let mut entries = resources.entries.clone();
         if let (Some(slot), Some(view)) = (resources.scene_color_slot, scene_color) {
             entries[slot].1 = BoundResource::Texture(view.clone());
@@ -257,22 +365,54 @@ impl CustomBindings {
                 entries[slot].1 = BoundResource::Texture(view.clone());
             }
         }
-        self.cached_group(context.device, layout, entries, frame)
+        if resources.key.uniform_size.is_some() {
+            let bytes = parameters.ok_or(MaterialBindingError::Missing {
+                binding: 0,
+                kind: "material_parameters",
+            })?;
+            let target = context.frame.temporal_target();
+            let key = UniformKey {
+                entity,
+                target,
+                previous_view: None,
+                size: bytes.len(),
+            };
+            let current = self.uniform_buffer(context, key, bytes, frame);
+            entries.push((0, BoundResource::Buffer(current)));
+            if let Some(binding) = previous_binding {
+                let view = context
+                    .active_view_id()
+                    .ok_or(WgpuRenderError::InvalidTarget(
+                        "material parameter replay requires a view",
+                    ))?;
+                let key = UniformKey {
+                    entity,
+                    target,
+                    previous_view: Some(view),
+                    size: bytes.len(),
+                };
+                let previous = match self.uniforms.get(&key) {
+                    Some(slot) if slot.used == frame => slot.buffer.clone(),
+                    // A new or reset pose has no historical uniforms to replay.
+                    _ => self.uniform_buffer(context, key, bytes, frame),
+                };
+                entries.push((binding, BoundResource::Buffer(previous)));
+            }
+        }
+        Ok(self.cached_group(context, layout, entries, frame))
     }
 
     fn cached_group(
         &mut self,
-        device: &wgpu::Device,
+        context: &mut RenderPassContext<'_>,
         layout: &wgpu::BindGroupLayout,
         entries: Vec<(u32, BoundResource)>,
         frame: u64,
     ) -> wgpu::BindGroup {
-        const CAPACITY: usize = 1024;
         let key = GroupKey {
             layout: layout.clone(),
             resources: entries,
         };
-        let has_space = self.groups.len() < CAPACITY;
         match self.groups.entry(key) {
             Entry::Occupied(mut entry) => {
                 let (group, used) = entry.get_mut();
@@ -286,18 +426,19 @@ impl CustomBindings {
                     .iter()
                     .map(|(binding, resource)| resource.entry(*binding))
                     .collect::<Vec<_>>();
-                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("nara_3d_material_custom"),
-                    layout,
-                    entries: &entries,
-                });
+                let group = context
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("nara_3d_material_custom"),
+                        layout,
+                        entries: &entries,
+                    });
+                context.record_geometry_bind_group_creation();
                 #[cfg(test)]
                 {
                     self.creations += 1;
                 }
-                if has_space {
-                    entry.insert((group.clone(), frame));
-                }
+                entry.insert((group.clone(), frame));
                 group
             }
         }

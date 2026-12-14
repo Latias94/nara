@@ -1,6 +1,6 @@
 use nara_asset::BlendMode;
-use nara_pbr_shader::PsoAlphaMode;
-use nara_render_core::gpu::mesh_asset::Vertex;
+use nara_pbr_shader::{CompiledMaterial3d, PsoAlphaMode};
+use nara_render_core::gpu::{WgpuRenderError, mesh_asset::Vertex};
 use std::borrow::Cow;
 
 use super::{
@@ -306,6 +306,28 @@ pub(super) struct ReplayShaders {
 }
 
 impl ReplayShaders {
+    pub(super) fn parameter_motion(
+        &mut self,
+        device: &wgpu::Device,
+        shader: &CompiledMaterial3d,
+        source: &str,
+        samples: MsaaSamples,
+    ) -> Result<&ReplayShader, WgpuRenderError> {
+        let per_sample = samples == MsaaSamples::X4;
+        let replay = &mut self.motion[usize::from(per_sample)];
+        if replay.is_none() {
+            let (prefix, source) =
+                ReplayShader::append_source(source, "nara_motion_", motion_extension(per_sample));
+            let source = shader
+                .motion_parameter_source(&source, &prefix)
+                .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
+            *replay = Some(ReplayShader::new(device, prefix, Cow::Owned(source)));
+        }
+        Ok(replay
+            .as_ref()
+            .expect("material motion replay was compiled"))
+    }
+
     pub(super) fn for_pass(
         &mut self,
         device: &wgpu::Device,
@@ -345,16 +367,19 @@ impl ReplayShaders {
 const TRANSPARENT_REPLAY: &str =
     include_str!(concat!(env!("OUT_DIR"), "/transparent_material.wgsl"));
 
+fn motion_extension(per_sample: bool) -> &'static str {
+    if per_sample {
+        include_str!(concat!(env!("OUT_DIR"), "/motion_material_msaa.wgsl"))
+    } else {
+        include_str!(concat!(env!("OUT_DIR"), "/motion_material.wgsl"))
+    }
+}
+
 impl ReplayShader {
     fn motion(device: &wgpu::Device, material: Option<&str>, per_sample: bool) -> Self {
         const PREFIX: &str = "nara_motion_";
         if let Some(material) = material {
-            let extension = if per_sample {
-                include_str!(concat!(env!("OUT_DIR"), "/motion_material_msaa.wgsl"))
-            } else {
-                include_str!(concat!(env!("OUT_DIR"), "/motion_material.wgsl"))
-            };
-            return Self::append(device, material, PREFIX, extension);
+            return Self::append(device, material, PREFIX, motion_extension(per_sample));
         }
         let stock = if per_sample {
             crate::shader::builtin::MOTION_MESH_MSAA

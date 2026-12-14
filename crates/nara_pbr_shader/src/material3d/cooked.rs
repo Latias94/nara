@@ -19,7 +19,15 @@ const SURFACE: u8 = 1 << 1;
 const LIGHTING: u8 = 1 << 2;
 const SCENE_COLOR: u8 = 1 << 3;
 const GENERATED_PARAMETERS: u8 = 1 << 4;
-const KNOWN_FLAGS: u8 = VERTEX | SURFACE | LIGHTING | SCENE_COLOR | GENERATED_PARAMETERS;
+const DIRECT_LIGHT: u8 = 1 << 5;
+const INDIRECT_LIGHT: u8 = 1 << 6;
+const KNOWN_FLAGS: u8 = VERTEX
+    | SURFACE
+    | LIGHTING
+    | SCENE_COLOR
+    | GENERATED_PARAMETERS
+    | DIRECT_LIGHT
+    | INDIRECT_LIGHT;
 
 /// A compiled material shader product for headless Cook and runtime loading.
 #[derive(Clone, Debug)]
@@ -47,27 +55,19 @@ impl Material3dShaderAsset {
         bytes.extend_from_slice(&VERSION.to_le_bytes());
         bytes.extend_from_slice(&MATERIAL_3D_HOOK_ABI_VERSION.to_le_bytes());
         bytes.push(shader.options.tier as u8);
-        let flags = if shader.hooks.vertex_displace {
-            VERTEX
-        } else {
-            0
-        } | if shader.hooks.surface_override {
-            SURFACE
-        } else {
-            0
-        } | if shader.hooks.lighting_custom {
-            LIGHTING
-        } else {
-            0
-        } | if shader.options.uses_scene_color {
-            SCENE_COLOR
-        } else {
-            0
-        } | if shader.generated_parameters {
-            GENERATED_PARAMETERS
-        } else {
-            0
-        };
+        let flags = [
+            (shader.hooks.vertex_displace, VERTEX),
+            (shader.hooks.surface_override, SURFACE),
+            (shader.hooks.lighting_custom, LIGHTING),
+            (shader.options.uses_scene_color, SCENE_COLOR),
+            (shader.generated_parameters, GENERATED_PARAMETERS),
+            (shader.hooks.direct_light_custom, DIRECT_LIGHT),
+            (shader.hooks.indirect_light_custom, INDIRECT_LIGHT),
+        ]
+        .into_iter()
+        .fold(0, |flags, (present, bit)| {
+            flags | if present { bit } else { 0 }
+        });
         bytes.push(flags);
         bytes.extend_from_slice(&shader.options.vertex_bounds_padding.to_le_bytes());
         let source = shader.source.as_bytes();
@@ -130,6 +130,8 @@ impl Material3dShaderAsset {
         let hooks = Material3dHooks {
             vertex_displace: flags & VERTEX != 0,
             surface_override: flags & SURFACE != 0,
+            direct_light_custom: flags & DIRECT_LIGHT != 0,
+            indirect_light_custom: flags & INDIRECT_LIGHT != 0,
             lighting_custom: flags & LIGHTING != 0,
         };
         let options = Material3dOptions {

@@ -24,6 +24,16 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
     return input.shaded_color * vec3f(0.5);
 }
 ";
+const DIRECT: &str = "
+fn direct_light_custom(input: DirectLightingInput) -> DirectLightingOutput {
+    return DirectLightingOutput(input.stock_diffuse, input.stock_specular);
+}
+";
+const INDIRECT: &str = "
+fn indirect_light_custom(input: IndirectLightingInput) -> IndirectLightingOutput {
+    return IndirectLightingOutput(input.stock_diffuse, input.stock_specular);
+}
+";
 
 fn material(source: &str) -> Result<CompiledMaterial3d, ShaderCompileError> {
     compile_material_3d(source, None, Material3dOptions::default())
@@ -102,12 +112,125 @@ fn compiles_each_hook_in_isolation_and_all_three_together_in_every_tier() {
                 Material3dHooks {
                     vertex_displace,
                     surface_override,
-                    lighting_custom
+                    lighting_custom,
+                    ..Default::default()
                 }
             );
             assert!(compiled.resource_layout().bindings().is_empty());
         }
     }
+}
+
+#[test]
+fn direct_and_indirect_lighting_hooks_are_independent_and_require_a_lit_tier() {
+    for tier in [MaterialLayoutTier::FullPbr, MaterialLayoutTier::LeanPbr] {
+        for (source, direct, indirect) in [
+            (DIRECT.to_owned(), true, false),
+            (INDIRECT.to_owned(), false, true),
+            (
+                format!("{VERTEX}{SURFACE}{DIRECT}{INDIRECT}{LIGHTING}"),
+                true,
+                true,
+            ),
+        ] {
+            let compiled = compile_material_3d(
+                &source,
+                None,
+                Material3dOptions {
+                    tier,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(compiled.hooks().direct_light_custom, direct);
+            assert_eq!(compiled.hooks().indirect_light_custom, indirect);
+            assert!(compiled.resource_layout().bindings().is_empty());
+            for cloud in [false, true] {
+                let gpu = compiled.gpu_source(cloud);
+                let module = parse_wgsl(&gpu).unwrap();
+                let shade = module
+                    .functions
+                    .iter()
+                    .find_map(|(_, function)| {
+                        (function.name.as_deref() == Some("shade_lit")).then_some(function)
+                    })
+                    .unwrap();
+                let mut calls = Material3dHooks::default();
+                visit_statements(&shade.body, &mut |statement, _| {
+                    if let Statement::Call { function, .. } = statement
+                        && let Some(name) = &module.functions[*function].name
+                    {
+                        calls.record(name);
+                    }
+                });
+                assert_eq!(
+                    (calls.direct_light_custom, calls.indirect_light_custom),
+                    (direct, indirect)
+                );
+            }
+        }
+    }
+    let unlit = Material3dOptions {
+        tier: MaterialLayoutTier::UnlitCustom,
+        ..Default::default()
+    };
+    for source in [DIRECT, INDIRECT] {
+        let error = compile_material_3d(source, None, unlit).unwrap_err();
+        assert!(
+            error.to_string().contains("require a lit material tier"),
+            "{error}"
+        );
+    }
+    let bad = INDIRECT.replace("IndirectLightingInput", "DirectLightingInput");
+    assert!(
+        material(&bad)
+            .unwrap_err()
+            .to_string()
+            .contains("indirect_light_custom")
+    );
+}
+
+#[cfg(feature = "shader-wesl")]
+#[test]
+fn wesl_lighting_hooks_and_parameter_layout_round_trip_cooked_abi_v1() {
+    use nara_render_core::shader::WeslSource;
+
+    let source = format!(
+        "struct MaterialParameters {{ tint: vec3f }}
+         @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;
+         {DIRECT}
+         {}",
+        INDIRECT.replace(
+            "input.stock_diffuse",
+            "input.stock_diffuse * material_parameters.tint"
+        ),
+    );
+    let compiled = compile_material_3d_wesl(
+        WeslSource::new("custom.3d.wesl", &source),
+        None,
+        Default::default(),
+        |path, _| panic!("unexpected project import {path}"),
+    )
+    .unwrap();
+    let hooks = compiled.hooks();
+    let digest = compiled.digest();
+    let encoded = Material3dShaderAsset::from_compiled(compiled)
+        .encode_cooked()
+        .unwrap();
+    assert_eq!(&encoded[..12], b"NM3S\x01\0\0\0\x01\0\0\0");
+    let decoded = Material3dShaderAsset::from_cooked(&encoded).unwrap();
+    assert!(hooks.direct_light_custom && hooks.indirect_light_custom);
+    assert_eq!(decoded.compiled().hooks(), hooks);
+    assert_eq!(decoded.compiled().digest(), digest);
+    assert_eq!(
+        decoded.compiled().resource_layout().uniform_size(),
+        Some(16)
+    );
+    assert_eq!(
+        decoded.compiled().parameter_layout().unwrap().fields()[0].name(),
+        "tint"
+    );
+    assert_eq!(decoded.encode_cooked().unwrap(), encoded);
 }
 
 #[cfg(feature = "shader-wesl")]
@@ -506,6 +629,38 @@ fn material_hooks_require_error_level_derivative_uniformity() {
     }
     let source = format!("@diagnostic(error, derivative_uniformity){LIGHTING}");
     material(&source).unwrap();
+}
+
+#[test]
+fn lighting_evaluation_hooks_require_explicit_texture_lod_or_gradients() {
+    let direct = format!(
+        "@group(3) @binding(4) var ramp: texture_2d<f32>;
+         @group(3) @binding(5) var ramp_sampler: sampler;
+         {}",
+        DIRECT.replace(
+            "input.stock_diffuse",
+            "input.stock_diffuse * textureSample(ramp, ramp_sampler, input.uv0).rgb"
+        ),
+    );
+    let error = material(&direct).unwrap_err().to_string();
+    assert!(
+        error.contains("textureSample") && error.contains("uniform"),
+        "{error}"
+    );
+    material(&direct.replace(
+        "textureSample(ramp, ramp_sampler, input.uv0)",
+        "textureSampleLevel(ramp, ramp_sampler, input.uv0, 0.0)",
+    ))
+    .unwrap();
+    let indirect = INDIRECT.replace(
+        "input.stock_diffuse",
+        "input.stock_diffuse + abs(dpdx(input.world_normal))",
+    );
+    let error = material(&indirect).unwrap_err().to_string();
+    assert!(
+        error.contains("dpdx") && error.contains("uniform"),
+        "{error}"
+    );
 }
 
 #[test]

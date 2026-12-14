@@ -552,7 +552,14 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
         uses_scene_color: true,
         ..Default::default()
     };
-    let source = "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(0.0, 0.75, 0.25); }";
+    let source = "
+        fn direct_light_custom(input: DirectLightingInput) -> DirectLightingOutput {
+            let light = input.light_radiance * input.shadow_visibility;
+            return DirectLightingOutput(light * vec3f(0.0, 0.5, 0.0), vec3f(0.0));
+        }
+        fn indirect_light_custom(input: IndirectLightingInput) -> IndirectLightingOutput {
+            return IndirectLightingOutput(input.diffuse_irradiance * vec3f(0.0, 0.25, 0.25), vec3f(0.0));
+        }";
     let encoded =
         Material3dShaderAsset::from_compiled(compile_material_3d(source, None, options).unwrap())
             .encode_cooked()
@@ -610,6 +617,11 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
     let mut renderer = renderer(&gpu, pass);
     let mut world = World::new();
     let camera = world.spawn(Camera3d::default()).id();
+    world.spawn(DirectionalLight::default());
+    world.spawn(crate::AmbientLight {
+        intensity: 1.0,
+        ..Default::default()
+    });
     spawn_quad(
         &mut world,
         Vec2::splat(0.9),
@@ -620,7 +632,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
         &mut world,
         Vec2::splat(0.5),
         Vec3::NEG_Z * 3.0,
-        unlit(Color::WHITE, AlphaMode::Opaque),
+        StandardMaterial::default(),
     );
     let mesh = world
         .get::<Mesh3d>(foreground)
