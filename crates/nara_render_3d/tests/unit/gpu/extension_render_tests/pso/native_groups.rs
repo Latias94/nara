@@ -120,7 +120,7 @@ fn native_replacement_prewarm_publishes_and_releases_completed_groups() {
         sample_counts: vec![MsaaSamples::Off],
     };
     let report = pipelines.prewarm(&manifest, &target, |_| Some(&shader), 0, false);
-    assert_eq!((report.compiled, report.skipped, report.failed), (4, 4, 0));
+    assert_eq!((report.compiled, report.skipped, report.failed), (8, 8, 0));
 
     pipelines.clear_material_groups();
     let first_passes = HashSet::from([first]);
@@ -157,7 +157,7 @@ fn native_replacement_prewarm_publishes_and_releases_completed_groups() {
                     report.skipped,
                     report.failed
                 ),
-                (0, 8, 0, 0)
+                (0, 16, 0, 0)
             );
             break;
         }

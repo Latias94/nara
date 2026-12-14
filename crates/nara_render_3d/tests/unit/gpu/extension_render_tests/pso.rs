@@ -196,10 +196,10 @@ fn invalid_stock_and_fallback_prewarm_variants_stay_out_of_the_shared_cache() {
         let report = pass
             .prewarm_pso_manifest(&gpu, &manifest, &target, |_| None)
             .unwrap();
-        let expected_failed = 16 + 8 * usize::from(pass.driven.supports_indirect());
+        let mesh_variants = 16 * (1 + usize::from(pass.driven.supports_indirect()));
         assert_eq!(
             (report.failed, report.skipped),
-            (expected_failed, 8),
+            (mesh_variants * 2, mesh_variants),
             "{report:?}"
         );
         assert_eq!((report.compiled, report.cache_hits), (0, 0), "{report:?}");
@@ -229,7 +229,11 @@ fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
     let first = pass
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
         .unwrap();
-    assert_eq!((first.compiled, first.skipped, first.failed), (8, 8, 0));
+    let per_group = 16 * (1 + usize::from(pass.driven.supports_indirect()));
+    assert_eq!(
+        (first.compiled, first.skipped, first.failed),
+        (per_group, per_group, 0)
+    );
     ready.set(true);
     let world = World::new();
     for _ in 0..5 {
@@ -245,14 +249,14 @@ fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
             settled.skipped,
             settled.failed
         ),
-        (0, 8, 0, 8),
+        (0, per_group, 0, per_group),
         "{settled:?}"
     );
     pass.clear_prewarming();
     let retried = pass
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
         .unwrap();
-    assert_eq!((retried.compiled, retried.cache_hits), (8, 8));
+    assert_eq!((retried.compiled, retried.cache_hits), (per_group, per_group));
 }
 
 #[test]
@@ -277,7 +281,8 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
     let first = pass
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
         .unwrap();
-    assert_eq!((first.compiled, first.skipped), (8, 8));
+    let per_sample = 16 * (1 + usize::from(pass.driven.supports_indirect()));
+    assert_eq!((first.compiled, first.skipped), (per_sample, per_sample));
     target.sample_counts.push(MsaaSamples::X4);
     let expanded = pass
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
@@ -289,7 +294,7 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
             expanded.skipped,
             expanded.failed
         ),
-        (16, 8, 8, 0),
+        (per_sample * 2, per_sample, per_sample, 0),
         "{expanded:?}"
     );
     ready.set(true);
@@ -303,7 +308,7 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
             complete.skipped,
             complete.failed
         ),
-        (0, 32, 0, 0),
+        (0, per_sample * 4, 0, 0),
         "{complete:?}"
     );
 }
@@ -585,7 +590,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
         .unwrap();
     assert_eq!(
         first.compiled,
-        70 + 24 * usize::from(pass.driven.supports_indirect())
+        140 + 48 * usize::from(pass.driven.supports_indirect())
     );
     assert_eq!((first.cache_hits, first.skipped, first.failed), (0, 0, 0));
     let second = pass
@@ -610,7 +615,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
             unavailable.skipped,
             unavailable.failed
         ),
-        (0, first.compiled - 8, 8, 0)
+        (0, first.compiled - 16, 16, 0)
     );
 
     let before_draw = pass.gpu.as_ref().unwrap().pipelines.creations.get();
@@ -747,7 +752,7 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
             .unwrap();
         assert_eq!(
             report.compiled,
-            54 + 24 * usize::from(pass.driven.supports_indirect())
+            108 + 48 * usize::from(pass.driven.supports_indirect())
         );
         assert_eq!((report.skipped, report.failed), (0, 0));
         Renderer::new(gpu.clone()).check_errors().unwrap();
@@ -777,7 +782,7 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
         .unwrap();
     assert_eq!(
         report.compiled,
-        54 + 24 * usize::from(pass.driven.supports_indirect())
+        108 + 48 * usize::from(pass.driven.supports_indirect())
     );
     assert!(pass.pipeline_cache.is_none());
     assert_eq!(pass.gpu.as_ref().unwrap().epoch, next.epoch());
