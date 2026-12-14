@@ -127,7 +127,7 @@ pub enum FeatureHook {
     Compute,
     Prepare,
     Draw,
-    /// Preparation inside the local shadow atlas node.
+    /// Preparation and drawing inside the local shadow atlas node.
     LocalShadow,
     /// Preparation inside the main GPU cull node.
     Cull,
@@ -222,6 +222,8 @@ bitflags::bitflags! {
         const COMPUTE_ONLY = 1 << 11;
         /// Retain the opaque scene-linear radiance and depth for next-frame compute.
         const OPAQUE_HISTORY = 1 << 12;
+        /// Draw depth into each active local-light shadow tile.
+        const CAST_LOCAL_SHADOWS = 1 << 13;
     }
 }
 
@@ -537,20 +539,34 @@ pub struct DirectionalShadowCaster3d {
     pub toward_light: Vec3,
 }
 
-/// Projection and target parameters for one directional CSM layer.
+/// Projection and target parameters for one directional cascade or local shadow tile.
 #[derive(Clone, Debug)]
-pub struct RenderFeature3dShadowCasterView<'a> {
+pub struct RenderFeature3dShadowCasterView<'a, const LOCAL: bool = false> {
     pub camera: RenderFeature3dView<'a>,
     pub cascade_index: usize,
     pub(crate) projection: ShadowProjection,
     pub resolution: u32,
+    pub(crate) tile: Option<nara_core::ViewportRect>,
 }
 
-impl RenderFeature3dShadowCasterView<'_> {
-    /// Cascade projection for positions expressed relative to `origin` in the local world.
+/// Local shadow projection. Public hooks can name this as `RenderFeature3dShadowCasterView<'_, true>`.
+pub type RenderFeature3dLocalShadowView<'a> = RenderFeature3dShadowCasterView<'a, true>;
+
+impl<const LOCAL: bool> RenderFeature3dShadowCasterView<'_, LOCAL> {
+    /// Shadow projection for positions expressed relative to `origin` in the local world.
     #[must_use]
     pub fn clip_from_origin(&self, origin: Vec3) -> Mat4 {
         self.projection.relative_to(origin)
+    }
+}
+
+impl RenderFeature3dLocalShadowView<'_> {
+    pub fn tile_index(&self) -> usize {
+        self.cascade_index
+    }
+
+    pub fn tile_viewport(&self) -> nara_core::ViewportRect {
+        self.tile.expect("local shadow atlas tile")
     }
 }
 
@@ -601,7 +617,7 @@ pub struct RenderFeature3dView<'a> {
     /// Active directional CSM shadow map and projection data when a feature requests
     /// [`FeatureFlags::SHADOW_CASCADES`] and a shadow-casting directional light exists.
     pub shadow_cascades: Option<RenderFeature3dCascades<'a>>,
-    /// Stock PBR view bindings for a late stage that requests [`FeatureFlags::SCENE_LIGHTING`].
+    /// Stock PBR view bindings for a color stage that requests [`FeatureFlags::SCENE_LIGHTING`].
     pub scene_lighting_group: Option<&'a wgpu::BindGroup>,
     /// Cookie resources for a color stage that requests [`FeatureFlags::DIRECTIONAL_COOKIES`].
     pub light_cookies: Option<RenderFeature3dLightCookies<'a>>,
@@ -821,6 +837,25 @@ pub trait RenderFeature3d: Send + Sync + 'static {
 
     /// Captures ECS data once for the submission's views, before graph planning.
     fn extract(&mut self, _world: &World, _frames: &[&RenderFramePacket]) {}
+
+    /// Prepares a tile before the atlas render pass begins. Keep per-tile draw state until recording.
+    fn prepare_local_shadow(
+        &mut self,
+        _tile: &RenderFeature3dLocalShadowView<'_>,
+        _gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        _board: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
+
+    fn local_shadow(
+        &mut self,
+        _tile: &RenderFeature3dLocalShadowView<'_>,
+        _pass: &mut wgpu::RenderPass<'_>,
+        _board: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
 
     fn prepare(
         &mut self,

@@ -45,6 +45,10 @@ struct Offscreen {
 
 impl Offscreen {
     fn new(width: u32, height: u32) -> Self {
+        Self::with_features(width, height, |_| {})
+    }
+
+    fn with_features(width: u32, height: u32, register: impl FnOnce(&mut Gpu3dPass)) -> Self {
         let gpu = GpuContext::request(
             wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::VULKAN,
@@ -59,6 +63,7 @@ impl Offscreen {
         let mut renderer = Renderer::new(gpu.clone());
         let mut pass = Gpu3dPass::default();
         install_world_3d_features(&mut pass);
+        register(&mut pass);
         renderer
             .passes_mut()
             .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
@@ -162,6 +167,9 @@ impl Offscreen {
         }
     }
 }
+
+#[path = "wave21b_lighting.rs"]
+mod wave21b_lighting;
 
 fn world_app() -> App {
     let mut app = App::new();

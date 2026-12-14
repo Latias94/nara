@@ -13,8 +13,9 @@ use nara_core::{Aabb3d, Color, Mat4, Vec3};
 use nara_ecs::World;
 use nara_render_3d::{
     Camera3d, DirectionalLight, FeatureDescriptor, FeatureFlags, FeatureHook, FeatureTextureRead,
-    Gpu3dPass, MsaaSamples, Projection3d, RenderFeature3d, RenderFeature3dPrepare,
-    RenderFeature3dShadowCasterView, RenderFeature3dStage, ShadowConfig3d, ViewBlackboard,
+    Gpu3dPass, MsaaSamples, PointLight, Projection3d, RenderFeature3d, RenderFeature3dPrepare,
+    RenderFeature3dShadowCasterView, RenderFeature3dStage, ShadowConfig3d, SpotLight,
+    ViewBlackboard,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrame, RenderFrameBuilder,
@@ -36,6 +37,7 @@ const PRE_VISIBILITY: PassId = PassId("3d.pre_visibility");
 const A: u32 = 1;
 const B: u32 = 3;
 const KEEP: u32 = 0;
+type TileEvent = (RenderViewId, usize, ViewportRect, bool);
 
 const SHADER: &str = r"
     @group(0) @binding(0) var dst: texture_storage_2d<r32uint, write>;
@@ -68,6 +70,7 @@ struct Controls {
     pattern: AtomicU32,
     reject: AtomicBool,
     trace: Mutex<Vec<Event>>,
+    atlas: Mutex<Vec<TileEvent>>,
 }
 
 #[derive(Debug)]
@@ -215,10 +218,17 @@ impl RenderFeature3d for FieldReader {
                 hook: FeatureHook::Draw,
                 optional: false,
             },
+            FeatureTextureRead {
+                key: FIELD,
+                hook: FeatureHook::LocalShadow,
+                optional: false,
+            },
         ];
         FeatureDescriptor {
             flags: FeatureFlags::CAST_SHADOWS
                 | FeatureFlags::SHADOW_CASCADES
+                | FeatureFlags::CAST_LOCAL_SHADOWS
+                | FeatureFlags::SCENE_LIGHTING
                 | FeatureFlags::DEPTH_PREPASS,
             shared_reads: READS,
             ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
@@ -269,6 +279,49 @@ impl RenderFeature3d for FieldReader {
         self.observe(board, FeatureHook::DepthDraw)
     }
 
+    fn prepare_local_shadow(
+        &mut self,
+        tile: &RenderFeature3dShadowCasterView<'_, true>,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.controls.atlas.lock().unwrap().push((
+            tile.camera.view.id,
+            tile.tile_index(),
+            tile.tile_viewport(),
+            true,
+        ));
+        let (view, allocation) = board.read(FIELD)?;
+        self.shadow_groups.entry(allocation).or_insert_with(|| {
+            bind_group(
+                gpu.device(),
+                "field in local shadow vertex",
+                &self.shadow.get_bind_group_layout(0),
+                &[texture_binding(0, view)],
+            )
+        });
+        Ok(())
+    }
+
+    fn local_shadow(
+        &mut self,
+        tile: &RenderFeature3dShadowCasterView<'_, true>,
+        pass: &mut wgpu::RenderPass<'_>,
+        board: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.controls.atlas.lock().unwrap().push((
+            tile.camera.view.id,
+            tile.tile_index(),
+            tile.tile_viewport(),
+            false,
+        ));
+        let (_, allocation) = board.read(FIELD)?;
+        pass.set_pipeline(&self.shadow);
+        pass.set_bind_group(0, &self.shadow_groups[&allocation], &[]);
+        pass.draw(0..3, 0..1);
+        Ok(())
+    }
+
     fn prepare(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
@@ -276,6 +329,8 @@ impl RenderFeature3d for FieldReader {
     ) -> Result<(), WgpuRenderError> {
         let (view, allocation) = board.optional_read(FIELD)?.unwrap();
         let attachments = board.attachments();
+        assert!(gpu.scene_lighting_layout().is_some());
+        assert!(attachments.scene_lighting_group.is_some());
         let cascades = attachments.shadow_cascades.unwrap().shadow_map;
         let key = (allocation, attachments.shadow_cascades_residency.unwrap());
         self.active_opaque = Some(
@@ -309,6 +364,59 @@ impl RenderFeature3d for FieldReader {
         pass.set_bind_group(0, self.active_opaque.as_ref().unwrap(), &[]);
         pass.draw(0..3, 0..1);
         Ok(())
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn feature_only_casters_record_every_point_face_and_spot_tile_per_view() {
+    let mut fixture = Fixture::new();
+    {
+        let config = &mut *fixture.world.resource_mut::<ShadowConfig3d>();
+        config.local_shadow_budget = 7;
+        config.local_shadow_resolution = 64;
+    }
+    fixture.world.spawn((
+        PointLight {
+            shadows_enabled: true,
+            range: 18.0,
+            ..Default::default()
+        },
+        Transform3d::from_xyz(0.0, 2.0, -3.0),
+    ));
+    fixture.world.spawn((
+        SpotLight {
+            shadows_enabled: true,
+            range: 18.0,
+            ..Default::default()
+        },
+        Transform3d::from_xyz(0.0, 2.0, -3.0),
+    ));
+    let mut schedule = nara_ecs::Schedule::default();
+    schedule.add_systems(propagate_spatial_3d);
+    schedule.run(&mut fixture.world);
+    let output = fixture.record(A, false).unwrap();
+    let report = fixture.verify_pixels(output, A);
+    let atlas = fixture.controls.atlas.lock().unwrap();
+    assert_eq!(atlas.len(), 28);
+    for packet in fixture.frame.packets() {
+        assert!(
+            report
+                .pass_ids(packet.target())
+                .contains(&PassId("3d.shadow_atlas"))
+        );
+        let view = packet.views()[0].id;
+        let events = atlas
+            .iter()
+            .filter(|event| event.0 == view)
+            .collect::<Vec<_>>();
+        for (index, (prepare, draw)) in events[..7].iter().zip(&events[7..]).enumerate() {
+            let viewport =
+                ViewportRect::new((index % 3 * 64) as u32, (index / 3 * 64) as u32, 64, 64)
+                    .unwrap();
+            assert_eq!(**prepare, (view, index, viewport, true));
+            assert_eq!(**draw, (view, index, viewport, false));
+        }
     }
 }
 

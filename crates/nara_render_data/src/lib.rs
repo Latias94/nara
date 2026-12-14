@@ -22,6 +22,7 @@ pub mod gpu_particles3d;
 pub struct NotDecalReceiver;
 
 mod heightfield_sources;
+mod hydrology3d;
 mod layers;
 mod lighting2d;
 mod lighting3d;
@@ -54,6 +55,10 @@ pub use gpu_particles2d::{
 pub use gpu_particles3d::{GpuParticleEmitter3d, GpuParticleSpawnShape3d, VfxBlendMode};
 pub use heightfield_sources::{
     FoliageField3dSource, FoliageSettings3d, Terrain3dSource, TerrainLayer3d, TerrainSettings3d,
+};
+pub use hydrology3d::{
+    HydrologyField3d, HydrologySample3d, HydrologyWaterBody3d, River3d, RiverControlPoint3d,
+    WaterPhase3d, WaterSurfaceQuery, freeze_potential,
 };
 pub use lightmap3d::{
     IrradianceProbe3d, IrradianceSh3d, Lightmap3d, Lightmap3dSource, LightmapAtlas3d,
@@ -183,6 +188,7 @@ macro_rules! render_components {
             AutoExposure3d,
             GpuParticleEmitter3d,
             Water3d,
+            River3d,
             VolumetricClouds3d,
             VolumetricGodrays3d,
             WorldInteractor3d,

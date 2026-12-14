@@ -18,6 +18,7 @@ mod godrays;
 mod gpu;
 #[cfg(feature = "render")]
 mod heightfield;
+mod hydrology;
 pub mod interactors;
 mod terrain;
 mod trees;
@@ -35,6 +36,8 @@ pub use foliage::FoliageField3d;
 pub use froxel_fog::{MAX_FOG_VOLUMES, VolumetricFogFeature3d};
 #[cfg(feature = "render")]
 pub use godrays::VolumetricGodraysFeature3d;
+#[cfg(feature = "render")]
+pub use hydrology::HydrologyFeature3d;
 pub use interactors::{
     GpuWorldInteractor3d, InteractorShape3d, MAX_WORLD_INTERACTORS, WorldInteractor3d,
     WorldInteractorState3d,
@@ -46,6 +49,10 @@ pub use nara_render_data::{
     TaaSettings, Terrain3dSource, TerrainLayer3d, TerrainSettings3d, VolumetricClouds3d,
     VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d, WaterSurfaceSample,
     WaterWaveModel,
+};
+pub use nara_render_data::{
+    HydrologyField3d, HydrologySample3d, River3d, RiverControlPoint3d, WaterPhase3d,
+    WaterSurfaceQuery,
 };
 pub use terrain::Terrain3d;
 #[cfg(feature = "render")]
@@ -115,6 +122,7 @@ impl Plugin for World3dSimulationPlugin {
         app.register_asset_loader(Heightfield3dLoader)?;
         authored::install(app)?;
         interactors::install(app)?;
+        hydrology::install(app)?;
         #[cfg(feature = "physics")]
         {
             collider::install(app)?;
@@ -187,6 +195,7 @@ pub fn install_world_3d_features(pass: &mut Gpu3dPass) {
         heightfield_buffers,
     ));
     pass.register_feature(WaterFeature3d::default());
+    pass.register_feature(HydrologyFeature3d::default());
     pass.register_feature(VolumetricCloudsFeature3d::default());
     pass.register_feature(VolumetricGodraysFeature3d::default());
     pass.register_feature(VolumetricFogFeature3d::default());

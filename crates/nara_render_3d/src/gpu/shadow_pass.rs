@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 use super::schedule::texture;
+use crate::render_feature::RenderFeature3dLocalShadowView;
 use crate::{FeatureHook, RenderFeature3dPrepare, RenderFeature3dShadowCasterView};
 use nara_core::Aabb3d;
 use nara_render_core::gpu::{RenderPassContext, ViewPassResources, WgpuRenderError};
@@ -50,6 +51,7 @@ impl DeviceData {
                 cascade_index: layer,
                 projection: camera.projection,
                 resolution: texture.width(),
+                tile: None,
             };
             let mut gpu = RenderFeature3dPrepare {
                 context,
@@ -125,6 +127,9 @@ impl DeviceData {
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
         graph: ViewPassResources<'_>,
+        feature_base: FeatureViewBase<'_>,
+        features: &mut [FeatureSlice<'_>],
+        metadata: &mut crate::ViewMetadata,
     ) -> Result<(), WgpuRenderError> {
         let (layout, cameras) =
             record
@@ -136,6 +141,52 @@ impl DeviceData {
         let depth = graph.write(texture::ATLAS)?.target;
         self.prepare_shadow_commands(context, record, cameras)?;
         let views = self.shadow_view_groups(context.device, record)?;
+        let make_tile = |index: usize, camera: &ShadowCamera, format| {
+            let viewport = layout.tile(index as u32);
+            let mut view = feature_base.build(format, None, None, None);
+            view.sample_count = 1;
+            RenderFeature3dLocalShadowView {
+                camera: view,
+                cascade_index: index,
+                projection: camera.projection,
+                resolution: viewport.physical_width,
+                tile: Some(viewport),
+            }
+        };
+        let has_csm = !record.data.cascades(record.view.id).is_empty();
+        let active = |feature: &dyn crate::RenderFeature3d| {
+            feature
+                .descriptor()
+                .flags
+                .contains(crate::FeatureFlags::CAST_LOCAL_SHADOWS)
+                && super::schedule::feature_active(feature, record.view, has_csm)
+        };
+        let format = context.target.format;
+        for (index, camera) in cameras.iter().enumerate() {
+            for stage in features.iter_mut() {
+                for (feature_index, feature) in stage
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(_, f)| active(f.as_ref()))
+                {
+                    let tile = make_tile(index, camera, format);
+                    let mut board = crate::ViewBlackboard::new(
+                        metadata,
+                        graph,
+                        &tile.camera,
+                        feature.as_ref(),
+                        feature_index,
+                        FeatureHook::LocalShadow,
+                    );
+                    let mut gpu = RenderFeature3dPrepare {
+                        context,
+                        scratch: None,
+                        scene_lighting_layout: None,
+                    };
+                    feature.prepare_local_shadow(&tile, &mut gpu, &mut board)?;
+                }
+            }
+        }
         #[cfg(feature = "debug-draw")]
         for camera in cameras {
             context.record_shadow_frustum(
@@ -144,10 +195,11 @@ impl DeviceData {
             );
         }
         let mut pass = begin_depth_pass(context.encoder, "nara_3d_local_shadow_atlas", depth.view);
-        pass.set_bind_group(1, &record.data.geometry, &[]);
         let mut draws = 0;
         for (index, camera) in cameras.iter().enumerate() {
-            set_viewport(&mut pass, layout.tile(index as u32));
+            let viewport = layout.tile(index as u32);
+            set_viewport(&mut pass, viewport);
+            pass.set_bind_group(1, &record.data.geometry, &[]);
             let mut bound_view = None;
             for command in &self.shadow_commands {
                 if command.visible_in & (1 << index) != 0 {
@@ -159,6 +211,25 @@ impl DeviceData {
                     draws += command
                         .draw
                         .draw(&mut pass, record.scene, command.slots.clone());
+                }
+            }
+            for stage in features.iter_mut() {
+                for (feature_index, feature) in stage
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(_, f)| active(f.as_ref()))
+                {
+                    set_viewport(&mut pass, viewport);
+                    let tile = make_tile(index, camera, format);
+                    let mut board = crate::ViewBlackboard::new(
+                        metadata,
+                        graph,
+                        &tile.camera,
+                        feature.as_ref(),
+                        feature_index,
+                        FeatureHook::LocalShadow,
+                    );
+                    feature.local_shadow(&tile, &mut pass, &mut board)?;
                 }
             }
         }

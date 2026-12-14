@@ -1,3 +1,4 @@
+import package::pbr::scene_lighting::{scene_lighting_surface, scene_local_light, scene_local_range};
 import package::core::scattering::henyey_greenstein;
 import package::core::global_shader_params::GlobalShaderParams;
 import package::core::math::unit;
@@ -192,9 +193,15 @@ fn blade_light(base: vec3f, n: vec3f, facing: vec3f, terrain_normal: vec3f, v: v
     let tip = mix(grass.colors[1].rgb, grass.colors[2].rgb, dry);
     let base = mix(grass.colors[0].rgb, tip, smoothstep(0.0, 0.92, t));
     let ambient_occlusion = mix(0.43, 1.0, smoothstep(0.0, 0.72, t));
-    let direct = blade_light(base, n, facing, input.terrain_normal, v, t, grass.view.sun_direction.xyz)
+    var direct = blade_light(base, n, facing, input.terrain_normal, v, t, grass.view.sun_direction.xyz)
         * (radiance.sun * world_cloud_visibility(grass.view, world, grass.view.sun_direction.xyz))
         + blade_light(base, n, facing, input.terrain_normal, v, t, grass.view.caster_direction.xyz) * radiance.caster * visibility;
+    let receiver = scene_lighting_surface(input.position.xy, relative, input.terrain_normal);
+    let local_range = scene_local_range(input.position.xy, relative);
+    for (var word = local_range.x; word < local_range.y; word += 1u) {
+        let incident = scene_local_light(word, receiver);
+        direct += blade_light(base, n, facing, input.terrain_normal, v, t, incident.direction) * incident.radiance;
+    }
     let hemisphere = sky_radiance(grass.view, n) * (0.22 + 0.23 * max(n.y, 0.0));
     let screen = world_screen_indirect(input.position.xy);
     let indirect = base * (grass.view.ambient.rgb + hemisphere + screen.rgb) * ambient_occlusion;
