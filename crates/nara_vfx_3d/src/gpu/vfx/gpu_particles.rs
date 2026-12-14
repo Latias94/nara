@@ -10,7 +10,7 @@ use nara_core::{Mat4, Vec3};
 use nara_ecs::{CachedQuery, Entity, EntityRef, World, bevy_ecs::world::WorldId};
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderTarget, RenderViewId, ViewDimension,
-    gpu::{RasterPipeline, WgpuRenderError, depth_state},
+    gpu::{RasterPipeline, WgpuRenderError, create_compute_pipeline, depth_state},
 };
 use nara_render_data::{
     GpuParticleDimension, GpuParticlePlayback, GpuParticlePlaybackMode, RenderLayers,
@@ -388,54 +388,18 @@ struct DeviceParticles {
 
 impl DeviceParticles {
     fn new(device: &wgpu::Device) -> Self {
-        use wgpu::{BufferBindingType as Buffer, ShaderStages as Stages};
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(LABEL),
             source: wgpu::ShaderSource::Wgsl(GPU_PARTICLES.into()),
         });
-        let storage = Buffer::Storage { read_only: false };
-        let readonly = Buffer::Storage { read_only: true };
-        let uniform_size = wgpu::BufferSize::new(size_of::<Params>() as u64);
-        let buffer = |binding, visibility, ty, min_binding_size| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            count: None,
-            ty: wgpu::BindingType::Buffer {
-                ty,
-                has_dynamic_offset: false,
-                min_binding_size,
-            },
-        };
-        let depth = |visibility| wgpu::BindGroupLayoutEntry {
-            binding: 5,
-            visibility,
-            count: None,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Depth,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-        };
+        let (compute_entries, draw_entries) = particle_layout_entries();
         let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(LABEL),
-            entries: &[
-                buffer(0, Stages::COMPUTE, Buffer::Uniform, uniform_size),
-                buffer(1, Stages::COMPUTE, storage, None),
-                buffer(2, Stages::COMPUTE, storage, None),
-                buffer(3, Stages::COMPUTE, storage, None),
-                buffer(4, Stages::COMPUTE, storage, None),
-                depth(Stages::COMPUTE),
-            ],
+            entries: &compute_entries,
         });
         let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(LABEL),
-            entries: &[
-                buffer(0, Stages::VERTEX_FRAGMENT, Buffer::Uniform, uniform_size),
-                depth(Stages::FRAGMENT),
-                buffer(6, Stages::VERTEX, readonly, None),
-                buffer(7, Stages::VERTEX, readonly, None),
-                froxel_lut_layout(8),
-            ],
+            entries: &draw_entries,
         });
         let layout = pipeline_layout(device, &compute_layout);
         let compute = [
@@ -448,14 +412,17 @@ impl DeviceParticles {
             "cs_scatter_alive",
         ]
         .map(|entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(LABEL),
-                layout: Some(&layout),
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
+            create_compute_pipeline(
+                device,
+                &wgpu::ComputePipelineDescriptor {
+                    label: Some(LABEL),
+                    layout: Some(&layout),
+                    module: &shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                },
+            )
         });
         Self {
             device: device.clone(),
@@ -468,6 +435,53 @@ impl DeviceParticles {
             empty_froxel_lut: empty_froxel_lut(device),
         }
     }
+}
+
+pub(super) fn particle_layout_entries() -> (
+    [wgpu::BindGroupLayoutEntry; 6],
+    [wgpu::BindGroupLayoutEntry; 5],
+) {
+    use wgpu::{BufferBindingType as Buffer, ShaderStages as Stages};
+    let storage = Buffer::Storage { read_only: false };
+    let readonly = Buffer::Storage { read_only: true };
+    let uniform_size = wgpu::BufferSize::new(size_of::<Params>() as u64);
+    let buffer = |binding, visibility, ty, min_binding_size| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        count: None,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size,
+        },
+    };
+    let depth = |visibility| wgpu::BindGroupLayoutEntry {
+        binding: 5,
+        visibility,
+        count: None,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Depth,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+    };
+    (
+        [
+            buffer(0, Stages::COMPUTE, Buffer::Uniform, uniform_size),
+            buffer(1, Stages::COMPUTE, storage, None),
+            buffer(2, Stages::COMPUTE, storage, None),
+            buffer(3, Stages::COMPUTE, storage, None),
+            buffer(4, Stages::COMPUTE, storage, None),
+            depth(Stages::COMPUTE),
+        ],
+        [
+            buffer(0, Stages::VERTEX_FRAGMENT, Buffer::Uniform, uniform_size),
+            depth(Stages::FRAGMENT),
+            buffer(6, Stages::VERTEX, readonly, None),
+            buffer(7, Stages::VERTEX, readonly, None),
+            froxel_lut_layout(8),
+        ],
+    )
 }
 
 fn pipeline_layout(device: &wgpu::Device, group: &wgpu::BindGroupLayout) -> wgpu::PipelineLayout {

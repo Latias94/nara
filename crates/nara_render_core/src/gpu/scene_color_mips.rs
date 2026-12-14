@@ -134,14 +134,12 @@ impl MipChain {
         let levels = (1..texture.mip_level_count())
             .map(|level| {
                 let next = view(level);
-                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("nara_scene_color_mips"),
-                    layout: &layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&previous),
-                    }],
-                });
+                let group = super::bind_group(
+                    device,
+                    "nara_scene_color_mips",
+                    &layout,
+                    &[super::texture_binding(0, &previous)],
+                );
                 previous = next.clone();
                 (next, group)
             })

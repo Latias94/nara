@@ -213,9 +213,10 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
             return Ok(());
         }
         let extent = volume_extent(view.view, rays.resolution_scale);
+        let wind = self.atmospheres.wind(wind_field);
         let phase = VolumeView::advected_phase(
             view,
-            wind_field,
+            &wind.1,
             (Vec2::ZERO, 0.0),
             true,
             f64::from(rays.dust_scale),
@@ -236,7 +237,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
                 rays.dust_scale,
             ],
             dust: [phase.x, vertical_phase, phase.y, 0.0],
-            wind: VolumeWind::new(view, wind_field),
+            wind: VolumeWind::new(view, wind),
             steps: [rays.ray_steps, 0, 0, 0],
         };
         let state = self.gpu.get_or_insert_with(|| GodrayGpu::new(gpu));

@@ -17,8 +17,8 @@ use nara_render_core::{
     gpu::{
         GpuContext, GpuWorkStatus, OffscreenDurationSummary, OffscreenRunner,
         OffscreenRunnerConfig, OffscreenRunnerError, PooledTextureDescriptor, RenderPass,
-        RenderPassContext, RenderPassRegistry, TextureCache, WgpuImageOutput, WgpuRenderError,
-        begin_color_pass, wgpu,
+        RenderPassContext, RenderPassRegistry, SteadyStateBudget, TextureCache, WgpuImageOutput,
+        WgpuNativeWorkStats, WgpuRenderError, begin_color_pass, wgpu,
     },
     graph::PassId,
 };
@@ -51,6 +51,191 @@ fn timing_summary_uses_median_and_nearest_rank() {
     assert_eq!(stats.max, Duration::from_millis(20));
     assert!(stats.to_string().contains("p50=10.500 ms"));
     assert!(OffscreenDurationSummary::from_samples(&[]).is_none());
+}
+
+#[test]
+fn steady_state_budget_checks_every_metric_and_accepts_the_limit() {
+    let work = WgpuNativeWorkStats {
+        created_buffer_calls: 1,
+        created_texture_calls: 2,
+        created_geometry_bind_group_calls: 1,
+        created_post_process_bind_group_calls: 1,
+        created_other_bind_group_calls: 1,
+        created_pipeline_calls: 4,
+        total_uploaded_bytes: 5,
+        dirty_draw_slots: 6,
+        ..Default::default()
+    };
+    let budget = SteadyStateBudget {
+        max_buffer_creations: 1,
+        max_texture_creations: 2,
+        max_bind_group_creations: 3,
+        max_pipeline_creations: 4,
+        max_uploaded_bytes_per_frame: 5,
+        max_dirty_draw_slots: 6,
+    };
+    budget.check(42, work).unwrap();
+    SteadyStateBudget::default().check(42, work).unwrap();
+    for (index, (label, too_low)) in [
+        (
+            "buffer creations",
+            SteadyStateBudget {
+                max_buffer_creations: 0,
+                ..budget
+            },
+        ),
+        (
+            "texture creations",
+            SteadyStateBudget {
+                max_texture_creations: 1,
+                ..budget
+            },
+        ),
+        (
+            "bind group creations",
+            SteadyStateBudget {
+                max_bind_group_creations: 2,
+                ..budget
+            },
+        ),
+        (
+            "pipeline creations",
+            SteadyStateBudget {
+                max_pipeline_creations: 3,
+                ..budget
+            },
+        ),
+        (
+            "uploaded bytes",
+            SteadyStateBudget {
+                max_uploaded_bytes_per_frame: 4,
+                ..budget
+            },
+        ),
+        (
+            "dirty draw slots",
+            SteadyStateBudget {
+                max_dirty_draw_slots: 5,
+                ..budget
+            },
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            matches!(too_low.check(42, work), Err(OffscreenRunnerError::SteadyBudgetExceeded {
+            frame_index: 42, metric, actual, max,
+        }) if metric == label && actual == index as u64 + 1 && max == index as u64)
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn vulkan_runner_records_churn_uploads_and_optional_mesh_buffers_after_warmup() {
+    use std::sync::Arc;
+
+    use nara_asset::model::{MeshAsset, MeshAuxVertex};
+    use nara_core::Vec3;
+    use nara_render_core::gpu::{
+        GpuTelemetry, bind_group, compute_pipeline, mesh_asset::AuxVertex,
+    };
+
+    struct Probe {
+        stock: Arc<MeshAsset>,
+        auxiliary: Arc<MeshAsset>,
+    }
+    impl RenderPass for Probe {
+        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            let stock = context.mesh_buffers(&self.stock)?;
+            assert!(stock.aux_buffer.is_none());
+            let expanded = context.mesh_buffers(&self.auxiliary)?;
+            assert_eq!(expanded.vertex_buffer.size(), stock.vertex_buffer.size());
+            let buffer = expanded.aux_buffer.unwrap();
+            assert_eq!(buffer.size(), 3 * AuxVertex::LAYOUT.array_stride);
+            assert_eq!(buffer.usage(), wgpu::BufferUsages::VERTEX);
+
+            context.upload_buffer("tracked upload", wgpu::BufferUsages::UNIFORM, &[1; 16])?;
+            let device = context.device;
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("steady work probe"),
+                entries: &[],
+            });
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("steady work probe"),
+                source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}".into()),
+            });
+            compute_pipeline(device, &shader, &layout, "main");
+            context.record_geometry_bind_group_creation();
+            bind_group(device, "geometry group", &layout, &[]);
+            bind_group(device, "temporary group", &layout, &[]);
+            Ok(())
+        }
+    }
+
+    let (_gpu_lease, gpu) = vulkan_gpu();
+    let mut app = App::new();
+    app.add_plugins(RenderPlugin::default()).unwrap();
+    let stock = MeshAsset::new(
+        vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+        vec![0, 1, 2],
+        Default::default(),
+    )
+    .unwrap();
+    let auxiliary = stock
+        .clone()
+        .with_aux(Some(vec![MeshAuxVertex::default(); 3]))
+        .unwrap();
+    let mut registry = RenderPassRegistry::default();
+    registry
+        .register_overlay(
+            PassId("test.steady_work"),
+            Probe {
+                stock: Arc::new(stock),
+                auxiliary: Arc::new(auxiliary),
+            },
+        )
+        .unwrap();
+    app.world_mut().unwrap().insert_non_send(registry);
+    let mut runner = OffscreenRunner::builder(
+        gpu,
+        app,
+        Extent2d::new(8, 8).unwrap(),
+        OffscreenRunnerConfig {
+            warmup_frames: 1,
+            steady_state_budget: SteadyStateBudget {
+                max_bind_group_creations: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .start()
+    .unwrap();
+
+    let output = runner.step(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(output.report.work.created_pipeline_calls >= 1);
+    assert_eq!(output.report.work.created_geometry_bind_group_calls, 1);
+    assert!(output.report.work.created_other_bind_group_calls >= 1);
+    assert!(output.report.work.total_uploaded_bytes >= 3 * AuxVertex::LAYOUT.array_stride + 16);
+    drop(output);
+
+    assert!(matches!(
+        runner.render_current(),
+        Err(OffscreenRunnerError::SteadyBudgetExceeded {
+            frame_index: 2,
+            metric: "bind group creations",
+            actual: 2..,
+            max: 0,
+        })
+    ));
+    let telemetry = runner.runtime().world().resource::<GpuTelemetry>();
+    let (_, work) = telemetry.native_work.unwrap();
+    assert_eq!(work.created_pipeline_calls, 1);
+    assert_eq!(work.total_uploaded_bytes, 16);
+    assert!(work.total_bind_group_calls() >= 2);
 }
 
 #[test]

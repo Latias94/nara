@@ -35,6 +35,10 @@ pub use propagation::{
     propagate_spatial_3d, register_spatial, register_spatial_3d,
 };
 pub use transform3d::{GlobalTransform3d, Transform3d};
+pub use wind3d::{
+    EnvironmentFrame3d, EnvironmentHistory3d, SurfaceAccumulationTargets3d, WindPhase3d,
+    WorldWind3d,
+};
 
 use nara_core::{Affine2, Mat3, Vec2};
 use nara_ecs::Component;

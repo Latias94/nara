@@ -1,4 +1,7 @@
 mod ssr;
+#[cfg(test)]
+#[path = "../../tests/unit/webgpu_layouts.rs"]
+mod webgpu_layouts;
 
 use std::mem::size_of;
 

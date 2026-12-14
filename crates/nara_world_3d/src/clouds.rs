@@ -18,6 +18,7 @@ use nara_render_core::{
 };
 use nara_render_data::{DayNightSample, RenderLayers};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, WorldOriginOffset3d};
+use nara_scene::{WindPhase3d, WorldWind3d};
 
 use crate::gpu::{
     ComponentQuery, GpuInitialization, VolumeAtmospheres, VolumeInputs, VolumePass, VolumeView,
@@ -67,7 +68,7 @@ impl CloudUniform {
         elapsed: f64,
         view: &RenderFeature3dView<'_>,
         atmosphere: Option<&DayNightSample>,
-        (wind_field, light_mask): (&WindField3d, Option<ProjectedLightMask>),
+        (wind, light_mask): ((WorldWind3d, WindPhase3d), Option<ProjectedLightMask>),
     ) -> Self {
         let origin = VolumeView::origin(view);
         let altitude = view.temporal.world_position_f64(origin).y as f32;
@@ -99,7 +100,7 @@ impl CloudUniform {
         let phase = |frequency| {
             VolumeView::advected_phase(
                 view,
-                wind_field,
+                &wind.1,
                 (clouds.wind_velocity, elapsed),
                 clouds.use_world_wind,
                 f64::from(frequency),
@@ -126,7 +127,7 @@ impl CloudUniform {
             moon_radiance: moon_radiance.extend(0.0).to_array(),
             ambient: (rgb(clouds.ambient_tint) * ambient).extend(0.0).to_array(),
             wind: if clouds.use_world_wind {
-                VolumeWind::new(view, wind_field)
+                VolumeWind::new(view, wind)
             } else {
                 VolumeWind::CALM
             },
@@ -541,8 +542,13 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         let light_mask = board.get::<ProjectedLightMask>().copied();
         if let Some(clouds) = self.config.filter(|_| light_mask.is_some()) {
             let (image, residency) = board.write(crate::CLOUD_LIGHT_MASK)?;
-            let mut uniform =
-                CloudUniform::new(clouds, self.elapsed, view, None, (wind_field, light_mask));
+            let mut uniform = CloudUniform::new(
+                clouds,
+                self.elapsed,
+                view,
+                None,
+                (self.atmospheres.wind(wind_field), light_mask),
+            );
             if let Some(projection) = board.get::<nara_render_3d::ProjectedLightMask>().copied() {
                 // The raymarch travels from the receiver toward the selected emitter.
                 uniform.sun_direction = (-projection.light_direction).extend(0.0).to_array();
@@ -605,7 +611,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             self.elapsed,
             view,
             self.atmospheres.get(view),
-            (wind_field, light_mask),
+            (self.atmospheres.wind(wind_field), light_mask),
         );
         let state = self.gpu.get_or_insert_with(|| CloudGpu::new(gpu));
         state.generate_noise(gpu);

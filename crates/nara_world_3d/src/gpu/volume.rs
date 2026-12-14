@@ -4,12 +4,15 @@ use std::collections::{HashMap, VecDeque};
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat4, Vec2, Vec3};
 use nara_ecs::World;
-use nara_render_3d::{RenderFeature3dPrepare, RenderFeature3dView, atmospheric_sky_for_view};
+use nara_render_3d::{
+    RenderFeature3dPrepare, RenderFeature3dView, WindField3d, atmospheric_sky_for_view,
+};
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, ViewDimension,
     gpu::{PooledTextureDescriptor, WgpuRenderError},
 };
 use nara_render_data::{DayNightSample, atmosphere3d::AtmosphereParams};
+use nara_scene::{EnvironmentFrame3d, EnvironmentHistory3d, WindPhase3d, WorldWind3d};
 
 use super::{
     pipeline::{SurfacePipeline, compute_pipeline},
@@ -20,13 +23,21 @@ use super::{
 };
 
 #[derive(Default)]
-pub(crate) struct VolumeAtmospheres(HashMap<nara_render_core::RenderViewId, DayNightSample>);
+pub(crate) struct VolumeAtmospheres {
+    skies: HashMap<nara_render_core::RenderViewId, DayNightSample>,
+    environment: Option<EnvironmentFrame3d>,
+    phase: Option<WindPhase3d>,
+}
 
 impl VolumeAtmospheres {
     pub(crate) fn capture(&mut self, world: &World, frames: &[&RenderFramePacket], enabled: bool) {
-        self.0.clear();
+        self.skies.clear();
+        self.environment = world
+            .get_resource::<EnvironmentHistory3d>()
+            .map(|history| *history.current());
+        self.phase = world.get_resource::<WindPhase3d>().copied();
         if enabled {
-            self.0.extend(
+            self.skies.extend(
                 frames
                     .iter()
                     .flat_map(|frame| frame.views())
@@ -40,7 +51,21 @@ impl VolumeAtmospheres {
     }
 
     pub(crate) fn get(&self, view: &RenderFeature3dView<'_>) -> Option<&DayNightSample> {
-        self.0.get(&view.view.id)
+        self.skies.get(&view.view.id)
+    }
+
+    pub(crate) fn wind(&self, field: &WindField3d) -> (WorldWind3d, WindPhase3d) {
+        self.environment.map_or_else(
+            || {
+                (
+                    field.params,
+                    self.phase.unwrap_or_else(|| {
+                        WindPhase3d::at_time(&field.params, f64::from(field.time_seconds))
+                    }),
+                )
+            },
+            |frame| (frame.wind, frame.wind_phase),
+        )
     }
 }
 
@@ -136,18 +161,16 @@ impl VolumeView {
     /// Phase at the camera origin in a periodic density field under horizontal world wind.
     pub(crate) fn advected_phase(
         view: &RenderFeature3dView<'_>,
-        wind_field: &nara_render_3d::WindField3d,
+        wind_phase: &WindPhase3d,
         (local_wind, local_elapsed): (Vec2, f64),
         use_world_wind: bool,
         frequency: f64,
         period: f64,
     ) -> Vec2 {
-        let wind = wind_field.params;
         let mut offset =
             view.temporal.world_xz_f64(Self::origin(view)) - local_wind.as_dvec2() * local_elapsed;
         if use_world_wind {
-            offset -= wind.direction.as_dvec2()
-                * (f64::from(wind.speed) * f64::from(wind_field.time_seconds));
+            offset -= wind_phase.advection();
         }
         let phase = offset * frequency;
         Vec2::new(
@@ -172,30 +195,22 @@ impl VolumeWind {
 
     pub(crate) fn new(
         view: &RenderFeature3dView<'_>,
-        wind_field: &nara_render_3d::WindField3d,
+        (wind, phase): (WorldWind3d, WindPhase3d),
     ) -> Self {
-        let wind = wind_field.params;
-        let time = f64::from(wind_field.time_seconds);
         let tile_size = f64::from(wind.noise_scale);
-        let uv = VolumeView::advected_phase(
-            view,
-            wind_field,
-            (Vec2::ZERO, 0.0),
-            true,
-            tile_size.recip(),
-            1.0,
+        let uv = phase.tile_uv(
+            view.temporal.world_xz_f64(VolumeView::origin(view)),
+            wind.noise_scale,
         );
-        let phase =
-            (time * f64::from(wind.gust_frequency)).rem_euclid(1.0) as f32 * std::f32::consts::TAU;
         // The mean flow already advances the density phase. Bound the local backtrace to a
         // fraction of the wind tile so the gust and curl warp stays stable over long runtimes.
-        let distance = (f64::from(wind.speed) * time).clamp(0.0, tile_size * 0.25) as f32;
+        let distance = phase.wave_phase().clamp(0.0, tile_size * 0.25) as f32;
         Self {
             tile: [
                 uv.x,
                 uv.y,
                 wind.noise_scale.recip(),
-                wind.gust_strength * phase.cos(),
+                wind.gust_strength * phase.gust_cosine(),
             ],
             flow: [
                 wind.direction.x,

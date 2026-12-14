@@ -1,6 +1,6 @@
 use nara_render_core::{
     Extent2d,
-    gpu::{RenderPassContext, bind_group, binding, texture_layout_entry},
+    gpu::{RenderPassContext, bind_group, binding, create_compute_pipeline, texture_layout_entry},
 };
 
 use super::{BindingCache, CameraDraw, UNIFORM_SIZE, input_layout};
@@ -11,25 +11,29 @@ pub(super) struct SsrKernel {
     bindings: BindingCache<[wgpu::TextureView; 8], wgpu::BindGroup>,
 }
 
+pub(super) fn ssr_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+    let mut entries = input_layout(wgpu::ShaderStages::COMPUTE).to_vec();
+    let mut history = texture_layout_entry(7);
+    history.visibility = wgpu::ShaderStages::COMPUTE;
+    entries.push(history);
+    entries.extend([8, 9].map(|binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: wgpu::TextureFormat::Rgba16Float,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    }));
+    entries
+}
+
 impl SsrKernel {
     pub(super) fn new(device: &wgpu::Device) -> Self {
-        let mut entries = input_layout(wgpu::ShaderStages::COMPUTE).to_vec();
-        let mut history = texture_layout_entry(7);
-        history.visibility = wgpu::ShaderStages::COMPUTE;
-        entries.push(history);
-        entries.extend([8, 9].map(|binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::StorageTexture {
-                access: wgpu::StorageTextureAccess::WriteOnly,
-                format: wgpu::TextureFormat::Rgba16Float,
-                view_dimension: wgpu::TextureViewDimension::D2,
-            },
-            count: None,
-        }));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_ssr_layout"),
-            entries: &entries,
+            entries: &ssr_layout_entries(),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nara_ssr"),
@@ -40,14 +44,17 @@ impl SsrKernel {
             label: Some("nara_ssr"),
             source: wgpu::ShaderSource::Wgsl(crate::builtin::SSR.into()),
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("nara_ssr"),
-            module: &module,
-            layout: Some(&pipeline_layout),
-            entry_point: Some("cs_ssr"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let pipeline = create_compute_pipeline(
+            device,
+            &wgpu::ComputePipelineDescriptor {
+                label: Some("nara_ssr"),
+                module: &module,
+                layout: Some(&pipeline_layout),
+                entry_point: Some("cs_ssr"),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+        );
         Self {
             pipeline,
             layout,

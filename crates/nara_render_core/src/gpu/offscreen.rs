@@ -75,6 +75,8 @@ pub struct OffscreenRunnerConfig {
     pub warmup_frames: u64,
     /// Fail when a steady submission creates any GPU buffers or textures tracked by the renderer.
     pub assert_zero_steady_allocations: bool,
+    /// Limits on tracked GPU work per submission after warmup.
+    pub steady_state_budget: SteadyStateBudget,
     /// Maximum wait for a frame submission.
     pub gpu_timeout: Duration,
     /// Maximum wait for the image copy and map during readback.
@@ -91,6 +93,7 @@ impl Default for OffscreenRunnerConfig {
         Self {
             warmup_frames: 0,
             assert_zero_steady_allocations: false,
+            steady_state_budget: SteadyStateBudget::default(),
             gpu_timeout: Duration::from_secs(30),
             readback_timeout: Duration::from_secs(30),
             collect_timings: true,
@@ -105,6 +108,82 @@ impl OffscreenRunnerConfig {
     pub const fn with_collect_timings(mut self, collect: bool) -> Self {
         self.collect_timings = collect;
         self
+    }
+}
+
+/// Inclusive limits across all targets in one steady-state submission. The default is unbounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SteadyStateBudget {
+    pub max_buffer_creations: u64,
+    pub max_texture_creations: u64,
+    pub max_bind_group_creations: u64,
+    pub max_pipeline_creations: u64,
+    pub max_uploaded_bytes_per_frame: u64,
+    pub max_dirty_draw_slots: usize,
+}
+
+impl Default for SteadyStateBudget {
+    fn default() -> Self {
+        Self {
+            max_buffer_creations: u64::MAX,
+            max_texture_creations: u64::MAX,
+            max_bind_group_creations: u64::MAX,
+            max_pipeline_creations: u64::MAX,
+            max_uploaded_bytes_per_frame: u64::MAX,
+            max_dirty_draw_slots: usize::MAX,
+        }
+    }
+}
+
+impl SteadyStateBudget {
+    /// Checks a submission report at the given frame index.
+    pub fn check(
+        &self,
+        frame_index: u64,
+        work: WgpuNativeWorkStats,
+    ) -> Result<(), OffscreenRunnerError> {
+        for (metric, actual, max) in [
+            (
+                "buffer creations",
+                work.created_buffer_calls,
+                self.max_buffer_creations,
+            ),
+            (
+                "texture creations",
+                work.created_texture_calls,
+                self.max_texture_creations,
+            ),
+            (
+                "bind group creations",
+                work.total_bind_group_calls(),
+                self.max_bind_group_creations,
+            ),
+            (
+                "pipeline creations",
+                work.created_pipeline_calls,
+                self.max_pipeline_creations,
+            ),
+            (
+                "uploaded bytes",
+                work.total_uploaded_bytes,
+                self.max_uploaded_bytes_per_frame,
+            ),
+            (
+                "dirty draw slots",
+                work.dirty_draw_slots as u64,
+                self.max_dirty_draw_slots as u64,
+            ),
+        ] {
+            if actual > max {
+                return Err(OffscreenRunnerError::SteadyBudgetExceeded {
+                    frame_index,
+                    metric,
+                    actual,
+                    max,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -141,6 +220,13 @@ pub enum OffscreenRunnerError {
     SteadyAllocations {
         frame_index: u64,
         work: WgpuNativeWorkStats,
+    },
+    #[error("steady frame {frame_index} exceeded its {metric} budget ({actual} > {max})")]
+    SteadyBudgetExceeded {
+        frame_index: u64,
+        metric: &'static str,
+        actual: u64,
+        max: u64,
     },
 }
 
@@ -412,6 +498,9 @@ impl OffscreenRunner {
                 frame_index: index,
                 work,
             });
+        }
+        if steady {
+            self.config.steady_state_budget.check(index, work)?;
         }
         #[cfg(feature = "render-diagnostics")]
         if self.config.diagnostics {

@@ -186,6 +186,7 @@ impl FrameRingBuffer {
         slot.staging.buffer().unmap();
         encoder.copy_buffer_to_buffer(slot.staging.buffer(), 0, &slot.destination, 0, length);
         work.issued_buffer_write_calls += 1;
+        work.record_upload(bytes.len());
         let destination = slot.destination.clone();
         let allocation = slot.allocation.id();
         if cache {

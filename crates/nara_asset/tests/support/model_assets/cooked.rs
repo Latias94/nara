@@ -60,6 +60,50 @@ fn nmsh_round_trips_static_and_skinned_meshes() {
 }
 
 #[test]
+fn nmsh_v1_auxiliary_stream_is_optional_and_round_trips_with_morphs_and_uv1() {
+    let morphing = morphed_mesh();
+    let no_aux = morphing.encode_cooked().unwrap();
+    assert_eq!(no_aux[6] & (1 << 6), 0);
+    assert!(MeshAsset::from_cooked(&no_aux).unwrap().aux().is_none());
+    let aux = [u32::MAX, 1 << 25, 3].map(|cluster_id| MeshAuxVertex {
+        geo_normal: Vec3::NEG_Z.to_array(),
+        thickness: 0.25,
+        wind_bend_weight: 0.5,
+        wind_tip_weight: 0.75,
+        wind_phase: -2.25,
+        accumulation_weight: 1.0,
+        cluster_id,
+        part_flags: 0x8bad_f00d,
+    });
+    let asset = morphing.with_aux(Some(aux.to_vec())).unwrap();
+    let bytes = asset.encode_cooked().unwrap();
+    assert_eq!(bytes[6] ^ no_aux[6], 1 << 6);
+    assert_eq!(bytes.len() - no_aux.len(), 40 * aux.len());
+    let decoded = MeshAsset::from_cooked(&bytes).unwrap();
+    assert_eq!(decoded, asset);
+    assert_eq!(decoded.encode_cooked().unwrap(), bytes);
+    assert_eq!(
+        decoded.with_aux(None).unwrap().encode_cooked().unwrap(),
+        no_aux
+    );
+    check_envelope(&bytes, b"NMSH", MeshAsset::from_cooked);
+
+    // Bit 6 appends its rows ahead of the morph target payload.
+    let aux_offset = mesh().encode_cooked().unwrap().len();
+    let mut corrupt = bytes;
+    corrupt[aux_offset + 12..][..4].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert!(matches!(
+        MeshAsset::from_cooked(&corrupt),
+        Err(CookedModelAssetError::Mesh(
+            MeshAssetError::InvalidAttribute {
+                attribute: "auxiliary data",
+                vertex: 0
+            }
+        ))
+    ));
+}
+
+#[test]
 fn nmsh_rejects_unknown_streams_impossible_counts_and_invalid_values() {
     const FIRST_POSITION: usize = 26;
     let bytes = mesh().encode_cooked().unwrap();

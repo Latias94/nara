@@ -24,9 +24,34 @@ pub fn tube_along_spline(
     radial_segments: u32,
     capped: bool,
 ) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
-    validate_radius(radius)?;
+    tapered_tube_along_spline(
+        spline,
+        [radius; 2],
+        length_segments,
+        radial_segments,
+        capped,
+    )
+}
+
+/// Sweeps a circular section with radii interpolated along arc length.
+/// Closed sweeps require equal endpoint radii to keep the seam watertight.
+pub fn tapered_tube_along_spline(
+    spline: &Spline3d,
+    radii: [f32; 2],
+    length_segments: u32,
+    radial_segments: u32,
+    capped: bool,
+) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+    for radius in radii {
+        validate_radius(radius)?;
+    }
     validate_segments(radial_segments, "tube radial", 3)?;
     let closed = spline.is_closed();
+    if closed && radii[0] != radii[1] {
+        return Err(PrimitiveMeshError::InvalidDimension(
+            "closed tube endpoint radii",
+        ));
+    }
     validate_segments(length_segments, "tube length", if closed { 3 } else { 1 })?;
     let length = spline.total_length();
     if !length.is_finite() || length <= 0.0 {
@@ -45,8 +70,11 @@ pub fn tube_along_spline(
     } else {
         spline.sample_frame(1.0)
     };
+    let slope = (f64::from(radii[1]) - f64::from(radii[0])) / f64::from(length);
     for row in 0..=length_segments {
         let along = row as f32 / length_segments as f32;
+        let radius = ((1.0 - f64::from(along)) * f64::from(radii[0])
+            + f64::from(along) * f64::from(radii[1])) as f32;
         let frame = match row {
             0 => start,
             row if row == length_segments => end,
@@ -54,10 +82,13 @@ pub fn tube_along_spline(
         };
         for col in 0..=radial_segments {
             let (axis, around) = section_axis(col, radial_segments);
-            let normal = axis.x * frame.normal + axis.y * frame.binormal;
+            let radial = axis.x * frame.normal + axis.y * frame.binormal;
             let tangent = -axis.y * frame.normal + axis.x * frame.binormal;
+            let normal = (radial.as_dvec3() - slope * frame.tangent.as_dvec3())
+                .normalize()
+                .as_vec3();
             mesh.vertex(
-                frame.position + radius * normal,
+                frame.position + radius * radial,
                 normal,
                 tangent,
                 Vec2::new(around, along),

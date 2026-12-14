@@ -1,5 +1,6 @@
+use glam::DVec2;
 use nara_core::Vec2;
-use nara_ecs::{Component, Entity, World};
+use nara_ecs::{Component, Entity, Resource, World};
 #[cfg(feature = "schema")]
 use nara_reflect::Schema;
 use std::f32::consts::TAU;
@@ -78,22 +79,17 @@ impl WorldWind3d {
     /// Samples the periodic GPU field with the equivalent of linear repeat filtering.
     #[must_use]
     pub fn sample_wind(&self, world_xz: Vec2, time_seconds: f32) -> Vec2 {
+        self.sample_wind_at_phase(
+            world_xz,
+            &WindPhase3d::at_time(self, f64::from(time_seconds)),
+        )
+    }
+
+    /// Samples the same field using the simulation's integrated phase.
+    #[must_use]
+    pub fn sample_wind_at_phase(&self, world_xz: Vec2, phase: &WindPhase3d) -> Vec2 {
         let wind = self.sanitized();
-        let time = if time_seconds.is_finite() {
-            f64::from(time_seconds)
-        } else {
-            0.0
-        };
-        let uv = (world_xz.as_dvec2() - wind.direction.as_dvec2() * (f64::from(wind.speed) * time))
-            / f64::from(wind.noise_scale);
-        let wrap = |v: f64| {
-            if v.is_finite() {
-                v.rem_euclid(1.0) as f32
-            } else {
-                0.0
-            }
-        };
-        let position = Vec2::new(wrap(uv.x), wrap(uv.y)) * SIZE as f32 - 0.5;
+        let position = phase.tile_uv(world_xz.as_dvec2(), wind.noise_scale) * SIZE as f32 - 0.5;
         let base = position.floor();
         let weight = position - base;
         let corner = |x, y| texel(base.x as i32 + x, base.y as i32 + y);
@@ -104,11 +100,266 @@ impl WorldWind3d {
             let bottom = c + (d - c) * weight.x;
             (top + (bottom - top) * weight.y) * (2.0 / 255.0) - 1.0
         });
-        let phase = (time * f64::from(wind.gust_frequency)).rem_euclid(1.0) as f32 * TAU;
-        let gust = (0.75 * rolling + 0.25 * detail) * phase.cos();
+        let gust = (0.75 * rolling + 0.25 * detail) * phase.gust_cosine();
         let direction = wind.direction * (1.0 + wind.gust_strength * gust)
             + Vec2::new(curl_x, curl_z) * wind.turbulence;
         direction * wind.speed
+    }
+}
+
+/// A world-space phase clock. Use one clock per simulation, not one per view.
+/// Rate changes preserve phase, but an instantaneous rate change still changes its derivative.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Resource)]
+pub struct WindPhase3d {
+    advection: DVec2,
+    gust_phase: f64,
+    wave_phase: f64,
+    virtual_seconds: f64,
+}
+
+impl WindPhase3d {
+    /// Seeds a clock as though the wind had been constant since time zero.
+    #[must_use]
+    pub fn at_time(wind: &WorldWind3d, seconds: f64) -> Self {
+        let mut phase = Self::default();
+        phase.integrate(wind, seconds);
+        phase
+    }
+
+    /// Integrates the given rates over a forward simulation step. Invalid steps are ignored.
+    pub fn advance(&mut self, wind: &WorldWind3d, dt_seconds: f64) {
+        if dt_seconds > 0.0 {
+            self.integrate(wind, dt_seconds);
+        }
+    }
+
+    fn integrate(&mut self, wind: &WorldWind3d, seconds: f64) {
+        let wind = wind.sanitized();
+        let distance = f64::from(wind.speed) * seconds;
+        let advection = self.advection + wind.direction.as_dvec2() * distance;
+        let gust = self.gust_phase + f64::from(wind.gust_frequency) * seconds;
+        let wave_phase = self.wave_phase + distance;
+        let virtual_seconds = self.virtual_seconds + seconds;
+        if advection.is_finite()
+            && gust.is_finite()
+            && wave_phase.is_finite()
+            && virtual_seconds.is_finite()
+        {
+            *self = Self {
+                advection,
+                gust_phase: wrap(gust, 1.0),
+                wave_phase,
+                virtual_seconds,
+            };
+        }
+    }
+
+    #[must_use]
+    pub const fn advection(&self) -> DVec2 {
+        self.advection
+    }
+
+    /// Gust phase in turns, in `[0, 1)`.
+    #[must_use]
+    pub const fn gust_phase(&self) -> f64 {
+        self.gust_phase
+    }
+
+    #[must_use]
+    pub fn gust_cosine(&self) -> f32 {
+        (self.gust_phase * std::f64::consts::TAU).cos() as f32
+    }
+
+    /// Unwrapped distance traveled by the wind in meters, including when it changes direction.
+    /// Ripple fields can scale this by their own spatial frequency before wrapping.
+    #[must_use]
+    pub const fn wave_phase(&self) -> f64 {
+        self.wave_phase
+    }
+
+    #[must_use]
+    pub const fn virtual_seconds(&self) -> f64 {
+        self.virtual_seconds
+    }
+
+    /// Periodic noise coordinates at an absolute world position, reduced before narrowing.
+    #[must_use]
+    pub fn tile_uv(&self, world_xz: DVec2, tile_size: f32) -> Vec2 {
+        let tile = f64::from(tile_size);
+        let coordinate = |world, advection| {
+            let value = (world - advection) / tile;
+            let wrapped = wrap(value, 1.0) as f32;
+            if wrapped < 1.0 { wrapped } else { 0.0 }
+        };
+        Vec2::new(
+            coordinate(world_xz.x, self.advection.x),
+            coordinate(world_xz.y, self.advection.y),
+        )
+    }
+}
+
+fn wrap(value: f64, period: f64) -> f64 {
+    let wrapped = value.rem_euclid(period);
+    if wrapped < period { wrapped } else { 0.0 }
+}
+
+/// Normalized target coverages for systems that accumulate material on a surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SurfaceAccumulationTargets3d {
+    pub snow: f32,
+    pub wetness: f32,
+    pub litter: f32,
+    pub frost: f32,
+}
+
+impl SurfaceAccumulationTargets3d {
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            snow: unit(self.snow),
+            wetness: unit(self.wetness),
+            litter: unit(self.litter),
+            frost: unit(self.frost),
+        }
+    }
+}
+
+/// Simulation snapshot shared by environment consumers across every camera and target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EnvironmentFrame3d {
+    pub wind: WorldWind3d,
+    pub wind_phase: WindPhase3d,
+    pub climate_weights: [f32; 4],
+    pub cyclic_phase: f32,
+    pub temperature_c: f32,
+    /// Normalized ambient moisture.
+    pub moisture: f32,
+    /// Normalized precipitation intensity.
+    pub precipitation: f32,
+    pub surface_targets: SurfaceAccumulationTargets3d,
+}
+
+impl Default for EnvironmentFrame3d {
+    fn default() -> Self {
+        Self {
+            wind: WorldWind3d::default(),
+            wind_phase: WindPhase3d::default(),
+            climate_weights: [1.0, 0.0, 0.0, 0.0],
+            cyclic_phase: 0.0,
+            temperature_c: 20.0,
+            moisture: 0.0,
+            precipitation: 0.0,
+            surface_targets: SurfaceAccumulationTargets3d::default(),
+        }
+    }
+}
+
+impl EnvironmentFrame3d {
+    /// Transitions between adjacent states at phases 0, 1, 2, and 3 with a smooth wrap to 0.
+    #[must_use]
+    pub fn from_cyclic_phase(phase: f32) -> Self {
+        let cyclic_phase = if phase.is_finite() {
+            phase.rem_euclid(4.0)
+        } else {
+            0.0
+        };
+        let cyclic_phase = if cyclic_phase < 4.0 {
+            cyclic_phase
+        } else {
+            0.0
+        };
+        let state = cyclic_phase as usize;
+        let fraction = cyclic_phase - state as f32;
+        let blend = fraction * fraction * (3.0 - 2.0 * fraction);
+        let mut climate_weights = [0.0; 4];
+        climate_weights[state] = 1.0 - blend;
+        climate_weights[(state + 1) % 4] = blend;
+        Self {
+            cyclic_phase,
+            climate_weights,
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        self.wind = self.wind.sanitized();
+        let cyclic = Self::from_cyclic_phase(self.cyclic_phase);
+        self.cyclic_phase = cyclic.cyclic_phase;
+        let weights = self.climate_weights.map(|weight| {
+            if weight.is_finite() {
+                f64::from(weight.max(0.0))
+            } else {
+                0.0
+            }
+        });
+        let total: f64 = weights.iter().sum();
+        self.climate_weights = if total > 0.0 {
+            weights.map(|weight| (weight / total) as f32)
+        } else {
+            cyclic.climate_weights
+        };
+        if !self.temperature_c.is_finite() {
+            self.temperature_c = Self::default().temperature_c;
+        }
+        self.moisture = unit(self.moisture);
+        self.precipitation = unit(self.precipitation);
+        self.surface_targets = self.surface_targets.sanitized();
+        self
+    }
+}
+
+fn unit(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Published environment state. The simulation owner calls `advance` or `advance_with` once
+/// per fixed tick; extraction and rendering only read the snapshots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Resource)]
+pub struct EnvironmentHistory3d {
+    current: EnvironmentFrame3d,
+    previous: EnvironmentFrame3d,
+}
+
+impl EnvironmentHistory3d {
+    #[must_use]
+    pub fn new(initial: EnvironmentFrame3d) -> Self {
+        let current = initial.sanitized();
+        Self {
+            current,
+            previous: current,
+        }
+    }
+
+    #[must_use]
+    pub const fn current(&self) -> &EnvironmentFrame3d {
+        &self.current
+    }
+
+    #[must_use]
+    pub const fn previous(&self) -> &EnvironmentFrame3d {
+        &self.previous
+    }
+
+    pub fn advance(&mut self, dt_seconds: f64) {
+        self.advance_with(self.current, dt_seconds);
+    }
+
+    /// Publishes new inputs while carrying the existing phase across the tick boundary.
+    /// `next.wind_phase` is ignored; use [`Self::new`] to seed or reset the history.
+    pub fn advance_with(&mut self, next: EnvironmentFrame3d, dt_seconds: f64) {
+        if !dt_seconds.is_finite() || dt_seconds <= 0.0 {
+            return;
+        }
+        let mut current = next.sanitized();
+        current.wind_phase = self.current.wind_phase;
+        current.wind_phase.advance(&current.wind, dt_seconds);
+        self.previous = self.current;
+        self.current = current;
     }
 }
 

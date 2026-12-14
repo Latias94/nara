@@ -39,6 +39,7 @@ impl PageCapacity {
     pub fn fits(self, mesh: &MeshAsset) -> bool {
         mesh.attributes().skin.is_none()
             && mesh.morph_targets().is_empty()
+            && mesh.aux().is_none()
             && (1..=self.vertices as usize).contains(&mesh.positions().len())
             && (1..=self.indices as usize).contains(&mesh.indices().len())
     }

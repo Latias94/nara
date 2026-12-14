@@ -51,6 +51,7 @@ pub struct GpuImageCache {
     staging_frame: Option<u64>,
     remaining: usize,
     unreported_strip_writes: u64,
+    unreported_strip_bytes: u64,
 }
 
 struct StagedImage<I = ImageAsset> {
@@ -89,6 +90,7 @@ impl GpuImageCache {
             staging_frame: None,
             remaining: 0,
             unreported_strip_writes: 0,
+            unreported_strip_bytes: 0,
         }
     }
 
@@ -126,6 +128,7 @@ impl GpuImageCache {
         self.pending.clear();
         self.pending_arrays.clear();
         self.unreported_strip_writes = 0;
+        self.unreported_strip_bytes = 0;
         self.strip = bc::StripDecoder::default();
     }
 
@@ -219,6 +222,9 @@ impl GpuImageCache {
 
     fn report_strip_writes(&mut self, work: &mut WgpuNativeWorkStats) {
         work.issued_texture_write_calls += std::mem::take(&mut self.unreported_strip_writes);
+        work.total_uploaded_bytes = work
+            .total_uploaded_bytes
+            .saturating_add(std::mem::take(&mut self.unreported_strip_bytes));
     }
 
     fn start_strip_upload(
@@ -281,6 +287,7 @@ impl GpuImageCache {
                         },
                     );
                     self.unreported_strip_writes += 1;
+                    self.unreported_strip_bytes += strip.bytes.len() as u64;
                     self.remaining -= strip.bytes.len();
                     progress.row += strip.rows;
                 }
@@ -540,6 +547,7 @@ fn upload_image_layer(
                 },
             );
             work.issued_texture_write_calls += 1;
+            work.record_upload(bytes.len());
             row += count;
         }
     }

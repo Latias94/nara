@@ -83,6 +83,40 @@ pub struct MeshAttributes {
     pub skin: Option<Vec<VertexSkin>>,
 }
 
+/// One optional auxiliary vertex, independent of the texture coordinates and skin palette.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshAuxVertex {
+    /// Unit geometric normal retained when the shading normal is overridden.
+    pub geo_normal: [f32; 3],
+    pub thickness: f32,
+    pub wind_bend_weight: f32,
+    pub wind_tip_weight: f32,
+    /// Phase offset in turns.
+    pub wind_phase: f32,
+    pub accumulation_weight: f32,
+    pub cluster_id: u32,
+    pub part_flags: u32,
+}
+
+impl Default for MeshAuxVertex {
+    fn default() -> Self {
+        Self {
+            geo_normal: Vec3::Y.to_array(),
+            thickness: 0.0,
+            wind_bend_weight: 0.0,
+            wind_tip_weight: 0.0,
+            wind_phase: 0.0,
+            accumulation_weight: 0.0,
+            cluster_id: 0,
+            part_flags: 0,
+        }
+    }
+}
+
+/// Dense auxiliary data in base-vertex order.
+pub type AuxVertexStream3d = Vec<MeshAuxVertex>;
+
 /// One position, normal, or tangent morph stream in base vertex order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MorphDelta3d {
@@ -113,6 +147,7 @@ pub struct MeshAsset {
     topology: MeshTopology,
     submeshes: Vec<SubMeshRange>,
     attributes: MeshAttributes,
+    aux: Option<AuxVertexStream3d>,
     bounds: Aabb3d,
     morph_targets: Vec<MeshMorphTarget>,
     default_morph_weights: Vec<f32>,
@@ -195,6 +230,7 @@ impl MeshAsset {
             topology,
             submeshes,
             attributes,
+            aux: None,
             bounds,
             morph_targets: Vec::new(),
             default_morph_weights: Vec::new(),
@@ -316,6 +352,29 @@ impl MeshAsset {
     #[must_use]
     pub const fn attributes(&self) -> &MeshAttributes {
         &self.attributes
+    }
+
+    /// Replaces the optional stream, validating one row per vertex and all numeric lanes.
+    pub fn with_aux(mut self, aux: Option<AuxVertexStream3d>) -> Result<Self, MeshAssetError> {
+        check_stream("auxiliary data", &aux, self.positions.len(), |value| {
+            Vec3::from_array(value.geo_normal).is_normalized()
+                && value.wind_phase.is_finite()
+                && [
+                    value.thickness,
+                    value.wind_bend_weight,
+                    value.wind_tip_weight,
+                    value.accumulation_weight,
+                ]
+                .into_iter()
+                .all(in_unit_interval)
+        })?;
+        self.aux = aux;
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn aux(&self) -> Option<&[MeshAuxVertex]> {
+        self.aux.as_deref()
     }
 
     #[must_use]

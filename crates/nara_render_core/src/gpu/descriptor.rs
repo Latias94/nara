@@ -35,6 +35,7 @@ impl<'a> RasterPipeline<'a> {
     }
 
     pub fn create(self, device: &wgpu::Device) -> wgpu::RenderPipeline {
+        super::work::observe_work(device, |work| work.created_pipeline_calls += 1);
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(self.label),
             layout: self.layout,
@@ -72,6 +73,7 @@ pub fn bind_group(
     layout: &wgpu::BindGroupLayout,
     entries: &[wgpu::BindGroupEntry<'_>],
 ) -> wgpu::BindGroup {
+    super::work::observe_work(device, |work| work.created_other_bind_group_calls += 1);
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(label),
         layout,
@@ -220,14 +222,17 @@ pub fn compute_pipeline(
         bind_group_layouts: &[Some(layout)],
         immediate_size: 0,
     });
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(entry),
-        layout: Some(&layout),
-        module,
-        entry_point: Some(entry),
-        compilation_options: Default::default(),
-        cache: None,
-    })
+    super::work::create_compute_pipeline(
+        device,
+        &wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&layout),
+            module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        },
+    )
 }
 
 pub fn dispatch_compute(

@@ -4,7 +4,7 @@ use nara_ecs::Resource;
 
 use crate::{RenderFramePacket, RenderFrameSourceGeneration, RenderTarget, graph::PassId};
 
-use super::{GpuPassTimings, RenderReport, Renderer, SubmissionTicket};
+use super::{GpuPassTimings, RenderReport, Renderer, SubmissionTicket, WgpuNativeWorkStats};
 
 /// Measurements from a submitted and presented render target.
 #[derive(Debug, Clone)]
@@ -16,6 +16,8 @@ pub struct RenderFrameDiagnostics {
     pub draw_calls: usize,
     pub world_instances: usize,
     pub idle_texture_bytes: u64,
+    /// Work for the whole submission shared by this frame's presented targets.
+    pub native_work: WgpuNativeWorkStats,
 }
 
 /// Opt-in diagnostics for the game's presenter and developer tools.
@@ -83,6 +85,7 @@ impl RenderDiagnostics {
                 draw_calls: report.draw_calls(packet.target()),
                 world_instances: report.world_instances(packet.target()),
                 idle_texture_bytes: renderer.estimated_idle_texture_bytes(),
+                native_work: report.work,
             });
             self.presented_ticket = Some(report.ticket.ticket());
             self.collect_timings(renderer);

@@ -41,28 +41,7 @@ impl Variant {
         });
         let view = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_3d_vfx_view"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: uniform_size(),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &view_layout(multisampled),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nara_3d_vfx"),
@@ -81,7 +60,7 @@ impl Pipelines {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         let image = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_3d_vfx_image"),
-            entries: &[texture_layout_entry(0), sampler_layout_entry(1)],
+            entries: &image_layout(),
         });
         Self {
             variants: [false, true].map(|msaa| Variant::new(device, &image, msaa)),
@@ -164,6 +143,35 @@ impl Pipelines {
             &[texture_binding(0, texture), sampler_binding(1, sampler)],
         )
     }
+}
+
+pub(super) fn view_layout(multisampled: bool) -> [wgpu::BindGroupLayoutEntry; 2] {
+    [
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: uniform_size(),
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled,
+            },
+            count: None,
+        },
+    ]
+}
+
+pub(super) fn image_layout() -> [wgpu::BindGroupLayoutEntry; 2] {
+    [texture_layout_entry(0), sampler_layout_entry(1)]
 }
 
 fn uniform_size() -> Option<wgpu::BufferSize> {
