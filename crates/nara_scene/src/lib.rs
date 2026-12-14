@@ -55,7 +55,7 @@ pub use spatial::{
 #[cfg(feature = "runtime")]
 mod partition;
 #[cfg(feature = "runtime")]
-pub use partition::{WorldPartitionPlugin, WorldPartitionState};
+pub use partition::{WorldPartitionBudget, WorldPartitionPlugin, WorldPartitionState};
 pub use spatial::{
     StreamingSource3d, StreamingVolume3d, StreamingVolumeShape3d, WorldPartitionBounds3d,
     WorldPartitionCell, WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
@@ -100,8 +100,8 @@ pub mod prelude {
     #[cfg(feature = "runtime")]
     pub use crate::{
         PrefabAsset, RegisterSceneComponent, SceneAsset, SceneEntityRef, SceneError, SceneEvent,
-        SceneInstanceId, SceneManager, SceneMember, ScenePlugin, load_scene_path,
-        switch_scene_path, switch_scene_path_sync, switch_scene_sync,
+        SceneInstanceId, SceneManager, SceneMember, ScenePlugin, WorldPartitionBudget,
+        load_scene_path, switch_scene_path, switch_scene_path_sync, switch_scene_sync,
     };
     #[cfg(all(feature = "hot-reload", any(unix, windows)))]
     pub use crate::{SceneHotReloadEvent, SceneHotReloadPlugin};

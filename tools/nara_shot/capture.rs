@@ -11,6 +11,7 @@ use crate::{
     args::Options,
     camera, diagnostic,
     evidence::{SubmittedView, ViewWriter},
+    gi,
     pixels::{self, PixelError},
     readback,
     scene_meshes::{MaterialProbePass, SceneMeshes},
@@ -73,6 +74,7 @@ use nara::{
 use nara_dev_protocol::visual_verification::{
     Aov, Backend, CaptureSettings, VisualProbe, open_regular,
 };
+use serde_json::Value;
 
 const MAX_SCENE_PARTICLES: u64 = 250_000;
 const MAX_SCENE_TRAIL_POINTS: u64 = 100_000;
@@ -172,7 +174,42 @@ pub(super) fn adapter_info(renderer: &Renderer) -> CaptureAdapter {
     }
 }
 
-pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError> {
+#[derive(Debug)]
+pub struct Report {
+    pub base: CaptureReport,
+    gi_by_view: Vec<Option<Value>>,
+    light_atlas: Option<Value>,
+}
+
+impl Report {
+    pub fn to_json(&self) -> serde_json::Result<Value> {
+        // Preserve the shared capture envelope and extend the standalone helper's JSON.
+        let mut report = serde_json::to_value(&self.base)?;
+        if let Some(views) = report.get_mut("views").and_then(Value::as_array_mut) {
+            for (view, status) in views.iter_mut().zip(&self.gi_by_view) {
+                if let Some(status) = status {
+                    view["gi_status"] = status.clone();
+                }
+            }
+        }
+        if let Some(atlas) = &self.light_atlas {
+            report["light_atlas"] = atlas.clone();
+        }
+        Ok(report)
+    }
+}
+
+impl From<CaptureReport> for Report {
+    fn from(base: CaptureReport) -> Self {
+        Self {
+            base,
+            gi_by_view: Vec::new(),
+            light_atlas: None,
+        }
+    }
+}
+
+pub fn run(options: &Options, out: &Path) -> Result<Report, CaptureError> {
     let archive_path = options.archive.as_path();
     let protected: Vec<_> = std::iter::once(archive_path)
         .chain(options.compare.as_deref())
@@ -236,6 +273,7 @@ pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError>
         diagnostics: &mut diagnostics,
     };
     let mut views = Vec::with_capacity(images.len());
+    let mut gi_by_view = Vec::with_capacity(images.len());
     for (index, ((image, binding), paths)) in images
         .iter()
         .zip(bindings.iter())
@@ -253,7 +291,7 @@ pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError>
             .position(|(candidate, _)| candidate == image)
             .ok_or(CaptureError::MissingOutput)?;
         let (_, image) = last.images.swap_remove(slot);
-        views.push(writer.write(
+        let (evidence, gi_status) = writer.write(
             index,
             paths,
             &mut renderer,
@@ -263,8 +301,15 @@ pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError>
                 image: &image,
                 draw_calls: last.report.draw_calls(target) as u64,
             },
-        )?);
+        )?;
+        views.push(evidence);
+        gi_by_view.push(gi_status);
     }
+    let light_atlas = gi_by_view
+        .iter()
+        .any(Option::is_some)
+        .then(|| gi::light_atlas(&mut renderer, options, app.world(), &mut diagnostics))
+        .flatten();
     let primary = views
         .first()
         .ok_or(CaptureError::MissingOutput)?
@@ -273,7 +318,7 @@ pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError>
     let ok = diagnostics
         .iter()
         .all(|entry| entry.severity != CaptureSeverity::Error);
-    Ok(CaptureReport {
+    let base = CaptureReport {
         schema_version: 1,
         ok,
         diagnostics,
@@ -295,6 +340,11 @@ pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError>
             som_mapping,
             views,
         }),
+    };
+    Ok(Report {
+        base,
+        gi_by_view,
+        light_atlas,
     })
 }
 
@@ -710,8 +760,10 @@ mod tests {
     use crate::wire::CaptureCameraPose;
     use nara::{
         animation::{BoneSocket, BoneSocketTarget},
+        app::Plugin,
         camera_rig::{CameraBrain3d, VirtualCamera3d},
         core::{Quat, Vec3},
+        render3d::Gi3dPlugin,
         scene::{
             Name,
             components::Camera3dSource,
@@ -721,10 +773,11 @@ mod tests {
     use nara_dev_protocol::visual_verification::CameraTarget;
 
     #[test]
-    fn preview_app_installs_world_3d_without_plugin_conflicts() {
+    fn preview_app_installs_world_3d_and_gi_without_plugin_conflicts() {
         let mut app = preview_app(&[], Duration::from_millis(16)).unwrap();
         assert!(app.has_plugin(nara::world3d::WORLD_3D_SIMULATION_PLUGIN_ID));
         assert!(app.has_plugin(nara::world3d::WORLD_3D_RENDER_PLUGIN_ID));
+        assert!(app.has_plugin(Gi3dPlugin::declaration().id));
         assert!(
             app.world()
                 .resource::<nara::asset::AssetServer>()

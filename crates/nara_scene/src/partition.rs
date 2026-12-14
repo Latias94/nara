@@ -6,7 +6,7 @@ use nara_app::{
 use nara_asset::{AssetServer, AssetStates};
 use nara_core::{AssetId, Mat3};
 use nara_ecs::{
-    DetectChanges, Entity, IntoScheduleConfigs, Local, Query, Ref, Res, ResMut, Resource,
+    DetectChanges, Entity, IntoScheduleConfigs, Query, Ref, Res, ResMut, Resource,
     bevy_ecs::change_detection::Tick,
 };
 
@@ -82,14 +82,30 @@ impl Chunk {
     }
 }
 
+/// Optional runtime limits for partition streaming. A `None` field uses the active grid's limit.
+/// Change this resource to adjust budgets without invalidating the spatial index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Resource)]
+pub struct WorldPartitionBudget {
+    /// Maximum simultaneous preloads. Lowering the limit lets existing requests finish.
+    pub max_concurrent_preloads: Option<usize>,
+    /// Maximum ready preloads queued for activation in one streaming update.
+    pub max_activations_per_frame: Option<usize>,
+}
+
 /// Runtime residency requests owned by the partition. Instances remain owned by `SceneManager`.
 #[derive(Default, Resource)]
 pub struct WorldPartitionState {
     chunks: BTreeMap<AssetId, Chunk>,
+    // PostUpdate and exact TaskUpdate use the same grid revisions, index, and demand.
+    last_grid_tick: Option<Tick>,
+    last_authored: Option<(Entity, Tick, WorldPartitionGrid)>,
+    index: PartitionIndex,
     demand: CachedDemand,
     frame: u64,
     #[cfg(test)]
     index_build_count: usize,
+    #[cfg(test)]
+    index_cell_comparisons: usize,
 }
 
 impl WorldPartitionState {
@@ -130,8 +146,7 @@ impl Demand {
 type GridInputs<'w, 's> = (
     Res<'w, WorldPartitionGrid>,
     Query<'w, 's, (Entity, Ref<'static, WorldPartitionGridSource>)>,
-    Local<'s, Option<(Entity, Tick, WorldPartitionGrid)>>,
-    Local<'s, PartitionIndex>,
+    Option<Res<'w, WorldPartitionBudget>>,
 );
 
 type Volumes<'w, 's> = Query<
@@ -240,7 +255,7 @@ impl CachedDemand {
 }
 
 fn stream_chunks(
-    (grid, authored, mut last_authored, mut index): GridInputs,
+    (grid, authored, budget): GridInputs,
     origin: Res<WorldOriginOffset3d>,
     sources: Query<(Entity, &StreamingSource3d, &GlobalTransform3d)>,
     volumes: Volumes,
@@ -250,10 +265,15 @@ fn stream_chunks(
 ) {
     let WorldPartitionState {
         chunks,
+        last_grid_tick,
+        last_authored,
+        index,
         demand,
         frame,
         #[cfg(test)]
         index_build_count,
+        #[cfg(test)]
+        index_cell_comparisons,
     } = &mut *state;
     *frame = frame.saturating_add(1);
     let frame = *frame;
@@ -272,9 +292,16 @@ fn stream_chunks(
             )
         } else {
             let authored_removed = last_authored.take().is_some();
-            (&*grid, authored_removed || grid.is_changed())
+            let tick = grid.last_changed();
+            let changed = last_grid_tick.replace(tick) != Some(tick);
+            (&*grid, authored_removed || changed)
         };
-    let geometry_changed = grid_changed && index.update(grid);
+    let geometry_changed = grid_changed
+        && index.update(
+            grid,
+            #[cfg(test)]
+            index_cell_comparisons,
+        );
     #[cfg(test)]
     if geometry_changed {
         *index_build_count += 1;
@@ -312,7 +339,7 @@ fn stream_chunks(
         demand.radii = radii;
         demand.sources.clear();
         demand.sources.extend(source_inputs());
-        demand.evaluate(grid, &index, chunks, &volumes);
+        demand.evaluate(grid, index, chunks, &volumes);
     }
 
     // Scene progress and retry inputs can change while the streaming inputs are stationary.
@@ -355,7 +382,10 @@ fn stream_chunks(
     });
     demand.residency_changed = chunks.len() != previous_chunks;
 
-    let mut activation_budget = grid.max_activations_per_frame;
+    let budget = budget.as_deref().copied().unwrap_or_default();
+    let mut activation_budget = budget
+        .max_activations_per_frame
+        .unwrap_or(grid.max_activations_per_frame);
     for &(scene, _) in &demand.ordered {
         if activation_budget == 0 || preloads == 0 {
             break;
@@ -373,7 +403,10 @@ fn stream_chunks(
             }
         }
     }
-    let mut preload_budget = grid.max_concurrent_preloads.saturating_sub(preloads);
+    let mut preload_budget = budget
+        .max_concurrent_preloads
+        .unwrap_or(grid.max_concurrent_preloads)
+        .saturating_sub(preloads);
     for &(scene, _) in &demand.ordered {
         if preload_budget == 0 {
             break;

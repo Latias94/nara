@@ -17,9 +17,22 @@ pub(super) struct PartitionIndex {
 }
 
 impl PartitionIndex {
-    pub(super) fn update(&mut self, grid: &WorldPartitionGrid) -> bool {
-        // The index stores absolute cell geometry. Sources, radii and budgets drive queries.
-        if self.cell_size.to_bits() == grid.cell_size.to_bits() && self.cells == grid.cells {
+    pub(super) fn update(
+        &mut self,
+        grid: &WorldPartitionGrid,
+        #[cfg(test)] cell_comparisons: &mut usize,
+    ) -> bool {
+        // The index depends on cell geometry and the demand metadata stored on each cell.
+        if self.cell_size.to_bits() == grid.cell_size.to_bits()
+            && self.cells.len() == grid.cells.len()
+            && self.cells.iter().zip(&grid.cells).all(|(indexed, live)| {
+                #[cfg(test)]
+                {
+                    *cell_comparisons += 1;
+                }
+                indexed == live
+            })
+        {
             return false;
         }
         *self = Self::new(grid);
