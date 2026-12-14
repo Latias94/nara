@@ -107,6 +107,7 @@ fn valley(world: &mut World) -> DemoResult<Terrain3d> {
 fn river() -> River3d {
     River3d {
         render_layers: RenderLayers::layer(WATER_RENDER_LAYER),
+        hydrology_only: false,
         points: (-32..=32)
             .map(|i| {
                 let z = i as f32 * 5.0;
@@ -162,7 +163,7 @@ pub fn spawn_terrain_and_river(
         .rebuild([&ribbon], [], climate.to_environment_frame());
     let layer = RenderLayers::layer(WATER_RENDER_LAYER);
     let mut water = Water3d {
-        size: Vec2::new(13.2, 70.8),
+        size: Vec2::new(15.2, 70.8),
         subdivisions: 128,
         render_layers: layer,
         absorption: Vec3::new(0.51, 0.19, 0.135),
@@ -173,19 +174,19 @@ pub fn spawn_terrain_and_river(
     };
     tune(&mut water, climate);
     let binding = reflection_rig.bind_water(&mut water);
-    // A river draws its own ripples. Split at the two grade breaks so they never
-    // interleave with the planar FFT sheet. Keep the middle reach in the CPU flow
-    // index. The GPU samples the finite pond's calm column between those breaks.
+    // Keep the middle reach active in both CPU and GPU hydrology fields (`hydrology_only: true`)
+    // while letting the planar-reflected millpond sheet render its calm water surface cleanly.
     let head = ribbon.points.partition_point(|p| p.position.z < -30.0);
     let tail = ribbon.points.partition_point(|p| p.position.z < 40.0);
-    for (points, render_layers) in [
-        (&ribbon.points[..=head], layer),
-        (&ribbon.points[head..=tail], RenderLayers::NONE),
-        (&ribbon.points[tail..], layer),
+    for (points, hydrology_only) in [
+        (&ribbon.points[..=head], false),
+        (&ribbon.points[head..=tail], true),
+        (&ribbon.points[tail..], false),
     ] {
         world.spawn(River3d {
             points: points.to_vec(),
-            render_layers,
+            render_layers: layer,
+            hydrology_only,
         });
     }
     let pond = world

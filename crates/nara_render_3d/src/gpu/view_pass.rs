@@ -592,6 +592,7 @@ impl RenderPresentationHook for Gpu3dPass {
         }
         if let Some(gpu) = &mut self.gpu {
             gpu.ibl.discard(target, stamp);
+            gpu.custom_bindings.retire_target(target);
         }
         if self.driven.retire_target(target, stamp) {
             self.scene.instances.lods.retire_target(target);
@@ -611,6 +612,9 @@ impl RenderPresentationHook for Gpu3dPass {
             feature.retire_targets(&|candidate, _| candidate == target);
         }
 
+        if let Some(gpu) = &mut self.gpu {
+            gpu.custom_bindings.retire_target(target);
+        }
         presentation::MeshPresentation::invalidate(_world, target, None);
     }
 
@@ -623,6 +627,9 @@ impl RenderPresentationHook for Gpu3dPass {
             feature.retire_targets(&|target, _| target.window_id(None).is_some());
         }
 
+        if let Some(gpu) = &mut self.gpu {
+            gpu.custom_bindings.retire_windows();
+        }
         self.mesh_presentation.detach(_world);
     }
 }

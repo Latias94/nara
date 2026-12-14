@@ -157,8 +157,7 @@ pub fn terrain_height(x: f32, z: f32) -> f32 {
     // Gently rising pastoral valley walls away from the creek corridor, saturating cleanly
     // so distant layered ridges and towering Ghibli cumulus clouds fill the upper skyline.
     let bank_dist = (dx - half_w).max(0.0);
-    let valley_slope =
-        12.0 * smoothstep(0.0, 95.0, bank_dist) + 0.022 * bank_dist.min(180.0);
+    let valley_slope = 12.0 * smoothstep(0.0, 95.0, bank_dist) + 0.022 * bank_dist.min(180.0);
     let east_terrace = 1.6 * smoothstep(2.0, 20.0, x - rx);
     let west_meadow = 1.2 * smoothstep(2.0, 22.0, rx - x);
 
@@ -170,8 +169,8 @@ pub fn terrain_height(x: f32, z: f32) -> f32 {
 
     // Five layered distant mountain ridges behind the workshop (z < -120) and flanking the valley,
     // tapered smoothly inside the 1.2 km heightfield border so square terrain edges never cut the sky.
-    let edge_fade = (1.0 - smoothstep(440.0, 590.0, x.abs()))
-        * (1.0 - smoothstep(440.0, 590.0, z.abs()));
+    let edge_fade =
+        (1.0 - smoothstep(440.0, 590.0, x.abs())) * (1.0 - smoothstep(440.0, 590.0, z.abs()));
     let north_back = smoothstep(-90.0, -420.0, z);
     let ridge_1 =
         20.0 * (-((z + 165.0) / 52.0).powi(2)).exp() * (0.65 + 0.35 * (x * 0.016 + 0.6).cos());
@@ -212,7 +211,12 @@ pub fn terrain_height(x: f32, z: f32) -> f32 {
     let bank_blend = smoothstep(0.55, 1.0, channel_t);
     let bed_profile = (1.0 - (dx / half_w).min(1.0).powi(2)).max(0.0);
     let bed_y = water_y - river_depth_m(z) * bed_profile - 0.12;
-    lerp(bed_y, h, bank_blend)
+    let carved = lerp(bed_y, h, bank_blend);
+    // Excavate a dedicated wheel-race pocket beneath the 6.8 m waterwheel so bottom paddles
+    // sweep through clear water with comfortable clearance above the pebble bed.
+    let pit_d = Vec2::new((x - WATERWHEEL_HUB.x) / 2.2, (z - WATERWHEEL_HUB.z) / 4.2).length();
+    let pit_mask = 1.0 - smoothstep(0.65, 1.35, pit_d);
+    lerp(carved, BASIN_WATER_Y - 1.55, pit_mask)
 }
 
 /// Finite-difference surface normal of [`terrain_height`].

@@ -134,24 +134,43 @@ fn route_autumn_shortcut(
     mut ctrl: ResMut<SeasonController>,
     hud: Res<HudState>,
 ) {
-    // Reserve unmodified F3 for Autumn before the engine metrics HUD routes F3.
-    if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
-        return;
+    // Reconstruct Shift state in exact edge order across this frame so fast Shift+F3 chords
+    // never misroute to Autumn even if Shift is released later in the same frame.
+    let mut left_shift = keys.pressed(KeyCode::ShiftLeft);
+    let mut right_shift = keys.pressed(KeyCode::ShiftRight);
+    for edge in frame.edges().iter().rev() {
+        if let InputEdgeKind::Key { key, phase } = edge.kind {
+            match (key, phase) {
+                (KeyCode::ShiftLeft, ButtonTransitionPhase::Pressed) => left_shift = false,
+                (KeyCode::ShiftLeft, ButtonTransitionPhase::Released) => left_shift = true,
+                (KeyCode::ShiftRight, ButtonTransitionPhase::Pressed) => right_shift = false,
+                (KeyCode::ShiftRight, ButtonTransitionPhase::Released) => right_shift = true,
+                _ => {}
+            }
+        }
     }
     for index in 0..frame.edges().len() {
-        if matches!(
-            frame.edges()[index].kind,
-            InputEdgeKind::Key {
-                key: KeyCode::F3,
-                phase: ButtonTransitionPhase::Pressed,
+        let key_edge = match frame.edges()[index].kind {
+            InputEdgeKind::Key { key, phase } => Some((key, phase)),
+            _ => None,
+        };
+        match key_edge {
+            Some((KeyCode::ShiftLeft, phase)) => {
+                left_shift = phase == ButtonTransitionPhase::Pressed
             }
-        ) && frame.consume(index)
-        {
-            apply_control(
-                Control::Season(SeasonId::Autumn),
-                &mut ctrl,
-                hud.baseline.is_some(),
-            );
+            Some((KeyCode::ShiftRight, phase)) => {
+                right_shift = phase == ButtonTransitionPhase::Pressed
+            }
+            Some((KeyCode::F3, ButtonTransitionPhase::Pressed))
+                if !left_shift && !right_shift && frame.consume(index) =>
+            {
+                apply_control(
+                    Control::Season(SeasonId::Autumn),
+                    &mut ctrl,
+                    hud.baseline.is_some(),
+                );
+            }
+            _ => {}
         }
     }
 }
@@ -292,16 +311,19 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires a native GPU and GHIBLI_HUD_CAPTURE"]
     fn capture_hud_for_visual_review() -> DemoResult<()> {
         use nara::{
             render_core::RenderTarget,
             render_wgpu::{OffscreenRunner, OffscreenRunnerConfig, write_rgba8_png},
         };
+        let capture_path = std::env::var("GHIBLI_HUD_CAPTURE")?;
         let gpu = OffscreenRunner::request_gpu(None, None)?;
         let extent = Extent2d::new(1280, 720).unwrap();
         let mut app = App::new();
         app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
-        let mut builder = OffscreenRunner::builder(gpu, app, extent, OffscreenRunnerConfig::default())?;
+        let mut builder =
+            OffscreenRunner::builder(gpu, app, extent, OffscreenRunnerConfig::default())?;
         let target = RenderTarget::Image(builder.primary_image().image());
         crate::setup_world(
             builder.app_mut(),
@@ -316,7 +338,12 @@ mod tests {
         let mut runner = builder.start()?;
         let output = runner.step_frames(16, FixedTime::DEFAULT_TIMESTEP)?;
         let pixels = runner.readback_primary(&output)?;
-        write_rgba8_png(std::path::Path::new(&std::env::var("GHIBLI_HUD_CAPTURE")?), extent.width, extent.height, &pixels)?;
+        write_rgba8_png(
+            std::path::Path::new(&capture_path),
+            extent.width,
+            extent.height,
+            &pixels,
+        )?;
         Ok(runner.finish()?)
     }
 

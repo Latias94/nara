@@ -24,6 +24,22 @@ fn pigment(p: vec3f) -> f32 {
     return 0.5 + 0.25 * sin(q.x * 3.7 + sin(q.y * 5.4)) + 0.16 * sin(dot(q, vec2f(12.4, 8.3))) + 0.09 * cos(q.x * 46.0 - q.y * 27.0);
 }
 
+fn blossom_noise(cell: vec2f) -> f32 {
+    return fract(52.9829189 * fract(dot(cell, vec2f(0.06711056, 0.00583715))));
+}
+
+fn blossom_coverage(uv: vec2f, seed: f32) -> f32 {
+    let tile = uv * vec2f(5.0, 7.0);
+    let cell = floor(tile);
+    let offset = vec2f(blossom_noise(cell + seed), blossom_noise(cell.yx - seed)) - 0.5;
+    let p = fract(tile) - 0.5 - 0.38 * offset;
+    let angle = atan2(p.y, p.x) + seed * 6.283185307;
+    let radius = 0.27 + 0.076 * cos(5.0 * angle);
+    let outline = length((uv - 0.5) * vec2f(1.7, 1.95));
+    return (1.0 - smoothstep(radius - 0.025, radius + 0.025, length(p)))
+        * (1.0 - smoothstep(0.72, 0.97, outline));
+}
+
 fn crown(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
     let tree = input.instance_custom;
     let shift = tree.y * (1.0 - view.globals.climate_weights.w);
@@ -42,11 +58,14 @@ fn crown(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
     let cluster = floor(input.uv1.x) / 4096.0;
     let density = select(1.0 - w.w - select(0.0, w.x * 0.84, tree.z < 0.5), 1.0, evergreen);
     let coverage = select(density, w.x, flower);
-    let alpha = select(0.0, input.base_color.a, coverage > cluster);
+    let shape_alpha = select(input.base_color.a, blossom_coverage(input.uv0, cluster), flower);
+    let alpha = select(0.0, shape_alpha, coverage > cluster);
     let pink = mix(vec3f(1.0, 0.28, 0.41), vec3f(1.0, 0.73, 0.77), cluster);
     let snow = smoothstep(0.16, 0.59, fract(input.uv1.y) * view.globals.surface_targets.x);
     let color = mix(select(input.base_color.rgb * tint, pink, flower), vec3f(0.84, 0.92, 1.0), snow);
-    return SurfaceOverrideOutput(vec4f(color, alpha), input.world_normal, 0.0, 0.76, input.ao, input.emissive, input.alpha_cutoff);
+    // Double-sided cards flip input.world_normal on backfaces; restore the ellipsoid proxy normal.
+    let normal = input.world_normal * select(-1.0, 1.0, input.front_facing);
+    return SurfaceOverrideOutput(vec4f(color, alpha), normal, 0.0, 0.76, input.ao, input.emissive, input.alpha_cutoff);
 }
 
 fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
@@ -110,5 +129,3 @@ fn indirect_light_custom(input: IndirectLightingInput) -> IndirectLightingOutput
     let accent = mix(0.93 + 0.32 * cool, vec3f(1.11, 1.02, 0.97), warm);
     return IndirectLightingOutput(input.stock_diffuse * accent, input.stock_specular);
 }
-
-

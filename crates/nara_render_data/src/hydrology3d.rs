@@ -46,6 +46,10 @@ impl Default for RiverControlPoint3d {
 pub struct River3d {
     pub points: Vec<RiverControlPoint3d>,
     pub render_layers: crate::RenderLayers,
+    /// Keeps the river in CPU and GPU hydrology fields while omitting its visual ribbon mesh
+    /// (for example where a planar-reflected [`crate::Water3d`] basin covers the same reach).
+    #[schema(default)]
+    pub hydrology_only: bool,
 }
 
 impl Default for River3d {
@@ -60,6 +64,7 @@ impl Default for River3d {
                 },
             ],
             render_layers: crate::RenderLayers::DEFAULT,
+            hydrology_only: false,
         }
     }
 }

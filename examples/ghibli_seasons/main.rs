@@ -91,6 +91,7 @@ pub fn setup_world(
         ecosystem::spawn_ecosystem(world, &climate)?;
         atmosphere::spawn_atmosphere_and_gi(world, &climate)?;
         let cam = cameras::spawn_cameras(world, target, &initial_ctrl);
+        ecosystem::bind_particle_collision_camera(world, cam);
         atmosphere::install_camera_effects(world, cam);
         sync_world_now(world);
         if install_interactive_hud {
@@ -150,10 +151,23 @@ fn sync_world_step(world: &mut World, dt_seconds: f32, snap: bool) {
 }
 
 fn tick_showcase_world(world: &mut World) {
-    let dt = world
-        .get_resource::<VirtualTime>()
-        .map_or(1.0 / 60.0, |time| time.delta_seconds().clamp(0.0, 0.1));
-    if let Some(mut ctrl) = world.get_resource_mut::<SeasonController>() {
+    let paused = world
+        .get_resource::<SeasonController>()
+        .is_some_and(|ctrl| ctrl.paused);
+    if let Some(mut settings) = world.get_resource_mut::<RuntimeTimeSettings>() {
+        let target_scale = if paused { 0.0 } else { 1.0 };
+        if settings.time_scale() != target_scale {
+            let _ = settings.set_time_scale(target_scale);
+        }
+    }
+    let dt = if paused {
+        0.0
+    } else {
+        world
+            .get_resource::<VirtualTime>()
+            .map_or(1.0 / 60.0, |time| time.delta_seconds().clamp(0.0, 0.1))
+    };
+    if !paused && let Some(mut ctrl) = world.get_resource_mut::<SeasonController>() {
         ctrl.advance(dt);
     }
     sync_world_step(world, dt, false);

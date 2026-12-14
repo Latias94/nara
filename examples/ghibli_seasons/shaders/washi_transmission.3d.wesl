@@ -29,4 +29,3 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         + textureSampleLevel(scene_color_image, scene_color_sampler, b, 0.0).rgb;
     return mix(input.shaded_color, light * input.base_color * 0.5, material_parameters.surface.x);
 }
-

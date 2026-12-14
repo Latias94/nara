@@ -287,9 +287,20 @@ impl SeasonController {
                 self.season_t = self.target_season_t;
                 self.velocity = 0.0;
             } else {
-                // Smooth critically-damped velocity steering without jumps on mid-flight reversal.
-                let desired_v = (delta * 2.5).clamp(-max_rate, max_rate);
-                let accel = (max_rate * 4.5).max(1.5);
+                // Bounded-duration smooth steering so 1s / 12s / 60s reach target on schedule
+                // while preserving continuous velocity across mid-flight reversals.
+                let desired_v = if delta.abs() <= max_rate * dt {
+                    delta / dt
+                } else {
+                    let decel_band = (max_rate * 0.14).min(0.18);
+                    let speed = if delta.abs() < decel_band {
+                        max_rate * (delta.abs() / decel_band).max(0.28)
+                    } else {
+                        max_rate
+                    };
+                    delta.signum() * speed
+                };
+                let accel = (max_rate * 12.0).max(4.0);
                 let dv = (desired_v - self.velocity).clamp(-accel * dt, accel * dt);
                 self.velocity += dv;
                 let step = self.velocity * dt;

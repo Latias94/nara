@@ -123,19 +123,41 @@ impl RenderFeature3d for GpuParticles {
     }
 
     fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        let target = frame.temporal_target();
         if submitted {
             if let Some(gpu) = &mut self.gpu {
-                for (entity, target) in &self.simulations {
-                    if *target == frame.temporal_target()
+                for (entity, simulated_target) in &self.simulations {
+                    if *simulated_target == target
                         && let Some(state) = gpu.emitters.get_mut(entity)
                     {
                         state.previous_indirect = None;
                     }
                 }
+                for state in gpu.emitters.values_mut() {
+                    if state
+                        .pending_reset
+                        .as_ref()
+                        .is_some_and(|(reset_target, _)| *reset_target == target)
+                        && let Some((_, identity)) = state.pending_reset.take()
+                    {
+                        state.identity = identity;
+                    }
+                }
             }
         } else {
             self.simulations
-                .retain(|_, target| *target != frame.temporal_target());
+                .retain(|_, simulated_target| *simulated_target != target);
+            if let Some(gpu) = &mut self.gpu {
+                for state in gpu.emitters.values_mut() {
+                    if state
+                        .pending_reset
+                        .as_ref()
+                        .is_some_and(|(reset_target, _)| *reset_target == target)
+                    {
+                        state.pending_reset = None;
+                    }
+                }
+            }
         }
     }
 
@@ -243,13 +265,7 @@ impl RenderFeature3d for GpuParticles {
                 world.get::<GpuParticleEmitter3d>(entity).is_some()
                     && world
                         .get::<GpuParticlePlayback>(entity)
-                        .is_some_and(|playback| {
-                            playback.mode() != GpuParticlePlaybackMode::Stopped
-                                && Arc::ptr_eq(
-                                    &state.identity,
-                                    playback.generation(GpuParticleDimension::ThreeD),
-                                )
-                        })
+                        .is_some_and(|playback| playback.mode() != GpuParticlePlaybackMode::Stopped)
             });
         }
     }
@@ -312,12 +328,35 @@ impl RenderFeature3d for GpuParticles {
                 EmitterGpu::new(context, capacity, Arc::clone(&emitter.identity))
             });
             if state.capacity != capacity {
-                let previous = state
-                    .previous_indirect
-                    .take()
-                    .unwrap_or_else(|| state.storage.indirect.clone());
+                let previous = (Arc::ptr_eq(&state.identity, &emitter.identity)
+                    && state.pending_reset.is_none())
+                .then(|| {
+                    state
+                        .previous_indirect
+                        .take()
+                        .unwrap_or_else(|| state.storage.indirect.clone())
+                });
                 *state = EmitterGpu::new(context, capacity, Arc::clone(&emitter.identity));
-                state.previous_indirect = Some(previous);
+                state.previous_indirect = previous;
+            } else if !Arc::ptr_eq(&state.identity, &emitter.identity)
+                && !state
+                    .pending_reset
+                    .as_ref()
+                    .is_some_and(|(_, id)| Arc::ptr_eq(id, &emitter.identity))
+            {
+                // Restart in-place without reallocating GPU storage or view bindings.
+                // Keep indirect[0..4] (primitive_count written via queue.write_buffer) intact
+                // while clearing live counts, initialization state, and all particle slots.
+                context
+                    .encoder()
+                    .clear_buffer(&state.storage.particles, 0, None);
+                context.encoder().clear_buffer(
+                    &state.storage.indirect,
+                    size_of::<u32>() as u64,
+                    None,
+                );
+                state.previous_indirect = None;
+                state.pending_reset = Some((view.temporal.target, Arc::clone(&emitter.identity)));
             }
             let image = match &emitter.geometry {
                 ParticleGeometry::Atlas(Some(image)) => Some(context.sampled_image(image)?),
@@ -817,6 +856,7 @@ impl DrawKey {
 struct EmitterGpu {
     capacity: u32,
     identity: Arc<()>,
+    pending_reset: Option<(RenderTarget, Arc<()>)>,
     storage: Storage,
     // Keep the last submitted emission count until the new pool submits a simulation.
     previous_indirect: Option<wgpu::Buffer>,
@@ -841,10 +881,15 @@ impl EmitterGpu {
         Self {
             capacity,
             identity,
+            pending_reset: None,
             views: HashMap::new(),
             previous_indirect: None,
             storage: Storage {
-                particles: buffer(context, slots * PARTICLE_STRIDE, storage),
+                particles: buffer(
+                    context,
+                    slots * PARTICLE_STRIDE,
+                    storage | wgpu::BufferUsages::COPY_DST,
+                ),
                 alive: buffer(context, slots * 4, storage),
                 indirect: buffer(
                     context,

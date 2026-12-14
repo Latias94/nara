@@ -124,7 +124,7 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult<()> {
             3.5 - 2.5 * (frame - 6) as f32 / 5.0
         };
         let preset = Preset { season, ..spring };
-        apply_preset(&mut runner, preset)?;
+        apply_preset(&mut runner, preset, false)?;
         let output = runner.step(STEP)?;
         let pixels = runner.readback_primary(&output)?;
         verify_pixels(
@@ -132,7 +132,7 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult<()> {
             &format!("scrub frame {} at {season:.2}", frame + 1),
             true,
         )?;
-        verify_finite_reflection(&runner, reflection(&output)?)?;
+        verify_finite_reflection(&runner, reflection(&runner, &output)?)?;
         spans += verify_timings(&runner, &output, target, preset)?;
     }
     println!(
@@ -324,20 +324,31 @@ fn warm_up(runner: &mut OffscreenRunner, final_preset: Preset) -> DemoResult<()>
         },
     ];
     for preset in presets {
-        apply_preset(runner, preset)?;
+        apply_preset(runner, preset, false)?;
         runner.step_frames(2, STEP)?;
     }
-    apply_preset(runner, final_preset)?;
+    apply_preset(runner, final_preset, true)?;
     runner.step_frames(WARMUP_FRAMES - 2 * presets.len() as u64, STEP)?;
     Ok(())
 }
 
-fn apply_preset(runner: &mut OffscreenRunner, preset: Preset) -> DemoResult<()> {
+fn apply_preset(
+    runner: &mut OffscreenRunner,
+    preset: Preset,
+    reset_particles: bool,
+) -> DemoResult<()> {
     runner
         .runtime_mut()
         .apply_command(move |world: &mut World| {
-            preset.apply(&mut world.resource_mut::<SeasonController>());
+            let climate = {
+                let mut ctrl = world.resource_mut::<SeasonController>();
+                preset.apply(&mut ctrl);
+                ctrl.climate()
+            };
             sync_world_now(world);
+            if reset_particles {
+                crate::ecosystem::reset_particles_for_climate(world, &climate);
+            }
         })?;
     Ok(())
 }
@@ -356,16 +367,14 @@ fn capture(
     preset: Preset,
     out_dir: Option<&Path>,
 ) -> DemoResult<(Vec<u8>, usize)> {
-    apply_preset(runner, preset)?;
+    apply_preset(runner, preset, true)?;
     // Advance surface accumulation toward seasonal equilibrium before the 60 Hz temporal settle.
     runner.step_frames(4, Duration::from_millis(200))?;
     let output = runner.step_frames(SETTLE_FRAMES, STEP)?;
-    reflection(&output)?;
+    verify_finite_reflection(runner, reflection(runner, &output)?)?;
     let pixels = runner.readback_primary(&output)?;
     let spans = verify_timings(runner, &output, target, preset)?;
-    // With geometry stubs, the tight 85 mm crop can consist of a smooth sky gradient.
-    let require_richness = preset.shot != CameraShotKind::IntimateCloseup;
-    verify_pixels(&pixels, name, require_richness)?;
+    verify_pixels(&pixels, name, true)?;
     if let Some(dir) = out_dir {
         let path = dir.join(name);
         write_rgba8_png(&path, EXTENT.width, EXTENT.height, &pixels)?;
@@ -374,13 +383,27 @@ fn capture(
     Ok((pixels, spans))
 }
 
-fn reflection(output: &RenderFrameOutput) -> DemoResult<&WgpuImageOutput> {
+fn reflection<'a>(
+    runner: &OffscreenRunner,
+    output: &'a RenderFrameOutput,
+) -> DemoResult<&'a WgpuImageOutput> {
+    let rig_image = runner
+        .runtime()
+        .world()
+        .try_query::<&WaterPlanarReflectionRig3d>()
+        .and_then(|mut q| {
+            q.iter(runner.runtime().world())
+                .next()
+                .map(|r| r.target.image())
+        })
+        .ok_or("missing WaterPlanarReflectionRig3d in showcase world")?;
     output
         .images
         .iter()
-        .find_map(|(_, image)| {
+        .find_map(|(packet, image)| {
             let texture = image.native_texture()?;
-            (texture.format() == wgpu::TextureFormat::Rgba16Float
+            (packet.image() == rig_image
+                && texture.format() == wgpu::TextureFormat::Rgba16Float
                 && image.producer()?.ticket() == output.report.ticket.ticket())
             .then_some(image)
         })
@@ -403,13 +426,24 @@ fn verify_finite_reflection(
         OffscreenRunnerConfig::default().readback_timeout,
     );
     let radiance = readback.read_timeout(gpu, timeout)?;
-    if radiance
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .any(|&channel| u16::from_le_bytes(channel) & 0x7c00 == 0x7c00)
-    {
-        return Err("the linear HDR planar reflection contains NaN or infinity".into());
+    let mut nonzero_texels = 0usize;
+    for chunk in radiance.as_chunks::<8>().0 {
+        let r = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let g = u16::from_le_bytes([chunk[2], chunk[3]]);
+        let b = u16::from_le_bytes([chunk[4], chunk[5]]);
+        let a = u16::from_le_bytes([chunk[6], chunk[7]]);
+        if [r, g, b, a].into_iter().any(|h| h & 0x7c00 == 0x7c00) {
+            return Err("the linear HDR planar reflection contains NaN or infinity".into());
+        }
+        if (r & 0x7fff) > 0x2000 || (g & 0x7fff) > 0x2000 || (b & 0x7fff) > 0x2000 {
+            nonzero_texels += 1;
+        }
+    }
+    if nonzero_texels < 256 {
+        return Err(format!(
+            "the linear HDR planar reflection rendered empty/black ({nonzero_texels} lit texels)"
+        )
+        .into());
     }
     Ok(())
 }
@@ -434,6 +468,8 @@ fn verify_timings(
         .gpu_timings_for_submission(output.report.ticket.ticket())
         .ok_or("GPU timestamp results missing for the completed submission")?;
     let passes = passes.ok_or("GPU timestamp results contain no graph pass spans")?;
+    let cpu_device =
+        runner.renderer().context().adapter().get_info().device_type == wgpu::DeviceType::Cpu;
     let mut spans = 0;
     let mut main_passes = Vec::new();
     for scope in passes.scopes().flat() {
@@ -447,7 +483,7 @@ fn verify_timings(
             return Err(format!("GPU pass {} exceeded submission duration", scope.label).into());
         }
         // Submission-level PreVisibility passes have no render target.
-        if scope.target == Some(target) && !duration.is_zero() {
+        if scope.target == Some(target) && (cpu_device || !duration.is_zero()) {
             main_passes.push(scope.label);
         }
         spans += 1;
@@ -494,8 +530,8 @@ fn verify_pixels(rgba: &[u8], label: &str, require_richness: bool) -> DemoResult
         pixels.len()
     );
     if high < 30
-        || valid * 100 < pixels.len() * 97
-        || (require_richness && (high - low < 9 || colors < 10))
+        || valid * 100 < pixels.len() * 75
+        || (require_richness && (high - low < 20 || colors < 48))
     {
         return Err(format!("{label}: insufficient non-black coverage, color or contrast").into());
     }

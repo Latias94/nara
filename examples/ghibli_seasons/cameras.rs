@@ -127,8 +127,31 @@ pub fn sync_cameras(world: &mut World, ctrl: &SeasonController, snap: bool) {
         }
         let camera = rig.camera_entity;
         let live_orbit = rig.interactive && ctrl.active_shot == CameraShotKind::FreeOrbit;
-        if changed && let Some(mut orbit) = world.get_mut::<OrbitCamera3d>(camera) {
-            orbit.input_seat = live_orbit.then_some(InputSeatId::PRIMARY);
+        if let Some(mut orbit) = world.get_mut::<OrbitCamera3d>(camera) {
+            if changed {
+                orbit.input_seat = live_orbit.then_some(InputSeatId::PRIMARY);
+            }
+            if live_orbit {
+                // Keep Free Orbit focus in the hero valley and pitch safely above terrain & water.
+                orbit.focus.x = orbit.focus.x.clamp(-95.0, 95.0);
+                orbit.focus.z = orbit.focus.z.clamp(-95.0, 95.0);
+                let ground = crate::world_layout::terrain_height(orbit.focus.x, orbit.focus.z)
+                    .max(crate::world_layout::BASIN_WATER_Y);
+                orbit.focus.y = orbit.focus.y.clamp(ground + 1.0, 48.0);
+                let dist = orbit.distance.max(5.0);
+                let horiz = Vec2::new(orbit.yaw.sin(), orbit.yaw.cos()) * dist;
+                let eye_ground = crate::world_layout::terrain_height(
+                    orbit.focus.x + horiz.x,
+                    orbit.focus.z + horiz.y,
+                )
+                .max(crate::world_layout::BASIN_WATER_Y)
+                    + 0.95;
+                let min_pitch = ((eye_ground - orbit.focus.y) / dist)
+                    .clamp(-0.95, 0.95)
+                    .asin()
+                    .max(0.04);
+                orbit.pitch = orbit.pitch.clamp(min_pitch, 1.32);
+            }
         }
         world
             .get_mut::<DepthOfFieldSettings>(camera)

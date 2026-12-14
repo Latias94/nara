@@ -47,6 +47,7 @@ impl DeviceData {
                     layout,
                     vec![(2, BoundResource::Texture(mips.clone()))],
                     frame,
+                    true,
                 )
             });
             return Ok((prepared, group));
@@ -228,7 +229,7 @@ impl BoundResource {
 
 #[derive(Default)]
 pub(super) struct CustomBindings {
-    groups: HashMap<GroupKey, (wgpu::BindGroup, u64)>,
+    groups: HashMap<GroupKey, (wgpu::BindGroup, u64, bool)>,
     uniforms: HashMap<UniformKey, UniformSlot>,
     #[cfg(test)]
     pub(super) creations: usize,
@@ -286,12 +287,25 @@ fn dirty_range(before: &[u8], after: &[u8]) -> Option<std::ops::Range<usize>> {
 
 impl CustomBindings {
     pub(super) fn begin_frame(&mut self, world: &nara_ecs::World, frame: u64) {
-        self.groups
-            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 120);
+        self.groups.retain(|_, (_, used, transient)| {
+            let ttl = if *transient { 3 } else { 120 };
+            frame.saturating_sub(*used) <= ttl
+        });
         self.uniforms.retain(|key, slot| {
             let idle = frame.saturating_sub(slot.used);
             idle <= 3 || (idle <= 600 && world.get::<Material3d>(key.entity).is_some())
         });
+    }
+
+    pub(super) fn retire_target(&mut self, target: RenderTarget) {
+        self.uniforms.retain(|key, _| key.target != target);
+        self.groups.retain(|_, (_, _, transient)| !*transient);
+    }
+
+    pub(super) fn retire_windows(&mut self) {
+        self.uniforms
+            .retain(|key, _| key.target.window_id(None).is_none());
+        self.groups.retain(|_, (_, _, transient)| !*transient);
     }
 
     pub(super) fn prepare_previous(
@@ -401,7 +415,8 @@ impl CustomBindings {
                 entries.push((binding, BoundResource::Buffer(previous)));
             }
         }
-        Ok(self.cached_group(context, layout, entries, frame))
+        let transient = resources.scene_color_slot.is_some() || !resources.frame_images.is_empty();
+        Ok(self.cached_group(context, layout, entries, frame, transient))
     }
 
     fn cached_group(
@@ -410,6 +425,7 @@ impl CustomBindings {
         layout: &wgpu::BindGroupLayout,
         entries: Vec<(u32, BoundResource)>,
         frame: u64,
+        transient: bool,
     ) -> wgpu::BindGroup {
         let key = GroupKey {
             layout: layout.clone(),
@@ -417,8 +433,9 @@ impl CustomBindings {
         };
         match self.groups.entry(key) {
             Entry::Occupied(mut entry) => {
-                let (group, used) = entry.get_mut();
+                let (group, used, is_transient) = entry.get_mut();
                 *used = frame;
+                *is_transient |= transient;
                 group.clone()
             }
             Entry::Vacant(entry) => {
@@ -439,7 +456,7 @@ impl CustomBindings {
                 {
                     self.creations += 1;
                 }
-                entry.insert((group.clone(), frame));
+                entry.insert((group.clone(), frame, transient));
                 group
             }
         }

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use nara_app::{App, CoreStage, PluginError};
 use nara_asset::Handle;
 use nara_core::{Color, Mat4, Vec3, Vec4, ViewMapping3d, ViewportRect};
-use nara_ecs::{Component, Entity, IntoScheduleConfigs, QueryState, Resource, World};
+use nara_ecs::{Component, Entity, IntoScheduleConfigs, Query, QueryState, Res, Resource, World};
 use nara_render_3d::{
     AtmosphericSky3d, AutoExposure3d, Camera3d, EnvironmentMap, EnvironmentSettings3d, Fog3d,
     Skybox,
@@ -16,6 +16,9 @@ use nara_render_core::{
     view::{AdditionalViews, RenderExtractSet},
 };
 use nara_render_data::{RenderLayers, TemporalJitter3d};
+use nara_scene::{
+    WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet, spatial::InheritedVisibility,
+};
 use thiserror::Error;
 
 use super::Water3d;
@@ -29,12 +32,18 @@ pub struct WaterPlanarReflection(pub Handle<RenderImage2d>);
 #[derive(Clone, Copy, Debug, Default, Component)]
 pub struct PlanarReflectionGuard;
 
+/// Marks an auxiliary camera allocated by [`WaterPlanarReflectionRig3d::create`] so permanent
+/// rig removal automatically despawns it without disturbing manually-owned producer cameras.
+#[derive(Clone, Copy, Debug, Component)]
+struct OwnedPlanarReflectionCamera(Handle<RenderImage2d>);
+
 /// A persistent camera and image target for one planar reflection.
 ///
 /// Spawn this component in an [`App`] with [`crate::World3dRenderPlugin`] for automatic
 /// single-submission HDR reflection extraction, or call [`Self::prepare_reflection_view`]
 /// directly when assembling a custom [`nara_render_core::RenderFrameBuilder`] batch.
 #[derive(Clone, Copy, Debug, Component)]
+#[component(clone_behavior = Ignore)]
 pub struct WaterPlanarReflectionRig3d {
     pub plane_origin: Vec3,
     /// Unit length is recovered when planning. The normal points to the retained half-space.
@@ -248,6 +257,7 @@ impl WaterPlanarReflectionRig3d {
                     ..Default::default()
                 },
                 PlanarReflectionGuard,
+                OwnedPlanarReflectionCamera(image),
             ))
             .id();
         Ok(Self {
@@ -355,11 +365,23 @@ impl WaterPlanarReflectionRig3d {
 }
 
 #[derive(Default, Resource)]
-struct ManagedPlanarReflections(HashMap<Handle<RenderImage2d>, RenderTarget>);
+struct ManagedPlanarReflections {
+    active_consumers: HashMap<Handle<RenderImage2d>, RenderTarget>,
+    owned_cameras: HashMap<Handle<RenderImage2d>, Entity>,
+    rigs_scratch: Vec<(Entity, WaterPlanarReflectionRig3d)>,
+    water_layers: HashMap<Handle<RenderImage2d>, RenderLayers>,
+    seen_images: HashSet<Handle<RenderImage2d>>,
+    seen_views: HashSet<RenderViewId>,
+    extra_views: Vec<ExtractedView>,
+}
 
 pub(crate) fn install_planar_reflection_extraction(app: &mut App) -> Result<(), PluginError> {
     app.init_resource::<ManagedPlanarReflections>()?
         .init_resource::<RenderImageTargets>()?
+        .add_systems(
+            WorldOriginRebase,
+            rebase_planar_reflection_rigs.in_set(WorldOriginRebaseSet),
+        )?
         .add_systems(
             CoreStage::Extract,
             extract_planar_reflections
@@ -369,57 +391,112 @@ pub(crate) fn install_planar_reflection_extraction(app: &mut App) -> Result<(), 
     Ok(())
 }
 
+fn rebase_planar_reflection_rigs(
+    event: Res<WorldOriginRebaseEvent>,
+    mut rigs: Query<&mut WaterPlanarReflectionRig3d>,
+) {
+    for mut rig in &mut rigs {
+        rig.plane_origin -= event.delta;
+    }
+}
+
 fn extract_planar_reflections(world: &mut World) {
-    let Some(three_d_views) = world
+    let mut managed = world
+        .remove_resource::<ManagedPlanarReflections>()
+        .unwrap_or_default();
+    managed.rigs_scratch.clear();
+    if let Some(query) = QueryState::<(Entity, &WaterPlanarReflectionRig3d)>::try_new(world) {
+        managed
+            .rigs_scratch
+            .extend(query.iter_manual(world).map(|(entity, rig)| (entity, *rig)));
+    }
+    // Also discover owned cameras whose rig was dropped before its first successful extract.
+    if let Some(query) = QueryState::<(Entity, &OwnedPlanarReflectionCamera)>::try_new(world) {
+        for (entity, owned) in query.iter_manual(world) {
+            managed.owned_cameras.entry(owned.0).or_insert(entity);
+        }
+    }
+
+    if managed.rigs_scratch.is_empty()
+        && managed.active_consumers.is_empty()
+        && managed.owned_cameras.is_empty()
+    {
+        world.insert_resource(managed);
+        return;
+    }
+
+    managed
+        .rigs_scratch
+        .sort_unstable_by_key(|(entity, _)| *entity);
+    managed.seen_images.clear();
+    for (_, rig) in &managed.rigs_scratch {
+        managed.seen_images.insert(rig.target.image());
+    }
+
+    let stale_images: Vec<Handle<RenderImage2d>> = managed
+        .active_consumers
+        .keys()
+        .chain(managed.owned_cameras.keys())
+        .copied()
+        .filter(|image| !managed.seen_images.contains(image))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    for image in stale_images {
+        retire_managed_reflection(world, &mut managed, image, true);
+    }
+
+    if managed.rigs_scratch.is_empty() {
+        world.insert_resource(managed);
+        return;
+    }
+
+    let Some(mut three_d_views) = world
         .get_resource::<AdditionalViews>()
         .and_then(|views| views.views(ViewDimension::ThreeD))
         .map(<[ExtractedView]>::to_vec)
     else {
+        world.insert_resource(managed);
         return;
     };
+    three_d_views.sort_unstable_by_key(|view| (view.order, view.camera_entity, view.id));
 
-    let rigs: Vec<WaterPlanarReflectionRig3d> =
-        if let Some(query) = QueryState::<&WaterPlanarReflectionRig3d>::try_new(world) {
-            query.iter_manual(world).copied().collect()
-        } else {
-            Vec::new()
-        };
-
-    let active_images: HashSet<Handle<RenderImage2d>> =
-        rigs.iter().map(|rig| rig.target.image()).collect();
-    let stale_images: Vec<Handle<RenderImage2d>> = world
-        .get_resource::<ManagedPlanarReflections>()
-        .map(|managed| {
+    managed.water_layers.clear();
+    if let Some(query) = QueryState::<(
+        &Water3d,
+        &WaterPlanarReflection,
+        Option<&InheritedVisibility>,
+    )>::try_new(world)
+    {
+        for (water, binding, visibility) in query.iter_manual(world) {
+            if visibility.is_some_and(|v| !v.get()) || !water.has_surface() {
+                continue;
+            }
             managed
-                .0
-                .keys()
-                .copied()
-                .filter(|image| !active_images.contains(image))
-                .collect()
-        })
-        .unwrap_or_default();
-    for image in stale_images {
-        retire_managed_reflection(world, image);
-    }
-    if rigs.is_empty() {
-        return;
-    }
-
-    let mut water_layers: HashMap<Handle<RenderImage2d>, RenderLayers> = HashMap::new();
-    if let Some(query) = QueryState::<(&Water3d, &WaterPlanarReflection)>::try_new(world) {
-        for (water, binding) in query.iter_manual(world) {
-            water_layers
+                .water_layers
                 .entry(binding.0)
                 .and_modify(|layers| *layers = layers.union(water.render_layers))
                 .or_insert(water.render_layers);
         }
     }
 
-    let mut extra_views = Vec::with_capacity(rigs.len());
-    for rig in rigs {
+    managed.seen_images.clear();
+    managed.seen_views.clear();
+    managed.extra_views.clear();
+    let rigs_len = managed.rigs_scratch.len();
+    for idx in 0..rigs_len {
+        let (_, rig) = managed.rigs_scratch[idx];
         let image = rig.target.image();
-        let required_layers = water_layers.get(&image).copied();
-        let main = three_d_views.iter().find(|view| {
+        if !managed.seen_images.insert(image) || !managed.seen_views.insert(rig.view_id) {
+            continue;
+        }
+        let Some(&required_layers) = managed.water_layers.get(&image) else {
+            retire_managed_reflection(world, &mut managed, image, false);
+            continue;
+        };
+
+        let mut planned = None;
+        for view in &three_d_views {
             if world
                 .get::<PlanarReflectionGuard>(view.camera_entity)
                 .is_some()
@@ -427,62 +504,75 @@ fn extract_planar_reflections(world: &mut World) {
                 || view.target == RenderTarget::Image(image)
                 || view.id == rig.view_id
             {
-                return false;
+                continue;
             }
-            if let Some(required) = required_layers {
-                let cam_layers = world
-                    .get::<RenderLayers>(view.camera_entity)
-                    .copied()
-                    .unwrap_or_default();
-                if (cam_layers.bits() & required.bits()) == 0 {
-                    return false;
-                }
+            let cam_layers = world
+                .get::<RenderLayers>(view.camera_entity)
+                .copied()
+                .unwrap_or_default();
+            if (cam_layers.bits() & required_layers.bits()) == 0 {
+                continue;
             }
-            true
-        });
+            if let Ok(plan) = rig.prepare_extracted_reflection_view(world, view) {
+                planned = Some(plan);
+                break;
+            }
+        }
 
-        let Some(main) = main else {
-            retire_managed_reflection(world, image);
-            continue;
-        };
-        match rig.prepare_extracted_reflection_view(world, main) {
-            Ok(plan) => {
-                let consumer_changed = world
-                    .get_resource::<ManagedPlanarReflections>()
-                    .and_then(|managed| managed.0.get(&image).copied())
-                    .is_some_and(|prev| prev != plan.dependency.consumer);
-                let mut targets = world.get_resource_or_init::<RenderImageTargets>();
-                if consumer_changed {
-                    targets.remove(image);
-                }
-                targets.insert(plan.target);
-                targets.add_dependency(plan.dependency);
-                world
-                    .get_resource_or_init::<ManagedPlanarReflections>()
-                    .0
-                    .insert(image, plan.dependency.consumer);
-                extra_views.push(plan.view);
+        if let Some(plan) = planned {
+            let prev_consumer = managed.active_consumers.get(&image).copied();
+            let mut targets = world.get_resource_or_init::<RenderImageTargets>();
+            if let Some(prev) = prev_consumer
+                && prev != plan.dependency.consumer
+            {
+                targets.remove_dependency(RenderTargetDependency {
+                    producer: image,
+                    consumer: prev,
+                });
             }
-            Err(_) => retire_managed_reflection(world, image),
+            targets.insert(plan.target);
+            targets.add_dependency(plan.dependency);
+            managed
+                .active_consumers
+                .insert(image, plan.dependency.consumer);
+            managed.extra_views.push(plan.view);
+        } else {
+            retire_managed_reflection(world, &mut managed, image, false);
         }
     }
 
-    if !extra_views.is_empty() {
+    if !managed.extra_views.is_empty() {
         world
             .resource_mut::<AdditionalViews>()
-            .extend(ViewDimension::ThreeD, extra_views);
+            .extend(ViewDimension::ThreeD, managed.extra_views.drain(..));
     }
+    world.insert_resource(managed);
 }
 
-fn retire_managed_reflection(world: &mut World, image: Handle<RenderImage2d>) {
-    if let Some(mut targets) = world.get_resource_mut::<RenderImageTargets>() {
+fn retire_managed_reflection(
+    world: &mut World,
+    managed: &mut ManagedPlanarReflections,
+    image: Handle<RenderImage2d>,
+    permanent: bool,
+) {
+    if let Some(prev_consumer) = managed.active_consumers.remove(&image)
+        && let Some(mut targets) = world.get_resource_mut::<RenderImageTargets>()
+    {
+        targets.remove_dependency(RenderTargetDependency {
+            producer: image,
+            consumer: prev_consumer,
+        });
+        if permanent {
+            targets.remove(image);
+        }
+    } else if permanent && let Some(mut targets) = world.get_resource_mut::<RenderImageTargets>() {
         targets.remove(image);
     }
     if let Some(mut reflections) = world.get_resource_mut::<WaterPlanarReflections>() {
         reflections.remove(image);
     }
-    if let Some(mut managed) = world.get_resource_mut::<ManagedPlanarReflections>() {
-        managed.0.remove(&image);
+    if permanent && let Some(camera) = managed.owned_cameras.remove(&image) {
+        let _ = world.despawn(camera);
     }
 }
 

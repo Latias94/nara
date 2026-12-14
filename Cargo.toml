@@ -361,7 +361,7 @@ required-features = ["desktop-winit", "world-3d", "physics-3d", "presentation-ui
 [[example]]
 name = "ghibli_seasons"
 path = "examples/ghibli_seasons/main.rs"
-required-features = ["desktop-winit", "world-3d", "gi-3d", "camera-rig-3d", "presentation-ui", "gpu-timestamps", "debug-hud"]
+required-features = ["desktop-winit", "shader-wesl", "world-3d", "gi-3d", "camera-rig-3d", "presentation-ui", "gpu-timestamps", "debug-hud"]
 
 [[example]]
 name = "character_physics_showcase"

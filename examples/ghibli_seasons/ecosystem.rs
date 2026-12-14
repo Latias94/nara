@@ -4,7 +4,7 @@ use crate::{
     DemoResult,
     materials::{Finish, dress},
     seasons::{SeasonClimate, SeasonController},
-    terrain_river::ValleyHydrologyRig,
+    terrain_river::{ValleyHydrologyRig, WATER_RENDER_LAYER},
     world_layout::*,
 };
 use nara::{
@@ -336,8 +336,69 @@ fn rates(c: &SeasonClimate) -> [f32; 5] {
         c.spray_rate,
     ]
 }
+fn particle_mesh(kind: usize) -> DemoResult<MeshAsset> {
+    match kind {
+        0 => flake_mesh(false),
+        2 => flake_mesh(true),
+        1 => {
+            // Faceted glowing 3D lantern-firefly octahedron.
+            let r = 0.46;
+            let points = vec![
+                Vec3::new(0.0, r * 1.15, 0.0),
+                Vec3::new(r, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, r),
+                Vec3::new(-r, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, -r),
+                Vec3::new(0.0, -r * 1.15, 0.0),
+            ];
+            let tris = vec![
+                0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1, 5, 2, 1, 5, 3, 2, 5, 4, 3, 5, 1, 4,
+            ];
+            let uv = vec![Vec2::splat(0.5); points.len()];
+            let mesh = MeshAsset::new(
+                points,
+                tris,
+                MeshAttributes {
+                    tex_coords_0: Some(uv),
+                    ..Default::default()
+                },
+            )?;
+            Ok(MeshBuilder3d::from_mesh(&mesh)?.build()?)
+        }
+        _ => {
+            // Six-pointed 3D crystalline snowflake star with slight axial thickness.
+            let mut points = vec![Vec3::new(0.0, 0.06, 0.0), Vec3::new(0.0, -0.06, 0.0)];
+            let mut uv = vec![Vec2::splat(0.5); 2];
+            let mut tris = Vec::new();
+            let ring = 12u32;
+            for i in 0..ring {
+                let angle = TAU * i as f32 / ring as f32;
+                let (s, c) = angle.sin_cos();
+                let rad = if i % 2 == 0 { 0.56 } else { 0.21 };
+                points.push(Vec3::new(s * rad, 0.0, c * rad));
+                uv.push(Vec2::new(0.5 + 0.5 * s, 0.5 + 0.5 * c));
+            }
+            for i in 0..ring {
+                let a = 2 + i;
+                let b = 2 + (i + 1) % ring;
+                tris.extend([0, a, b, 1, b, a]);
+            }
+            let mesh = MeshAsset::new(
+                points,
+                tris,
+                MeshAttributes {
+                    tex_coords_0: Some(uv),
+                    ..Default::default()
+                },
+            )?;
+            Ok(MeshBuilder3d::from_mesh(&mesh)?.build()?)
+        }
+    }
+}
+
 fn particles(world: &mut World, climate: &SeasonClimate) -> DemoResult<[Entity; 5]> {
     let mut ids = [Entity::PLACEHOLDER; 5];
+    let layers = RenderLayers::DEFAULT.with(WATER_RENDER_LAYER);
     for (i, rate) in rates(climate).into_iter().enumerate() {
         let pink = Color::rgb(1.0, 0.46, 0.61);
         let (origin, span, size, life, from, to) = match i {
@@ -352,7 +413,7 @@ fn particles(world: &mut World, climate: &SeasonClimate) -> DemoResult<[Entity; 
             1 => (
                 Vec3::new(-2.0, 2.15, 6.0),
                 Vec3::new(16.0, 1.25, 16.0),
-                0.125,
+                0.105,
                 5.0,
                 Color::rgb(2.65, 2.36, 0.32),
                 Color::rgba(1.0, 1.5, 0.12, 0.0),
@@ -368,7 +429,7 @@ fn particles(world: &mut World, climate: &SeasonClimate) -> DemoResult<[Entity; 
             3 => (
                 Vec3::new(-3.0, 15.5, 5.0),
                 Vec3::new(29.0, 5.0, 32.0),
-                0.114,
+                0.095,
                 14.0,
                 Color::WHITE,
                 Color::rgba(0.87, 0.93, 1.0, 0.72),
@@ -382,7 +443,7 @@ fn particles(world: &mut World, climate: &SeasonClimate) -> DemoResult<[Entity; 
                 Color::rgba(0.8, 0.95, 1.0, 0.0),
             ),
         };
-        let mesh = i == 0 || i == 2;
+        let mesh = i < 4;
         let drift = i == 1;
         let spray = i == 4;
         let emitter = GpuParticleEmitter3d {
@@ -407,16 +468,16 @@ fn particles(world: &mut World, climate: &SeasonClimate) -> DemoResult<[Entity; 
             },
             angular_velocity_min: Vec3::splat(-PI),
             angular_velocity_max: Vec3::splat(PI),
-            aerodynamic_drag: if mesh { 0.43 } else { 0.0 },
-            flutter_lift: if mesh { 0.39 } else { 0.0 },
+            aerodynamic_drag: if i == 0 || i == 2 { 0.43 } else { 0.15 },
+            flutter_lift: if i == 0 || i == 2 { 0.39 } else { 0.08 },
             curl_turbulence_strength: if spray { 0.13 } else { 0.48 },
             curl_turbulence_scale: 0.74,
             wind_influence: [0.56, 0.06, 0.57, 0.24, 0.04][i],
             world_interaction: GpuParticleWorldInteraction3d {
                 collide_terrain_field: !drift && !spray,
-                float_on_hydrology: mesh || i == 3,
+                float_on_hydrology: i == 0 || i == 2 || i == 3,
                 melt_on_warm_surface: i == 3,
-                settle_lifetime_seconds: if mesh { 5.5 } else { 1.35 },
+                settle_lifetime_seconds: if i == 0 || i == 2 { 5.5 } else { 1.35 },
                 ..Default::default()
             },
             start_size: size,
@@ -432,15 +493,37 @@ fn particles(world: &mut World, climate: &SeasonClimate) -> DemoResult<[Entity; 
             ..Default::default()
         };
         emitter.validate()?;
-        let mut entity = world.spawn((emitter, Transform3d::from_translation(origin)));
+        let mut entity = world.spawn((emitter, layers, Transform3d::from_translation(origin)));
         if mesh {
-            entity.insert(GpuParticleMesh3d(AssetSlot::inline(flake_mesh(i == 2)?)));
+            entity.insert(GpuParticleMesh3d(AssetSlot::inline(particle_mesh(i)?)));
         } else {
             entity.insert(GpuParticleAtlas3d(AssetSlot::inline(motes_atlas(i)?)));
         }
         ids[i] = entity.id();
     }
     Ok(ids)
+}
+
+pub fn bind_particle_collision_camera(world: &mut World, camera: Entity) {
+    let emitters = world.resource::<ValleyEcosystemRig>().emitters;
+    for id in emitters {
+        if let Some(mut emitter) = world.get_mut::<GpuParticleEmitter3d>(id) {
+            emitter.collision_camera = Some(camera);
+        }
+    }
+}
+
+pub fn reset_particles_for_climate(world: &mut World, climate: &SeasonClimate) {
+    let emitters = world.resource::<ValleyEcosystemRig>().emitters;
+    for (id, rate) in emitters.into_iter().zip(rates(climate)) {
+        if let Some(mut emitter) = world.get_mut::<GpuParticleEmitter3d>(id) {
+            emitter.spawn_rate = rate;
+            emitter.initial_burst = (rate * 0.6) as u32;
+        }
+        if let Some(mut playback) = world.get_mut::<GpuParticlePlayback>(id) {
+            playback.restart();
+        }
+    }
 }
 
 pub fn spawn_ecosystem(world: &mut World, climate: &SeasonClimate) -> DemoResult<()> {

@@ -296,6 +296,10 @@ impl RenderFeature3d for WaterFeature3d {
             self.rivers
                 .retain(|entity, _| query.get_manual(world, *entity).is_ok());
             for (entity, river) in query.iter_manual(world) {
+                if river.hydrology_only {
+                    self.rivers.remove(&entity);
+                    continue;
+                }
                 if self
                     .rivers
                     .get(&entity)
