@@ -761,7 +761,7 @@ fn frame(app: &mut App) {
     {
         app.step_fixed(Duration::from_millis(16)).unwrap();
     } else {
-        app.update_with_delta(Duration::from_millis(1)).unwrap();
+        app.update_with_delta(Duration::ZERO).unwrap();
     }
 }
 
@@ -975,10 +975,17 @@ fn rerecast_obstacle_rebakes_only_overlapping_tiles_and_agents_replan_around_it(
             .iter()
             .any(|waypoint| (waypoint.z - 2.0).abs() > 1.0)
     );
-    assert!(replanned.tile_corridor().iter().any(|stamp| {
-        original_route
+    let current = app.world().resource::<TiledNavMesh3d>();
+    assert!(
+        replanned
+            .tile_corridor()
             .iter()
-            .any(|old| old.coord == stamp.coord && old.generation != stamp.generation)
+            .all(|stamp| { current.tile_generation(stamp.coord) == Some(stamp.generation) })
+    );
+    assert!(replanned.tile_corridor().iter().any(|stamp| {
+        originals
+            .iter()
+            .any(|(coord, generation)| *coord == stamp.coord && stamp.generation > *generation)
     }));
     for _ in 0..500 {
         if app.world().get::<NavAgent3d>(agent).unwrap().is_finished() {

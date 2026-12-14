@@ -75,6 +75,10 @@ pub(crate) fn run(output_dir: Option<&Path>) -> DemoResult {
                 adapter.device_type,
                 OffscreenRunnerConfig::default().gpu_timeout,
             ),
+            readback_timeout: crate::showcase_verify::submission_timeout(
+                adapter.device_type,
+                OffscreenRunnerConfig::default().readback_timeout,
+            ),
             ..Default::default()
         },
     )?;

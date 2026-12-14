@@ -2783,6 +2783,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "nara_core",
+ "nara_nav",
  "nara_physics",
  "nara_physics3d",
  "nara_reflect",

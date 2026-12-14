@@ -167,12 +167,17 @@ fn build_runner(
     let start = Instant::now();
     let mut app = App::new();
     app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
+    let device_type = gpu.adapter().get_info().device_type;
     let config = OffscreenRunnerConfig {
         warmup_frames: WARMUP_FRAMES,
         assert_zero_steady_allocations: true,
         gpu_timeout: crate::showcase_verify::submission_timeout(
-            gpu.adapter().get_info().device_type,
+            device_type,
             OffscreenRunnerConfig::default().gpu_timeout,
+        ),
+        readback_timeout: crate::showcase_verify::submission_timeout(
+            device_type,
+            OffscreenRunnerConfig::default().readback_timeout,
         ),
         diagnostics: true,
         ..Default::default()

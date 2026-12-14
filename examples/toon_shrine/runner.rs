@@ -102,6 +102,10 @@ fn run_offscreen_session(
             info.device_type,
             Duration::from_secs(10),
         ),
+        readback_timeout: crate::showcase_verify::submission_timeout(
+            info.device_type,
+            OffscreenRunnerConfig::default().readback_timeout,
+        ),
         diagnostics: true,
         ..Default::default()
     };

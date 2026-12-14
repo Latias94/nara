@@ -141,10 +141,15 @@ pub fn offscreen_scene(
 ) -> DemoResult<(OffscreenRunnerBuilder, SceneHandles)> {
     let mut app = App::new();
     app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
+    let device_type = gpu.adapter().get_info().device_type;
     let config = OffscreenRunnerConfig {
         warmup_frames: WARMUP_FRAMES,
         assert_zero_steady_allocations: true,
-        gpu_timeout: submission_timeout(gpu.adapter().get_info().device_type, GPU_TIMEOUT),
+        gpu_timeout: submission_timeout(device_type, GPU_TIMEOUT),
+        readback_timeout: submission_timeout(
+            device_type,
+            OffscreenRunnerConfig::default().readback_timeout,
+        ),
         diagnostics,
         ..Default::default()
     };
