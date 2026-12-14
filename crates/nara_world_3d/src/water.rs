@@ -45,6 +45,7 @@ use self::{
 };
 
 use crate::{OceanSpectrumConfig, River3d, Water3d, WaterPhase3d};
+pub(crate) use reflection::install_planar_reflection_extraction;
 pub use reflection::{
     PlanarReflectionEnvironmentOverrides, PlanarReflectionError, PlanarReflectionGuard,
     PlanarReflectionView3d, WaterPlanarReflection, WaterPlanarReflectionRig3d,

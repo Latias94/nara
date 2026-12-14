@@ -295,7 +295,8 @@ pub mod prelude {
     pub use nara_save::prelude::*;
     #[cfg(feature = "scene-3d")]
     pub use nara_scene::{
-        FloatingOrigin3d, FloatingOriginSettings3d, Spline3d, WorldOriginOffset3d,
+        EnvironmentFrame3d, EnvironmentHistory3d, FloatingOrigin3d, FloatingOriginSettings3d,
+        Spline3d, SurfaceAccumulationTargets3d, WindPhase3d, WorldOriginOffset3d,
         WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet, WorldWind3d,
         spatial::{Frustum, MorphWeights3d, ViewVisibility},
     };

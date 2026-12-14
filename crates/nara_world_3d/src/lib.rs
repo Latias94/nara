@@ -206,6 +206,7 @@ fn install_render(app: &mut App) -> Result<(), PluginError> {
         .ok_or_else(missing_pass)?;
     install_world_3d_features(pass);
     app.init_resource::<WaterPlanarReflections>()?;
+    water::install_planar_reflection_extraction(app)?;
     Ok(())
 }
 

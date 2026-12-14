@@ -1,16 +1,19 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use nara_app::{App, CoreStage, PluginError};
 use nara_asset::Handle;
 use nara_core::{Color, Mat4, Vec3, Vec4, ViewMapping3d, ViewportRect};
-use nara_ecs::{Component, Entity, QueryState, Resource, World};
+use nara_ecs::{Component, Entity, IntoScheduleConfigs, QueryState, Resource, World};
 use nara_render_3d::{
     AtmosphericSky3d, AutoExposure3d, Camera3d, EnvironmentMap, EnvironmentSettings3d, Fog3d,
     Skybox,
 };
 use nara_render_core::{
-    ExtractedView, PostProcessMode, RenderFramePacket, RenderFrameSourceGeneration, RenderImage2d,
-    RenderImagePacket, RenderTarget, RenderTargetDependency, RenderViewId,
+    Extent2d, ExtractedView, PostProcessMode, RenderFramePacket, RenderFrameSourceGeneration,
+    RenderImage2d, RenderImagePacket, RenderImageTargets, RenderTarget, RenderTargetDependency,
+    RenderViewId, ViewDimension,
     gpu::{GpuContext, GpuWorkStatus, WgpuImageOutput, WgpuRenderError},
+    view::{AdditionalViews, RenderExtractSet},
 };
 use nara_render_data::{RenderLayers, TemporalJitter3d};
 use thiserror::Error;
@@ -27,8 +30,11 @@ pub struct WaterPlanarReflection(pub Handle<RenderImage2d>);
 pub struct PlanarReflectionGuard;
 
 /// A persistent camera and image target for one planar reflection.
-/// Call [`Self::prepare_reflection_view`] when assembling the consuming frame.
-#[derive(Clone, Copy, Debug)]
+///
+/// Spawn this component in an [`App`] with [`crate::World3dRenderPlugin`] for automatic
+/// single-submission HDR reflection extraction, or call [`Self::prepare_reflection_view`]
+/// directly when assembling a custom [`nara_render_core::RenderFrameBuilder`] batch.
+#[derive(Clone, Copy, Debug, Component)]
 pub struct WaterPlanarReflectionRig3d {
     pub plane_origin: Vec3,
     /// Unit length is recovered when planning. The normal points to the retained half-space.
@@ -73,6 +79,8 @@ pub enum PlanarReflectionError {
     InvalidView,
     #[error("the water plane or its intersection with the reflected frustum is degenerate")]
     InvalidPlane,
+    #[error("failed to allocate planar reflection image or view identity")]
+    TargetAllocation,
 }
 
 /// Mirrors a captured camera and clips the reflection to the water plane in reverse-Z.
@@ -219,6 +227,39 @@ pub fn plan_planar_reflection_view(
 }
 
 impl WaterPlanarReflectionRig3d {
+    /// Allocates a persistent HDR reflection target, auxiliary camera entity, and view ID.
+    pub fn create(
+        world: &mut World,
+        plane_origin: Vec3,
+        plane_normal: Vec3,
+        extent: Extent2d,
+    ) -> Result<Self, PlanarReflectionError> {
+        let image = RenderImage2d::allocate_handle()
+            .map_err(|_| PlanarReflectionError::TargetAllocation)?;
+        let target = RenderImagePacket::new(image, extent)
+            .map_err(|_| PlanarReflectionError::TargetAllocation)?
+            .with_hdr()
+            .with_post_process_mode(PostProcessMode::Disabled);
+        let view_id = RenderViewId::try_acquire().ok_or(PlanarReflectionError::TargetAllocation)?;
+        let camera_entity = world
+            .spawn((
+                Camera3d {
+                    enabled: false,
+                    ..Default::default()
+                },
+                PlanarReflectionGuard,
+            ))
+            .id();
+        Ok(Self {
+            plane_origin,
+            plane_normal,
+            reflection_layer_exclude: RenderLayers::NONE,
+            target,
+            camera_entity,
+            view_id,
+        })
+    }
+
     /// Configures a receiver and excludes all layers on which it draws from the producer view.
     /// Reserve a dedicated water layer to preserve other draws in the same main view.
     pub fn bind_water(&mut self, water: &mut Water3d) -> WaterPlanarReflection {
@@ -236,6 +277,40 @@ impl WaterPlanarReflectionRig3d {
         main: &ExtractedView,
         generation: RenderFrameSourceGeneration,
         frame_index: u64,
+    ) -> Result<PlanarReflectionView3d, PlanarReflectionError> {
+        let plan = self.configure_producer_camera(world, main)?;
+        world.resource_mut::<WaterPlanarReflections>().0.insert(
+            plan.target.image(),
+            PlanarReflection::Frame {
+                consumer: main.id,
+                generation,
+                frame_index,
+                exposure: plan.exposure_ev.exp2(),
+            },
+        );
+        Ok(plan)
+    }
+
+    fn prepare_extracted_reflection_view(
+        &self,
+        world: &mut World,
+        main: &ExtractedView,
+    ) -> Result<PlanarReflectionView3d, PlanarReflectionError> {
+        let plan = self.configure_producer_camera(world, main)?;
+        world.resource_mut::<WaterPlanarReflections>().0.insert(
+            plan.target.image(),
+            PlanarReflection::Extracted {
+                consumer: main.id,
+                exposure: plan.exposure_ev.exp2(),
+            },
+        );
+        Ok(plan)
+    }
+
+    fn configure_producer_camera(
+        &self,
+        world: &mut World,
+        main: &ExtractedView,
     ) -> Result<PlanarReflectionView3d, PlanarReflectionError> {
         world
             .get_resource_or_init::<WaterPlanarReflections>()
@@ -275,16 +350,139 @@ impl WaterPlanarReflectionRig3d {
         inherit.component::<EnvironmentMap>(overrides.environment_map);
         inherit.component::<EnvironmentSettings3d>(overrides.environment_settings);
         inherit.component::<Fog3d>(overrides.fog);
-        world.resource_mut::<WaterPlanarReflections>().0.insert(
-            plan.target.image(),
-            PlanarReflection::Frame {
-                consumer: main.id,
-                generation,
-                frame_index,
-                exposure: plan.exposure_ev.exp2(),
-            },
-        );
         Ok(plan)
+    }
+}
+
+#[derive(Default, Resource)]
+struct ManagedPlanarReflections(HashMap<Handle<RenderImage2d>, RenderTarget>);
+
+pub(crate) fn install_planar_reflection_extraction(app: &mut App) -> Result<(), PluginError> {
+    app.init_resource::<ManagedPlanarReflections>()?
+        .init_resource::<RenderImageTargets>()?
+        .add_systems(
+            CoreStage::Extract,
+            extract_planar_reflections
+                .in_set(RenderExtractSet::AdditionalViews)
+                .after(RenderExtractSet::Camera3d),
+        )?;
+    Ok(())
+}
+
+fn extract_planar_reflections(world: &mut World) {
+    let Some(three_d_views) = world
+        .get_resource::<AdditionalViews>()
+        .and_then(|views| views.views(ViewDimension::ThreeD))
+        .map(<[ExtractedView]>::to_vec)
+    else {
+        return;
+    };
+
+    let rigs: Vec<WaterPlanarReflectionRig3d> =
+        if let Some(query) = QueryState::<&WaterPlanarReflectionRig3d>::try_new(world) {
+            query.iter_manual(world).copied().collect()
+        } else {
+            Vec::new()
+        };
+
+    let active_images: HashSet<Handle<RenderImage2d>> =
+        rigs.iter().map(|rig| rig.target.image()).collect();
+    let stale_images: Vec<Handle<RenderImage2d>> = world
+        .get_resource::<ManagedPlanarReflections>()
+        .map(|managed| {
+            managed
+                .0
+                .keys()
+                .copied()
+                .filter(|image| !active_images.contains(image))
+                .collect()
+        })
+        .unwrap_or_default();
+    for image in stale_images {
+        retire_managed_reflection(world, image);
+    }
+    if rigs.is_empty() {
+        return;
+    }
+
+    let mut water_layers: HashMap<Handle<RenderImage2d>, RenderLayers> = HashMap::new();
+    if let Some(query) = QueryState::<(&Water3d, &WaterPlanarReflection)>::try_new(world) {
+        for (water, binding) in query.iter_manual(world) {
+            water_layers
+                .entry(binding.0)
+                .and_modify(|layers| *layers = layers.union(water.render_layers))
+                .or_insert(water.render_layers);
+        }
+    }
+
+    let mut extra_views = Vec::with_capacity(rigs.len());
+    for rig in rigs {
+        let image = rig.target.image();
+        let required_layers = water_layers.get(&image).copied();
+        let main = three_d_views.iter().find(|view| {
+            if world
+                .get::<PlanarReflectionGuard>(view.camera_entity)
+                .is_some()
+                || view.camera_entity == rig.camera_entity
+                || view.target == RenderTarget::Image(image)
+                || view.id == rig.view_id
+            {
+                return false;
+            }
+            if let Some(required) = required_layers {
+                let cam_layers = world
+                    .get::<RenderLayers>(view.camera_entity)
+                    .copied()
+                    .unwrap_or_default();
+                if (cam_layers.bits() & required.bits()) == 0 {
+                    return false;
+                }
+            }
+            true
+        });
+
+        let Some(main) = main else {
+            retire_managed_reflection(world, image);
+            continue;
+        };
+        match rig.prepare_extracted_reflection_view(world, main) {
+            Ok(plan) => {
+                let consumer_changed = world
+                    .get_resource::<ManagedPlanarReflections>()
+                    .and_then(|managed| managed.0.get(&image).copied())
+                    .is_some_and(|prev| prev != plan.dependency.consumer);
+                let mut targets = world.get_resource_or_init::<RenderImageTargets>();
+                if consumer_changed {
+                    targets.remove(image);
+                }
+                targets.insert(plan.target);
+                targets.add_dependency(plan.dependency);
+                world
+                    .get_resource_or_init::<ManagedPlanarReflections>()
+                    .0
+                    .insert(image, plan.dependency.consumer);
+                extra_views.push(plan.view);
+            }
+            Err(_) => retire_managed_reflection(world, image),
+        }
+    }
+
+    if !extra_views.is_empty() {
+        world
+            .resource_mut::<AdditionalViews>()
+            .extend(ViewDimension::ThreeD, extra_views);
+    }
+}
+
+fn retire_managed_reflection(world: &mut World, image: Handle<RenderImage2d>) {
+    if let Some(mut targets) = world.get_resource_mut::<RenderImageTargets>() {
+        targets.remove(image);
+    }
+    if let Some(mut reflections) = world.get_resource_mut::<WaterPlanarReflections>() {
+        reflections.remove(image);
+    }
+    if let Some(mut managed) = world.get_resource_mut::<ManagedPlanarReflections>() {
+        managed.0.remove(&image);
     }
 }
 
@@ -316,6 +514,10 @@ pub(super) enum PlanarReflection {
         frame_index: u64,
         exposure: f32,
     },
+    Extracted {
+        consumer: RenderViewId,
+        exposure: f32,
+    },
     Published {
         device: wgpu::Device,
         output: WgpuImageOutput,
@@ -340,6 +542,9 @@ impl PlanarReflection {
             } if (*consumer, *generation, *frame_index)
                 == (view, packet.source_generation(), packet.frame_index()) =>
             {
+                Some((packet.frame_image_output(image)?, *exposure))
+            }
+            Self::Extracted { consumer, exposure } if *consumer == view => {
                 Some((packet.frame_image_output(image)?, *exposure))
             }
             Self::Published {
@@ -403,7 +608,7 @@ impl WaterPlanarReflections {
     pub fn remove(&mut self, image: Handle<RenderImage2d>) -> Option<WgpuImageOutput> {
         match self.0.remove(&image)? {
             PlanarReflection::Published { output, .. } => Some(output),
-            PlanarReflection::Frame { .. } => None,
+            PlanarReflection::Frame { .. } | PlanarReflection::Extracted { .. } => None,
         }
     }
 }

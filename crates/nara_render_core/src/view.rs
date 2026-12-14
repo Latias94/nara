@@ -74,6 +74,21 @@ impl AdditionalViews {
         Ok(())
     }
 
+    /// Appends auxiliary views to a dimension whose primary capture succeeded this frame.
+    pub fn extend(
+        &mut self,
+        dimension: ViewDimension,
+        extra: impl IntoIterator<Item = ExtractedView>,
+    ) {
+        let contribution = match dimension {
+            ViewDimension::TwoD => &mut self.two_d,
+            ViewDimension::ThreeD => &mut self.three_d,
+        };
+        if !contribution.failed {
+            contribution.views.extend(extra);
+        }
+    }
+
     /// Returns a contribution, or `None` when its most recent capture failed.
     #[must_use]
     pub fn views(&self, dimension: ViewDimension) -> Option<&[ExtractedView]> {
