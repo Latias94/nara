@@ -11,7 +11,9 @@ use nara_asset::{
     cook::ImportCache,
     cooked::{AssetBuildManifest, NpakArchive, SegmentId},
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
-    load_asset_sync, prepare_asset,
+    load_asset_sync,
+    model::{MeshAsset, MeshAttributes},
+    prepare_asset,
     source::ProjectAssetSource,
     watch::ProjectImportWatchPlugin,
 };
@@ -21,9 +23,9 @@ use nara_cook::{
     process::ProjectTrust,
     schema::builtin_subsystem_schemas,
 };
-use nara_core::{AssetId, DocumentId, IVec3, vfs::DirAssetSource};
+use nara_core::{AssetId, DocumentId, IVec3, Vec3, vfs::DirAssetSource};
 use nara_reflect::ComponentSchema;
-use nara_render_data::{GpuParticleEmitter2d, MeshSkin2d};
+use nara_render_data::{GpuParticleEmitter2d, GpuParticleEmitter3d, MeshSkin2d};
 use nara_scene::{
     PrefabAssetLoader, SceneAsset, SceneAssetLoader, StreamingVolume3d, WorldPartitionCellSource,
     WorldPartitionGridSource,
@@ -39,6 +41,75 @@ const VOLUME: u8 = 5;
 const IMAGES: u8 = 6;
 const RAW: u8 = 7;
 const IMAGE_BUNDLE_IMPORTER: &str = "fixture.preview-images";
+
+#[test]
+fn cook_and_preview_require_mesh_and_atlas_products_for_3d_particles() {
+    let mesh = AssetProductRef::named(asset_id(IMAGES), "particle-mesh").unwrap();
+    let atlas = image_product("particles");
+    let wrong = image_product("not-an-image");
+    for prefab in [false, true] {
+        let project = Project::new();
+        project.images();
+        let entry = |mesh, atlas| {
+            project.entry(
+                prefab,
+                row_with("3D particles", |row| {
+                    row.set(&GpuParticleEmitter3d {
+                        mesh: Some(mesh),
+                        atlas_texture: Some(atlas),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                }),
+            )
+        };
+        let kind = entry(mesh, atlas);
+        let archive = NpakArchive::open(&project.cook().unwrap().archive).unwrap();
+        let bytes = archive.read_product_kind(product(ENTRY), kind).unwrap();
+        let mut required = vec![mesh, atlas];
+        required.sort_unstable();
+        assert_eq!(wire_dependencies(kind, &bytes), (required, Vec::new()));
+        let preview = project
+            .preview()
+            .backend()
+            .read_product(product(ENTRY), Some(kind))
+            .unwrap();
+        for (target, kind) in [(mesh, NpakEntryKind::Mesh), (atlas, NpakEntryKind::Image)] {
+            assert!(preview.dependency_edges.iter().any(|edge| {
+                edge.target == target
+                    && edge.expected_kind == Some(kind)
+                    && edge.kind == AssetDependencyKind::Hard
+            }));
+        }
+
+        for (mesh, atlas, expected) in [
+            (wrong, atlas, NpakEntryKind::Mesh),
+            (mesh, wrong, NpakEntryKind::Image),
+        ] {
+            entry(mesh, atlas);
+            let error = project.cook().unwrap_err();
+            assert!(
+                matches!(error, DeliveryError::WrongProductKind {
+                owner, reference, expected: kind, actual: NpakEntryKind::Raw,
+            } if owner == product(ENTRY) && reference == wrong && kind == expected),
+                "{error}"
+            );
+            let source = project.preview();
+            let error = if prefab {
+                prepare_asset(&source, asset_id(ENTRY), &PrefabAssetLoader::default()).map(drop)
+            } else {
+                prepare_asset(&source, asset_id(ENTRY), &SceneAssetLoader::default()).map(drop)
+            }
+            .unwrap_err();
+            assert!(
+                matches!(error, AssetLoadError::Request(AssetError::WrongRuntimeProductKind {
+                reference, expected: kind, actual: NpakEntryKind::Raw,
+            }) if reference == wrong && kind == expected),
+                "{error}"
+            );
+        }
+    }
+}
 
 #[test]
 fn cook_rejects_each_wrong_kind_in_scenes_and_prefabs() {
@@ -574,6 +645,19 @@ impl Project {
                             context.named_subproduct("not-an-image")?,
                             NpakEntryKind::Raw,
                             bytes.to_vec(),
+                            Vec::new(),
+                        ),
+                        ImportedProduct::new(
+                            context.named_subproduct("particle-mesh")?,
+                            NpakEntryKind::Mesh,
+                            MeshAsset::new(
+                                vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+                                vec![0, 1, 2],
+                                MeshAttributes::default(),
+                            )
+                            .unwrap()
+                            .encode_cooked()
+                            .unwrap(),
                             Vec::new(),
                         ),
                     ],

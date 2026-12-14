@@ -20,7 +20,7 @@ use nara::{
     scene::spatial::{GlobalTransform3d, Spatial3dPlugin, SpatialPlugin, Transform3d},
     vfx3d::{
         GpuParticleEmitter3d, GpuParticleMesh3d, GpuParticleRenderer3d, GpuParticleSpawnShape3d,
-        Vfx3dSimulationPlugin, install_vfx_3d,
+        GpuParticleWorldInteraction3d, Vfx3dSimulationPlugin, install_vfx_3d,
     },
     world3d::{
         Heightfield3dAsset, River3d, RiverControlPoint3d, SurfaceAccumulation3d, Terrain3d,
@@ -37,10 +37,7 @@ fn leaf_mesh() -> MeshAsset {
 
 fn read_pixels(gpu: &GpuContext, image: &WgpuImageOutput) -> Vec<[u8; 4]> {
     let bytes = readback_rgba8(gpu, image.native_texture().unwrap()).unwrap();
-    bytes
-        .chunks_exact(4)
-        .map(|px| [px[0], px[1], px[2], px[3]])
-        .collect()
+    bytes.as_chunks::<4>().0.to_vec()
 }
 
 fn save_capture(name: &str, pixels: &[[u8; 4]]) {
@@ -171,22 +168,27 @@ fn live_world_fields_couple_terrain_river_and_gpu_mesh_particles() {
             ..Default::default()
         });
 
-        let mut base = GpuParticleEmitter3d::default();
-        base.renderer = GpuParticleRenderer3d::Mesh;
-        base.max_particles = 128;
-        base.initial_burst = 96;
-        base.spawn_rate = 0.0;
-        base.one_shot = true;
-        base.lifetime_range = Vec2::splat(6.0);
-        base.initial_velocity = Vec3::ZERO;
-        base.velocity_spread = Vec3::splat(0.05);
-        base.gravity = Vec3::new(0.0, -9.8, 0.0);
-        base.start_size = 0.55;
-        base.end_size = 0.55;
-        base.world_interaction.collide_terrain_field = true;
-        base.world_interaction.float_on_hydrology = true;
-        base.world_interaction.settle_lifetime_seconds = 6.0;
-        base.world_interaction.flow_drag = 8.0;
+        let base = GpuParticleEmitter3d {
+            renderer: GpuParticleRenderer3d::Mesh,
+            max_particles: 128,
+            initial_burst: 96,
+            spawn_rate: 0.0,
+            one_shot: true,
+            lifetime_range: Vec2::splat(6.0),
+            initial_velocity: Vec3::ZERO,
+            velocity_spread: Vec3::splat(0.05),
+            gravity: Vec3::new(0.0, -9.8, 0.0),
+            start_size: 0.55,
+            end_size: 0.55,
+            world_interaction: GpuParticleWorldInteraction3d {
+                collide_terrain_field: true,
+                float_on_hydrology: true,
+                settle_lifetime_seconds: 6.0,
+                flow_drag: 8.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
 
         // Emitter A: Magenta petals dropping onto the dry terrain mesa (x = -3.6, y = 2.0).
         // HYDROLOGY writes HYDROLOGY_DRY_HEIGHT (-65504.0) here; petals must settle on TERRAIN_HEIGHT.

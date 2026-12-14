@@ -193,25 +193,20 @@ pub(super) fn record_component_links(
             links.record_draw(owner, mesh, material);
         }
         if let Some(multi) = row.get::<MultiMesh3d>() {
-            if let Some(mesh) = multi.mesh.product_ref() {
+            let multi_material = multi
+                .material
+                .as_ref()
+                .and_then(nara_asset::AssetSlot::product_ref);
+            for mesh in std::iter::once(&multi.mesh)
+                .chain(multi.lods.iter().map(|lod| &lod.mesh))
+                .filter_map(nara_asset::AssetSlot::product_ref)
+            {
                 links
                     .product_kinds
                     .push((owner, mesh, NpakEntryKind::Mesh, true));
-                links.record_draw(
-                    owner,
-                    mesh,
-                    multi
-                        .material
-                        .as_ref()
-                        .and_then(nara_asset::AssetSlot::product_ref)
-                        .or(material),
-                );
+                links.record_draw(owner, mesh, multi_material.or(material));
             }
-            if let Some(material) = multi
-                .material
-                .as_ref()
-                .and_then(nara_asset::AssetSlot::product_ref)
-            {
+            if let Some(material) = multi_material {
                 links
                     .product_kinds
                     .push((owner, material, NpakEntryKind::Material3d, true));

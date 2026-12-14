@@ -125,7 +125,7 @@ impl DeviceData {
         let mut draws = 0;
         for (command, batch) in self.commands.iter().zip(batches) {
             raster.set_bind_group(0, bindings.groups.get(command.view)?, &[]);
-            draws += command.draw(&mut raster, record.scene, batch.instances.clone());
+            draws += command.draw_batch(&mut raster, record, batch, false);
         }
         drop(raster);
         self.commands.clear();

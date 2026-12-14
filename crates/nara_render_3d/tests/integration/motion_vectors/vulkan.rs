@@ -36,6 +36,8 @@ use nara_scene::spatial::{MorphWeights3d, Spatial3dPlugin, SpatialPlugin, Transf
 mod material_parameters;
 #[path = "multi_skin.rs"]
 mod multi_skin;
+#[path = "multimesh_lod.rs"]
+mod multimesh_lod;
 
 const EXTENT: Extent2d = Extent2d {
     width: 128,
@@ -68,6 +70,7 @@ struct Observations {
     write_history: bool,
     history_valid: Option<bool>,
     capture_color: bool,
+    capture_normals: bool,
 }
 
 struct Probe {
@@ -175,6 +178,21 @@ impl PostProcessPass for Probe {
                 color.size(),
             );
         }
+        if observed.capture_normals {
+            assert_eq!(normal.format(), wgpu::TextureFormat::Rgba16Float);
+            context.encoder.copy_texture_to_buffer(
+                normal.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 4 * u64::from(self.row) * u64::from(EXTENT.height),
+                        bytes_per_row: Some(2 * self.row),
+                        rows_per_image: None,
+                    },
+                },
+                normal.size(),
+            );
+        }
         drop(begin_color_pass(
             context.encoder,
             context.target.view,
@@ -209,7 +227,7 @@ impl Fixture {
         let row = (EXTENT.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
             label: Some("test motion readback"),
-            size: 4 * u64::from(row) * u64::from(EXTENT.height),
+            size: 6 * u64::from(row) * u64::from(EXTENT.height),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -346,7 +364,8 @@ impl Harness {
             .unwrap();
         let data = slice.get_mapped_range().unwrap();
         let (velocity, tail) = data.split_at((self.row * EXTENT.height) as usize);
-        let (depth, color) = tail.split_at(velocity.len());
+        let (depth, tail) = tail.split_at(velocity.len());
+        let (color, normal) = tail.split_at(2 * velocity.len());
         let texels = |plane: &[u8]| -> Vec<[u8; 4]> {
             plane
                 .chunks_exact(self.row as usize)
@@ -364,8 +383,8 @@ impl Harness {
             .map(|[r0, r1, g0, g1]| Vec2::new(half([r0, r1]), half([g0, g1])))
             .collect();
         let depth = texels(depth).into_iter().map(f32::from_le_bytes).collect();
-        let color = self.observations.borrow().capture_color.then(|| {
-            color
+        let rgba = |plane: &[u8]| {
+            plane
                 .chunks_exact(2 * self.row as usize)
                 .flat_map(|row| row[..EXTENT.width as usize * 8].as_chunks::<8>().0)
                 .map(|&[r0, r1, g0, g1, b0, b1, a0, a1]| {
@@ -377,13 +396,17 @@ impl Harness {
                     ]
                 })
                 .collect()
-        });
+        };
+        let observed = self.observations.borrow();
+        let color = observed.capture_color.then(|| rgba(color));
+        let normal = observed.capture_normals.then(|| rgba(normal));
         drop(data);
         self.buffer.unmap();
         Pixels {
             velocity,
             depth,
             color,
+            normal,
         }
     }
 }
@@ -405,6 +428,7 @@ struct Pixels {
     velocity: Vec<Vec2>,
     depth: Vec<f32>,
     color: Option<Vec<[f32; 4]>>,
+    normal: Option<Vec<[f32; 4]>>,
 }
 
 impl Pixels {

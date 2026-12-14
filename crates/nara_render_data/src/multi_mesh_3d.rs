@@ -221,11 +221,12 @@ impl MultiMeshLod3d {
                     level.max_screen_fraction.unwrap_or(f32::INFINITY),
                 );
                 let valid = start.0.is_finite()
+                    && start.0 > 0.0
                     && start.0 >= previous.0
                     && start.1 <= previous.1
                     && level
                         .max_screen_fraction
-                        .is_none_or(|fraction| (0.0..=1.0).contains(&fraction))
+                        .is_none_or(|fraction| fraction > 0.0 && fraction <= 1.0)
                     && start != previous;
                 previous = start;
                 valid
@@ -237,7 +238,7 @@ impl MultiMeshLod3d {
 /// Attach a `StandardMaterial` or custom `Material3d` to use the renderer's usual material interface.
 #[derive(Clone, Debug, PartialEq, Component, Schema)]
 #[require(Transform3d)]
-#[schema(id = "nara.MultiMesh3d", version = 1, group = "Rendering")]
+#[schema(id = "nara.MultiMesh3d", version = 1, group = "Rendering", validate = Self::validate)]
 pub struct MultiMesh3d {
     pub mesh: AssetSlot<MeshAsset>,
     #[schema(default)]
@@ -264,6 +265,22 @@ pub struct MultiMesh3d {
 }
 
 impl MultiMesh3d {
+    pub fn validate(&self) -> Result<(), ComponentCodecError> {
+        if !MultiMeshLod3d::valid_levels(&self.lods) {
+            return Err(ComponentCodecError::invalid_field(
+                "lods",
+                "up to two nested LOD transitions with finite positive thresholds",
+            ));
+        }
+        if !self.displacement_margin.is_finite() || self.displacement_margin < 0.0 {
+            return Err(ComponentCodecError::invalid_field(
+                "displacement_margin",
+                "a finite nonnegative mesh-local margin",
+            ));
+        }
+        Ok(())
+    }
+
     /// Instances shared geometry directly, without registering it as an asset product.
     #[must_use]
     pub fn from_mesh(
@@ -306,5 +323,50 @@ impl MultiMesh3d {
     #[must_use]
     pub const fn motion_revision(&self) -> u64 {
         self.motion_revision
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multimesh_schema_rejects_invalid_lods_and_displacement_margin() {
+        let mesh = nara_asset::AssetProductRef::primary(
+            "7eccb479-9efa-4285-a831-b0e980e6bac8".parse().unwrap(),
+        );
+        let mut batch = MultiMesh3d::new(mesh, Default::default());
+        let level = |min_distance, max_screen_fraction| MultiMeshLod3d {
+            mesh: mesh.into(),
+            min_distance,
+            max_screen_fraction,
+        };
+        let near = level(8.0, Some(0.75));
+        let far = level(16.0, Some(0.25));
+        for lods in [
+            vec![near.clone(), far.clone(), level(32.0, Some(0.1))],
+            vec![far.clone(), near.clone()],
+            vec![near.clone(), level(16.0, Some(0.9))],
+            vec![level(0.0, Some(0.5))],
+            vec![level(-1.0, None)],
+            vec![level(f32::INFINITY, None)],
+            vec![level(2.0, Some(0.0))],
+            vec![level(2.0, Some(f32::NAN))],
+        ] {
+            batch.lods = lods;
+            assert!(batch.validate().is_err());
+            assert!(batch.encode_component().is_err());
+        }
+        batch.lods = vec![near, far];
+        for margin in [-0.1, f32::NAN, f32::INFINITY] {
+            batch.displacement_margin = margin;
+            assert!(batch.encode_component().is_err());
+        }
+        batch.displacement_margin = 0.1;
+        let encoded = batch.encode_component().unwrap();
+        assert_eq!(
+            MultiMesh3d::decode_component((&encoded).into()).unwrap(),
+            batch
+        );
     }
 }

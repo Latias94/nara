@@ -1,6 +1,12 @@
 #[cfg(test)]
 use std::cell::Cell;
-use std::{borrow::Cow, cell::OnceCell, collections::HashMap, mem::size_of, task::Waker};
+use std::{
+    borrow::Cow,
+    cell::{OnceCell, RefCell},
+    collections::HashMap,
+    mem::size_of,
+    task::Waker,
+};
 
 use crate::shader::builtin::ATMOSPHERIC_SKY;
 use nara_ecs::Entity;
@@ -22,6 +28,7 @@ use crate::{MsaaSamples, sky::AtmosphereParams};
 use super::{
     DrawPass,
     batch::DrawLayer,
+    frame::PbrViewGroupKey,
     ibl::VIEW_LAYOUT_ENTRIES,
     instances::DrawData,
     material::{SurfaceData, TEXTURE_SLOTS, stock_texture_binding},
@@ -193,6 +200,23 @@ impl PassPipeline {
                 samples,
                 false,
             )),
+            Self::Motion(key, samples, false) => Some(Self::Motion(
+                MeshPipeline {
+                    indirect: true,
+                    ..key
+                },
+                samples,
+                false,
+            )),
+            Self::SurfaceReplay(key, samples, output, cloud) => Some(Self::SurfaceReplay(
+                MeshPipeline {
+                    indirect: true,
+                    ..key
+                },
+                samples,
+                output,
+                cloud,
+            )),
             _ => None,
         }
     }
@@ -318,6 +342,8 @@ pub(super) struct Pipelines {
     pub(super) scene_color_mips: nara_render_core::gpu::SceneColorMips,
     fallback_shaders: [[Option<wgpu::ShaderModule>; 2]; 3],
     view_layouts: [OnceCell<wgpu::BindGroupLayout>; PbrViewLayoutKey::COUNT],
+    pub(super) view_groups: RefCell<HashMap<PbrViewGroupKey, (wgpu::BindGroup, u64)>>,
+    pub(super) view_group_frame: u64,
     pub(super) sky_view_layout: wgpu::BindGroupLayout,
     pub(super) atmospheric_sky_layout: wgpu::BindGroupLayout,
     pub(super) geometry_layout: wgpu::BindGroupLayout,
@@ -374,6 +400,8 @@ impl Pipelines {
             scene_color_mips: Default::default(),
             fallback_shaders: Default::default(),
             view_layouts: std::array::from_fn(|_| OnceCell::new()),
+            view_groups: RefCell::default(),
+            view_group_frame: 0,
             sky_view_layout,
             atmospheric_sky_layout,
             geometry_layout,
@@ -401,6 +429,10 @@ impl Pipelines {
     }
 
     pub(super) fn begin_frame(&mut self, frame: u64) {
+        self.view_group_frame = frame;
+        self.view_groups.get_mut().retain(|(_, _, ids), (_, used)| {
+            frame.saturating_sub(*used) <= 4 && ids.iter().flatten().all(|id| id.is_live())
+        });
         self.material_selection.clear();
         self.poll_groups(frame);
         self.scene_color_mips.prune();

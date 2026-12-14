@@ -118,6 +118,7 @@ fn request_mesh_products(world: &mut World) {
     let mut query = world.query::<&MultiMesh3d>();
     for batch in query.iter(world) {
         meshes.push(batch.mesh.clone());
+        meshes.extend(batch.lods.iter().map(|lod| lod.mesh.clone()));
         materials.extend(batch.material.clone());
     }
     request_slots(world, meshes);

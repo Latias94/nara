@@ -3,30 +3,37 @@ use nara_render_3d::{
     WorldHydrologyFieldMetadata, WorldTerrainHeightFieldMetadata,
 };
 use nara_render_core::gpu::{GpuAllocationId, WgpuRenderError};
+use nara_render_data::RenderLayers;
 
 pub(super) type FieldTexture<'a> = (&'a wgpu::TextureView, GpuAllocationId);
 
 pub(super) struct Fields<'a> {
-    pub terrain: Option<(FieldTexture<'a>, WorldFieldBounds3d)>,
-    pub hydrology: Option<(FieldTexture<'a>, WorldFieldBounds3d)>,
+    pub terrain: Option<(FieldTexture<'a>, WorldTerrainHeightFieldMetadata)>,
+    pub hydrology: Option<(FieldTexture<'a>, WorldHydrologyFieldMetadata)>,
     pub accumulation: Option<(FieldTexture<'a>, WorldAccumulationFieldMetadata)>,
 }
 
 impl<'a> Fields<'a> {
-    pub fn read(board: &ViewBlackboard<'a, '_>) -> Result<Self, WgpuRenderError> {
+    pub fn read(
+        board: &ViewBlackboard<'a, '_>,
+        view: RenderLayers,
+    ) -> Result<Self, WgpuRenderError> {
         let terrain = board.optional_read(WorldFieldShared::TERRAIN_HEIGHT)?.zip(
             board
                 .get::<WorldTerrainHeightFieldMetadata>()
-                .map(|field| field.bounds),
+                .copied()
+                .filter(|field| view.intersects(field.render_layers)),
         );
         let hydrology = board.optional_read(WorldFieldShared::HYDROLOGY)?.zip(
             board
                 .get::<WorldHydrologyFieldMetadata>()
-                .map(|field| field.bounds),
+                .copied()
+                .filter(|field| view.intersects(field.render_layers)),
         );
         let accumulation = board
             .optional_read(WorldFieldShared::ACCUMULATION)?
-            .zip(board.get::<WorldAccumulationFieldMetadata>().copied());
+            .zip(board.get::<WorldAccumulationFieldMetadata>().copied())
+            .filter(|(_, field)| view.intersects(field.render_layers));
         Ok(Self {
             terrain,
             hydrology,

@@ -305,6 +305,17 @@ struct Surface {
     flow: vec2f,
 }
 
+fn sample_accumulation(relative: vec3f) -> vec4f {
+    for (var layer = 0u; layer < min(p.world_control.z, textureNumLayers(accumulation_field)); layer += 1u) {
+        let uv = field_uv(relative, p.accumulation_uv[layer]);
+        if inside_field(uv) {
+            let size = textureDimensions(accumulation_field);
+            return textureLoad(accumulation_field, field_texel(uv, size), i32(layer), 0);
+        }
+    }
+    return vec4f(0.0);
+}
+
 fn sample_surface(relative: vec3f) -> Surface {
     let up = vec3f(0.0, 1.0, 0.0);
     var surface = Surface(AIRBORNE, 0.0, up, vec2f(0.0));
@@ -316,6 +327,10 @@ fn sample_surface(relative: vec3f) -> Surface {
             terrain_valid = true;
             surface.height = terrain.x + p.field_heights.x;
             surface.normal = normalize(vec3f(terrain.y, sqrt(max(0.0, 1.0 - dot(terrain.yz, terrain.yz))), terrain.z));
+            if p.world_control.z > 0u {
+                let snow = clamp(sample_accumulation(relative).x, 0.0, 1.0);
+                surface.height += 0.04 * snow * surface.normal.y * surface.normal.y;
+            }
             surface.state = select(AIRBORNE, SETTLED_TERRAIN, p.world_control.x != 0u);
         }
     }
@@ -323,7 +338,7 @@ fn sample_surface(relative: vec3f) -> Surface {
     if p.world_control.y != 0u && inside_field(hydro_uv) {
         let water = textureLoad(hydrology_field, field_texel(hydro_uv, textureDimensions(hydrology_field)), 0);
         let ice = water.w > 0.0 && water.w >= p.rest.w;
-        let height = water.x + p.field_heights.y + select(0.0, water.w, ice);
+        let height = water.x + p.field_heights.y + select(0.0, 0.1 * water.w, ice);
         if water.x >= -65472.0 && water.x <= 65504.0 && (!terrain_valid || height >= surface.height) {
             surface = Surface(select(FLOATING_WATER, SETTLED_ICE, ice), height, up, water.yz);
         }
@@ -334,16 +349,8 @@ fn sample_surface(relative: vec3f) -> Surface {
 fn surface_age_rate(relative: vec3f) -> f32 {
     let warmth = p.globals.environment_scalars.y;
     if p.field_heights.z == 0.0 || warmth <= 0.0 { return 1.0; }
-    var cover = 0.0;
-    for (var layer = 0u; layer < p.world_control.z; layer += 1u) {
-        let uv = field_uv(relative, p.accumulation_uv[layer]);
-        if inside_field(uv) && layer < textureNumLayers(accumulation_field) {
-            let size = textureDimensions(accumulation_field);
-            let accumulation = textureLoad(accumulation_field, field_texel(uv, size), i32(layer), 0);
-            cover = clamp(max(accumulation.x, accumulation.w), 0.0, 1.0);
-            break;
-        }
-    }
+    let accumulation = sample_accumulation(relative);
+    let cover = clamp(max(accumulation.x, accumulation.w), 0.0, 1.0);
     return 1.0 + min(warmth, 40.0) * 0.25 * (1.0 - cover);
 }
 

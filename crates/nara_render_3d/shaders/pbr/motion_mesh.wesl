@@ -91,16 +91,26 @@ fn nara_motion_previous(base: Vertex, vertex_index: u32, current: Varyings, draw
 
 @vertex
 fn nara_motion_vs(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> nara_motion_varyings {
-    return nara_motion_vertex(base, vertex_index, instance, AuxVertex(), false);
+    return nara_motion_vertex(base, vertex_index, instance_draws[instance], instance, AuxVertex(), false);
 }
 
 @vertex
 fn nara_motion_vs_aux(base: Vertex, aux: AuxVertex, @builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance: u32) -> nara_motion_varyings {
-    return nara_motion_vertex(base, vertex_index, instance, aux, true);
+    return nara_motion_vertex(base, vertex_index, instance_draws[instance], instance, aux, true);
 }
 
-fn nara_motion_vertex(base: Vertex, vertex_index: u32, instance: u32, aux: AuxVertex, has_aux: bool) -> nara_motion_varyings {
-    let current = mesh_varyings(base, vertex_index, instance_draws[instance], view.world_to_clip, view.camera_world_origin.xyz, aux, has_aux);
+@vertex
+fn nara_motion_vs_indirect(base: Vertex, @location(8) draw_instance: vec2u, @builtin(vertex_index) vertex_index: u32) -> nara_motion_varyings {
+    return nara_motion_vertex(base, vertex_index, draw_instance.x, draw_instance.y, AuxVertex(), false);
+}
+
+@vertex
+fn nara_motion_vs_indirect_aux(base: Vertex, aux: AuxVertex, @location(8) draw_instance: vec2u, @builtin(vertex_index) vertex_index: u32) -> nara_motion_varyings {
+    return nara_motion_vertex(base, vertex_index, draw_instance.x, draw_instance.y, aux, true);
+}
+
+fn nara_motion_vertex(base: Vertex, vertex_index: u32, draw_slot: u32, instance: u32, aux: AuxVertex, has_aux: bool) -> nara_motion_varyings {
+    let current = mesh_varyings(base, vertex_index, draw_slot, view.world_to_clip, view.camera_world_origin.xyz, aux, has_aux);
     let previous = nara_motion_draws[instance - nara_motion_view.first_instance_and_reset.x];
     return nara_motion_varyings(
         current.position, current.world, current.normal, current.tangent, current.uv,
