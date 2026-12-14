@@ -1,18 +1,16 @@
 import package::core::math::{PI, unit};
-import package::pbr::bindings::{Light, LocalShadowTile, SPOT, ViewData};
+import package::pbr::bindings::Light;
 import package::pbr::brdf::{direct_brdf, fresnel};
-import package::pbr::cluster_grid::cluster_cell;
 import package::pbr::cookie_projection::cookie_modulation;
 import package::pbr::fog_profile::{fog_path, fog_scattering};
-import package::pbr::fragment::toward_light_relative;
 import package::pbr::irradiance::{IRRADIANCE_TERMS, irradiance_basis};
 import package::pbr::reflection_probe::{
     ProbeData, REFLECTION_PROBE_WORDS, box_project, decode_reflection_probe, reflection_probe_weight,
 };
-import package::pbr::shadows::point_shadow_face;
+import package::pbr::scene_lighting::{ibl_sampler, lightmap_array, lights, pbr_view,
+    cluster_words, scene_cluster_cell, scene_lighting_surface, scene_local_light, scene_local_range};
 import package::pbr::view_lighting::{
-    DirectionalCascades, cloud_shadow_visibility, comparison_footprint_bias, directional_visibility,
-    hemisphere_radiance, receiver_plane_slope, shadow_rotation, shadow_sample_offset,
+    DirectionalCascades, cloud_shadow_visibility, directional_visibility, hemisphere_radiance, shadow_rotation,
 };
 import package::world3d::lighting::{
     world_cloud_shadow, world_cloud_shadow_sampler, world_csm, world_csm_sampler,
@@ -43,11 +41,12 @@ struct Water {
     clipmap: vec4f, // Local camera XZ, smallest grid step and outer radius.
     foam_region: vec4f,
     control: vec4u, // FFT mode, foam layer, interactor count and clipmap ring count.
-    reflection: vec4f, // SSR strength and producer linear exposure.
+    reflection: vec4f, // SSR strength, producer linear exposure and hydrology height offset.
     sky_horizon: vec4f,
     sky_zenith: vec4f,
     cloud_shadow_bounds: vec4f,
     cloud_shadow_direction: vec4f,
+    hydrology: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> surface: Water;
@@ -60,31 +59,20 @@ struct Water {
 @group(0) @binding(7) var ocean_sampler: sampler;
 @group(0) @binding(8) var foam_history: texture_2d_array<f32>;
 @group(0) @binding(9) var<storage, read> interactors: array<WakeInteractor>;
+@group(0) @binding(10) var hydrology_field: texture_2d<f32>;
 
-// The stock lean PBR view layout is bound at group 2 for water.
-@group(2) @binding(0) var<uniform> pbr_view: ViewData;
-@group(2) @binding(1) var<storage, read> lights: array<Light>;
-@group(2) @binding(5) var shadow_sampler: sampler_comparison;
-@group(2) @binding(7) var local_atlas: texture_depth_2d;
-@group(2) @binding(8) var<storage, read> tiles: array<LocalShadowTile>;
-@group(2) @binding(9) var<uniform> irradiance: array<vec4f, IRRADIANCE_TERMS>;
-@group(2) @binding(10) var specular_cube: texture_cube_array<f32>;
-@group(2) @binding(12) var ibl_sampler: sampler;
-@group(2) @binding(13) var<storage, read> cluster_words: array<u32>;
-@group(2) @binding(15) var lightmap_array: texture_2d_array<f32>;
-@group(2) @binding(16) var<storage, read> probes: ProbeData;
+@group(3) @binding(9) var<uniform> irradiance: array<vec4f, IRRADIANCE_TERMS>;
+@group(3) @binding(10) var specular_cube: texture_cube_array<f32>;
+@group(3) @binding(16) var<storage, read> probes: ProbeData;
 
 struct WaterVertex {
     @invariant @builtin(position) position: vec4f,
     @location(0) relative: vec3f,
     @location(1) xz: vec2f,
     @location(2) crest_height: f32,
-}
-
-fn water_cluster_cell(pixel: vec2f, relative: vec3f) -> u32 {
-    var grid = pbr_view.cluster;
-    grid.near = vec4f(grid.near.xyz - pbr_view.camera_world_origin.xyz, grid.near.w);
-    return cluster_cell(pixel, relative, grid);
+    @location(3) river_uv: vec2f,
+    @location(4) channel: vec4f,
+    @location(5) tint: vec4f,
 }
 
 fn water_sky(direction: vec3f) -> vec3f {
@@ -108,57 +96,6 @@ fn water_directional_visibility(light: Light, caster: bool, relative: vec3f, geo
     return visibility;
 }
 
-fn water_local_visibility(light: Light, relative: vec3f, geometric: vec3f, toward_light: vec3f,
-        rotation: f32, dx: vec3f, dy: vec3f) -> f32 {
-    var index = light.shadow_base - 1u;
-    if light.kind != SPOT {
-        index += point_shadow_face(relative - light.position_range.xyz);
-    }
-    if index >= arrayLength(&tiles) {
-        return 1.0;
-    }
-    let tile = tiles[index];
-    if tile.atlas_rect.z == 0u {
-        return 1.0;
-    }
-    let matrix = tile.world_to_clip;
-    let receiver = matrix * vec4f(relative, 1.0);
-    if receiver.w <= 0.0 {
-        return 1.0;
-    }
-    let clip_x = vec3f(matrix[0].x, matrix[1].x, matrix[2].x);
-    let size = vec2f(tile.atlas_rect.zw);
-    let world_texel = (receiver.w / size.x) * (2.0 / length(clip_x));
-    let no_l = clamp(dot(geometric, toward_light), -1.0, 1.0);
-    let grazing = sqrt(max(0.0, 1.0 - no_l * no_l));
-    var offset_normal = geometric;
-    if light.kind == SPOT {
-        let axis = light.direction_outer.xyz;
-        offset_normal -= axis * dot(offset_normal, axis);
-    }
-    let settings = light.shadow_filter.xyz;
-    let clip = receiver + matrix * vec4f(offset_normal * (0.3 * settings.y * world_texel * grazing), 0.0);
-    if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w || any(abs(clip.xy) > vec2f(clip.w)) {
-        return 1.0;
-    }
-    let ndc = clip.xyz / clip.w;
-    let sample_center = (ndc.xy * vec2f(0.5, -0.5) + 0.5) * size;
-    let clip_z = vec3f(matrix[0].z, matrix[1].z, matrix[2].z);
-    let depth_per_texel = (ndc.z + length(clip_z)) * (world_texel / clip.w);
-    let slope = receiver_plane_slope(matrix, clip.w, ndc, size, dx, dy, min(4.0 * depth_per_texel, 0.25));
-    let bias = settings.x * (ndc.z * 0.0001 + 0.0000001) + comparison_footprint_bias(slope);
-    let origin = vec2f(tile.atlas_rect.xy);
-    let atlas_size = vec2f(textureDimensions(local_atlas));
-    var visibility = 0.0;
-    for (var tap = 0u; tap < 9u; tap += 1u) {
-        let offset = shadow_sample_offset(tap, 9u, rotation, settings.z);
-        let texel = clamp(sample_center + offset, vec2f(0.55), size - 0.55);
-        let depth = clamp(ndc.z + bias + dot(texel - sample_center, slope), 0.0, 1.0);
-        visibility += textureSampleCompareLevel(local_atlas, shadow_sampler, (origin + texel) / atlas_size, depth);
-    }
-    return visibility / 9.0;
-}
-
 struct WaterLighting {
     specular: vec3f,
     diffuse: vec3f,
@@ -168,49 +105,29 @@ struct WaterLighting {
 fn water_direct_lighting(input: WaterVertex, n: vec3f, v: vec3f, up: vec3f, facing: f32, f0: vec3f) -> WaterLighting {
     let pixel = input.position.xy;
     let relative = input.relative;
-    let dx = dpdx(relative);
-    let dy = dpdy(relative);
-    let footprint = mat3x3f(dx, dy, vec3f(0.0));
-    let rotation = shadow_rotation(pixel);
-    let directional_count = pbr_view.counts.w;
-    var range = vec2u(0u);
-    if pbr_view.counts.x > directional_count {
-        let cell = water_cluster_cell(pixel, relative);
-        range = vec2u(cluster_words[cell], cluster_words[cell + 1u]);
-    }
-
+    let geometric = up * facing;
+    let receiver = scene_lighting_surface(pixel, relative, geometric);
+    let footprint = mat3x3f(receiver.dx, receiver.dy, vec3f(0.0));
+    let range = scene_local_range(pixel, relative);
     let crest = smoothstep(0.02, 0.48, input.crest_height) * max(facing, 0.0);
     var result = WaterLighting(vec3f(0.0), vec3f(0.0), vec3f(0.0));
-    let visits = directional_count + (range.y - range.x);
-    for (var visit = 0u; visit < visits; visit += 1u) {
-        let directional = visit < directional_count;
-        var index = visit;
-        if !directional {
-            index = cluster_words[range.x + visit - directional_count];
-        }
+    for (var index = 0u; index < pbr_view.counts.w; index += 1u) {
         let light = lights[index];
-        let incident = toward_light_relative(light, relative);
-        let l = incident.xyz;
-        var visibility = incident.w;
-        if directional {
-            visibility = water_directional_visibility(light, pbr_view.counts.z == index + 1u,
-                relative, up * facing, l, rotation, dx, dy);
-        } else {
-            if incident.w <= 0.0 || dot(n, l) <= 0.0 {
-                continue;
-            }
-            if light.shadow_base != 0u {
-                visibility *= water_local_visibility(light, relative, up * facing, l, rotation, dx, dy);
-            }
-        }
+        let l = -light.direction_outer.xyz;
+        let visibility = water_directional_visibility(light, pbr_view.counts.z == index + 1u,
+            relative, geometric, l, receiver.rotation, receiver.dx, receiver.dy);
         let cookie = cookie_modulation(light, relative, footprint, lightmap_array, ibl_sampler);
         let incoming = light.radiance * cookie * visibility;
         result.specular += direct_brdf(vec3f(0.0), f0, 1.0, surface.optical.z, n, v, l) * incoming;
         result.diffuse += incoming * (max(dot(n, l), 0.0) / PI);
-        if directional {
-            let forward = pow(clamp(dot(v, -l + n * 0.45), 0.0, 1.0), 4.0);
-            result.subsurface += incoming * (forward * smoothstep(0.0, 0.26, dot(l, up)));
-        }
+        let forward = pow(clamp(dot(v, -l + n * 0.45), 0.0, 1.0), 4.0);
+        result.subsurface += incoming * (forward * smoothstep(0.0, 0.26, dot(l, up)));
+    }
+    for (var word = range.x; word < range.y; word += 1u) {
+        let incident = scene_local_light(word, receiver);
+        let l = incident.direction;
+        result.specular += direct_brdf(vec3f(0.0), f0, 1.0, surface.optical.z, n, v, l) * incident.radiance;
+        result.diffuse += incident.radiance * (max(dot(n, l), 0.0) / PI);
     }
     result.subsurface *= surface.subsurface.rgb * (crest / PI);
     return result;
@@ -363,7 +280,54 @@ fn horizon_fade(distance: f32) -> f32 {
     return smoothstep(0.58 * reach, 0.86 * reach, distance);
 }
 
-@vertex fn vs_main(@builtin(vertex_index) index: u32, @builtin(instance_index) ring: u32) -> WaterVertex {
+fn field_ice(relative: vec3f, fallback: f32) -> f32 {
+    if surface.hydrology.z == 0.0 || surface.caustic_phase.z == 0.0 {
+        return fallback;
+    }
+    let uv = (relative.xz - surface.hydrology.xy) * surface.hydrology.zw;
+    if any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) {
+        return fallback;
+    }
+    let field = textureSampleLevel(hydrology_field, ocean_sampler, clamp(uv, vec2f(0.002), vec2f(0.998)), 0.0);
+    // Reject dry texels and fields for a different water level at overlapping XZ coordinates.
+    return select(fallback, field.w, abs(field.x + surface.reflection.z - relative.y) < 0.3);
+}
+
+fn river_depth(cross: f32, bed: f32) -> f32 {
+    return bed * max(1.0 - cross * cross, 0.0);
+}
+
+fn river_ice(relative: vec3f, cross: f32, channel: vec4f) -> vec2f {
+    let depth = river_depth(cross, channel.x);
+    let flow = abs(channel.y) * max(1.0 - cross * cross, 0.0);
+    let cold = surface.caustic_phase.z * clamp(1.0 - flow / 1.2, 0.0, 1.0)
+        * clamp(1.0 - depth / 0.85, 0.0, 1.0) * (0.7 + 0.3 * channel.w);
+    let coverage = clamp((cold - 0.15) / 0.55, 0.0, 1.0);
+    let thickness = field_ice(relative, min(0.22 * coverage, depth));
+    return vec2f(thickness, max(thickness / 0.22, coverage * 0.65));
+}
+
+fn river_ripple(uv: vec2f, channel: vec4f) -> f32 {
+    let flow = uv.x * 6.7 - surface.caustic_phase.x * 2.0;
+    let ripple = uv.x * 10.2 + uv.y * 14.0 - surface.caustic_phase.y;
+    return sin(flow + 0.65 * sin(ripple)) * (0.32 + channel.z * 0.68);
+}
+
+fn river_vertex(local: vec3f, uv: vec2f, channel: vec4f, tint: vec4f) -> WaterVertex {
+    let base = (surface.relative_from_local * vec4f(local, 1.0)).xyz;
+    let ice = river_ice(base, uv.y, channel);
+    let feather = 1.0 - smoothstep(0.86, 1.0, abs(uv.y));
+    let crest = river_ripple(uv, channel) * surface.geometry.w * feather * (1.0 - ice.y);
+    let relative = base + vec3f(0.0, crest + 0.1 * ice.x, 0.0);
+    return WaterVertex(pbr_view.world_to_clip * vec4f(relative, 1.0), relative, local.xz, crest, uv, channel, tint);
+}
+
+@vertex fn vs_main(@builtin(vertex_index) index: u32, @builtin(instance_index) ring: u32,
+        @location(0) river_position: vec3f, @location(1) river_uv: vec2f,
+        @location(2) river_channel: vec4f, @location(3) river_tint: vec4f) -> WaterVertex {
+    if surface.caustic_phase.w > 0.0 {
+        return river_vertex(river_position, river_uv, river_channel, river_tint);
+    }
     let divisions = u32(surface.geometry.z);
     let stride = divisions + 1u;
     let grid = vec2f(f32(index % stride), f32(index / stride)) - 0.5 * f32(divisions);
@@ -396,8 +360,10 @@ fn horizon_fade(distance: f32) -> f32 {
     let up = unit(surface.normal_from_local[1], vec3f(0.0, 1.0, 0.0));
     let wake_height = water_wake(base, up).height;
     let delta = (surface.relative_from_local * vec4f(displacement, 0.0)).xyz + up * wake_height;
-    let relative = base + delta * horizon;
-    return WaterVertex(pbr_view.world_to_clip * vec4f(relative, 1.0), relative, xz, dot(delta, up) * horizon);
+    let ice = field_ice(base, 0.0);
+    let relative = base + delta * horizon * (1.0 - clamp(ice / 0.18, 0.0, 1.0)) + up * (0.1 * ice);
+    return WaterVertex(pbr_view.world_to_clip * vec4f(relative, 1.0), relative, xz, dot(delta, up) * horizon,
+        vec2f(0.0), vec4f(0.0), vec4f(0.0));
 }
 
 fn wave_normal(xz: vec2f, up: vec3f, weight: f32) -> vec3f {
@@ -563,7 +529,7 @@ fn water_reflection(ray: vec3f, roughness: f32, pixel: vec2f, relative: vec3f) -
         return fallback;
     }
     let start = pbr_view.reflection_view.y;
-    let cell = start + water_cluster_cell(pixel, relative);
+    let cell = start + scene_cluster_cell(pixel, relative);
     let first = start + cluster_words[cell];
     let end = start + cluster_words[cell + 1u];
     var remaining = 1.0;
@@ -619,7 +585,28 @@ fn scene_sample(uv: vec2f, relative: vec3f, n: vec3f) -> vec4f {
     return vec4f(rgb, 1.0);
 }
 
-fn shallow_caustics(bottom: vec3f, up: vec3f, normal: vec4f, column: f32, pixel: vec2f) -> vec3f {
+// The distance between the two closest refracted cells traces bright caustic ridges.
+fn caustic_cells(point: vec2f, phase: vec2f) -> f32 {
+    let cell = floor(point);
+    let local = fract(point);
+    var nearest = 8.0;
+    var second = 8.0;
+    for (var z = -1; z <= 1; z += 1) {
+        for (var x = -1; x <= 1; x += 1) {
+            let offset = vec2f(f32(x), f32(z));
+            let coordinate = cell + offset;
+            let seed = coordinate - 256.0 * floor(coordinate / 256.0);
+            let hash = vec2f(dot(seed, vec2f(127.1, 311.7)), dot(seed, vec2f(269.5, 183.3)));
+            let feature = offset + 0.5 + 0.31 * sin(hash + phase) - local;
+            let distance = dot(feature, feature);
+            second = min(second, max(nearest, distance));
+            nearest = min(nearest, distance);
+        }
+    }
+    return sqrt(second) - sqrt(nearest);
+}
+
+fn shallow_caustics(bottom: vec3f, up: vec3f, column: f32, pixel: vec2f) -> vec3f {
     let light = lights[0];
     let sun = -light.direction_outer.xyz;
     let elevation = max(dot(up, sun), 0.0);
@@ -633,15 +620,19 @@ fn shallow_caustics(bottom: vec3f, up: vec3f, normal: vec4f, column: f32, pixel:
     let visibility = water_directional_visibility(light, pbr_view.counts.z == 1u, surface_point, up,
         sun, shadow_rotation(pixel), dx, dy);
     let local = transpose(surface.normal_from_local) * (surface_point - surface.relative_from_local[3].xyz);
-    let p = local.xz * 4.0 + normal.xz * (1.5 + column);
-    let t = surface.detail_phase.z;
-    // Three moving wavefronts form intersecting bright filaments on the bottom.
-    let a = sin(dot(p, vec2f(1.0, 0.32)) + surface.caustic_phase.z + sin(p.y + surface.caustic_phase.y - t) + t);
-    let b = cos(dot(p, vec2f(-0.44, 0.96)) + surface.caustic_phase.w + cos(p.x + surface.caustic_phase.x + t) - 2.0 * t);
-    let c = sin(dot(p, vec2f(0.62, -0.74)) + surface.detail_phase.y + t);
-    let ridge = 1.0 - smoothstep(0.035, 0.5, abs((a + b + c) / 3.0));
+    let phase = surface.caustic_phase.xy;
+    let lattice = local.xz * 2.9 + surface.band_phase[0].zw;
+    let angle = lattice * (2.0 * PI / 256.0);
+    let warp = vec2f(sin(dot(angle, vec2f(38.0, 14.0)) + phase.x), cos(dot(angle, vec2f(-14.0, 32.0)) + phase.y));
+    let p = lattice + warp * (0.22 + column * 0.17);
+    let filter_width = clamp(max(length(dpdx(p)), length(dpdy(p))), 0.015, 0.35);
+    let a = caustic_cells(p, phase);
+    let b = caustic_cells(vec2f(p.x - p.y, p.x + p.y), -phase.yx + 2.1);
+    let primary = 1.0 - smoothstep(0.02, 0.12 + filter_width, a);
+    let secondary = 1.0 - smoothstep(0.02, 0.11 + filter_width, b);
+    let focus = (0.30 * primary * primary + 0.70 * primary * secondary)
+        * (1.0 - smoothstep(0.12, 0.35, filter_width));
     let shallows = (1.0 - smoothstep(0.3, 4.0, column)) * smoothstep(0.0, 0.10, column);
-    let focus = ridge * ridge * (0.6 + 0.4 * clamp(normal.w, 0.0, 1.0));
     return light.radiance * cookie * vec3f(0.56, 0.95, 0.87) *
         (surface.wave.z * elevation * shallows * focus * visibility);
 }
@@ -680,10 +671,16 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
     let distance = ocean_distance(input.xz);
     let horizon = horizon_fade(distance);
     let footprint = max(length(dpdx(input.xz)), length(dpdy(input.xz)));
+    let river = surface.caustic_phase.w > 0.0;
+    let sampled_ice = field_ice(input.relative, 0.0);
+    var ice = vec2f(sampled_ice, clamp(sampled_ice / 0.22, 0.0, 1.0));
     var n: vec3f;
     var crest_foam = 0.0;
-    var ocean_surface = vec4f(0.0);
-    if surface.control.x != 0u {
+    if river {
+        ice = river_ice(input.relative, input.river_uv.y, input.channel);
+        let bump = river_ripple(input.river_uv, input.channel);
+        n = unit(up + vec3f(0.15 * bump, 0.0, 0.11 * sin(input.river_uv.x * 15.0 - surface.caustic_phase.y)), up);
+    } else if surface.control.x != 0u {
         var slope = vec2f(0.0);
         var jacobian = 1.0;
         var foam_lod = 0.0;
@@ -698,8 +695,7 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
             }
         }
         crest_foam = crest_coverage(jacobian, surface.wave.x) * foam_lod;
-        ocean_surface = vec4f(normalize(vec3f(slope.x, 1.0, slope.y)), length(slope));
-        n = unit(surface.normal_from_local * ocean_surface.xyz, up);
+        n = unit(surface.normal_from_local * vec3f(slope.x, 1.0, slope.y), up);
     } else {
         var detail = 1.0;
         if surface.control.w != 0u {
@@ -710,11 +706,13 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
     }
     let base = (surface.relative_from_local * vec4f(input.xz.x, 0.0, input.xz.y, 1.0)).xyz;
     let wake = water_wake(base, up);
-    n = unit(mix(n - wake.gradient, up, horizon), up) * facing;
-    let f0 = vec3f(surface.optical.y);
+    let grain = sin(input.xz.x * 63.0 + sin(input.xz.y * 38.0)) * sin(input.xz.y * 71.0);
+    let glaze = unit(up + vec3f(grain * 0.10, 0.0, grain * 0.06), up);
+    n = unit(mix(mix(n - wake.gradient, up, horizon), glaze, ice.y), up) * facing;
+    let f0 = vec3f(mix(surface.optical.y, 0.052, ice.y));
     let direct = water_direct_lighting(input, n, v, up, facing, f0);
     let diffuse = water_diffuse(n) + direct.diffuse;
-    let shallow_radiance = surface.shallow.rgb * diffuse;
+    let shallow_radiance = select(surface.shallow.rgb, input.tint.rgb, river) * diffuse;
     let deep_radiance = surface.deep.rgb * diffuse;
     let foam_radiance = surface.foam.rgb * diffuse;
     var column = 1000.0;
@@ -728,9 +726,9 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
         path = max(dot(water_to_bottom, -v), 0.0);
     }
     // Evaluate shadow receiver derivatives before masking by the fragment's depth or facing.
-    if surface.control.x != 0u && surface.wave.z > 0.0 && pbr_view.counts.w != 0u {
+    if surface.wave.z > 0.0 && pbr_view.counts.w != 0u {
         let caustic_column = select(0.0, column, behind_water && facing > 0.0);
-        caustics = shallow_caustics(bottom, up, ocean_surface, caustic_column, pixel);
+        caustics = shallow_caustics(bottom, up, caustic_column, pixel) * (1.0 - ice.y);
     }
 
     let nv = unit(surface.world_normal_to_view * n, vec3f(0.0, 1.0, 0.0));
@@ -758,7 +756,8 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
         refracted = mix(refracted, candidate.rgb - front_scattering, candidate.a);
     }
 
-    let extinction = exp(-min(path, 1000.0) * surface.absorption.rgb);
+    let clarity = select(1.0, mix(1.65, 0.66, input.tint.w), river);
+    let extinction = exp(-min(path, 1000.0) * (surface.absorption.rgb * clarity + 2.0 * ice.x));
     let depth_tint = mix(shallow_radiance, deep_radiance, 1.0 - exp(-column));
     let transmitted = refracted * extinction + depth_tint * radiance_scale * (vec3f(1.0) - extinction);
     let reflected_ray = reflect(-v, n);
@@ -780,13 +779,17 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
     var color = mix(transmitted, reflection * radiance_scale, reflectance)
         + (direct.specular + direct.subsurface) * radiance_scale;
     let column_width = fwidth(column);
-    if surface.foam.w > 0.0 && behind_water && facing > 0.0 {
+    if surface.foam.w > 0.0 && behind_water && facing > 0.0 && ice.y < 0.95 {
         let shore = shoreline(input.xz, column, footprint, column_width);
         color = mix(color + shallow_radiance * (0.13 * shore.y * radiance_scale),
-            foam_radiance * radiance_scale, shore.x);
+            foam_radiance * radiance_scale, shore.x * (1.0 - ice.y));
     }
     color += caustics * radiance_scale * extinction * (vec3f(1.0) - reflectance);
-    if facing > 0.0 {
+    if river {
+        let broken = 0.5 + 0.5 * sin(input.river_uv.y * 26.0 + input.river_uv.x * 5.7);
+        let rapids = smoothstep(0.64, 0.96, river_ripple(input.river_uv, input.channel)) * input.channel.z * broken;
+        color = mix(color, foam_radiance * radiance_scale, rapids * (1.0 - ice.y) * 0.72);
+    } else if facing > 0.0 {
         let history_uv = (input.xz - surface.foam_region.xy) * surface.foam_region.zw;
         let margin = min(history_uv, vec2f(1.0) - history_uv);
         let tile_fade = smoothstep(0.0, 0.025, min(margin.x, margin.y));
@@ -798,5 +801,8 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
         color = mix(color, foam_radiance * radiance_scale, foam);
     }
     // The circular rim merges into the already rendered atmosphere, including when fog is off.
-    return vec4f(mix(color + front_scattering, background, horizon), 1.0);
+    let frosting = vec3f(0.48, 0.68, 0.78) * diffuse * (0.66 + 0.16 * grain);
+    color = mix(color, frosting * radiance_scale + direct.specular * radiance_scale, ice.y * 0.76);
+    let bank = select(0.0, smoothstep(0.94, 1.0, abs(input.river_uv.y)), river);
+    return vec4f(mix(color + front_scattering, background, max(horizon, bank)), 1.0);
 }

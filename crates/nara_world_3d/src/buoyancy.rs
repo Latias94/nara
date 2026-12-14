@@ -1,5 +1,5 @@
-use nara_app::{App, CoreStage, FixedTime, FixedUpdateSet, PluginError};
-use nara_core::{Vec2, Vec3};
+use nara_app::{App, CoreStage, FixedUpdateSet, PluginError};
+use nara_core::Vec3;
 use nara_ecs::{
     Entity, bevy_ecs,
     prelude::{Commands, IntoScheduleConfigs, Query, Res},
@@ -8,19 +8,18 @@ use nara_ecs::{
 use nara_physics3d::{
     MassProperties3d, Physics3dSet, PhysicsWorld3d, RigidBody3d, StepForce3d, Velocity3d,
 };
-use nara_scene::spatial::wind3d::EnvironmentSnapshot3d;
-use nara_scene::spatial::{GlobalTransform3d, propagate_spatial_3d};
-use nara_scene::{EnvironmentHistory3d, WindPhase3d, WorldWind3d};
+use nara_render_data::HydrologySample3d;
+use nara_scene::{WorldOriginOffset3d, spatial::GlobalTransform3d};
 
-use crate::{WORLD_3D_SIMULATION_PLUGIN_ID, Water3d, WaterFloater3d, WaterSurfaceSample};
+use crate::{HydrologyField3d, WORLD_3D_SIMULATION_PLUGIN_ID, WaterFloater3d};
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     app.register_required_components::<WaterFloater3d, Velocity3d>(WORLD_3D_SIMULATION_PLUGIN_ID)?;
     app.add_systems(
         CoreStage::FixedUpdate,
-        (propagate_spatial_3d, apply_water_forces)
-            .chain()
+        apply_water_forces
             .in_set(FixedUpdateSet::Simulate)
+            .after(crate::hydrology::update_water)
             .before(Physics3dSet::Step)
             .run_if(resource_exists::<PhysicsWorld3d>),
     )?;
@@ -41,17 +40,11 @@ struct FloaterBody {
 
 fn apply_water_forces(
     mut commands: Commands,
-    time: Res<FixedTime>,
-    history: Option<Res<EnvironmentHistory3d>>,
-    phase: Option<Res<WindPhase3d>>,
-    authored_wind: Query<(Entity, &WorldWind3d)>,
-    waters: Query<(Entity, &Water3d, &GlobalTransform3d)>,
+    field: Res<HydrologyField3d>,
+    origin: Option<Res<WorldOriginOffset3d>>,
     mut hulls: Query<FloaterBody>,
 ) {
-    let seconds = time.elapsed().as_secs_f64();
-    let environment = EnvironmentSnapshot3d::resolve(history.as_deref(), phase.as_deref(), || {
-        WorldWind3d::select(authored_wind.iter())
-    });
+    let origin = origin.as_deref().copied().unwrap_or_default();
     for hull in &mut hulls {
         let floater = hull.floater;
         let mut force = Vec3::ZERO;
@@ -72,21 +65,39 @@ fn apply_water_forces(
                 let weight = density / floater.sample_points.len() as f32;
                 for &local in &floater.sample_points {
                     let point = transform.transform_point3(local);
-                    let Some(surface) = highest_surface(&waters, point, seconds, environment)
+                    let world_point = origin.local_to_world_f64(point);
+                    let Some((surface, vertical_speed)) =
+                        field.sample_with_vertical_speed(world_point)
                     else {
                         continue;
                     };
-                    let submerged = (surface.height - point.y).clamp(0.0, depth);
+                    let solid = surface.ice_thickness >= HydrologySample3d::SOLID_ICE_THICKNESS;
+                    let top = surface.surface_y
+                        + if solid {
+                            f64::from(surface.ice_thickness) * 0.1
+                        } else {
+                            0.0
+                        };
+                    let submerged = ((top - world_point[1]) as f32).clamp(0.0, depth);
                     if submerged <= 0.0 {
                         continue;
                     }
-                    let immersed = (submerged / depth) * weight;
+                    let support_depth = if solid { depth.min(0.035) } else { depth };
+                    let immersed = (submerged / support_depth).min(1.0) * weight;
                     // Apply hydrostatic buoyancy at the submerged column midpoint along +Y
                     // (projected onto the probe column) for physically stable righting torque.
                     let buoyancy_point = point + Vec3::Y * (0.5 * submerged);
                     let arm = buoyancy_point - center;
-                    let relative =
-                        hull.velocity.linear + hull.velocity.angular.cross(arm) - surface.velocity;
+                    let flow = if solid {
+                        Vec3::ZERO
+                    } else {
+                        Vec3::new(
+                            surface.flow_velocity.x,
+                            vertical_speed,
+                            surface.flow_velocity.y,
+                        )
+                    };
+                    let relative = hull.velocity.linear + hull.velocity.angular.cross(arm) - flow;
                     let drag =
                         relative * (positive(floater.linear_drag) * (1.0 + relative.length()));
                     let load = (Vec3::Y * positive(floater.buoyancy_force) - drag) * immersed;
@@ -114,36 +125,6 @@ fn apply_water_forces(
     }
 }
 
-fn highest_surface(
-    waters: &Query<(Entity, &Water3d, &GlobalTransform3d)>,
-    point: Vec3,
-    time: f64,
-    environment: EnvironmentSnapshot3d,
-) -> Option<WaterSurfaceSample> {
-    if !point.is_finite() {
-        return None;
-    }
-    waters
-        .iter()
-        .filter_map(|(entity, water, transform)| {
-            if !water.infinite_ocean && (!water.size.is_finite() || water.size.min_element() <= 0.0)
-            {
-                return None;
-            }
-            let (time, wind) = water.environment_inputs(environment, time);
-            let (xz, sample) = water.evaluate_surface(
-                transform.affine(),
-                Vec2::new(point.x, point.z),
-                time,
-                wind,
-            )?;
-            (water.infinite_ocean || xz.abs().cmple(water.size * 0.5).all())
-                .then_some((entity, sample))
-        })
-        .max_by(|(a, first), (b, second)| first.height.total_cmp(&second.height).then(b.cmp(a)))
-        .map(|(_, surface)| surface)
-}
-
 fn positive(value: f32) -> f32 {
     if value.is_finite() {
         value.max(0.0)
@@ -154,7 +135,9 @@ fn positive(value: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use nara_core::Quat;
+    use crate::Water3d;
+    use nara_app::FixedTime;
+    use nara_core::{Quat, Vec2};
     use nara_physics3d::{Collider3d, Physics3dPlugin, PhysicsWorld3d};
 
     use super::*;
@@ -163,10 +146,13 @@ mod tests {
     #[test]
     fn fft_buoyancy_samples_the_resolved_wind_and_integrated_clock() {
         use nara_core::Affine3A;
-        use nara_ecs::{World, bevy_ecs::system::SystemState};
-        use nara_scene::EnvironmentFrame3d;
+        use nara_render_data::HydrologyWaterBody3d;
+        use nara_scene::{
+            EnvironmentFrame3d, EnvironmentHistory3d, WindPhase3d, WorldWind3d,
+            spatial::wind3d::EnvironmentSnapshot3d,
+        };
 
-        let mut world = World::new();
+        let mut world = nara_ecs::World::new();
         let water = Water3d {
             infinite_ocean: true,
             wave_model: crate::WaterWaveModel::FftSpectrum(crate::OceanSpectrumConfig::default()),
@@ -179,11 +165,9 @@ mod tests {
             ..Default::default()
         };
         let phase = WindPhase3d::at_time(&wind, 3.0);
-        world.spawn((water, GlobalTransform3d::IDENTITY));
         world.spawn(wind);
         world.insert_resource(phase);
-        let mut query =
-            SystemState::<Query<(Entity, &Water3d, &GlobalTransform3d)>>::new(&mut world);
+        let mut field = HydrologyField3d::default();
         for (speed, seconds) in [(8.0, 3.0), (4.0, 7.0)] {
             let expected_wind = WorldWind3d { speed, ..wind };
             if speed != wind.speed {
@@ -193,20 +177,33 @@ mod tests {
                     ..Default::default()
                 }));
             }
-            let sample = highest_surface(
-                &query.get(&world).unwrap(),
-                point,
-                99.0,
-                EnvironmentSnapshot3d::capture(&world),
+            let environment = EnvironmentSnapshot3d::capture(&world);
+            let (time, wind) = water.environment_inputs(environment, 99.0);
+            field.rebuild(
+                [],
+                [HydrologyWaterBody3d {
+                    water,
+                    world_from_local: Affine3A::IDENTITY,
+                    origin_offset: [0.0; 3],
+                    seconds: time,
+                    wind,
+                }],
+                environment.current(99.0),
             );
+            let sample = field.sample_with_vertical_speed(point.as_dvec3().to_array());
             let expected = water.sample_transformed_surface_with_wind(
                 Affine3A::IDENTITY,
                 Vec2::new(point.x, point.z),
                 seconds,
                 Some(expected_wind),
             );
-            assert!(sample.is_some());
-            assert_eq!(sample, expected);
+            let (sample, vertical) = sample.unwrap();
+            let expected = expected.unwrap();
+            assert_eq!(sample.surface_y, f64::from(expected.height));
+            assert_eq!(
+                Vec3::new(sample.flow_velocity.x, vertical, sample.flow_velocity.y),
+                expected.velocity
+            );
         }
     }
 
@@ -218,6 +215,7 @@ mod tests {
     ) -> (Vec3, Quat, Velocity3d) {
         let mut app = App::new();
         app.add_plugin(Physics3dPlugin).unwrap();
+        crate::hydrology::install(&mut app).unwrap();
         install(&mut app).unwrap();
         let world = app.world_mut().unwrap();
         world.spawn(water);
@@ -312,6 +310,7 @@ mod tests {
 
         let mut app = App::new();
         app.add_plugin(Physics3dPlugin).unwrap();
+        crate::hydrology::install(&mut app).unwrap();
         install(&mut app).unwrap();
         let world = app.world_mut().unwrap();
         world.spawn(Water3d {
@@ -402,6 +401,7 @@ mod tests {
     fn removing_floater_immediately_stops_water_force() {
         let mut app = App::new();
         app.add_plugin(Physics3dPlugin).unwrap();
+        crate::hydrology::install(&mut app).unwrap();
         install(&mut app).unwrap();
         let world = app.world_mut().unwrap();
         world.spawn(Water3d {

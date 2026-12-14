@@ -796,7 +796,9 @@ impl Gpu3dPass {
             schedule::CSM => {
                 gpu.record_cascades(context, record, pass, feature_base, &mut phases, extensions)
             }
-            schedule::ATLAS => gpu.record_atlas(context, record, pass),
+            schedule::ATLAS => {
+                gpu.record_atlas(context, record, pass, feature_base, &mut phases, extensions)
+            }
             schedule::DEPTH | schedule::DEPTH_LOAD => gpu.record_depth(
                 context,
                 record,

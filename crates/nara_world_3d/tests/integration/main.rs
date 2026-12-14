@@ -3,6 +3,7 @@ mod foliage_trees;
 mod headless_simulation;
 mod heightfield;
 mod heightfield_sources;
+mod hydrology;
 mod interactors;
 mod ocean_volumetrics;
 mod phenology;

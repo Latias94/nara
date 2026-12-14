@@ -397,6 +397,7 @@ fn validate_compute_only(
             | FeatureFlags::DIRECTIONAL_COOKIES
             | FeatureFlags::DEPTH_PREPASS
             | FeatureFlags::CAST_SHADOWS
+            | FeatureFlags::CAST_LOCAL_SHADOWS
             | FeatureFlags::LATE_DRAW);
     let hook = descriptor
         .shared_reads

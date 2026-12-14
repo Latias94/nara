@@ -5,7 +5,7 @@ use nara_ecs::{Entity, World};
 use nara_render_3d::{RenderFeature3dPrepare, RenderFeature3dView};
 use nara_render_core::{
     Extent2d, RenderFramePacket, RenderViewId,
-    gpu::{PooledTextureDescriptor, WgpuRenderError},
+    gpu::{PooledTextureDescriptor, WgpuRenderError, bind_group},
 };
 use nara_render_data::RenderLayers;
 
@@ -259,13 +259,15 @@ pub(super) struct WaterGpu {
     surface_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
-    pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
+    pipelines: HashMap<(PipelineKey, bool), wgpu::RenderPipeline>,
     pub(super) lighting: WorldLighting,
     parameters: Option<wgpu::Buffer>,
     pub(super) bindings: VecDeque<WaterBindings>,
     sampler: wgpu::Sampler,
     ocean_sampler: wgpu::Sampler,
     pub(super) flat_ocean: wgpu::TextureView,
+    pub(super) flat_hydrology: wgpu::TextureView,
+    pub(super) grid_vertex_defaults: wgpu::Buffer,
     grids: WaterGridCache<WaterGrid>,
     ocean_compute: Option<OceanCompute>,
     pub(super) oceans: HashMap<Entity, OceanMaps>,
@@ -275,7 +277,7 @@ pub(super) struct WaterGpu {
     pub(super) foam_frames: Vec<FoamFrame>,
 }
 
-fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 10] {
+fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 11] {
     let fragment = wgpu::ShaderStages::FRAGMENT;
     let both = wgpu::ShaderStages::VERTEX_FRAGMENT;
     let texture =
@@ -300,6 +302,7 @@ fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 10] {
         sampler_layout(7, both, wgpu::SamplerBindingType::Filtering),
         texture_layout(8, fragment, FILTERED, ARRAY_VIEW),
         wake_layout(9, both),
+        texture(10, both, FILTERED),
     ]
 }
 
@@ -327,13 +330,12 @@ impl WaterGpu {
             label: Some(WATER_LABEL),
             entries: &surface_entries(),
         });
-        // The three layouts expose 14 sampled textures, six samplers and six storage buffers
-        // to the fragment stage, within WebGPU's default limits.
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(WATER_LABEL),
             bind_group_layouts: &[
                 Some(&surface_layout),
                 Some(&lighting.layout),
+                None,
                 Some(scene_lighting),
             ],
             immediate_size: 0,
@@ -352,6 +354,22 @@ impl WaterGpu {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let flat_ocean = hdr_storage_image(
+            gpu,
+            "nara_water3d_fallback",
+            Extent2d {
+                width: 1,
+                height: 1,
+            },
+            wgpu::TextureUsages::empty(),
+        );
+        // Procedural grids supply one constant vertex for the shared water entry point.
+        let grid_vertex_defaults = gpu.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nara_water_grid_vertex_defaults"),
+            size: super::river::VERTEX_LAYOUT.array_stride,
+            usage: wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        });
         Self {
             surface_layout,
             pipeline_layout,
@@ -362,20 +380,14 @@ impl WaterGpu {
             bindings: VecDeque::new(),
             sampler,
             ocean_sampler,
-            flat_ocean: hdr_storage_image(
-                gpu,
-                "nara_water3d_fallback",
-                Extent2d {
-                    width: 1,
-                    height: 1,
-                },
-                wgpu::TextureUsages::empty(),
-            )
-            .texture()
-            .create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(ARRAY_VIEW),
-                ..Default::default()
-            }),
+            flat_hydrology: flat_ocean.clone(),
+            grid_vertex_defaults,
+            flat_ocean: flat_ocean
+                .texture()
+                .create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(ARRAY_VIEW),
+                    ..Default::default()
+                }),
             grids: WaterGridCache::new(WATER_GRID_CACHE_BYTES),
             ocean_compute: None,
             oceans: HashMap::new(),
@@ -390,9 +402,10 @@ impl WaterGpu {
         &mut self,
         device: &wgpu::Device,
         view: &RenderFeature3dView<'_>,
+        river: bool,
     ) -> wgpu::RenderPipeline {
         self.pipelines
-            .entry(view.into())
+            .entry((view.into(), river))
             .or_insert_with(|| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(WATER_LABEL),
@@ -401,7 +414,11 @@ impl WaterGpu {
                         module: &self.shader,
                         entry_point: Some("vs_main"),
                         compilation_options: Default::default(),
-                        buffers: &[],
+                        buffers: if river {
+                            &[Some(super::river::VERTEX_LAYOUT)]
+                        } else {
+                            &[Some(super::river::GRID_VERTEX_LAYOUT)]
+                        },
                     },
                     primitive: Default::default(),
                     depth_stencil: Some(wgpu::DepthStencilState {
@@ -674,9 +691,9 @@ pub(super) fn foam_descriptor(layers: u32) -> PooledTextureDescriptor {
 }
 
 pub(super) struct WaterBindings {
-    // Color, depth, reflection, displacement, normal, current foam and previous foam.
-    textures: [wgpu::TextureView; 7],
-    pub(super) residency: [Option<GpuAllocationId>; 4],
+    // Color, depth, reflection, displacement, normal, current foam, previous foam and hydrology.
+    textures: [wgpu::TextureView; 8],
+    pub(super) residency: [Option<GpuAllocationId>; 5],
     pub(super) group: wgpu::BindGroup,
     pub(super) foam: wgpu::BindGroup,
 }
@@ -686,8 +703,8 @@ impl WaterBindings {
         device: &wgpu::Device,
         state: &WaterGpu,
         parameters: &wgpu::Buffer,
-        textures: [wgpu::TextureView; 7],
-        residency: [Option<GpuAllocationId>; 4],
+        textures: [wgpu::TextureView; 8],
+        residency: [Option<GpuAllocationId>; 5],
     ) -> Self {
         let [
             color,
@@ -697,6 +714,7 @@ impl WaterBindings {
             normal,
             foam,
             previous,
+            hydrology,
         ] = &textures;
         let entries = [
             uniform_entry::<WaterUniform>(parameters, 0),
@@ -709,16 +727,14 @@ impl WaterBindings {
             sampler_entry(7, &state.ocean_sampler),
             texture_entry(8, foam),
             wake_entry(9, parameters),
+            texture_entry(10, hydrology),
         ];
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(WATER_LABEL),
-            layout: &state.surface_layout,
-            entries: &entries,
-        });
-        let compute = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(FOAM_LABEL),
-            layout: &state.foam.layout,
-            entries: &[
+        let group = bind_group(device, WATER_LABEL, &state.surface_layout, &entries);
+        let compute = bind_group(
+            device,
+            FOAM_LABEL,
+            &state.foam.layout,
+            &[
                 wgpu::BindGroupEntry {
                     binding: 5,
                     ..uniform_entry::<FoamUniform>(parameters, 0)
@@ -730,7 +746,7 @@ impl WaterBindings {
                 sampler_entry(10, &state.ocean_sampler),
                 wake_entry(11, parameters),
             ],
-        });
+        );
         Self {
             textures,
             residency,
@@ -741,8 +757,8 @@ impl WaterBindings {
 
     pub(super) fn matches(
         &self,
-        textures: &[wgpu::TextureView; 7],
-        residency: &[Option<GpuAllocationId>; 4],
+        textures: &[wgpu::TextureView; 8],
+        residency: &[Option<GpuAllocationId>; 5],
     ) -> bool {
         self.textures == *textures
             && self

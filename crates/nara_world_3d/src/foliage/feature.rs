@@ -113,6 +113,7 @@ impl RenderFeature3d for FoliageFeature3d {
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
         nara_render_3d::FeatureDescriptor {
             flags: nara_render_3d::FeatureFlags::DIRECTIONAL_COOKIES
+                | nara_render_3d::FeatureFlags::SCENE_LIGHTING
                 | nara_render_3d::FeatureFlags::SHADOW_CASCADES
                 | nara_render_3d::FeatureFlags::DEPTH_PREPASS
                 | nara_render_3d::FeatureFlags::CAST_SHADOWS,
@@ -312,6 +313,9 @@ impl RenderFeature3d for FoliageFeature3d {
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments();
+        if let Some(group) = view.scene_lighting_group {
+            pass.set_bind_group(3, group, &[]);
+        }
         self.record_blades(pass, view.view.id, false);
         Ok(())
     }
@@ -471,7 +475,17 @@ impl FoliageFeature3d {
             .gpu
             .as_mut()
             .expect("prepared foliage has resident blades");
-        self.pipeline = Some(state.pipeline(gpu.device(), view, color, shadow));
+        let scene_lighting = if color {
+            Some(
+                gpu.scene_lighting_layout()
+                    .ok_or(WgpuRenderError::InvalidTarget(
+                        "FoliageFeature3d requires the scene lighting layout",
+                    ))?,
+            )
+        } else {
+            None
+        };
+        self.pipeline = Some(state.pipeline(gpu.device(), view, scene_lighting, shadow));
         if color {
             self.lighting = Some(state.lighting.prepare(gpu, view, board)?);
         }

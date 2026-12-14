@@ -25,6 +25,53 @@ fn app() -> App {
 }
 
 #[test]
+fn water_floater_drifts_downstream_and_rests_on_ice() {
+    use nara_scene::EnvironmentHistory3d;
+    use nara_world_3d::{River3d, RiverControlPoint3d};
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(EnvironmentHistory3d::new(super::hydrology::winter()));
+    let a = RiverControlPoint3d {
+        half_width: 3.0,
+        ..Default::default()
+    };
+    world.spawn(River3d {
+        points: vec![
+            a,
+            RiverControlPoint3d {
+                position: Vec3::Z * 40.0,
+                ..a
+            },
+        ],
+        ..Default::default()
+    });
+    let [center, bank] = [0.0, 2.75].map(|x| {
+        world
+            .spawn((
+                Transform3d::from_xyz(x, 0.15, 8.0),
+                RigidBody3d::Dynamic,
+                Collider3d::Sphere { radius: 0.06 },
+                MassProperties3d::mass(1.0),
+                WaterFloater3d {
+                    linear_drag: 24.0,
+                    ..WaterFloater3d::default()
+                },
+            ))
+            .id()
+    });
+    app.step_fixed_batch(FixedTime::DEFAULT_TIMESTEP, NonZeroU32::new(240).unwrap())
+        .unwrap();
+    let physics = app.world().resource::<PhysicsWorld3d>();
+    let [center, bank] = [center, bank].map(|id| physics.body_pose(id).unwrap().translation);
+    assert!(center.z > 8.65, "{center:?}");
+    assert!(
+        (bank.z - 8.0).abs() < 0.12 && bank.y > center.y + 0.04,
+        "center {center:?}, bank {bank:?}"
+    );
+}
+
+#[test]
 fn preloaded_heightfields_build_colliders_in_the_first_exact_tick() {
     for batch in [false, true] {
         let mut app = app();

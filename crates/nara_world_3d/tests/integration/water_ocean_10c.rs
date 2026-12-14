@@ -1066,6 +1066,8 @@ mod native {
     fn crest_transmission_and_contact_ripples_have_separate_visual_signals() {
         let mut test = Harness::new();
         let mut world = World::new();
+        // Hold caustics still while measuring the independent contact foam animation.
+        world.insert_resource(nara_world_3d::WaterPhase3d::default());
         let camera = world.spawn(Camera3d::default()).id();
         let shot = Shot::new(Vec3::new(0.0, 3.5, 15.0), Vec3::ZERO);
         let light = sun(&mut world, Vec3::new(0.0, 6.0, -24.0), 1.5);

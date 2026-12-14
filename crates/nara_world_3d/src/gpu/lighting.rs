@@ -7,7 +7,7 @@ use nara_render_3d::{
     ProjectedLightMask, RenderFeature3dCascades, RenderFeature3dLightCookies,
     RenderFeature3dPrepare, RenderFeature3dShadowCasterView, RenderFeature3dView,
 };
-use nara_render_core::gpu::WgpuRenderError;
+use nara_render_core::gpu::{WgpuRenderError, bind_group};
 
 use super::{
     finite,
@@ -360,11 +360,7 @@ impl WorldLighting {
                         },
                     ]);
                 }
-                let group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("nara_world_lighting"),
-                    layout: &self.layout,
-                    entries: &entries,
-                });
+                let group = bind_group(gpu.device(), "nara_world_lighting", &self.layout, &entries);
                 WorldLightingEntry {
                     shadow: shadow.clone(),
                     ao,

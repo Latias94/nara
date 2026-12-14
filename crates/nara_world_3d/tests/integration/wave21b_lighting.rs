@@ -1,0 +1,427 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering::Relaxed},
+};
+
+use nara_render_3d::{
+    FeatureDescriptor, FeatureFlags, FeatureHook, FeatureTextureRead, RenderFeature3d,
+    RenderFeature3dPrepare, RenderFeature3dShadowCasterView, RenderFeature3dStage, ViewBlackboard,
+    WorldFieldShared, WorldHydrologyFieldMetadata,
+};
+use nara_render_core::gpu::WgpuRenderError;
+use nara_render_data::NotShadowReceiver;
+use nara_scene::EnvironmentHistory3d;
+use nara_world_3d::{River3d, RiverControlPoint3d, WaterPhase3d};
+
+use super::*;
+
+fn assert_steady(work: WgpuNativeWorkStats) {
+    assert_eq!(
+        (
+            work.created_buffer_calls,
+            work.created_texture_calls,
+            work.created_geometry_bind_group_calls,
+            work.created_post_process_bind_group_calls,
+            work.created_pipeline_calls
+        ),
+        (0, 0, 0, 0, 0),
+        "{work:?}",
+    );
+}
+
+struct HydrologyObserver;
+
+impl RenderFeature3d for HydrologyObserver {
+    fn descriptor(&self) -> FeatureDescriptor {
+        FeatureDescriptor {
+            shared_reads: &[FeatureTextureRead {
+                key: WorldFieldShared::HYDROLOGY,
+                hook: FeatureHook::Prepare,
+                optional: false,
+            }],
+            ..FeatureDescriptor::new(RenderFeature3dStage::BeforeTransparent)
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        _: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        let field = board
+            .submission_field(WorldFieldShared::HYDROLOGY)?
+            .unwrap();
+        assert_eq!(
+            field.texture.target.format,
+            wgpu::TextureFormat::Rgba16Float
+        );
+        assert_eq!(
+            field.texture.target.view.texture().depth_or_array_layers(),
+            1
+        );
+        assert_eq!(field.dirty_tiles, &[0]);
+        assert!(
+            board
+                .get::<WorldHydrologyFieldMetadata>()
+                .unwrap()
+                .bounds
+                .extent_xz[1]
+                > 25.0
+        );
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn river_summer_caustics_and_winter_banks_reuse_gpu_resources() {
+    let mut world = World::new();
+    let camera = world.spawn(Camera3d::default()).id();
+    let pose = Transform3d::from_xyz(8.0, 19.0, 16.0)
+        .try_looking_at(Vec3::ZERO, Vec3::Y)
+        .unwrap();
+    world.spawn((
+        DirectionalLight {
+            color: Color::rgb(1.0, 0.94, 0.8),
+            intensity: 2.4,
+            shadows_enabled: false,
+        },
+        GlobalTransform3d::from_transform(
+            Transform3d::looking_to(Vec3::ZERO, Vec3::new(0.28, -1.0, -0.25), Vec3::Z).unwrap(),
+        ),
+    ));
+    world.spawn((AmbientLight {
+        color: Color::rgb(0.7, 0.82, 1.0),
+        intensity: 0.65,
+    },));
+    world.spawn((
+        Mesh3d::from_mesh(geometry::plane(Vec2::splat(75.0)).unwrap()),
+        GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, -0.54, 0.0)),
+        StandardMaterial::unlit(Color::rgb(0.25, 0.24, 0.14)),
+        NotShadowCaster,
+    ));
+    let make_point = |position, half_width, rapids| RiverControlPoint3d {
+        position,
+        half_width,
+        bed_depth: 0.65,
+        flow_speed: 1.45,
+        rapids,
+        tint: Color::rgb(0.025, 0.28, 0.25),
+        clarity: 0.96,
+        shoreline_ice_bias: 1.0,
+    };
+    let river = world
+        .spawn(River3d {
+            points: vec![
+                make_point(Vec3::new(-6.0, 0.0, -13.0), 2.6, 0.4),
+                make_point(Vec3::new(0.0, 0.0, -6.0), 2.8, 0.8),
+                make_point(Vec3::new(-1.0, 0.0, 1.0), 2.6, 1.0),
+                make_point(Vec3::new(5.0, 0.0, 8.0), 3.0, 0.55),
+                make_point(Vec3::new(5.5, 0.0, 15.0), 3.0, 0.5),
+            ],
+            ..Default::default()
+        })
+        .id();
+    for (x, z, size) in [
+        (-3.8, -6.0, 0.7),
+        (3.8, -4.1, 0.65),
+        (-4.0, -0.5, 0.58),
+        (5.1, 4.0, 0.9),
+        (0.9, 7.5, 0.75),
+        (9.0, 10.0, 0.8),
+    ] {
+        unlit_box(
+            &mut world,
+            Vec3::new(x, -0.20, z),
+            Vec3::new(size, size * 0.65, size * 0.8),
+            Color::rgb(0.30, 0.32, 0.29),
+        );
+    }
+    world.insert_resource(WaterPhase3d {
+        flow: 0.25,
+        ripple: 0.4,
+    });
+    let mut renderer =
+        Offscreen::with_features(704, 600, |pass| pass.register_feature(HydrologyObserver))
+            .without_post_processing();
+    let projection = Projection3d::Orthographic {
+        viewport_height: 26.0,
+        near: 0.1,
+        far: 90.0,
+    };
+    for _ in 0..5 {
+        renderer.render(&world, camera, pose, projection);
+    }
+    let (summer, summer_work) = renderer.render(&world, camera, pose, projection);
+    assert_steady(summer_work);
+    world.resource_mut::<WaterPhase3d>().ripple += 0.7;
+    let (advanced, _) = renderer.render(&world, camera, pose, projection);
+    let moving = summer
+        .iter()
+        .zip(&advanced)
+        .filter(|(a, b)| a[1].abs_diff(b[1]) > 12)
+        .count();
+    assert!(
+        moving > 120,
+        "animated caustics and flow: {moving} changed pixels"
+    );
+    world.resource_mut::<WaterPhase3d>().ripple -= 0.7;
+    world.insert_resource(EnvironmentHistory3d::new(super::super::hydrology::winter()));
+    for _ in 0..4 {
+        renderer.render(&world, camera, pose, projection);
+    }
+    let (winter, winter_work) = renderer.render(&world, camera, pose, projection);
+    assert_steady(winter_work);
+    let frost = summer
+        .iter()
+        .zip(&winter)
+        .filter(|(a, b)| b[2].saturating_sub(a[2]) > 20)
+        .count();
+    assert!(frost > 400, "frosted coverage: {frost} pixels");
+    renderer.capture("river_summer", &summer);
+    renderer.capture("river_winter_freeze", &winter);
+
+    world.despawn(river);
+    world.spawn((flat_water(), GlobalTransform3d::IDENTITY));
+    for _ in 0..5 {
+        renderer.render(&world, camera, pose, projection);
+    }
+    let (_, stock_work) = renderer.render(&world, camera, pose, projection);
+    let other_groups =
+        [summer_work, winter_work, stock_work].map(|work| work.created_other_bind_group_calls);
+    eprintln!("Other bind groups (summer river, winter river, stock water): {other_groups:?}");
+    assert!(
+        other_groups[..2]
+            .iter()
+            .all(|&count| count <= other_groups[2])
+    );
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn gerstner_water_with_zero_wave_amplitude_animates_caustics() {
+    let mut world = World::new();
+    let camera = world.spawn(Camera3d::default()).id();
+    world.spawn((
+        DirectionalLight {
+            intensity: 3.0,
+            ..Default::default()
+        },
+        GlobalTransform3d::from_transform(
+            Transform3d::looking_to(Vec3::ZERO, Vec3::new(0.1, -1.0, 0.2), Vec3::Z).unwrap(),
+        ),
+    ));
+    world.spawn((
+        Mesh3d::from_mesh(geometry::plane(Vec2::splat(12.0)).unwrap()),
+        GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, -0.65, 0.0)),
+        StandardMaterial::unlit(Color::rgb(0.22, 0.19, 0.14)),
+        NotShadowCaster,
+    ));
+    world.spawn((
+        Water3d {
+            refraction_strength: 0.0,
+            ..flat_water()
+        },
+        GlobalTransform3d::IDENTITY,
+    ));
+    world.insert_resource(WaterPhase3d::default());
+    let mut renderer = Offscreen::new(128, 128).without_post_processing();
+    let projection = Projection3d::Orthographic {
+        viewport_height: 8.0,
+        near: 0.1,
+        far: 30.0,
+    };
+    let (first, _) = renderer.render(&world, camera, overhead_camera(), projection);
+    world.resource_mut::<WaterPhase3d>().advance(1.0, 1.0, 1.7);
+    let (second, _) = renderer.render(&world, camera, overhead_camera(), projection);
+    let animated = first
+        .iter()
+        .zip(&second)
+        .filter(|(a, b)| a[1].abs_diff(b[1]) > 12)
+        .count();
+    assert!(
+        animated > 300,
+        "phase moved {animated} caustic pixels on the flat bottom"
+    );
+}
+
+struct LanternBlocker {
+    enabled: Arc<AtomicBool>,
+    pipeline: Option<wgpu::RenderPipeline>,
+    tiles: Vec<wgpu::BindGroup>,
+}
+
+impl RenderFeature3d for LanternBlocker {
+    fn descriptor(&self) -> FeatureDescriptor {
+        FeatureDescriptor {
+            flags: FeatureFlags::CAST_LOCAL_SHADOWS,
+            ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+        }
+    }
+
+    fn is_active_for_view(&self, _: &ExtractedView) -> bool {
+        self.enabled.load(Relaxed)
+    }
+
+    fn prepare_local_shadow(
+        &mut self,
+        tile: &RenderFeature3dShadowCasterView<'_, true>,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        _: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        if tile.tile_index() == 0 {
+            self.tiles.clear();
+        }
+        let pipeline = self.pipeline.get_or_insert_with(|| {
+            let shader = gpu.device().create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Lantern blocker"),
+                source: wgpu::ShaderSource::Wgsl(r"
+                    @group(0) @binding(0) var<uniform> clip: mat4x4f;
+                    @vertex fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+                        let corners = array(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(-1.0, 1.0), vec2f(1.0, 1.0));
+                        let corner = corners[index];
+                        return clip * vec4f(corner.x * 0.9 + 1.4, 1.7, corner.y * 1.15 - 0.3, 1.0);
+                    }
+                ".into()),
+            });
+            gpu.device().create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Lantern blocker"), layout: None,
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState { format: tile.camera.depth_format,
+                    depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Greater), stencil: Default::default(), bias: Default::default() }),
+                multisample: Default::default(), fragment: None, multiview_mask: None, cache: None,
+            })
+        });
+        let clip = tile.clip_from_origin(Vec3::ZERO).to_cols_array();
+        let buffer = gpu.upload_buffer(
+            "lantern blocker clip",
+            wgpu::BufferUsages::UNIFORM,
+            bytemuck::cast_slice(&clip),
+        )?;
+        self.tiles.push(nara_render_core::gpu::bind_group(
+            gpu.device(),
+            "lantern blocker",
+            &pipeline.get_bind_group_layout(0),
+            &[nara_render_core::gpu::binding(
+                0,
+                buffer.as_entire_binding(),
+            )],
+        ));
+        Ok(())
+    }
+
+    fn local_shadow(
+        &mut self,
+        tile: &RenderFeature3dShadowCasterView<'_, true>,
+        pass: &mut wgpu::RenderPass<'_>,
+        _: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        assert_eq!(tile.tile_viewport().physical_width, tile.resolution);
+        pass.set_pipeline(self.pipeline.as_ref().unwrap());
+        pass.set_bind_group(0, &self.tiles[tile.tile_index()], &[]);
+        pass.draw(0..4, 0..1);
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn foliage_receives_warm_point_light_and_feature_atlas_shadow() {
+    let mut world = World::new();
+    world.insert_resource(ShadowConfig3d {
+        local_shadow_budget: 1,
+        local_shadow_resolution: 512,
+        ..Default::default()
+    });
+    let camera = world.spawn(Camera3d::default()).id();
+    let pose = Transform3d::from_xyz(3.2, 7.5, 9.0)
+        .try_looking_at(Vec3::ZERO, Vec3::Y)
+        .unwrap();
+    world.spawn((AmbientLight {
+        color: Color::rgb(0.27, 0.40, 0.66),
+        intensity: 0.20,
+    },));
+    let mut grass = FoliageField3d::new(
+        Heightfield3dAsset::flat(8, 8, Vec2::new(16.0, 12.0), 0.05)
+            .unwrap()
+            .into(),
+    );
+    grass.settings.min_elevation = 0.0;
+    grass.settings.spacing = 0.12;
+    grass.settings.blade_width = 0.09;
+    grass.settings.blade_height_min = 0.25;
+    grass.settings.blade_height_max = 0.62;
+    grass.settings.wind_strength = 0.0;
+    world.spawn((
+        grass,
+        GlobalTransform3d::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+    world.spawn((
+        Mesh3d::from_mesh(geometry::plane(Vec2::splat(32.0)).unwrap()),
+        GlobalTransform3d::IDENTITY,
+        StandardMaterial::unlit(Color::rgb(0.018, 0.027, 0.016)),
+        NotShadowCaster,
+        NotShadowReceiver,
+    ));
+    let enabled = Arc::new(AtomicBool::new(false));
+    let mut renderer = Offscreen::with_features(704, 512, |pass| {
+        pass.register_feature(LanternBlocker {
+            enabled: enabled.clone(),
+            pipeline: None,
+            tiles: Vec::new(),
+        })
+    })
+    .without_post_processing();
+    let projection = Projection3d::Orthographic {
+        viewport_height: 9.5,
+        near: 0.1,
+        far: 45.0,
+    };
+    let (ambient, _) = renderer.render(&world, camera, pose, projection);
+    world.spawn((
+        PointLight {
+            color: Color::rgb(1.0, 0.39, 0.10),
+            intensity: 48.0,
+            range: 9.0,
+            shadows_enabled: false,
+        },
+        GlobalTransform3d::from_transform(Transform3d::from_xyz(-3.0, 2.6, -0.4)),
+    ));
+    let (warm, _) = renderer.render(&world, camera, pose, projection);
+    assert!(
+        brightest_increase(&ambient, &warm, 0) > 28,
+        "point light failed to warm the grass"
+    );
+    let spot = Transform3d::looking_to(
+        Vec3::new(1.4, 4.5, -1.0),
+        Vec3::new(0.0, -1.0, 0.24),
+        Vec3::Z,
+    )
+    .unwrap();
+    world.spawn((
+        SpotLight {
+            color: Color::rgb(1.0, 0.74, 0.37),
+            intensity: 125.0,
+            range: 12.0,
+            inner_angle: 0.35,
+            outer_angle: 0.62,
+            shadows_enabled: true,
+        },
+        GlobalTransform3d::from_transform(spot),
+    ));
+    let (open, _) = renderer.render(&world, camera, pose, projection);
+    enabled.store(true, Relaxed);
+    let (shadow, _) = renderer.render(&world, camera, pose, projection);
+    let occluded = open
+        .iter()
+        .zip(&shadow)
+        .filter(|(a, b)| a[0].saturating_sub(b[0]) > 28)
+        .count();
+    assert!(
+        occluded > 250,
+        "feature shadow removed light from {occluded} grass pixels"
+    );
+    renderer.capture("foliage_local_lighting", &shadow);
+}

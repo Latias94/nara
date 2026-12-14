@@ -1161,6 +1161,18 @@ impl Water3d {
         let swell = self
             .effective_spectrum(transform, wind)
             .map(|config| Swell::new(config, wave_speed(self), seconds));
+        if swell.is_none() && gerstner.amplitude == 0.0 {
+            let position = transform.transform_point3(xz_vector(xz));
+            let normal = z.cross(x).normalize_or(Vec3::Y);
+            return position.is_finite().then_some((
+                if self.infinite_ocean { Vec2::ZERO } else { xz },
+                WaterSurfaceSample {
+                    height: position.y,
+                    normal: if normal.dot(y) < 0.0 { -normal } else { normal },
+                    velocity: Vec3::ZERO,
+                },
+            ));
+        }
         // Reverse horizontal wave displacement so a hull probe samples at its own world XZ.
         for _ in 0..16 {
             let (position, dx, dz, velocity) = swell

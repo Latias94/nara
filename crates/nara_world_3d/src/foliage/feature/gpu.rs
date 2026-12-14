@@ -444,7 +444,7 @@ pub(super) struct FoliageGpu {
     // Shadow cascades share a buffer through ordered encoder copies. The camera retains its
     // rows separately because color reuses the depth prepass's blade data.
     motion: HashMap<(RenderViewId, bool), ViewMotion>,
-    pipeline_layout: wgpu::PipelineLayout,
+    pipeline_layout: Option<wgpu::PipelineLayout>,
     depth_layout: wgpu::PipelineLayout,
     pub(super) lighting: crate::gpu::WorldLighting,
     pipelines: HashMap<(Option<wgpu::TextureFormat>, u32, bool), wgpu::RenderPipeline>,
@@ -513,6 +513,7 @@ fn webgpu_core_foliage_layouts() {
             &entries.render,
             &crate::gpu::WorldLighting::layout_entries(true),
             &entries.motion,
+            &nara_render_3d::scene_lighting_layout_entries(),
         ],
     );
 }
@@ -563,15 +564,6 @@ impl FoliageGpu {
             ..Default::default()
         });
         let lighting = crate::gpu::WorldLighting::with_directional_cookies(device);
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("nara_foliage3d_draw"),
-            bind_group_layouts: &[
-                Some(&render_layout),
-                Some(&lighting.layout),
-                Some(&motion_layout),
-            ],
-            immediate_size: 0,
-        });
         let depth_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nara_foliage3d_depth"),
             bind_group_layouts: &[Some(&render_layout), None, Some(&motion_layout)],
@@ -583,7 +575,7 @@ impl FoliageGpu {
             scratch_layout,
             scratch: None,
             render_shader: shader(device, "nara_foliage3d", FOLIAGE_3D),
-            pipeline_layout,
+            pipeline_layout: None,
             depth_layout,
             lighting,
             render_layout,
@@ -824,10 +816,26 @@ impl FoliageGpu {
         &mut self,
         device: &wgpu::Device,
         view: &RenderFeature3dView<'_>,
-        color: bool,
+        scene_lighting: Option<&wgpu::BindGroupLayout>,
         shadow: bool,
     ) -> wgpu::RenderPipeline {
-        let format = color.then_some(view.color_format);
+        let format = scene_lighting.map(|_| view.color_format);
+        let layout = if let Some(scene_lighting) = scene_lighting {
+            self.pipeline_layout.get_or_insert_with(|| {
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("nara_foliage3d_draw"),
+                    bind_group_layouts: &[
+                        Some(&self.render_layout),
+                        Some(&self.lighting.layout),
+                        Some(&self.motion_layout),
+                        Some(scene_lighting),
+                    ],
+                    immediate_size: 0,
+                })
+            })
+        } else {
+            &self.depth_layout
+        };
         self.pipelines
             .entry((format, view.sample_count, shadow))
             .or_insert_with(|| {
@@ -838,11 +846,7 @@ impl FoliageGpu {
                 });
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("nara_foliage3d"),
-                    layout: Some(if color {
-                        &self.pipeline_layout
-                    } else {
-                        &self.depth_layout
-                    }),
+                    layout: Some(layout),
                     vertex: wgpu::VertexState {
                         module: &self.render_shader,
                         entry_point: Some("vs_main"),

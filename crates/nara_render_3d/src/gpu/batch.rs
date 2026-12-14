@@ -154,6 +154,7 @@ impl ViewDraws {
                     cascades: OnceCell::new(),
                     local_shadows: OnceCell::new(),
                     shadow_casters: false,
+                    feature_local_casters: false,
                     feature_casters: false,
                     feature_lighting: false,
                     feature_caster_bounds: Vec::new(),
@@ -256,8 +257,17 @@ impl ViewDraws {
                 .is_some();
             let [opaque, before, composite, after] =
                 stages.map(|features| StageNeeds::new(features, view, has_csm));
-            batches.feature_lighting =
-                before.scene_lighting || composite.scene_lighting || after.scene_lighting;
+            batches.feature_lighting = opaque.scene_lighting
+                || before.scene_lighting
+                || composite.scene_lighting
+                || after.scene_lighting;
+            batches.feature_local_casters = stages.into_iter().flatten().any(|feature| {
+                feature
+                    .descriptor()
+                    .flags
+                    .contains(crate::FeatureFlags::CAST_LOCAL_SHADOWS)
+                    && super::schedule::feature_active(feature.as_ref(), view, has_csm)
+            });
             active |= opaque.active || before.active || composite.active || after.active;
             active |= stages.into_iter().flatten().any(|feature| {
                 feature
@@ -383,6 +393,13 @@ impl ViewDraws {
         max_dimension: u32,
     ) -> Option<RenderViewId> {
         *self.shared_atlas.get_or_init(|| {
+            if self
+                .views
+                .values()
+                .any(|&slot| self.batches[slot].feature_local_casters)
+            {
+                return None;
+            }
             let mut plans = scene.view_order.iter().filter_map(|&id| {
                 let view = self.view(id).ok()?;
                 let plan = view.local_shadows(scene, id, max_dimension)?;
@@ -418,6 +435,7 @@ pub(super) struct ViewBatches {
     cascades: OnceCell<Option<Cascades>>,
     local_shadows: OnceCell<Option<LocalShadows>>,
     shadow_casters: bool,
+    feature_local_casters: bool,
     pub(super) feature_casters: bool,
     pub(super) feature_lighting: bool,
     feature_caster_bounds: Vec<nara_core::Aabb3d>,
@@ -549,7 +567,7 @@ impl ViewBatches {
         id: RenderViewId,
         max_dimension: u32,
     ) -> Option<&LocalShadows> {
-        if !self.needs_lighting() || !self.shadow_casters {
+        if !self.needs_lighting() || !(self.shadow_casters || self.feature_local_casters) {
             return None;
         }
         self.local_shadows

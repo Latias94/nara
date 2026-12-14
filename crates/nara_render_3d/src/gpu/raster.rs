@@ -149,6 +149,9 @@ impl DeviceData {
         if feature_lighting {
             bindings.prepare(context, &self.pipelines, record, [PbrViewLayoutKey::LIT])?;
         }
+        let feature_group = feature_lighting
+            .then(|| bindings.groups.get(PbrViewLayoutKey::LIT).cloned())
+            .transpose()?;
         let feature_shadow_map = record
             .after_opaque_needs_cascades
             .then(|| graph.read(texture::CSM).map(|read| read.target.view))
@@ -165,6 +168,7 @@ impl DeviceData {
         let feature_view = if record.after_opaque {
             let mut view =
                 feature_base.build(attachments.color.format, None, None, feature_shadow_map);
+            view.scene_lighting_group = feature_group.as_ref();
             view.light_cookies = cookie_atlas
                 .as_ref()
                 .map(|(atlas, id)| {
@@ -476,7 +480,11 @@ impl DeviceData {
             self.commands.iter().map(|command| command.view),
         )?;
         if let Some((features, view, graph, metadata)) = &mut features {
-            prepare_features(context, view, features, *graph, metadata, None)?;
+            let layout = view
+                .scene_lighting_group
+                .is_some()
+                .then(|| self.pipelines.view_layout(PbrViewLayoutKey::LIT));
+            prepare_features(context, view, features, *graph, metadata, layout)?;
         }
         let mut pass = attachments.begin(context.encoder, label);
         set_viewport(&mut pass, record.view.viewport);
