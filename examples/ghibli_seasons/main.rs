@@ -9,7 +9,7 @@
 //! `CloudWeatherMap3d` + `HeroCloudVolume3d` + live Cloud IBL, responsive `DdgiVolume3d` +
 //! `GiDirtyRegion3d` + `GiEmissiveProxy3d`, `PainterlySettings3d`, `InkCreaseSettings3d`,
 //! pre-resident 4-season dual-LUT `ColorGradingSettings`, `LensTrack3d`, and transactional
-//! `UiLivePreviewMode::LivePreview` Fret HUD.
+//! `UiLivePreviewMode::Live` Fret HUD.
 //!
 //! Run `cargo run --locked --example ghibli_seasons --no-default-features --features dev-3d -- --help`
 //! for controls, verification, full visual matrix capture, and benchmarking.
@@ -21,15 +21,18 @@ mod ecosystem;
 mod hud;
 mod materials;
 mod runner;
+// Keep the shared Wave 21D contracts read-only in this track.
+#[allow(clippy::unnecessary_cast)]
 mod seasons;
 #[path = "../common/showcase_cli.rs"]
 mod showcase_cli;
 #[path = "../common/showcase_verify.rs"]
 mod showcase_verify;
 mod terrain_river;
+#[allow(clippy::needless_bool)]
 mod world_layout;
 
-use std::error::Error;
+use std::{error::Error, path::PathBuf};
 
 use nara::{prelude::*, render_core::RenderTarget};
 use showcase_cli::{Mode, Options};
@@ -52,7 +55,13 @@ Usage:
   ghibli_seasons --full-matrix [--output-dir DIR]
   ghibli_seasons --bench [--frames N] [--resolution WxH]
                  [--season SEASON] [--time TIME] [--shot SHOT] [--raw-pbr]
-  ghibli_seasons --help";
+  ghibli_seasons --help
+
+Controls:
+  1–5 shots, Q/E nudge season, T time, P painterly, I ink, C auto-cycle, Space pause
+  F1 Spring, F2 Summer, F3 Autumn, F4 Winter, Shift+F3 GPU debug HUD
+  Drag the season slider to preview, release to commit, or press Escape to cancel
+  Free Orbit: right-drag to orbit, scroll to zoom";
 
 pub fn setup_world(
     app: &mut App,
@@ -81,14 +90,29 @@ pub fn setup_world(
         architecture::spawn_architecture(world, &climate)?;
         ecosystem::spawn_ecosystem(world, &climate)?;
         atmosphere::spawn_atmosphere_and_gi(world, &climate)?;
-        let cam = cameras::spawn_cameras(world, target, &initial_ctrl, &climate)?;
+        let cam = cameras::spawn_cameras(world, target, &initial_ctrl);
+        atmosphere::install_camera_effects(world, cam);
         sync_world_now(world);
+        if install_interactive_hud {
+            atmosphere::stage_interactive_luts(world, &climate)?;
+        }
         cam
     };
 
-    app.add_systems(Update, tick_showcase_world)?;
     if install_interactive_hud {
         hud::install_hud(app)?;
+        app.add_systems(
+            Update,
+            (
+                atmosphere::retire_lut_warmup,
+                hud::apply_controls,
+                tick_showcase_world,
+                hud::refresh_readout,
+            )
+                .chain(),
+        )?;
+    } else {
+        app.add_systems(Update, tick_showcase_world)?;
     }
     Ok(camera_entity)
 }
@@ -96,11 +120,11 @@ pub fn setup_world(
 /// Immediately pushes the current [`SeasonController`] state into `EnvironmentHistory3d` and every
 /// showcase subsystem (used during initial setup and deterministic `--verify` / `--full-matrix`).
 pub fn sync_world_now(world: &mut World) {
-    sync_world_step(world, 0.0);
+    sync_world_step(world, 0.0, true);
 }
 
 /// Advances [`EnvironmentHistory3d`] by `dt_seconds` (when `> 0`) and syncs all subsystems.
-pub fn sync_world_step(world: &mut World, dt_seconds: f32) {
+fn sync_world_step(world: &mut World, dt_seconds: f32, snap: bool) {
     let ctrl = world
         .get_resource::<SeasonController>()
         .cloned()
@@ -108,7 +132,7 @@ pub fn sync_world_step(world: &mut World, dt_seconds: f32) {
     let climate = ctrl.climate();
     let frame = climate.to_environment_frame();
     if let Some(mut history) = world.get_resource_mut::<EnvironmentHistory3d>() {
-        if dt_seconds > 0.0 {
+        if !snap {
             history.advance_with(frame, f64::from(dt_seconds));
         } else {
             let phase = history.current().wind_phase;
@@ -121,8 +145,8 @@ pub fn sync_world_step(world: &mut World, dt_seconds: f32) {
     terrain_river::sync_terrain_and_river(world, &ctrl, &climate);
     architecture::sync_architecture(world, &ctrl, &climate);
     ecosystem::sync_ecosystem(world, &ctrl, &climate);
-    atmosphere::sync_atmosphere_and_gi(world, &ctrl, &climate);
-    cameras::sync_cameras(world, &ctrl, &climate);
+    atmosphere::sync_atmosphere_and_gi(world, &ctrl, &climate, dt_seconds, snap);
+    cameras::sync_cameras(world, &ctrl, snap);
 }
 
 fn tick_showcase_world(world: &mut World) {
@@ -132,19 +156,46 @@ fn tick_showcase_world(world: &mut World) {
     if let Some(mut ctrl) = world.get_resource_mut::<SeasonController>() {
         ctrl.advance(dt);
     }
-    sync_world_step(world, dt);
+    sync_world_step(world, dt, false);
 }
 
 fn main() -> DemoResult<()> {
+    // The shared parser reserves --output-dir for --verify. Parse the other capture mode here.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.iter().any(|arg| arg == "--full-matrix") {
+        if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+            println!("{HELP}");
+            return Ok(());
+        }
+        let mut flags = args.iter().filter(|arg| *arg == "--full-matrix");
+        let mut remaining = args.iter().filter(|arg| *arg != "--full-matrix");
+        let output = match (
+            flags.nth(1),
+            remaining.next(),
+            remaining.next(),
+            remaining.next(),
+        ) {
+            (None, None, None, None) => None,
+            (None, Some(flag), Some(dir), None)
+                if flag == "--output-dir"
+                    && !dir.is_empty()
+                    && !dir.as_encoded_bytes().starts_with(b"-") =>
+            {
+                Some(PathBuf::from(dir))
+            }
+            _ => return Err("usage: ghibli_seasons --full-matrix [--output-dir DIR]".into()),
+        };
+        return runner::run_full_matrix(output.as_deref());
+    }
+
     let mut season = SeasonId::Spring;
     let mut time = TimeOfDay::Noon;
     let mut shot = CameraShotKind::HeroPanorama;
     let mut raw_pbr = false;
-    let mut full_matrix = false;
     let options = Options {
         benchmark_warmup: Some(runner::WARMUP_FRAMES),
         scene_flags: &["--season", "--time", "--shot", "--raw-pbr"],
-        standalone_flag: Some("--full-matrix"),
+        standalone_flag: None,
     };
     let Some(mode) = showcase_cli::parse(HELP, options, |flag, args| {
         match flag {
@@ -166,21 +217,12 @@ fn main() -> DemoResult<()> {
                 };
             }
             "--raw-pbr" => raw_pbr = true,
-            "--full-matrix" => full_matrix = true,
             _ => unreachable!("undeclared showcase option {flag}"),
         }
         Ok(())
     }) else {
         return Ok(());
     };
-
-    if full_matrix {
-        let out_dir = match &mode {
-            Mode::Verify { output_dir } => output_dir.as_deref(),
-            _ => None,
-        };
-        return runner::run_full_matrix(out_dir);
-    }
 
     match mode {
         Mode::Verify { output_dir } => runner::run_verify(output_dir.as_deref()),

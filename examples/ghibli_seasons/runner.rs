@@ -1,37 +1,529 @@
-//! Headless `--verify`, `--full-matrix`, and `--bench` offscreen qualification runner for
-//! *The Mill of Four Winds* (`examples/ghibli_seasons/`).
-//!
-//! Owned by Wave 21D Track 2.
+//! Persistent offscreen qualification runs for the showcase.
 
-#![allow(dead_code)]
+use std::{
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
 
-use std::path::Path;
-
-use nara::render_core::Extent2d;
+use nara::{
+    prelude::*,
+    render_core::RenderTarget,
+    render_wgpu::{
+        OffscreenRunner, OffscreenRunnerConfig, RenderFrameOutput, SteadyStateBudget,
+        TextureReadback, WgpuImageOutput, wgpu, write_rgba8_png,
+    },
+};
 
 use crate::{
     DemoResult,
-    seasons::{SeasonId, TimeOfDay},
+    seasons::{SeasonController, SeasonId, TimeOfDay},
+    setup_world,
+    showcase_verify::submission_timeout,
+    sync_world_now,
     world_layout::CameraShotKind,
 };
 
-pub const WARMUP_FRAMES: u64 = 24;
+pub const WARMUP_FRAMES: u64 = 16;
+const SETTLE_FRAMES: u64 = 8;
+const STEP: Duration = FixedTime::DEFAULT_TIMESTEP;
+const EXTENT: Extent2d = Extent2d {
+    width: 1280,
+    height: 720,
+};
 
-pub fn run_verify(_out_dir: Option<&Path>) -> DemoResult<()> {
-    Ok(())
+#[derive(Clone, Copy)]
+struct Preset {
+    season: f32,
+    time: TimeOfDay,
+    shot: CameraShotKind,
+    raw: bool,
 }
 
-pub fn run_full_matrix(_out_dir: Option<&Path>) -> DemoResult<()> {
-    Ok(())
+impl Preset {
+    const fn new(season: SeasonId, time: TimeOfDay, shot: CameraShotKind) -> Self {
+        Self {
+            season: season.season_t(),
+            time,
+            shot,
+            raw: false,
+        }
+    }
+
+    fn apply(self, ctrl: &mut SeasonController) {
+        ctrl.snap_to(self.season, self.time);
+        ctrl.active_shot = self.shot;
+        ctrl.painterly_enabled = !self.raw;
+        ctrl.ink_enabled = !self.raw;
+    }
+}
+
+pub fn run_verify(out_dir: Option<&Path>) -> DemoResult<()> {
+    use CameraShotKind::{CreekWalk, HeroPanorama, SeasonWitness};
+    use SeasonId::{Autumn, Spring, Summer, Winter};
+    use TimeOfDay::{BlueHour, GoldenHour, Noon};
+
+    let start = Instant::now();
+    let spring = Preset::new(Spring, Noon, HeroPanorama);
+    let captures = [
+        ("ghibli_spring_panorama.png", spring),
+        (
+            "ghibli_summer_creek.png",
+            Preset::new(Summer, Noon, CreekWalk),
+        ),
+        (
+            "ghibli_autumn_maple.png",
+            Preset::new(Autumn, GoldenHour, HeroPanorama),
+        ),
+        (
+            "ghibli_winter_twilight.png",
+            Preset::new(Winter, BlueHour, HeroPanorama),
+        ),
+        (
+            "ghibli_transition_autumn_winter.png",
+            Preset {
+                season: 2.55,
+                ..Preset::new(Autumn, GoldenHour, SeasonWitness)
+            },
+        ),
+        (
+            "ghibli_raw_pbr.png",
+            Preset {
+                raw: true,
+                ..Preset::new(Summer, Noon, HeroPanorama)
+            },
+        ),
+    ];
+    prepare_output(out_dir)?;
+    let (mut runner, target) = build_runner(EXTENT, spring)?;
+    warm_up(&mut runner, spring)?;
+    let mut frames = Vec::with_capacity(captures.len());
+    let mut spans = 0;
+    for (name, preset) in captures {
+        let (pixels, timed) = capture(&mut runner, target, name, preset, out_dir)?;
+        spans += timed;
+        frames.push(pixels);
+    }
+    for first in 0..frames.len() {
+        for second in first + 1..frames.len() {
+            if first != 4 && second != 4 {
+                require_distinct(
+                    captures[first].0,
+                    &frames[first],
+                    captures[second].0,
+                    &frames[second],
+                )?;
+            }
+        }
+    }
+    // Read back every scrub frame so a transient black frame cannot hide between stills.
+    for frame in 0..12 {
+        let season = if frame < 7 {
+            3.5 * frame as f32 / 6.0
+        } else {
+            3.5 - 2.5 * (frame - 6) as f32 / 5.0
+        };
+        let preset = Preset { season, ..spring };
+        apply_preset(&mut runner, preset)?;
+        let output = runner.step(STEP)?;
+        let pixels = runner.readback_primary(&output)?;
+        verify_pixels(
+            &pixels,
+            &format!("scrub frame {} at {season:.2}", frame + 1),
+            true,
+        )?;
+        verify_finite_reflection(&runner, reflection(&output)?)?;
+        spans += verify_timings(&runner, &output, target, preset)?;
+    }
+    println!(
+        "Verified 6 captures and 12 live scrub frames in {:.2}s | {spans} timed GPU pass spans | 0 steady buffers, textures, pipelines",
+        start.elapsed().as_secs_f64()
+    );
+    Ok(runner.finish()?)
+}
+
+pub fn run_full_matrix(out_dir: Option<&Path>) -> DemoResult<()> {
+    use CameraShotKind::{HeroPanorama, IntimateCloseup, SeasonWitness};
+    use TimeOfDay::{BlueHour, GoldenHour, Noon};
+
+    let start = Instant::now();
+    let initial = Preset::new(SeasonId::Spring, Noon, HeroPanorama);
+    prepare_output(out_dir)?;
+    let (mut runner, target) = build_runner(EXTENT, initial)?;
+    warm_up(&mut runner, initial)?;
+    for season in SeasonId::ALL {
+        for time in [Noon, GoldenHour, BlueHour] {
+            for shot in [HeroPanorama, IntimateCloseup] {
+                let name = format!(
+                    "matrix_{}_{}_{}.png",
+                    season.slug(),
+                    time.slug(),
+                    shot.slug()
+                );
+                capture(
+                    &mut runner,
+                    target,
+                    &name,
+                    Preset::new(season, time, shot),
+                    out_dir,
+                )?;
+            }
+        }
+    }
+    for (i, from) in SeasonId::ALL.into_iter().enumerate() {
+        let to = SeasonId::ALL[(i + 1) % SeasonId::ALL.len()];
+        for percent in [25, 50, 75] {
+            let name = format!(
+                "matrix_transition_{}_{}_{percent}.png",
+                from.slug(),
+                to.slug()
+            );
+            let preset = Preset {
+                season: from.season_t() + percent as f32 / 100.0,
+                ..Preset::new(from, GoldenHour, SeasonWitness)
+            };
+            capture(&mut runner, target, &name, preset, out_dir)?;
+        }
+    }
+    for season in [SeasonId::Spring, SeasonId::Winter] {
+        let name = format!("matrix_raw_pbr_{}.png", season.slug());
+        let preset = Preset {
+            raw: true,
+            ..Preset::new(season, Noon, HeroPanorama)
+        };
+        capture(&mut runner, target, &name, preset, out_dir)?;
+    }
+    println!(
+        "Verified 38 matrix captures in {:.2}s",
+        start.elapsed().as_secs_f64()
+    );
+    Ok(runner.finish()?)
 }
 
 pub fn run_bench(
-    _extent: Extent2d,
-    _frames: u64,
-    _season: SeasonId,
-    _time: TimeOfDay,
-    _shot: CameraShotKind,
-    _raw_pbr: bool,
+    extent: Extent2d,
+    frames: u64,
+    season: SeasonId,
+    time: TimeOfDay,
+    shot: CameraShotKind,
+    raw_pbr: bool,
 ) -> DemoResult<()> {
+    let preset = Preset {
+        raw: raw_pbr,
+        ..Preset::new(season, time, shot)
+    };
+    let (mut runner, _) = build_runner(extent, preset)?;
+    println!(
+        "Benchmark {} | {} | {} | {}x{} | raw PBR={raw_pbr} | {frames} frames",
+        season.label(),
+        time.label(),
+        shot.label(),
+        extent.width,
+        extent.height
+    );
+    runner.step_frames(WARMUP_FRAMES, STEP)?;
+    let mut totals = [0; 5];
+    let mut peaks = [0; 5];
+    for _ in 0..frames {
+        let work = runner.step(STEP)?.report.work;
+        let counts = [
+            work.created_buffer_calls,
+            work.created_texture_calls,
+            work.created_pipeline_calls,
+            work.total_bind_group_calls(),
+            work.total_uploaded_bytes,
+        ];
+        for ((total, peak), count) in totals.iter_mut().zip(&mut peaks).zip(counts) {
+            *total += count;
+            *peak = (*peak).max(count);
+        }
+    }
+    println!("{}", runner.timing_summary());
+    for ((label, total), peak) in [
+        "buffers",
+        "textures",
+        "pipelines",
+        "bind_groups",
+        "uploaded_bytes",
+    ]
+    .into_iter()
+    .zip(totals)
+    .zip(peaks)
+    {
+        println!("  {label}: {total} total, {peak} peak/frame");
+    }
+    Ok(runner.finish()?)
+}
+
+fn build_runner(extent: Extent2d, preset: Preset) -> DemoResult<(OffscreenRunner, RenderTarget)> {
+    let gpu = OffscreenRunner::request_gpu(None, None)?;
+    let info = gpu.adapter().get_info();
+    println!(
+        "GPU: {} ({:?}, {:?})",
+        info.name, info.backend, info.device_type
+    );
+    let mut app = App::new();
+    app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
+    let defaults = OffscreenRunnerConfig::default();
+    let config = OffscreenRunnerConfig {
+        warmup_frames: WARMUP_FRAMES,
+        assert_zero_steady_allocations: true,
+        steady_state_budget: SteadyStateBudget {
+            max_pipeline_creations: 0,
+            ..Default::default()
+        },
+        gpu_timeout: submission_timeout(info.device_type, defaults.gpu_timeout),
+        readback_timeout: submission_timeout(info.device_type, defaults.readback_timeout),
+        diagnostics: true,
+        ..defaults
+    };
+    let mut builder = OffscreenRunner::builder(gpu, app, extent, config)?;
+    let target = RenderTarget::Image(builder.primary_image().image());
+    let mut ctrl = SeasonController::at(preset.season, preset.time);
+    preset.apply(&mut ctrl);
+    setup_world(
+        builder.app_mut(),
+        target,
+        Extent2d {
+            width: 640,
+            height: 360,
+        },
+        ctrl,
+        false,
+    )?;
+    let mut runner = builder.start()?;
+    // The 4K HDR graph exceeds the stock idle pool. Budget for its full-resolution
+    // scene attachments and the smaller planar target without reallocating between frames.
+    let raster_bytes = u64::from(extent.width) * u64::from(extent.height) * 128;
+    runner.renderer_mut().set_idle_texture_budget_bytes(
+        raster_bytes.max(nara::render_wgpu::TextureCache::DEFAULT_IDLE_BUDGET_BYTES),
+    );
+    Ok((runner, target))
+}
+
+fn warm_up(runner: &mut OffscreenRunner, final_preset: Preset) -> DemoResult<()> {
+    // Each first-use branch and both LUT pairs are exercised inside the one warmup window.
+    let presets = [
+        Preset::new(
+            SeasonId::Summer,
+            TimeOfDay::Noon,
+            CameraShotKind::IntimateCloseup,
+        ),
+        Preset::new(
+            SeasonId::Autumn,
+            TimeOfDay::GoldenHour,
+            CameraShotKind::SeasonWitness,
+        ),
+        Preset {
+            raw: true,
+            ..Preset::new(
+                SeasonId::Winter,
+                TimeOfDay::BlueHour,
+                CameraShotKind::HeroPanorama,
+            )
+        },
+    ];
+    for preset in presets {
+        apply_preset(runner, preset)?;
+        runner.step_frames(2, STEP)?;
+    }
+    apply_preset(runner, final_preset)?;
+    runner.step_frames(WARMUP_FRAMES - 2 * presets.len() as u64, STEP)?;
+    Ok(())
+}
+
+fn apply_preset(runner: &mut OffscreenRunner, preset: Preset) -> DemoResult<()> {
+    runner
+        .runtime_mut()
+        .apply_command(move |world: &mut World| {
+            preset.apply(&mut world.resource_mut::<SeasonController>());
+            sync_world_now(world);
+        })?;
+    Ok(())
+}
+
+fn prepare_output(out_dir: Option<&Path>) -> DemoResult<()> {
+    if let Some(dir) = out_dir {
+        fs::create_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+fn capture(
+    runner: &mut OffscreenRunner,
+    target: RenderTarget,
+    name: &str,
+    preset: Preset,
+    out_dir: Option<&Path>,
+) -> DemoResult<(Vec<u8>, usize)> {
+    apply_preset(runner, preset)?;
+    let output = runner.step_frames(SETTLE_FRAMES, STEP)?;
+    reflection(&output)?;
+    let pixels = runner.readback_primary(&output)?;
+    let spans = verify_timings(runner, &output, target, preset)?;
+    // With geometry stubs, the tight 85 mm crop can consist of a smooth sky gradient.
+    let require_richness = preset.shot != CameraShotKind::IntimateCloseup;
+    verify_pixels(&pixels, name, require_richness)?;
+    if let Some(dir) = out_dir {
+        let path = dir.join(name);
+        write_rgba8_png(&path, EXTENT.width, EXTENT.height, &pixels)?;
+        println!("Saved {}", path.display());
+    }
+    Ok((pixels, spans))
+}
+
+fn reflection(output: &RenderFrameOutput) -> DemoResult<&WgpuImageOutput> {
+    output
+        .images
+        .iter()
+        .find_map(|(_, image)| {
+            let texture = image.native_texture()?;
+            (texture.format() == wgpu::TextureFormat::Rgba16Float
+                && image.producer()?.ticket() == output.report.ticket.ticket())
+            .then_some(image)
+        })
+        .ok_or_else(|| "the HDR planar reflection is missing from the main submission".into())
+}
+
+fn verify_finite_reflection(
+    runner: &OffscreenRunner,
+    reflection: &WgpuImageOutput,
+) -> DemoResult<()> {
+    let gpu = runner.renderer().context();
+    let texture = reflection
+        .native_texture()
+        .ok_or("reflection texture expired")?;
+    let mut encoder = gpu.device().create_command_encoder(&Default::default());
+    let readback = TextureReadback::record(gpu, &mut encoder, texture)?;
+    gpu.submit([encoder.finish()], std::slice::from_ref(reflection))?;
+    let timeout = submission_timeout(
+        gpu.adapter().get_info().device_type,
+        OffscreenRunnerConfig::default().readback_timeout,
+    );
+    let radiance = readback.read_timeout(gpu, timeout)?;
+    if radiance
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .any(|&channel| u16::from_le_bytes(channel) & 0x7c00 == 0x7c00)
+    {
+        return Err("the linear HDR planar reflection contains NaN or infinity".into());
+    }
+    Ok(())
+}
+
+fn verify_timings(
+    runner: &OffscreenRunner,
+    output: &RenderFrameOutput,
+    target: RenderTarget,
+    preset: Preset,
+) -> DemoResult<usize> {
+    if !runner
+        .renderer()
+        .context()
+        .device()
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY)
+    {
+        return Ok(0);
+    }
+    let (timing, passes) = runner
+        .renderer()
+        .gpu_timings_for_submission(output.report.ticket.ticket())
+        .ok_or("GPU timestamp results missing for the completed submission")?;
+    let passes = passes.ok_or("GPU timestamp results contain no graph pass spans")?;
+    let mut spans = 0;
+    let mut main_passes = Vec::new();
+    for scope in passes.scopes().flat() {
+        if !matches!(scope.kind, nara::GpuScopeKind::Pass(_)) {
+            continue;
+        }
+        let Some((start, duration)) = scope.gpu_start_offset.zip(scope.gpu_duration) else {
+            continue;
+        };
+        if start + duration > timing.duration {
+            return Err(format!("GPU pass {} exceeded submission duration", scope.label).into());
+        }
+        // Submission-level PreVisibility passes have no render target.
+        if scope.target == Some(target) && !duration.is_zero() {
+            main_passes.push(scope.label);
+        }
+        spans += 1;
+    }
+    if !main_passes.contains(&"nara.3d.taa")
+        || main_passes.contains(&"nara.3d.depth_of_field")
+            != (preset.shot == CameraShotKind::IntimateCloseup)
+        || main_passes.contains(&"nara.3d.painterly") == preset.raw
+        || main_passes.contains(&"nara.3d.ink_crease") == preset.raw
+    {
+        return Err(format!("unexpected main-view GPU pass timings: {main_passes:?}").into());
+    }
+    Ok(spans)
+}
+
+fn verify_pixels(rgba: &[u8], label: &str, require_richness: bool) -> DemoResult<()> {
+    let (pixels, tail) = rgba.as_chunks::<4>();
+    if !tail.is_empty() || pixels.len() != (EXTENT.width * EXTENT.height) as usize {
+        return Err(format!("{label}: incomplete RGBA8 readback").into());
+    }
+    let mut palette = [false; 4096];
+    let mut luma = [0usize; 256];
+    let mut valid = 0;
+    for &[r, g, b, a] in pixels {
+        palette[usize::from(r >> 4) * 256 + usize::from(g >> 4) * 16 + usize::from(b >> 4)] = true;
+        let level = (54 * usize::from(r) + 183 * usize::from(g) + 19 * usize::from(b)) / 256;
+        luma[level] += 1;
+        valid += usize::from(a >= 250 && r.max(g).max(b) > 5);
+    }
+    let quantile = |percent| {
+        let mut seen = 0;
+        luma.iter()
+            .position(|&count| {
+                seen += count;
+                seen * 100 >= pixels.len() * percent
+            })
+            .unwrap_or(255)
+    };
+    let low = quantile(5);
+    let high = quantile(95);
+    let colors = palette.into_iter().filter(|&used| used).count();
+    println!(
+        "{label}: luma p05={low} p95={high}, colors={colors}, valid={valid}/{}",
+        pixels.len()
+    );
+    if high < 30
+        || valid * 100 < pixels.len() * 97
+        || (require_richness && (high - low < 9 || colors < 10))
+    {
+        return Err(format!("{label}: insufficient non-black coverage, color or contrast").into());
+    }
+    Ok(())
+}
+
+fn require_distinct(
+    first_name: &str,
+    first: &[u8],
+    second_name: &str,
+    second: &[u8],
+) -> DemoResult<()> {
+    let mut sum = 0u64;
+    let mut changed = 0;
+    for (a, b) in first
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(second.as_chunks::<4>().0)
+    {
+        let delta = [0, 1, 2].map(|channel| a[channel].abs_diff(b[channel]));
+        sum += delta.into_iter().map(u64::from).sum::<u64>();
+        changed += usize::from(delta.into_iter().any(|value| value >= 8));
+    }
+    let pixels = first.len() / 4;
+    let mean = sum as f64 / (pixels * 3) as f64;
+    let percent = changed as f64 * 100.0 / pixels as f64;
+    println!("{first_name} vs {second_name}: RGB delta {mean:.2}, changed {percent:.1}%");
+    if mean < 1.7 || percent < 5.0 {
+        return Err(format!("{first_name} and {second_name} are too similar").into());
+    }
     Ok(())
 }

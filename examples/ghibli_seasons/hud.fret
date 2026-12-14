@@ -1,0 +1,164 @@
+@fret(1)
+
+extern season_t: Number = "ghibli.season_t"
+extern readonly season: String = "ghibli.season"
+extern readonly time: String = "ghibli.time"
+extern readonly shot: String = "ghibli.shot"
+extern readonly weather: String = "ghibli.weather"
+extern readonly cycle_label: String = "ghibli.cycle_label"
+extern readonly painterly_label: String = "ghibli.painterly_label"
+extern readonly ink_label: String = "ghibli.ink_label"
+
+action spring() = "ghibli.spring"
+action summer() = "ghibli.summer"
+action autumn() = "ghibli.autumn"
+action winter() = "ghibli.winter"
+action fast() = "ghibli.fast"
+action normal() = "ghibli.normal"
+action slow() = "ghibli.slow"
+action cycle() = "ghibli.cycle"
+action noon() = "ghibli.noon"
+action golden() = "ghibli.golden"
+action blue_hour() = "ghibli.blue_hour"
+action moonlight() = "ghibli.moonlight"
+action panorama() = "ghibli.panorama"
+action creek() = "ghibli.creek"
+action closeup() = "ghibli.closeup"
+action witness() = "ghibli.witness"
+action orbit() = "ghibli.orbit"
+action painterly() = "ghibli.painterly"
+action ink() = "ghibli.ink"
+
+skin PaperSlate {
+    margin: 16px
+    w: 378px
+    pad: 12px
+    gap: 6px
+    bg: #17252add
+    border_width: 1px
+    border_color: #a39b7f
+    radius: 8px
+    color: #f2e9d6
+}
+
+skin ControlSkin {
+    bg: #34434a
+    color: #f2e9d6
+    border_width: 1px
+    border_color: #5f6c6b
+    radius: 4px
+    font_size: 12px
+    when .hover { bg: #45575e }
+    when .focused { border_color: #efd298 }
+    when .pressed { bg: #526360 }
+}
+
+component ControlLabel(title: String) {
+    text(title, anchor: .center, color: #f2e9d6, font_size: 12px, hit: .none)
+}
+
+export component GhibliHud() {
+    col(skin: PaperSlate) {
+        row(gap: 8px) {
+            text(season, color: #f6dfac, font_size: 16px, font_weight: 700)
+            text(time, color: #e4ddc9, font_size: 13px)
+        }
+        slider(key: "season", w: 100%, h: 20px, min: 0.0, max: 4.0, step: 0.001,
+               value <=> season_t, a11y_label: "Season timeline") {
+            stack(w: 100%, h: 5px, anchor: .center, hit_slop: 7px) as part track {
+                frame(w: 100%, h: 5px, bg: #596e72, radius: 2px, hit: .none)
+                frame(w: 0px, h: 5px, bg: #bba57b, radius: 2px, hit: .none) as part fill
+                frame(key: "season-thumb", w: 12px, h: 16px, anchor: .center,
+                      bg: #efd298, radius: 3px) as part thumb
+            }
+        }
+        row(gap: 5px) {
+            button(key: "spring", label: "Spring", skin: ControlSkin, w: 84px, h: 24px) {
+                on click => emit spring()
+                ControlLabel(title: "Spring")
+            }
+            button(key: "summer", label: "Summer", skin: ControlSkin, w: 84px, h: 24px) {
+                on click => emit summer()
+                ControlLabel(title: "Summer")
+            }
+            button(key: "autumn", label: "Autumn", skin: ControlSkin, w: 84px, h: 24px) {
+                on click => emit autumn()
+                ControlLabel(title: "Autumn")
+            }
+            button(key: "winter", label: "Winter", skin: ControlSkin, w: 84px, h: 24px) {
+                on click => emit winter()
+                ControlLabel(title: "Winter")
+            }
+        }
+        row(gap: 5px) {
+            button(key: "fast", label: "1s", skin: ControlSkin, w: 84px, h: 24px) {
+                on click => emit fast()
+                ControlLabel(title: "1s")
+            }
+            button(key: "normal", label: "12s", skin: ControlSkin, w: 84px, h: 24px) {
+                on click => emit normal()
+                ControlLabel(title: "12s")
+            }
+            button(key: "slow", label: "60s", skin: ControlSkin, w: 84px, h: 24px) {
+                on click => emit slow()
+                ControlLabel(title: "60s")
+            }
+            button(key: "cycle", label: cycle_label, skin: ControlSkin, w: 84px, h: 24px) {
+                on click => emit cycle()
+                ControlLabel(title: cycle_label)
+            }
+        }
+        row(gap: 5px) {
+            button(key: "noon", label: "Noon", skin: ControlSkin, w: 84px, h: 24px) {
+                on click => emit noon()
+                ControlLabel(title: "Noon")
+            }
+            button(key: "golden", label: "Golden", skin: ControlSkin, w: 84px, h: 24px) {
+                on click => emit golden()
+                ControlLabel(title: "Golden")
+            }
+            button(key: "blue_hour", label: "Blue Hour", skin: ControlSkin, w: 84px, h: 24px) {
+                on click => emit blue_hour()
+                ControlLabel(title: "Blue Hour")
+            }
+            button(key: "moonlight", label: "Moonlight", skin: ControlSkin, w: 84px, h: 24px) {
+                on click => emit moonlight()
+                ControlLabel(title: "Moonlight")
+            }
+        }
+        row(gap: 5px) {
+            button(key: "panorama", label: "1 Pano", skin: ControlSkin, w: 66px, h: 24px) {
+                on click => emit panorama()
+                ControlLabel(title: "1 Pano")
+            }
+            button(key: "creek", label: "2 Creek", skin: ControlSkin, w: 66px, h: 24px) {
+                on click => emit creek()
+                ControlLabel(title: "2 Creek")
+            }
+            button(key: "closeup", label: "3 Close", skin: ControlSkin, w: 66px, h: 24px) {
+                on click => emit closeup()
+                ControlLabel(title: "3 Close")
+            }
+            button(key: "witness", label: "4 Witness", skin: ControlSkin, w: 66px, h: 24px) {
+                on click => emit witness()
+                ControlLabel(title: "4 Witness")
+            }
+            button(key: "orbit", label: "5 Orbit", skin: ControlSkin, w: 66px, h: 24px) {
+                on click => emit orbit()
+                ControlLabel(title: "5 Orbit")
+            }
+        }
+        row(gap: 5px) {
+            button(key: "painterly", label: painterly_label, skin: ControlSkin, w: 140px, h: 24px) {
+                on click => emit painterly()
+                ControlLabel(title: painterly_label)
+            }
+            button(key: "ink", label: ink_label, skin: ControlSkin, w: 140px, h: 24px) {
+                on click => emit ink()
+                ControlLabel(title: ink_label)
+            }
+        }
+        text(shot, color: #f2e9d6, font_size: 12px)
+        text(weather, color: #cacec2, font_size: 12px)
+    }
+}
