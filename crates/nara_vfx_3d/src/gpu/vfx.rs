@@ -16,6 +16,9 @@ use nara_render_3d::{EffectView3d, SortedTransparency3d};
 
 mod geometry;
 pub(super) mod gpu_particles;
+#[cfg(test)]
+#[path = "../../tests/unit/gpu/vfx/layouts.rs"]
+mod layouts;
 mod pipeline;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/gpu/vfx/tests.rs"]

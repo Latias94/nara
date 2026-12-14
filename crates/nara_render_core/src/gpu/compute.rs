@@ -248,14 +248,17 @@ impl ComputePipelineSpec<'_> {
                 label: Some(self.label),
                 source: wgpu::ShaderSource::Wgsl(self.source.into()),
             });
-            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(self.label),
-                layout: None,
-                module: &module,
-                entry_point: Some(self.entry_point),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+            let pipeline = super::create_compute_pipeline(
+                device,
+                &wgpu::ComputePipelineDescriptor {
+                    label: Some(self.label),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some(self.entry_point),
+                    compilation_options: Default::default(),
+                    cache: None,
+                },
+            );
             let groups = bindings
                 .into_iter()
                 .map(|(group, bindings)| {
@@ -769,11 +772,7 @@ impl ComputePassSpec<'_> {
                     },
                 })
                 .collect();
-            let binding = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(self.label),
-                layout: &reflected.layout,
-                entries: &bindings,
-            });
+            let binding = super::bind_group(gpu.device(), self.label, &reflected.layout, &bindings);
             dispatch.groups.push((group.group, binding));
         }
         Ok(())

@@ -9,7 +9,7 @@ use std::{
 
 use super::{GpuMesh, GpuMeshIndexBuffer, GpuMeshUpload, RenderPassContext, WgpuRenderError};
 use bytemuck::{Pod, Zeroable};
-use nara_asset::model::{Indices, MeshAsset, MeshTopology};
+use nara_asset::model::{Indices, MeshAsset, MeshAuxVertex, MeshTopology};
 use nara_core::{Vec2, Vec3, Vec4};
 
 /// Maps the topology of a packed mesh to its raster topology.
@@ -64,6 +64,40 @@ impl Vertex {
     };
 }
 
+/// The optional second vertex buffer for meshes with auxiliary data.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct AuxVertex {
+    normal_thickness: [f32; 4],
+    motion_accumulation: [f32; 4],
+    cluster_flags: [u32; 2],
+}
+
+impl AuxVertex {
+    pub const BUFFER_SLOT: u32 = 1;
+    pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: size_of::<Self>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![8 => Float32x4, 9 => Float32x4, 10 => Uint32x2],
+    };
+}
+
+impl From<&MeshAuxVertex> for AuxVertex {
+    fn from(vertex: &MeshAuxVertex) -> Self {
+        let [normal_x, normal_y, normal_z] = vertex.geo_normal;
+        Self {
+            normal_thickness: [normal_x, normal_y, normal_z, vertex.thickness],
+            motion_accumulation: [
+                vertex.wind_bend_weight,
+                vertex.wind_tip_weight,
+                vertex.wind_phase,
+                vertex.accumulation_weight,
+            ],
+            cluster_flags: [vertex.cluster_id, vertex.part_flags],
+        }
+    }
+}
+
 pub fn pack_vertices(mesh: &MeshAsset, vertices: &mut Vec<Vertex>) {
     fn at<T: Copy>(stream: &Option<Vec<T>>, index: usize, fallback: T) -> T {
         stream.as_ref().map_or(fallback, |values| values[index])
@@ -100,6 +134,7 @@ pub fn mesh_upload<'a>(mesh: &'a MeshAsset, vertices: &'a [Vertex]) -> GpuMeshUp
         vertices: bytemuck::cast_slice(vertices),
         vertex_stride: Vertex::LAYOUT.array_stride,
         indices: Some(indices),
+        aux: mesh.aux(),
     }
 }
 

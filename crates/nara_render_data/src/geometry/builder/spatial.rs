@@ -1,0 +1,299 @@
+use std::{collections::HashMap, ops::Range};
+
+use nara_core::Vec3;
+
+use super::{MeshBuilder3d, MeshBuilderError};
+
+impl MeshBuilder3d {
+    /// Welds nearby vertices only when all other streams and incident material groups agree.
+    /// The lowest eligible source index wins. A weld that collapses a triangle is rejected
+    /// without changing the builder.
+    pub fn weld_vertices(&mut self, tolerance: f32) -> Result<usize, MeshBuilderError> {
+        if !tolerance.is_finite() || tolerance <= 0.0 {
+            return Err(MeshBuilderError::InvalidInput(
+                "weld tolerance must be positive and finite",
+            ));
+        }
+        let tolerance = f64::from(tolerance);
+        let mut groups = vec![Vec::new(); self.vertices.len()];
+        for face in &self.faces {
+            for &vertex in &face.vertices {
+                groups[vertex].push(face.group);
+            }
+        }
+        for group in &mut groups {
+            group.sort_unstable();
+            group.dedup();
+        }
+        let mut bins = HashMap::<[i64; 3], Vec<usize>>::new();
+        let mut remap = Vec::with_capacity(self.vertices.len());
+        let mut vertices = Vec::new();
+        let mut representatives = Vec::<usize>::new();
+        for (index, &vertex) in self.vertices.iter().enumerate() {
+            let grid = (vertex.position.as_dvec3() / tolerance).floor();
+            if grid.abs().max_element() >= (1i64 << 52) as f64 {
+                return Err(MeshBuilderError::InvalidInput(
+                    "weld tolerance is too small for mesh coordinates",
+                ));
+            }
+            let [cell_x, cell_y, cell_z] = grid.to_array().map(|value| value as i64);
+            let mut best = None;
+            for neighbor_x in cell_x - 1..=cell_x + 1 {
+                for neighbor_y in cell_y - 1..=cell_y + 1 {
+                    for neighbor_z in cell_z - 1..=cell_z + 1 {
+                        for &candidate in bins
+                            .get(&[neighbor_x, neighbor_y, neighbor_z])
+                            .into_iter()
+                            .flatten()
+                        {
+                            let source = representatives[candidate];
+                            let other = self.vertices[source];
+                            if best.is_none_or(|best| candidate < best)
+                                && groups[index] == groups[source]
+                                && vertex
+                                    == (super::Vertex3d {
+                                        position: vertex.position,
+                                        ..other
+                                    })
+                                && vertex
+                                    .position
+                                    .as_dvec3()
+                                    .distance_squared(other.position.as_dvec3())
+                                    <= tolerance * tolerance
+                            {
+                                best = Some(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+            remap.push(best.unwrap_or_else(|| {
+                let slot = vertices.len();
+                vertices.push(vertex);
+                representatives.push(index);
+                bins.entry([cell_x, cell_y, cell_z]).or_default().push(slot);
+                slot
+            }));
+        }
+        let removed = self.vertices.len() - vertices.len();
+        if removed > 0 {
+            let next = Self {
+                vertices,
+                faces: self
+                    .faces
+                    .iter()
+                    .map(|face| super::Face {
+                        vertices: face.vertices.map(|vertex| remap[vertex]),
+                        ..*face
+                    })
+                    .collect(),
+            };
+            next.validate_faces()?;
+            *self = next;
+        }
+        Ok(removed)
+    }
+
+    /// Bakes local ambient visibility into linear vertex color alpha, leaving RGB untouched.
+    /// Uses the strongest nearby occluder in the geometric normal's hemisphere, weighted
+    /// by angle and distance. This is a deterministic proximity approximation, not a lightmap.
+    pub fn bake_vertex_ao(&mut self, radius: f32) -> Result<&mut Self, MeshBuilderError> {
+        if !radius.is_finite() || radius <= 0.0 {
+            return Err(MeshBuilderError::InvalidInput(
+                "AO radius must be positive and finite",
+            ));
+        }
+        self.validate_faces()?;
+        let spatial =
+            TriangleIndex::new(self.faces.iter().map(|face| self.positions(face)).collect());
+        let radius = f64::from(radius);
+        for vertex in &mut self.vertices {
+            let point = vertex.position;
+            let normal = vertex
+                .aux
+                .map_or(vertex.normal, |aux| Vec3::from_array(aux.geo_normal))
+                .as_dvec3();
+            let mut occlusion = 0.0f64;
+            spatial.visit(point, &mut (radius * radius), &mut |face, _| {
+                let triangle = spatial.triangles[face];
+                let (weights, distance_sq) = closest_triangle(point, triangle);
+                if distance_sq > (radius * 1e-7).powi(2) && distance_sq < radius * radius {
+                    let relative = triangle.into_iter().zip(weights).fold(
+                        Vec3::ZERO.as_dvec3(),
+                        |offset, (position, weight)| {
+                            offset + weight * (position.as_dvec3() - point.as_dvec3())
+                        },
+                    );
+                    let distance = distance_sq.sqrt();
+                    let hemisphere = (normal.dot(relative) / distance).clamp(0.0, 1.0);
+                    occlusion = occlusion.max(hemisphere * (1.0 - distance / radius).powi(2));
+                }
+            });
+            vertex.color.w = (1.0 - occlusion) as f32;
+        }
+        Ok(self)
+    }
+}
+
+pub(super) struct TriangleIndex {
+    triangles: Vec<[Vec3; 3]>,
+    order: Vec<usize>,
+    root: Node,
+}
+
+struct Node {
+    lower: Vec3,
+    upper: Vec3,
+    range: Range<usize>,
+    children: Option<Box<[Node; 2]>>,
+}
+
+impl TriangleIndex {
+    pub(super) fn new(triangles: Vec<[Vec3; 3]>) -> Self {
+        let bounds = triangles
+            .iter()
+            .map(|points| {
+                let [first, second, third] = *points;
+                [first.min(second).min(third), first.max(second).max(third)]
+            })
+            .collect::<Vec<_>>();
+        let mut order = (0..triangles.len()).collect::<Vec<_>>();
+        let root = Node::build(&bounds, &mut order, 0);
+        Self {
+            triangles,
+            order,
+            root,
+        }
+    }
+
+    pub(super) fn closest(&self, point: Vec3) -> (usize, [f64; 3]) {
+        let mut best = (usize::MAX, [1.0, 0.0, 0.0]);
+        let mut limit = f64::INFINITY;
+        self.visit(point, &mut limit, &mut |face, limit| {
+            let (weights, distance_sq) = closest_triangle(point, self.triangles[face]);
+            if distance_sq < *limit || (distance_sq == *limit && face < best.0) {
+                *limit = distance_sq;
+                best = (face, weights);
+            }
+        });
+        best
+    }
+
+    fn visit(&self, point: Vec3, limit: &mut f64, visit: &mut impl FnMut(usize, &mut f64)) {
+        self.root.visit(
+            point,
+            &self.order,
+            limit,
+            self.root.distance_squared(point),
+            visit,
+        );
+    }
+}
+
+impl Node {
+    fn build(bounds: &[[Vec3; 2]], order: &mut [usize], start: usize) -> Self {
+        let (lower, upper) = order.iter().fold(
+            (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+            |(lower, upper), index| (lower.min(bounds[*index][0]), upper.max(bounds[*index][1])),
+        );
+        let range = start..start + order.len();
+        let children = (order.len() > 8).then(|| {
+            let extent = upper.as_dvec3() - lower.as_dvec3();
+            let axis = if extent.x >= extent.y.max(extent.z) {
+                0
+            } else if extent.y >= extent.z {
+                1
+            } else {
+                2
+            };
+            let center = |index: usize| {
+                f64::from(bounds[index][0][axis]) + f64::from(bounds[index][1][axis])
+            };
+            let middle = order.len() / 2;
+            order.select_nth_unstable_by(middle, |left, right| {
+                center(*left)
+                    .total_cmp(&center(*right))
+                    .then(left.cmp(right))
+            });
+            let (left, right) = order.split_at_mut(middle);
+            Box::new([
+                Self::build(bounds, left, start),
+                Self::build(bounds, right, start + middle),
+            ])
+        });
+        Self {
+            lower,
+            upper,
+            range,
+            children,
+        }
+    }
+
+    fn distance_squared(&self, point: Vec3) -> f64 {
+        point
+            .as_dvec3()
+            .distance_squared(point.clamp(self.lower, self.upper).as_dvec3())
+    }
+
+    fn visit(
+        &self,
+        point: Vec3,
+        order: &[usize],
+        limit: &mut f64,
+        distance: f64,
+        visit: &mut impl FnMut(usize, &mut f64),
+    ) {
+        if distance > *limit {
+            return;
+        }
+        if let Some(children) = &self.children {
+            let distances = children
+                .each_ref()
+                .map(|child| child.distance_squared(point));
+            let near = usize::from(distances[1] < distances[0]);
+            for index in [near, 1 - near] {
+                children[index].visit(point, order, limit, distances[index], visit);
+            }
+        } else {
+            for &index in &order[self.range.clone()] {
+                visit(index, limit);
+            }
+        }
+    }
+}
+
+fn closest_triangle(point: Vec3, triangle: [Vec3; 3]) -> ([f64; 3], f64) {
+    let point = point.as_dvec3();
+    let vertices = triangle.map(|position| position.as_dvec3() - point);
+    let ab = vertices[1] - vertices[0];
+    let ac = vertices[2] - vertices[0];
+    let normal = ab.cross(ac);
+    let area_sq = normal.length_squared();
+    let weight_b = (-vertices[0]).cross(ac).dot(normal) / area_sq;
+    let weight_c = ab.cross(-vertices[0]).dot(normal) / area_sq;
+    let weight_a = 1.0 - weight_b - weight_c;
+    if weight_a >= 0.0 && weight_b >= 0.0 && weight_c >= 0.0 {
+        return (
+            [weight_a, weight_b, weight_c],
+            normal.dot(vertices[0]).powi(2) / area_sq,
+        );
+    }
+    let mut best = ([1.0, 0.0, 0.0], f64::INFINITY);
+    for (start, end) in [(0, 1), (1, 2), (2, 0)] {
+        let edge = vertices[end] - vertices[start];
+        let length = edge.length_squared();
+        let fraction = if length == 0.0 {
+            0.0
+        } else {
+            (-vertices[start].dot(edge) / length).clamp(0.0, 1.0)
+        };
+        let distance_sq = (vertices[start] + fraction * edge).length_squared();
+        if distance_sq < best.1 {
+            let mut weights = [0.0; 3];
+            weights[start] = 1.0 - fraction;
+            weights[end] = fraction;
+            best = (weights, distance_sq);
+        }
+    }
+    best
+}

@@ -9,10 +9,15 @@ use std::{
 use nara_asset::model::{MeshAsset, MeshAssetError, MeshAttributes};
 use nara_core::{Vec2, Vec3, Vec4};
 
+mod builder;
 mod procedural;
 mod surfaces;
 
-pub use procedural::{extrude, lathe, tube_along_spline};
+pub use builder::{
+    BuiltMesh3d, EllipsoidNormalProxy3d, MeshBuilder3d, MeshBuilderError, NormalWeighting3d,
+    beveled_box, double_sided_card, ellipsoid,
+};
+pub use procedural::{extrude, lathe, tapered_tube_along_spline, tube_along_spline};
 pub use surfaces::{cone, cylinder, icosphere, quad, torus};
 
 const MAX_PRIMITIVE_VERTICES: u64 = 262_144;

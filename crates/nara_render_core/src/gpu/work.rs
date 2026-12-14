@@ -1,15 +1,84 @@
-/// Direct WGPU resource creation and uploads recorded by Nara.
-/// WGPU's internal staging and native work from another renderer are outside these counts.
+use std::cell::RefCell;
+
+/// Direct WGPU work recorded through Nara's frame, cache, and descriptor helpers.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct WgpuNativeWorkStats {
     pub created_buffer_calls: u64,
     pub created_texture_calls: u64,
     pub created_geometry_bind_group_calls: u64,
     pub created_post_process_bind_group_calls: u64,
+    pub created_other_bind_group_calls: u64,
+    pub created_pipeline_calls: u64,
     pub issued_buffer_write_calls: u64,
     pub issued_texture_write_calls: u64,
+    /// Bytes supplied to tracked CPU uploads, including draw data and source row padding.
+    pub total_uploaded_bytes: u64,
     pub draw_data_uploaded_bytes: u64,
     pub dirty_draw_slots: usize,
+}
+
+impl WgpuNativeWorkStats {
+    pub const fn total_bind_group_calls(&self) -> u64 {
+        self.created_geometry_bind_group_calls
+            .saturating_add(self.created_post_process_bind_group_calls)
+            .saturating_add(self.created_other_bind_group_calls)
+    }
+
+    pub(super) fn record_upload(&mut self, bytes: usize) {
+        self.total_uploaded_bytes = self.total_uploaded_bytes.saturating_add(bytes as u64);
+    }
+}
+
+// Shared descriptor helpers take a device and are used by passes in several crates. Attribute
+// their calls to the active render submission on its recording thread, including cache misses.
+thread_local! {
+    static FRAME_WORK: RefCell<Option<(wgpu::Device, WgpuNativeWorkStats)>> = const { RefCell::new(None) };
+}
+
+pub(super) struct FrameWorkScope(Option<(wgpu::Device, WgpuNativeWorkStats)>);
+
+impl FrameWorkScope {
+    pub(super) fn begin(device: &wgpu::Device) -> Self {
+        Self(FRAME_WORK.replace(Some((device.clone(), WgpuNativeWorkStats::default()))))
+    }
+
+    pub(super) fn collect(self, work: &mut WgpuNativeWorkStats) {
+        let observed = FRAME_WORK.with_borrow(|active| active.as_ref().unwrap().1);
+        // The stock geometry and post-process passes already classify their helper calls.
+        work.created_other_bind_group_calls = observed
+            .created_other_bind_group_calls
+            .saturating_sub(work.total_bind_group_calls());
+        work.created_pipeline_calls = observed.created_pipeline_calls;
+        work.total_uploaded_bytes = work
+            .total_uploaded_bytes
+            .saturating_add(observed.total_uploaded_bytes)
+            .saturating_add(work.draw_data_uploaded_bytes);
+    }
+}
+
+impl Drop for FrameWorkScope {
+    fn drop(&mut self) {
+        FRAME_WORK.replace(self.0.take());
+    }
+}
+
+pub(super) fn observe_work(device: &wgpu::Device, record: impl FnOnce(&mut WgpuNativeWorkStats)) {
+    FRAME_WORK.with_borrow_mut(|active| {
+        if let Some((owner, stats)) = active.as_mut()
+            && device == owner
+        {
+            record(stats);
+        }
+    });
+}
+
+/// Creates a compute pipeline and records the call during a Nara render submission.
+pub fn create_compute_pipeline(
+    device: &wgpu::Device,
+    descriptor: &wgpu::ComputePipelineDescriptor<'_>,
+) -> wgpu::ComputePipeline {
+    observe_work(device, |work| work.created_pipeline_calls += 1);
+    device.create_compute_pipeline(descriptor)
 }
 use std::{
     collections::{BTreeMap, HashSet},

@@ -115,6 +115,7 @@ pub use particles::{
 };
 pub use sprite::{SpriteAnchor, TextureRegion};
 mod global_shader_params;
+pub use geometry::MeshBuilder3d;
 pub use global_shader_params::GlobalShaderParams;
 pub use world_ui::{WorldUi3d, WorldUiBillboard, WorldUiResolution, WorldUiSource};
 pub use world3d::{

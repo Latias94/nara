@@ -249,6 +249,7 @@ pub struct RenderFrameOutput {
 /// Executes ordered scene views, compositing, and overlays into window or image targets.
 pub struct Renderer {
     context: GpuContext,
+    native_work: Option<(super::SubmissionTicket, WgpuNativeWorkStats)>,
     #[cfg(feature = "gpu-timestamps")]
     timing: Option<super::GpuTimestampProfiler>,
     #[cfg(feature = "gpu-timestamps")]
@@ -274,6 +275,7 @@ impl Renderer {
             #[cfg(feature = "gpu-timestamps")]
             counters: None,
             context,
+            native_work: None,
             error_cursor: 0,
             resources,
             canvas: CanvasPipelines::default(),
@@ -374,6 +376,7 @@ impl Renderer {
     pub fn publish_telemetry(&self, world: &mut World) {
         world.init_resource::<GpuTelemetry>();
         world.resource_scope(|world, mut telemetry: nara_ecs::Mut<GpuTelemetry>| {
+            telemetry.native_work = self.native_work;
             #[cfg(feature = "gpu-timestamps")]
             {
                 telemetry.frame_timing = self.latest_gpu_timing();
@@ -867,6 +870,7 @@ impl Renderer {
         let context = self.context.clone();
         let owner = context.owner()?;
         context.collect(&owner)?;
+        let native_work = super::work::FrameWorkScope::begin(context.device());
         let frames: Vec<_> = frame.map_or_else(
             || jobs.iter().map(|(input, _)| input.packet()).collect(),
             |frame| frame.packets().iter().collect(),
@@ -885,11 +889,13 @@ impl Renderer {
             .as_ref()
             .is_ok_and(|output| frames.is_empty() || !output.report.targets.is_empty());
         self.passes.finish_frame_extraction(committed);
-        let output = result?;
+        let mut output = result?;
         for target in &output.report.targets {
             let image = target.image_output.map(|index| &output.images[index].1);
             self.passes.on_submitted(world, &target.packet, image);
         }
+        native_work.collect(&mut output.report.work);
+        self.native_work = Some((output.report.ticket.ticket(), output.report.work));
         Ok(output)
     }
 

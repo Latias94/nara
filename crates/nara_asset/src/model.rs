@@ -34,8 +34,8 @@ pub use material::{
     TextureUvSet, UvTransform2d,
 };
 pub use mesh::{
-    Indices, MeshAsset, MeshAssetError, MeshAttributes, MeshMorphTarget, MeshTopology,
-    MorphDelta3d, SubMeshRange, VertexSkin,
+    AuxVertexStream3d, Indices, MeshAsset, MeshAssetError, MeshAttributes, MeshAuxVertex,
+    MeshMorphTarget, MeshTopology, MorphDelta3d, SubMeshRange, VertexSkin,
 };
 #[cfg(all(feature = "runtime", feature = "cooked"))]
 pub use runtime_loader::{

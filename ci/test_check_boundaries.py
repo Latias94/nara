@@ -82,8 +82,12 @@ class BoundaryCliTests(unittest.TestCase):
 
             check_boundaries.main([])
             run.assert_called_once()
-            self.assertEqual(run.call_args.args[0][:2], ["cargo", "test"])
-            self.assertIn("webgpu_core_", run.call_args.args[0])
+            command = run.call_args.args[0]
+            self.assertEqual(command[:2], ["cargo", "test"])
+            self.assertIn("webgpu_core_", command)
+            self.assertIn("nara_vfx_3d", command)
+            self.assertIn("nara_post_process_3d", command)
+            self.assertIn("nara_vfx_3d/wgpu", command[command.index("--features") + 1].split(","))
             self.assertTrue(checks["check_locked_versions"].called)
             self.assertTrue(checks["check_fret_adr"].called)
             self.assertTrue(checks["check_rust_sources"].called)

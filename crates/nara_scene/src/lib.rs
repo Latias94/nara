@@ -46,7 +46,8 @@ pub mod spatial {
     }
 }
 pub use spatial::{
-    FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d, wind3d::WorldWind3d,
+    EnvironmentFrame3d, EnvironmentHistory3d, FloatingOrigin3d, FloatingOriginSettings3d,
+    SurfaceAccumulationTargets3d, WindPhase3d, WorldOriginOffset3d, WorldWind3d,
 };
 pub use spatial::{
     SpatialRoots3d, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,

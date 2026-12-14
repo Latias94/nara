@@ -8,7 +8,10 @@ use crate::{RenderTarget, RenderViewId, shader::PostProcessShaderAsset};
 
 #[cfg(feature = "gpu-timestamps")]
 use super::{GpuCounterSample, GpuFrameTiming, GpuPassTimings, GpuProfilerConfig, GpuScopeTimings};
-use super::{PostProcessShaderDiagnostic, PostProcessStage, WgpuRenderError};
+use super::{
+    PostProcessShaderDiagnostic, PostProcessStage, SubmissionTicket, WgpuNativeWorkStats,
+    WgpuRenderError,
+};
 
 /// Selects how the main 3D raster submits static opaque and masked geometry.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +48,8 @@ pub struct GpuDrivenStats {
 /// after submission. Each sample retains its original frame or submission identity.
 #[derive(Debug, Default, Resource)]
 pub struct GpuTelemetry {
+    /// CPU-side work and its submission identity, available before GPU timings settle.
+    pub native_work: Option<(SubmissionTicket, WgpuNativeWorkStats)>,
     #[cfg(feature = "gpu-timestamps")]
     pub frame_timing: Option<GpuFrameTiming>,
     #[cfg(feature = "gpu-timestamps")]

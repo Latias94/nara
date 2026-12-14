@@ -384,6 +384,53 @@ fn mesh_requires_triangle_indices_and_complete_valid_vertex_streams() {
 }
 
 #[test]
+fn mesh_requires_one_valid_auxiliary_row_per_vertex() {
+    let row = MeshAuxVertex::default();
+    assert!(matches!(
+        mesh().with_aux(Some(vec![row; 2])),
+        Err(MeshAssetError::AttributeLength {
+            attribute: "auxiliary data",
+            expected: 3,
+            actual: 2,
+        })
+    ));
+    for invalid in [
+        MeshAuxVertex {
+            geo_normal: [0.0; 3],
+            ..row
+        },
+        MeshAuxVertex {
+            thickness: -0.1,
+            ..row
+        },
+        MeshAuxVertex {
+            wind_bend_weight: f32::NAN,
+            ..row
+        },
+        MeshAuxVertex {
+            wind_tip_weight: 1.1,
+            ..row
+        },
+        MeshAuxVertex {
+            wind_phase: f32::INFINITY,
+            ..row
+        },
+        MeshAuxVertex {
+            accumulation_weight: -0.1,
+            ..row
+        },
+    ] {
+        assert!(matches!(
+            mesh().with_aux(Some(vec![row, invalid, row])),
+            Err(MeshAssetError::InvalidAttribute {
+                attribute: "auxiliary data",
+                vertex: 1,
+            })
+        ));
+    }
+}
+
+#[test]
 fn mesh_keeps_independent_morph_streams_and_target_defaults() {
     let asset = morphed_mesh();
     assert!(mesh().morph_targets().is_empty());

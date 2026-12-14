@@ -15,8 +15,8 @@ use nara_render_core::{
         GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, readback_rgba8, write_rgba8_png,
     },
 };
-use nara_scene::WorldWind3d;
 use nara_scene::spatial::{GlobalTransform3d, Transform3d};
+use nara_scene::{EnvironmentFrame3d, EnvironmentHistory3d, WorldWind3d};
 use nara_world_3d::{VolumetricClouds3d, VolumetricGodrays3d, install_world_3d_features};
 
 const VIEW_WIDTH: usize = 96;
@@ -272,6 +272,68 @@ fn clouds_and_godrays_follow_each_views_atmosphere() {
             "{label} contribution: noon {day_delta:.4}, midnight {night_delta:.4}"
         );
     }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn integrated_environment_keeps_cloud_phase_across_rate_changes_in_two_views() {
+    let mut world = World::new();
+    world.insert_resource(VirtualTime {
+        elapsed: Duration::from_secs(10_000),
+        ..Default::default()
+    });
+    let wind = WorldWind3d {
+        direction: Vec2::X,
+        speed: 2.0,
+        gust_frequency: 0.25,
+        ..Default::default()
+    };
+    let mut history = EnvironmentHistory3d::new(EnvironmentFrame3d {
+        wind,
+        ..Default::default()
+    });
+    history.advance(10_000.0);
+    world.insert_resource(history);
+    let sky = AtmosphericSky3d::noon();
+    let cameras = [(); 2].map(|_| world.spawn((Camera3d::default(), sky)).id());
+    let poses = [0.0, 25.0].map(|x| {
+        Transform3d::looking_to(Vec3::new(x, 2.0, 0.0), Vec3::new(0.0, 0.5, -1.0), Vec3::Y).unwrap()
+    });
+    world.spawn(VolumetricClouds3d {
+        base_altitude: 60.0,
+        layer_thickness: 40.0,
+        density: 0.04,
+        coverage: 0.80,
+        wind_velocity: Vec2::ZERO,
+        cloud_scale: 0.02,
+        weather_scale: 0.01,
+        temporal_blend: 0.0,
+        shadow_strength: 0.0,
+        ..Default::default()
+    });
+
+    let mut render = Offscreen::new(cameras, poses);
+    let before = render.draw(&world);
+    let mut next = *history.current();
+    next.wind.speed = 8.0;
+    next.wind.gust_frequency = 0.75;
+    world
+        .resource_mut::<EnvironmentHistory3d>()
+        .advance_with(next, 0.000_001);
+    let changed = render.draw(&world);
+    world.resource_mut::<EnvironmentHistory3d>().advance(3.0);
+    let later = render.draw(&world);
+    for view in 0..2 {
+        let jump = mean_rgb_delta(&before, view, &changed, view, 0..HEIGHT);
+        let motion = mean_rgb_delta(&changed, view, &later, view, 0..HEIGHT);
+        assert!(
+            jump < 0.25 && motion > 0.5,
+            "view {view}: jump {jump:.3}, motion {motion:.3}"
+        );
+    }
+    before.capture("environment-clouds-before-rate-change");
+    changed.capture("environment-clouds-after-rate-change");
+    later.capture("environment-clouds-after-three-seconds");
 }
 
 #[test]

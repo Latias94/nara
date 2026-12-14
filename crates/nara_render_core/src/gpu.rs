@@ -95,7 +95,8 @@ pub use offscreen::OffscreenPassSummary;
 #[cfg(not(target_family = "wasm"))]
 pub use offscreen::{
     OffscreenDurationSummary, OffscreenFrame, OffscreenRunner, OffscreenRunnerBuilder,
-    OffscreenRunnerConfig, OffscreenRunnerError, OffscreenTimingSummary, render_offscreen_frame,
+    OffscreenRunnerConfig, OffscreenRunnerError, OffscreenTimingSummary, SteadyStateBudget,
+    render_offscreen_frame,
 };
 pub use output::WgpuImageOutput;
 pub use pass::{
@@ -137,7 +138,7 @@ pub use timing::{
 };
 pub use work::{
     DeviceLifecycle, DeviceLifecycleState, GpuCallbackHub, GpuEpoch, GpuMap, GpuSubmission,
-    GpuWorkStatus, SubmissionTicket, WgpuNativeWorkStats,
+    GpuWorkStatus, SubmissionTicket, WgpuNativeWorkStats, create_compute_pipeline,
 };
 
 use crate::{Color, Extent2d};

@@ -5,13 +5,13 @@ use super::{
     write_floats,
 };
 use crate::model::{
-    Indices, MeshAsset, MeshAttributes, MeshMorphTarget, MeshTopology, MorphDelta3d, SubMeshRange,
-    VertexSkin,
+    Indices, MeshAsset, MeshAttributes, MeshAuxVertex, MeshMorphTarget, MeshTopology, MorphDelta3d,
+    SubMeshRange, VertexSkin,
 };
 
 const MAGIC: &[u8; 4] = b"NMSH";
 const VERSION: u16 = 1;
-const ATTRIBUTE_BYTES: [usize; 6] = [12, 16, 8, 8, 16, 24];
+const ATTRIBUTE_BYTES: [usize; 7] = [12, 16, 8, 8, 16, 24, 40];
 const VEC3_BYTES: usize = 3 * size_of::<f32>();
 const SPARSE_DELTA_BYTES: usize = size_of::<u32>() + VEC3_BYTES;
 
@@ -20,7 +20,9 @@ impl MeshAsset {
     /// `u32` vertex and index counts, one-byte topology and index width, and `u32` submesh
     /// and morph target counts. Positions and indices are followed by the enabled streams
     /// in flag order, then submesh `(first_index, index_count)` pairs. A skin row contains
-    /// four `u16` joints and four `f32` weights.
+    /// four `u16` joints and four `f32` weights. Bit 6 enables auxiliary rows of eight
+    /// `f32` lanes (geometric normal XYZ, thickness, bend, tip, phase, accumulation) and
+    /// two `u32` lanes (cluster ID, part flags).
     ///
     /// One `f32` default weight per target follows the submeshes. Each target stores its
     /// position, normal, and tangent streams in order. A stream tag of 0 is absent, 1 is dense
@@ -36,6 +38,7 @@ impl MeshAsset {
             attributes.tex_coords_1.is_some(),
             attributes.colors.is_some(),
             attributes.skin.is_some(),
+            self.aux().is_some(),
         ];
         let flags = streams
             .iter()
@@ -98,6 +101,21 @@ impl MeshAsset {
                 bytes.extend_from_slice(&joint.to_le_bytes());
             }
             write_floats(&mut bytes, skin.weights);
+        }
+        for aux in self.aux().into_iter().flatten() {
+            write_floats(&mut bytes, aux.geo_normal);
+            write_floats(
+                &mut bytes,
+                [
+                    aux.thickness,
+                    aux.wind_bend_weight,
+                    aux.wind_tip_weight,
+                    aux.wind_phase,
+                    aux.accumulation_weight,
+                ],
+            );
+            bytes.extend_from_slice(&aux.cluster_id.to_le_bytes());
+            bytes.extend_from_slice(&aux.part_flags.to_le_bytes());
         }
         for range in submeshes {
             bytes.extend_from_slice(&range.first_index.to_le_bytes());
@@ -178,6 +196,26 @@ impl MeshAsset {
                 })
             })?,
         };
+        let aux = read.stream(6, |reader| {
+            let geo_normal = reader.floats()?;
+            let [
+                thickness,
+                wind_bend_weight,
+                wind_tip_weight,
+                wind_phase,
+                accumulation_weight,
+            ] = reader.floats()?;
+            Ok(MeshAuxVertex {
+                geo_normal,
+                thickness,
+                wind_bend_weight,
+                wind_tip_weight,
+                wind_phase,
+                accumulation_weight,
+                cluster_id: u32::from_le_bytes(reader.array()?),
+                part_flags: u32::from_le_bytes(reader.array()?),
+            })
+        })?;
         let submeshes = base.rows(submeshes, 8, |r| {
             Ok(SubMeshRange {
                 first_index: u32::from_le_bytes(r.array()?),
@@ -187,6 +225,7 @@ impl MeshAsset {
         base.finish()?;
         Ok(
             Self::from_streams(positions, indices, attributes, topology, submeshes)?
+                .with_aux(aux)?
                 .with_morph_targets(targets, default_weights)?,
         )
     }
@@ -274,7 +313,7 @@ fn payload_len(
     indices: usize,
     index_width: usize,
     submeshes: usize,
-    streams: [bool; 6],
+    streams: [bool; ATTRIBUTE_BYTES.len()],
 ) -> Result<usize, CookedModelAssetError> {
     let vertex_stride = VEC3_BYTES
         + ATTRIBUTE_BYTES
@@ -291,7 +330,7 @@ fn payload_len(
 
 struct MeshStreamReader<'r, 'a> {
     reader: &'r mut Reader<'a>,
-    streams: [bool; 6],
+    streams: [bool; ATTRIBUTE_BYTES.len()],
     vertices: usize,
 }
 

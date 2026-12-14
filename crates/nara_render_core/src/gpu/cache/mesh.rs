@@ -1,18 +1,24 @@
 use std::hash::Hash;
 
+use nara_asset::model::MeshAuxVertex;
+
 use super::{CacheEntries, RenderPassContext, WgpuRenderError, require_device};
+use crate::gpu::mesh_asset::AuxVertex;
 
 /// Tightly packed vertices and optional tightly packed indices for one mesh.
 pub struct GpuMeshUpload<'a> {
     pub vertices: &'a [u8],
     pub vertex_stride: wgpu::BufferAddress,
     pub indices: Option<(&'a [u8], wgpu::IndexFormat)>,
+    pub aux: Option<&'a [MeshAuxVertex]>,
 }
 
 /// Immutable GPU buffers and draw counts for one mesh.
 #[derive(Clone, Debug)]
 pub struct GpuMesh {
     pub vertex_buffer: wgpu::Buffer,
+    /// Bind at slot 1 only when the pipeline declares [`AuxVertex::LAYOUT`].
+    pub aux_buffer: Option<wgpu::Buffer>,
     pub vertex_count: u32,
     pub indices: Option<GpuMeshIndexBuffer>,
     /// Optional line indices sharing the original vertex buffer.
@@ -158,6 +164,28 @@ fn upload_mesh(
             .map(|layout| (bytes, format, layout))
         })
         .transpose()?;
+    let aux_buffer = upload
+        .aux
+        .map(|aux| {
+            if aux.len() != vertex.count as usize {
+                return Err(WgpuRenderError::Validation(
+                    "mesh auxiliary vertex count mismatch".into(),
+                ));
+            }
+            let size = u64::from(vertex.count) * AuxVertex::LAYOUT.array_stride;
+            if size > limits.max_buffer_size {
+                return Err(WgpuRenderError::Capacity("mesh auxiliary vertex buffer"));
+            }
+            let packed = aux.iter().map(AuxVertex::from).collect::<Vec<_>>();
+            create_buffer(
+                ctx,
+                "nara_mesh_aux_vertices",
+                wgpu::BufferUsages::VERTEX,
+                size,
+                bytemuck::cast_slice(&packed),
+            )
+        })
+        .transpose()?;
 
     let vertex_buffer = create_buffer(
         ctx,
@@ -171,6 +199,7 @@ fn upload_mesh(
         .transpose()?;
     Ok(GpuMesh {
         vertex_buffer,
+        aux_buffer,
         vertex_count: vertex.count,
         indices,
         wireframe_indices: None,
@@ -237,5 +266,6 @@ fn create_buffer(
         mapped.slice(..bytes.len()).copy_from_slice(bytes);
     }
     buffer.unmap();
+    crate::gpu::work::observe_work(ctx.device, |work| work.record_upload(bytes.len()));
     Ok(buffer)
 }
