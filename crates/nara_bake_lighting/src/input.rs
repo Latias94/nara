@@ -91,7 +91,7 @@ impl<'a> Products<'a> {
             self.archive
                 .as_ref()
                 .ok_or_else(|| invalid("missing cooked archive"))?
-                .record_dependencies(id, inputs)
+                .record_dependencies(self.index, id, inputs)
                 .map_err(BakeError::Archive)?;
         }
         Ok(())

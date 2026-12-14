@@ -1,6 +1,12 @@
 //! Exercises the review's Cornell box delivery workflow with real light bakes.
 use nara_cook::baked_scene::{SceneFreshness, freshness_filename};
-use nara_scene::authoring::PrefabInstance;
+use nara_cook::schema::SCHEMA_CACHE_PATH;
+use nara_reflect::{
+    ComponentFieldId, ComponentFieldPath, ComponentFieldSchema, ComponentSchema,
+    ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId, ComponentValue,
+    ComponentValueKind,
+};
+use nara_scene::authoring::{PrefabInstance, SceneComponent};
 
 use super::*;
 
@@ -124,6 +130,92 @@ fn control_recook_then_rebake_includes_new_entity() {
 }
 
 #[test]
+fn stale_or_tampered_bakes_fail_every_delivery_route() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fixture(root);
+    let report = json(run(root, options()));
+    let row = &report["scenes"][0];
+    let baked: AssetId = row["entry_uuid"].as_str().unwrap().parse().unwrap();
+    let output = row["output"].as_str().unwrap().replace('\\', "/");
+    let original_output = fs::read(root.join(&output)).unwrap();
+    let original_source = fs::read(root.join(SOURCE)).unwrap();
+    let link = asset(99);
+    fs::write(root.join("assets/scene-link.fixture"), b"link").unwrap();
+    fs::write(
+        root.join("assets/scene-link.fixture.meta"),
+        format!(r#"AssetMeta(id: "{link}", importer: "fixture.scene-link", settings: ())"#),
+    )
+    .unwrap();
+    let mut importers = fixture_importers();
+    importers
+        .register_adapter("fixture.scene-link", "1", move |bytes, ctx| {
+            Ok(ImportedBundle::primary_only(
+                ctx.source_id(),
+                NpakEntryKind::Raw,
+                bytes.to_vec(),
+                vec![AssetProductRef::primary(baked)],
+            ))
+        })
+        .unwrap();
+    let cook = || {
+        cook_project_with_importers(
+            root,
+            ProjectTrust::Untrusted,
+            importers.clone(),
+            || false,
+            |_| {},
+        )
+    };
+    let assert_stale = |dependency: &str| match cook().unwrap_err() {
+        DeliveryError::StaleBakedScene {
+            id,
+            first_changed_dependency,
+            delivery_scenes,
+            ..
+        } => {
+            assert_eq!(id, baked);
+            assert_eq!(first_changed_dependency, dependency);
+            assert_eq!(
+                delivery_scenes
+                    .iter()
+                    .filter(|scene| scene.entry_uuid == baked)
+                    .count(),
+                1
+            );
+            assert_eq!(delivery_scenes[0].entry_uuid.to_string(), SCENE);
+        }
+        error => panic!("expected stale bake for '{dependency}', got {error:?}"),
+    };
+    for (field, entry) in [("assets", baked), ("boot_assets", baked), ("assets", link)] {
+        let settings = format!("{field} = ['{entry}']\n");
+        select(root, SCENE, &settings);
+        let fresh = cook().unwrap();
+        let [_, baked_report] = &fresh.delivery_scenes[..] else {
+            panic!("expected the authored and baked entry reports");
+        };
+        assert_eq!(baked_report.entry_uuid, baked);
+        assert_eq!(baked_report.freshness, SceneFreshness::Fresh);
+
+        add_respawn(root);
+        assert_stale(SOURCE);
+        select(
+            root,
+            SCENE,
+            &format!("{settings}pinned_baked_scenes = ['{baked}']\n"),
+        );
+        assert_eq!(
+            cook().unwrap().delivery_scenes[1].freshness,
+            SceneFreshness::Pinned
+        );
+        fs::write(root.join(&output), b"tampered scene").unwrap();
+        assert_stale(&output);
+        fs::write(root.join(&output), &original_output).unwrap();
+        fs::write(root.join(SOURCE), &original_source).unwrap();
+    }
+}
+
+#[test]
 fn recursive_prefab_edits_and_deletions_invalidate_the_bake() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -192,6 +284,11 @@ fn unrelated_cooked_asset_edits_leave_the_bake_fresh() {
     let baked = row["entry_uuid"].as_str().unwrap();
     select(root, baked, settings);
     fs::write(root.join("assets/notes.txt"), b"revised").unwrap();
+    let rebaked = json(run(root, options()));
+    assert_eq!(
+        rebaked["scenes"][0]["baked_output_digest"],
+        row["baked_output_digest"]
+    );
     let cooked = try_cook(root).unwrap();
     assert_eq!(cooked.delivery_scenes[0].freshness, SceneFreshness::Fresh);
     let fingerprint = fingerprint(root, row);
@@ -220,6 +317,80 @@ fn unrelated_cooked_asset_edits_leave_the_bake_fresh() {
         row["baked_output_digest"]
     );
     assert_eq!(fingerprint["pinned"], false);
+}
+
+#[test]
+fn cook_rejects_a_baked_scene_after_a_used_custom_postcard_schema_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fixture(root);
+    let used = ComponentTypeId::new("game.SpawnMarker");
+    let unused = ComponentTypeId::new("game.UnusedMarker");
+    let schema = |id: &ComponentTypeId, alias: &str, version| {
+        ComponentSchema::new(
+            id.clone(),
+            alias,
+            ComponentSchemaVersion::new(version).unwrap(),
+        )
+        .with_postcard_codec()
+        .with_fields([ComponentFieldSchema::required(
+            ComponentFieldId::new("label"),
+            "Label",
+            ComponentFieldPath::from_fields(["label"]),
+            ComponentValueKind::String,
+        )])
+    };
+    let used_v1 = schema(&used, "SpawnMarker", 1);
+    let write_catalog = |used: ComponentSchema, unused: ComponentSchema| {
+        let catalog = ComponentSchemaCatalog::from_components(vec![used, unused]).unwrap();
+        fs::write(
+            root.join(SCHEMA_CACHE_PATH),
+            catalog.to_json_string().unwrap(),
+        )
+        .unwrap();
+    };
+    write_catalog(used_v1.clone(), schema(&unused, "UnusedMarker", 1));
+    let mut schemas = builtin_component_schemas().unwrap();
+    schemas.extend(builtin_subsystem_schemas().unwrap());
+    schemas.push(used_v1.clone());
+    let path = root.join(SOURCE);
+    let mut scene =
+        SceneDocument::parse_with(&fs::read_to_string(&path).unwrap(), &schemas).unwrap();
+    scene.entities[0].components.insert(
+        used.clone(),
+        SceneComponent::known(
+            used_v1.version(),
+            ComponentValue::map([("label", ComponentValue::String("Start".into()))]),
+        ),
+    );
+    scene.write_with(&path, &schemas).unwrap();
+    cook(root);
+
+    let report = json(run(root, options()));
+    let row = &report["scenes"][0];
+    let baked = row["entry_uuid"].as_str().unwrap();
+    let manifest = fingerprint(root, row);
+    let hashes = manifest["component_schemas"].as_array().unwrap();
+    assert!(hashes.iter().any(|row| row[0] == used.as_str() && row[1] == used_v1.postcard_schema_hash().to_hex()));
+    assert!(hashes.iter().any(|row| row[0] == "nara.Name"));
+    assert!(!hashes.iter().any(|row| row[0] == unused.as_str()));
+    assert!(
+        hashes
+            .windows(2)
+            .all(|rows| rows[0][0].as_str() < rows[1][0].as_str())
+    );
+    select(root, baked, "");
+    write_catalog(used_v1, schema(&unused, "UnusedMarker", 2));
+    assert_eq!(
+        try_cook(root).unwrap().delivery_scenes[0].freshness,
+        SceneFreshness::Fresh
+    );
+
+    write_catalog(
+        schema(&used, "SpawnMarker", 2),
+        schema(&unused, "UnusedMarker", 2),
+    );
+    assert_stale(root, baked, used.as_str());
 }
 
 #[test]
@@ -356,10 +527,10 @@ fn legacy_baked_sidecar_reports_unverified() {
     fs::write(root.join(row["meta"].as_str().unwrap()), format!(r#"AssetMeta(id: "{baked}", importer: "{BAKED_SCENE_IMPORTER}", settings: (authored_scene: "{SCENE}"))"#)).unwrap();
     add_respawn(root);
     let cooked = try_cook(root).unwrap();
-    assert_eq!(
+    assert!(matches!(
         cooked.delivery_scenes[0].freshness,
-        SceneFreshness::Unverified
-    );
+        SceneFreshness::Unverified { .. }
+    ));
     assert_eq!(
         cooked.diagnostics[0].code,
         "nara.delivery.unverified_baked_scene"

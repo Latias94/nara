@@ -5,8 +5,15 @@ use std::{
 };
 
 use nara_asset::{AssetRecord, AssetSourcePath, ProjectAssetDatabase, source::SourceDirectory};
-use nara_core::AssetId;
+use nara_core::{AssetId, DocumentId};
+use nara_reflect::{ComponentTypeId, SchemaHash};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "delivery")]
+use {
+    super::BakeValidation,
+    nara_reflect::{ComponentSchemaCatalog, Schema},
+    nara_scene::{Name, authoring::SceneDocument},
+};
 
 use super::{BAKED_SCENE_IMPORT_VERSION, SceneFiles, SceneFreshness, freshness_filename};
 use crate::source::IndexedAsset;
@@ -38,43 +45,27 @@ pub struct BakeRecipe {
     pub atlas_size: u32,
 }
 
-impl BakeRecipe {
-    fn digest(self, dependencies: &[BakeDependency]) -> String {
-        let mut hash = blake3::Hasher::new_derive_key(DOMAIN);
-        hash.update(BAKED_SCENE_IMPORT_VERSION.as_bytes());
-        hash.update(&[0]);
-        let mode = match self.mode {
-            BakeLightingMode::Indirect => 0,
-            BakeLightingMode::Static => 1,
-            BakeLightingMode::MixedShadowmask => 2,
-        };
-        hash.update(&[mode, u8::from(self.directional)]);
-        for value in [self.samples, self.bounces, self.atlas_size] {
-            hash.update(&value.to_le_bytes());
-        }
-        for dependency in dependencies {
-            if let Some(version) = &dependency.importer_version {
-                for field in [dependency.path.as_str(), version.as_str()] {
-                    hash.update(&(field.len() as u64).to_le_bytes());
-                    hash.update(field.as_bytes());
-                }
-            }
-        }
-        hash.finalize().to_hex().to_string()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BakeDependency {
     pub(crate) path: AssetSourcePath,
     pub(crate) asset_id: AssetId,
-    /// Absent when an importer only resolved the companion's identity or sidecar.
+    /// Only a companion observed by identity can omit its content digest.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) digest: Option<String>,
     pub(crate) sidecar_digest: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) importer_version: Option<String>,
+    pub(crate) input: BakeInput,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum BakeInput {
+    Companion,
+    Prefab,
+    Imported {
+        importer_version: String,
+        import_target: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -120,7 +111,7 @@ impl BakeDependencies {
             sidecar_digest: blake3::hash(asset.meta().as_ron().as_bytes())
                 .to_hex()
                 .to_string(),
-            importer_version: Some("nara.prefab.nprf.v1".into()),
+            input: BakeInput::Prefab,
         })
     }
 
@@ -138,11 +129,9 @@ impl BakeDependencies {
                         .as_ref()
                         .zip(dependency.digest.as_ref())
                         .is_some_and(|(old, new)| old != new)
-                    || current
-                        .importer_version
-                        .as_ref()
-                        .zip(dependency.importer_version.as_ref())
-                        .is_some_and(|(old, new)| old != new)
+                    || (current.input != BakeInput::Companion
+                        && dependency.input != BakeInput::Companion
+                        && current.input != dependency.input)
                 {
                     return Err(format!(
                         "bake input '{}' changed while it was being read",
@@ -150,10 +139,9 @@ impl BakeDependencies {
                     ));
                 }
                 current.digest = current.digest.take().or(dependency.digest);
-                current.importer_version = current
-                    .importer_version
-                    .take()
-                    .or(dependency.importer_version);
+                if current.input == BakeInput::Companion {
+                    current.input = dependency.input;
+                }
             }
         }
         Ok(())
@@ -175,11 +163,13 @@ pub struct BakedSceneFreshness {
     version: u32,
     domain: String,
     pub authored_scene_id: AssetId,
+    pub(super) authored_document_id: DocumentId,
     pub authored_scene_path: AssetSourcePath,
     pub authored_scene_digest: String,
     authored_scene_sidecar_digest: String,
     dependencies: Vec<BakeDependency>,
     stem_resolutions: BTreeSet<StemResolution>,
+    component_schemas: Vec<(ComponentTypeId, SchemaHash)>,
     bake_options: BakeRecipe,
     bake_options_digest: String,
     pub baked_output_digest: String,
@@ -188,31 +178,54 @@ pub struct BakedSceneFreshness {
 }
 
 impl BakedSceneFreshness {
+    #[cfg(feature = "delivery")]
     pub fn new(
-        authored: IndexedAsset<'_>,
-        digest: blake3::Hash,
+        (authored, digest): (IndexedAsset<'_>, blake3::Hash),
+        document: &SceneDocument,
+        catalog: &ComponentSchemaCatalog,
         inputs: BakeDependencies,
         recipe: BakeRecipe,
         output: &[u8],
         pinned: bool,
-    ) -> Self {
-        let dependencies: Vec<_> = inputs.files.into_values().collect();
-        Self {
+    ) -> io::Result<Self> {
+        // The flattened scene encoder emits the entity component columns and the implicit Name
+        // column. Collect these after the baker has finished adding and stripping components.
+        let mut types: BTreeSet<_> = document
+            .entities
+            .iter()
+            .flat_map(|entity| entity.components.keys().cloned())
+            .collect();
+        if !document.entities.is_empty() {
+            types.insert(ComponentTypeId::new(Name::COMPONENT_ID));
+        }
+        let component_schemas = types
+            .into_iter()
+            .map(|id| {
+                let hash = component_schema_hash(catalog, &id)
+                    .ok_or_else(|| invalid(format!("missing Postcard schema for '{id}'")))?;
+                Ok((id, hash))
+            })
+            .collect::<io::Result<_>>()?;
+        let mut manifest = Self {
             version: VERSION,
             domain: DOMAIN.into(),
             authored_scene_id: authored.id(),
+            authored_document_id: document.id,
             authored_scene_path: authored.record().path().clone(),
             authored_scene_digest: digest.to_hex().to_string(),
             authored_scene_sidecar_digest: blake3::hash(authored.meta().as_ron().as_bytes())
                 .to_hex()
                 .to_string(),
-            bake_options_digest: recipe.digest(&dependencies),
-            dependencies,
+            dependencies: inputs.files.into_values().collect(),
             stem_resolutions: inputs.stems,
+            component_schemas,
             bake_options: recipe,
+            bake_options_digest: String::new(),
             baked_output_digest: blake3::hash(output).to_hex().to_string(),
             pinned,
-        }
+        };
+        manifest.bake_options_digest = manifest.recipe_digest()?;
+        Ok(manifest)
     }
 
     pub fn encode(&self, baked: AssetId) -> io::Result<Vec<u8>> {
@@ -248,8 +261,22 @@ impl BakedSceneFreshness {
         Ok(manifest)
     }
 
+    fn recipe_digest(&self) -> io::Result<String> {
+        let mut hash = blake3::Hasher::new_derive_key(DOMAIN);
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                BAKED_SCENE_IMPORT_VERSION,
+                self.bake_options,
+                &self.dependencies,
+                &self.stem_resolutions,
+                &self.component_schemas,
+            ),
+        )?;
+        Ok(hash.finalize().to_hex().to_string())
+    }
+
     fn validate(&self, baked: AssetId) -> io::Result<()> {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
         if self.version != VERSION || self.domain != DOMAIN {
             return Err(invalid(
                 "unsupported baked scene freshness version or domain",
@@ -268,8 +295,37 @@ impl BakedSceneFreshness {
                 "baked scene dependencies must be sorted, unique, and independent of the output",
             ));
         }
-        if self.bake_options_digest != self.bake_options.digest(&self.dependencies) {
-            return Err(invalid("bake options do not match their recorded digest"));
+        if self
+            .component_schemas
+            .windows(2)
+            .any(|pair| pair[0].0 >= pair[1].0)
+        {
+            return Err(invalid("baked component schemas must be sorted and unique"));
+        }
+        for digest in [
+            &self.authored_scene_digest,
+            &self.authored_scene_sidecar_digest,
+            &self.baked_output_digest,
+        ] {
+            blake3::Hash::from_hex(digest).map_err(|_| invalid("invalid baked scene digest"))?;
+        }
+        for dependency in &self.dependencies {
+            if blake3::Hash::from_hex(&dependency.sidecar_digest).is_err()
+                || match &dependency.digest {
+                    Some(digest) => blake3::Hash::from_hex(digest).is_err(),
+                    None => dependency.input != BakeInput::Companion,
+                }
+            {
+                return Err(invalid(format!(
+                    "missing or invalid digest for '{}'",
+                    dependency.path
+                )));
+            }
+        }
+        if self.bake_options_digest != self.recipe_digest()? {
+            return Err(invalid(
+                "bake recipe and inputs do not match their recorded digest",
+            ));
         }
         Ok(())
     }
@@ -327,6 +383,91 @@ impl BakedSceneFreshness {
                 )
             })
     }
+
+    #[cfg(feature = "delivery")]
+    pub(super) fn verify_environment(
+        &self,
+        files: &SceneFiles<'_>,
+        live: BakeValidation<'_>,
+    ) -> SceneFreshness {
+        let mut unverified = None;
+        for dependency in &self.dependencies {
+            let BakeInput::Imported {
+                importer_version,
+                import_target,
+            } = &dependency.input
+            else {
+                continue;
+            };
+            let path = &dependency.path;
+            let Some(meta) = files.record(path).and_then(AssetRecord::meta) else {
+                return SceneFreshness::stale(path, "import sidecar is missing or invalid");
+            };
+            let importer = match live.importers.resolve(meta) {
+                Ok(importer) => importer,
+                Err(error) if live.inspecting => {
+                    unverified.get_or_insert_with(|| format!("'{path}' requires {error}"));
+                    continue;
+                }
+                Err(error) => return SceneFreshness::stale(path, error.to_string()),
+            };
+            if importer.version() != importer_version {
+                return SceneFreshness::stale(
+                    path,
+                    format!(
+                        "importer '{}' changed version from '{importer_version}' to '{}'",
+                        importer.id(),
+                        importer.version()
+                    ),
+                );
+            }
+            if live.target != import_target && !crate::delivery::portable_bake_importer(importer) {
+                return SceneFreshness::stale(
+                    path,
+                    format!(
+                        "import target changed from '{import_target}' to '{}'",
+                        live.target
+                    ),
+                );
+            }
+        }
+        if let Some(catalog) = live.catalog {
+            for (component, hash) in &self.component_schemas {
+                if component_schema_hash(catalog, component) != Some(*hash) {
+                    return SceneFreshness::stale(
+                        component,
+                        "component Postcard schema changed or is missing from the catalog",
+                    );
+                }
+            }
+        } else if !self.component_schemas.is_empty() {
+            unverified.get_or_insert_with(|| "the component schema catalog is unavailable".into());
+        }
+        unverified.map_or(SceneFreshness::Fresh, |reason| SceneFreshness::Unverified {
+            reason,
+        })
+    }
+}
+
+#[cfg(feature = "delivery")]
+fn component_schema_hash(
+    catalog: &ComponentSchemaCatalog,
+    id: &ComponentTypeId,
+) -> Option<SchemaHash> {
+    if id.as_str() == Name::COMPONENT_ID {
+        return Name::type_schema()
+            .ok()
+            .map(|schema| schema.postcard_schema_hash());
+    }
+    let schemas = catalog.components();
+    let index = schemas
+        .binary_search_by(|schema| schema.id().cmp(id))
+        .ok()?;
+    Some(schemas[index].postcard_schema_hash())
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
 impl SceneFiles<'_> {
@@ -357,4 +498,69 @@ pub(super) fn manifest_path(path: &AssetSourcePath, baked: AssetId) -> String {
     path.as_str()
         .rsplit_once('/')
         .map_or_else(|| name.clone(), |(parent, _)| format!("{parent}/{name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_a_recorded_content_digest_invalidates_the_manifest() {
+        let authored_scene_id: AssetId = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+        let baked = crate::source::baked_scene_id(authored_scene_id).unwrap();
+        let digest = blake3::hash(b"fixture").to_hex().to_string();
+        for input in [
+            BakeInput::Prefab,
+            BakeInput::Imported {
+                importer_version: "1".into(),
+                import_target: "fixture".into(),
+            },
+            BakeInput::Companion,
+        ] {
+            let mut manifest = BakedSceneFreshness {
+                version: VERSION,
+                domain: DOMAIN.into(),
+                authored_scene_id,
+                authored_document_id: authored_scene_id.to_string().parse().unwrap(),
+                authored_scene_path: AssetSourcePath::new("assets/world.scene.ron").unwrap(),
+                authored_scene_digest: digest.clone(),
+                authored_scene_sidecar_digest: digest.clone(),
+                dependencies: vec![BakeDependency {
+                    path: AssetSourcePath::new("assets/input.fixture").unwrap(),
+                    asset_id: "0193a100-1111-7000-8000-000000000002".parse().unwrap(),
+                    digest: Some(digest.clone()),
+                    sidecar_digest: digest.clone(),
+                    input,
+                }],
+                stem_resolutions: BTreeSet::new(),
+                component_schemas: Vec::new(),
+                bake_options: BakeRecipe {
+                    mode: BakeLightingMode::Indirect,
+                    directional: false,
+                    samples: 1,
+                    bounces: 0,
+                    atlas_size: 64,
+                },
+                bake_options_digest: String::new(),
+                baked_output_digest: digest.clone(),
+                pinned: false,
+            };
+            manifest.bake_options_digest = manifest.recipe_digest().unwrap();
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&manifest.encode(baked).unwrap()).unwrap();
+            json["dependencies"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("digest")
+                .unwrap();
+            let stripped: BakedSceneFreshness = serde_json::from_value(json.clone()).unwrap();
+            assert!(stripped.validate(baked).is_err());
+
+            json.as_object_mut()
+                .unwrap()
+                .remove("authored_scene_digest")
+                .unwrap();
+            assert!(serde_json::from_value::<BakedSceneFreshness>(json).is_err());
+        }
+    }
 }

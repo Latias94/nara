@@ -17,6 +17,9 @@ use nara_core::{AssetId, vfs::write_atomic};
 
 use super::{BakeError, Inspection, invalid, io_at};
 
+mod transaction;
+use transaction::{Bundle, optional};
+
 const MAX_SIDECAR_BYTES: u64 = 1024 * 1024;
 
 pub(super) fn lock(project: &Path, stop: impl Fn() -> bool) -> Result<File, BakeError> {
@@ -120,11 +123,18 @@ pub(super) fn destination(
             remaining = rest;
         }
         if remaining.is_empty() {
-            check_confined_pair(&directory, &path, authored, baked)?;
+            check_destination(&directory, &path, authored, baked)?;
         }
         Some((directory, remaining.to_vec()))
     } else {
-        check_pair(&path, &path.with_extension("nscn.meta"), authored, baked)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| invalid("missing baked scene directory"))?;
+        if let Some(directory) = optional(SourceDirectory::open_root(parent))
+            .map_err(io_at(parent, "open the bake output directory"))?
+        {
+            check_destination(&directory, &path, authored, baked)?;
+        }
         None
     };
     Ok(Destination { path, confined })
@@ -188,6 +198,18 @@ fn filename(path: &Path) -> Result<&str, BakeError> {
         .ok_or_else(|| invalid("invalid bake filename"))
 }
 
+fn check_destination(
+    directory: &SourceDirectory,
+    path: &Path,
+    authored: AssetId,
+    baked: AssetId,
+) -> Result<(), BakeError> {
+    if !Bundle::new(directory, path, baked).has_pending()? {
+        check_confined_pair(directory, path, authored, baked)?;
+    }
+    Ok(())
+}
+
 fn check_confined_pair(
     directory: &SourceDirectory,
     path: &Path,
@@ -223,58 +245,14 @@ fn publish_confined(
     sidecar: &str,
     manifest: &[u8],
 ) -> Result<(), BakeError> {
+    let bundle = Bundle::new(directory, path, baked);
+    bundle.recover()?;
     let existing = check_confined_pair(directory, path, authored, baked)?;
-    let mut scene = stage(directory, path, bytes)?;
-    let meta_path = path.with_extension("nscn.meta");
-    let manifest_name = freshness_filename(baked);
-    let manifest_path = path.with_file_name(&manifest_name);
-    let replace_manifest = match directory.open_file(&manifest_name) {
-        Ok(_) if existing => true,
-        Ok(_) => {
-            return Err(invalid(format!(
-                "freshness manifest already exists at {}",
-                manifest_path.display()
-            )));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => {
-            return Err(io_at(&manifest_path, "open the baked freshness manifest")(
-                error,
-            ));
-        }
-    };
-    let mut staged_manifest = stage(directory, &manifest_path, manifest)?;
-    let mut staged_meta = stage(directory, &meta_path, sidecar.as_bytes())?;
-    // Publish the sidecar marker first so an interrupted upgrade fails validation.
-    staged_meta
-        .publish(filename(&meta_path)?, existing)
-        .map_err(io_at(&meta_path, "publish the baked sidecar"))?;
-    if let Err(error) = staged_manifest.publish(&manifest_name, replace_manifest) {
-        if !existing {
-            staged_meta
-                .remove()
-                .map_err(io_at(&meta_path, "remove the uncommitted baked sidecar"))?;
-        }
-        return Err(io_at(
-            &manifest_path,
-            "publish the baked freshness manifest",
-        )(error));
-    }
-    if let Err(error) = scene.publish(filename(path)?, existing) {
-        if !existing {
-            staged_meta
-                .remove()
-                .map_err(io_at(&meta_path, "remove the uncommitted baked sidecar"))?;
-            staged_manifest.remove().map_err(io_at(
-                &manifest_path,
-                "remove the uncommitted baked freshness manifest",
-            ))?;
-        }
-        return Err(io_at(path, "publish the baked scene")(error));
-    }
-    directory
-        .sync_entries()
-        .map_err(io_at(path, "sync the bake output directory"))
+    bundle.publish(
+        [sidecar.as_bytes(), manifest, bytes],
+        existing,
+        |file, name, replace| file.publish(name, replace),
+    )
 }
 
 fn stage<'a>(
@@ -306,9 +284,9 @@ fn publish_explicit(
     let bundle = output
         .parent()
         .ok_or_else(|| invalid("missing baked scene directory"))?;
-    if check_pair(output, meta, authored, baked)? {
-        let directory = SourceDirectory::open_root(bundle)
-            .map_err(io_at(bundle, "open the bake output directory"))?;
+    if let Some(directory) = optional(SourceDirectory::open_root(bundle))
+        .map_err(io_at(bundle, "open the bake output directory"))?
+    {
         return publish_confined(
             &directory, output, authored, baked, bytes, sidecar, manifest,
         );
@@ -337,29 +315,6 @@ fn publish_explicit(
     fs::rename(staged.path(), bundle).map_err(io_at(bundle, "publish the baked output directory"))
 }
 
-fn check_pair(
-    output: &Path,
-    meta: &Path,
-    authored: AssetId,
-    baked: AssetId,
-) -> Result<bool, BakeError> {
-    match (regular_file(output)?, regular_file(meta)?) {
-        (false, false) => Ok(false),
-        (true, true) => {
-            let sidecar = read_sidecar(
-                File::open(meta).map_err(io_at(meta, "open the baked sidecar"))?,
-                meta,
-            )?;
-            check_meta(&sidecar, authored, baked)?;
-            Ok(true)
-        }
-        _ => Err(invalid(format!(
-            "incomplete baked scene pair at {}",
-            output.display()
-        ))),
-    }
-}
-
 fn read_sidecar(file: File, path: &Path) -> Result<AssetMeta, BakeError> {
     let mut sidecar = Vec::new();
     file.take(MAX_SIDECAR_BYTES + 1)
@@ -381,18 +336,6 @@ fn check_meta(meta: &AssetMeta, authored: AssetId, baked: AssetId) -> Result<(),
         )));
     }
     Ok(())
-}
-
-fn regular_file(path: &Path) -> Result<bool, BakeError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => Ok(true),
-        Ok(_) => Err(invalid(format!(
-            "expected a regular bake output at {}",
-            path.display()
-        ))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(io_at(path, "inspect the baked output")(error)),
-    }
 }
 
 fn canonical_or_pending(path: &Path) -> Result<PathBuf, BakeError> {
@@ -425,15 +368,11 @@ mod tests {
             vec![b' '; MAX_SIDECAR_BYTES as usize + 1],
         )
         .unwrap();
-        for result in [
-            check_confined_pair(&directory, Path::new("scene.nscn"), authored, baked),
-            check_pair(
-                &root.path().join("scene.nscn"),
-                &root.path().join("scene.nscn.meta"),
-                authored,
-                baked,
-            ),
+        for path in [
+            Path::new("scene.nscn").to_owned(),
+            root.path().join("scene.nscn"),
         ] {
+            let result = check_confined_pair(&directory, &path, authored, baked);
             let error = result.unwrap_err();
             assert!(
                 error.to_string().contains("exceeds the 1048576-byte limit"),

@@ -14,7 +14,10 @@ use nara_core::{AssetId, vfs::DirAssetSource};
 use serde::{Deserialize, Serialize};
 
 use super::GAME_ARCHIVE;
-use crate::baked_scene::{BakeDependencies, BakeDependency, StemResolution};
+use crate::{
+    baked_scene::{BakeDependencies, BakeDependency, BakeInput, StemResolution},
+    source::Inspection,
+};
 
 pub(super) const ARCHIVE_RECEIPT: &str = "game.npak.receipt.json";
 const RECEIPT_VERSION: u32 = 1;
@@ -38,6 +41,8 @@ struct ObservedFile {
     id: AssetId,
     sidecar_hash: String,
     content: Option<FileDigest>,
+    #[serde(default)]
+    conflicting_observations: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -45,6 +50,8 @@ struct ObservedFile {
 struct ObservedImport {
     entry: AssetSourcePath,
     version: String,
+    #[serde(default)]
+    target: String,
     // The value indicates whether this import observed the companion's content.
     companions: BTreeMap<AssetSourcePath, bool>,
     stems: BTreeSet<StemResolution>,
@@ -103,6 +110,7 @@ impl CookInputs {
         entry: &AssetSourcePath,
         id: AssetId,
         version: &str,
+        target: &str,
         dependencies: Option<&DependencyManifest>,
     ) {
         let Some(dependencies) = dependencies else {
@@ -117,6 +125,7 @@ impl CookInputs {
             ObservedImport {
                 entry: entry.clone(),
                 version: version.into(),
+                target: target.into(),
                 companions: dependencies
                     .files()
                     .iter()
@@ -136,18 +145,24 @@ impl CookInputs {
 
     pub(super) fn record_bake_dependencies(
         &self,
+        index: &Inspection,
         id: AssetId,
         bake: &mut BakeDependencies,
     ) -> io::Result<()> {
-        if let Some(path) = &self.incomplete {
-            return Err(invalid(format!(
-                "could not fingerprint all inputs for '{path}'"
-            )));
-        }
         let import = self
             .imports
             .get(&id)
-            .ok_or_else(|| invalid(format!("Cook receipt has no import observations for {id}")))?;
+            .filter(|import| !import.version.is_empty() && !import.target.is_empty())
+            .ok_or_else(|| {
+                let path = index
+                    .record_for_id(id)
+                    .map_or_else(|| id.to_string(), |record| record.path().to_string());
+                invalid(format!(
+                    "Cook could not fingerprint all inputs for '{path}'"
+                ))
+            })?;
+        let database = &index.scan_report().database;
+        let source = index.source();
         let companions = import
             .companions
             .iter()
@@ -157,23 +172,36 @@ impl CookInputs {
                 .files
                 .get(path)
                 .ok_or_else(|| invalid(format!("Cook receipt has no observed file '{path}'")))?;
-            let digest = if observed_content {
-                let content = file.content.as_ref().ok_or_else(|| {
+            if file.conflicting_observations {
+                return Err(invalid(format!(
+                    "Cook could not fingerprint all inputs for '{path}'"
+                )));
+            }
+            let content = if observed_content {
+                Some(file.content.as_ref().ok_or_else(|| {
                     invalid(format!("Cook receipt has no content digest for '{path}'"))
-                })?;
-                Some(content.hash.clone())
+                })?)
             } else {
                 None
             };
+            file.verify(database, &source, path, content)?;
             bake.record(BakeDependency {
                 path: path.clone(),
                 asset_id: file.id,
-                digest,
+                digest: content.map(|content| content.hash.clone()),
                 sidecar_digest: file.sidecar_hash.clone(),
-                importer_version: (path == &import.entry).then(|| import.version.clone()),
+                input: if path == &import.entry {
+                    BakeInput::Imported {
+                        importer_version: import.version.clone(),
+                        import_target: import.target.clone(),
+                    }
+                } else {
+                    BakeInput::Companion
+                },
             })
             .map_err(invalid)?;
         }
+        verify_stems(database, &import.stems)?;
         bake.stems.extend(import.stems.iter().cloned());
         Ok(())
     }
@@ -183,6 +211,7 @@ impl CookInputs {
             id: fingerprint.id,
             sidecar_hash: fingerprint.meta.to_hex().to_string(),
             content: fingerprint.content.map(FileDigest::from),
+            conflicting_observations: false,
         };
         if let Some(previous) = self.files.get_mut(path) {
             if previous.id != observed.id
@@ -191,6 +220,7 @@ impl CookInputs {
                     && observed.content.is_some()
                     && previous.content != observed.content)
             {
+                previous.conflicting_observations = true;
                 self.incomplete.get_or_insert_with(|| path.clone());
             } else if observed.content.is_some() {
                 previous.content = observed.content;
@@ -220,43 +250,63 @@ impl CookInputs {
         .map_err(io::Error::other)?;
         let source = ProjectAssetSource::new(&directory, &scan.database);
         for (path, expected) in &self.files {
-            let Some(meta) = scan
-                .database
-                .record_for_path(path)
-                .and_then(nara_asset::AssetRecord::meta)
-            else {
-                return Err(invalid(format!("missing or ambiguous Cook input '{path}'")));
-            };
-            if meta.id().as_uuid() != expected.id.as_uuid()
-                || blake3::hash(meta.as_ron().as_bytes()).to_hex().as_str() != expected.sidecar_hash
-            {
-                return Err(invalid(format!(
-                    "import settings or identity changed for '{path}'"
-                )));
-            }
-            let mut file = source.open_verified_asset(expected.id).map_err(|error| {
-                invalid(format!("could not verify Cook input '{path}' ({error})"))
-            })?;
-            if let Some(expected) = &expected.content
-                && !expected.matches(&mut file)?
-            {
-                return Err(invalid(format!("source bytes changed for '{path}'")));
-            }
+            expected.verify(&scan.database, &source, path, expected.content.as_ref())?;
         }
-        for lookup in self
-            .stems
-            .iter()
-            .chain(self.imports.values().flat_map(|import| &import.stems))
+        verify_stems(
+            &scan.database,
+            self.stems
+                .iter()
+                .chain(self.imports.values().flat_map(|import| &import.stems)),
+        )
+    }
+}
+
+impl ObservedFile {
+    fn verify(
+        &self,
+        database: &ProjectAssetDatabase,
+        source: &ProjectAssetSource<'_>,
+        path: &AssetSourcePath,
+        content: Option<&FileDigest>,
+    ) -> io::Result<()> {
+        let Some(meta) = database
+            .record_for_path(path)
+            .and_then(nara_asset::AssetRecord::meta)
+        else {
+            return Err(invalid(format!("missing or ambiguous Cook input '{path}'")));
+        };
+        if meta.id() != self.id
+            || blake3::hash(meta.as_ron().as_bytes()).to_hex().as_str() != self.sidecar_hash
         {
-            if !lookup.matches(&scan.database) {
-                return Err(invalid(format!(
-                    "companion lookup changed for '{}'",
-                    lookup.stem
-                )));
-            }
+            return Err(invalid(format!(
+                "import settings or identity changed for '{path}'"
+            )));
+        }
+        let mut file = source
+            .open_verified_asset(self.id)
+            .map_err(|error| invalid(format!("could not verify Cook input '{path}' ({error})")))?;
+        if let Some(expected) = content
+            && !expected.matches(&mut file)?
+        {
+            return Err(invalid(format!("source bytes changed for '{path}'")));
         }
         Ok(())
     }
+}
+
+fn verify_stems<'a>(
+    database: &ProjectAssetDatabase,
+    stems: impl IntoIterator<Item = &'a StemResolution>,
+) -> io::Result<()> {
+    for lookup in stems {
+        if !lookup.matches(database) {
+            return Err(invalid(format!(
+                "companion lookup changed for '{}'",
+                lookup.stem
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Runs a live Baozi import with the same companion tracking as the Cook cache.
@@ -293,10 +343,16 @@ pub fn import_bake_model(
     let path = asset.record().path();
     let mut inputs = CookInputs::default();
     inputs.record_source(path, asset.id(), asset.meta().as_ron(), &bytes);
-    inputs.record_dependencies(path, asset.id(), adapter.version(), dependencies.as_ref());
+    inputs.record_dependencies(
+        path,
+        asset.id(),
+        adapter.version(),
+        &platform,
+        dependencies.as_ref(),
+    );
     let mut bake = BakeDependencies::default();
     inputs
-        .record_bake_dependencies(asset.id(), &mut bake)
+        .record_bake_dependencies(index, asset.id(), &mut bake)
         .map_err(|error| DeliveryError::Asset {
             id: asset.id(),
             path: asset.path().into(),
@@ -351,6 +407,21 @@ impl CookReceipt {
         staged.file().sync_all()?;
         Ok(staged)
     }
+
+    pub(super) fn verify_inputs(&self, project: &Path) -> io::Result<()> {
+        let manifest = crate::project::read_manifest_config(project).map_err(io::Error::other)?;
+        self.inputs
+            .verify(project, &self.asset_root, &(&manifest.paths).into())
+    }
+
+    pub(super) fn record_bake_dependencies(
+        &self,
+        index: &Inspection,
+        id: AssetId,
+        bake: &mut BakeDependencies,
+    ) -> io::Result<()> {
+        self.inputs.record_bake_dependencies(index, id, bake)
+    }
 }
 
 pub(super) fn open(state: &SourceDirectory) -> io::Result<(File, File)> {
@@ -367,7 +438,7 @@ pub(super) fn verify(
     asset_root: &Path,
     file: File,
     mut archive: File,
-) -> io::Result<(File, CookInputs)> {
+) -> io::Result<(File, CookReceipt)> {
     if file.metadata()?.len() > MAX_RECEIPT_BYTES {
         return Err(invalid("Cook freshness receipt is too large"));
     }
@@ -382,18 +453,13 @@ pub(super) fn verify(
     if requested_root != *root {
         return Err(invalid("the asset root changed since Cook"));
     }
-    let manifest = crate::project::read_manifest_config(project).map_err(io::Error::other)?;
-    receipt
-        .cook
-        .inputs
-        .verify(project, root, &(&manifest.paths).into())?;
     if !receipt.archive.matches(&mut archive)? {
         return Err(invalid(
             "game.npak does not match its Cook freshness receipt",
         ));
     }
     archive.rewind()?;
-    Ok((archive, receipt.cook.inputs))
+    Ok((archive, receipt.cook))
 }
 
 fn relative_asset_root(project: &Path, asset_root: &Path) -> io::Result<AssetSourcePath> {

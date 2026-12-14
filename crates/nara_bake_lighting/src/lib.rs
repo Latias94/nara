@@ -328,41 +328,34 @@ fn bake(
                 .strip_prefix(&project)
                 .unwrap_or(output)
                 .to_path_buf();
-            let scene = bake_scene(asset, &catalog, &mut products, report, stop)?;
+            let scene = bake_scene(
+                asset,
+                &catalog,
+                &mut products,
+                report,
+                options.pin_baked,
+                stop,
+            )?;
             let pinned = options.pin_baked
                 || manifest
                     .delivery
                     .as_ref()
                     .is_some_and(|delivery| delivery.pinned_baked_scenes.contains(&baked_id));
-            let (content_hash, freshness) = if let Some(bytes) = scene.bytes {
+            let (content_hash, freshness_status) = if let Some((bytes, freshness)) = scene.output {
                 if stop() {
                     return Err(BakeError::Interrupted);
                 }
-                let freshness = BakedSceneFreshness::new(
-                    asset,
-                    scene.source_digest,
-                    scene.dependencies,
-                    BakeRecipe {
-                        mode: report.mode,
-                        directional: report.directional_lightmaps,
-                        samples: report.samples,
-                        bounces: report.bounces,
-                        atlas_size: report.atlas_size,
-                    },
-                    &bytes,
-                    options.pin_baked,
-                );
                 destination.publish(&meta, baked_id, &bytes, &freshness)?;
                 (
                     Some(freshness.baked_output_digest),
                     if pinned {
-                        SceneFreshness::Pinned
+                        SceneFreshness::Pinned.as_str()
                     } else {
-                        SceneFreshness::Fresh
+                        SceneFreshness::Fresh.as_str()
                     },
                 )
             } else {
-                (None, SceneFreshness::Unverified)
+                (None, "unverified")
             };
             Ok(BakedLightingScene {
                 scene: asset.path().into(),
@@ -378,7 +371,7 @@ fn bake(
                 authored_scene_id: asset.id(),
                 authored_scene_digest: scene.source_digest.to_hex().to_string(),
                 baked_output_digest: content_hash.clone(),
-                freshness_status: freshness.as_str(),
+                freshness_status,
                 content_hash,
             })
         })();
@@ -392,6 +385,14 @@ fn bake(
                 continue;
             }
         };
+        if !options.dry_run {
+            // Recovery and publication can repair a sidecar orphan observed by the initial scan.
+            let meta = scene.meta.to_string_lossy().replace('\\', "/");
+            report.diagnostics.retain(|diagnostic| {
+                diagnostic.code != "nara.assets.orphan_sidecar"
+                    || diagnostic.path.as_deref() != Some(&meta)
+            });
+        }
         report.probe_count += scene.probe_count;
         report.atlas_texel_coverage += scene.atlas_texel_coverage;
         report.scenes.push(scene);
@@ -425,12 +426,11 @@ fn bake_diagnostic(error: BakeError, fallback: &str) -> Diagnostic {
 
 struct SceneBake {
     source_digest: blake3::Hash,
-    dependencies: BakeDependencies,
     probe_count: usize,
     atlas_texel_coverage: usize,
     atlas_pages: usize,
     unbaked_environments: Vec<UnbakedEnvironment>,
-    bytes: Option<Vec<u8>>,
+    output: Option<(Vec<u8>, BakedSceneFreshness)>,
 }
 
 fn bake_scene(
@@ -438,6 +438,7 @@ fn bake_scene(
     catalog: &ComponentSchemaCatalog,
     products: &mut input::Products<'_>,
     report: &BakeLightingReport,
+    pinned: bool,
     stop: &impl Fn() -> bool,
 ) -> Result<SceneBake, BakeError> {
     products.begin_scene();
@@ -491,12 +492,11 @@ fn bake_scene(
     atlas::check_budget(report.atlas_size, atlas_pages)?;
     let mut summary = SceneBake {
         source_digest,
-        dependencies,
         atlas_pages,
         probe_count: 0,
         atlas_texel_coverage: 0,
         unbaked_environments: Vec::new(),
-        bytes: None,
+        output: None,
     };
     let mut environments = HashMap::new();
     let receiver_layers = bindings
@@ -511,7 +511,7 @@ fn bake_scene(
             entry.insert(views.resolve(layers, products, &mut summary.unbaked_environments)?);
         }
     }
-    products.record_dependencies(&mut summary.dependencies)?;
+    products.record_dependencies(&mut dependencies)?;
     let (probes, unbaked_probes): (Vec<_>, Vec<_>) = probes
         .into_iter()
         .partition(|probe| environments[&probe.layers].replaces_diffuse_ibl());
@@ -666,7 +666,23 @@ fn bake_scene(
             "baked scene exceeds the Cook entry limit; use a smaller atlas",
         ));
     }
-    summary.bytes = Some(cooked.bytes);
+    let freshness = BakedSceneFreshness::new(
+        (asset, source_digest),
+        &document,
+        catalog,
+        dependencies,
+        BakeRecipe {
+            mode: report.mode,
+            directional: report.directional_lightmaps,
+            samples: report.samples,
+            bounces: report.bounces,
+            atlas_size: report.atlas_size,
+        },
+        &cooked.bytes,
+        pinned,
+    )
+    .map_err(invalid)?;
+    summary.output = Some((cooked.bytes, freshness));
     Ok(summary)
 }
 

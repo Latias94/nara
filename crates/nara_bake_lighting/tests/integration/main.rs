@@ -3,7 +3,8 @@
 use std::{fs, path::Path};
 
 use nara_asset::{
-    AssetMeta, AssetProductRef, BAKED_SCENE_IMPORTER, ImportedBundle, NpakEntryKind,
+    AssetMeta, AssetProductRef, BAKED_SCENE_IMPORTER, ImportedBundle, ImporterRegistry,
+    NpakEntryKind,
     cooked::NpakArchive,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
     model::{Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes},
@@ -654,6 +655,16 @@ fn cook(root: &Path) {
 }
 
 fn try_cook(root: &Path) -> Result<DeliveryReport, DeliveryError> {
+    cook_project_with_importers(
+        root,
+        ProjectTrust::Untrusted,
+        fixture_importers(),
+        || false,
+        |_| {},
+    )
+}
+
+fn fixture_importers() -> ImporterRegistry {
     let mut importers = default_importers().unwrap();
     for (label, kind) in [
         ("mesh", NpakEntryKind::Mesh),
@@ -676,7 +687,7 @@ fn try_cook(root: &Path) -> Result<DeliveryReport, DeliveryError> {
             )
             .unwrap();
     }
-    cook_project_with_importers(root, ProjectTrust::Untrusted, importers, || false, |_| {})
+    importers
 }
 
 fn image(pixel: [u8; 4]) -> Vec<u8> {

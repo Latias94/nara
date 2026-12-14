@@ -11,7 +11,7 @@ use std::{
 };
 
 use nara_asset::{AssetId, SCENE_IMPORTER};
-use nara_cook::{baked_scene::DeliveryScene, source::Inspection};
+use nara_cook::baked_scene::DeliveryScene;
 use nara_dev_protocol::editor_ipc::VerifyBadgesWire;
 use nara_manifest::ProjectManifest;
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ use super::{
         DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, DiagnosticSeverity, FailureKind, diagnostics_ok,
     },
     inspect::{
-        InspectionContext, ProjectInspection, StaticSpatialVerification, delivery_scenes,
+        InspectionContext, ProjectInspection, StaticSpatialVerification,
         verify_static_spatial_with_context,
     },
     read_manifest_config,
@@ -228,6 +228,13 @@ pub fn verify_project(
                 report
                     .diagnostics
                     .extend(inventory.diagnostics.iter().cloned());
+                if let Some(scene) = &options.scene {
+                    context.include_selected_bake(
+                        scene,
+                        &mut report.delivery_scenes,
+                        &mut report.diagnostics,
+                    );
+                }
                 if !check_failed {
                     let scenes = scene_selectors(&inventory, options.scene.as_deref());
                     if run_static {
@@ -254,14 +261,22 @@ pub fn verify_project(
             }
         }
     } else if let Ok(Some(manifest)) = &manifest
-        && manifest
+        && (manifest
             .delivery
             .as_ref()
             .is_some_and(|delivery| !delivery.scenes.is_empty())
+            || options.scene.is_some())
     {
-        match Inspection::scan(project, manifest) {
-            Ok(index) => {
-                report.delivery_scenes = delivery_scenes(&index, manifest, &mut report.diagnostics)
+        match InspectionContext::from_manifest(project, manifest.clone()) {
+            Ok(context) => {
+                report.delivery_scenes = context.delivery_scenes(&mut report.diagnostics);
+                if let Some(scene) = &options.scene {
+                    context.include_selected_bake(
+                        scene,
+                        &mut report.delivery_scenes,
+                        &mut report.diagnostics,
+                    );
+                }
             }
             Err(error) => report.diagnostics.extend_from_slice(error.diagnostics()),
         }
@@ -354,7 +369,11 @@ fn scene_selectors(inventory: &ProjectInspection, scene: Option<&str>) -> Vec<St
     if let Some(profile) = &inventory.delivery
         && !profile.scenes.is_empty()
     {
-        return profile.scenes.iter().map(ToString::to_string).collect();
+        return inventory
+            .delivery_scenes
+            .iter()
+            .map(|scene| scene.entry_uuid.to_string())
+            .collect();
     }
     inventory
         .assets

@@ -10,7 +10,11 @@ mod spatial;
 #[path = "../../tests/unit/inspect.rs"]
 mod tests;
 
-use std::{borrow::Cow, collections::BTreeMap, path::Path};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 #[cfg(feature = "replay")]
 use nara_asset::ImporterRegistry;
@@ -260,7 +264,7 @@ impl InspectionContext {
         let cargo = CargoPackage::read(project).map_err(|error| Diagnostic::from(&error))?;
         let mut diagnostics = index.diagnostics();
         diagnostics.extend(self.schema_diagnostics.iter().cloned());
-        let delivery_scenes = delivery_scenes(index, manifest, &mut diagnostics);
+        let delivery_scenes = self.delivery_scenes(&mut diagnostics);
         Ok(ProjectInspection {
             schema_version: INSPECT_SCHEMA_VERSION,
             ok: diagnostics_ok(&diagnostics),
@@ -292,34 +296,64 @@ impl InspectionContext {
             diagnostics,
         })
     }
-}
 
-pub(super) fn delivery_scenes(
-    index: &Inspection,
-    manifest: &ProjectManifest,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Vec<DeliveryScene> {
-    let Some(profile) = &manifest.delivery else {
-        return Vec::new();
-    };
-    profile
-        .scenes
-        .iter()
-        .filter_map(|entry| {
-            // Unresolved selections belong to the inventory and manifest checks.
-            let asset = index.resolve_scoped(&entry.to_string()).ok()?;
-            match index.delivery_scene(asset, &profile.pinned_baked_scenes) {
-                Ok(scene) => {
-                    diagnostics.extend(scene.diagnostic());
-                    Some(scene)
+    fn delivery_scene(&self, asset: IndexedAsset<'_>) -> Result<DeliveryScene, InspectError> {
+        let pinned = self
+            .manifest
+            .delivery
+            .as_ref()
+            .map_or(&[][..], |profile| profile.pinned_baked_scenes.as_slice());
+        self.index
+            .delivery_scene(asset, pinned, self.catalog.as_deref().ok())
+    }
+
+    pub(super) fn delivery_scenes(&self, diagnostics: &mut Vec<Diagnostic>) -> Vec<DeliveryScene> {
+        let Some(profile) = &self.manifest.delivery else {
+            return Vec::new();
+        };
+        let mut seen = BTreeSet::new();
+        let mut scenes = Vec::new();
+        for entry in &profile.scenes {
+            match self.index.resolve_delivery("scenes", entry) {
+                Ok(asset) if seen.insert(asset.id()) => {
+                    self.push_delivery_scene(asset, &mut scenes, diagnostics);
                 }
-                Err(error) => {
-                    diagnostics.extend_from_slice(error.diagnostics());
-                    None
-                }
+                Ok(_) => {}
+                Err(error) => diagnostics.extend_from_slice(error.diagnostics()),
             }
-        })
-        .collect()
+        }
+        scenes
+    }
+
+    fn push_delivery_scene(
+        &self,
+        asset: IndexedAsset<'_>,
+        scenes: &mut Vec<DeliveryScene>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        match self.delivery_scene(asset) {
+            Ok(scene) => {
+                diagnostics.extend(scene.diagnostic());
+                scenes.push(scene);
+            }
+            Err(error) => diagnostics.extend_from_slice(error.diagnostics()),
+        }
+    }
+
+    #[cfg(feature = "replay")]
+    pub(super) fn include_selected_bake(
+        &self,
+        target: &str,
+        scenes: &mut Vec<DeliveryScene>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        if let Ok(asset) = self.index.resolve_scoped(target)
+            && asset.meta().importer() == nara_asset::BAKED_SCENE_IMPORTER
+            && !scenes.iter().any(|scene| scene.entry_uuid == asset.id())
+        {
+            self.push_delivery_scene(asset, scenes, diagnostics);
+        }
+    }
 }
 
 /// Reads project metadata and inventories all admissible assets, with diagnostics for rejected entries.

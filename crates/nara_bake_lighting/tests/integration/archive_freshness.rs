@@ -11,6 +11,7 @@ use nara_cook::{
     delivery::{DeliveryError, DeliveryReport, cook_project_with_importers, default_importers},
     process::ProjectTrust,
     schema::builtin_subsystem_schemas,
+    source::{Inspection, inspection_catalog},
 };
 use nara_core::{AssetId, Vec2, Vec3};
 use nara_render_data::{Lightmap3dSource, LightmapUvRect};
@@ -114,7 +115,7 @@ fn try_cook(
     root: &Path,
     after_companion: impl Fn(&ImportDependencyIo) + Send + Sync + 'static,
 ) -> Result<DeliveryReport, DeliveryError> {
-    cook_with_mesh_importer(root, move |context| {
+    cook_with_mesh_importer(root, "1", move |context| {
         let io = context
             .dependency_io()
             .ok_or(ImportError::NoProjectSource)?;
@@ -128,11 +129,12 @@ fn try_cook(
 
 fn cook_with_mesh_importer(
     root: &Path,
+    version: &str,
     import_mesh: impl Fn(&ImportContext<'_>) -> Result<Vec<u8>, ImportError> + Send + Sync + 'static,
 ) -> Result<DeliveryReport, DeliveryError> {
     let mut importers = default_importers().unwrap();
     importers
-        .register_adapter("fixture.mesh", "1", move |_, context| {
+        .register_adapter("fixture.mesh", version, move |_, context| {
             Ok(ImportedBundle::primary_only(
                 context.source_id(),
                 NpakEntryKind::Mesh,
@@ -269,6 +271,40 @@ fn bake_carries_cached_import_companions_and_stem_lookups_into_delivery_validati
 }
 
 #[test]
+fn cook_checks_the_live_mesh_importer_version_and_inspection_reports_an_unknown_adapter() {
+    let project = fixture();
+    let root = project.path();
+    let config = root.join("nara.toml");
+    cook(root);
+    let baked = bake(root);
+    let authored_config = fs::read_to_string(&config).unwrap();
+    fs::write(&config, authored_config.replace(SCENE, &baked.to_string())).unwrap();
+    assert_eq!(
+        cook(root).delivery_scenes[0].freshness,
+        SceneFreshness::Fresh
+    );
+
+    let index = Inspection::open(root).unwrap();
+    let asset = index.resolve(&baked.to_string()).unwrap();
+    let schemas = inspection_catalog(root, &mut Vec::new()).unwrap();
+    let inspected = index.delivery_scene(asset, &[], Some(&schemas)).unwrap();
+    assert!(
+        matches!(&inspected.freshness, SceneFreshness::Unverified { reason }
+        if reason.contains("content/quad.fixture") && reason.contains("fixture.mesh")),
+        "{inspected:?}"
+    );
+
+    let error = cook_with_mesh_importer(root, "2", |_| Ok(mesh())).unwrap_err();
+    assert!(
+        matches!(&error, DeliveryError::StaleBakedScene {
+        id, first_changed_dependency, reason, ..
+    } if *id == baked && first_changed_dependency == "content/quad.fixture"
+        && reason.contains("changed version from '1' to '2'")),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn bake_ignores_companion_bytes_only_read_by_unrelated_imports() {
     let project = fixture();
     let root = project.path();
@@ -278,7 +314,7 @@ fn bake_ignores_companion_bytes_only_read_by_unrelated_imports() {
     fs::write(&manifest, &config).unwrap();
 
     let cook = || {
-        cook_with_mesh_importer(root, |context| {
+        cook_with_mesh_importer(root, "1", |context| {
             assert_eq!(
                 context.resolve_relative_path("geometry.mesh")?,
                 COMPANION.parse().unwrap()
