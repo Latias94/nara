@@ -1,4 +1,4 @@
-use super::{CameraBrain3d, CameraShot3d, VirtualCamera3d};
+use super::{CameraBrain3d, CameraShot3d, LensTracks, VirtualCamera3d};
 use crate::effects::CameraCutReader;
 use nara_app::VirtualTime;
 use nara_core::{Affine3A, Vec3, ViewportRect};
@@ -70,7 +70,9 @@ impl BlendTiming {
         self.active == brain.active()
             && (self.elapsed / f64::from(self.duration)) as f32 == brain.blend_progress()
             && brain.current_shot().is_some_and(|shot| {
-                shot.pose == self.current.pose && shot.projection == self.current.projection
+                shot.pose == self.current.pose
+                    && shot.projection == self.current.projection
+                    && shot.lens == self.current.lens
             })
     }
 }
@@ -175,7 +177,11 @@ fn priority(&(entity, settings, ..): &Candidate<'_>) -> (std::cmp::Reverse<i32>,
     (std::cmp::Reverse(settings.priority), entity.to_bits())
 }
 
-fn sample_shot((_, settings, global, ..): Candidate<'_>, fallback: Projection3d) -> CameraShot3d {
+fn sample_shot(
+    (entity, settings, global, ..): Candidate<'_>,
+    fallback: CameraShot3d,
+    lenses: &LensTracks,
+) -> CameraShot3d {
     let unit_viewport = ViewportRect {
         physical_x: 0,
         physical_y: 0,
@@ -189,14 +195,28 @@ fn sample_shot((_, settings, global, ..): Candidate<'_>, fallback: Projection3d)
                 .view_mapping(global.matrix(), unit_viewport)
                 .is_some()
         })
-        .unwrap_or(fallback);
-    CameraShot3d::new(global.affine(), projection)
+        .unwrap_or(fallback.projection);
+    lens_shot(entity, global, projection, lenses)
+}
+
+fn lens_shot(
+    entity: Entity,
+    global: &GlobalTransform3d,
+    projection: Projection3d,
+    lenses: &LensTracks,
+) -> CameraShot3d {
+    let pose = global.affine();
+    let shot = CameraShot3d::new(pose, projection);
+    lenses
+        .sample(entity, pose)
+        .map_or(shot, |lens| shot.with_lens(lens))
 }
 
 fn advance_brain(
     brain: &mut CameraBrain3d,
     timing: &mut CameraBlendTiming3d,
     shots: &VirtualCameras3d<'_, '_>,
+    lenses: &LensTracks,
     fallback: CameraShot3d,
     delta: f64,
 ) {
@@ -222,7 +242,7 @@ fn advance_brain(
         |(shot, seconds)| (Some(shot), seconds),
     );
     let (entity, shot) = chosen.map_or((None, fallback), |item| {
-        (Some(item.0), sample_shot(item, fallback.projection))
+        (Some(item.0), sample_shot(item, fallback, lenses))
     });
     let (duration, easing) = chosen
         .map(|(_, settings, ..)| settings)
@@ -263,6 +283,7 @@ type BrainCameras<'w, 's> = Query<
         &'static InheritedVisibility,
         &'static mut CameraBrain3d,
         &'static mut CameraBlendTiming3d,
+        Entity,
     ),
 >;
 
@@ -275,17 +296,19 @@ pub(super) fn advance_camera_frame(world: &mut World) -> SystemResult {
 fn advance_brains(
     mut brains: BrainCameras,
     shots: VirtualCameras3d,
+    lenses: LensTracks,
     mut cuts: CameraCutReader,
     time: Res<VirtualTime>,
 ) {
     queue_timeline_cuts::<false>(&mut brains, &shots, &mut cuts);
-    for (camera, global, visibility, mut brain, mut timing) in &mut brains {
+    for (camera, global, visibility, mut brain, mut timing, entity) in &mut brains {
         if camera.enabled && visibility.get() {
-            let fallback = CameraShot3d::new(global.affine(), camera.projection);
+            let fallback = lens_shot(entity, global, camera.projection, &lenses);
             advance_brain(
                 &mut brain,
                 &mut timing,
                 &shots,
+                &lenses,
                 fallback,
                 time.delta.as_secs_f64(),
             );
@@ -307,7 +330,7 @@ fn queue_timeline_cuts<const FIXED: bool>(
     cuts: &mut CameraCutReader,
 ) {
     cuts.for_each::<FIXED>(|cut| {
-        for (_, _, _, mut brain, _) in &mut *brains {
+        for (_, _, _, mut brain, ..) in &mut *brains {
             if let Some((entity, ..)) = shots
                 .iter()
                 .filter(|&item @ (entity, _, _, _, name, member)| {
@@ -321,11 +344,16 @@ fn queue_timeline_cuts<const FIXED: bool>(
     });
 }
 
-pub(super) fn resample_active_brains(mut brains: BrainCameras, shots: VirtualCameras3d) {
-    for (camera, global, visibility, mut brain, mut timing) in &mut brains {
+pub(super) fn resample_active_brains(
+    mut brains: BrainCameras,
+    shots: VirtualCameras3d,
+    lenses: LensTracks,
+) {
+    for (camera, global, visibility, mut brain, mut timing, entity) in &mut brains {
         if !camera.enabled || !visibility.get() {
             continue;
         }
+        let fallback = lens_shot(entity, global, camera.projection, &lenses);
         let shot = match brain.active() {
             Some(entity) => {
                 let Ok(item) = shots.get(entity) else {
@@ -334,9 +362,9 @@ pub(super) fn resample_active_brains(mut brains: BrainCameras, shots: VirtualCam
                 if !eligible(item, brain.channel) {
                     continue;
                 }
-                sample_shot(item, camera.projection)
+                sample_shot(item, fallback, &lenses)
             }
-            None if timing.blend.is_some() => CameraShot3d::new(global.affine(), camera.projection),
+            None if timing.blend.is_some() => fallback,
             None => continue,
         };
         let tracked = timing.blend.as_mut().filter(|blend| blend.matches(&brain));

@@ -38,6 +38,12 @@ pub use rig2d::*;
 #[cfg(feature = "3d")]
 pub use rig3d::*;
 
+/// Camera lens optics and tracking for 3D rigs.
+pub mod prelude {
+    #[cfg(feature = "3d")]
+    pub use crate::{CameraLens3d, LensTrack3d, sync_lens_to_camera};
+}
+
 /// Schemas for the enabled dimensions' authored camera components.
 #[cfg(any(feature = "2d", feature = "3d"))]
 pub fn builtin_camera_rig_schemas()

@@ -10,6 +10,11 @@ use crate::MsaaSamples;
 use super::{DeviceData, DrawPass, ViewRecord, pipeline::RasterPipeline, set_viewport};
 
 pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub(super) const FEATURE_NORMALS: super::schedule::SurfaceOutput = (
+    crate::FeatureSurfaceOutputs::Normals,
+    crate::Render3dShared::NORMAL_LABEL,
+    FORMAT,
+);
 const LABEL: &str = "nara_3d_reflectance";
 
 pub(super) fn reflectance_replay(tier: nara_pbr_shader::MaterialLayoutTier) -> &'static str {

@@ -731,7 +731,7 @@ fn hook_resources_are_reachable_from_the_expected_passes() {
             | "vs_shadow"
             | "vs_shadow_aux" => &[1],
             "fs_opaque" | "fs_opaque_lod" | "fs_mask" | "fs_mask_lod" | "fs_blend"
-            | "fs_blend_lod" => &[0, 2],
+            | "fs_blend_lod" => &[0, 2, 3],
             "fs_shadow_mask"
             | "fs_depth_mask"
             | "fs_depth_mask_lod"

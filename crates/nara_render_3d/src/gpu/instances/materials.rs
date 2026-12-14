@@ -26,14 +26,15 @@ pub(in crate::gpu) struct MaterialRoute {
 
 impl MaterialRoute {
     pub(super) fn new(material: &MaterialInputs<'_>, last_good: Option<Material3dOptions>) -> Self {
-        let stock_transmission = material.shader.is_none()
-            && material
-                .base
-                .is_some_and(|asset| uses_stock_transmission(asset.descriptor()));
         let requested = material
             .shader
             .map_or_else(Material3dOptions::default, Material3d::options);
         let last_good = last_good.unwrap_or(requested);
+        let stock_transmission = last_good.tier == MaterialLayoutTier::FullPbr
+            && (material.shader.is_none() || last_good.uses_scene_color)
+            && material
+                .base
+                .is_some_and(|asset| uses_stock_transmission(asset.descriptor()));
         Self {
             scene_color: stock_transmission || last_good.uses_scene_color,
             stock_transmission,

@@ -262,7 +262,7 @@ pub struct UiTransactionRejected<E> {
     pub reason: E,
 }
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum UiCommitError {
     #[error("expected a Fret SetPath commit")]
@@ -294,10 +294,12 @@ pub enum UiCommitError {
     RelativeDeltaTypeMismatch,
     #[error("gameplay bindings require absolute edits for whole values")]
     RelativeDeltaUnsupported,
-    #[error("a relative vector channel edit requires a matching Begin")]
+    #[error("the edit requires a matching Begin")]
     MissingEditBaseline,
     #[error("the edit cannot be applied to the selected vector channel")]
     InvalidVectorChannel,
+    #[error("another live edit is active for this field")]
+    ConflictingLiveEdit,
 }
 
 pub(super) fn row_index(rows: &[UiValue], hop: &UiRowHop) -> Result<usize, UiCommitError> {
@@ -316,7 +318,7 @@ pub(super) fn row_index(rows: &[UiValue], hop: &UiRowHop) -> Result<usize, UiCom
     Ok(index)
 }
 
-fn row_value<'a>(row: &'a UiValue, field: &str) -> Option<&'a UiValue> {
+pub(super) fn row_value<'a>(row: &'a UiValue, field: &str) -> Option<&'a UiValue> {
     if field.is_empty() {
         return Some(row);
     }

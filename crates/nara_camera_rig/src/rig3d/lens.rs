@@ -1,0 +1,166 @@
+use nara_core::{Affine3A, Vec3};
+use nara_ecs::{Component, DetectChangesMut, Entity, Query, SystemParam};
+use nara_reflect::Schema;
+use nara_render_3d::Camera3d;
+use nara_render_data::{DepthOfFieldSettings, Projection3d};
+use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+
+use super::CameraBrain3d;
+
+/// Physical lens of a render camera or virtual shot. World units are meters.
+#[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.CameraLens3d",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial
+)]
+pub struct CameraLens3d {
+    pub focal_length_mm: f32,
+    pub sensor_height_mm: f32,
+    pub f_stop: f32,
+    pub focus_distance: f32,
+}
+
+impl Default for CameraLens3d {
+    fn default() -> Self {
+        Self {
+            focal_length_mm: 35.0,
+            sensor_height_mm: 24.0,
+            f_stop: 4.0,
+            focus_distance: 12.0,
+        }
+    }
+}
+
+impl CameraLens3d {
+    pub(super) fn sanitized(self) -> Self {
+        let defaults = Self::default();
+        let finite = |value: f32, default, min, max| {
+            if value.is_finite() && value > 0.0 {
+                value.clamp(min, max)
+            } else {
+                default
+            }
+        };
+        let focal_length_mm = finite(self.focal_length_mm, defaults.focal_length_mm, 1.0, 1000.0);
+        Self {
+            focal_length_mm,
+            sensor_height_mm: finite(self.sensor_height_mm, defaults.sensor_height_mm, 1.0, 100.0),
+            f_stop: finite(self.f_stop, defaults.f_stop, 0.5, 128.0),
+            focus_distance: finite(
+                self.focus_distance,
+                defaults.focus_distance,
+                focal_length_mm * 0.001 + 0.001,
+                1e8,
+            ),
+        }
+    }
+
+    /// Vertical field of view in radians, derived from the focal length and sensor height.
+    pub fn fov_y(self) -> f32 {
+        let lens = self.sanitized();
+        2.0 * (lens.sensor_height_mm / (2.0 * lens.focal_length_mm)).atan()
+    }
+
+    pub(super) fn mix(self, other: Self, weight: f32) -> Self {
+        let (a, b) = (self.sanitized(), other.sanitized());
+        let log_lerp = |a: f32, b: f32| (a.ln() + (b.ln() - a.ln()) * weight).exp();
+        Self {
+            focal_length_mm: log_lerp(a.focal_length_mm, b.focal_length_mm),
+            sensor_height_mm: a.sensor_height_mm
+                + (b.sensor_height_mm - a.sensor_height_mm) * weight,
+            f_stop: log_lerp(a.f_stop, b.f_stop),
+            focus_distance: log_lerp(a.focus_distance, b.focus_distance),
+        }
+        .sanitized()
+    }
+
+    pub(super) fn project(self, projection: Projection3d) -> Projection3d {
+        match projection {
+            Projection3d::Perspective { near, far, .. } => Projection3d::Perspective {
+                fov_y: self.fov_y(),
+                near,
+                far,
+            },
+            projection => projection,
+        }
+    }
+
+    fn dof(self, settings: DepthOfFieldSettings) -> DepthOfFieldSettings {
+        let lens = self.sanitized();
+        DepthOfFieldSettings {
+            focus_distance: lens.focus_distance,
+            aperture_f_stop: lens.f_stop,
+            focal_length_mm: lens.focal_length_mm,
+            ..settings
+        }
+    }
+}
+
+/// Uses a live entity to place the focal plane. Missing targets and targets behind the
+/// camera use the authored focus distance.
+#[derive(Debug, Default, Clone, Copy, Component)]
+#[require(CameraLens3d)]
+pub struct LensTrack3d {
+    pub focus_target: Option<Entity>,
+}
+
+#[derive(SystemParam)]
+pub struct LensTracks<'w, 's> {
+    lenses: Query<'w, 's, (&'static CameraLens3d, Option<&'static LensTrack3d>)>,
+    poses: Query<'w, 's, &'static GlobalTransform3d>,
+}
+
+type LensCamera<'w> = (
+    Entity,
+    &'w mut Camera3d,
+    &'w GlobalTransform3d,
+    &'w InheritedVisibility,
+    Option<&'w CameraBrain3d>,
+    Option<&'w mut DepthOfFieldSettings>,
+);
+
+impl LensTracks<'_, '_> {
+    pub(super) fn sample(&self, entity: Entity, pose: Affine3A) -> Option<CameraLens3d> {
+        let (&lens, track) = self.lenses.get(entity).ok()?;
+        let mut lens = lens.sanitized();
+        if let Some(target) = track.and_then(|track| track.focus_target)
+            && let Ok(target) = self.poses.get(target)
+        {
+            let forward = -Vec3::from(pose.matrix3.z_axis).normalize_or_zero();
+            let distance = (target.translation() - Vec3::from(pose.translation)).dot(forward);
+            if distance.is_finite() && distance > 0.0 {
+                lens.focus_distance = distance.clamp(lens.focal_length_mm * 0.001 + 0.001, 1e8);
+            }
+        }
+        Some(lens)
+    }
+}
+
+/// Applies lens optics to an active camera and its installed depth-of-field settings.
+/// A directed camera's projection is published through the camera shot override.
+pub fn sync_lens_to_camera(tracks: LensTracks, mut cameras: Query<LensCamera<'static>>) {
+    for (entity, camera, global, visibility, brain, dof) in &mut cameras {
+        if !camera.enabled || !visibility.get() {
+            continue;
+        }
+        let authored = tracks.sample(entity, global.affine());
+        if let Some(lens) = authored {
+            let projection = lens.project(camera.projection);
+            camera
+                .map_unchanged(|camera| &mut camera.projection)
+                .set_if_neq(projection);
+        }
+        if let Some(mut dof) = dof
+            && let Some(lens) = brain
+                .and_then(CameraBrain3d::current_shot)
+                .and_then(|shot| shot.lens)
+                .or(authored)
+        {
+            let settings = lens.dof(*dof);
+            dof.set_if_neq(settings);
+        }
+    }
+}

@@ -6,6 +6,7 @@ mod commit;
 mod dispatch;
 mod ecs;
 mod field;
+mod live;
 
 pub use commit::{
     UiCommit, UiCommitBatch, UiCommitError, UiEditTarget, UiRowHop, UiTransactionRejected,
@@ -18,6 +19,7 @@ pub use ecs::{UiBindingAppExt, UiBindingSet};
 pub use field::UiField;
 pub use fret_core::TransactionId;
 pub use fret_data::UiValue;
+pub use live::{UiEditPhase, UiLivePreviewMode, UiTransactionOutcome};
 pub use nara_ui_derive::UiBindable;
 
 /// Opts gameplay fields into projection and committed UI edits.

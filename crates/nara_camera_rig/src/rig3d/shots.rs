@@ -1,5 +1,6 @@
 use nara_render_data::Projection3d;
 
+use super::CameraLens3d;
 use crate::blend::CameraBlendState;
 use nara_core::Affine3A;
 use nara_ecs::{Component, Entity};
@@ -110,14 +111,31 @@ impl CameraBrain3d {
 pub struct CameraShot3d {
     pub pose: Affine3A,
     pub projection: Projection3d,
+    pub lens: Option<CameraLens3d>,
 }
 
 impl CameraShot3d {
     pub const fn new(pose: Affine3A, projection: Projection3d) -> Self {
-        Self { pose, projection }
+        Self {
+            pose,
+            projection,
+            lens: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_lens(mut self, lens: CameraLens3d) -> Self {
+        let lens = lens.sanitized();
+        self.projection = lens.project(self.projection);
+        self.lens = Some(lens);
+        self
     }
 
     pub fn mix(from: Self, to: Self, weight: f32) -> Self {
+        if !weight.is_finite() || weight <= 0.0 {
+            return from;
+        }
+        let weight = weight.min(1.0);
         let pose = if weight == 1.0 {
             to.pose
         } else {
@@ -139,9 +157,17 @@ impl CameraShot3d {
             }
             pose
         };
-        Self {
+        let shot = Self::new(
             pose,
-            projection: blend_projection(from.projection, to.projection, weight),
+            blend_projection(from.projection, to.projection, weight),
+        );
+        match (from.lens, to.lens) {
+            (Some(_), Some(b)) if weight == 1.0 => shot.with_lens(b),
+            (Some(a), Some(b)) => shot.with_lens(a.mix(b, weight)),
+            (a, b) => Self {
+                lens: a.or(b),
+                ..shot
+            },
         }
     }
 }

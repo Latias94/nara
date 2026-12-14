@@ -235,6 +235,197 @@ fn edit_action(surface: SurfaceOrigin, path: PathId, phase: EditPhase, mode: Edi
     }
 }
 
+#[derive(Resource)]
+struct Scrubber {
+    season: i64,
+    day: i64,
+    writes: Vec<(&'static str, i64)>,
+}
+
+impl UiBindable for Scrubber {
+    const FIELDS: &'static [&'static str] = &["season", "day"];
+
+    fn ui_field(&self, field: &str) -> Option<UiValue> {
+        match field {
+            "season" => self.season.encode(),
+            "day" => self.day.encode(),
+            _ => None,
+        }
+    }
+
+    fn set_ui_field(&mut self, field: &str, value: &UiValue) -> bool {
+        let (name, field) = match field {
+            "season" => ("season", &mut self.season),
+            "day" => ("day", &mut self.day),
+            _ => return false,
+        };
+        let value = i64::decode(value).unwrap();
+        self.writes.push((name, value));
+        std::mem::replace(field, value) != value
+    }
+}
+
+fn send_edit(
+    app: &mut App,
+    ui: UiId,
+    path: &str,
+    tx: TransactionId,
+    phase: EditPhase,
+    mode: EditMode,
+) {
+    let mut event = edit_event(app, ui, path, phase, UiValue::Null);
+    if let UiAction::SetPath {
+        tx: id, mode: edit, ..
+    } = &mut event.action
+    {
+        *id = tx;
+        *edit = mode;
+    }
+    app.world_mut().unwrap().write_message(event);
+}
+
+#[test]
+fn live_bindings_coalesce_across_frame_schedules_and_settle_interleaved_fields() {
+    let mut app = App::new();
+    let ui = mount(&mut app);
+    for path in ["season", "day"] {
+        declare_path(&mut app, ui, path, PathOrigin::Host);
+    }
+    app.insert_resource(Scrubber {
+        season: 11,
+        day: 40,
+        writes: Vec::new(),
+    })
+    .unwrap()
+    .bind_ui_resource_with_mode::<Scrubber>(ui, "", UiLivePreviewMode::Live)
+    .unwrap();
+    let mut receipts = MessageCursor::<UiTransactionOutcome>::default();
+    let (season, day) = (TransactionId::allocate(), TransactionId::allocate());
+    let send = |app: &mut App, field, tx, phase, value| {
+        send_edit(
+            app,
+            ui,
+            field,
+            tx,
+            phase,
+            EditMode::Absolute(UiValue::I64(value)),
+        )
+    };
+    send(&mut app, "season", season, EditPhase::Begin, 0);
+    send(&mut app, "day", day, EditPhase::Begin, 0);
+    for value in 1..=4 {
+        send(&mut app, "season", season, EditPhase::Live, value);
+    }
+    let mut later = edit_event(&app, ui, "season", EditPhase::Live, UiValue::I64(5));
+    if let UiAction::SetPath { tx, .. } = &mut later.action {
+        *tx = season;
+    }
+    app.add_systems(
+        CoreStage::PreUpdate,
+        move |mut commands: nara_ecs::Commands, mut sent: nara_ecs::Local<bool>| {
+            if !std::mem::replace(&mut *sent, true) {
+                let event = later.clone();
+                commands.queue(move |world: &mut World| {
+                    world.write_message(event);
+                });
+            }
+        },
+    )
+    .unwrap();
+    send(&mut app, "day", day, EditPhase::Live, 41);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let model = app.world().resource::<Scrubber>();
+    assert_eq!(model.writes, [("day", 41), ("season", 5)]);
+    let result = receipts
+        .read(app.world().resource::<Messages<UiTransactionOutcome>>())
+        .collect::<Vec<_>>();
+    assert_eq!(result.len(), 2);
+    assert!(
+        result
+            .iter()
+            .all(|result| result.phase == UiEditPhase::Preview && result.outcome == Ok(true))
+    );
+
+    send_edit(
+        &mut app,
+        ui,
+        "season",
+        season,
+        EditPhase::Live,
+        EditMode::RelativeDelta(6.0),
+    );
+    send(&mut app, "day", day, EditPhase::Live, 45);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let model = app.world().resource::<Scrubber>();
+    assert_eq!((model.season, model.day), (17, 45));
+    receipts
+        .read(app.world().resource::<Messages<UiTransactionOutcome>>())
+        .for_each(drop);
+
+    send(&mut app, "season", season, EditPhase::Live, 98);
+    send(&mut app, "season", season, EditPhase::Cancel, 99);
+    send(&mut app, "day", day, EditPhase::Live, 38);
+    send(&mut app, "day", day, EditPhase::Commit, 47);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let model = app.world().resource::<Scrubber>();
+    assert_eq!(&model.writes[4..], &[("season", 11), ("day", 47)]);
+    assert_eq!(value(&app, ui, "season"), Some(UiValue::I64(11)));
+    let result = receipts
+        .read(app.world().resource::<Messages<UiTransactionOutcome>>())
+        .map(|result| (result.transaction, result.phase, result.outcome.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        result,
+        [
+            (season, UiEditPhase::Cancel, Ok(true)),
+            (day, UiEditPhase::Commit, Ok(true))
+        ]
+    );
+
+    let next = TransactionId::allocate();
+    send(&mut app, "day", day, EditPhase::Cancel, 0);
+    send(&mut app, "day", next, EditPhase::Begin, 0);
+    send(&mut app, "day", next, EditPhase::Live, 50);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    send(&mut app, "day", next, EditPhase::Cancel, 0);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<Scrubber>().day, 47);
+}
+
+#[test]
+fn live_component_cancel_uses_the_original_component_after_rebind() {
+    let mut app = App::new();
+    let ui = mount(&mut app);
+    declare_path(&mut app, ui, "enabled", PathOrigin::Host);
+    let entity = app.world_mut().unwrap().spawn(Dial(false)).id();
+    let replacement = app.world_mut().unwrap().spawn(Dial(true)).id();
+    app.bind_ui_component_with_mode::<Dial>(ui, entity, "", UiLivePreviewMode::Live)
+        .unwrap();
+    let tx = TransactionId::allocate();
+    let send = |app: &mut App, phase| {
+        send_edit(
+            app,
+            ui,
+            "enabled",
+            tx,
+            phase,
+            EditMode::Absolute(UiValue::Bool(true)),
+        )
+    };
+    send(&mut app, EditPhase::Begin);
+    send(&mut app, EditPhase::Live);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().get::<Dial>(entity).unwrap().0);
+    app.world_mut()
+        .unwrap()
+        .non_send_mut::<Ui>()
+        .set_bound_entity(ui, Some(replacement));
+    send(&mut app, EditPhase::Cancel);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(!app.world().get::<Dial>(entity).unwrap().0);
+    assert!(app.world().get::<Dial>(replacement).unwrap().0);
+}
+
 #[test]
 fn unsigned_codecs_preserve_the_full_unsigned_range() {
     let wide = UiValue::U64(u64::MAX);
@@ -688,11 +879,9 @@ impl UiBindable for ScalarSlider {
     }
 }
 
-#[test]
-fn scalar_slider_release_after_same_value_rebind_is_rejected_and_unlocks() {
-    let mut app = App::new();
-    let ui = mount_source(
-        &mut app,
+fn mount_scalar_slider(app: &mut App) -> UiId {
+    mount_source(
+        app,
         r#"@fret(1)
 
 extern gain: Number
@@ -704,7 +893,82 @@ export component Hud() {
         }
     }
 }"#,
-    );
+    )
+}
+
+fn slider_thumb_point(app: &mut App, ui: UiId) -> [f32; 2] {
+    let mut host = app.world_mut().unwrap().non_send_mut::<Ui>();
+    let mut document = host.document_mut(ui).unwrap();
+    document
+        .prepare(ViewportMetrics::new([300.0, 160.0]), 1.0, 0.0)
+        .unwrap();
+    let thumb = document
+        .tree()
+        .find_by_key(document.root(), "thumb")
+        .unwrap();
+    let bounds = document.tree().bounds(thumb).unwrap();
+    [
+        bounds.x + bounds.width * 0.5,
+        bounds.y + bounds.height * 0.5,
+    ]
+}
+
+#[test]
+fn live_scalar_slider_previews_and_handles_escape_and_release() {
+    let mut app = App::new();
+    let ui = mount_scalar_slider(&mut app);
+    let entity = app.world_mut().unwrap().spawn(ScalarSlider(0.25)).id();
+    app.bind_ui_component_with_mode::<ScalarSlider>(ui, entity, "", UiLivePreviewMode::Live)
+        .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    for phase in [EditPhase::Cancel, EditPhase::Commit] {
+        let point = slider_thumb_point(&mut app, ui);
+        let delta = [90.0, 0.0];
+        let to = [point[0] + delta[0], point[1]];
+        let start = InputEvent::PointerDown {
+            id: PointerId::Mouse,
+            point,
+            button: PointerButton::Primary,
+        };
+        assert!(dispatch_control(&mut app, ui, start).contains(&EditPhase::Begin));
+        let drag = InputEvent::PointerMove {
+            id: PointerId::Mouse,
+            point: to,
+            delta,
+        };
+        assert!(dispatch_control(&mut app, ui, drag).contains(&EditPhase::Live));
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let preview = app.world().get::<ScalarSlider>(entity).unwrap().0;
+        assert!(preview > 0.25);
+
+        let finish = if phase == EditPhase::Cancel {
+            InputEvent::KeyDown {
+                stroke: KeyStroke::logical(KeyCode::Escape, Default::default()),
+                repeat: false,
+            }
+        } else {
+            InputEvent::PointerUp {
+                id: PointerId::Mouse,
+                point: to,
+                button: PointerButton::Primary,
+            }
+        };
+        assert!(dispatch_control(&mut app, ui, finish).contains(&phase));
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let expected = if phase == EditPhase::Cancel {
+            0.25
+        } else {
+            preview
+        };
+        assert_eq!(app.world().get::<ScalarSlider>(entity).unwrap().0, expected);
+        assert_eq!(value(&app, ui, "gain"), expected.encode());
+    }
+}
+
+#[test]
+fn scalar_slider_release_after_same_value_rebind_is_rejected_and_unlocks() {
+    let mut app = App::new();
+    let ui = mount_scalar_slider(&mut app);
     let world = app.world_mut().unwrap();
     let original = world.spawn(ScalarSlider(0.25)).id();
     let selected = world.spawn(ScalarSlider(0.25)).id();
@@ -715,22 +979,7 @@ export component Hud() {
         .world()
         .resource::<Messages<UiBindingResult>>()
         .get_cursor_current();
-    let point = {
-        let mut host = app.world_mut().unwrap().non_send_mut::<Ui>();
-        let mut document = host.document_mut(ui).unwrap();
-        document
-            .prepare(ViewportMetrics::new([300.0, 160.0]), 1.0, 0.0)
-            .unwrap();
-        let thumb = document
-            .tree()
-            .find_by_key(document.root(), "thumb")
-            .unwrap();
-        let bounds = document.tree().bounds(thumb).unwrap();
-        [
-            bounds.x + bounds.width * 0.5,
-            bounds.y + bounds.height * 0.5,
-        ]
-    };
+    let point = slider_thumb_point(&mut app, ui);
     let start = || InputEvent::PointerDown {
         id: PointerId::Mouse,
         point,

@@ -14,6 +14,7 @@ mod per_light_material;
 mod scale;
 mod scene_color;
 mod shared_textures;
+mod surface_outputs;
 mod wind;
 
 // GPU DrawData, including the per-instance tint and four shadowmask light UUIDs.

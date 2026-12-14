@@ -148,11 +148,12 @@ pub use render_effects::{DecalTargets3d, EffectView3d, RenderEffects3d, SortedTr
 #[cfg(feature = "wgpu")]
 pub use render_feature::{
     AtmosphereLut, ComputeOnlyFeatureError, DirectionalShadowCaster3d, FeatureDescriptor,
-    FeatureFlags, FeatureHook, FeatureLocation, FeatureTextureError, FeatureTextureErrorKind,
-    FeatureTextureRead, FeatureTextureWrite, ProjectedLightMask, Render3dShared, RenderFeature3d,
-    RenderFeature3dAppExt, RenderFeature3dCascades, RenderFeature3dLightCookies,
-    RenderFeature3dLighting, RenderFeature3dPrepare, RenderFeature3dShadowCasterView,
-    RenderFeature3dStage, RenderFeature3dView, ViewBlackboard, ViewMetadata,
+    FeatureFlags, FeatureHook, FeatureLocation, FeatureSurfaceOutputs, FeatureTextureError,
+    FeatureTextureErrorKind, FeatureTextureRead, FeatureTextureWrite, ProjectedLightMask,
+    Render3dShared, RenderFeature3d, RenderFeature3dAppExt, RenderFeature3dCascades,
+    RenderFeature3dLightCookies, RenderFeature3dLighting, RenderFeature3dPrepare,
+    RenderFeature3dShadowCasterView, RenderFeature3dStage, RenderFeature3dView, ViewBlackboard,
+    ViewMetadata,
 };
 #[cfg(feature = "wgpu")]
 pub use shadow::{NotShadowCaster, NotShadowReceiver, ShadowBias3d, ShadowConfig3d};
@@ -170,12 +171,12 @@ pub mod prelude {
     pub use crate::{
         AmbientLight, AreaLight3d, AtmosphereLut, AtmosphericSky3d, AutoExposure3d,
         DayNightCycle3d, DayNightMoonLight, DayNightSample, DayNightSunLight, DirectionalLight,
-        EnvironmentMap, EnvironmentSettings3d, FeatureDescriptor, FeatureFlags, Fog3d, FogMode3d,
-        GtaoSettings, IrradianceProbe3d, IrradianceSh3d, LightCookie3d, Lightmap3d,
-        Lightmap3dSource, LightmapAtlas3d, LightmapPageLayout, LightmapUvRect, LightmapUvSet,
-        LodGroup3d, LodLevel3d, LodSettings3d, LodState, Material3d, Material3dOptions,
-        Material3dShaderAsset, MaterialInstanceData3d, MaterialLayoutTier, Mesh3d,
-        MeshColliderMode, ModelAnimations, ModelNode3d, ModelScene3d, ModelSceneOverrides,
+        EnvironmentMap, EnvironmentSettings3d, FeatureDescriptor, FeatureFlags,
+        FeatureSurfaceOutputs, Fog3d, FogMode3d, GtaoSettings, IrradianceProbe3d, IrradianceSh3d,
+        LightCookie3d, Lightmap3d, Lightmap3dSource, LightmapAtlas3d, LightmapPageLayout,
+        LightmapUvRect, LightmapUvSet, LodGroup3d, LodLevel3d, LodSettings3d, LodState, Material3d,
+        Material3dOptions, Material3dShaderAsset, MaterialInstanceData3d, MaterialLayoutTier,
+        Mesh3d, MeshColliderMode, ModelAnimations, ModelNode3d, ModelScene3d, ModelSceneOverrides,
         MorphTargetNames3d, MotionVectors3d, MultiMesh3d, MultiMesh3dInstance,
         MultiMesh3dInstances, MultiMeshLod3d, NotShadowCaster, NotShadowReceiver, Outline3d,
         PointLight, ProceduralSky, ProjectedLightMask, ReflectionCapture3d, ReflectionCaptureMode,

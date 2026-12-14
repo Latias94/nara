@@ -23,6 +23,7 @@ use super::{
     TransactionId, UiBindable, UiCommit, UiCommitError, UiEditTarget, UiValue,
     commit::{canonical_edit_path, row_field_mut, row_index, validate_mode},
     ecs::{Bindings, publish_value},
+    live::{LiveAction, LiveEdits, UiLivePreviewMode},
 };
 use crate::{Ui, UiActionEvent, UiId, UiOverlay};
 
@@ -49,11 +50,11 @@ impl CommitOrigins {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct EditControl {
-    ui: UiId,
-    source: NodeId,
+    pub(super) ui: UiId,
+    pub(super) source: NodeId,
     seat: SeatId,
     surface: SurfaceOrigin,
-    path: PathId,
+    pub(super) path: PathId,
     channel: Option<VectorChannel>,
 }
 
@@ -67,7 +68,7 @@ pub(super) struct EditBaseline {
 
 const RETIRED_EDIT_LIMIT: usize = 256;
 
-fn retire_edit(
+pub(super) fn retire_edit(
     retired: &mut VecDeque<(EditControl, TransactionId)>,
     key: EditControl,
     tx: TransactionId,
@@ -118,6 +119,7 @@ pub(super) fn apply_commits(
     host: Option<NonSend<Ui>>,
     overlays: Query<&UiOverlay, Allow<Disabled>>,
     mut commands: Commands,
+    mut live: Option<ResMut<LiveEdits>>,
 ) {
     if let Some(host) = host.as_deref() {
         bindings.prune(host, &overlays);
@@ -144,9 +146,6 @@ pub(super) fn apply_commits(
         else {
             continue;
         };
-        if *phase == EditPhase::Live {
-            continue;
-        }
         let Some(host) = host.as_deref() else {
             continue;
         };
@@ -176,6 +175,27 @@ pub(super) fn apply_commits(
         let stale = generation
             .zip(origin_gen)
             .is_some_and(|(current, recorded)| current != recorded);
+        if let Some(binding) =
+            binding.filter(|binding| binding.source.mode == UiLivePreviewMode::Live)
+            && let Some(live) = live.as_deref_mut()
+        {
+            live.queue(LiveAction {
+                key,
+                tx: *tx,
+                phase: *phase,
+                action: event.action.clone(),
+                binding: binding.clone(),
+                entity,
+                generation,
+                root_path,
+                base,
+                channel,
+                target: UiEditTarget::resolve(store, *path),
+                occupant: document.tree().occupant_id(*source),
+                stale,
+            });
+            continue;
+        }
         let baseline = match phase {
             EditPhase::Begin => {
                 if stale {
@@ -283,49 +303,66 @@ pub(super) fn apply_commits(
                 let entity = binding.source.target.entity(host, ui);
                 Some((binding.source.read)(world, entity, &binding.relative))
             });
-            if let Some(mut host) = world.get_non_send_mut::<Ui>()
-                && let Some(mut document) = host.document_mut(ui)
-            {
-                let store = document.data_mut();
-                if let Some(readback) = readback
-                    && store.origin(root_path) == Some(PathOrigin::Host)
-                {
-                    publish_value(store, root_path, readback);
-                }
-                let receipt = outcome.as_ref().ok().and_then(|_| {
-                    let canonical = if let Some(channel) = channel {
-                        channel.project(store.public_value(base)?)?
-                    } else {
-                        store.public_value(path)?.clone()
-                    };
-                    Some(WriteOutcome::Accepted {
-                        canonical,
-                        revision: store.revision(base)?,
-                    })
-                });
-                if !receipt
-                    .is_some_and(|receipt| document.acknowledge_control_write(&action, receipt))
-                {
-                    let rejected = document.acknowledge_control_write(
-                        &action,
-                        WriteOutcome::Rejected(WriteRejection {
-                            code: "ecs_binding".into(),
-                            message: outcome.as_ref().err().map_or_else(
-                                || "The ECS field has no compatible control value".into(),
-                                |error| error.to_string().into(),
-                            ),
-                        }),
-                    );
-                    if rejected {
-                        document.cancel_rejected_control_edit(&action);
-                    }
-                }
-            }
+            publish_edit(
+                world,
+                ui,
+                (root_path, base, path, channel),
+                readback,
+                Some((&action, &outcome)),
+            );
             world.write_message(UiBindingResult { ui, path, outcome });
         });
     }
     // Every retained message has been read, so only expired messages can still have stamps.
     origins.entries.clear();
+}
+
+pub(super) fn publish_edit(
+    world: &mut World,
+    ui: UiId,
+    (root_path, base, path, channel): (PathId, PathId, PathId, Option<VectorChannel>),
+    readback: Option<Option<UiValue>>,
+    commit: Option<(&UiAction, &Result<bool, UiCommitError>)>,
+) {
+    if let Some(mut host) = world.get_non_send_mut::<Ui>()
+        && let Some(mut document) = host.document_mut(ui)
+    {
+        let store = document.data_mut();
+        if let Some(readback) = readback
+            && store.origin(root_path) == Some(PathOrigin::Host)
+        {
+            publish_value(store, root_path, readback);
+        }
+        let Some((action, outcome)) = commit else {
+            return;
+        };
+        let receipt = outcome.as_ref().ok().and_then(|_| {
+            let canonical = if let Some(channel) = channel {
+                channel.project(store.public_value(base)?)?
+            } else {
+                store.public_value(path)?.clone()
+            };
+            Some(WriteOutcome::Accepted {
+                canonical,
+                revision: store.revision(base)?,
+            })
+        });
+        if !receipt.is_some_and(|receipt| document.acknowledge_control_write(action, receipt)) {
+            let rejected = document.acknowledge_control_write(
+                action,
+                WriteOutcome::Rejected(WriteRejection {
+                    code: "ecs_binding".into(),
+                    message: outcome.as_ref().err().map_or_else(
+                        || "The ECS field has no compatible control value".into(),
+                        |error| error.to_string().into(),
+                    ),
+                }),
+            );
+            if rejected {
+                document.cancel_rejected_control_edit(action);
+            }
+        }
+    }
 }
 
 pub(super) fn apply<T: UiBindable>(
@@ -336,7 +373,7 @@ pub(super) fn apply<T: UiBindable>(
 ) -> Result<bool, UiCommitError> {
     validate_mode(&commit.mode)?;
     if matches!(commit.mode, EditMode::RelativeDelta(_)) {
-        if commit.channel.is_none() {
+        if commit.channel.is_none() && baseline.is_none() {
             return Err(UiCommitError::RelativeDeltaUnsupported);
         }
         if baseline.is_none() {

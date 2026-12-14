@@ -113,6 +113,10 @@ impl MaterialRequests {
             let occluded =
                 matches!(pass, DrawPass::Outline(_)) && scene.outline(index) == Some(true);
             let add = |passes: &mut HashSet<PassPipeline>, scene_color| {
+                let mut mesh = mesh;
+                if matches!(pass, DrawPass::Shadow) {
+                    mesh.alpha = shadows::coverage_alpha(mesh.alpha, draw.route.stock_transmission);
+                }
                 let layer = DrawLayer::new(material.alpha, scene_color, wireframe);
                 if !matches!(pass, DrawPass::Depth(..)) || layer == DrawLayer::Opaque {
                     passes.insert(PassPipeline::new(pass, mesh, occluded, layer).with_cloud(cloud));

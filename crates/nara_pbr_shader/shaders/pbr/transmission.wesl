@@ -5,6 +5,13 @@ import package::pbr::reflections::ibl_sampler;
 import package::pbr::vertex::Varyings;
 
 @group(3) @binding(2) var scene_color_image: texture_2d<f32>;
+@if(CUSTOM_MATERIAL) @group(3) @binding(3) var scene_color_sampler: sampler;
+
+fn transmission_uv(attachment_uv: vec2f) -> vec2f {
+    let inset = view.attachment_inverse_size.xy * 0.5;
+    let bounds = view.scene_color_bounds;
+    return (attachment_uv - bounds.xy + inset) / (bounds.zw - bounds.xy + 2.0 * inset);
+}
 
 fn transmission_amount(input: Varyings, stock: SurfaceData, g: MaterialGradients) -> f32 {
     return clamp(stock.transmission.x * sample_scalar_map(
@@ -30,16 +37,15 @@ fn transmit_scene(input: Varyings, stock: SurfaceData, g: MaterialGradients, geo
     let world_thickness = thickness * length(mat3x3f(rows[0].xyz, rows[1].xyz, rows[2].xyz) * boundary);
     let path = world_thickness / max(-dot(boundary, ray), 0.001);
     let exit = view.world_to_clip * vec4f(input.relative + ray * path, 1.0);
-    let inset = view.attachment_inverse_size.xy * 0.5;
-    let bounds = view.scene_color_bounds;
-    var uv = (input.position.xy * view.attachment_inverse_size.xy - bounds.xy + inset)
-        / (bounds.zw - bounds.xy + 2.0 * inset);
+    var uv = transmission_uv(input.position.xy * view.attachment_inverse_size.xy);
     if exit.w > 0.0 {
         uv = exit.xy / exit.w * vec2f(0.5, -0.5) + 0.5;
     }
     let max_level = f32(textureNumLevels(scene_color_image) - 1u);
     let lod = roughness * clamp((ior - 1.0) * 2.0, 0.0, 1.0) * max_level;
-    let background = textureSampleLevel(scene_color_image, ibl_sampler, clamp(uv, vec2f(0.0), vec2f(1.0)), lod).rgb;
+    @if(CUSTOM_MATERIAL) let sampler_binding = scene_color_sampler;
+    @else let sampler_binding = ibl_sampler;
+    let background = textureSampleLevel(scene_color_image, sampler_binding, clamp(uv, vec2f(0.0), vec2f(1.0)), lod).rgb;
     var attenuation = vec3f(1.0);
     if path > 0.0 && stock.transmission.w > 0.0 {
         let optical_depth = min(path * stock.transmission.w, 1e6);
