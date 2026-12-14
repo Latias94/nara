@@ -23,7 +23,7 @@ mod showcase_verify;
 use std::error::Error;
 
 use nara::{prelude::*, render_core::RenderTarget};
-use showcase_cli::Mode;
+use showcase_cli::{Mode, Options};
 
 use crate::{
     pipeline::PainterlySettings,
@@ -58,30 +58,28 @@ Clean-room attribution
 fn main() -> DemoResult<()> {
     let mut settings = PainterlySettings::default();
     let mut preset = None;
-    let mut style_arg = false;
-    let Some(mode) = showcase_cli::parse(HELP, true, |flag, args| {
+    let options = Options {
+        benchmark_warmup: Some(runner::WARMUP_FRAMES),
+        scene_flags: &["--style", "--preset", "--split"],
+        ..Options::default()
+    };
+    let Some(mode) = showcase_cli::parse(HELP, options, |flag, args| {
         match flag {
-            "--style" => {
-                settings.style = args.text(flag)?.parse()?;
-                style_arg = true;
-            }
+            "--style" => settings.style = args.text(flag)?.parse()?,
             "--preset" => preset = Some(args.text(flag)?.parse()?),
             "--split" => settings.split_screen = true,
-            _ => return Ok(false),
+            _ => unreachable!("undeclared showcase option {flag}"),
         }
-        Ok(true)
+        Ok(())
     }) else {
         return Ok(());
     };
-    if matches!(mode, Mode::Verify { .. })
-        && (style_arg || preset.is_some() || settings.split_screen)
-    {
-        return Err("--style, --preset, and --split cannot be combined with --verify".into());
-    }
     let preset = preset.unwrap_or_else(|| settings.style.default_preset());
     match mode {
         Mode::Verify { output_dir } => runner::run_verify(output_dir.as_deref()),
-        Mode::Bench { extent, frames } => runner::run_bench(extent, frames, settings, preset),
+        Mode::Bench { extent, frames } => {
+            runner::run_bench(extent, u64::from(frames), settings, preset)
+        }
         Mode::Interactive => {
             let mut app = App::new();
             app.add_plugins(

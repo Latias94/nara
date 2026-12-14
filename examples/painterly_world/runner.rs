@@ -20,7 +20,7 @@ use crate::{
     scene::{SceneMotion, TimePreset, setup_world},
 };
 
-const WARMUP_FRAMES: u64 = 28;
+pub const WARMUP_FRAMES: u64 = 28;
 const VERIFY_FRAMES: u64 = 8;
 const STEP: Duration = Duration::from_millis(16);
 const VERIFY_EXTENT: Extent2d = Extent2d {

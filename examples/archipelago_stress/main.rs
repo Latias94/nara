@@ -20,7 +20,7 @@ use std::{error::Error, path::PathBuf};
 use nara::prelude::*;
 
 use scene::{Ocean, Preset};
-use showcase_cli::Mode;
+use showcase_cli::{Mode, Options};
 
 type DemoResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -56,7 +56,12 @@ fn main() -> DemoResult {
     let mut preset = Preset::Noon;
     let mut ocean = Ocean::Fft;
     let mut export_path = None;
-    let Some(mode) = showcase_cli::parse(HELP, true, |flag, args| {
+    let options = Options {
+        benchmark_warmup: Some(runner::WARMUP_FRAMES),
+        scene_flags: &["--preset", "--ocean"],
+        standalone_flag: Some("--export-tree-glb"),
+    };
+    let Some(mode) = showcase_cli::parse(HELP, options, |flag, args| {
         match flag {
             "--export-tree-glb" => export_path = Some(PathBuf::from(args.value(flag)?)),
             "--preset" => {
@@ -75,9 +80,9 @@ fn main() -> DemoResult {
                     _ => return Err("--ocean requires fft|gerstner".into()),
                 };
             }
-            _ => return Ok(false),
+            _ => unreachable!("undeclared showcase option {flag}"),
         }
-        Ok(true)
+        Ok(())
     }) else {
         return Ok(());
     };
@@ -96,7 +101,9 @@ fn main() -> DemoResult {
 
     match mode {
         Mode::Verify { output_dir } => runner::run_verify(output_dir.as_deref()),
-        Mode::Bench { extent, frames } => runner::run_bench(extent, frames, preset, ocean),
+        Mode::Bench { extent, frames } => {
+            runner::run_bench(extent, u64::from(frames), preset, ocean)
+        }
         Mode::Interactive => {
             let mut app = App::new();
             app.add_plugins(

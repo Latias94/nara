@@ -21,6 +21,7 @@ GALLERY_BASELINE = Path(__file__).with_name("baseline.json")
 MAX_DIMENSION = 4096
 MAX_PNG_BYTES = 80 * 1024 * 1024
 TILE_COLUMNS, TILE_ROWS = 16, 9
+FULL_IMAGE = (0., 0., 1., 1.)
 
 
 @dataclass(frozen=True)
@@ -224,6 +225,59 @@ def _report(name: str, expected: bytes, actual: bytes, channels: int, limits: Li
     return passed
 
 
+def gradient_mae(first: Image, second: Image,
+                 region: tuple[float, float, float, float] = FULL_IMAGE) -> float:
+    """Mean absolute RGB gradient difference across adjacent native-resolution pixels."""
+    if first.size != second.size:
+        raise ValueError("paired image dimensions differ")
+    if first.rgba == second.rgba:
+        return 0.0
+    left, top, right, bottom = region
+    x_start, x_end = math.floor(left * first.width), math.ceil(right * first.width)
+    y_start, y_end = math.floor(top * first.height), math.ceil(bottom * first.height)
+    width, height = x_end - x_start, y_end - y_start
+    stride = first.width * 4
+    total = 0
+    for channel in range(3):
+        previous = None
+        for y in range(y_start, y_end):
+            offset = y * stride + x_start * 4 + channel
+            end = offset + width * 4
+            row = [left - right for left, right in zip(first.rgba[offset:end:4], second.rgba[offset:end:4])]
+            total += sum(abs(left - right) for left, right in zip(row, row[1:]))
+            if previous is not None:
+                total += sum(abs(above - below) for above, below in zip(previous, row))
+            previous = row
+    edges = (width - 1) * height + (height - 1) * width
+    return total / max(1, 3 * edges)
+
+
+@dataclass(frozen=True)
+class DistinctPair:
+    images: tuple[str, str]
+    min_gradient_mae: float
+    # Normalized left, top, right, bottom.
+    region: tuple[float, float, float, float] = FULL_IMAGE
+
+
+@dataclass(frozen=True)
+class Baseline:
+    images: dict
+    distinct_pairs: list[DistinctPair]
+
+
+def _report_distinct(pairs: list[DistinctPair], images: dict[str, Image]) -> bool:
+    passed = True
+    for pair in pairs:
+        first, second = pair.images
+        score = gradient_mae(images[first], images[second], pair.region)
+        distinct = score >= pair.min_gradient_mae
+        print(f"{'PASS' if distinct else 'FAIL'} distinct {first} vs {second}  "
+              f"gradient MAE {score:.4f} (min {pair.min_gradient_mae:g})")
+        passed &= distinct
+    return passed
+
+
 def _unique_object(pairs) -> dict:
     result = {}
     for key, value in pairs:
@@ -233,13 +287,15 @@ def _unique_object(pairs) -> dict:
     return result
 
 
-def load_baseline(path: Path) -> dict:
+def load_baseline(path: Path) -> Baseline:
     document = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
-    if (not isinstance(document, dict) or document.keys() != {"schema_version", "images"}
+    if (not isinstance(document, dict) or document.keys() - {"schema_version", "images", "distinct_pairs"}
+            or not {"schema_version", "images"} <= document.keys()
             or type(document["schema_version"]) is not int or document["schema_version"] != 1
             or not isinstance(document["images"], dict) or not document["images"]):
         raise ValueError(f"{path}: invalid screenshot baseline schema")
-    for name, metrics in document["images"].items():
+    images = document["images"]
+    for name, metrics in images.items():
         relative = PurePosixPath(name)
         if (relative.as_posix() != name or relative.is_absolute() or not PNG_NAME.fullmatch(relative.name)
                 or any(not SLUG.fullmatch(part) for part in relative.parts[:-1])):
@@ -254,7 +310,32 @@ def load_baseline(path: Path) -> dict:
         if len(tiles) != TILE_ROWS * TILE_COLUMNS * 3:
             raise ValueError(f"{path}: invalid baseline RGB tiles for {name}")
         metrics["rgb_tiles"] = tiles
-    return document["images"]
+    pairs = document.get("distinct_pairs", [])
+    if not isinstance(pairs, list):
+        raise ValueError(f"{path}: distinct_pairs must be a list")
+    seen = set()
+    distinct = []
+    for pair in pairs:
+        if (not isinstance(pair, dict) or pair.keys() - {"images", "min_gradient_mae", "region"}
+                or not {"images", "min_gradient_mae"} <= pair.keys()
+                or not isinstance(pair["images"], list) or len(pair["images"]) != 2
+                or any(not isinstance(name, str) or name not in images for name in pair["images"])
+                or type(pair["min_gradient_mae"]) not in (int, float)
+                or not 0 < pair["min_gradient_mae"] <= 510):
+            raise ValueError(f"{path}: invalid distinct pair {pair!r}")
+        first, second = pair["images"]
+        key = frozenset((first, second))
+        if (first == second or key in seen or PurePosixPath(first).parent != PurePosixPath(second).parent
+                or images[first]["size"] != images[second]["size"]):
+            raise ValueError(f"{path}: distinct pairs must be unique and use same-size captures from one showcase")
+        region = pair.get("region", list(FULL_IMAGE))
+        if (not isinstance(region, list) or len(region) != 4
+                or any(type(value) not in (int, float) or not 0 <= value <= 1 for value in region)
+                or not (region[0] < region[2] and region[1] < region[3])):
+            raise ValueError(f"{path}: invalid normalized region for distinct pair {pair['images']}")
+        seen.add(key)
+        distinct.append(DistinctPair((first, second), pair["min_gradient_mae"], tuple(region)))
+    return Baseline(images, distinct)
 
 
 def _matching_names(expected: set[str], actual: set[str]) -> None:
@@ -278,13 +359,18 @@ def _check_size(image: Image, size: tuple[int, int], name: str) -> None:
 def compare_paths(baseline: Path, candidate: Path, limits: Limits) -> bool:
     if baseline.suffix == ".json" and not baseline.is_dir():
         metrics = load_baseline(baseline)
-        _matching_names(set(metrics), _png_names(candidate))
+        _matching_names(set(metrics.images), _png_names(candidate))
+        paired = {name for pair in metrics.distinct_pairs for name in pair.images}
+        images = {}
         passed = True
-        for name, expected in metrics.items():
+        for name, expected in metrics.images.items():
             image = read_png(candidate / name)
             _check_size(image, tuple(expected["size"]), name)
             image.check_content()
             passed &= _report(name, expected["rgb_tiles"], image.tiles(), 3, limits)
+            if name in paired:
+                images[name] = image
+        passed &= _report_distinct(metrics.distinct_pairs, images)
         return passed
     if baseline.is_dir():
         names = _png_names(baseline)
@@ -308,18 +394,30 @@ def check_captures(manifest: Path, directory: Path, limits: Limits,
                    baseline: Path = None, write_baseline: Path = None, *, showcase: str = None) -> bool:
     entries = read_entries(manifest)
     required = {f"{entry.slug}/{name}" for entry in automated_entries(entries) for name in entry.captures()}
-    metrics = load_baseline(baseline) if baseline else None
+    pair_source = baseline
+    if write_baseline and write_baseline.is_file():
+        pair_source = write_baseline
+    elif write_baseline and manifest.resolve() == DEFAULT_MANIFEST:
+        pair_source = GALLERY_BASELINE
+    reference = load_baseline(pair_source) if pair_source else Baseline({}, [])
+    metrics = reference.images if baseline else None
+    pairs = reference.distinct_pairs
     if metrics is not None:
         _matching_names(required, set(metrics))
+    if any(name not in required for pair in pairs for name in pair.images):
+        raise ValueError("distinct pairs must reference automated captures in the gallery manifest")
     if showcase is not None:
         if write_baseline is not None:
             raise ValueError("a baseline must include all automated showcases")
         entries = automated_entries(entries, showcase)
         required = {f"{entry.slug}/{name}" for entry in entries for name in entry.captures()}
+        pairs = [pair for pair in pairs if pair.images[0] in required]
     optional = {f"{entry.slug}/{name}" for entry in entries if not entry.automated for name in entry.captures()}
     actual = _png_names(directory)
     _matching_names(required, actual - optional)
     generated: dict = {}
+    paired = {name for pair in pairs for name in pair.images}
+    images = {}
     count = 0
     passed = True
     for entry in entries:
@@ -334,13 +432,22 @@ def check_captures(manifest: Path, directory: Path, limits: Limits,
             except ValueError as error:
                 raise ValueError(f"{key}: {error}") from error
             count += 1
+            if key in paired:
+                images[key] = image
             if metrics is not None and entry.automated:
                 _check_size(image, tuple(metrics[key]["size"]), key)
                 passed &= _report(key, metrics[key]["rgb_tiles"], image.tiles(), 3, limits)
             if write_baseline and entry.automated:
                 generated[key] = {"size": list(image.size), "rgb_tiles": image.tiles().hex()}
-    if write_baseline:
-        document = {"schema_version": 1, "images": generated}
+    passed &= _report_distinct(pairs, images)
+    if write_baseline and passed:
+        distinct = []
+        for pair in pairs:
+            entry = {"images": pair.images, "min_gradient_mae": pair.min_gradient_mae}
+            if pair.region != FULL_IMAGE:
+                entry["region"] = pair.region
+            distinct.append(entry)
+        document = {"schema_version": 1, "images": generated, "distinct_pairs": distinct}
         write_baseline.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(f"Checked {count} gallery captures")
     return passed
@@ -355,8 +462,8 @@ def main() -> int:
     parser.add_argument("--showcase", metavar="SLUG", help="check captures for one automated showcase")
     metrics = parser.add_mutually_exclusive_group()
     metrics.add_argument("--baseline", type=Path,
-                         help="check against tiled RGB metrics (defaults to the gallery's baseline for examples/gallery.toml)")
-    metrics.add_argument("--write-baseline", type=Path, help="record tiled RGB metrics for automated captures")
+                         help="check tiled RGB drift and distinct image pairs (defaults to the gallery baseline)")
+    metrics.add_argument("--write-baseline", type=Path, help="record tiled RGB metrics and preserve distinct pairs")
     defaults = Limits()
     parser.add_argument("--max-mae", type=float, default=defaults.max_mae)
     parser.add_argument("--max-luma-mae", type=float, default=defaults.max_luma_mae)

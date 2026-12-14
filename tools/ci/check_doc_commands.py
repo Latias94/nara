@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate Cargo selectors in README, AGENTS, and guide code fences."""
+"""Validate Cargo examples, target selectors, and features in repository documentation."""
 
 import argparse
 from pathlib import Path
@@ -13,25 +13,29 @@ from tools.ci.cargo_commands import CargoCatalog, REPO, parse_command
 
 
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-CARGO_LINE = re.compile(r"^\s*(?:(?:\$|PS>)\s+)?(cargo(?:\s|$).*)")
+CARGO_LINE = re.compile(
+    r"^\s*(?:(\$|PS>)\s+)?"
+    r"((?:[A-Za-z_][A-Za-z_0-9]*=(?:[^\s'\"]|'[^']*'|\"[^\"]*\")*\s+)*cargo(?:\s|$).*)"
+)
 
 
-def fenced_commands(text: str):
+def documented_commands(text: str):
     fence = ""
     powershell = False
+    command_powershell = False
     continued = ""
     start = 0
     for number, line in enumerate(text.splitlines(), 1):
         marker = FENCE.match(line)
-        if not fence:
-            if marker:
-                fence, info = marker.groups()
-                powershell = info.strip().lower() in ("powershell", "pwsh", "ps1")
+        if not fence and marker:
+            fence, info = marker.groups()
+            powershell = info.strip().lower() in ("powershell", "pwsh", "ps1")
             continue
-        if marker and marker[1].startswith(fence) and not marker[2].strip():
+        if fence and marker and marker[1].startswith(fence) and not marker[2].strip():
             fence = ""
+            powershell = False
             if continued:
-                yield start, continued, powershell
+                yield start, continued, command_powershell
                 continued = ""
             continue
         if continued:
@@ -40,14 +44,15 @@ def fenced_commands(text: str):
             match = CARGO_LINE.match(line)
             if not match:
                 continue
-            command, start = match[1].rstrip(), number
-        if command.endswith("`" if powershell else "\\"):
+            command, start = match[2].rstrip(), number
+            command_powershell = powershell or match[1] == "PS>"
+        if command.endswith("`" if command_powershell else "\\"):
             continued = command[:-1] + " "
             continue
-        yield start, command, powershell
+        yield start, command, command_powershell
         continued = ""
     if continued:
-        yield start, continued, powershell
+        yield start, continued, command_powershell
 
 
 def check_documents(root: Path) -> tuple[int, list[str]]:
@@ -55,11 +60,11 @@ def check_documents(root: Path) -> tuple[int, list[str]]:
     files = [root / "README.md", root / "AGENTS.md", *sorted((root / "docs/guides").glob("*.md"))]
     count, errors = 0, []
     for path in files:
-        for number, command, powershell in fenced_commands(path.read_text(encoding="utf-8")):
+        for number, command, powershell in documented_commands(path.read_text(encoding="utf-8")):
             count += 1
             try:
                 parsed = parse_command(command, powershell=powershell)
-                if any(parsed.options.values()):
+                if any(parsed.options.values()) or "--all-features" in parsed.words:
                     catalog.validate(parsed)
             except ValueError as error:
                 errors.append(f"{path.relative_to(root).as_posix()}:{number}: {error}")

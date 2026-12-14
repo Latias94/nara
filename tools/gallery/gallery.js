@@ -9,9 +9,9 @@ let category = "All";
 function refresh() {
   const words = search.value.toLowerCase().trim().split(/\s+/);
   for (const card of cards) {
-    const matches = category === "All" || category === card.dataset.category ||
-      (category === "WebGPU" && card.dataset.webgpu === "true");
-    const text = `${card.id} ${card.textContent}`.toLowerCase();
+    const matches = category === "All" || (category === "WebGPU" ?
+      card.dataset.webDemo === "true" : category === card.dataset.category);
+    const text = `${card.dataset.slug} ${card.textContent}`.toLowerCase();
     card.hidden = !matches || !words.every((word) => text.includes(word));
   }
   empty.hidden = cards.some((card) => !card.hidden);

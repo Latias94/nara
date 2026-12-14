@@ -1,4 +1,55 @@
 {
+  "distinct_pairs": [
+    {
+      "images": ["toon_shrine/toon_noon.png", "toon_shrine/toon_halftone.png"],
+      "min_gradient_mae": 0.20,
+      "region": [0.33, 0.16, 0.85, 0.9]
+    },
+    {
+      "images": ["render_foundry/foundry_pbr.png", "render_foundry/foundry_ssr_off.png"],
+      "min_gradient_mae": 0.08
+    },
+    {
+      "images": ["render_foundry/foundry_pbr.png", "render_foundry/foundry_refraction_off.png"],
+      "min_gradient_mae": 0.09
+    },
+    {
+      "images": ["render_foundry/foundry_pbr.png", "render_foundry/foundry_fog_off.png"],
+      "min_gradient_mae": 0.15
+    },
+    {
+      "images": ["render_foundry/foundry_pbr.png", "render_foundry/foundry_shaft_off.png"],
+      "min_gradient_mae": 0.025
+    },
+    {
+      "images": ["render_foundry/foundry_pbr.png", "render_foundry/foundry_cookie_off.png"],
+      "min_gradient_mae": 0.035
+    },
+    {
+      "images": ["render_foundry/foundry_pbr.png", "render_foundry/foundry_softbox_off.png"],
+      "min_gradient_mae": 0.04
+    },
+    {
+      "images": ["painterly_world/painterly_pbr.png", "painterly_world/painterly_ghibli_toon.png"],
+      "min_gradient_mae": 1.00
+    },
+    {
+      "images": ["painterly_world/painterly_pbr.png", "painterly_world/painterly_impasto_oil.png"],
+      "min_gradient_mae": 1.25
+    },
+    {
+      "images": ["painterly_world/painterly_pbr.png", "painterly_world/painterly_watercolor.png"],
+      "min_gradient_mae": 1.50
+    },
+    {
+      "images": ["painterly_world/painterly_pbr.png", "painterly_world/painterly_split_compare.png"],
+      "min_gradient_mae": 0.75
+    },
+    {
+      "images": ["painterly_world/painterly_impasto_oil.png", "painterly_world/painterly_split_compare.png"],
+      "min_gradient_mae": 0.55
+    }
+  ],
   "images": {
     "archipelago_stress/archipelago_dawn.png": {
       "rgb_tiles": "d2ae86d0ac84cda982d2ae86c09c79776a5cb59270c29c78ba9572cba67fc59f7aa87f64705b4e8d745b9c7c5e826a55917541cca880d1ac84cfab83d0ac84d0ac84cfaa83cea982d3af87cba780a88568b68f6f6a5e52786958b595739e816597774699794ca7865aae8d5fc4a177bb9168c49a71ceaa83cea982d1ad85d0ad85b49373977e65937762796b5b655c538e70398e733b967845907041a58353a87d4fae8256bf9770b69776b39778b99c7aae9070bb9a77a68d70bc9b78b5967583692f8e723894753d9b7943a3794ba97d51b08458b18759b0885bad885caf885db38c61ae8d66ac8a68a98866b5997a775c277f572d8d65389b6f43a67a4cb48557b48d60b18c64ae8962bd9469af8860ae875fa87f54a77b50a87b51b0865d7556267a512a80572e9b6e3f9d7d528a7551896e508a6d4e8a6d4e8b6f4f8c71508e72509072509576539977539a7854755026774f277b532a9b6f39a1704283623a806740755e3d755e3e75603f7663417966437a66447b62437e6243826446744d25764f267a54289a6e37916236794f2c8256308c6c42705e3e6d583c6d593d6f5b3d6f5c3c6f5c3c715b3d73593c",
