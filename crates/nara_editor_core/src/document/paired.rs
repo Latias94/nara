@@ -79,6 +79,14 @@ impl PrefabApplyPlan {
 type Library = BTreeMap<AssetId, SceneDocument>;
 type Projections = BTreeMap<DocumentId, (Library, SceneProjection)>;
 
+/// Depth counts nonempty history steps, even if the next step is temporarily blocked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UndoActionStatus {
+    pub available: bool,
+    pub label: Option<String>,
+    pub depth: usize,
+}
+
 /// Owns open sessions so no caller can advance one side of a paired history or bypass save order.
 pub struct DocumentWorkspace {
     identity: DocumentRevision,
@@ -272,6 +280,40 @@ impl DocumentWorkspace {
             self.proposals.invalidate_consumer_conflicts();
         }
         Ok(changed)
+    }
+
+    /// The shell supplies its active tab. A closed tab has no available actions.
+    pub fn undo_status(&self, document: DocumentId) -> UndoActionStatus {
+        self.history_status(document, false)
+    }
+    pub fn redo_status(&self, document: DocumentId) -> UndoActionStatus {
+        self.history_status(document, true)
+    }
+    fn history_status(&self, document: DocumentId, forward: bool) -> UndoActionStatus {
+        let Some(local) = self.sessions.get(&document) else {
+            return UndoActionStatus::default();
+        };
+        let Some(index) = local.history_index(forward) else {
+            return UndoActionStatus::default();
+        };
+        let entry = &local.history.entries[index];
+        let (undo, redo) = local.history.entries.split_at(local.history.cursor);
+        let steps = if forward { redo } else { undo };
+        UndoActionStatus {
+            available: self.require_idle().is_ok()
+                && entry
+                    .pair
+                    .is_none_or(|pair| self.partner_step(document, forward, pair).is_ok()),
+            label: Some(
+                if entry.pair.is_some() {
+                    "Apply Prefab Override"
+                } else {
+                    entry.patch().label()
+                }
+                .into(),
+            ),
+            depth: steps.iter().filter(|step| step.is_step()).count(),
+        }
     }
 
     pub fn undo(&mut self, document: DocumentId) -> Result<bool, EditorError> {
@@ -586,16 +628,12 @@ impl DocumentWorkspace {
         Ok(true)
     }
 
-    fn step_history(&mut self, document: DocumentId, forward: bool) -> Result<bool, EditorError> {
-        self.poll_gizmo_lease()?;
-        let local = self.session(document)?;
-        local.require_idle()?;
-        let Some(index) = local.history_index(forward) else {
-            return Ok(false);
-        };
-        let Some(pair) = local.history.entries[index].pair else {
-            return self.edit_local(document, |session| session.step_history(forward));
-        };
+    fn partner_step(
+        &self,
+        document: DocumentId,
+        forward: bool,
+        pair: HistoryPair,
+    ) -> Result<(&EditorSession, usize), EditorError> {
         let blocked = |reason| EditorError::PairedHistoryBlocked {
             transaction: pair.transaction,
             blocking_doc: pair.partner,
@@ -616,6 +654,20 @@ impl DocumentWorkspace {
                 })
             })
             .ok_or_else(|| blocked(PairedHistoryBlockReason::CursorNotAtBoundary))?;
+        Ok((partner, partner_index))
+    }
+
+    fn step_history(&mut self, document: DocumentId, forward: bool) -> Result<bool, EditorError> {
+        self.poll_gizmo_lease()?;
+        let local = self.session(document)?;
+        local.require_idle()?;
+        let Some(index) = local.history_index(forward) else {
+            return Ok(false);
+        };
+        let Some(pair) = local.history.entries[index].pair else {
+            return self.edit_local(document, |session| session.step_history(forward));
+        };
+        let (partner, partner_index) = self.partner_step(document, forward, pair)?;
         self.require_idle()?;
         let stage = |session: &EditorSession, index: usize| {
             let mut staged = session.stage_edit();

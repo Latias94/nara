@@ -41,8 +41,15 @@ impl EditorApp {
             }
             Command::CreateEntity => {
                 if let Some(ws) = &mut self.workspace {
-                    let center = self.viewport.camera_2d.center().0;
-                    changed = ws.create(center, None, None).is_some();
+                    changed = match self.viewport.mode {
+                        crate::viewport::ViewportMode::TwoD => {
+                            ws.create(self.viewport.camera_2d.center().0, None, None)
+                        }
+                        crate::viewport::ViewportMode::ThreeD => {
+                            ws.create_3d(self.viewport.camera_3d.focus())
+                        }
+                    }
+                    .is_some();
                 }
             }
             Command::DeleteSelection => {
@@ -56,6 +63,10 @@ impl EditorApp {
                         .frame_selection(ws.session().selection().entities());
                     changed = true;
                 }
+            }
+            Command::ToggleMode => {
+                self.viewport.toggle_mode();
+                changed = true;
             }
             Command::ToggleGrid => {
                 self.viewport.show_grid = !self.viewport.show_grid;

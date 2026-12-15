@@ -28,6 +28,8 @@ mod input_route;
 #[cfg(all(feature = "fret-authoring", any(unix, windows)))]
 mod kit;
 #[cfg(feature = "runtime")]
+mod mount;
+#[cfg(feature = "runtime")]
 mod mounted_asset;
 #[cfg(feature = "wgpu")]
 mod native_ui;
@@ -85,12 +87,16 @@ pub fn compile_fretb(source: &str) -> Result<Vec<u8>, fret_data::BlueprintError>
 pub use fret_devtools as devtools;
 #[cfg(feature = "runtime")]
 pub use {
-    binding::{UiBindable, UiProjectionRejection},
+    binding::{
+        UiBindable, UiBindingDiagnostic, UiBindingDiagnostics, UiBindingIssue, UiDataSource,
+        UiProjectionRejection,
+    },
     document::UiDocument,
     font::FontFaceLoader,
     fret_core::{self as core, UiAction as FretAction},
     fret_plugin::{UI_PLUGIN_ID, UiPlugin},
     fret_render as render,
+    mount::{UiBinding, UiMount},
     mounted_asset::{UiAssetError, UiDocumentAsset, mount_ui_asset},
     nara_render_core::Extent2d,
     nara_render_data::RenderLayers,

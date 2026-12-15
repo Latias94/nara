@@ -176,6 +176,11 @@ fn both_cursors_gate_atomic_steps_without_mutating_siblings() {
     let plan = workspace.prepare_prefab_apply(first, &edit).unwrap();
     assert_eq!(projected(&workspace, source), slots(&[1, 2]));
     let transaction = workspace.confirm_prefab_apply(plan).unwrap();
+    let undo = workspace.undo_status(first);
+    assert!(undo.available);
+    assert_eq!(undo.depth, 2);
+    assert_eq!(undo.label.as_deref(), Some("Apply Prefab Override"));
+    assert_eq!(workspace.redo_status(first), UndoActionStatus::default());
     assert_eq!(projected(&workspace, source), slots(&[10, 11]));
     assert_eq!(projected(&workspace, first), slots(&[10, 11]));
     assert!(
@@ -202,6 +207,8 @@ fn both_cursors_gate_atomic_steps_without_mutating_siblings() {
             },
         )
         .unwrap();
+    assert!(!workspace.undo_status(first).available);
+    assert!(workspace.undo_status(source).available);
     let source_revision = workspace.session(source).unwrap().revision();
     let scene_revision = workspace.session(first).unwrap().revision();
     assert!(matches!(workspace.undo(first),
@@ -214,11 +221,14 @@ fn both_cursors_gate_atomic_steps_without_mutating_siblings() {
     );
     assert_eq!(workspace.session(first).unwrap().revision(), scene_revision);
     workspace.undo(source).unwrap();
+    assert!(workspace.undo_status(first).available);
     workspace.undo(first).unwrap();
+    assert!(workspace.redo_status(source).available);
     assert_eq!(projected(&workspace, source), slots(&[1, 2]));
     assert_eq!(projected(&workspace, first), slots(&[10, 11]));
     assert_eq!(projected(&workspace, sibling), slots(&[1, 90]));
     workspace.undo(first).unwrap();
+    assert!(!workspace.redo_status(source).available);
     assert!(
         matches!(workspace.redo(source), Err(EditorError::PairedHistoryBlocked {
         blocking_doc, reason: PairedHistoryBlockReason::CursorNotAtBoundary, ..

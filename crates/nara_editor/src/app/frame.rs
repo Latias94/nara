@@ -50,15 +50,12 @@ impl EditorApp {
             "nara.scene.menus",
             menu_bar_items(self.workspace.as_ref()),
         );
-        let query = get_str(store, "nara.palette.query")
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
-        set_value(
-            store,
-            "nara.palette.rows",
-            palette_items(&query, self.workspace.as_ref()),
+        let rows = palette_items(
+            &mut self.palette_index,
+            get_str(store, "nara.palette.query").unwrap_or(""),
+            self.workspace.as_ref(),
         );
+        set_value(store, "nara.palette.rows", rows);
 
         if let Some(ws) = &self.workspace {
             let tabs: Vec<_> = ws
@@ -120,13 +117,25 @@ impl EditorApp {
             }
             set_str(store, "nara.status.text", status);
             let sel_len = ws.session().selection().entities().len();
+            let metric = match self.viewport.mode {
+                crate::viewport::ViewportMode::TwoD => format!(
+                    "{} sprites",
+                    self.viewport.stats().extraction.extracted_sprites
+                ),
+                crate::viewport::ViewportMode::ThreeD => {
+                    format!("{} entities", ws.session().preview_scene().entities.len())
+                }
+            };
             set_str(
                 store,
                 "nara.status.metric",
                 format!(
-                    "{sel_len} selected · {} sprites · Undo:{}",
-                    self.viewport.stats().extraction.extracted_sprites,
-                    if ws.session().can_undo() { "yes" } else { "no" }
+                    "{sel_len} selected · {metric} · Undo:{}",
+                    if ws.documents.undo_status(ws.active_tab().id).available {
+                        "yes"
+                    } else {
+                        "no"
+                    }
                 ),
             );
             set_value(
@@ -172,12 +181,7 @@ impl EditorApp {
                     self.dirty_panes = PANE_BITS_ALL;
                     siblings = Self::all_siblings();
                 }
-                self.viewport.sync_scene(
-                    ws.session().preview_scene(),
-                    ws.preview_assets(),
-                    ws.preview_revision(),
-                    ws.session().selection().entities(),
-                );
+                self.viewport.sync_workspace(ws);
             }
             if ui
                 .tree

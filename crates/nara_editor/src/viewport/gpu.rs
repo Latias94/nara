@@ -11,7 +11,9 @@ use fret_host::{DeviceErrorState, SharedGpuConfig, SharedGpuContext};
 use fret_render::{AlphaMode, ColorTransfer, TextureId};
 use fret_wgpu::{ExternalTextureDesc, TextureSamplerDesc, WgpuUiRenderer};
 use nara_ecs::World;
-use nara_editor_gizmo::{EditorOverlayPass, OverlayFrame, OverlayState};
+use nara_editor_gizmo::{
+    EditorOverlay3dPass, EditorOverlayPass, OverlayFrame, OverlayState, OverlayState3d,
+};
 use nara_render_2d::{
     gpu::SpriteTilePass,
     sprite_render::{SpriteRenderStats, batching::SpriteBatches},
@@ -192,6 +194,7 @@ pub struct ViewportGpu {
     gpu: GpuContext,
     renderer: Renderer,
     overlay: OverlayState,
+    pub(super) overlay_3d: OverlayState3d,
     world: World,
     registered_texture: bool,
     last_output: Option<Arc<WgpuImageOutput>>,
@@ -212,7 +215,11 @@ impl ViewportGpu {
         let (pass, overlay) = EditorOverlayPass::new();
         pass.register(renderer.passes_mut())
             .map_err(WgpuRenderError::from)?;
+        let (pass, overlay_3d) = EditorOverlay3dPass::new();
+        pass.register(renderer.passes_mut())
+            .map_err(WgpuRenderError::from)?;
         Ok(Self {
+            overlay_3d,
             gpu,
             renderer,
             overlay,

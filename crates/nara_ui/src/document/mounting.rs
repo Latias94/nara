@@ -1,4 +1,9 @@
 use std::sync::Arc;
+fn next_contract_revision() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 use fret_base::{BaseRuntime, CONTROL_TAGS};
 use fret_core::{
@@ -291,6 +296,7 @@ impl UiDocument {
         let draw_list = DrawList::new();
         let mut document = Self {
             inner: Box::new(UiDocumentInner {
+                contract_revision: next_contract_revision(),
                 tree: state.tree,
                 data: state.data,
                 controls: state.controls,
@@ -338,7 +344,9 @@ impl UiDocument {
         };
         inner
             .controls
-            .reload(&mut inner.tree, &mut inner.data, mount, blueprint)
+            .reload(&mut inner.tree, &mut inner.data, mount, blueprint)?;
+        inner.contract_revision = next_contract_revision();
+        Ok(())
     }
 
     pub(crate) fn bundle_candidate(
@@ -374,6 +382,7 @@ impl UiDocument {
         inner
             .controls
             .flush_bundle(&mut inner.tree, &mut inner.data, mount)?;
+        inner.contract_revision = next_contract_revision();
         *program = next;
         self.replace_resources(resources);
         Ok(())
@@ -421,4 +430,56 @@ fn configure_root(tree: &mut UiTree, root: NodeId) -> Result<(), BlueprintError>
         })
         .map(|_| ())
         .map_err(|error| BlueprintError::new(Default::default(), error.to_string()))
+}
+
+impl UiDocument {
+    pub(crate) fn contract_revision(&self) -> u64 {
+        self.inner.contract_revision
+    }
+    /// Reflect the public Fret host bus. Local state, tokens and private paths stay inside Fret.
+    pub fn host_contract(&self) -> crate::UiDataSource {
+        let mut contract = crate::UiDataSource::default();
+        match self.inner.mount() {
+            DocumentMount::Bundle { program, .. } => {
+                contract.paths.extend(
+                    program
+                        .image
+                        .externs()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|e| !e.is_secret())
+                        .map(|e| e.name.to_owned()),
+                );
+                contract.actions.extend(
+                    program
+                        .image
+                        .actions()
+                        .into_iter()
+                        .filter_map(|a| a.name.map(str::to_owned)),
+                );
+                contract
+                    .actions
+                    .extend(program.bindings.actions.iter().cloned());
+            }
+            #[cfg(feature = "fret-source")]
+            DocumentMount::Source(mount) => {
+                contract.paths.extend(
+                    mount
+                        .module()
+                        .public_bundle_externs()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(name, _, _)| name.to_owned()),
+                );
+                contract.actions.extend(
+                    mount
+                        .module()
+                        .bundle_actions()
+                        .into_iter()
+                        .filter_map(|a| a.name.map(str::to_owned)),
+                );
+            }
+        }
+        contract
+    }
 }

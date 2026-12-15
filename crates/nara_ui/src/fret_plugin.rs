@@ -38,6 +38,7 @@ impl Plugin for UiPlugin {
         crate::mounted_asset::install(app)?;
         crate::world_ui::install(app)?;
         crate::ui_overlay::install(app)?;
+        crate::binding::install_diagnostics(app)?;
         let ui = Ui::default();
         #[cfg(feature = "wgpu")]
         crate::native_ui::install(app, &ui)?;

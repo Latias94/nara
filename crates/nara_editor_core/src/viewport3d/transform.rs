@@ -1,8 +1,10 @@
 use super::{Gizmo3d, GizmoDelta3d};
+use crate::{DocumentWorkspace, viewport_common::GestureTarget};
 use crate::{
     EditorSession,
     viewport_common::{GizmoSession, GizmoTransformError},
 };
+use nara_core::DocumentId;
 use nara_core::{Affine3A, EntityUuid, Mat3, Quat, Vec3};
 use nara_dev_protocol::gizmo::GizmoMode3d;
 use nara_scene::spatial::Transform3d;
@@ -33,6 +35,39 @@ impl GizmoSelection3d {
         )
     }
 
+    pub fn begin_in_workspace(
+        documents: &mut DocumentWorkspace,
+        id: DocumentId,
+        gizmo: Gizmo3d,
+        parent_world: impl Fn(EntityUuid) -> Option<Affine3A>,
+    ) -> Result<Option<Self>, GizmoTransformError> {
+        Ok(GizmoSession::begin(
+            &mut (documents, id),
+            parent_world,
+            finite_transform,
+            invertible_parent,
+        )?
+        .map(|gesture| Self { gizmo, gesture }))
+    }
+
+    pub fn apply_in_workspace(
+        &mut self,
+        documents: &mut DocumentWorkspace,
+        id: DocumentId,
+        delta: GizmoDelta3d,
+    ) -> Result<bool, GizmoTransformError> {
+        self.sample(&mut (documents, id), delta)
+    }
+
+    pub fn finish_in_workspace(
+        self,
+        documents: &mut DocumentWorkspace,
+        id: DocumentId,
+        commit: bool,
+    ) -> Result<bool, GizmoTransformError> {
+        Ok(self.gesture.finish_in_workspace(documents, id, commit)?)
+    }
+
     #[must_use]
     pub const fn gizmo(&self) -> Gizmo3d {
         self.gizmo
@@ -47,6 +82,13 @@ impl GizmoSelection3d {
     pub fn apply(
         &mut self,
         session: &mut EditorSession,
+        delta: GizmoDelta3d,
+    ) -> Result<bool, GizmoTransformError> {
+        self.sample(session, delta)
+    }
+    fn sample(
+        &mut self,
+        session: &mut impl GestureTarget,
         delta: GizmoDelta3d,
     ) -> Result<bool, GizmoTransformError> {
         let identity = Mat3::IDENTITY.as_dmat3();

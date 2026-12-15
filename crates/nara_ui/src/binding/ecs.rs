@@ -264,6 +264,7 @@ pub(super) struct Projection {
     fields: Arc<[Field]>,
     source: BindingSource,
     previous: Option<(Option<Entity>, bool)>,
+    contract: u64,
 }
 
 #[derive(Default, Resource)]
@@ -275,6 +276,32 @@ pub(super) struct Bindings {
     pub(super) retired: VecDeque<(EditControl, TransactionId)>,
     // First and FrameIntent share a cursor because a full frame runs both schedules.
     pub(super) cursor: MessageCursor<UiActionEvent>,
+}
+
+/// Validate an entire mount before registering any of its projection systems.
+pub(crate) fn validate_mount<'a>(
+    app: &App,
+    ui: UiId,
+    sources: impl Iterator<Item = (&'a str, Vec<Cow<'static, str>>)>,
+) -> Result<(), PluginError> {
+    let existing = app
+        .world()
+        .get_resource::<Bindings>()
+        .and_then(|state| state.documents.get(&ui));
+    let mut paths = HashSet::new();
+    for (prefix, names) in sources {
+        for field in binding_fields(prefix, names)?.iter() {
+            if existing.is_some_and(|document| document.contains_key(&field.path))
+                || !paths.insert(Arc::clone(&field.path))
+            {
+                return Err(binding_error(format!(
+                    "UI path {:?} already has a binding in {ui:?}",
+                    field.path
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn binding_fields(
@@ -401,6 +428,7 @@ fn install<M>(
             fields,
             source: source.target,
             previous: None,
+            contract: 0,
         });
     Ok(app)
 }
@@ -425,9 +453,10 @@ fn project_resources<R: Resource + UiBindable>(
         return;
     };
     for projection in projections {
-        if (source.is_changed() || projection.previous.is_none())
-            && let Some(mut document) = host.document_mut(projection.ui)
+        if let Some(mut document) = host.document_mut(projection.ui)
+            && (source.is_changed() || projection.contract != document.contract_revision())
         {
+            projection.contract = document.contract_revision();
             publish_fields(
                 projection.ui,
                 document.data_mut(),
@@ -460,12 +489,13 @@ fn project_components<C: Component + UiBindable>(
         let current = (target, source.is_some());
         let changed = projection.previous != Some(current)
             || source.as_ref().is_some_and(DetectChanges::is_changed);
-        if changed
-            && (source.is_some()
-                || host.bound_entity(projection.ui).is_some()
-                || projection.previous.is_some_and(|(_, present)| present))
+        if (source.is_some()
+            || host.bound_entity(projection.ui).is_some()
+            || projection.previous.is_some_and(|(_, present)| present))
             && let Some(mut document) = host.document_mut(projection.ui)
+            && (changed || projection.contract != document.contract_revision())
         {
+            projection.contract = document.contract_revision();
             publish_fields(
                 projection.ui,
                 document.data_mut(),

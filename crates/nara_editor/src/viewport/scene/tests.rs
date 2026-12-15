@@ -468,3 +468,80 @@ fn extracted_camera_matches_logical_picking_after_dpi_rounding() {
         }
     }
 }
+
+#[test]
+fn incremental_preview_only_reads_delta_rows_and_preserves_surviving_children() {
+    let [parent, child, other, new] = [1, 2, 3, 4].map(entity_id);
+    let spatial = |id, position| {
+        let mut row = SceneEntity::new(id, "Spatial");
+        row.set(&Transform3d {
+            translation: position,
+            ..Transform3d::IDENTITY
+        })
+        .unwrap();
+        row
+    };
+    let mut nested = spatial(child, Vec3::Y);
+    nested.parent = Some(parent);
+    let mut doc = document(vec![
+        spatial(parent, Vec3::X),
+        nested,
+        spatial(other, Vec3::Z),
+    ]);
+    let mut scene = PreviewScene::new().unwrap();
+    let assets = PreviewAssets::default();
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    let child_entity = scene.entities[&child];
+    let position = |scene: &PreviewScene, id| Vec3::from(scene.world_3d(id).unwrap().translation);
+    assert_eq!(position(&scene, child), Vec3::X + Vec3::Y);
+    // A sentinel change outside the delta must not be decoded or applied.
+    doc.entities[2] = spatial(other, Vec3::Z * 10.);
+    doc.entities[0] = spatial(parent, Vec3::X * 2.);
+    scene
+        .install_changes(
+            &doc,
+            &assets,
+            &SceneChangeSet {
+                updated: vec![parent],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(position(&scene, child), Vec3::X * 2. + Vec3::Y);
+    assert_eq!(position(&scene, other), Vec3::Z);
+    doc.entities.remove(0);
+    doc.entities[0].parent = Some(new);
+    doc.entities.push(spatial(new, Vec3::NEG_X));
+    scene
+        .install_changes(
+            &doc,
+            &assets,
+            &SceneChangeSet {
+                added: vec![new],
+                updated: vec![child],
+                removed: vec![parent],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.entities[&child], child_entity);
+    assert_eq!(position(&scene, child), Vec3::NEG_X + Vec3::Y);
+    assert!(scene.world_3d(parent).is_none());
+    assert_eq!(scene.visible_3d().count(), 3);
+    let frame = scene.runtime.world().resource::<RealTime>().frame;
+    scene
+        .install_changes(&doc, &assets, &SceneChangeSet::default())
+        .unwrap();
+    assert_eq!(scene.runtime.world().resource::<RealTime>().frame, frame);
+    scene
+        .install_changes(
+            &doc,
+            &assets,
+            &SceneChangeSet {
+                structural_reset: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(position(&scene, other), Vec3::Z * 10.);
+}

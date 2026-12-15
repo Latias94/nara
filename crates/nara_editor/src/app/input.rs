@@ -216,11 +216,17 @@ impl EditorApp {
                             {
                                 let mods = ui.tree.input_modifiers();
                                 if mods.shift {
-                                    let anchor =
-                                        ws.session().selection().entities().first().copied();
-                                    let range =
-                                        self.hierarchy_panel.range_selection(anchor, entity);
-                                    mutated |= ws.select(range);
+                                    if !ws.session().gesture_active()
+                                        && let Ok(selection) =
+                                            ws.documents.selection_mut(ws.active_tab().id)
+                                    {
+                                        selection.select(
+                                            entity,
+                                            nara_editor_core::SelectionMode::Range,
+                                            self.hierarchy_panel.visible_order(),
+                                        );
+                                        mutated = true;
+                                    }
                                 } else if mods.primary() {
                                     mutated |= ws.toggle_select(entity);
                                 } else {

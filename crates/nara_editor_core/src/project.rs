@@ -207,6 +207,21 @@ impl EditorProject {
         self.entry_scene.as_ref()
     }
 
+    /// Saved editor entry, or the delivery entry for a first launch without local settings.
+    /// An explicit empty settings file preserves the user's choice to start untitled.
+    pub fn startup_scene(&self) -> Option<VfsPath> {
+        if self.entry_scene.is_some() || self.directory.join(SETTINGS).exists() {
+            return self.entry_scene.clone();
+        }
+        let entry = self.manifest.delivery.as_ref()?.scenes.first()?;
+        let path = match entry {
+            nara_manifest::DeliveryAsset::Id(id) => self.asset_hint(*id)?,
+            nara_manifest::DeliveryAsset::Path(path) => VfsPath::new(path.as_str()).ok()?,
+        };
+        (AssetKind::of(&path) == AssetKind::Scene && self.asset_reference(&path).is_some())
+            .then_some(path)
+    }
+
     /// Returns a plugin's raw project-local editor settings from `.nara.ron`.
     pub fn plugin_settings_ron(&self, id: &str) -> Option<&str> {
         self.plugins.get(id).map(|value| value.get_ron())

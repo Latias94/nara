@@ -1282,3 +1282,157 @@ fn abandoned_or_stale_2d_gizmo_cannot_modify_another_gesture() {
     assert!(session.gesture_active());
     assert!(!fresh.commit(&mut session));
 }
+
+#[test]
+fn preview_changes_are_incremental_across_commands_gestures_history_and_reload() {
+    let mut session = EditorSession::new(EditorDocument::new(document()).unwrap(), registry());
+    assert!(session.changes_since(None).structural_reset);
+    let start = session.revision();
+    session.apply(EditorCommand::Create(actor(1, 0))).unwrap();
+    let first = session.changes_since(Some(start));
+    assert!(!first.structural_reset);
+    assert_eq!(first.added, [id(1)]);
+    let created = session.revision();
+    let rename = |name: &str| EditorCommand::Rename {
+        entity: id(1),
+        name: name.into(),
+    };
+    session.apply(rename("Hero")).unwrap();
+    assert_eq!(session.changes_since(Some(created)).updated, [id(1)]);
+    let renamed = session.revision();
+    let gesture = session.begin_gesture().unwrap();
+    session.apply_gesture(&gesture, rename("Hero 1")).unwrap();
+    session.apply_gesture(&gesture, rename("Hero 2")).unwrap();
+    assert_eq!(session.changes_since(Some(renamed)).updated, [id(1)]);
+    let sampled = session.revision();
+    assert!(session.cancel_gesture(&gesture));
+    assert_eq!(session.changes_since(Some(sampled)).updated, [id(1)]);
+    assert_eq!(session.changes_since(Some(start)).added, [id(1)]);
+    let cursor = session.revision();
+    session.apply(EditorCommand::Delete(vec![id(1)])).unwrap();
+    assert_eq!(session.changes_since(Some(cursor)).removed, [id(1)]);
+    let net = session.changes_since(Some(start));
+    assert!(
+        !net.structural_reset
+            && net.added.is_empty()
+            && net.removed.is_empty()
+            && net.updated.is_empty()
+    );
+    let deleted = session.revision();
+    assert!(session.undo().unwrap());
+    assert_eq!(session.changes_since(Some(deleted)).added, [id(1)]);
+    let restored = session.revision();
+    assert!(session.redo().unwrap());
+    assert_eq!(session.changes_since(Some(restored)).removed, [id(1)]);
+    let cursor = session.revision();
+    session.set_prefabs(Default::default()).unwrap();
+    assert!(session.changes_since(Some(cursor)).structural_reset);
+    let cursor = session.revision();
+    session
+        .open_document(EditorDocument::new(document()).unwrap())
+        .unwrap();
+    assert!(session.changes_since(Some(cursor)).structural_reset);
+    let current = session.changes_since(Some(session.revision()));
+    assert!(
+        current.revision > first.revision
+            && !current.structural_reset
+            && current.updated.is_empty()
+    );
+}
+
+#[test]
+fn range_walks_in_both_directions_and_survives_partial_visibility() {
+    use nara_editor_core::{SelectionMode::*, SelectionState};
+    let mut state = SelectionState::default();
+    let [a, b, c, d, e] = [5, 1, 4, 3, 2].map(id);
+    let visible = [a, b, c, d, e];
+    state.select(c, Range, &visible);
+    state.select(a, Range, &visible);
+    assert_eq!(state.entities(), [c, b, a]);
+    assert_eq!(state.active(), Some(a));
+    state.select(e, Range, &visible);
+    assert_eq!(state.entities(), [c, d, e]);
+    state.select(a, Range, &[a, b]);
+    assert_eq!(state.entities(), [a]);
+    assert_eq!(state.anchor(), Some(c));
+    state.select(b, Range, &[c, d, d, b]);
+    assert_eq!(state.entities(), [c, d, b]);
+    state.select(a, Range, &[a, b, a, d, c]);
+    assert_eq!(state.entities(), [c, d, b, a]);
+    assert_eq!(state.active(), Some(a));
+    state.select(e, Range, &[]);
+    assert_eq!(state.entities(), [e]);
+    state.select(b, Range, &visible);
+    assert_eq!(state.entities(), [c, b]);
+    state.select(c, Toggle, &visible);
+    assert_eq!(state.anchor(), Some(b));
+    state.select(a, Replace, &visible);
+    state.select(c, Range, &visible);
+    assert_eq!(state.entities(), [a, b, c]);
+}
+
+#[test]
+fn inspector_indexes_500_selected_rows_preserving_component_field_and_request_order() {
+    let mut scene = document();
+    scene.entities = (1..=1000).rev().map(|i| actor(i, i)).collect();
+    let targets: Vec<_> = (1..=500).rev().map(|n| id(n * 2 - 1)).collect();
+    let model = InspectorModel::new(&scene, &targets, &registry());
+    assert_eq!(model.targets, targets);
+    assert_eq!(model.targets.len(), 500);
+    assert_eq!(model.components.len(), 2);
+    let mut session = EditorSession::new(EditorDocument::new(scene).unwrap(), registry());
+    session.selection_mut().replace(targets);
+    let indexed = InspectorModel::for_session(&session);
+    assert_eq!(indexed.targets, model.targets);
+    let order = |model: &InspectorModel| {
+        model
+            .components
+            .iter()
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    c.fields
+                        .iter()
+                        .map(|f| f.schema.path().clone())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order(&indexed), order(&model));
+    assert!(indexed.components[0].id < indexed.components[1].id);
+    assert!(indexed.components.iter().all(|c| !c.fields.is_empty()));
+}
+
+#[test]
+fn preview_cursors_are_independent_and_expired_or_foreign_cursors_reset() {
+    let mut session = EditorSession::new(EditorDocument::new(document()).unwrap(), registry());
+    let foreign = EditorSession::new(EditorDocument::new(document()).unwrap(), registry());
+    let expired = session.revision();
+    session.apply(EditorCommand::Create(actor(1, 0))).unwrap();
+    let mut recent = session.revision();
+    for i in 0..40 {
+        recent = session.revision();
+        session
+            .apply(EditorCommand::Rename {
+                entity: id(1),
+                name: format!("Row {i}"),
+            })
+            .unwrap();
+    }
+    assert!(session.changes_since(Some(expired)).structural_reset);
+    assert!(
+        session
+            .changes_since(Some(foreign.revision()))
+            .structural_reset
+    );
+    let first = session.changes_since(Some(recent));
+    assert_eq!(first.updated, [id(1)]);
+    assert_eq!(session.changes_since(Some(recent)), first);
+    let before = session.revision();
+    session.apply(EditorCommand::Delete(vec![id(1)])).unwrap();
+    session.apply(EditorCommand::Create(actor(1, 99))).unwrap();
+    let changes = session.changes_since(Some(before));
+    assert_eq!(changes.updated, [id(1)]);
+    assert!(changes.added.is_empty() && changes.removed.is_empty() && !changes.structural_reset);
+}

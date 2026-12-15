@@ -183,7 +183,7 @@ impl Workspace {
         let registry = EditorRegistry::new(builtin_component_schemas()?, cached)?;
 
         let assets = project.assets();
-        let entry_path = project.entry_scene().cloned();
+        let entry_path = project.startup_scene();
         let (session, opened_asset, title) = if let Some(path) = entry_path.as_ref() {
             let schemas = registry.catalog().components();
             let document = project.open_document_with(path, schemas)?;
@@ -390,7 +390,9 @@ impl Workspace {
             return false;
         }
         let target: Vec<_> = entities.into_iter().collect();
-        if self.session().selection().entities() == target.as_slice() {
+        if self.session().selection().entities() == target.as_slice()
+            && self.session().selection().anchor() == target.last().copied()
+        {
             return false;
         }
         let id = self.active_tab().id;
@@ -405,13 +407,26 @@ impl Workspace {
         if self.session().gesture_active() {
             return false;
         }
-        let mut selected = self.session().selection().entities().to_vec();
-        if let Some(pos) = selected.iter().position(|id| *id == entity) {
-            selected.remove(pos);
-        } else {
-            selected.push(entity);
+        let Ok(selection) = self.documents.selection_mut(self.active_tab().id) else {
+            return false;
+        };
+        selection.select(entity, nara_editor_core::SelectionMode::Toggle, &[]);
+        true
+    }
+
+    pub fn create_3d(&mut self, position: nara_core::Vec3) -> Option<EntityUuid> {
+        let id = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).ok()?;
+        let mut row = SceneEntity::new(id, "New 3D Entity");
+        if let Err(error) = row.set(&nara_scene::spatial::Transform3d::from_translation(
+            position,
+        )) {
+            self.warn(error.to_string());
+            return None;
         }
-        self.select(selected)
+        self.apply(EditorCommand::Create(row)).then(|| {
+            self.select([id]);
+            id
+        })
     }
 
     pub fn create(

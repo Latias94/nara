@@ -337,6 +337,7 @@ impl InspectorModel {
                 .expanded_scene()
                 .map(|expanded| (session.document().scene(), expanded)),
             samples,
+            true,
         )
     }
 
@@ -350,7 +351,7 @@ impl InspectorModel {
         registry: &EditorRegistry,
         samples: &BTreeMap<InspectorFieldAddress, InspectorFieldSample>,
     ) -> Self {
-        Self::build(scene, requested, registry, None, samples)
+        Self::build(scene, requested, registry, None, samples, false)
     }
 
     pub fn all_components(&self) -> impl Iterator<Item = &InspectorComponent> {
@@ -397,10 +398,22 @@ impl InspectorModel {
         registry: &EditorRegistry,
         expansion: Option<(&SceneDocument, &ExpandedScene)>,
         samples: &BTreeMap<InspectorFieldAddress, InspectorFieldSample>,
+        sorted: bool,
     ) -> Self {
+        // Sessions guarantee UUID order. Standalone documents can arrive in author order.
+        let index = (!sorted).then(|| {
+            scene
+                .entities
+                .iter()
+                .map(|row| (row.id, row))
+                .collect::<std::collections::HashMap<_, _>>()
+        });
         let rows: Vec<_> = requested
             .iter()
-            .filter_map(|id| scene.entities.iter().find(|row| row.id == *id))
+            .filter_map(|id| match &index {
+                Some(rows) => rows.get(id).copied(),
+                None => authored_row(scene, *id),
+            })
             .collect();
         let mut mounts = BTreeMap::new();
         if let Some((authored, expanded)) = expansion {
@@ -434,21 +447,38 @@ impl InspectorModel {
             targets: selected.iter().map(|target| target.row.id).collect(),
             ..Self::default()
         };
-        let mut ids: BTreeSet<_> = selected
-            .iter()
-            .flat_map(|target| target.row.components.keys())
-            .collect();
-        let selected_ids: BTreeSet<_> = model.targets.iter().copied().collect();
-        ids.extend(samples.iter().filter_map(|(address, sample)| {
-            (selected_ids.contains(&address.entity)
-                && matches!(sample.source, EffectiveValue::LiveRuntime { .. }))
-            .then_some(&address.component)
-        }));
-        for id in ids {
-            let records: Vec<_> = selected
-                .iter()
-                .map(|target| target.row.components.get(id))
-                .collect();
+        // Index records once in selection order. Counts classify the intersection even for
+        // sparse selections. Only the component currently being inspected needs a dense row.
+        let mut by_component = std::collections::HashMap::new();
+        for (index, target) in selected.iter().enumerate() {
+            for (id, record) in &target.row.components {
+                by_component
+                    .entry(id)
+                    .or_insert_with(Vec::new)
+                    .push((index, record));
+            }
+        }
+        if !samples.is_empty() {
+            let selected_ids: BTreeSet<_> = model.targets.iter().copied().collect();
+            for (address, sample) in samples {
+                if selected_ids.contains(&address.entity)
+                    && matches!(sample.source, EffectiveValue::LiveRuntime { .. })
+                {
+                    by_component.entry(&address.component).or_default();
+                }
+            }
+        }
+        let mut groups: Vec<_> = by_component.into_iter().collect();
+        groups.sort_unstable_by_key(|(id, _)| *id);
+        let mut records = vec![None; selected.len()];
+        for (id, group) in groups {
+            let common = group.len() == selected.len();
+            if !common {
+                records.fill(None);
+            }
+            for (index, record) in group {
+                records[index] = Some(record);
+            }
             let schema = registry
                 .schema(id)
                 .filter(|schema| schema.has_capability(ComponentCapability::Inspect));
@@ -462,7 +492,7 @@ impl InspectorModel {
                 continue;
             };
             let component = inspect_component(id, version, &selected, &records, schema, samples);
-            if records.iter().all(Option::is_some) {
+            if common {
                 model.components.push(component);
             } else {
                 model.partial_components.push(component);

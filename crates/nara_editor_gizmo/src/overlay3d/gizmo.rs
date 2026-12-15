@@ -12,6 +12,21 @@ pub struct GizmoVisual3d {
     pub color: Color,
 }
 
+impl GizmoVisual3d {
+    /// Axis colors are shared by translation, rotation and scaling. A planar handle
+    /// uses its perpendicular axis color and view-facing handles are neutral.
+    pub fn axis_colored(geometry: GizmoHandleGeometry3d) -> Self {
+        use nara_dev_protocol::gizmo::GizmoHandle3d::*;
+        let color = match geometry.handle {
+            TranslateX | RotateX | ScaleX | TranslateYZ => Color::rgb(0.98, 0.18, 0.16),
+            TranslateY | RotateY | ScaleY | TranslateXZ => Color::rgb(0.16, 0.88, 0.32),
+            TranslateZ | RotateZ | ScaleZ | TranslateXY => Color::rgb(0.18, 0.46, 1.0),
+            TranslateView | RotateView | ScaleUniform => Color::WHITE,
+        };
+        Self { geometry, color }
+    }
+}
+
 /// Styles translate, rotate, and scale geometry as depth-dimmed overlay primitives.
 /// Hovered and active handles mix in gold and draw after idle handles.
 #[must_use]
@@ -126,6 +141,40 @@ mod tests {
     use nara_dev_protocol::gizmo::GizmoHandle3d;
 
     use super::*;
+
+    #[test]
+    fn axis_colors_agree_across_tools_and_perpendicular_planes() {
+        use GizmoHandle3d::*;
+        let color = |handle| {
+            let geometry = GizmoHandleGeometry3d {
+                handle,
+                state: GizmoHandleState3d::Active,
+                shape: GizmoShape3d::Ring {
+                    center: Vec3::ZERO,
+                    normal: Vec3::X,
+                    radius: 1.0,
+                },
+            };
+            let visual = GizmoVisual3d::axis_colored(geometry);
+            assert_eq!(visual.geometry, geometry);
+            visual.color
+        };
+        for [axis, plane, rotation, scale] in [
+            [TranslateX, TranslateYZ, RotateX, ScaleX],
+            [TranslateY, TranslateXZ, RotateY, ScaleY],
+            [TranslateZ, TranslateXY, RotateZ, ScaleZ],
+            [TranslateView, RotateView, ScaleUniform, TranslateView],
+        ] {
+            assert_eq!(
+                [color(plane), color(rotation), color(scale)],
+                [color(axis); 3]
+            );
+        }
+        assert_ne!(color(TranslateX), color(TranslateY));
+        assert_ne!(color(TranslateY), color(TranslateZ));
+        assert_ne!(color(TranslateX), color(TranslateZ));
+        assert_eq!(color(ScaleUniform), Color::WHITE);
+    }
 
     #[test]
     fn center_translate_handles_draw_after_idle_with_stronger_fill_and_edges() {

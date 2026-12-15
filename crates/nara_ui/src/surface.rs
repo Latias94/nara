@@ -205,6 +205,8 @@ impl Ui {
             Surface {
                 document,
                 mode,
+                source_contract: Default::default(),
+                contract_revision: 0,
                 overlay_z_order: 0,
                 #[cfg(feature = "wgpu")]
                 mount_order: self.mount_order,
@@ -459,6 +461,8 @@ impl Ui {
 pub(crate) struct Surface {
     pub(crate) document: UiDocument,
     pub(crate) mode: UiSurfaceMode,
+    pub(crate) source_contract: crate::UiDataSource,
+    pub(crate) contract_revision: u64,
     pub(crate) overlay_z_order: i32,
     #[cfg(feature = "wgpu")]
     mount_order: u64,

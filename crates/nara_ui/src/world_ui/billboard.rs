@@ -4,13 +4,13 @@ use nara_scene::spatial::GlobalTransform3d;
 
 use super::WorldUiBillboard;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct BillboardCamera {
     facing: CameraFacing,
     up: Vec3,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum CameraFacing {
     Eye(Vec3),
     Parallel(Vec3),

@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -12,10 +12,13 @@ use nara_asset::{
 };
 #[cfg(test)]
 use nara_core::vfs::DirAssetSource;
-use nara_core::{Affine2, AssetId, Color, EntityUuid, Vec2};
+use nara_core::{Aabb3d, Affine2, Affine3A, AssetId, Color, EntityUuid, Vec2, Vec3};
 use nara_ecs::{Component, Entity, EntityWorldMut, Mut, World};
 use nara_editor_core::viewport::{LocalBounds2D, PickCandidate2D, ViewportCamera2D};
-use nara_editor_gizmo::{OverlayFrame, OverlayPrimitive, OverlayStroke};
+use nara_editor_core::{SceneChangeSet, viewport3d::ViewportCamera3D};
+use nara_editor_gizmo::{
+    ColliderOverlay3d, LightOverlay3d, OverlayFrame, OverlayPrimitive, OverlayStroke,
+};
 use nara_reflect::Schema;
 use nara_render_2d::{
     Camera2d, Camera2dPlugin,
@@ -27,8 +30,9 @@ use nara_render_2d::{
     },
 };
 use nara_render_core::{
-    Extent2d, ExtractedViews, RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget,
-    ViewMapping2d, ViewportRect, build_image_render_frame_packet,
+    Extent2d, ExtractedView, ExtractedViews, RenderImage2d, RenderImagePacket, RenderPlugin,
+    RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewMapping3d, ViewportRect,
+    build_image_render_frame_packet,
     gpu::RenderInput,
     image::{ImageAsset, ImagePreparePlugin},
 };
@@ -37,6 +41,10 @@ use nara_scene::{
     spatial::{
         ChildOf, GlobalTransform2d, InheritedVisibility, SpatialPlugin, Transform2d, Visibility,
     },
+};
+use nara_scene::{
+    components::{Collider3dSource, DirectionalLight, PointLight, SpotLight},
+    spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d},
 };
 
 use super::{PreviewAssets, ViewportError};
@@ -50,6 +58,8 @@ struct PreviewEntity(EntityUuid);
 pub(crate) struct PreviewScene {
     runtime: RuntimeInstance,
     camera: Entity,
+    view_3d: RenderViewId,
+    bounds_3d: BTreeMap<EntityUuid, SpatialMarker>,
     target: Handle<RenderImage2d>,
     projection: Option<(ViewportCamera2D, Extent2d)>,
     document: Option<SceneDocument>,
@@ -71,6 +81,7 @@ impl PreviewScene {
         app.add_plugins((
             AssetPlugin,
             SpatialPlugin,
+            Spatial3dPlugin,
             RenderPlugin::default(),
             Camera2dPlugin,
             ImagePreparePlugin,
@@ -91,6 +102,8 @@ impl PreviewScene {
         Ok(Self {
             runtime: RuntimeInstance::start(app)?,
             camera,
+            view_3d: RenderViewId::try_acquire().ok_or(ViewportError::InvalidCamera)?,
+            bounds_3d: Default::default(),
             target,
             projection: None,
             document: None,
@@ -191,7 +204,22 @@ impl PreviewScene {
                 .with_driver_scope(|scope| {
                     scope.with_world_mut(|world| {
                         publish_images(world, pending, retired)?;
-                        apply_rows(world, &mut self.entities, rows, &images, &materials);
+                        let live: HashSet<_> = rows.iter().map(|row| row.id).collect();
+                        let removed: Vec<_> = self
+                            .entities
+                            .keys()
+                            .copied()
+                            .filter(|id| !live.contains(id))
+                            .collect();
+                        apply_rows(
+                            world,
+                            &mut self.entities,
+                            rows,
+                            &images,
+                            &materials,
+                            &removed,
+                            &mut self.bounds_3d,
+                        );
                         Ok::<(), ViewportError>(())
                     })
                 })?
@@ -207,6 +235,121 @@ impl PreviewScene {
             self.document = Some(document.clone());
         }
         Ok(())
+    }
+
+    /// Only validated session deltas enter this path. A new asset binding needs the full
+    /// staging pass so missing resources cannot partially publish a document.
+    pub(crate) fn install_changes(
+        &mut self,
+        document: &SceneDocument,
+        assets: &PreviewAssets,
+        changes: &SceneChangeSet,
+    ) -> Result<(), ViewportError> {
+        if changes.structural_reset || self.asset_root != assets.root {
+            return self.install_document(document, Some(assets));
+        }
+        let mut rows = Vec::with_capacity(changes.added.len() + changes.updated.len());
+        for id in changes.added.iter().chain(&changes.updated) {
+            let Ok(index) = document
+                .entities
+                .binary_search_by_key(id, |entity| entity.id)
+            else {
+                return self.install_document(document, Some(assets));
+            };
+            let row = SceneRow::read(&document.entities[index])?;
+            if let Some(sprite) = &row.sprite
+                && (sprite
+                    .image
+                    .is_some_and(|id| !self.images.contains_key(&id))
+                    || sprite
+                        .material
+                        .is_some_and(|id| !self.materials.contains_key(&id)))
+            {
+                return self.install_document(document, Some(assets));
+            }
+            rows.push(row);
+        }
+        if !rows.is_empty() || !changes.removed.is_empty() {
+            self.document = None;
+            self.runtime.with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    apply_rows(
+                        world,
+                        &mut self.entities,
+                        rows,
+                        &self.images,
+                        &self.materials,
+                        &changes.removed,
+                        &mut self.bounds_3d,
+                    );
+                })
+            })?;
+            self.runtime.drive(Duration::ZERO)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn render_input_3d(
+        &self,
+        camera: ViewportCamera3D,
+        extent: Extent2d,
+    ) -> Result<RenderInput, ViewportError> {
+        let world = self.runtime.world();
+        let mapping = camera
+            .world_to_clip_matrix()
+            .and_then(ViewMapping3d::new)
+            .ok_or(ViewportError::InvalidCamera)?;
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            id: self.view_3d,
+            camera_entity: self.camera,
+            target: RenderTarget::Image(self.target),
+            viewport: ViewportRect::from_extent(extent).ok_or(ViewportError::InvalidExtent)?,
+            mapping: mapping.into(),
+            order: 0,
+            load: ViewLoadOp::Clear(Color::rgb(0.018, 0.024, 0.035)),
+        });
+        let packet = build_image_render_frame_packet(
+            self.runtime.generation().into(),
+            world.resource::<RealTime>().frame,
+            &views,
+            RenderImagePacket::new(self.target, extent)?,
+        )?
+        .ok_or(ViewportError::MissingCamera)?;
+        Ok(RenderInput::capture(world, packet))
+    }
+
+    pub(crate) fn world_3d(&self, id: EntityUuid) -> Option<Affine3A> {
+        self.runtime
+            .world()
+            .get::<GlobalTransform3d>(*self.entities.get(&id)?)
+            .map(GlobalTransform3d::affine)
+    }
+    pub(super) fn marker(&self, id: EntityUuid) -> Option<SpatialMarker> {
+        self.bounds_3d.get(&id).copied()
+    }
+
+    pub(super) fn visible_pose(&self, id: EntityUuid) -> Option<Affine3A> {
+        if !self
+            .runtime
+            .world()
+            .get::<InheritedVisibility>(*self.entities.get(&id)?)?
+            .get()
+        {
+            return None;
+        }
+        self.world_3d(id)
+    }
+
+    pub(crate) fn has_3d(&self) -> bool {
+        !self.bounds_3d.is_empty()
+    }
+    pub(super) fn visible_3d(
+        &self,
+    ) -> impl Iterator<Item = (EntityUuid, SpatialMarker, Affine3A)> + '_ {
+        self.bounds_3d
+            .iter()
+            .filter_map(|(&id, &bounds)| Some((id, bounds, self.visible_pose(id)?)))
     }
 
     pub(crate) fn render_input(
@@ -304,10 +447,138 @@ impl PreviewScene {
     }
 }
 
+pub(super) fn is_3d(entity: &SceneEntity) -> bool {
+    entity.components.keys().any(|key| {
+        matches!(
+            key.as_str(),
+            "nara.Transform3d"
+                | "nara.Camera3dSource"
+                | "nara.Camera3d"
+                | "nara.Mesh3d"
+                | "nara.ModelScene3dSource"
+                | "nara.DirectionalLight"
+                | "nara.SpotLight"
+                | "nara.PointLight"
+                | "nara.Collider3dSource"
+        )
+    })
+}
+
+/// Compact geometry shared by picking, selection framing and the wireframe preview.
+#[derive(Clone, Copy)]
+pub(super) struct SpatialMarker {
+    pub(super) bounds: Aabb3d,
+    pub(super) collider: Option<ColliderOverlay3d>,
+    light: Option<LightOverlay3d>,
+}
+
+impl SpatialMarker {
+    fn read(entity: &SceneEntity) -> Result<Self, ViewportError> {
+        let light = if let Some(light) = typed::<DirectionalLight>(entity)? {
+            Some(LightOverlay3d::Directional {
+                position: Vec3::ZERO,
+                direction: Vec3::NEG_Z,
+                length: 1.,
+                color: light.color,
+            })
+        } else if let Some(light) = typed::<SpotLight>(entity)? {
+            Some(LightOverlay3d::Spot {
+                position: Vec3::ZERO,
+                direction: Vec3::NEG_Z,
+                range: light.range,
+                inner_angle: light.inner_angle,
+                outer_angle: light.outer_angle,
+                color: light.color,
+            })
+        } else {
+            typed::<PointLight>(entity)?.map(|light| LightOverlay3d::Point {
+                position: Vec3::ZERO,
+                range: light.range,
+                color: light.color,
+            })
+        };
+        let mut half = Vec3::splat(if light.is_some() { 0.28 } else { 0.5 });
+        let collider = typed::<Collider3dSource>(entity)?.map(|c| {
+            let radius = c.radius;
+            let half_height = c.half_height;
+            match c.shape.as_str() {
+                "sphere" => {
+                    half = Vec3::splat(radius);
+                    ColliderOverlay3d::Sphere { radius }
+                }
+                "capsule_y" => {
+                    half = Vec3::new(radius, half_height + radius, radius);
+                    ColliderOverlay3d::Capsule {
+                        half_height,
+                        radius,
+                    }
+                }
+                "cylinder_y" => {
+                    half = Vec3::new(radius, half_height, radius);
+                    ColliderOverlay3d::Cylinder {
+                        half_height,
+                        radius,
+                    }
+                }
+                _ => {
+                    half = c.half_extents;
+                    ColliderOverlay3d::Box { half_extents: half }
+                }
+            }
+        });
+        let bounds = Aabb3d::from_center_half_extents(Vec3::ZERO, half)
+            .ok_or(ViewportError::InvalidExtent)?;
+        Ok(Self {
+            bounds,
+            collider,
+            light,
+        })
+    }
+
+    pub(super) fn light(self, world: Affine3A, selected: bool) -> Option<LightOverlay3d> {
+        let mut light = self.light?;
+        let center = world.translation.into();
+        let forward = world.transform_vector3(Vec3::NEG_Z);
+        match &mut light {
+            LightOverlay3d::Directional {
+                position,
+                direction,
+                ..
+            } => {
+                *position = center;
+                *direction = forward;
+            }
+            LightOverlay3d::Spot {
+                position,
+                direction,
+                range,
+                ..
+            } => {
+                *position = center;
+                *direction = forward;
+                if !selected {
+                    *range = range.min(1.0);
+                }
+            }
+            LightOverlay3d::Point {
+                position, range, ..
+            } => {
+                *position = center;
+                if !selected {
+                    *range = range.min(0.28);
+                }
+            }
+        }
+        Some(light)
+    }
+}
+
 struct SceneRow {
     id: EntityUuid,
     parent: Option<EntityUuid>,
     transform: Transform2d,
+    spatial: Transform3d,
+    bounds: Option<SpatialMarker>,
     visibility: Visibility,
     sprite: Option<SpriteSource>,
     collider: Option<ColliderSource>,
@@ -318,6 +589,10 @@ impl SceneRow {
         Ok(Self {
             id: entity.id,
             parent: entity.parent,
+            spatial: typed::<Transform3d>(entity)?.unwrap_or_default(),
+            bounds: is_3d(entity)
+                .then(|| SpatialMarker::read(entity))
+                .transpose()?,
             transform: typed::<Transform2d>(entity)?.unwrap_or_default(),
             visibility: typed::<Visibility>(entity)?.unwrap_or_default(),
             sprite: typed::<SpriteSource>(entity)?,
@@ -355,10 +630,10 @@ fn apply_rows(
     rows: Vec<SceneRow>,
     images: &HashMap<AssetId, PreviewImage>,
     materials: &HashMap<AssetId, Material2dBinding>,
+    removed: &[EntityUuid],
+    bounds: &mut BTreeMap<EntityUuid, SpatialMarker>,
 ) {
-    let mut live = HashSet::with_capacity(rows.len());
     for row in &rows {
-        live.insert(row.id);
         entities.entry(row.id).or_insert_with(|| {
             world
                 .spawn((PreviewEntity(row.id), row.transform, row.visibility))
@@ -373,19 +648,24 @@ fn apply_rows(
             entity.remove::<ChildOf>();
         }
     }
-    entities.retain(|id, entity| {
-        if live.contains(id) {
-            true
-        } else {
-            if let Ok(entity) = world.get_entity_mut(*entity) {
-                entity.despawn();
-            }
-            false
+    for id in removed {
+        bounds.remove(id);
+        if let Some(entity) = entities.remove(id)
+            && let Ok(entity) = world.get_entity_mut(entity)
+        {
+            entity.despawn();
         }
-    });
-
+    }
     for row in rows {
         let mut entity = world.entity_mut(entities[&row.id]);
+        if let Some(local) = row.bounds {
+            bounds.insert(row.id, local);
+        } else {
+            bounds.remove(&row.id);
+        }
+        if entity.get::<Transform3d>() != Some(&row.spatial) {
+            entity.insert(row.spatial);
+        }
         if entity.get::<Transform2d>() != Some(&row.transform) {
             entity.insert(row.transform);
         }

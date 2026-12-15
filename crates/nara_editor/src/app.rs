@@ -99,6 +99,7 @@ pub struct EditorApp {
     inspector_floating: bool,
     console_floating: bool,
     palette_open: bool,
+    palette_index: nara_editor_core::actions::CommandPaletteIndex,
     pending_close: Option<close::PendingClose>,
     file_dialog: Option<files::FileDialog>,
     proposal_review: Option<proposals::ProposalReview>,
@@ -229,6 +230,7 @@ impl EditorApp {
             inspector_floating: false,
             console_floating: false,
             palette_open: false,
+            palette_index: Default::default(),
             pending_close: None,
             file_dialog: None,
             proposal_review: None,
@@ -514,7 +516,11 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
     set_value(store, "nara.status.frame", UiValue::F64(0.0));
     set_bool(store, "nara.palette.open", false);
     set_str(store, "nara.palette.query", "");
-    set_value(store, "nara.palette.rows", palette_items("", None));
+    set_value(
+        store,
+        "nara.palette.rows",
+        palette_items(&mut Default::default(), "", None),
+    );
     set_bool(store, "nara.close.open", false);
     set_str(store, "nara.close.title", "");
     set_str(store, "nara.close.detail", "");

@@ -60,6 +60,7 @@ impl DocumentWorkspace {
             local.gesture.clone(),
             local.selection.clone(),
             local.revision,
+            local.changes.clone(),
         );
         if !local.apply_gesture(gesture, command)? {
             return Ok(false);
@@ -93,6 +94,7 @@ impl DocumentWorkspace {
                     local.gesture,
                     local.selection,
                     local.revision,
+                    local.changes,
                 ) = previous;
                 return Err(error);
             }

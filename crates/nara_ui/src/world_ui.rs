@@ -99,8 +99,18 @@ fn clone_document_mount(source: &SourceComponent, context: &mut ComponentCloneCt
 
 pub(crate) struct MountedWorldSurface {
     source: LiveSource,
+    last: Option<PanelSnapshot>,
+    #[cfg(test)]
+    sync_count: usize,
     pub(crate) id: Option<UiId>,
     pub(crate) error: Option<(AssetSlotRevision, UiAssetError)>,
+}
+
+struct PanelSnapshot {
+    panel: WorldUi3d,
+    spatial: Option<(GlobalTransform3d, bool)>,
+    mode: UiSurfaceMode,
+    revision: u64,
 }
 
 #[derive(Default, Resource)]
@@ -242,11 +252,27 @@ fn sync_world_ui(
 
     for (entity, panel, live, disabled, spatial) in &panels {
         let resolution = Extent2d::new(panel.resolution.width, panel.resolution.height);
-        let (false, Some((global, inherited)), Some(resolution)) = (disabled, spatial, resolution)
-        else {
-            if let Some(id) = mounts.get(&entity).and_then(|mount| mount.id)
-                && let Some(mode) = ui.surface_mode(id)
-            {
+        let pose = spatial
+            .filter(|_| !disabled && resolution.is_some())
+            .map(|(global, visibility)| (*global, visibility.get()));
+        if let Some(mount) = mounts.get_mut(&entity)
+            && let Some(id) = mount.id
+            && let Some(mode) = ui.surface_mode(id)
+        {
+            let revision = ui
+                .document(id)
+                .expect("mounted document")
+                .data()
+                .value_revision();
+            if mount.last.as_ref().is_some_and(|last| {
+                last.spatial == pose
+                    && last.panel == *panel
+                    && last.mode == mode
+                    && last.revision == revision
+            }) {
+                continue;
+            }
+            if pose.is_none() {
                 ui.sync_world_surface(
                     id,
                     mode,
@@ -260,7 +286,19 @@ fn sync_world_ui(
                         billboard: panel.billboard,
                     },
                 );
+                mount.last = Some(PanelSnapshot {
+                    panel: panel.clone(),
+                    spatial: None,
+                    mode,
+                    revision,
+                });
+                #[cfg(test)]
+                {
+                    mount.sync_count += 1;
+                }
             }
+        }
+        let (Some((global, inherited)), Some(resolution)) = (pose, resolution) else {
             continue;
         };
         let mode = UiSurfaceMode::WorldSpace3d {
@@ -278,6 +316,9 @@ fn sync_world_ui(
                 };
                 slot.insert(MountedWorldSurface {
                     source,
+                    last: None,
+                    #[cfg(test)]
+                    sync_count: 0,
                     id: None,
                     error: None,
                 })
@@ -318,7 +359,7 @@ fn sync_world_ui(
                 id,
                 mode,
                 WorldSurfaceSettings {
-                    visible: panel.visible && inherited.get(),
+                    visible: panel.visible && inherited,
                     #[cfg(feature = "wgpu")]
                     interactive: panel.interactive,
                     #[cfg(feature = "wgpu")]
@@ -327,6 +368,21 @@ fn sync_world_ui(
                     billboard: panel.billboard,
                 },
             );
+            let revision = ui
+                .document(id)
+                .expect("claimed document")
+                .data()
+                .value_revision();
+            mount.last = Some(PanelSnapshot {
+                panel: panel.clone(),
+                spatial: pose,
+                mode,
+                revision,
+            });
+            #[cfg(test)]
+            {
+                mount.sync_count += 1;
+            }
         }
     }
     for id in discarded.0.drain(..) {

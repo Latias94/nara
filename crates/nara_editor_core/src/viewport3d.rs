@@ -20,6 +20,7 @@ pub use crate::viewport_common::{AngleSnap, GizmoSnap, GizmoTransformError, Grid
 pub use drop::commit_project_asset_drop_3d;
 pub use drop::{AssetDropError3D, PlacementPreview3D, PlacementSurface3D, commit_asset_drop_3d};
 pub use gizmo::{Gizmo3d, GizmoDelta3d, GizmoDrag3d};
+pub use nara_dev_protocol::gizmo::{GizmoHandle3d, GizmoMode3d, GizmoShape3d, GizmoSpace};
 pub use picking::{PickCandidate3D, PickHit3D, pick_box_3d, pick_ray_3d};
 pub use transform::GizmoSelection3d;
 

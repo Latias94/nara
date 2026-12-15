@@ -24,6 +24,10 @@ impl SelectionState {
         &self.entities
     }
 
+    pub fn anchor(&self) -> Option<EntityUuid> {
+        self.anchor
+    }
+
     pub fn active(&self) -> Option<EntityUuid> {
         self.entities.last().copied()
     }
@@ -65,16 +69,24 @@ impl SelectionState {
                     .and_then(|anchor| visible.iter().position(|id| *id == anchor));
                 let to = visible.iter().position(|id| *id == entity);
                 if let (Some(from), Some(to)) = (from, to) {
-                    self.entities.clear();
-                    self.entities.extend(
-                        visible[from.min(to)..=from.max(to)]
-                            .iter()
-                            .copied()
-                            .filter(|id| *id != entity),
-                    );
-                    self.entities.push(entity);
+                    // Walk from anchor to target so the clicked row always remains active.
+                    let mut seen = BTreeSet::new();
+                    self.entities = (0..=from.abs_diff(to))
+                        .map(|offset| {
+                            visible[if from <= to {
+                                from + offset
+                            } else {
+                                from - offset
+                            }]
+                        })
+                        .filter(|id| *id != entity && seen.insert(*id))
+                        .chain(std::iter::once(entity))
+                        .collect();
                 } else {
-                    self.select(entity, SelectionMode::Replace, visible);
+                    // A page/filter can hide the anchor temporarily. Keep it until a normal
+                    // click, toggle or document removal explicitly establishes a new one.
+                    self.entities = vec![entity];
+                    self.anchor.get_or_insert(entity);
                 }
             }
         }
