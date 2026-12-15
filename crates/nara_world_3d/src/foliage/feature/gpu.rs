@@ -846,6 +846,10 @@ impl FoliageGpu {
         let splat_key = self.cache_heightfield(gpu, splats)?;
         let keys = [height_key, splat_key];
         let workgroups = uniform.workgroups();
+        let max_workgroups =
+            dispatch::dispatch_workgroups_1d(1024 * 1024, FOLIAGE_CULL_3D_CS_COUNT_WORKGROUP_SIZE)
+                [0]
+            .max(workgroups);
         if self
             .scratch
             .as_ref()
@@ -853,12 +857,12 @@ impl FoliageGpu {
         {
             let buffer = gpu.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("nara_foliage3d_scan"),
-                size: u64::from(workgroups) * GROUP_SCAN_SIZE,
+                size: u64::from(max_workgroups) * GROUP_SCAN_SIZE,
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             });
             self.scratch = Some(CullScratch {
-                workgroups,
+                workgroups: max_workgroups,
                 bindings: bind_buffers(
                     gpu.device(),
                     "nara_foliage3d_scan",

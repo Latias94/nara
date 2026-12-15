@@ -250,8 +250,8 @@ impl RenderFeature3d for GpuParticles {
             gpu.collision.prune(&self.collision);
             gpu.compact_indices.prune(self.capture);
             gpu.emitters.retain(|&entity, state| {
-                state.views.retain(|_, bindings| {
-                    bindings.retain(|binding| {
+                state.views.retain(|_, view_state| {
+                    view_state.bindings.retain(|binding| {
                         self.capture.wrapping_sub(binding.used) <= 120
                             && binding
                                 .residency
@@ -259,7 +259,7 @@ impl RenderFeature3d for GpuParticles {
                                 .flatten()
                                 .all(|token| token.is_live())
                     });
-                    !bindings.is_empty()
+                    self.capture.wrapping_sub(view_state.used) <= 120
                 });
                 world.get::<GpuParticleEmitter3d>(entity).is_some()
                     && world
@@ -408,32 +408,54 @@ impl RenderFeature3d for GpuParticles {
                 None,
                 collision.map(|sample| sample.texture.allocation.id()),
             ];
-            let bindings = state.views.entry(view.view.id).or_default();
-            let index = bindings
+            let view_state = state
+                .views
+                .entry(view.view.id)
+                .or_insert_with(|| EmitterViewState {
+                    uniform: buffer(
+                        context,
+                        size_of::<Params>() as u64,
+                        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    ),
+                    collision_uniform: None,
+                    used: self.capture,
+                    bindings: Vec::new(),
+                });
+            view_state.used = self.capture;
+            if collision.is_some() && view_state.collision_uniform.is_none() {
+                view_state.collision_uniform = Some(buffer(
+                    context,
+                    size_of::<Params>() as u64,
+                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                ));
+            }
+            let uses_collision = collision.is_some();
+            let index = view_state
+                .bindings
                 .iter()
                 .position(|binding| {
-                    binding.residency == residency && binding.textures.iter().eq(textures)
+                    binding.uses_collision == uses_collision
+                        && binding.residency == residency
+                        && binding.textures.iter().eq(textures)
                 })
                 .unwrap_or_else(|| {
-                    let mut uniform = || {
-                        buffer(
-                            context,
-                            size_of::<Params>() as u64,
-                            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        )
-                    };
-                    bindings.push(ViewBinding::new(
+                    view_state.bindings.push(ViewBinding::new(
                         device,
                         [&gpu.compute_layout, &gpu.draw_layout],
                         [&gpu.wind_sampler, &gpu.atlas_sampler],
-                        (uniform(), collision.map(|_| uniform())),
+                        (
+                            &view_state.uniform,
+                            uses_collision
+                                .then_some(view_state.collision_uniform.as_ref())
+                                .flatten(),
+                        ),
                         &state.storage,
                         textures,
                         residency,
                     ));
-                    bindings.len() - 1
+                    view_state.bindings.len() - 1
                 });
-            let binding = &mut bindings[index];
+            let binding = &mut view_state.bindings[index];
             binding.used = self.capture;
             let params = |camera: ParticleCamera, collide: bool| {
                 let mut params = Params::new(view, emitter, self.time, range, camera);
@@ -455,12 +477,14 @@ impl RenderFeature3d for GpuParticles {
                 params
             };
             context.write_buffer(
-                &binding.uniform,
+                &view_state.uniform,
                 0,
                 bytemuck::bytes_of(&params(camera, false)),
             );
             if simulate {
-                if let Some((sample, uniform)) = collision.zip(binding.collision_uniform.as_ref()) {
+                if let Some((sample, uniform)) =
+                    collision.zip(view_state.collision_uniform.as_ref())
+                {
                     context.write_buffer(
                         uniform,
                         0,
@@ -879,7 +903,14 @@ struct EmitterGpu {
     storage: Storage,
     // Keep the last submitted emission count until the new pool submits a simulation.
     previous_indirect: Option<wgpu::Buffer>,
-    views: HashMap<RenderViewId, Vec<ViewBinding>>,
+    views: HashMap<RenderViewId, EmitterViewState>,
+}
+
+struct EmitterViewState {
+    uniform: wgpu::Buffer,
+    collision_uniform: Option<wgpu::Buffer>,
+    used: u64,
+    bindings: Vec<ViewBinding>,
 }
 
 struct Storage {
@@ -938,8 +969,7 @@ fn buffer(
 }
 
 struct ViewBinding {
-    uniform: wgpu::Buffer,
-    collision_uniform: Option<wgpu::Buffer>,
+    uses_collision: bool,
     textures: [wgpu::TextureView; 8],
     compute: wgpu::BindGroup,
     draw: wgpu::BindGroup,
@@ -952,7 +982,7 @@ impl ViewBinding {
         device: &wgpu::Device,
         [compute, draw]: [&wgpu::BindGroupLayout; 2],
         [wind_sampler, atlas_sampler]: [&wgpu::Sampler; 2],
-        (uniform, collision_uniform): (wgpu::Buffer, Option<wgpu::Buffer>),
+        (uniform, collision_uniform): (&wgpu::Buffer, Option<&wgpu::Buffer>),
         storage: &Storage,
         textures: [&wgpu::TextureView; 8],
         residency: [Option<GpuAllocationId>; 8],
@@ -979,7 +1009,7 @@ impl ViewBinding {
             LABEL,
             compute,
             &[
-                buffer(0, collision_uniform.as_ref().unwrap_or(&uniform)),
+                buffer(0, collision_uniform.unwrap_or(uniform)),
                 buffer(1, &storage.particles),
                 buffer(2, &storage.alive),
                 buffer(3, &storage.indirect),
@@ -998,7 +1028,7 @@ impl ViewBinding {
             LABEL,
             draw,
             &[
-                buffer(0, &uniform),
+                buffer(0, uniform),
                 texture_binding(5, depth),
                 buffer(6, &storage.particles),
                 buffer(7, &storage.alive),
@@ -1008,8 +1038,7 @@ impl ViewBinding {
             ],
         );
         Self {
-            uniform,
-            collision_uniform,
+            uses_collision: collision_uniform.is_some(),
             textures: textures.map(Clone::clone),
             compute,
             draw,

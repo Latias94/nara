@@ -330,6 +330,7 @@ struct CacheEntry {
 #[derive(Clone, Default)]
 struct IblResidency {
     entries: VecDeque<CacheEntry>,
+    recycled: Vec<EnvironmentViews>,
     sky_history: HashMap<(WorldId, Entity), [u8; 32]>,
     captures: HashMap<CaptureKey, CaptureProgress>,
     atlas: Option<SpecularAtlas>,
@@ -358,6 +359,7 @@ pub(super) struct IblCache {
 impl IblCache {
     pub(super) fn begin_frame(&mut self) {
         self.abort_frame();
+        self.recycle_orphaned_atmospheric();
         self.frame = self.frame.saturating_add(1);
     }
 
@@ -375,6 +377,7 @@ impl IblCache {
             Arc::make_mut(&mut self.published)
                 .sky_history
                 .retain(|camera, _| live_camera(camera));
+            self.recycle_orphaned_atmospheric();
             self.recorded = Arc::clone(&self.published);
         }
         let live = |(owner, entity): CaptureKey| {
@@ -436,6 +439,36 @@ impl IblCache {
         if self.staged.is_empty() {
             self.trim_captures();
         }
+    }
+
+    fn recycle_orphaned_atmospheric(&mut self) {
+        let has_orphan = self.published.entries.iter().any(|entry| {
+            matches!(entry.key, CacheKey::Atmospheric(hash)
+                if !self.published.sky_history.values().any(|active| *active == hash))
+        });
+        if !has_orphan {
+            return;
+        }
+        let state = Arc::make_mut(&mut self.published);
+        let mut retained = VecDeque::with_capacity(state.entries.len());
+        while let Some(entry) = state.entries.pop_front() {
+            let orphaned = matches!(entry.key, CacheKey::Atmospheric(hash)
+                if !state.sky_history.values().any(|active| *active == hash));
+            if orphaned {
+                state.recycled.push(entry.maps);
+            } else {
+                retained.push_back(entry);
+            }
+        }
+        state.entries = retained;
+        self.recorded = Arc::clone(&self.published);
+    }
+
+    fn take_recycled(&mut self, frame: &RenderFramePacket) -> Option<EnvironmentViews> {
+        if self.recorded.recycled.is_empty() {
+            return None;
+        }
+        self.stage(frame).recycled.pop()
     }
 
     pub(super) fn discard(&mut self, target: RenderTarget, stamp: Option<RenderPresentationStamp>) {
@@ -522,6 +555,8 @@ impl IblCache {
         };
         let maps = if let Some(index) = existing {
             self.recorded.entries[index].maps.clone()
+        } else if let Some(recycled) = self.take_recycled(context.frame) {
+            recycled
         } else {
             let slot = self.reserve_slot(context, target_environments)?;
             let irradiance = irradiance_buffer(
@@ -637,8 +672,15 @@ impl IblCache {
             .map(|atlas| &atlas.texture)
             .cloned();
         let state = self.stage(context.frame);
-        let available =
-            (0..maximum).find(|&slot| !state.entries.iter().any(|entry| entry.maps.slot == slot));
+        let current_slots = state.atlas.as_ref().map_or(0, |atlas| atlas.slots);
+        let slot_in_use = |slot: u32, state: &IblResidency| {
+            state.entries.iter().any(|entry| entry.maps.slot == slot)
+                || state.recycled.iter().any(|entry| entry.slot == slot)
+        };
+        let available = (0..current_slots)
+            .find(|&slot| !slot_in_use(slot, state))
+            .or_else(|| state.recycled.pop().map(|entry| entry.slot))
+            .or_else(|| (current_slots..maximum).find(|&slot| !slot_in_use(slot, state)));
         let slot = if let Some(slot) = available {
             slot
         } else {

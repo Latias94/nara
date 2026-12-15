@@ -1,5 +1,4 @@
 use nara::{
-    render3d::SelectionMask3dPass,
     ecs::schedule::IntoScheduleConfigs,
     prelude::*,
     render_core::{graph::PassId, view::RenderExtractSet},
@@ -7,6 +6,7 @@ use nara::{
         RenderPassRegistry,
         post_process::{PostProcessStage, SelectionOutline},
     },
+    render3d::SelectionMask3dPass,
     window::{PrimaryWindowId, Window},
 };
 
@@ -17,7 +17,6 @@ use crate::{
 
 const MASK: PassId = PassId("relay_vault.selection_mask");
 const OUTLINE: PassId = PassId("relay_vault.selection_outline");
-
 
 /// Renders the active objective and the level geometry that can occlude it into a mask.
 #[derive(Component)]
@@ -92,4 +91,3 @@ fn resize_mask(
         });
     }
 }
-

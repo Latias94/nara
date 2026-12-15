@@ -1643,4 +1643,126 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         assert_eq!(report.work.created_buffer_calls, 0);
         assert_eq!(report.work.created_texture_calls, 0);
     }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn shared_dual_camera_dynamic_sky_recycles_slots_without_steady_allocations() {
+        let mut render = Offscreen::new(SIDE, Gpu3dPass::default());
+        let mut world = World::new();
+        let make_sky = |sun_angle: f32| AtmosphericSky3d {
+            ibl_update_interval_frames: 1,
+            sun_direction: nara_core::Quat::from_rotation_y(sun_angle)
+                * AtmosphericSky3d::noon().sun_direction,
+            ..AtmosphericSky3d::noon()
+        };
+        let main_cam = world
+            .spawn((HdrSettings::linear(), Camera3d::default(), make_sky(0.0)))
+            .id();
+        let refl_cam = world
+            .spawn((HdrSettings::linear(), Camera3d::default(), make_sky(0.0)))
+            .id();
+        let material = Material3dAsset::new(Material3dDescriptor {
+            base_color: Color::WHITE,
+            metallic: 1.0,
+            roughness: 0.1,
+            ..Default::default()
+        })
+        .unwrap();
+        world.spawn((
+            Mesh3d::from_mesh(geometry::sphere(1.0, 32, 16).unwrap()),
+            StandardMaterial::from_asset(Arc::new(material)),
+            GlobalTransform3d::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+        let other = RenderImagePacket::new(
+            RenderImage2d::allocate_handle().unwrap(),
+            render.image.extent(),
+        )
+        .unwrap();
+        let main_view = render.camera(main_cam, 0, Vec3::NEG_Z, Vec3::Z * 3.0, 0.85);
+        let refl_view = ExtractedView {
+            target: RenderTarget::Image(other.image()),
+            ..render.camera(refl_cam, 0, Vec3::NEG_Z, Vec3::Z * 3.0, 0.85)
+        };
+        let mut extracted = ExtractedViews::default();
+        extracted.push(refl_view);
+        extracted.push(main_view);
+
+        // Warm up two sky states so both ping-pong atlas slots and irradiance buffers are resident.
+        for angle in [0.0_f32, 0.4] {
+            let sky = make_sky(angle);
+            world.entity_mut(main_cam).insert(sky);
+            world.entity_mut(refl_cam).insert(sky);
+            render.frame += 1;
+            let mut frame = RenderFrameBuilder::new(render.generation, render.frame, &extracted);
+            frame.add_image(other);
+            frame.add_image(render.image);
+            let output = render
+                .renderer
+                .render_frame(&world, &frame.build().unwrap(), &[])
+                .unwrap();
+            render.wait(output.report.submission.clone());
+            render.renderer.check_errors().unwrap();
+        }
+
+        // Subsequent transitions across both cameras must recycle orphaned slots with zero allocs.
+        for angle in [0.8_f32, 1.2, 1.6, 2.0] {
+            let sky = make_sky(angle);
+            world.entity_mut(main_cam).insert(sky);
+            world.entity_mut(refl_cam).insert(sky);
+            render.frame += 1;
+            let mut frame = RenderFrameBuilder::new(render.generation, render.frame, &extracted);
+            frame.add_image(other);
+            frame.add_image(render.image);
+            let output = render
+                .renderer
+                .render_frame(&world, &frame.build().unwrap(), &[])
+                .unwrap();
+            render.wait(output.report.submission.clone());
+            render.renderer.check_errors().unwrap();
+            assert!(
+                output
+                    .report
+                    .pass_ids(RenderFrameTarget::Image(other))
+                    .contains(&BAKE),
+                "reflection target should bake the new shared sky at angle={angle}"
+            );
+            assert_eq!(
+                output.report.work.created_buffer_calls, 0,
+                "angle={angle}: {:?}",
+                output.report.work
+            );
+            assert_eq!(
+                output.report.work.created_texture_calls, 0,
+                "angle={angle}: {:?}",
+                output.report.work
+            );
+            drop(output);
+
+            // Next steady frame at the same angle skips baking on both targets.
+            render.frame += 1;
+            let mut steady = RenderFrameBuilder::new(render.generation, render.frame, &extracted);
+            steady.add_image(other);
+            steady.add_image(render.image);
+            let steady_output = render
+                .renderer
+                .render_frame(&world, &steady.build().unwrap(), &[])
+                .unwrap();
+            render.wait(steady_output.report.submission.clone());
+            render.renderer.check_errors().unwrap();
+            assert!(
+                !steady_output
+                    .report
+                    .pass_ids(RenderFrameTarget::Image(other))
+                    .contains(&BAKE)
+                    && !steady_output
+                        .report
+                        .pass_ids(RenderFrameTarget::Image(render.image))
+                        .contains(&BAKE),
+                "steady frame should reuse cached sky on both targets at angle={angle}"
+            );
+            assert_eq!(steady_output.report.work.created_buffer_calls, 0);
+            assert_eq!(steady_output.report.work.created_texture_calls, 0);
+        }
+    }
 }

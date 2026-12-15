@@ -83,10 +83,18 @@ pub(crate) struct RibbonPoint {
 
 impl VfxScene {
     /// Checks the layers of effects that produced at least one captured instance.
+    #[cfg(feature = "wgpu")]
     pub(crate) fn has_visible(&self, visibility: &nara_render_3d::ViewVisibility) -> bool {
         self.styles
             .iter()
             .any(|style| visibility.sees(style.entity, style.layers))
+    }
+
+    #[cfg(all(not(feature = "wgpu"), test))]
+    pub(crate) fn has_visible(&self, layers: &RenderLayers) -> bool {
+        self.styles
+            .iter()
+            .any(|style| layers.intersects(style.layers))
     }
 
     /// Builds an immutable snapshot. Planning and recording can capture the same world without
