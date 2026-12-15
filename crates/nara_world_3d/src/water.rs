@@ -47,9 +47,9 @@ use self::{
 use crate::{OceanSpectrumConfig, River3d, Water3d, WaterPhase3d};
 pub(crate) use reflection::install_planar_reflection_extraction;
 pub use reflection::{
-    PlanarReflectionEnvironmentOverrides, PlanarReflectionError, PlanarReflectionGuard,
-    PlanarReflectionView3d, WaterPlanarReflection, WaterPlanarReflectionRig3d,
-    WaterPlanarReflections, plan_planar_reflection_view,
+    AlwaysRenderPlanarReflection, PlanarReflectionEnvironmentOverrides, PlanarReflectionError,
+    PlanarReflectionGuard, PlanarReflectionView3d, WaterPlanarReflection,
+    WaterPlanarReflectionRig3d, WaterPlanarReflections, plan_planar_reflection_view,
 };
 
 const CLIPMAP_RINGS: u32 = 10;
@@ -144,6 +144,7 @@ struct PendingWater {
     grid: GridKey,
     uniform: WaterUniform,
     foam: FoamUniform,
+    wake_lifetime: f32,
     anchor: [f64; 2],
     absolute_foam_region: [f64; 4],
     foam_pose: FoamPose,
@@ -350,6 +351,7 @@ impl RenderFeature3d for WaterFeature3d {
         }
         self.elapsed = elapsed;
         self.visible.clear();
+        let wakes = wake_count(self.interactors.iter().copied());
         let mut foam_remaining = gpu::FOAM_LAYERS_PER_SUBMISSION;
         for view in frames.iter().flat_map(|frame| frame.views()) {
             let Some(mask) = self.extraction.view_layers.get(&view.id) else {
@@ -373,12 +375,7 @@ impl RenderFeature3d for WaterFeature3d {
                                     0.0,
                                 );
                             }
-                            water_visible(
-                                frustum,
-                                surface,
-                                self.environment,
-                                !self.interactors.is_empty(),
-                            )
+                            water_visible(frustum, surface, self.environment, wakes)
                         })
                 })
                 .collect::<Vec<_>>();
@@ -403,12 +400,27 @@ impl RenderFeature3d for WaterFeature3d {
                 })
             });
             if !surfaces.is_empty() {
-                let foam_layers = surfaces
-                    .iter()
-                    .take_while(|(_, surface)| !surface.is_river)
-                    .count()
-                    .min(gpu::FOAM_LAYERS_PER_VIEW.min(foam_remaining) as usize)
-                    as u32;
+                let needs_history = wakes != 0
+                    || surfaces.iter().any(|(_, entry)| {
+                        matches!(
+                            entry.surface.component.wave_model,
+                            crate::WaterWaveModel::FftSpectrum(_)
+                        )
+                    })
+                    || self
+                        .gpu
+                        .as_ref()
+                        .is_some_and(|gpu| gpu.has_wake_history(view.id));
+                let foam_layers = if needs_history {
+                    surfaces
+                        .iter()
+                        .take_while(|(_, surface)| !surface.is_river)
+                        .count()
+                        .min(gpu::FOAM_LAYERS_PER_VIEW.min(foam_remaining) as usize)
+                        as u32
+                } else {
+                    0
+                };
                 foam_remaining -= foam_layers;
                 self.visible.insert(
                     view.id,
@@ -708,6 +720,7 @@ impl RenderFeature3d for WaterFeature3d {
                 grid,
                 uniform,
                 foam,
+                wake_lifetime: foam::wake_lifetime(&foam, 0.0),
                 anchor,
                 absolute_foam_region,
                 foam_pose,
@@ -802,6 +815,7 @@ impl RenderFeature3d for WaterFeature3d {
                 (state.flat_ocean.clone(), state.flat_ocean.clone())
             };
             let use_foam = targets.writable
+                && (draw.spectrum.is_some() || draw.wake_lifetime > 0.0)
                 && draw.foam.layers[0] < targets.current.texture().depth_or_array_layers();
             let foam = if use_foam {
                 &targets.current
@@ -970,11 +984,18 @@ fn view_normal_matrix(view: &RenderFeature3dView<'_>) -> Mat3 {
     Mat3::from_cols(right, up, right.cross(up)).transpose()
 }
 
+fn wake_count(samples: impl Iterator<Item = WorldInteractorSample>) -> usize {
+    samples
+        .filter(|sample| sample.row.params[1] > 0.0)
+        .take(crate::interactors::MAX_WORLD_INTERACTORS)
+        .count()
+}
+
 fn water_visible(
     frustum: &SurfaceFrustum,
     surface: &Surface<Water3d>,
     environment: EnvironmentSnapshot3d,
-    wakes: bool,
+    wakes: usize,
 ) -> bool {
     let water = &surface.component;
     if water.infinite_ocean {
@@ -995,11 +1016,7 @@ fn water_visible(
             (amplitude * 0.5).max(fft),
         );
     // Kelvin wake amplitude is bounded by 0.3 * 4 per interactor in world units.
-    let wake_margin = if wakes {
-        1.2 * crate::interactors::MAX_WORLD_INTERACTORS as f32
-    } else {
-        0.0
-    };
+    let wake_margin = 1.2 * wakes as f32;
     Aabb3d::new(-half, half)
         .is_none_or(|bounds| frustum.intersects(bounds, surface.world_from_local, wake_margin))
 }
@@ -1044,13 +1061,13 @@ mod culling_tests {
             local_from_world: transform.inverse(),
         };
         let environment = EnvironmentSnapshot3d::default();
-        assert!(!water_visible(&frustum, &surface, environment, false));
+        assert!(!water_visible(&frustum, &surface, environment, 0));
         surface.component.wave_amplitude = 1.0;
-        assert!(water_visible(&frustum, &surface, environment, false));
+        assert!(water_visible(&frustum, &surface, environment, 0));
         surface.world_from_local = Affine3A::from_translation(Vec3::X * 1_000.0);
-        assert!(!water_visible(&frustum, &surface, environment, false));
+        assert!(!water_visible(&frustum, &surface, environment, 0));
         surface.component.infinite_ocean = true;
-        assert!(water_visible(&frustum, &surface, environment, false));
+        assert!(water_visible(&frustum, &surface, environment, 0));
 
         use nara_scene::{EnvironmentFrame3d, EnvironmentHistory3d, WindPhase3d, WorldWind3d};
         surface.component.infinite_ocean = false;
@@ -1069,7 +1086,7 @@ mod culling_tests {
             &frustum,
             &surface,
             EnvironmentSnapshot3d::capture(&world),
-            false
+            0
         ));
         world.insert_resource(EnvironmentHistory3d::new(EnvironmentFrame3d {
             wind: WorldWind3d { speed: 0.0, ..wind },
@@ -1079,7 +1096,7 @@ mod culling_tests {
             &frustum,
             &surface,
             EnvironmentSnapshot3d::capture(&world),
-            false
+            0
         ));
     }
 

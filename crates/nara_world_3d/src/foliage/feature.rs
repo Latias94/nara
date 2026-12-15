@@ -16,13 +16,13 @@ use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderViewId, ViewDimension,
     gpu::WgpuRenderError,
 };
-use nara_render_data::RenderLayers;
+use nara_render_data::{FoliageSettings3d, RenderLayers};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::{
     GpuWorldInteractor3d, Heightfield3dAsset, MAX_WORLD_INTERACTORS, Terrain3d,
     clipmap::{effective_ring_count, ring_resolution},
-    gpu::{Surface, shadow_view},
+    gpu::{Surface, finite, shadow_view},
     heightfield::SharedHeightfieldBuffers,
 };
 use gpu::{FoliageGpu, FoliageUniform};
@@ -90,6 +90,7 @@ pub struct FoliageFeature3d {
     upload_bytes: Vec<u8>,
     pending: Vec<usize>,
     views: HashMap<RenderViewId, nara_render_3d::ViewVisibility>,
+    reflections: std::collections::HashSet<RenderViewId>,
     elapsed: f64,
     footprints: FootprintTrail,
     stamp: Option<RenderPresentationStamp>,
@@ -153,12 +154,19 @@ impl RenderFeature3d for FoliageFeature3d {
             state.prune_bindings();
         }
         self.views.clear();
+        self.reflections.clear();
         self.views.extend(
             frames
                 .iter()
                 .flat_map(|frame| frame.views())
                 .filter(|view| view.dimension() == ViewDimension::ThreeD)
                 .map(|view| {
+                    if world
+                        .get::<crate::PlanarReflectionGuard>(view.camera_entity)
+                        .is_some()
+                    {
+                        self.reflections.insert(view.id);
+                    }
                     (
                         view.id,
                         nara_render_3d::ViewVisibility::capture(world, view.camera_entity),
@@ -217,9 +225,12 @@ impl RenderFeature3d for FoliageFeature3d {
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
         self.views.get(&view.id).is_some_and(|mask| {
-            self.fields
-                .iter()
-                .any(|field| mask.sees(field.surface.entity, field.layers))
+            let reflection = self.reflections.contains(&view.id);
+            self.fields.iter().any(|field| {
+                mask.sees(field.surface.entity, field.layers)
+                    && effective_distance(&field.surface.component.settings, reflection, None)
+                        .is_some()
+            })
         })
     }
 
@@ -232,6 +243,12 @@ impl RenderFeature3d for FoliageFeature3d {
             .iter()
             .filter(|field| mask.sees(field.surface.entity, field.layers))
         {
+            let settings = &field.surface.component.settings;
+            let Some(distance) =
+                effective_distance(settings, self.reflections.contains(&view.id), Some(0))
+            else {
+                continue;
+            };
             let terrain = field
                 .clipmap(mask.layers())
                 .map_or(&field.surface.component.heightfield, |clipmap| {
@@ -245,7 +262,7 @@ impl RenderFeature3d for FoliageFeature3d {
             )
             .and_then(|bounds| bounds.transformed(field.surface.world_from_local))
             {
-                let extent = Vec3::splat(192.0);
+                let extent = Vec3::splat(distance + blade_reach(settings));
                 if let Some(bounds) = Aabb3d::new(bounds.min() - extent, bounds.max() + extent) {
                     visit(bounds);
                 }
@@ -259,7 +276,7 @@ impl RenderFeature3d for FoliageFeature3d {
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments();
-        self.prepare_blades(view, gpu, board, false, false)?;
+        self.prepare_blades(view, gpu, board, false, None)?;
         self.depth_draws.insert(view.view.id, self.draws.clone());
         Ok(())
     }
@@ -278,7 +295,13 @@ impl RenderFeature3d for FoliageFeature3d {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.prepare_blades(&shadow_view(cascade), gpu, board, false, true)
+        self.prepare_blades(
+            &shadow_view(cascade),
+            gpu,
+            board,
+            false,
+            Some(cascade.cascade_index as u32),
+        )
     }
 
     fn shadow_cascade(
@@ -287,7 +310,9 @@ impl RenderFeature3d for FoliageFeature3d {
         pass: &mut wgpu::RenderPass<'_>,
         _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.record_blades(pass, cascade.camera.view.id, true);
+        if !self.draws.is_empty() {
+            self.record_blades(pass, cascade.camera.view.id, true);
+        }
         Ok(())
     }
 
@@ -298,7 +323,7 @@ impl RenderFeature3d for FoliageFeature3d {
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments();
         let Some(draws) = self.depth_draws.remove(&view.view.id) else {
-            return self.prepare_blades(view, gpu, board, true, false);
+            return self.prepare_blades(view, gpu, board, true, None);
         };
         self.draws = draws;
         self.prepare_pipeline(view, gpu, board, true, false)
@@ -360,8 +385,10 @@ impl FoliageFeature3d {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &nara_render_3d::ViewBlackboard<'_, '_>,
         color: bool,
-        shadow: bool,
+        cascade: Option<u32>,
     ) -> Result<(), WgpuRenderError> {
+        let shadow = cascade.is_some();
+        let reflection = self.reflections.contains(&view.view.id);
         self.begin_recording_submission();
         self.pipeline = None;
         self.lighting = None;
@@ -380,10 +407,16 @@ impl FoliageFeature3d {
             if !mask.sees(field.surface.entity, field.layers) {
                 continue;
             }
+            let Some(distance) =
+                effective_distance(&field.surface.component.settings, reflection, cascade)
+            else {
+                continue;
+            };
             if let Some(uniform) = FoliageUniform::new(
                 &field.surface,
                 field.clipmap(mask.layers()),
                 view,
+                distance,
                 self.elapsed,
                 (device_capacity, wind, light_mask),
             ) {
@@ -499,4 +532,39 @@ impl FoliageFeature3d {
             state.draw(pass, view, shadow, self.draws.clone());
         }
     }
+}
+
+fn view_distance(settings: &FoliageSettings3d) -> f32 {
+    finite(settings.view_distance, 85.0).clamp(0.1, 100_000.0)
+}
+
+fn effective_distance(
+    settings: &FoliageSettings3d,
+    reflection: bool,
+    cascade: Option<u32>,
+) -> Option<f32> {
+    let mut distance = view_distance(settings);
+    if reflection {
+        let scale = finite(settings.reflection_distance_scale, 0.45);
+        if scale <= 0.0 {
+            return None;
+        }
+        distance = (distance * scale).clamp(0.1, 100_000.0);
+    }
+    if let Some(index) = cascade {
+        if !settings.cast_shadows || index > settings.shadow_max_cascade {
+            return None;
+        }
+        distance = finite(settings.shadow_distance.unwrap_or(24.0), 24.0)
+            .clamp(0.1, distance.min(view_distance(settings)));
+    }
+    Some(distance)
+}
+
+fn blade_reach(settings: &FoliageSettings3d) -> f32 {
+    let minimum = finite(settings.blade_height_min, 0.38).clamp(0.01, 64.0);
+    let height = finite(settings.blade_height_max, 0.85).clamp(minimum, 64.0);
+    let width = finite(settings.blade_width, 0.07).clamp(0.002, 16.0);
+    let bend = finite(settings.wind_strength, 0.30).clamp(0.0, 1.5) + 0.31;
+    height * (1.0 + bend.max(1.5)) + 1.27 * width
 }

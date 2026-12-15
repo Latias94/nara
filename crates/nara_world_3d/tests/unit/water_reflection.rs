@@ -300,3 +300,57 @@ fn manually_held_rig_survives_automatic_extraction() {
     extract_planar_reflections(&mut world);
     assert!(world.get::<Camera3d>(rig.camera_entity).is_some());
 }
+
+#[test]
+fn automatic_reflection_follows_pond_visibility_and_external_consumers() {
+    let mut world = World::new();
+    let camera = world.spawn(Camera3d::default()).id();
+    let main = primary_view(camera);
+    let mut rig =
+        WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
+    let mut water = Water3d {
+        size: nara_core::Vec2::splat(2.0),
+        ..Default::default()
+    };
+    let binding = rig.bind_water(&mut water);
+    world.spawn((
+        water,
+        binding,
+        GlobalTransform3d::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+    let owner = world.spawn(rig).id();
+    let mut away = main;
+    let pose = nara_scene::spatial::Transform3d::from_xyz(0.0, 3.0, 6.0)
+        .try_looking_at(Vec3::Z * 12.0, Vec3::Y)
+        .unwrap();
+    away.mapping = Projection3d::Perspective {
+        fov_y: 0.7,
+        near: 0.1,
+        far: None,
+    }
+    .view_mapping(pose.affine().into(), main.viewport)
+    .unwrap()
+    .into();
+    let count = |world: &mut World, view| {
+        let mut views = AdditionalViews::default();
+        views.extend(ViewDimension::ThreeD, [view]);
+        world.insert_resource(views);
+        extract_planar_reflections(world);
+        world
+            .resource::<AdditionalViews>()
+            .views(ViewDimension::ThreeD)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(count(&mut world, main), 2);
+    assert_eq!(count(&mut world, away), 1);
+    assert!(
+        !world
+            .resource::<WaterPlanarReflections>()
+            .0
+            .contains_key(&binding.0)
+    );
+    world.entity_mut(owner).insert(AlwaysRenderPlanarReflection);
+    assert_eq!(count(&mut world, away), 2);
+}

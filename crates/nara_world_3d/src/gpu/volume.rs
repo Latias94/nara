@@ -237,7 +237,7 @@ pub(crate) struct VolumeInputs<'a> {
     pub(crate) depth: &'a wgpu::TextureView,
     pub(crate) source: &'a wgpu::TextureView,
     pub(crate) sampler: &'a wgpu::Sampler,
-    pub(crate) weather: Option<&'a wgpu::TextureView>,
+    pub(crate) weather: Option<[wgpu::BindGroupEntry<'a>; 2]>,
     pub(crate) wind_field: &'a nara_render_3d::WindField3d,
     /// A repeat sampler for passes whose source sampler is a comparison sampler.
     pub(crate) wind_sampler: Option<&'a wgpu::Sampler>,
@@ -547,8 +547,8 @@ impl VolumePass {
                     texture_entry(6, &geometry),
                     texture_entry(12, &input.wind_field.noise),
                 ];
-                if let Some(weather) = input.weather {
-                    raymarch.push(texture_entry(11, weather));
+                if let Some(entries) = input.weather {
+                    raymarch.extend(entries);
                 }
                 if let Some(sampler) = input.wind_sampler {
                     raymarch.push(sampler_entry(13, sampler));

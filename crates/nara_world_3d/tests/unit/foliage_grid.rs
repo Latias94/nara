@@ -1,0 +1,152 @@
+use super::super::{FoliageFeature3d, FoliageSettings3d, effective_distance};
+use super::*;
+use nara_core::camera::rh::proj::directx;
+use nara_render_3d::RenderFeature3d;
+
+#[test]
+fn perspective_grid_covers_the_padded_frustum_with_half_the_threads_or_less() {
+    let axes = [Vec3::X, Vec3::Z];
+    let distance = 85.0;
+    let padding = super::super::blade_reach(&FoliageSettings3d::default()) + 0.6;
+    let axis =
+        |range: [f32; 2]| GridAxis::new(0.0, 0.0, 200.0, 0.30, range.map(f64::from)).unwrap();
+    let full = axis([-distance, distance]).count;
+    for projection in [
+        directx::perspective_infinite_reverse(1.0, 1.6, 0.1),
+        directx::perspective(1.0, 1.6, 0.1, 50.0),
+        nara_render_3d::Projection3d::Perspective {
+            fov_y: 1.0,
+            near: 0.1,
+            far: Some(50.0),
+        }
+        .projection_matrix(nara_core::ViewportRect::new(0, 0, 160, 100).unwrap())
+        .unwrap(),
+    ] {
+        let ranges = footprint(projection, axes, distance, padding, Vec2::ZERO).unwrap();
+        let [x, z] = ranges.map(axis);
+        assert!(x.count * z.count * 2 <= full * full);
+        if projection.z_axis.z != 0.0 {
+            assert!((ranges[1][0] + 50.0 + padding).abs() < 0.01);
+        }
+        assert!(
+            x.count.next_power_of_two() * z.count.next_power_of_two() * 2
+                <= full.next_power_of_two().pow(2)
+        );
+        for i in -85..=85 {
+            for j in -85..=0 {
+                let root = Vec3::new(i as f32, 0.0, j as f32);
+                let p = projection * root.extend(1.0);
+                if root.length() <= distance && p.x.abs() <= p.w && (0.0..=p.w).contains(&p.z) {
+                    for ([min, max], a) in ranges.into_iter().zip(axes) {
+                        assert!(
+                            min <= (root.dot(a) - padding).max(-distance),
+                            "{root:?} outside {ranges:?}"
+                        );
+                        assert!(
+                            max >= (root.dot(a) + padding).min(distance),
+                            "{root:?} outside {ranges:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(footprint(Mat4::ZERO, axes, distance, padding, Vec2::ZERO).is_none());
+}
+
+#[test]
+fn orthographic_grid_keeps_the_offset_cascade_and_rejects_empty_intersections() {
+    let clip = directx::orthographic(2.0, 12.0, -4.0, 4.0, 18.0, 1.0);
+    let ranges = footprint(clip, [Vec3::X, Vec3::Z], 24.0, 2.0, Vec2::ZERO).unwrap();
+    for (v, expected) in ranges.into_iter().flatten().zip([0.0, 14.0, -20.0, 1.0]) {
+        assert!((v - expected).abs() < 0.0001);
+    }
+    assert!(GridAxis::new(30.0, 30.0, 8.0, 0.3, ranges[0].map(f64::from)).is_none());
+}
+
+#[test]
+fn camera_motion_and_rotation_preserve_world_cell_coordinates() {
+    let projection = directx::perspective_infinite_reverse(1.0, 1.6, 0.1);
+    for (eye, yaw) in [(0.0, 0.0), (0.01, 0.3), (-1.21, -0.6)] {
+        let range = footprint(
+            projection * Mat4::from_rotation_y(yaw),
+            [Vec3::X, Vec3::Z],
+            85.0,
+            3.0,
+            Vec2::ZERO,
+        )
+        .unwrap()[0];
+        let grid = GridAxis::new(eye, eye, 100.0, 0.3, range.map(f64::from)).unwrap();
+        for cell in -12..12 {
+            let index = cell - grid.first;
+            assert!((0..i64::from(grid.count)).contains(&index));
+            let world = eye + f64::from(grid.from_eye) + index as f64 * 0.3;
+            assert!((world - cell as f64 * 0.3).abs() < 1e-5);
+        }
+    }
+}
+
+#[test]
+fn cascade_and_reflection_filters_also_control_caster_bounds() {
+    let mut world = nara_ecs::World::new();
+    let camera = world.spawn_empty().id();
+    let frame = crate::gpu::test_frame([(
+        camera,
+        nara_core::ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+    )]);
+    let field = FoliageField3d::new(Arc::new(
+        Heightfield3dAsset::flat(4, 4, Vec2::splat(10.0), 0.0).unwrap(),
+    ));
+    let entity = world
+        .spawn((
+            field,
+            nara_scene::spatial::GlobalTransform3d::IDENTITY,
+            nara_scene::spatial::InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    let mut feature = FoliageFeature3d::default();
+    for enabled in [true, false] {
+        let mut settings = FoliageSettings3d {
+            cast_shadows: enabled,
+            ..Default::default()
+        };
+        world.get_mut::<FoliageField3d>(entity).unwrap().settings = settings;
+        feature.extract(&world, &[&frame]);
+        let mut count = 0;
+        feature.shadow_caster_bounds(&frame.views()[0], &mut |bounds| {
+            count += 1;
+            assert!(bounds.max().x < 35.0);
+        });
+        assert_eq!(count, usize::from(enabled));
+        for index in 0..3 {
+            assert_eq!(
+                effective_distance(&settings, false, Some(index)),
+                (enabled && index == 0).then_some(24.0)
+            );
+        }
+        assert_eq!(effective_distance(&settings, true, None), Some(85.0 * 0.45));
+        settings.reflection_distance_scale = 0.0;
+        assert_eq!(effective_distance(&settings, true, None), None);
+    }
+
+    let mut settings = FoliageSettings3d {
+        shadow_max_cascade: 2,
+        shadow_distance: Some(900.0),
+        reflection_distance_scale: 0.0,
+        ..Default::default()
+    };
+    assert_eq!(
+        effective_distance(&settings, false, Some(2)),
+        Some(settings.view_distance)
+    );
+    settings.shadow_distance = Some(-1.0);
+    assert_eq!(effective_distance(&settings, false, Some(2)), Some(0.1));
+    world.get_mut::<FoliageField3d>(entity).unwrap().settings = settings;
+    feature.extract(&world, &[&frame]);
+    assert!(feature.is_active_for_view(&frame.views()[0]));
+    world
+        .entity_mut(camera)
+        .insert(crate::PlanarReflectionGuard);
+    feature.extract(&world, &[&frame]);
+    assert!(!feature.is_active_for_view(&frame.views()[0]));
+}

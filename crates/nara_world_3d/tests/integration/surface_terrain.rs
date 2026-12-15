@@ -102,7 +102,8 @@ impl RenderFeature3d for FieldProbe {
         );
         assert_eq!(coverage.dirty_tiles, &[0, 1]);
         assert_eq!(height.dirty_tiles, &[0]);
-        assert_eq!(coverage.generation, height.generation);
+        // Static terrain initializes both slots once. Snow keeps advancing independently.
+        assert_eq!(height.generation, coverage.generation.min(2));
         for (i, point) in COVERAGE_POINTS.into_iter().enumerate() {
             copy_texel(
                 gpu,

@@ -401,6 +401,12 @@ fn cloud_weather_map_replaces_and_tracks_the_resident_asset() {
     world.get_mut::<CloudWeatherMap3d>(map).unwrap().image = Some(inline([255, 255, 255, 0]));
     let (covered, _) = scene.render(&world, main);
     let covered = scene.pixels(&covered);
+    world.get_mut::<CloudWeatherMap3d>(map).unwrap().blend = 0.95;
+    let (mixed, _) = scene.render(&world, main);
+    let mixed = scene.capture(&mixed, "weather_blend_095.png");
+    assert_ne!(mixed, covered);
+    assert_ne!(mixed, clear);
+    world.get_mut::<CloudWeatherMap3d>(map).unwrap().blend = 1.0;
     world.get_mut::<CloudWeatherMap3d>(map).unwrap().image = Some(inline([255, 255, 255, 255]));
     let (rain, _) = scene.render(&world, main);
     let rain = scene.pixels(&rain);

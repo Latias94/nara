@@ -200,7 +200,7 @@ struct CloudGpu {
     shadow_bindings: Vec<ShadowBindings>,
 }
 
-pub(crate) fn raymarch_inputs() -> [wgpu::BindGroupLayoutEntry; 3] {
+pub(crate) fn raymarch_inputs() -> [wgpu::BindGroupLayoutEntry; 4] {
     let compute = wgpu::ShaderStages::COMPUTE;
     [
         texture_layout(
@@ -210,6 +210,12 @@ pub(crate) fn raymarch_inputs() -> [wgpu::BindGroupLayoutEntry; 3] {
             wgpu::TextureViewDimension::D3,
         ),
         sampler_layout(5, compute, wgpu::SamplerBindingType::Filtering),
+        texture_layout(
+            14,
+            compute,
+            wgpu::TextureSampleType::Float { filterable: true },
+            wgpu::TextureViewDimension::D2,
+        ),
         texture_layout(
             11,
             compute,
@@ -348,6 +354,8 @@ impl CloudGpu {
         let bindings = if let Some(index) = cached {
             self.shadow_bindings.remove(index)
         } else {
+            let [weather, procedural] =
+                authored::weather_bindings(self.weather_override.as_ref(), &self.weather);
             let group = nara_render_core::gpu::GpuContext::create_bind_group(
                 gpu.device(),
                 &wgpu::BindGroupDescriptor {
@@ -358,8 +366,9 @@ impl CloudGpu {
                         texture_entry(4, &self.noise),
                         sampler_entry(5, &self.sampler),
                         texture_entry(10, image),
-                        texture_entry(11, self.weather_override.as_ref().unwrap_or(&self.weather)),
+                        weather,
                         texture_entry(12, &wind.noise),
+                        procedural,
                     ],
                 },
             );
@@ -726,7 +735,10 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
                 depth,
                 source: &state.noise,
                 sampler: &state.sampler,
-                weather: Some(state.weather_override.as_ref().unwrap_or(&state.weather)),
+                weather: Some(authored::weather_bindings(
+                    state.weather_override.as_ref(),
+                    &state.weather,
+                )),
                 wind_sampler: None,
                 wind_field,
             },

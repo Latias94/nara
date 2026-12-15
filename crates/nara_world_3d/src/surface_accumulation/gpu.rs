@@ -217,7 +217,17 @@ struct CoverageBinding {
     output: GpuAllocationId,
 }
 
+struct HeightVersion {
+    key: super::HeightKey,
+    id: GpuAllocationId,
+    view: wgpu::TextureView,
+}
+
 pub(super) struct AccumulationGpu {
+    // The GPU state and all three versions are scoped to one device epoch.
+    confirmed: Option<HeightVersion>,
+    submitted: Option<HeightVersion>,
+    recorded: Option<HeightVersion>,
     scope: nara_render_3d::WorldFieldScope,
     pub epoch: GpuEpoch,
     height: Compute,
@@ -281,6 +291,9 @@ impl AccumulationGpu {
                 size_of::<Source>() as u64,
                 wgpu::BufferUsages::STORAGE,
             ),
+            confirmed: None,
+            submitted: None,
+            recorded: None,
             height_buffer: None,
             height_groups: HashMap::new(),
             coverage_groups: HashMap::new(),
@@ -302,7 +315,7 @@ impl AccumulationGpu {
                 && key.height.is_none_or(GpuAllocationId::is_live)
         });
         let height_view = height
-            .map(|height| self.record_height(gpu, height))
+            .map(|height| self.height_view(gpu, height))
             .transpose()?;
         if let Some(frame) = frame {
             self.record_coverage(gpu, frame, sources, height.zip(height_view), snapshots)?;
@@ -310,11 +323,69 @@ impl AccumulationGpu {
         Ok(())
     }
 
-    fn record_height(
+    pub(super) fn reuses_height(&self, height: &HeightFrame) -> bool {
+        self.confirmed.as_ref().is_some_and(|v| {
+            height.key().reuses(
+                v.key,
+                v.id,
+                self.submitted.as_ref().map(|pending| pending.key),
+            )
+        })
+    }
+
+    pub(super) fn finish_height(&mut self, submitted: bool) {
+        if let Some(version) = self.recorded.take().filter(|_| submitted) {
+            self.submitted = Some(version);
+        }
+    }
+
+    fn height_view(
         &mut self,
         gpu: &mut SubmissionPassContext<'_>,
         height: &HeightFrame,
     ) -> Result<(GpuAllocationId, wgpu::TextureView), WgpuRenderError> {
+        if self.reuses_height(height) {
+            let verified = self.confirmed.as_ref().unwrap();
+            return Ok((verified.id, verified.view.clone()));
+        }
+        let key = self.scope.key(WorldFieldShared::TERRAIN_HEIGHT);
+        let previous = gpu
+            .previous(key)?
+            .and_then(|field| field.texture.allocation_id);
+        self.confirmed = [self.submitted.take(), self.confirmed.take()]
+            .into_iter()
+            .flatten()
+            .find(|version| Some(version.id) == previous);
+        let dst = gpu.write(key)?;
+        let id = dst.allocation_id.ok_or(WgpuRenderError::DeviceLost)?;
+        let view = dst.target.view.clone();
+        if let Some(verified) = self.confirmed.as_ref().filter(|v| v.key == height.key()) {
+            // Planning has no access to the settled allocation. Fill the second slot once
+            // so either outcome of this submission leaves identical verified contents.
+            gpu.encoder.copy_texture_to_texture(
+                verified.view.texture().as_image_copy(),
+                view.texture().as_image_copy(),
+                view.texture().size(),
+            );
+        } else {
+            self.record_height(gpu, height, id, &view)?;
+        }
+        gpu.publish_write(key, &[0])?;
+        self.recorded = Some(HeightVersion {
+            key: height.key(),
+            id,
+            view: view.clone(),
+        });
+        Ok((id, view))
+    }
+
+    fn record_height(
+        &mut self,
+        gpu: &mut SubmissionPassContext<'_>,
+        height: &HeightFrame,
+        id: GpuAllocationId,
+        view: &wgpu::TextureView,
+    ) -> Result<(), WgpuRenderError> {
         let source = height.asset.heights();
         let device = gpu.device();
         if self
@@ -340,11 +411,6 @@ impl AccumulationGpu {
             self.height_groups.clear();
         }
         upload(gpu, &self.height.params, bytemuck::bytes_of(&height.params))?;
-        let output = gpu.write(self.scope.key(WorldFieldShared::TERRAIN_HEIGHT))?;
-        let id = output
-            .allocation_id
-            .expect("submission fields have allocation IDs");
-        let view = output.target.view.clone();
         let group = self.height_groups.entry(id).or_insert_with(|| {
             let samples = &self.height_buffer.as_ref().unwrap().1;
             bind_group(
@@ -354,14 +420,13 @@ impl AccumulationGpu {
                 &[
                     binding(0, self.height.params.as_entire_binding()),
                     binding(1, samples.as_entire_binding()),
-                    texture_binding(2, &view),
+                    texture_binding(2, view),
                 ],
             )
         });
         self.height
             .dispatch(gpu, group, height.extent.width, height.extent.height, 1);
-        gpu.publish_write(self.scope.key(WorldFieldShared::TERRAIN_HEIGHT), &[0])?;
-        Ok((id, view))
+        Ok(())
     }
 
     fn record_coverage(

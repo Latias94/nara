@@ -1,7 +1,6 @@
 import package::core::scattering::henyey_greenstein;
 import package::pbr::fog_profile::{ViewFog, fog_path};
 import package::post::fullscreen::fullscreen_position;
-import package::world3d::clouds_noise::weather_fields;
 
 // The two volumes share depth sampling, camera-relative rays, and temporal reconstruction.
 public struct VolumeView {
@@ -265,6 +264,7 @@ struct CloudUniform {
 @group(0) @binding(10) var shadow_output: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(11) var weather_map: texture_2d<f32>;
 @group(0) @binding(12) var wind_noise: texture_2d<f32>;
+@group(0) @binding(14) var procedural_weather_tex: texture_2d<f32>;
 
 fn radial_altitude(point: vec3f) -> f32 {
     let radius = clouds.shape.x;
@@ -345,12 +345,10 @@ fn cloud_density(point: vec3f, footprint: f32) -> vec2f {
         let uv = clouds.authored_weather.xy + point.xz * clouds.authored_weather.zw;
         let lod = log2(max(1.0, footprint * length(clouds.authored_weather.zw * vec2f(textureDimensions(weather_map)))));
         authored = textureSampleLevel(weather_map, noise_sampler, uv, lod);
-        if blend < 1.0 && weather_weight > 0.0 {
-            // The sole weather slot now holds authored data. Evaluate the generator directly.
-            procedural = mix(vec3f(0.5), weather_fields(fract(weather_uv)), weather_weight);
-        }
-    } else {
-        procedural = mix(vec3f(0.5), textureSampleLevel(weather_map, noise_sampler, weather_uv, 0.0).rgb, weather_weight);
+    }
+    if blend < 1.0 && weather_weight > 0.0 {
+        let baked = textureSampleLevel(procedural_weather_tex, noise_sampler, fract(weather_uv), 0.0).rgb;
+        procedural = mix(vec3f(0.5), baked, weather_weight);
     }
     let procedural_coverage = clamp(coverage + (procedural.r - 0.5) * clouds.weather.w * variation, 0.0, 1.0);
     let local_coverage = mix(procedural_coverage, authored.r, blend);

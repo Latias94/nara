@@ -70,6 +70,7 @@ impl FoliageUniform {
         surface: &Surface<FoliageField3d>,
         clipmap: Option<&TerrainClipmap>,
         view: &RenderFeature3dView<'_>,
+        distance: f32,
         elapsed: f64,
         (device_capacity, wind_field, light_mask): (
             u32,
@@ -80,11 +81,11 @@ impl FoliageUniform {
         let field = &surface.component;
         let splats = &field.heightfield;
         let terrain = clipmap.map_or(splats, |clipmap| &clipmap.heightfield);
-        let distance = finite(field.settings.view_distance, 85.0).clamp(0.1, 100_000.0);
+        // Keep the same cell lattice across the main, reflection and shadow passes.
         // At most 1024 cells per axis, including the partial cells at both ends.
         let spacing = finite(field.settings.spacing, 0.30)
             .max(0.01)
-            .max(distance / 511.0);
+            .max(super::view_distance(&field.settings).max(distance) / 511.0);
         let camera = view.raster_origin();
         let world_camera = view.temporal.world_position_f64(camera);
         let transform = surface.world_from_local;
@@ -97,7 +98,21 @@ impl FoliageUniform {
         let axes = [x, x.cross(up)];
         let origin = Vec3::from(transform.translation);
         let eye_from_field = camera.as_dvec3() - origin.as_dvec3();
-        let [x, z] = axes.map(|axis| {
+        let padding = super::blade_reach(&field.settings) + 2.0 * spacing;
+        let half_pixel = Vec2::new(
+            1.0 / view.viewport.physical_width as f32,
+            1.0 / view.viewport.physical_height as f32,
+        );
+        let ranges = footprint(
+            view.raster_relative_world_to_clip,
+            axes,
+            distance,
+            padding,
+            half_pixel,
+        )
+        .unwrap_or([[-distance, distance]; 2]);
+        let [x, z] = [0, 1].map(|i| {
+            let axis = axes[i];
             let axis = axis.as_dvec3();
             let extent = axis
                 .dot(Vec3::from(transform.matrix3.x_axis).as_dvec3())
@@ -114,7 +129,7 @@ impl FoliageUniform {
                 axis.dot(eye_from_field),
                 extent,
                 f64::from(spacing),
-                f64::from(distance),
+                ranges[i].map(f64::from),
             )
         });
         let (x, z) = (x?, z?);
@@ -275,6 +290,96 @@ impl FoliageUniform {
     }
 }
 
+// The input already acts on eye-relative positions, including for the light's cascades.
+fn footprint(
+    clip: Mat4,
+    axes: [Vec3; 2],
+    distance: f32,
+    padding: f32,
+    half_pixel: Vec2,
+) -> Option<[[f32; 2]; 2]> {
+    let matrix = clip.as_dmat4();
+    let determinant = matrix.determinant();
+    if !determinant.is_finite() || determinant == 0.0 {
+        return None;
+    }
+    let inverse = matrix.inverse();
+    if !inverse.is_finite() {
+        return None;
+    }
+    let w = clip.row(3);
+    let perspective = w.truncate() != Vec3::ZERO;
+    let mut ranges = [[f32::INFINITY, f32::NEG_INFINITY]; 2];
+    let mut include = |point: Vec3| {
+        for (range, axis) in ranges.iter_mut().zip(axes) {
+            let value = axis.dot(point);
+            range[0] = range[0].min(value);
+            range[1] = range[1].max(value);
+        }
+    };
+    if perspective {
+        // A translated perspective center needs a different cone. Fail open for custom projections.
+        if clip.w_axis.x != 0.0 || clip.w_axis.y != 0.0 || w.w != 0.0 {
+            return None;
+        }
+        include(Vec3::ZERO);
+    }
+    let edge = Vec2::ONE + half_pixel;
+    // Bound all rays at one common axial depth. Clamping each ray independently
+    // can miss edge interiors when a reflection uses an oblique far plane.
+    let inverse_w = inverse.row(3);
+    // Allow for f32 clip rounding at the far plane, especially for forward-Z where
+    // the reciprocal is the difference between nearly equal depth coefficients.
+    let far_reciprocal =
+        inverse_w.w - inverse_w.x.abs() * f64::from(edge.x) - inverse_w.y.abs() * f64::from(edge.y)
+            + inverse_w.z.min(0.0)
+            - f64::from(f32::EPSILON) * inverse_w.abs().max_element();
+    let ray_depth = if perspective {
+        far_reciprocal.max(f64::from(distance * w.truncate().length()).recip())
+    } else {
+        1.0
+    };
+    for x in [-edge.x, edge.x] {
+        for y in [-edge.y, edge.y] {
+            let depths: &[f32] = if perspective { &[1.0] } else { &[0.0, 1.0] };
+            for &z in depths {
+                let corner = inverse * Vec4::new(x, y, z, 1.0).as_dvec4();
+                if !corner.is_finite() {
+                    return None;
+                }
+                let reciprocal = if perspective { ray_depth } else { corner.w };
+                let point = (corner.truncate() / reciprocal).as_vec3();
+                if reciprocal <= 0.0 || !point.is_finite() {
+                    return None;
+                }
+                include(point);
+            }
+        }
+    }
+    if perspective {
+        // Tighten against the distance sphere. For an axis outside a side plane,
+        // its maximum support is the length of its projection onto that plane.
+        for plane in [
+            w * edge.x + clip.row(0),
+            w * edge.x - clip.row(0),
+            w * edge.y + clip.row(1),
+            w * edge.y - clip.row(1),
+        ] {
+            let normal = plane.truncate().try_normalize()?;
+            for (range, axis) in ranges.iter_mut().zip(axes) {
+                let limit = axis.cross(normal).length() * distance;
+                if axis.dot(normal) < 0.0 {
+                    range[1] = range[1].min(limit);
+                } else {
+                    range[0] = range[0].max(-limit);
+                }
+            }
+        }
+    }
+    let padding = padding + distance * (4.0 * f32::EPSILON);
+    Some(ranges.map(|[lo, hi]| [(lo - padding).max(-distance), (hi + padding).min(distance)]))
+}
+
 struct GridAxis {
     first: i64,
     count: u32,
@@ -288,18 +393,21 @@ impl GridAxis {
         eye_from_field: f64,
         extent: f64,
         spacing: f64,
-        distance: f64,
+        [minimum, maximum]: [f64; 2],
     ) -> Option<Self> {
+        if minimum.max(-extent - eye_from_field) > maximum.min(extent - eye_from_field) {
+            return None;
+        }
         let center = (eye / spacing).floor();
         if !(i64::MIN as f64..-(i64::MIN as f64)).contains(&center) {
             return None;
         }
         let eye_offset = (-spacing).mul_add(center, eye);
         let field_offset = eye_offset - eye_from_field;
-        let first = ((eye_offset - distance) / spacing)
+        let first = ((eye_offset + minimum) / spacing)
             .floor()
             .max(((field_offset - extent) / spacing).floor());
-        let last = ((eye_offset + distance) / spacing)
+        let last = ((eye_offset + maximum) / spacing)
             .floor()
             .min(((field_offset + extent) / spacing).floor());
         if first > last {
@@ -943,3 +1051,7 @@ fn bind_buffers<const N: usize>(
         },
     )
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/foliage_grid.rs"]
+mod grid_tests;

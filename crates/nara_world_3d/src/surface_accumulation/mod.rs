@@ -47,6 +47,7 @@ struct AccumulationFrame {
 }
 
 struct HeightFrame {
+    transform: [u32; 12],
     asset: Arc<crate::Heightfield3dAsset>,
     entity: Entity,
     params: HeightParams,
@@ -114,6 +115,9 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
     }
 
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        if self.history.world != Some(world.id()) {
+            self.scopes.clear();
+        }
         self.history.prune(world.id());
         self.surfaces.capture(world, frames);
         let mut previous = std::mem::take(&mut self.scopes);
@@ -251,10 +255,18 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
     ) -> Result<(), WgpuRenderError> {
         for (&scope, field) in &self.scopes {
             if let Some(height) = &field.height {
-                plan.write_texture(
-                    scope.key(WorldFieldShared::TERRAIN_HEIGHT),
-                    field_descriptor(height.extent, None),
-                )?;
+                let key = scope.key(WorldFieldShared::TERRAIN_HEIGHT);
+                if field
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|state| state.reuses_height(height))
+                {
+                    plan.publish_committed(key)?;
+                } else {
+                    let mut descriptor = field_descriptor(height.extent, None);
+                    descriptor.usage |= wgpu::TextureUsages::COPY_DST;
+                    plan.write_texture(key, descriptor)?;
+                }
             }
             if let Some(frame) = &field.accumulation {
                 let extent =
@@ -291,6 +303,16 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
         }
         Ok(())
     }
+    fn finish_frame_extraction(&mut self, submitted: bool) {
+        for state in self
+            .scopes
+            .values_mut()
+            .filter_map(|field| field.gpu.as_mut())
+        {
+            state.finish_height(submitted);
+        }
+    }
+
     fn clear_caches(&mut self) {
         for field in self.scopes.values_mut() {
             field.gpu = None;
@@ -386,7 +408,30 @@ fn distance_to_bounds(bounds: WorldFieldBounds3d, point: [f64; 3]) -> f64 {
         .sum()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct HeightKey {
+    asset: (u64, u64),
+    transform: [u32; 12],
+    bounds: WorldFieldBounds3d,
+    extent: Extent2d,
+}
+
+impl HeightKey {
+    fn reuses(self, confirmed: Self, id: GpuAllocationId, pending: Option<Self>) -> bool {
+        id.is_live() && self == confirmed && pending.is_none_or(|other| self == other)
+    }
+}
+
 impl HeightFrame {
+    fn key(&self) -> HeightKey {
+        HeightKey {
+            asset: (self.asset.id(), self.asset.generation()),
+            transform: self.transform,
+            bounds: self.metadata.bounds,
+            extent: self.extent,
+        }
+    }
+
     fn new(surface: &Surface<Terrain3d>, origin: WorldOriginOffset3d) -> Option<Self> {
         let field = &surface.component.heightfield;
         let half = field.size() * 0.5;
@@ -418,6 +463,7 @@ impl HeightFrame {
         let shape = [field.columns() as u32, field.rows() as u32, 0, 0];
         let resolution = |samples: u32| samples.saturating_mul(2).clamp(256, 1024);
         Some(Self {
+            transform: surface.world_from_local.to_cols_array().map(f32::to_bits),
             asset: field.clone(),
             entity: surface.entity,
             params: HeightParams {
@@ -613,6 +659,33 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn static_height_export_reuses_only_the_same_live_content() {
+        let surface =
+            Surface::new(Entity::PLACEHOLDER, flat_terrain(), Affine3A::IDENTITY).unwrap();
+        let build = || HeightFrame::new(&surface, WorldOriginOffset3d::default()).unwrap();
+        let confirmed = build().key();
+        let lease = GpuAllocation::default();
+        let id = lease.id();
+        let reusable = |next: &HeightFrame| next.key().reuses(confirmed, id, None);
+        assert!(reusable(&build()));
+        let mut next = build();
+        next.transform[9] = 1.0f32.to_bits();
+        assert!(!reusable(&next));
+        assert!(!build().key().reuses(confirmed, id, Some(next.key())));
+        let mut next = build();
+        next.asset = flat_terrain().heightfield;
+        assert!(!reusable(&next));
+        let mut next = build();
+        next.metadata.bounds.min_xz[0] += 1.0;
+        assert!(!reusable(&next));
+        let mut next = build();
+        next.extent.width *= 2;
+        assert!(!reusable(&next));
+        drop(lease);
+        assert!(!reusable(&build()));
     }
 
     #[test]

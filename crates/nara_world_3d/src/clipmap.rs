@@ -60,37 +60,51 @@ pub(crate) struct RingIndices {
 }
 
 impl RingIndices {
-    pub(crate) fn new(resolution: u32) -> Self {
+    pub(crate) fn new(resolution: u32, skirts: bool) -> Self {
         let stride = resolution + 1;
         let inner = resolution / 4..resolution * 3 / 4;
+        let half = resolution / 2;
         let mut indices =
             Vec::with_capacity((6 * (resolution * resolution + 4 * resolution)) as usize);
-        for z in inner.clone() {
-            for x in inner.clone() {
-                indices.extend(grid_cell(x, z, stride));
+        // Both index ranges have four equally sized quadrants in X-major order.
+        let mut ring_start = 0;
+        for center in [true, false] {
+            if !center {
+                ring_start = indices.len() as u32;
             }
-        }
-        let ring_start = indices.len() as u32;
-        for z in 0..resolution {
-            for x in 0..resolution {
-                if !(inner.contains(&x) && inner.contains(&z)) {
-                    indices.extend(grid_cell(x, z, stride));
+            for quadrant in 0..4 {
+                let x0 = (quadrant % 2) * half;
+                let z0 = (quadrant / 2) * half;
+                for z in z0..z0 + half {
+                    for x in x0..x0 + half {
+                        if (inner.contains(&x) && inner.contains(&z)) == center {
+                            indices.extend(grid_cell(x, z, stride));
+                        }
+                    }
                 }
-            }
-        }
-        // Walk clockwise around the rim. The shader decodes the same edge/offset for skirt vertices.
-        for edge in 0..4 {
-            for offset in 0..resolution {
-                let top = |i| match edge {
-                    0 => i,
-                    1 => i * stride + resolution,
-                    2 => resolution * stride + resolution - i,
-                    _ => (resolution - i) * stride,
-                };
-                let a = top(offset);
-                let b = top(offset + 1);
-                let below = stride * (stride + edge) + offset;
-                indices.extend([a, b, below, b, below + 1, below]);
+                if center || !skirts {
+                    continue;
+                }
+                // Preserve the shader's clockwise edge/offset encoding.
+                for edge in 0..4 {
+                    let top = |i| match edge {
+                        0 => i,
+                        1 => i * stride + resolution,
+                        2 => resolution * stride + resolution - i,
+                        _ => (resolution - i) * stride,
+                    };
+                    for offset in 0..resolution {
+                        let a = top(offset);
+                        let b = top(offset + 1);
+                        let x = (a % stride).min(b % stride);
+                        let z = (a / stride).min(b / stride);
+                        if u32::from(x >= half) + 2 * u32::from(z >= half) != quadrant {
+                            continue;
+                        }
+                        let below = stride * (stride + edge) + offset;
+                        indices.extend([a, b, below, b, below + 1, below]);
+                    }
+                }
             }
         }
         Self {

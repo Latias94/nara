@@ -559,14 +559,9 @@ fn hash_environment(
     frame: EnvironmentFrame3d,
     origin: WorldOriginOffset3d,
 ) {
-    [
-        frame.temperature_c,
-        frame.surface_targets.frost,
-        frame.cyclic_phase,
-    ]
-    .map(f32::to_bits)
-    .hash(hash);
-    frame.climate_weights.map(f32::to_bits).hash(hash);
+    let freeze = nara_render_data::freeze_potential(frame);
+    // Canonicalize signed zero across the freezing point.
+    (freeze + 0.0).to_bits().hash(hash);
     origin.accumulated_offset.map(f64::to_bits).hash(hash);
     origin.generation.hash(hash);
 }
@@ -582,10 +577,12 @@ fn ocean_bounds(cameras: impl IntoIterator<Item = [f64; 3]>) -> [[f64; 2]; 2] {
     let mut min = bounds.min;
     let mut max = bounds.max;
     for axis in 0..2 {
-        let center = min[axis].midpoint(max[axis]);
-        let radius = ((max[axis] - min[axis]) * 0.5 + 128.0).min(1024.0);
-        min[axis] = center - radius;
-        max[axis] = center + radius;
+        // Quantize the span too, so independent cameras cannot continuously resize the grid.
+        let span = ((max[axis] - min[axis]).round() + 256.0).min(2048.0);
+        let texel = span / f64::from(SIDE);
+        let start = min[axis].midpoint(max[axis]) - span * 0.5;
+        min[axis] = ((start + 128.0) / texel).round() * texel - 128.0;
+        max[axis] = min[axis] + span;
     }
     [min, max]
 }

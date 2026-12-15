@@ -247,9 +247,11 @@ struct FoamTile {
     pose: FoamPose,
     region: [f64; 4],
     is_fft: bool,
+    wake_lifetime: f32,
 }
 
 pub(super) struct FoamFrame {
+    view: RenderViewId,
     residency: GpuAllocationId,
     view_mask: RenderLayers,
     tiles: Vec<FoamTile>,
@@ -585,6 +587,14 @@ impl WaterGpu {
         maps
     }
 
+    pub(super) fn has_wake_history(&self, view: RenderViewId) -> bool {
+        self.foam_frames.iter().any(|frame| {
+            frame.view == view
+                && frame.residency.is_live()
+                && frame.tiles.iter().any(|tile| tile.wake_lifetime > 0.0)
+        })
+    }
+
     pub(super) fn foam_targets(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
@@ -643,6 +653,11 @@ impl WaterGpu {
                 if let Some((index, tile)) = frame.tiles.iter().enumerate().find(|(_, tile)| {
                     tile.entity == draw.entity && tile.pose.matches(draw.foam_pose)
                 }) {
+                    // An idle layer was never written. Never read its stale texels when a source returns.
+                    if !tile.is_fft && tile.wake_lifetime == 0.0 {
+                        continue;
+                    }
+                    draw.wake_lifetime = super::foam::wake_lifetime(&draw.foam, tile.wake_lifetime);
                     draw.foam.previous_region = relative_region(tile.region, draw.anchor);
                     draw.foam.layers[1] = index as u32 + 1;
                     // Reset crest foam channel if switching between Gerstner and FFT while keeping wake trail.
@@ -661,6 +676,7 @@ impl WaterGpu {
             &mut self.foam_frames[index]
         } else {
             self.foam_frames.push(FoamFrame {
+                view,
                 residency: targets.current_residency,
                 view_mask,
                 tiles: Vec::new(),
@@ -669,6 +685,12 @@ impl WaterGpu {
         };
         // Associate coordinates with the writable lease. A rejected encoder never publishes
         // that lease as previous, so a retry cannot read this frame's uncommitted region.
+        for draw in pending.iter_mut() {
+            if draw.spectrum.is_none() && draw.wake_lifetime == 0.0 {
+                draw.uniform.control[1] = 0;
+            }
+        }
+        frame.view = view;
         frame.view_mask = view_mask;
         frame.tiles.clear();
         frame.tiles.extend(pending.iter().map(|draw| FoamTile {
@@ -676,6 +698,7 @@ impl WaterGpu {
             pose: draw.foam_pose,
             region: draw.absolute_foam_region,
             is_fft: (draw.foam.layers[2] & 1) != 0,
+            wake_lifetime: draw.wake_lifetime,
         }));
         Ok(targets)
     }

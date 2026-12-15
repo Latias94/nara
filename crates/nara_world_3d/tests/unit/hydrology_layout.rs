@@ -142,3 +142,72 @@ fn world_field_scope_preserves_disjoint_and_excluded_hydrology_in_either_order()
         river_layers
     );
 }
+
+#[test]
+fn hydrology_fingerprint_tracks_effective_freeze_only() {
+    let mut scope = HydrologyScope::default();
+    let water = Water3d {
+        size: Vec2::splat(4.0),
+        ..Default::default()
+    };
+    let mut rebuild = |frame| {
+        scope.rebuild(
+            vec![],
+            vec![(Entity::PLACEHOLDER, &water, &GlobalTransform3d::IDENTITY)],
+            frame,
+            WorldOriginOffset3d::default(),
+        );
+        let sample = scope.field.sample_mean_water([1.75, 0.0, 0.0]).unwrap();
+        (scope.content.unwrap().fingerprint, sample.ice_thickness)
+    };
+    let mut frame = EnvironmentFrame3d {
+        temperature_c: 2.0,
+        ..Default::default()
+    };
+    let warm = rebuild(frame);
+    assert_eq!(warm.1, 0.0);
+    frame.cyclic_phase = 0.75;
+    frame.climate_weights = [0.0, 0.0, 1.0, 0.0];
+    frame.temperature_c = 31.0;
+    frame.surface_targets.frost = 1.0;
+    assert_eq!(rebuild(frame), warm);
+    frame.temperature_c = -12.0;
+    let frozen = rebuild(frame);
+    assert_ne!(warm.0, frozen.0);
+    assert!(frozen.1 > 0.0);
+    frame.temperature_c = -30.0;
+    assert_eq!(rebuild(frame), frozen);
+}
+
+#[test]
+fn ocean_bounds_snap_on_both_axes() {
+    let at = |x| ocean_bounds([[x, 9.0, -x]]);
+    assert_eq!(at(0.0), at(0.49));
+    assert_eq!(at(0.51), [[-127.0, -129.0], [129.0, 127.0]]);
+}
+
+#[test]
+fn mean_water_bounds_preserve_rotated_rebased_edges_and_unbounded_oceans() {
+    use nara_core::Affine3A;
+    let mut body = HydrologyWaterBody3d {
+        water: Water3d {
+            size: Vec2::new(12.0, 2.0),
+            ..Default::default()
+        },
+        world_from_local: Affine3A::from_rotation_y(0.8),
+        origin_offset: [1e9, 0.0, -1e9],
+        seconds: 0.0,
+        wind: None,
+    };
+    let mut field = HydrologyField3d::default();
+    field.rebuild([], [body], EnvironmentFrame3d::default());
+    let point = body
+        .world_from_local
+        .transform_point3(Vec3::new(-5.99, 0.0, 0.99));
+    let world = [1e9 + f64::from(point.x), 0.0, -1e9 + f64::from(point.z)];
+    assert!(field.sample_mean_water(world).is_some());
+    assert!(field.sample_mean_water([0.0; 3]).is_none());
+    body.water.infinite_ocean = true;
+    field.rebuild([], [body], EnvironmentFrame3d::default());
+    assert!(field.sample_mean_water([0.0; 3]).is_some());
+}

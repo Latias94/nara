@@ -276,3 +276,28 @@ pub(super) fn wake_affects_surface(
     let bounds = surface.component.size * 0.5 + width;
     start.min(end).cmple(bounds).all() && start.max(end).cmpge(-bounds).all()
 }
+
+// With no source the shader multiplies the wake channel by exp(-decay * dt).
+// Even a saturated wake falls below half a binary16 subnormal after 18 e-folds.
+pub(super) fn wake_lifetime(foam: &FoamUniform, previous: f32) -> f32 {
+    if foam.layers[3] != 0 {
+        18.0
+    } else {
+        (previous - foam.patch_inv[3] * foam.drift_time[2]).max(0.0)
+    }
+}
+
+#[test]
+fn wake_lifetime_preserves_paused_trails_and_expires_after_decay() {
+    let mut foam = FoamUniform::zeroed();
+    assert_eq!(wake_lifetime(&foam, 0.0), 0.0);
+    foam.layers[3] = 1;
+    let initial = wake_lifetime(&foam, 0.0);
+    foam.layers[3] = 0;
+    foam.patch_inv[3] = 2.0;
+    assert_eq!(wake_lifetime(&foam, initial), initial);
+    foam.drift_time[2] = 5.0;
+    let fading = wake_lifetime(&foam, initial);
+    assert!(fading > 0.0 && fading < initial);
+    assert_eq!(wake_lifetime(&foam, fading), 0.0);
+}

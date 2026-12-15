@@ -693,8 +693,33 @@ mod native {
         let drawn = test.draw(&mut world, camera, shot, 0.0);
         let capture = test.take_capture();
         assert!(capture.resident_oceans.is_empty());
-        assert_eq!(capture.resident_foam.len(), 16);
+        assert!(
+            capture.resident_foam.is_empty(),
+            "idle ponds use the shared zero texture"
+        );
         assert!(drawn.changed(&empty, 24) > 1_000);
+        // Exercise the layer cap separately with a moving hull spanning all ponds.
+        let mut state = WorldInteractorState3d::default();
+        let hull = WorldInteractor3d {
+            shape: InteractorShape3d::Sphere { radius: 10.0 },
+            wake_strength: 1.0,
+            velocity_override: Some(Vec3::NEG_Z * 8.0),
+            ..Default::default()
+        };
+        state.extract(
+            0.1,
+            WorldOriginOffset3d::default(),
+            std::iter::once((
+                world.spawn_empty().id(),
+                &hull,
+                &GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, 0.0, -6.0)),
+            )),
+        );
+        world.insert_resource(state);
+        test.capture.lock().unwrap().check_residency = entities.clone();
+        let drawn = test.draw(&mut world, camera, shot, 0.0);
+        let capture = test.take_capture();
+        assert_eq!(capture.resident_foam.len(), 16);
         let unadmitted = entities[1..]
             .iter()
             .find(|entity| !capture.resident_foam.contains(entity))
@@ -826,8 +851,12 @@ mod native {
         assert_eq!(world.resource::<WorldOriginOffset3d>().last_delta, delta);
         shot.eye -= delta;
         shot.target -= delta;
-        let moved = sample(&mut test, world, shot, 0.35);
-        assert!(moved.iter().all(|texel| texel[1] == 0.0));
+        test.capture.lock().unwrap().check_residency = vec![water];
+        test.draw(world, camera, shot, 0.35);
+        assert!(
+            test.take_capture().resident_foam.is_empty(),
+            "motion invalidates the last wake and returns to idle"
+        );
     }
 
     #[test]
