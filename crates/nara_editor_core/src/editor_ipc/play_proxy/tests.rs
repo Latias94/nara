@@ -9,7 +9,7 @@ use nara_reflect::{
 use serde::Deserialize;
 
 use super::*;
-use crate::PrefabApplyWorkspace;
+use crate::DocumentWorkspace;
 
 use crate::editor_ipc::EditorControlServer;
 use crate::play::{
@@ -432,7 +432,7 @@ fn dropped_proxy_releases_its_slot_for_the_same_session() {
 fn socket_reads_report_replacement_and_reject_a_previous_play_fence() {
     let root = tempfile::tempdir().unwrap();
     let mut server = EditorControlServer::bind(root.path(), root.path(), 1).unwrap();
-    let mut workspace = PrefabApplyWorkspace::new();
+    let mut workspace = DocumentWorkspace::new();
     let mut previous = PlayFixture::ready();
     let mut replacement = PlayFixture::ready();
     let reply = capabilities_reply(STAMP);

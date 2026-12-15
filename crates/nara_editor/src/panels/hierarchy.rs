@@ -3,17 +3,32 @@ use std::{collections::HashMap, num::NonZeroUsize};
 use fret_core::UiValue;
 use fret_data::DataStore;
 use nara_core::EntityUuid;
-use nara_editor_core::outliner::{OutlinerQuery, OutlinerRow, OutlinerScanBudget};
+use nara_editor_core::outliner::{
+    OutlinerCursor, OutlinerQuery, OutlinerRow, OutlinerScanBudget, OutlinerSnapshot,
+};
+use nara_editor_core::{DocumentStamp, HierarchyModel};
 
-use super::{get_str, list, obj, set_str, set_value};
+use super::{get_str, list, obj, set_bool, set_str, set_value};
 use crate::workspace::{OutlinerLensKind, Workspace};
 
 const MAX_VISIBLE_ROWS: usize = 200;
 
+#[derive(Default)]
+struct PageStart {
+    cursor: Option<OutlinerCursor>,
+    scanned: usize,
+    matched: usize,
+}
+
 pub struct HierarchyPanel {
     row_to_entity: HashMap<u64, EntityUuid>,
     ordered_entities: Vec<EntityUuid>,
-    last_revision: u64,
+    snapshot: Option<(DocumentStamp, OutlinerSnapshot)>,
+    query: Option<OutlinerQuery>,
+    folds: HierarchyModel,
+    pages: Vec<PageStart>,
+    next: Option<PageStart>,
+    page_changed: bool,
     last_lens: OutlinerLensKind,
     last_query: String,
     last_selection: Vec<EntityUuid>,
@@ -24,7 +39,12 @@ impl Default for HierarchyPanel {
         Self {
             row_to_entity: HashMap::new(),
             ordered_entities: Vec::new(),
-            last_revision: 0,
+            snapshot: None,
+            query: None,
+            folds: HierarchyModel::default(),
+            pages: Vec::new(),
+            next: None,
+            page_changed: false,
             last_lens: OutlinerLensKind::Spatial,
             last_query: String::new(),
             last_selection: Vec::new(),
@@ -34,6 +54,8 @@ impl Default for HierarchyPanel {
 
 impl HierarchyPanel {
     pub fn seed(store: &mut DataStore) {
+        set_bool(store, "nara.hierarchy.more", false);
+        set_bool(store, "nara.hierarchy.back", false);
         set_str(store, "nara.hierarchy.query", "");
         set_str(store, "nara.hierarchy.lens", "spatial");
         set_str(store, "nara.hierarchy.summary", "0 entities");
@@ -62,21 +84,41 @@ impl HierarchyPanel {
         self.ordered_entities[start..=end].to_vec()
     }
 
+    pub fn turn_page(&mut self, forward: bool) -> bool {
+        if forward {
+            let Some(next) = self.next.take() else {
+                return false;
+            };
+            self.pages.push(next);
+        } else if self.pages.pop().is_none() {
+            return false;
+        }
+        self.page_changed = true;
+        true
+    }
+
     pub fn sync(&mut self, store: &mut DataStore, workspace: &Workspace, force: bool) {
         let query = get_str(store, "nara.hierarchy.query")
             .unwrap_or("")
             .to_owned();
-        let revision = workspace.revision();
+        let stamp = workspace.session().stamp();
         let selection = workspace.session().selection().entities();
-        if !force
-            && self.last_revision == revision
-            && self.last_lens == workspace.outliner_lens
-            && self.last_query == query
-            && self.last_selection == selection
+        let rebuild = self.snapshot.as_ref().is_none_or(|(key, _)| *key != stamp);
+        if rebuild {
+            self.snapshot = Some((stamp, workspace.outliner_snapshot()));
+        }
+        if rebuild
+            || self.last_lens != workspace.outliner_lens
+            || self.last_query != query
+            || self.folds != workspace.hierarchy
         {
+            self.query = Some(OutlinerQuery::new(workspace.outliner_lens(&query)));
+            self.pages.clear();
+            self.folds = workspace.hierarchy.clone();
+        } else if !force && !self.page_changed && self.last_selection == selection {
             return;
         }
-        self.last_revision = revision;
+        self.page_changed = false;
         self.last_lens = workspace.outliner_lens;
         self.last_query = query.clone();
         self.last_selection = selection.to_vec();
@@ -87,28 +129,39 @@ impl HierarchyPanel {
         };
         set_str(store, "nara.hierarchy.lens", lens_name);
 
-        let snapshot = workspace.outliner_snapshot();
-        let outliner_query = OutlinerQuery::new(workspace.outliner_lens(&query));
-        const MAX_SCAN: NonZeroUsize = match NonZeroUsize::new(10_000) {
-            Some(n) => n,
-            None => unreachable!(),
-        };
-        let budget = OutlinerScanBudget {
-            max_scanned_entities: MAX_SCAN,
-        };
-        let page = snapshot.page(&outliner_query, budget, None);
-
+        let snapshot = &self.snapshot.as_ref().expect("cached snapshot").1;
+        let query_ref = self.query.as_ref().expect("prepared lens");
+        let filter = query.to_lowercase();
+        let start = self.pages.last();
+        let mut cursor = start.and_then(|p| p.cursor.clone());
+        let mut scanned = start.map_or(0, |p| p.scanned);
+        let mut matched = start.map_or(0, |p| p.matched);
+        let scan_limit = scanned + 10_000;
         self.row_to_entity.clear();
         self.ordered_entities.clear();
-
         let mut rows = Vec::new();
-        let mut total_label = format!(
-            "{} entities",
-            workspace.session().preview_scene().entities.len()
-        );
-        if let Ok(page) = page {
-            for (index, row) in page.rows.into_iter().enumerate() {
-                let row_id = (index as u64) + 1;
+        loop {
+            let budget = OutlinerScanBudget {
+                max_scanned_entities: NonZeroUsize::new(
+                    (MAX_VISIBLE_ROWS - rows.len()).min(scan_limit - scanned),
+                )
+                .expect("positive page budget"),
+            };
+            let page = snapshot
+                .page(query_ref, budget, cursor.as_ref())
+                .expect("cursor stays with its snapshot and query");
+            scanned += page.scanned_entities;
+            cursor = page.next_cursor;
+            for row in page.rows {
+                if let OutlinerRow::PrefabSource(item) = row
+                    && !filter.is_empty()
+                    && !item.name.to_lowercase().contains(&filter)
+                    && !item.asset.to_string().contains(&filter)
+                {
+                    continue;
+                }
+                matched += 1;
+                let row_id = matched as u64;
                 match row {
                     OutlinerRow::SpatialTree(item) => {
                         self.row_to_entity.insert(row_id, item.entity);
@@ -162,15 +215,72 @@ impl HierarchyPanel {
                     }
                 }
             }
-            if page.next_cursor.is_some() {
-                total_label = format!(
-                    "Showing {MAX_VISIBLE_ROWS} of {}+",
-                    workspace.session().preview_scene().entities.len()
-                );
+            if cursor.is_none() || rows.len() == MAX_VISIBLE_ROWS || scanned >= scan_limit {
+                break;
             }
         }
-
+        self.next = cursor.map(|cursor| PageStart {
+            cursor: Some(cursor),
+            scanned,
+            matched,
+        });
+        set_bool(store, "nara.hierarchy.more", self.next.is_some());
+        set_bool(store, "nara.hierarchy.back", !self.pages.is_empty());
+        let total_label = format!("{matched} matched · {scanned} scanned");
         set_str(store, "nara.hierarchy.summary", total_label);
         set_value(store, "nara.hierarchy.rows", list(rows));
     }
+}
+#[cfg(test)]
+#[test]
+fn filtered_query_resumes_after_ten_thousand_candidates() {
+    use crate::workspace::DocumentTab;
+    use nara_editor_core::{EditorDocument, EditorSession};
+    use nara_scene::authoring::{SceneDocument, SceneEntity};
+    let (_copy, mut ws) = crate::workspace::fixture();
+    let mut scene = SceneDocument::new("574fbb23-dd66-4b82-be33-000000001111".parse().unwrap());
+    for i in 1..=10001 {
+        let entity = EntityUuid::try_from_uuid(uuid::Uuid::from_u128(i)).unwrap();
+        scene.entities.push(SceneEntity::new(
+            entity,
+            if i == 10001 { "needle" } else { "haystack" },
+        ));
+    }
+    let session = EditorSession::new(
+        EditorDocument::new(scene).unwrap(),
+        ws.session().registry().clone(),
+    );
+    let id = ws.documents.open_scene(session).unwrap();
+    ws.tabs.push(DocumentTab {
+        id,
+        title: "Large".into(),
+        opened_asset: None,
+    });
+    ws.switch_tab(id);
+    let mut panel = HierarchyPanel::default();
+    let mut store = DataStore::new();
+    HierarchyPanel::seed(&mut store);
+    set_str(&mut store, "nara.hierarchy.query", "needle");
+    panel.sync(&mut store, &ws, false);
+    assert_eq!(
+        get_str(&store, "nara.hierarchy.summary"),
+        Some("0 matched · 10000 scanned")
+    );
+    assert!(panel.turn_page(true));
+    panel.sync(&mut store, &ws, false);
+    assert_eq!(
+        get_str(&store, "nara.hierarchy.summary"),
+        Some("1 matched · 10001 scanned")
+    );
+    assert_eq!(panel.ordered_entities.len(), 1);
+    assert!(panel.turn_page(false));
+    panel.sync(&mut store, &ws, false);
+    assert!(panel.ordered_entities.is_empty());
+    ws.switch_tab(ws.tabs[0].id);
+    ws.outliner_lens = OutlinerLensKind::Prefab;
+    panel.sync(&mut store, &ws, false);
+    assert!(panel.ordered_entities.is_empty());
+    set_str(&mut store, "nara.hierarchy.query", "pOwEr CeLl");
+    panel.sync(&mut store, &ws, false);
+    assert!(!panel.ordered_entities.is_empty());
 }

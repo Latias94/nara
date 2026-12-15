@@ -16,7 +16,7 @@ use super::{
     OverlappingLiveFields, PlayBaselineSnapshot, baseline::override_path,
 };
 use crate::{
-    EditorCommand, EditorError, EditorSession, PrefabApplyWorkspace,
+    DocumentWorkspace, EditorCommand, EditorError, EditorSession,
     document::{check_editable_field, compact_assets},
 };
 
@@ -104,7 +104,7 @@ impl PlayBaselineSnapshot {
     /// Uses the workspace's normal publication and paired history checks.
     pub fn capture_live_batch_in_workspace(
         &self,
-        workspace: &mut PrefabApplyWorkspace,
+        workspace: &mut DocumentWorkspace,
         document: DocumentId,
         samples: &[LiveFieldSample],
         policy: BatchCapturePolicy,

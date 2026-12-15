@@ -11,7 +11,7 @@ const MAX_CONSOLE_ROWS: usize = 250;
 pub struct ConsolePanel {
     last_revision: u64,
     last_search: String,
-    last_filters: [bool; 4],
+    last_filters: [bool; 5],
     last_floating: bool,
 }
 
@@ -50,7 +50,8 @@ impl ConsolePanel {
         let show_warn = get_bool(store, "nara.console.warning").unwrap_or(true);
         let show_err = get_bool(store, "nara.console.error").unwrap_or(true);
         let collapse = get_bool(store, "nara.console.collapse").unwrap_or(false);
-        let filters = [show_info, show_warn, show_err, collapse];
+        let show_success = get_bool(store, "nara.console.success").unwrap_or(true);
+        let filters = [show_info, show_warn, show_err, show_success, collapse];
         if !force
             && self.last_revision == revision
             && self.last_search == search
@@ -70,6 +71,7 @@ impl ConsolePanel {
             if floating { "Dock" } else { "Float" },
         );
 
+        let mut success = 0i64;
         let mut info = 0i64;
         let mut warn = 0i64;
         let mut err = 0i64;
@@ -93,6 +95,10 @@ impl ConsolePanel {
             // LogSeverity enum ordinals in @fret_ui/studio/components/log_console.fret:
             // Info = 0, Warning = 1, Error = 2, Success = 3.
             let (level, enabled) = match entry.severity {
+                DiagnosticSeverity::Info if entry.code.as_deref() == Some("editor.success") => {
+                    success += 1;
+                    (3u64, show_success)
+                }
                 DiagnosticSeverity::Info => {
                     info += 1;
                     (0u64, show_info)
@@ -151,7 +157,7 @@ impl ConsolePanel {
         set_value(
             store,
             "nara.console.severity_counts",
-            severity_counts(info, warn, err, 0),
+            severity_counts(info, warn, err, success),
         );
         set_value(store, "nara.console.rows", list(rows));
     }
@@ -165,4 +171,44 @@ fn severity_counts(info: i64, warning: i64, error: i64, success: i64) -> UiValue
         ("error", bucket(error)),
         ("success", bucket(success)),
     ])
+}
+
+#[cfg(test)]
+#[test]
+fn success_is_counted_and_filterable_separately_from_info() {
+    let (_copy, mut ws) = crate::workspace::fixture();
+    ws.console.clear();
+    ws.info("details");
+    ws.success("saved");
+    let mut store = DataStore::new();
+    ConsolePanel::seed(&mut store);
+    let mut panel = ConsolePanel::default();
+    set_bool(&mut store, "nara.console.info", false);
+    panel.sync(&mut store, &ws, false, false);
+    let rows = |store: &DataStore| {
+        store
+            .get(store.find_path("nara.console.rows").unwrap())
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(rows(&store), 1);
+    set_bool(&mut store, "nara.console.success", false);
+    panel.sync(&mut store, &ws, false, false);
+    assert_eq!(rows(&store), 0);
+    let counts = store
+        .get(store.find_path("nara.console.severity_counts").unwrap())
+        .unwrap()
+        .as_object()
+        .unwrap();
+    assert_eq!(
+        counts
+            .get("success")
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("raw"),
+        Some(&UiValue::I64(1))
+    );
 }

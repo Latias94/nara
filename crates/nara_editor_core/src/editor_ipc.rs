@@ -2,7 +2,7 @@
 //!
 //! Call [`EditorControlServer::poll`] from the host tick after polling supervised Play. The
 //! authenticated transport exposes authoring submissions and read-only Play requests. Human
-//! decisions use [`PrefabApplyWorkspace::decide_proposal`] in the host process.
+//! decisions use [`DocumentWorkspace::decide_proposal`] in the host process.
 
 mod play_proxy;
 
@@ -16,7 +16,7 @@ use nara_dev_protocol::editor_ipc::{
 
 use self::play_proxy::{PlayFence, PlayProxy, PlayRead};
 use crate::{
-    PrefabApplyWorkspace,
+    DocumentWorkspace,
     play::PlayModeSession,
     spatial_ai::{ProposalError, ProposalStatus},
 };
@@ -61,7 +61,7 @@ impl EditorControlServer {
     /// continues polling its own Play session and passes the current session on each editor tick.
     pub fn poll(
         &mut self,
-        workspace: &mut PrefabApplyWorkspace,
+        workspace: &mut DocumentWorkspace,
         mut play: Option<&mut PlayModeSession>,
     ) {
         let _ = workspace.poll_gizmo_lease();

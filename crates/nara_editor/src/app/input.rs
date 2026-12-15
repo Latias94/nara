@@ -1,0 +1,476 @@
+use super::*;
+impl EditorApp {
+    pub(super) fn dispatch_input(
+        &mut self,
+        id: SurfaceId,
+        ui: &mut HostedSurface,
+        event: Option<&InputEvent>,
+        response: &mut InputResponse,
+    ) -> Vec<HostCommand> {
+        let mut commands = Vec::new();
+        let mut mutated = false;
+
+        // Escape cancels pending Inspector drafts when focused on Inspector
+        if id == INSPECTOR
+            && matches!(event, Some(InputEvent::KeyDown { stroke, .. }) if stroke.key == KeyCode::Escape)
+            && self.inspector_panel.cancel_drafts(&mut ui.store, false)
+        {
+            mutated = true;
+            response.consumed = true;
+        }
+
+        if !response.consumed
+            && (id == SCENE || id == HIERARCHY)
+            && let Some(InputEvent::KeyDown { stroke, .. }) = event
+            && stroke.modifiers == Modifiers::default()
+            && let Some(command) = viewport_shortcut(id, &stroke.key)
+        {
+            mutated |= self.execute_command(command, &mut commands);
+            response.consumed = true;
+        }
+
+        // Route viewport pointer & keyboard interaction when ScenePane is active
+        if id == SCENE
+            && let Some(event) = event
+            && let Some(ws) = &mut self.workspace
+        {
+            let (vp_changed, new_sel) =
+                self.viewport
+                    .handle_input(&mut ui.tree, self.viewport_node, event, response, ws);
+            if let Some(sel) = new_sel {
+                ws.select(sel);
+            }
+            if vp_changed {
+                mutated = true;
+            }
+        }
+
+        for published in ui.take_published_actions() {
+            let action = published.action;
+            let edit_key = ui.controls.edit_key_for_action(&action);
+            match &action {
+                UiAction::Trigger {
+                    action: action_id,
+                    payload,
+                    ..
+                } => {
+                    let Some(name) = ui
+                        .store
+                        .action_interner()
+                        .resolve(*action_id)
+                        .map(ToOwned::to_owned)
+                    else {
+                        continue;
+                    };
+                    match name.as_str() {
+                        "nara.menu.command" | "nara.toolbar.command" => {
+                            if let Some(key) = payload.as_ref().and_then(UiValue::as_u64) {
+                                mutated |= self.execute_command(key, &mut commands);
+                            }
+                        }
+                        "nara.palette.open" => {
+                            mutated |= self.execute_command(CMD_PALETTE, &mut commands);
+                        }
+                        "nara.palette.close" => {
+                            self.palette_open = false;
+                            mutated = true;
+                        }
+                        "nara.palette.select" => {
+                            self.palette_open = false;
+                            if let Some(key) = payload.as_ref().and_then(UiValue::as_u64) {
+                                mutated |= self.execute_command(key, &mut commands);
+                            }
+                        }
+                        "nara.palette.submit" => {
+                            self.palette_open = false;
+                            mutated = true;
+                        }
+                        "nara.play.start" => {
+                            mutated |= self.execute_command(CMD_PLAY, &mut commands)
+                        }
+                        "nara.play.pause" => {
+                            mutated |= self.execute_command(CMD_PAUSE, &mut commands)
+                        }
+                        "nara.play.step" => {
+                            mutated |= self.execute_command(CMD_STEP, &mut commands)
+                        }
+                        "nara.play.stop" => {
+                            mutated |= self.execute_command(CMD_STOP, &mut commands)
+                        }
+                        "nara.project.trust" => {
+                            mutated |= self.execute_command(CMD_TRUST, &mut commands)
+                        }
+                        "nara.project.refresh_schema" => {
+                            mutated |= self.execute_command(CMD_REFRESH_SCHEMA, &mut commands);
+                        }
+                        "nara.scene.save" => {
+                            mutated |= self.execute_command(CMD_SAVE, &mut commands)
+                        }
+                        "nara.scene.undo" => {
+                            mutated |= self.execute_command(CMD_UNDO, &mut commands)
+                        }
+                        "nara.scene.redo" => {
+                            mutated |= self.execute_command(CMD_REDO, &mut commands)
+                        }
+                        "nara.live.keep_all" => {
+                            mutated |= self.execute_command(CMD_KEEP_LIVE, &mut commands);
+                        }
+                        "nara.live.keep_field" => {
+                            if let (Some(row_id), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                mutated |= self.inspector_panel.keep_live_row(row_id, ws);
+                            }
+                        }
+                        "nara.live.post_play" => {
+                            if let (Some(choice), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                match choice {
+                                    "keep_all" => mutated |= ws.keep_live_all(),
+                                    "dismiss" => {
+                                        ws.dismiss_post_play();
+                                        mutated = true;
+                                    }
+                                    "review" => {
+                                        ws.post_play_review_open = false;
+                                        commands.push(HostCommand::Show(INSPECTOR));
+                                        mutated = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        "nara.tab.switch" => {
+                            if let (Some(tab_id), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_u64),
+                                &mut self.workspace,
+                            ) && let Some(tab) = ws.tabs.get(tab_id.wrapping_sub(1) as usize)
+                                && ws.switch_tab(tab.id)
+                            {
+                                self.viewport
+                                    .detect_scene_mode(ws.session().document().scene());
+                                mutated = true;
+                            }
+                        }
+                        "nara.project.open" => {
+                            if let Some(path) = get_str(&ui.store, "nara.project.path_input") {
+                                let path = PathBuf::from(path.trim());
+                                mutated |= self.open_project_dir(&path);
+                            }
+                        }
+                        "nara.project.open_preset" => {
+                            if let Some(preset) = payload.as_ref().and_then(UiValue::as_str) {
+                                mutated |= self.open_project_dir(Path::new(preset));
+                            }
+                        }
+                        "nara.close.resolve" => {
+                            if let (Some(choice), Some(plan)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                self.pending_close.take(),
+                            ) {
+                                self.resolve_close(choice, plan, &mut commands);
+                                mutated = true;
+                            }
+                        }
+                        "nara.prefab.confirm_apply" => {
+                            let choice = payload.as_ref().and_then(UiValue::as_str);
+                            if let Some((stamp, edit)) =
+                                self.inspector_panel.pending_prefab_apply.take()
+                                && choice == Some("apply")
+                                && let Some(ws) = &mut self.workspace
+                            {
+                                if ws.session().stamp() == stamp {
+                                    ws.apply_to_prefab(&edit);
+                                } else {
+                                    ws.warn(
+                                        "The document changed. Review the prefab override again.",
+                                    );
+                                }
+                            }
+                            mutated = true;
+                        }
+                        "nara.hierarchy.page" => {
+                            mutated |= self.hierarchy_panel.turn_page(
+                                payload.as_ref().and_then(UiValue::as_str) == Some("more"),
+                            );
+                        }
+                        "nara.hierarchy.select" => {
+                            if let (Some(row_key), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_u64),
+                                &mut self.workspace,
+                            ) && let Some(entity) = self.hierarchy_panel.entity_for_row(row_key)
+                            {
+                                let mods = ui.tree.input_modifiers();
+                                if mods.shift {
+                                    let anchor =
+                                        ws.session().selection().entities().first().copied();
+                                    let range =
+                                        self.hierarchy_panel.range_selection(anchor, entity);
+                                    mutated |= ws.select(range);
+                                } else if mods.primary() {
+                                    mutated |= ws.toggle_select(entity);
+                                } else {
+                                    mutated |= ws.select([entity]);
+                                }
+                            }
+                        }
+                        "nara.hierarchy.fold" => {
+                            if let (Some(row_key), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_u64),
+                                &mut self.workspace,
+                            ) && let Some(entity) = self.hierarchy_panel.entity_for_row(row_key)
+                            {
+                                ws.hierarchy.toggle(entity);
+                                mutated = true;
+                            }
+                        }
+                        "nara.hierarchy.create" => {
+                            mutated |= self.execute_command(CMD_CREATE_ENTITY, &mut commands);
+                        }
+                        "nara.hierarchy.delete" => {
+                            mutated |= self.execute_command(CMD_DELETE_SELECTION, &mut commands);
+                        }
+                        "nara.hierarchy.lens" => {
+                            if let (Some(lens), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                ws.outliner_lens = match lens {
+                                    "prefab" => OutlinerLensKind::Prefab,
+                                    _ => OutlinerLensKind::Spatial,
+                                };
+                                mutated = true;
+                            }
+                        }
+                        "nara.inspector.fold" => {
+                            if let Some(section) = payload.as_ref().and_then(UiValue::as_str) {
+                                mutated |= self.inspector_panel.toggle_section(section);
+                            }
+                        }
+                        "nara.inspector.toggle_bool" => {
+                            if let (Some(row_id), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                mutated |= self.inspector_panel.toggle_bool(row_id, ws);
+                            }
+                        }
+                        "nara.inspector.nudge_dec" => {
+                            if let (Some(row_id), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                mutated |= self.inspector_panel.nudge_number(row_id, -1.0, ws);
+                            }
+                        }
+                        "nara.inspector.nudge_inc" => {
+                            if let (Some(row_id), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                mutated |= self.inspector_panel.nudge_number(row_id, 1.0, ws);
+                            }
+                        }
+                        "nara.inspector.cycle_option" => {
+                            if let (Some(row_id), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                mutated |= self.inspector_panel.cycle_enum(row_id, ws);
+                            }
+                        }
+                        "nara.inspector.assign_asset" => {
+                            if let (Some(row_id), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                mutated |= self.inspector_panel.assign_selected_asset(row_id, ws);
+                            }
+                        }
+                        "nara.inspector.revert" => {
+                            if let (Some(row_id), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                mutated |= self.inspector_panel.revert_field(row_id, ws);
+                            }
+                        }
+                        "nara.inspector.apply_prefab" => {
+                            if let Some(row_id) = payload.as_ref().and_then(UiValue::as_str)
+                                && self.inspector_panel.request_apply_prefab(row_id).is_some()
+                            {
+                                commands.push(HostCommand::Show(SCENE));
+                                mutated = true;
+                            }
+                        }
+                        "nara.inspector.remove_component" => {
+                            if let (Some(sec), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                mutated |= self.inspector_panel.remove_component(sec, ws);
+                            }
+                        }
+                        "nara.inspector.add_component" => {
+                            if let (Some(comp), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                mutated |= self.inspector_panel.add_component(comp, ws);
+                            }
+                        }
+                        "nara.inspector.submit_field" => {
+                            if let (Some(row), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_str),
+                                &mut self.workspace,
+                            ) {
+                                mutated |=
+                                    self.inspector_panel.submit_field(&mut ui.store, ws, row);
+                            }
+                        }
+                        "nara.inspector.commit_name" => {
+                            if let Some(ws) = &mut self.workspace {
+                                mutated |=
+                                    self.inspector_panel.commit_entity_name(&mut ui.store, ws);
+                            }
+                        }
+                        "nara.inspector.apply_drafts" => {
+                            if let Some(ws) = &mut self.workspace {
+                                mutated |=
+                                    self.inspector_panel.apply_pending_drafts(&mut ui.store, ws);
+                            }
+                        }
+                        "nara.inspector.cancel_drafts" => {
+                            mutated |= self.inspector_panel.cancel_drafts(&mut ui.store, true);
+                        }
+                        "nara.inspector.float_toggle" => {
+                            mutated |= self.execute_command(CMD_FLOAT_INSPECTOR, &mut commands);
+                        }
+                        "nara.inspector.pin_toggle" => {
+                            if let Some(ws) = &self.workspace {
+                                self.inspector_panel.toggle_pin(ws.session());
+                                mutated = true;
+                            }
+                        }
+                        "nara.assets.select" => {
+                            if let (Some(key), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_u64),
+                                &mut self.workspace,
+                            ) && let Some(path) = self.assets_panel.path_for_key(key).cloned()
+                            {
+                                ws.selected_asset = Some(path);
+                                mutated = true;
+                            }
+                        }
+                        "nara.assets.open" => {
+                            if let (Some(key), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_u64),
+                                &mut self.workspace,
+                            ) && let Some(path) = self.assets_panel.path_for_key(key).cloned()
+                                && ws.open_asset(&path)
+                            {
+                                self.viewport
+                                    .detect_scene_mode(ws.session().document().scene());
+                                mutated = true;
+                            }
+                        }
+                        "nara.assets.place" => {
+                            if let (Some(key), Some(ws)) = (
+                                payload.as_ref().and_then(UiValue::as_u64),
+                                &mut self.workspace,
+                            ) && let Some(path) = self.assets_panel.path_for_key(key).cloned()
+                            {
+                                let center = self.viewport.camera_2d.center().0;
+                                mutated |= ws.create(center, Some(path), None).is_some();
+                            }
+                        }
+                        "nara.assets.refresh" => {
+                            mutated |= self.execute_command(CMD_REFRESH_ASSETS, &mut commands);
+                        }
+                        "nara.assets.folder" => {
+                            if let Some(idx) = payload.as_ref().and_then(UiValue::as_u64) {
+                                self.assets_panel.set_folder_by_index(idx);
+                                mutated = true;
+                            }
+                        }
+                        "nara.console.clear" => {
+                            if let Some(ws) = &mut self.workspace {
+                                ws.console.clear();
+                                mutated = true;
+                            }
+                        }
+                        "nara.console.float_toggle" => {
+                            mutated |= self.execute_command(CMD_FLOAT_CONSOLE, &mut commands);
+                        }
+                        _ => {}
+                    }
+                }
+                UiAction::SetPath {
+                    path,
+                    phase: phase @ (EditPhase::Live | EditPhase::Cancel),
+                    mode: EditMode::Absolute(value),
+                    ..
+                } if id == INSPECTOR => {
+                    if let Some(name) = ui.store.resolve_path(*path).map(ToOwned::to_owned) {
+                        let text = if *phase == EditPhase::Cancel {
+                            None
+                        } else {
+                            value.as_str()
+                        };
+                        self.inspector_panel.edit_draft(&mut ui.store, &name, text);
+                    }
+                }
+                UiAction::SetPath {
+                    path,
+                    phase: EditPhase::Commit,
+                    mode,
+                    channel: None,
+                    ..
+                } => {
+                    let value = match mode {
+                        EditMode::Absolute(value) => Some(value.clone()),
+                        EditMode::RelativeDelta(_) | EditMode::ScaleRatio(_) => ui
+                            .store
+                            .public_value(*path)
+                            .and_then(|cur| mode.apply_to(cur)),
+                    };
+                    if let Some(value) = value {
+                        let path_name = ui.store.resolve_path(*path).map(ToOwned::to_owned);
+                        let _ = ui.store.set(*path, value.clone());
+                        if let (Some(key), Some(revision)) = (edit_key, ui.store.revision(*path)) {
+                            ui.controls.acknowledge_write(
+                                &mut ui.tree,
+                                &mut ui.store,
+                                key,
+                                fret_base::WriteOutcome::Accepted {
+                                    canonical: value.clone(),
+                                    revision,
+                                },
+                            );
+                        }
+                        if id == INSPECTOR
+                            && let Some(name) = path_name
+                            && let Some(text) = value.as_str()
+                        {
+                            self.inspector_panel
+                                .edit_draft(&mut ui.store, &name, Some(text));
+                        }
+                        mutated = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if mutated {
+            self.dirty_panes = PANE_BITS_ALL;
+            for pane in Self::all_siblings() {
+                commands.push(HostCommand::Redraw(pane));
+            }
+        }
+        commands
+    }
+}

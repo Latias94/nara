@@ -8,7 +8,82 @@ use crate::document::{disk::same_target_path, prefabs, row_index};
 type Sessions<'a> = BTreeMap<DocumentId, &'a EditorSession>;
 type Obligations = BTreeMap<(DocumentId, EntityUuid, PrefabOverridePath), ApplyTarget>;
 
-impl PrefabApplyWorkspace {
+#[derive(Debug, PartialEq, Eq)]
+pub struct SavePlan {
+    pub order: Vec<DocumentId>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CloseRequirements {
+    pub dirty_documents: Vec<DocumentId>,
+    pub untitled_documents: Vec<DocumentId>,
+    pub pending_drafts: usize,
+    pub prefab_save_order: Vec<DocumentId>,
+}
+
+impl CloseRequirements {
+    pub fn is_clean(&self) -> bool {
+        self.pending_drafts == 0
+            && self.dirty_documents.is_empty()
+            && self.untitled_documents.is_empty()
+            && self.prefab_save_order.is_empty()
+    }
+}
+
+impl DocumentWorkspace {
+    pub fn prepare_save_all(&self) -> Result<SavePlan, EditorError> {
+        self.require_idle()?;
+        let state = self.save_state();
+        let mut order = Vec::new();
+        let mut checked = BTreeSet::new();
+        for (&id, session) in &self.sessions {
+            if session.is_dirty() {
+                state.visit(id, &mut Vec::new(), &mut checked, &mut order)?;
+            }
+        }
+        Ok(SavePlan { order })
+    }
+
+    pub fn prepare_close(&self, pending_drafts: usize) -> Result<CloseRequirements, EditorError> {
+        let mut requirements = CloseRequirements {
+            pending_drafts,
+            dirty_documents: Vec::new(),
+            untitled_documents: Vec::new(),
+            prefab_save_order: self.prepare_save_all()?.order,
+        };
+        for (&id, session) in &self.sessions {
+            if session.is_dirty() {
+                requirements.dirty_documents.push(id);
+            }
+            if session.document.path().is_none() {
+                requirements.untitled_documents.push(id);
+            }
+        }
+        Ok(requirements)
+    }
+
+    pub fn save_with_hints(
+        &mut self,
+        id: DocumentId,
+        path: &Path,
+        hint: impl Fn(AssetId) -> Option<nara_core::vfs::VfsPath>,
+    ) -> Result<(), EditorError> {
+        self.require_idle_for_edit()?;
+        let mut next = self.session(id)?.stage_edit();
+        next.refresh_asset_hints(hint);
+        if next.revision() == self.session(id)?.revision() {
+            return self.save_as(id, path);
+        }
+        let projections = self.validate(&self.sources, &[(id, &next)], None, true)?;
+        let original = self.sessions.insert(id, next).expect("open document");
+        if let Err(error) = self.save_as(id, path) {
+            self.sessions.insert(id, original);
+            return Err(error);
+        }
+        self.publish([], projections);
+        Ok(())
+    }
+
     fn save_sessions<'a>(
         &'a self,
         replacements: &[(DocumentId, &'a EditorSession)],
@@ -381,25 +456,33 @@ impl SaveState<'_> {
     }
 
     fn check_cycle(&self, start: DocumentId) -> Result<(), EditorError> {
-        fn visit(
-            state: &SaveState<'_>,
-            document: DocumentId,
-            path: &mut Vec<DocumentId>,
-            checked: &mut BTreeSet<DocumentId>,
-        ) -> Result<(), EditorError> {
-            if let Some(index) = path.iter().position(|id| *id == document) {
-                return Err(EditorError::SaveDependencyCycle(path[index..].to_vec()));
-            }
-            if checked.insert(document) {
-                path.push(document);
-                for dependency in state.prerequisites(document)? {
-                    visit(state, dependency, path, checked)?;
-                }
-                path.pop();
-            }
-            Ok(())
+        self.visit(
+            start,
+            &mut Vec::new(),
+            &mut BTreeSet::new(),
+            &mut Vec::new(),
+        )
+    }
+
+    fn visit(
+        &self,
+        document: DocumentId,
+        path: &mut Vec<DocumentId>,
+        checked: &mut BTreeSet<DocumentId>,
+        order: &mut Vec<DocumentId>,
+    ) -> Result<(), EditorError> {
+        if let Some(index) = path.iter().position(|id| *id == document) {
+            return Err(EditorError::SaveDependencyCycle(path[index..].to_vec()));
         }
-        visit(self, start, &mut Vec::new(), &mut BTreeSet::new())
+        if checked.insert(document) {
+            path.push(document);
+            for dependency in self.prerequisites(document)? {
+                self.visit(dependency, path, checked, order)?;
+            }
+            path.pop();
+            order.push(document);
+        }
+        Ok(())
     }
 }
 

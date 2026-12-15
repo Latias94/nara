@@ -1,9 +1,10 @@
 mod color;
+mod drafts;
 mod numeric;
 mod target;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap},
     rc::Rc,
 };
 
@@ -12,7 +13,8 @@ use fret_data::DataStore;
 use fret_render::Color;
 use nara_core::EntityUuid;
 use nara_editor_core::{
-    EditorCommand, EditorSession, InspectorModel, InspectorValue, PrefabFieldOverride, value_draft,
+    DocumentStamp, EditorCommand, EditorSession, InspectorModel, InspectorValue,
+    PrefabFieldOverride, value_draft,
 };
 use nara_reflect::{
     ComponentFieldPath, ComponentTypeId, ComponentValue, ComponentValueKind, ComponentValueShape,
@@ -25,7 +27,7 @@ use self::{
     },
 };
 use crate::{
-    panels::{get_str, list, obj, set_bool, set_i64, set_str, set_value},
+    panels::{list, obj, set_bool, set_i64, set_str, set_value},
     workspace::Workspace,
 };
 
@@ -50,21 +52,37 @@ enum FieldWidgetKind {
     Text,
 }
 
+// A missing field denotes the selected entity's name. Selection includes its document ID.
+type DraftKey = (Rc<Selection>, Option<FieldKey>);
+
+struct Draft {
+    stamp: DocumentStamp,
+    expected: Vec<Option<ComponentValue>>,
+    text: String,
+}
+
+impl BoundField {
+    fn draft_key(&self) -> DraftKey {
+        (self.target.selection.clone(), Some(self.target.key.clone()))
+    }
+}
+
 #[derive(Default)]
 pub struct InspectorPanel {
     collapsed_sections: BTreeSet<ComponentTypeId>,
     fields: HashMap<String, BoundField>,
     removals: HashMap<String, ComponentRemoval>,
     add_options: HashMap<String, AddComponent>,
-    pending_drafts: BTreeMap<String, String>,
-    pub pending_prefab_apply: Option<PrefabFieldOverride>,
+    pending_drafts: HashMap<DraftKey, Draft>,
+    pub pending_prefab_apply: Option<(DocumentStamp, PrefabFieldOverride)>,
     pub pinned: bool,
     pinned_selection: Vec<EntityUuid>,
-    last_revision: u64,
+    last_revision: Option<DocumentStamp>,
     last_selection: Vec<EntityUuid>,
     last_floating: bool,
     last_live_count: usize,
     selection_snapshot: Option<Rc<Selection>>,
+    expected_name: String,
 }
 
 impl InspectorPanel {
@@ -81,16 +99,28 @@ impl InspectorPanel {
         set_value(store, "nara.inspector.add_options", list([]));
     }
 
+    pub fn draft_count(&self) -> usize {
+        self.pending_drafts.len()
+    }
+
     pub fn has_drafts(&self) -> bool {
         !self.pending_drafts.is_empty()
     }
 
-    pub fn cancel_drafts(&mut self, store: &mut DataStore) -> bool {
-        if self.pending_drafts.is_empty() {
+    pub fn cancel_drafts(&mut self, store: &mut DataStore, all: bool) -> bool {
+        let count = self.draft_count();
+        self.pending_drafts.retain(|(selection, _), _| {
+            !all && Some(selection) != self.selection_snapshot.as_ref()
+        });
+        if self.draft_count() == count {
             return false;
         }
-        self.pending_drafts.clear();
-        set_i64(store, "nara.inspector.draft_count", 0);
+        set_str(store, "nara.inspector.notice", "");
+        set_i64(
+            store,
+            "nara.inspector.draft_count",
+            self.draft_count() as i64,
+        );
         true
     }
 
@@ -119,7 +149,14 @@ impl InspectorPanel {
         force: bool,
     ) {
         let session = workspace.session();
-        let revision = workspace.revision();
+        let revision = session.stamp();
+        if self
+            .last_revision
+            .is_some_and(|stamp| stamp.id != revision.id)
+        {
+            self.pinned = false;
+            self.pinned_selection.clear();
+        }
         let active_selection = if self.pinned && !self.pinned_selection.is_empty() {
             self.pinned_selection.as_slice()
         } else {
@@ -128,14 +165,14 @@ impl InspectorPanel {
         let live_count = workspace.live_deltas.len();
 
         if !force
-            && self.last_revision == revision
+            && self.last_revision == Some(revision)
             && self.last_selection == active_selection
             && self.last_floating == floating
             && self.last_live_count == live_count
         {
             return;
         }
-        self.last_revision = revision;
+        self.last_revision = Some(revision);
         self.last_selection = active_selection.to_vec();
         self.last_floating = floating;
         self.last_live_count = live_count;
@@ -148,6 +185,9 @@ impl InspectorPanel {
         );
 
         let selection = Rc::new(Selection::for_entities(session, active_selection));
+        if self.selection_snapshot.as_ref() != Some(&selection) {
+            set_str(store, "nara.inspector.notice", "");
+        }
         self.selection_snapshot = Some(Rc::clone(&selection));
         let model = if self.pinned && !self.pinned_selection.is_empty() {
             InspectorModel::new(
@@ -184,7 +224,12 @@ impl InspectorPanel {
                 };
                 set_str(store, "nara.inspector.subtitle", subtitle);
                 set_bool(store, "nara.inspector.single_selected", true);
-                set_str(store, "nara.inspector.entity_name", &single.name);
+                self.expected_name.clone_from(&single.name);
+                let name = self
+                    .pending_drafts
+                    .get(&(selection.clone(), None))
+                    .map_or(&single.name, |draft| &draft.text);
+                set_str(store, "nara.inspector.entity_name", name);
             }
             many => {
                 set_str(
@@ -279,10 +324,9 @@ impl InspectorPanel {
                 let field_path = field.schema.path().to_string();
                 let override_edit = single_overrides
                     .iter()
-                    .find(|ov| {
-                        ov.address
-                            .ends_with(&format!("{}::{field_path}", component.id.as_str()))
-                            || ov.address == format!("{}.{field_path}", component.id.as_str())
+                    .find(|edit| {
+                        edit.path().component() == &component.id
+                            && edit.path().field() == field.schema.path()
                     })
                     .cloned();
                 let overridden = override_edit.is_some()
@@ -305,7 +349,9 @@ impl InspectorPanel {
                 // Check for live Play diff on single-selected entity
                 let (has_live_diff, live_diff_text) = if let [single] = rows_ref.as_slice() {
                     let key = (single.id, component.id.clone(), field.schema.path().clone());
-                    if let Some(delta) = workspace.live_deltas.get(&key) {
+                    if workspace.live_document() == Some(revision.id)
+                        && let Some(delta) = workspace.live_deltas.get(&key)
+                    {
                         (
                             true,
                             format!(
@@ -348,10 +394,10 @@ impl InspectorPanel {
                 }
 
                 let displayed_text = self
-                    .pending_drafts
+                    .fields
                     .get(&row_id)
-                    .cloned()
-                    .unwrap_or(value_text);
+                    .and_then(|bound| self.pending_drafts.get(&bound.draft_key()))
+                    .map_or(value_text, |draft| draft.text.clone());
                 let kind_str = match widget_kind {
                     FieldWidgetKind::Bool => "bool",
                     FieldWidgetKind::Number => "number",
@@ -401,101 +447,6 @@ impl InspectorPanel {
             "nara.inspector.draft_count",
             self.pending_drafts.len() as i64,
         );
-    }
-
-    /// Commits a field edit when the user presses Enter inside an Inspector `text_input`.
-    pub fn commit_row_text(
-        &mut self,
-        store: &mut DataStore,
-        row_index: usize,
-        text: String,
-        workspace: &mut Workspace,
-    ) -> bool {
-        let Some(row_id) = store
-            .find_path("nara.inspector.rows")
-            .and_then(|p| store.get(p))
-            .and_then(UiValue::as_list)
-            .and_then(|rows| rows.get(row_index))
-            .and_then(UiValue::as_object)
-            .and_then(|m| m.get("id"))
-            .and_then(UiValue::as_str)
-            .map(ToOwned::to_owned)
-        else {
-            return false;
-        };
-        let Some(bound) = self.fields.get(&row_id).cloned() else {
-            return false;
-        };
-        let parsed = match bound.kind {
-            FieldWidgetKind::Color => {
-                let shared = match agreement(&bound.expected) {
-                    InspectorValue::Shared(v) => Some(v),
-                    _ => None,
-                };
-                ColorSeed::admit(&bound.expected, shared.as_ref())
-                    .ok_or_else(|| "Color field unavailable".to_owned())
-                    .and_then(|seed| seed.parse_hex_or_rgba(&text))
-            }
-            _ => parse_field_text(bound.target.field.shape(), &text),
-        };
-        match parsed {
-            Ok(value) => match bound
-                .target
-                .command(workspace.session(), &bound.expected, value)
-            {
-                Ok(Some(cmd)) => {
-                    self.pending_drafts.remove(&row_id);
-                    set_str(store, "nara.inspector.notice", "");
-                    workspace.apply(cmd)
-                }
-                Ok(None) => {
-                    self.pending_drafts.remove(&row_id);
-                    set_str(store, "nara.inspector.notice", "");
-                    true
-                }
-                Err(error) => {
-                    set_str(store, "nara.inspector.notice", error);
-                    false
-                }
-            },
-            Err(error) => {
-                self.pending_drafts.insert(row_id, text);
-                set_i64(
-                    store,
-                    "nara.inspector.draft_count",
-                    self.pending_drafts.len() as i64,
-                );
-                set_str(store, "nara.inspector.notice", error);
-                false
-            }
-        }
-    }
-
-    pub fn commit_entity_name(&mut self, store: &mut DataStore, workspace: &mut Workspace) -> bool {
-        let Some(selection) = self.selection_snapshot.as_ref() else {
-            return false;
-        };
-        let Some(rows) = selection.rows(workspace.session()) else {
-            return false;
-        };
-        let [single] = rows.as_slice() else {
-            return false;
-        };
-        let expected = single.name.clone();
-        let next = get_str(store, "nara.inspector.entity_name")
-            .unwrap_or("")
-            .to_owned();
-        match selection.rename_command(workspace.session(), &expected, next) {
-            Ok(Some(cmd)) => {
-                set_str(store, "nara.inspector.notice", "");
-                workspace.apply(cmd)
-            }
-            Ok(None) => false,
-            Err(error) => {
-                set_str(store, "nara.inspector.notice", error);
-                false
-            }
-        }
     }
 
     pub fn toggle_bool(&mut self, row_id: &str, workspace: &mut Workspace) -> bool {
@@ -625,7 +576,7 @@ impl InspectorPanel {
     pub fn request_apply_prefab(&mut self, row_id: &str) -> Option<PrefabFieldOverride> {
         let bound = self.fields.get(row_id)?;
         let edit = bound.override_edit.clone()?;
-        self.pending_prefab_apply = Some(edit.clone());
+        self.pending_prefab_apply = Some((self.last_revision?, edit.clone()));
         Some(edit)
     }
 
@@ -663,51 +614,6 @@ impl InspectorPanel {
             return false;
         };
         workspace.keep_live_field(entity, bound.target.key.component, bound.target.key.path)
-    }
-
-    pub fn apply_pending_drafts(
-        &mut self,
-        store: &mut DataStore,
-        workspace: &mut Workspace,
-    ) -> bool {
-        let drafts: Vec<_> = self
-            .pending_drafts
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let mut any = false;
-        for (row_id, text) in drafts {
-            if let Some(bound) = self.fields.get(&row_id).cloned() {
-                let parsed = match bound.kind {
-                    FieldWidgetKind::Color => {
-                        let shared = match agreement(&bound.expected) {
-                            InspectorValue::Shared(v) => Some(v),
-                            _ => None,
-                        };
-                        ColorSeed::admit(&bound.expected, shared.as_ref())
-                            .ok_or_else(|| "Color field unavailable".to_owned())
-                            .and_then(|seed| seed.parse_hex_or_rgba(&text))
-                    }
-                    _ => parse_field_text(&bound.target.shape, &text),
-                };
-                if let Ok(value) = parsed
-                    && let Ok(Some(cmd)) =
-                        bound
-                            .target
-                            .command(workspace.session(), &bound.expected, value)
-                    && workspace.apply(cmd)
-                {
-                    self.pending_drafts.remove(&row_id);
-                    any = true;
-                }
-            }
-        }
-        set_i64(
-            store,
-            "nara.inspector.draft_count",
-            self.pending_drafts.len() as i64,
-        );
-        any
     }
 }
 
@@ -833,4 +739,76 @@ fn format_compact(value: &ComponentValue) -> String {
         ComponentValue::String(s) => format!("\"{s}\""),
         other => format!("{other:?}"),
     }
+}
+#[cfg(test)]
+#[test]
+fn drafts_are_scoped_and_stale_values_cannot_be_committed() {
+    use nara_core::{Vec2, vfs::VfsPath};
+    let (_copy, mut ws) = crate::workspace::fixture();
+    let mut store = DataStore::new();
+    let mut panel = InspectorPanel::default();
+    InspectorPanel::seed(&mut store);
+    let doc = ws.active_tab().id;
+    let b = ws.create(Vec2::ONE, None, None).unwrap();
+    let a = ws.create(Vec2::ZERO, None, None).unwrap();
+    panel.sync(&mut store, &ws, false, false);
+    let (row, bound) = panel
+        .fields
+        .iter()
+        .find(|(_, field)| field.target.key.path.to_string() == "rotation")
+        .map(|(row, bound)| (row.clone(), bound.clone()))
+        .unwrap();
+    panel.record_text(&mut store, Some(&bound), Some("not-a-number"));
+    assert!(!panel.submit_field(&mut store, &mut ws, &row));
+    let shows_invalid = |store: &DataStore| {
+        store
+            .get(store.find_path("nara.inspector.rows").unwrap())
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row.as_object()
+                    .unwrap()
+                    .get("value_text")
+                    .and_then(UiValue::as_str)
+                    == Some("not-a-number")
+            })
+    };
+    ws.select([b]);
+    panel.sync(&mut store, &ws, false, false);
+    assert!(!shows_invalid(&store));
+    assert_eq!(
+        crate::panels::get_str(&store, "nara.inspector.notice"),
+        Some("")
+    );
+    assert!(!panel.cancel_drafts(&mut store, false));
+    assert!(ws.open_asset(&VfsPath::new("sector-2.scene.ron").unwrap()));
+    let entity = ws
+        .documents
+        .session(doc)
+        .unwrap()
+        .document()
+        .scene()
+        .entities
+        .iter()
+        .find(|row| row.id == a)
+        .unwrap()
+        .clone();
+    assert!(ws.apply(EditorCommand::Create(entity)));
+    ws.select([a]);
+    panel.sync(&mut store, &ws, false, false);
+    assert!(!shows_invalid(&store));
+    panel.review_drafts(&mut ws);
+    assert_eq!(ws.active_tab().id, doc);
+    assert_eq!(ws.session().selection().entities(), &[a]);
+    panel.sync(&mut store, &ws, false, false);
+    assert!(shows_invalid(&store));
+    assert!(ws.apply(EditorCommand::Rename {
+        entity: a,
+        name: "Changed".into()
+    }));
+    panel.record_text(&mut store, Some(&bound), Some("1.5"));
+    assert!(!panel.submit_field(&mut store, &mut ws, &row));
+    assert_eq!(panel.draft_count(), 1);
 }

@@ -1,5 +1,6 @@
 pub mod hot_reload;
 pub mod jobs;
+mod live;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -11,8 +12,9 @@ use std::{
 use anyhow::{Context as _, Result};
 use nara_core::{AssetId, DiagnosticSeverity, DocumentId, EntityUuid, Vec2, vfs::VfsPath};
 use nara_editor_core::{
-    AssetBrowserModel, AssetKind, ConsoleModel, EditorCommand, EditorDocument, EditorProject,
-    EditorRegistry, EditorSession, HierarchyModel, PrefabApplyWorkspace, PrefabFieldOverride,
+    AssetBrowserModel, AssetKind, CloseRequirements, ConsoleModel, DocumentStamp,
+    DocumentWorkspace, EditorCommand, EditorDocument, EditorProject, EditorRegistry, EditorSession,
+    HierarchyModel, PrefabFieldOverride,
     outliner::{OutlinerLens, OutlinerSnapshot},
     play::{PlayControl, PlayState},
 };
@@ -103,21 +105,29 @@ pub struct LiveFieldDelta {
     pub path: ComponentFieldPath,
     pub baseline: ComponentValue,
     pub live: ComponentValue,
+    sample: nara_editor_core::play::LiveFieldSample,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AssetRevision(u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewStamp {
+    pub document: DocumentStamp,
+    pub assets: AssetRevision,
 }
 
 pub struct DocumentTab {
-    pub id: u64,
+    pub id: DocumentId,
     pub title: String,
-    pub session: EditorSession,
     pub opened_asset: Option<AssetId>,
-    pub revision: u64,
 }
 
 pub struct Workspace {
     pub project: EditorProject,
     pub tabs: Vec<DocumentTab>,
     pub active_tab: usize,
-    next_tab_id: u64,
+    pub documents: DocumentWorkspace,
     pub hierarchy: HierarchyModel,
     pub assets: AssetBrowserModel,
     pub console: ConsoleModel,
@@ -126,17 +136,20 @@ pub struct Workspace {
     pub steps: u64,
     pub trust: ProjectTrust,
     pub asset_scan_revision: u64,
-    pub preview_assets_revision: u64,
+    preview_assets_revision: AssetRevision,
     pub outliner_lens: OutlinerLensKind,
     pub live_deltas: BTreeMap<(EntityUuid, ComponentTypeId, ComponentFieldPath), LiveFieldDelta>,
     pub post_play_review_open: bool,
     pub post_play_summary: String,
+    live: live::LiveInspector,
+    ipc: Option<nara_editor_core::editor_ipc::EditorControlServer>,
     pending: Option<PendingPlayControl>,
     job: Option<ProjectJob>,
     deferred_schema: Option<DeferredSchema>,
     hot_reload: Option<HotReload>,
     wake: Option<WakeCallback>,
     pending_reload_flags: u8,
+    retry_reload_after: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,23 +209,23 @@ impl Workspace {
             project.asset_directory().to_path_buf(),
             initially_empty,
             wake.clone(),
-        );
+        )?;
         console.line(
             DiagnosticSeverity::Info,
             format!("Opened project '{}'", project.directory().display()),
         );
 
+        let mut documents = DocumentWorkspace::new();
+        let id = documents.open_scene(session)?;
         Ok(Self {
             project,
+            documents,
             tabs: vec![DocumentTab {
-                id: 1,
+                id,
                 title,
-                session,
                 opened_asset,
-                revision: 1,
             }],
             active_tab: 0,
-            next_tab_id: 2,
             hierarchy: HierarchyModel::default(),
             assets,
             console,
@@ -221,17 +234,20 @@ impl Workspace {
             steps: 0,
             trust,
             asset_scan_revision: 1,
-            preview_assets_revision: 1,
+            preview_assets_revision: AssetRevision(1),
             outliner_lens: OutlinerLensKind::Spatial,
             live_deltas: BTreeMap::new(),
             post_play_review_open: false,
             post_play_summary: String::new(),
+            ipc: None,
+            live: live::LiveInspector::default(),
             pending: None,
             job: None,
             deferred_schema: None,
             hot_reload: Some(hot_reload),
             wake,
             pending_reload_flags: 0,
+            retry_reload_after: None,
         })
     }
 
@@ -240,30 +256,24 @@ impl Workspace {
             hr.set_wake(std::sync::Arc::clone(&wake));
         }
         self.wake = Some(wake);
+        self.bind_control();
     }
 
     pub fn active_tab(&self) -> &DocumentTab {
         &self.tabs[self.active_tab]
     }
 
-    pub fn active_tab_mut(&mut self) -> &mut DocumentTab {
-        &mut self.tabs[self.active_tab]
-    }
-
     pub fn session(&self) -> &EditorSession {
-        &self.tabs[self.active_tab].session
+        self.documents
+            .session(self.active_tab().id)
+            .expect("tab must have an open document")
     }
 
-    pub fn session_mut(&mut self) -> &mut EditorSession {
-        &mut self.tabs[self.active_tab].session
-    }
-
-    pub fn revision(&self) -> u64 {
-        self.tabs[self.active_tab].revision
-    }
-
-    pub fn preview_revision(&self) -> (u64, u64) {
-        (self.revision(), self.preview_assets_revision)
+    pub fn preview_revision(&self) -> PreviewStamp {
+        PreviewStamp {
+            document: self.session().stamp(),
+            assets: self.preview_assets_revision,
+        }
     }
 
     pub fn preview_assets(&self) -> &PreviewAssets {
@@ -274,7 +284,7 @@ impl Workspace {
             .map_or(&*EMPTY, HotReload::preview_assets)
     }
 
-    pub fn switch_tab(&mut self, tab_id: u64) -> bool {
+    pub fn switch_tab(&mut self, tab_id: DocumentId) -> bool {
         if self.session().gesture_active() {
             return false;
         }
@@ -332,25 +342,26 @@ impl Workspace {
     }
 
     pub fn apply(&mut self, command: EditorCommand) -> bool {
-        self.mutate(|session| session.apply(command))
+        self.mutate(|documents, id| documents.apply(id, command))
     }
 
     pub fn undo(&mut self) -> bool {
-        self.mutate(EditorSession::undo)
+        self.mutate(DocumentWorkspace::undo)
     }
-
     pub fn redo(&mut self) -> bool {
-        self.mutate(EditorSession::redo)
+        self.mutate(DocumentWorkspace::redo)
     }
 
     fn mutate(
         &mut self,
-        operation: impl FnOnce(&mut EditorSession) -> Result<bool, nara_editor_core::EditorError>,
+        operation: impl FnOnce(
+            &mut DocumentWorkspace,
+            DocumentId,
+        ) -> Result<bool, nara_editor_core::EditorError>,
     ) -> bool {
-        match operation(self.session_mut()) {
+        let id = self.active_tab().id;
+        match operation(&mut self.documents, id) {
             Ok(true) => {
-                let tab = self.active_tab_mut();
-                tab.revision = tab.revision.wrapping_add(1);
                 self.request_preview_assets();
                 true
             }
@@ -370,7 +381,11 @@ impl Workspace {
         if self.session().selection().entities() == target.as_slice() {
             return false;
         }
-        self.session_mut().selection_mut().replace(target);
+        let id = self.active_tab().id;
+        let Ok(selection) = self.documents.selection_mut(id) else {
+            return false;
+        };
+        selection.replace(target);
         true
     }
 
@@ -384,8 +399,7 @@ impl Workspace {
         } else {
             selected.push(entity);
         }
-        self.session_mut().selection_mut().replace(selected);
-        true
+        self.select(selected)
     }
 
     pub fn create(
@@ -420,6 +434,12 @@ impl Workspace {
         image: Option<SceneAssetRecord>,
         parent: Option<EntityUuid>,
     ) -> Option<EntityUuid> {
+        if let Some(asset) = &image
+            && !crate::viewport::assets::supports_image(asset.hint.as_str())
+        {
+            self.warn("Placement requires a PNG image. KTX2 preview is unavailable.");
+            return None;
+        }
         let result = (|| -> Result<_> {
             let id = EntityUuid::try_from_uuid(uuid::Uuid::new_v4())?;
             let name = image.as_ref().map_or("New Entity", |asset| {
@@ -494,129 +514,10 @@ impl Workspace {
         if !matches!(AssetKind::of(path), AssetKind::Scene | AssetKind::Prefab) {
             return true;
         }
-        let target_id = self.project.asset_reference(path).map(|asset| asset.id);
-        if let Some(id) = target_id
-            && let Some(existing) = self
-                .tabs
-                .iter()
-                .position(|tab| tab.opened_asset == Some(id))
-        {
-            self.active_tab = existing;
-            self.request_preview_assets();
-            return true;
-        }
-        let result = (|| -> Result<()> {
-            if self.project.asset_reference(path).is_none() {
-                self.project.refresh_assets()?;
-                self.assets = self.project.assets();
-            }
-            let registry = self.session().registry().clone();
-            let schemas = registry.catalog().components();
-            let document = self.project.open_document_with(path, schemas)?;
-            let prefabs = self.project.load_prefabs(document.scene(), schemas)?;
-            let mut session = EditorSession::new(document, registry);
-            session.set_prefabs(prefabs)?;
-            let asset_id = self.project.asset_reference(path).map(|asset| asset.id);
-            let title = path
-                .as_str()
-                .rsplit('/')
-                .next()
-                .unwrap_or("Scene")
-                .to_owned();
-            let id = self.next_tab_id;
-            self.next_tab_id += 1;
-            self.tabs.push(DocumentTab {
-                id,
-                title,
-                session,
-                opened_asset: asset_id,
-                revision: 1,
-            });
-            self.active_tab = self.tabs.len() - 1;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            self.warn(error.to_string());
-            return false;
-        }
-        self.request_preview_assets();
-        true
-    }
-
-    pub fn apply_to_prefab(&mut self, edit: &PrefabFieldOverride) -> bool {
-        let result = (|| -> Result<bool> {
-            let registry = self.session().registry().clone();
-            let catalog = registry.catalog().clone();
-            let expected = self.session().prefab_sources().clone();
-            let prefab_id = edit.prefab_id();
-            let source_doc = expected
-                .get(&prefab_id)
-                .cloned()
-                .context("Upstream prefab source is not loaded")?;
-
-            let mut paired = PrefabApplyWorkspace::new();
-            let scene_copy = self.session().snapshot_for_background()?;
-            let scene_id = paired.open_scene(scene_copy)?;
-            let source_session = EditorSession::new(EditorDocument::new(source_doc)?, registry);
-            let source_doc_id = paired.open_prefab(prefab_id, source_session)?;
-            let plan = paired.prepare_prefab_apply(scene_id, edit)?;
-            let updated_source = plan.source_after().clone();
-            let _ = paired.confirm_prefab_apply(plan)?;
-
-            self.project
-                .write_prefab(prefab_id, &updated_source, &expected, &catalog)?;
-            let updated_scene = paired.session(scene_id)?.snapshot_for_background()?;
-            let _ = source_doc_id;
-            let tab = self.active_tab_mut();
-            tab.session = updated_scene;
-            tab.revision = tab.revision.wrapping_add(1);
-            Ok(true)
-        })();
-        match result {
-            Ok(true) => {
-                self.info("Prefab saved. Save the scene to keep the cleared override.");
+        match self.load_tab(path) {
+            Ok(index) => {
+                self.active_tab = index;
                 self.request_preview_assets();
-                true
-            }
-            Ok(false) => false,
-            Err(error) => {
-                self.warn(error.to_string());
-                false
-            }
-        }
-    }
-
-    pub fn save(&mut self) -> bool {
-        if self.session().gesture_active() {
-            self.warn("Finish the current gesture before saving");
-            return false;
-        }
-        if self.session().document().path().is_none() {
-            self.warn("Use Save As inside the project asset directory for an untitled scene");
-            return false;
-        }
-        let result = (|| -> Result<()> {
-            let asset = self
-                .active_tab()
-                .opened_asset
-                .context("Reopen this scene from Assets to restore its file identity")?;
-            let previous_path = self.project.asset_hint(asset);
-            let selected = self.selected_asset_id();
-            let path = self
-                .project
-                .document_save_path(asset, self.session().document().scene().id)?;
-            if self.project.asset_hint(asset) != previous_path {
-                self.update_asset_browser(selected);
-            }
-            let mut saved = self.session().snapshot_for_background()?;
-            saved.refresh_asset_hints(|id| self.project.asset_hint(id));
-            saved.save_as(path)?;
-            self.active_tab_mut().session = saved;
-            Ok(())
-        })();
-        match result {
-            Ok(()) => {
-                self.info("Scene saved");
                 true
             }
             Err(error) => {
@@ -626,14 +527,143 @@ impl Workspace {
         }
     }
 
+    fn load_tab(&mut self, path: &VfsPath) -> Result<usize> {
+        if self.project.asset_reference(path).is_none() {
+            self.project.refresh_assets()?;
+            self.assets = self.project.assets();
+        }
+        let asset = self
+            .project
+            .asset_reference(path)
+            .context("Missing asset identity")?
+            .id;
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.opened_asset == Some(asset))
+        {
+            return Ok(index);
+        }
+        let registry = self.session().registry().clone();
+        let schemas = registry.catalog().components();
+        let document = self.project.open_document_with(path, schemas)?;
+        let prefabs = self.project.load_prefabs(document.scene(), schemas)?;
+        let mut session = EditorSession::new(document, registry);
+        session.set_prefabs(prefabs)?;
+        let id = if AssetKind::of(path) == AssetKind::Prefab {
+            self.documents.open_prefab(asset, session)?
+        } else {
+            self.documents.open_scene(session)?
+        };
+        let title = path
+            .as_str()
+            .rsplit('/')
+            .next()
+            .unwrap_or("Scene")
+            .to_owned();
+        self.tabs.push(DocumentTab {
+            id,
+            title,
+            opened_asset: Some(asset),
+        });
+        Ok(self.tabs.len() - 1)
+    }
+
+    pub fn apply_to_prefab(&mut self, edit: &PrefabFieldOverride) -> bool {
+        let result = (|| -> Result<()> {
+            let scene = self.active_tab().id;
+            let path = self
+                .project
+                .asset_hint(edit.prefab_id())
+                .context("Missing prefab source")?;
+            self.load_tab(&path)?;
+            let plan = self.documents.prepare_prefab_apply(scene, edit)?;
+            self.documents.confirm_prefab_apply(plan)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.warn(format!("{error:#}"));
+            return false;
+        }
+        self.info(
+            "Applied override. Save All writes the prefab and scene together in dependency order.",
+        );
+        self.request_preview_assets();
+        true
+    }
+
+    pub fn prepare_close(&self, drafts: usize) -> Result<CloseRequirements> {
+        Ok(self.documents.prepare_close(drafts)?)
+    }
+
+    pub fn save_all(&mut self, drafts: usize) -> Result<()> {
+        anyhow::ensure!(
+            drafts == 0,
+            "Review, commit or discard {drafts} Inspector draft(s) before saving and closing"
+        );
+        let requirements = self.prepare_close(drafts)?;
+        if let Some(id) = requirements.untitled_documents.first() {
+            anyhow::bail!("Untitled document {id} has no path. Use Save As before closing.");
+        }
+        let selected = self.selected_asset_id();
+        let mut paths = Vec::new();
+        for id in requirements.prefab_save_order {
+            let tab = self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .context("Missing document tab")?;
+            let asset = tab
+                .opened_asset
+                .with_context(|| format!("{} ({id}) has no asset identity", tab.title))?;
+            let previous = self.project.asset_hint(asset);
+            let path = self
+                .project
+                .document_save_path(asset, id)
+                .with_context(|| format!("Cannot save {} ({id})", tab.title))?;
+            if self.project.asset_hint(asset) != previous {
+                self.update_asset_browser(selected);
+            }
+            paths.push((id, path));
+        }
+        for (id, path) in paths {
+            self.documents
+                .save_with_hints(id, &path, |asset| self.project.asset_hint(asset))
+                .with_context(|| format!("Cannot save {} ({id})", path.display()))?;
+        }
+        anyhow::ensure!(
+            self.prepare_close(drafts)?.is_clean(),
+            "Documents remain unsaved after Save All"
+        );
+        self.success("All documents saved");
+        Ok(())
+    }
+
+    pub fn save(&mut self) -> bool {
+        match self.save_all(0) {
+            Ok(()) => true,
+            Err(error) => {
+                self.warn(format!("{error:#}"));
+                false
+            }
+        }
+    }
+
     pub fn has_dirty_documents(&self) -> bool {
         self.tabs.iter().any(|tab| {
-            let doc = tab.session.document();
-            tab.session.is_dirty()
-                && (doc.path().is_some()
-                    || !doc.scene().entities.is_empty()
-                    || tab.session.can_undo())
+            !self.documents.session(tab.id).is_ok_and(|s| {
+                !s.is_dirty() && s.document().path().is_some() && !s.gesture_active()
+            })
         })
+    }
+
+    pub fn success(&mut self, message: &str) {
+        self.console.push(nara_core::Diagnostic {
+            severity: DiagnosticSeverity::Info,
+            code: Some("editor.success".into()),
+            message: message.into(),
+            location: None,
+        });
     }
 
     pub fn trust_project(&mut self) {
@@ -658,11 +688,11 @@ impl Workspace {
             .load_prefabs(self.session().document().scene(), schemas)
         {
             Ok(prefabs) => {
-                if let Err(error) = self.session_mut().set_prefabs(prefabs) {
+                if let Err(error) =
+                    self.documents
+                        .reload_sources(self.active_tab().id, None, prefabs)
+                {
                     self.warn(error.to_string());
-                } else {
-                    let tab = self.active_tab_mut();
-                    tab.revision = tab.revision.wrapping_add(1);
                 }
             }
             Err(error) => self.warn(error.to_string()),
@@ -683,9 +713,17 @@ impl Workspace {
     }
 
     pub fn play(&mut self) {
-        if self.session().gesture_active() {
+        if self.session().gesture_active()
+            || self.status != JobStatus::Idle
+            || self.trust != ProjectTrust::Trusted
+        {
             return;
         }
+        if !self.live_deltas.is_empty() {
+            self.post_play_review_open = true;
+            return;
+        }
+        self.live = live::LiveInspector::default();
         let scene = self.session().document().scene().clone();
         let prefabs = self.session().prefab_sources().clone();
         let schemas = self.session().registry().catalog().clone();
@@ -758,60 +796,8 @@ impl Workspace {
         }
     }
 
-    pub fn keep_live_field(
-        &mut self,
-        entity: EntityUuid,
-        component: ComponentTypeId,
-        path: ComponentFieldPath,
-    ) -> bool {
-        let key = (entity, component, path);
-        let Some(delta) = self.live_deltas.get(&key).cloned() else {
-            return false;
-        };
-        let applied = self.apply(EditorCommand::SetField {
-            entities: vec![delta.entity],
-            component: delta.component,
-            path: delta.path,
-            value: delta.live,
-        });
-        if applied {
-            self.live_deltas.remove(&key);
-            if self.live_deltas.is_empty() {
-                self.post_play_review_open = false;
-            }
-            self.info("Captured live Play value into authoring Undo history");
-        }
-        applied
-    }
-
-    pub fn keep_live_all(&mut self) -> bool {
-        if self.live_deltas.is_empty() {
-            return false;
-        }
-        let commands: Vec<EditorCommand> = self
-            .live_deltas
-            .values()
-            .map(|delta| EditorCommand::SetField {
-                entities: vec![delta.entity],
-                component: delta.component.clone(),
-                path: delta.path.clone(),
-                value: delta.live.clone(),
-            })
-            .collect();
-        let count = commands.len();
-        if self.apply(EditorCommand::Batch(commands)) {
-            self.live_deltas.clear();
-            self.post_play_review_open = false;
-            self.info(format!(
-                "Captured {count} live Play change(s) into one authoring Undo step"
-            ));
-            true
-        } else {
-            false
-        }
-    }
-
     pub fn dismiss_post_play(&mut self) {
+        self.live = live::LiveInspector::default();
         self.live_deltas.clear();
         self.post_play_review_open = false;
         self.post_play_summary.clear();
@@ -820,6 +806,7 @@ impl Workspace {
     /// Drains background Schema/Play and AssetWatcher messages without blocking the UI loop.
     pub fn poll_background(&mut self, inspector_has_drafts: bool) -> bool {
         let mut changed = self.poll_job();
+        changed |= self.poll_control();
         changed |= self.poll_hot_reload(inspector_has_drafts);
         if !self.session().gesture_active() && self.deferred_schema.is_some() {
             self.publish_deferred_schema();
@@ -850,6 +837,8 @@ impl Workspace {
 
     fn receive_job_message(&mut self, message: Message, origin: &Rc<JobOrigin>) {
         match message {
+            Message::Started(play) => self.live.play = Some(play),
+            Message::Review(review) => self.review_live(*review),
             Message::Log(diagnostic) => self.console.push(diagnostic),
             Message::Schema(catalog) if self.status != JobStatus::Stopping => {
                 self.deferred_schema = Some(DeferredSchema {
@@ -917,17 +906,12 @@ impl Workspace {
         }
         let result = (|| -> Result<Vec<_>> {
             let registry = EditorRegistry::new(builtin_component_schemas()?, schema.catalog)?;
-            let mut all_diagnostics = Vec::new();
-            for tab in &mut self.tabs {
-                let diagnostics = tab.session.set_registry(registry.clone())?;
-                tab.revision = tab.revision.wrapping_add(1);
-                all_diagnostics.extend(diagnostics);
-            }
-            Ok(all_diagnostics)
+            Ok(self.documents.set_registry_all(registry)?)
         })();
         match result {
             Ok(diagnostics) => {
-                self.info("Schema refreshed");
+                self.success("Schema refreshed");
+                self.request_preview_assets();
                 for error in diagnostics {
                     self.warn(error.to_string());
                 }
@@ -954,6 +938,7 @@ impl Workspace {
         } else if self.status == JobStatus::Stopping {
             self.info("Stopped the project process");
         }
+        self.live.play = None;
         self.job = None;
         self.status = if self.deferred_schema.is_some() {
             JobStatus::Schema
@@ -982,31 +967,47 @@ impl Workspace {
         let mut changed = false;
         let mut messages = Vec::new();
         if let Some(hot_reload) = &self.hot_reload {
-            while let Ok(msg) = hot_reload.messages.try_recv() {
-                messages.push(msg);
+            loop {
+                match hot_reload.messages.try_recv() {
+                    Ok(msg) => messages.push(msg),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        messages.push(HotReloadMessage::WorkerExited);
+                        break;
+                    }
+                }
             }
         }
         for message in messages {
             match message {
                 HotReloadMessage::ChangesDetected(flags) => {
                     self.pending_reload_flags |= flags;
+                    self.retry_reload_after = None;
                 }
                 HotReloadMessage::Warning(warning) => {
                     self.warn(warning);
                     changed = true;
                 }
-                HotReloadMessage::Prepared(result) => {
+                HotReloadMessage::WorkerExited => {
+                    self.restart_loader();
+                    changed = true;
+                    break;
+                }
+                HotReloadMessage::Prepared(flags, result) => {
                     let result = result.map(|boxed| *boxed);
                     if let Some(hot_reload) = &mut self.hot_reload {
                         hot_reload.finish_in_flight();
                     }
-                    changed |= self.apply_prepared_reload(result, inspector_has_drafts);
+                    changed |= self.apply_prepared_reload(flags, result, inspector_has_drafts);
                 }
             }
         }
         let blocked = self.session().gesture_active() || inspector_has_drafts;
         if self.pending_reload_flags != 0
             && !blocked
+            && self
+                .retry_reload_after
+                .is_none_or(|time| std::time::Instant::now() >= time)
             && let Some(assets) = self
                 .hot_reload
                 .as_ref()
@@ -1021,74 +1022,115 @@ impl Workspace {
                 session,
                 assets,
                 flags,
+                sources: self
+                    .documents
+                    .open_sources()
+                    .map(|(id, scene)| (id, scene.clone()))
+                    .collect(),
             };
-            if let Some(hot_reload) = &mut self.hot_reload {
-                hot_reload.submit_prepare(request);
+            if let Some(hot_reload) = &mut self.hot_reload
+                && !hot_reload.submit_prepare(request)
+            {
+                self.pending_reload_flags |= flags;
+                self.restart_loader();
+                changed = true;
             }
         }
         changed
     }
 
+    fn restart_loader(&mut self) {
+        if let Some(mut old) = self.hot_reload.take() {
+            self.pending_reload_flags |= old.finish_in_flight() | hot_reload::EXTERNAL;
+            let assets = old.preview_assets_arc();
+            drop(old);
+            self.warn("Asset worker exited unexpectedly. Restarting hot reload.");
+            match HotReload::start(
+                self.project.directory().to_owned(),
+                self.project.asset_directory().to_owned(),
+                false,
+                self.wake.clone(),
+            ) {
+                Ok(mut worker) => {
+                    worker.set_assets((*assets).clone());
+                    self.hot_reload = Some(worker);
+                }
+                Err(error) => self.warn(format!("Could not restart hot reload: {error}")),
+            }
+        }
+    }
+
     fn reload_guard(&self) -> ReloadGuard {
         let tab = self.active_tab();
         ReloadGuard {
-            scene: tab.revision,
+            scene: self.session().stamp(),
             index: self.asset_scan_revision,
             active_asset: tab.opened_asset,
-            dirty: tab.session.is_dirty(),
-            path: tab.session.document().path().map(PathBuf::from),
+            dirty: self.session().is_dirty(),
+            path: self.session().document().path().map(PathBuf::from),
         }
+    }
+
+    fn retry_reload(&mut self, flags: u8, error: String) -> bool {
+        // Retain the strongest outstanding intent without spinning on a permanently invalid file.
+        self.pending_reload_flags |= flags;
+        self.retry_reload_after =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        let message = format!("Asset reload kept the current preview: {error}");
+        let report = self
+            .hot_reload
+            .as_mut()
+            .is_some_and(|hr| hr.record_error(message.clone()));
+        if report {
+            self.warn(message);
+        }
+        report
     }
 
     fn apply_prepared_reload(
         &mut self,
+        flags: u8,
         prepared: Result<PreparedReload, String>,
         inspector_has_drafts: bool,
     ) -> bool {
-        let mut prepared = match prepared {
+        let prepared = match prepared {
             Ok(prepared) => prepared,
-            Err(error) => {
-                let message = format!("Asset reload kept the current preview: {error}");
-                let should_warn = self
-                    .hot_reload
-                    .as_mut()
-                    .is_some_and(|hr| hr.record_error(message.clone()));
-                if should_warn {
-                    self.warn(message);
-                }
-                return should_warn;
-            }
+            Err(error) => return self.retry_reload(flags, error),
         };
         if self.reload_guard() != prepared.guard
             || self.session().gesture_active()
             || inspector_has_drafts
         {
-            self.pending_reload_flags |= 1;
+            self.pending_reload_flags |= flags;
             return false;
         }
         let index_changed = prepared.project.asset_database() != self.project.asset_database();
         let assets_changed = !self.preview_assets().same_content(&prepared.assets);
-        let path_changed = prepared.session.document().path() != self.session().document().path();
+        let scene_changed = if flags & (hot_reload::EXTERNAL | hot_reload::DISCOVER) != 0 {
+            match self.documents.reload_sources(
+                prepared.guard.scene.id,
+                prepared.disk,
+                prepared.prefabs,
+            ) {
+                Ok(changed) => changed,
+                Err(error) => return self.retry_reload(flags, error.to_string()),
+            }
+        } else {
+            false
+        };
+        self.retry_reload_after = None;
         if index_changed {
             let selected = self.selected_asset_id();
             self.project = prepared.project;
             self.update_asset_browser(selected);
         }
-        if prepared.scene_changed || path_changed {
-            prepared.session.keep_selection_from(self.session());
-            self.active_tab_mut().session = prepared.session;
-        }
         if let Some(hot_reload) = &mut self.hot_reload {
             hot_reload.set_assets(prepared.assets);
         }
-        if prepared.scene_changed {
-            let tab = self.active_tab_mut();
-            tab.revision = tab.revision.wrapping_add(1);
-        }
         if assets_changed {
-            self.preview_assets_revision = self.preview_assets_revision.wrapping_add(1);
+            self.preview_assets_revision.0 = self.preview_assets_revision.0.wrapping_add(1);
         }
-        index_changed || assets_changed || prepared.scene_changed || path_changed
+        index_changed || assets_changed || scene_changed
     }
 
     fn selected_asset_id(&self) -> Option<AssetId> {
@@ -1106,6 +1148,7 @@ impl Workspace {
 
     pub fn shutdown(&mut self) {
         self.stop();
+        self.ipc = None;
         self.deferred_schema = None;
         drop(self.job.take());
         drop(self.hot_reload.take());
@@ -1117,3 +1160,15 @@ impl Drop for Workspace {
         self.shutdown();
     }
 }
+#[cfg(test)]
+pub(crate) fn fixture() -> (tempfile::TempDir, Workspace) {
+    let copy = crate::verify::copy_relay_project(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reference-game"),
+    )
+    .unwrap();
+    let workspace = Workspace::open(copy.path(), ProjectTrust::Untrusted, None).unwrap();
+    (copy, workspace)
+}
+
+#[cfg(test)]
+mod tests;

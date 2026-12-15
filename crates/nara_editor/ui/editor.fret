@@ -40,6 +40,7 @@ action editor_open_preset(String) = "nara.project.open_preset"
 action editor_switch_tab(RowKey) = "nara.tab.switch"
 
 // ---- Hierarchy Actions ----
+action hierarchy_page(String) = "nara.hierarchy.page"
 action hierarchy_select(RowKey) = "nara.hierarchy.select"
 action hierarchy_toggle_fold(RowKey) = "nara.hierarchy.fold"
 action hierarchy_create() = "nara.hierarchy.create"
@@ -55,6 +56,7 @@ action inspector_revert_field(String) = "nara.inspector.revert"
 action inspector_apply_prefab(String) = "nara.inspector.apply_prefab"
 action inspector_remove_component(String) = "nara.inspector.remove_component"
 action inspector_add_component(String) = "nara.inspector.add_component"
+action inspector_submit_field(String) = "nara.inspector.submit_field"
 action inspector_commit_name() = "nara.inspector.commit_name"
 action inspector_apply_drafts() = "nara.inspector.apply_drafts"
 action inspector_cancel_drafts() = "nara.inspector.cancel_drafts"
@@ -167,6 +169,8 @@ extern readonly prefab_modal_detail: String = "nara.prefab.detail"
 extern readonly prefab_modal_blocked: Bool = "nara.prefab.blocked"
 
 // ---- Hierarchy Bindings ----
+extern readonly hierarchy_more: Bool = "nara.hierarchy.more"
+extern readonly hierarchy_back: Bool = "nara.hierarchy.back"
 extern hierarchy_query: String = "nara.hierarchy.query"
 extern readonly hierarchy_lens_name: String = "nara.hierarchy.lens"
 extern readonly hierarchy_summary: String = "nara.hierarchy.summary"
@@ -208,12 +212,7 @@ extern console_collapse: Bool = "nara.console.collapse"
 extern readonly console_floating_label: String = "nara.console.floating_label"
 
 keymap {
-    @shortcut("Primary+S", editor_save)
-    @shortcut("Primary+Z", editor_undo)
-    @shortcut("Primary+Shift+Z", editor_redo)
-    @shortcut("Primary+Y", editor_redo)
-    @shortcut("Primary+Shift+P", editor_palette_open, allow_in_text_input: true)
-    @shortcut("K", editor_keep_live_all)
+    // Editor command shortcuts
 }
 
 // ---- Reusable Studio Skins ----
@@ -577,23 +576,23 @@ export component ScenePane() {
                     text(close_modal_detail, color: $Studio.text.secondary, selectable: false)
                     row(w: .fill, gap: $Studio.space.sm) {
                         spacer(1fr)
-                        button(skin: ActionButtonSkin(), a11y_label: "Cancel close") {
+                        button(key: "close-cancel", skin: ActionButtonSkin(), a11y_label: "Cancel close") {
                             on click => emit editor_close_action("cancel")
                             text("Cancel", selectable: false)
                         }
                         if close_modal_has_drafts {
-                            button(skin: ActionButtonSkin(accent: true), a11y_label: "Review in Inspector") {
+                            button(key: "review-drafts", skin: ActionButtonSkin(accent: true), a11y_label: "Review in Inspector") {
                                 on click => emit editor_close_action("review_drafts")
                                 text("Review Drafts", selectable: false)
                             }
                         }
-                        if close_modal_has_dirty {
-                            button(skin: ActionButtonSkin(accent: true), a11y_label: "Save and Close") {
+                        if close_modal_has_dirty && !close_modal_has_drafts {
+                            button(key: "save-close", skin: ActionButtonSkin(accent: true), a11y_label: "Save and Close") {
                                 on click => emit editor_close_action("save")
                                 text("Save & Close", selectable: false)
                             }
                         }
-                        button(skin: ActionButtonSkin(danger: true), a11y_label: "Discard and Close") {
+                        button(key: "close-discard", skin: ActionButtonSkin(danger: true), a11y_label: "Discard and Close") {
                             on click => emit editor_close_action("discard")
                             text("Discard", selectable: false)
                         }
@@ -660,7 +659,6 @@ export component HierarchyPane() {
             Icon(glyph: $Icons.layers, size: 14dp, color: $Studio.text.secondary, a11y: .decorative)
             text("Hierarchy", font_weight: 600, selectable: false)
             spacer(1fr)
-            text(hierarchy_summary, font_size: $Studio.font.size_sm, color: $Studio.text.muted, selectable: false)
             button(key: "hierarchy-create", skin: ActionButtonSkin(), a11y_label: "Create Entity") {
                 on click => emit hierarchy_create()
                 Icon(glyph: $Icons.plus, size: 12dp, color: null, a11y: .decorative)
@@ -668,6 +666,22 @@ export component HierarchyPane() {
             button(key: "hierarchy-delete", skin: ActionButtonSkin(), a11y_label: "Delete Selected") {
                 on click => emit hierarchy_delete()
                 Icon(glyph: $Icons.trash, size: 12dp, color: null, a11y: .decorative)
+            }
+        }
+        row(skin: SubBarSkin) {
+            text(hierarchy_summary, key: "hierarchy-count", truncate: true, font_size: $Studio.font.size_sm, color: $Studio.text.muted, selectable: false)
+            spacer(1fr)
+            if hierarchy_back {
+                button(key: "hierarchy-prev", skin: ActionButtonSkin(), a11y_label: "Previous page") {
+                    on click => emit hierarchy_page("back")
+                    text("Prev", selectable: false)
+                }
+            }
+            if hierarchy_more {
+                button(key: "hierarchy-next", skin: ActionButtonSkin(), a11y_label: "Next page") {
+                    on click => emit hierarchy_page("more")
+                    text("Next", selectable: false)
+                }
             }
         }
         row(skin: SubBarSkin) {
@@ -770,7 +784,7 @@ export component InspectorPane() {
                 text_input(
                     key: "inspector-entity-name",
                     skin: SmallInputSkin,
-                    value <=> inspector_entity_name using .enter,
+                    value <=> inspector_entity_name using .change,
                     a11y_label: "Entity name",
                 ) {
                     on submit => emit inspector_commit_name()
@@ -811,7 +825,7 @@ export component InspectorPane() {
                 }
                 button(skin: ActionButtonSkin(), a11y_label: "Cancel Inspector drafts") {
                     on click => emit inspector_cancel_drafts()
-                    text("Esc", selectable: false)
+                    text("Discard all", selectable: false)
                 }
             }
         }
@@ -893,11 +907,13 @@ export component InspectorPane() {
                                                 skin: SmallInputSkin,
                                                 font_family: $Studio.font.mono,
                                                 font_numeric: .tabular,
-                                                value <=> inspector_rows[index].value_text using .enter,
+                                                value <=> inspector_rows[index].value_text using .change,
                                                 placeholder: item.mixed ? "Mixed" : "",
                                                 readonly: item.read_only,
                                                 a11y_label: item.label,
-                                            )
+                                            ) {
+                                                on submit => emit inspector_submit_field(item.id)
+                                            }
                                             button(skin: ActionButtonSkin(), disabled: item.read_only, a11y_label: "Increase") {
                                                 on click => emit inspector_nudge_inc(item.id)
                                                 text("+", selectable: false)
@@ -914,11 +930,13 @@ export component InspectorPane() {
                                                 skin: SmallInputSkin,
                                                 font_family: $Studio.font.mono,
                                                 font_numeric: .tabular,
-                                                value <=> inspector_rows[index].value_text using .enter,
+                                                value <=> inspector_rows[index].value_text using .change,
                                                 placeholder: item.mixed ? "Mixed" : "#RRGGBBAA",
                                                 readonly: item.read_only,
                                                 a11y_label: item.label,
-                                            )
+                                            ) {
+                                                on submit => emit inspector_submit_field(item.id)
+                                            }
                                         } else if item.kind == "enum" {
                                             button(skin: ActionButtonSkin(), disabled: item.read_only, w: 1fr, a11y_label: item.label) {
                                                 on click => emit inspector_cycle_option(item.id)
@@ -941,11 +959,13 @@ export component InspectorPane() {
                                         } else {
                                             text_input(
                                                 skin: SmallInputSkin,
-                                                value <=> inspector_rows[index].value_text using .enter,
+                                                value <=> inspector_rows[index].value_text using .change,
                                                 placeholder: item.mixed ? "Mixed" : "",
                                                 readonly: item.read_only,
                                                 a11y_label: item.label,
-                                            )
+                                            ) {
+                                                on submit => emit inspector_submit_field(item.id)
+                                            }
                                         }
                                         if item.can_apply_prefab {
                                             button(skin: ActionButtonSkin(), a11y_label: "Apply to Prefab") {

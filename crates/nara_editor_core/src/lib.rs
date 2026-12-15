@@ -18,9 +18,12 @@ pub mod viewport;
 pub mod viewport3d;
 pub mod viewport_common;
 
+pub use document::DocumentWorkspace as PrefabApplyWorkspace;
+#[cfg(any(unix, windows))]
+pub use document::{CloseRequirements, SavePlan};
 pub use document::{
-    DocumentRevision, EditorCommand, EditorDocument, EditorError, EditorGesture, EditorSession,
-    PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan, PrefabApplyWorkspace,
+    DocumentRevision, DocumentStamp, DocumentWorkspace, EditorCommand, EditorDocument, EditorError,
+    EditorGesture, EditorSession, PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan,
     PrefabFieldOverride,
 };
 pub use inspector::{

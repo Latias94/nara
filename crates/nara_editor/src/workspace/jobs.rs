@@ -3,7 +3,7 @@ use std::{
     io,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
@@ -14,7 +14,7 @@ use std::{
 use nara_core::{AssetId, Diagnostic, DiagnosticSeverity};
 use nara_editor_core::{
     EditorRegistry,
-    play::{PlayControl, PlayError, PlayModeSession, PlayState, flatten_snapshot},
+    play::{PlayControl, PlayError, PlayModeSession, PlayState, PostPlayReview, flatten_snapshot},
 };
 use nara_project::{
     EditorPlayMode,
@@ -29,8 +29,8 @@ use nara_scene::authoring::{SceneDocument, builtin_component_schemas};
 
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
-#[derive(Debug)]
 pub enum Message {
+    Started(SharedPlay),
     Log(Diagnostic),
     Schema(ComponentSchemaCatalog),
     Play {
@@ -43,8 +43,11 @@ pub enum Message {
         control: PlayControl,
         result: Result<(), String>,
     },
+    Review(Box<PostPlayReview>),
     Finished(Result<(), String>),
 }
+
+pub type SharedPlay = Arc<Mutex<PlayModeSession>>;
 
 pub struct Job {
     pub messages: Receiver<Message>,
@@ -101,7 +104,7 @@ impl Job {
             } else {
                 document
             };
-            let mut play = match PlayModeSession::start(
+            let play = match PlayModeSession::start(
                 &project,
                 &document,
                 schemas.components(),
@@ -113,11 +116,14 @@ impl Job {
                 result => result?,
             };
             let mode = play.mode();
+            let shared = Arc::new(Mutex::new(play));
+            messages.send(Message::Started(shared.clone()));
             let mut previous = None;
             let result = loop {
                 if cancel.load(Ordering::Relaxed) {
                     break Ok(());
                 }
+                let mut play = shared.lock().unwrap_or_else(|e| e.into_inner());
                 let delivered =
                     deliver_controls(&controls, messages, |control| play.control(control));
                 let state = match play.poll(|line| process_line(messages, line)) {
@@ -141,10 +147,15 @@ impl Job {
                         Err(anyhow::anyhow!("Game exited with {status}"))
                     };
                 }
+                drop(play);
                 thread::sleep(Duration::from_millis(16));
             };
+            let mut play = shared.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(play.state(), PlayState::Exited(_)) {
                 play.stop(|line| process_line(messages, line))?;
+            }
+            if let Some(review) = play.take_post_play_review() {
+                messages.send(Message::Review(Box::new(review)));
             }
             result
         })

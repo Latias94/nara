@@ -116,29 +116,19 @@ impl AssetsPanel {
                 AssetKind::Scene => "Scene",
                 AssetKind::Prefab => "Prefab",
                 AssetKind::Image => "Image",
-                AssetKind::File => {
-                    let lower = path_str.to_ascii_lowercase();
-                    if lower.ends_with(".glb") || lower.ends_with(".gltf") {
-                        "Model"
-                    } else if lower.ends_with(".wesl") || lower.ends_with(".wgsl") {
-                        "Shader"
-                    } else if lower.ends_with(".ogg") || lower.ends_with(".wav") {
-                        "Audio"
-                    } else if lower.ends_with(".fret") || lower.ends_with(".fretb") {
-                        "UI"
-                    } else if lower.ends_with(".mat2d.ron") || lower.ends_with(".mat3d.ron") {
-                        "Material"
-                    } else {
-                        "File"
-                    }
-                }
+                AssetKind::File => file_label(path_str),
             };
             let can_open = matches!(kind, AssetKind::Scene | AssetKind::Prefab);
-            let can_place = matches!(kind, AssetKind::Image);
+            let can_place = matches!(kind, AssetKind::Image)
+                && crate::viewport::assets::supports_image(path_str);
             let file_label = path_str.rsplit('/').next().unwrap_or(path_str);
             if selected {
                 selected_key = key;
-                selected_label = path_str.to_owned();
+                selected_label = if kind == AssetKind::Image && !can_place {
+                    format!("{path_str} · KTX2 preview unavailable. Place PNG images only.")
+                } else {
+                    path_str.to_owned()
+                };
                 can_open_selected = can_open;
                 can_place_selected = can_place;
             }
@@ -163,4 +153,39 @@ impl AssetsPanel {
             UiValue::U64(selected_key),
         );
     }
+}
+
+fn file_label(path: &str) -> &'static str {
+    use nara_asset::*;
+    let Some(SuffixClassification::Importer { importer, .. }) = classify_authoring_filename(path)
+    else {
+        return "File";
+    };
+    match importer {
+        MODEL_IMPORTER => "Model",
+        AUDIO_IMPORTER | AUDIO_MIX_IMPORTER => "Audio",
+        MATERIAL_IMPORTER | MATERIAL_3D_IMPORTER => "Material",
+        SHADER_IMPORTER | WESL_SHADER_IMPORTER => "2D shader",
+        SHADER_3D_IMPORTER => "3D shader",
+        POST_PROCESS_SHADER_IMPORTER => "Post shader",
+        FRET_SHADER_IMPORTER => "UI shader",
+        SHADER_LIB_IMPORTER => "Shader library",
+        FRET_DOCUMENT_IMPORTER => "UI",
+        _ => "File",
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn importer_labels_and_placement_follow_canonical_classification() {
+    use crate::viewport::assets::supports_image;
+    for filename in ["mesh.obj", "mesh.ply", "mesh.stl"] {
+        assert_eq!(file_label(filename), "Model");
+    }
+    assert_eq!(file_label("song.opus"), "Audio");
+    assert_eq!(file_label("fx.3d.wesl"), "3D shader");
+    assert_eq!(file_label("fx.ui.wgsl"), "UI shader");
+    assert_eq!(file_label("library.wgsl"), "Shader library");
+    assert!(supports_image("sprite.PNG"));
+    assert!(!supports_image("sprite.ktx2"));
 }

@@ -335,13 +335,14 @@ impl VerifyDriver {
                 }
             }
             Stage::RunAuthoringChecks => {
-                if let Err(error) = self.run_authoring_checks(workspace) {
-                    self.fail(format!("{error:#}"), commands);
-                    return true;
-                }
-                println!(
-                    "Schema edit, multi-select, undo, redo, save, reload, prefab and sprite placement passed"
-                );
+                let summary = match self.run_authoring_checks(workspace) {
+                    Ok(checks) => checks.join(", "),
+                    Err(error) => {
+                        self.fail(format!("{error:#}"), commands);
+                        return true;
+                    }
+                };
+                println!("Authoring checks passed · {summary}");
                 let target = viewport.stats().rendered_frames + 12;
                 viewport.request_frames(12);
                 self.transition(Stage::WarmupRetained { target });
@@ -698,7 +699,8 @@ impl VerifyDriver {
         commands.push(HostCommand::Redraw(SCENE));
     }
 
-    fn run_authoring_checks(&mut self, workspace: &mut Workspace) -> Result<()> {
+    fn run_authoring_checks(&mut self, workspace: &mut Workspace) -> Result<Vec<&'static str>> {
+        let mut checks = Vec::new();
         let scratch = tempfile::tempdir()?;
         let authored_copy = scratch.path().join("verified.scene.ron");
 
@@ -768,6 +770,7 @@ impl VerifyDriver {
                 "Redo did not update InspectorModel"
             );
             self.edited_shields = next;
+            checks.push("Schema edit and Undo/Redo");
 
             // Multi-select Mixed & single-Undo verification across two entities
             let two_entities: Vec<EntityUuid> = workspace
@@ -790,6 +793,7 @@ impl VerifyDriver {
                     "Multi-select produced empty Inspector"
                 );
                 workspace.select([entity]);
+                checks.push("multi-select");
             }
 
             // Asset placement + single-step Undo
@@ -808,12 +812,26 @@ impl VerifyDriver {
                 workspace.session().document().scene().entities.len() == before + 1,
                 "Asset placement count mismatch"
             );
-            workspace.undo();
+            ensure!(
+                workspace.undo() && workspace.session().document().scene().entities.len() == before,
+                "Placement Undo failed"
+            );
             workspace.select([entity]);
+            checks.push("sprite placement and Undo");
+            verify_prefab(workspace.project.directory())?;
+            checks.push("Prefab Apply, paired Undo/Redo, ordered save and reopen");
         }
 
         // Save-As & Reload round-trip check (always on temporary copy!)
-        workspace.session_mut().save_as(&authored_copy)?;
+        let mut copy = nara_editor_core::DocumentWorkspace::new();
+        let session = workspace.session();
+        let mut authored = nara_editor_core::EditorSession::new(
+            EditorDocument::new(session.document().scene().clone())?,
+            session.registry().clone(),
+        );
+        authored.set_prefabs(session.prefab_sources().clone())?;
+        let id = copy.open_scene(authored)?;
+        copy.save_as(id, &authored_copy)?;
         let reopened = EditorDocument::open_with(
             &authored_copy,
             workspace.session().registry().catalog().components(),
@@ -823,7 +841,8 @@ impl VerifyDriver {
             "Scene save/reload round-trip altered the document"
         );
         self.scratch = Some(scratch);
-        Ok(())
+        checks.push("scene save and reopen");
+        Ok(checks)
     }
 
     fn verify_layout_round_trip(&self, json: &[u8]) -> Result<()> {
@@ -880,4 +899,158 @@ fn recent_console(workspace: &Workspace) -> String {
         .collect();
     recent.reverse();
     recent.join(" | ")
+}
+
+/// Copy only the authoring inputs and their identity sidecars. No builds or Play in the copy.
+pub(crate) fn copy_relay_project(root: &std::path::Path) -> Result<TempDir> {
+    let scratch = tempfile::tempdir()?;
+    std::fs::create_dir(scratch.path().join("assets"))?;
+    for name in ["nara.toml", ".nara.ron"] {
+        std::fs::copy(root.join(name), scratch.path().join(name))?;
+    }
+    for entry in std::fs::read_dir(root.join("assets"))? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            std::fs::copy(
+                entry.path(),
+                scratch.path().join("assets").join(entry.file_name()),
+            )?;
+        }
+    }
+    Ok(scratch)
+}
+
+fn verify_prefab(root: &std::path::Path) -> Result<()> {
+    use nara_project::workflow::ProjectTrust;
+    use nara_scene::spatial::Transform2d;
+    let copy = copy_relay_project(root)?;
+    let open = || Workspace::open(copy.path(), ProjectTrust::Untrusted, None);
+    let mut ws = open()?;
+    let scene = ws.active_tab().id;
+    let instance = ws
+        .session()
+        .document()
+        .scene()
+        .entities
+        .iter()
+        .find(|row| row.prefab.is_some())
+        .context("Missing prefab mount")?
+        .id;
+    let rotation = |session: &nara_editor_core::EditorSession, entity: EntityUuid| -> Result<f32> {
+        Ok(session
+            .preview_scene()
+            .entities
+            .iter()
+            .find(|row| row.id == entity)
+            .context("Missing projected entity")?
+            .typed::<Transform2d>()?
+            .context("Missing Transform2d")?
+            .rotation)
+    };
+    let original = rotation(ws.session(), instance)?;
+    let expected = original + 0.5;
+    ensure!(
+        ws.apply(EditorCommand::SetField {
+            entities: vec![instance],
+            component: ComponentTypeId::new("nara.Transform2d"),
+            path: "rotation".parse()?,
+            value: ComponentValue::f64(expected.into())?
+        }),
+        "Cannot edit prefab override"
+    );
+    ws.select([instance]);
+    let mut inspector = crate::inspector::InspectorPanel::default();
+    let mut store = fret_data::DataStore::new();
+    crate::inspector::InspectorPanel::seed(&mut store);
+    inspector.sync(&mut store, &ws, false, true);
+    let edit = inspector
+        .request_apply_prefab("nara.Transform2d::rotation")
+        .context("Inspector did not bind the rotation override")?;
+    ensure!(
+        ws.session().can_apply_to_prefab(&edit),
+        "Inspector disabled Apply"
+    );
+    let has_override = |ws: &Workspace| ws.session().prefab_overrides(instance).contains(&edit);
+    let path = ws
+        .project
+        .asset_hint(edit.prefab_id())
+        .context("Missing prefab path")?;
+    let source = &ws.session().prefab_sources()[&edit.prefab_id()];
+    let prefab = source.id;
+    let root = source
+        .entities
+        .iter()
+        .find(|row| row.parent.is_none())
+        .context("Missing prefab root")?
+        .id;
+    let source_rotation = |ws: &Workspace| rotation(ws.documents.session(prefab)?, root);
+    ensure!(
+        ws.apply_to_prefab(&edit),
+        "Prefab Apply failed: {}",
+        recent_console(&ws)
+    );
+    ensure!(
+        !has_override(&ws)
+            && source_rotation(&ws)? == expected
+            && rotation(ws.session(), instance)? == expected,
+        "Apply did not publish both changes"
+    );
+    ensure!(
+        ws.undo()
+            && has_override(&ws)
+            && source_rotation(&ws)? == original
+            && rotation(ws.session(), instance)? == expected,
+        "Paired undo failed"
+    );
+    ensure!(
+        ws.session().can_redo() && ws.documents.session(prefab)?.can_redo(),
+        "Both cursors must support Redo"
+    );
+    ensure!(
+        ws.redo() && !has_override(&ws) && source_rotation(&ws)? == expected,
+        "Paired redo failed"
+    );
+    ensure!(
+        ws.documents.prepare_save_all()?.order == [prefab, scene],
+        "Expected prefab before scene"
+    );
+    ws.save_all(0)?;
+    for id in [scene, prefab] {
+        let session = ws.documents.session(id)?;
+        ensure!(
+            !session.is_dirty() && session.can_undo() && !session.can_redo(),
+            "Save lost history"
+        );
+    }
+    drop(ws);
+    let mut reopened = open()?;
+    ensure!(
+        !has_override(&reopened) && rotation(reopened.session(), instance)? == expected,
+        "Reopened consumer did not inherit the applied value"
+    );
+    ensure!(
+        reopened.open_asset(&path)
+            && reopened.active_tab().id == prefab
+            && source_rotation(&reopened)? == expected,
+        "Reopened prefab mismatch"
+    );
+    for id in [scene, prefab] {
+        let session = reopened.documents.session(id)?;
+        ensure!(
+            !session.is_dirty() && !session.can_undo() && !session.can_redo(),
+            "Reopened session retained transient history"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn paired_prefab_round_trip() {
+    verify_prefab(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../reference-game")
+            .as_path(),
+    )
+    .unwrap();
 }
