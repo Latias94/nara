@@ -13,8 +13,9 @@ use crate::lighting::{
 use super::{RenderPassContext, RenderTargetView, WgpuRenderError};
 use pipelines::Pipelines;
 pub(super) use pipelines::normal_lighting_layout;
+pub(super) use resources::ShadowGrid;
+use resources::ShadowViews;
 use resources::{GpuView, ViewData};
-pub(super) use resources::{ShadowGrid, ShadowViews};
 
 mod pipelines;
 mod resources;
@@ -45,7 +46,7 @@ pub(super) struct LightingLayers<'a> {
     pub lit: RenderTargetView<'a>,
     pub unlit: Option<RenderTargetView<'a>>,
     pub separate_alpha: bool,
-    pub shadow: Option<ShadowViews>,
+    pub shadow: Option<[wgpu::TextureView; 2]>,
 }
 
 pub(super) struct PreparedLighting {
@@ -91,11 +92,25 @@ impl LightPass2d {
         self.views.retain(|(pending, _), _| !matches(*pending));
     }
 
-    /// Discards the diagnostics from a rejected submission.
+    pub(super) fn discard_target(&mut self, target: RenderTarget) {
+        for ((id, _), views) in &mut self.views {
+            if *id == target {
+                for view in views {
+                    if view.last_used == self.frame {
+                        view.shadow_valid = false;
+                    }
+                }
+            }
+        }
+    }
+    /// Discards the diagnostics and unsubmitted JFA results from a rejected submission.
     pub fn abort_frame(&mut self) {
         self.diagnostics_frame = None;
-        // Queue writes to the view buffers are independent of the command encoder. The tile
-        // and shadow dispatches completely overwrite their outputs on the next use.
+        for view in self.views.values_mut().flatten() {
+            if view.last_used == self.frame {
+                view.shadow_valid = false;
+            }
+        }
     }
 
     /// Drops device-local pipelines, view buffers and standalone scratch.
@@ -143,7 +158,7 @@ impl LightPass2d {
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
         lighting: &LightingSnapshot2d,
-        shadow_views: Option<ShadowViews>,
+        shadow_views: Option<[wgpu::TextureView; 2]>,
     ) -> Result<PreparedLighting, WgpuRenderError> {
         let rect = view.viewport;
         let grid = ShadowGrid::for_view(view, lighting);
@@ -174,18 +189,16 @@ impl LightPass2d {
         });
         let capture = &mut captures[slot];
         capture.update(context, self.frame, data)?;
-        let shadow = grid.map(|grid| {
-            (
-                grid,
-                shadow_views.unwrap_or_else(|| capture.standalone_shadow(context, grid)),
-            )
-        });
+        let shadow = grid.map(|grid| (grid, capture.shadow(context, grid, shadow_views)));
         let pipelines = self
             .pipelines
             .get_or_insert_with(|| Pipelines::new(context.device));
         pipelines.bin(context, capture, rect)?;
-        if let Some((grid, shadow)) = &shadow {
+        if let Some((grid, shadow)) = &shadow
+            && !capture.shadow_valid
+        {
             pipelines.shadow(context, capture, *grid, shadow)?;
+            capture.shadow_valid = true;
         }
         self.record_budget(view.id, target_id, lighting);
         Ok(PreparedLighting {

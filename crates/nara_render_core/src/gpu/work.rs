@@ -13,6 +13,8 @@ pub struct WgpuNativeWorkStats {
     pub issued_texture_write_calls: u64,
     /// Bytes supplied to tracked CPU uploads, including draw data and source row padding.
     pub total_uploaded_bytes: u64,
+    /// Immutable morph headers and deltas sent to newly resident GPU buffers.
+    pub static_morph_uploaded_bytes: u64,
     pub draw_data_uploaded_bytes: u64,
     pub dirty_draw_slots: usize,
 }

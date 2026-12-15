@@ -32,7 +32,21 @@ const EVALUATE: &str = "nara_3d_gtao";
 const BLUR: &str = "nara_3d_gtao_blur";
 const NORMAL: &str = "nara_3d_view_normal";
 
-/// Both attachments use target pixels, so the material can load by fragment position.
+pub(super) fn raw_extent(
+    viewport: ViewportRect,
+    target: Extent2d,
+    ao: Option<GtaoSettings>,
+) -> Extent2d {
+    if ao.is_some_and(|s| s.half_resolution) {
+        Extent2d {
+            width: viewport.physical_width.div_ceil(2),
+            height: viewport.physical_height.div_ceil(2),
+        }
+    } else {
+        target
+    }
+}
+
 pub(super) const fn descriptor(extent: Extent2d) -> PooledTextureDescriptor {
     PooledTextureDescriptor::target(extent, FORMAT)
 }
@@ -44,7 +58,7 @@ pub(super) const fn normal_descriptor(extent: Extent2d) -> PooledTextureDescript
 pub(super) struct GtaoPipelines {
     evaluate: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
-    pending: Option<(RenderViewId, wgpu::Buffer)>,
+    pending: Option<(RenderViewId, wgpu::Buffer, Extent2d)>,
     history: history::OpaqueHistory,
 }
 
@@ -89,7 +103,14 @@ impl GtaoPipelines {
         neutral: &wgpu::TextureView,
     ) -> Result<SsilHistoryAdmission, WgpuRenderError> {
         self.clear_pending();
-        validate_attachments(view.viewport, depth, None, raw)?;
+        let extent = raw_extent(view.viewport, depth.extent, ao);
+        validate_viewport(view.viewport, depth.extent)?;
+        if raw.extent != extent || raw.format != FORMAT || depth.format != DEPTH_FORMAT {
+            return Err(WgpuRenderError::InvalidTarget(
+                "invalid GTAO evaluation target",
+            ));
+        }
+        let half = ao.is_some_and(|s| s.half_resolution);
         let mut uniform = GtaoView::for_reconstruction(
             view,
             ao.map_or(0.0, |ao| ao.radius),
@@ -99,6 +120,7 @@ impl GtaoPipelines {
         .ok_or(WgpuRenderError::InvalidTarget(
             "3D screen-space lighting requires a valid camera",
         ))?;
+        uniform.half_resolution = u32::from(half);
         let history = if ssil.is_some() {
             self.history.previous(context, view, temporal, neutral)?
         } else {
@@ -144,14 +166,18 @@ impl GtaoPipelines {
                 EVALUATE,
                 wgpu::LoadOp::Clear(NEUTRAL_INDIRECT),
             ),
-            view.viewport,
+            if half {
+                ViewportRect::from_extent(extent).expect("nonempty GTAO extent")
+            } else {
+                view.viewport
+            },
             &uniform,
             depth,
             LightingInput::History(&history),
             raw,
         );
         // The graph records evaluate and then blur before advancing to the next view.
-        self.pending = Some((view.id, uniform));
+        self.pending = Some((view.id, uniform, extent));
         Ok(admission)
     }
 
@@ -164,10 +190,14 @@ impl GtaoPipelines {
         raw: RenderTargetView<'_>,
         filtered: RenderTargetView<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let (_, uniform) = self.pending.take().filter(|(id, _)| *id == view.id).ok_or(
-            WgpuRenderError::InvalidTarget("3D GTAO blur requires evaluation of the same view"),
-        )?;
-        validate_attachments(view.viewport, depth, Some(raw), filtered)?;
+        let (_, uniform, extent) = self
+            .pending
+            .take()
+            .filter(|(id, ..)| *id == view.id)
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "3D GTAO blur requires evaluation of the same view",
+            ))?;
+        validate_attachments(view.viewport, depth, raw, extent, filtered)?;
         record(
             context,
             (&self.blur, BLUR, wgpu::LoadOp::Clear(NEUTRAL_INDIRECT)),
@@ -285,7 +315,8 @@ struct GtaoView {
     viewport: [u32; 4],
     orthographic_view_intensity: [f32; 4],
     radius: f32,
-    padding: [f32; 3],
+    half_resolution: u32,
+    padding: [f32; 2],
     world_to_view_normal: [[f32; 4]; 3],
     relative_to_prev: [[f32; 4]; 4],
     prev_clip_to_relative: [[f32; 4]; 4],
@@ -327,7 +358,7 @@ impl GtaoView {
             ],
             orthographic_view_intensity: orthographic_view.extend(intensity).to_array(),
             radius,
-            padding: [0.0; 3],
+            padding: [0.0; 2],
             world_to_view_normal: [
                 world_to_view_normal.x_axis.extend(0.0).to_array(),
                 world_to_view_normal.y_axis.extend(0.0).to_array(),
@@ -342,14 +373,16 @@ impl GtaoView {
 fn validate_attachments(
     viewport: ViewportRect,
     depth: RenderTargetView<'_>,
-    raw: Option<RenderTargetView<'_>>,
+    raw: RenderTargetView<'_>,
+    extent: Extent2d,
     output: RenderTargetView<'_>,
 ) -> Result<(), WgpuRenderError> {
     validate_viewport(viewport, output.extent)?;
     if output.format != FORMAT
         || depth.format != DEPTH_FORMAT
         || depth.extent != output.extent
-        || raw.is_some_and(|source| source.format != FORMAT || source.extent != output.extent)
+        || raw.format != FORMAT
+        || raw.extent != extent
     {
         return Err(WgpuRenderError::InvalidTarget(
             "invalid 3D GTAO attachments",

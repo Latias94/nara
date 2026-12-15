@@ -6,6 +6,8 @@ use super::Binding;
 #[derive(Default)]
 pub(in crate::gpu) struct GeometryBindings {
     draws: Option<wgpu::Buffer>,
+    arena: crate::gpu::morph::MorphArena,
+    morph: Option<wgpu::Buffer>,
     entries: Vec<GeometryBinding>,
     frame: u64,
 }
@@ -20,8 +22,19 @@ struct GeometryBinding {
 
 impl GeometryBindings {
     pub(in crate::gpu) fn begin_frame(&mut self, frame: u64) {
+        self.arena.pending_copy = false;
         self.frame = frame;
         self.prune();
+    }
+
+    pub(in crate::gpu) fn discard_recording(&mut self) {
+        // A layout migration is only persistent after the encoder is submitted.
+        if self.arena.pending_copy {
+            *self = Self {
+                frame: self.frame,
+                ..Default::default()
+            };
+        }
     }
 
     fn prune(&mut self) {
@@ -37,8 +50,13 @@ impl GeometryBindings {
         draws: &wgpu::Buffer,
         (buffer, residency): (&wgpu::Buffer, GpuAllocationId),
         ranges: [Binding; 4],
-    ) -> wgpu::BindGroup {
-        if self.draws.as_ref() != Some(draws) {
+        frame: &crate::gpu::morph::MorphFrame,
+    ) -> Result<wgpu::BindGroup, nara_render_core::gpu::WgpuRenderError> {
+        let resident = self
+            .arena
+            .prepare(context, frame, buffer, ranges[3].offset)?;
+        if self.draws.as_ref() != Some(draws) || self.morph != resident {
+            self.morph = resident;
             self.entries.clear();
             self.draws = Some(draws.clone());
         } else {
@@ -51,7 +69,7 @@ impl GeometryBindings {
             .find(|entry| entry.buffer == *buffer && entry.ranges == ranges)
         {
             entry.used = self.frame;
-            return entry.group.clone();
+            return Ok(entry.group.clone());
         }
         let [joints, instances, surfaces, morph] = ranges;
         let group = bind_group_with_kind(
@@ -64,7 +82,10 @@ impl GeometryBindings {
                 joints.entry(1, buffer),
                 instances.entry(2, buffer),
                 surfaces.entry(3, buffer),
-                morph.entry(4, buffer),
+                self.morph.as_ref().map_or_else(
+                    || morph.entry(4, buffer),
+                    |b| binding(4, b.as_entire_binding()),
+                ),
             ],
         );
         if residency.is_live() {
@@ -76,6 +97,6 @@ impl GeometryBindings {
                 used: self.frame,
             });
         }
-        group
+        Ok(group)
     }
 }

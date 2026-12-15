@@ -569,6 +569,7 @@ impl OverlayKind {
         let target = context.frame.target();
         if let UiSurfaceMode::WorldSpace3d {
             transform,
+            size_meters,
             depth_test,
             ..
         } = mode
@@ -583,7 +584,9 @@ impl OverlayKind {
                 return Ok(None);
             };
             let world_to_clip = camera.world_to_clip_matrix();
-            if !double_sided && !front_facing(world_to_clip, transform) {
+            if !panel_visible(world_to_clip * transform, size_meters)
+                || (!double_sided && !front_facing(world_to_clip, transform))
+            {
                 return Ok(None);
             }
             if depth_test && context.view_depth().is_none() {
@@ -655,6 +658,29 @@ impl DrawSurface {
     }
 }
 
+fn panel_visible(clip: Mat4, size: Vec2) -> bool {
+    let x = clip.x_axis * (size.x * 0.5);
+    let y = clip.y_axis * (size.y * 0.5);
+    let c = clip.w_axis;
+    let corners = [c - x - y, c + x - y, c - x + y, c + x + y];
+    // Cull only when all four points are outside the same homogeneous plane.
+    !(corners.iter().all(|p| p.x < -p.w)
+        || corners.iter().all(|p| p.x > p.w)
+        || corners.iter().all(|p| p.y < -p.w)
+        || corners.iter().all(|p| p.y > p.w)
+        || corners.iter().all(|p| p.z < 0.)
+        || corners.iter().all(|p| p.z > p.w))
+}
+#[test]
+fn panel_clip_keeps_straddling_and_enclosing_quads() {
+    assert!(panel_visible(Mat4::IDENTITY, Vec2::splat(4.)));
+    assert!(panel_visible(Mat4::from_translation(Vec3::X), Vec2::ONE));
+    assert!(!panel_visible(
+        Mat4::from_translation(2. * Vec3::X),
+        Vec2::ONE
+    ));
+    assert!(!panel_visible(Mat4::from_translation(-Vec3::Z), Vec2::ONE));
+}
 fn front_facing(world_to_clip: Mat4, transform: Mat4) -> bool {
     let clip = world_to_clip * transform;
     let xyw = |column: Vec4| Vec3::new(column.x, column.y, column.w);

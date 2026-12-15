@@ -22,10 +22,12 @@ impl DeviceData {
         features: &mut [FeatureSlice<'_>],
         metadata: &mut crate::ViewMetadata,
     ) -> Result<(), WgpuRenderError> {
-        let texture = graph
-            .write(texture::CSM)?
-            .texture
+        let attachment = graph.write(texture::CSM)?;
+        let texture = attachment.texture.ok_or(WgpuRenderError::DeviceLost)?;
+        let id = attachment
+            .allocation_id
             .ok_or(WgpuRenderError::DeviceLost)?;
+        self.shadow_layers.retain(|(id, _), _| id.is_live());
         let cameras = record.data.cascades(record.view.id);
         self.prepare_shadow_commands(context, record, cameras)?;
         let views = self.shadow_view_groups(context.device, record)?;
@@ -36,14 +38,19 @@ impl DeviceData {
                 camera.projection.relative_to(nara_core::Vec3::ZERO),
                 nara_core::Color::rgb(1.0, 0.52, 0.14),
             );
-            let depth = texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("nara_3d_shadow_layer"),
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                aspect: wgpu::TextureAspect::DepthOnly,
-                base_array_layer: layer as u32,
-                array_layer_count: Some(1),
-                ..Default::default()
-            });
+            let depth = self
+                .shadow_layers
+                .entry((id, layer as u32))
+                .or_insert_with(|| {
+                    texture.create_view(&wgpu::TextureViewDescriptor {
+                        label: Some("nara_3d_shadow_layer"),
+                        dimension: Some(wgpu::TextureViewDimension::D2),
+                        aspect: wgpu::TextureAspect::DepthOnly,
+                        base_array_layer: layer as u32,
+                        array_layer_count: Some(1),
+                        ..Default::default()
+                    })
+                });
             let mut feature_view = feature_base.build(context.target.format, None, None, None);
             feature_view.sample_count = 1;
             let cascade = RenderFeature3dShadowCasterView {
@@ -78,7 +85,7 @@ impl DeviceData {
                 );
                 feature.prepare_shadow_cascade(&cascade, &mut gpu, &mut board)?;
             }
-            let mut pass = begin_depth_pass(context.encoder, "nara_3d_shadow_cascade", &depth);
+            let mut pass = begin_depth_pass(context.encoder, "nara_3d_shadow_cascade", depth);
             pass.set_bind_group(1, &record.data.geometry, &[]);
             let mut bound_view = None;
             for command in &self.shadow_commands {
@@ -88,9 +95,16 @@ impl DeviceData {
                         pass.set_bind_group(0, views.get(key)?, &[camera.offset]);
                         bound_view = Some(key);
                     }
-                    draws += command
-                        .draw
-                        .draw(&mut pass, record.scene, command.slots.clone());
+                    draws += command.draw.draw_lod(
+                        &mut pass,
+                        record.scene,
+                        command.slots.clone(),
+                        cascade_lod(
+                            command.base_lod,
+                            layer,
+                            record.scene.shadow_config.cascade_lod_bias,
+                        ),
+                    );
                 }
             }
             for (index, feature) in features
@@ -208,9 +222,12 @@ impl DeviceData {
                         pass.set_bind_group(0, views.get(key)?, &[camera.offset]);
                         bound_view = Some(key);
                     }
-                    draws += command
-                        .draw
-                        .draw(&mut pass, record.scene, command.slots.clone());
+                    draws += command.draw.draw_lod(
+                        &mut pass,
+                        record.scene,
+                        command.slots.clone(),
+                        usize::from(command.base_lod),
+                    );
                 }
             }
             for stage in features.iter_mut() {
@@ -263,6 +280,14 @@ impl DeviceData {
         cameras: &[ShadowCamera],
     ) -> Result<(), WgpuRenderError> {
         self.shadow_commands.clear();
+        // Use the same camera metric for the atlas so a caster can share one command across tiles.
+        let eye = record.batches.camera.relative_origin(
+            record
+                .scene
+                .views
+                .get(&record.view.id)
+                .and_then(|view| view.camera_position),
+        );
         for &index in &record.scene.instances.order {
             let draw = &record.scene.instances.draws[index];
             if !record.batches.visibility.includes(draw)
@@ -272,6 +297,20 @@ impl DeviceData {
             }
             let visible_in = shadow_mask(cameras, draw.bounds);
             if visible_in != 0 {
+                let base_lod = if draw.multi.is_some() {
+                    distance_lod(
+                        draw.bounds,
+                        eye,
+                        record.scene.shadow_config.lod_distance_scale,
+                        record
+                            .scene
+                            .instances
+                            .multi_lods(draw.entity)
+                            .map(|lod| lod.transition[0]),
+                    )
+                } else {
+                    0
+                };
                 let slot = u32::try_from(index)
                     .ok()
                     .and_then(|slot| slot.checked_add(1).map(|end| slot..end))
@@ -279,6 +318,7 @@ impl DeviceData {
                 if draw.multi.is_some()
                     && let Some(previous) = self.shadow_commands.last_mut()
                     && previous.visible_in == visible_in
+                    && previous.base_lod == base_lod
                     && previous.slots.end == slot.start
                 {
                     let first = &record.scene.instances.draws[previous.slots.start as usize];
@@ -305,6 +345,7 @@ impl DeviceData {
                 self.shadow_commands.push(ShadowCommand {
                     draw,
                     visible_in,
+                    base_lod,
                     slots: slot,
                 });
             }
@@ -316,6 +357,7 @@ impl DeviceData {
 pub(super) struct ShadowCommand {
     draw: DrawCommand,
     visible_in: u64,
+    base_lod: u8,
     slots: Range<u32>,
 }
 
@@ -328,4 +370,57 @@ fn shadow_mask(cameras: &[ShadowCamera], bounds: Option<Aabb3d>) -> u64 {
             mask
         }
     })
+}
+
+fn distance_lod(
+    bounds: Option<Aabb3d>,
+    eye: nara_core::Vec3,
+    scale: f32,
+    thresholds: impl Iterator<Item = f32>,
+) -> u8 {
+    let Some(bounds) = bounds.filter(|_| scale > 0.0) else {
+        return 0;
+    };
+    let distance =
+        (eye.distance(bounds.center()) - bounds.half_extents().length()).max(0.0) * scale;
+    thresholds
+        .take(2)
+        .take_while(|min| distance >= *min)
+        .count() as u8
+}
+fn cascade_lod(base: u8, layer: usize, bias: bool) -> usize {
+    usize::from(base).max(if bias { layer.min(2) } else { 0 })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_core::Vec3;
+    #[test]
+    fn shadow_distance_and_cascade_bias() {
+        let level = |x: f32, scale| {
+            distance_lod(
+                Aabb3d::new(Vec3::X * (x - 1.0), Vec3::X * (x + 1.0)),
+                Vec3::ZERO,
+                scale,
+                [10., 20.].into_iter(),
+            )
+        };
+        for (x, base) in [(1., 0), (10., 0), (11., 1), (21., 2)] {
+            assert_eq!(level(x, 1.), base);
+            assert_eq!(cascade_lod(base, 0, true), usize::from(base));
+            assert_eq!(cascade_lod(base, 1, true), usize::from(base.max(1)));
+            assert_eq!(cascade_lod(base, 2, true), 2);
+            assert_eq!(cascade_lod(level(x, 0.), 2, false), 0);
+        }
+        assert_eq!(level(11., 2.), 2);
+        assert_eq!(
+            crate::ShadowConfig3d {
+                lod_distance_scale: f32::NAN,
+                ..Default::default()
+            }
+            .resolved()
+            .lod_distance_scale,
+            1.
+        );
+    }
 }

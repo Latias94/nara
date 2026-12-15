@@ -122,7 +122,7 @@ pub struct PostProcessInvocation<'a> {
 /// previous color at read index 0 and a distinct output at write index 0, also exposed as
 /// `RenderPassContext::target`. Both have the world raster's extent and `Rgba16Float` format.
 /// Write premultiplied linear RGBA using full-raster pixel coordinates. For a view-scoped
-/// invocation, the renderer seeds an isolated output with the previous color and composites
+/// invocation, the renderer seeds an isolated output unless a full-target overwrite is declared. It composites
 /// only that view's viewport back into the raster. Pixels outside the viewport retain their
 /// exact values at this stage. The read-only color source covers the full raster, so taps can
 /// extend past the viewport. Use [`RenderPassContext::active_viewport`] to clamp taps to
@@ -132,6 +132,12 @@ pub struct PostProcessInvocation<'a> {
 /// Use [`RenderPassContext::view_frame_context_3d`] with a view ID from the frame packet to read
 /// camera and scene parameters published by a 3D view pass.
 pub trait PostProcessPass: Any {
+    /// True only when every planned invocation replaces every pixel of the view.
+    /// Conditional passes and extensions needing a preserved background keep the default.
+    fn overwrites_viewport(&self) -> bool {
+        false
+    }
+
     /// Selects the destination or view IDs to process from the current world and packet.
     /// The renderer can query the scope during both dependency discovery and effect planning.
     fn view_scope(&self, _world: &World, _frame: &RenderFramePacket) -> PostProcessViewScope {

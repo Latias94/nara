@@ -245,7 +245,7 @@ pub struct MultiMesh3d {
     pub material: Option<AssetSlot<Material3dAsset>>,
     #[schema(default)]
     pub instances: MultiMesh3dInstances,
-    /// Optional indirect LOD transitions. The base mesh is used on CPU-direct passes.
+    /// Optional LOD transitions for indirect main draws and shadow passes.
     #[schema(default)]
     pub lods: Vec<MultiMeshLod3d>,
     /// Nonnegative mesh-local padding applied to all bounds before instance placement.

@@ -100,6 +100,7 @@ const fn buffer_layout_entry(
 
 pub(super) struct AtmosphericEnvironment {
     camera: (WorldId, Entity),
+    selected: std::cell::Cell<[u8; 32]>,
     pub(super) params: AtmosphereParams,
     clouds: CloudIblParams,
     interval: u64,
@@ -179,12 +180,49 @@ impl AtmosphericEnvironment {
         } else {
             DEFAULT_IBL_SUN_ANGLE
         };
+        let params: AtmosphereParams = sky.into();
+        let clouds: CloudIblParams = sky.cloud_ibl.into();
+        let mut fingerprint = blake3::Hasher::new();
+        fingerprint.update(&CUBE_SIZE.to_le_bytes());
+        for channel in bytemuck::cast::<_, [f32; 40]>(params)
+            .into_iter()
+            .chain(bytemuck::cast::<_, [f32; 40]>(clouds))
+        {
+            fingerprint.update(&if channel == 0. { 0f32 } else { channel }.to_le_bytes());
+        }
         Self {
             camera: (world, camera),
-            params: sky.into(),
-            clouds: sky.cloud_ibl.into(),
+            selected: std::cell::Cell::new(*fingerprint.finalize().as_bytes()),
+            params,
+            clouds,
             interval: u64::from(sky.ibl_update_interval_frames.max(1)),
             displacement_squared: (2.0 * (angle * 0.5).sin()).powi(2),
+        }
+    }
+
+    // Freeze the admitted content for this extracted view across planning, recording and replay.
+    // Camera identity only controls refresh cadence, never the atlas key.
+    pub(super) fn select(&self, cache: Option<&IblCache>) {
+        let Some(cache) = cache else {
+            return;
+        };
+        let published = &cache.published;
+        if published
+            .entries
+            .iter()
+            .any(|entry| entry.key == CacheKey::Atmospheric(self.selected.get()))
+        {
+            return;
+        }
+        if let Some(&prior) = published.sky_history.get(&self.camera)
+            && let Some(baked) = published
+                .entries
+                .iter()
+                .find(|entry| entry.key == CacheKey::Atmospheric(prior))
+                .and_then(|entry| entry.atmosphere.as_ref())
+            && !self.needs_update(baked, cache.frame)
+        {
+            self.selected.set(prior);
         }
     }
 
@@ -240,7 +278,7 @@ impl IblSource<'_> {
         match self {
             Self::Hdr(map) => CacheKey::Hdr(map.content_hash()),
             Self::Ldr(image) => CacheKey::Ldr(image.content_hash()),
-            Self::Atmospheric(sky) => CacheKey::Atmospheric(sky.camera),
+            Self::Atmospheric(sky) => CacheKey::Atmospheric(sky.selected.get()),
         }
     }
 }
@@ -249,7 +287,7 @@ impl IblSource<'_> {
 pub(super) enum CacheKey {
     Hdr([u8; 32]),
     Ldr(ImageContentHash),
-    Atmospheric((WorldId, Entity)),
+    Atmospheric([u8; 32]),
     Capture(CaptureKey),
 }
 
@@ -292,6 +330,7 @@ struct CacheEntry {
 #[derive(Clone, Default)]
 struct IblResidency {
     entries: VecDeque<CacheEntry>,
+    sky_history: HashMap<(WorldId, Entity), [u8; 32]>,
     captures: HashMap<CaptureKey, CaptureProgress>,
     atlas: Option<SpecularAtlas>,
     lut: Option<wgpu::Buffer>,
@@ -324,6 +363,20 @@ impl IblCache {
 
     pub(super) fn prune_captures(&mut self, world: &nara_ecs::World) {
         self.abort_frame();
+        let live_camera = |&(owner, entity): &(WorldId, Entity)| {
+            owner == world.id() && world.get_entity(entity).is_ok()
+        };
+        if self
+            .published
+            .sky_history
+            .keys()
+            .any(|camera| !live_camera(camera))
+        {
+            Arc::make_mut(&mut self.published)
+                .sky_history
+                .retain(|camera, _| live_camera(camera));
+            self.recorded = Arc::clone(&self.published);
+        }
         let live = |(owner, entity): CaptureKey| {
             owner == world.id()
                 && (world.get::<crate::ReflectionProbe3d>(entity).is_some()
@@ -402,21 +455,12 @@ impl IblCache {
     }
 
     pub(super) fn needs_bake(&self, source: IblSource<'_>) -> bool {
-        Self::needs_bake_at(&self.published, source, self.frame)
+        Self::needs_bake_at(&self.published, source)
     }
 
-    fn needs_bake_at(residency: &IblResidency, source: IblSource<'_>, frame: u64) -> bool {
+    fn needs_bake_at(residency: &IblResidency, source: IblSource<'_>) -> bool {
         let key = source.key();
-        let Some(entry) = residency.entries.iter().find(|entry| entry.key == key) else {
-            return true;
-        };
-        if let IblSource::Atmospheric(sky) = source {
-            return entry
-                .atmosphere
-                .as_ref()
-                .is_none_or(|baked| sky.needs_update(baked, frame));
-        }
-        false
+        !residency.entries.iter().any(|entry| entry.key == key)
     }
 
     pub(super) fn slot(&mut self, frame: &RenderFramePacket, source: IblSource<'_>) -> Option<u32> {
@@ -434,6 +478,11 @@ impl IblCache {
             .entries
             .iter()
             .position(|entry| entry.key == key)?;
+        if let (IblSource::Atmospheric(sky), CacheKey::Atmospheric(content)) = (source, key)
+            && self.recorded.sky_history.get(&sky.camera) != Some(&content)
+        {
+            self.stage(frame).sky_history.insert(sky.camera, content);
+        }
         if index + 1 != self.recorded.entries.len() {
             let entries = &mut self.stage(frame).entries;
             let entry = entries.remove(index)?;
@@ -450,15 +499,27 @@ impl IblCache {
         target_environments: &HashSet<CacheKey>,
     ) -> Result<(), WgpuRenderError> {
         self.restore(context, source, target_environments)?;
-        if !Self::needs_bake_at(&self.recorded, source, self.frame) {
+        if !Self::needs_bake_at(&self.recorded, source) {
             return Ok(());
         }
         let key = source.key();
-        let existing = self
-            .recorded
-            .entries
-            .iter()
-            .position(|entry| entry.key == key);
+        // Reuse the camera's previous slot only when the old content is unshared.
+        let existing = if let IblSource::Atmospheric(sky) = source
+            && let Some(&prior) = self.recorded.sky_history.get(&sky.camera)
+            && !target_environments.contains(&CacheKey::Atmospheric(prior))
+            && !self
+                .recorded
+                .sky_history
+                .iter()
+                .any(|(camera, hash)| *camera != sky.camera && *hash == prior)
+        {
+            self.recorded
+                .entries
+                .iter()
+                .position(|e| e.key == CacheKey::Atmospheric(prior))
+        } else {
+            None
+        };
         let maps = if let Some(index) = existing {
             self.recorded.entries[index].maps.clone()
         } else {
@@ -490,8 +551,14 @@ impl IblCache {
             }),
             _ => None,
         };
-        let entries = &mut self.stage(context.frame).entries;
+        let state = self.stage(context.frame);
+        // Sky-only views may never bind the baked atlas for a mesh draw.
+        if let IblSource::Atmospheric(sky) = source {
+            state.sky_history.insert(sky.camera, sky.selected.get());
+        }
+        let entries = &mut state.entries;
         if let Some(index) = existing {
+            entries[index].key = key;
             entries[index].atmosphere = atmosphere;
         } else {
             entries.push_back(CacheEntry {
@@ -745,3 +812,20 @@ fn sampler_entry(binding: u32, sampler: &wgpu::Sampler) -> wgpu::BindGroupEntry<
 #[cfg(test)]
 #[path = "../../tests/unit/gpu/ibl_tests.rs"]
 mod tests;
+
+#[test]
+fn sky_residency_is_shared_by_content() {
+    let mut world = nara_ecs::World::new();
+    let a = world.spawn_empty().id();
+    let b = world.spawn_empty().id();
+    let key = |camera, sky: &AtmosphericSky3d| {
+        IblSource::Atmospheric(&AtmosphericEnvironment::new(world.id(), camera, sky)).key()
+    };
+    let mut sky = AtmosphericSky3d::noon();
+    let noon = key(a, &sky);
+    sky.ibl_update_interval_frames += 1;
+    assert!(key(b, &sky) == noon);
+    sky.sun_direction = Vec3::Y;
+    assert!(key(a, &sky) != noon);
+    assert!(key(b, &AtmosphericSky3d::sunset()) != noon);
+}

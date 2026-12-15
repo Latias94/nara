@@ -123,7 +123,17 @@ fn local_lights_with_unrepresentable_shadows_keep_their_radiance() {
     let lights = lights.for_layers(RenderLayers::DEFAULT);
     assert_eq!(lights.data.len(), 4);
     assert!(lights.data.iter().all(|light| light.radiance == [1.0; 3]));
-    let shadows = LocalShadows::new(&lights, Vec3::ZERO, config, 4096).unwrap();
+    let shadows = LocalShadows::new(
+        &lights,
+        Vec3::ZERO,
+        &nara_scene::spatial::Frustum::from_clip_matrix(nara_core::Mat4::from_scale(Vec3::splat(
+            0.001,
+        )))
+        .unwrap(),
+        config,
+        4096,
+    )
+    .unwrap();
     assert_eq!(shadows.matrices.len(), POINT_FACE_COUNT as usize);
     assert_eq!(shadows.light_tiles, [(1, 1)]);
 }
@@ -146,7 +156,17 @@ fn shadow_atlas_admits_the_most_important_lights_within_the_tile_budget() {
     let mut lights = SceneLights::default();
     lights.capture(&world, default);
     let lights = lights.for_layers(RenderLayers::DEFAULT);
-    let plan = LocalShadows::new(&lights, Vec3::ZERO, default, 4096).unwrap();
+    let plan = LocalShadows::new(
+        &lights,
+        Vec3::ZERO,
+        &nara_scene::spatial::Frustum::from_clip_matrix(nara_core::Mat4::from_scale(Vec3::splat(
+            0.001,
+        )))
+        .unwrap(),
+        default,
+        4096,
+    )
+    .unwrap();
     assert_eq!(plan.matrices.len(), MAX_TILES as usize);
     assert!(
         plan.light_tiles
@@ -160,7 +180,17 @@ fn shadow_atlas_admits_the_most_important_lights_within_the_tile_budget() {
         local_shadow_resolution: 256,
         ..default
     };
-    let plan = LocalShadows::new(&lights, Vec3::X * 69.0, small, 512).unwrap();
+    let plan = LocalShadows::new(
+        &lights,
+        Vec3::X * 69.0,
+        &nara_scene::spatial::Frustum::from_clip_matrix(nara_core::Mat4::from_scale(Vec3::splat(
+            0.001,
+        )))
+        .unwrap(),
+        small,
+        512,
+    )
+    .unwrap();
     let mut selected: Vec<_> = plan
         .light_tiles
         .iter()
@@ -204,4 +234,45 @@ fn spot_cluster_bounds_enclose_the_spherical_sector_tightly() {
         };
         assert_eq!(point.sphere(), (position, range));
     }
+}
+
+#[test]
+fn offscreen_lights_cannot_displace_visible_shadow_tiles() {
+    let mut world = World::new();
+    for x in [10., 0.] {
+        let transform =
+            GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::X * x));
+        world.spawn((
+            PointLight {
+                range: 1.,
+                shadows_enabled: true,
+                ..Default::default()
+            },
+            transform,
+        ));
+        world.spawn((
+            SpotLight {
+                range: 1.,
+                shadows_enabled: true,
+                ..Default::default()
+            },
+            transform,
+        ));
+    }
+    let config = ShadowConfig3d {
+        local_shadow_budget: 7,
+        ..Default::default()
+    };
+    let mut lights = SceneLights::default();
+    lights.capture(&world, config);
+    let lights = lights.for_layers(RenderLayers::DEFAULT);
+    let frustum =
+        nara_scene::spatial::Frustum::from_clip_matrix(nara_core::Mat4::IDENTITY).unwrap();
+    let plan = LocalShadows::new(&lights, Vec3::X * 10., &frustum, config, 4096).unwrap();
+    assert_eq!(plan.matrices.len(), 7);
+    assert!(
+        plan.light_tiles
+            .iter()
+            .all(|&(index, _)| lights.data[index].position_range[0] == 0.)
+    );
 }

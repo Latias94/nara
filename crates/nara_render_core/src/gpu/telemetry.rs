@@ -6,7 +6,7 @@ use nara_ecs::{Entity, Resource};
 
 use crate::{RenderTarget, RenderViewId, shader::PostProcessShaderAsset};
 
-#[cfg(feature = "gpu-timestamps")]
+#[cfg(feature = "timestamp-support")]
 use super::{GpuCounterSample, GpuFrameTiming, GpuPassTimings, GpuProfilerConfig, GpuScopeTimings};
 use super::{
     PostProcessShaderDiagnostic, PostProcessStage, SubmissionTicket, WgpuNativeWorkStats,
@@ -50,23 +50,23 @@ pub struct GpuDrivenStats {
 pub struct GpuTelemetry {
     /// CPU-side work and its submission identity, available before GPU timings settle.
     pub native_work: Option<(SubmissionTicket, WgpuNativeWorkStats)>,
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     pub frame_timing: Option<GpuFrameTiming>,
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     pub pass_timings: Option<GpuPassTimings>,
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     pub counters: Option<GpuCounterSample>,
     pub gpu_driven_stats: HashMap<(RenderTarget, RenderViewId), GpuDrivenStats>,
 }
 
 impl GpuTelemetry {
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     pub fn scope_timings(&self) -> Option<&GpuScopeTimings> {
         Some(self.pass_timings.as_ref()?.scopes())
     }
 
     /// Converts the latest scope tree to hierarchical trace spans on this recorder's clock.
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     pub fn trace_spans(
         &self,
         recorder: &nara_app::profiling::ChromeTraceRecorder,
@@ -106,7 +106,7 @@ impl RenderShaderErrors {
 pub(crate) fn init_resources(app: &mut App) -> Result<(), PluginError> {
     app.init_resource::<GpuTelemetry>()?
         .init_resource::<RenderShaderErrors>()?;
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     app.init_resource::<GpuProfilerConfig>()?;
     Ok(())
 }

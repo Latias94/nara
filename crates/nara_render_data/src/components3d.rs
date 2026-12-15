@@ -121,6 +121,9 @@ impl ProceduralSky {
     authoring_initial
 )]
 pub struct GtaoSettings {
+    /// Evaluate ambient visibility and screen-space bounce on a half-size grid.
+    #[schema(default)]
+    pub half_resolution: bool,
     pub enabled: bool,
     pub radius: f32,
     pub intensity: f32,
@@ -129,6 +132,7 @@ pub struct GtaoSettings {
 impl Default for GtaoSettings {
     fn default() -> Self {
         Self {
+            half_resolution: false,
             enabled: true,
             radius: 1.0,
             intensity: 1.0,

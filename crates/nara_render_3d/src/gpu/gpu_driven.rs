@@ -169,17 +169,6 @@ mod cull {
         }
     }
 
-    impl CullPipeline {
-        pub(super) fn with_lod(mut self, device: &wgpu::Device) -> Self {
-            let source = lod_source();
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("nara_3d_lod_culling"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
-            });
-            self.main = compute_pipeline(device, &shader, &self.layout, "cull_lod");
-            self
-        }
-    }
     pub(super) fn lod_source() -> String {
         format!("{PBR_CULL}{}", super::LOD_CULL)
     }
@@ -600,12 +589,9 @@ impl GpuDriven {
         vertices: &mut Vec<Vertex>,
     ) -> Result<(), WgpuRenderError> {
         let device = context.device;
-        let (cull, hiz) = self.pipelines.get_or_insert_with(|| {
-            (
-                CullPipeline::new(device).with_lod(device),
-                HizPipelines::new(device),
-            )
-        });
+        let (cull, hiz) = self
+            .pipelines
+            .get_or_insert_with(|| (CullPipeline::new(device), HizPipelines::new(device)));
         let key = HistoryKey {
             source: context.frame.source_generation(),
             camera: view.camera_entity,

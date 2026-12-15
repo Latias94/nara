@@ -5,45 +5,55 @@ use nara_core::{Aabb3d, Vec3};
 
 use nara_render_core::gpu::mesh_asset::MeshKey;
 
-/// Packs one copy of each active mesh's morph streams and a weight slice per draw.
-/// Indices, float bits, and stream headers share a storage binding in the frame ring.
+/// One storage binding with an immutable mesh prefix and compact per-target weights.
+/// The CPU weight list never contains vertex deltas.
 #[derive(Default)]
 pub(super) struct MorphFrame {
     meshes: HashMap<MeshKey, Option<MorphMesh>>,
     pub(super) words: Vec<u32>,
     current_words: usize,
+    static_words: u32,
+    weight_base: u32,
     pub(super) capacity_exceeded: bool,
 }
-
 impl MorphFrame {
     pub(super) fn clear(&mut self) {
         self.words.clear();
         self.current_words = 0;
+        self.static_words = 0;
         self.capacity_exceeded = false;
-        for data in self.meshes.values_mut().flatten() {
-            data.frame_offset = None;
+        for mesh in self.meshes.values_mut().flatten() {
+            mesh.frame_offset = None;
         }
     }
-
     pub(super) fn reset_previous(&mut self) {
-        if self.words.len() == self.current_words {
-            return;
-        }
         self.words.truncate(self.current_words);
-        for data in self.meshes.values_mut().flatten() {
-            if data
-                .frame_offset
-                .is_some_and(|offset| offset as usize >= self.current_words)
-            {
-                data.frame_offset = None;
+    }
+    pub(super) fn weight_index(&self, offset: u32) -> usize {
+        (offset - self.weight_base) as usize
+    }
+    pub(super) fn finish(
+        &mut self,
+        data: &mut [super::instances::DrawData],
+        dirty: &mut std::collections::BTreeSet<usize>,
+    ) -> Result<(), &'static str> {
+        self.meshes
+            .retain(|_, mesh| mesh.as_ref().is_some_and(|m| m.frame_offset.is_some()));
+        // Only membership changes can move the weight region. Keep draw slots clean during animation.
+        if self.weight_base != self.static_words {
+            for (slot, draw) in data.iter_mut().enumerate() {
+                if draw.morph[2] != 0 {
+                    draw.morph[1] = self
+                        .static_words
+                        .checked_add(draw.morph[1] - self.weight_base)
+                        .ok_or("3D morph weights")?;
+                    dirty.insert(slot);
+                }
             }
+            self.weight_base = self.static_words;
         }
+        Ok(())
     }
-
-    pub(super) fn retain_meshes(&mut self, mut active: impl FnMut(&MeshKey) -> bool) {
-        self.meshes.retain(|mesh, _| active(mesh));
-    }
-
     pub(super) fn append(&mut self, mesh: &MeshKey, weights: &[f32]) -> ([u32; 4], Option<Aabb3d>) {
         let mesh_asset = &mesh.0;
         let weights =
@@ -58,7 +68,7 @@ impl MorphFrame {
                         .filter(|value| value.is_finite())
                         .unwrap_or(default)
                 });
-        if weights.clone().all(|value| value == 0.0) {
+        if mesh_asset.morph_targets().is_empty() {
             return ([0; 4], Some(mesh_asset.bounds()));
         }
         let packed = self
@@ -66,13 +76,30 @@ impl MorphFrame {
             .entry(mesh.clone())
             .or_insert_with(|| MorphMesh::pack(mesh_asset));
         let Some((draw, bounds)) = packed.as_mut().and_then(|packed| {
-            let mesh_offset = packed.frame_offset(&mut self.words)?;
+            let mesh_offset = match packed.frame_offset {
+                Some(offset) => offset,
+                None => {
+                    let offset = self.static_words;
+                    self.static_words =
+                        offset.checked_add(u32::try_from(packed.words.len()).ok()?)?;
+                    packed.frame_offset = Some(offset);
+                    offset
+                }
+            };
+            if weights.clone().all(|weight| weight == 0.) {
+                return Some(([0; 4], Some(mesh_asset.bounds())));
+            }
             let count = packed.displacement.len();
             let weight_offset =
                 append_words(&mut self.words, weights.clone().map(f32::to_bits), count)?;
             let bounds = displaced_bounds(mesh_asset.bounds(), &packed.displacement, weights);
             Some((
-                [mesh_offset, weight_offset, u32::try_from(count).ok()?, 0],
+                [
+                    mesh_offset,
+                    self.weight_base.checked_add(weight_offset)?,
+                    u32::try_from(count).ok()?,
+                    0,
+                ],
                 bounds,
             ))
         }) else {
@@ -85,16 +112,12 @@ impl MorphFrame {
 
     /// Shares the mesh's delta streams with the current pose, even if its weights are now zero.
     pub(super) fn append_previous(&mut self, mesh: &MeshKey, weights: &[u32]) -> Option<[u32; 4]> {
-        let mesh = self
-            .meshes
-            .entry(mesh.clone())
-            .or_insert_with(|| MorphMesh::pack(&mesh.0))
-            .as_mut()?;
-        let mesh_offset = mesh.frame_offset(&mut self.words)?;
+        let mesh = self.meshes.get(mesh)?.as_ref()?;
+        let mesh_offset = mesh.frame_offset?;
         let weight_offset = append_words(&mut self.words, weights.iter().copied(), weights.len())?;
         Some([
             mesh_offset,
-            weight_offset,
+            self.weight_base.checked_add(weight_offset)?,
             u32::try_from(weights.len()).ok()?,
             0,
         ])
@@ -113,15 +136,6 @@ const WORDS_PER_TARGET: usize = 6;
 const SPARSE: u32 = 1 << 31;
 
 impl MorphMesh {
-    fn frame_offset(&mut self, words: &mut Vec<u32>) -> Option<u32> {
-        if let Some(offset) = self.frame_offset {
-            return Some(offset);
-        }
-        let offset = append_words(words, self.words.iter().copied(), self.words.len())?;
-        self.frame_offset = Some(offset);
-        Some(offset)
-    }
-
     fn pack(mesh: &MeshAsset) -> Option<Self> {
         let targets = mesh.morph_targets();
         let mut words = vec![0; targets.len().checked_mul(WORDS_PER_TARGET)?];
@@ -220,4 +234,104 @@ fn displaced_bounds(
 
 fn rounded(value: Vec3, outward: fn(f32) -> f32) -> Vec3 {
     Vec3::from_array(value.to_array().map(outward))
+}
+
+use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
+use std::sync::{Arc, Weak};
+
+#[derive(Default)]
+pub(super) struct MorphArena {
+    buffer: Option<wgpu::Buffer>,
+    // Weak identity prevents pointer reuse without pinning asset generations.
+    resident: HashMap<u32, Weak<MeshAsset>>,
+    pub(super) pending_copy: bool,
+}
+impl MorphArena {
+    pub(super) fn prepare(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        frame: &MorphFrame,
+        staging: &wgpu::Buffer,
+        offset: u64,
+    ) -> Result<Option<wgpu::Buffer>, WgpuRenderError> {
+        if frame.capacity_exceeded {
+            return Err(WgpuRenderError::Capacity("3D morph streams"));
+        }
+        if frame.static_words == 0 {
+            *self = Self::default();
+            return Ok(None);
+        }
+        let limits = context.device.limits();
+        let max = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let start = u64::from(frame.static_words) * 4;
+        let bytes = frame.words.len() as u64 * 4;
+        let size = start + bytes;
+        if size > max {
+            return Err(WgpuRenderError::Capacity("3D morph arena"));
+        }
+        // Queue writes precede encoded commands. Never overwrite the static region of
+        // another destination already recorded against a different mesh layout.
+        if self.buffer.as_ref().is_none_or(|b| b.size() < size)
+            || self.resident.len() != frame.meshes.len()
+            || frame.meshes.iter().any(|(key, m)| {
+                m.as_ref()
+                    .and_then(|m| m.frame_offset)
+                    .and_then(|at| self.resident.get(&at))
+                    .is_none_or(|weak| weak.as_ptr() != Arc::as_ptr(&key.0))
+            })
+        {
+            let buffer = context.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nara_3d_morph_arena"),
+                size: size.next_power_of_two().min(max),
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            // Repack existing ranges on the GPU. Keep the weak references alive until
+            // all pointer comparisons are complete, including on asset replacement.
+            let previous: HashMap<_, _> = self
+                .resident
+                .iter()
+                .map(|(&at, mesh)| (mesh.as_ptr(), at))
+                .collect();
+            let mut resident = HashMap::with_capacity(frame.meshes.len());
+            for (key, mesh) in &frame.meshes {
+                let mesh = mesh
+                    .as_ref()
+                    .ok_or(WgpuRenderError::Capacity("3D morph streams"))?;
+                let at = mesh.frame_offset.expect("active morph stream");
+                let dst = u64::from(at) * 4;
+                if let Some(&src) = previous.get(&Arc::as_ptr(&key.0)) {
+                    context.encoder.copy_buffer_to_buffer(
+                        self.buffer.as_ref().expect("resident morph buffer"),
+                        u64::from(src) * 4,
+                        &buffer,
+                        dst,
+                        mesh.words.len() as u64 * 4,
+                    );
+                    self.pending_copy = true;
+                } else {
+                    let data = bytemuck::cast_slice(&mesh.words);
+                    context.write_buffer(&buffer, dst, data);
+                    context.record_static_morph_upload(data.len());
+                }
+                resident.insert(at, Arc::downgrade(&key.0));
+            }
+            self.resident = resident;
+            self.buffer = Some(buffer);
+        }
+        if bytes != 0 {
+            context.encoder.copy_buffer_to_buffer(
+                staging,
+                offset,
+                self.buffer.as_ref().expect("resident morph buffer"),
+                start,
+                bytes,
+            );
+        }
+        Ok(self.buffer.clone())
+    }
 }

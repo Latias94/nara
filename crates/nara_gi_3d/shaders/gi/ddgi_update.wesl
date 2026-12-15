@@ -84,9 +84,11 @@ fn trace_screen(origin: vec3f, direction: vec3f) -> vec4f {
         }
         let hit = unproject(view.camera, pixel, z);
         let gap = dot(position - hit, view.camera.forward.xyz);
-        let normal = facing_normal(view.camera, resolved_depth, pixel, z, hit);
-        if gap >= 0.0 && gap <= thickness && previous_gap < 0.0 && dot(-direction, normal) > 0.03 {
-            return vec4f(scene_bounce(hit, normal), length(hit - origin));
+        if gap >= 0.0 && gap <= thickness && previous_gap < 0.0 {
+            let normal = facing_normal(view.camera, resolved_depth, pixel, z, hit);
+            if dot(-direction, normal) > 0.03 {
+                return vec4f(scene_bounce(hit, normal), length(hit - origin));
+            }
         }
         previous_gap = gap;
     }
@@ -218,6 +220,8 @@ fn distance_moments(texel: vec2u, oct: u32) -> vec4f {
     return vec4f(value / max(total, 1e-6), 0.0, 1.0);
 }
 
+var<workgroup> probe_dirty: vec2f;
+
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) slot: vec3u, @builtin(local_invocation_index) lane: u32) {
     let lattice = view.lattice;
@@ -227,7 +231,11 @@ fn main(@builtin(workgroup_id) slot: vec3u, @builtin(local_invocation_index) lan
     let retained = lattice.oct_phase_valid.w != 0u && all(previous_local >= vec3i(0)) && all(previous_local < vec3i(counts));
     let index = (slot.z * counts.y + slot.y) * counts.x + slot.x;
     let origin = lattice.first_probe_spacing.xyz + vec3f(local) * lattice.first_probe_spacing.w;
-    let dirty = dirty_override(origin, lattice.blending.x);
+    if lane == 0u {
+        probe_dirty = dirty_override(origin, lattice.blending.x);
+    }
+    workgroupBarrier();
+    let dirty = probe_dirty;
     // A new toroidal slot must be valid before the resolve can interpolate across it.
     let refresh = !retained || dirty.y != 0.0 || index % 4u == lattice.oct_phase_valid.z;
     if refresh {

@@ -45,6 +45,7 @@ fn neighborhood_motion(pixel: vec2i) -> vec2f {
 fn blur_motion(position: vec2f) -> vec4f {
     let pixel = vec2i(position);
     let center = scene_at(pixel);
+    if camera.parameters.x == 0.0 { return center; }
     let own = screen_motion(pixel);
     let moving = dot(own, own) > 0.0;
     let ray = select(neighborhood_motion(pixel), own, moving);

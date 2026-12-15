@@ -55,6 +55,10 @@ pub(in crate::gpu) struct Fxaa {
 }
 
 impl PostProcessPass for Fxaa {
+    fn overwrites_viewport(&self) -> bool {
+        true
+    }
+
     fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
         cameras(frame, |view| {
             world
@@ -243,6 +247,10 @@ impl ColorGrading {
 }
 
 impl PostProcessPass for ColorGrading {
+    fn overwrites_viewport(&self) -> bool {
+        true
+    }
+
     fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
         cameras(frame, |view| {
             world

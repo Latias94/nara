@@ -13,9 +13,18 @@ use super::support::{RenderTest, cuboid, material};
 #[test]
 #[ignore = "requires a Vulkan WGPU adapter"]
 fn ssil_bounces_cornell_wall_radiance_and_resets_on_lighting_cut() {
+    check_ssil(false);
+}
+#[test]
+#[ignore = "requires a Vulkan WGPU adapter"]
+fn half_resolution_ssil_preserves_bounce_and_lighting_cuts() {
+    check_ssil(true);
+}
+fn check_ssil(half_resolution: bool) {
     let mut scene = RenderTest::new(|_| {});
     cornell(&mut scene.world);
     scene.world.entity_mut(scene.camera).insert(GtaoSettings {
+        half_resolution,
         enabled: true,
         radius: 1.15,
         intensity: 0.45,
@@ -61,8 +70,12 @@ fn ssil_bounces_cornell_wall_radiance_and_resets_on_lighting_cut() {
         "warm samples: {colored_floor} floor, {colored_wall} wall"
     );
     eprintln!("SSIL warm samples: {colored_floor} floor, {colored_wall} wall");
-    off.save("ssil_off");
-    bounce.save("ssil_bounce");
+    if half_resolution {
+        off.save_side_by_side(&bounce, "ssil_half_resolution");
+    } else {
+        off.save("ssil_off");
+        bounce.save("ssil_bounce");
+    }
     scene
         .world
         .entity_mut(scene.camera)

@@ -10,6 +10,7 @@ struct GtaoView {
     viewport: vec4u,
     orthographic_view_intensity: vec4f,
     radius: f32,
+    half_resolution: u32,
     world_to_view_normal: mat3x3f,
     relative_to_prev: mat4x4f,
     prev_clip_to_relative: mat4x4f,
@@ -231,7 +232,10 @@ fn horizon_integral(horizon: f32, normal_angle: f32, normal_cos: f32, normal_sin
 
 @fragment
 fn fs_gtao(@builtin(position) fragment: vec4f) -> @location(0) vec4f {
-    let pixel = vec2i(fragment.xy);
+    var pixel = vec2i(fragment.xy);
+    if gtao_view.half_resolution != 0u {
+        pixel = vec2i(gtao_view.viewport.xy) + 2 * pixel;
+    }
     let depth = depth_at(pixel);
     if depth == 0.0 {
         return NEUTRAL;
@@ -345,6 +349,30 @@ fn fs_gtao_blur(@builtin(position) fragment: vec4f) -> @location(0) vec4f {
     let right = pixel_tangent(homogeneous, 0u, 2.0 / f32(gtao_view.viewport.z));
     let down = pixel_tangent(homogeneous, 1u, -2.0 / f32(gtao_view.viewport.w));
     let normal = surface_normal(pixel, center, depth, right, down);
+    if gtao_view.half_resolution != 0u {
+        // Match the full-resolution depth samples chosen by the evaluation grid.
+        let origin = vec2i(gtao_view.viewport.xy);
+        let grid = (pixel - origin) / 2;
+        let sigma = max(1e-5, 1.5 * max(length(right), length(down)));
+        var total = vec4f(0.0);
+        var weights = 0.0;
+        for (var y = -1; y <= 1; y++) {
+            for (var x = -1; x <= 1; x++) {
+                let tap = grid + vec2i(x, y);
+                let neighbor = origin + 2 * tap;
+                let z = depth_at(neighbor);
+                if z == 0.0 { continue; }
+                let delta = position_at(neighbor, z) - center;
+                let separation = select(abs(dot(delta, normal)), length(delta), all(normal == vec3f(0.0))) / sigma;
+                let offset = vec2f(neighbor - pixel);
+                let weight = exp2(-0.25 * dot(offset, offset) - 2.0 * separation * separation);
+                total += weight * textureLoad(raw_visibility, tap, 0);
+                weights += weight;
+            }
+        }
+        if weights < 1e-5 { return NEUTRAL; }
+        return total / weights;
+    }
     var sum = textureLoad(raw_visibility, pixel, 0);
     if all(normal == vec3f(0.0)) {
         return sum;

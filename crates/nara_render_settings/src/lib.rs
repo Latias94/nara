@@ -5,6 +5,9 @@ use nara_asset::{
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFlags, ImageFormat},
 };
 
+mod quality;
+pub use quality::{ParseRenderQualityError, RenderQualityTier};
+
 use nara_core::Color;
 use nara_ecs::Component;
 use nara_reflect::{Schema, SchemaValue};

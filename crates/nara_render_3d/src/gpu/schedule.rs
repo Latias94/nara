@@ -368,7 +368,13 @@ pub(super) fn plan(
     } else {
         depth
     };
-    let ao = needs_gtao.then(|| plan_gtao(graph, resolved_depth));
+    let ao = needs_gtao.then(|| {
+        plan_gtao(
+            graph,
+            resolved_depth,
+            gtao::raw_extent(view.viewport, graph.extent(), settings.and_then(|s| s.gtao)),
+        )
+    });
 
     let (opaque_color, color_input) = if multisampled {
         let mut descriptor = multisampled_color_descriptor(extent, graph.format(), 4);

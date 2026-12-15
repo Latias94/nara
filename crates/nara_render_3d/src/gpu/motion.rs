@@ -372,7 +372,7 @@ impl MotionFrame {
                     self.previous_poses.push(old);
                 }
                 if data.morph[2] != 0 {
-                    let first = data.morph[1] as usize;
+                    let first = table.morph.weight_index(data.morph[1]);
                     let weights = &table.morph.words[first..first + data.morph[2] as usize];
                     data.morph[1] =
                         u32::try_from(next.morph_weights.len()).map_err(|_| HISTORY_CAPACITY)?;

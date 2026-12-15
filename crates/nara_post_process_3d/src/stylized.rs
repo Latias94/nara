@@ -84,6 +84,8 @@ macro_rules! stylized_pass {
         }
 
         impl PostProcessPass for $pass {
+            fn overwrites_viewport(&self) -> bool { true }
+
             fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
                 PostProcessViewScope::Views(frame.views().iter().filter(|view| {
                     view.dimension() == ViewDimension::ThreeD

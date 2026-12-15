@@ -129,6 +129,11 @@ pub(super) struct ViewData {
 }
 
 impl ViewData {
+    fn same_field(&self, other: &Self) -> bool {
+        self.uniform.field == other.uniform.field
+            && self.uniform.field_extent == other.uniform.field_extent
+            && self.contours == other.contours
+    }
     pub(super) fn capture(
         view: &ExtractedView,
         lighting: &LightingSnapshot2d,
@@ -211,7 +216,9 @@ pub(super) struct GpuView {
     pub(super) lights: ViewBuffer,
     pub(super) tiles: ViewBuffer,
     pub(super) seeds: ViewBuffer,
-    standalone: Option<(Extent2d, ShadowViews)>,
+    standalone_seeds: Option<[wgpu::TextureView; 2]>,
+    distance: Option<(Extent2d, wgpu::TextureView)>,
+    pub(super) shadow_valid: bool,
 }
 
 impl GpuView {
@@ -231,6 +238,10 @@ impl GpuView {
         }
         let old = self.data.take();
         let old = old.as_ref();
+        // Compare the full geometry key to avoid hash collisions. Light radiance,
+        // cone and position changes do not invalidate an unchanged world grid.
+        let same_field = old.is_some_and(|old| old.same_field(&data));
+        self.shadow_valid &= same_field;
         self.uniform.upload(
             ctx,
             "nara_2d_light_view",
@@ -255,13 +266,7 @@ impl GpuView {
         )?;
         self.tiles
             .reserve(ctx, "nara_2d_tile_masks", storage, data.tile_bytes)?;
-        if !data.contours.is_empty()
-            && old.is_none_or(|old| {
-                old.uniform.field != data.uniform.field
-                    || old.uniform.field_extent != data.uniform.field_extent
-                    || old.contours != data.contours
-            })
-        {
+        if !data.contours.is_empty() && !same_field {
             let seeds = super::seed_raster::rasterize(
                 data.uniform.field_extent,
                 data.uniform.field,
@@ -279,35 +284,43 @@ impl GpuView {
         Ok(())
     }
 
-    pub(super) fn standalone_shadow(
+    pub(super) fn shadow(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
         grid: ShadowGrid,
+        seeds: Option<[wgpu::TextureView; 2]>,
     ) -> ShadowViews {
-        if let Some((extent, views)) = &self.standalone
-            && *extent == grid.extent
-        {
-            return views.clone();
-        }
-        let [distance, a, b] = ShadowGrid::descriptors(grid.extent).map(|descriptor| {
+        let [distance, a, b] = ShadowGrid::descriptors(grid.extent);
+        let mut allocate = |descriptor: PooledTextureDescriptor| {
             ctx.create_texture(&wgpu::TextureDescriptor {
                 label: Some("nara_2d_shadow_field"),
                 size: descriptor.size,
                 mip_level_count: 1,
                 sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+                dimension: descriptor.dimension,
                 format: descriptor.format,
                 usage: descriptor.usage,
                 view_formats: &[],
             })
             .create_view(&Default::default())
-        });
-        let views = ShadowViews {
-            distance,
-            seeds: [a, b],
         };
-        self.standalone = Some((grid.extent, views.clone()));
-        views
+        if self
+            .distance
+            .as_ref()
+            .is_none_or(|(extent, _)| *extent != grid.extent)
+        {
+            self.distance = Some((grid.extent, allocate(distance)));
+            self.standalone_seeds = None;
+            self.shadow_valid = false;
+        }
+        ShadowViews {
+            distance: self.distance.as_ref().unwrap().1.clone(),
+            seeds: seeds.unwrap_or_else(|| {
+                self.standalone_seeds
+                    .get_or_insert_with(|| [a, b].map(allocate))
+                    .clone()
+            }),
+        }
     }
 }
 

@@ -189,7 +189,7 @@ impl RenderPass for SelectionMask3dPass {
                 .device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(LABEL),
-                    source: wgpu::ShaderSource::Wgsl(include_str!("selection.wgsl").into()),
+                    source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::SELECTION.into()),
                 });
             self.pipeline = Some((
                 format,

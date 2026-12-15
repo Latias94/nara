@@ -550,6 +550,7 @@ fn declare_one_view(
 }
 
 struct PlannedEffect {
+    seed: bool,
     index: usize,
     invocation: usize,
     id: PassId,
@@ -560,6 +561,7 @@ struct PlannedEffect {
 }
 
 pub(super) struct EffectCandidate {
+    seed: bool,
     index: usize,
     invocation: usize,
     id: PassId,
@@ -593,6 +595,7 @@ impl EffectCandidate {
             return Ok(None);
         };
         Ok(Some(PlannedEffect {
+            seed: self.seed,
             index: self.index,
             invocation: self.invocation,
             id: self.id,
@@ -675,6 +678,9 @@ pub(super) fn plan_effects(
                     .transpose();
                 if let Some(scratch) = scratch {
                     effects.push(EffectCandidate {
+                        seed: extracted.is_some_and(|v| {
+                            needs_scope_seed(v.viewport, extent, pass.overwrites_viewport())
+                        }),
                         index,
                         invocation,
                         id,
@@ -834,6 +840,9 @@ impl PostChain<'_> {
     }
 }
 
+fn needs_scope_seed(viewport: crate::ViewportRect, extent: Extent2d, overwrites: bool) -> bool {
+    !overwrites || Some(viewport) != crate::ViewportRect::from_extent(extent)
+}
 fn append_effect(
     graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
     color: ResourceId,
@@ -842,7 +851,7 @@ fn append_effect(
     view: Option<usize>,
 ) -> (ResourceId, PassIndex) {
     let mut next = graph.transient("post.color", effect.output);
-    if view.is_some() {
+    if view.is_some() && effect.seed {
         graph.add_pass(
             PassId("nara.post.scope_seed"),
             FrameNode::PostProcess {

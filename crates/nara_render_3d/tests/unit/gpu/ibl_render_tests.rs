@@ -1178,6 +1178,7 @@ fn dense_and_sparse_morphs_match_baked_geometry_in_depth_color_and_shadows() {
             weights: vec![1.0, 0.5],
         })
         .id();
+    let extra = Mesh3d::from_mesh(Arc::new(morph.clone()));
     let caster = world
         .spawn((
             Mesh3d::from_mesh(Arc::new(morph)),
@@ -1187,9 +1188,8 @@ fn dense_and_sparse_morphs_match_baked_geometry_in_depth_color_and_shadows() {
             ChildOf(parent),
         ))
         .id();
-    world.spawn(Mesh3d::from_mesh(
-        geometry::plane(Vec2::splat(8.0)).unwrap(),
-    ));
+    let original = Mesh3d::from_mesh(geometry::plane(Vec2::splat(8.0)).unwrap());
+    let floor = world.spawn(original.clone()).id();
     let light = world
         .spawn((
             DirectionalLight {
@@ -1252,14 +1252,27 @@ fn dense_and_sparse_morphs_match_baked_geometry_in_depth_color_and_shadows() {
         assert_eq!(report.world_instances(input.packet().target()), 2);
         (read_image(&gpu, &output), report.work)
     };
-    let (morphed, _) = render(&mut renderer, &world, 1);
+    let (morphed, initial) = render(&mut renderer, &world, 1);
+    assert!(initial.static_morph_uploaded_bytes > 0);
     for frame in 2..=9 {
         let (_, work) = render(&mut renderer, &world, frame);
+        assert_eq!(work.static_morph_uploaded_bytes, 0);
         assert_eq!(work.created_buffer_calls, 0);
         assert_eq!(work.created_texture_calls, 0);
     }
+    // Replace the floor with a distinct asset generation to force a layout change.
+    world.entity_mut(floor).insert(extra);
+    let (_, expanded) = render(&mut renderer, &world, 10);
+    assert_eq!(
+        expanded.static_morph_uploaded_bytes,
+        initial.static_morph_uploaded_bytes
+    );
+    world.entity_mut(floor).insert(original);
+    let (repacked, shrunk) = render(&mut renderer, &world, 11);
+    assert_eq!(shrunk.static_morph_uploaded_bytes, 0);
+    assert!(repacked == morphed);
     world.entity_mut(caster).insert(baked);
-    let (baked_pixels, _) = render(&mut renderer, &world, 10);
+    let (baked_pixels, _) = render(&mut renderer, &world, 12);
     let mismatches = morphed
         .iter()
         .zip(&baked_pixels)
@@ -1273,7 +1286,7 @@ fn dense_and_sparse_morphs_match_baked_geometry_in_depth_color_and_shadows() {
         .get_mut::<DirectionalLight>(light)
         .unwrap()
         .shadows_enabled = false;
-    let (lit, _) = render(&mut renderer, &world, 11);
+    let (lit, _) = render(&mut renderer, &world, 13);
     let shadow = lit
         .iter()
         .zip(&baked_pixels)
