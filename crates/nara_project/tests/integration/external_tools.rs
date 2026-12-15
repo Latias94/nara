@@ -39,7 +39,7 @@ keep = 42
     );
     fs::write(root.join("nara.toml"), contents).unwrap();
 }
-fn response(root: &Path, path: &str) {
+fn response(root: &Path, path: &str, fingerprint: &str) {
     let reply = ExternalImporterResponse {
         protocol_version: EXTERNAL_IMPORTER_PROTOCOL_VERSION,
         status: ExternalToolStatus::Ok,
@@ -54,7 +54,7 @@ fn response(root: &Path, path: &str) {
             code: "studio.line".into(),
             message: "check length".into(),
         }],
-        tool_fingerprint: "test".into(),
+        tool_fingerprint: fingerprint.into(),
     };
     fs::write(root.join("response"), serde_json::to_vec(&reply).unwrap()).unwrap();
 }
@@ -100,7 +100,7 @@ fn project(root: &Path) -> ExternalToolSpec {
     )
     .unwrap();
     manifest(root, &spec);
-    response(root, "result.bin");
+    response(root, "result.bin", "v1");
     spec
 }
 #[test]
@@ -192,10 +192,14 @@ fn real_tool_cooks_caches_invalidates_and_cancels() {
     assert_eq!((warm.cache_hits, warm.cache_misses, calls(root)), (1, 0, 1));
     spec.version = "v2".into();
     manifest(root, &spec);
+    reply.tool_fingerprint = "v2".into();
+    fs::write(root.join("response"), reply.to_json().unwrap()).unwrap();
     assert_eq!(cook(ProjectTrust::Trusted).unwrap().cache_misses, 1);
     assert_eq!(calls(root), 2);
     spec.content_digest = Some("revision-3".into());
     manifest(root, &spec);
+    reply.tool_fingerprint = "revision-3".into();
+    fs::write(root.join("response"), reply.to_json().unwrap()).unwrap();
     assert_eq!(cook(ProjectTrust::Trusted).unwrap().cache_misses, 1);
     assert_eq!(calls(root), 3);
     fs::write(root.join("assets/words.bin"), b"bravo").unwrap();
@@ -217,6 +221,40 @@ fn real_tool_cooks_caches_invalidates_and_cancels() {
     );
     assert_eq!(calls(root), 5);
 }
+#[test]
+fn real_tool_rejects_invalid_or_stale_build_identity_before_collecting_products() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut spec = project(root);
+    compile(root, &spec);
+    let meta = AssetMeta::from_ron(format!(
+        r#"AssetMeta(id:"{ID}",importer:"studio.dialogue",settings:())"#,
+    ))
+    .unwrap();
+    let context = ImportContext::new(&meta, "host");
+    for (i, (digest, reported)) in [
+        (None, ""),
+        (None, "v1\n"),
+        (None, "V1"),
+        (Some("revision-3"), "v1"),
+        (Some("revision-3"), "revision-2"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        spec.content_digest = digest.map(str::to_owned);
+        response(root, "missing.bin", reported);
+        let tool = ExternalImporterBridge::new(root, &spec, ProjectTrust::Trusted).unwrap();
+        let result = tool.import_checked(b"input", &context);
+        assert!(
+            matches!(result, Err(ExternalToolError::Invalid(ref reason)) if reason.contains("tool_fingerprint")),
+            "{result:?}"
+        );
+        assert!(tool.diagnostics().is_empty());
+        assert_eq!(calls(root), i + 1);
+    }
+}
+
 #[test]
 fn real_tool_bounds_pipes_reaps_and_confines_products() {
     let temp = tempfile::tempdir().unwrap();
@@ -248,7 +286,7 @@ fn real_tool_bounds_pipes_reaps_and_confines_products() {
         if mode == "duplex" {
             spec.max_stderr_bytes = 256 * 1024;
         }
-        response(root, path);
+        response(root, path, "v1");
         let tool = ExternalImporterBridge::new(root, &spec, ProjectTrust::Trusted).unwrap();
         let result = tool.import_checked(b"input", &context);
         match mode {

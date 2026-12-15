@@ -78,6 +78,9 @@ pub struct ExternalImporterResponse {
     pub products: Vec<ExternalProducedProduct>,
     pub dependencies: Vec<PathBuf>,
     pub diagnostics: Vec<ExternalToolDiagnostic>,
+    /// The tool's build identity. The host requires an exact match with the
+    /// configured `content_digest` when present, otherwise with `version`.
+    /// The host computes the NIC1 cache key separately.
     pub tool_fingerprint: String,
 }
 
@@ -306,6 +309,14 @@ mod tests {
                 .unwrap(),
             response
         );
+        for invalid in ["", " ", "v1\n", "v1\0", &"x".repeat(257)] {
+            response.tool_fingerprint = invalid.into();
+            assert_eq!(
+                response.validate().unwrap_err().to_string(),
+                "invalid tool fingerprint"
+            );
+        }
+        response.tool_fingerprint = "1".into();
         response.products[0].path = "../escape.bin".into();
         assert!(response.validate().is_err());
         response.products[0].path = "safe".into();

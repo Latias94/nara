@@ -18,11 +18,12 @@ use nara_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -58,7 +59,7 @@ pub enum ExternalToolError {
 
 // Cook has no development transport dependency. The native projection accepts the
 // public nara_dev_protocol spec through serde, also used by the TOML loader.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CommandSpec {
     tool_id: String,
@@ -75,6 +76,21 @@ struct CommandSpec {
 
 fn valid(s: &str, max: usize) -> bool {
     !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
+}
+
+fn source_basename(name: &str) -> String {
+    // VfsPath checks portable components including Windows device stems, but also
+    // accepts multiple components. The snapshot must be a direct child of `in`.
+    if !name.contains('/') && !name.chars().any(char::is_control) && VfsPath::new(name).is_ok() {
+        return name.to_owned();
+    }
+    if let Some((_, ext)) = name.rsplit_once('.')
+        && ext.len() <= 128
+        && NpakEntryKind::custom(ext).is_ok()
+    {
+        return format!("source.{}", ext.to_ascii_lowercase());
+    }
+    "source".into()
 }
 
 impl CommandSpec {
@@ -135,7 +151,7 @@ struct Message {
 #[derive(Clone, Default)]
 pub(crate) struct ToolRun {
     pub(crate) cancel: Arc<AtomicBool>,
-    pub(crate) ids: std::collections::BTreeSet<String>,
+    pub(crate) ids: BTreeSet<String>,
     diagnostics: Arc<Mutex<Vec<Diagnostic>>>,
 }
 impl ToolRun {
@@ -147,10 +163,11 @@ impl ToolRun {
     }
 }
 
+#[derive(Clone)]
 pub struct ExternalImporterBridge {
     spec: CommandSpec,
     fingerprint: String,
-    extensions: suffixes::Suffixes,
+    extensions: Vec<&'static str>,
     run: ToolRun,
 }
 
@@ -189,7 +206,7 @@ impl ExternalImporterBridge {
             io::copy(&mut tool, &mut hash)?;
         }
         let fingerprint = hash.finalize().to_hex().to_string();
-        let extensions = suffixes::Suffixes::new(std::mem::take(&mut spec.extensions));
+        let extensions = intern_extensions(std::mem::take(&mut spec.extensions))?;
         Ok(Self {
             spec,
             fingerprint,
@@ -227,10 +244,13 @@ impl ExternalImporterBridge {
         let output = work.path().join("out");
         fs::create_dir(&output)?;
         let root = SafeDir::open_for_lookup(&output)?;
-        let name = ctx.source_path().map_or("source", |p| {
-            p.as_str().rsplit('/').next().unwrap_or("source")
-        });
-        let source = work.path().join("in").join(name);
+        let name = ctx
+            .source_path()
+            .and_then(|p| p.as_str().rsplit('/').next());
+        let source = work
+            .path()
+            .join("in")
+            .join(source_basename(name.unwrap_or_default()));
         fs::create_dir(work.path().join("in"))?;
         fs::write(&source, bytes)?;
         let mut request = serde_json::to_vec(&serde_json::json!({
@@ -274,12 +294,21 @@ impl ExternalImporterBridge {
     ) -> Result<ImportedBundle, ExternalToolError> {
         let invalid = |message: &str| ExternalToolError::Invalid(message.into());
         if response.protocol_version != PROTOCOL
-            || !valid(&response.tool_fingerprint, 256)
             || response.products.len() > 1024
             || response.dependencies.len() > 4096
             || response.diagnostics.len() > 256
         {
             return Err(invalid("unsupported version or response limits exceeded"));
+        }
+        // The tool reports its own build identity. The host's NIC1 key also
+        // covers invocation settings and cannot be derived from a v1 request.
+        let expected = self
+            .spec
+            .content_digest
+            .as_deref()
+            .unwrap_or(&self.spec.version);
+        if !valid(&response.tool_fingerprint, 256) || response.tool_fingerprint != expected {
+            return Err(invalid("invalid or mismatched tool_fingerprint"));
         }
         let mut messages = Vec::new();
         for message in response.diagnostics {
@@ -304,7 +333,8 @@ impl ExternalImporterBridge {
                 return Err(invalid("invalid companion path"));
             }
             let id = ctx.resolve_relative_path(&dependency)?;
-            companion_bytes -= ctx.read_dependency_source(id, companion_bytes)?.len();
+            let bytes = ctx.read_dependency_source(id, companion_bytes)?;
+            companion_bytes = companion_bytes.saturating_sub(bytes.len());
         }
         let mut primary = None;
         let mut others = Vec::new();
@@ -327,7 +357,7 @@ impl ExternalImporterBridge {
                 return Err(invalid("hard-linked output"));
             }
             let bytes = read_bounded(&mut file, remaining)?;
-            remaining -= bytes.len();
+            remaining = remaining.saturating_sub(bytes.len());
             let kind = if product.kind == "raw" {
                 NpakEntryKind::Raw
             } else {
@@ -373,7 +403,7 @@ impl AssetImporter for ExternalImporterBridge {
         &self.fingerprint
     }
     fn extensions(&self) -> &[&str] {
-        self.extensions.get()
+        &self.extensions
     }
     fn import(&self, bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, ImportError> {
         self.import_checked(bytes, ctx)
@@ -410,37 +440,136 @@ pub(crate) fn register(
     Ok(run)
 }
 
-mod suffixes {
-    // AssetImporter returns a borrowed slice of borrowed strings. Keep the backing text
-    // immutable and private so registry clones share the owner without leaking interned IDs.
-    pub(super) struct Suffixes {
-        views: Vec<&'static str>,
-        _storage: Vec<String>,
+// AssetImporter::extensions borrows a slice of string references. Bound both
+// the number of process-lifetime entries and their combined text allocation.
+#[derive(Default)]
+struct ExtensionTable {
+    names: BTreeSet<&'static str>,
+    bytes: usize,
+}
+
+fn intern_extensions(mut extensions: Vec<String>) -> Result<Vec<&'static str>, ExternalToolError> {
+    static INTERN: OnceLock<Mutex<ExtensionTable>> = OnceLock::new();
+    for ext in &mut extensions {
+        if ext.starts_with('.') {
+            ext.remove(0);
+        }
+        ext.make_ascii_lowercase();
     }
-    impl Suffixes {
-        pub(super) fn new(storage: Vec<String>) -> Self {
-            let views = storage
-                .iter()
-                .map(|s| {
-                    // SAFETY: the heap buffers never move or mutate, views drop before storage,
-                    // and get() ties both reference lifetimes to the borrow of this owner.
-                    unsafe { &*std::ptr::from_ref(s.as_str()) }
-                })
-                .collect();
-            Self {
-                views,
-                _storage: storage,
-            }
+    INTERN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .intern(extensions)
+}
+
+impl ExtensionTable {
+    const MAX_NAMES: usize = 4096;
+    const MAX_BYTES: usize = 64 * 1024;
+
+    fn intern(&mut self, extensions: Vec<String>) -> Result<Vec<&'static str>, ExternalToolError> {
+        // Preflight the entire validated spec before retaining any new strings.
+        let new: BTreeSet<_> = extensions
+            .iter()
+            .map(String::as_str)
+            .filter(|ext| !self.names.contains(ext))
+            .collect();
+        let bytes = new.iter().map(|ext| ext.len()).sum::<usize>();
+        if self.names.len() + new.len() > Self::MAX_NAMES || self.bytes + bytes > Self::MAX_BYTES {
+            return Err(ExternalToolError::Invalid(
+                "extension intern table full".into(),
+            ));
         }
-        pub(super) fn get(&self) -> &[&str] {
-            &self.views
-        }
+        self.bytes += bytes;
+        Ok(extensions
+            .into_iter()
+            .map(|ext| {
+                if let Some(&name) = self.names.get(ext.as_str()) {
+                    return name;
+                }
+                let name: &'static str = Box::leak(ext.into_boxed_str());
+                self.names.insert(name);
+                name
+            })
+            .collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_name_is_one_portable_component() {
+        for name in [
+            "",
+            ".",
+            "..",
+            r"..\evil",
+            "a/b",
+            "a:b",
+            "a\0b",
+            "a\u{85}b",
+            "CON",
+            "aux",
+            "PRN",
+            "COM1",
+            "lpt9",
+            "NUL.bad:ext",
+        ] {
+            assert_eq!(source_basename(name), "source", "{name:?}");
+        }
+        for name in [
+            "NUL.dialogue",
+            "Com9.DIALOGUE",
+            r"..\evil.dialogue",
+            "a/b.dialogue",
+            "lpt1 .dialogue",
+        ] {
+            assert_eq!(source_basename(name), "source.dialogue", "{name:?}");
+        }
+        for name in ["Story.DIALOGUE", "story.en.dialogue", "com10.txt"] {
+            assert_eq!(source_basename(name), name);
+        }
+    }
+
+    #[test]
+    fn normalized_extensions_are_shared_across_bridges() {
+        fn assert_traits<T: Send + Sync + Clone>() {}
+        assert_traits::<ExternalImporterBridge>();
+        let first = intern_extensions(vec![".Story.EN".into(), "story.en".into()]).unwrap();
+        let second = intern_extensions(vec!["STORY.en".into()]).unwrap();
+        assert_eq!(first, ["story.en", "story.en"]);
+        assert!(std::ptr::eq(first[0], first[1]));
+        assert!(std::ptr::eq(first[0], second[0]));
+    }
+
+    #[test]
+    fn extension_limits_are_atomic_and_allow_reuse_at_capacity() {
+        for (count, width) in [
+            (ExtensionTable::MAX_NAMES, 4),
+            (ExtensionTable::MAX_BYTES / 128, 128),
+        ] {
+            let mut table = ExtensionTable::default();
+            for i in 0..count - 1 {
+                table.intern(vec![format!("{i:0width$}")]).unwrap();
+            }
+            let last = "x".repeat(width);
+            assert!(matches!(
+                table.intern(vec![last.clone(), "extra".into()]),
+                Err(ExternalToolError::Invalid(_))
+            ));
+            assert_eq!(table.names.len(), count - 1);
+            assert_eq!(table.bytes, (count - 1) * width);
+            let pair = table.intern(vec![last.clone(), last.clone()]).unwrap();
+            assert!(std::ptr::eq(pair[0], table.intern(vec![last]).unwrap()[0]));
+            assert!(matches!(
+                table.intern(vec!["extra".into()]),
+                Err(ExternalToolError::Invalid(_))
+            ));
+        }
+    }
+
     #[test]
     fn command_identity_and_executable_bytes_are_cache_inputs() {
         let root = tempfile::tempdir().unwrap();

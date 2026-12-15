@@ -99,6 +99,10 @@ impl GuestScriptModule for Gameplay {
 fn setup() -> (Fixture, Gameplay) {
     let mut f = Fixture::new();
     f.grant_tuning();
+    setup_gameplay(f)
+}
+
+fn setup_gameplay(mut f: Fixture) -> (Fixture, Gameplay) {
     let action = register_record_action(&mut f.app).id;
     f.app
         .register_runtime_access::<Transform3d>(RuntimeComponentPermissions::read_write())
@@ -214,6 +218,44 @@ fn gameplay_reload_and_codec_equivalence() {
             encode_postcard(&exercise(ScriptTransport::Postcard)).unwrap(),
             encode_postcard(&expected).unwrap()
         );
+    }
+}
+
+#[test]
+fn read_component_with_full_world_access_returns_only_guest_fields() {
+    for transport in [
+        ScriptTransport::Value,
+        #[cfg(feature = "serde")]
+        ScriptTransport::Json,
+        #[cfg(feature = "postcard")]
+        ScriptTransport::Postcard,
+    ] {
+        let mut f = Fixture::new();
+        f.app
+            .register_runtime_access::<Tuning>(RuntimeComponentPermissions::full())
+            .unwrap();
+        let (mut f, module) = setup_gameplay(f);
+        let req = request(
+            f.session,
+            None,
+            vec![RuntimeOp::ReadComponent {
+                target: f.first,
+                component: component::<Tuning>(),
+            }],
+        );
+        let response = execute_runtime_batch(f.world(), req);
+        let [RuntimeOpResult::Value(ComponentValue::Map(fields))] = response.results.as_slice()
+        else {
+            panic!("{response:?}");
+        };
+        assert_eq!(fields["serial"], ComponentValue::U64(7));
+        assert!(fields.contains_key("offset"));
+
+        // Gameplay::step asserts exact map equality with the single granted speed field.
+        let mut host = GuestScriptHost::new(f.world(), transport).unwrap();
+        host.stage_candidate(f.world(), module).unwrap();
+        host.step(f.world(), &Default::default()).unwrap();
+        assert_eq!(f.world().resource::<ActionCalls>().0, [u64::MAX - 1]);
     }
 }
 
