@@ -746,6 +746,7 @@ pub(crate) fn invalidate_window_presentation(
                                 WindowEvent::Resized { .. }
                                     | WindowEvent::ScaleFactorChanged { .. }
                                     | WindowEvent::Occluded { occluded: true, .. }
+                                    | WindowEvent::SurfaceDetached { .. }
                                     | WindowEvent::Closed { .. }
                             )
                     })

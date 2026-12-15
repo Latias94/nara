@@ -372,3 +372,51 @@ fn backend_handle_registry_starts_empty() {
 
     assert!(!handles.is_registered(WindowId::PRIMARY));
 }
+
+#[test]
+fn keyboard_bottom_changes_reach_layout_without_overwriting_the_safe_area() {
+    use nara_app::RuntimeInstance;
+    use nara_ecs::MessageReader;
+    #[derive(Resource, Default)]
+    struct Layout(Vec<f32>);
+    let mut app = App::new();
+    let safe = WindowSafeAreaInsets::new(0., 0., 0., 8.).unwrap();
+    app.add_plugin(WindowPlugin {
+        primary_window: Some(Window::new(
+            "layout",
+            WindowResolution::new(600, 900).with_safe_area_insets(safe),
+        )),
+    })
+    .unwrap();
+    app.init_resource::<Layout>().unwrap();
+    app.add_systems(
+        CoreStage::Update,
+        move |mut messages: MessageReader<SoftKeyboardInsetEvent>,
+              windows: Query<(&Window, &SoftKeyboardInset)>,
+              mut layout: ResMut<Layout>| {
+            for message in messages.read() {
+                let (window, inset) = windows
+                    .iter()
+                    .find(|(w, _)| w.id == message.window_id)
+                    .unwrap();
+                assert_eq!(window.resolution.safe_area_insets, safe);
+                assert_eq!(*inset, message.inset);
+                layout.0.push(inset.occluded_bottom_logical);
+            }
+        },
+    )
+    .unwrap();
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    for bottom in [240., 240., 0.] {
+        runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    let inset = SoftKeyboardInset::new(bottom > 0., bottom, None).unwrap();
+                    set_soft_keyboard_inset(world, WindowId::PRIMARY, inset).unwrap();
+                })
+            })
+            .unwrap();
+        runtime.drive(Duration::ZERO).unwrap();
+    }
+    assert_eq!(runtime.world().resource::<Layout>().0, [240., 0.]);
+}

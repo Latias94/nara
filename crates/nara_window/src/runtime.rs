@@ -8,9 +8,10 @@ use nara_ecs::{
 };
 
 use crate::{
-    CursorGrabMode, FileDropEvent, Monitors, PresentMode, PrimaryWindow, PrimaryWindowId, Window,
-    WindowCloseRequests, WindowEvent, WindowEvents, WindowId, WindowLevel, WindowMode,
-    WindowResolution, WindowSafeAreaInsets, backend,
+    CursorGrabMode, FileDropEvent, Monitors, PresentMode, PrimaryWindow, PrimaryWindowId,
+    SoftKeyboardInset, SoftKeyboardInsetEvent, Window, WindowCloseRequests, WindowEvent,
+    WindowEvents, WindowId, WindowLevel, WindowMode, WindowResolution, WindowSafeAreaInsets,
+    backend,
 };
 
 #[doc(hidden)]
@@ -19,7 +20,7 @@ pub enum WindowSet {
     ApplyEvents,
 }
 
-const MAX_PENDING_WINDOW_EVENTS: usize = 4_096;
+pub(crate) const MAX_PENDING_WINDOW_EVENTS: usize = 4_096;
 
 // Keep driver work queued until First, including across exact ticks that skip frame ingress.
 #[derive(Debug, Default, Resource)]
@@ -111,6 +112,32 @@ pub enum WindowDriverEventError {
     Target(#[from] backend::WindowTargetError),
 }
 
+/// Updates the matching window and publishes only changes. Hidden keyboards use
+/// the default inset, independently of the window's persistent safe area.
+pub fn set_soft_keyboard_inset(
+    world: &mut World,
+    window_id: WindowId,
+    inset: SoftKeyboardInset,
+) -> Result<bool, backend::WindowTargetError> {
+    if !inset.is_valid() {
+        return Err(backend::WindowTargetError::InvalidKeyboardInset { window_id });
+    }
+    let mut query = world.query::<(&Window, &mut SoftKeyboardInset)>();
+    let (_, mut current) = query
+        .iter_mut(world)
+        .find(|(window, _)| window.id == window_id)
+        .ok_or(backend::WindowTargetError::UnknownWindow { window_id })?;
+    if *current == inset {
+        return Ok(false);
+    }
+    *current = inset;
+    world.init_resource::<Messages<SoftKeyboardInsetEvent>>();
+    world
+        .resource_mut::<Messages<SoftKeyboardInsetEvent>>()
+        .write(SoftKeyboardInsetEvent { window_id, inset });
+    Ok(true)
+}
+
 pub fn apply_window_event(world: &mut World, event: &WindowEvent) {
     if !valid_event_geometry(event) {
         return;
@@ -146,7 +173,9 @@ fn window_event_changes_window(window: &Window, event: &WindowEvent) -> bool {
         WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
             window.resolution.scale_factor != *scale_factor
         }
-        WindowEvent::Created { .. }
+        WindowEvent::SurfaceDetached { .. }
+        | WindowEvent::SurfaceReattached { .. }
+        | WindowEvent::Created { .. }
         | WindowEvent::Occluded { .. }
         | WindowEvent::CloseRequested { .. }
         | WindowEvent::Closed { .. }
@@ -165,7 +194,9 @@ fn apply_window_event_to_window(window: &mut Window, event: &WindowEvent) {
         WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
             window.resolution.scale_factor = *scale_factor;
         }
-        WindowEvent::Created { .. }
+        WindowEvent::SurfaceDetached { .. }
+        | WindowEvent::SurfaceReattached { .. }
+        | WindowEvent::Created { .. }
         | WindowEvent::Occluded { .. }
         | WindowEvent::CloseRequested { .. }
         | WindowEvent::Closed { .. }
@@ -366,6 +397,7 @@ impl Plugin for WindowPlugin {
         app.init_resource::<WindowCloseRequests>()?;
         app.init_resource::<Monitors>()?;
         app.add_message::<WindowEvent>()?;
+        app.add_message::<SoftKeyboardInsetEvent>()?;
         app.add_message::<FileDropEvent>()?;
         app.init_resource::<backend::BackendWindowHandles>()?;
         app.insert_resource(PrimaryWindowId::default())?;
@@ -396,12 +428,28 @@ impl Plugin for WindowPlugin {
 }
 
 fn apply_pending_window_events(
+    handles: nara_ecs::Res<backend::BackendWindowHandles>,
+    mut events: ResMut<WindowEvents>,
     mut pending: ResMut<PendingWindowEvents>,
     mut messages: ResMut<Messages<WindowEvent>>,
     mut close_requests: ResMut<WindowCloseRequests>,
     mut resize_sync: Option<ResMut<WindowResizeSync>>,
     mut windows: Query<&mut Window>,
 ) {
+    for event in handles.take_surface_events() {
+        if let WindowEvent::SurfaceReattached { window_id } = event
+            && let Some(current) = handles.surface_lifecycle(window_id)
+        {
+            let resize = WindowEvent::Resized {
+                window_id,
+                resolution: current.resolution,
+            };
+            events.record(resize.clone());
+            pending.0.push(resize);
+        }
+        events.record(event.clone());
+        pending.0.push(event);
+    }
     for event in pending.0.drain(..) {
         if matches!(event, WindowEvent::CloseRequested { .. }) {
             close_requests.request(event.window_id());

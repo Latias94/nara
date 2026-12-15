@@ -60,13 +60,22 @@ impl ImageAsset {
 }
 
 #[cfg(feature = "mip-bake")]
-pub(super) fn decode_blocks(extent: ImageExtent, blocks: &[u8], format: ImageFormat) -> Vec<u8> {
-    let variant = match format {
-        ImageFormat::Rgba8 => return blocks.to_vec(),
-        ImageFormat::Bc4 => CompressionVariant::BC4,
-        ImageFormat::Bc5 => CompressionVariant::BC5,
-        ImageFormat::Bc7 => CompressionVariant::BC7(BC7Settings::alpha_basic()),
-    };
+pub(super) fn bc_variant(format: ImageFormat) -> Result<CompressionVariant, ImageAssetCreateError> {
+    match format {
+        ImageFormat::Bc4 => Ok(CompressionVariant::BC4),
+        ImageFormat::Bc5 => Ok(CompressionVariant::BC5),
+        ImageFormat::Bc7 => Ok(CompressionVariant::BC7(BC7Settings::alpha_basic())),
+        _ => Err(ImageAssetCreateError::UnsupportedBlockCodec { format }),
+    }
+}
+
+#[cfg(feature = "mip-bake")]
+pub(super) fn decode_blocks(
+    extent: ImageExtent,
+    blocks: &[u8],
+    format: ImageFormat,
+) -> Result<Vec<u8>, ImageAssetCreateError> {
+    let variant = bc_variant(format)?;
     let mut rgba = vec![0; extent.pixel_count() as usize * 4];
     decompress_blocks_as_rgba8(variant, extent.width, extent.height, blocks, &mut rgba);
     if matches!(format, ImageFormat::Bc4 | ImageFormat::Bc5) {
@@ -75,7 +84,7 @@ pub(super) fn decode_blocks(extent: ImageExtent, blocks: &[u8], format: ImageFor
             pixel[3] = u8::MAX;
         }
     }
-    rgba
+    Ok(rgba)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -308,13 +317,11 @@ fn normalize_normal(rgb: [f64; 3]) -> [u8; 3] {
 
 /// Encodes a validated RGBA8 level in row-major 4×4 blocks, clamping partial blocks to the edge.
 #[cfg(feature = "mip-bake")]
-pub(super) fn encode_blocks(extent: ImageExtent, pixels: &[u8], format: ImageFormat) -> Vec<u8> {
-    let variant = match format {
-        ImageFormat::Bc4 => CompressionVariant::BC4,
-        ImageFormat::Bc5 => CompressionVariant::BC5,
-        ImageFormat::Bc7 => CompressionVariant::BC7(BC7Settings::alpha_basic()),
-        ImageFormat::Rgba8 => unreachable!("block encoding requires a compressed image format"),
-    };
+pub(super) fn encode_blocks(
+    extent: ImageExtent,
+    pixels: &[u8],
+    variant: CompressionVariant,
+) -> Vec<u8> {
     let width = extent.width as usize;
     let height = extent.height as usize;
     let (pixels, _) = pixels.as_chunks::<4>();

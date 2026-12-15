@@ -90,7 +90,7 @@ impl GpuImageCache {
         }
     }
 
-    /// Limits padded BC fallback uploads across all requests in one frame. The budget must
+    /// Limits padded block fallback uploads across all requests in one frame. The budget must
     /// accommodate at least one aligned row of each image.
     pub fn with_staging_bytes_per_frame(mut self, bytes: usize) -> Self {
         self.staging_bytes_per_frame = bytes;
@@ -141,11 +141,7 @@ impl GpuImageCache {
         if let Some(view) = self.images.resident(&hash, frame) {
             return Ok(view);
         }
-        let bc = context
-            .device()
-            .features()
-            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
-        let format = image_format(image.format(), image.color_space(), bc);
+        let format = upload_format(image, context.device().features());
         let pitch = self.start_strip_upload(image, format, frame)?;
         let mut staged = if let Some(staged) = self.pending.remove(&hash) {
             staged
@@ -206,7 +202,7 @@ impl GpuImageCache {
         let channels = format.block_copy_size(None).expect("sampled color format") as usize;
         let pitch = bc::aligned_pitch(image.extent().width as usize, channels)?;
         if pitch > self.staging_bytes_per_frame {
-            return Err(WgpuRenderError::Capacity("BC staging frame budget"));
+            return Err(WgpuRenderError::Capacity("block staging frame budget"));
         }
         Ok(pitch)
     }
@@ -502,24 +498,51 @@ fn reserve_upload(
     }
 }
 
+fn upload_format(image: &ImageAsset, features: wgpu::Features) -> wgpu::TextureFormat {
+    let format = image.format();
+    let native = image_format(format, image.color_space(), true);
+    let side = format.block_width();
+    let ImageExtent { width, height } = image.extent();
+    // WebGPU requires aligned base dimensions. Padding would change normalized
+    // coordinates and mip extents, so retain the logical size by expanding instead.
+    if features.contains(native.required_features())
+        && width.is_multiple_of(side)
+        && height.is_multiple_of(side)
+    {
+        native
+    } else {
+        image_format(format, image.color_space(), false)
+    }
+}
+
 fn image_format(
     format: ImageFormat,
     color_space: ImageColorSpace,
-    bc: bool,
+    native: bool,
 ) -> wgpu::TextureFormat {
-    match (format, bc) {
-        (ImageFormat::Bc4, true) => wgpu::TextureFormat::Bc4RUnorm,
-        (ImageFormat::Bc4, false) => wgpu::TextureFormat::R8Unorm,
-        (ImageFormat::Bc5, true) => wgpu::TextureFormat::Bc5RgUnorm,
-        (ImageFormat::Bc5, false) => wgpu::TextureFormat::Rg8Unorm,
-        (ImageFormat::Bc7, true) => match color_space {
-            ImageColorSpace::Linear => wgpu::TextureFormat::Bc7RgbaUnorm,
-            ImageColorSpace::Srgb => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
-        },
-        (ImageFormat::Bc7, false) | (ImageFormat::Rgba8, _) => match color_space {
-            ImageColorSpace::Linear => wgpu::TextureFormat::Rgba8Unorm,
-            ImageColorSpace::Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
-        },
+    use ImageFormat::*;
+    use wgpu::{AstcBlock, AstcChannel, TextureFormat as T};
+    let astc = |block| T::Astc {
+        block,
+        channel: AstcChannel::Unorm,
+    };
+    let linear = match (format, native) {
+        (Bc4, true) => T::Bc4RUnorm,
+        (Bc4, false) => T::R8Unorm,
+        (Bc5, true) => T::Bc5RgUnorm,
+        (Bc5, false) => T::Rg8Unorm,
+        (Bc7, true) => T::Bc7RgbaUnorm,
+        (Etc2Rgb8Unorm | Etc2Rgb8UnormSrgb, true) => T::Etc2Rgb8Unorm,
+        (Etc2Rgba8Unorm | Etc2Rgba8UnormSrgb, true) => T::Etc2Rgba8Unorm,
+        (Astc4x4Unorm | Astc4x4UnormSrgb, true) => astc(AstcBlock::B4x4),
+        (Astc6x6Unorm | Astc6x6UnormSrgb, true) => astc(AstcBlock::B6x6),
+        (Astc8x8Unorm | Astc8x8UnormSrgb, true) => astc(AstcBlock::B8x8),
+        (Rgba8, _) | (_, false) => T::Rgba8Unorm,
+    };
+    if color_space == ImageColorSpace::Srgb {
+        linear.add_srgb_suffix()
+    } else {
+        linear
     }
 }
 

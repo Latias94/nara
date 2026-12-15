@@ -38,6 +38,10 @@ mod output;
 pub mod pass;
 mod pipeline_cache;
 pub mod post_process;
+mod ray_tracing;
+pub use ray_tracing::{
+    BlasGeometryDesc, RayTracingCapabilities, RayTracingDescriptorError, TlasInstanceDesc,
+};
 mod readback;
 mod renderer;
 mod scissor;

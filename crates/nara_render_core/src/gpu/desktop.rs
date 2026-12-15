@@ -159,6 +159,7 @@ pub struct DesktopPresentationDriver {
 #[derive(Default)]
 struct SurfaceSlot {
     surface: Option<DesktopSurface>,
+    resumed: Option<WindowSurfaceStamp>,
     retry: Option<SurfaceRetry>,
 }
 
@@ -201,14 +202,13 @@ impl DesktopPresentationDriver {
             }
             self.surface_retirement = None;
         }
-        self.sync_surfaces(world, handles)?;
-        let mut redraw_targets = HashSet::new();
+        let mut redraw_targets = self.sync_surfaces(world, handles)?;
         if let Some(renderer) = &mut self.renderer {
             let (redraw_all, targets) = renderer.context().callbacks().take_redraws();
             if redraw_all {
                 self.last_frame = None;
             }
-            redraw_targets = targets;
+            redraw_targets.extend(targets);
             match renderer.poll_gpu() {
                 Ok(_) | Err(WgpuRenderError::GpuBoundaryBusy) => {}
                 Err(error) => return Err(desktop_error(error)),
@@ -818,7 +818,8 @@ impl DesktopPresentationDriver {
         &mut self,
         world: &mut World,
         handles: &BackendWindowHandles,
-    ) -> Result<(), AppRunError> {
+    ) -> Result<HashSet<RenderTarget>, AppRunError> {
+        let mut redraw = HashSet::new();
         let stale: Vec<_> = world
             .get_resource::<DesktopPresentation>()
             .into_iter()
@@ -833,6 +834,23 @@ impl DesktopPresentationDriver {
             let current = handles.surface_lifecycle(id);
             if let Some(current) = current {
                 slot.expire_retry(current.stamp);
+                // Suspend and resume can both occur between two maintenance calls.
+                if slot
+                    .surface
+                    .as_ref()
+                    .is_some_and(|s| s.generation() != current.stamp.binding.get())
+                    && let Some(surface) = slot.surface.take()
+                {
+                    surface.release().map_err(desktop_error)?;
+                }
+                if current.state == WindowSurfaceState::Ready
+                    && slot.surface.is_none()
+                    && handles.can_attach_surface(id)
+                    && slot.resumed != Some(current.stamp)
+                {
+                    slot.resumed = Some(current.stamp);
+                    redraw.insert(RenderTarget::Window(id));
+                }
             }
             match current.map(|current| current.state) {
                 Some(WindowSurfaceState::Ready) => {}
@@ -848,7 +866,7 @@ impl DesktopPresentationDriver {
                 }
             }
         }
-        Ok(())
+        Ok(redraw)
     }
 
     fn recover_device(

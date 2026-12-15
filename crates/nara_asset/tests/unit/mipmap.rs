@@ -127,7 +127,7 @@ fn assert_bc_round_trip(extent: ImageExtent, pixels: &[[u8; 4]], block_count: us
             2,
         ),
     ] {
-        let blocks = encode_blocks(extent, pixels.as_flattened(), format);
+        let blocks = encode_blocks(extent, pixels.as_flattened(), bc_variant(format).unwrap());
         assert_eq!(blocks.len(), block_count * block_size, "{format:?}");
         decompress_blocks_as_rgba8(variant, padded_width, padded_height, &blocks, &mut decoded);
         for (index, pixel) in decoded.as_chunks::<4>().0.iter().enumerate() {

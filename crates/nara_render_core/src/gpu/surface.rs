@@ -179,9 +179,9 @@ impl DesktopSurface {
         Ok(Self {
             window,
             handle: instance.create_surface(source)?,
+            next_presentation_sequence: lease.next_presentation_sequence(),
             lease,
             configured: None,
-            next_presentation_sequence: 1,
         })
     }
 

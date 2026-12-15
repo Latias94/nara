@@ -339,6 +339,51 @@ impl WindowImeRect {
     }
 }
 
+/// Soft keyboard occlusion in logical client coordinates. A floating keyboard
+/// may have a rectangle without reducing the available bottom edge.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "runtime", derive(Component))]
+pub struct SoftKeyboardInset {
+    pub visible: bool,
+    pub occluded_bottom_logical: f32,
+    pub occluded_rect_logical: Option<WindowImeRect>,
+}
+
+impl SoftKeyboardInset {
+    #[must_use]
+    pub fn new(visible: bool, bottom: f32, rect: Option<WindowImeRect>) -> Option<Self> {
+        let inset = Self {
+            visible,
+            occluded_bottom_logical: bottom,
+            occluded_rect_logical: rect,
+        };
+        inset.is_valid().then_some(inset)
+    }
+
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        let valid = |v: f32| v.is_finite() && v >= 0.0;
+        valid(self.occluded_bottom_logical)
+            && self.occluded_rect_logical.is_none_or(|rect| {
+                rect.position.into_iter().chain(rect.size).all(valid)
+                    && rect
+                        .position
+                        .into_iter()
+                        .zip(rect.size)
+                        .all(|(p, s)| (p + s).is_finite())
+            })
+            && (self.visible
+                || (self.occluded_bottom_logical == 0.0 && self.occluded_rect_logical.is_none()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "runtime", derive(Message))]
+pub struct SoftKeyboardInsetEvent {
+    pub window_id: WindowId,
+    pub inset: SoftKeyboardInset,
+}
+
 /// Per-window text editing intent. The desktop adapter applies it while the window is focused
 /// and input capture allows composition.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -371,6 +416,7 @@ pub enum PresentMode {
         AppliedCursorGrab,
         WindowCursorHint,
         WindowImeState,
+        SoftKeyboardInset,
         WindowImeClient
     )
 )]
@@ -618,6 +664,12 @@ pub enum WindowEvent {
     RedrawRequested {
         window_id: WindowId,
     },
+    SurfaceDetached {
+        window_id: WindowId,
+    },
+    SurfaceReattached {
+        window_id: WindowId,
+    },
 }
 
 impl WindowEvent {
@@ -631,6 +683,8 @@ impl WindowEvent {
             | Self::Resized { window_id, .. }
             | Self::Focused { window_id, .. }
             | Self::ScaleFactorChanged { window_id, .. }
+            | Self::SurfaceDetached { window_id }
+            | Self::SurfaceReattached { window_id }
             | Self::RedrawRequested { window_id } => *window_id,
         }
     }

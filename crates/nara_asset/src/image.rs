@@ -4,6 +4,8 @@ use std::{fmt, sync::Arc};
 
 #[cfg(feature = "cooked")]
 mod cooked;
+mod mobile;
+pub use mobile::{decode_block_compressed_to_rgba8, decode_mobile_block_rgba8};
 #[cfg(any(feature = "image-import", feature = "cook"))]
 mod decode;
 #[cfg(all(feature = "image-import", any(unix, windows)))]
@@ -194,6 +196,16 @@ pub enum ImageFormat {
     Bc4,
     Bc5,
     Bc7,
+    Etc2Rgb8Unorm,
+    Etc2Rgb8UnormSrgb,
+    Etc2Rgba8Unorm,
+    Etc2Rgba8UnormSrgb,
+    Astc4x4Unorm,
+    Astc4x4UnormSrgb,
+    Astc6x6Unorm,
+    Astc6x6UnormSrgb,
+    Astc8x8Unorm,
+    Astc8x8UnormSrgb,
 }
 
 impl ImageFormat {
@@ -201,7 +213,9 @@ impl ImageFormat {
     pub const fn block_width(self) -> u32 {
         match self {
             Self::Rgba8 => 1,
-            Self::Bc4 | Self::Bc5 | Self::Bc7 => 4,
+            Self::Astc6x6Unorm | Self::Astc6x6UnormSrgb => 6,
+            Self::Astc8x8Unorm | Self::Astc8x8UnormSrgb => 8,
+            _ => 4,
         }
     }
 
@@ -209,8 +223,21 @@ impl ImageFormat {
     pub const fn bytes_per_block(self) -> u32 {
         match self {
             Self::Rgba8 => 4,
-            Self::Bc4 => 8,
-            Self::Bc5 | Self::Bc7 => 16,
+            Self::Bc4 | Self::Etc2Rgb8Unorm | Self::Etc2Rgb8UnormSrgb => 8,
+            _ => 16,
+        }
+    }
+
+    /// Mobile formats encode the sampling transfer function in their format tag.
+    pub const fn mobile_color_space(self) -> Option<ImageColorSpace> {
+        match self {
+            Self::Rgba8 | Self::Bc4 | Self::Bc5 | Self::Bc7 => None,
+            Self::Etc2Rgb8UnormSrgb
+            | Self::Etc2Rgba8UnormSrgb
+            | Self::Astc4x4UnormSrgb
+            | Self::Astc6x6UnormSrgb
+            | Self::Astc8x8UnormSrgb => Some(ImageColorSpace::Srgb),
+            _ => Some(ImageColorSpace::Linear),
         }
     }
 
@@ -220,6 +247,16 @@ impl ImageFormat {
             Self::Bc4 => 2,
             Self::Bc5 => 3,
             Self::Bc7 => 4,
+            Self::Etc2Rgb8Unorm => 5,
+            Self::Etc2Rgb8UnormSrgb => 6,
+            Self::Etc2Rgba8Unorm => 7,
+            Self::Etc2Rgba8UnormSrgb => 8,
+            Self::Astc4x4Unorm => 9,
+            Self::Astc4x4UnormSrgb => 10,
+            Self::Astc6x6Unorm => 11,
+            Self::Astc6x6UnormSrgb => 12,
+            Self::Astc8x8Unorm => 13,
+            Self::Astc8x8UnormSrgb => 14,
         }
     }
 }
@@ -511,7 +548,7 @@ impl ImageAsset {
         })
     }
 
-    /// Returns the tightly packed base level. For BC images these are encoded blocks.
+    /// Returns the tightly packed base level. Compressed images retain their encoded blocks.
     #[must_use]
     pub fn pixels(&self) -> &[u8] {
         self.pixels.as_slice()
@@ -580,12 +617,13 @@ impl ImageAsset {
         if self.format != ImageFormat::Rgba8 {
             return Err(ImageAssetCreateError::InvalidMipSource);
         }
+        let variant = mipmap::bc_variant(format)?;
         self.validate_bake_extent()?;
         let capacity =
             payload_byte_len(self.extent, format, self.color_space, self.mip_level_count)?;
         let mut bytes = mipmap::pixel_buffer(capacity)?;
         for mip in self.mips() {
-            bytes.extend_from_slice(&mipmap::encode_blocks(mip.extent, mip.bytes, format));
+            bytes.extend_from_slice(&mipmap::encode_blocks(mip.extent, mip.bytes, variant));
         }
         Self::with_mips_and_flags(
             self.extent,
@@ -599,13 +637,17 @@ impl ImageAsset {
 
     /// Expands block-compressed base texels to RGBA8 for CPU sampling, retaining their color space.
     /// Already uncompressed images retain their original allocation.
-    #[cfg(feature = "mip-bake")]
     pub fn decode_base_rgba8(self) -> Result<Self, ImageAssetCreateError> {
         if self.format == ImageFormat::Rgba8 {
             return Ok(self);
         }
-        self.validate_bake_extent()?;
-        let data = mipmap::decode_blocks(self.extent, self.pixels(), self.format);
+        let data = decode_block_compressed_to_rgba8(
+            self.format,
+            ImageMip {
+                extent: self.extent,
+                bytes: self.pixels(),
+            },
+        )?;
         Self::with_mips_and_flags(
             self.extent,
             ImageFormat::Rgba8,
@@ -649,10 +691,16 @@ fn payload_byte_len(
         return Err(ImageAssetCreateError::ZeroExtent { extent });
     }
     let block = format.block_width();
-    if !extent.width.is_multiple_of(block) || !extent.height.is_multiple_of(block) {
+    if format.mobile_color_space().is_none()
+        && (!extent.width.is_multiple_of(block) || !extent.height.is_multiple_of(block))
+    {
         return Err(ImageAssetCreateError::UnalignedBase { extent, format });
     }
-    if color == ImageColorSpace::Srgb && matches!(format, ImageFormat::Bc4 | ImageFormat::Bc5) {
+    if format
+        .mobile_color_space()
+        .is_some_and(|expected| color != expected)
+        || (color == ImageColorSpace::Srgb && matches!(format, ImageFormat::Bc4 | ImageFormat::Bc5))
+    {
         return Err(ImageAssetCreateError::InvalidColor { format, color });
     }
     if !(1..=extent.mip_level_count()).contains(&mip_level_count) {
@@ -713,4 +761,8 @@ pub enum ImageAssetCreateError {
     MipExtentLimit { extent: ImageExtent },
     #[error("texture baking requires RGBA8 input with linear channels for normals")]
     InvalidMipSource,
+    #[error("unsupported block codec for {format:?}")]
+    UnsupportedBlockCodec { format: ImageFormat },
+    #[error("invalid or unsupported LDR block for {format:?}")]
+    InvalidBlock { format: ImageFormat },
 }
