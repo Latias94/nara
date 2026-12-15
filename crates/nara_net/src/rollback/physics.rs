@@ -1,3 +1,4 @@
+pub(super) mod fields;
 use nara_ecs::{DetectChangesMut, World};
 
 use crate::NetError;
@@ -22,6 +23,11 @@ pub(super) fn digest(
     scope: &EntityScope,
     digest: &mut CanonicalDigest,
 ) -> Result<(), NetError> {
+    let settings = world.get_resource::<nara_physics::PhysicsInterpolationSettings>();
+    if let Some(s) = settings {
+        digest.push_str("physics-interpolation");
+        digest.push_u8(s.default_mode as u8);
+    }
     #[cfg(feature = "physics-2d")]
     two_d::digest(world, scope, digest)?;
     #[cfg(feature = "physics-3d")]
@@ -72,7 +78,27 @@ mod two_d {
             return;
         }
         runner.support_checkpoint_resource::<PhysicsWorld2d>();
+        runner.add_scope_source(|world, related| {
+            use crate::rollback::scope::entities_with;
+            for e in entities_with::<CharacterMotor2d>(world) {
+                let filter = &world.get::<CharacterMotor2d>(e).unwrap().filter;
+                related.extend(filter.exclude);
+            }
+            for e in entities_with::<OneWayPassThrough2d>(world) {
+                related.extend(
+                    &world
+                        .get::<OneWayPassThrough2d>(e)
+                        .unwrap()
+                        .ignored_platforms,
+                );
+            }
+            for e in entities_with::<Joint2d>(world) {
+                let joint = world.get::<Joint2d>(e).unwrap();
+                related.extend([joint.first, joint.second]);
+            }
+        });
         runner.track_component::<TilemapColliders2d>();
+        fields::register::<TilemapColliders2d>(runner);
         runner.add_capture(|world, _| {
             let tiles = TilemapColliderCheckpoint2d::capture(world);
             SavedWorld::custom(tiles.entities().collect(), move |world| {
@@ -141,8 +167,41 @@ mod two_d {
             return Ok(());
         };
         digest.push_str("physics-2d");
+        let config = world.get_resource::<Physics2dConfig>();
+        digest.push_bool(config.is_some());
+        if let Some(c) = config {
+            digest.push_f32(c.pixels_per_meter())?;
+        }
         digest.push_vec2(physics.gravity())?;
         digest.push_f32(physics.pixels_per_meter())?;
+        use fields::Field;
+        use nara_physics2d::CommittedCollider2d;
+        let ordinal = |e| scope.ordinal(e);
+        let mut out = nara_app::FixedBytes::new(&ordinal);
+        physics.encode_solver_state(scope.entities(), &mut out);
+        for &e in scope.entities() {
+            physics.body_error(e).write(&mut out);
+            physics.joint_error(e).write(&mut out);
+            physics.committed_joint(e).write(&mut out);
+            out.option(physics.committed_collider_spec(e), |o, (spec, mass)| {
+                mass.write(o);
+                match spec {
+                    CommittedCollider2d::Primitive(shape) => {
+                        o.tag(0);
+                        shape.write(o);
+                    }
+                    CommittedCollider2d::Compound(shape) => {
+                        o.tag(1);
+                        shape.write(o);
+                    }
+                    CommittedCollider2d::Extended(shape) => {
+                        o.tag(2);
+                        shape.write(o);
+                    }
+                }
+            });
+        }
+        digest.push_bytes(&out.try_finish().ok_or(NetError::NonFinite)?);
         let mut bodies = physics.committed_bodies();
         bodies.retain(|body| scope.ordinal(body.entity).is_some());
         let order = |entity| physics.body_order_key(entity);
@@ -163,23 +222,6 @@ mod two_d {
             digest.push_vec2(body.velocity.linear)?;
             digest.push_f32(body.velocity.angular)?;
             digest.push_bool(body.sleeping);
-            let motor = world.get::<CharacterMotor2d>(body.entity);
-            digest.push_bool(motor.is_some());
-            if let Some(motor) = motor {
-                digest.push_vec2(motor.velocity)?;
-            }
-            let state = world.get::<CharacterState2d>(body.entity);
-            digest.push_bool(state.is_some());
-            if let Some(state) = state {
-                digest.push_vec2(state.velocity())?;
-                digest.push_bool(state.is_grounded());
-                if let Some(Ok(movement)) = state.movement {
-                    digest.push_bool(true);
-                    digest.push_vec2(movement.translation())?;
-                } else {
-                    digest.push_bool(false);
-                }
-            }
         }
         let mut contacts = physics.committed_contacts();
         contacts.retain(|contact| {
@@ -243,6 +285,35 @@ mod three_d {
             return;
         }
         runner.support_checkpoint_resource::<PhysicsWorld3d>();
+        runner.add_scope_source(|world, related| {
+            use crate::rollback::scope::entities_with;
+            for e in entities_with::<CharacterMotor3d>(world) {
+                let filter = &world.get::<CharacterMotor3d>(e).unwrap().filter;
+                related.extend(filter.exclude);
+                related.extend(filter.exclude_entities.into_iter().flatten());
+            }
+            for e in entities_with::<PhysicsBodyOwner3d>(world) {
+                related.push(world.get::<PhysicsBodyOwner3d>(e).unwrap().0);
+            }
+            for e in entities_with::<CharacterState3d>(world) {
+                if let Some(Ok(m)) = world.get::<CharacterState3d>(e).unwrap().movement {
+                    related.extend(
+                        [m.ground_entity, m.ceiling_entity, m.wall_entity]
+                            .into_iter()
+                            .flatten(),
+                    );
+                }
+            }
+            for e in entities_with::<VehicleWheelState3d>(world) {
+                if let Some(hit) = world.get::<VehicleWheelState3d>(e).unwrap().contact {
+                    related.push(hit.entity);
+                }
+            }
+            for e in entities_with::<Joint3d>(world) {
+                let joint = world.get::<Joint3d>(e).unwrap();
+                related.extend([joint.first, joint.second]);
+            }
+        });
         runner.register_conditional_component_capture::<ModelScene3dSource>(
             PartialEq::eq,
             ModelScene3dSource::uses_convex_hull_set,
@@ -284,6 +355,8 @@ mod three_d {
         runner.register_marker::<Sensor3d>();
         runner.register_marker::<Ccd3d>();
         runner.register_marker::<Teleport3d>();
+        fields::register::<ModelScene3dSource>(runner);
+        fields::register::<MeshCollider3d>(runner);
         runner.register_component_capture::<MeshCollider3d>(|a, b| {
             a.mode == b.mode && std::sync::Arc::ptr_eq(&a.mesh, &b.mesh)
         });
@@ -316,6 +389,33 @@ mod three_d {
         };
         digest.push_str("physics-3d");
         digest.push_vec3(physics.gravity())?;
+        use fields::Field;
+        use nara_physics3d::CommittedCollider3d;
+        let ordinal = |e| scope.ordinal(e);
+        let mut out = nara_app::FixedBytes::new(&ordinal);
+        physics.encode_solver_state(scope.entities(), &mut out);
+        for &e in scope.entities() {
+            physics.body_error(e).write(&mut out);
+            physics.joint_error(e).write(&mut out);
+            out.option(physics.committed_joint(e), |o, (spec, motor)| {
+                spec.write(o);
+                motor.write(o);
+            });
+            out.option(physics.committed_collider_spec(e), |o, (spec, mass)| {
+                mass.write(o);
+                match spec {
+                    CommittedCollider3d::Primitive(shape) => {
+                        o.tag(0);
+                        shape.write(o);
+                    }
+                    CommittedCollider3d::Compound(shape) => {
+                        o.tag(1);
+                        shape.write(o);
+                    }
+                }
+            });
+        }
+        digest.push_bytes(&out.try_finish().ok_or(NetError::NonFinite)?);
         let mut bodies = physics.committed_bodies();
         bodies.retain(|body| scope.ordinal(body.entity).is_some());
         check_unique_keys(bodies.iter().map(|body| entity_order(world, body.entity)))?;
@@ -327,25 +427,6 @@ mod three_d {
             digest.push_vec3(body.velocity.linear)?;
             digest.push_vec3(body.velocity.angular)?;
             digest.push_bool(body.sleeping);
-            let motor = world.get::<CharacterMotor3d>(body.entity);
-            digest.push_bool(motor.is_some());
-            if let Some(motor) = motor {
-                digest.push_vec3(motor.velocity)?;
-            }
-            let state = world.get::<CharacterState3d>(body.entity);
-            digest.push_bool(state.is_some());
-            if let Some(state) = state {
-                digest.push_vec3(state.gravity_velocity())?;
-                if let Some(Ok(movement)) = state.movement {
-                    digest.push_bool(true);
-                    digest.push_vec3(movement.translation)?;
-                    digest.push_bool(movement.grounded);
-                    digest.push_vec3(movement.ground_carry)?;
-                    digest.push_u32(movement.collision_count);
-                } else {
-                    digest.push_bool(false);
-                }
-            }
         }
         let mut contacts = physics.committed_contacts();
         contacts.retain(|contact| {

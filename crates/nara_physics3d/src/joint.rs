@@ -284,7 +284,11 @@ impl JointState {
         }
     }
 
-    #[cfg(test)]
+    pub(super) fn committed(&self, entity: Entity) -> Option<(Joint3d, Option<JointMotor3d>)> {
+        self.entries
+            .get(&entity)
+            .map(|entry| (entry.spec, entry.motor))
+    }
     pub(super) fn handle(&self, entity: Entity) -> Option<ImpulseJointHandle> {
         self.entries.get(&entity).map(|entry| entry.handle)
     }

@@ -19,8 +19,8 @@ use crate::{
 };
 
 use super::{
-    AudioStream, AudioStreamOptions, AudioStreamSettings, StreamPlayback, StreamSource,
-    start_stream,
+    AudioStream, AudioStreamOptions, AudioStreamSettings, StreamDecoder, StreamPlayback,
+    StreamSource, probe_decoder, start_stream,
 };
 
 /// Stream selection and controls for a seekable Vorbis or Opus track.
@@ -57,6 +57,9 @@ pub struct AudioStreamPlayer {
     /// A code-provided source. When present, it takes precedence over `clip`.
     #[schema(skip)]
     pub stream: Option<AudioStream>,
+    /// Native path opened by the IO pool when no explicit stream or clip is selected.
+    #[schema(skip)]
+    pub file: Option<std::path::PathBuf>,
 }
 
 impl Default for AudioStreamPlayer {
@@ -73,6 +76,7 @@ impl Default for AudioStreamPlayer {
             clock_mode: AudioClockMode::Gameplay,
             despawn_on_finish: false,
             stream: None,
+            file: None,
         }
     }
 }
@@ -83,6 +87,17 @@ impl AudioStreamPlayer {
     pub fn new(clip: AssetId) -> Self {
         Self {
             clip: Some(clip),
+            ..Self::default()
+        }
+    }
+
+    /// Defers file IO and initial metadata probing until playback. Errors are published
+    /// on the associated `AudioStreamPlayback` component.
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn from_file(path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            file: Some(path.into()),
             ..Self::default()
         }
     }
@@ -182,6 +197,7 @@ fn clear_playback(mut world: DeferredWorld<'_>, context: HookContext) {
 pub struct AudioStreamPlayback {
     asset: Option<StreamAsset>,
     source: Option<Arc<StreamSource>>,
+    opening: Option<Task<Result<StreamDecoder, AudioError>>>,
     voice: Option<PlayerVoice>,
     request: Option<Request>,
     state: PlaybackState,
@@ -219,6 +235,7 @@ impl AudioStreamPlayback {
     }
 
     fn reset(&mut self, state: PlaybackState) {
+        self.opening = None;
         self.voice = None;
         self.state = state;
         self.error = None;
@@ -235,15 +252,31 @@ impl AudioStreamPlayback {
         mixer: &mut AudioMixer,
         assets: Option<(&RuntimeAssetSource, u64)>,
     ) {
-        let stream = if let Some(stream) = player.stream.clone() {
+        let selected = if let Some(stream) = player.stream.clone() {
             self.asset = None;
-            stream
+            Some((stream.source, Some(stream.info)))
         } else if let Some(clip) = player.clip {
             let Some(stream) = self.resolve_asset(clip, assets) else {
                 return;
             };
-            stream
+            Some((stream.source, Some(stream.info)))
         } else {
+            #[cfg(not(target_family = "wasm"))]
+            let file = player.file.as_ref().map(|path| {
+                self.asset = None;
+                let source = match self.source.as_deref() {
+                    Some(StreamSource::File(current)) if current == path => {
+                        self.source.clone().unwrap()
+                    }
+                    _ => Arc::new(StreamSource::File(path.clone())),
+                };
+                (source, None)
+            });
+            #[cfg(target_family = "wasm")]
+            let file = None;
+            file
+        };
+        let Some((selected, expected)) = selected else {
             let had_asset = self.asset.take().is_some();
             let had_source = self.source.take().is_some();
             if self.request == Some(Request::Stop) {
@@ -257,9 +290,9 @@ impl AudioStreamPlayback {
         let changed = self
             .source
             .as_ref()
-            .is_none_or(|source| !Arc::ptr_eq(source, &stream.source));
+            .is_none_or(|source| !Arc::ptr_eq(source, &selected));
         if changed {
-            self.source = Some(stream.source.clone());
+            self.source = Some(selected.clone());
             self.reset(PlaybackState::Idle);
         }
 
@@ -268,10 +301,20 @@ impl AudioStreamPlayback {
             self.reset(PlaybackState::Stopped);
         } else if request == Some(Request::Play) || (changed && player.autoplay) {
             self.reset(PlaybackState::Idle);
-            match PlayerVoice::start(player, &stream, mixer) {
-                Ok(voice) => self.voice = Some(voice),
-                Err(error) => self.fail(error),
+            // Mock byte streams remain synchronous so exact headless ticks need no wall clock.
+            #[cfg(not(target_family = "wasm"))]
+            if matches!(&*selected, StreamSource::File(_))
+                || mixer.output() == crate::AudioOutput::Device
+            {
+                self.state = PlaybackState::WaitingForClip;
+                self.opening =
+                    Some(io_pool().spawn(async move { probe_decoder(&selected, expected) }));
+                return;
             }
+            self.start(player, mixer, probe_decoder(&selected, expected));
+        } else if self.opening.as_ref().is_some_and(Task::is_finished) {
+            let task = self.opening.take().expect("completed open");
+            self.start(player, mixer, block_on(task));
         } else if let Some(voice) = &mut self.voice {
             let state = voice.playback.state();
             if let Some(error) = voice.playback.take_error() {
@@ -283,6 +326,18 @@ impl AudioStreamPlayback {
             } else {
                 self.reset(state);
             }
+        }
+    }
+
+    fn start(
+        &mut self,
+        player: &AudioStreamPlayer,
+        mixer: &mut AudioMixer,
+        decoder: Result<StreamDecoder, AudioError>,
+    ) {
+        match decoder.and_then(|decoder| PlayerVoice::start(player, decoder, mixer)) {
+            Ok(voice) => self.voice = Some(voice),
+            Err(error) => self.fail(error),
         }
     }
 
@@ -445,7 +500,7 @@ struct PlayerVoice {
 impl PlayerVoice {
     fn start(
         player: &AudioStreamPlayer,
-        stream: &AudioStream,
+        decoder: StreamDecoder,
         mixer: &mut AudioMixer,
     ) -> Result<Self, AudioError> {
         let controls = Controls::from(player);
@@ -453,15 +508,15 @@ impl PlayerVoice {
             volume: controls.volume,
             ..AudioStreamSettings::default()
         }
-        .resolve(stream.info)?
+        .resolve(decoder.info())?
         .with_options(AudioStreamOptions {
             pitch: controls.pitch,
             paused: controls.paused,
         })?;
-        settings.loop_region = controls.looping.then_some(0..stream.info.frames);
+        settings.loop_region = controls.looping.then_some(0..decoder.info().frames);
         let output = mixer.output();
         let route = mixer.sound_bus(&player.bus)?;
-        let playback = start_stream(stream, &player.bus, settings, output, |data| {
+        let playback = start_stream(decoder, &player.bus, settings, output, |data| {
             route.play_ecs_stream(data, controls.clock_mode, controls.priority)
         })?;
         Ok(Self { playback, controls })

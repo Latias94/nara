@@ -138,6 +138,8 @@ pub mod prelude {
 }
 
 #[cfg(feature = "runtime")]
+mod checkpoint;
+#[cfg(feature = "runtime")]
 mod events;
 
 /// World-owned playback identity counters. Preserve this resource with animation state

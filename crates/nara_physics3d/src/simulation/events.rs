@@ -198,20 +198,13 @@ impl RapierEvents {
     fn collect_contacts(&mut self, physics: &mut PhysicsWorld3d) {
         for (event, geometry) in self.collision_recv.try_iter() {
             let is_sensor = event.sensor();
-            let Some(mut pair) =
+            let Some(pair) =
                 physics.contact_pair(event.collider1(), event.collider2(), is_sensor, geometry)
             else {
                 continue;
             };
-            let (a, b) = (pair.a, pair.b);
-            let key = (a.min(b), a.max(b), is_sensor);
-            let started = event.started();
-            if started {
-                physics.active_contacts.insert(key, pair);
-            } else {
-                pair = physics.active_contacts.remove(&key).unwrap_or(pair);
-            }
-            self.contacts.push((pair, started));
+            self.contacts
+                .extend(physics.active_contacts.transition(pair, event.started()));
         }
     }
 

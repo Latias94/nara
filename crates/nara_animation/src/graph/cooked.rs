@@ -446,10 +446,17 @@ impl Writer {
     }
 
     fn node(&mut self, node: &GraphNode) -> Result<()> {
+        self.write_node(node, |w, c| w.index(*c))
+    }
+    fn write_node<C>(
+        &mut self,
+        node: &Node<C, BlendSpace2d>,
+        write_clip: impl FnOnce(&mut Self, &C),
+    ) -> Result<()> {
         match node {
             Node::Clip(clip) => {
                 self.byte(0);
-                self.index(clip.clip);
+                write_clip(self, &clip.clip);
                 self.byte(u8::from(clip.mode.is_some()));
                 if let Some(mode) = clip.mode {
                     self.tag(&MODES, mode);
@@ -609,3 +616,33 @@ impl Writer {
 #[cfg(test)]
 #[path = "../../tests/unit/animation/graph/cooked/tests.rs"]
 mod tests;
+
+#[cfg(feature = "runtime")]
+pub(super) fn encode_runtime(
+    graph: &super::AnimationGraph,
+    world: &nara_ecs::World,
+    out: &mut nara_app::FixedBytes<'_>,
+) {
+    let mut writer = Writer(Vec::new());
+    writer.index(graph.0.parameters.len());
+    for p in &graph.0.parameters {
+        writer.text(&p.name);
+        writer.parameter(p.default);
+    }
+    writer.index(graph.0.nodes.len());
+    for entry in &graph.0.nodes {
+        writer
+            .write_node(&entry.kind, |writer, link| match link {
+                super::loader::ClipLink::Direct(handle) => {
+                    writer.byte(0);
+                    crate::checkpoint::clip(world, *handle, out);
+                }
+                super::loader::ClipLink::Dependency(index) => {
+                    writer.byte(1);
+                    writer.0.extend(graph.1[*index].to_bytes());
+                }
+            })
+            .expect("validated graph node");
+    }
+    out.bytes(&writer.0);
+}

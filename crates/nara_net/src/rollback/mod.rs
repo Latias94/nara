@@ -14,7 +14,9 @@ mod physics;
 mod scope;
 mod session;
 mod spatial;
+mod wire;
 mod world;
+pub use wire::{ROLLBACK_WIRE_VERSION, RollbackDriver};
 
 pub use config::RollbackConfig;
 pub use digest::{CanonicalDigest, DesyncReport, SyncDigestRecord};

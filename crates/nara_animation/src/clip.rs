@@ -474,6 +474,7 @@ pub(super) fn sample_time(
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
+#[derive(Clone)]
 pub enum PropertyAnimationClipError {
     #[error("property animation duration must be positive and fit in u64 nanoseconds")]
     InvalidDuration,

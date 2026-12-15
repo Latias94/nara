@@ -659,3 +659,27 @@ fn hex_bytes(text: &str) -> Vec<u8> {
         .map(|pair| u8::from_str_radix(pair, 16).unwrap())
         .collect()
 }
+
+#[test]
+fn file_player_defers_probe_and_reports_missing_file_without_starting_a_voice() {
+    let mut app = App::new();
+    app.add_plugin(AudioPlugin::mock()).unwrap();
+    let e = app
+        .world_mut()
+        .unwrap()
+        .spawn(AudioStreamPlayer::from_file(
+            "tests/fixtures/missing-track.ogg",
+        ))
+        .id();
+    let playback = |app: &App| app.world().get::<AudioStreamPlayback>(e).unwrap().state();
+    app.step_fixed(millis(1)).unwrap();
+    assert_eq!(playback(&app), PlaybackState::WaitingForClip);
+    step_until(&mut app, |a| playback(a) == PlaybackState::Failed);
+    assert!(
+        app.world()
+            .get::<AudioStreamPlayback>(e)
+            .unwrap()
+            .error()
+            .is_some()
+    );
+}

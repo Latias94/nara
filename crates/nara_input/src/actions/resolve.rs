@@ -381,7 +381,7 @@ impl ActionState {
                 pending.push(PendingEvent::Pulse {
                     key: key.clone(),
                     value: contribution.value,
-                    binding: source.binding,
+                    binding: Some(source.binding),
                 });
             }
             if !contribution.is_retained() {

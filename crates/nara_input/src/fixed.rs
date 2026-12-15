@@ -447,7 +447,7 @@ fn valid_held(values: &[RecordedHeldAction]) -> bool {
     })
 }
 
-fn valid_value(value: ActionValue) -> bool {
+pub(crate) fn valid_value(value: ActionValue) -> bool {
     match value {
         ActionValue::Axis2d(value) => {
             value.is_finite() && value.length_squared() <= 1.0 + 4.0 * f32::EPSILON
@@ -526,35 +526,62 @@ pub(crate) fn publish_fixed_actions(
 ) -> Result<(), BevyError> {
     let source = source.filter(|source| source.tick == time.tick());
     #[cfg(feature = "replay")]
-    if source
+    let clear = source
         .as_ref()
         .and_then(|source| source.replay_buffer_clear)
         .unwrap_or_else(|| {
             replay
-                .as_deref_mut()
-                .is_some_and(FixedInputReplay::take_clear_buffer)
-        })
-    {
-        buffer.clear();
-    }
+                .as_deref()
+                .is_some_and(FixedInputReplay::buffer_clear_pending)
+        });
     if let Some(source) = source {
         fixed.restore(&source.actions);
     } else {
         let live = live.bypass_change_detection();
         live.advance_fixed(&maps, time.elapsed());
         #[cfg(feature = "replay")]
-        match replay {
-            Some(mut replay) => replay.capture_tick(&time, live, &mut fixed)?,
+        let captured = match replay.as_deref_mut() {
+            Some(replay) => replay.capture_tick(&time, live, &mut fixed),
             None => fixed
                 .capture_live(live, time.tick())
-                .map_err(BevyError::error)?,
-        }
+                .map_err(BevyError::error),
+        };
         #[cfg(not(feature = "replay"))]
-        fixed
+        let captured = fixed
             .capture_live(live, time.tick())
-            .map_err(BevyError::error)?;
+            .map_err(BevyError::error);
+        if let Err(error) = captured {
+            *fixed = FixedActionState::default();
+            buffer.clear();
+            return Err(error);
+        }
+    }
+    #[cfg(feature = "replay")]
+    if clear {
+        if let Some(replay) = replay.as_deref_mut() {
+            replay.stage_buffer_clear();
+        }
+        buffer.clear();
     }
     buffer.discard_seats(&fixed.buffer_discards);
     buffer.advance(time.delta(), fixed.edges());
     Ok(())
+}
+
+#[cfg(feature = "replay")]
+pub(crate) fn commit_buffer_clear(world: &mut nara_ecs::World) {
+    if world
+        .get_resource::<FixedInputOverride>()
+        .is_some_and(|source| {
+            source.tick == world.resource::<FixedTime>().tick()
+                && source.replay_buffer_clear.is_some()
+        })
+    {
+        return;
+    }
+    if let Some(mut replay) = world.get_resource_mut::<FixedInputReplay>()
+        && replay.buffer_clear_pending()
+    {
+        replay.commit_buffer_clear();
+    }
 }

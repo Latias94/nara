@@ -369,3 +369,27 @@ fn resolve_effects(
         && effect.angular_damping.is_finite())
     .then_some(effect)
 }
+
+impl AreaState {
+    pub(super) fn encode(&self, out: &mut nara_app::FixedBytes<'_>) {
+        let mut overlaps: Vec<_> = self
+            .overlaps
+            .pairs()
+            .map(|(a, b)| (out.order(a), out.order(b)))
+            .collect();
+        overlaps.sort_unstable();
+        out.len_prefix(overlaps.len());
+        for (a, b) in overlaps {
+            out.u64(a);
+            out.u64(b);
+        }
+        let mut applied: Vec<_> = self.applied.iter().collect();
+        applied.sort_unstable_by_key(|&(&e, _)| out.order(e));
+        out.len_prefix(applied.len());
+        for (&e, v) in applied {
+            out.entity(e);
+            out.floats([v.gravity_scale, v.linear_damping, v.angular_damping]);
+            out.floats(v.force.to_array());
+        }
+    }
+}

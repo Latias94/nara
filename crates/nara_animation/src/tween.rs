@@ -171,6 +171,7 @@ impl TweenTracks {
     }
 }
 
+#[derive(Clone)]
 struct TweenCore {
     life: TweenLife,
     tracks: TweenTracks,
@@ -349,6 +350,7 @@ impl TweenCore {
 /// delay ends.
 #[derive(Component)]
 #[component(on_discard = discard_single::<Tween2d>)]
+#[derive(Clone)]
 pub struct Tween2d {
     core: TweenCore,
     pub clock: SimClock,
@@ -358,6 +360,7 @@ pub struct Tween2d {
 /// unit-quaternion rotation (shortest-arc slerp), scale, or any registered property path.
 #[derive(Component)]
 #[component(on_discard = discard_single::<Tween3d>)]
+#[derive(Clone)]
 pub struct Tween3d {
     core: TweenCore,
     pub clock: SimClock,
@@ -381,6 +384,7 @@ impl SingleTween for Tween3d {
     }
 }
 
+#[derive(Clone)]
 struct ConcurrentSlot {
     name: Option<String>,
     core: TweenCore,
@@ -390,6 +394,7 @@ struct ConcurrentSlot {
 /// alongside a hit-flash tint or scale punch) without overwriting each other.
 #[derive(Component, Default)]
 #[component(on_discard = discard_concurrent)]
+#[derive(Clone)]
 pub struct Tweens {
     slots: Vec<ConcurrentSlot>,
     cancellations: Vec<Cancellation>,
@@ -399,6 +404,7 @@ pub struct Tweens {
 /// Long runs of non-skippable steps may carry unused time into the next update.
 #[derive(Component)]
 #[component(on_discard = discard_sequence)]
+#[derive(Clone)]
 pub struct TweenSequence {
     life: TweenLife,
     steps: Vec<TweenCore>,
@@ -423,6 +429,10 @@ impl Plugin for TweenPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.register_fixed_checkpoint::<Tween2d>();
+        app.register_fixed_checkpoint::<Tween3d>();
+        app.register_fixed_checkpoint::<Tweens>();
+        app.register_fixed_checkpoint::<TweenSequence>();
         crate::events::register::<TweenEvent>(app)?;
         app.init_resource::<PropertyAppliers>()?
             .init_resource::<crate::AnimationIds>()?
@@ -578,6 +588,7 @@ fn frame_tween_sequences(
     advance_tween_sequences(world, query, scratch, deltas);
 }
 
+mod checkpoint;
 #[cfg(test)]
 #[path = "../tests/unit/animation/tween/tests.rs"]
 mod tests;

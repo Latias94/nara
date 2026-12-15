@@ -174,7 +174,14 @@ pub(crate) fn write_back_dynamic_state(
         moving_bodies,
         ..
     } = &mut *physics;
-    moving_bodies.clear();
+    // Expire the previous sample even for a sleeping body skipped by sparse writeback.
+    // Reconciliation after rewind may visit that body again without any actual motion.
+    for entity in moving_bodies.drain(..) {
+        if let Some(entry) = bodies.get_mut(&entity) {
+            entry.pose.previous = entry.pose.current;
+            entry.pose.tick = 0;
+        }
+    }
     writeback.append(awake);
     awake.extend(native.islands.active_bodies().filter_map(|handle| {
         let body = native.bodies.get(handle)?;

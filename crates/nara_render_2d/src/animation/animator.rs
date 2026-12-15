@@ -169,7 +169,7 @@ impl SpriteAnimator {
         clip: &Clip,
         entity: Entity,
         delta: Duration,
-        events: &mut Messages<SpriteAnimationEvent>,
+        events: &mut impl FnMut(SpriteAnimationEvent),
     ) -> FrameSample {
         let previous = self.elapsed;
         let elapsed = self.elapsed().saturating_add(self.scale_delta(delta));
@@ -180,7 +180,7 @@ impl SpriteAnimator {
             elapsed
         };
         clip.visit_markers(previous, elapsed, |marker| {
-            events.write(SpriteAnimationEvent::FrameMarker {
+            events(SpriteAnimationEvent::FrameMarker {
                 entity,
                 clip: self.clip.clone(),
                 marker: marker.to_owned(),
@@ -189,7 +189,7 @@ impl SpriteAnimator {
         self.elapsed = Some(elapsed);
         if sample.finished {
             self.state = PlaybackState::Completed;
-            events.write(SpriteAnimationEvent::Completed {
+            events(SpriteAnimationEvent::Completed {
                 entity,
                 clip: self.clip.clone(),
             });
@@ -262,7 +262,9 @@ impl Plugin for SpriteAnimationPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.register_fixed_checkpoint::<SpriteAnimator>();
         app.register_asset_loader(SpriteAnimationLoader)?
+            .add_rollback_message::<nara_app::FixedMessage<SpriteAnimationEvent>>()?
             .init_resource::<Messages<SpriteAnimationEvent>>()?
             .configure_sets(
                 CoreStage::FixedUpdate,
@@ -338,12 +340,16 @@ fn advance_virtual(
         time.delta,
         &assets,
         sprites,
-        &mut events,
+        &mut |event| {
+            events.write(event);
+        },
     );
 }
 
 fn advance_fixed(
     time: Res<FixedTime>,
+    simulation: Option<Res<nara_app::FixedSimulation>>,
+    mut fixed: ResMut<Messages<nara_app::FixedMessage<SpriteAnimationEvent>>>,
     assets: Res<Assets<SpriteAnimationSet>>,
     sprites: AnimatedSprites,
     mut events: ResMut<Messages<SpriteAnimationEvent>>,
@@ -353,7 +359,12 @@ fn advance_fixed(
         time.delta(),
         &assets,
         sprites,
-        &mut events,
+        &mut |event| {
+            if simulation.is_none() {
+                events.write(event.clone());
+            }
+            fixed.write(nara_app::FixedMessage(event));
+        },
     );
 }
 
@@ -362,7 +373,7 @@ fn advance_animations(
     delta: Duration,
     assets: &Assets<SpriteAnimationSet>,
     mut sprites: AnimatedSprites,
-    events: &mut Messages<SpriteAnimationEvent>,
+    events: &mut impl FnMut(SpriteAnimationEvent),
 ) {
     for (entity, mut animator, mut sprite) in &mut sprites {
         if animator.clock != clock {
@@ -384,5 +395,49 @@ fn advance_animations(
         if sprite.texture_region != region {
             sprite.texture_region = region;
         }
+    }
+}
+
+impl nara_app::FixedCheckpoint for SpriteAnimator {
+    const KEY: &'static str = "nara.sprite-animator.v1";
+    fn fixed(&self) -> bool {
+        self.clock == SpriteAnimationClock::Fixed
+    }
+    fn encode(&self, w: &nara_ecs::World, e: Entity, out: &mut nara_app::FixedBytes<'_>) {
+        out.option(w.get::<Sprite>(e), |o, sprite| {
+            o.option(sprite.texture_region, |o, region| {
+                o.floats(region.min.to_array());
+                o.floats(region.size.to_array());
+            });
+        });
+        out.option(
+            w.get_resource::<nara_asset::AssetServer>()
+                .and_then(|s| s.product(self.set.id())),
+            |o, id| o.bytes(&id.to_bytes()),
+        );
+        out.option(
+            w.resource::<Assets<SpriteAnimationSet>>().get(self.set),
+            |o, set| o.bytes(&set.encode_cooked().expect("validated sprite set")),
+        );
+        out.text(&self.clip);
+        out.option(self.elapsed, |o, v| o.duration(v));
+        out.f32(self.speed);
+        out.f64(self.fractional_nanos);
+        out.tag(self.state as u8);
+        #[cfg(feature = "animation-scene")]
+        out.flag(self.generated_by_source);
+    }
+    fn capture_related(w: &nara_ecs::World, owners: &[Entity]) -> nara_app::FixedRestore {
+        let regions: Vec<_> = owners
+            .iter()
+            .filter_map(|&e| Some((e, w.get::<Sprite>(e)?.texture_region)))
+            .collect();
+        Box::new(move |w| {
+            for &(e, region) in &regions {
+                if let Some(mut sprite) = w.get_mut::<Sprite>(e) {
+                    sprite.texture_region = region;
+                }
+            }
+        })
     }
 }

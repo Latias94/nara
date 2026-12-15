@@ -53,6 +53,8 @@ impl Plugin for InputPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        #[cfg(feature = "replay")]
+        app.on_fixed_commit(crate::fixed::commit_buffer_clear);
         app.init_resource::<ActionMaps>()?;
         app.init_resource::<ActionBuffer>()?;
         app.init_resource::<InputFrame>()?;

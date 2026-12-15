@@ -70,7 +70,8 @@ pub use nara_physics::{
 pub use nara_scene::components::{RigidBody3d, Sensor3d};
 pub use query::{PhysicsQueryFilter3d, PointProjection3d, RayHit3d, ShapeHit3d};
 pub use simulation::{
-    ColliderGeometry3d, CompoundColliderGeometry3d, PhysicsCheckpoint3d, PhysicsWorld3d,
+    ColliderGeometry3d, ColliderSpec as CommittedCollider3d, CompoundColliderGeometry3d,
+    PhysicsCheckpoint3d, PhysicsWorld3d,
 };
 pub use vehicle::{RaycastVehicle3d, VehicleInput3d, VehicleWheel3d, VehicleWheelState3d};
 
@@ -456,3 +457,39 @@ pub use ragdoll::{
     PhysicalBone3d, PhysicalBoneJoint3d, PhysicalBoneShape3d, RAGDOLL_3D_PLUGIN_ID, Ragdoll3d,
     Ragdoll3dPlugin, Ragdoll3dSet, RagdollBodies3d, RagdollMode,
 };
+
+/// Query the relationship between an animated rig, its joints and simulated proxy bodies.
+/// Consumers can use this without enabling any particular proxy producer.
+#[derive(bevy_ecs::system::SystemParam)]
+pub struct PhysicsProxyLookup3d<'w, 's> {
+    #[cfg(feature = "ragdoll")]
+    bodies: Option<bevy_ecs::prelude::Res<'w, RagdollBodies3d>>,
+    #[cfg(feature = "ragdoll")]
+    rigs: bevy_ecs::prelude::Query<'w, 's, &'static Ragdoll3d>,
+    #[cfg(not(feature = "ragdoll"))]
+    marker: std::marker::PhantomData<(&'w (), &'s ())>,
+}
+impl PhysicsProxyLookup3d<'_, '_> {
+    pub fn body(&self, joint: Entity) -> Option<Entity> {
+        #[cfg(feature = "ragdoll")]
+        {
+            self.bodies.as_ref()?.body(joint)
+        }
+        #[cfg(not(feature = "ragdoll"))]
+        {
+            let _ = joint;
+            None
+        }
+    }
+    pub fn is_root(&self, entity: Entity) -> bool {
+        #[cfg(feature = "ragdoll")]
+        {
+            self.rigs.get(entity).is_ok_and(|rig| rig.enabled)
+        }
+        #[cfg(not(feature = "ragdoll"))]
+        {
+            let _ = entity;
+            false
+        }
+    }
+}

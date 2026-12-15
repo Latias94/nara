@@ -24,6 +24,7 @@ pub use protocol::{
 #[cfg(feature = "rollback")]
 pub mod prelude {
     pub use crate::rollback::{
-        RollbackConfig, RollbackLocal, RollbackSession, RollbackTracked, RollbackWorldRunner,
+        RollbackConfig, RollbackDriver, RollbackLocal, RollbackSession, RollbackTracked,
+        RollbackWorldRunner,
     };
 }

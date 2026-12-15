@@ -1077,3 +1077,48 @@ fn code_spawned_animator_resamples_and_invalidates_clips_while_runtime_is_paused
     );
     assert!(take_events(&mut app).is_empty());
 }
+
+#[test]
+fn fixed_sprite_rewind_restores_fractional_time_region_and_marker_log() {
+    use nara_app::{FixedBytes, FixedEventLog, FixedMessage};
+    let mut app = animation_app();
+    let w = app.world_mut().unwrap();
+    let set = add_asset(w, animation_set()).unwrap();
+    let mut animator = SpriteAnimator::new(set, "walk").with_clock(SpriteAnimationClock::Fixed);
+    animator.set_speed(0.5).unwrap();
+    let e = w
+        .spawn((animator, Sprite::from_color(Vec2::ONE, Color::WHITE)))
+        .id();
+    let state = |app: &App| {
+        let mut out = FixedBytes::new(&|_| Some(0));
+        app.encode_fixed_checkpoints(&[e], &mut out);
+        (
+            out.finish(),
+            app.world().get::<Sprite>(e).unwrap().texture_region,
+        )
+    };
+    app.step_fixed_simulation(Duration::from_nanos(3)).unwrap();
+    let checkpoint = app.capture_fixed_timeline().unwrap();
+    let start = state(&app);
+    let mut expected = None;
+    for _ in 0..3 {
+        app.restore_fixed_timeline(&checkpoint).unwrap();
+        assert_eq!(state(&app), start);
+        app.step_fixed_simulation(Duration::from_nanos(1)).unwrap();
+        let end = state(&app);
+        assert_eq!(end.1, Some(region(1)));
+        assert_eq!(expected.get_or_insert(end.clone()), &end);
+        assert!(
+            app.world()
+                .resource::<Messages<SpriteAnimationEvent>>()
+                .is_empty()
+        );
+        assert_eq!(
+            app.world()
+                .resource::<FixedEventLog<FixedMessage<SpriteAnimationEvent>>>()
+                .at(2)
+                .len(),
+            1
+        );
+    }
+}

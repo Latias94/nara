@@ -73,6 +73,8 @@ impl Default for CharacterConfig3d {
 /// obstacle, check placement with [`PhysicsWorld3d::overlap_shape`].
 #[derive(Component, Clone, Debug)]
 pub struct CharacterController3d {
+    source: Collider3d,
+    config: CharacterConfig3d,
     shape: SharedShape,
     native: KinematicCharacterController,
     push_mass: Option<f32>,
@@ -96,6 +98,10 @@ impl PartialEq for CharacterController3d {
 }
 
 impl CharacterController3d {
+    /// Validated shape and sweep parameters from which the native controller was built.
+    pub fn definition(&self) -> (&Collider3d, CharacterConfig3d) {
+        (&self.source, self.config)
+    }
     /// Validates the shape and config and prepares a reusable controller.
     pub fn new(shape: &Collider3d, config: CharacterConfig3d) -> Result<Self, PhysicsError3d> {
         if shape.is_concave() {
@@ -125,6 +131,7 @@ impl CharacterController3d {
         {
             return Err(PhysicsError3d::InvalidCharacterMass);
         }
+        let source = shape.clone();
         let shape = shape.native_shape()?;
         let push_mass = config.push_dynamic_bodies.then(|| {
             config
@@ -132,6 +139,8 @@ impl CharacterController3d {
                 .unwrap_or_else(|| shape.mass_properties(1.0).mass())
         });
         Ok(Self {
+            source,
+            config,
             shape,
             push_mass,
             margin: config.margin,

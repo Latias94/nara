@@ -379,6 +379,9 @@ impl App {
         if !self.fixed_message_types.is_empty() {
             self.frame_schedule(FixedMessageCleanup)?;
         }
+        for commit in &self.fixed_commits {
+            commit(&mut self.world);
+        }
         Ok(())
     }
 

@@ -129,7 +129,9 @@ pub(super) fn drive_characters(
             &mut physics,
             entity,
             time.delta(),
-            |candidate| !owners.get(candidate).is_ok_and(|owner| owner.0 == entity),
+            |candidate| {
+                candidate != entity && !owners.get(candidate).is_ok_and(|owner| owner.0 == entity)
+            },
         );
         if let Ok((movement, gravity_velocity)) = attempt {
             let target = PhysicsPose3d::new(base.translation + movement.translation, base.rotation);
@@ -200,7 +202,6 @@ fn sweep_motor(
         (motor.velocity + gravity_velocity) * seconds,
         delta,
         PhysicsQueryFilter3d {
-            exclude: Some(entity),
             groups: motor.filter.groups.or(input.groups.copied()),
             ..motor.filter
         },

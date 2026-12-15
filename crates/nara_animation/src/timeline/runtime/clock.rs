@@ -96,9 +96,9 @@ pub(super) fn active_at(intervals: &[ActivationInterval], time: f64) -> bool {
 #[derive(Clone, Copy)]
 pub(super) struct Cursor {
     pub time: f64,
-    ping_forward: bool,
+    pub(super) ping_forward: bool,
     // Retain sub-ULP movement between clock updates without rounding authored time boundaries.
-    correction: f64,
+    pub(super) correction: f64,
 }
 
 impl Cursor {

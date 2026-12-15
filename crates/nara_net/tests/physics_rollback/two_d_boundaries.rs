@@ -298,9 +298,23 @@ fn an_uninstalled_physics_dimension_contributes_no_digest_bytes() {
         expected.push_u64(word);
     }
     expected.push_u64(0);
+    let world = runner.app().world();
+    expected.push_str("physics-interpolation");
+    expected.push_u8(
+        world
+            .resource::<nara_physics::PhysicsInterpolationSettings>()
+            .default_mode as u8,
+    );
     expected.push_str("physics-2d");
+    expected.push_bool(true);
+    expected
+        .push_f32(world.resource::<Physics2dConfig>().pixels_per_meter())
+        .unwrap();
     expected.push_vec2(physics.gravity()).unwrap();
     expected.push_f32(physics.pixels_per_meter()).unwrap();
+    let mut solver = nara_app::FixedBytes::new(&|_| None);
+    physics.encode_solver_state(&[], &mut solver);
+    expected.push_bytes(&solver.finish());
     for _ in 0..3 {
         expected.push_u64(0);
     }

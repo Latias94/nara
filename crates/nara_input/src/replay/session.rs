@@ -90,7 +90,10 @@ impl FixedInputReplay {
 
     fn return_to_live(&mut self) -> Mode {
         let previous = std::mem::take(&mut self.mode);
-        self.clear_buffer |= matches!(previous, Mode::Playing { .. } | Mode::Reproducing { .. });
+        if matches!(previous, Mode::Playing { .. } | Mode::Reproducing { .. }) {
+            self.clear_buffer = true;
+            self.staged_clear = false;
+        }
         self.error = None;
         self.causal_divergence = None;
         previous
@@ -124,7 +127,20 @@ impl FixedInputReplay {
         self.clear_buffer
     }
 
+    pub(crate) fn stage_buffer_clear(&mut self) {
+        self.staged_clear = self.clear_buffer;
+    }
+
+    /// Only consume a request observed at input publication. A later stop belongs to the
+    /// next new tick, even when it happens inside a fixed gameplay system.
+    pub fn commit_buffer_clear(&mut self) {
+        if std::mem::take(&mut self.staged_clear) {
+            self.clear_buffer = false;
+        }
+    }
+
     pub(crate) fn take_clear_buffer(&mut self) -> bool {
+        self.staged_clear = false;
         std::mem::take(&mut self.clear_buffer)
     }
 

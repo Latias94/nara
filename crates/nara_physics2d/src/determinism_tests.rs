@@ -186,3 +186,31 @@ fn metered_and_pixel_trajectories_match_through_fall_and_contact() {
         }
     }
 }
+
+#[test]
+fn motor_excludes_both_self_and_requested_collider() {
+    use crate::{CharacterMotor2d, PhysicsQueryFilter2d};
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let shape = Collider2d::Circle { radius: 0.4 };
+    let wall = world
+        .spawn((shape, Transform2d::from_translation(Vec2::X * 1.5)))
+        .id();
+    let actor = world.spawn((shape, CharacterMotor2d::default())).id();
+    let dt = std::time::Duration::from_millis(100);
+    app.step_fixed(dt).unwrap();
+    app.world_mut()
+        .unwrap()
+        .entity_mut(actor)
+        .insert(CharacterMotor2d {
+            velocity: Vec2::X * 30.,
+            filter: PhysicsQueryFilter2d {
+                exclude: Some(wall),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    app.step_fixed(dt).unwrap();
+    assert!((app.world().get::<Transform2d>(actor).unwrap().translation.x - 3.).abs() < 1e-4);
+}

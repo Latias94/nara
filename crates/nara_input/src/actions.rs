@@ -83,7 +83,7 @@ enum PendingEvent {
     Pulse {
         key: ActionKey,
         value: ActionValue,
-        binding: InputBinding,
+        binding: Option<InputBinding>,
     },
 }
 
@@ -167,7 +167,62 @@ impl PendingFixedInput {
     }
 }
 
+/// A one-tick host action with no physical binding. Submit via [`ActionState::pulse`].
+/// Pulses accumulate like tap triggers and never enter the prediction baseline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VirtualActionPulse {
+    pub seat: InputSeatId,
+    pub action: ActionId,
+    pub context: Option<ActionContext>,
+    pub value: ActionValue,
+}
+
+impl VirtualActionPulse {
+    #[must_use]
+    pub fn new(seat: InputSeatId, action: impl Into<ActionId>) -> Self {
+        Self {
+            seat,
+            action: action.into(),
+            context: None,
+            value: ActionValue::pressed(),
+        }
+    }
+    #[must_use]
+    pub fn with_context(mut self, context: ActionContext) -> Self {
+        self.context = Some(context);
+        self
+    }
+    #[must_use]
+    pub fn with_value(mut self, value: ActionValue) -> Self {
+        self.value = value;
+        self
+    }
+}
+
 impl ActionState {
+    /// Latches an action until the next live fixed capture. Overrides leave live input intact.
+    /// Use the same value kind as the mapped action. Returns false for invalid or neutral pulses.
+    pub fn pulse(&mut self, pulse: VirtualActionPulse) -> bool {
+        let value = pulse.value.canonicalized();
+        if !value.is_active() || !crate::fixed::valid_value(value) {
+            return false;
+        }
+        let key = ActionKey {
+            seat: pulse.seat,
+            action: pulse.action,
+            context: pulse.context.unwrap_or_default(),
+        };
+        self.edges
+            .pending
+            .get_or_insert_default()
+            .push(PendingEvent::Pulse {
+                key,
+                value,
+                binding: None,
+            });
+        true
+    }
+
     pub(crate) fn recorded(&self) -> RecordedActions {
         RecordedActions {
             held: self
@@ -259,6 +314,7 @@ impl ActionState {
     pub(crate) fn take_fixed_input(&mut self) -> Option<RecordedActions> {
         let pending = self.edges.pending.get_or_insert_default();
         if pending.overflowed {
+            *self = Self::default();
             return None;
         }
         let mut edges = Vec::new();
@@ -357,7 +413,7 @@ impl ActionState {
                 .or_insert_with(|| (value.kind(), ActionTotals::default(), false));
             let before = totals.value(*kind);
             totals.add(value, 0.0);
-            record(&mut edges, key, before, totals.value(*kind), Some(binding));
+            record(&mut edges, key, before, totals.value(*kind), binding);
         }
         let mut snapshot = RecordedActions {
             edges,
@@ -380,6 +436,10 @@ impl ActionState {
             }
         }
         snapshot.continuous = (continuous != snapshot.held).then_some(continuous);
+        if !snapshot.within_limits() {
+            *self = Self::default();
+            return None;
+        }
         Some(snapshot)
     }
 }

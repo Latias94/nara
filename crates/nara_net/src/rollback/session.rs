@@ -1,6 +1,7 @@
 use std::{
     any::type_name,
     collections::{BTreeMap, BTreeSet, VecDeque},
+    num::NonZeroU32,
 };
 
 use nara_app::{AppFrameOutcome, FixedEventLog};
@@ -38,6 +39,7 @@ pub struct RollbackSession {
     confirmed_exits: VecDeque<(NetTick, AppFrameOutcome)>,
     remote_digests: BTreeMap<NetTick, [u8; 32]>,
     verified_through: NetTick,
+    digest_interval: NonZeroU32,
     desync: Option<DesyncReport>,
 }
 
@@ -55,6 +57,7 @@ impl RollbackSession {
             confirmed_exits: VecDeque::new(),
             remote_digests: BTreeMap::new(),
             verified_through: tick,
+            digest_interval: NonZeroU32::MIN,
             desync: None,
         })
     }
@@ -104,6 +107,10 @@ impl RollbackSession {
                 Ok(())
             }));
         Ok(tick)
+    }
+
+    pub(super) fn oldest_input_tick(&self) -> NetTick {
+        self.inputs.oldest_tick()
     }
 
     pub const fn current_tick(&self) -> NetTick {
@@ -226,6 +233,19 @@ impl RollbackSession {
         &mut self,
         seats: &[InputSeatId],
     ) -> Result<(NetTick, BTreeMap<InputSeatId, RecordedActions>), NetError> {
+        let (tick, inputs) = self.prepare_local_inputs(seats)?;
+        self.submit_inputs(
+            inputs
+                .iter()
+                .map(|(&seat, actions)| (seat, tick, actions.clone())),
+        )?;
+        Ok((tick, inputs))
+    }
+
+    pub(super) fn prepare_local_inputs(
+        &mut self,
+        seats: &[InputSeatId],
+    ) -> Result<(NetTick, BTreeMap<InputSeatId, RecordedActions>), NetError> {
         self.check_ready()?;
         let tick = self.local_input_tick()?;
         let mut local = BTreeSet::new();
@@ -262,11 +282,6 @@ impl RollbackSession {
             .into_iter()
             .map(|seat| (seat, captured.get(&seat).cloned().unwrap_or_default()))
             .collect();
-        self.submit_inputs(
-            inputs
-                .iter()
-                .map(|(&seat, actions)| (seat, tick, actions.clone())),
-        )?;
         Ok((tick, inputs))
     }
 
@@ -313,7 +328,7 @@ impl RollbackSession {
             let outcome = self.runner.step_with_replay_buffer_clear(
                 self.config.fixed_dt,
                 input,
-                replay_buffer_clear,
+                Some(cleared),
             )?;
             Ok((self.runner.canonical_digest()?, outcome))
         })();
@@ -324,6 +339,9 @@ impl RollbackSession {
                 return Err(error);
             }
         };
+        if replay_buffer_clear.is_none() && cleared {
+            self.runner.commit_buffer_clear()?;
+        }
         let predicted = (tick.0 != confirmed_through.0.saturating_add(1)
             || !queue.is_confirmed(tick))
         .then_some(local);
@@ -392,11 +410,23 @@ impl RollbackSession {
         }
     }
 
+    pub(super) fn set_digest_interval(&mut self, interval: NonZeroU32) {
+        self.digest_interval = interval;
+        self.verified_through = self.current_tick();
+        self.remote_digests.clear();
+    }
+    pub(super) fn digest_interval(&self) -> NonZeroU32 {
+        self.digest_interval
+    }
+    pub fn verified_through(&self) -> NetTick {
+        self.verified_through
+    }
+
     fn compare_digests(&mut self) -> Result<(), NetError> {
         let mut next = self
             .verified_through
             .0
-            .saturating_add(1)
+            .saturating_add(self.digest_interval.get().into())
             .max(self.inputs.oldest_tick().0);
         while let Some(record) = self.digest_record(NetTick(next)) {
             let (Some(local_digest), Some(remote_digest)) =
@@ -414,7 +444,7 @@ impl RollbackSession {
                 return Err(report.into());
             }
             self.verified_through = record.tick;
-            let Some(following) = next.checked_add(1) else {
+            let Some(following) = next.checked_add(self.digest_interval.get().into()) else {
                 break;
             };
             next = following;

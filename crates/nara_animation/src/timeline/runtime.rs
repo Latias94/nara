@@ -138,6 +138,7 @@ pub enum TimelineLoopMode {
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
+#[derive(Clone)]
 pub enum TimelinePlaybackError {
     #[error("timeline time and speed must be finite")]
     NonFiniteClock,
@@ -167,6 +168,7 @@ struct Seek {
 /// re-enable its entity while the timeline advances.
 #[derive(Component)]
 #[component(on_discard = discard_player)]
+#[derive(Clone)]
 pub struct TimelinePlayer {
     pub timeline: Handle<TimelineAsset>,
     pub state: TimelinePlaybackState,
@@ -333,6 +335,7 @@ impl Plugin for TimelinePlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.register_fixed_checkpoint::<TimelinePlayer>();
         crate::events::register::<TimelineSignalEvent>(app)?;
         crate::events::register::<TimelineAudioCueEvent>(app)?;
         crate::events::register::<TimelineCameraCutEvent>(app)?;
@@ -388,7 +391,7 @@ impl Plugin for TimelinePlugin {
     }
 }
 
-#[derive(Default, Resource)]
+#[derive(Default, Resource, Clone)]
 struct DiscardedPlayers(BTreeSet<Entity>);
 
 fn discard_player(mut world: DeferredWorld, context: HookContext) {
@@ -422,6 +425,7 @@ impl MessageBudget {
 }
 
 struct RuntimePlayer {
+    clock: SimClock,
     timeline: Handle<TimelineAsset>,
     pose: Option<PoseDriver>,
     activations: BTreeSet<Entity>,
@@ -661,10 +665,12 @@ fn prepare(
                 .players
                 .entry(entity)
                 .or_insert_with(|| RuntimePlayer {
+                    clock: sample.controls.clock,
                     timeline: sample.controls.timeline,
                     pose: None,
                     activations: BTreeSet::new(),
                 });
+            entry.clock = sample.controls.clock;
             if sample.asset.properties.is_empty() {
                 if let Some(driver) = entry.pose.take() {
                     driver.remove(world);
@@ -908,5 +914,126 @@ impl PendingStep {
             }
             _ => {}
         }
+    }
+}
+
+impl nara_app::FixedCheckpoint for TimelinePlayer {
+    const KEY: &'static str = "nara.timeline.v1";
+    fn fixed(&self) -> bool {
+        self.clock == SimClock::Fixed
+    }
+    fn related(&self, w: &World, e: Entity, out: &mut Vec<Entity>) {
+        if let Some(b) = w.get::<TimelineBindings>(e) {
+            out.extend(b.entities.values().chain(b.named.values()).copied());
+        }
+        if let Some(asset) = w.resource::<Assets<TimelineAsset>>().get(self.timeline) {
+            for track in asset.tracks() {
+                if let TimelineTrack::Activation { target, .. }
+                | TimelineTrack::Property { target, .. } = track
+                    && let Some(target) = resolve_target(w, e, target)
+                {
+                    out.push(target);
+                }
+            }
+        }
+    }
+    fn encode(&self, w: &World, e: Entity, out: &mut nara_app::FixedBytes<'_>) {
+        crate::checkpoint::asset(w, self.timeline, out);
+        out.option(
+            w.resource::<Assets<TimelineAsset>>().get(self.timeline),
+            |o, a| o.bytes(&a.encode_cooked().expect("validated timeline")),
+        );
+        out.tag(self.state as u8);
+        out.f32(self.time_secs);
+        out.f32(self.speed);
+        out.tag(self.loop_mode as u8);
+        out.flag(self.sampling);
+        out.flag(self.revision.is_some());
+        out.option(self.cursor, |o, c| {
+            o.f64(c.time);
+            o.flag(c.ping_forward);
+            o.f64(c.correction);
+        });
+        out.option(self.seek, |o, s| {
+            o.f64(s.time);
+            o.flag(s.fire_events);
+        });
+        out.option(self.error.as_ref(), |o, e| o.text(&e.to_string()));
+        out.option(w.get::<TimelineBindings>(e), |o, b| {
+            o.len_prefix(b.entities.len());
+            for (id, &target) in &b.entities {
+                o.bytes(id.as_uuid().as_bytes());
+                o.entity(target);
+            }
+            o.len_prefix(b.named.len());
+            for (name, &target) in &b.named {
+                o.text(name);
+                o.entity(target);
+            }
+        });
+        w.resource::<TimelineRuntime>()
+            .activations
+            .encode(w, e, out);
+    }
+    fn capture_related(w: &World, owners: &[Entity]) -> nara_app::FixedRestore {
+        let bindings = crate::checkpoint::save_components::<TimelineBindings>(w, owners);
+        let runtime = w.resource::<TimelineRuntime>();
+        let mut fixed: BTreeSet<_> = owners.iter().copied().collect();
+        fixed.extend(
+            runtime
+                .players
+                .iter()
+                .filter(|(_, p)| p.clock == SimClock::Fixed)
+                .map(|(&e, _)| e),
+        );
+        let activations = runtime.activations.snapshot(w, &fixed);
+        let discarded = w
+            .resource::<DiscardedPlayers>()
+            .0
+            .intersection(&fixed)
+            .copied()
+            .collect::<Vec<_>>();
+        let players: Vec<_> = runtime
+            .players
+            .iter()
+            .filter(|(e, _)| fixed.contains(e))
+            .map(|(&e, p)| (e, p.timeline, p.activations.clone()))
+            .collect();
+        Box::new(move |world| {
+            bindings(world);
+            world.resource_scope(|world, mut runtime: Mut<TimelineRuntime>| {
+                // Pose drivers are transient sampled clips. Only rebuild fixed players.
+                let mut replaced = fixed.clone();
+                runtime.players.retain(|&e, p| {
+                    if p.clock != SimClock::Fixed && !fixed.contains(&e) {
+                        return true;
+                    }
+                    replaced.insert(e);
+                    if let Some(driver) = p.pose.take() {
+                        driver.remove(world);
+                    }
+                    false
+                });
+                for (e, timeline, claims) in &players {
+                    runtime.players.insert(
+                        *e,
+                        RuntimePlayer {
+                            clock: SimClock::Fixed,
+                            timeline: *timeline,
+                            pose: None,
+                            activations: claims.clone(),
+                        },
+                    );
+                }
+                runtime.activations.restore(world, &replaced, &activations);
+                runtime.fixed_messages = MessageBudget::default();
+                runtime
+                    .pending
+                    .retain(|p| p.controls.clock != SimClock::Fixed);
+                let mut pending = world.resource_mut::<DiscardedPlayers>();
+                pending.0.retain(|e| !replaced.contains(e));
+                pending.0.extend(discarded.iter().copied());
+            });
+        })
     }
 }

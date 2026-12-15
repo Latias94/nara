@@ -798,6 +798,27 @@ fn wheel_local_rotation(orientation: Quat, parent_scale: Vec3) -> Option<Quat> {
     )))
 }
 
+impl Support {
+    pub(crate) fn encode(
+        &self,
+        out: &mut nara_app::FixedBytes<'_>,
+        order: impl Fn(RigidBodyHandle) -> u64,
+    ) {
+        out.u64(order(self.chassis));
+        out.option(self.ground, |o, h| o.u64(order(h)));
+        out.floats(self.ground_velocity.to_array());
+        out.floats(self.normal.to_array());
+        out.floats([
+            self.length,
+            self.normal_load,
+            self.input.throttle,
+            self.input.steering,
+            self.input.brake,
+            self.input.handbrake,
+        ]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

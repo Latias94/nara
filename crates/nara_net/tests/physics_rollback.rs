@@ -5,6 +5,9 @@
 
 use std::time::Duration;
 
+#[path = "physics_rollback/fields.rs"]
+mod fields;
+
 use nara_core::EntityUuid;
 use nara_input::{
     ActionContext, ActionEdge, ActionId, ActionPhase, ActionValue, InputSeatId, RecordedActions,

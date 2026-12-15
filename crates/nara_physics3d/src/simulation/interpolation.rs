@@ -10,12 +10,12 @@ use crate::{PhysicsPose3d, Teleport3d, normalize_rotation};
 
 #[derive(Clone)]
 pub(super) struct PreviousPhysicsPose3d {
-    previous: PhysicsPose3d,
+    pub(super) previous: PhysicsPose3d,
     pub(super) current: PhysicsPose3d,
     visual: Option<PhysicsPose3d>,
     pub(super) character_target: Option<PhysicsPose3d>,
     pub(super) snap: bool,
-    tick: u64,
+    pub(super) tick: u64,
 }
 
 impl PreviousPhysicsPose3d {
@@ -49,7 +49,11 @@ impl PreviousPhysicsPose3d {
             self.current
         };
         self.current = pose;
-        self.tick = tick;
+        self.tick = if self.previous == self.current {
+            0
+        } else {
+            tick
+        };
         self.previous != self.current
     }
 

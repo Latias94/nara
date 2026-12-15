@@ -12,7 +12,7 @@ nara_app = { workspace = true, features = ["tasks"] }
 nara_asset = { workspace = true, features = ["runtime"] }
 nara_core.workspace = true
 nara_ecs.workspace = true
-nara_physics3d = { workspace = true, optional = true, features = ["ragdoll"] }
+nara_physics3d = { workspace = true, optional = true }
 nara_reflect = { workspace = true, features = ["postcard"] }
 nara_scene.workspace = true
 ron = { workspace = true, optional = true }
@@ -23,11 +23,12 @@ symphonia-metadata = { version = "0.6", default-features = false, features = ["f
 symphonia-opus = "0.1.3"
 thiserror.workspace = true
 
+nara_animation = { workspace = true, optional = true, features = ["runtime", "skeletal-3d"] }
+
 [dev-dependencies]
-nara_animation = { workspace = true, features = ["runtime", "skeletal-3d"] }
-nara_camera_rig = { workspace = true, features = ["3d"] }
+nara_camera_rig.workspace = true
+nara_render_3d.workspace = true
 nara_input.workspace = true
-nara_render_3d = { workspace = true, features = ["runtime"] }
 nara_scene = { workspace = true, features = ["cook"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
@@ -63,6 +64,8 @@ web-sys = { workspace = true, optional = true, features = [
 ] }
 
 [features]
+# Exercises the camera and physical skeleton integrations only in the full integration suite.
+integration-tests = ["occlusion-3d", "dep:nara_animation", "nara_camera_rig/3d", "nara_render_3d/runtime", "nara_physics3d/ragdoll"]
 occlusion-3d = ["dep:nara_physics3d"]
 default = []
 authoring = ["nara_asset/authoring", "cooked", "dep:ron"]

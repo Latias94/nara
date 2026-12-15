@@ -66,6 +66,21 @@ pub(super) struct AudioClipRequest {
     source_generation: u64,
 }
 
+#[derive(Component)]
+struct GeneratedSpatial;
+
+fn remove_generated_spatial(entity: &mut EntityWorldMut) {
+    if entity.take::<GeneratedSpatial>().is_some()
+        && entity.get::<SpatialAudio2d>() == Some(&DEFAULT_SPATIAL)
+    {
+        entity.remove::<SpatialAudio2d>();
+    }
+}
+const DEFAULT_SPATIAL: SpatialAudio2d = SpatialAudio2d {
+    min_distance: 1.0,
+    max_distance: 10.0,
+};
+
 type ClipSourceQuery = (
     Entity,
     Ref<'static, AudioClipSource>,
@@ -135,7 +150,8 @@ pub(super) fn hydrate_audio_sources(
                             .get_mut::<AudioPlayback>()
                             .map(|mut playback| std::mem::take(&mut *playback))
                             .unwrap_or_default();
-                        entity.remove::<(AudioPlayer, SpatialAudio2d)>();
+                        entity.remove::<AudioPlayer>();
+                        remove_generated_spatial(&mut entity);
                         let error = AudioError::ClipLoadFailed(error.to_string());
                         if same_clip {
                             playback.fail_same_clip_request(error);
@@ -164,14 +180,16 @@ pub(super) fn hydrate_audio_sources(
         player.looping = source.looping;
         player.autoplay = source.autoplay;
         entity.try_insert(player);
-        if source.spatial {
-            entity.try_insert_if_new(SpatialAudio2d {
-                min_distance: 1.0,
-                max_distance: 10.0,
-            });
-        } else {
-            entity.try_remove::<SpatialAudio2d>();
-        }
+        let spatial = source.spatial;
+        entity.queue_silenced(move |mut entity: EntityWorldMut| {
+            if !spatial {
+                remove_generated_spatial(&mut entity);
+            } else if !entity.contains::<SpatialAudio2d>()
+                && !entity.contains::<crate::SpatialAudio3d>()
+            {
+                entity.insert((DEFAULT_SPATIAL, GeneratedSpatial));
+            }
+        });
     }
 }
 
@@ -216,7 +234,8 @@ fn remove_audio_source(mut world: DeferredWorld<'_>, context: HookContext) {
         .entity(context.entity)
         .queue_silenced(|mut entity: EntityWorldMut| {
             if !entity.contains::<AudioClipSource>() {
-                entity.remove::<(AudioPlayer, SpatialAudio2d, AudioClipRequest)>();
+                entity.remove::<(AudioPlayer, AudioClipRequest)>();
+                remove_generated_spatial(&mut entity);
             }
         });
 }

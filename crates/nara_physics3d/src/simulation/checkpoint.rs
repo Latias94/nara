@@ -143,3 +143,165 @@ fn clone_native(world: &PhysicsWorld) -> PhysicsWorld {
         ccd_solver: ccd_solver.clone(),
     }
 }
+
+use nara_app::FixedBytes;
+
+fn pose(out: &mut FixedBytes<'_>, value: PhysicsPose3d) {
+    out.floats(value.translation.to_array());
+    out.floats(value.rotation.to_array());
+}
+
+impl PhysicsWorld3d {
+    pub fn committed_collider_spec(
+        &self,
+        e: Entity,
+    ) -> Option<(&ColliderSpec, Option<MassProperties3d>)> {
+        self.bodies
+            .get(&e)?
+            .collider
+            .as_ref()
+            .map(|c| (&c.spec, c.mass))
+    }
+    pub fn committed_joint(
+        &self,
+        e: Entity,
+    ) -> Option<(crate::Joint3d, Option<crate::JointMotor3d>)> {
+        self.joints.committed(e)
+    }
+
+    /// Persistent simulation inputs and warm starts. Native handles, host interpolation
+    /// output, ECS change ticks and scratch allocation order are process-local.
+    pub fn encode_solver_state(&self, entities: &[Entity], out: &mut FixedBytes<'_>) {
+        out.f32(self.native.integration_parameters.dt);
+        out.flag(self.initialized);
+        out.len_prefix(self.pending_rebase_contacts.len());
+        for (p, started) in &self.pending_rebase_contacts {
+            out.entity(p.a);
+            out.entity(p.b);
+            out.flag(*started);
+            out.flag(p.is_sensor);
+            out.floats(p.point.to_array());
+            out.floats(p.normal.to_array());
+            out.f32(p.penetration);
+        }
+        let order: std::collections::HashMap<_, _> = self
+            .bodies
+            .iter()
+            .map(|(&e, b)| (b.handle, out.order(e)))
+            .collect();
+        for e in entities {
+            out.option(self.vehicle_supports.get(e), |o, s| {
+                s.encode(o, |h| order.get(&h).copied().unwrap_or(u64::MAX))
+            });
+        }
+        self.areas.encode(out);
+        for &e in entities {
+            let joint = self.joints.handle(e);
+            out.option(
+                joint.and_then(|h| self.native.impulse_joints.get(h)),
+                |out, j| {
+                    for i in 0..6 {
+                        out.f32(j.impulses[i]);
+                        out.f32(j.data.motors[i].impulse);
+                        out.f32(j.data.limits[i].impulse);
+                    }
+                },
+            );
+            out.option(self.bodies.get(&e), |out, entry| {
+                let body = &self.native.bodies[entry.handle];
+                let sleep = body.activation();
+                out.tag(body.body_type() as u8);
+                out.tag(body.dominance_group() as u8);
+                out.tag(body.locked_axes().bits());
+                out.flag(body.is_ccd_enabled());
+                out.floats([
+                    body.gravity_scale(),
+                    body.linear_damping(),
+                    body.angular_damping(),
+                    body.mass(),
+                    sleep.angular_threshold,
+                    sleep.normalized_linear_threshold,
+                    sleep.time_until_sleep,
+                    sleep.time_since_can_sleep,
+                ]);
+                out.floats(body.user_force().to_array());
+                out.floats(body.user_torque().to_array());
+                pose(out, PhysicsPose3d::from_native(body.next_position()));
+                pose(out, entry.pose.previous);
+                pose(out, entry.pose.current);
+                out.option(entry.pose.character_target, pose);
+                out.flag(entry.pose.snap);
+                out.u64(entry.pose.tick);
+                out.option(entry.parented_position.as_ref(), |o, p| {
+                    o.entity(p.root);
+                    for x in p.translation {
+                        o.f64(x);
+                    }
+                });
+                out.option(entry.last_velocity, |o, v| {
+                    o.floats(v.linear.to_array());
+                    o.floats(v.angular.to_array());
+                });
+                out.option(entry.sleeping, |o, v| {
+                    o.flag(v.sleeping);
+                    o.flag(v.can_sleep);
+                });
+                out.option(entry.collider.as_ref(), |out, c| {
+                    let collider = &self.native.colliders[c.handle];
+                    out.flag(collider.is_sensor());
+                    out.floats([
+                        collider.friction(),
+                        collider.restitution(),
+                        collider.density(),
+                    ]);
+                    let groups = collider.collision_groups();
+                    out.u64(groups.memberships.bits().into());
+                    out.u64(groups.filter.bits().into());
+                    pose(out, PhysicsPose3d::from_native(collider.position()));
+                    pose(out, PhysicsPose3d::from_native(&c.base_offset));
+                    out.option(c.mesh_residual, |o, m| o.floats(m.to_cols_array()));
+                });
+            });
+        }
+        // Contact impulses survive into the following tick, including contacts which
+        // have no gameplay event. Sort by the same identities as the component rows.
+        let id = |handle| {
+            self.collider_entities
+                .get(&handle)
+                .map(|&e| out.order(e))
+                .unwrap_or(u64::MAX)
+        };
+        let mut pairs: Vec<_> = self
+            .native
+            .narrow_phase
+            .contact_pairs()
+            .map(|p| ((id(p.collider1), id(p.collider2)), p))
+            .collect();
+        pairs.sort_unstable_by_key(|p| p.0);
+        out.len_prefix(pairs.len());
+        for ((a, b), pair) in pairs {
+            out.u64(a);
+            out.u64(b);
+            for manifolds in [pair.manifolds(), pair.solver_manifolds()] {
+                out.len_prefix(manifolds.len());
+                for m in manifolds {
+                    out.u64(m.subshape1.into());
+                    out.u64(m.subshape2.into());
+                    out.floats(m.data.normal.to_array());
+                    out.len_prefix(m.points.len());
+                    for p in &m.points {
+                        out.floats(p.local_p1.to_array());
+                        out.floats(p.local_p2.to_array());
+                        out.floats([p.dist, p.data.impulse, p.data.warmstart_impulse]);
+                        out.floats(p.data.tangent_impulse.iter().copied());
+                        out.floats(p.data.warmstart_tangent_impulse.iter().copied());
+                        out.floats(p.data.solver_dp1.to_array());
+                        out.floats(p.data.solver_dp2.to_array());
+                        out.f32(p.data.warmstart_twist_impulse);
+                        out.floats(p.data.warmstart_tangent_world.to_array());
+                    }
+                }
+            }
+        }
+    }
+}

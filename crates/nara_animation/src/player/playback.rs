@@ -9,6 +9,7 @@ use super::{
     PropertySample, apply_sample, blend::apply_blend, sample_time, visit_markers,
 };
 
+#[derive(Clone)]
 pub(super) enum Playback {
     Single(ClipState),
     Blended(Blend),
@@ -33,11 +34,13 @@ impl ClipState {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Blend {
     clips: Vec<WeightedClip>,
     fade: Option<Fade>,
 }
 
+#[derive(Clone)]
 struct WeightedClip {
     state: ClipState,
     weight: f64,
@@ -393,6 +396,66 @@ impl ClipStep {
                 clip: self.before.clip,
                 clock,
             });
+        }
+    }
+}
+
+impl nara_app::FixedCheckpoint for super::AnimationPlayer {
+    const KEY: &'static str = "nara.clip.v1";
+    fn fixed(&self) -> bool {
+        self.clock == SimClock::Fixed
+    }
+    fn related(&self, w: &World, e: Entity, out: &mut Vec<Entity>) {
+        crate::checkpoint::targets(w, e, out);
+        match &self.playback {
+            Playback::Single(s) => crate::checkpoint::clip_targets(w, e, s.clip, out),
+            Playback::Blended(b) => {
+                for clip in &b.clips {
+                    crate::checkpoint::clip_targets(w, e, clip.state.clip, out);
+                }
+            }
+        }
+    }
+    fn capture_related(w: &World, owners: &[Entity]) -> nara_app::FixedRestore {
+        crate::checkpoint::save_components::<crate::AnimationTargetEntities>(w, owners)
+    }
+    fn encode(&self, w: &World, e: Entity, out: &mut nara_app::FixedBytes<'_>) {
+        crate::checkpoint::encode_targets(w, e, out);
+        out.f32(self.speed);
+        for b in [
+            self.playing,
+            self.sampling,
+            self.generated_by_source,
+            self.following_source,
+            self.asset_revision.is_some(),
+        ] {
+            out.flag(b);
+        }
+        out.option(self.error.as_ref(), |out, e| out.text(&e.to_string()));
+        let clip = |out: &mut nara_app::FixedBytes<'_>, s: &ClipState| {
+            crate::checkpoint::clip(w, s.clip, out);
+            out.duration(s.elapsed);
+            out.flag(s.sampled);
+            out.flag(s.completed);
+        };
+        match &self.playback {
+            Playback::Single(s) => {
+                out.tag(0);
+                clip(out, s);
+            }
+            Playback::Blended(b) => {
+                out.tag(1);
+                out.len_prefix(b.clips.len());
+                for c in &b.clips {
+                    clip(out, &c.state);
+                    out.f64(c.weight);
+                }
+                out.option(b.fade, |out, f| {
+                    out.len_prefix(f.destination);
+                    out.duration(f.duration);
+                    out.duration(f.elapsed);
+                });
+            }
         }
     }
 }

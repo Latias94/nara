@@ -39,7 +39,7 @@ pub use action_types::{
     ActionContext, ActionId, ActionIdError, ActionPhase, ActionValue, BindingId, InputBinding,
     MouseAxis,
 };
-pub use actions::{ActionEdge, ActionSeat, ActionState};
+pub use actions::{ActionEdge, ActionSeat, ActionState, VirtualActionPulse};
 pub use active_device::{ActiveInputDevice, InputDeviceKind};
 pub use axis::{AxisDeadZone, AxisValue, AxisValueError, RadialDeadZone};
 pub use binding::{ActionBinding, ActionTransform, ActionValueKind, Axis2dBinding, AxisDirection};
@@ -109,7 +109,7 @@ pub mod prelude {
         KeyboardContext, MouseAxis, MouseButton, MouseWheel, MouseWheelUnit, PausePolicy,
         PointerCalibration, PointerState, RadialDeadZone, RebindOverrides, RebindPolicy,
         StickCalibration, StickCalibrationSession, TextInput, TouchInput, TouchPhase,
-        TriggerCalibration,
+        TriggerCalibration, VirtualActionPulse,
     };
     #[cfg(all(
         feature = "gamepad",

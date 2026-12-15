@@ -7,12 +7,16 @@ use nara_audio::{
     AudioPlayback, AudioPlayer, AudioPlugin, SpatialAudio3d,
 };
 use nara_audio::{AudioOcclusion3dPlugin, AudioOcclusionProbe3d};
+#[cfg(feature = "integration-tests")]
+use nara_camera_rig::{CameraBrain3d, CameraRig3dPlugin, VirtualCamera3d};
 use nara_core::Vec3;
 use nara_ecs::{Disabled, Entity, Query, World};
+#[cfg(feature = "integration-tests")]
 use nara_physics3d::ragdoll::{PhysicalBone3d, PhysicalBoneShape3d, Ragdoll3d, Ragdoll3dPlugin};
+#[cfg(feature = "integration-tests")]
+use nara_physics3d::{CharacterController3d, CharacterMotor3d, PhysicsBodyOwner3d, RigidBody3d};
 use nara_physics3d::{
-    CharacterController3d, CharacterMotor3d, Collider3d, CollisionGroups3d, CollisionLayerMask,
-    Physics3dPlugin, PhysicsBodyOwner3d, PhysicsWorld3d, RigidBody3d,
+    Collider3d, CollisionGroups3d, CollisionLayerMask, Physics3dPlugin, PhysicsWorld3d,
 };
 use nara_scene::spatial::{ChildOf, Spatial3dPlugin, Transform3d};
 
@@ -91,9 +95,9 @@ fn assert_blocked_response(app: &App, emitter: Entity, initial: f32, delta: Dura
     assert!((cutoff - (20_000.0 - 19_000.0 * expected)).abs() < 0.01);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn audio_listener_and_occlusion_sample_the_blended_camera_pose() {
-    use nara_camera_rig::{CameraBrain3d, CameraRig3dPlugin, VirtualCamera3d};
     use nara_input::InputPlugin;
     use nara_render_3d::Camera3d;
 
@@ -393,6 +397,7 @@ fn cross_probe_respects_collision_layers_and_ignores_bodies_on_both_endpoints() 
     assert_eq!(factor(&app, emitter), 1.0);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn occlusion_excludes_ragdoll_proxies_only_for_the_requested_endpoint_owners() {
     let mut app = app();
@@ -517,6 +522,7 @@ fn realtime_occlusion_walks_past_a_disabled_relay_with_a_committed_body() {
     assert_eq!(playback(&app, emitter).1, 20_000.0);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn occlusion_finds_the_motor_owner_past_a_nearer_body_outside_the_rig() {
     let mut app = app();
@@ -566,6 +572,7 @@ fn occlusion_finds_the_motor_owner_past_a_nearer_body_outside_the_rig() {
     assert_eq!(factor(&app, emitter), 1.0);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn occlusion_keeps_rigs_under_a_shared_static_body_separate() {
     let mut app = app();

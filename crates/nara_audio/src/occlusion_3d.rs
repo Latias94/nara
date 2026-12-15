@@ -16,7 +16,7 @@ use nara_physics3d::{
 };
 use nara_scene::spatial::{ChildOf, GlobalTransform3d, SPATIAL_3D_PLUGIN_ID, SpatialSet};
 
-use nara_physics3d::{Ragdoll3d, RagdollBodies3d};
+use nara_physics3d::PhysicsProxyLookup3d;
 
 use crate::AudioOcclusionProbe3d;
 
@@ -39,10 +39,10 @@ impl Plugin for AudioOcclusion3dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        self.finish(app)?;
         app.add_systems(
             CoreStage::FixedUpdate,
             update_gameplay_occlusion
+                .run_if(|simulation: Option<Res<nara_app::FixedSimulation>>| simulation.is_none())
                 .in_set(FixedUpdateSet::Finalize)
                 .after(SpatialSet::AfterFixed)
                 .before(AudioSpatialSet),
@@ -52,15 +52,6 @@ impl Plugin for AudioOcclusion3dPlugin {
             update_realtime_occlusion.before(AudioSpatialSet),
         )?;
         Ok(())
-    }
-
-    fn finish(&self, app: &mut App) -> Result<(), PluginError> {
-        nara_scene::register_builtin_scene_component::<AudioOcclusionProbe3d>(app).map_err(
-            |error| PluginError::SetupFailed {
-                plugin: AUDIO_OCCLUSION_3D_PLUGIN_ID,
-                message: error.to_string(),
-            },
-        )
     }
 }
 
@@ -163,7 +154,6 @@ type Ancestors<'w, 's> = Query<
     's,
     (
         Option<&'static ChildOf>,
-        Option<&'static Ragdoll3d>,
         Has<Disabled>,
         Has<CharacterMotor3d>,
         Has<CharacterController3d>,
@@ -176,7 +166,7 @@ struct OcclusionBodies<'w, 's> {
     physics: Res<'w, PhysicsWorld3d>,
     ancestors: Ancestors<'w, 's>,
     owners: Query<'w, 's, &'static PhysicsBodyOwner3d>,
-    ragdoll_bodies: Option<Res<'w, RagdollBodies3d>>,
+    proxies: PhysicsProxyLookup3d<'w, 's>,
 }
 
 impl OcclusionBodies<'_, '_> {
@@ -190,8 +180,7 @@ impl OcclusionBodies<'_, '_> {
         let mut current = Some(entity);
         let mut ahead = current;
         while let Some(entity) = current {
-            let Ok((link, ragdoll, disabled, motor, controller)) = self.ancestors.get(entity)
-            else {
+            let Ok((link, disabled, motor, controller)) = self.ancestors.get(entity) else {
                 break;
             };
             if !disabled {
@@ -199,13 +188,9 @@ impl OcclusionBodies<'_, '_> {
                     body = Some(entity);
                 }
                 if proxy_owner.is_none() {
-                    proxy_owner = self
-                        .ragdoll_bodies
-                        .as_deref()
-                        .and_then(|bodies| bodies.body(entity))
-                        .and_then(tagged_owner);
+                    proxy_owner = self.proxies.body(entity).and_then(tagged_owner);
                 }
-                if ragdoll.is_some_and(|ragdoll| ragdoll.enabled) {
+                if self.proxies.is_root(entity) {
                     rig.get_or_insert(entity);
                 }
                 // A nearer collider can be attached to the same root as the ragdoll.

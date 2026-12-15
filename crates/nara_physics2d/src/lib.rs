@@ -108,8 +108,8 @@ pub use platformer::{
 pub use query::{PhysicsQueryFilter2d, PointProjection2d, RayHit2d, ShapeHit2d, TopDownCharacter};
 pub use shape::ColliderShape2d;
 pub use simulation::{
-    ColliderGeometry2d, CompoundColliderGeometry2d, Physics2dConfig, PhysicsCheckpoint2d,
-    PhysicsWorld2d,
+    ColliderGeometry2d, ColliderSpec as CommittedCollider2d, CompoundColliderGeometry2d,
+    Physics2dConfig, PhysicsCheckpoint2d, PhysicsWorld2d,
 };
 pub use tilemap::{
     TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, TileCollision2d, TilemapColliderCheckpoint2d,
