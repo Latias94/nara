@@ -41,6 +41,7 @@ use super::{
 mod lightmap;
 mod materials;
 mod multi;
+mod static_meshes;
 
 use lightmap::draw_lightmap;
 pub(super) use lightmap::{DrawLightmap, has_lightmaps};
@@ -57,12 +58,6 @@ const REFLECTED_SKIN: u32 = 1 << 3;
 const NO_SHADOW_RECEIVER: u32 = 1 << 4;
 const USES_SCENE_COLOR: u32 = 1 << 5;
 
-type MeshQuery = (
-    EntityRef<'static>,
-    &'static Mesh3d,
-    &'static GlobalTransform3d,
-    &'static InheritedVisibility,
-);
 type LodQuery = (
     EntityRef<'static>,
     Ref<'static, LodGroup3d>,
@@ -100,7 +95,7 @@ impl DrawData {
         f32::from_bits(self.morph[3])
     }
 
-    fn from_transform(transform: Affine3A, translation_low: Vec3) -> Option<Self> {
+    pub(super) fn from_transform(transform: Affine3A, translation_low: Vec3) -> Option<Self> {
         let model = Mat4::from(transform);
         let determinant = model.determinant();
         if !transform.translation.is_finite() || !determinant.is_finite() || determinant == 0.0 {
@@ -204,6 +199,18 @@ struct DrawSource<'a> {
     multi: Option<MultiSource<'a>>,
 }
 
+#[derive(PartialEq)]
+struct Host {
+    material: materials::MaterialKey,
+    route: MaterialRoute,
+    lightmap: Option<DrawLightmap>,
+    unresolved_lightmap: bool,
+    teleport_generation: u64,
+    no_shadow_caster: bool,
+    no_shadow_receiver: bool,
+    no_decal_receiver: bool,
+}
+
 struct Deformation {
     skin_offset: u32,
     skin_count: u32,
@@ -220,7 +227,11 @@ fn has_deformation(mesh: &MeshAsset) -> bool {
 pub(super) struct InstanceTable {
     stamp: Option<(WorldId, Tick)>,
     synced: bool,
-    meshes: CachedQuery<MeshQuery>,
+    meshes: static_meshes::StaticMeshes,
+    // The live prefix is rewritten in place. Unchanged hosts advance this cursor only.
+    live: usize,
+    #[cfg(test)]
+    extracted: usize,
     multi: MultiExtractor,
     lod_groups: CachedQuery<LodQuery>,
     slots: HashMap<InstanceKey, usize>,
@@ -324,8 +335,8 @@ impl InstanceTable {
             };
         } else {
             self.capacity_error = None;
+            self.meshes = meshes;
         }
-        self.meshes = meshes;
         self.lod_groups = lod_groups;
         self.synced = true;
         true
@@ -335,11 +346,15 @@ impl InstanceTable {
         &mut self,
         world: &World,
         since: Option<Tick>,
-        meshes: &mut CachedQuery<MeshQuery>,
+        meshes: &mut static_meshes::StaticMeshes,
         lod_groups: &mut CachedQuery<LodQuery>,
         views: &LodViews,
     ) -> Result<(), &'static str> {
-        self.order.clear();
+        self.live = 0;
+        #[cfg(test)]
+        {
+            self.extracted = 0;
+        }
         self.material_edits.clear();
         self.joints.clear();
         self.morph.clear();
@@ -347,26 +362,7 @@ impl InstanceTable {
         self.live_materials.begin();
         self.materials.refresh_images(world, since);
 
-        for (entity, mesh, transform, visibility) in meshes.iter(world) {
-            if visibility.get()
-                && !entity.contains::<LodGroup3d>()
-                && let Some(mesh) = self.mesh_snapshots.resolve(world, &mesh.0)
-            {
-                self.extract_draw(
-                    world,
-                    DrawSource {
-                        entity,
-                        mesh: &mesh,
-                        transform: transform.affine(),
-                        layers: entity.get::<RenderLayers>().copied().unwrap_or_default(),
-                        request: DrawRequest::AUTHORED,
-                        lod_group: false,
-                        override_material: None,
-                        multi: None,
-                    },
-                )?;
-            }
-        }
+        meshes.extract(world, since, self)?;
         let mut lods = std::mem::take(&mut self.lods);
         lods.begin();
         let lod_result: Result<(), &'static str> = (|| {
@@ -409,9 +405,13 @@ impl InstanceTable {
         self.multi = multi;
         result?;
 
-        for slot in (0..self.draws.len()).rev() {
-            if self.order.get(self.draws[slot].order) != Some(&slot) {
-                self.remove(slot);
+        self.order.truncate(self.live);
+        // Every live key occurs once. Only a missing key can require the compaction scan.
+        if self.live != self.draws.len() {
+            for slot in (0..self.draws.len()).rev() {
+                if self.order.get(self.draws[slot].order) != Some(&slot) {
+                    self.remove(slot);
+                }
             }
         }
         self.finish_materials(world)?;
@@ -422,6 +422,63 @@ impl InstanceTable {
             .retain(|mesh, _| self.deformed_meshes.contains(mesh));
         self.morph.finish(&mut self.data, &mut self.dirty)?;
         Ok(())
+    }
+
+    fn resolve_host(
+        &mut self,
+        world: &World,
+        entity: EntityRef<'_>,
+        override_material: Option<&Arc<Material3dAsset>>,
+        cast: bool,
+        receive: bool,
+    ) -> (Host, Option<Arc<Material3dAsset>>) {
+        let teleport_generation = entity
+            .get::<nara_app::SpatialDiscontinuity>()
+            .map_or(0, nara_app::SpatialDiscontinuity::generation);
+        let no_shadow_caster = !cast || entity.contains::<NotShadowCaster>();
+        let no_shadow_receiver = entity.contains::<NotShadowReceiver>() || !receive;
+        let no_decal_receiver = entity.contains::<NotDecalReceiver>();
+        let base = override_material.cloned().or_else(|| {
+            self.material_snapshots
+                .resolve(world, &entity.get::<StandardMaterial>()?.0)
+        });
+        let shader = self
+            .live_materials
+            .resolve(world, entity.get::<Material3d>());
+        let material = MaterialInputs::new(base.as_ref(), shader);
+        // Scene capture follows the last admitted scene-color route. Its replacement can
+        // change that route only after the current submission has finished recording.
+        let route = MaterialRoute::new(&material, self.last_good.get(&entity.id()).copied());
+        let mut unresolved_lightmap = false;
+        let lightmap = if route.pbr && has_lightmaps(world) {
+            draw_lightmap(world, entity, &mut unresolved_lightmap).filter(|map| {
+                map.uv_rect.is_valid() && map.intensity.is_finite() && map.intensity >= 0.0
+            })
+        } else {
+            None
+        };
+        (
+            Host {
+                material: material.key(),
+                route,
+                lightmap,
+                unresolved_lightmap,
+                teleport_generation,
+                no_shadow_caster,
+                no_shadow_receiver,
+                no_decal_receiver,
+            },
+            base,
+        )
+    }
+
+    fn mark_live(&mut self, slot: usize) {
+        if self.live < self.order.len() {
+            self.order[self.live] = slot;
+        } else {
+            self.order.push(slot);
+        }
+        self.live += 1;
     }
 
     fn extract_draw(&mut self, world: &World, source: DrawSource<'_>) -> Result<(), &'static str> {
@@ -436,13 +493,27 @@ impl InstanceTable {
             override_material,
             multi,
         } = source;
-        let teleport_generation = entity
-            .get::<nara_app::SpatialDiscontinuity>()
-            .map_or(0, nara_app::SpatialDiscontinuity::generation);
-        let no_shadow_caster = !request.shadow || entity.contains::<NotShadowCaster>();
-        let no_shadow_receiver = entity.contains::<NotShadowReceiver>()
-            || multi.is_some_and(|source| !source.draw.receive_shadows);
-        let no_decal_receiver = entity.contains::<NotDecalReceiver>();
+        #[cfg(test)]
+        {
+            self.extracted += 1;
+        }
+        let resolved;
+        let (host, base) = if let Some(instance) = multi {
+            (instance.host, override_material)
+        } else {
+            resolved = self.resolve_host(world, entity, override_material, request.shadow, true);
+            (&resolved.0, resolved.1.as_ref())
+        };
+        let Host {
+            route,
+            unresolved_lightmap,
+            teleport_generation,
+            no_shadow_caster,
+            no_shadow_receiver,
+            no_decal_receiver,
+            ..
+        } = *host;
+        let lightmap = host.lightmap.clone();
         let custom = multi
             .map_or_else(
                 || {
@@ -474,29 +545,12 @@ impl InstanceTable {
             || mesh_changed
             || previous.and_then(|draw| draw.multi.and_then(|instance| instance.local_bounds))
                 != local_bounds;
-        let base = override_material.cloned().or_else(|| {
-            self.material_snapshots
-                .resolve(world, &entity.get::<StandardMaterial>()?.0)
-        });
-        let shader = self
-            .live_materials
-            .resolve(world, entity.get::<Material3d>());
-        let material = MaterialInputs::new(base.as_ref(), shader);
-        // Scene capture follows the last admitted scene-color route. Its replacement can
-        // change that route only after the current submission has finished recording.
-        let route = MaterialRoute::new(&material, self.last_good.get(&entity.id()).copied());
-        let mut unresolved_lightmap = false;
-        let lightmap = if route.pbr && has_lightmaps(world) {
-            draw_lightmap(world, entity, &mut unresolved_lightmap).filter(|map| {
-                map.uv_rect.is_valid() && map.intensity.is_finite() && map.intensity >= 0.0
-            })
-        } else {
-            None
-        };
         let material_changed =
-            previous.is_none_or(|draw| !material.matches(&self.materials.get(draw.material).key));
-        self.order.try_reserve(1).map_err(|_| CAPACITY)?;
-        let order = self.order.len();
+            previous.is_none_or(|draw| host.material != self.materials.get(draw.material).key);
+        if self.live == self.order.len() {
+            self.order.try_reserve(1).map_err(|_| CAPACITY)?;
+        }
+        let order = self.live;
         if let Some(slot) = slot
             && self.draws[slot].route == route
             && !geometry_changed
@@ -532,7 +586,7 @@ impl InstanceTable {
                 self.data[slot].instance_color = color;
                 self.dirty.insert(slot);
             }
-            self.order.push(slot);
+            self.mark_live(slot);
             return Ok(());
         }
 
@@ -596,7 +650,7 @@ impl InstanceTable {
                 self.materials.release(self.draws[slot].material);
             }
             self.material_edits.try_reserve(1).map_err(|_| CAPACITY)?;
-            self.material_edits.push((order, base));
+            self.material_edits.push((order, base.cloned()));
             (0, false)
         } else {
             let material = self.draws[slot.expect("retained material")].material;
@@ -649,19 +703,29 @@ impl InstanceTable {
             self.dirty.insert(slot);
             slot
         };
-        self.order.push(slot);
+        self.mark_live(slot);
         Ok(())
     }
 
     fn finish_materials(&mut self, world: &World) -> Result<(), &'static str> {
+        let mut last_multi = None;
         for (order, material) in &self.material_edits {
             let draw = &mut self.draws[self.order[*order]];
-            let entity = world.entity(draw.entity);
-            let shader = self
-                .live_materials
-                .resolve(world, entity.get::<Material3d>());
-            let inputs = MaterialInputs::new(material.as_ref(), shader);
-            draw.material = self.materials.acquire(world, inputs)?;
+            if let Some((entity, slot)) = last_multi
+                && draw.multi.is_some()
+                && draw.entity == entity
+            {
+                self.materials.retain(slot);
+                draw.material = slot;
+            } else {
+                let entity = world.entity(draw.entity);
+                let shader = self
+                    .live_materials
+                    .resolve(world, entity.get::<Material3d>());
+                let inputs = MaterialInputs::new(material.as_ref(), shader);
+                draw.material = self.materials.acquire(world, inputs)?;
+                last_multi = draw.multi.map(|_| (draw.entity, draw.material));
+            }
             draw.double_sided =
                 self.materials.get(draw.material).double_sided || draw.uncertain_winding;
         }

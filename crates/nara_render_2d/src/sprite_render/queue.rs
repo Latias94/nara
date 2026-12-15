@@ -329,10 +329,16 @@ pub fn sort_and_batch_sprites(
 
 fn finish_batches(queued: &mut QueuedSpriteItems, batches: &mut SpriteBatches) {
     queued.sort();
-    batches.replace(build_sprite_batches(queued.as_slice()));
+    let items = queued.as_slice();
+    if Arc::get_mut(&mut batches.batches).is_none() {
+        batches.batches = Arc::new(Vec::with_capacity(batches.len()));
+    }
+    fill_batches(items, Arc::get_mut(&mut batches.batches).unwrap());
     #[cfg(feature = "wgpu")]
     {
         batches.views = queued.views.clone();
+        batches.painter_orders = Arc::default();
+        batches.canvas_orders = Arc::default();
         batches.owners = Some(queued.as_slice().iter().map(|item| item.entity).collect());
         if queued.canvas_order.enabled {
             batches.painter_orders = queued.as_slice().iter().map(painter_order).collect();
@@ -570,11 +576,33 @@ fn clip_quad_may_intersect(instance: &SpriteInstance, projection_margin: Vec2) -
     )
 }
 
+#[cfg(test)]
 #[must_use]
 pub fn build_sprite_batches(items: &[QueuedSpriteItem]) -> Vec<SpriteBatch> {
     let mut batches = Vec::<SpriteBatch>::new();
 
-    for item in items {
+    fill_batches(items, &mut batches);
+    batches
+}
+
+pub(super) fn fill_batches(items: &[QueuedSpriteItem], batches: &mut Vec<SpriteBatch>) {
+    // Drop the ranges before trying to reclaim the stream. An outstanding packet or a
+    // separately retained batch keeps its data immutable until its last reader is gone.
+    let mut stream = batches
+        .first()
+        .map(|b| b.instances.data.clone())
+        .unwrap_or_default();
+    batches.clear();
+    if items.is_empty() {
+        return;
+    }
+    if Arc::get_mut(&mut stream).is_none() {
+        stream = Arc::new(Vec::with_capacity(items.len()));
+    }
+    let data = Arc::get_mut(&mut stream).unwrap();
+    data.clear();
+    data.extend(items.iter().map(|item| item.instance));
+    for (index, item) in items.iter().enumerate() {
         if let Some(batch) = batches.last_mut()
             && batch.view_index == item.view_index
             && batch.view_order == item.view_order
@@ -593,7 +621,7 @@ pub fn build_sprite_batches(items: &[QueuedSpriteItem]) -> Vec<SpriteBatch> {
                 _ => false,
             }
         {
-            batch.instances.push(item.instance);
+            batch.instances.range.end += 1;
             continue;
         }
 
@@ -609,12 +637,13 @@ pub fn build_sprite_batches(items: &[QueuedSpriteItem]) -> Vec<SpriteBatch> {
             image: item.image.clone(),
             normal_map: item.normal_map.clone(),
             material_extension: item.material_extension.clone(),
-            instances: vec![item.instance],
+            instances: super::types::SpriteInstances {
+                data: stream.clone(),
+                range: index..index + 1,
+            },
             tile_chunk: item.tile_chunk.clone(),
         });
     }
-
-    batches
 }
 
 pub fn compare_queued_sprite_items(left: &QueuedSpriteItem, right: &QueuedSpriteItem) -> Ordering {

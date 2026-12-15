@@ -484,6 +484,45 @@ fn spotlight_penumbra_and_flat_sprites_survive_normal_lighting() {
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
+fn subtexel_motion_reuses_shadow_seeds_and_a_long_pan_refreshes_them() {
+    let (mut app, image) = fixture();
+    let world = app.world_mut().unwrap();
+    let camera = world
+        .query::<(nara_ecs::Entity, &Camera2d)>()
+        .iter(world)
+        .next()
+        .unwrap()
+        .0;
+    world.spawn(Sprite::from_color(Vec2::splat(30.0), Color::WHITE));
+    world.spawn((
+        PointLight2d {
+            radius: 15.,
+            ..Default::default()
+        },
+        LightShadow2d::default(),
+        Transform2d::from_xy(-2., 0.),
+    ));
+    world.spawn(LightOccluder2d {
+        half_extents: Vec2::splat(0.5),
+    });
+    let mut probe = Probe::new(app, image);
+    let seed_min = u64::from(WIDTH) * u64::from(HEIGHT) * 16;
+    let (_, initial) = probe.frame();
+    assert!(initial.total_uploaded_bytes >= seed_min);
+    let mut pan = |x| {
+        probe.edit(|world| world.get_mut::<Transform2d>(camera).unwrap().translation.x = x);
+        probe.frame().1
+    };
+    for x in [0.01, -0.01, 0.] {
+        let work = pan(x);
+        assert!(work.total_uploaded_bytes < seed_min, "{work:?}");
+    }
+    assert!(pan(2.5).total_uploaded_bytes >= seed_min);
+    probe.runtime.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
 fn soft_shadow_checks_the_tail_past_a_long_parallel_wall() {
     let (mut app, image) = fixture();
     let world = app.world_mut().unwrap();

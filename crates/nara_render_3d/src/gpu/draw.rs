@@ -196,22 +196,45 @@ impl DrawCommand {
         draws
     }
 
-    pub(super) fn draw_lod(
+    pub(super) fn effective_lod(&self, level: usize) -> usize {
+        level.min(self.lods.iter().flatten().count())
+    }
+
+    /// Shadow draws can reuse all bindings across gaps in the instance stream.
+    pub(super) fn bind_shadow_lod(&self, pass: &mut wgpu::RenderPass<'_>, level: usize) -> bool {
+        self.bind_pipeline(pass);
+        if level != 0 {
+            bind_indirect_mesh(pass, &self.lods[level - 1].as_ref().unwrap().0);
+        } else {
+            match &self.mesh {
+                CommandMesh::Pooled(mesh) => mesh.bind(pass, false),
+                CommandMesh::Standalone(mesh) => {
+                    if mesh
+                        .indices
+                        .as_ref()
+                        .is_none_or(|indices| indices.count == 0)
+                    {
+                        return false;
+                    }
+                    bind_indirect_mesh(pass, mesh);
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn draw_bound_lod(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         scene: &Scene,
         instances: Range<u32>,
         level: usize,
     ) -> usize {
-        let level = level.min(self.lods.iter().flatten().count());
-        if level == 0 {
-            return self.draw(pass, scene, instances);
-        }
-        let (mesh, key) = self.lods[level - 1]
-            .as_ref()
-            .expect("contiguous resolved LODs");
-        self.bind_pipeline(pass);
-        bind_indirect_mesh(pass, mesh);
+        let key = if level == 0 {
+            &scene.instances.draws[self.index].mesh
+        } else {
+            &self.lods[level - 1].as_ref().unwrap().1
+        };
         let mut draws = 0;
         for range in index_ranges(&key.0) {
             pass.draw_indexed(range, 0, instances.clone());

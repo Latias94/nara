@@ -85,7 +85,12 @@ fn interleaved_batches_keep_painter_order_and_share_a_chunk_buffer_range() {
         Err(WgpuRenderError::InvalidTarget(_))
     ));
     let mut overrun = batches[3].clone();
-    overrun.instances.push(world_quads[0]);
+    overrun.instances = overrun
+        .instances
+        .iter()
+        .copied()
+        .chain([world_quads[0]])
+        .collect();
     assert!(matches!(
         FrameGeometry::collect(
             &views,
@@ -321,7 +326,7 @@ fn batch(
         image: None,
         normal_map: NormalMapState::Absent,
         material_extension: None,
-        instances: vec![SpriteInstance::axis_aligned(Vec2::ZERO, Vec2::ONE, color)],
+        instances: vec![SpriteInstance::axis_aligned(Vec2::ZERO, Vec2::ONE, color)].into(),
         tile_chunk,
     }
 }

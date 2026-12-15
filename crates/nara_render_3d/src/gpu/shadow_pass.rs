@@ -87,26 +87,15 @@ impl DeviceData {
             }
             let mut pass = begin_depth_pass(context.encoder, "nara_3d_shadow_cascade", depth);
             pass.set_bind_group(1, &record.data.geometry, &[]);
-            let mut bound_view = None;
-            for command in &self.shadow_commands {
-                if command.visible_in & (1 << layer) != 0 {
-                    let key = command.draw.view;
-                    if bound_view != Some(key) {
-                        pass.set_bind_group(0, views.get(key)?, &[camera.offset]);
-                        bound_view = Some(key);
-                    }
-                    draws += command.draw.draw_lod(
-                        &mut pass,
-                        record.scene,
-                        command.slots.clone(),
-                        cascade_lod(
-                            command.base_lod,
-                            layer,
-                            record.scene.shadow_config.cascade_lod_bias,
-                        ),
-                    );
-                }
-            }
+            draws += record_spans(
+                &mut pass,
+                record.scene,
+                &self.commands,
+                &self.shadow_commands,
+                &views,
+                camera.offset,
+                (layer, record.scene.shadow_config.cascade_lod_bias),
+            )?;
             for (index, feature) in features
                 .iter_mut()
                 .flat_map(|stage| stage.iter_mut().enumerate())
@@ -132,6 +121,7 @@ impl DeviceData {
             }
         }
         context.record_draw_calls(draws);
+        self.commands.clear();
         self.shadow_commands.clear();
         Ok(())
     }
@@ -214,22 +204,15 @@ impl DeviceData {
             let viewport = layout.tile(index as u32);
             set_viewport(&mut pass, viewport);
             pass.set_bind_group(1, &record.data.geometry, &[]);
-            let mut bound_view = None;
-            for command in &self.shadow_commands {
-                if command.visible_in & (1 << index) != 0 {
-                    let key = command.draw.view;
-                    if bound_view != Some(key) {
-                        pass.set_bind_group(0, views.get(key)?, &[camera.offset]);
-                        bound_view = Some(key);
-                    }
-                    draws += command.draw.draw_lod(
-                        &mut pass,
-                        record.scene,
-                        command.slots.clone(),
-                        usize::from(command.base_lod),
-                    );
-                }
-            }
+            draws += record_spans(
+                &mut pass,
+                record.scene,
+                &self.commands,
+                &self.shadow_commands,
+                &views,
+                camera.offset,
+                (index, false),
+            )?;
             for stage in features.iter_mut() {
                 for (feature_index, feature) in stage
                     .iter_mut()
@@ -252,6 +235,7 @@ impl DeviceData {
         }
         drop(pass);
         context.record_draw_calls(draws);
+        self.commands.clear();
         self.shadow_commands.clear();
         Ok(())
     }
@@ -262,14 +246,11 @@ impl DeviceData {
         record: ViewRecord<'_>,
     ) -> Result<PbrViewGroups, WgpuRenderError> {
         let mut views = PbrViewGroups::default();
-        views.prepare(
-            self.shadow_commands.iter().map(|command| command.draw.view),
-            |key| {
-                record
-                    .data
-                    .camera_view(device, &self.pipelines, record.view.id, key)
-            },
-        )?;
+        views.prepare(self.commands.iter().map(|command| command.view), |key| {
+            record
+                .data
+                .camera_view(device, &self.pipelines, record.view.id, key)
+        })?;
         Ok(views)
     }
 
@@ -279,6 +260,7 @@ impl DeviceData {
         record: ViewRecord<'_>,
         cameras: &[ShadowCamera],
     ) -> Result<(), WgpuRenderError> {
+        self.commands.clear();
         self.shadow_commands.clear();
         // Use the same camera metric for the atlas so a caster can share one command across tiles.
         let eye = record.batches.camera.relative_origin(
@@ -288,6 +270,7 @@ impl DeviceData {
                 .get(&record.view.id)
                 .and_then(|view| view.camera_position),
         );
+        let mut host = HostCommands::default();
         for &index in &record.scene.instances.order {
             let draw = &record.scene.instances.draws[index];
             if !record.batches.visibility.includes(draw)
@@ -315,50 +298,142 @@ impl DeviceData {
                     .ok()
                     .and_then(|slot| slot.checked_add(1).map(|end| slot..end))
                     .ok_or(WgpuRenderError::Capacity("3D shadow draw commands"))?;
-                if draw.multi.is_some()
-                    && let Some(previous) = self.shadow_commands.last_mut()
+                let cached = draw
+                    .multi
+                    .map(|_| host.slot(draw.entity, draw.reflected, draw.double_sided));
+                let command = if let Some(&mut Some(command)) = cached {
+                    command
+                } else {
+                    let command =
+                        u32::try_from(self.commands.len()).map_err(|_| SHADOW_CAPACITY)?;
+                    self.commands.try_reserve(1).map_err(|_| SHADOW_CAPACITY)?;
+                    let prepared = self.command(
+                        context,
+                        record.mesh_draw_context(),
+                        index,
+                        DrawPass::Shadow,
+                        (None, None),
+                        false,
+                    )?;
+                    self.commands.push(prepared);
+                    if let Some(cached) = cached {
+                        *cached = Some(command);
+                    }
+                    command
+                };
+                if let Some(previous) = self.shadow_commands.last_mut()
+                    && previous.command == command
                     && previous.visible_in == visible_in
                     && previous.base_lod == base_lod
                     && previous.slots.end == slot.start
                 {
-                    let first = &record.scene.instances.draws[previous.slots.start as usize];
-                    if first.multi.is_some()
-                        && first.entity == draw.entity
-                        && first.reflected == draw.reflected
-                        && first.double_sided == draw.double_sided
-                    {
-                        previous.slots.end = slot.end;
-                        continue;
-                    }
+                    previous.slots.end = slot.end;
+                } else {
+                    self.shadow_commands
+                        .try_reserve(1)
+                        .map_err(|_| SHADOW_CAPACITY)?;
+                    self.shadow_commands.push(ShadowCommand {
+                        command,
+                        visible_in,
+                        base_lod,
+                        slots: slot,
+                    });
                 }
-                self.shadow_commands
-                    .try_reserve(1)
-                    .map_err(|_| WgpuRenderError::Capacity("3D shadow draw commands"))?;
-                let draw = self.command(
-                    context,
-                    record.mesh_draw_context(),
-                    index,
-                    DrawPass::Shadow,
-                    (None, None),
-                    false,
-                )?;
-                self.shadow_commands.push(ShadowCommand {
-                    draw,
-                    visible_in,
-                    base_lod,
-                    slots: slot,
-                });
             }
         }
         Ok(())
     }
 }
 
+const SHADOW_CAPACITY: WgpuRenderError = WgpuRenderError::Capacity("3D shadow draw commands");
+
+// Extraction emits each host in ordinal order, even after dense slot compaction.
+#[derive(Default)]
+struct HostCommands {
+    entity: Option<nara_ecs::Entity>,
+    variants: [Option<u32>; 4],
+}
+impl HostCommands {
+    fn slot(
+        &mut self,
+        entity: nara_ecs::Entity,
+        reflected: bool,
+        double_sided: bool,
+    ) -> &mut Option<u32> {
+        if self.entity != Some(entity) {
+            self.entity = Some(entity);
+            self.variants = [None; 4];
+        }
+        &mut self.variants[usize::from(reflected) + 2 * usize::from(double_sided)]
+    }
+}
+
+/// A lightweight span into the pass's shared draw command array.
 pub(super) struct ShadowCommand {
-    draw: DrawCommand,
+    command: u32,
     visible_in: u64,
     base_lod: u8,
     slots: Range<u32>,
+}
+
+fn layer_spans(
+    spans: &[ShadowCommand],
+    layer: usize,
+    bias: bool,
+    effective: impl Fn(u32, usize) -> usize,
+) -> impl Iterator<Item = (u32, usize, Range<u32>)> {
+    let mut visible = spans
+        .iter()
+        .filter(move |span| span.visible_in & (1 << layer) != 0)
+        .map(move |span| {
+            (
+                span.command,
+                effective(span.command, cascade_lod(span.base_lod, layer, bias)),
+                span.slots.clone(),
+            )
+        })
+        .peekable();
+    std::iter::from_fn(move || {
+        let (command, lod, mut slots) = visible.next()?;
+        while let Some((_, _, next)) = visible.next_if(|(id, level, range)| {
+            *id == command && *level == lod && range.start == slots.end
+        }) {
+            slots.end = next.end;
+        }
+        Some((command, lod, slots))
+    })
+}
+
+fn record_spans(
+    pass: &mut wgpu::RenderPass<'_>,
+    scene: &super::Scene,
+    commands: &[DrawCommand],
+    spans: &[ShadowCommand],
+    views: &PbrViewGroups,
+    offset: u32,
+    (layer, bias): (usize, bool),
+) -> Result<usize, WgpuRenderError> {
+    let mut bound_view = None;
+    let mut bound = None;
+    let mut draws = 0;
+    for (command, lod, slots) in layer_spans(spans, layer, bias, |id, lod| {
+        commands[id as usize].effective_lod(lod)
+    }) {
+        let draw = &commands[command as usize];
+        if bound != Some((command, lod)) {
+            if bound_view != Some(draw.view) {
+                pass.set_bind_group(0, views.get(draw.view)?, &[offset]);
+                bound_view = Some(draw.view);
+            }
+            if !draw.bind_shadow_lod(pass, lod) {
+                bound = None;
+                continue;
+            }
+            bound = Some((command, lod));
+        }
+        draws += draw.draw_bound_lod(pass, scene, slots, lod);
+    }
+    Ok(draws)
 }
 
 fn shadow_mask(cameras: &[ShadowCamera], bounds: Option<Aabb3d>) -> u64 {
@@ -395,6 +470,40 @@ fn cascade_lod(base: u8, layer: usize, bias: bool) -> usize {
 mod tests {
     use super::*;
     use nara_core::Vec3;
+    #[test]
+    fn host_variants_share_commands_across_gaps_and_merge_only_visible_adjacent_slots() {
+        let mut host = HostCommands::default();
+        let mut count = 0;
+        let mut spans = Vec::new();
+        for (start, visible_in, base_lod) in [(0, 5, 0), (1, 6, 1), (2, 7, 2), (5, 4, 1)] {
+            let command = *host
+                .slot(nara_ecs::Entity::PLACEHOLDER, false, false)
+                .get_or_insert_with(|| {
+                    count += 1;
+                    count - 1
+                });
+            spans.push(ShadowCommand {
+                command,
+                visible_in,
+                base_lod,
+                slots: start..start + 1,
+            });
+        }
+        assert_eq!(count, 1);
+        assert!(
+            host.slot(nara_ecs::Entity::PLACEHOLDER, true, false)
+                .is_none()
+        );
+        assert_eq!(
+            layer_spans(&spans, 2, true, |_, l| l).collect::<Vec<_>>(),
+            [(0, 2, 0..3), (0, 2, 5..6)]
+        );
+        assert_eq!(layer_spans(&spans, 2, false, |_, l| l).count(), 4);
+        assert_eq!(
+            layer_spans(&spans, 0, false, |_, _| 0).collect::<Vec<_>>(),
+            [(0, 0, 0..1), (0, 0, 2..3)]
+        );
+    }
     #[test]
     fn shadow_distance_and_cascade_bias() {
         let level = |x: f32, scale| {
