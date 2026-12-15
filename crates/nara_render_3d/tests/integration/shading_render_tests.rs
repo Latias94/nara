@@ -670,3 +670,73 @@ impl Probe {
         self.renderer.check_errors().unwrap();
     }
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn visibility_readback_reacts_to_portals_and_software_depth() {
+    use nara_render_3d::{
+        MeshletCullingSeam, MeshletData3d, PortalLink3d, PortalRoomId, SoftwareOccluder3d,
+        SoftwareOccluderConfig,
+    };
+    let mut world = World::new();
+    let door = super::visibility::rooms(&mut world);
+    world.insert_resource(SoftwareOccluderConfig::default());
+    world.insert_resource(MeshletCullingSeam);
+    let mut wall = SoftwareOccluder3d::quad_occluder(Vec2::ONE);
+    wall.enabled = false;
+    let wall = world.spawn((wall, Transform3d::from_xyz(0., 0., -2.))).id();
+    let mesh = geometry::quad(Vec2::splat(1.5)).unwrap();
+    world.spawn((
+        MeshletData3d::new(mesh.clone(), 1).unwrap(),
+        Mesh3d::from_mesh(mesh),
+        PortalRoomId(1),
+        Transform3d::from_xyz(0., 0., -4.),
+    ));
+    let camera = world
+        .spawn((
+            HdrSettings::linear(),
+            Camera3d::default().with_shading(CameraShading3d::Unlit),
+        ))
+        .id();
+    let auxiliary = world
+        .spawn((
+            HdrSettings::linear(),
+            Camera3d::default().with_shading(CameraShading3d::Unlit),
+        ))
+        .id();
+    world
+        .entity_mut(camera)
+        .insert(nara_render_3d::PortalVisibilityCamera3d);
+    propagate_scene(&mut world);
+    let extent = Extent2d::new(128, 96).unwrap();
+    let mut probe = Probe::new(extent);
+    let view = probe.view(
+        camera,
+        ViewportRect::new(0, 0, 128, 96).unwrap(),
+        Mat4::IDENTITY,
+        Projection3d::default(),
+    );
+    // Same location in the closed room, independent auxiliary camera.
+    let aux_view = probe.view(
+        auxiliary,
+        ViewportRect::new(0, 0, 128, 96).unwrap(),
+        Mat4::IDENTITY,
+        Projection3d::default(),
+    );
+    let (pixels, _) = probe.read(&world, [aux_view]);
+    assert!(probe.pixel(&pixels, 64, 48)[0] > 128);
+    for (name, open, enabled) in [
+        ("closed", false, false),
+        ("open", true, false),
+        ("occluded", true, true),
+        ("restored", true, false),
+    ] {
+        world.get_mut::<PortalLink3d>(door).unwrap().open = open;
+        world.get_mut::<SoftwareOccluder3d>(wall).unwrap().enabled = enabled;
+        let (pixels, _) = probe.read(&world, [view]);
+        crate::common::capture_pixels(name, MsaaSamples::Off, extent, &pixels);
+        let center = probe.pixel(&pixels, 64, 48);
+        assert_eq!(center[0] > 128, open && !enabled, "{name} {center:?}");
+        assert_eq!(probe.pixel(&pixels, 0, 0)[..3], [0; 3]);
+    }
+}

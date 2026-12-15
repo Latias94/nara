@@ -108,6 +108,7 @@ impl ViewData {
 
 #[derive(Default)]
 pub(super) struct Scene {
+    pub(super) cpu_visibility: nara_render_data::VisibilityScene3d,
     pub(super) instances: InstanceTable,
     pub(super) target: CapturedScene,
     outline_markers: CachedQuery<(Entity, &'static Outline3d)>,
@@ -156,6 +157,7 @@ impl Deref for Scene {
 }
 
 pub(super) struct ViewSettings {
+    pub(super) portals: bool,
     pub(super) samples: MsaaSamples,
     pub(super) shading: CameraShading3d,
     pub(super) background: Option<Background>,
@@ -335,6 +337,9 @@ impl Scene {
             self.target.views.insert(
                 view.id,
                 ViewSettings {
+                    portals: world
+                        .get::<crate::PortalVisibilityCamera3d>(view.camera_entity)
+                        .is_some(),
                     samples,
                     shading,
                     background,
@@ -406,6 +411,7 @@ impl Scene {
         if self.views.is_empty() {
             return;
         }
+        self.cpu_visibility.capture(world);
         let mut target_views = LodViews::default();
         let views = if submission_views.is_empty() {
             target_views.capture(world, &[frame], false);

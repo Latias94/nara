@@ -91,7 +91,10 @@ pub use nara_ibl_3d::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d
 pub use nara_render_core::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes, ViewDraws};
 #[cfg(feature = "runtime")]
 pub use nara_render_data::{
-    AlphaMode, BlendMode, Mesh3dExt, Mesh3dSpawn, RenderQualityTier, StandardMaterial, TextureRef,
+    AlphaMode, BlendMode, Mesh3dExt, Mesh3dSpawn, MeshletCullingSeam, MeshletData3d, PortalLink3d,
+    PortalRoom3d, PortalRoomId, PortalVisibilityCamera3d, PortalVisibilityConfig,
+    RenderQualityTier, SoftwareOccluder3d, SoftwareOccluderConfig, StandardMaterial, TextureRef,
+    register_visibility_schemas,
 };
 #[cfg(feature = "runtime")]
 pub const RENDER_3D_CORE_PLUGIN_ID: nara_app::PluginId =

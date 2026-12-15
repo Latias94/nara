@@ -37,3 +37,4 @@ mod transmissive_shadows;
 mod material_coverage;
 mod presented_meshes;
 mod standard_material;
+mod visibility;

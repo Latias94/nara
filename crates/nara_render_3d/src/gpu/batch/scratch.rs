@@ -62,6 +62,7 @@ impl BatchScratch {
             Option<&mut CullAdmission<'_>>,
         ),
         shading: CameraShading3d,
+        accepts: impl Fn(&Draw, &super::super::instances::Material) -> bool,
         draw_indices: &mut Vec<u32>,
         batches: &mut Vec<DrawBatch>,
     ) -> Result<(bool, bool), &'static str> {
@@ -95,6 +96,10 @@ impl BatchScratch {
                 continue;
             }
             let material = scene.instances.materials.get(draw.material);
+            // Camera-only rejection must leave the shadow caster set intact.
+            if !accepts(draw, material) {
+                continue;
+            }
             let layer = DrawLayer::for_view(material.alpha, draw, shading);
             let mesh = &draw.mesh.0;
             let multi = draw

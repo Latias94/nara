@@ -10,14 +10,22 @@ use nara_render_data::mesh2d::{MAX_MESH2D_VERTICES, Mesh2dAsset, Mesh2dError};
 const WHITE: [f32; 4] = [1.0; 4];
 
 thread_local! {
-    static DECODE_ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+    pub(super) static FAIL_NEXT_RESERVATION: Cell<bool> = const { Cell::new(false) };
+    pub(super) static DECODE_ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 struct CountingAllocator;
 
-// SAFETY: All allocation and deallocation requests are forwarded unchanged to System.
+// SAFETY: A thread may opt into a single null allocation result. All other
+// requests, including all deallocations, are forwarded unchanged to System.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if FAIL_NEXT_RESERVATION
+            .try_with(|fail| fail.replace(false))
+            .unwrap_or(false)
+        {
+            return std::ptr::null_mut();
+        }
         let _ = DECODE_ALLOCATIONS.try_with(|allocations| {
             if let Some(count) = allocations.get() {
                 allocations.set(Some(count.saturating_add(1)));

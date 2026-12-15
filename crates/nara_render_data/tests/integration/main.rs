@@ -10,3 +10,5 @@ mod subtree_components;
 mod surface_accumulation;
 
 mod hydrology3d;
+mod meshlet;
+mod visibility;
