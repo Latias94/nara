@@ -39,8 +39,15 @@ fn app_registration_exports_metadata_and_leaves_native_ecs_semantics_intact() {
     app.add_plugin(ComponentRegistryPlugin).unwrap();
     app.world_mut().unwrap().init_resource::<Added>();
     app.register_schema::<Rules>().unwrap();
+    app.ensure_schema::<Rules>().unwrap();
     let catalog = component_registry(app.world()).unwrap();
-    assert_eq!(catalog.components()[0].fields()[0].id().as_str(), "score");
+    assert_eq!(
+        catalog.get(Rules::COMPONENT_ID).unwrap().fields()[0]
+            .id()
+            .as_str(),
+        "score"
+    );
+    assert!(catalog.get("game.Unknown").is_none());
     assert!(app.world().components().component_id::<Rules>().is_none());
     #[cfg(feature = "serde")]
     assert_eq!(

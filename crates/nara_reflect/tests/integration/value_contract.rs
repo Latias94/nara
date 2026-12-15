@@ -1,23 +1,98 @@
 use std::collections::BTreeSet;
 
 #[cfg(feature = "postcard")]
-use nara_core::AssetId;
-use nara_core::EntityUuid;
-#[cfg(feature = "postcard")]
 use nara_core::RenderLayerMask;
 #[cfg(feature = "postcard")]
 use nara_core::source::AssetRef;
+use nara_core::{AssetId, EntityUuid};
 use nara_ecs::Component;
 #[cfg(feature = "postcard")]
 use nara_reflect::PostcardReference;
 use nara_reflect::{
-    BitmaskPatch, ComponentFieldPath, ComponentFieldPathError, ComponentSchemaCatalog,
+    BitmaskPatch, ComponentCodecError, ComponentFieldId, ComponentFieldPath,
+    ComponentFieldPathError, ComponentRecordSchema, ComponentSchemaCatalog,
     ComponentShapeErrorKind, ComponentValue, ComponentValueKind, ComponentValueShape, Schema,
     SchemaValue, SetPatch,
 };
 
 fn entity_id(text: &str) -> EntityUuid {
     text.parse().expect("valid entity uuid")
+}
+
+#[test]
+fn nested_paths_report_the_failed_segment_for_shared_and_mutable_access() {
+    let mut value = ComponentValue::map([(
+        "items",
+        ComponentValue::List(vec![ComponentValue::map([(
+            "Active",
+            ComponentValue::map([("hp", 5_u32.into())]),
+        )])]),
+    )]);
+    let hp: ComponentFieldPath = "items[0]#Active.hp".parse().unwrap();
+    *value.get_path_mut(&hp).unwrap() = ComponentValue::from(8_u64);
+    assert_eq!(value.get_path(&hp).unwrap().as_u64(), Some(8));
+
+    let missing = "items[0]#Active.missing";
+    let out_of_bounds = "items[1]";
+    for (path, expected) in [
+        (
+            "items[0]#Active.missing.tail",
+            ComponentFieldPathError::MissingField {
+                path: missing.parse().unwrap(),
+                field: "missing".into(),
+            },
+        ),
+        (
+            "items[1]#Active.hp",
+            ComponentFieldPathError::IndexOutOfBounds {
+                path: out_of_bounds.parse().unwrap(),
+                index: 1,
+                len: 1,
+            },
+        ),
+        (
+            "items[0]#Active.hp.tail",
+            ComponentFieldPathError::ExpectedMap { path: hp.clone() },
+        ),
+    ] {
+        let path = path.parse().unwrap();
+        assert_eq!(value.get_path(&path), Err(expected.clone()));
+        assert_eq!(value.get_path_mut(&path), Err(expected));
+    }
+}
+
+#[test]
+fn component_value_conversions_preserve_kinds_and_reject_nonfinite_numbers() {
+    let asset: AssetId = "0193f100-2222-7000-8000-000000000011".parse().unwrap();
+    let entity = entity_id("0193f100-2222-7000-8000-000000000012");
+    assert!(ComponentValue::default().is_null());
+    assert_eq!(ComponentValue::from(true), ComponentValue::Bool(true));
+    assert_eq!(ComponentValue::from(-1_i32), ComponentValue::from(-1_i64));
+    assert_eq!(ComponentValue::from(1_u32), ComponentValue::U64(1));
+    assert_eq!(
+        ComponentValue::from(asset).as_asset_reference(),
+        Some(&asset)
+    );
+    assert_eq!(
+        ComponentValue::from(entity).as_entity_reference(),
+        Some(&entity)
+    );
+    assert_eq!(
+        ComponentValue::from("value"),
+        ComponentValue::from(String::from("value"))
+    );
+    assert_eq!(
+        ComponentValue::try_from(1.25_f32),
+        ComponentValue::try_from(1.25_f64)
+    );
+    assert!(ComponentValue::try_from(f32::NAN).is_err());
+    assert!(ComponentValue::try_from(f64::INFINITY).is_err());
+    let value = ComponentValue::List(vec![ComponentValue::Bytes(vec![1, 2])]);
+    assert_eq!(
+        value.as_list().unwrap()[0].as_bytes(),
+        Some([1, 2].as_slice())
+    );
+    assert!(value.as_map().is_none());
 }
 
 #[cfg(feature = "postcard")]
@@ -36,6 +111,62 @@ struct TableRowRecord {
     weight: f32,
     tags: BTreeSet<String>,
     flags: GroupFlags,
+}
+
+#[derive(SchemaValue)]
+struct RangedRecord {
+    #[schema(id = "hp", range = 1..=10)]
+    health: u32,
+    #[schema(skip)]
+    runtime: bool,
+}
+
+#[test]
+fn record_decoder_rejects_mismatched_members_before_reading_cells() {
+    let ComponentValueShape::Record { members } = RangedRecord::value_shape().unwrap() else {
+        unreachable!()
+    };
+    let mut wrong_id = members[0].clone();
+    wrong_id.id = Some(ComponentFieldId::new("other"));
+    let mut wrong_name = members[0].clone();
+    wrong_name.name = "other".into();
+    let mut extra = wrong_id.clone();
+    extra.name = "other".into();
+    for layout in [
+        vec![],
+        vec![wrong_id],
+        vec![wrong_name],
+        vec![members[0].clone(), extra],
+    ] {
+        let schema = ComponentRecordSchema::new(layout);
+        let result =
+            RangedRecord::decode_record(&schema, |_| panic!("unexpected cell read"), "row");
+        assert!(matches!(
+            result,
+            Err(ComponentCodecError::InvalidField { .. })
+        ));
+    }
+}
+
+#[test]
+fn record_decoder_decodes_the_same_cell_it_range_checked() {
+    let ComponentValueShape::Record { members } = RangedRecord::value_shape().unwrap() else {
+        unreachable!()
+    };
+    let schema = ComponentRecordSchema::new(members);
+    let valid = ComponentValue::U64(7);
+    let invalid = ComponentValue::U64(11);
+    let reads = std::cell::Cell::new(0);
+    let cell = |index| {
+        assert_eq!(index, 0);
+        reads.set(reads.get() + 1);
+        Some(if reads.get() == 1 { &valid } else { &invalid }.into())
+    };
+    let record = RangedRecord::decode_record(&schema, cell, "row").unwrap();
+    assert_eq!(reads.get(), 1);
+    assert_eq!(record.health, 7);
+    assert!(!record.runtime);
+    assert!(RangedRecord::decode_record(&schema, |_| Some((&invalid).into()), "row").is_err());
 }
 
 #[cfg(feature = "postcard")]

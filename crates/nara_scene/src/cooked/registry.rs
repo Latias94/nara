@@ -79,6 +79,14 @@ impl CookedRegistry {
 
     /// Registers one native schema with a declared Postcard codec under its stable component ID.
     pub fn register<T: Component + Schema>(&mut self) -> Result<&mut Self, CookedSceneError> {
+        let registration = self.prepare_registration::<T>()?;
+        self.insert_registration(registration);
+        Ok(self)
+    }
+
+    pub(crate) fn prepare_registration<T: Component + Schema>(
+        &self,
+    ) -> Result<(u64, Entry), CookedSceneError> {
         let component = T::COMPONENT_ID;
         let type_hash = wire::type_hash(component);
         self.check_available(type_hash, component)?;
@@ -98,7 +106,7 @@ impl CookedRegistry {
         }
         let catalog = ComponentSchemaCatalog::from_components([schema])?;
         let schema = &catalog.components()[0];
-        self.entries.insert(
+        Ok((
             type_hash,
             Entry {
                 component,
@@ -114,8 +122,11 @@ impl CookedRegistry {
                 #[cfg(feature = "runtime")]
                 properties: SchemaPropertyOps::of::<T>(),
             },
-        );
-        Ok(self)
+        ))
+    }
+
+    pub(crate) fn insert_registration(&mut self, (type_hash, entry): (u64, Entry)) {
+        self.entries.insert(type_hash, entry);
     }
 
     /// Registers the engine's native scene components.
@@ -218,7 +229,7 @@ type DecodeColumn = fn(
 ) -> Result<Box<dyn ReadyColumn>, CookedSceneError>;
 
 #[derive(Clone)]
-struct Entry {
+pub(crate) struct Entry {
     component: &'static str,
     #[cfg(feature = "runtime")]
     native_type: std::any::TypeId,

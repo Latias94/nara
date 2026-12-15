@@ -301,6 +301,81 @@ fn typed_tables_validate_schema_and_refresh_only_after_every_row_decodes() {
     assert_eq!(typed.get("axe").unwrap().cost, 32);
 }
 
+#[cfg(feature = "authoring")]
+#[test]
+fn typed_projection_prepares_its_shape_once_and_keeps_row_errors() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SHAPES: AtomicUsize = AtomicUsize::new(0);
+
+    fn default_count() -> u32 {
+        SHAPES.fetch_add(1, Ordering::Relaxed);
+        7
+    }
+
+    #[derive(Debug, PartialEq, SchemaValue)]
+    struct Row {
+        id: String,
+        #[schema(default = default_count())]
+        count: u32,
+        #[schema(choices("fresh", "old"))]
+        condition: String,
+    }
+
+    let columns = r#"(name:"condition", kind:String, required:true), (name:"id", kind:String)"#;
+    let table = parse(
+        columns,
+        r#"{"id": "b", "condition": "old"}, {"id": "a", "condition": "fresh"}"#,
+    );
+    let typed = TypedDataTable::<String, Row>::decode(&table).unwrap();
+    assert_eq!(SHAPES.load(Ordering::Relaxed), 1);
+    assert!(typed.contains_key("a"));
+    assert!(!typed.contains_key("missing"));
+    assert_eq!(
+        typed.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert_eq!(
+        typed.values().map(|row| row.count).collect::<Vec<_>>(),
+        [7, 7]
+    );
+
+    let invalid = parse(columns, r#"{"id": "a", "condition": "broken"}"#);
+    let value = ComponentValue::map([("id", "a".into()), ("condition", "broken".into())]);
+    let expected = Row::decode((&value).into(), "<table row>").unwrap_err();
+    assert!(matches!(
+        TypedDataTable::<String, Row>::decode(&invalid),
+        Err(DataTableError::TypedRow { key: TableKey::String(key), source })
+            if key == "a" && source.to_string() == expected.to_string()
+    ));
+}
+
+#[cfg(feature = "authoring")]
+#[test]
+fn borrowed_index_results_keep_exact_lengths_and_outlive_the_query() {
+    let table = parse(
+        r#"(name:"id", kind:String), (name:"group", kind:String, indexed:true, default:Some("shared"))"#,
+        r#"{"id":"c"}, {"id":"b", "group":"other"}, {"id":"a", "group":"shared"}"#,
+    );
+    let mut rows = {
+        let query = String::from("shared");
+        table.find_by_index_str("group", &query).unwrap()
+    };
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.next().unwrap().key(), TableKeyRef::String("a"));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.next().unwrap().key(), TableKeyRef::String("c"));
+    assert!(rows.next().is_none());
+    assert_eq!(
+        table.find_by_index_str("group", "unknown").unwrap().len(),
+        0
+    );
+    assert!(matches!(
+        table.find_by_index_ref("group", TableKeyRef::Uint(0)),
+        Err(DataTableError::IndexKeyType { .. })
+    ));
+}
+
 #[cfg(all(feature = "cooked", feature = "authoring"))]
 mod cooked {
     use nara_asset::AssetProductRef;
@@ -827,7 +902,7 @@ fn runtime_registry_commits_all_views_and_messages_as_one_revision() {
     registry
         .register_typed::<String, Cost>("inventory", None)
         .unwrap();
-    let first = registry.revision("inventory").unwrap().clone();
+    let first = *registry.revision("inventory").unwrap();
     let mut cursor = MessageCursor::<DataTableReloaded>::default();
     assert_eq!(read_cost(app.world()), 4);
 
@@ -944,7 +1019,7 @@ fn runtime_registry_treats_reinserted_handles_as_new_generations() {
     registry
         .register_typed::<String, InventoryRow>("inventory", None)
         .unwrap();
-    let first = registry.revision("inventory").unwrap().clone();
+    let first = *registry.revision("inventory").unwrap();
     let mut cursor = MessageCursor::<DataTableReloaded>::default();
 
     let replacement =

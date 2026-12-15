@@ -2,7 +2,10 @@
 
 mod math;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use nara_core::source::{AssetProductRef, AssetRef};
 use nara_core::{
@@ -12,9 +15,9 @@ use nara_core::{
 use crate::{
     AssetReferenceDemand, Bytes, ComponentCodecError, ComponentFieldEditorHint, ComponentFieldPath,
     ComponentFieldPathError, ComponentFieldPathSegment, ComponentFieldSchema,
-    ComponentNumericDomain, ComponentValue, ComponentValueError, ComponentValueKind,
-    ComponentValueRef, ComponentValueShape, PackedF32, PackedI32, PackedU16, PackedU32, TypeSchema,
-    schema::validate_dynamic_map, validate_component_value,
+    ComponentNumericDomain, ComponentRecordSchema, ComponentValue, ComponentValueError,
+    ComponentValueKind, ComponentValueRef, ComponentValueShape, PackedF32, PackedI32, PackedU16,
+    PackedU32, TypeSchema, schema::validate_dynamic_map, validate_component_value,
 };
 
 pub trait Schema: Send + Sync + Sized + 'static {
@@ -25,6 +28,11 @@ pub trait Schema: Send + Sync + Sized + 'static {
     /// with [`TypeSchema::with_postcard_codec`] in every build.
     fn type_schema() -> Result<TypeSchema, ComponentCodecError>;
 
+    /// Borrows shared metadata when the codec supports caching.
+    fn cached_type_schema() -> Result<Cow<'static, TypeSchema>, ComponentCodecError> {
+        Self::type_schema().map(Cow::Owned)
+    }
+
     /// Decodes the current component's stored fields without applying them to a world.
     /// Resolve the record's schema version before calling this codec.
     fn decode_component(value: ComponentValueRef<'_>) -> Result<Self, ComponentCodecError>;
@@ -34,7 +42,7 @@ pub trait Schema: Send + Sync + Sized + 'static {
 
     /// Reads a field by its path relative to this component.
     fn get_field(&self, path: &ComponentFieldPath) -> Result<ComponentValue, ComponentCodecError> {
-        if !path.is_empty() && Self::type_schema()?.field_at_path(path).is_none() {
+        if !path.is_empty() && Self::cached_type_schema()?.field_at_path(path).is_none() {
             return Err(ComponentCodecError::missing_field(path.to_string()));
         }
         Ok(self.encode_component()?.read_path(path)?)
@@ -46,7 +54,7 @@ pub trait Schema: Send + Sync + Sized + 'static {
         path: &ComponentFieldPath,
         value: ComponentValue,
     ) -> Result<(), ComponentCodecError> {
-        let schema = Self::type_schema()?;
+        let schema = Self::cached_type_schema()?;
         let field = schema
             .field_at_path(path)
             .ok_or_else(|| ComponentCodecError::missing_field(path.to_string()))?;
@@ -225,6 +233,17 @@ pub trait SchemaValue: Sized + 'static {
 
     fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError>;
 
+    /// Decodes cells supplied in declaration order. Derived records decode borrowed cells directly.
+    #[doc(hidden)]
+    fn decode_record<'a>(
+        schema: &ComponentRecordSchema,
+        cell: impl Fn(usize) -> Option<ComponentValueRef<'a>>,
+        field: &str,
+    ) -> Result<Self, ComponentCodecError> {
+        let value = schema.materialize(&cell);
+        Self::decode((&value).into(), field)
+    }
+
     fn encode(&self) -> Result<ComponentValue, ComponentCodecError>;
 
     /// Writes one complete typed value with no component framing.
@@ -328,9 +347,16 @@ pub fn decode_record_member<T: SchemaValue>(
     value: ComponentValueRef<'_>,
     member: &crate::ComponentShapeMember,
 ) -> Result<T, ComponentCodecError> {
+    decode_record_cell(value.get(&member.name), member)
+}
+
+#[doc(hidden)]
+pub fn decode_record_cell<T: SchemaValue>(
+    value: Option<ComponentValueRef<'_>>,
+    member: &crate::ComponentShapeMember,
+) -> Result<T, ComponentCodecError> {
     check_optional_nesting::<T>()?;
     let value = value
-        .get(&member.name)
         .or_else(|| member.default_value.as_ref().map(Into::into))
         .ok_or_else(|| ComponentCodecError::missing_field(&member.name))?;
     T::decode(value, &member.name)

@@ -274,7 +274,7 @@ impl<T: Asset> PreparedAsset<T> {
                 };
                 world
                     .resource_mut::<AssetStates>()
-                    .set_loaded(id, version, slot.clone());
+                    .set_loaded(id, version, slot);
                 world.resource_mut::<AssetEvents>().push(id, version, kind);
                 Some((previous, slot))
             })?;

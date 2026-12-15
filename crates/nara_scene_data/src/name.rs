@@ -1,3 +1,5 @@
+use std::{borrow::Borrow, fmt, ops::Deref};
+
 use nara_ecs::Component;
 #[cfg(feature = "schema")]
 use nara_reflect::{
@@ -7,7 +9,7 @@ use nara_reflect::{
 };
 
 /// A human-readable label for an entity.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Component)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Component)]
 pub struct Name(pub String);
 
 impl Name {
@@ -19,6 +21,56 @@ impl Name {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl fmt::Display for Name {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.as_str(), formatter)
+    }
+}
+
+impl Deref for Name {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for Name {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Borrow<str> for Name {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl From<&str> for Name {
+    fn from(name: &str) -> Self {
+        Self::new(name)
+    }
+}
+
+impl From<String> for Name {
+    fn from(name: String) -> Self {
+        Self(name)
+    }
+}
+
+impl PartialEq<str> for Name {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for Name {
+    fn eq(&self, other: &&str) -> bool {
+        self == *other
     }
 }
 
@@ -69,5 +121,24 @@ impl Schema for Name {
             nara_reflect::__macro_support::finish_postcard(bytes)?;
             Ok(Self(value))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::Name;
+
+    #[test]
+    fn name_uses_string_comparison_and_hashing() {
+        let name = Name::from(String::from("Player"));
+        assert_eq!(name, "Player");
+        assert!(<Name as PartialEq<str>>::eq(&name, "Player"));
+        assert_eq!(name.to_lowercase(), "player");
+        assert_eq!(name.to_string(), "Player");
+        assert_eq!(name.as_ref(), "Player");
+        assert!(HashSet::from([name]).contains("Player"));
+        assert_eq!(Name::default(), Name::from(""));
     }
 }

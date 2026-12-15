@@ -237,9 +237,10 @@ impl App {
         if self.get_schedule(label).is_some_and(Schedule::is_changed) {
             self.prepare_schedule(label);
         }
-        let lifecycle = (is_built_in_schedule(label) || self.is_state_schedule(label))
-            .then(|| self.schedule_execution.get(&label))
-            .flatten()
+        let lifecycle = self
+            .schedule_execution
+            .get(&label)
+            .filter(|execution| execution.is_lifecycle())
             .cloned();
         let _scope = self.reporter.scope();
         let Some(schedule) = self
@@ -247,7 +248,7 @@ impl App {
             .get_resource_mut::<Schedules>()
             .and_then(|mut schedules| schedules.remove_temporarily(label))
         else {
-            if is_built_in_schedule(label) {
+            if lifecycle.is_some() && !self.is_state_schedule(label) {
                 return Err(self.reporter.record(RuntimeFault::app(
                     PluginError::from(ScheduleGraphError::Missing { schedule: label }).into(),
                 )));

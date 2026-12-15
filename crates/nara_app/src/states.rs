@@ -101,6 +101,13 @@ impl StateDriver {
     }
 }
 
+pub(super) fn is_state_schedule(drivers: &[StateDriver], label: InternedScheduleLabel) -> bool {
+    let label_type = (*label).type_id();
+    drivers
+        .iter()
+        .any(|driver| driver.owns_schedule_type(label_type))
+}
+
 impl App {
     pub(super) fn has_fixed_state<S: States>(&self) -> bool {
         self.state_drivers.iter().any(|driver| {
@@ -109,9 +116,7 @@ impl App {
     }
 
     pub(crate) fn is_state_schedule(&self, label: InternedScheduleLabel) -> bool {
-        self.state_drivers
-            .iter()
-            .any(|driver| driver.owns_schedule_type((*label).type_id()))
+        is_state_schedule(&self.state_drivers, label)
     }
 
     /// Installs `S::default()` at frame cadence unless this state type is already initialized.
@@ -120,6 +125,15 @@ impl App {
         self.check_configuration()?;
         if !self.world.contains_resource::<State<S>>() {
             self.install_state(S::default(), StateCadence::Frame)?;
+        }
+        Ok(self)
+    }
+
+    /// Installs `S::default()` at fixed cadence if this state type is uninitialized.
+    pub fn init_fixed_state<S: States + Default>(&mut self) -> Result<&mut Self, PluginError> {
+        self.check_configuration()?;
+        if !self.world.contains_resource::<State<S>>() {
+            self.install_state(S::default(), StateCadence::Fixed)?;
         }
         Ok(self)
     }
@@ -169,9 +183,9 @@ impl App {
                 enter_initial: enter_initial::<S>,
                 snapshot_pending: snapshot_pending::<S>,
             };
-            for (label, execution) in &self.schedule_execution {
+            for (label, execution) in &mut self.schedule_execution {
                 if driver.owns_schedule_type((**label).type_id()) {
-                    execution.protect_lifecycle();
+                    execution.mark_lifecycle();
                 }
             }
             self.state_drivers.push(driver);

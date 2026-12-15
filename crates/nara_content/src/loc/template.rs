@@ -1,4 +1,8 @@
-use std::{borrow::Cow, collections::BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::BTreeSet,
+    fmt::{self, Write},
+};
 
 /// Maximum UTF-8 byte length returned by the argument-formatting APIs.
 pub const MAX_FORMATTED_OUTPUT_BYTES: usize = 64 * 1024;
@@ -19,6 +23,7 @@ pub enum FormatError {
 pub enum LocArg<'a> {
     Str(&'a str),
     Int(i64),
+    Uint(u64),
 }
 
 impl<'a> From<&'a str> for LocArg<'a> {
@@ -27,9 +32,39 @@ impl<'a> From<&'a str> for LocArg<'a> {
     }
 }
 
+impl<'a> From<&'a String> for LocArg<'a> {
+    fn from(text: &'a String) -> Self {
+        Self::Str(text)
+    }
+}
+
+impl From<i32> for LocArg<'_> {
+    fn from(value: i32) -> Self {
+        Self::Int(value.into())
+    }
+}
+
 impl From<i64> for LocArg<'_> {
     fn from(value: i64) -> Self {
         Self::Int(value)
+    }
+}
+
+impl From<u32> for LocArg<'_> {
+    fn from(value: u32) -> Self {
+        Self::Uint(value.into())
+    }
+}
+
+impl From<u64> for LocArg<'_> {
+    fn from(value: u64) -> Self {
+        Self::Uint(value)
+    }
+}
+
+impl From<usize> for LocArg<'_> {
+    fn from(value: usize) -> Self {
+        Self::Uint(value as u64)
     }
 }
 
@@ -108,7 +143,8 @@ fn render_with_limit<'a>(
         Token::Text(text) => output.push(text),
         Token::Placeholder(name) => match argument(name) {
             Some(LocArg::Str(value)) => output.push(value),
-            Some(LocArg::Int(value)) => output.push(&value.to_string()),
+            Some(LocArg::Int(value)) => output.push_number(value),
+            Some(LocArg::Uint(value)) => output.push_number(value),
             None if lossy => {
                 output.push("{")?;
                 output.push(name)?;
@@ -152,6 +188,10 @@ impl Output {
         Ok(())
     }
 
+    fn push_number(&mut self, value: impl fmt::Display) -> Result<(), FormatError> {
+        write!(self, "{value}").map_err(|_| FormatError::OutputTooLarge { limit: self.limit })
+    }
+
     fn finish(self, result: Result<(), FormatError>, lossy: bool) -> Result<String, FormatError> {
         match result {
             Err(FormatError::OutputTooLarge { .. }) if lossy => Ok(self.text),
@@ -160,6 +200,12 @@ impl Output {
                 Ok(self.text)
             }
         }
+    }
+}
+
+impl Write for Output {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.push(text).map_err(|_| fmt::Error)
     }
 }
 

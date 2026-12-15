@@ -595,14 +595,3 @@ impl Display for ComponentFieldPathError {
 }
 
 impl Error for ComponentFieldPathError {}
-
-pub(crate) fn component_path_with(
-    prefix: &[ComponentFieldPathSegment],
-    segment: &ComponentFieldPathSegment,
-) -> ComponentFieldPath {
-    prefix
-        .iter()
-        .cloned()
-        .chain(std::iter::once(segment.clone()))
-        .collect()
-}

@@ -19,9 +19,9 @@ const RECEIPT_LIMIT: usize = 16;
 
 #[derive(Debug, Clone)]
 pub(super) struct MigrationEvidence {
-    verified_source: Vec<u8>,
-    source: SaveRecoverySource,
-    primary_digest: Option<blake3::Hash>,
+    pub(super) verified_source: Vec<u8>,
+    pub(super) source: SaveRecoverySource,
+    pub(super) primary_digest: Option<blake3::Hash>,
 }
 
 impl MigrationEvidence {
@@ -32,6 +32,19 @@ impl MigrationEvidence {
         };
         record.primary.as_deref().map(blake3::hash) == self.primary_digest
             && copy.as_deref() == Some(self.verified_source.as_slice())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PreviousSchema(SaveSchema, fn(&[u8]) -> bool);
+
+impl PreviousSchema {
+    fn of<T: Schema>(schema: SaveSchema) -> Self {
+        Self(schema, |bytes| T::decode_postcard(bytes).is_ok())
+    }
+
+    fn accepts(self, file: &SaveFile<'_>) -> bool {
+        file.schema == self.0 && (self.1)(file.payload())
     }
 }
 
@@ -59,14 +72,30 @@ impl SaveCommitRequest {
         operation_id: SaveOperationId,
         value: &T,
     ) -> Result<Self, SaveError> {
-        let bytes = wire::encode(SaveSchema::of::<T>()?, &value.encode_postcard()?)?;
+        Self::put_with_schema(
+            key,
+            expected_revision,
+            operation_id,
+            value,
+            SaveSchema::of::<T>()?,
+        )
+    }
+
+    pub(super) fn put_with_schema<T: Schema>(
+        key: SaveSlotKey,
+        expected_revision: Option<SaveRevision>,
+        operation_id: SaveOperationId,
+        value: &T,
+        schema: SaveSchema,
+    ) -> Result<Self, SaveError> {
+        let bytes = wire::encode(schema, &value.encode_postcard()?)?;
         let mut request = Self::new(
             key,
             expected_revision,
             operation_id,
             SaveMutation::Put(bytes),
         );
-        request.validate_previous = Some(valid_postcard::<T>);
+        request.validate_previous = Some(PreviousSchema::of::<T>(schema));
         Ok(request)
     }
 
@@ -76,15 +105,16 @@ impl SaveCommitRequest {
         operation_id: SaveOperationId,
         bytes: Vec<u8>,
     ) -> Result<Self, SaveError> {
-        SaveFile::parse(&bytes, || key.location())?
-            .decode::<T>(SaveSchema::of::<T>()?, || key.location())?;
+        let file = SaveFile::parse(&bytes, || key.location())?;
+        let schema = SaveSchema::of::<T>()?;
+        file.decode::<T>(schema, || key.location())?;
         let mut request = Self::new(
             key,
             expected_revision,
             operation_id,
             SaveMutation::Put(bytes),
         );
-        request.validate_previous = Some(valid_postcard::<T>);
+        request.validate_previous = Some(PreviousSchema::of::<T>(schema));
         Ok(request)
     }
 
@@ -93,16 +123,12 @@ impl SaveCommitRequest {
         expected_revision: SaveRevision,
         operation_id: SaveOperationId,
         value: &T,
-        verified_source: Vec<u8>,
-        source: SaveRecoverySource,
-        primary_digest: Option<blake3::Hash>,
+        schema: SaveSchema,
+        evidence: MigrationEvidence,
     ) -> Result<Self, SaveError> {
-        let mut request = Self::put(key, Some(expected_revision), operation_id, value)?;
-        request.migration_evidence = Some(MigrationEvidence {
-            verified_source,
-            source,
-            primary_digest,
-        });
+        let mut request =
+            Self::put_with_schema(key, Some(expected_revision), operation_id, value, schema)?;
+        request.migration_evidence = Some(evidence);
         Ok(request)
     }
 
@@ -116,11 +142,6 @@ impl SaveCommitRequest {
         }
         Ok(PreparedSaveCommit(self))
     }
-}
-
-fn valid_postcard<T: Schema>(file: &SaveFile<'_>) -> bool {
-    SaveSchema::of::<T>()
-        .is_ok_and(|schema| file.schema == schema && T::decode_postcard(file.payload()).is_ok())
 }
 
 /// A commit whose incoming NSAV envelope has been verified.
@@ -150,7 +171,7 @@ impl PreparedSaveCommit {
         let location = || self.key().location();
         let file = SaveFile::parse(previous, location).ok()?;
         let rotate = match self.0.validate_previous {
-            Some(validate) => validate(&file),
+            Some(schema) => schema.accepts(&file),
             None => !record
                 .backup
                 .as_deref()

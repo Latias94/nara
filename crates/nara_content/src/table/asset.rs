@@ -68,7 +68,7 @@ pub(super) type Row = Box<[ComponentValue]>;
 
 #[derive(Debug, PartialEq)]
 pub(super) struct TableData {
-    pub schema: TableSchema,
+    pub schema: Arc<TableSchema>,
     pub rows: Vec<Row>,
     #[cfg(feature = "cooked")]
     pub schema_hash: [u8; 32],
@@ -109,7 +109,7 @@ impl DataTableAsset {
             }
         }
         Ok(Self(Arc::new(TableData {
-            schema,
+            schema: Arc::new(schema),
             rows,
             indexes,
             dependencies: dependencies.into_iter().collect(),
@@ -211,6 +211,15 @@ impl DataTableAsset {
         column: &str,
         value: &TableKey,
     ) -> Result<Vec<TableRowRef<'_>>, DataTableError> {
+        Ok(self.find_by_index_ref(column, value.as_ref())?.collect())
+    }
+
+    /// Borrows the matching range of an index in primary-key order.
+    pub fn find_by_index_ref<'a>(
+        &'a self,
+        column: &str,
+        query: TableKeyRef<'_>,
+    ) -> Result<impl ExactSizeIterator<Item = TableRowRef<'a>> + use<'a>, DataTableError> {
         let schema = &self.0.schema;
         let position = *schema
             .positions
@@ -220,7 +229,6 @@ impl DataTableAsset {
         if !definition.indexed {
             return Err(DataTableError::NotIndexed(column.to_owned()));
         }
-        let query = value.as_ref();
         if query.kind() != definition.kind {
             return Err(DataTableError::IndexKeyType {
                 column: column.to_owned(),
@@ -235,7 +243,15 @@ impl DataTableAsset {
         };
         let start = index.partition_point(|&row| key(row) < Some(query));
         let end = index.partition_point(|&row| key(row) <= Some(query));
-        Ok(index[start..end].iter().map(|&row| self.row(row)).collect())
+        Ok(index[start..end].iter().map(|&row| self.row(row)))
+    }
+
+    pub fn find_by_index_str<'a>(
+        &'a self,
+        column: &str,
+        value: &str,
+    ) -> Result<impl ExactSizeIterator<Item = TableRowRef<'a>> + use<'a>, DataTableError> {
+        self.find_by_index_ref(column, TableKeyRef::String(value))
     }
 
     fn row(&self, index: usize) -> TableRowRef<'_> {
@@ -254,6 +270,10 @@ pub struct TableRowRef<'a> {
 }
 
 impl<'a> TableRowRef<'a> {
+    pub(super) fn matches_schema(self, schema: &TableSchema) -> bool {
+        std::ptr::eq(self.schema, schema) || self.schema == schema
+    }
+
     #[must_use]
     pub fn key(self) -> TableKeyRef<'a> {
         self.schema
@@ -264,8 +284,11 @@ impl<'a> TableRowRef<'a> {
 
     #[must_use]
     pub fn get(self, column: &str) -> Option<&'a ComponentValue> {
-        self.schema
-            .resolve_cell(self.cells, *self.schema.positions.get(column)?)
+        self.cell(*self.schema.positions.get(column)?)
+    }
+
+    pub(super) fn cell(self, column: usize) -> Option<&'a ComponentValue> {
+        self.schema.resolve_cell(self.cells, column)
     }
 
     /// Decodes a column through its `SchemaValue` codec. An absent cell is passed as `Null`.

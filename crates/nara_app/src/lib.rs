@@ -237,10 +237,6 @@ fn built_in_schedules() -> impl Iterator<Item = InternedScheduleLabel> {
         ])
 }
 
-fn is_built_in_schedule(label: InternedScheduleLabel) -> bool {
-    built_in_schedules().any(|built_in| built_in == label)
-}
-
 /// Broad fixed-update phases for plugins that span multiple simulation stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SystemSet)]
 pub enum FixedUpdateSet {
@@ -373,6 +369,15 @@ impl AppRunError {
 impl From<PluginError> for AppRunError {
     fn from(error: PluginError) -> Self {
         Self::Plugin { error }
+    }
+}
+
+impl From<AddPluginsError> for AppRunError {
+    fn from(error: AddPluginsError) -> Self {
+        match error {
+            AddPluginsError::Plan(error) => Self::runner(error.to_string()),
+            AddPluginsError::Plugin(error) => error.error().clone().into(),
+        }
     }
 }
 
@@ -519,8 +524,7 @@ impl App {
         let mut schedule_execution = HashMap::new();
         for label in built_in_schedules() {
             let mut schedule = Schedule::new(label);
-            let execution = execution::ScheduleExecution::new(reporter.clone());
-            execution.protect_lifecycle();
+            let execution = execution::ScheduleExecution::new(reporter.clone(), true);
             ExecutionProfile::Serial.configure_executor(&mut schedule, execution.clone());
             schedule_execution.insert(label, execution);
             schedules.insert(schedule);

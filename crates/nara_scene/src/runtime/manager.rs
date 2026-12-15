@@ -186,6 +186,28 @@ pub enum SceneLoadState {
     Failed(String),
 }
 
+impl SceneLoadState {
+    #[must_use]
+    pub const fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    #[must_use]
+    pub const fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+
+    /// Fraction of the scene and its required dependencies that have loaded.
+    #[must_use]
+    pub fn fraction(&self) -> f32 {
+        match *self {
+            Self::LoadingScene | Self::Failed(_) => 0.0,
+            Self::LoadingDependencies { loaded, total } => dependency_fraction(loaded, total),
+            Self::Ready => 1.0,
+        }
+    }
+}
+
 /// Identifies one preload request before it is consumed by an activation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ScenePreloadId(u64);
@@ -203,6 +225,33 @@ pub enum SceneLoadProgress {
     /// The asset mount, scene, or a prepared dependency changed.
     Stale,
     Failed(String),
+}
+
+impl SceneLoadProgress {
+    #[must_use]
+    pub const fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    /// Reports a load error. An invalidated preload has the separate `Stale` state.
+    #[must_use]
+    pub const fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+
+    /// Fraction of the scene and its required dependencies that have loaded.
+    #[must_use]
+    pub fn fraction(&self) -> f32 {
+        match *self {
+            Self::LoadingScene | Self::Stale | Self::Failed(_) => 0.0,
+            Self::LoadingDependencies { loaded, total } => dependency_fraction(loaded, total),
+            Self::Ready => 1.0,
+        }
+    }
+}
+
+fn dependency_fraction(loaded: usize, total: usize) -> f32 {
+    ((loaded.min(total) as f64 + 1.0) / (total as f64 + 1.0)) as f32
 }
 
 #[derive(Message, Debug, Clone, PartialEq, Eq)]
@@ -743,6 +792,20 @@ pub struct SceneSpawnOptions {
     pub unknown_components: UnknownComponentPolicy,
     /// Preview hosts may lack loaders for products used only by game systems.
     pub skip_unregistered_dependencies: bool,
+}
+
+impl SceneSpawnOptions {
+    #[must_use]
+    pub const fn with_unknown_components(mut self, policy: UnknownComponentPolicy) -> Self {
+        self.unknown_components = policy;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_skip_unregistered_dependencies(mut self, skip: bool) -> Self {
+        self.skip_unregistered_dependencies = skip;
+        self
+    }
 }
 
 /// Options for additive prefab-style scene instantiation without replacing the main scene.

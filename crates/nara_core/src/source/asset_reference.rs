@@ -1,4 +1,8 @@
-use std::fmt::{self, Display, Formatter};
+use std::{
+    borrow::Borrow,
+    fmt::{self, Display, Formatter},
+    str::FromStr,
+};
 
 use crate::UuidIdError;
 
@@ -32,6 +36,34 @@ impl AssetPath {
 impl Display for AssetPath {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AssetPath {
+    type Err = AssetPathError;
+
+    fn from_str(path: &str) -> Result<Self, Self::Err> {
+        Self::new(path)
+    }
+}
+
+impl TryFrom<&str> for AssetPath {
+    type Error = AssetPathError;
+
+    fn try_from(path: &str) -> Result<Self, Self::Error> {
+        Self::new(path)
+    }
+}
+
+impl Borrow<str> for AssetPath {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for AssetPath {
+    fn as_ref(&self) -> &str {
+        self.as_str()
     }
 }
 
@@ -177,6 +209,18 @@ impl AssetRef {
 impl From<AssetProductRef> for AssetRef {
     fn from(reference: AssetProductRef) -> Self {
         Self::product(reference)
+    }
+}
+
+impl From<AssetId> for AssetRef {
+    fn from(id: AssetId) -> Self {
+        Self::StableId(id)
+    }
+}
+
+impl From<AssetPath> for AssetRef {
+    fn from(path: AssetPath) -> Self {
+        Self::Path(path)
     }
 }
 

@@ -1,12 +1,13 @@
 use std::{
+    cmp::Ordering,
     collections::{HashMap, hash_map::Entry},
     fmt::{self, Debug, Formatter},
     hash::{Hash, Hasher},
     marker::PhantomData,
-    sync::Arc,
+    num::NonZeroU64,
 };
 
-use crate::revision::{RevisionCounter, RevisionIdentity};
+use crate::revision::{RevisionCounter, RevisionIdentity, allocate_revision_id};
 use crate::{
     AssetError, AssetEventKind, AssetEvents, AssetHandleId, AssetServer, AssetStateError,
     AssetStates, AssetVersion, LoadState,
@@ -55,6 +56,12 @@ impl<T> Debug for Handle<T> {
     }
 }
 
+impl<T> fmt::Display for Handle<T> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.id.raw(), formatter)
+    }
+}
+
 impl<T> PartialEq for Handle<T> {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
@@ -63,6 +70,18 @@ impl<T> PartialEq for Handle<T> {
 
 impl<T> Eq for Handle<T> {}
 
+impl<T> PartialOrd for Handle<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T> Ord for Handle<T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.id.cmp(&other.id)
+    }
+}
+
 impl<T> Hash for Handle<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.id.hash(state);
@@ -70,7 +89,7 @@ impl<T> Hash for Handle<T> {
 }
 
 /// Identity of a stored value revision, used by renderer caches.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AssetSlotRevision(RevisionIdentity);
 
 impl AssetSlotRevision {
@@ -108,7 +127,7 @@ struct Slot<T> {
 #[cfg_attr(feature = "runtime", derive(nara_ecs::Resource))]
 pub struct Assets<T: Asset> {
     values: HashMap<AssetHandleId, Slot<T>>,
-    identity: Arc<()>,
+    identity: NonZeroU64,
     changes: RevisionCounter,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     pub(crate) reload_preview: HashMap<AssetHandleId, crate::PreparedAsset<T>>,
@@ -127,7 +146,7 @@ impl<T: Asset> Default for Assets<T> {
     fn default() -> Self {
         Self {
             values: HashMap::new(),
-            identity: Arc::new(()),
+            identity: allocate_revision_id(),
             changes: RevisionCounter::default(),
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             reload_preview: HashMap::new(),
@@ -246,6 +265,12 @@ impl<T: Asset> Assets<T> {
         self.values.contains_key(&id)
     }
 
+    /// Returns whether the handle has a resident value in this store.
+    #[must_use]
+    pub fn contains(&self, handle: Handle<T>) -> bool {
+        self.contains_id(handle.id())
+    }
+
     pub fn get_mut(&mut self, handle: Handle<T>) -> Option<&mut T> {
         let slot = self.values.get_mut(&handle.id())?;
         self.changes.advance();
@@ -268,7 +293,7 @@ impl<T: Asset> Assets<T> {
         self.changes.advance();
         slot.revision.advance();
         let revision = AssetSlotRevision(RevisionIdentity::capture(
-            &self.identity,
+            self.identity,
             Some(&slot.revision),
         ));
         states.set_modified_in_place(id, version, revision);
@@ -286,7 +311,7 @@ impl<T: Asset> Assets<T> {
     #[must_use]
     pub fn store_revision(&self) -> AssetSlotRevision {
         AssetSlotRevision(RevisionIdentity::capture(
-            &self.identity,
+            self.identity,
             Some(&self.changes),
         ))
     }
@@ -328,7 +353,7 @@ impl<T: Asset> Assets<T> {
     #[must_use]
     pub fn slot_revision(&self, handle: Handle<T>) -> AssetSlotRevision {
         AssetSlotRevision(RevisionIdentity::capture(
-            &self.identity,
+            self.identity,
             self.values.get(&handle.id()).map(|slot| &slot.revision),
         ))
     }
@@ -337,6 +362,20 @@ impl<T: Asset> Assets<T> {
         self.values
             .iter()
             .map(|(id, slot)| (Handle::new(*id), &slot.value))
+    }
+
+    /// Iterates over resident assets. Each yielded value advances its slot and store revisions.
+    pub fn iter_mut(&mut self) -> impl ExactSizeIterator<Item = (Handle<T>, &mut T)> {
+        let changes = &mut self.changes;
+        self.values.iter_mut().map(move |(id, slot)| {
+            changes.advance();
+            slot.revision.advance();
+            (Handle::new(*id), &mut slot.value)
+        })
+    }
+
+    pub fn values(&self) -> impl ExactSizeIterator<Item = &T> {
+        self.values.values().map(|slot| &slot.value)
     }
 
     #[must_use]

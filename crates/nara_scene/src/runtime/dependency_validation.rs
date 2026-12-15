@@ -191,8 +191,8 @@ pub(super) fn optional_scene_products(
         return Ok(OptionalProducts::new());
     }
     let scene = CookedScene::parse(asset.bytes())?;
-    let registry = world.resource::<SceneRegistry>();
-    let prepared = scene.prepare_with_policy(&registry.native, UnknownComponentPolicy::Skip)?;
+    let registry = world.resource::<SceneRegistry>().loader.native_registry()?;
+    let prepared = scene.prepare_with_policy(&registry, UnknownComponentPolicy::Skip)?;
     Ok(optional_products(world, &prepared))
 }
 

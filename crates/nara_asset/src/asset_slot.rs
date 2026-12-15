@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::{Asset, AssetProductRef, Handle};
+use crate::{Asset, AssetId, AssetProductRef, Handle};
 
 /// An authored asset product, a runtime slot, or shared immutable data supplied by code.
 /// Equality compares product references, handles, and shared allocation identities.
@@ -36,6 +36,19 @@ impl<T: Asset> AssetSlot<T> {
             Self::Inline(asset) => Some(asset),
             Self::Product(_) | Self::Handle(_) => None,
         }
+    }
+
+    #[must_use]
+    pub const fn handle_ref(&self) -> Option<Handle<T>> {
+        match self {
+            Self::Handle(handle) => Some(*handle),
+            Self::Product(_) | Self::Inline(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline(_))
     }
 }
 
@@ -81,6 +94,12 @@ impl<'de, T: Asset> serde::Deserialize<'de> for AssetSlot<T> {
 impl<T: Asset> From<AssetProductRef> for AssetSlot<T> {
     fn from(reference: AssetProductRef) -> Self {
         Self::product(reference)
+    }
+}
+
+impl<T: Asset> From<AssetId> for AssetSlot<T> {
+    fn from(id: AssetId) -> Self {
+        Self::product(AssetProductRef::primary(id))
     }
 }
 
@@ -137,3 +156,26 @@ pub struct AssetResolution<'a, T: Asset> {
 mod resolver;
 #[cfg(feature = "runtime")]
 pub use resolver::{AssetResolver, AssetSnapshots};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asset_slot_conversions_keep_the_three_storage_kinds_distinct() {
+        let id: AssetId = "0193f100-2222-7000-8000-000000000011".parse().unwrap();
+        let product = AssetSlot::<u32>::from(id);
+        assert_eq!(product.product_ref(), Some(AssetProductRef::primary(id)));
+        assert_eq!(product.handle_ref(), None);
+        assert!(!product.is_inline());
+
+        let handle = Handle::new(crate::AssetHandleId::from_raw(1));
+        let resident = AssetSlot::<u32>::from(handle);
+        assert_eq!(resident.handle_ref(), Some(handle));
+        assert!(!resident.is_inline());
+
+        let inline = AssetSlot::<u32>::inline(5);
+        assert_eq!(inline.handle_ref(), None);
+        assert!(inline.is_inline());
+    }
+}

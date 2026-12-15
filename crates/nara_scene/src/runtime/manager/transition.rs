@@ -32,6 +32,16 @@ pub enum SceneTransitionKind {
 }
 
 impl SceneTransitionKind {
+    /// Uses the same duration for the exit and entry fades, with no minimum loading hold.
+    #[must_use]
+    pub const fn fade(duration: Duration) -> Self {
+        Self::Fade {
+            out_duration: duration,
+            hold_min_duration: Duration::ZERO,
+            in_duration: duration,
+        }
+    }
+
     fn durations(self) -> (Duration, Duration, Duration) {
         match self {
             Self::Immediate => (Duration::ZERO, Duration::ZERO, Duration::ZERO),
@@ -93,6 +103,24 @@ impl SceneTransitionRequest {
             hold_min_duration: None,
             clock: SceneTransitionClock::Real,
         }
+    }
+
+    #[must_use]
+    pub const fn with_options(mut self, options: SceneInstantiateOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_hold_min_duration(mut self, duration: Duration) -> Self {
+        self.hold_min_duration = Some(duration);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_clock(mut self, clock: SceneTransitionClock) -> Self {
+        self.clock = clock;
+        self
     }
 }
 
@@ -436,7 +464,7 @@ fn loading_phase(
     };
     Ok((
         SceneTransitionPhase::Loading {
-            progress: loaded as f32 / total as f32,
+            progress: progress.fraction(),
             loaded,
             total,
         },

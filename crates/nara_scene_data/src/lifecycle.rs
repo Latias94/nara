@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeSet, btree_set},
+    fmt,
+    iter::Map,
+    time::Duration,
+};
 
 use nara_app::{App, CoreStage, FixedTime, FixedUpdateSet, PluginError, RealTime, VirtualTime};
 use nara_core::{Timer, TimerMode};
@@ -232,7 +237,44 @@ impl Tags {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.into_iter()
+    }
+}
+
+impl IntoIterator for Tags {
+    type Item = String;
+    type IntoIter = btree_set::IntoIter<String>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Tags {
+    type Item = &'a str;
+    type IntoIter = Map<btree_set::Iter<'a, String>, fn(&String) -> &str>;
+
+    fn into_iter(self) -> Self::IntoIter {
         self.0.iter().map(String::as_str)
+    }
+}
+
+impl From<&[&str]> for Tags {
+    fn from(tags: &[&str]) -> Self {
+        tags.iter().copied().collect()
+    }
+}
+
+impl fmt::Display for Tags {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut tags = self.iter();
+        if let Some(first) = tags.next() {
+            formatter.write_str(first)?;
+            for tag in tags {
+                write!(formatter, ", {tag}")?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -253,6 +295,17 @@ mod tests {
 
     use super::{DespawnAfter, Tags};
     use crate::{SpatialPlugin, spatial::Spatial3dPlugin};
+
+    #[test]
+    fn tags_iterate_and_display_in_deduplicated_order() {
+        let tags = Tags::from(["player", "friendly", "player"].as_slice());
+        assert_eq!(
+            (&tags).into_iter().collect::<Vec<_>>(),
+            ["friendly", "player"]
+        );
+        assert_eq!(tags.to_string(), "friendly, player");
+        assert_eq!(tags.into_iter().collect::<Vec<_>>(), ["friendly", "player"]);
+    }
 
     #[test]
     fn despawn_after_respects_virtual_and_real_clocks() {

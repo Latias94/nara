@@ -105,11 +105,11 @@ pub use schema::{
     AliasError, BitmaskPatch, CatalogFingerprint, CatalogFingerprintParseError,
     ComponentCapability, ComponentEnumVariant, ComponentFieldEditorHint, ComponentFieldId,
     ComponentFieldIdError, ComponentFieldSchema, ComponentMemberPath, ComponentMemberPathError,
-    ComponentMemberPathSegment, ComponentNumericDomain, ComponentPropertyKey, ComponentSchema,
-    ComponentSchemaCatalog, ComponentSchemaVersion, ComponentShapeError, ComponentShapeErrorKind,
-    ComponentShapeMember, ComponentTypeId, ComponentTypeIdError, ComponentValueKind,
-    ComponentValueShape, SchemaHash, SetPatch, TypeSchema, same_set_members, sort_set_items,
-    validate_bitmask_registry_name,
+    ComponentMemberPathSegment, ComponentNumericDomain, ComponentPropertyKey,
+    ComponentRecordSchema, ComponentSchema, ComponentSchemaCatalog, ComponentSchemaVersion,
+    ComponentShapeError, ComponentShapeErrorKind, ComponentShapeMember, ComponentTypeId,
+    ComponentTypeIdError, ComponentValueKind, ComponentValueShape, SchemaHash, SetPatch,
+    TypeSchema, same_set_members, sort_set_items, validate_bitmask_registry_name,
 };
 pub use schema_properties::{SchemaPropertyError, SchemaPropertyOps, SchemaPropertyValues};
 #[cfg(any(feature = "serde", feature = "postcard"))]
@@ -132,13 +132,13 @@ pub mod __macro_support {
     pub use crate::{
         AssetReferenceDemand, ComponentCapability, ComponentCodecError, ComponentEnumVariant,
         ComponentFieldEditorHint, ComponentFieldId, ComponentFieldPath, ComponentFieldPathSegment,
-        ComponentFieldSchema, ComponentFloat, ComponentNumericBound, ComponentSchemaVersion,
-        ComponentShapeMember, ComponentTypeId, ComponentValue, ComponentValueRef,
-        ComponentValueShape, Schema, SchemaValue, TypeSchema,
+        ComponentFieldSchema, ComponentFloat, ComponentNumericBound, ComponentRecordSchema,
+        ComponentSchemaVersion, ComponentShapeMember, ComponentTypeId, ComponentValue,
+        ComponentValueRef, ComponentValueShape, Schema, SchemaValue, TypeSchema,
         authoring::{
             BitmaskStorage, PersistentNumericField, PreparedValueWrite, decode_persistent_field,
-            decode_record_member, encode_persistent_field, read_persistent_field, split_field_path,
-            update_schema_field, validate_bitmask,
+            decode_record_cell, decode_record_member, encode_persistent_field,
+            read_persistent_field, split_field_path, update_schema_field, validate_bitmask,
         },
         validate_component_value,
     };

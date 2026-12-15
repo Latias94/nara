@@ -37,6 +37,19 @@ fn startup_deadline_uses_real_time_and_can_be_disabled() {
     assert!(!StartupDeadline(None).expired(Duration::MAX));
 }
 
+#[test]
+fn save_slot_key_string_traits_share_the_same_validation() {
+    use std::collections::BTreeSet;
+
+    let key: SaveSlotKey = "chapter_1".parse().unwrap();
+    assert_eq!(key, SaveSlotKey::try_from("chapter_1").unwrap());
+    assert_eq!(key.to_string(), "chapter_1");
+    assert_eq!(key.as_ref(), "chapter_1");
+    assert!(BTreeSet::from([key]).contains("chapter_1"));
+    assert!("../save".parse::<SaveSlotKey>().is_err());
+    assert!(SaveSlotKey::try_from("../save").is_err());
+}
+
 async fn recover_uncertain_and_aborted_writes() {
     let config = config();
     let backend = MemorySaveBackend::default();
@@ -123,11 +136,12 @@ async fn recover_newer_revision_and_skip_redundant_write() {
 mod native {
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     use bevy_ecs::world::World;
     use nara_app::tasks::block_on;
+    use nara_reflect::{ComponentCodecError, ComponentValue, ComponentValueRef, TypeSchema};
 
     use super::*;
     use crate::{
@@ -160,6 +174,73 @@ mod native {
         managed.checkpoint_blocking(updated.clone()).unwrap();
         assert_eq!(managed.snapshot(), Some(&updated));
         assert_eq!(store.load::<Progress>(key.as_str()).unwrap(), updated);
+    }
+
+    #[test]
+    fn session_builds_metadata_once_for_loads_commits_and_backup_validation() {
+        static BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+        #[derive(Clone)]
+        struct Counted(Progress);
+
+        impl Schema for Counted {
+            const COMPONENT_ID: &'static str = Progress::COMPONENT_ID;
+
+            fn type_schema() -> Result<TypeSchema, ComponentCodecError> {
+                BUILDS.fetch_add(1, Ordering::Relaxed);
+                Progress::type_schema()
+            }
+
+            fn decode_component(value: ComponentValueRef<'_>) -> Result<Self, ComponentCodecError> {
+                Progress::decode_component(value).map(Self)
+            }
+
+            fn encode_component(&self) -> Result<ComponentValue, ComponentCodecError> {
+                self.0.encode_component()
+            }
+
+            fn decode_postcard(bytes: &[u8]) -> Result<Self, ComponentCodecError> {
+                Progress::decode_postcard(bytes).map(Self)
+            }
+
+            fn encode_postcard(&self) -> Result<Vec<u8>, ComponentCodecError> {
+                self.0.encode_postcard()
+            }
+        }
+
+        block_on(async {
+            let initial = config();
+            let config =
+                SaveManagerConfig::<Counted>::with_namespace(initial.namespace, initial.slot);
+            let backend = MemorySaveBackend::default();
+            let store = SaveStore::with_backend(backend.clone());
+            store
+                .commit_async(&config.slot, None, SaveOperationId(1), &Progress::new(1, 0))
+                .await
+                .unwrap();
+            let mut session = Session::new(&config, SaveStore::with_backend(backend.clone()));
+            session.advance(|_| unreachable!(), false).await.unwrap();
+            assert_eq!(
+                session.view.snapshot.as_deref().unwrap().0,
+                Progress::new(1, 0)
+            );
+            for level in 2..=3 {
+                let previous = store.export_async(&config.slot).await.unwrap().unwrap();
+                session.queue(Counted(Progress::new(level, 0)), false);
+                session
+                    .advance(|_| Ok(SaveOperationId(level.into())), true)
+                    .await
+                    .unwrap();
+                let raw = backend.load_slot(&config.slot).await.unwrap().unwrap();
+                assert_eq!(raw.backup(), Some(previous.as_slice()));
+            }
+            session.advance(|_| unreachable!(), true).await.unwrap();
+            assert_eq!(
+                session.view.snapshot.as_deref().unwrap().0,
+                Progress::new(3, 0)
+            );
+            assert_eq!(BUILDS.load(Ordering::Relaxed), 1);
+        });
     }
 
     #[test]
@@ -209,6 +290,20 @@ mod native {
         let slot = manager.get(old.slot.as_str()).unwrap();
         assert_eq!(slot.snapshot(), Some(&migrated));
         assert_eq!(slot.last_receipt().unwrap().revision.revision, 2);
+        assert!(manager.is_ready(old.slot.as_str()));
+        assert_eq!(
+            manager.status(other_key.as_str()),
+            Some(&SaveSlotStatus::Ready)
+        );
+        assert_eq!(
+            manager.slot_names().collect::<Vec<_>>(),
+            [old.slot.as_str(), other_key.as_str()]
+        );
+        assert_eq!(manager.iter().len(), 2);
+        assert!(matches!(
+            manager.checkpoint("missing", migrated.clone()),
+            Err(SaveError::NotFound(_))
+        ));
         let persisted = block_on(store.backend().load_slot(&old.slot))
             .unwrap()
             .unwrap();
@@ -219,9 +314,12 @@ mod native {
         );
 
         manager
+            .checkpoint(other_key.as_str(), migrated.clone())
+            .unwrap();
+        manager
             .get_mut(other_key.as_str())
             .unwrap()
-            .checkpoint_blocking(migrated.clone())
+            .flush_blocking()
             .unwrap();
         let slot = manager.get_mut(old.slot.as_str()).unwrap();
         slot.delete_blocking().unwrap();
@@ -232,10 +330,7 @@ mod native {
                 .unwrap()
                 .is_tombstone()
         );
-        assert_eq!(
-            manager.get(other_key.as_str()).unwrap().snapshot(),
-            Some(&migrated)
-        );
+        assert_eq!(manager.snapshot(other_key.as_str()), Some(&migrated));
         app.update_with_delta(Duration::from_secs(1)).unwrap();
     }
 

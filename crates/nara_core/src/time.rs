@@ -4,7 +4,7 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TimerMode {
-    /// Runs once and stays finished until [`Timer::reset`] is called.
+    /// Runs once and stays finished until reset or moved below its duration.
     #[default]
     Once,
     /// Wraps around on completion and records how many intervals elapsed in the tick.
@@ -128,9 +128,7 @@ impl Timer {
 
     pub fn set_duration(&mut self, duration: Duration) {
         self.duration = duration;
-        if self.mode == TimerMode::Once && self.elapsed >= self.duration {
-            self.elapsed = self.duration;
-        }
+        self.reconcile_elapsed();
     }
 
     #[must_use]
@@ -143,8 +141,22 @@ impl Timer {
         self.elapsed.as_secs_f32()
     }
 
+    #[must_use]
+    pub fn elapsed_secs_f64(&self) -> f64 {
+        self.elapsed.as_secs_f64()
+    }
+
     pub fn set_elapsed(&mut self, elapsed: Duration) {
         self.elapsed = elapsed;
+        self.reconcile_elapsed();
+    }
+
+    fn reconcile_elapsed(&mut self) {
+        self.finished = self.mode == TimerMode::Once && self.elapsed >= self.duration;
+        if self.finished {
+            self.elapsed = self.duration;
+        }
+        self.times_finished_this_tick = 0;
     }
 
     #[must_use]
@@ -284,6 +296,42 @@ mod tests {
     use std::time::Duration;
 
     use super::{Stopwatch, Timer, TimerMode};
+
+    #[test]
+    fn seeking_or_retiming_reconciles_one_shot_completion() {
+        let mut timer = Timer::new(Duration::from_secs(2), TimerMode::Once);
+        timer.set_elapsed(Duration::from_secs(3));
+        assert!(timer.finished());
+        assert!(!timer.just_finished());
+        assert_eq!(timer.elapsed_secs_f64(), 2.0);
+
+        timer.set_duration(Duration::from_secs(4));
+        assert!(!timer.finished());
+        assert_eq!(timer.remaining(), Duration::from_secs(2));
+        timer.tick(Duration::from_secs(2));
+        assert!(timer.just_finished());
+
+        timer.set_elapsed(Duration::from_millis(1500));
+        assert!(!timer.finished());
+        assert!(!timer.just_finished());
+        timer.set_duration(Duration::from_secs(1));
+        assert!(timer.finished());
+        assert_eq!(timer.elapsed(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn retiming_repeating_timer_leaves_completions_to_the_next_tick() {
+        let mut timer = Timer::new(Duration::from_secs(1), TimerMode::Repeating);
+        timer.tick(Duration::from_millis(1200));
+        assert!(timer.just_finished());
+        timer.set_elapsed(Duration::from_millis(600));
+        timer.set_duration(Duration::from_millis(250));
+        assert!(!timer.finished());
+        assert!(!timer.just_finished());
+        timer.tick(Duration::ZERO);
+        assert_eq!(timer.times_finished_this_tick(), 2);
+        assert_eq!(timer.elapsed(), Duration::from_millis(100));
+    }
 
     #[test]
     fn once_timer_finishes_once_and_resets() {

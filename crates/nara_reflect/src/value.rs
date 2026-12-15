@@ -13,7 +13,7 @@ use crate::{
     codec::ComponentCodecError,
     path::{
         ComponentFieldPath, ComponentFieldPathError, ComponentFieldPathSegment,
-        ComponentVariantMismatch, component_path_with,
+        ComponentVariantMismatch,
     },
     schema::{ComponentShapeError, ComponentValueKind, validate_component_value_tree},
 };
@@ -67,8 +67,9 @@ impl<'de> serde::Deserialize<'de> for ComponentFloat {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub enum ComponentValue {
+    #[default]
     Null,
     Bool(bool),
     I64(i64),
@@ -84,6 +85,39 @@ pub enum ComponentValue {
     PackedI32(Vec<i32>),
     PackedF32(Vec<f32>),
     Bytes(Vec<u8>),
+}
+
+macro_rules! component_value_from {
+    ($variant:ident: $($source:ty),+ $(,)?) => {$(
+        impl From<$source> for ComponentValue {
+            fn from(value: $source) -> Self {
+                Self::$variant(value.into())
+            }
+        }
+    )+};
+}
+
+component_value_from!(Bool: bool);
+component_value_from!(I64: i32, i64);
+component_value_from!(U64: u32, u64);
+component_value_from!(String: &str, String);
+component_value_from!(AssetReference: AssetId);
+component_value_from!(EntityReference: EntityUuid);
+
+impl TryFrom<f32> for ComponentValue {
+    type Error = ComponentValueError;
+
+    fn try_from(value: f32) -> Result<Self, Self::Error> {
+        Self::f64(value.into())
+    }
+}
+
+impl TryFrom<f64> for ComponentValue {
+    type Error = ComponentValueError;
+
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        Self::f64(value)
+    }
 }
 
 #[cfg(any(feature = "serde", feature = "postcard"))]
@@ -153,10 +187,36 @@ impl ComponentValue {
 
     #[must_use]
     pub fn get(&self, field: &str) -> Option<&ComponentValue> {
+        self.as_map()?.get(field)
+    }
+
+    #[must_use]
+    pub const fn as_map(&self) -> Option<&BTreeMap<String, ComponentValue>> {
         match self {
-            Self::Map(fields) => fields.get(field),
+            Self::Map(fields) => Some(fields),
             _ => None,
         }
+    }
+
+    #[must_use]
+    pub fn as_list(&self) -> Option<&[ComponentValue]> {
+        match self {
+            Self::List(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
     }
 
     pub fn field(&self, field: &str) -> Result<&ComponentValue, ComponentCodecError> {
@@ -189,49 +249,53 @@ impl ComponentValue {
         &self,
         path: &ComponentFieldPath,
     ) -> Result<&ComponentValue, ComponentFieldPathError> {
-        let mut current = self;
-        let mut visited = Vec::new();
+        self.get_path_segments(path.segments())
+    }
 
-        for segment in path.segments() {
+    fn get_path_segments(
+        &self,
+        segments: &[ComponentFieldPathSegment],
+    ) -> Result<&ComponentValue, ComponentFieldPathError> {
+        let mut current = self;
+
+        for (depth, segment) in segments.iter().enumerate() {
+            let parent_path = || ComponentFieldPath::new(segments[..depth].iter().cloned());
+            let child_path = || ComponentFieldPath::new(segments[..=depth].iter().cloned());
             match segment {
                 ComponentFieldPathSegment::Field(field) => {
-                    let child_path = component_path_with(&visited, segment);
                     let ComponentValue::Map(fields) = current else {
                         return Err(ComponentFieldPathError::ExpectedMap {
-                            path: ComponentFieldPath::new(visited.iter().cloned()),
+                            path: parent_path(),
                         });
                     };
                     current =
                         fields
                             .get(field)
                             .ok_or_else(|| ComponentFieldPathError::MissingField {
-                                path: child_path,
+                                path: child_path(),
                                 field: field.clone(),
                             })?;
                 }
                 ComponentFieldPathSegment::Variant(expected) => {
-                    current = current
-                        .variant_payload(expected, || component_path_with(&visited, segment))?;
+                    current = current.variant_payload(expected, child_path)?;
                 }
                 ComponentFieldPathSegment::Index(index) => {
-                    let child_path = component_path_with(&visited, segment);
                     let ComponentValue::List(items) = current else {
                         return Err(ComponentFieldPathError::ExpectedList {
-                            path: ComponentFieldPath::new(visited.iter().cloned()),
+                            path: parent_path(),
                         });
                     };
                     let requested_index = *index;
                     let item_index = usize::try_from(requested_index).unwrap_or(usize::MAX);
-                    current = items.get(item_index).ok_or({
+                    current = items.get(item_index).ok_or_else(|| {
                         ComponentFieldPathError::IndexOutOfBounds {
-                            path: child_path,
+                            path: child_path(),
                             index: requested_index,
                             len: items.len(),
                         }
                     })?;
                 }
             }
-            visited.push(segment.clone());
         }
 
         Ok(current)
@@ -256,8 +320,7 @@ impl ComponentValue {
         if let Some((ComponentFieldPathSegment::Index(index), parent)) =
             path.segments().split_last()
         {
-            let parent = ComponentFieldPath::new(parent.iter().cloned());
-            let value = self.get_path(&parent)?;
+            let value = self.get_path_segments(parent)?;
             if let Some(len) = value.packed_len() {
                 let item = packed_index(path, *index, len)?;
                 match value {
@@ -290,12 +353,14 @@ impl ComponentValue {
             .split_last()
             .ok_or(ComponentFieldPathError::EmptyPath)?;
         let parent = self.get_path_mut_segments(parent_segments)?;
-        let parent_path = ComponentFieldPath::new(parent_segments.iter().cloned());
+        let parent_path = || ComponentFieldPath::new(parent_segments.iter().cloned());
 
         match last {
             ComponentFieldPathSegment::Field(field) => {
                 let ComponentValue::Map(fields) = parent else {
-                    return Err(ComponentFieldPathError::ExpectedMap { path: parent_path });
+                    return Err(ComponentFieldPathError::ExpectedMap {
+                        path: parent_path(),
+                    });
                 };
                 Ok(fields.insert(field.clone(), value))
             }
@@ -308,14 +373,15 @@ impl ComponentValue {
                     return result.map(Some);
                 }
                 let ComponentValue::List(items) = parent else {
-                    return Err(ComponentFieldPathError::ExpectedList { path: parent_path });
+                    return Err(ComponentFieldPathError::ExpectedList {
+                        path: parent_path(),
+                    });
                 };
-                let target_path = component_path_with(parent_segments, last);
                 let requested_index = *index;
                 let item_index = usize::try_from(requested_index).unwrap_or(usize::MAX);
                 if item_index >= items.len() {
                     return Err(ComponentFieldPathError::IndexOutOfBounds {
-                        path: target_path,
+                        path: path.clone(),
                         index: requested_index,
                         len: items.len(),
                     });
@@ -338,23 +404,23 @@ impl ComponentValue {
             .split_last()
             .ok_or(ComponentFieldPathError::EmptyPath)?;
         let parent = self.get_path_mut_segments(parent_segments)?;
-        let parent_path = ComponentFieldPath::new(parent_segments.iter().cloned());
+        let parent_path = || ComponentFieldPath::new(parent_segments.iter().cloned());
 
         match last {
             ComponentFieldPathSegment::Field(field) => {
-                let target_path = component_path_with(parent_segments, last);
                 let ComponentValue::Map(fields) = parent else {
-                    return Err(ComponentFieldPathError::ExpectedMap { path: parent_path });
-                };
-                if !fields.contains_key(field) {
-                    return Err(ComponentFieldPathError::MissingField {
-                        path: target_path,
-                        field: field.clone(),
+                    return Err(ComponentFieldPathError::ExpectedMap {
+                        path: parent_path(),
                     });
-                }
-                Ok(fields
-                    .insert(field.clone(), value)
-                    .expect("field presence checked before replacement"))
+                };
+                let current =
+                    fields
+                        .get_mut(field)
+                        .ok_or_else(|| ComponentFieldPathError::MissingField {
+                            path: path.clone(),
+                            field: field.clone(),
+                        })?;
+                Ok(std::mem::replace(current, value))
             }
             ComponentFieldPathSegment::Variant(expected) => {
                 let payload = parent.variant_payload_mut(expected, || path.clone())?;
@@ -365,14 +431,15 @@ impl ComponentValue {
                     return result;
                 }
                 let ComponentValue::List(items) = parent else {
-                    return Err(ComponentFieldPathError::ExpectedList { path: parent_path });
+                    return Err(ComponentFieldPathError::ExpectedList {
+                        path: parent_path(),
+                    });
                 };
-                let target_path = component_path_with(parent_segments, last);
                 let requested_index = *index;
                 let item_index = usize::try_from(requested_index).unwrap_or(usize::MAX);
                 if item_index >= items.len() {
                     return Err(ComponentFieldPathError::IndexOutOfBounds {
-                        path: target_path,
+                        path: path.clone(),
                         index: requested_index,
                         len: items.len(),
                     });
@@ -391,18 +458,19 @@ impl ComponentValue {
             .split_last()
             .ok_or(ComponentFieldPathError::EmptyPath)?;
         let parent = self.get_path_mut_segments(parent_segments)?;
-        let parent_path = ComponentFieldPath::new(parent_segments.iter().cloned());
+        let parent_path = || ComponentFieldPath::new(parent_segments.iter().cloned());
 
         match last {
             ComponentFieldPathSegment::Field(field) => {
-                let target_path = component_path_with(parent_segments, last);
                 let ComponentValue::Map(fields) = parent else {
-                    return Err(ComponentFieldPathError::ExpectedMap { path: parent_path });
+                    return Err(ComponentFieldPathError::ExpectedMap {
+                        path: parent_path(),
+                    });
                 };
                 fields
                     .remove(field)
-                    .ok_or(ComponentFieldPathError::MissingField {
-                        path: target_path,
+                    .ok_or_else(|| ComponentFieldPathError::MissingField {
+                        path: path.clone(),
                         field: field.clone(),
                     })
             }
@@ -412,14 +480,15 @@ impl ComponentValue {
             }
             ComponentFieldPathSegment::Index(index) => {
                 let ComponentValue::List(items) = parent else {
-                    return Err(ComponentFieldPathError::ExpectedList { path: parent_path });
+                    return Err(ComponentFieldPathError::ExpectedList {
+                        path: parent_path(),
+                    });
                 };
-                let target_path = component_path_with(parent_segments, last);
                 let requested_index = *index;
                 let item_index = usize::try_from(requested_index).unwrap_or(usize::MAX);
                 if item_index >= items.len() {
                     return Err(ComponentFieldPathError::IndexOutOfBounds {
-                        path: target_path,
+                        path: path.clone(),
                         index: requested_index,
                         len: items.len(),
                     });
@@ -434,40 +503,38 @@ impl ComponentValue {
         segments: &[ComponentFieldPathSegment],
     ) -> Result<&mut ComponentValue, ComponentFieldPathError> {
         let mut current = self;
-        let mut visited = Vec::new();
 
-        for segment in segments {
+        for (depth, segment) in segments.iter().enumerate() {
+            let parent_path = || ComponentFieldPath::new(segments[..depth].iter().cloned());
+            let child_path = || ComponentFieldPath::new(segments[..=depth].iter().cloned());
             match segment {
                 ComponentFieldPathSegment::Field(field) => {
-                    let child_path = component_path_with(&visited, segment);
                     let ComponentValue::Map(fields) = current else {
                         return Err(ComponentFieldPathError::ExpectedMap {
-                            path: ComponentFieldPath::new(visited.iter().cloned()),
+                            path: parent_path(),
                         });
                     };
                     current = fields.get_mut(field).ok_or_else(|| {
                         ComponentFieldPathError::MissingField {
-                            path: child_path,
+                            path: child_path(),
                             field: field.clone(),
                         }
                     })?;
                 }
                 ComponentFieldPathSegment::Variant(expected) => {
-                    current = current
-                        .variant_payload_mut(expected, || component_path_with(&visited, segment))?;
+                    current = current.variant_payload_mut(expected, child_path)?;
                 }
                 ComponentFieldPathSegment::Index(index) => {
-                    let child_path = component_path_with(&visited, segment);
                     let ComponentValue::List(items) = current else {
                         return Err(ComponentFieldPathError::ExpectedList {
-                            path: ComponentFieldPath::new(visited.iter().cloned()),
+                            path: parent_path(),
                         });
                     };
                     let requested_index = *index;
                     let item_index = usize::try_from(requested_index).unwrap_or(usize::MAX);
                     if item_index >= items.len() {
                         return Err(ComponentFieldPathError::IndexOutOfBounds {
-                            path: child_path,
+                            path: child_path(),
                             index: requested_index,
                             len: items.len(),
                         });
@@ -475,7 +542,6 @@ impl ComponentValue {
                     current = &mut items[item_index];
                 }
             }
-            visited.push(segment.clone());
         }
 
         Ok(current)

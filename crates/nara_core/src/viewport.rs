@@ -1,8 +1,8 @@
-use glam::{Mat3, Mat4, Vec2, Vec3};
+use glam::{Mat3, Mat4, UVec2, Vec2, Vec3};
 
 use crate::Ray3d;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Extent2d {
     pub width: u32,
@@ -22,6 +22,45 @@ impl Extent2d {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.width == 0 || self.height == 0
+    }
+
+    #[must_use]
+    pub fn as_vec2(self) -> Vec2 {
+        self.as_uvec2().as_vec2()
+    }
+
+    #[must_use]
+    pub const fn as_uvec2(self) -> UVec2 {
+        UVec2::new(self.width, self.height)
+    }
+
+    /// Returns width divided by height for a nonempty extent.
+    #[must_use]
+    pub fn aspect_ratio(self) -> Option<f32> {
+        (!self.is_empty()).then(|| self.width as f32 / self.height as f32)
+    }
+}
+
+#[cfg(test)]
+mod extent_tests {
+    use super::*;
+
+    #[test]
+    fn extents_convert_dimensions_and_handle_empty_aspect_ratios() {
+        let extent = Extent2d::new(1920, 1080).unwrap();
+        assert_eq!(extent.as_uvec2(), UVec2::new(1920, 1080));
+        assert_eq!(extent.as_vec2(), Vec2::new(1920.0, 1080.0));
+        assert_eq!(extent.aspect_ratio(), Some(16.0 / 9.0));
+        assert!(std::collections::HashSet::from([extent]).contains(&extent));
+        assert!(Extent2d::default().is_empty());
+        assert_eq!(
+            Extent2d {
+                width: 1920,
+                height: 0
+            }
+            .aspect_ratio(),
+            None
+        );
     }
 }
 

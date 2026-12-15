@@ -61,7 +61,10 @@ impl ProjectImports {
             registry,
             target,
             #[cfg(feature = "hot-reload")]
-            mount: crate::revision::RevisionIdentity::capture(&Arc::new(()), None),
+            mount: crate::revision::RevisionIdentity::capture(
+                crate::revision::allocate_revision_id(),
+                None,
+            ),
             bundles: Mutex::default(),
             #[cfg(feature = "cook")]
             disk: None,
@@ -266,7 +269,7 @@ impl ProjectBackend {
                 dependency_edges,
                 inputs: Arc::new(ProjectImportInputs {
                     #[cfg(feature = "hot-reload")]
-                    mount: imports.mount.clone(),
+                    mount: imports.mount,
                     content,
                     sidecar,
                     source_path,

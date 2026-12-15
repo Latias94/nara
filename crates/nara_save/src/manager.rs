@@ -36,7 +36,8 @@ use nara_core::DocumentId;
 use nara_reflect::Schema;
 
 use crate::{
-    LoadedSaveSlot, SaveCommitRequest, SaveError, SaveOperationId, SaveSlotKey, normalize_app_id,
+    LoadedSaveSlot, SaveCommitRequest, SaveError, SaveLocation, SaveOperationId, SaveSlotKey,
+    normalize_app_id, wire::SaveSchema,
 };
 
 #[cfg(any(unix, windows))]
@@ -76,7 +77,12 @@ impl<T: Clone> SaveMerge<T> for LastWriteWins {
     }
 }
 
-type PrepareMigration = dyn Fn(LoadedSaveSlot, SaveSlotKey, SaveOperationId) -> Result<Option<SaveCommitRequest>, SaveError>
+type PrepareMigration = dyn Fn(
+        LoadedSaveSlot,
+        SaveSlotKey,
+        SaveOperationId,
+        SaveSchema,
+    ) -> Result<Option<SaveCommitRequest>, SaveError>
     + Send
     + Sync;
 
@@ -127,8 +133,8 @@ impl<T: Schema> SaveManagerConfig<T> {
         mut self,
         migrate: impl Fn(Old) -> Result<T, SaveError> + Send + Sync + 'static,
     ) -> Self {
-        self.migration = Some(Arc::new(move |loaded, slot, operation| {
-            loaded.migration_request(slot, operation, &migrate)
+        self.migration = Some(Arc::new(move |loaded, slot, operation, schema| {
+            loaded.migration_request_with_schema(slot, operation, &migrate, schema)
         }));
         self
     }
@@ -238,6 +244,36 @@ impl<T: Schema + Clone> SaveManager<T> {
 
     pub fn get_mut(&mut self, name: &str) -> Option<&mut ManagedSaveSlot<T>> {
         self.slots.get_mut(name)
+    }
+
+    /// Enqueues a checkpoint for a registered slot.
+    pub fn checkpoint(&mut self, name: &str, value: T) -> Result<(), SaveError> {
+        self.get_mut(name)
+            .ok_or_else(|| SaveError::NotFound(SaveLocation::Slot(name.to_owned())))?
+            .checkpoint(value)
+    }
+
+    #[must_use]
+    pub fn snapshot(&self, name: &str) -> Option<&T> {
+        self.get(name)?.snapshot()
+    }
+
+    #[must_use]
+    pub fn status(&self, name: &str) -> Option<&SaveSlotStatus> {
+        self.get(name).map(ManagedSaveSlot::status)
+    }
+
+    #[must_use]
+    pub fn is_ready(&self, name: &str) -> bool {
+        self.status(name) == Some(&SaveSlotStatus::Ready)
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &ManagedSaveSlot<T>)> {
+        self.slots.iter().map(|(name, slot)| (name.as_str(), slot))
+    }
+
+    pub fn slot_names(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.slots.keys().map(String::as_str)
     }
 
     pub fn poll(&mut self, real_delta: Duration) {

@@ -13,7 +13,7 @@ const MAX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum encoded size of a single NSAV copy, including its header.
 pub const MAX_SAVE_BYTES: usize = HEADER_BYTES + MAX_PAYLOAD_BYTES;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SaveSchema {
     pub(super) version: u16,
     hash: [u8; 16],
@@ -21,7 +21,7 @@ pub(super) struct SaveSchema {
 
 impl SaveSchema {
     pub(super) fn of<T: Schema>() -> Result<Self, SaveError> {
-        let schema = T::type_schema()?;
+        let schema = T::cached_type_schema()?;
         if !schema.supports_postcard() {
             return Err(ComponentCodecError::PostcardUnavailable.into());
         }

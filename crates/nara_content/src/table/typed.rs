@@ -1,6 +1,9 @@
 use std::{borrow::Borrow, collections::BTreeMap};
 
-use nara_reflect::{ComponentValue, ComponentValueKind, ComponentValueShape, SchemaValue};
+use nara_reflect::{
+    ComponentRecordSchema, ComponentShapeMember, ComponentValue, ComponentValueKind,
+    ComponentValueShape, SchemaValue,
+};
 
 use super::{DataTableAsset, DataTableError, TableFieldType, TableKey, TableKeyRef, TableRowRef};
 
@@ -23,84 +26,135 @@ pub trait TableRow: Sized {
     }
 
     fn from_row(row: TableRowRef<'_>) -> Result<Self, DataTableError>;
+
+    #[doc(hidden)]
+    fn prepare_decoder(
+        table: &DataTableAsset,
+    ) -> Result<impl Fn(TableRowRef<'_>) -> Result<Self, DataTableError> + use<Self>, DataTableError>
+    {
+        Self::check_expansion(table)?;
+        Self::validate_schema(table)?;
+        Ok(bind_schema(table, Self::from_row))
+    }
 }
 
 impl<T: SchemaValue> TableRow for T {
     fn check_expansion(table: &DataTableAsset) -> Result<(), DataTableError> {
         let members = record_members::<T>()?;
-        check_expanded_rows(table, |name| {
-            members.iter().any(|member| member.name == name)
-        })
+        let offsets = column_offsets(table, &members);
+        check_expanded_rows(table, |index| offsets.contains(&Some(index)))
     }
 
     fn validate_schema(table: &DataTableAsset) -> Result<(), DataTableError> {
-        for member in record_members::<T>()? {
-            let Some(column) = table
-                .columns()
-                .iter()
-                .find(|column| column.name == member.name)
-            else {
-                if member.default_value.is_none() {
-                    return Err(DataTableError::TypedSchema(format!(
-                        "missing column '{}'",
-                        member.name
-                    )));
-                }
-                continue;
-            };
-            let field: &ComponentValueShape = match &member.shape {
-                ComponentValueShape::Optional { value } => value,
-                shape => shape,
-            };
-            if !compatible(field, &column.kind.shape()) {
+        let members = record_members::<T>()?;
+        validate_columns(table, &members, &column_offsets(table, &members))
+    }
+
+    fn from_row(row: TableRowRef<'_>) -> Result<Self, DataTableError> {
+        let schema = ComponentRecordSchema::new(record_members::<T>()?);
+        let cell = |index: usize| row.get(&schema.members()[index].name).map(Into::into);
+        Ok(T::decode_record(&schema, cell, "<table row>")?)
+    }
+
+    fn prepare_decoder(
+        table: &DataTableAsset,
+    ) -> Result<impl Fn(TableRowRef<'_>) -> Result<Self, DataTableError> + use<T>, DataTableError>
+    {
+        let members = record_members::<T>()?;
+        let offsets = column_offsets(table, &members);
+        check_expanded_rows(table, |index| offsets.contains(&Some(index)))?;
+        validate_columns(table, &members, &offsets)?;
+        let schema = ComponentRecordSchema::new(members);
+        Ok(bind_schema(table, move |row| {
+            let cell = |index: usize| row.cell(offsets[index]?).map(Into::into);
+            Ok(T::decode_record(&schema, cell, "<table row>")?)
+        }))
+    }
+}
+
+fn bind_schema<T, F>(
+    table: &DataTableAsset,
+    decode: F,
+) -> impl Fn(TableRowRef<'_>) -> Result<T, DataTableError> + use<T, F>
+where
+    F: Fn(TableRowRef<'_>) -> Result<T, DataTableError>,
+{
+    let schema = table.0.schema.clone();
+    move |row| {
+        if !row.matches_schema(&schema) {
+            return Err(DataTableError::TypedSchema(
+                "row schema differs from the prepared table schema".into(),
+            ));
+        }
+        decode(row)
+    }
+}
+
+fn column_offsets(table: &DataTableAsset, members: &[ComponentShapeMember]) -> Vec<Option<usize>> {
+    members
+        .iter()
+        .map(|member| table.0.schema.positions.get(&member.name).copied())
+        .collect()
+}
+
+fn validate_columns(
+    table: &DataTableAsset,
+    members: &[ComponentShapeMember],
+    offsets: &[Option<usize>],
+) -> Result<(), DataTableError> {
+    for (member, &offset) in members.iter().zip(offsets) {
+        let Some(column) = offset.map(|index| &table.columns()[index]) else {
+            if member.default_value.is_none() {
                 return Err(DataTableError::TypedSchema(format!(
-                    "column '{}' is incompatible with the row field",
-                    column.name
+                    "missing column '{}'",
+                    member.name
                 )));
             }
-            if let Some(default) = &column.default {
-                member.shape.validate_value(default).map_err(|source| {
-                    DataTableError::InvalidValue {
-                        row_index: None,
-                        column: column.name.clone(),
-                        source: source.into(),
-                    }
-                })?;
-                if let ComponentValue::String(text) = default
-                    && !member.choices.is_empty()
-                    && !member.choices.contains(text)
-                {
-                    return Err(DataTableError::TypedSchema(format!(
-                        "column '{}' has a default outside the row field's declared choices",
-                        column.name
-                    )));
+            continue;
+        };
+        let field: &ComponentValueShape = match &member.shape {
+            ComponentValueShape::Optional { value } => value,
+            shape => shape,
+        };
+        if !compatible(field, &column.kind.shape()) {
+            return Err(DataTableError::TypedSchema(format!(
+                "column '{}' is incompatible with the row field",
+                column.name
+            )));
+        }
+        if let Some(default) = &column.default {
+            member.shape.validate_value(default).map_err(|source| {
+                DataTableError::InvalidValue {
+                    row_index: None,
+                    column: column.name.clone(),
+                    source: source.into(),
                 }
-            }
-            if !(column.required
-                || column.name == table.primary_key().name
-                || column.default.is_some()
-                || member.default_value.is_some())
+            })?;
+            if let ComponentValue::String(text) = default
+                && !member.choices.is_empty()
+                && !member.choices.contains(text)
             {
                 return Err(DataTableError::TypedSchema(format!(
-                    "column '{}' can be absent but the row field requires it",
+                    "column '{}' has a default outside the row field's declared choices",
                     column.name
                 )));
             }
         }
-        Ok(())
+        if !(column.required
+            || column.name == table.primary_key().name
+            || column.default.is_some()
+            || member.default_value.is_some())
+        {
+            return Err(DataTableError::TypedSchema(format!(
+                "column '{}' can be absent but the row field requires it",
+                column.name
+            )));
+        }
     }
-
-    fn from_row(row: TableRowRef<'_>) -> Result<Self, DataTableError> {
-        let values = ComponentValue::map(record_members::<T>()?.into_iter().filter_map(|member| {
-            row.get(&member.name)
-                .map(|value| (member.name, value.clone()))
-        }));
-        Ok(T::decode((&values).into(), "<table row>")?)
-    }
+    Ok(())
 }
 
-fn record_members<T: SchemaValue>()
--> Result<Vec<nara_reflect::ComponentShapeMember>, DataTableError> {
+fn record_members<T: SchemaValue>() -> Result<Vec<ComponentShapeMember>, DataTableError> {
     match T::value_shape()? {
         ComponentValueShape::Record { members } => Ok(members),
         _ => Err(DataTableError::TypedSchema(
@@ -186,7 +240,7 @@ impl ExpandedRowBudget {
 
 fn check_expanded_rows(
     table: &DataTableAsset,
-    projects: impl Fn(&str) -> bool,
+    projects: impl Fn(usize) -> bool,
 ) -> Result<(), DataTableError> {
     let mut budget = ExpandedRowBudget {
         bytes: MAX_TYPED_TABLE_EXPANDED_BYTES,
@@ -202,7 +256,7 @@ fn check_expanded_rows(
                 }
             }
         }
-        if !projects(&column.name) {
+        if !projects(index) {
             continue;
         }
         let mut absent = 0;
@@ -288,14 +342,13 @@ impl<K: TableKeyType, R: TableRow> TypedDataTable<K, R> {
         if !K::accepts(kind) {
             return Err(DataTableError::TypedKeyType(kind));
         }
-        R::check_expansion(table)?;
-        R::validate_schema(table)?;
+        let decode_row = R::prepare_decoder(table)?;
         let mut rows = BTreeMap::new();
         for row in table.iter() {
             let primary_key = row.key();
             let key = K::from_key(primary_key)
                 .ok_or_else(|| DataTableError::InvalidTypedKey(primary_key.to_owned()))?;
-            let value = R::from_row(row).map_err(|source| DataTableError::TypedRow {
+            let value = decode_row(row).map_err(|source| DataTableError::TypedRow {
                 key: primary_key.to_owned(),
                 source: Box::new(source),
             })?;
@@ -335,6 +388,14 @@ impl<K: TableKeyType, R: TableRow> TypedDataTable<K, R> {
     }
 
     #[must_use]
+    pub fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        self.rows.contains_key(key)
+    }
+
+    #[must_use]
     pub fn len(&self) -> usize {
         self.rows.len()
     }
@@ -346,5 +407,13 @@ impl<K: TableKeyType, R: TableRow> TypedDataTable<K, R> {
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&K, &R)> {
         self.rows.iter()
+    }
+
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = &K> {
+        self.rows.keys()
+    }
+
+    pub fn values(&self) -> impl ExactSizeIterator<Item = &R> {
+        self.rows.values()
     }
 }

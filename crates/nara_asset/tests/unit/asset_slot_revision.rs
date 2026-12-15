@@ -1,6 +1,64 @@
 use super::*;
 
 #[test]
+fn copyable_revisions_distinguish_stores_generations_and_edits() {
+    fn copy<T: Copy>(value: T) -> T {
+        value
+    }
+
+    let handle = Handle::new(AssetHandleId::from_raw(1));
+    let mut assets = Assets::default();
+    let mut other = Assets::default();
+    assert_ne!(assets.slot_revision(handle), other.slot_revision(handle));
+    assets.insert(handle, 10);
+    other.insert(handle, 10);
+    let initial = assets.slot_revision(handle);
+    assert_eq!(copy(initial), initial);
+    assert_ne!(initial, other.slot_revision(handle));
+
+    *assets.get_mut(handle).unwrap() = 20;
+    let modified = assets.slot_revision(handle);
+    assert_ne!(modified, initial);
+    assert!(modified.same_generation(&initial));
+
+    assets.remove(handle);
+    assets.insert(handle, 10);
+    let reinserted = assets.slot_revision(handle);
+    assert_ne!(reinserted, initial);
+    assert!(!reinserted.same_generation(&initial));
+}
+
+#[test]
+fn mutable_iteration_updates_only_the_yielded_slot() {
+    let first = Handle::new(AssetHandleId::from_raw(1));
+    let second = Handle::new(AssetHandleId::from_raw(2));
+    let mut assets = Assets::default();
+    assert!(first < second);
+    assert_eq!(first.to_string(), "1");
+    assert!(!assets.contains(first));
+    assets.insert(first, 10);
+    assets.insert(second, 10);
+    assert!(assets.contains(first));
+    let first_revision = assets.slot_revision(first);
+    let second_revision = assets.slot_revision(second);
+    let store_revision = assets.store_revision();
+
+    let (changed, value) = assets.iter_mut().next().unwrap();
+    *value = 20;
+    assert_eq!(assets.get(changed), Some(&20));
+    assert_eq!(assets.values().copied().sum::<i32>(), 30);
+    assert_ne!(assets.store_revision(), store_revision);
+    assert_eq!(
+        assets.slot_revision(first) != first_revision,
+        changed == first
+    );
+    assert_eq!(
+        assets.slot_revision(second) != second_revision,
+        changed == second
+    );
+}
+
+#[test]
 fn same_generation_identifies_only_the_resident_slot() {
     let mut assets = Assets::default();
     let handle = Handle::new(AssetHandleId::from_raw(1));

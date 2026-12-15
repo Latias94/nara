@@ -296,6 +296,45 @@ fn interpolation_escapes_braces_and_copies_arguments_once() {
 }
 
 #[test]
+fn numeric_interpolation_preserves_integer_extremes_and_lossy_prefixes() {
+    let limit = MAX_FORMATTED_OUTPUT_BYTES;
+    let prefix = "a".repeat(limit - 4);
+    let mut loc = Localization::default();
+    loc.register_catalog(catalog(
+        "en",
+        &[],
+        &[
+            (
+                "numbers",
+                text("{unsigned}, {signed}, {small}, {u32}, {size}, {label}"),
+            ),
+            ("limited", text(&format!("{prefix}{{count}}"))),
+        ],
+    ));
+    let label = String::from("ready");
+    assert_eq!(
+        loc.tr_args_lossy(
+            "numbers",
+            &[
+                ("unsigned", LocArg::from(u64::MAX)),
+                ("signed", i64::MIN.into()),
+                ("small", (-3_i32).into()),
+                ("u32", u32::MAX.into()),
+                ("size", 7_usize.into()),
+                ("label", (&label).into()),
+            ]
+        ),
+        "18446744073709551615, -9223372036854775808, -3, 4294967295, 7, ready"
+    );
+    let args = [("count", LocArg::from(i64::MIN))];
+    assert_eq!(
+        loc.tr_plural("limited", i64::MIN, &[]),
+        Err(FormatError::OutputTooLarge { limit })
+    );
+    assert_eq!(loc.tr_args_lossy("limited", &args), format!("{prefix}-922"));
+}
+
+#[test]
 fn interpolation_bounds_expanded_output_at_utf8_boundaries() {
     let limit = MAX_FORMATTED_OUTPUT_BYTES;
     let literal = "a".repeat(limit + 1);
