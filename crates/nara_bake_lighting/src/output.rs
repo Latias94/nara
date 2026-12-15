@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File},
-    io::{self, Read as _, Write as _},
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -54,10 +54,10 @@ pub(super) fn destination(
     authored: AssetId,
     baked: AssetId,
 ) -> Result<Destination, BakeError> {
-    let asset_root = nara_asset::source::join_native_path(project, index.asset_root().as_str());
+    let asset_root = nara_core::vfs::join_native_path(project, index.asset_root().as_str());
     let directory = match explicit {
         Some(directory) => {
-            canonical_or_pending(&nara_asset::source::join_native_path(project, directory))?
+            canonical_or_pending(&nara_core::vfs::join_native_path(project, directory))?
         }
         None => asset_root.join("baked-lighting"),
     };
@@ -79,7 +79,7 @@ pub(super) fn destination(
         .record_for_id(baked)
         .and_then(|row| index.indexed_asset(row))
     {
-        let existing = nara_asset::source::join_native_path(project, record.path());
+        let existing = nara_core::vfs::join_native_path(project, record.path());
         if explicit.is_none() || existing == path || existing.parent() == Some(directory.as_path())
         {
             check_meta(record.meta(), authored, baked)?;
@@ -321,17 +321,18 @@ fn publish_explicit(
         .map_err(io_at(bundle, "sync the bake output directory"))
 }
 
-fn read_sidecar(file: File, path: &Path) -> Result<AssetMeta, BakeError> {
-    let mut sidecar = Vec::new();
-    file.take(MAX_SIDECAR_BYTES + 1)
-        .read_to_end(&mut sidecar)
-        .map_err(io_at(path, "read the baked sidecar"))?;
-    if sidecar.len() as u64 > MAX_SIDECAR_BYTES {
-        return Err(invalid(format!(
-            "baked scene sidecar {} exceeds the {MAX_SIDECAR_BYTES}-byte limit",
-            path.display()
-        )));
-    }
+fn read_sidecar(mut file: File, path: &Path) -> Result<AssetMeta, BakeError> {
+    let sidecar =
+        nara_core::vfs::read_bounded(&mut file, MAX_SIDECAR_BYTES as usize).map_err(|error| {
+            if error.kind() == io::ErrorKind::FileTooLarge {
+                invalid(format!(
+                    "baked scene sidecar {} exceeds the {MAX_SIDECAR_BYTES}-byte limit",
+                    path.display()
+                ))
+            } else {
+                io_at(path, "read the baked sidecar")(error)
+            }
+        })?;
     AssetMeta::from_ron(std::str::from_utf8(&sidecar).map_err(invalid)?).map_err(invalid)
 }
 
@@ -348,7 +349,7 @@ fn canonical_or_pending(path: &Path) -> Result<PathBuf, BakeError> {
     for ancestor in path.ancestors() {
         match ancestor.canonicalize() {
             Ok(parent) => {
-                return Ok(nara_asset::source::join_native_path(
+                return Ok(nara_core::vfs::join_native_path(
                     &parent,
                     path.strip_prefix(ancestor).map_err(invalid)?,
                 ));

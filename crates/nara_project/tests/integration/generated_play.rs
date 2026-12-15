@@ -196,7 +196,7 @@ fn prepare_edits(
         &assets,
         "probe.anim.ron",
         CLIP_ID,
-        include_str!("../../../../reference-game/assets/cell-breathe.anim.ron"),
+        include_str!("../fixtures/cell-breathe.anim.ron"),
     )?;
     for (index, (name, source, old, new)) in [
         (

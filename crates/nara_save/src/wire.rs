@@ -1,3 +1,4 @@
+use nara_core::wire::{ByteReader, WireError};
 use nara_reflect::{ComponentCodecError, Schema};
 
 use super::{SaveError, SaveLocation};
@@ -49,37 +50,43 @@ impl<'a> SaveFile<'a> {
             path: location(),
             reason,
         };
-        let Some(prefix) = bytes.first_chunk::<VERSION_PREFIX_BYTES>() else {
-            return Err(corrupt("truncated NSAV prefix"));
-        };
-        if &prefix[..4] != MAGIC {
-            return Err(corrupt("invalid NSAV magic"));
-        }
-        let format_version = u16::from_le_bytes([prefix[4], prefix[5]]);
-        if format_version != FORMAT_VERSION {
-            return Err(SaveError::UnsupportedFormatVersion(format_version));
+        let mut reader = ByteReader::new(bytes);
+        if let Err(error) = reader.expect_header(MAGIC, FORMAT_VERSION) {
+            return Err(match error {
+                WireError::UnsupportedVersion(version) => {
+                    SaveError::UnsupportedFormatVersion(version)
+                }
+                WireError::InvalidMagic if bytes.len() >= VERSION_PREFIX_BYTES => {
+                    corrupt("invalid NSAV magic")
+                }
+                _ => corrupt("truncated NSAV prefix"),
+            });
         }
         if !valid_size(bytes.len()) {
             return Err(corrupt("file size is outside the NSAV limits"));
         }
-
-        let (header, payload) = bytes.split_at(HEADER_BYTES);
-        let len = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+        let (Ok(version), Ok(flags), Ok(len), Ok(hash), Ok(checksum)) = (
+            reader.u16(),
+            reader.u32(),
+            reader.u32(),
+            reader.array::<16>(),
+            reader.array::<32>(),
+        ) else {
+            return Err(corrupt("truncated NSAV header"));
+        };
+        let payload = reader.as_slice();
         if len as usize != payload.len() {
             return Err(corrupt("payload length does not match the header"));
         }
-        if digest(&header[..PREFIX_BYTES], payload).as_bytes() != &header[PREFIX_BYTES..] {
+        if digest(&bytes[..PREFIX_BYTES], payload).as_bytes() != &checksum {
             return Err(corrupt("BLAKE3 digest mismatch"));
         }
-        if header[8..12] != [0; 4] {
+        if flags != 0 {
             return Err(corrupt("nonzero NSAV v1 flags"));
         }
-        let version = u16::from_le_bytes([header[6], header[7]]);
         if version == 0 {
             return Err(corrupt("zero schema version"));
         }
-        let mut hash = [0; 16];
-        hash.copy_from_slice(&header[16..PREFIX_BYTES]);
         Ok(Self {
             schema: SaveSchema { version, hash },
             bytes,

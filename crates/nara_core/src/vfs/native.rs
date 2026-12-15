@@ -33,7 +33,7 @@ impl DirAssetSource {
 
     /// Opens a regular file for streaming or a caller-bounded read.
     pub fn open(&self, path: &VfsPath) -> io::Result<fs::File> {
-        fs::File::open(self.resolve_file(path)?)
+        open_regular(&self.resolve_file(path)?)
     }
 
     fn resolve(&self, path: &VfsPath) -> io::Result<(PathBuf, fs::FileType)> {
@@ -95,46 +95,91 @@ impl AssetSource for DirAssetSource {
     }
 }
 
-/// Opens an existing regular file without blocking on Unix FIFOs or Windows named pipes.
-pub fn open_regular(path: &Path) -> io::Result<fs::File> {
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-        if let Some(Component::Prefix(prefix)) = path.components().next() {
-            match prefix.kind() {
-                Prefix::DeviceNS(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "expected a regular file",
-                    ));
+/// Reject device namespaces and reserved DOS names before asking Windows to open a handle.
+#[cfg(windows)]
+pub fn verify_filesystem_path(path: &Path) -> io::Result<()> {
+    use std::path::{Component, Prefix};
+    for component in path.components() {
+        let valid = match component {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => true,
+                Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) => {
+                    let share = share.to_string_lossy();
+                    let share = share.trim_end_matches([' ', '.']);
+                    !share.eq_ignore_ascii_case("pipe") && !share.eq_ignore_ascii_case("IPC$")
                 }
-                Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share)
-                    if share.eq_ignore_ascii_case("pipe") || share.eq_ignore_ascii_case("IPC$") =>
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "expected a regular file",
-                    ));
-                }
-                _ => {}
-            }
+                _ => false,
+            },
+            Component::Normal(name) => is_portable_component(&name.to_string_lossy()),
+            _ => true,
+        };
+        if !valid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a regular filesystem path",
+            ));
         }
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn is_disk_file(file: &fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    #[cfg(feature = "native-fs")]
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+    // The standalone VFS must also work without the optional native-fs bindings.
+    #[cfg(not(feature = "native-fs"))]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileType(handle: std::os::windows::io::RawHandle) -> u32;
+    }
+    #[cfg(not(feature = "native-fs"))]
+    const FILE_TYPE_DISK: u32 = 1;
+    // SAFETY: The borrowed file handle is live for the duration of the call.
+    unsafe { GetFileType(file.as_raw_handle()) == FILE_TYPE_DISK }
+}
+
+/// Opens an existing regular file without blocking on Unix FIFOs or Windows named pipes.
+pub fn open_regular(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        verify_filesystem_path(path)?;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    #[cfg(windows)]
+    if !is_disk_file(&file) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || super::is_link(&metadata) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a regular file",
         ));
     }
     Ok(file)
+}
+
+/// Checks both the initial size and the bytes actually read, including concurrent growth.
+pub fn read_bounded(file: &mut fs::File, limit: usize) -> io::Result<Vec<u8>> {
+    let size = file.metadata()?.len();
+    super::read_sized_stream(file, limit, size)
+}
+
+/// Opens a regular file and reads at most `limit` bytes, rejecting larger inputs.
+pub fn open_and_read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    read_bounded(&mut open_regular(path)?, limit)
 }
 
 /// Creates or replaces a file in a trusted directory using a same-directory rename.

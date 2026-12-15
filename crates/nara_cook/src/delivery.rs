@@ -792,20 +792,16 @@ pub fn export_project_for_target_with_importers(
         target: (target == ExportTarget::Web).then_some(web::TARGET),
         ..BuildRequest::new(&project, package.name(), binary)
     };
-    let temporary = match target {
-        ExportTarget::Host => static_files::desktop_staging_directory(&parent)?,
-        #[cfg(feature = "web-export")]
-        ExportTarget::Web => {
-            let staging = web::staging_directory(&parent)?;
-            let title = manifest
-                .window
-                .as_ref()
-                .and_then(|window| window.title.as_deref())
-                .unwrap_or(&manifest.project.name);
-            web::stage_page(&project, staging.path(), profile, title, &mut stop)?;
-            staging
-        }
-    };
+    let temporary = crate::process::private_tempdir_in(&parent, ".nara-export-")?;
+    #[cfg(feature = "web-export")]
+    if target == ExportTarget::Web {
+        let title = manifest
+            .window
+            .as_ref()
+            .and_then(|window| window.title.as_deref())
+            .unwrap_or(&manifest.project.name);
+        web::stage_page(&project, temporary.path(), profile, title, &mut stop)?;
+    }
     let cargo = cargo_executable().map_err(BuildError::Io)?;
     let package_manifest = request.canonical_manifest(&project)?;
     let workspace = workspace_metadata(
@@ -875,7 +871,9 @@ pub fn export_project_for_target_with_importers(
                         })
                 })
                 .ok_or(DeliveryError::InvalidExecutableName)?;
-            fs::copy(&executable, temporary.path().join(name))?;
+            let staged = temporary.path().join(name);
+            fs::copy(&executable, &staged)?;
+            fs::File::options().write(true).open(&staged)?.sync_all()?;
             static_files::stage_extra_files(
                 &project,
                 temporary.path(),
@@ -1050,7 +1048,7 @@ fn load_schemas(
                 produced.publish(&cache(), &mut *stop)?;
                 // Seed authoring schema cache if absent so fresh projects/MCP cook expose schemas,
                 // without overwriting an existing dev-feature authoring cache with release-only types.
-                if !nara_asset::source::join_native_path(project, SCHEMA_CACHE_PATH).try_exists()? {
+                if !nara_core::vfs::join_native_path(project, SCHEMA_CACHE_PATH).try_exists()? {
                     produced.publish(SCHEMA_CACHE_PATH, stop)?;
                 }
             }

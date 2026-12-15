@@ -73,7 +73,9 @@ fn import_with_registry(
     let platform = nara_asset::cook::host_import_target();
     let context = ImportContext::new(asset.meta(), &platform)
         .with_project_source(source, AssetPathScope::under(asset_root.clone()));
-    importers
-        .import(&bytes, &context)
-        .map_err(|error| diagnostic(error.to_string()).into())
+    importers.import(&bytes, &context).map_err(|error| {
+        let mut diagnostic = Diagnostic::from(&error).at_path(asset.path());
+        diagnostic.asset_id = Some(asset.id());
+        diagnostic.into()
+    })
 }

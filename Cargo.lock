@@ -3302,7 +3302,6 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "block_compression",
- "getrandom",
  "image",
  "js-sys",
  "lz4_flex",
@@ -4012,7 +4011,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "web-sys",
- "windows-sys 0.101.0",
 ]
 
 [[package]]

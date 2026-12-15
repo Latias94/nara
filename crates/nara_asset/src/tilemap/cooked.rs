@@ -1,3 +1,4 @@
+use nara_core::wire::{ByteReader, WireError};
 use nara_core::{AssetId, Vec2};
 use uuid::Uuid;
 
@@ -74,44 +75,47 @@ impl TileSetAsset {
 
     /// Decodes an NTLS v1 payload after checking its header and exact record extent.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, TileSetAssetError> {
-        let (header, records) = bytes
-            .split_first_chunk::<HEADER_BYTES>()
-            .ok_or(TileSetAssetError::InvalidCooked("truncated header"))?;
-        if &header[..4] != MAGIC {
-            return Err(TileSetAssetError::InvalidCooked("incorrect magic"));
-        }
-        let version = u16::from_le_bytes(field(header, 4));
-        if version != VERSION {
-            return Err(TileSetAssetError::UnsupportedVersion(version));
-        }
+        let mut reader = ByteReader::new(bytes);
+        let truncated = |_| TileSetAssetError::InvalidCooked("truncated header");
+        reader.expect_remaining(HEADER_BYTES).map_err(truncated)?;
+        reader
+            .expect_header(MAGIC, VERSION)
+            .map_err(|error| match error {
+                WireError::InvalidMagic => TileSetAssetError::InvalidCooked("incorrect magic"),
+                WireError::UnsupportedVersion(version) => {
+                    TileSetAssetError::UnsupportedVersion(version)
+                }
+                error => truncated(error),
+            })?;
+        let [min, mag, mip, u, v, anisotropy] = reader.array().map_err(truncated)?;
         let sampler = SamplerDescriptor {
-            min_filter: read_filter(header[6])?,
-            mag_filter: read_filter(header[7])?,
-            mipmap_filter: MipmapFilterMode::from_tag(header[8])
+            min_filter: read_filter(min)?,
+            mag_filter: read_filter(mag)?,
+            mipmap_filter: MipmapFilterMode::from_tag(mip)
                 .ok_or(TileSetAssetError::InvalidCooked("unknown mipmap filter"))?,
-            address_mode_u: read_address(header[9])?,
-            address_mode_v: read_address(header[10])?,
-            anisotropy_clamp: AnisotropyClamp::new(header[11]).map_err(|_| {
+            address_mode_u: read_address(u)?,
+            address_mode_v: read_address(v)?,
+            anisotropy_clamp: AnisotropyClamp::new(anisotropy).map_err(|_| {
                 TileSetAssetError::InvalidCooked("invalid sampler anisotropy clamp")
             })?,
         };
-        let image = AssetId::try_from_uuid(Uuid::from_bytes(field(header, 12)))?;
+        let image = AssetId::try_from_uuid(Uuid::from_bytes(reader.array().map_err(truncated)?))?;
         let layout = TileAtlasLayout {
-            columns: u32::from_le_bytes(field(header, 28)),
-            rows: u32::from_le_bytes(field(header, 32)),
-            tile_size: read_vec2(header, 36),
-            margin: read_vec2(header, 44),
-            spacing: read_vec2(header, 52),
+            columns: reader.u32().map_err(truncated)?,
+            rows: reader.u32().map_err(truncated)?,
+            tile_size: Vec2::from_array(reader.floats().map_err(truncated)?),
+            margin: Vec2::from_array(reader.floats().map_err(truncated)?),
+            spacing: Vec2::from_array(reader.floats().map_err(truncated)?),
         };
-        let count = u32::from_le_bytes(field(header, 60)) as usize;
+        let count = reader.u32().map_err(truncated)? as usize;
         validate_layout_and_count(layout, count)?;
-        let terrain_count = usize::from(u16::from_le_bytes(field(header, 64)));
-        let rule_count = usize::from(u16::from_le_bytes(field(header, 66)));
+        let terrain_count = usize::from(reader.u16().map_err(truncated)?);
+        let rule_count = usize::from(reader.u16().map_err(truncated)?);
         super::rules::validate_rule_counts(terrain_count, rule_count)?;
-        let (tiles, rules) = records
-            .split_at_checked(count * TILE_BYTES)
-            .ok_or(TileSetAssetError::InvalidCooked("truncated tile records"))?;
-        let rules = rules::Records::validate(rules, count, terrain_count, rule_count)?;
+        let tiles = reader
+            .take(count * TILE_BYTES)
+            .map_err(|_| TileSetAssetError::InvalidCooked("truncated tile records"))?;
+        let rules = rules::Records::validate(reader.as_slice(), count, terrain_count, rule_count)?;
         let tile_records = tiles.as_chunks::<TILE_BYTES>().0;
         if tile_records
             .iter()
@@ -123,11 +127,12 @@ impl TileSetAsset {
         let mut tiles = Vec::new();
         tiles.try_reserve_exact(count)?;
         for row in tile_records {
-            let flags = row[0];
+            let mut row = ByteReader::new(row);
+            let flags = row.u8().map_err(truncated)?;
             tiles.push(TileDefinition {
                 solid: flags & SOLID != 0,
                 one_way: flags & ONE_WAY != 0,
-                collision_group: u32::from_le_bytes(field(row, 1)),
+                collision_group: row.u32().map_err(truncated)?,
             });
         }
         let (terrains, rules) = rules.decode()?;
@@ -140,19 +145,6 @@ impl TileSetAsset {
             rules,
         })
     }
-}
-
-fn field<const LEN: usize>(bytes: &[u8], offset: usize) -> [u8; LEN] {
-    bytes[offset..offset + LEN]
-        .try_into()
-        .expect("fixed NTLS field")
-}
-
-fn read_vec2(header: &[u8; HEADER_BYTES], offset: usize) -> Vec2 {
-    Vec2::new(
-        f32::from_le_bytes(field(header, offset)),
-        f32::from_le_bytes(field(header, offset + 4)),
-    )
 }
 
 fn filter_tag(filter: FilterMode) -> u8 {

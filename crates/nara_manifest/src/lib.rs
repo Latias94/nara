@@ -28,17 +28,7 @@ pub enum ManifestReadError {
 pub fn read_toml<T: serde::de::DeserializeOwned>(
     reader: impl Read,
 ) -> Result<T, ManifestReadError> {
-    let mut bytes = Vec::new();
-    reader
-        .take(MANIFEST_BYTE_LIMIT + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MANIFEST_BYTE_LIMIT {
-        return Err(io::Error::new(
-            io::ErrorKind::FileTooLarge,
-            format!("manifest exceeds {MANIFEST_BYTE_LIMIT} bytes"),
-        )
-        .into());
-    }
+    let bytes = nara_core::vfs::read_stream_bounded(reader, MANIFEST_BYTE_LIMIT as usize)?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     toml::from_str(text).map_err(|source: toml::de::Error| {

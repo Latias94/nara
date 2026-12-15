@@ -86,18 +86,6 @@ const RESERVED: &[&str] = &[
     "snippets",
 ];
 
-pub(super) fn staging_directory(parent: &Path) -> io::Result<tempfile::TempDir> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(parent)
-    }
-    #[cfg(not(unix))]
-    tempfile::tempdir_in(parent)
-}
-
 #[cfg(unix)]
 pub(super) fn prepare_publication(staging: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -158,12 +146,12 @@ pub(super) fn stage(
         "web".into(),
         "--no-typescript".into(),
         "--out-dir".into(),
-        nara_asset::source::strip_verbatim_prefix(staging)
+        nara_core::vfs::strip_verbatim_prefix(staging)
             .as_os_str()
             .to_owned(),
         "--out-name".into(),
         "game".into(),
-        nara_asset::source::strip_verbatim_prefix(&executable)
+        nara_core::vfs::strip_verbatim_prefix(&executable)
             .as_os_str()
             .to_owned(),
     ];
@@ -388,7 +376,7 @@ fn dependency_version(
     .map(OsString::from)
     .to_vec();
     arguments.push(
-        nara_asset::source::strip_verbatim_prefix(&manifest)
+        nara_core::vfs::strip_verbatim_prefix(&manifest)
             .as_os_str()
             .to_owned(),
     );
@@ -513,7 +501,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let parent = tempfile::tempdir().unwrap();
-        let staged = staging_directory(parent.path()).unwrap();
+        let staged = crate::process::private_tempdir_in(parent.path(), ".nara-export-").unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(staged.path()), 0o700);
         let nested = staged.path().join("snippets");

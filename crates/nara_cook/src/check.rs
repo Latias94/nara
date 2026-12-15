@@ -106,12 +106,19 @@ fn append_delivery_diagnostics(diagnostics: &mut Vec<Diagnostic>, delivery: Vec<
         .filter(|(_, entry)| {
             entry.severity == DiagnosticSeverity::Error && entry.asset_id.is_some()
         })
-        .map(|(index, entry)| ((entry.asset_id, entry.path.clone()), index))
+        .map(|(index, entry)| {
+            (
+                (entry.asset_id, entry.path.clone(), entry.code.clone()),
+                index,
+            )
+        })
         .collect();
     for entry in delivery {
         #[cfg(feature = "delivery")]
-        if let Some(&index) = validated.get(&(entry.asset_id, entry.path.clone()))
-            && entry.message.contains(&diagnostics[index].message)
+        // Dependency wrappers retain the diagnostic code of their source.
+        if entry.severity == DiagnosticSeverity::Error
+            && let Some(&index) =
+                validated.get(&(entry.asset_id, entry.path.clone(), entry.code.clone()))
         {
             if !entry.dependency_chain.is_empty() {
                 diagnostics[index] = diagnostics[index]

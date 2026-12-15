@@ -1,8 +1,8 @@
+use nara_core::wire::ByteReader;
 use std::io::Read;
 
 use super::{
-    AssetId, AssetSourcePath, MAX_NPAK_ENTRIES, NpakEntry, NpakError, field, read_array,
-    resize_bytes,
+    AssetId, AssetSourcePath, MAX_NPAK_ENTRIES, NpakEntry, NpakError, read_array, resize_bytes,
 };
 
 pub(super) const COUNT_BYTES: u64 = 4;
@@ -17,7 +17,9 @@ pub(super) fn read(
     retain: bool,
 ) -> Result<Vec<(AssetSourcePath, AssetId)>, NpakError> {
     let mut reader = reader.take(byte_len);
-    let count = u32::from_le_bytes(read_array(&mut reader)?) as usize;
+    let count = ByteReader::new(&read_array::<4>(&mut reader)?)
+        .u32()
+        .map_err(|_| NpakError::InvalidPathIndex("truncated path count"))? as usize;
     if count > MAX_NPAK_ENTRIES || count as u64 > reader.limit() / (ROW_HEADER_BYTES + 1) as u64 {
         return Err(NpakError::InvalidPathIndex("incorrect path count"));
     }
@@ -30,12 +32,13 @@ pub(super) fn read(
     for index in 0..count {
         let invalid = |reason| NpakError::InvalidPath { index, reason };
         let row = read_array::<ROW_HEADER_BYTES>(&mut reader)?;
-        let product_index = u32::from_le_bytes(field(&row, 0)) as usize;
+        let mut row = ByteReader::new(&row);
+        let product_index = row.u32().map_err(|_| invalid("truncated product index"))? as usize;
         let entry = entries
             .get(product_index)
             .filter(|entry| entry.reference().is_primary())
             .ok_or_else(|| invalid("expected a primary product row"))?;
-        let len = u16::from_le_bytes(field(&row, 4)) as usize;
+        let len = row.u16().map_err(|_| invalid("truncated path length"))? as usize;
         if !(1..=MAX_PATH_BYTES).contains(&len) || len as u64 > reader.limit() {
             return Err(invalid("incorrect path length"));
         }

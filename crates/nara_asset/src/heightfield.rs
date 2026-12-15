@@ -6,7 +6,10 @@ use std::sync::{
 use crate::NpakEntryKind;
 #[cfg(feature = "runtime")]
 use crate::{AssetLoadContext, AssetLoader};
-use nara_core::{Affine3A, Vec2, Vec3};
+use nara_core::{
+    Affine3A, Vec2, Vec3,
+    wire::{ByteReader, WireError},
+};
 
 const MAGIC: [u8; 4] = *b"NTER";
 const VERSION: u16 = 1;
@@ -222,32 +225,25 @@ impl Heightfield3dAsset {
 
     /// Validates the whole wire representation before allocating its grids.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, HeightfieldError> {
-        let (header, payload) = bytes
-            .split_first_chunk::<HEADER_LEN>()
-            .ok_or(HeightfieldError::InvalidHeader)?;
-        if header[..4] != MAGIC {
-            return Err(HeightfieldError::InvalidHeader);
-        }
-        let version = u16::from_le_bytes([header[4], header[5]]);
-        if version != VERSION {
-            return Err(HeightfieldError::UnsupportedVersion(version));
-        }
-        let flags = u16::from_le_bytes([header[6], header[7]]);
+        let mut reader = ByteReader::new(bytes);
+        let invalid = |_| HeightfieldError::InvalidHeader;
+        reader.expect_remaining(HEADER_LEN).map_err(invalid)?;
+        reader
+            .expect_header(&MAGIC, VERSION)
+            .map_err(|error| match error {
+                WireError::UnsupportedVersion(version) => {
+                    HeightfieldError::UnsupportedVersion(version)
+                }
+                error => invalid(error),
+            })?;
+        let flags = reader.u16().map_err(invalid)?;
         if flags & !SPLAT_FLAG != 0 {
             return Err(HeightfieldError::UnknownFlags(flags));
         }
-        let word = |offset| {
-            [
-                header[offset],
-                header[offset + 1],
-                header[offset + 2],
-                header[offset + 3],
-            ]
-        };
-        let rows = u32::from_le_bytes(word(8)) as usize;
-        let columns = u32::from_le_bytes(word(12)) as usize;
-        let size = Vec2::new(f32::from_le_bytes(word(16)), f32::from_le_bytes(word(20)));
-        let height_scale = f32::from_le_bytes(word(24));
+        let rows = reader.u32().map_err(invalid)? as usize;
+        let columns = reader.u32().map_err(invalid)? as usize;
+        let size = Vec2::from_array(reader.floats().map_err(invalid)?);
+        let height_scale = reader.f32().map_err(invalid)?;
         let count = validate_grid(rows, columns, size, height_scale)?;
         let splat = flags & SPLAT_FLAG != 0;
         let expected = cooked_len(count, splat);
@@ -257,7 +253,8 @@ impl Heightfield3dAsset {
                 actual: bytes.len(),
             });
         }
-        let (heights, weights) = payload.split_at(count * size_of::<f32>());
+        let heights = reader.take(count * size_of::<f32>()).map_err(invalid)?;
+        let weights = reader.as_slice();
         let heights_iter = heights
             .as_chunks::<4>()
             .0

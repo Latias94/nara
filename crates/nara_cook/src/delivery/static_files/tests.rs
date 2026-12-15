@@ -47,7 +47,7 @@ fn desktop_static_files_reject_case_collisions_in_selected_and_copied_directorie
         Err(error) => panic!("could not set up the case collision: {error}"),
     }
     for entry in [format!("runtime/data/{first}"), "runtime".into()] {
-        let staging = desktop_staging_directory(root.path()).unwrap();
+        let staging = crate::process::private_tempdir_in(root.path(), ".nara-export-").unwrap();
         let error = stage(root.path(), staging.path(), &entry).unwrap_err();
         let message = error.to_string();
         assert!(
@@ -85,7 +85,7 @@ fn desktop_static_files_check_recursive_names_and_copy_only_selected_siblings() 
     }
 
     let whitelist = ["runtime/guest.dll".into(), "runtime/config.bin".into()];
-    let selected = desktop_staging_directory(project).unwrap();
+    let selected = crate::process::private_tempdir_in(project, ".nara-export-").unwrap();
     stage_extra_files(
         project,
         selected.path(),
@@ -102,7 +102,7 @@ fn desktop_static_files_check_recursive_names_and_copy_only_selected_siblings() 
     }
     assert!(!selected.path().join("runtime/My Tool.dll").exists());
 
-    let recursive = desktop_staging_directory(project).unwrap();
+    let recursive = crate::process::private_tempdir_in(project, ".nara-export-").unwrap();
     let error = stage(project, recursive.path(), "runtime").unwrap_err();
     assert!(matches!(error, DeliveryError::ExtraFile { path, source }
         if path.ends_with("My Tool.dll") && source.kind() == io::ErrorKind::InvalidInput));
@@ -126,7 +126,7 @@ fn desktop_static_files_preserve_execute_bits_and_create_private_directories() {
         fs::set_permissions(input, fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    let staging = desktop_staging_directory(project).unwrap();
+    let staging = crate::process::private_tempdir_in(project, ".nara-export-").unwrap();
     stage_extra_files(
         project,
         staging.path(),

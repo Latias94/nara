@@ -25,6 +25,19 @@ const TERMINATE_GRACE: Duration = Duration::from_millis(750);
 const KILL_TIMEOUT: Duration = Duration::from_secs(3);
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Creates a private directory for intermediate tool inputs or staged exports.
+#[cfg(feature = "private-tempdir")]
+pub fn private_tempdir_in(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+        builder.permissions(Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(parent)
+}
+
 /// Waits for a file lock while honoring the caller's operation deadline or cancellation.
 pub fn wait_for_lock(
     mut try_lock: impl FnMut() -> Result<(), TryLockError>,
@@ -209,8 +222,8 @@ impl SupervisedProcess {
         let (stdout, stdout_writer) = LinePipe::new(OutputStream::Stdout)?;
         let (stderr, stderr_writer) = LinePipe::new(OutputStream::Stderr)?;
         let child = native::spawn(
-            &nara_asset::source::strip_verbatim_prefix(directory),
-            &nara_asset::source::strip_verbatim_prefix(executable),
+            &nara_core::vfs::strip_verbatim_prefix(directory),
+            &nara_core::vfs::strip_verbatim_prefix(executable),
             arguments,
             environment,
             stdin,

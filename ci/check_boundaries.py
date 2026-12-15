@@ -5,6 +5,7 @@ from collections import defaultdict
 from pathlib import Path
 import ast
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -582,6 +583,101 @@ def check_locked_versions():
             raise SystemExit(f"{path} resolves an unexpected wgpu package: {found}")
 
 
+_RUST_TOKEN = re.compile(
+    r'//[^\n]*|/\*|(?:b|c)?r(?P<hashes>\#*)".*?"(?P=hashes)'
+    r"|b?'(?:\\.|[^'\\])'"
+    r'|(?:b|c)?"(?:\\.|[^"\\])*"|\w+|\S', re.DOTALL
+)
+
+
+def rust_tokens(source):
+    """Skip comments and keep strings intact, including raw strings in embedded Rust."""
+    position = 0
+    while match := _RUST_TOKEN.search(source, position):
+        position = match.end()
+        token = match.group()
+        if token == "/*":
+            depth = 1
+            for marker in re.finditer(r"/\*|\*/", source[position:]):
+                depth += 1 if marker.group() == "/*" else -1
+                if depth == 0:
+                    position += marker.end()
+                    break
+        elif not token.startswith("//"):
+            yield token, match.start()
+
+
+def rust_string_value(token):
+    if token.startswith('r') and '"' in token:
+        return token[token.index('"') + 1:token.rindex('"')]
+    if not token.startswith('"'):
+        return None
+
+    def unescape(match):
+        escape = match.group()
+        if escape.startswith(r"\u{"):
+            return chr(int(escape[3:-1].replace("_", ""), 16))
+        if escape.startswith("\\\n"):
+            return ""
+        return ast.literal_eval('"' + escape + '"')
+
+    return re.sub(r"\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|\n\s*|.)", unescape, token[1:-1])
+
+
+def rust_file_references(source):
+    previous = []
+    in_attribute = False
+    for token, offset in rust_tokens(source):
+        if token == "[" and previous[-1:] == ["#"]:
+            in_attribute = True
+        elif token == "]":
+            in_attribute = False
+        attribute = in_attribute and previous[-2:] == ["path", "="]
+        include = (len(previous) >= 3 and previous[-3] in {"include", "include_bytes", "include_str"}
+                   and previous[-2] == "!" and previous[-1] in {"(", "[", "{"})
+        if attribute or include:
+            reference = rust_string_value(token)
+            if reference is not None:
+                yield offset, reference
+        previous = previous[-2:] + [token]
+
+
+def check_packaging_escapes(root=Path(".")):
+    """Cargo omits nested packages from their parents' source archives."""
+    root = root.resolve()
+    workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+    packages = {root}
+    excluded = {root / path for path in workspace.get("exclude", [])}
+    for pattern in workspace.get("members", []):
+        if pattern == ".":
+            continue
+        packages.update(path.resolve() for path in root.glob(pattern) if path.is_dir())
+    boundaries = packages | excluded
+    errors = []
+    for package in sorted(packages):
+        for directory, children, files in os.walk(package):
+            directory = Path(directory)
+            children[:] = [name for name in children
+                           if name not in {".git", "repo-ref", "target", "node_modules"}
+                           and directory / name not in boundaries]
+            for name in files:
+                if not name.endswith(".rs"):
+                    continue
+                path = directory / name
+                source = path.read_text(encoding="utf-8")
+                if "include" not in source and "path" not in source:
+                    continue
+                for offset, reference in rust_file_references(source):
+                    target = (directory / reference.replace("\\", "/")).resolve()
+                    owner = next((p for p in (target, *target.parents) if p in boundaries), None)
+                    if owner != package or Path(reference).is_absolute():
+                        line = source.count("\n", 0, offset) + 1
+                        errors.append(f"{path.relative_to(root)}:{line} escapes package "
+                                      f"{package.relative_to(root)} via {reference}")
+    if errors:
+        raise SystemExit("\n".join(sorted(errors)))
+
+
 def check_rust_sources():
     prohibited = re.compile(
         r"\bpub\s+mod\s+__private\b|\b__RuntimeDriverPort\b|"
@@ -762,6 +858,7 @@ def main(argv=None):
     parser.add_argument("--skip-webgpu-tests", action="store_true",
                         help="Skip the WebGPU shader unit-test build and run")
     args = parser.parse_args(argv)
+    check_packaging_escapes()
     check_core_dependency_boundaries()
     check_network_boundaries()
     check_tooling_boundaries()

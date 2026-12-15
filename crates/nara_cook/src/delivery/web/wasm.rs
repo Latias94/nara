@@ -94,6 +94,9 @@ pub(super) fn stage(
         None
     };
     validate_startup(staging)?;
+    if optimizer_version.is_none() {
+        File::options().write(true).open(&wasm)?.sync_all()?;
+    }
     Ok(StagedWasm {
         bytes: artifact_size(&wasm)?,
         optimizer_version,
@@ -144,11 +147,11 @@ fn optimize(
     let optimized = temporary.path().join(GAME_WASM);
     let size_flag = if opt_level == Some("z") { "-Oz" } else { "-Os" };
     let arguments = [
-        nara_asset::source::strip_verbatim_prefix(wasm)
+        nara_core::vfs::strip_verbatim_prefix(wasm)
             .as_os_str()
             .into(),
         "-o".into(),
-        nara_asset::source::strip_verbatim_prefix(&optimized)
+        nara_core::vfs::strip_verbatim_prefix(&optimized)
             .as_os_str()
             .into(),
         size_flag.into(),
@@ -166,6 +169,7 @@ fn optimize(
         Ok((status, ()))
     })?;
     artifact_size(&optimized)?;
+    File::options().write(true).open(&optimized)?.sync_all()?;
     fs::rename(optimized, wasm)?;
     Ok(())
 }
@@ -191,6 +195,7 @@ fn compress(
         check_export_stop(stop)?;
         let count = encoder.read(&mut buffer)?;
         if count == 0 {
+            output.sync_all()?;
             return Ok(bytes);
         }
         output.write_all(&buffer[..count])?;

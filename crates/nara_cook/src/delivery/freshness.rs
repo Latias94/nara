@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{self, BufReader, BufWriter, Read as _, Seek as _, Write as _},
+    io::{self, BufWriter, Read as _, Seek as _, Write as _},
     path::Path,
 };
 
@@ -457,15 +457,12 @@ pub(super) fn open(state: &SourceDirectory) -> io::Result<(File, File)> {
 pub(super) fn verify(
     project: &Path,
     asset_root: &Path,
-    file: File,
+    mut file: File,
     mut archive: File,
 ) -> io::Result<(File, CookReceipt, u64, String)> {
-    if file.metadata()?.len() > MAX_RECEIPT_BYTES {
-        return Err(invalid("Cook freshness receipt is too large"));
-    }
-    let receipt: ArchiveReceipt =
-        serde_json::from_reader(BufReader::new(file.take(MAX_RECEIPT_BYTES)))
-            .map_err(|error| invalid(format!("invalid Cook freshness receipt ({error})")))?;
+    let bytes = nara_core::vfs::read_bounded(&mut file, MAX_RECEIPT_BYTES as usize)?;
+    let receipt: ArchiveReceipt = serde_json::from_slice(&bytes)
+        .map_err(|error| invalid(format!("invalid Cook freshness receipt ({error})")))?;
     if receipt.version != RECEIPT_VERSION {
         return Err(invalid("unsupported Cook freshness receipt version"));
     }
@@ -501,4 +498,18 @@ fn relative_asset_root(project: &Path, asset_root: &Path) -> io::Result<AssetSou
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+#[test]
+fn oversized_receipt_fails_before_json_parsing() {
+    let root = tempfile::tempdir().unwrap();
+    let receipt = tempfile::tempfile().unwrap();
+    receipt.set_len(MAX_RECEIPT_BYTES + 1).unwrap();
+    let result = verify(
+        root.path(),
+        Path::new("assets"),
+        receipt,
+        tempfile::tempfile().unwrap(),
+    );
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::FileTooLarge));
 }

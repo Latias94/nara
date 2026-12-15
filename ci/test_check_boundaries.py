@@ -15,6 +15,48 @@ GIT_SOURCE = "git+https://github.com/fret-ui/fret"
 PINNED_SOURCE = f"{GIT_SOURCE}?rev={PIN}#{PIN}"
 
 
+class PackagingEscapeTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / "Cargo.toml").write_text(
+            '[workspace]\nmembers = [".", "crates/*"]\nexclude = ["reference-game", "reference-game-3d"]',
+            encoding="utf-8",
+        )
+        for package in [".", "crates/a", "crates/b"]:
+            (self.root / package / "src").mkdir(parents=True)
+
+    def test_local_paths_and_embedded_rust_are_allowed(self):
+        (self.root / "crates/a/src/lib.rs").write_text(
+            '#[path = "../tests/support.rs"] mod support;\n'
+            'include_bytes!("../fixtures/texture.png");\n'
+            '// include_str!("../../../outside")\n'
+            '/* nested /* comment */ include_bytes!("../../../outside") */\n'
+            'const SOURCE: &str = r#"include_str!("../../../outside")"#;', encoding="utf-8")
+        check_boundaries.check_packaging_escapes(self.root)
+
+    def test_cross_package_paths_are_rejected(self):
+        for package, source in [
+            ("crates/a", '#[path = "../../b/src/lib.rs"] mod other;'),
+            ("crates/a", 'include_bytes!(\n r"../../../src/texture.png"\n);'),
+            ("crates/a", 'include_str!("../../../../outside");'),
+            ("crates/a", r'include_str!("\u{2e}\x2e/../b/src/lib.rs");'),
+            ("crates/a", 'include_bytes!("../\\\n   ../b/texture.png");'),
+            ("crates/a", '#[cfg_attr(unix, path /* comment */ = "../../b/src/unix.rs")] mod platform;'),
+            ("crates/a", 'include!("../../b/src/lib.rs");'),
+            (".", 'include_str!("../crates/a/src/lib.rs");'),
+            (".", 'include_bytes!("../reference-game/asset.png");'),
+            (".", 'include_str!("../reference-game-3d/asset.txt");'),
+        ]:
+            with self.subTest(source=source):
+                path = self.root / package / "src/lib.rs"
+                path.write_text(source, encoding="utf-8")
+                with self.assertRaisesRegex(SystemExit, "escapes package"):
+                    check_boundaries.check_packaging_escapes(self.root)
+                path.unlink()
+
+
 class FretLockfileTests(unittest.TestCase):
     def assert_rejects_source(self, path, source):
         load = check_boundaries.tomllib.load

@@ -633,7 +633,7 @@ impl ProjectBackend {
         database: &crate::ProjectAssetDatabase,
     ) -> Result<(RuntimeAssetPayload, crate::AssetMeta), AssetLoadError> {
         let id = reference.source_id();
-        let (file, meta) = self.open_raw(reference, expected, database)?;
+        let (mut file, meta) = self.open_raw(reference, expected, database)?;
         let actual = crate::builtin_importer_primary_kind(meta.importer());
         let limit = match (expected, actual) {
             (Some(NpakEntryKind::TileSet), _) => crate::tilemap::MAX_TILESET_SOURCE_BYTES,
@@ -647,7 +647,7 @@ impl ProjectBackend {
             }
             _ => crate::importer::DEFAULT_SOURCE_LIMIT,
         };
-        let bytes = crate::source::read_bounded(file, limit as u64)
+        let bytes = nara_core::vfs::read_bounded(&mut file, limit)
             .map_err(|source| AssetLoadError::Read { id, source })?;
         Ok((RuntimeAssetPayload::new(bytes, self.mode()), meta))
     }

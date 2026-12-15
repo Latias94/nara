@@ -89,19 +89,7 @@ pub fn same_file(left: &fs::File, right: &fs::File) -> io::Result<bool> {
     Ok(native::directory_id(left)? == native::directory_id(right)?)
 }
 
-/// Returns whether metadata identifies a symbolic link or Windows reparse point.
-#[must_use]
-pub fn is_link(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    metadata.file_type().is_symlink()
-}
+pub use crate::vfs::is_link;
 
 /// Publishes a staged directory to `destination` without replacing any existing path
 /// (including an existing empty directory on Unix).

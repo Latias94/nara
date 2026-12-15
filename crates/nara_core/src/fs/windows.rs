@@ -30,8 +30,7 @@ use windows_sys::{
             FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
             FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-            FILE_TYPE_DISK, FileIdInfo, GetFileInformationByHandleEx, GetFileType, MoveFileW,
-            SYNCHRONIZE,
+            FileIdInfo, GetFileInformationByHandleEx, MoveFileW, SYNCHRONIZE,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -161,8 +160,7 @@ fn check_type(file: &File, directory: bool) -> io::Result<()> {
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(link_error());
     }
-    // SAFETY: This borrows a live file handle for the duration of the call.
-    let disk_file = unsafe { GetFileType(file.as_raw_handle()) } == FILE_TYPE_DISK;
+    let disk_file = crate::vfs::is_disk_file(file);
     let expected_type = if directory {
         metadata.is_dir()
     } else {

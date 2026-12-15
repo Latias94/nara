@@ -1,6 +1,6 @@
-use std::{fs::File, io};
 #[cfg(feature = "authoring")]
-use std::{io::Read, string::FromUtf8Error};
+use std::string::FromUtf8Error;
+use std::{fs::File, io};
 
 use nara_core::vfs::DirAssetSource;
 
@@ -146,27 +146,9 @@ pub(crate) enum ReadMetaError {
 }
 
 #[cfg(feature = "authoring")]
-pub(crate) fn read_meta(sidecar: File) -> Result<AssetMeta, ReadMetaError> {
-    let bytes = read_bounded(sidecar, MAX_META_BYTES as u64).map_err(ReadMetaError::Read)?;
+pub(crate) fn read_meta(mut sidecar: File) -> Result<AssetMeta, ReadMetaError> {
+    let bytes =
+        nara_core::vfs::read_bounded(&mut sidecar, MAX_META_BYTES).map_err(ReadMetaError::Read)?;
     let text = String::from_utf8(bytes).map_err(ReadMetaError::Utf8)?;
     AssetMeta::from_ron(text).map_err(ReadMetaError::Parse)
-}
-
-#[cfg(feature = "authoring")]
-pub(crate) fn read_bounded(file: File, limit: u64) -> io::Result<Vec<u8>> {
-    let too_large = || {
-        io::Error::new(
-            io::ErrorKind::FileTooLarge,
-            format!("asset exceeds {limit} bytes"),
-        )
-    };
-    if file.metadata()?.len() > limit {
-        return Err(too_large());
-    }
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(too_large());
-    }
-    Ok(bytes)
 }

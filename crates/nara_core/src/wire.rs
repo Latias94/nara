@@ -11,6 +11,8 @@ use std::{fmt, str};
 pub enum WireError {
     /// Input ended before the requested bytes could be read.
     Truncated,
+    InvalidMagic,
+    UnsupportedVersion(u16),
     /// Input still had unread bytes when [`ByteReader::finish`] was called.
     TrailingBytes(usize),
     /// A UTF-8 string payload was not valid UTF-8.
@@ -18,7 +20,10 @@ pub enum WireError {
     /// A floating-point value was `NaN` or infinite where a finite value was required.
     NonFiniteFloat,
     /// A count or byte length exceeded the caller's declared limit.
-    LimitExceeded { limit: usize, actual: usize },
+    LimitExceeded {
+        limit: usize,
+        actual: usize,
+    },
     /// An integer length or count did not fit in the wire width.
     IntegerOverflow,
     /// A fallible allocation (`try_reserve_exact`) failed.
@@ -28,6 +33,8 @@ pub enum WireError {
 impl fmt::Display for WireError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidMagic => write!(f, "invalid binary magic"),
+            Self::UnsupportedVersion(version) => write!(f, "unsupported binary version {version}"),
             Self::Truncated => write!(f, "truncated binary payload"),
             Self::TrailingBytes(count) => write!(f, "unexpected {count} trailing payload bytes"),
             Self::InvalidUtf8(err) => write!(f, "invalid UTF-8 in binary payload: {err}"),
@@ -131,6 +138,25 @@ impl<'a> ByteReader<'a> {
         Ok(&self.array::<N>()? == magic)
     }
 
+    /// Consumes a four-byte magic and a little-endian format version.
+    pub fn expect_header(&mut self, magic: &[u8; 4], version: u16) -> Result<(), WireError> {
+        if !self.matches_magic(magic)? {
+            return Err(WireError::InvalidMagic);
+        }
+        let actual = self.u16()?;
+        if actual != version {
+            return Err(WireError::UnsupportedVersion(actual));
+        }
+        Ok(())
+    }
+
+    /// Reads a u32 count and validates the minimum space required for its records.
+    pub fn checked_count(&mut self, max: usize, min_bytes: usize) -> Result<usize, WireError> {
+        let count = self.u32()? as usize;
+        self.validate_count(count, max, min_bytes)?;
+        Ok(count)
+    }
+
     pub fn u8(&mut self) -> Result<u8, WireError> {
         Ok(self.array::<1>()?[0])
     }
@@ -153,6 +179,10 @@ impl<'a> ByteReader<'a> {
 
     pub fn u64(&mut self) -> Result<u64, WireError> {
         Ok(u64::from_le_bytes(self.array()?))
+    }
+
+    pub fn i16(&mut self) -> Result<i16, WireError> {
+        Ok(i16::from_le_bytes(self.array()?))
     }
 
     pub fn i32(&mut self) -> Result<i32, WireError> {
@@ -247,6 +277,19 @@ impl<'a> ByteReader<'a> {
         max_count: usize,
         min_bytes_per_item: usize,
     ) -> Result<Vec<T>, WireError> {
+        self.validate_count(count, max_count, min_bytes_per_item)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(count)
+            .map_err(|_| WireError::AllocationFailed)?;
+        Ok(out)
+    }
+
+    fn validate_count(
+        &self,
+        count: usize,
+        max_count: usize,
+        min_bytes_per_item: usize,
+    ) -> Result<(), WireError> {
         if count > max_count {
             return Err(WireError::LimitExceeded {
                 limit: max_count,
@@ -256,11 +299,7 @@ impl<'a> ByteReader<'a> {
         let min_bytes = count
             .checked_mul(min_bytes_per_item)
             .ok_or(WireError::Truncated)?;
-        self.expect_remaining(min_bytes)?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(count)
-            .map_err(|_| WireError::AllocationFailed)?;
-        Ok(out)
+        self.expect_remaining(min_bytes)
     }
 
     /// Verifies that no unread trailing bytes remain.
@@ -513,6 +552,28 @@ mod tests {
         assert_eq!(reader.str_u32(16).unwrap(), "world");
         assert_eq!(reader.bytes_u32(8).unwrap(), &[9, 8, 7]);
         reader.finish().unwrap();
+    }
+
+    #[test]
+    fn header_and_count_reject_wrong_versions_limits_and_short_rows() {
+        let mut reader = ByteReader::new(b"TEST\x01\0\x02\0\0\0ab");
+        assert_eq!(reader.expect_header(b"TEST", 1), Ok(()));
+        let mut short = reader;
+        let mut limited = reader;
+        assert_eq!(reader.checked_count(2, 1), Ok(2));
+        assert_eq!(short.checked_count(2, 2), Err(WireError::Truncated));
+        assert!(matches!(
+            limited.checked_count(1, 1),
+            Err(WireError::LimitExceeded { .. })
+        ));
+        assert_eq!(
+            ByteReader::new(b"TEST\x02\0").expect_header(b"TEST", 1),
+            Err(WireError::UnsupportedVersion(2))
+        );
+        assert_eq!(
+            ByteReader::new(b"FAIL").expect_header(b"TEST", 1),
+            Err(WireError::InvalidMagic)
+        );
     }
 
     #[test]

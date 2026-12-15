@@ -724,7 +724,7 @@ fn trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host() 
     assert_eq!(tolerance["metadata_mismatches"], json!(["target_triple"]));
     fs::write(
         root.join("runner.cjs"),
-        include_str!("../../../nara_project/src/workflow/replay/wasm_replay.cjs"),
+        nara_project::workflow::replay::WASM_REPLAY_RUNNER,
     )
     .unwrap();
     let bindings = Command::new("wasm-bindgen")

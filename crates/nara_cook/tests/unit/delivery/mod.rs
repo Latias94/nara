@@ -81,7 +81,7 @@ Prefab(version: 1, id: "0513a100-1111-7000-8000-000000000003",
         "pixel.png",
         PNG,
         "nara.image",
-        include_bytes!("../../../../../reference-game/assets/power-cell.png"),
+        include_bytes!("../../fixtures/power-cell.png"),
     );
     put(
         "effect.mat2d.ron",

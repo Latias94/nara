@@ -1,24 +1,11 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs,
     io::{self, Read},
     path::{Path, PathBuf},
 };
 
-/// Opens before inspecting the file type. A FIFO cannot block the type check on Unix.
-pub fn open_regular(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(invalid("expected a regular file"));
-    }
-    Ok(file)
-}
+pub use nara_core::vfs::open_regular;
+use nara_core::vfs::{canonical_path, is_link, same_path};
 
 /// Resolves the destination parent and permits replacement of existing PNGs only.
 pub fn validate_png_output(out: &Path, protected: &[&Path]) -> io::Result<PathBuf> {
@@ -92,60 +79,6 @@ pub fn validate_png_output(out: &Path, protected: &[&Path]) -> io::Result<PathBu
         }
     }
     Ok(out)
-}
-
-fn canonical_path(path: &Path) -> io::Result<PathBuf> {
-    let mut path = std::path::absolute(path)?;
-    for _ in 0..40 {
-        match path.canonicalize() {
-            Ok(path) => return Ok(path),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let Ok(target) = fs::read_link(&path) else {
-                    break;
-                };
-                path = path.with_file_name(target);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    let mut ancestor = path.as_path();
-    let mut tail = Vec::new();
-    let root = loop {
-        match ancestor.canonicalize() {
-            Ok(root) => break root,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let name = ancestor.file_name().ok_or(error)?;
-                tail.push(name);
-                ancestor = ancestor.parent().ok_or(io::ErrorKind::NotFound)?;
-            }
-            Err(error) => return Err(error),
-        }
-    };
-    Ok(tail
-        .into_iter()
-        .rev()
-        .fold(root, |path, name| path.join(name)))
-}
-
-fn same_path(left: &Path, right: &Path) -> bool {
-    left == right
-        || cfg!(windows)
-            && left
-                .as_os_str()
-                .as_encoded_bytes()
-                .eq_ignore_ascii_case(right.as_os_str().as_encoded_bytes())
-}
-
-fn is_link(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    metadata.file_type().is_symlink()
 }
 
 fn invalid(message: &'static str) -> io::Error {

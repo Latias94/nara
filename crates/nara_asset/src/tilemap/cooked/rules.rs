@@ -1,3 +1,4 @@
+use nara_core::wire::ByteReader;
 use std::cmp::Reverse;
 
 use super::super::{
@@ -60,7 +61,7 @@ pub(super) fn write(asset: &TileSetAsset, bytes: &mut Vec<u8>) -> Result<(), Til
 
 #[derive(Clone, Copy)]
 pub(super) struct Records<'a> {
-    input: &'a [u8],
+    input: ByteReader<'a>,
     tile_count: usize,
     terrain_count: usize,
     rule_count: usize,
@@ -79,7 +80,7 @@ impl<'a> Records<'a> {
             return Err(TileSetAssetError::InvalidCooked("truncated terrain rules"));
         }
         let records = Self {
-            input,
+            input: ByteReader::new(input),
             tile_count,
             terrain_count,
             rule_count,
@@ -96,8 +97,8 @@ impl<'a> Records<'a> {
                 return Err(TileSetAssetError::InvalidCooked("rules are out of order"));
             }
             previous = Some(key);
-            for &bytes in candidates {
-                validate_candidate(read_candidate(bytes), tile_count)?;
+            for bytes in candidates {
+                validate_candidate(read_candidate(bytes)?, tile_count)?;
             }
         }
         if !scan.input.is_empty() {
@@ -124,7 +125,9 @@ impl<'a> Records<'a> {
             let (terrain, priority, neighbors, encoded) = self.rule()?;
             let mut candidates = Vec::new();
             candidates.try_reserve_exact(encoded.len())?;
-            candidates.extend(encoded.iter().copied().map(read_candidate));
+            for row in encoded {
+                candidates.push(read_candidate(row)?);
+            }
             rules.push(TileAutotileRule {
                 terrain,
                 priority,
@@ -136,29 +139,26 @@ impl<'a> Records<'a> {
     }
 
     fn terrain(&mut self) -> Result<(TileIndex, &'a str), TileSetAssetError> {
-        let [low, high, len] = *self.take::<TERRAIN_HEADER>()?;
-        let tile = TileIndex(u32::from(u16::from_le_bytes([low, high])));
+        let tile = TileIndex(u32::from(self.input.u16().map_err(truncated)?));
+        let len = usize::from(self.input.u8().map_err(truncated)?);
         validate_tile(tile, self.tile_count)?;
-        validate_name(usize::from(len))?;
-        let (name, remainder) = self
+        validate_name(len)?;
+        let name = self
             .input
-            .split_at_checked(usize::from(len))
-            .ok_or(TileSetAssetError::InvalidCooked("truncated terrain name"))?;
-        self.input = remainder;
+            .take(len)
+            .map_err(|_| TileSetAssetError::InvalidCooked("truncated terrain name"))?;
         let name = std::str::from_utf8(name)
             .map_err(|_| TileSetAssetError::InvalidCooked("terrain name is not UTF-8"))?;
         Ok((tile, name))
     }
 
     fn rule(&mut self) -> Result<RuleRecord<'a>, TileSetAssetError> {
-        let header = self.take::<RULE_HEADER>()?;
-        let terrain = TileTerrainId(u16::from_le_bytes([header[0], header[1]]));
-        let priority = i16::from_le_bytes([header[2], header[3]]);
+        let terrain = TileTerrainId(self.input.u16().map_err(truncated)?);
+        let priority = self.input.i16().map_err(truncated)?;
         let mut constraints = [TileNeighborMatch::Any; 8];
-        for (constraint, &[tag, low, high]) in
-            constraints.iter_mut().zip(header[4..28].as_chunks::<3>().0)
-        {
-            let id = u16::from_le_bytes([low, high]);
+        for constraint in &mut constraints {
+            let tag = self.input.u8().map_err(truncated)?;
+            let id = self.input.u16().map_err(truncated)?;
             *constraint = match (tag, id) {
                 (0, 0) => TileNeighborMatch::Any,
                 (1, 0) => TileNeighborMatch::SameTerrain,
@@ -169,12 +169,12 @@ impl<'a> Records<'a> {
             };
         }
         let neighbors = TileRuleNeighbors::new(constraints);
-        let count = usize::from(u16::from_le_bytes([header[28], header[29]]));
+        let count = usize::from(self.input.u16().map_err(truncated)?);
         validate_rule_header(terrain, neighbors, count, self.terrain_count)?;
-        let (candidates, remainder) = self.input.split_at_checked(count * CANDIDATE_BYTES).ok_or(
-            TileSetAssetError::InvalidCooked("truncated rule candidates"),
-        )?;
-        self.input = remainder;
+        let candidates = self
+            .input
+            .take(count * CANDIDATE_BYTES)
+            .map_err(|_| TileSetAssetError::InvalidCooked("truncated rule candidates"))?;
         Ok((
             terrain,
             priority,
@@ -182,17 +182,10 @@ impl<'a> Records<'a> {
             candidates.as_chunks::<CANDIDATE_BYTES>().0,
         ))
     }
+}
 
-    fn take<const N: usize>(&mut self) -> Result<&'a [u8; N], TileSetAssetError> {
-        let (header, remainder) =
-            self.input
-                .split_first_chunk::<N>()
-                .ok_or(TileSetAssetError::InvalidCooked(
-                    "truncated terrain or rule header",
-                ))?;
-        self.input = remainder;
-        Ok(header)
-    }
+fn truncated(_: nara_core::wire::WireError) -> TileSetAssetError {
+    TileSetAssetError::InvalidCooked("truncated terrain or rule header")
 }
 
 type RuleRecord<'a> = (
@@ -202,9 +195,10 @@ type RuleRecord<'a> = (
     &'a [[u8; CANDIDATE_BYTES]],
 );
 
-fn read_candidate([a, b, c, d]: [u8; CANDIDATE_BYTES]) -> TileRuleCandidate {
-    TileRuleCandidate {
-        tile: TileIndex(u32::from(u16::from_le_bytes([a, b]))),
-        weight: u16::from_le_bytes([c, d]),
-    }
+fn read_candidate(bytes: &[u8; CANDIDATE_BYTES]) -> Result<TileRuleCandidate, TileSetAssetError> {
+    let mut reader = ByteReader::new(bytes);
+    Ok(TileRuleCandidate {
+        tile: TileIndex(u32::from(reader.u16().map_err(truncated)?)),
+        weight: reader.u16().map_err(truncated)?,
+    })
 }

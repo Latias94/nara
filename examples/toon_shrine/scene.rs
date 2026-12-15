@@ -785,7 +785,7 @@ pub fn setup_shrine(
 
     let templates = parse_blueprint(include_str!("shrine.fret"))?;
     let font = FontFace::from_bytes(
-        include_bytes!("../../reference-game/assets/fonts/NotoSansSC-Callsign.otf").to_vec(),
+        include!("../../tests/integration/builtin_schema_round_trip_font.rs").to_vec(),
         0,
     )?;
     let mut hud_doc = UiDocument::new(templates.clone(), "ShrineHud")?;

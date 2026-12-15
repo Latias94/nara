@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{self, Read},
+    io,
     path::{Component, Path},
 };
 
@@ -208,25 +208,22 @@ pub fn load_spatial_query_spec(
     } else {
         open_relative_spec(project_dir, path)
     };
-    let mut bytes = Vec::new();
-    file.and_then(|file| file.take(SPEC_LIMIT as u64 + 1).read_to_end(&mut bytes))
+    let bytes = file
+        .and_then(|mut file| nara_core::vfs::read_bounded(&mut file, SPEC_LIMIT))
         .map_err(|error| {
-            Diagnostic::error("nara.spatial.query_read", "spatial", error.to_string())
-                .at_path(input)
+            let code = if error.kind() == io::ErrorKind::FileTooLarge {
+                "nara.spatial.query_too_large"
+            } else {
+                "nara.spatial.query_read"
+            };
+            Diagnostic::error(code, "spatial", error.to_string()).at_path(input)
         })?;
     decode(&bytes, Some(input))
 }
 
 fn open_absolute_spec(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
-    if let Some(std::path::Component::Prefix(prefix)) = path.components().next()
-        && matches!(
-            prefix.kind(),
-            std::path::Prefix::DeviceNS(_) | std::path::Prefix::Verbatim(_)
-        )
-    {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
+    nara_core::vfs::verify_filesystem_path(path)?;
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let name = path
         .file_name()

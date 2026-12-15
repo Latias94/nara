@@ -1,3 +1,4 @@
+use nara_core::wire::{ByteReader, WireError};
 use std::{collections::TryReserveError, io};
 
 use crate::{
@@ -252,49 +253,51 @@ impl ImageAsset {
 
     /// Checks the metadata and the exact layout of all mip levels without reading pixel data.
     pub fn inspect_cooked(bytes: &[u8]) -> Result<CookedImageHeader<'_>, CookedImageError> {
-        let (prefix, _) = bytes
-            .split_first_chunk::<6>()
-            .ok_or(CookedImageError::InvalidHeader("truncated header"))?;
-        if &prefix[..4] != MAGIC {
-            return Err(CookedImageError::InvalidHeader("incorrect magic"));
-        }
-        let version = u16::from_le_bytes([prefix[4], prefix[5]]);
-        if version != VERSION {
-            return Err(CookedImageError::UnsupportedVersion(version));
-        }
-        let (header, rest) = bytes
-            .split_first_chunk::<HEADER_BYTES>()
-            .ok_or(CookedImageError::InvalidHeader("truncated header"))?;
-        let format = match header[6] {
+        let mut reader = ByteReader::new(bytes);
+        let truncated = |_| CookedImageError::InvalidHeader("truncated header");
+        reader
+            .expect_header(MAGIC, VERSION)
+            .map_err(|error| match error {
+                WireError::InvalidMagic => CookedImageError::InvalidHeader("incorrect magic"),
+                WireError::UnsupportedVersion(version) => {
+                    CookedImageError::UnsupportedVersion(version)
+                }
+                error => truncated(error),
+            })?;
+        let format = match reader.u8().map_err(truncated)? {
             1 => ImageFormat::Rgba8,
             2 => ImageFormat::Bc4,
             3 => ImageFormat::Bc5,
             4 => ImageFormat::Bc7,
             _ => return Err(CookedImageError::InvalidHeader("unknown pixel format")),
         };
-        let color_space = match header[7] {
+        let color_space = match reader.u8().map_err(truncated)? {
             1 => ImageColorSpace::Srgb,
             2 => ImageColorSpace::Linear,
             _ => return Err(CookedImageError::InvalidHeader("unknown color space")),
         };
-        let flags = ImageFlags::from_bits(u16::from_le_bytes([header[8], header[9]]))
+        let flags = ImageFlags::from_bits(reader.u16().map_err(truncated)?)
             .ok_or(CookedImageError::InvalidHeader("unknown image flag bits"))?;
-        let payload_codec = match header[10] {
+        let payload_codec = match reader.u8().map_err(truncated)? {
             0 => NimgPayloadCodec::Raw,
             1 => NimgPayloadCodec::Lz4,
             2 => NimgPayloadCodec::Zstd,
             _ => return Err(CookedImageError::InvalidHeader("unknown payload codec")),
         };
-        if header[11] != 0 {
+        if reader.u8().map_err(truncated)? != 0 {
             return Err(CookedImageError::InvalidHeader("reserved byte is nonzero"));
         }
-        let extent = ImageExtent::new(read_u32(&header[12..16]), read_u32(&header[16..20]));
-        let mip_level_count = read_u32(&header[20..24]);
+        let extent = ImageExtent::new(
+            reader.u32().map_err(truncated)?,
+            reader.u32().map_err(truncated)?,
+        );
+        let mip_level_count = reader.u32().map_err(truncated)?;
         validate_extent(extent)?;
         let decoded_len = payload_byte_len(extent, format, color_space, mip_level_count)?;
-        let (table, data) = rest
-            .split_at_checked(mip_level_count as usize * MIP_ENTRY_BYTES)
-            .ok_or(CookedImageError::InvalidHeader("truncated mip directory"))?;
+        let table = reader
+            .take(mip_level_count as usize * MIP_ENTRY_BYTES)
+            .map_err(|_| CookedImageError::InvalidHeader("truncated mip directory"))?;
+        let data = reader.as_slice();
         let (directory, _) = table.as_chunks::<MIP_ENTRY_BYTES>();
         let mut end = 0;
         for (level, entry) in (0..mip_level_count).zip(directory) {
@@ -444,15 +447,13 @@ impl CookedImageMip<'_> {
     }
 }
 
-fn read_u32(bytes: &[u8]) -> u32 {
-    u32::from_le_bytes(bytes.try_into().expect("fixed u32 field"))
-}
-
 fn read_mip_entry(entry: &[u8; MIP_ENTRY_BYTES]) -> (u64, u32, u32) {
+    const _: () = assert!(MIP_ENTRY_BYTES == 8 + 4 + 4);
+    let mut reader = ByteReader::new(entry);
     (
-        u64::from_le_bytes(entry[..8].try_into().expect("fixed offset field")),
-        read_u32(&entry[8..12]),
-        read_u32(&entry[12..16]),
+        reader.u64().expect("fixed offset"),
+        reader.u32().expect("fixed stored length"),
+        reader.u32().expect("fixed decoded length"),
     )
 }
 

@@ -1,7 +1,4 @@
-use std::{
-    io::{self, Cursor, Read},
-    path::Path,
-};
+use std::{io::Cursor, path::Path};
 
 use crate::wire::{CaptureComparison, CaptureComparisonBudgets, CapturePixelSummary};
 use image::{
@@ -9,9 +6,9 @@ use image::{
     codecs::png::{PngDecoder, PngEncoder},
 };
 use nara::core::vfs::write_atomic;
-use nara_dev_protocol::visual_verification::{Budget, ColorConversion, open_regular};
+use nara_dev_protocol::visual_verification::{Budget, ColorConversion};
 
-const MAX_REFERENCE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_REFERENCE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PixelError {
@@ -27,16 +24,7 @@ pub enum PixelError {
 }
 
 pub fn read_reference(path: &Path, width: u32, height: u32) -> Result<RgbaImage, PixelError> {
-    let file = open_regular(path)?;
-    let too_large = || io::Error::new(io::ErrorKind::FileTooLarge, "reference PNG exceeds 64 MiB");
-    if file.metadata()?.len() > MAX_REFERENCE_BYTES {
-        return Err(too_large().into());
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_REFERENCE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_REFERENCE_BYTES {
-        return Err(too_large().into());
-    }
+    let bytes = nara::core::vfs::open_and_read_bounded(path, MAX_REFERENCE_BYTES)?;
     decode_reference(&bytes, width, height)
 }
 

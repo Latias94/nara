@@ -1,15 +1,12 @@
 use std::{io, path::Path};
 
-use crate::{
-    classification::dot_suffixes,
-    source::{ASSET_IGNORE_FILENAME, read_bounded},
-};
+use crate::{classification::dot_suffixes, source::ASSET_IGNORE_FILENAME};
 
 use super::{
     AssetScanError, AssetScanOptions, AssetSourcePath, SourceDirectory, VfsPath, io_error,
 };
 
-const MAX_IGNORE_FILE_BYTES: u64 = 256 * 1024;
+const MAX_IGNORE_FILE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Default)]
 pub(crate) struct IgnoreRules {
@@ -41,12 +38,13 @@ impl IgnoreRules {
     ) -> Result<(), AssetScanError> {
         let path = path.join(ASSET_IGNORE_FILENAME);
         let read_error = |error| io_error("read asset ignore file", &path, error);
-        let file = match directory.open_file(ASSET_IGNORE_FILENAME) {
+        let mut file = match directory.open_file(ASSET_IGNORE_FILENAME) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(read_error(error)),
         };
-        let bytes = read_bounded(file, MAX_IGNORE_FILE_BYTES).map_err(read_error)?;
+        let bytes =
+            nara_core::vfs::read_bounded(&mut file, MAX_IGNORE_FILE_BYTES).map_err(read_error)?;
         let text = str::from_utf8(&bytes)
             .map_err(|error| read_error(io::Error::new(io::ErrorKind::InvalidData, error)))?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);

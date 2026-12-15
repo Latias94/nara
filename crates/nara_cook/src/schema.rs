@@ -1,12 +1,12 @@
 use std::{
-    fs::{self, File},
-    io::{self, Read},
+    fs::File,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::ExitStatus,
     sync::OnceLock,
 };
 
-use nara_core::vfs::write_atomic;
+use nara_core::fs::SafeDir;
 use nara_reflect::{
     ComponentCatalogFileError, ComponentCatalogFileLimits, ComponentCodecError,
     ComponentRegistryError, ComponentSchema, ComponentSchemaCatalog,
@@ -225,17 +225,19 @@ pub(super) fn read_at(
     project_dir: &Path,
     cache: &str,
 ) -> Result<Option<ComponentSchemaCatalog>, SchemaCacheError> {
-    let file = match open_cache(project_dir, cache) {
+    let mut file = match open_cache(project_dir, cache) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     let limit = catalog_limit();
-    let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(SchemaCacheError::TooLarge { limit });
-    }
+    let bytes = nara_core::vfs::read_bounded(&mut file, limit).map_err(|error| {
+        if error.kind() == io::ErrorKind::FileTooLarge {
+            SchemaCacheError::TooLarge { limit }
+        } else {
+            error.into()
+        }
+    })?;
     Ok(Some(ComponentSchemaCatalog::from_json_bytes(&bytes)?))
 }
 
@@ -289,43 +291,38 @@ fn publish_schema(
     bytes: &[u8],
     mut interrupted: impl FnMut() -> bool,
 ) -> Result<(), SchemaCacheError> {
-    let path = cache_path(project_dir, cache)?;
+    let name = cache_filename(cache)?;
+    let root = SafeDir::open_root(project_dir)?;
+    let directory = root.ensure_dir(".nara")?;
+    let mut staged = directory.stage_file(false)?;
+    staged.file().write_all(bytes)?;
+    staged.file().sync_all()?;
     if interrupted() {
         return Err(SchemaCacheError::Interrupted);
     }
-    write_atomic(&path, bytes)?;
+    if !directory.is_same_directory(&root.open_dir(".nara")?)? {
+        return Err(io::Error::other("Schema cache directory changed during publication").into());
+    }
+    staged.publish(name, true)?;
+    directory.sync_entries()?;
+    root.sync_entries()?;
     Ok(())
 }
 
-fn open_cache(project_dir: &Path, cache: &str) -> io::Result<File> {
-    let filename = cache.strip_prefix(".nara/").ok_or_else(|| {
+fn cache_filename(cache: &str) -> io::Result<&str> {
+    cache.strip_prefix(".nara/").ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "the Schema cache path must live under .nara/",
         )
-    })?;
-    nara_asset::source::SourceDirectory::open_root(project_dir)?
-        .open_dir(".nara")?
-        .open_file(filename)
+    })
 }
 
-fn cache_path(project_dir: &Path, cache: &str) -> io::Result<PathBuf> {
-    let root = project_dir.canonicalize()?;
-    let directory = root.join(".nara");
-    match fs::create_dir(&directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    if !fs::symlink_metadata(&directory)?.is_dir()
-        || directory.canonicalize()?.parent() != Some(root.as_path())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the Schema cache directory must be a direct project directory",
-        ));
-    }
-    Ok(nara_asset::source::join_native_path(&root, cache))
+fn open_cache(project_dir: &Path, cache: &str) -> io::Result<File> {
+    let filename = cache_filename(cache)?;
+    SafeDir::open_root(project_dir)?
+        .open_dir(".nara")?
+        .open_file(filename)
 }
 
 #[cfg(test)]
@@ -333,6 +330,42 @@ mod tests {
     use super::*;
     use nara_reflect::Schema;
     use nara_render_data::RenderLayers;
+    use std::fs;
+
+    #[test]
+    fn publication_rejects_nested_paths_and_cleans_up_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path();
+        assert!(publish_schema(project, ".nara/../outside", b"invalid", || false).is_err());
+        assert!(!project.join("outside").exists());
+        assert!(
+            fs::read_dir(project.join(".nara"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_rejects_a_replaced_cache_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path();
+        let cache = project.join(".nara");
+        let moved = project.join("moved");
+        publish_schema(project, SCHEMA_CACHE_PATH, b"original", || false).unwrap();
+        let result = publish_schema(project, SCHEMA_CACHE_PATH, b"updated", || {
+            fs::rename(&cache, &moved).unwrap();
+            fs::create_dir(&cache).unwrap();
+            false
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read(moved.join("schema_cache.json")).unwrap(),
+            b"original"
+        );
+        assert!(fs::read_dir(cache).unwrap().next().is_none());
+    }
 
     #[test]
     fn cook_reuses_normalized_builtins_and_rejects_conflicting_project_definitions() {
@@ -416,7 +449,7 @@ mod tests {
     fn only_successful_valid_producer_output_replaces_the_schema_cache() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let cache_path = nara_asset::source::join_native_path(root, SCHEMA_CACHE_PATH);
+        let cache_path = nara_core::vfs::join_native_path(root, SCHEMA_CACHE_PATH);
         let success = ExitStatus::from_raw(0);
         let failure = ExitStatus::from_raw(256);
         let catalog = ComponentSchemaCatalog::default();

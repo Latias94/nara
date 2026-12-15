@@ -9,10 +9,8 @@ use std::{
     time::Instant,
 };
 
-use nara_asset::{
-    AssetProductRef, SCENE_IMPORTER,
-    source::{LinkedSourceEntry, join_native_path},
-};
+use nara_asset::{AssetProductRef, SCENE_IMPORTER, source::LinkedSourceEntry};
+use nara_core::vfs::join_native_path;
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId, Schema};
 use nara_render_data::{LightCookie3d, LightmapAtlas3d, RenderLayers};

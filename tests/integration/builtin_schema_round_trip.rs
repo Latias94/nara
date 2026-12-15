@@ -432,13 +432,7 @@ export component Status() {
     frame(key: "lamp", w: 12px, h: 12px)
 }"#,
     );
-    write_source(
-        &assets,
-        "music.ogg",
-        MUSIC,
-        "nara.audio",
-        include_bytes!("../../reference-game-3d/assets/music-idle.ogg"),
-    );
+    write_source(&assets, "music.ogg", MUSIC, "nara.audio", TONE_OGG);
 
     let mut document = SceneDocument::new(SCENE.parse().unwrap());
     let mut row = SceneEntity::new(LEFT.parse().unwrap(), "Authored subsystems");
@@ -1470,6 +1464,9 @@ export component Panel() {
     }
 }
 
+// A short stereo Vorbis tone with repeatable pages for the streaming limit test.
+const TONE_OGG: &[u8] = include!("builtin_schema_round_trip_tone.rs");
+
 fn long_vorbis_exceeding_static_clip_limit() -> Vec<u8> {
     fn ogg_crc32(bytes: &[u8]) -> u32 {
         let mut crc = 0_u32;
@@ -1486,15 +1483,7 @@ fn long_vorbis_exceeding_static_clip_limit() -> Vec<u8> {
         crc
     }
 
-    let fixture: Vec<u8> = include_str!("../../crates/nara_audio/tests/fixtures/long-tone.ogg.hex")
-        .split_whitespace()
-        .flat_map(|line| {
-            (0..line.len())
-                .step_by(2)
-                .map(move |index| u8::from_str_radix(&line[index..index + 2], 16).unwrap())
-        })
-        .collect();
-    let mut remaining = fixture.as_slice();
+    let mut remaining = TONE_OGG;
     let mut pages = Vec::new();
     while !remaining.is_empty() {
         let body = 27 + usize::from(remaining[26]);
@@ -1560,13 +1549,7 @@ fn deferred_long_vorbis_streams_in_cooked_scene_and_prefab_without_static_clip_l
     )
     .unwrap();
     write_source(&assets, "long.ogg", LONG_MUSIC, "nara.audio", &long_ogg);
-    write_source(
-        &assets,
-        "short.ogg",
-        SHARED_CLIP,
-        "nara.audio",
-        include_bytes!("../../reference-game-3d/assets/music-idle.ogg"),
-    );
+    write_source(&assets, "short.ogg", SHARED_CLIP, "nara.audio", TONE_OGG);
 
     let registry = registry();
     let schemas = registry.catalog().components();

@@ -7,6 +7,7 @@
 //! segment IDs u32 and exact kind tags u64 form the index. The build digest covers the whole file except
 //! its own field. Each URL is derived as `packs/<lowercase digest>.npak`.
 
+use nara_core::wire::ByteReader;
 use std::collections::BTreeMap;
 
 use crate::{AssetProductRef, NpakEntryKind};
@@ -132,39 +133,46 @@ impl AssetBuildManifest {
         bytes
     }
 
-    pub fn decode(mut bytes: &[u8]) -> Result<Self, AssetBuildManifestError> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, AssetBuildManifestError> {
         let invalid = AssetBuildManifestError::Invalid;
         if !(48..=MAX_ASSET_BUILD_MANIFEST_BYTES).contains(&bytes.len()) {
             return Err(invalid("manifest length"));
         }
         let expected_build = build_digest(bytes);
-        if take::<4>(&mut bytes)? != *b"NMAN" {
+        let mut reader = ByteReader::new(bytes);
+        let truncated = |_| invalid("truncated field");
+        if !reader.matches_magic(b"NMAN").map_err(truncated)? {
             return Err(invalid("magic"));
         }
-        let version = take_u32(&mut bytes)?;
+        let version = reader.u32().map_err(truncated)?;
         if version != ASSET_BUILD_SCHEMA_VERSION {
             return Err(AssetBuildManifestError::Version(version));
         }
-        let build_id = blake3::Hash::from_bytes(take(&mut bytes)?);
+        let build_id = blake3::Hash::from_bytes(reader.array().map_err(truncated)?);
         if build_id != expected_build {
             return Err(AssetBuildManifestError::BuildId);
         }
-        let packs = take_u32(&mut bytes)? as usize;
-        let products = take_u32(&mut bytes)? as usize;
-        if packs == 0 || packs > bytes.len() / 48 || products > MAX_NPAK_ENTRIES {
+        let counts = |_| invalid("descriptor or product count");
+        let packs = reader
+            .checked_count(MAX_NPAK_ENTRIES + 1, 48)
+            .map_err(counts)?;
+        let products = reader.checked_count(MAX_NPAK_ENTRIES, 44).map_err(counts)?;
+        if packs == 0 || packs > products + 1 {
             return Err(invalid("descriptor or product count"));
         }
         let mut descriptors = (0..packs).map(|_| {
-            let byte_len = u64::from_le_bytes(take(&mut bytes)?);
-            let digest = blake3::Hash::from_bytes(take(&mut bytes)?);
-            let product_count = take_u32(&mut bytes)?;
-            let dependency_count = take_u32(&mut bytes)? as usize;
-            if dependency_count > bytes.len() / 4 || dependency_count >= packs {
-                return Err(invalid("segment dependency count"));
+            let byte_len = reader.u64().map_err(truncated)?;
+            let digest = blake3::Hash::from_bytes(reader.array().map_err(truncated)?);
+            let product_count = reader.u32().map_err(truncated)?;
+            let dependency_count = reader
+                .checked_count(packs - 1, 4)
+                .map_err(|_| invalid("segment dependency count"))?;
+            let mut dependencies = reader
+                .reserve_vec(dependency_count, packs - 1, 4)
+                .map_err(|_| invalid("segment dependency allocation"))?;
+            for _ in 0..dependency_count {
+                dependencies.push(SegmentId(reader.u32().map_err(truncated)?));
             }
-            let dependencies = (0..dependency_count)
-                .map(|_| take_u32(&mut bytes).map(SegmentId))
-                .collect::<Result<_, _>>()?;
             Ok(AssetSegmentDescriptor {
                 byte_len,
                 digest,
@@ -177,20 +185,20 @@ impl AssetBuildManifest {
             .transpose()?
             .ok_or_else(|| invalid("missing boot"))?;
         let segments = descriptors.collect::<Result<_, _>>()?;
-        if bytes.len() != products * 44 {
+        if reader.remaining() != products * 44 {
             return Err(invalid("index length"));
         }
         let mut index = BTreeMap::new();
         let mut last = None;
         for _ in 0..products {
-            let key = take(&mut bytes)?;
+            let key = reader.array().map_err(truncated)?;
             if last.is_some_and(|last| last >= key) {
                 return Err(invalid("index keys must be strictly ordered"));
             }
             last = Some(key);
             let reference = AssetProductRef::from_bytes(key).map_err(|_| invalid("product key"))?;
-            let segment = SegmentId(take_u32(&mut bytes)?);
-            let kind = NpakEntryKind::from_wire(u64::from_le_bytes(take(&mut bytes)?))
+            let segment = SegmentId(reader.u32().map_err(truncated)?);
+            let kind = NpakEntryKind::from_wire(reader.u64().map_err(truncated)?)
                 .ok_or_else(|| invalid("product kind"))?;
             index.insert(reference, AssetSegmentProduct { segment, kind });
         }
@@ -286,16 +294,4 @@ fn build_digest(bytes: &[u8]) -> blake3::Hash {
     digest.update(&bytes[..8]);
     digest.update(&bytes[40..]);
     digest.finalize()
-}
-
-fn take<const LEN: usize>(bytes: &mut &[u8]) -> Result<[u8; LEN], AssetBuildManifestError> {
-    let (field, rest) = bytes
-        .split_first_chunk()
-        .ok_or(AssetBuildManifestError::Invalid("truncated field"))?;
-    *bytes = rest;
-    Ok(*field)
-}
-
-fn take_u32(bytes: &mut &[u8]) -> Result<u32, AssetBuildManifestError> {
-    Ok(u32::from_le_bytes(take(bytes)?))
 }

@@ -10,10 +10,10 @@ use std::{
 };
 
 use nara_input::replay::{
-    MAX_REPLAY_JSON_BYTES, NARA_REPLAY_LOG_ENV, NARA_REPLAY_REPORT_ENV,
-    NARA_REPLAY_VERIFICATION_ENV, REPLAY_REPORT_SCHEMA_VERSION, ReplayDivergenceDetail,
-    ReplayDivergenceKind, ReplayLog, ReplayVerificationReport, ReplayVerificationStatus,
-    ReplayVerificationTier, digest_hex, read_replay_json,
+    NARA_REPLAY_LOG_ENV, NARA_REPLAY_REPORT_ENV, NARA_REPLAY_VERIFICATION_ENV,
+    REPLAY_REPORT_SCHEMA_VERSION, ReplayDivergenceDetail, ReplayDivergenceKind, ReplayLog,
+    ReplayVerificationReport, ReplayVerificationStatus, ReplayVerificationTier, digest_hex,
+    read_replay_json,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -30,7 +30,9 @@ use nara_cook::{
     process::{ToolWaitError, run_tool_with_env},
 };
 
-const MAX_JSON_BYTES: u64 = MAX_REPLAY_JSON_BYTES as u64;
+/// Node.js runner shared by trusted replay execution and baseline recording.
+pub const WASM_REPLAY_RUNNER: &str = include_str!("replay/wasm_replay.cjs");
+const MAX_REPLAY_WASM_BYTES: u64 = 64 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Serialize)]
@@ -432,14 +434,14 @@ fn run_wasm_probe(
     let staged_module = exchange.path().join("input.wasm");
     let observed = exchange.path().join("observed.json");
     let copied = io::copy(
-        &mut module.take(MAX_JSON_BYTES + 1),
+        &mut module.take(MAX_REPLAY_WASM_BYTES + 1),
         &mut create_input(&staged_module).map_err(io_error)?,
     )
     .map_err(io_error)?;
-    if copied > MAX_JSON_BYTES {
+    if copied > MAX_REPLAY_WASM_BYTES {
         return Err(io_error(exchange_size_error()).into());
     }
-    std::fs::write(&script, include_str!("replay/wasm_replay.cjs")).map_err(io_error)?;
+    std::fs::write(&script, WASM_REPLAY_RUNNER).map_err(io_error)?;
     create_input(&input)
         .and_then(|mut file| file.write_all(&baseline.bytes))
         .map_err(io_error)?;
@@ -499,14 +501,7 @@ fn abnormal_exit(status: ReplayVerificationStatus, exit: ExitStatus) -> bool {
 }
 
 fn private_exchange() -> io::Result<tempfile::TempDir> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("nara-replay-");
-    #[cfg(unix)]
-    {
-        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
-        builder.permissions(Permissions::from_mode(0o700));
-    }
-    builder.tempdir()
+    nara_cook::process::private_tempdir_in(&std::env::temp_dir(), "nara-replay-")
 }
 
 fn create_input(path: &Path) -> io::Result<File> {
@@ -818,7 +813,7 @@ fn decode_json<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
 fn exchange_size_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::FileTooLarge,
-        "replay exchange input exceeds 64 MiB",
+        "replay Wasm module exceeds 64 MiB",
     )
 }
 
@@ -833,7 +828,7 @@ fn open_exchange_input(path: &Path) -> io::Result<File> {
             error
         }
     })?;
-    if file.metadata()?.len() > MAX_JSON_BYTES {
+    if file.metadata()?.len() > MAX_REPLAY_WASM_BYTES {
         return Err(exchange_size_error());
     }
     Ok(file)
