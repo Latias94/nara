@@ -1162,7 +1162,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 [[package]]
 name = "fret-base"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=ea50feda538ae84d25c1aa9584bd2469c0c521f0#ea50feda538ae84d25c1aa9584bd2469c0c521f0"
+source = "git+https://github.com/fret-ui/fret?rev=56bd932db0e80865a70105b5b4e741db141e17be#56bd932db0e80865a70105b5b4e741db141e17be"
 dependencies = [
  "fret-core",
  "fret-data",
@@ -1177,7 +1177,7 @@ dependencies = [
 [[package]]
 name = "fret-compiler"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=ea50feda538ae84d25c1aa9584bd2469c0c521f0#ea50feda538ae84d25c1aa9584bd2469c0c521f0"
+source = "git+https://github.com/fret-ui/fret?rev=56bd932db0e80865a70105b5b4e741db141e17be#56bd932db0e80865a70105b5b4e741db141e17be"
 dependencies = [
  "fret-loader",
  "fret-syntax",
@@ -1189,7 +1189,7 @@ dependencies = [
 [[package]]
 name = "fret-core"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=ea50feda538ae84d25c1aa9584bd2469c0c521f0#ea50feda538ae84d25c1aa9584bd2469c0c521f0"
+source = "git+https://github.com/fret-ui/fret?rev=56bd932db0e80865a70105b5b4e741db141e17be#56bd932db0e80865a70105b5b4e741db141e17be"
 dependencies = [
  "bitflags 2.13.2",
  "fret-render",
@@ -1204,12 +1204,13 @@ dependencies = [
  "taffy",
  "thiserror 2.0.21",
  "unicode-segmentation",
+ "zeroize",
 ]
 
 [[package]]
 name = "fret-data"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=ea50feda538ae84d25c1aa9584bd2469c0c521f0#ea50feda538ae84d25c1aa9584bd2469c0c521f0"
+source = "git+https://github.com/fret-ui/fret?rev=56bd932db0e80865a70105b5b4e741db141e17be#56bd932db0e80865a70105b5b4e741db141e17be"
 dependencies = [
  "fret-compiler",
  "fret-core",
@@ -1228,12 +1229,12 @@ dependencies = [
 [[package]]
 name = "fret-loader"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=ea50feda538ae84d25c1aa9584bd2469c0c521f0#ea50feda538ae84d25c1aa9584bd2469c0c521f0"
+source = "git+https://github.com/fret-ui/fret?rev=56bd932db0e80865a70105b5b4e741db141e17be#56bd932db0e80865a70105b5b4e741db141e17be"
 
 [[package]]
 name = "fret-render"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=ea50feda538ae84d25c1aa9584bd2469c0c521f0#ea50feda538ae84d25c1aa9584bd2469c0c521f0"
+source = "git+https://github.com/fret-ui/fret?rev=56bd932db0e80865a70105b5b4e741db141e17be#56bd932db0e80865a70105b5b4e741db141e17be"
 dependencies = [
  "bytemuck",
  "png",
@@ -1246,12 +1247,12 @@ dependencies = [
 [[package]]
 name = "fret-syntax"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=ea50feda538ae84d25c1aa9584bd2469c0c521f0#ea50feda538ae84d25c1aa9584bd2469c0c521f0"
+source = "git+https://github.com/fret-ui/fret?rev=56bd932db0e80865a70105b5b4e741db141e17be#56bd932db0e80865a70105b5b4e741db141e17be"
 
 [[package]]
 name = "fret-wgpu"
 version = "0.1.0"
-source = "git+https://github.com/fret-ui/fret?rev=ea50feda538ae84d25c1aa9584bd2469c0c521f0#ea50feda538ae84d25c1aa9584bd2469c0c521f0"
+source = "git+https://github.com/fret-ui/fret?rev=56bd932db0e80865a70105b5b4e741db141e17be#56bd932db0e80865a70105b5b4e741db141e17be"
 dependencies = [
  "bytemuck",
  "etagere",
@@ -5720,6 +5721,12 @@ dependencies = [
  "syn 3.0.10",
  "synstructure",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zerotrie"

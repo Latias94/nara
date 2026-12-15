@@ -26,7 +26,7 @@ preserves earlier results.
 | `nara` | Engine, CLI, editor workflow, and both reference games. Rust Edition 2024 with MSRV `1.100.0`. |
 | `baozi` | Authoring-only GLB, glTF, OBJ, PLY, and STL import through `nara_import_baozi`. The crates.io `0.2` dependency resolves to `0.2.2`. |
 | `dockspace` | Crates.io `0.1.0` docking model and session engine. The M15B shell uses it directly through `fret-host`. |
-| `fret` | Retained game UI through hostless `fret-base` and its companion crates, pinned together at `ea50feda538ae84d25c1aa9584bd2469c0c521f0`. M15B uses a native host after upstream qualification. |
+| `fret` | Retained game UI through hostless `fret-base` and its companion crates, pinned together at `56bd932db0e80865a70105b5b4e741db141e17be`. M15B uses a native host after upstream qualification. |
 
 ## Workspace Ownership
 

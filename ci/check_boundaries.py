@@ -18,7 +18,7 @@ LOCKFILES = (
     "reference-game-3d/Cargo.lock",
     "examples/shared-viewport/Cargo.lock",
 )
-FRET_REVISION = "ea50feda538ae84d25c1aa9584bd2469c0c521f0"
+FRET_REVISION = "56bd932db0e80865a70105b5b4e741db141e17be"
 FRET_SOURCE = f"git+https://github.com/fret-ui/fret?rev={FRET_REVISION}#{FRET_REVISION}"
 WORKSPACE_ADR = Path("docs/architecture/adr/ADR-001-workspace-and-dependency-law.md")
 SHIPPING_PROFILES = ("headless", "2d", "3d", "full-2d", "full-3d")
