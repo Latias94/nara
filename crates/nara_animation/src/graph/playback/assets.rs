@@ -66,6 +66,11 @@ pub(super) fn resolve_graph(
         handle,
         revision: revision.clone(),
         graph,
+        resident_clips: if all_resident(world, &clips) {
+            clip_stamp(world)
+        } else {
+            None
+        },
         clips: clips.into(),
     });
     if let Some(mut player) = world.get_mut::<AnimationGraphPlayer>(entity) {
@@ -97,4 +102,25 @@ fn request_links(
         validate_all,
     )
     .map_err(|(reference, source)| LinkFailure { reference, source })
+}
+
+// A missing clip must continue through the loader's retry and deferred-residency checks.
+pub(super) fn all_resident(
+    world: &World,
+    clips: &[nara_asset::Handle<PropertyAnimationClip>],
+) -> bool {
+    world
+        .get_resource::<Assets<PropertyAnimationClip>>()
+        .is_some_and(|assets| clips.iter().all(|handle| assets.contains_id(handle.id())))
+}
+
+pub(super) fn clip_stamp(world: &World) -> Option<(u64, AssetSlotRevision)> {
+    Some((
+        world
+            .get_resource::<AssetServer>()?
+            .runtime_source_generation(),
+        world
+            .get_resource::<Assets<PropertyAnimationClip>>()?
+            .store_revision(),
+    ))
 }

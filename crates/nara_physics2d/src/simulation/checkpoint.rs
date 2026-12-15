@@ -51,6 +51,9 @@ impl PhysicsWorld2d {
         let Self {
             native,
             identity,
+            #[cfg(test)]
+                synced_last_tick: _,
+            synchronized: _,
             configured,
             custom_gravity,
             areas,
@@ -69,6 +72,9 @@ impl PhysicsWorld2d {
         Self {
             native: clone_native(native),
             identity: identity.clone(),
+            #[cfg(test)]
+            synced_last_tick: 0,
+            synchronized: false,
             configured: *configured,
             custom_gravity: *custom_gravity,
             areas: areas.clone(),

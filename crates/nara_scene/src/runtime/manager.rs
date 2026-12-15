@@ -12,6 +12,7 @@ use nara_asset::{
     AssetServer, Handle, NpakEntryKind, RuntimeAssetSource,
 };
 use nara_core::{AssetId, EntityUuid};
+use nara_ecs::bevy_ecs::{lifecycle::HookContext, world::DeferredWorld};
 use nara_ecs::{
     ChildOf, Children, Component, Entity, Message, Messages, Mut, Res, ResMut, Resource, World,
     bevy_ecs::entity::EntityHashMap, bevy_ecs::entity::EntityHashSet, bevy_ecs::world::WorldId,
@@ -133,8 +134,46 @@ pub struct LiveEntityAddress {
 }
 
 /// Identifies an entity owned by a loaded scene, including its true ECS roots.
+/// Transfer ownership by inserting a replacement so lifecycle hooks update the index.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+#[component(immutable, on_insert = index_member, on_discard = unindex_member)]
 pub struct SceneMember(pub SceneInstanceId);
+
+#[derive(Resource)]
+pub(super) struct SceneMemberIndex(HashMap<SceneInstanceId, EntityHashSet>);
+
+impl nara_ecs::bevy_ecs::world::FromWorld for SceneMemberIndex {
+    fn from_world(world: &mut World) -> Self {
+        let mut index = Self(HashMap::new());
+        // Include disabled entities, including those created before plugin installation.
+        for entry in world.iter_entities() {
+            if let Some(member) = entry.get::<SceneMember>() {
+                index.0.entry(member.0).or_default().insert(entry.id());
+            }
+        }
+        index
+    }
+}
+
+fn index_member(mut world: DeferredWorld, ctx: HookContext) {
+    let owner = world.get::<SceneMember>(ctx.entity).unwrap().0;
+    if let Some(mut index) = world.get_resource_mut::<SceneMemberIndex>() {
+        index.0.entry(owner).or_default().insert(ctx.entity);
+    }
+}
+
+// Bevy calls discard before both replacement and removal, with the old value still present.
+fn unindex_member(mut world: DeferredWorld, ctx: HookContext) {
+    let owner = world.get::<SceneMember>(ctx.entity).unwrap().0;
+    if let Some(mut index) = world.get_resource_mut::<SceneMemberIndex>()
+        && let Some(set) = index.0.get_mut(&owner)
+    {
+        set.remove(&ctx.entity);
+        if set.is_empty() {
+            index.0.remove(&owner);
+        }
+    }
+}
 
 #[derive(Component)]
 struct SceneEntityIdentity(LiveEntityAddress);
@@ -1218,6 +1257,7 @@ fn despawn_members(
     entry: &Instance,
     newly_retiring: &mut Retirement,
 ) -> (BTreeSet<SceneInstanceId>, bool) {
+    world.init_resource::<SceneMemberIndex>();
     // A staged rollback owns every allocation. A ready slot can have a new live owner.
     let transferred = |world: &World, entity| {
         entry.state == SceneLoadState::Ready
@@ -1262,9 +1302,13 @@ fn despawn_members(
 }
 
 fn scene_members(world: &World, instance: SceneInstanceId) -> impl Iterator<Item = Entity> + '_ {
-    world.iter_entities().filter_map(move |entity| {
-        (entity.get::<SceneMember>() == Some(&SceneMember(instance))).then_some(entity.id())
-    })
+    world
+        .resource::<SceneMemberIndex>()
+        .0
+        .get(&instance)
+        .into_iter()
+        .flatten()
+        .copied()
 }
 
 fn despawn_pass(
@@ -1444,4 +1488,32 @@ fn retirement_order(
 
 fn emit(world: &mut World, event: SceneEvent) {
     world.resource_mut::<Messages<SceneEvent>>().write(event);
+}
+
+#[test]
+fn member_index_tracks_backfill_transfers_and_hook_spawns() {
+    #[derive(Component)]
+    struct SpawnOnRemoval;
+    let mut world = World::new();
+    let first = SceneInstanceId::from_raw(1);
+    let second = SceneInstanceId::from_raw(2);
+    world
+        .register_component_hooks::<SpawnOnRemoval>()
+        .on_remove(|mut world, _| {
+            world
+                .commands()
+                .spawn(SceneMember(SceneInstanceId::from_raw(1)));
+        });
+    let entity = world.spawn((SceneMember(first), SpawnOnRemoval)).id();
+    world.init_resource::<SceneMemberIndex>();
+    assert_eq!(scene_members(&world, first).next(), Some(entity));
+    world.entity_mut(entity).insert(SceneMember(second));
+    assert!(scene_members(&world, first).next().is_none());
+    assert_eq!(scene_members(&world, second).next(), Some(entity));
+    world.despawn(entity);
+    world.flush();
+    assert!(scene_members(&world, second).next().is_none());
+    let spawned = scene_members(&world, first).next().unwrap();
+    world.entity_mut(spawned).remove::<SceneMember>();
+    assert!(world.resource::<SceneMemberIndex>().0.is_empty());
 }

@@ -112,6 +112,7 @@ enum GridSource {
 }
 
 #[derive(Component, Clone, Copy)]
+#[component(summary_tick)]
 pub(super) struct TilemapColliderOrder(pub EntityOrderKey, pub usize);
 
 #[derive(Component)]

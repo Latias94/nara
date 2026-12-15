@@ -133,6 +133,7 @@ enum Intent {
 }
 
 impl<H: PickHit> PointerRoutes<H> {
+    #[cfg(feature = "3d")]
     pub(crate) fn for_each_pick_mut(&mut self, mut visit: impl FnMut(&mut PointerPick<H>)) {
         for track in self.0.values_mut() {
             for pick in track

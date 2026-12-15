@@ -165,7 +165,51 @@ fn propagate_dimension<T: LocalTransform>(mut spatial: DimensionPropagation<T>) 
 
     spatial.work.find_branches(dirty, &spatial.nodes.0);
     dirty.clear();
+    apply_branches(spatial);
+}
 
+/// Publishes only these 3D subtrees. Pending edits remain visible to the next normal pass.
+pub fn propagate_dirty_entities_3d(
+    world: &mut World,
+    roots: &[Entity],
+) -> Result<(), nara_ecs::error::BevyError> {
+    propagate_roots::<Transform3d>(world, roots)
+}
+
+/// Publishes only these 2D subtrees without consuming the world's change cursor.
+pub fn propagate_dirty_entities_2d(
+    world: &mut World,
+    roots: &[Entity],
+) -> Result<(), nara_ecs::error::BevyError> {
+    propagate_roots::<Transform2d>(world, roots)
+}
+
+fn propagate_roots<T: LocalTransform>(
+    world: &mut World,
+    roots: &[Entity],
+) -> Result<(), nara_ecs::error::BevyError> {
+    if !roots.is_empty() {
+        world.init_resource::<DirtySpatial<T>>();
+        world.run_system_cached_with(explicit_branches::<T>, roots)?;
+    }
+    Ok(())
+}
+
+fn explicit_branches<T: LocalTransform>(
+    roots: nara_ecs::bevy_ecs::system::InRef<[Entity]>,
+    mut spatial: DimensionPropagation<T>,
+    mut dirty: Local<EntityHashSet>,
+) {
+    // Iteration cost follows hash table capacity. Keep this set separate from the
+    // normal pass, which may have held every entity during world initialization.
+    dirty.extend(roots.0.iter().copied());
+    spatial.work.find_branches(&dirty, &spatial.nodes.0);
+    dirty.clear();
+    apply_branches(spatial);
+}
+
+fn apply_branches<T: LocalTransform>(mut spatial: DimensionPropagation<T>) {
+    let state = &mut *spatial.dirty;
     while let Some(entity) = spatial.work.invalid.pop() {
         if let Ok((_, children, _, _)) = spatial.nodes.0.get(entity) {
             if state.invalid.insert(entity)
@@ -353,5 +397,35 @@ impl<T: LocalTransform> PropagationWork<T> {
             }
         }
         self.ancestors.clear();
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_core::Vec3;
+
+    #[test]
+    fn explicit_subtree_leaves_unrelated_edits_pending() {
+        let mut world = World::new();
+        register_spatial_3d(&mut world);
+        let root = world
+            .spawn((Transform3d::IDENTITY, Visibility::Visible))
+            .id();
+        let child = world
+            .spawn((Transform3d::from_translation(Vec3::Y), ChildOf(root)))
+            .id();
+        let other = world.spawn(Transform3d::IDENTITY).id();
+        world.run_system_cached(propagate_spatial_3d).unwrap();
+        world.get_mut::<Transform3d>(root).unwrap().translation = Vec3::X;
+        *world.get_mut::<Visibility>(root).unwrap() = Visibility::Hidden;
+        world.get_mut::<Transform3d>(other).unwrap().translation = Vec3::Z;
+        propagate_dirty_entities_3d(&mut world, &[child, root, Entity::PLACEHOLDER]).unwrap();
+        let position =
+            |world: &World, id| world.get::<GlobalTransform3d>(id).unwrap().translation();
+        assert_eq!(position(&world, child), Vec3::X + Vec3::Y);
+        assert!(!world.get::<InheritedVisibility>(child).unwrap().get());
+        assert_eq!(position(&world, other), Vec3::ZERO);
+        world.run_system_cached(propagate_spatial_3d).unwrap();
+        assert_eq!(position(&world, other), Vec3::Z);
     }
 }

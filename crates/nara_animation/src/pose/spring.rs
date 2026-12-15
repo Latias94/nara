@@ -75,6 +75,66 @@ impl Collider {
     }
 }
 
+// The simulation uses translated f32 frames. Keep bounds in the same precise f64
+// world coordinates as socket anchors, even when a world origin shift is pending.
+#[derive(Clone, Copy)]
+struct Bounds {
+    min: [f64; 3],
+    max: [f64; 3],
+}
+
+impl Bounds {
+    fn collider(c: Collider<[f64; 3]>) -> Self {
+        // Allow for cancellation between large relative origins and endpoint offsets.
+        let pad =
+            f64::from(c.radius) + 1e-5 * f64::from(c.start.abs().max(c.end.abs()).max_element());
+        Self {
+            min: std::array::from_fn(|i| c.origin[i] + (f64::from(c.start[i].min(c.end[i])) - pad)),
+            max: std::array::from_fn(|i| c.origin[i] + (f64::from(c.start[i].max(c.end[i])) + pad)),
+        }
+    }
+
+    fn chain(
+        origin: [f64; 3],
+        parent: Affine3A,
+        links: &[BoneLink],
+        particles: &[Particle],
+        radius: f32,
+    ) -> Self {
+        // Every trial direction is normalized before clearance. Bound all possible bends,
+        // including a rotation that aligns the next link with a stretched parent axis.
+        let mut stretch = math::maximum_stretch(parent.matrix3.into());
+        let mut reach = f64::from(radius.max(0.0));
+        for link in links {
+            reach += stretch * link.base_vector().as_dvec3().length();
+            stretch *= link.maximum_stretch() * 1.00001;
+        }
+        if !reach.is_finite() {
+            return Self {
+                min: [f64::NEG_INFINITY; 3],
+                max: [f64::INFINITY; 3],
+            };
+        }
+        let mut extent = [reach * 1.25 + 0.01; 3];
+        for p in particles {
+            let tips = p.current.abs().max(p.previous.abs()).max(p.animated.abs());
+            for i in 0..3 {
+                extent[i] = extent[i].max(f64::from(tips[i]) + reach);
+            }
+        }
+        Self {
+            min: std::array::from_fn(|i| origin[i] - extent[i]),
+            max: std::array::from_fn(|i| origin[i] + extent[i]),
+        }
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        (0..3).all(|i| self.min[i] <= other.max[i] && self.max[i] >= other.min[i])
+    }
+}
+
+type WorldCollider = (Entity, Collider<[f64; 3]>, Bounds);
+
 struct ContactReach {
     anchor: Vec3,
     axes: Mat3,
@@ -224,7 +284,7 @@ struct History {
 #[derive(Default)]
 pub(super) struct SpringWork {
     owners: Vec<(usize, Entity)>,
-    colliders: Vec<(Entity, Collider<[f64; 3]>)>,
+    colliders: Vec<WorldCollider>,
     history: EntityHashMap<History>,
     removed: RemovedComponentReader<SpringBone3d>,
     chain: ChainWork,
@@ -245,7 +305,7 @@ struct Frame<'a> {
     dt: f32,
     time: f32,
     wind: Option<SpringWind>,
-    colliders: &'a [(Entity, Collider<[f64; 3]>)],
+    colliders: &'a [WorldCollider],
 }
 
 #[derive(Clone, Copy)]
@@ -361,9 +421,10 @@ pub(super) fn solve(
     work.colliders
         .extend(colliders.iter(world).filter_map(|(entity, shape, pose)| {
             let origin = sockets.precise_point(world, entity, Vec3::ZERO, &mut work.chain.path)?;
-            Some((entity, Collider::from_world(origin, *shape, pose)?))
+            let collider = Collider::from_world(origin, *shape, pose)?;
+            Some((entity, collider, Bounds::collider(collider)))
         }));
-    work.colliders.sort_unstable_by_key(|(entity, _)| *entity);
+    work.colliders.sort_unstable_by_key(|(entity, ..)| *entity);
     let time = world
         .get_resource::<VirtualTime>()
         .copied()
@@ -495,27 +556,6 @@ fn simulate(
         work.links.push(link);
         work.targets.push(position);
     }
-    work.colliders.clear();
-    if spring.colliders.is_empty() {
-        work.colliders.extend(
-            frame
-                .colliders
-                .iter()
-                .map(|&(_, collider)| collider.relative_to(position)),
-        );
-    } else {
-        for reference in &spring.colliders {
-            if let Some(entity) = reference.resolve(world, owner)
-                && let Ok(index) = frame
-                    .colliders
-                    .binary_search_by_key(&entity, |&(entity, _)| entity)
-            {
-                work.colliders
-                    .push(frame.colliders[index].1.relative_to(position));
-            }
-        }
-    }
-
     let threshold = spring.teleport_distance.max(0.0);
     let frame_shift = history.anchor.map_or(Vec3::ZERO, |previous| {
         let [x, y, z] = previous.position;
@@ -560,6 +600,35 @@ fn simulate(
     history.anchor = Some(anchor);
     for (particle, &target) in history.particles.iter_mut().zip(&work.targets) {
         particle.animated = target;
+    }
+
+    work.colliders.clear();
+    if spring.colliders.is_empty() && !frame.colliders.is_empty() {
+        let reach = Bounds::chain(
+            position,
+            parent,
+            &work.links,
+            &history.particles,
+            spring.radius,
+        );
+        work.colliders.extend(
+            frame
+                .colliders
+                .iter()
+                .filter(|(_, _, bounds)| reach.overlaps(bounds))
+                .map(|&(_, collider, _)| collider.relative_to(position)),
+        );
+    } else {
+        for reference in &spring.colliders {
+            if let Some(entity) = reference.resolve(world, owner)
+                && let Ok(index) = frame
+                    .colliders
+                    .binary_search_by_key(&entity, |&(entity, ..)| entity)
+            {
+                work.colliders
+                    .push(frame.colliders[index].1.relative_to(position));
+            }
+        }
     }
 
     let count = (frame.dt * 120.0).ceil().max(1.0) as u32;

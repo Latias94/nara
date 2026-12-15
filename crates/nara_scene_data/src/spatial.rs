@@ -31,7 +31,8 @@ pub use plugin::{
     SpatialSet,
 };
 pub use propagation::{
-    SpatialPropagation, SpatialPropagation3d, has_valid_spatial_ancestry_3d, propagate_spatial,
+    SpatialPropagation, SpatialPropagation3d, has_valid_spatial_ancestry_3d,
+    propagate_dirty_entities_2d, propagate_dirty_entities_3d, propagate_spatial,
     propagate_spatial_3d, register_spatial, register_spatial_3d,
 };
 pub use transform3d::{GlobalTransform3d, Transform3d};
@@ -216,6 +217,7 @@ impl Default for Transform2d {
 
 /// World-space affine transform and accumulated draw depth, maintained by [`propagate_spatial`].
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[component(summary_tick)]
 pub struct GlobalTransform2d(Affine2, f32);
 
 impl GlobalTransform2d {

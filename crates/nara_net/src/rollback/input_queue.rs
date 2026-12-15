@@ -45,6 +45,30 @@ pub struct RollbackInputQueue {
     latest: NetTick,
 }
 
+// Only replaced slots and invalidated predictions move into the journal. Confirmed
+// history stays in place even when a correction requires replaying the entire window.
+#[derive(Default)]
+pub(super) struct Confirmation {
+    slots: Vec<(usize, NetTick, Option<RollbackInput>)>,
+    pub(super) earliest: Option<NetTick>,
+}
+
+impl Confirmation {
+    pub(super) fn undo(self, queue: &mut RollbackInputQueue) {
+        if let Some(tick) = self.earliest {
+            queue.invalidate_predictions_from(tick);
+        }
+        for (index, tick, old) in self.slots.into_iter().rev() {
+            let history = &mut queue.seats[index].ticks;
+            if let Some(old) = old {
+                history.insert(tick, old);
+            } else {
+                history.remove(&tick);
+            }
+        }
+    }
+}
+
 impl RollbackInputQueue {
     pub fn new(config: RollbackConfig, initial_tick: NetTick) -> Result<Self, NetError> {
         config.validate()?;
@@ -94,31 +118,46 @@ impl RollbackInputQueue {
         tick: NetTick,
         actions: RecordedActions,
     ) -> Result<Option<NetTick>, NetError> {
-        let (queue, earliest) = self.with_confirmed([(seat, tick, actions)])?;
-        *self = queue;
-        Ok(earliest)
+        Ok(self.with_confirmed([(seat, tick, actions)])?.earliest)
     }
 
     pub(super) fn with_confirmed(
-        &self,
+        &mut self,
         inputs: impl IntoIterator<Item = (InputSeatId, NetTick, RecordedActions)>,
-    ) -> Result<(Self, Option<NetTick>), NetError> {
-        let mut queue = self.clone();
+    ) -> Result<Confirmation, NetError> {
+        let mut journal = Confirmation::default();
         let mut first_affected: Option<NetTick> = None;
         let mut earliest: Option<NetTick> = None;
         for (seat, tick, actions) in inputs {
             first_affected = Some(first_affected.map_or(tick, |first| first.min(tick)));
-            if let Some(tick) = queue.stage_confirmation(seat, tick, actions)? {
-                earliest = Some(earliest.map_or(tick, |first| first.min(tick)));
+            match self.stage_confirmation(seat, tick, actions, &mut journal) {
+                Ok(true) => earliest = Some(earliest.map_or(tick, |first| first.min(tick))),
+                Ok(false) => {}
+                Err(error) => {
+                    journal.undo(self);
+                    return Err(error);
+                }
             }
         }
+        journal.earliest = earliest;
         if let Some(tick) = earliest {
-            queue.invalidate_predictions_from(tick);
+            for (index, seat) in self.seats.iter_mut().enumerate() {
+                let removed = seat.ticks.extract_if(tick.., |_, input| {
+                    matches!(input, RollbackInput::Predicted(_))
+                });
+                journal
+                    .slots
+                    .extend(removed.map(|(at, input)| (index, at, Some(input))));
+            }
         }
-        if let Some(first) = first_affected {
-            queue.validate_from(first)?;
+        if !journal.slots.is_empty()
+            && let Some(first) = first_affected
+            && let Err(error) = self.validate_from(first)
+        {
+            journal.undo(self);
+            return Err(error);
         }
-        Ok((queue, earliest))
+        Ok(journal)
     }
 
     fn stage_confirmation(
@@ -126,7 +165,8 @@ impl RollbackInputQueue {
         seat: InputSeatId,
         tick: NetTick,
         actions: RecordedActions,
-    ) -> Result<Option<NetTick>, NetError> {
+        journal: &mut Confirmation,
+    ) -> Result<bool, NetError> {
         self.check_tick(tick)?;
         let actions = RecordedActions::merge_seats([(seat, actions)])?;
         let history = self
@@ -137,17 +177,18 @@ impl RollbackInputQueue {
             return Err(NetError::ConflictingInput { seat, tick });
         }
         let differs = match history.ticks.get(&tick) {
-            Some(RollbackInput::Confirmed(previous)) if previous == &actions => return Ok(None),
+            Some(RollbackInput::Confirmed(previous)) if previous == &actions => return Ok(false),
             Some(RollbackInput::Confirmed(_)) => {
                 return Err(NetError::ConflictingInput { seat, tick });
             }
             Some(RollbackInput::Predicted(previous)) => previous != &actions,
             None => false,
         };
-        history
+        let old = history
             .ticks
             .insert(tick, RollbackInput::Confirmed(actions));
-        Ok(differs.then_some(tick))
+        journal.slots.push((seat.get() as usize, tick, old));
+        Ok(differs)
     }
 
     fn validate_from(&self, first: NetTick) -> Result<(), NetError> {
@@ -191,20 +232,34 @@ impl RollbackInputQueue {
     /// Resolves one tick, using the last earlier input for each unavailable seat. Resolving
     /// the next tick extends the history by one. Resolving a retained tick supports replay.
     pub fn resolve_tick(&mut self, tick: NetTick) -> Result<RecordedActions, NetError> {
+        let (input, values) = self.prepare_tick(tick)?;
+        self.commit_tick(tick, values);
+        Ok(input)
+    }
+
+    pub(super) fn prepare_tick(
+        &self,
+        tick: NetTick,
+    ) -> Result<(RecordedActions, Vec<RollbackInput>), NetError> {
         self.check_tick(tick)?;
         if tick.0 > self.latest.0.saturating_add(1) {
             return Err(NetError::InvalidConfig(
                 "resolve rollback ticks in simulation order",
             ));
         }
-        let values: Vec<_> = self.resolved_inputs(tick).collect();
-        let merged = RecordedActions::merge_seats(
-            values
-                .iter()
-                .map(|(seat, input)| (*seat, input.actions().clone())),
-        )?;
-        for (seat, value) in values {
-            self.seats[seat.get() as usize].ticks.insert(tick, value);
+        let mut values = Vec::with_capacity(self.seats.len());
+        let merged =
+            RecordedActions::merge_seats(self.resolved_inputs(tick).map(|(seat, input)| {
+                let actions = input.actions().clone();
+                values.push(input);
+                (seat, actions)
+            }))?;
+        Ok((merged, values))
+    }
+
+    pub(super) fn commit_tick(&mut self, tick: NetTick, values: Vec<RollbackInput>) {
+        for (seat, value) in self.seats.iter_mut().zip(values) {
+            seat.ticks.entry(tick).or_insert(value);
         }
         self.latest = self.latest.max(tick);
         let oldest = self.oldest_tick();
@@ -217,7 +272,6 @@ impl RollbackInputQueue {
                 seat.preceding = seat.ticks.pop_first().expect("old input").1.into_actions();
             }
         }
-        Ok(merged)
     }
 
     /// Discards speculative inputs at and after `tick`; authoritative inputs are retained.

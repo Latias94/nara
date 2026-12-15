@@ -15,10 +15,27 @@ use super::{
     InterestFilter, NetComponentRemoval, NetDelta, NetEntitySnapshot, NetSnapshot,
     ReplicationEntity, ReplicationRegistry,
     client::build_state,
-    snapshot::{ReplicaState, payload},
+    snapshot::{Replica, ReplicaState, payload},
 };
 
-const MAX_TICK_BYTES: usize = 10;
+// Postcard encodes a byte vector as a length varint and raw bytes. Account for
+// changed rows using metadata alone, retaining the baseline cost for unchanged rows.
+fn row_size(id: NetEntityId, row: &Replica) -> Result<usize, NetError> {
+    use postcard::experimental::serialized_size as size;
+    let mut total = size(&(row.key(id), row.components.len()))?;
+    for (component, bytes) in row.components.iter() {
+        total = total
+            .saturating_add(size(&(component, bytes.len()))?)
+            .saturating_add(bytes.len());
+    }
+    Ok(total)
+}
+
+struct Sent {
+    tick: NetTick,
+    state: ReplicaState,
+    row_bytes: usize,
+}
 
 pub struct ServerReplicator {
     registry: Arc<ReplicationRegistry>,
@@ -31,7 +48,7 @@ pub struct ServerReplicator {
 #[derive(Default)]
 struct ClientHistory {
     acknowledged: Option<NetTick>,
-    sent: VecDeque<(NetTick, ReplicaState)>,
+    sent: VecDeque<Sent>,
     /// Includes entities outside interest, so a visibility change cannot look like ID reuse.
     authority: BTreeMap<NetEntityId, (NetGeneration, bool)>,
 }
@@ -89,7 +106,7 @@ impl ServerReplicator {
         if history.acknowledged.is_some_and(|ack| tick <= ack) {
             return Ok(());
         }
-        if !history.sent.iter().any(|(sent, _)| *sent == tick) {
+        if !history.sent.iter().any(|sent| sent.tick == tick) {
             return Err(NetError::MissingBaseline(tick));
         }
         history.acknowledged = Some(tick);
@@ -110,13 +127,17 @@ impl ServerReplicator {
             .clients
             .get_mut(&client)
             .ok_or(NetError::HandshakeRequired)?;
-        if let Some((current, _)) = history.sent.back().filter(|(current, _)| tick <= *current) {
+        if let Some(current) = history.sent.back().filter(|current| tick <= current.tick) {
             return Err(NetError::StalePacket {
                 received: tick,
-                current: *current,
+                current: current.tick,
             });
         }
         let authority = validate_authority(entities, &history.authority, &self.limits)?;
+        let baseline = history
+            .sent
+            .iter()
+            .find(|sent| Some(sent.tick) == history.acknowledged);
         let state = build_state(
             entities
                 .iter()
@@ -124,40 +145,59 @@ impl ServerReplicator {
                 .map(|entity| &entity.state),
             &self.registry,
             &self.limits,
+            baseline.map(|sent| &sent.state),
         )?;
-        let mut packet = NetPacket {
-            session_id: self.handshake.session_id,
+        let session_id = self.handshake.session_id;
+        let (delta, row_bytes) = if let Some(previous) = baseline {
+            let (delta, bytes) = build_delta(tick, previous, &state)?;
+            (
+                Some(NetPacket {
+                    session_id,
+                    message: NetMessage::Delta(delta),
+                }),
+                bytes,
+            )
+        } else {
+            let mut bytes = 0usize;
+            for (&id, row) in &state {
+                bytes = bytes.saturating_add(row_size(id, row)?);
+            }
+            (None, bytes)
+        };
+        // Reserve the longest possible tick and substitute the actual sequence length.
+        use postcard::experimental::serialized_size as size;
+        let empty = NetPacket {
+            session_id,
             message: NetMessage::Snapshot(NetSnapshot {
-                server_tick: tick,
-                entities: state.iter().map(|(&id, row)| row.row(id)).collect(),
+                server_tick: NetTick(u64::MAX),
+                entities: Vec::new(),
             }),
         };
-        check_message(&packet, &self.limits)?;
-        // A recovery snapshot may be needed at a later tick with a longer Postcard varint.
-        let tick_reserve = MAX_TICK_BYTES - postcard::experimental::serialized_size(&tick)?;
+        let header = packet_size(&empty)? - size(&0usize)? + size(&state.len())?;
         cap(
             "packet bytes",
-            packet_size(&packet)?.saturating_add(tick_reserve),
+            header.saturating_add(row_bytes),
             self.limits.max_packet_bytes,
         )?;
-        if let Some((baseline, previous)) = history
-            .sent
-            .iter()
-            .find(|(tick, _)| Some(*tick) == history.acknowledged)
-        {
-            let delta = NetPacket {
-                session_id: packet.session_id,
-                message: NetMessage::Delta(build_delta(tick, *baseline, previous, &state)),
-            };
-            if check_message(&delta, &self.limits)
-                .and_then(|()| check_packet_size(&delta, &self.limits))
-                .is_ok()
-            {
-                packet = delta;
-            }
-        }
+        let packet = delta
+            .filter(|packet| {
+                check_message(packet, &self.limits)
+                    .and_then(|()| check_packet_size(packet, &self.limits))
+                    .is_ok()
+            })
+            .unwrap_or_else(|| NetPacket {
+                session_id,
+                message: NetMessage::Snapshot(NetSnapshot {
+                    server_tick: tick,
+                    entities: state.iter().map(|(&id, row)| row.row(id)).collect(),
+                }),
+            });
         history.authority = authority;
-        history.sent.push_back((tick, state));
+        history.sent.push_back(Sent {
+            tick,
+            state,
+            row_bytes,
+        });
         if history.sent.len() > self.history_size.get() {
             history.sent.pop_front();
         }
@@ -200,13 +240,14 @@ fn validate_authority(
 
 fn build_delta(
     tick: NetTick,
-    baseline: NetTick,
-    before: &ReplicaState,
+    baseline: &Sent,
     after: &ReplicaState,
-) -> NetDelta {
+) -> Result<(NetDelta, usize), NetError> {
+    let before = &baseline.state;
+    let mut bytes = baseline.row_bytes;
     let mut delta = NetDelta {
         server_tick: tick,
-        baseline_tick: baseline,
+        baseline_tick: baseline.tick,
         spawns: Vec::new(),
         despawns: Vec::new(),
         updates: Vec::new(),
@@ -217,6 +258,7 @@ fn build_delta(
             .get(&id)
             .is_some_and(|new| new.generation == old.generation)
         {
+            bytes -= row_size(id, old)?;
             delta.despawns.push(old.key(id));
         }
     }
@@ -225,9 +267,14 @@ fn build_delta(
             .get(&id)
             .filter(|old| old.generation == new.generation)
         else {
+            bytes = bytes.saturating_add(row_size(id, new)?);
             delta.spawns.push(new.row(id));
             continue;
         };
+        if Arc::ptr_eq(&old.components, &new.components) {
+            continue;
+        }
+        bytes = (bytes - row_size(id, old)?).saturating_add(row_size(id, new)?);
         let entity = new.key(id);
         delta.removals.extend(
             old.components
@@ -248,5 +295,46 @@ fn build_delta(
             delta.updates.push(NetEntitySnapshot { entity, components });
         }
     }
-    delta
+    Ok((delta, bytes))
+}
+
+#[test]
+fn delta_recovery_accounting_matches_postcard_after_replacements_and_removals() {
+    use crate::NetComponentId;
+    let row = |generation, len| Replica {
+        generation: NetGeneration(generation),
+        components: Arc::new(BTreeMap::from([(
+            NetComponentId(128),
+            Arc::<[u8]>::from(vec![7; len]),
+        )])),
+    };
+    let shared = row(1, 1024);
+    let before = BTreeMap::from([
+        (NetEntityId(1), row(1, 127)),
+        (NetEntityId(2), row(1, 128)),
+        (NetEntityId(3), row(1, 0)),
+        (NetEntityId(4), shared.clone()),
+    ]);
+    let after = BTreeMap::from([
+        (NetEntityId(1), row(1, 128)),
+        (NetEntityId(2), row(2, 127)),
+        (NetEntityId(4), shared),
+        (NetEntityId(128), row(1, 0)),
+    ]);
+    let encoded = |state: &ReplicaState| {
+        state
+            .iter()
+            .map(|(&id, row)| postcard::to_allocvec(&row.row(id)).unwrap().len())
+            .sum::<usize>()
+    };
+    let baseline = Sent {
+        tick: NetTick(1),
+        row_bytes: encoded(&before),
+        state: before,
+    };
+    let (delta, bytes) = build_delta(NetTick(2), &baseline, &after).unwrap();
+    assert_eq!(bytes, encoded(&after));
+    assert_eq!(delta.updates.len(), 1);
+    assert_eq!(delta.spawns.len(), 2);
+    assert_eq!(delta.despawns.len(), 2);
 }

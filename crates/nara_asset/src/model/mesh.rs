@@ -142,6 +142,7 @@ pub struct MeshMorphTarget {
 /// An indexed mesh with validated submeshes and a derived local-space bounding box.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeshAsset {
+    geometry: std::sync::Arc<()>,
     positions: Vec<Vec3>,
     indices: Indices,
     topology: MeshTopology,
@@ -154,6 +155,12 @@ pub struct MeshAsset {
 }
 
 impl MeshAsset {
+    /// Weak cache identity shared by clones of the immutable positions, indices and draw ranges.
+    #[must_use]
+    pub fn geometry_identity(&self) -> std::sync::Weak<()> {
+        std::sync::Arc::downgrade(&self.geometry)
+    }
+
     /// Takes ownership of the streams and validates their shape, values, and indices.
     pub fn new(
         positions: Vec<Vec3>,
@@ -225,6 +232,7 @@ impl MeshAsset {
                 && (v.weights.iter().sum::<f32>() - 1.0).abs() <= 1e-4
         })?;
         Ok(Self {
+            geometry: std::sync::Arc::new(()),
             positions,
             indices,
             topology,

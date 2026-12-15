@@ -441,6 +441,11 @@ impl AssetServer {
         Ok(())
     }
 
+    pub(crate) fn release_anonymous(&mut self, id: AssetHandleId) {
+        debug_assert!(self.product(id).is_none() && self.path(id).is_none());
+        self.type_claims.remove(&id);
+    }
+
     pub fn reserve_anonymous<T: 'static>(&mut self) -> Result<Handle<T>, AssetError> {
         let id = AssetHandleId::allocate()?;
         self.type_claims
@@ -603,3 +608,31 @@ impl AssetServer {
 #[cfg(test)]
 #[path = "../tests/unit/asset_server.rs"]
 mod tests;
+
+#[test]
+fn retiring_procedural_assets_releases_claims_and_tombstones() {
+    let mut server = AssetServer::new();
+    let mut states = crate::AssetStates::new();
+    let mut events = crate::AssetEvents::new();
+    let mut assets = crate::Assets::default();
+    for i in 0..10_000u32 {
+        let handle = server.reserve_anonymous().unwrap();
+        assets
+            .commit_loaded(handle, i, &mut states, &mut events)
+            .unwrap();
+        if i % 2 == 0 {
+            assets
+                .remove_with_state(handle, &mut states, &mut events)
+                .unwrap();
+            assert!(server.get_handle::<u32>(handle.id()).is_some());
+        }
+        assert_eq!(
+            assets
+                .retire(handle, &mut server, &mut states, &mut events)
+                .unwrap(),
+            (i % 2 != 0).then_some(i)
+        );
+        assert!(server.type_claims.is_empty());
+        assert!(states.is_empty());
+    }
+}

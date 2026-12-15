@@ -122,6 +122,7 @@ impl RepathRequest<'_> {
         }
     }
 
+    /// Admit the entire search, including its start projection, in fair queue order.
     pub(crate) fn take(&mut self) -> bool {
         let tick = self.budget.tick.expect("fixed tick initialized");
         // Keep the within-tick order when a full batch rejoins the queue together.

@@ -250,6 +250,7 @@ struct ResolvedGraph {
     revision: AssetSlotRevision,
     graph: AnimationGraph,
     clips: Arc<[Handle<PropertyAnimationClip>]>,
+    resident_clips: Option<(u64, AssetSlotRevision)>,
 }
 
 impl Playback {
@@ -735,13 +736,24 @@ fn prepare_current(
     scratch: &mut TickScratch,
     delta: Duration,
 ) -> Result<PreparedTick, EvalError> {
-    let asset = world
+    let mut asset = world
         .get::<AnimationGraphPlayer>(entity)
         .and_then(|player| player.runtime.as_ref())
         .ok_or(EvalError::Pending)?
         .asset
         .clone();
-    let preload = request_clips(world, &asset);
+    let stamp = assets::clip_stamp(world);
+    let preload = if stamp.is_some() && asset.resident_clips == stamp {
+        Ok(())
+    } else {
+        let result = request_clips(world, &asset);
+        asset.resident_clips = if result.is_ok() && assets::all_resident(world, &asset.clips) {
+            stamp
+        } else {
+            None
+        };
+        result
+    };
     let player = world
         .get::<AnimationGraphPlayer>(entity)
         .ok_or(EvalError::Pending)?;

@@ -31,6 +31,7 @@ use solver::{ColliderSweep, cast_motion, intersects_parts, with_part};
     default,
     authoring_initial
 )]
+#[component(summary_tick)]
 pub struct OneWayCollider2d {
     /// Local-space outward direction of the supporting face. Physics normalizes this vector.
     pub normal: Vec2,

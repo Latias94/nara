@@ -393,10 +393,17 @@ fn sync_tables(
     assets: Res<Assets<DataTableAsset>>,
     server: Option<Res<AssetServer>>,
     events: Res<AssetEvents>,
+    mut cursor: bevy_ecs::system::Local<u64>,
     mut registry: ResMut<DataTableRegistry>,
     mut messages: MessageWriter<DataTableReloaded>,
 ) {
-    if registry.dirty || assets.is_changed() || events.is_changed() {
+    let relevant = events.any_since(&mut cursor, |id| {
+        assets.contains_id(id)
+            || server
+                .as_deref()
+                .is_some_and(|server| server.get_handle::<DataTableAsset>(id).is_some())
+    });
+    if registry.dirty || assets.is_changed() || relevant {
         registry.sync(&assets, server.as_deref(), &mut messages);
     }
 }

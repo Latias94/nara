@@ -132,7 +132,7 @@ impl ClientReplicator {
         }
         let state = match &packet.message {
             NetMessage::Snapshot(snapshot) => {
-                build_state(snapshot.entities.iter(), &self.registry, &self.limits)?
+                build_state(snapshot.entities.iter(), &self.registry, &self.limits, None)?
             }
             NetMessage::Delta(delta) => {
                 let (_, base) = self
@@ -195,7 +195,7 @@ impl ClientReplicator {
             get_row(&mut state, key)?;
             state.remove(&key.id);
         }
-        let spawns = build_state(delta.spawns.iter(), &self.registry, &self.limits)?;
+        let spawns = build_state(delta.spawns.iter(), &self.registry, &self.limits, None)?;
         for (&id, spawn) in &spawns {
             if state.contains_key(&id) {
                 return Err(NetError::InvalidEntity { id });
@@ -207,7 +207,7 @@ impl ClientReplicator {
                 return Err(spawn.key(id).generation_error());
             }
         }
-        let updates = build_state(delta.updates.iter(), &self.registry, &self.limits)?;
+        let updates = build_state(delta.updates.iter(), &self.registry, &self.limits, None)?;
         let mut removed = BTreeSet::new();
         for removal in &delta.removals {
             let id = removal.entity.id;
@@ -221,7 +221,10 @@ impl ClientReplicator {
                 return Err(NetError::DuplicateComponent(component));
             }
             let row = get_row(&mut state, removal.entity)?;
-            if row.components.remove(&component).is_none() {
+            if Arc::make_mut(&mut row.components)
+                .remove(&component)
+                .is_none()
+            {
                 return Err(NetError::Malformed(
                     "component removal targets an absent component",
                 ));
@@ -229,7 +232,7 @@ impl ClientReplicator {
         }
         for (id, update) in updates {
             let row = get_row(&mut state, update.key(id))?;
-            row.components.extend(update.components);
+            Arc::make_mut(&mut row.components).extend(Arc::unwrap_or_clone(update.components));
             cap(
                 "components per resulting entity",
                 row.components.len(),
@@ -256,6 +259,7 @@ pub(super) fn build_state<'a>(
     rows: impl IntoIterator<Item = &'a NetEntitySnapshot>,
     registry: &ReplicationRegistry,
     limits: &NetDecodeLimits,
+    baseline: Option<&ReplicaState>,
 ) -> Result<ReplicaState, NetError> {
     let mut state = BTreeMap::new();
     for row in rows {
@@ -263,9 +267,29 @@ pub(super) fn build_state<'a>(
         if state.contains_key(&row.entity.id) {
             return Err(NetError::InvalidEntity { id: row.entity.id });
         }
-        let mut components = BTreeMap::<NetComponentId, Vec<u8>>::new();
+        let prior = baseline
+            .and_then(|state| state.get(&row.entity.id))
+            .filter(|old| old.generation == row.entity.generation);
+        // Exact canonical rows can share their validated map. Comparing ordered IDs as
+        // well as bytes keeps duplicate or reordered input on the normal validation path.
+        if let Some(old) = prior
+            && old.components.len() == row.components.len()
+            && old
+                .components
+                .iter()
+                .zip(&row.components)
+                .all(|((&id, bytes), p)| id == p.component_id && bytes.as_ref() == p.bytes)
+        {
+            state.insert(row.entity.id, old.clone());
+            cap("visible entities", state.len(), limits.max_entities)?;
+            continue;
+        }
+        let mut components = BTreeMap::<NetComponentId, Arc<[u8]>>::new();
         for payload in &row.components {
-            let bytes = registry.canonical_bytes(payload, limits)?;
+            let bytes = match prior.and_then(|old| old.components.get(&payload.component_id)) {
+                Some(bytes) if bytes.as_ref() == payload.bytes => Arc::clone(bytes),
+                _ => registry.canonical_bytes(payload, limits)?.into(),
+            };
             if components.insert(payload.component_id, bytes).is_some() {
                 return Err(NetError::DuplicateComponent(payload.component_id));
             }
@@ -274,7 +298,7 @@ pub(super) fn build_state<'a>(
             row.entity.id,
             Replica {
                 generation: row.entity.generation,
-                components,
+                components: Arc::new(components),
             },
         );
         cap("visible entities", state.len(), limits.max_entities)?;

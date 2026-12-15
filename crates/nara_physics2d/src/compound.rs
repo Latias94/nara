@@ -20,6 +20,7 @@ pub struct CompoundBox2d {
 /// [`Collider2d`]. Use a separate entity for each subset of boxes with different layer masks.
 #[derive(Component, Clone, Debug)]
 #[require(Transform2d)]
+#[component(summary_tick)]
 pub struct CompoundCollider2d {
     boxes: Arc<[CompoundBox2d]>,
     pub(super) shape: SharedShape,

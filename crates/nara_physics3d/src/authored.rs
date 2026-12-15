@@ -91,7 +91,11 @@ enum ColliderStamp {
 #[derive(Clone, PartialEq)]
 struct ModelColliderStamp {
     model: AssetSlotRevision,
-    hulls: Vec<AssetSlotRevision>,
+    hulls: Vec<(AssetProductRef, AssetSlotRevision)>,
+    // Draw-node order and model frames remain valid across hull-only reloads.
+    parts: Arc<[(usize, Affine3A)]>,
+    mount: u64,
+    topology: Option<AssetSlotRevision>,
     residual: Mat3,
 }
 
@@ -259,6 +263,40 @@ impl ColliderAssets<'_> {
         let states = self.states.as_deref();
         let (model, model_revision) =
             resident(Some(server), states, self.models.as_deref(), reference)?;
+        let mount = server.runtime_source_generation();
+        if let Some(ColliderStamp::Model(stamp)) = authored
+            && stamp.model == model_revision
+            && stamp.mount == mount
+            && stamp.residual.abs_diff_eq(residual, 1e-6)
+            && stamp.topology.as_ref().is_none_or(|revision| {
+                self.meshes
+                    .as_deref()
+                    .is_some_and(|assets| assets.store_revision() == *revision)
+            })
+        {
+            let assets = self.hulls.as_deref();
+            if stamp.hulls.iter().all(|(reference, revision)| {
+                server
+                    .get_product_handle::<ConvexHullSetAsset>(*reference)
+                    .zip(assets)
+                    .is_some_and(|(handle, assets)| assets.slot_revision(handle) == *revision)
+            }) {
+                return None;
+            }
+            let mut next = stamp.clone();
+            let mut sets = Vec::with_capacity(next.hulls.len());
+            for (reference, revision) in &mut next.hulls {
+                let (set, current) = resident(Some(server), states, assets, *reference)?;
+                sets.push(set);
+                *revision = current;
+            }
+            let parts = next
+                .parts
+                .iter()
+                .map(|&(index, frame)| (sets[index], frame));
+            return Some((CompoundCollider3d::from_hull_sets(parts).ok()?, next));
+        }
+        let mut topology = None;
         let mut sets = BTreeMap::new();
         for node in model.nodes() {
             let Some(reference) = node.convex_hull_product() else {
@@ -277,6 +315,7 @@ impl ColliderAssets<'_> {
                 resident(Some(server), states, self.meshes.as_deref(), primitive.mesh)
                     .is_some_and(|(mesh, _)| mesh.topology() != MeshTopology::TriangleList)
             }) {
+                topology = self.meshes.as_deref().map(Assets::store_revision);
                 continue;
             }
             sets.entry(reference).or_insert_with(|| {
@@ -284,31 +323,42 @@ impl ColliderAssets<'_> {
             });
         }
         let hulls = sets
-            .values()
-            .map(|set| set.as_ref().map(|(_, revision)| revision.clone()))
+            .iter()
+            .map(|(&reference, set)| {
+                set.as_ref()
+                    .map(|(_, revision)| (reference, revision.clone()))
+            })
             .collect::<Option<Vec<_>>>()?;
-        if let Some(ColliderStamp::Model(stamp)) = authored
-            && stamp.model == model_revision
-            && stamp.hulls == hulls
-            && stamp.residual.abs_diff_eq(residual, 1e-6)
-        {
-            return None;
-        }
+        let sets = sets
+            .into_values()
+            .map(|set| set.map(|(asset, _)| asset))
+            .collect::<Option<Vec<_>>>()?;
         let frames = model_frames(model, Affine3A::from_mat3(residual));
-        let parts = model
+        let parts: Arc<[_]> = model
             .nodes()
             .iter()
             .zip(frames)
             .filter_map(|(node, frame)| {
-                Some((sets.get(&node.convex_hull_product()?)?.as_ref()?.0, frame))
-            });
-        let collider = CompoundCollider3d::from_hull_sets(parts).ok()?;
+                let reference = node.convex_hull_product()?;
+                let index = hulls
+                    .binary_search_by_key(&reference, |(key, _)| *key)
+                    .ok()?;
+                Some((index, frame))
+            })
+            .collect();
+        let collider = CompoundCollider3d::from_hull_sets(
+            parts.iter().map(|&(index, frame)| (sets[index], frame)),
+        )
+        .ok()?;
         Some((
             collider,
             ModelColliderStamp {
                 model: model_revision,
                 hulls,
                 residual,
+                parts,
+                mount,
+                topology,
             },
         ))
     }

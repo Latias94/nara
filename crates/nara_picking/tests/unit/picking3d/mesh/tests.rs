@@ -484,3 +484,121 @@ pub(in crate::picking3d) fn test_cuboid(size: Vec3) -> Arc<MeshAsset> {
     ];
     Arc::new(MeshAsset::new(positions, indices, MeshAttributes::default()).unwrap())
 }
+#[test]
+fn bvh_matches_draw_order_for_sheared_reflected_and_inside_rays() {
+    use super::{Surface, cast_mesh};
+    let mut positions = Vec::new();
+    let mut indices = Vec::new();
+    for z in [-1., 1.] {
+        for x in -16..16 {
+            for y in -16..16 {
+                let start = positions.len() as u32;
+                let corner = Vec3::new(x as f32, y as f32, z);
+                positions.extend([
+                    corner,
+                    corner + Vec3::X,
+                    corner + Vec3::Y,
+                    corner + Vec3::X + Vec3::Y,
+                ]);
+                indices.extend([start, start + 1, start + 2, start + 1, start + 3, start + 2]);
+            }
+        }
+    }
+    let count = indices.len() as u32;
+    let mesh = MeshAsset::from_streams(
+        positions,
+        Indices::U32(indices),
+        MeshAttributes::default(),
+        MeshTopology::TriangleList,
+        vec![SubMeshRange {
+            first_index: 6,
+            index_count: count - 6,
+        }],
+    )
+    .unwrap();
+    let mut shear = Affine3A::from_scale(Vec3::new(-1.5, 2., 0.75));
+    shear.matrix3.y_axis.x = 0.5;
+    shear.matrix3.z_axis.y = -0.25;
+    let mut hits = 0;
+    for transform in [Affine3A::IDENTITY, shear] {
+        for double_sided in [false, true] {
+            for z in [-4., 0., 4.] {
+                for x in [-15.75, -1., 0., 0.25, 13.5, 15.999] {
+                    let origin = transform.transform_point3(Vec3::new(x, x, z));
+                    let direction = if z > 0. { Vec3::NEG_Z } else { Vec3::Z };
+                    let ray = Ray3d::new(origin, transform.transform_vector3(direction)).unwrap();
+                    let surface = Surface::Triangles { double_sided };
+                    let bits = |h: RayPickHit3d| {
+                        (
+                            h.distance.to_bits(),
+                            h.point.to_array().map(f32::to_bits),
+                            h.normal.to_array().map(f32::to_bits),
+                        )
+                    };
+                    let fast = cast_mesh::<true>(
+                        Entity::PLACEHOLDER,
+                        &mesh,
+                        surface,
+                        transform,
+                        ray,
+                        origin,
+                        16.,
+                    );
+                    let brute = cast_mesh::<false>(
+                        Entity::PLACEHOLDER,
+                        &mesh,
+                        surface,
+                        transform,
+                        ray,
+                        origin,
+                        16.,
+                    );
+                    assert_eq!(fast.map(bits), brute.map(bits));
+                    hits += usize::from(fast.is_some());
+                }
+            }
+        }
+    }
+    assert!(hits > 24);
+}
+
+#[test]
+fn bvh_equal_distance_prefers_the_earlier_triangle_even_in_the_far_child() {
+    use super::{Surface, cast_mesh};
+    // The tilted triangles occupy the nearer slab, but intersect the ray at the
+    // same point as the first (horizontal) triangle.
+    let vertices = vec![
+        Vec3::new(-1., -1., 0.),
+        Vec3::new(4., -1., 0.),
+        Vec3::new(-1., 2., 0.),
+        Vec3::new(-4., -1., -4.),
+        Vec3::new(1., -1., 1.),
+        Vec3::new(1., 2., 1.),
+    ];
+    let indices = (0..64)
+        .flat_map(|i| if i % 2 == 0 { [0, 1, 2] } else { [3, 4, 5] })
+        .collect();
+    let mesh = MeshAsset::from_streams(
+        vertices,
+        Indices::U16(indices),
+        MeshAttributes::default(),
+        MeshTopology::TriangleList,
+        Vec::new(),
+    )
+    .unwrap();
+    let ray = Ray3d::new(Vec3::Z * 2., Vec3::NEG_Z).unwrap();
+    let hit = cast_mesh::<true>(
+        Entity::PLACEHOLDER,
+        &mesh,
+        Surface::Triangles {
+            double_sided: false,
+        },
+        Affine3A::IDENTITY,
+        ray,
+        ray.origin(),
+        2.,
+    )
+    .unwrap();
+    assert_eq!(hit.normal, Vec3::Z);
+    assert_eq!(hit.distance, 2.);
+}

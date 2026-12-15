@@ -384,7 +384,7 @@ fn propagate_pose(
     state: &mut PoseState,
     changed: Entity,
 ) -> Result<(), BevyError> {
-    propagate(world)?;
+    nara_scene::spatial::propagate_dirty_entities_3d(world, &[changed])?;
     state.socket_poses.republish_ancestor(world, changed)
 }
 

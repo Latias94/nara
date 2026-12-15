@@ -11,6 +11,7 @@ use crate::{Collider2d, PhysicsError2d, native_vector, positive_finite, validate
 /// [`Collider2d`] are also accepted by queries that take this type.
 #[derive(Component, Clone, Debug, PartialEq)]
 #[require(Transform2d)]
+#[component(summary_tick)]
 pub enum ColliderShape2d {
     Primitive(Collider2d),
     /// A two-sided line segment. Attach to a static or kinematic body.

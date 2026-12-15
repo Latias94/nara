@@ -52,6 +52,7 @@ pub struct PhysicsBodySample<P, V> {
 /// `Default` selects [`Self::Interpolate`] so spawning `(RigidBody, PhysicsInterpolation::default())`
 /// enables smooth high-refresh rendering immediately.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[component(summary_tick)]
 pub enum PhysicsInterpolation {
     /// Do not smooth visual transforms between fixed physics ticks.
     None,

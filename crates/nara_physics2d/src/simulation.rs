@@ -42,6 +42,8 @@ use crate::{
 mod areas;
 mod checkpoint;
 pub use checkpoint::PhysicsCheckpoint2d;
+mod dirty;
+pub(crate) use dirty::Membership;
 mod events;
 mod stepping;
 pub(crate) use stepping::{step_physics, write_back_dynamic_state};
@@ -156,6 +158,9 @@ fn warn_config(code: &str, message: &str) {
 pub struct PhysicsWorld2d {
     pub(super) native: PhysicsWorld,
     identity: Arc<()>,
+    #[cfg(test)]
+    synced_last_tick: usize,
+    synchronized: bool,
     configured: bool,
     custom_gravity: bool,
     areas: AreaState,

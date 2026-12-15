@@ -17,6 +17,7 @@ use crate::{PhysicsError2d, native_vector, nonnegative_finite, positive_finite, 
 /// component changes the setting at the next fixed step.
 #[derive(Component, Clone, Copy, Debug, Default, Schema)]
 #[schema(id = "nara.Ccd2d", version = 1, group = "Physics", authoring_initial)]
+#[component(summary_tick)]
 pub struct Ccd2d;
 
 /// World-space velocity input for dynamic and velocity-driven kinematic bodies.
@@ -31,6 +32,7 @@ pub struct Ccd2d;
     default,
     authoring_initial
 )]
+#[component(summary_tick)]
 pub struct Velocity2d {
     /// World-space velocity in scene units per second.
     pub linear: Vec2,
@@ -59,6 +61,7 @@ impl Velocity2d {
 ///
 /// Remove this component or set both fields to zero to stop applying the force and torque.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[component(summary_tick)]
 pub struct ExternalForce2d {
     /// World-space force in mass * scene units / seconds².
     pub force: Vec2,
@@ -71,6 +74,7 @@ pub struct ExternalForce2d {
 /// Physics zeroes the fields after the fixed step that applies them. The values remain queued
 /// while the entity is invalid, static, kinematic, or lacks a mass-supplying collider.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[component(summary_tick)]
 pub struct ExternalImpulse2d {
     /// World-space impulse in mass * scene units / seconds.
     pub impulse: Vec2,
@@ -87,6 +91,7 @@ pub struct ExternalImpulse2d {
     default,
     authoring_initial
 )]
+#[component(summary_tick)]
 pub struct PhysicsMaterial2d {
     /// Resistance to sliding.
     #[schema(range(min_inclusive = 0.0))]
@@ -129,6 +134,7 @@ impl PhysicsMaterial2d {
     default,
     authoring_initial
 )]
+#[component(summary_tick)]
 pub struct Damping2d {
     #[schema(range(min_inclusive = 0.0))]
     pub linear: f32,
@@ -146,6 +152,7 @@ pub struct Damping2d {
     default,
     authoring_initial
 )]
+#[component(summary_tick)]
 pub struct GravityScale2d(pub f32);
 
 impl Default for GravityScale2d {
@@ -163,6 +170,7 @@ impl Default for GravityScale2d {
     default,
     authoring_initial
 )]
+#[component(summary_tick)]
 pub struct LockedAxes2d {
     pub lock_translation_x: bool,
     pub lock_translation_y: bool,
@@ -199,6 +207,7 @@ impl LockedAxes2d {
 
 /// A persistent world-space force applied at a world-space point, producing force and torque.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[component(summary_tick)]
 pub struct ExternalForceAtPoint2d {
     pub force: Vec2,
     pub point: Vec2,
@@ -206,6 +215,7 @@ pub struct ExternalForceAtPoint2d {
 
 /// A queued world-space impulse at a world-space point. Physics clears it once applied.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+#[component(summary_tick)]
 pub struct ExternalImpulseAtPoint2d {
     pub impulse: Vec2,
     pub point: Vec2,
@@ -230,6 +240,7 @@ pub enum ColliderMass2d {
     authoring_initial,
     validate = Self::validate_schema
 )]
+#[component(summary_tick)]
 pub struct MassProperties2d {
     pub mass: ColliderMass2d,
     /// Optional center of mass in body-local scene coordinates.
@@ -316,6 +327,7 @@ impl MassProperties2d {
     default,
     authoring_initial
 )]
+#[component(summary_tick)]
 pub struct Dominance2d(pub i8);
 
 #[derive(Default)]

@@ -158,10 +158,8 @@ impl RollbackSession {
                 oldest: next_tick(to_evict)?,
             });
         }
-        let mut queue = self.inputs.clone();
-        let entry = self.simulate(&mut queue, tick, self.confirmed_through, None)?;
+        let entry = self.simulate(tick, self.confirmed_through, None)?;
         let mut outcome = entry.outcome;
-        self.inputs = queue;
         self.history.push_back(entry);
         let oldest = self.inputs.oldest_tick();
         while self
@@ -201,15 +199,21 @@ impl RollbackSession {
         inputs: impl IntoIterator<Item = (InputSeatId, NetTick, RecordedActions)>,
     ) -> Result<Option<NetTick>, NetError> {
         self.check_ready()?;
-        let (mut queue, earliest) = self.inputs.with_confirmed(inputs)?;
+        let journal = self.inputs.with_confirmed(inputs)?;
+        let earliest = journal.earliest;
         if let Some(tick) = earliest {
-            let index = self.index(tick).ok_or(NetError::RollbackWindowExceeded {
-                tick,
-                oldest: self.inputs.oldest_tick(),
-            })?;
-            self.replay(&mut queue, index, tick)?;
+            let result = self
+                .index(tick)
+                .ok_or(NetError::RollbackWindowExceeded {
+                    tick,
+                    oldest: self.inputs.oldest_tick(),
+                })
+                .and_then(|index| self.replay(index, tick));
+            if let Err(error) = result {
+                journal.undo(&mut self.inputs);
+                return Err(error);
+            }
         }
-        self.inputs = queue;
         self.mark_confirmed();
         self.compare_digests()?;
         Ok(earliest)
@@ -307,12 +311,11 @@ impl RollbackSession {
 
     fn simulate(
         &mut self,
-        queue: &mut RollbackInputQueue,
         tick: NetTick,
         confirmed_through: NetTick,
         replay_buffer_clear: Option<bool>,
     ) -> Result<SimulatedTick, NetError> {
-        let input = queue.resolve_tick(tick)?;
+        let (input, values) = self.inputs.prepare_tick(tick)?;
         let before = self.runner.capture_checkpoint()?;
         let cleared =
             replay_buffer_clear.unwrap_or_else(|| self.runner.replay_buffer_clear_pending());
@@ -342,8 +345,9 @@ impl RollbackSession {
         if replay_buffer_clear.is_none() && cleared {
             self.runner.commit_buffer_clear()?;
         }
+        self.inputs.commit_tick(tick, values);
         let predicted = (tick.0 != confirmed_through.0.saturating_add(1)
-            || !queue.is_confirmed(tick))
+            || !self.inputs.is_confirmed(tick))
         .then_some(local);
         Ok(SimulatedTick {
             tick,
@@ -355,12 +359,7 @@ impl RollbackSession {
         })
     }
 
-    fn replay(
-        &mut self,
-        queue: &mut RollbackInputQueue,
-        index: usize,
-        tick: NetTick,
-    ) -> Result<(), NetError> {
+    fn replay(&mut self, index: usize, tick: NetTick) -> Result<(), NetError> {
         let original = self.runner.capture_checkpoint()?;
         let current = self.current_tick();
         let replayed = (|| {
@@ -373,10 +372,10 @@ impl RollbackSession {
                 let previous = &self.history[index + entries.len()];
                 let predicted = previous.predicted;
                 let cleared = previous.replay_buffer_clear;
-                let mut entry = self.simulate(queue, at, confirmed, Some(cleared))?;
+                let mut entry = self.simulate(at, confirmed, Some(cleared))?;
                 entry.predicted = predicted;
                 entries.push(entry);
-                if at.0 == confirmed.0.saturating_add(1) && queue.is_confirmed(at) {
+                if at.0 == confirmed.0.saturating_add(1) && self.inputs.is_confirmed(at) {
                     confirmed = at;
                 }
             }
