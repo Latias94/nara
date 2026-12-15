@@ -7,11 +7,13 @@ use std::{
 };
 
 use rustix::{
-    fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat},
+    fs::{
+        AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, open, openat, renameat_with, statat,
+    },
     io::Errno,
 };
 
-use super::{SourceDirectoryEntry, link_error};
+use super::{SafeDirEntry, link_error};
 
 #[path = "writable/unix.rs"]
 mod writable;
@@ -63,6 +65,11 @@ pub(super) fn open_file(parent: &File, name: &str) -> io::Result<File> {
     Ok(file)
 }
 
+pub(super) fn publish_dir_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
+    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE)?;
+    Ok(())
+}
+
 fn open_error(error: Errno) -> io::Error {
     match error {
         Errno::LOOP => link_error(),
@@ -74,7 +81,7 @@ fn open_error(error: Errno) -> io::Error {
     }
 }
 
-pub(super) fn read_dir(directory: &File) -> io::Result<Vec<SourceDirectoryEntry>> {
+pub(super) fn read_dir(directory: &File) -> io::Result<Vec<SafeDirEntry>> {
     let mut entries = Vec::new();
     for entry in Dir::read_from(directory)? {
         let entry = entry?;
@@ -90,7 +97,7 @@ pub(super) fn read_dir(directory: &File) -> io::Result<Vec<SourceDirectoryEntry>
             },
             kind => kind,
         };
-        entries.push(SourceDirectoryEntry {
+        entries.push(SafeDirEntry {
             name: OsStr::from_bytes(name.to_bytes()).to_owned(),
             is_dir: kind == FileType::Directory,
         });

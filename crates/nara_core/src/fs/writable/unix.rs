@@ -1,23 +1,19 @@
-use std::{fs::File, io, os::unix::fs::MetadataExt as _};
+use std::{
+    fs::File,
+    io,
+    os::unix::fs::MetadataExt as _,
+    time::{Duration, SystemTime},
+};
 
 use rustix::fs::{
     AtFlags, FileType, Mode, OFlags, Stat, fstat, linkat, mkdirat, openat, renameat, statat,
     unlinkat,
 };
 
-#[cfg(feature = "cook")]
-use std::time::{Duration, SystemTime};
-
 use super::{READ_FLAGS, open_dir, open_error};
-#[cfg(feature = "cook")]
-use crate::source::directory::CacheEntry;
-use crate::source::directory::{CacheFileAccess, link_error};
+use crate::fs::{FileAccess, FileEntry, link_error};
 
-pub(in crate::source::directory) fn create_dir(
-    parent: &File,
-    name: &str,
-    authored: bool,
-) -> io::Result<File> {
+pub(in crate::fs) fn create_dir(parent: &File, name: &str, authored: bool) -> io::Result<File> {
     let mode = if authored {
         Mode::RWXU | Mode::RWXG | Mode::RWXO
     } else {
@@ -29,21 +25,13 @@ pub(in crate::source::directory) fn create_dir(
     }
 }
 
-pub(in crate::source::directory) fn cache_file(
-    parent: &File,
-    name: &str,
-    access: CacheFileAccess,
-) -> io::Result<File> {
+pub(in crate::fs) fn cache_file(parent: &File, name: &str, access: FileAccess) -> io::Result<File> {
     let flags = match access {
-        CacheFileAccess::Read => OFlags::RDONLY,
-        #[cfg(feature = "cook")]
-        CacheFileAccess::Touch => OFlags::RDONLY,
-        CacheFileAccess::Lock => OFlags::RDWR | OFlags::CREATE,
-        CacheFileAccess::Stage | CacheFileAccess::PublicStage => {
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL
-        }
+        FileAccess::Read | FileAccess::Touch => OFlags::RDONLY,
+        FileAccess::Lock => OFlags::RDWR | OFlags::CREATE,
+        FileAccess::Stage | FileAccess::PublicStage => OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
     };
-    let mode = if matches!(access, CacheFileAccess::PublicStage) {
+    let mode = if matches!(access, FileAccess::PublicStage) {
         Mode::from_bits_truncate(0o666)
     } else {
         Mode::RUSR | Mode::WUSR
@@ -55,11 +43,8 @@ pub(in crate::source::directory) fn cache_file(
     Ok(file)
 }
 
-pub(in crate::source::directory) fn open_publish_file(
-    parent: &File,
-    name: &str,
-) -> io::Result<File> {
-    cache_file(parent, name, CacheFileAccess::Read)
+pub(in crate::fs) fn open_publish_file(parent: &File, name: &str) -> io::Result<File> {
+    cache_file(parent, name, FileAccess::Read)
 }
 
 fn regular_entry(parent: &File, name: &str) -> io::Result<Stat> {
@@ -70,23 +55,18 @@ fn regular_entry(parent: &File, name: &str) -> io::Result<Stat> {
     Ok(stat)
 }
 
-#[cfg(feature = "cook")]
 #[allow(
     clippy::unnecessary_cast,
     reason = "stat time fields vary by Unix target"
 )]
-pub(in crate::source::directory) fn cache_entry(
-    parent: &File,
-    name: &str,
-) -> io::Result<CacheEntry> {
+pub(in crate::fs) fn cache_entry(parent: &File, name: &str) -> io::Result<FileEntry> {
     let stat = regular_entry(parent, name)?;
-    Ok(CacheEntry {
+    Ok(FileEntry {
         bytes: stat.st_size as u64,
         modified: modified_time(stat.st_mtime as i64, stat.st_mtime_nsec as u32)?,
     })
 }
 
-#[cfg(feature = "cook")]
 fn modified_time(seconds: i64, nanos: u32) -> io::Result<SystemTime> {
     let epoch = SystemTime::UNIX_EPOCH;
     let seconds = if seconds < 0 {
@@ -99,15 +79,14 @@ fn modified_time(seconds: i64, nanos: u32) -> io::Result<SystemTime> {
         .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
-#[cfg(feature = "cook")]
-pub(in crate::source::directory) fn remove_cache_entry(
+pub(in crate::fs) fn remove_cache_entry(
     parent: &File,
     name: &str,
-    expected: CacheEntry,
+    expected: FileEntry,
     staging: bool,
 ) -> io::Result<bool> {
     if staging {
-        let file = cache_file(parent, name, CacheFileAccess::Read)?;
+        let file = cache_file(parent, name, FileAccess::Read)?;
         if file.try_lock().is_err() || cache_entry(parent, name)? != expected {
             return Ok(false);
         }
@@ -121,16 +100,12 @@ pub(in crate::source::directory) fn remove_cache_entry(
     Ok(true)
 }
 
-pub(in crate::source::directory) fn remove_staging(
-    parent: &File,
-    file: &File,
-    name: &str,
-) -> io::Result<()> {
+pub(in crate::fs) fn remove_staging(parent: &File, file: &File, name: &str) -> io::Result<()> {
     verify_staging(parent, file, name)?;
     Ok(unlinkat(parent, name, AtFlags::empty())?)
 }
 
-pub(in crate::source::directory) fn publish_staging(
+pub(in crate::fs) fn publish_staging(
     parent: &File,
     file: &File,
     staging: &str,
@@ -156,6 +131,6 @@ fn verify_staging(parent: &File, file: &File, name: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub(in crate::source::directory) fn single_link(file: &File) -> io::Result<bool> {
+pub(in crate::fs) fn single_link(file: &File) -> io::Result<bool> {
     Ok(file.metadata()?.nlink() == 1)
 }

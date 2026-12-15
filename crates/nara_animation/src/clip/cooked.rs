@@ -1,6 +1,9 @@
 use std::{str, time::Duration};
 
-use nara_core::{Color, EntityUuid, Quat, Vec2, Vec3, Vec4};
+use nara_core::{
+    Color, EntityUuid, Quat, Vec2, Vec3, Vec4,
+    wire::{BoundedByteWriter, ByteReader, WireError},
+};
 use nara_reflect::{ComponentFieldPath, ComponentTypeId};
 use uuid::Uuid;
 
@@ -35,46 +38,63 @@ impl PropertyAnimationClip {
     /// Booleans use a single 0 or 1 byte. Markers store a time and a name as text. Enum tags are
     /// zero-based `u8` values in the listed order.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, PropertyAnimationClipError> {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&MAGIC);
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
-        bytes.extend_from_slice(&[self.mode() as u8, 0]);
-        write_time(&mut bytes, self.duration());
-        bytes.extend_from_slice(&(self.tracks().len() as u16).to_le_bytes());
-        bytes.extend_from_slice(&(self.markers().len() as u16).to_le_bytes());
+        let mut writer = BoundedByteWriter::new(MAX_COOKED_BYTES);
+        writer.put_bytes(&MAGIC).map_err(map_wire_limit)?;
+        writer.put_u16(VERSION).map_err(map_wire_limit)?;
+        writer
+            .put_bytes(&[self.mode() as u8, 0])
+            .map_err(map_wire_limit)?;
+        write_time(&mut writer, self.duration())?;
+        writer
+            .put_len_u16(self.tracks().len())
+            .map_err(map_wire_limit)?;
+        writer
+            .put_len_u16(self.markers().len())
+            .map_err(map_wire_limit)?;
         for track in self.tracks() {
-            bytes.push(u8::from(track.target_child.is_some()));
+            writer
+                .put_bool(track.target_child.is_some())
+                .map_err(map_wire_limit)?;
             if let Some(child) = track.target_child {
-                bytes.extend_from_slice(child.as_uuid().as_bytes());
+                writer
+                    .put_bytes(child.as_uuid().as_bytes())
+                    .map_err(map_wire_limit)?;
             }
-            write_text(&mut bytes, track.component.as_str());
-            write_text(&mut bytes, &track.path.to_string());
+            write_text(&mut writer, track.component.as_str())?;
+            write_text(&mut writer, &track.path.to_string())?;
             let keyframes = track.keyframes();
-            bytes.push(ValueKind::of(&keyframes[0].value) as u8);
-            bytes.push(u8::from(keyframes[0].tangents.is_some()));
-            bytes.extend_from_slice(&(keyframes.len() as u32).to_le_bytes());
+            writer
+                .put_u8(ValueKind::of(&keyframes[0].value) as u8)
+                .map_err(map_wire_limit)?;
+            writer
+                .put_bool(keyframes[0].tangents.is_some())
+                .map_err(map_wire_limit)?;
+            writer
+                .put_len_u32(keyframes.len())
+                .map_err(map_wire_limit)?;
             for keyframe in keyframes {
-                write_time(&mut bytes, keyframe.time);
-                bytes.push(keyframe.easing as u8);
-                write_value(&mut bytes, &keyframe.value);
+                write_time(&mut writer, keyframe.time)?;
+                writer
+                    .put_u8(keyframe.easing as u8)
+                    .map_err(map_wire_limit)?;
+                write_value(&mut writer, &keyframe.value)?;
                 if let Some(tangents) = &keyframe.tangents {
-                    write_value(&mut bytes, &tangents.incoming);
-                    write_value(&mut bytes, &tangents.outgoing);
+                    write_value(&mut writer, &tangents.incoming)?;
+                    write_value(&mut writer, &tangents.outgoing)?;
                 }
             }
         }
         for marker in self.markers() {
-            write_time(&mut bytes, marker.time);
-            write_text(&mut bytes, &marker.name);
+            write_time(&mut writer, marker.time)?;
+            write_text(&mut writer, &marker.name)?;
         }
-        check_limit("cooked bytes", bytes.len(), MAX_COOKED_BYTES)?;
-        Ok(bytes)
+        Ok(writer.into_bytes())
     }
 
     /// Reads exactly one validated NPAN v1 clip in canonical track and marker order.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, PropertyAnimationClipError> {
         check_limit("cooked bytes", bytes.len(), MAX_COOKED_BYTES)?;
-        let mut reader = Reader(bytes);
+        let mut reader = Reader(ByteReader::new(bytes));
         if reader.array::<4>()? != MAGIC {
             return Err(InvalidCooked("incorrect magic"));
         }
@@ -305,32 +325,53 @@ fn read_track(
     PropertyTrack::new(target_child, component, path, keyframes)
 }
 
-fn write_time(bytes: &mut Vec<u8>, time: Duration) {
-    bytes.extend_from_slice(&(time.as_nanos() as u64).to_le_bytes());
-}
-
-fn write_text(bytes: &mut Vec<u8>, text: &str) {
-    bytes.extend_from_slice(&(text.len() as u16).to_le_bytes());
-    bytes.extend_from_slice(text.as_bytes());
-}
-
-fn write_value(bytes: &mut Vec<u8>, value: &KeyframeValue) {
-    match value {
-        KeyframeValue::F32(value) => bytes.extend_from_slice(&value.to_le_bytes()),
-        KeyframeValue::Vec2(value) => write_floats(bytes, value.to_array()),
-        KeyframeValue::Vec3(value) => write_floats(bytes, value.to_array()),
-        KeyframeValue::Vec4(value) => write_floats(bytes, value.to_array()),
-        KeyframeValue::Quat(value) => write_floats(bytes, value.to_array()),
-        KeyframeValue::Color(Color { r, g, b, a }) => write_floats(bytes, [*r, *g, *b, *a]),
-        KeyframeValue::Bool(value) => bytes.push(u8::from(*value)),
-        KeyframeValue::I64(value) => bytes.extend_from_slice(&value.to_le_bytes()),
-        KeyframeValue::String(value) => write_text(bytes, value),
+fn map_wire_limit(error: WireError) -> PropertyAnimationClipError {
+    match error {
+        WireError::LimitExceeded { limit, actual } => PropertyAnimationClipError::Limit {
+            what: "cooked bytes",
+            actual,
+            maximum: limit,
+        },
+        WireError::IntegerOverflow => InvalidCooked("length exceeds wire width"),
+        WireError::AllocationFailed => InvalidCooked("could not allocate cooked clip"),
+        _ => InvalidCooked("invalid wire payload"),
     }
 }
 
-fn write_floats<const N: usize>(bytes: &mut Vec<u8>, values: [f32; N]) {
-    for value in values {
-        bytes.extend_from_slice(&value.to_le_bytes());
+fn write_time(
+    writer: &mut BoundedByteWriter,
+    time: Duration,
+) -> Result<(), PropertyAnimationClipError> {
+    let nanos =
+        u64::try_from(time.as_nanos()).map_err(|_| InvalidCooked("duration overflows u64"))?;
+    writer.put_u64(nanos).map_err(map_wire_limit)
+}
+
+fn write_text(
+    writer: &mut BoundedByteWriter,
+    text: &str,
+) -> Result<(), PropertyAnimationClipError> {
+    writer
+        .put_str_u16(text, usize::from(u16::MAX))
+        .map_err(map_wire_limit)
+}
+
+fn write_value(
+    writer: &mut BoundedByteWriter,
+    value: &KeyframeValue,
+) -> Result<(), PropertyAnimationClipError> {
+    match value {
+        KeyframeValue::F32(value) => writer.put_f32(*value).map_err(map_wire_limit),
+        KeyframeValue::Vec2(value) => writer.put_floats(value.to_array()).map_err(map_wire_limit),
+        KeyframeValue::Vec3(value) => writer.put_floats(value.to_array()).map_err(map_wire_limit),
+        KeyframeValue::Vec4(value) => writer.put_floats(value.to_array()).map_err(map_wire_limit),
+        KeyframeValue::Quat(value) => writer.put_floats(value.to_array()).map_err(map_wire_limit),
+        KeyframeValue::Color(Color { r, g, b, a }) => {
+            writer.put_floats([*r, *g, *b, *a]).map_err(map_wire_limit)
+        }
+        KeyframeValue::Bool(value) => writer.put_bool(*value).map_err(map_wire_limit),
+        KeyframeValue::I64(value) => writer.put_i64(*value).map_err(map_wire_limit),
+        KeyframeValue::String(value) => write_text(writer, value),
     }
 }
 
@@ -345,36 +386,29 @@ fn read_tag<T: Copy>(
         .ok_or(InvalidCooked(invalid))
 }
 
-struct Reader<'a>(&'a [u8]);
+struct Reader<'a>(ByteReader<'a>);
 
 impl<'a> Reader<'a> {
     fn array<const N: usize>(&mut self) -> Result<[u8; N], PropertyAnimationClipError> {
-        let (head, tail) = self
-            .0
-            .split_first_chunk()
-            .ok_or(InvalidCooked("truncated data"))?;
-        self.0 = tail;
-        Ok(*head)
+        self.0.array().map_err(|_| InvalidCooked("truncated data"))
     }
 
     fn byte(&mut self) -> Result<u8, PropertyAnimationClipError> {
-        Ok(self.array::<1>()?[0])
+        self.0.u8().map_err(|_| InvalidCooked("truncated data"))
     }
 
     fn time(&mut self) -> Result<Duration, PropertyAnimationClipError> {
-        Ok(Duration::from_nanos(u64::from_le_bytes(self.array()?)))
+        Ok(Duration::from_nanos(
+            self.0.u64().map_err(|_| InvalidCooked("truncated data"))?,
+        ))
     }
 
     fn float(&mut self) -> Result<f32, PropertyAnimationClipError> {
-        Ok(f32::from_le_bytes(self.array()?))
+        self.0.f32().map_err(|_| InvalidCooked("truncated data"))
     }
 
     fn floats<const N: usize>(&mut self) -> Result<[f32; N], PropertyAnimationClipError> {
-        let mut result = [0.0; N];
-        for item in &mut result {
-            *item = self.float()?;
-        }
-        Ok(result)
+        self.0.floats().map_err(|_| InvalidCooked("truncated data"))
     }
 
     fn text(
@@ -382,20 +416,18 @@ impl<'a> Reader<'a> {
         what: &'static str,
         max: usize,
     ) -> Result<&'a str, PropertyAnimationClipError> {
-        let len = u16::from_le_bytes(self.array()?) as usize;
+        let len = usize::from(self.0.u16().map_err(|_| InvalidCooked("truncated data"))?);
         check_limit(what, len, max)?;
-        let (head, tail) = self
+        let raw = self
             .0
-            .split_at_checked(len)
-            .ok_or(InvalidCooked("truncated text"))?;
-        self.0 = tail;
-        str::from_utf8(head).map_err(|_| InvalidCooked("non-UTF-8 text"))
+            .take(len)
+            .map_err(|_| InvalidCooked("truncated text"))?;
+        str::from_utf8(raw).map_err(|_| InvalidCooked("non-UTF-8 text"))
     }
 
     fn expect_bytes(&self, minimum: usize) -> Result<(), PropertyAnimationClipError> {
-        if self.0.len() < minimum {
-            return Err(InvalidCooked("truncated records"));
-        }
-        Ok(())
+        self.0
+            .expect_remaining(minimum)
+            .map_err(|_| InvalidCooked("truncated records"))
     }
 }

@@ -1,27 +1,25 @@
-#[cfg(feature = "cook")]
-use std::time::SystemTime;
-use std::{fs::File, io};
+use std::{fs::File, io, time::SystemTime};
 
-use super::{SourceDirectory, check_name, native};
+use super::{SafeDir, check_name, native};
 
-pub(crate) enum CacheFileAccess {
-    #[cfg(any(feature = "cook", unix))]
+/// Access mode for confined directory-relative file opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileAccess {
     Read,
-    #[cfg(feature = "cook")]
     Touch,
     Lock,
     Stage,
     PublicStage,
 }
 
-#[cfg(feature = "cook")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CacheEntry {
+/// Snapshot of a regular file's size and modification timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileEntry {
     pub bytes: u64,
     pub modified: SystemTime,
 }
 
-impl SourceDirectory {
+impl SafeDir {
     /// Opens or creates a private direct child, rejecting symbolic links and reparse points.
     pub fn ensure_dir(&self, name: &str) -> io::Result<Self> {
         self.ensure_child_dir(name, false)
@@ -46,7 +44,7 @@ impl SourceDirectory {
 
     /// Opens a regular lock file beneath this directory. The file is never truncated.
     pub fn lock_file(&self, name: &str) -> io::Result<File> {
-        let file = self.cache_file(name, CacheFileAccess::Lock)?;
+        let file = self.open_file_with(name, FileAccess::Lock)?;
         if !single_link(&file)? {
             return Err(super::link_error());
         }
@@ -55,19 +53,19 @@ impl SourceDirectory {
 
     /// Creates a uniquely named temporary file to be published into this same directory.
     /// Public files use the platform's ordinary creation permissions, subject to umask on Unix.
-    pub fn stage_file(&self, public: bool) -> io::Result<StagedSourceFile<'_>> {
+    pub fn stage_file(&self, public: bool) -> io::Result<StagedFile<'_>> {
         for _ in 0..8 {
             let mut random = [0; 16];
             getrandom::fill(&mut random).map_err(io::Error::other)?;
             let name = format!(".stage-{:032x}", u128::from_ne_bytes(random));
             let access = if public {
-                CacheFileAccess::PublicStage
+                FileAccess::PublicStage
             } else {
-                CacheFileAccess::Stage
+                FileAccess::Stage
             };
-            match self.cache_file(&name, access) {
+            match self.open_file_with(&name, access) {
                 Ok(file) => {
-                    return Ok(StagedSourceFile {
+                    return Ok(StagedFile {
                         directory: self,
                         file,
                         name,
@@ -88,12 +86,11 @@ impl SourceDirectory {
         Ok(())
     }
 
-    /// Moves an open staged file into the destination or removes the previously published file
-    /// when rolling back. The separate staging handle keeps these operations directory-relative.
-    pub fn open_publish_file(&self, name: &str) -> io::Result<StagedSourceFile<'_>> {
+    /// Opens an existing file with publish/remove rights relative to this directory.
+    pub fn open_publish_file(&self, name: &str) -> io::Result<StagedFile<'_>> {
         check_name(name)?;
         let file = native::open_publish_file(&self.handle, name)?;
-        Ok(StagedSourceFile {
+        Ok(StagedFile {
             directory: self,
             file,
             name: name.to_owned(),
@@ -101,34 +98,38 @@ impl SourceDirectory {
         })
     }
 
-    pub(crate) fn cache_file(&self, name: &str, access: CacheFileAccess) -> io::Result<File> {
+    /// Opens a direct child regular file with the requested [`FileAccess`].
+    pub fn open_file_with(&self, name: &str, access: FileAccess) -> io::Result<File> {
         check_name(name)?;
         native::cache_file(&self.handle, name, access)
     }
 
-    #[cfg(feature = "cook")]
-    pub(crate) fn cache_entry(&self, name: &str) -> io::Result<CacheEntry> {
+    /// Queries size and modification time of a regular child without following links.
+    pub fn file_entry(&self, name: &str) -> io::Result<FileEntry> {
         check_name(name)?;
         native::cache_entry(&self.handle, name)
     }
 
-    #[cfg(feature = "cook")]
-    pub(crate) fn remove_cache_entry(
+    /// Conditionally removes a regular child if its metadata still matches `expected`
+    /// (and, when `staging` is true, if an exclusive lock can be acquired).
+    pub fn remove_file_entry(
         &self,
         name: &str,
-        expected: CacheEntry,
+        expected: FileEntry,
         staging: bool,
     ) -> io::Result<bool> {
         check_name(name)?;
         native::remove_cache_entry(&self.handle, name, expected, staging)
     }
 
-    pub(crate) fn remove_staging(&self, file: &File, name: &str) -> io::Result<()> {
+    /// Removes a previously opened staged file by identity.
+    pub fn remove_staging(&self, file: &File, name: &str) -> io::Result<()> {
         check_name(name)?;
         native::remove_staging(&self.handle, file, name)
     }
 
-    pub(crate) fn publish_staging(
+    /// Publishes an open staging file into `name` atomically within this directory.
+    pub fn publish_staging(
         &self,
         file: &File,
         staging: &str,
@@ -143,14 +144,14 @@ impl SourceDirectory {
 
 /// An opened file for directory-relative atomic publication.
 #[derive(Debug)]
-pub struct StagedSourceFile<'a> {
-    directory: &'a SourceDirectory,
+pub struct StagedFile<'a> {
+    directory: &'a SafeDir,
     file: File,
     name: String,
     published: bool,
 }
 
-impl StagedSourceFile<'_> {
+impl StagedFile<'_> {
     pub fn file(&mut self) -> &mut File {
         &mut self.file
     }
@@ -170,7 +171,7 @@ impl StagedSourceFile<'_> {
     }
 }
 
-impl Drop for StagedSourceFile<'_> {
+impl Drop for StagedFile<'_> {
     fn drop(&mut self) {
         if !self.published {
             let _ = self.directory.remove_staging(&self.file, &self.name);
@@ -178,6 +179,7 @@ impl Drop for StagedSourceFile<'_> {
     }
 }
 
-pub(crate) fn single_link(file: &File) -> io::Result<bool> {
+/// Checks whether the open file has exactly one hard link.
+pub fn single_link(file: &File) -> io::Result<bool> {
     native::single_link(file)
 }

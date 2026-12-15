@@ -37,7 +37,7 @@ impl<'a> Staging<'a> {
             let mut random = [0; 16];
             getrandom::fill(&mut random).map_err(io::Error::other)?;
             let name = format!("{STAGING_PREFIX}{:032x}", u128::from_ne_bytes(random));
-            let file = match directory.cache_file(&name, CacheFileAccess::Stage) {
+            let file = match directory.open_file_with(&name, CacheFileAccess::Stage) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 result => result?,
             };
@@ -84,7 +84,7 @@ impl<'a> Staging<'a> {
 
     pub(super) fn publish(&mut self, name: &str, replace: bool) -> io::Result<()> {
         if replace {
-            missing_as_none(self.directory.cache_entry(name))?;
+            missing_as_none(self.directory.file_entry(name))?;
         }
         self.directory
             .publish_staging(&self.file, &self.name, name, replace)?;
@@ -119,7 +119,7 @@ pub(super) fn read_cached(
     accept_manifest: impl FnOnce(&DependencyManifest) -> io::Result<bool>,
 ) -> io::Result<Option<(ImportedBundle, DependencyManifest)>> {
     let name = key.filename();
-    let Some(mut file) = missing_as_none(directory.cache_file(&name, CacheFileAccess::Read))?
+    let Some(mut file) = missing_as_none(directory.open_file_with(&name, CacheFileAccess::Read))?
     else {
         return Ok(None);
     };
@@ -205,7 +205,7 @@ fn touch(
     now: SystemTime,
     interval: Duration,
 ) -> io::Result<()> {
-    let file = directory.cache_file(name, CacheFileAccess::Touch)?;
+    let file = directory.open_file_with(name, CacheFileAccess::Touch)?;
     if same_file(read, &file)?
         && file.try_lock().is_ok()
         && single_link(&file)?

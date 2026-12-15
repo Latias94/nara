@@ -3,13 +3,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nara_dev_protocol::editor_ipc::{
-    EditorControlEnvelope, EditorIpcErrorCode, MAX_EDITOR_IPC_FRAME_BYTES,
-};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{from_slice as decode_json, to_writer as encode_json_to_writer};
 
+use super::super::{EditorControlEnvelope, EditorIpcErrorCode, MAX_EDITOR_IPC_FRAME_BYTES};
 use super::{EditorIpcError, FRAME_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_TIME, Stream, io_error};
+use crate::local_ipc::zeroize_bytes;
 
 const PREFIX_BYTES: usize = size_of::<u32>();
 const IO_CHUNK_BYTES: usize = 64 * 1024;
@@ -22,40 +21,81 @@ pub(super) struct FrameReader {
     body_read: usize,
 }
 
+impl Drop for FrameReader {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.body);
+    }
+}
+
 impl FrameReader {
     pub(super) fn bytes_read(&self) -> usize {
         self.prefix_read + self.body_read
     }
 
-    /// Performs at most one read, advancing either the prefix or a bounded body chunk.
+    fn reset(&mut self) {
+        zeroize_bytes(&mut self.body);
+        self.body.clear();
+        self.prefix = [0; PREFIX_BYTES];
+        self.prefix_read = 0;
+        self.body_read = 0;
+    }
+
+    /// Drains ready bytes in a bounded loop up to `limit` bytes per call, stopping on
+    /// `WouldBlock`/`TimedOut` or as soon as a complete frame is decoded.
     pub(super) fn advance<T: DeserializeOwned>(
         &mut self,
         input: &mut impl Read,
         limit: usize,
     ) -> Result<Option<T>, EditorIpcError> {
-        if self.prefix_read < PREFIX_BYTES {
-            self.prefix_read += read_chunk(input, &mut self.prefix[self.prefix_read..])?;
-            if self.prefix_read == PREFIX_BYTES {
+        let mut drained = 0usize;
+        let max_drain = limit.saturating_add(PREFIX_BYTES);
+        loop {
+            if self.prefix_read < PREFIX_BYTES {
+                let count = read_chunk(input, &mut self.prefix[self.prefix_read..])?;
+                if count == 0 {
+                    return Ok(None);
+                }
+                self.prefix_read += count;
+                drained += count;
+                if self.prefix_read < PREFIX_BYTES {
+                    continue;
+                }
                 check_length(u32::from_le_bytes(self.prefix) as usize, limit)?;
             }
-            return Ok(None);
-        }
 
-        let length = u32::from_le_bytes(self.prefix) as usize;
-        let chunk_end = length.min(self.body_read + IO_CHUNK_BYTES);
-        self.body.resize(chunk_end, 0);
-        self.body_read += read_chunk(input, &mut self.body[self.body_read..chunk_end])?;
-        if self.body_read < length {
-            return Ok(None);
+            let length = u32::from_le_bytes(self.prefix) as usize;
+            let chunk_end = length.min(self.body_read + IO_CHUNK_BYTES);
+            if chunk_end > self.body.len() {
+                self.body
+                    .try_reserve(chunk_end - self.body.len())
+                    .map_err(|_| {
+                        EditorIpcError::new(
+                            EditorIpcErrorCode::Internal,
+                            "insufficient memory for control frame",
+                        )
+                    })?;
+                self.body.resize(chunk_end, 0);
+            }
+            let count = read_chunk(input, &mut self.body[self.body_read..chunk_end])?;
+            if count == 0 {
+                return Ok(None);
+            }
+            self.body_read += count;
+            drained += count;
+            if self.body_read == length {
+                let result = decode_json(&self.body).map_err(|_| {
+                    EditorIpcError::new(
+                        EditorIpcErrorCode::InvalidFrame,
+                        "invalid control frame JSON",
+                    )
+                });
+                self.reset();
+                return result.map(Some);
+            }
+            if drained >= max_drain {
+                return Ok(None);
+            }
         }
-        let result = decode_json(&self.body).map_err(|_| {
-            EditorIpcError::new(
-                EditorIpcErrorCode::InvalidFrame,
-                "invalid control frame JSON",
-            )
-        });
-        *self = Self::default();
-        result.map(Some)
     }
 }
 
@@ -134,6 +174,12 @@ pub(super) struct FrameWriter {
     written: usize,
 }
 
+impl Drop for FrameWriter {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.bytes);
+    }
+}
+
 impl FrameWriter {
     pub(super) fn bytes_written(&self) -> usize {
         self.written
@@ -145,18 +191,22 @@ impl FrameWriter {
             limit,
             overflow: false,
         };
-        encode_json_to_writer(&mut output, value).map_err(|_| {
-            if output.overflow {
+        if encode_json_to_writer(&mut output, value).is_err() {
+            zeroize_bytes(&mut output.bytes);
+            return Err(if output.overflow {
                 oversized()
             } else {
                 EditorIpcError::new(
                     EditorIpcErrorCode::Internal,
                     "cannot encode control frame JSON",
                 )
-            }
-        })?;
+            });
+        }
         let length = output.bytes.len() - PREFIX_BYTES;
-        let length = u32::try_from(length).map_err(|_| oversized())?;
+        let length = u32::try_from(length).map_err(|_| {
+            zeroize_bytes(&mut output.bytes);
+            oversized()
+        })?;
         output.bytes[..PREFIX_BYTES].copy_from_slice(&length.to_le_bytes());
         Ok(Self {
             bytes: output.bytes,
@@ -164,21 +214,23 @@ impl FrameWriter {
         })
     }
 
-    /// Performs at most one write of a bounded chunk.
+    /// Writes ready chunks in a bounded loop until the frame completes or the stream would block.
     pub(super) fn advance(&mut self, output: &mut impl Write) -> Result<bool, EditorIpcError> {
-        let end = self.bytes.len().min(self.written + IO_CHUNK_BYTES);
-        match output.write(&self.bytes[self.written..end]) {
-            Ok(0) => Err(io_error(
-                "write control frame",
-                io::ErrorKind::WriteZero.into(),
-            )),
-            Ok(count) => {
-                self.written += count;
-                Ok(self.written == self.bytes.len())
+        while self.written < self.bytes.len() {
+            let end = self.bytes.len().min(self.written + IO_CHUNK_BYTES);
+            match output.write(&self.bytes[self.written..end]) {
+                Ok(0) => {
+                    return Err(io_error(
+                        "write control frame",
+                        io::ErrorKind::WriteZero.into(),
+                    ));
+                }
+                Ok(count) => self.written += count,
+                Err(error) if retryable(&error) => return Ok(false),
+                Err(error) => return Err(io_error("write control frame", error)),
             }
-            Err(error) if retryable(&error) => Ok(false),
-            Err(error) => Err(io_error("write control frame", error)),
         }
+        Ok(true)
     }
 }
 
@@ -311,7 +363,6 @@ mod tests {
 
         io.fail_next = true;
         let mut reader = FrameReader::default();
-        assert_eq!(reader.advance::<String>(&mut io, 1024).unwrap(), None);
         assert_eq!(reader.advance::<String>(&mut io, 1024).unwrap(), None);
         assert_eq!(
             reader.advance::<String>(&mut io, 1024).unwrap().as_deref(),

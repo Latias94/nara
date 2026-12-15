@@ -313,8 +313,12 @@ fn publish_explicit(
         &bundle.join(manifest_name),
         "stage the baked freshness manifest",
     ))?;
-    // A directory rename publishes the files together. An already published bundle is nonempty.
-    fs::rename(staged.path(), bundle).map_err(io_at(bundle, "publish the baked output directory"))
+    // Atomic no-replace directory publication preserves any concurrent empty/nonempty target.
+    nara_core::fs::publish_dir_noreplace(staged.path(), bundle)
+        .map_err(io_at(bundle, "publish the baked output directory"))?;
+    let _ = staged.keep();
+    nara_core::vfs::sync_parent_directory(bundle)
+        .map_err(io_at(bundle, "sync the bake output directory"))
 }
 
 fn read_sidecar(file: File, path: &Path) -> Result<AssetMeta, BakeError> {

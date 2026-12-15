@@ -1,8 +1,10 @@
 use std::{
-    fs::File,
-    io::{self, Read as _, Seek as _, Write as _},
+    io,
     path::{Path, PathBuf},
 };
+
+pub(super) use nara_core::fs::journal::optional_not_found as optional;
+use nara_core::fs::journal::{JournalOp, JournalSpec, JournaledDirCommit, PendingJournal};
 
 use super::{
     AssetId, BakeError, SourceDirectory, StagedSourceFile, filename, freshness_filename, invalid,
@@ -11,46 +13,68 @@ use super::{
 
 const MAGIC: &[u8; 4] = b"NBP1";
 const FILES: usize = 3;
-type Generation = [Option<blake3::Hash>; FILES];
 
 pub(super) struct Bundle<'a> {
     directory: &'a SourceDirectory,
     paths: [PathBuf; FILES],
+    names: [String; FILES],
     backups: [String; FILES],
     pending: String,
 }
 
 impl<'a> Bundle<'a> {
     pub(super) fn new(directory: &'a SourceDirectory, scene: &Path, baked: AssetId) -> Self {
+        let paths = [
+            scene.with_extension("nscn.meta"),
+            scene.with_file_name(freshness_filename(baked)),
+            scene.to_owned(),
+        ];
+        let names = paths.each_ref().map(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_owned()
+        });
         Self {
             directory,
-            paths: [
-                scene.with_extension("nscn.meta"),
-                scene.with_file_name(freshness_filename(baked)),
-                scene.to_owned(),
-            ],
+            paths,
+            names,
             backups: std::array::from_fn(|index| format!(".{baked}.bake-backup-{index}")),
             pending: format!(".{baked}.bake-pending"),
         }
     }
 
+    fn entries(&self) -> [(&str, &str); FILES] {
+        std::array::from_fn(|index| (self.names[index].as_str(), self.backups[index].as_str()))
+    }
+
+    fn with_journal<T>(
+        &self,
+        run: impl FnOnce(JournaledDirCommit<'a, '_>) -> Result<T, BakeError>,
+    ) -> Result<T, BakeError> {
+        let entries = self.entries();
+        let spec = JournalSpec {
+            magic: MAGIC,
+            pending_name: &self.pending,
+            entries: &entries,
+            public_backups: true,
+            record_next_digests: false,
+        };
+        run(JournaledDirCommit::new(self.directory, spec))
+    }
+
     pub(super) fn has_pending(&self) -> Result<bool, BakeError> {
-        optional(self.directory.open_file(&self.pending))
-            .map(|file| file.is_some())
-            .map_err(self.journal_error("open the bake recovery record"))
+        self.with_journal(|journal| {
+            journal
+                .has_pending()
+                .map_err(self.journal_error("open the bake recovery record"))
+        })
     }
 
     pub(super) fn recover(&self) -> Result<(), BakeError> {
-        let Some(mut pending) = optional(self.directory.open_publish_file(&self.pending))
-            .map_err(self.journal_error("open the bake recovery record"))?
-        else {
-            return Ok(());
-        };
-        let previous = read_generation(pending.file())
-            .map_err(self.journal_error("read the bake recovery record"))?;
-        self.rollback(&previous)?;
-        self.sync()?;
-        self.finish(pending)
+        self.with_journal(|journal| {
+            journal.recover_with(|op, index, error| self.map_journal_io(op, index, error))
+        })
     }
 
     pub(super) fn publish(
@@ -59,13 +83,22 @@ impl<'a> Bundle<'a> {
         existing: bool,
         mut publish: impl FnMut(&mut StagedSourceFile<'_>, &str, bool) -> io::Result<()>,
     ) -> Result<(), BakeError> {
-        let (previous, pending) = self.begin(existing)?;
+        let entries = self.entries();
+        let spec = JournalSpec {
+            magic: MAGIC,
+            pending_name: &self.pending,
+            entries: &entries,
+            public_backups: true,
+            record_next_digests: false,
+        };
+        let journal = JournaledDirCommit::new(self.directory, spec);
+        let pending = self.begin_with_journal(&journal, existing)?;
         let mut published = 0;
         let result = self
             .paths
             .iter()
             .zip(bytes)
-            .zip(previous)
+            .zip(pending.previous())
             .try_for_each(|((path, bytes), old)| {
                 let mut file = stage(self.directory, path, bytes)?;
                 publish(&mut file, filename(path)?, old.is_some())
@@ -75,125 +108,41 @@ impl<'a> Bundle<'a> {
             })
             .and_then(|()| self.sync());
         if let Err(error) = result {
-            self.rollback(&previous[..published])
-                .and_then(|()| self.sync())
-                .and_then(|()| self.finish(pending))
+            pending
+                .rollback_prefix_with(published, |op, index, io_error| {
+                    self.map_journal_io(op, index, io_error)
+                })
+                .and_then(|()| {
+                    pending
+                        .finish_with(|op, index, io_error| self.map_journal_io(op, index, io_error))
+                })
                 .map_err(|rollback| {
                     invalid(format!("{error}. Bake rollback failed ({rollback})"))
                 })?;
             return Err(error);
         }
-        self.finish(pending)
+        pending.finish_with(|op, index, io_error| self.map_journal_io(op, index, io_error))
     }
 
-    fn begin(&self, existing: bool) -> Result<(Generation, StagedSourceFile<'a>), BakeError> {
-        self.remove_backups()?;
-        let mut previous = [None; FILES];
-        for (index, ((path, backup), digest)) in self
-            .paths
-            .iter()
-            .zip(&self.backups)
-            .zip(&mut previous)
-            .enumerate()
-        {
-            let prior = optional(self.directory.open_file(filename(path)?))
-                .map_err(io_at(path, "open the previous baked output"))?;
-            // An existing bundle can predate its freshness manifest.
-            if (prior.is_some() && !existing) || (prior.is_none() && existing && index != 1) {
-                return Err(invalid(format!(
-                    "baked output changed before publication at {}",
-                    path.display()
-                )));
-            }
-            if let Some(file) = prior {
-                *digest = Some(
-                    self.backup(file, backup)
-                        .map_err(io_at(path, "back up the baked output"))?,
-                );
-            }
-        }
-        let mut pending = self
-            .directory
-            .stage_file(false)
-            .map_err(self.journal_error("stage the bake recovery record"))?;
-        write_generation(pending.file(), previous)
-            .and_then(|()| pending.file().sync_all())
-            .map_err(self.journal_error("write the bake recovery record"))?;
-        self.sync()?;
-        pending
-            .publish(&self.pending, false)
-            .map_err(self.journal_error("publish the bake recovery record"))?;
-        self.sync()?;
-        Ok((previous, pending))
-    }
-
-    fn backup(&self, mut original: File, name: &str) -> io::Result<blake3::Hash> {
-        let mut backup = self.directory.stage_file(true)?;
-        io::copy(&mut original, backup.file())?;
-        backup.file().sync_all()?;
-        backup.file().rewind()?;
-        let digest = hash(backup.file())?;
-        backup.publish(name, false)?;
-        Ok(digest)
-    }
-
-    fn rollback(&self, previous: &[Option<blake3::Hash>]) -> Result<(), BakeError> {
-        let mut failure = None;
-        for (index, expected) in previous.iter().copied().enumerate().rev() {
-            let path = &self.paths[index];
-            if let Err(error) = self.restore(filename(path)?, &self.backups[index], expected) {
-                failure
-                    .get_or_insert_with(|| io_at(path, "restore the previous baked output")(error));
-            }
-        }
-        failure.map_or(Ok(()), Err)
-    }
-
-    fn restore(&self, name: &str, backup: &str, expected: Option<blake3::Hash>) -> io::Result<()> {
-        let Some(expected) = expected else {
-            return self.remove(name);
-        };
-        // A prior recovery attempt may have already moved this backup into place.
-        if let Some(mut file) = optional(self.directory.open_file(name))?
-            && hash(&mut file)? == expected
-        {
-            return Ok(());
-        }
-        let mut original = self.directory.open_publish_file(backup)?;
-        if hash(original.file())? != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "bake backup digest does not match",
-            ));
-        }
-        original.publish(name, true)
-    }
-
-    fn finish(&self, pending: StagedSourceFile<'_>) -> Result<(), BakeError> {
-        pending
-            .remove()
-            .map_err(self.journal_error("remove the bake recovery record"))?;
-        self.sync()?;
-        self.remove_backups()
-    }
-
-    fn remove_backups(&self) -> Result<(), BakeError> {
-        for backup in &self.backups {
-            self.remove(backup).map_err(|error| {
-                io_at(
-                    &self.paths[2].with_file_name(backup),
-                    "remove the bake backup",
-                )(error)
-            })?;
-        }
-        Ok(())
-    }
-
-    fn remove(&self, name: &str) -> io::Result<()> {
-        if let Some(file) = optional(self.directory.open_publish_file(name))? {
-            file.remove()?;
-        }
-        Ok(())
+    fn begin_with_journal<'spec>(
+        &self,
+        journal: &JournaledDirCommit<'a, 'spec>,
+        existing: bool,
+    ) -> Result<PendingJournal<'a, 'spec>, BakeError> {
+        journal.begin_with(
+            None,
+            |index, exists| {
+                // An existing bundle can predate its freshness manifest.
+                if (exists && !existing) || (!exists && existing && index != 1) {
+                    return Err(invalid(format!(
+                        "baked output changed before publication at {}",
+                        self.paths[index].display()
+                    )));
+                }
+                Ok(())
+            },
+            |op, index, error| self.map_journal_io(op, index, error),
+        )
     }
 
     fn sync(&self) -> Result<(), BakeError> {
@@ -205,54 +154,41 @@ impl<'a> Bundle<'a> {
     fn journal_error(&self, operation: &'static str) -> impl FnOnce(io::Error) -> BakeError + '_ {
         move |error| io_at(&self.paths[2].with_file_name(&self.pending), operation)(error)
     }
-}
 
-fn write_generation(file: &mut File, previous: Generation) -> io::Result<()> {
-    file.write_all(MAGIC)?;
-    for digest in previous {
-        file.write_all(&[u8::from(digest.is_some())])?;
-        let bytes = digest.as_ref().map_or(&[0; 32], blake3::Hash::as_bytes);
-        file.write_all(bytes)?;
-    }
-    Ok(())
-}
-
-fn read_generation(file: &mut File) -> io::Result<Generation> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid bake recovery record");
-    let mut magic = [0; MAGIC.len()];
-    if file.metadata()?.len() != (MAGIC.len() + FILES * 33) as u64 {
-        return Err(invalid());
-    }
-    file.read_exact(&mut magic)?;
-    if &magic != MAGIC {
-        return Err(invalid());
-    }
-    let mut previous = [None; FILES];
-    for digest in &mut previous {
-        let mut presence = [0];
-        let mut bytes = [0; 32];
-        file.read_exact(&mut presence)?;
-        file.read_exact(&mut bytes)?;
-        *digest = match presence[0] {
-            0 if bytes == [0; 32] => None,
-            1 => Some(blake3::Hash::from_bytes(bytes)),
-            _ => return Err(invalid()),
-        };
-    }
-    Ok(previous)
-}
-
-fn hash(file: &mut File) -> io::Result<blake3::Hash> {
-    let mut hash = blake3::Hasher::new();
-    io::copy(file, &mut hash)?;
-    Ok(hash.finalize())
-}
-
-pub(super) fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+    fn map_journal_io(&self, op: JournalOp, index: Option<usize>, error: io::Error) -> BakeError {
+        match op {
+            JournalOp::OpenJournal => self.journal_error("open the bake recovery record")(error),
+            JournalOp::StageJournal => self.journal_error("stage the bake recovery record")(error),
+            JournalOp::WriteJournal => self.journal_error("write the bake recovery record")(error),
+            JournalOp::ReadJournal => self.journal_error("read the bake recovery record")(error),
+            JournalOp::PublishJournal => {
+                self.journal_error("publish the bake recovery record")(error)
+            }
+            JournalOp::RemoveJournal => {
+                self.journal_error("remove the bake recovery record")(error)
+            }
+            JournalOp::OpenTarget => io_at(
+                &self.paths[index.unwrap_or(2)],
+                "open the previous baked output",
+            )(error),
+            JournalOp::BackupTarget => {
+                io_at(&self.paths[index.unwrap_or(2)], "back up the baked output")(error)
+            }
+            JournalOp::RestoreTarget => io_at(
+                &self.paths[index.unwrap_or(2)],
+                "restore the previous baked output",
+            )(error),
+            JournalOp::RemoveBackup => {
+                let backup = &self.backups[index.unwrap_or(0)];
+                io_at(
+                    &self.paths[2].with_file_name(backup),
+                    "remove the bake backup",
+                )(error)
+            }
+            JournalOp::SyncDirectory => {
+                io_at(&self.paths[2], "sync the bake output directory")(error)
+            }
+        }
     }
 }
 
@@ -358,7 +294,16 @@ mod tests {
             let path = parent.join(format!("{baked}.nscn"));
             let directory = SourceDirectory::open_root(&parent).unwrap();
             let bundle = Bundle::new(&directory, &path, baked);
-            let (_, pending) = bundle.begin(false).unwrap();
+            let entries = bundle.entries();
+            let spec = JournalSpec {
+                magic: MAGIC,
+                pending_name: &bundle.pending,
+                entries: &entries,
+                public_backups: true,
+                record_next_digests: false,
+            };
+            let journal = JournaledDirCommit::new(&directory, spec);
+            let pending = bundle.begin_with_journal(&journal, false).unwrap();
             for path in &bundle.paths[..published] {
                 stage(&directory, path, b"partial first bake")
                     .unwrap()

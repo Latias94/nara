@@ -2507,13 +2507,11 @@ dependencies = [
  "nara_reflect",
  "notify",
  "ron",
- "rustix 1.1.6",
  "ruzstd",
  "serde",
  "thiserror 2.0.21",
  "uuid",
  "wasm-bindgen",
- "windows-sys 0.101.0",
  "zstd",
 ]
 
@@ -2598,7 +2596,6 @@ dependencies = [
  "nara_render_data",
  "nara_scene",
  "nara_ui",
- "rustix 1.1.6",
  "serde",
  "serde_json",
  "tempfile",
@@ -2611,10 +2608,14 @@ dependencies = [
 name = "nara_core"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "getrandom",
  "glam 0.34.3",
+ "libc",
+ "rustix 1.1.6",
  "serde",
  "uuid",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2626,6 +2627,9 @@ dependencies = [
  "libc",
  "nara_core",
  "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2673,14 +2677,7 @@ dependencies = [
 name = "nara_editor_ipc"
 version = "0.1.0"
 dependencies = [
- "blake3",
- "getrandom",
- "libc",
  "nara_dev_protocol",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2800,6 +2797,7 @@ dependencies = [
  "blake3",
  "naga",
  "nara_asset",
+ "nara_core",
  "nara_render_core",
  "nara_shader_build",
  "serde",
@@ -2888,12 +2886,10 @@ dependencies = [
 name = "nara_project"
 version = "0.1.0"
 dependencies = [
- "libc",
  "nara_asset",
  "nara_cook",
  "nara_core",
  "nara_dev_protocol",
- "nara_editor_ipc",
  "nara_manifest",
  "nara_physics",
  "nara_physics2d",

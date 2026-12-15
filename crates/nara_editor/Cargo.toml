@@ -20,7 +20,7 @@ fret-ui-assets.workspace = true
 fret-wgpu.workspace = true
 nara_app.workspace = true
 nara_asset = { workspace = true, features = ["hot-reload", "image-import"] }
-nara_core.workspace = true
+nara_core = { workspace = true, features = ["native-fs"] }
 nara_ecs.workspace = true
 nara_editor_core.workspace = true
 nara_editor_gizmo.workspace = true

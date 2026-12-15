@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use nara_core::wire::{BoundedByteWriter, ByteReader, WireError};
+
 use super::{
     LocEntry, LocaleId, LocalizationCatalog, LocalizationCatalogError, MAX_FALLBACKS,
     MAX_LOC_ENTRIES, PluralCategory,
@@ -34,7 +36,7 @@ impl LocalizationCatalog {
     /// tag (0 for text, 1 for plural). A plural has a `u8` count followed by `(u8 tag, text)`
     /// pairs in ascending tag order.
     pub fn encode_cooked(&self) -> Result<Vec<u8>> {
-        let mut writer = Writer(Vec::new());
+        let mut writer = Writer(BoundedByteWriter::new(MAX_LOC_BYTES));
         writer.put(&MAGIC)?;
         writer.put(&VERSION.to_le_bytes())?;
         writer.text(self.locale().as_str())?;
@@ -51,7 +53,11 @@ impl LocalizationCatalog {
                     writer.text(text)?;
                 }
                 LocEntry::Plural(forms) => {
-                    writer.put(&[1, forms.len() as u8])?;
+                    writer.put(&[1])?;
+                    writer
+                        .0
+                        .put_len_u8(forms.len())
+                        .map_err(|_| CookedLocalizationError::TooLarge)?;
                     for (&category, text) in forms {
                         writer.put(&[category as u8])?;
                         writer.text(text)?;
@@ -59,7 +65,7 @@ impl LocalizationCatalog {
                 }
             }
         }
-        Ok(writer.0)
+        Ok(writer.0.into_bytes())
     }
 
     /// Validates size, ordering, locale tags, templates and exact input consumption.
@@ -67,7 +73,7 @@ impl LocalizationCatalog {
         if bytes.len() > MAX_LOC_BYTES {
             return Err(CookedLocalizationError::TooLarge);
         }
-        let mut reader = Reader(bytes);
+        let mut reader = Reader(ByteReader::new(bytes));
         if reader.array()? != MAGIC {
             return Err(Invalid("incorrect magic"));
         }
@@ -104,38 +110,31 @@ impl LocalizationCatalog {
     }
 }
 
-struct Reader<'a>(&'a [u8]);
+struct Reader<'a>(ByteReader<'a>);
 
 impl<'a> Reader<'a> {
     fn take(&mut self, len: usize) -> Result<&'a [u8]> {
-        let (field, remaining) = self
-            .0
-            .split_at_checked(len)
-            .ok_or(Invalid("truncated payload"))?;
-        self.0 = remaining;
-        Ok(field)
+        self.0.take(len).map_err(|_| Invalid("truncated payload"))
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
-        self.take(N)?
-            .try_into()
-            .map_err(|_| Invalid("truncated payload"))
+        self.0.array().map_err(|_| Invalid("truncated payload"))
     }
 
     fn byte(&mut self) -> Result<u8> {
-        Ok(u8::from_le_bytes(self.array()?))
+        self.0.u8().map_err(|_| Invalid("truncated payload"))
     }
 
     fn count(&mut self, limit: usize, min_bytes: usize) -> Result<usize> {
-        let count = u32::from_le_bytes(self.array()?) as usize;
-        if count > limit || count > self.0.len() / min_bytes {
+        let count = self.0.u32().map_err(|_| Invalid("truncated payload"))? as usize;
+        if count > limit || count > self.0.remaining() / min_bytes {
             return Err(Invalid("count exceeds limit or remaining payload"));
         }
         Ok(count)
     }
 
     fn text(&mut self) -> Result<&'a str> {
-        let len = u32::from_le_bytes(self.array()?) as usize;
+        let len = self.0.u32().map_err(|_| Invalid("truncated payload"))? as usize;
         std::str::from_utf8(self.take(len)?).map_err(|_| Invalid("invalid UTF-8"))
     }
 
@@ -150,7 +149,7 @@ impl<'a> Reader<'a> {
 
     fn plurals(&mut self) -> Result<BTreeMap<PluralCategory, String>> {
         let count = usize::from(self.byte()?);
-        if count > PluralCategory::CATEGORIES.len() || count > self.0.len() / 5 {
+        if count > PluralCategory::CATEGORIES.len() || count > self.0.remaining() / 5 {
             return Err(Invalid("plural count exceeds limit or remaining payload"));
         }
         let mut forms = BTreeMap::new();
@@ -171,21 +170,22 @@ impl<'a> Reader<'a> {
     }
 }
 
-struct Writer(Vec<u8>);
+struct Writer(BoundedByteWriter);
 
 impl Writer {
     fn put(&mut self, bytes: &[u8]) -> Result<()> {
-        if bytes.len() > MAX_LOC_BYTES - self.0.len() {
-            return Err(CookedLocalizationError::TooLarge);
-        }
-        self.0.try_reserve(bytes.len())?;
-        self.0.extend_from_slice(bytes);
-        Ok(())
+        self.0.put_bytes(bytes).map_err(|err| match err {
+            WireError::LimitExceeded { .. } | WireError::IntegerOverflow => {
+                CookedLocalizationError::TooLarge
+            }
+            _ => Invalid("could not allocate NLOC output"),
+        })
     }
 
     fn count(&mut self, len: usize) -> Result<()> {
-        let len = u32::try_from(len).map_err(|_| CookedLocalizationError::TooLarge)?;
-        self.put(&len.to_le_bytes())
+        self.0
+            .put_len_u32(len)
+            .map_err(|_| CookedLocalizationError::TooLarge)
     }
 
     fn text(&mut self, text: &str) -> Result<()> {

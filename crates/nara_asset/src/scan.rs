@@ -746,15 +746,7 @@ fn is_regular_file(metadata: &fs::Metadata) -> bool {
 }
 
 pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    metadata.file_type().is_symlink()
+    nara_core::fs::is_link(metadata)
 }
 
 #[cfg(test)]

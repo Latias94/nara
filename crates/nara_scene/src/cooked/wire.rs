@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use nara_core::wire::ByteReader;
+
 use nara_asset::{AssetProductRef, cooked::MAX_NPAK_ENTRY_BYTES};
 use nara_core::EntityUuid;
 use uuid::Uuid;
@@ -82,11 +84,11 @@ pub(crate) fn schema_digest<'a>(
     *hash.as_bytes().first_chunk().expect("hash width")
 }
 
-pub(crate) struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(ByteReader<'a>);
 
 impl<'a> Reader<'a> {
     pub(crate) const fn new(bytes: &'a [u8]) -> Self {
-        Self(bytes)
+        Self(ByteReader::new(bytes))
     }
 
     pub(super) fn product(bytes: &'a [u8]) -> Result<Self, CookedSceneError> {
@@ -116,33 +118,23 @@ impl<'a> Reader<'a> {
     pub(crate) fn read_array<const WIDTH: usize>(
         &mut self,
     ) -> Result<[u8; WIDTH], CookedSceneError> {
-        let (head, tail) = self
-            .0
-            .split_first_chunk::<WIDTH>()
-            .ok_or(CookedSceneError::Truncated)?;
-        self.0 = tail;
-        Ok(*head)
+        self.0.array().map_err(|_| CookedSceneError::Truncated)
     }
 
     pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8], CookedSceneError> {
-        let (head, tail) = self
-            .0
-            .split_at_checked(len)
-            .ok_or(CookedSceneError::Truncated)?;
-        self.0 = tail;
-        Ok(head)
+        self.0.take(len).map_err(|_| CookedSceneError::Truncated)
     }
 
     fn read_u16(&mut self) -> Result<u16, CookedSceneError> {
-        Ok(u16::from_le_bytes(self.read_array()?))
+        self.0.u16().map_err(|_| CookedSceneError::Truncated)
     }
 
     pub(crate) fn read_u32(&mut self) -> Result<u32, CookedSceneError> {
-        Ok(u32::from_le_bytes(self.read_array()?))
+        self.0.u32().map_err(|_| CookedSceneError::Truncated)
     }
 
     pub(crate) fn read_i32(&mut self) -> Result<i32, CookedSceneError> {
-        Ok(i32::from_le_bytes(self.read_array()?))
+        self.0.i32().map_err(|_| CookedSceneError::Truncated)
     }
 
     pub(crate) fn read_uuid(&mut self) -> Result<EntityUuid, CookedSceneError> {
@@ -155,7 +147,7 @@ impl<'a> Reader<'a> {
         count: usize,
         item_len: usize,
     ) -> Result<(), CookedSceneError> {
-        if count > self.0.len() / item_len {
+        if count > self.0.remaining() / item_len {
             return Err(CookedSceneError::Truncated);
         }
         Ok(())

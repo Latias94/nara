@@ -90,16 +90,6 @@ impl ProductLinks {
         self.product_kinds
             .push((owner, AssetProductRef::primary(target), kind, true));
     }
-
-    pub(super) fn require_deferred_primary(
-        &mut self,
-        owner: AssetProductRef,
-        target: AssetId,
-        kind: NpakEntryKind,
-    ) {
-        self.product_kinds
-            .push((owner, AssetProductRef::primary(target), kind, false));
-    }
 }
 
 impl ProductLinks {

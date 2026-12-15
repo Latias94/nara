@@ -8,6 +8,8 @@ use std::{
 };
 
 use super::{POLL_INTERVAL, WRITE_TIMEOUT, wire};
+pub(super) use crate::local_ipc::zeroize_bytes;
+use crate::local_ipc::{ZeroizingArray, decode_hex_nibble};
 
 pub(super) const MAGIC: &[u8; 4] = b"NDC1";
 pub(super) const TOKEN_BYTES: usize = 32;
@@ -141,7 +143,7 @@ pub(super) fn authenticate_host(
         .try_into()
         .expect("token suffix matches proof length");
     send_proof(stream, client_proof)?;
-    let mut reply = [0; HANDSHAKE_BYTES];
+    let mut reply = ZeroizingArray::new([0; HANDSHAKE_BYTES]);
     let mut remaining = reply.as_mut_slice();
     let deadline = Instant::now() + AUTH_TIMEOUT;
     while !remaining.is_empty() {
@@ -173,49 +175,26 @@ pub(super) fn authenticate_host(
 }
 
 fn send_proof(stream: &mut TcpStream, proof: &[u8; PROOF_BYTES]) -> io::Result<()> {
-    let mut bytes = [0; HANDSHAKE_BYTES];
+    let mut bytes = ZeroizingArray::new([0; HANDSHAKE_BYTES]);
     bytes[..MAGIC.len()].copy_from_slice(MAGIC);
     bytes[MAGIC.len()..].copy_from_slice(proof);
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    let result = stream.write_all(&bytes);
-    zeroize_bytes(&mut bytes);
-    result
+    stream.write_all(&*bytes)
 }
 
 fn matches_proof(handshake: &[u8; HANDSHAKE_BYTES], expected: &[u8; PROOF_BYTES]) -> bool {
-    let mut presented_padded = [0u8; blake3::OUT_LEN];
+    let mut presented_padded = ZeroizingArray::new([0u8; blake3::OUT_LEN]);
     presented_padded[..HANDSHAKE_BYTES].copy_from_slice(handshake);
-    let mut expected_padded = [0u8; blake3::OUT_LEN];
+    let mut expected_padded = ZeroizingArray::new([0u8; blake3::OUT_LEN]);
     expected_padded[..MAGIC.len()].copy_from_slice(MAGIC);
     expected_padded[MAGIC.len()..HANDSHAKE_BYTES].copy_from_slice(expected);
-    let matches =
-        blake3::Hash::from_bytes(presented_padded) == blake3::Hash::from_bytes(expected_padded);
-    zeroize_bytes(&mut presented_padded);
-    zeroize_bytes(&mut expected_padded);
-    matches
-}
-
-pub(super) fn zeroize_bytes(bytes: &mut [u8]) {
-    for byte in bytes {
-        // SAFETY: `byte` is a valid, aligned, exclusively borrowed byte in the slice.
-        unsafe { std::ptr::write_volatile(byte, 0) };
-    }
-    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    blake3::Hash::from_bytes(*presented_padded) == blake3::Hash::from_bytes(*expected_padded)
 }
 
 pub(super) fn read_token(mut input: impl Read) -> io::Result<[u8; TOKEN_BYTES]> {
-    fn hex(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        }
-    }
-
     let invalid_token = || wire::invalid("invalid development channel bootstrap token");
-    let mut line = [0; TOKEN_LINE_BYTES];
-    input.read_exact(&mut line)?;
+    let mut line = ZeroizingArray::new([0; TOKEN_LINE_BYTES]);
+    input.read_exact(&mut *line)?;
     let mut ending = line[TOKEN_LINE_BYTES - 1];
     if ending == b'\r' {
         input.read_exact(std::slice::from_mut(&mut ending))?;
@@ -223,10 +202,10 @@ pub(super) fn read_token(mut input: impl Read) -> io::Result<[u8; TOKEN_BYTES]> 
     if ending != b'\n' {
         return Err(invalid_token());
     }
-    let mut token = [0; TOKEN_BYTES];
+    let mut token = ZeroizingArray::new([0; TOKEN_BYTES]);
     for (byte, pair) in token.iter_mut().zip(line.as_chunks::<2>().0.iter()) {
-        *byte = hex(pair[0]).ok_or_else(invalid_token)? << 4
-            | hex(pair[1]).ok_or_else(invalid_token)?;
+        *byte = decode_hex_nibble(pair[0]).ok_or_else(invalid_token)? << 4
+            | decode_hex_nibble(pair[1]).ok_or_else(invalid_token)?;
     }
-    Ok(token)
+    Ok(*token)
 }

@@ -4,7 +4,7 @@ use std::{
     io,
     mem::{offset_of, size_of},
     os::windows::{
-        ffi::OsStringExt as _,
+        ffi::{OsStrExt as _, OsStringExt as _},
         fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
@@ -30,13 +30,14 @@ use windows_sys::{
             FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
             FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-            FILE_TYPE_DISK, FileIdInfo, GetFileInformationByHandleEx, GetFileType, SYNCHRONIZE,
+            FILE_TYPE_DISK, FileIdInfo, GetFileInformationByHandleEx, GetFileType, MoveFileW,
+            SYNCHRONIZE,
         },
         System::IO::IO_STATUS_BLOCK,
     },
 };
 
-use super::{SourceDirectoryEntry, link_error};
+use super::{SafeDirEntry, link_error};
 
 #[path = "writable/windows.rs"]
 mod writable;
@@ -69,6 +70,24 @@ pub(super) fn open_file(parent: &File, name: &str) -> io::Result<File> {
         FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
         false,
     )
+}
+
+pub(super) fn publish_dir_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
+    let wide = |path: &Path| -> io::Result<Vec<u16>> {
+        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        units.push(0);
+        Ok(units)
+    };
+    let source = wide(source)?;
+    let destination = wide(destination)?;
+    // SAFETY: Both buffers are NUL-terminated and live until MoveFileW returns.
+    if unsafe { MoveFileW(source.as_ptr(), destination.as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn open_child(parent: &File, name: &str, access: u32, directory: bool) -> io::Result<File> {
@@ -158,7 +177,7 @@ fn check_type(file: &File, directory: bool) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn read_dir(directory: &File) -> io::Result<Vec<SourceDirectoryEntry>> {
+pub(super) fn read_dir(directory: &File) -> io::Result<Vec<SafeDirEntry>> {
     #[repr(align(8))]
     struct DirectoryBuffer([u8; 8192]);
 
@@ -199,10 +218,7 @@ pub(super) fn read_dir(directory: &File) -> io::Result<Vec<SourceDirectoryEntry>
     }
 }
 
-fn read_directory_records(
-    mut records: &[u8],
-    entries: &mut Vec<SourceDirectoryEntry>,
-) -> io::Result<()> {
+fn read_directory_records(mut records: &[u8], entries: &mut Vec<SafeDirEntry>) -> io::Result<()> {
     type Record = FILE_DIRECTORY_INFORMATION;
     const NAME_OFFSET: usize = offset_of!(Record, FileName);
 
@@ -228,7 +244,7 @@ fn read_directory_records(
             .collect();
         let dot = u16::from(b'.');
         if wide != [dot] && wide != [dot, dot] {
-            entries.push(SourceDirectoryEntry {
+            entries.push(SafeDirEntry {
                 name: OsString::from_wide(&wide),
                 is_dir: attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
             });
@@ -287,5 +303,35 @@ pub(super) fn directory_id_at(path: &Path) -> io::Result<(u64, [u8; 16])> {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/windows_directory.rs"]
-mod tests;
+mod tests {
+    use std::fs;
+
+    use crate::fs::SafeDir;
+
+    #[test]
+    fn read_dir_spans_multiple_nt_buffers_and_rescans_the_same_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut expected = Vec::new();
+        for index in 0..220 {
+            let name = format!("entry_{index:03}_long_filename_to_exceed_nt_directory_buffer.txt");
+            fs::write(dir.path().join(&name), b"x").unwrap();
+            expected.push(name);
+        }
+        expected.sort();
+
+        let mut source = SafeDir::open_root(dir.path()).unwrap();
+        for pass in 0..2 {
+            let mut names: Vec<_> = source
+                .read_dir()
+                .unwrap()
+                .into_iter()
+                .map(|entry| {
+                    assert!(!entry.is_dir);
+                    entry.name.into_string().unwrap()
+                })
+                .collect();
+            names.sort();
+            assert_eq!(names, expected, "pass {pass}");
+        }
+    }
+}

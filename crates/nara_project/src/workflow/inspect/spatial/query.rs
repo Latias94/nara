@@ -5,8 +5,7 @@ use std::{
     path::{Component, Path},
 };
 
-use nara_asset::source::SourceDirectory;
-use nara_core::{AssetId, DocumentId, EntityUuid, Vec2, Vec3};
+use nara_core::{AssetId, DocumentId, EntityUuid, Vec2, Vec3, fs::SafeDir};
 use nara_scene::authoring::SceneEntity;
 use serde::{Deserialize, Serialize};
 
@@ -233,7 +232,7 @@ fn open_absolute_spec(path: &Path) -> io::Result<File> {
         .file_name()
         .and_then(|part| part.to_str())
         .ok_or(io::ErrorKind::InvalidInput)?;
-    SourceDirectory::open_root(parent)?.open_file(name)
+    SafeDir::open_root(parent)?.open_file(name)
 }
 
 fn open_relative_spec(project_dir: &Path, path: &Path) -> io::Result<File> {
@@ -247,7 +246,7 @@ fn open_relative_spec(project_dir: &Path, path: &Path) -> io::Result<File> {
         .components()
         .filter(|part| *part != Component::CurDir)
         .peekable();
-    let mut root = SourceDirectory::open_root(project_dir)?;
+    let mut root = SafeDir::open_root(project_dir)?;
     while let Some(part) = parts.next() {
         let Component::Normal(part) = part else {
             return Err(invalid());

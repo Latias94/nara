@@ -8,13 +8,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use nara_dev_protocol::editor_ipc::transport::ControlTransport;
 use nara_dev_protocol::editor_ipc::{
     EditorControlEnvelope, EditorControlReply, EditorControlRequest, EditorControlResponse,
     EditorIpcEndpointRecord, EditorIpcErrorCode, EditorIpcHandshake, EditorIpcHandshakeAck,
     EditorIpcTransport, MAX_EDITOR_IPC_FRAME_BYTES, PlayEpochFence, PlaySamplePhaseWire,
     ProposalStateWire, SubmitProposalWire,
 };
-use nara_editor_ipc::ControlTransport;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 

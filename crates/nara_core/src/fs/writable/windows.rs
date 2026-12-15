@@ -14,28 +14,18 @@ use windows_sys::{
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, DELETE, FILE_DISPOSITION_FLAG_DELETE,
             FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX, FILE_GENERIC_READ,
-            FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FileDispositionInfoEx,
-            GetFileInformationByHandle, SetFileInformationByHandle,
+            FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_WRITE_ATTRIBUTES,
+            FileDispositionInfoEx, GetFileInformationByHandle, SYNCHRONIZE,
+            SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
     },
 };
 
-#[cfg(feature = "cook")]
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, SYNCHRONIZE,
-};
-
 use super::{SHARING, directory_access, open_child_with, status_error};
-#[cfg(feature = "cook")]
-use crate::source::directory::CacheEntry;
-use crate::source::directory::CacheFileAccess;
+use crate::fs::{FileAccess, FileEntry};
 
-pub(in crate::source::directory) fn create_dir(
-    parent: &File,
-    name: &str,
-    _authored: bool,
-) -> io::Result<File> {
+pub(in crate::fs) fn create_dir(parent: &File, name: &str, _authored: bool) -> io::Result<File> {
     open_child_with(
         parent,
         name,
@@ -46,26 +36,20 @@ pub(in crate::source::directory) fn create_dir(
     )
 }
 
-pub(in crate::source::directory) fn cache_file(
-    parent: &File,
-    name: &str,
-    access: CacheFileAccess,
-) -> io::Result<File> {
+pub(in crate::fs) fn cache_file(parent: &File, name: &str, access: FileAccess) -> io::Result<File> {
     let (access, disposition, sharing) = match access {
-        #[cfg(feature = "cook")]
-        CacheFileAccess::Read => (FILE_GENERIC_READ, FILE_OPEN, SHARING),
-        #[cfg(feature = "cook")]
-        CacheFileAccess::Touch => (
+        FileAccess::Read => (FILE_GENERIC_READ, FILE_OPEN, SHARING),
+        FileAccess::Touch => (
             FILE_GENERIC_READ | FILE_WRITE_ATTRIBUTES,
             FILE_OPEN,
             SHARING,
         ),
-        CacheFileAccess::Lock => (
+        FileAccess::Lock => (
             FILE_GENERIC_READ | FILE_GENERIC_WRITE,
             FILE_OPEN_IF,
             SHARING & !FILE_SHARE_DELETE,
         ),
-        CacheFileAccess::Stage | CacheFileAccess::PublicStage => (
+        FileAccess::Stage | FileAccess::PublicStage => (
             FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
             FILE_CREATE,
             SHARING,
@@ -74,10 +58,7 @@ pub(in crate::source::directory) fn cache_file(
     open_child_with(parent, name, access, false, disposition, sharing)
 }
 
-pub(in crate::source::directory) fn open_publish_file(
-    parent: &File,
-    name: &str,
-) -> io::Result<File> {
+pub(in crate::fs) fn open_publish_file(parent: &File, name: &str) -> io::Result<File> {
     open_child_with(
         parent,
         name,
@@ -88,11 +69,7 @@ pub(in crate::source::directory) fn open_publish_file(
     )
 }
 
-#[cfg(feature = "cook")]
-pub(in crate::source::directory) fn cache_entry(
-    parent: &File,
-    name: &str,
-) -> io::Result<CacheEntry> {
+pub(in crate::fs) fn cache_entry(parent: &File, name: &str) -> io::Result<FileEntry> {
     let file = open_child_with(
         parent,
         name,
@@ -104,20 +81,18 @@ pub(in crate::source::directory) fn cache_entry(
     entry(&file)
 }
 
-#[cfg(feature = "cook")]
-fn entry(file: &File) -> io::Result<CacheEntry> {
+fn entry(file: &File) -> io::Result<FileEntry> {
     let metadata = file.metadata()?;
-    Ok(CacheEntry {
+    Ok(FileEntry {
         bytes: metadata.len(),
         modified: metadata.modified()?,
     })
 }
 
-#[cfg(feature = "cook")]
-pub(in crate::source::directory) fn remove_cache_entry(
+pub(in crate::fs) fn remove_cache_entry(
     parent: &File,
     name: &str,
-    expected: CacheEntry,
+    expected: FileEntry,
     staging: bool,
 ) -> io::Result<bool> {
     let mut access = FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE;
@@ -132,11 +107,7 @@ pub(in crate::source::directory) fn remove_cache_entry(
     Ok(true)
 }
 
-pub(in crate::source::directory) fn remove_staging(
-    _parent: &File,
-    file: &File,
-    _name: &str,
-) -> io::Result<()> {
+pub(in crate::fs) fn remove_staging(_parent: &File, file: &File, _name: &str) -> io::Result<()> {
     let info = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     };
@@ -155,7 +126,7 @@ pub(in crate::source::directory) fn remove_staging(
     Ok(())
 }
 
-pub(in crate::source::directory) fn publish_staging(
+pub(in crate::fs) fn publish_staging(
     parent: &File,
     file: &File,
     _staging: &str,
@@ -207,7 +178,7 @@ pub(in crate::source::directory) fn publish_staging(
     Ok(())
 }
 
-pub(in crate::source::directory) fn single_link(file: &File) -> io::Result<bool> {
+pub(in crate::fs) fn single_link(file: &File) -> io::Result<bool> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: The handle is live and the output buffer has the expected type and size.
     let success = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };

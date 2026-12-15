@@ -7,10 +7,7 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
-use nara_dev_protocol::editor_ipc::{
-    EditorIpcEndpointRecord, EditorIpcErrorCode, EditorIpcTransport,
-};
-
+use super::super::{EditorIpcEndpointRecord, EditorIpcErrorCode, EditorIpcTransport};
 #[cfg(unix)]
 use super::native::{self, SocketFile};
 use super::{EditorIpcError, frame, io_error, native::PrivateDirectory};

@@ -10,8 +10,8 @@ use nara_dev_protocol::editor_ipc::{
     EditorControlEnvelope, EditorControlRequest, EditorControlResponse, EditorIpcErrorCode as Code,
     MAX_LIVE_SNAPSHOT_BYTES, MAX_PROPOSAL_ID_BYTES, PlayEpochFence, PlaySamplePhaseWire,
     SubmitProposalWire,
+    transport::{DiscoveredEndpoint, EditorControlClient, EditorIpcError},
 };
-use nara_editor_ipc::{DiscoveredEndpoint, EditorControlClient, EditorIpcError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 

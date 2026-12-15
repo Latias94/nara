@@ -33,18 +33,6 @@ wasm-bindgen = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
 
-[target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs", "std"], optional = true }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, optional = true, features = [
-    "Wdk_Foundation",
-    "Wdk_Storage_FileSystem",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
-    "Win32_System_IO",
-] }
-
 [dev-dependencies]
 postcard = { workspace = true, features = ["use-std"] }
 ron.workspace = true
@@ -54,9 +42,15 @@ serde_json.workspace = true
 [target.'cfg(any(unix, windows))'.dev-dependencies]
 tempfile.workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["fs", "std"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
 [features]
 default = []
-authoring = ["serde", "dep:getrandom", "dep:ron", "dep:rustix", "dep:windows-sys"]
+authoring = ["serde", "dep:getrandom", "dep:ron", "nara_core/native-fs"]
 cook = ["cooked", "heightfield-import", "mip-bake"]
 cooked = ["dep:js-sys", "dep:lz4_flex", "dep:ruzstd", "dep:wasm-bindgen", "dep:zstd"]
 heightfield-import = ["authoring", "dep:image"]

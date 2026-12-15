@@ -823,22 +823,17 @@ fn exchange_size_error() -> io::Error {
 }
 
 fn open_exchange_input(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a regular replay exchange file",
-        ));
-    }
-    if metadata.len() > MAX_JSON_BYTES {
+    let file = nara_core::vfs::open_regular(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidInput {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a regular replay exchange file",
+            )
+        } else {
+            error
+        }
+    })?;
+    if file.metadata()?.len() > MAX_JSON_BYTES {
         return Err(exchange_size_error());
     }
     Ok(file)

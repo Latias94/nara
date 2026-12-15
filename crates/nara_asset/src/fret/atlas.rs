@@ -4,7 +4,7 @@ use crate::{AssetProductRef, NpakEntryKind, image::ImageExtent};
 
 use super::{
     FretAssetError, MAX_FRET_PATH_BYTES, MAX_FRET_PRODUCT_BYTES, check_limit,
-    cooked::{HEADER_BYTES, LINK_BYTES, Reader, output, put_string, string_bytes},
+    cooked::{HEADER_BYTES, LINK_BYTES, Reader, map_wire_err, output, put_string, string_bytes},
 };
 
 const ATLAS_MAGIC: &[u8; 4] = b"NUIA";
@@ -121,27 +121,30 @@ impl FretAtlasAsset {
 
     /// Encodes a cooked UI atlas (`NUIA`).
     pub fn encode_cooked(&self) -> Result<Vec<u8>, FretAssetError> {
-        let mut bytes = output(ATLAS_MAGIC, 1, self.encoded_len())?;
-        bytes.extend_from_slice(&(self.pages.len() as u16).to_le_bytes());
-        bytes.extend_from_slice(&(self.sprites.len() as u32).to_le_bytes());
+        let mut writer = output(ATLAS_MAGIC, 1, self.encoded_len())?;
+        writer.put_len_u16(self.pages.len()).map_err(map_wire_err)?;
+        writer
+            .put_len_u32(self.sprites.len())
+            .map_err(map_wire_err)?;
         for page in &self.pages {
-            bytes.extend_from_slice(&page.image.to_bytes());
-            bytes.extend_from_slice(&page.size.width.to_le_bytes());
-            bytes.extend_from_slice(&page.size.height.to_le_bytes());
+            writer
+                .put_bytes(&page.image.to_bytes())
+                .map_err(map_wire_err)?;
+            writer.put_u32(page.size.width).map_err(map_wire_err)?;
+            writer.put_u32(page.size.height).map_err(map_wire_err)?;
         }
         for (name, sprite) in &self.sprites {
-            put_string(&mut bytes, name);
-            bytes.extend_from_slice(&sprite.page.to_le_bytes());
-            bytes.push(u8::from(sprite.nine_slice.is_some()));
-            for value in sprite
-                .uv
-                .into_iter()
-                .chain(sprite.nine_slice.into_iter().flatten())
-            {
-                bytes.extend_from_slice(&value.to_le_bytes());
+            put_string(&mut writer, name)?;
+            writer.put_u16(sprite.page).map_err(map_wire_err)?;
+            writer
+                .put_bool(sprite.nine_slice.is_some())
+                .map_err(map_wire_err)?;
+            writer.put_floats(sprite.uv).map_err(map_wire_err)?;
+            if let Some(nine_slice) = sprite.nine_slice {
+                writer.put_floats(nine_slice).map_err(map_wire_err)?;
             }
         }
-        Ok(bytes)
+        Ok(writer.into_bytes())
     }
 
     /// Decodes a cooked UI atlas (`NUIA`).

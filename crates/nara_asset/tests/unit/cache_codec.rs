@@ -146,7 +146,7 @@ fn cache_io_stays_on_the_open_directory_after_its_path_is_replaced() {
     );
     assert!(
         directory
-            .remove_cache_entry(&name, directory.cache_entry(&name).unwrap(), false)
+            .remove_file_entry(&name, directory.file_entry(&name).unwrap(), false)
             .unwrap()
     );
     assert_eq!(
@@ -208,7 +208,7 @@ fn an_explicit_producer_can_republish_if_the_winner_disappears() {
     assert!(!staging.publish_if_absent(&name).unwrap());
     assert!(
         directory
-            .remove_cache_entry(&name, directory.cache_entry(&name).unwrap(), false)
+            .remove_file_entry(&name, directory.file_entry(&name).unwrap(), false)
             .unwrap()
     );
     let mut stop = || false;

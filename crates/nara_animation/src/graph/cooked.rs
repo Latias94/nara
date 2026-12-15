@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use nara_asset::AssetProductRef;
-use nara_core::{EntityUuid, Vec2};
+use nara_core::{EntityUuid, Vec2, wire::ByteReader};
 use uuid::Uuid;
 
 use super::{
@@ -43,7 +43,7 @@ impl CookedAnimationGraph {
         if bytes.len() > MAX_COOKED_BYTES {
             return Err(InvalidCooked("payload exceeds the byte limit"));
         }
-        let mut reader = Reader(bytes);
+        let mut reader = Reader(ByteReader::new(bytes));
         if reader.array()? != MAGIC {
             return Err(InvalidCooked("incorrect magic"));
         }
@@ -137,32 +137,30 @@ const COMPARISONS: [AnimComparison; 6] = [
     AnimComparison::GreaterOrEqual,
 ];
 
-struct Reader<'a>(&'a [u8]);
+struct Reader<'a>(ByteReader<'a>);
 
 impl Reader<'_> {
     fn take(&mut self, len: usize) -> Result<&[u8]> {
-        let (value, remaining) = self
-            .0
-            .split_at_checked(len)
-            .ok_or(InvalidCooked("truncated payload"))?;
-        self.0 = remaining;
-        Ok(value)
+        self.0
+            .take(len)
+            .map_err(|_| InvalidCooked("truncated payload"))
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
-        Ok(self.take(N)?.try_into().expect("fixed-length field"))
+        self.0
+            .array()
+            .map_err(|_| InvalidCooked("truncated payload"))
     }
 
     fn byte(&mut self) -> Result<u8> {
-        Ok(self.array::<1>()?[0])
+        self.0.u8().map_err(|_| InvalidCooked("truncated payload"))
     }
 
     fn boolean(&mut self) -> Result<bool> {
-        match self.byte()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(InvalidCooked("invalid boolean or option tag")),
-        }
+        self.0.bool().map_err(|error| match error {
+            nara_core::wire::WireError::Truncated => InvalidCooked("truncated payload"),
+            _ => InvalidCooked("invalid boolean or option tag"),
+        })
     }
 
     fn tag<T: Copy>(&mut self, tags: &[T]) -> Result<T> {
@@ -172,7 +170,10 @@ impl Reader<'_> {
     }
 
     fn index(&mut self) -> Result<usize> {
-        Ok(u32::from_le_bytes(self.array()?) as usize)
+        Ok(self
+            .0
+            .u32()
+            .map_err(|_| InvalidCooked("truncated payload"))? as usize)
     }
 
     fn list<T>(
@@ -194,10 +195,14 @@ impl Reader<'_> {
         minimum_bytes: usize,
         mut read: impl FnMut(&mut Self) -> Result<T>,
     ) -> Result<Vec<T>> {
-        if count > self.0.len() / minimum_bytes {
-            return Err(InvalidCooked("list exceeds remaining byte limit"));
+        let mut out = self
+            .0
+            .reserve_vec::<T>(count, count, minimum_bytes)
+            .map_err(|_| InvalidCooked("list exceeds remaining byte limit"))?;
+        for _ in 0..count {
+            out.push(read(self)?);
         }
-        (0..count).map(|_| read(self)).collect()
+        Ok(out)
     }
 
     fn child_list<T>(

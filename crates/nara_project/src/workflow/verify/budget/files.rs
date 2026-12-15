@@ -4,7 +4,7 @@ use std::{
     path::{self, Path, PathBuf},
 };
 
-use nara_asset::source::{SourceDirectory, same_file};
+use nara_core::fs::{SafeDir, same_file};
 
 use super::BudgetError;
 
@@ -29,16 +29,7 @@ pub(super) fn read_limited(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
 
 #[cfg(unix)]
 fn open_regular(path: &Path) -> io::Result<File> {
-    use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt as _};
-
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(invalid("expected a regular file"));
-    }
-    Ok(file)
+    nara_core::vfs::open_regular(path)
 }
 
 #[cfg(windows)]
@@ -56,7 +47,7 @@ pub(in crate::workflow::verify) struct TraceDestination {
 }
 
 struct FileEntry {
-    directory: SourceDirectory,
+    directory: SafeDir,
     name: String,
     file: Option<File>,
 }
@@ -196,11 +187,11 @@ impl FileEntry {
     }
 }
 
-fn open_parent(path: &Path) -> io::Result<SourceDirectory> {
+fn open_parent(path: &Path) -> io::Result<SafeDir> {
     #[cfg(windows)]
     verify_filesystem_path(path)?;
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    SourceDirectory::open_root(&parent.canonicalize()?)
+    SafeDir::open_root(&parent.canonicalize()?)
 }
 
 #[cfg(windows)]
@@ -227,7 +218,7 @@ fn file_name(path: &Path) -> io::Result<&str> {
         .ok_or_else(|| invalid("expected a portable filename"))
 }
 
-fn open_optional(directory: &SourceDirectory, name: &str) -> io::Result<Option<File>> {
+fn open_optional(directory: &SafeDir, name: &str) -> io::Result<Option<File>> {
     match directory.open_file(name) {
         Ok(file) => Ok(Some(file)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),

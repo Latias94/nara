@@ -522,8 +522,7 @@ fn pending_cook_restores_the_manifest_after_interrupted_rollback() {
     let lock = state.lock_file(COOK_LOCK).unwrap();
     lock.lock().unwrap();
     let original = read_generation(&state_path);
-    let previous = ROLLBACK_FILES.map(|(name, backup)| backup_file(&state, name, backup).unwrap());
-    publish_replacement(&state, previous, true);
+    publish_replacement(&state, true);
     lock.unlock().unwrap();
     assert_eq!(
         open_project_archive(root).unwrap_err().to_string(),
@@ -538,13 +537,8 @@ fn pending_cook_restores_the_manifest_after_interrupted_rollback() {
 
     // A previous recovery attempt put the old archive back before it was interrupted.
     let (name, backup) = ROLLBACK_FILES[0];
-    match plan_restore(&state, name, backup, previous[0]).unwrap() {
-        RestoreAction::PublishBackup { name, mut backup } => backup.publish(name, true).unwrap(),
-        other => panic!(
-            "expected backup publish for {name}, got {}",
-            matches!(other, RestoreAction::KeepCurrent)
-        ),
-    }
+    let mut restored = state.open_publish_file(backup).unwrap();
+    restored.publish(name, true).unwrap();
     assert_ne!(
         fs::read(state_path.join(ASSET_BUILD_MANIFEST)).unwrap(),
         original[3].as_deref().unwrap()
@@ -570,11 +564,7 @@ fn read_generation(path: &Path) -> [Option<Vec<u8>>; ROLLBACK_FILES.len()] {
     ROLLBACK_FILES.map(|(name, _)| optional(fs::read(path.join(name))).unwrap())
 }
 
-fn publish_replacement(
-    state: &SourceDirectory,
-    previous: [Option<blake3::Hash>; ROLLBACK_FILES.len()],
-    publish_receipt: bool,
-) {
+fn publish_replacement(state: &SourceDirectory, publish_receipt: bool) {
     let replacement = two_scene_pack(b"new build");
     let packs = publish_packs(
         Grouping::boot(&replacement, &scene_ids(), &[]).complete(&scene_ids()),
@@ -604,12 +594,15 @@ fn publish_replacement(
         Some(receipt),
     ];
     let next = staged.each_mut().map(|file| {
-        file.as_mut().map_or(ABSENT_DIGEST, |file| {
+        file.as_mut().map(|file| {
             file.file().rewind().unwrap();
             hash(file.file()).unwrap()
         })
     });
-    publish_pending_journal(state, next, previous);
+    let pending = JournaledDirCommit::new(state, COOK_JOURNAL)
+        .begin(Some(&next))
+        .unwrap();
+    drop(pending);
     if !publish_receipt {
         staged[4] = None;
     }
@@ -626,7 +619,20 @@ fn publish_pending_journal(
     previous: [Option<blake3::Hash>; ROLLBACK_FILES.len()],
 ) {
     let mut journal = state.stage_file(false).unwrap();
-    write_journal(journal.file(), next, previous).unwrap();
+    journal.file().write_all(JOURNAL_MAGIC).unwrap();
+    for digest in next {
+        journal.file().write_all(digest.as_bytes()).unwrap();
+    }
+    for old in previous {
+        journal
+            .file()
+            .write_all(&[u8::from(old.is_some())])
+            .unwrap();
+        journal
+            .file()
+            .write_all(old.unwrap_or(blake3::Hash::from_bytes([0; 32])).as_bytes())
+            .unwrap();
+    }
     journal.publish(PENDING_COOK, false).unwrap();
 }
 
@@ -670,7 +676,7 @@ fn pending_cook_rejects_a_missing_backup_for_an_unrestored_file() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(
         error.to_string(),
-        format!("missing Cook rollback file for {ARCHIVE_RECEIPT}")
+        format!("missing rollback file for {ARCHIVE_RECEIPT}")
     );
     assert_eq!(fs::read(receipt).unwrap(), b"unexpected receipt");
     assert!(path.join(PENDING_COOK).exists());
@@ -784,10 +790,9 @@ fn rollback_preflight_validates_all_five_entries_before_mutating_targets() {
     let lock = state.lock_file(COOK_LOCK).unwrap();
     lock.lock().unwrap();
     let original = read_generation(&state_path);
-    let previous = ROLLBACK_FILES.map(|(name, backup)| backup_file(&state, name, backup).unwrap());
 
     // Leave a partial receipt and delete its backup so recovery requires an unavailable file.
-    publish_replacement(&state, previous, false);
+    publish_replacement(&state, false);
     fs::write(state_path.join(ARCHIVE_RECEIPT), b"partial receipt").unwrap();
     let published_before_recovery = read_generation(&state_path);
     fs::remove_file(state_path.join(ROLLBACK_FILES[4].1)).unwrap();

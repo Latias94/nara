@@ -95,6 +95,48 @@ impl AssetSource for DirAssetSource {
     }
 }
 
+/// Opens an existing regular file without blocking on Unix FIFOs or Windows named pipes.
+pub fn open_regular(path: &Path) -> io::Result<fs::File> {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            match prefix.kind() {
+                Prefix::DeviceNS(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "expected a regular file",
+                    ));
+                }
+                Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share)
+                    if share.eq_ignore_ascii_case("pipe") || share.eq_ignore_ascii_case("IPC$") =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "expected a regular file",
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Creates or replaces a file in a trusted directory using a same-directory rename.
 ///
 /// The parent must already exist. The new file is synced before publication, receives the

@@ -14,9 +14,7 @@ use nara_cook::{
 };
 use nara_project::workflow::inspect::inspect_asset;
 
-#[allow(dead_code)]
-#[path = "../../../nara_cook/examples/support/baozi.rs"]
-mod fixture;
+use nara_cook::test_fixtures::baozi as fixture;
 
 const GLTF: &str = "assets/gltf/panel.gltf";
 const MATERIAL_SLOT: &str = "material:name:Paint";

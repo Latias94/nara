@@ -2,7 +2,6 @@
 
 mod assets;
 mod freshness;
-mod publish;
 mod segments;
 mod static_files;
 #[cfg(all(test, feature = "2d", feature = "3d"))]
@@ -933,7 +932,7 @@ pub fn export_project_for_target_with_importers(
     if target == ExportTarget::Web {
         web::prepare_publication(temporary.path())?;
     }
-    publish::directory(temporary.path(), &output).map_err(|error| {
+    nara_core::fs::publish_dir_noreplace(temporary.path(), &output).map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists || fs::symlink_metadata(&output).is_ok() {
             DeliveryError::DestinationExists(output.clone())
         } else {

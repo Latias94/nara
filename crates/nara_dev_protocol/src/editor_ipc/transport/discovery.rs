@@ -6,14 +6,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nara_dev_protocol::editor_ipc::{
-    EDITOR_IPC_PROTOCOL_VERSION, EditorIpcEndpointRecord, EditorIpcErrorCode, EditorIpcHandshake,
-    EditorIpcHandshakeAck,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice as decode_json, to_vec as encode_json};
 
+use super::super::{
+    EDITOR_IPC_PROTOCOL_VERSION, EditorIpcEndpointRecord, EditorIpcErrorCode, EditorIpcHandshake,
+    EditorIpcHandshakeAck,
+};
 use super::{EditorIpcError, io_error, native::PrivateDirectory};
+use crate::local_ipc::{ZeroizingBytes, constant_time_eq, zeroize_str};
 
 const DIRECTORY_NAME: &str = "nara-editor-control";
 const MAX_DISCOVERY_BYTES: u64 = 4096;
@@ -177,16 +178,6 @@ impl Discovery {
     }
 }
 
-pub(super) fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        output.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        output.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
-    }
-    output
-}
-
 fn valid_half(value: &str) -> bool {
     value.len() == HALF_TOKEN_HEX_BYTES
         && value
@@ -196,25 +187,14 @@ fn valid_half(value: &str) -> bool {
 
 impl Drop for Discovery {
     fn drop(&mut self) {
-        zeroize_string(&mut self.client_half_token_hex);
-        zeroize_string(&mut self.server_half_token_hex);
-        zeroize_string(&mut self.endpoint.owner_nonce);
+        zeroize_str(&mut self.client_half_token_hex);
+        zeroize_str(&mut self.server_half_token_hex);
+        zeroize_str(&mut self.endpoint.owner_nonce);
     }
-}
-
-fn zeroize_string(secret: &mut str) {
-    // SAFETY: Overwriting every byte with ASCII NUL preserves UTF-8 validity before dropping.
-    let bytes = unsafe { secret.as_bytes_mut() };
-    for byte in bytes {
-        // SAFETY: `byte` is a valid, exclusively borrowed element in `secret`.
-        unsafe { std::ptr::write_volatile(byte, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 fn matches_half(expected: &str, supplied: &str) -> bool {
-    let hashes_equal = blake3::hash(expected.as_bytes()) == blake3::hash(supplied.as_bytes());
-    hashes_equal && expected.len() == supplied.len()
+    constant_time_eq(expected.as_bytes(), supplied.as_bytes())
 }
 
 fn auth_failed() -> EditorIpcError {
@@ -239,9 +219,9 @@ fn read_record(directory: &PrivateDirectory, name: &str) -> Result<Discovery, Ed
     let file = directory
         .open_file(name)
         .map_err(|error| private_access_error("open private control discovery record", error))?;
-    let mut bytes = Vec::new();
+    let mut bytes = ZeroizingBytes::default();
     file.take(MAX_DISCOVERY_BYTES + 1)
-        .read_to_end(&mut bytes)
+        .read_to_end(bytes.as_vec_mut())
         .map_err(|error| io_error("read control discovery record", error))?;
     if bytes.len() as u64 > MAX_DISCOVERY_BYTES {
         return Err(EditorIpcError::new(
@@ -283,12 +263,12 @@ impl Publication {
         info.verify(hash)?;
         let name = record_name(hash);
         let path = runtime_dir.join(DIRECTORY_NAME).join(&name);
-        let bytes = encode_json(&info).map_err(|_| {
+        let bytes = ZeroizingBytes::new(encode_json(&info).map_err(|_| {
             EditorIpcError::new(
                 EditorIpcErrorCode::Internal,
                 "cannot encode control discovery record",
             )
-        })?;
+        })?);
         let temporary_name = format!(".{}.tmp", info.endpoint.owner_nonce);
         let mut file = directory
             .create_file(&temporary_name)

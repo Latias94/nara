@@ -4,12 +4,28 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Core math, identity, VFS, binary wire, and confined filesystem primitives for Nara."
 
 [dependencies]
+blake3 = { workspace = true, optional = true }
 getrandom.workspace = true
 glam.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 serde = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+rustix = { workspace = true, features = ["fs", "std"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true, features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
@@ -22,3 +38,5 @@ tempfile.workspace = true
 [features]
 default = []
 serde = ["dep:serde"]
+native-fs = ["dep:rustix", "dep:windows-sys"]
+journal-fs = ["native-fs", "dep:blake3"]

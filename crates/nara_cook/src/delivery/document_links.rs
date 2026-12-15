@@ -1,10 +1,15 @@
+use std::sync::OnceLock;
+
 use nara_asset::{
     AssetDependencyEdge, AssetDependencyKind, AssetProductRef, AssetReferenceDemand, AssetSlot,
-    NpakEntryKind,
+    NpakEntryKind, TextureRef,
 };
-use nara_audio::AudioClipSource;
+use nara_audio::{AudioClipSource, AudioStreamPlayer};
 use nara_render_data::{
-    CloudWeatherMap3d, ColorGradingSettings, GpuParticleEmitter2d, GpuParticleEmitter3d, MeshSkin2d,
+    CloudWeatherMap3d, ColorGradingSettings, FoliageField3dSource, GpuParticleEmitter2d,
+    GpuParticleEmitter3d, IrradianceProbe3d, LightCookie3d, LightmapAtlas3d, LodGroup3d,
+    Mesh2dSource, MeshSkin2d, MultiMesh2d, MultiMesh3d, ParticleEmitter2d, Terrain3dSource,
+    WorldUi3d, WorldUiSource,
 };
 use nara_scene::{
     StreamingVolume3d, WorldPartitionGridSource,
@@ -18,19 +23,45 @@ use nara_scene::{
     },
 };
 
-pub(crate) fn registry() -> Result<CookedRegistry, CookedSceneError> {
-    let mut registry = CookedRegistry::new();
-    registry
+static LINK_REGISTRY: OnceLock<CookedRegistry> = OnceLock::new();
+
+/// Returns the shared process-wide [`CookedRegistry`] covering every built-in and
+/// delivery-known component with asset references, shared by source preview and Cook.
+pub(crate) fn registry() -> Result<&'static CookedRegistry, CookedSceneError> {
+    if let Some(cached) = LINK_REGISTRY.get() {
+        return Ok(cached);
+    }
+    let mut built = CookedRegistry::new();
+    built
         .register_builtins()?
         .register::<AudioClipSource>()?
+        .register::<AudioStreamPlayer>()?
         .register::<CloudWeatherMap3d>()?
         .register::<ColorGradingSettings>()?
         .register::<MeshSkin2d>()?
         .register::<GpuParticleEmitter2d>()?
-        .register::<GpuParticleEmitter3d>()?;
-    Ok(registry)
+        .register::<GpuParticleEmitter3d>()?
+        .register::<LightmapAtlas3d>()?
+        .register::<IrradianceProbe3d>()?
+        .register::<LodGroup3d>()?
+        .register::<Mesh2dSource>()?
+        .register::<MultiMesh2d>()?
+        .register::<MultiMesh3d>()?
+        .register::<LightCookie3d>()?
+        .register::<WorldUi3d>()?
+        .register::<ParticleEmitter2d>()?
+        .register::<Terrain3dSource>()?
+        .register::<FoliageField3dSource>()?;
+    let _ = LINK_REGISTRY.set(built);
+    Ok(LINK_REGISTRY
+        .get()
+        .expect("LINK_REGISTRY initialized immediately above"))
 }
 
+/// Visits every asset product dependency referenced by components on `row`.
+///
+/// Both source preview hot-reload and delivery Cook consume this single extractor so
+/// preview mounts never drift behind delivery validation.
 pub(crate) fn visit_component_links(
     row: &PreparedSceneRow<'_>,
     mut visit: impl FnMut(AssetProductRef, NpakEntryKind, AssetReferenceDemand),
@@ -76,6 +107,10 @@ pub(crate) fn visit_component_links(
             .and_then(|skin| skin.normal_map.as_ref()?.product_ref()),
         row.get::<GpuParticleEmitter2d>()
             .and_then(|emitter| emitter.texture.as_ref().and_then(AssetSlot::product_ref)),
+        row.get::<LightCookie3d>()
+            .and_then(|cookie| cookie.texture.as_ref()?.product_ref()),
+        row.get::<ParticleEmitter2d>()
+            .and_then(|particles| particles.config.texture),
     ]
     .into_iter()
     .chain(
@@ -86,6 +121,114 @@ pub(crate) fn visit_component_links(
     .flatten()
     {
         visit(image, NpakEntryKind::Image, AssetReferenceDemand::Immediate);
+    }
+    let terrain = row.get::<Terrain3dSource>();
+    for heightfield in [
+        terrain.and_then(|source| source.heightfield),
+        row.get::<FoliageField3dSource>()
+            .and_then(|source| source.heightfield),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        visit(
+            heightfield,
+            NpakEntryKind::Heightfield,
+            AssetReferenceDemand::Immediate,
+        );
+    }
+    if let Some(terrain) = terrain {
+        for layer in &terrain.settings.layers {
+            for texture in [
+                layer.albedo_texture.as_ref(),
+                layer.normal_texture.as_ref(),
+                layer.ao_roughness_height_texture.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(AssetSlot::product_ref)
+            {
+                visit(
+                    texture,
+                    NpakEntryKind::Image,
+                    AssetReferenceDemand::Immediate,
+                );
+            }
+        }
+    }
+    if let Some(multi) = row.get::<MultiMesh3d>() {
+        for mesh in std::iter::once(&multi.mesh)
+            .chain(multi.lods.iter().map(|lod| &lod.mesh))
+            .filter_map(AssetSlot::product_ref)
+        {
+            visit(mesh, NpakEntryKind::Mesh, AssetReferenceDemand::Immediate);
+        }
+        if let Some(material) = multi.material.as_ref().and_then(AssetSlot::product_ref) {
+            visit(
+                material,
+                NpakEntryKind::Material3d,
+                AssetReferenceDemand::Immediate,
+            );
+        }
+    }
+    if let Some(stream) = row.get::<AudioStreamPlayer>()
+        && let Some(clip) = stream.clip
+    {
+        visit(
+            AssetProductRef::primary(clip),
+            NpakEntryKind::Audio,
+            AssetReferenceDemand::Deferred,
+        );
+    }
+    if let Some(lod) = row.get::<LodGroup3d>() {
+        for level in &lod.levels {
+            if let Some(mesh) = level.mesh.product_ref() {
+                visit(mesh, NpakEntryKind::Mesh, AssetReferenceDemand::Immediate);
+            }
+            if let Some(material) = level.material.as_ref().and_then(AssetSlot::product_ref) {
+                visit(
+                    material,
+                    NpakEntryKind::Material3d,
+                    AssetReferenceDemand::Immediate,
+                );
+            }
+        }
+    }
+    if let Some(ui) = row.get::<WorldUi3d>()
+        && let WorldUiSource::Document {
+            asset: document, ..
+        } = &ui.source
+    {
+        visit(
+            *document,
+            NpakEntryKind::FretBundle,
+            AssetReferenceDemand::Immediate,
+        );
+    }
+    if let Some(mesh) = row.get::<Mesh2dSource>() {
+        visit(
+            mesh.mesh,
+            NpakEntryKind::Mesh2d,
+            AssetReferenceDemand::Immediate,
+        );
+        if let Some(texture) = mesh.texture {
+            visit(
+                texture,
+                NpakEntryKind::Image,
+                AssetReferenceDemand::Immediate,
+            );
+        }
+    }
+    if let Some(mesh) = row.get::<MultiMesh2d>() {
+        for image in [
+            mesh.texture.as_ref().and_then(TextureRef::product_ref),
+            mesh.normal_map.as_ref().and_then(AssetSlot::product_ref),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            visit(image, NpakEntryKind::Image, AssetReferenceDemand::Immediate);
+        }
     }
     let cells = row
         .get::<WorldPartitionGridSource>()
@@ -125,13 +268,13 @@ pub(crate) fn dependency_edges(
     if kind == NpakEntryKind::Scene {
         let scene = CookedScene::parse(bytes)?;
         Ok(edges(&scene.prepare_with_policy(
-            &registry,
+            registry,
             UnknownComponentPolicy::Skip,
         )?))
     } else {
         let prefab = CookedPrefab::parse(bytes)?;
         Ok(edges(&prefab.prepare_template(
-            &registry,
+            registry,
             UnknownComponentPolicy::Skip,
         )?))
     }

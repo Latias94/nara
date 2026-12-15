@@ -16,5 +16,7 @@ pub mod project;
 pub mod schema;
 pub mod source;
 mod tabular;
+#[cfg(feature = "test-fixtures")]
+pub mod test_fixtures;
 #[cfg(windows)]
 mod windows_command_line;

@@ -525,7 +525,7 @@ mod tests {
 
         let output = parent.path().join("site");
         prepare_publication(staged.path()).unwrap();
-        super::super::publish::directory(staged.path(), &output).unwrap();
+        nara_core::fs::publish_dir_noreplace(staged.path(), &output).unwrap();
         assert_eq!(mode(&output), 0o755);
         assert_eq!(mode(&output.join("snippets")), 0o755);
         assert_eq!(mode(&output.join("snippets/snippet.js")), 0o644);

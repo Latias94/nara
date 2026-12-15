@@ -14,18 +14,18 @@ baozi-importer = ["3d", "dep:nara_import_baozi"]
 schema-2d = ["dep:nara_physics2d", "nara_camera_rig/2d"]
 schema-3d = ["dep:nara_physics3d", "nara_camera_rig/3d", "nara_animation/skeletal-3d"]
 source-preview = ["delivery", "nara_scene/hot-reload"]
+test-fixtures = []
 web-export = ["delivery", "dep:brotli", "dep:flate2", "dep:wasmparser"]
 delivery = [
     "dep:nara_animation",
     "dep:nara_render_core",
     "dep:nara_ui",
-    "dep:rustix",
     "dep:tempfile",
     "nara_asset/cook",
     "nara_content/cook",
+    "nara_core/journal-fs",
     "nara_render_data/cooked",
     "nara_scene/cook",
-    "windows-sys/Win32_Storage_FileSystem",
 ]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
@@ -59,7 +59,6 @@ wasmparser = { version = "0.245", default-features = false, features = ["std", "
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-rustix = { workspace = true, optional = true, features = ["fs", "std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

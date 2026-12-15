@@ -5,10 +5,9 @@ use std::{
     thread,
 };
 
-use nara_dev_protocol::editor_ipc::{
+use super::super::{
     EditorIpcHandshakeAck, MAX_PROPOSAL_ID_BYTES, ProposalOpWire, SubmitProposalWire,
 };
-
 use super::*;
 
 fn bind(root: &Path, boot_epoch: u64) -> ControlTransport {
@@ -91,6 +90,20 @@ fn poll_until(server: &mut ControlTransport, condition: impl Fn(&ControlTranspor
         if !condition(server) {
             thread::park_timeout(Duration::from_millis(1));
         }
+    }
+}
+
+struct PartialNonblocking<'a>(&'a [u8]);
+
+impl io::Read for PartialNonblocking<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.0.is_empty() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let count = buf.len().min(self.0.len());
+        buf[..count].copy_from_slice(&self.0[..count]);
+        self.0 = &self.0[count..];
+        Ok(count)
     }
 }
 
@@ -471,6 +484,56 @@ fn authenticated_client_can_connect_with_a_full_pending_handshake_pool() {
 }
 
 #[test]
+fn full_client_pool_holds_waiting_handshake_until_a_slot_frees() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let mut server = bind(root, 19);
+    let hello = server.publication.info.handshake();
+
+    let mut active = Vec::new();
+    for _ in 0..MAX_CLIENTS {
+        let mut stream = wire(&server, root);
+        send(&mut stream, &hello);
+        active.push(stream);
+    }
+    poll_until(&mut server, |server| {
+        server.peers.len() == MAX_CLIENTS
+            && server
+                .peers
+                .iter()
+                .all(|peer| matches!(peer.phase, PeerPhase::Request(_)))
+    });
+    for stream in &mut active {
+        let ack: EditorIpcHandshakeAck =
+            receive(stream, AUTH_FRAME_BYTES, Instant::now() + AUTH_TIMEOUT).unwrap();
+        assert_eq!(ack, server.publication.info.acknowledgment());
+    }
+
+    // A 9th client connects while the active pool is full: it stays queued in `handshakes`
+    // rather than being verified and silently dropped.
+    let mut extra = wire(&server, root);
+    send(&mut extra, &hello);
+    poll_until(&mut server, |server| server.handshakes.len() == 1);
+    assert!(server.drain().is_empty());
+    assert_eq!(server.peers.len(), MAX_CLIENTS);
+    assert_eq!(server.handshakes.len(), 1);
+
+    // Dropping one active client frees a slot and lets the queued peer promote cleanly.
+    active.pop();
+    poll_until(&mut server, |server| {
+        server.handshakes.is_empty()
+            && server.peers.len() == MAX_CLIENTS
+            && server
+                .peers
+                .iter()
+                .all(|peer| matches!(peer.phase, PeerPhase::Request(_)))
+    });
+    let ack: EditorIpcHandshakeAck =
+        receive(&mut extra, AUTH_FRAME_BYTES, Instant::now() + AUTH_TIMEOUT).unwrap();
+    assert_eq!(ack, server.publication.info.acknowledgment());
+}
+
+#[test]
 fn oversized_output_frame_is_rejected_without_writing_it() {
     let envelope = EditorControlEnvelope {
         request_id: 4,
@@ -531,7 +594,7 @@ fn rejects_symlinked_unix_socket_paths_before_connecting() {
 }
 
 #[test]
-fn maximum_frame_finishes_at_ten_polls_per_second() {
+fn maximum_frame_drains_in_one_poll_when_ready_and_survives_throttled_delivery() {
     let mut envelope = submit(4, proposal());
     let overhead = serde_json::to_vec(&envelope).unwrap().len();
     let EditorControlRequest::SubmitProposal { proposal } = &mut envelope.request else {
@@ -542,52 +605,63 @@ fn maximum_frame_finishes_at_ten_polls_per_second() {
     let body = serde_json::to_vec(&envelope).unwrap();
     assert_eq!(body.len(), MAX_EDITOR_IPC_FRAME_BYTES);
     let prefix = (body.len() as u32).to_le_bytes();
-    let mut input = prefix.as_slice().chain(body.as_slice());
+
+    // Ready 4 MiB frame completes in a single poll without multi-second chunk throttling.
     let start = Instant::now();
-    let mut reader = RequestReader::new(start);
+    let mut fast_reader = RequestReader::new(start);
+    let mut ready = prefix.as_slice().chain(body.as_slice());
+    let received = fast_reader.advance(&mut ready, true, start).unwrap();
+    assert_eq!(received, Some(envelope.clone()));
+
+    // A stream trickling 64 KiB per 100ms poll still finishes within MAX_FRAME_TIME.
+    let mut wire = Vec::with_capacity(prefix.len() + body.len());
+    wire.extend_from_slice(&prefix);
+    wire.extend_from_slice(&body);
+    let mut cursor = 0usize;
+    let mut slow_reader = RequestReader::new(start);
     let tick = Duration::from_millis(100);
     for poll in 0..100 {
         let now = start + tick * poll;
-        if let Some(received) = reader.advance(&mut input, true, now).unwrap() {
+        let end = wire.len().min(cursor + 64 * 1024);
+        let mut chunk = PartialNonblocking(&wire[cursor..end]);
+        cursor = end;
+        if let Some(received) = slow_reader.advance(&mut chunk, true, now).unwrap() {
             assert!(now - start > FRAME_TIMEOUT);
             assert_eq!(received, envelope);
             return;
         }
     }
-    panic!("the maximum-size request did not finish");
+    panic!("the throttled maximum-size request did not finish");
 }
 
 #[test]
 fn partial_request_expires_on_idle_or_total_deadline() {
-    struct NoData;
-    impl io::Read for NoData {
-        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            Err(io::ErrorKind::WouldBlock.into())
-        }
-    }
-
     let start = Instant::now();
     let prefix = (1024u32).to_le_bytes();
     let mut idle = RequestReader::new(start);
     assert!(
-        idle.advance(&mut prefix.as_slice(), true, start)
+        idle.advance(&mut PartialNonblocking(&prefix), true, start)
             .unwrap()
             .is_none()
     );
     assert!(
-        idle.advance(&mut NoData, true, start + FRAME_TIMEOUT / 2)
-            .unwrap()
-            .is_none()
+        idle.advance(
+            &mut PartialNonblocking(&[]),
+            true,
+            start + FRAME_TIMEOUT / 2
+        )
+        .unwrap()
+        .is_none()
     );
     assert!(
-        idle.advance(&mut NoData, true, start + FRAME_TIMEOUT)
+        idle.advance(&mut PartialNonblocking(&[]), true, start + FRAME_TIMEOUT)
             .is_err()
     );
 
     let mut trickle = RequestReader::new(start);
     assert!(
         trickle
-            .advance(&mut prefix.as_slice(), true, start)
+            .advance(&mut PartialNonblocking(&prefix), true, start)
             .unwrap()
             .is_none()
     );
@@ -595,11 +669,15 @@ fn partial_request_expires_on_idle_or_total_deadline() {
     while now < start + MAX_FRAME_TIME {
         assert!(
             trickle
-                .advance(&mut &[b' '; 1][..], true, now)
+                .advance(&mut PartialNonblocking(&[b' '; 1]), true, now)
                 .unwrap()
                 .is_none()
         );
         now += FRAME_TIMEOUT / 2;
     }
-    assert!(trickle.advance(&mut &[b' '; 1][..], true, now).is_err());
+    assert!(
+        trickle
+            .advance(&mut PartialNonblocking(&[b' '; 1]), true, now)
+            .is_err()
+    );
 }

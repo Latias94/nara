@@ -251,10 +251,10 @@ fn publication_moves_the_complete_directory_and_excludes_a_concurrent_destinatio
     fs::create_dir(&destination).unwrap();
     fs::write(staging.join("game"), "exe").unwrap();
     fs::write(staging.join(GAME_ARCHIVE), "assets").unwrap();
-    assert!(publish::directory(&staging, &destination).is_err());
+    assert!(nara_core::fs::publish_dir_noreplace(&staging, &destination).is_err());
     assert!(fs::read_dir(&destination).unwrap().next().is_none());
     fs::remove_dir(&destination).unwrap();
-    publish::directory(&staging, &destination).unwrap();
+    nara_core::fs::publish_dir_noreplace(&staging, &destination).unwrap();
     assert!(!staging.exists());
     assert_eq!(fs::read_to_string(destination.join("game")).unwrap(), "exe");
     assert_eq!(

@@ -158,7 +158,7 @@ impl MeshAsset {
         Self::validate_counts(vertices, indices, topology)?;
         check_expanded_rows(target_count)?;
         let base_len = payload_len(vertices, indices, index_width, submeshes, streams)?;
-        let mut base = Reader(reader.take(base_len)?);
+        let mut base = Reader(nara_core::wire::ByteReader::new(reader.take(base_len)?));
         reader.check_rows(target_count, size_of::<f32>() + 3)?;
         let default_weights = reader.rows(target_count, size_of::<f32>(), Reader::float)?;
         let targets = reader.variable_rows(target_count, 3, |reader| {

@@ -5,13 +5,20 @@
 //! introducing a `nara_project -> nara_editor_core` dependency cycle.
 //!
 //! Transport security contract:
-//! - Prefer user-private OS IPC (Windows Named Pipe with owner-only DACL / Unix domain socket
-//!   in a `0700` user runtime directory).
-//! - When loopback TCP is used, store endpoint records in a user-private directory with owner-only
-//!   permissions, perform mutual authentication bound to `(workspace_hash, owner_nonce, boot_epoch)`,
-//!   publish atomically, and clean up conditionally by owner.
+//! - Prefer user-private Unix domain sockets in a `0700` user runtime directory when the address
+//!   fits within `sockaddr_un`.
+//! - On Windows and long Unix paths, store endpoint records in a user-private directory with
+//!   owner-only permissions / protected DACL, perform mutual authentication over loopback IPv4 TCP
+//!   bound to `(workspace_hash, owner_nonce, boot_epoch)`, publish atomically, and clean up
+//!   conditionally by owner.
 //! - Supervised Play's 1:1 `NDC1` dev channel remains owned exclusively by the supervisor;
 //!   proxies forward `PlayEpochFence` and preserve `UnknownOutcome` receipts across Play restarts.
+
+#[cfg(all(
+    feature = "editor-ipc-transport",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+pub mod transport;
 
 use std::collections::BTreeMap;
 
@@ -34,8 +41,6 @@ pub const MAX_PROPOSAL_ID_BYTES: usize = 128;
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EditorIpcTransport {
-    /// Windows Named Pipe (`\\.\pipe\...`) secured by an owner-only DACL.
-    NamedPipe { path: String },
     /// Unix domain socket stored inside a `0700` user runtime directory.
     UnixSocket { path: String },
     /// Loopback IPv4 TCP endpoint paired with mutual token handshake.
@@ -563,9 +568,6 @@ mod tests {
     #[test]
     fn endpoint_transports_and_both_handshake_frames_round_trip() {
         for transport in [
-            EditorIpcTransport::NamedPipe {
-                path: "nara-test".to_owned(),
-            },
             EditorIpcTransport::UnixSocket {
                 path: "nara-test.sock".to_owned(),
             },

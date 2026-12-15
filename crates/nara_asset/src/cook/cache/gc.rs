@@ -81,7 +81,7 @@ impl ImportCache {
             };
             let staging = is_staging_filename(&name);
             if (staging || is_bundle_filename(&name))
-                && let Ok(entry) = directory.cache_entry(&name)
+                && let Ok(entry) = directory.file_entry(&name)
             {
                 candidates.push(Candidate {
                     name,
@@ -98,7 +98,7 @@ impl ImportCache {
             SystemTime::now(),
             &mut report,
             |candidate| {
-                directory.remove_cache_entry(&candidate.name, candidate.entry, candidate.staging)
+                directory.remove_file_entry(&candidate.name, candidate.entry, candidate.staging)
             },
         );
         Ok(Some(report))

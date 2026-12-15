@@ -6,11 +6,7 @@ use nara_asset::{
 };
 use nara_audio::AudioStreamPlayer;
 use nara_core::AssetId;
-use nara_render_data::{
-    FoliageField3dSource, IrradianceProbe3d, LightCookie3d, LightmapAtlas3d, LodGroup3d,
-    Mesh2dSource, MultiMesh2d, MultiMesh3d, ParticleEmitter2d, Terrain3dSource, WorldUi3d,
-    WorldUiSource,
-};
+use nara_render_data::{LodGroup3d, MultiMesh3d};
 use nara_scene::{
     MAX_SOURCE_DOCUMENT_BYTES,
     authoring::{
@@ -152,23 +148,8 @@ impl Cooker {
     }
 }
 
-pub(super) fn link_registry(asset: Source<'_>) -> Result<CookedRegistry, DeliveryError> {
-    let mut registry = document_links::registry().map_err(|error| asset.error(error))?;
-    registry
-        .register::<AudioStreamPlayer>()
-        .and_then(|registry| registry.register::<LightmapAtlas3d>())
-        .and_then(|registry| registry.register::<IrradianceProbe3d>())
-        .and_then(|registry| registry.register::<LodGroup3d>())
-        .and_then(|registry| registry.register::<Mesh2dSource>())
-        .and_then(|registry| registry.register::<MultiMesh2d>())
-        .and_then(|registry| registry.register::<MultiMesh3d>())
-        .and_then(|registry| registry.register::<LightCookie3d>())
-        .and_then(|registry| registry.register::<WorldUi3d>())
-        .and_then(|registry| registry.register::<ParticleEmitter2d>())
-        .and_then(|registry| registry.register::<Terrain3dSource>())
-        .and_then(|registry| registry.register::<FoliageField3dSource>())
-        .map_err(|error| asset.error(error))?;
-    Ok(registry)
+pub(super) fn link_registry(asset: Source<'_>) -> Result<&'static CookedRegistry, DeliveryError> {
+    document_links::registry().map_err(|error| asset.error(error))
 }
 
 pub(super) fn record_component_links(
@@ -186,36 +167,6 @@ pub(super) fn record_component_links(
                 demand == AssetReferenceDemand::Immediate,
             ));
         });
-        let terrain = row.get::<Terrain3dSource>();
-        for heightfield in [
-            terrain.and_then(|source| source.heightfield),
-            row.get::<FoliageField3dSource>()
-                .and_then(|source| source.heightfield),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            links
-                .product_kinds
-                .push((owner, heightfield, NpakEntryKind::Heightfield, true));
-        }
-        if let Some(terrain) = terrain {
-            for layer in &terrain.settings.layers {
-                for texture in [
-                    layer.albedo_texture.as_ref(),
-                    layer.normal_texture.as_ref(),
-                    layer.ao_roughness_height_texture.as_ref(),
-                ]
-                .into_iter()
-                .flatten()
-                .filter_map(nara_asset::AssetSlot::product_ref)
-                {
-                    links
-                        .product_kinds
-                        .push((owner, texture, NpakEntryKind::Image, true));
-                }
-            }
-        }
         let material = row
             .get::<StandardMaterial>()
             .and_then(|source| source.0.product_ref());
@@ -231,24 +182,8 @@ pub(super) fn record_component_links(
                 .chain(multi.lods.iter().map(|lod| &lod.mesh))
                 .filter_map(nara_asset::AssetSlot::product_ref)
             {
-                links
-                    .product_kinds
-                    .push((owner, mesh, NpakEntryKind::Mesh, true));
                 links.record_draw(owner, mesh, multi_material.or(material));
             }
-            if let Some(material) = multi_material {
-                links
-                    .product_kinds
-                    .push((owner, material, NpakEntryKind::Material3d, true));
-            }
-        }
-        if let Some(image) = row
-            .get::<LightCookie3d>()
-            .and_then(|cookie| cookie.texture.as_ref()?.product_ref())
-        {
-            links
-                .product_kinds
-                .push((owner, image, NpakEntryKind::Image, true));
         }
         if let Some(model) = row.get::<ModelScene3dSource>() {
             if let Some(material) = model.material {
@@ -268,7 +203,6 @@ pub(super) fn record_component_links(
         if let Some(stream) = row.get::<AudioStreamPlayer>()
             && let Some(clip) = stream.clip
         {
-            links.require_deferred_primary(owner, clip, NpakEntryKind::Audio);
             links.audio_streams.push(AudioStreamReference {
                 owner,
                 entity: row.id(),
@@ -284,58 +218,7 @@ pub(super) fn record_component_links(
                     .and_then(nara_asset::AssetSlot::product_ref);
                 if let Some(mesh) = level.mesh.product_ref() {
                     links.record_draw(owner, mesh, override_material.or(material));
-                    links
-                        .product_kinds
-                        .push((owner, mesh, NpakEntryKind::Mesh, true));
                 }
-                if let Some(material) = override_material {
-                    links
-                        .product_kinds
-                        .push((owner, material, NpakEntryKind::Material3d, true));
-                }
-            }
-        }
-        if let Some(ui) = row.get::<WorldUi3d>()
-            && let WorldUiSource::Document {
-                asset: document, ..
-            } = &ui.source
-        {
-            links
-                .product_kinds
-                .push((owner, *document, NpakEntryKind::FretBundle, true));
-        }
-        if let Some(particles) = row.get::<ParticleEmitter2d>()
-            && let Some(texture) = particles.config.texture
-        {
-            links
-                .product_kinds
-                .push((owner, texture, NpakEntryKind::Image, true));
-        }
-        if let Some(mesh) = row.get::<Mesh2dSource>() {
-            links
-                .product_kinds
-                .push((owner, mesh.mesh, NpakEntryKind::Mesh2d, true));
-            if let Some(texture) = mesh.texture {
-                links
-                    .product_kinds
-                    .push((owner, texture, NpakEntryKind::Image, true));
-            }
-        }
-        if let Some(mesh) = row.get::<MultiMesh2d>() {
-            for image in [
-                mesh.texture
-                    .as_ref()
-                    .and_then(nara_asset::TextureRef::product_ref),
-                mesh.normal_map
-                    .as_ref()
-                    .and_then(nara_asset::AssetSlot::product_ref),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                links
-                    .product_kinds
-                    .push((owner, image, NpakEntryKind::Image, true));
             }
         }
         if let Some(map) = row.get::<TilemapSource>() {

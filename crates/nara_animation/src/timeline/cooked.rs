@@ -1,4 +1,7 @@
-use nara_core::{AssetId, Color, EntityUuid, Quat, Vec2, Vec3, Vec4};
+use nara_core::{
+    AssetId, Color, EntityUuid, Quat, Vec2, Vec3, Vec4,
+    wire::{BoundedByteWriter, ByteReader},
+};
 use uuid::Uuid;
 
 use crate::{KeyframeValue, PropertyTangents};
@@ -17,7 +20,7 @@ type Result<T> = std::result::Result<T, TimelineError>;
 impl TimelineAsset {
     /// Encodes `NTML v1` in little-endian order. Audio dependencies are derived from the markers.
     pub fn encode_cooked(&self) -> Result<Vec<u8>> {
-        let mut writer = Writer(Vec::new());
+        let mut writer = Writer(BoundedByteWriter::new(MAX_TIMELINE_COOKED_BYTES));
         writer.put(MAGIC)?;
         writer.put(&VERSION.to_le_bytes())?;
         writer.float(self.duration())?;
@@ -25,13 +28,13 @@ impl TimelineAsset {
         for track in self.tracks() {
             writer.track(track)?;
         }
-        Ok(writer.0)
+        Ok(writer.0.into_bytes())
     }
 
     /// Decodes a complete `NTML v1` timeline within the track, key, and byte budgets.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self> {
         check_limit("cooked bytes", bytes.len(), MAX_TIMELINE_COOKED_BYTES)?;
-        let mut reader = Reader(bytes);
+        let mut reader = Reader(ByteReader::new(bytes));
         if reader.take(MAGIC.len())? != MAGIC {
             return Err(TimelineError::InvalidCooked("wrong magic"));
         }
@@ -59,55 +62,56 @@ impl TimelineAsset {
     }
 }
 
-struct Reader<'a>(&'a [u8]);
+struct Reader<'a>(ByteReader<'a>);
 
 impl<'a> Reader<'a> {
     fn take(&mut self, len: usize) -> Result<&'a [u8]> {
-        let (head, tail) = self
-            .0
-            .split_at_checked(len)
-            .ok_or(TimelineError::InvalidCooked("truncated payload"))?;
-        self.0 = tail;
-        Ok(head)
+        self.0
+            .take(len)
+            .map_err(|_| TimelineError::InvalidCooked("truncated payload"))
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
-        let (head, tail) = self
-            .0
-            .split_first_chunk::<N>()
-            .ok_or(TimelineError::InvalidCooked("truncated payload"))?;
-        self.0 = tail;
-        Ok(*head)
+        self.0
+            .array()
+            .map_err(|_| TimelineError::InvalidCooked("truncated payload"))
     }
 
     fn byte(&mut self) -> Result<u8> {
-        Ok(u8::from_le_bytes(self.array()?))
+        self.0
+            .u8()
+            .map_err(|_| TimelineError::InvalidCooked("truncated payload"))
     }
 
     fn flag(&mut self) -> Result<bool> {
-        match self.byte()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(TimelineError::InvalidCooked("invalid flag")),
-        }
+        self.0.bool().map_err(|error| match error {
+            nara_core::wire::WireError::Truncated => {
+                TimelineError::InvalidCooked("truncated payload")
+            }
+            _ => TimelineError::InvalidCooked("invalid flag"),
+        })
     }
 
     fn float(&mut self) -> Result<f32> {
-        Ok(f32::from_le_bytes(self.array()?))
+        self.0
+            .f32()
+            .map_err(|_| TimelineError::InvalidCooked("truncated payload"))
     }
 
     fn floats<const N: usize>(&mut self) -> Result<[f32; N]> {
-        let mut values = [0.0; N];
-        for value in &mut values {
-            *value = self.float()?;
-        }
-        Ok(values)
+        self.0
+            .floats()
+            .map_err(|_| TimelineError::InvalidCooked("truncated payload"))
     }
 
     fn count(&mut self, what: &'static str, limit: usize, min_bytes: usize) -> Result<usize> {
-        let count = u32::from_le_bytes(self.array()?) as usize;
+        let count = self
+            .0
+            .u32()
+            .map_err(|_| TimelineError::InvalidCooked("truncated payload"))?
+            as usize;
         check_limit(what, count, limit)?;
-        if count > self.0.len() / min_bytes {
+        if count > self.0.remaining() / min_bytes {
             return Err(TimelineError::InvalidCooked("truncated payload"));
         }
         Ok(count)
@@ -249,23 +253,19 @@ impl<'a> Reader<'a> {
     }
 }
 
-struct Writer(Vec<u8>);
+struct Writer(BoundedByteWriter);
 
 impl Writer {
     fn put(&mut self, bytes: &[u8]) -> Result<()> {
-        check_limit(
-            "cooked bytes",
-            self.0.len() + bytes.len(),
-            MAX_TIMELINE_COOKED_BYTES,
-        )?;
-        self.0.extend_from_slice(bytes);
-        Ok(())
+        self.0
+            .put_bytes(bytes)
+            .map_err(|_| TimelineError::Limit("cooked bytes", MAX_TIMELINE_COOKED_BYTES))
     }
 
     fn count(&mut self, len: usize) -> Result<()> {
-        let len = u32::try_from(len)
-            .map_err(|_| TimelineError::Limit("record length", MAX_TIMELINE_COOKED_BYTES))?;
-        self.put(&len.to_le_bytes())
+        self.0
+            .put_len_u32(len)
+            .map_err(|_| TimelineError::Limit("record length", MAX_TIMELINE_COOKED_BYTES))
     }
 
     fn float(&mut self, value: f32) -> Result<()> {

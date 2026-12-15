@@ -1,5 +1,7 @@
 use std::str;
 
+use nara_core::wire::{BoundedByteWriter, ByteReader, WireError};
+
 use super::{
     CompiledMaterial3d, MATERIAL_3D_HOOK_ABI_VERSION, Material3dBinding, Material3dBindingKind,
     Material3dHooks, Material3dOptions, MaterialLayoutTier, ShaderCompileError,
@@ -50,11 +52,15 @@ impl Material3dShaderAsset {
         if shader.generated_parameters && shader.parameter_layout().is_none() {
             return Err(Material3dShaderAssetError::Format);
         }
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&MAGIC);
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
-        bytes.extend_from_slice(&MATERIAL_3D_HOOK_ABI_VERSION.to_le_bytes());
-        bytes.push(shader.options.tier as u8);
+        let mut writer = BoundedByteWriter::new(MAX_BYTES);
+        writer.put_bytes(&MAGIC).map_err(map_wire_err)?;
+        writer.put_u32(VERSION).map_err(map_wire_err)?;
+        writer
+            .put_u32(MATERIAL_3D_HOOK_ABI_VERSION)
+            .map_err(map_wire_err)?;
+        writer
+            .put_u8(shader.options.tier as u8)
+            .map_err(map_wire_err)?;
         let flags = [
             (shader.hooks.vertex_displace, VERTEX),
             (shader.hooks.surface_override, SURFACE),
@@ -68,28 +74,28 @@ impl Material3dShaderAsset {
         .fold(0, |flags, (present, bit)| {
             flags | if present { bit } else { 0 }
         });
-        bytes.push(flags);
-        bytes.extend_from_slice(&shader.options.vertex_bounds_padding.to_le_bytes());
+        writer.put_u8(flags).map_err(map_wire_err)?;
+        writer
+            .put_f32(shader.options.vertex_bounds_padding)
+            .map_err(map_wire_err)?;
         let source = shader.source.as_bytes();
-        let source_len =
-            u32::try_from(source.len()).map_err(|_| Material3dShaderAssetError::Limit)?;
-        let authored_offset =
-            u32::try_from(shader.authored_offset).map_err(|_| Material3dShaderAssetError::Limit)?;
-        bytes.extend_from_slice(&source_len.to_le_bytes());
-        bytes.extend_from_slice(&authored_offset.to_le_bytes());
-        write_parameters(&mut bytes, shader.parameter_layout())?;
+        writer.put_len_u32(source.len()).map_err(map_wire_err)?;
+        writer
+            .put_len_u32(shader.authored_offset)
+            .map_err(map_wire_err)?;
+        write_parameters(&mut writer, shader.parameter_layout())?;
         let bindings = shader.resource_layout().bindings();
-        bytes.push(bindings.len() as u8);
+        writer.put_len_u8(bindings.len()).map_err(map_wire_err)?;
         for binding in bindings {
-            write_binding(&mut bytes, *binding);
+            write_binding(&mut writer, *binding)?;
         }
-        if bytes.len() + source.len() + DIGEST_BYTES > MAX_BYTES {
-            return Err(Material3dShaderAssetError::Limit);
-        }
-        bytes.extend_from_slice(source);
-        let digest = blake3::hash(&bytes);
-        bytes.extend_from_slice(digest.as_bytes());
-        Ok(bytes)
+        writer
+            .check_additional(source.len() + DIGEST_BYTES)
+            .map_err(map_wire_err)?;
+        writer.put_bytes(source).map_err(map_wire_err)?;
+        let digest = blake3::hash(writer.as_slice());
+        writer.put_bytes(digest.as_bytes()).map_err(map_wire_err)?;
+        Ok(writer.into_bytes())
     }
 
     /// Decodes NM3S v1 and verifies the shader against hook ABI v1 and the WGSL validator.
@@ -102,7 +108,7 @@ impl Material3dShaderAsset {
         let (body, digest) = bytes
             .split_last_chunk::<DIGEST_BYTES>()
             .ok_or(Error::Format)?;
-        let mut input = Reader(body);
+        let mut input = Reader(ByteReader::new(body));
         if input.read::<4>()? != MAGIC {
             return Err(Error::Format);
         }
@@ -148,12 +154,13 @@ impl Material3dShaderAsset {
             Some(parameters.as_ref().ok_or(Error::Format)?)
         };
         let count = usize::from(input.byte()?);
-        if count > MAX_CUSTOM_BINDINGS {
-            return Err(Error::Format);
+        let mut bindings = input
+            .0
+            .reserve_vec::<Material3dBinding>(count, MAX_CUSTOM_BINDINGS, 5)
+            .map_err(|_| Error::Format)?;
+        for _ in 0..count {
+            bindings.push(read_binding(&mut input)?);
         }
-        let bindings = (0..count)
-            .map(|_| read_binding(&mut input))
-            .collect::<Result<Vec<_>, _>>()?;
         let source = str::from_utf8(input.take(source_len)?)?;
         if !input.0.is_empty() {
             return Err(Error::Format);
@@ -200,34 +207,37 @@ pub enum Material3dShaderAssetError {
     SourceUnsupported,
 }
 
-struct Reader<'a>(&'a [u8]);
+fn map_wire_err(error: WireError) -> Material3dShaderAssetError {
+    match error {
+        WireError::LimitExceeded { .. }
+        | WireError::IntegerOverflow
+        | WireError::AllocationFailed => Material3dShaderAssetError::Limit,
+        WireError::InvalidUtf8(err) => Material3dShaderAssetError::Utf8(err),
+        _ => Material3dShaderAssetError::Format,
+    }
+}
+
+struct Reader<'a>(ByteReader<'a>);
 
 impl<'a> Reader<'a> {
     fn take(&mut self, len: usize) -> Result<&'a [u8], Material3dShaderAssetError> {
-        let (bytes, rest) = self
-            .0
-            .split_at_checked(len)
-            .ok_or(Material3dShaderAssetError::Format)?;
-        self.0 = rest;
-        Ok(bytes)
+        self.0
+            .take(len)
+            .map_err(|_| Material3dShaderAssetError::Format)
     }
 
     fn read<const N: usize>(&mut self) -> Result<[u8; N], Material3dShaderAssetError> {
-        let (bytes, rest) = self
-            .0
-            .split_first_chunk()
-            .ok_or(Material3dShaderAssetError::Format)?;
-        self.0 = rest;
-        Ok(*bytes)
+        self.0
+            .array()
+            .map_err(|_| Material3dShaderAssetError::Format)
     }
 
     fn byte(&mut self) -> Result<u8, Material3dShaderAssetError> {
-        Ok(self.read::<1>()?[0])
+        self.0.u8().map_err(|_| Material3dShaderAssetError::Format)
     }
 
     fn text(&mut self) -> Result<&'a str, Material3dShaderAssetError> {
-        let len = usize::from(u16::from_le_bytes(self.read()?));
-        Ok(str::from_utf8(self.take(len)?)?)
+        self.0.str_u16(usize::from(u16::MAX)).map_err(map_wire_err)
     }
 }
 
@@ -237,26 +247,28 @@ const PARAMETER_KINDS: [MaterialParameterKind; 6] = {
 };
 
 fn write_parameters(
-    bytes: &mut Vec<u8>,
+    writer: &mut BoundedByteWriter,
     layout: Option<&MaterialParameterLayout>,
 ) -> Result<(), Material3dShaderAssetError> {
     let Some(layout) = layout else {
-        bytes.push(0);
+        writer.put_u8(0).map_err(map_wire_err)?;
         return Ok(());
     };
-    bytes.push(layout.fields().len() as u8);
-    bytes.extend_from_slice(&layout.byte_size().to_le_bytes());
+    writer
+        .put_len_u8(layout.fields().len())
+        .map_err(map_wire_err)?;
+    writer.put_u32(layout.byte_size()).map_err(map_wire_err)?;
     for field in layout.fields() {
         let tag = PARAMETER_KINDS
             .iter()
             .position(|&kind| kind == field.kind())
             .ok_or(Material3dShaderAssetError::Format)?;
-        bytes.push(tag as u8);
-        bytes.extend_from_slice(&field.offset().to_le_bytes());
+        writer.put_len_u8(tag).map_err(map_wire_err)?;
+        writer.put_u32(field.offset()).map_err(map_wire_err)?;
         for text in [field.id(), field.name()] {
-            let len = u16::try_from(text.len()).map_err(|_| Material3dShaderAssetError::Limit)?;
-            bytes.extend_from_slice(&len.to_le_bytes());
-            bytes.extend_from_slice(text.as_bytes());
+            writer
+                .put_str_u16(text, usize::from(u16::MAX))
+                .map_err(map_wire_err)?;
         }
     }
     Ok(())
@@ -269,11 +281,11 @@ fn read_parameters(
     if count == 0 {
         return Ok(None);
     }
-    if count > MAX_MATERIAL_PARAMETERS {
-        return Err(Material3dShaderAssetError::Format);
-    }
     let span = u32::from_le_bytes(input.read()?);
-    let mut fields = Vec::with_capacity(count);
+    let mut fields = input
+        .0
+        .reserve_vec::<MaterialUniformField>(count, MAX_MATERIAL_PARAMETERS, 9)
+        .map_err(|_| Material3dShaderAssetError::Format)?;
     for _ in 0..count {
         let kind = *PARAMETER_KINDS
             .get(usize::from(input.byte()?))
@@ -289,7 +301,10 @@ fn read_parameters(
     Ok(Some(MaterialParameterLayout::new(fields, span)?))
 }
 
-fn write_binding(bytes: &mut Vec<u8>, binding: Material3dBinding) {
+fn write_binding(
+    writer: &mut BoundedByteWriter,
+    binding: Material3dBinding,
+) -> Result<(), Material3dShaderAssetError> {
     use Material3dBindingKind::*;
 
     let (tag, min_size) = match binding.kind {
@@ -301,9 +316,9 @@ fn write_binding(bytes: &mut Vec<u8>, binding: Material3dBinding) {
         Texture2dArray => (5, 0),
         Sampler => (6, 0),
     };
-    bytes.extend_from_slice(&binding.binding.to_le_bytes());
-    bytes.push(tag);
-    bytes.extend_from_slice(&min_size.to_le_bytes());
+    writer.put_u32(binding.binding).map_err(map_wire_err)?;
+    writer.put_u8(tag).map_err(map_wire_err)?;
+    writer.put_u64(min_size).map_err(map_wire_err)
 }
 
 fn read_binding(input: &mut Reader<'_>) -> Result<Material3dBinding, Material3dShaderAssetError> {

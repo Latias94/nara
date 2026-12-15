@@ -1,3 +1,5 @@
+use nara_core::wire::{BoundedByteWriter, ByteReader, WireError};
+
 use super::{
     Arc, AssetProductRef, AssetSourcePath, BTreeMap, FretAssetError, FretAssetLink,
     FretDocumentAsset, FretHostBindings, MAX_FRET_DOCUMENT_FILES, MAX_FRET_LINKS,
@@ -39,32 +41,40 @@ impl FretDocumentAsset {
 
     /// Encodes a cooked UI document (`NUID`).
     pub fn encode_cooked(&self) -> Result<Vec<u8>, FretAssetError> {
-        let mut bytes = output(DOCUMENT_MAGIC, DOCUMENT_VERSION, self.encoded_len())?;
-        bytes.extend_from_slice(&(self.embedded.len() as u16).to_le_bytes());
-        bytes.extend_from_slice(&(self.resources.len() as u16).to_le_bytes());
-        bytes.extend_from_slice(&(self.fretb.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&self.fretb);
-        put_names(&mut bytes, &self.bindings.externs);
-        put_names(&mut bytes, &self.bindings.actions);
-        bytes.extend_from_slice(&(self.bindings.record_fields.len() as u16).to_le_bytes());
+        let mut writer = output(DOCUMENT_MAGIC, DOCUMENT_VERSION, self.encoded_len())?;
+        writer
+            .put_len_u16(self.embedded.len())
+            .map_err(map_wire_err)?;
+        writer
+            .put_len_u16(self.resources.len())
+            .map_err(map_wire_err)?;
+        writer.put_len_u32(self.fretb.len()).map_err(map_wire_err)?;
+        writer.put_bytes(&self.fretb).map_err(map_wire_err)?;
+        put_names(&mut writer, &self.bindings.externs)?;
+        put_names(&mut writer, &self.bindings.actions)?;
+        writer
+            .put_len_u16(self.bindings.record_fields.len())
+            .map_err(map_wire_err)?;
         for (id, fields) in &self.bindings.record_fields {
-            bytes.extend_from_slice(&id.to_le_bytes());
-            put_names(&mut bytes, fields);
+            writer.put_u16(*id).map_err(map_wire_err)?;
+            put_names(&mut writer, fields)?;
         }
         for (path, data) in &self.embedded {
-            put_string(&mut bytes, path.as_str());
-            bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(data);
+            put_string(&mut writer, path.as_str())?;
+            writer.put_len_u32(data.len()).map_err(map_wire_err)?;
+            writer.put_bytes(data).map_err(map_wire_err)?;
         }
         for (path, link) in &self.resources {
-            put_string(&mut bytes, path.as_str());
+            put_string(&mut writer, path.as_str())?;
             let tag = u8::try_from(link.kind.to_wire())
                 .map_err(|_| FretAssetError::UnsupportedLink(link.kind))?;
-            bytes.push(tag);
-            bytes.extend_from_slice(&link.product.to_bytes());
+            writer.put_u8(tag).map_err(map_wire_err)?;
+            writer
+                .put_bytes(&link.product.to_bytes())
+                .map_err(map_wire_err)?;
         }
-        put_names(&mut bytes, &self.internal_row_entries);
-        Ok(bytes)
+        put_names(&mut writer, &self.internal_row_entries)?;
+        Ok(writer.into_bytes())
     }
 
     /// Decodes a cooked UI document (`NUID`).
@@ -125,35 +135,56 @@ fn names_bytes(names: &[String]) -> usize {
     size_of::<u16>() + names.iter().map(|name| string_bytes(name)).sum::<usize>()
 }
 
-fn put_names(bytes: &mut Vec<u8>, names: &[String]) {
-    bytes.extend_from_slice(&(names.len() as u16).to_le_bytes());
+fn put_names(writer: &mut BoundedByteWriter, names: &[String]) -> Result<(), FretAssetError> {
+    writer.put_len_u16(names.len()).map_err(map_wire_err)?;
     for name in names {
-        put_string(bytes, name);
+        put_string(writer, name)?;
     }
+    Ok(())
 }
 
 pub(super) fn output(
     magic: &[u8; 4],
     version: u16,
     size: usize,
-) -> Result<Vec<u8>, FretAssetError> {
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(size)?;
-    bytes.extend_from_slice(magic);
-    bytes.extend_from_slice(&version.to_le_bytes());
-    Ok(bytes)
+) -> Result<BoundedByteWriter, FretAssetError> {
+    check_limit(size, MAX_FRET_PRODUCT_BYTES, "product bytes")?;
+    let mut writer =
+        BoundedByteWriter::with_capacity(size, MAX_FRET_PRODUCT_BYTES).map_err(map_wire_err)?;
+    writer.put_bytes(magic).map_err(map_wire_err)?;
+    writer.put_u16(version).map_err(map_wire_err)?;
+    Ok(writer)
 }
 
 pub(super) const fn string_bytes(value: &str) -> usize {
     size_of::<u16>() + value.len()
 }
 
-pub(super) fn put_string(bytes: &mut Vec<u8>, value: &str) {
-    bytes.extend_from_slice(&(value.len() as u16).to_le_bytes());
-    bytes.extend_from_slice(value.as_bytes());
+pub(super) fn put_string(
+    writer: &mut BoundedByteWriter,
+    value: &str,
+) -> Result<(), FretAssetError> {
+    writer
+        .put_str_u16(value, MAX_FRET_PATH_BYTES)
+        .map_err(map_wire_err)
 }
 
-pub(super) struct Reader<'a>(&'a [u8]);
+pub(super) fn map_wire_err(error: WireError) -> FretAssetError {
+    match error {
+        WireError::Truncated => FretAssetError::Invalid("truncated payload"),
+        WireError::TrailingBytes(_) => FretAssetError::Invalid("trailing payload"),
+        WireError::InvalidUtf8(err) => err.into(),
+        WireError::NonFiniteFloat => FretAssetError::Invalid("non-finite float"),
+        WireError::LimitExceeded { limit, .. } => FretAssetError::Limit {
+            what: "product bytes",
+            maximum: limit,
+        },
+        WireError::IntegerOverflow => FretAssetError::Invalid("integer overflow"),
+        WireError::AllocationFailed => FretAssetError::Invalid("could not allocate decode buffer"),
+    }
+}
+
+pub(super) struct Reader<'a>(ByteReader<'a>);
 
 impl<'a> Reader<'a> {
     pub(super) fn open(
@@ -162,7 +193,7 @@ impl<'a> Reader<'a> {
         expected_version: u16,
     ) -> Result<Self, FretAssetError> {
         check_limit(bytes.len(), MAX_FRET_PRODUCT_BYTES, "product bytes")?;
-        let mut reader = Self(bytes);
+        let mut reader = Self(ByteReader::new(bytes));
         if &reader.array::<4>()? != magic {
             return Err(FretAssetError::Invalid("incorrect magic"));
         }
@@ -174,55 +205,46 @@ impl<'a> Reader<'a> {
     }
 
     fn take(&mut self, length: usize) -> Result<&'a [u8], FretAssetError> {
-        let (data, rest) = self
-            .0
-            .split_at_checked(length)
-            .ok_or(FretAssetError::Invalid("truncated payload"))?;
-        self.0 = rest;
-        Ok(data)
+        self.0.take(length).map_err(map_wire_err)
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N], FretAssetError> {
-        let (data, rest) = self
-            .0
-            .split_first_chunk::<N>()
-            .ok_or(FretAssetError::Invalid("truncated payload"))?;
-        self.0 = rest;
-        Ok(*data)
+        self.0.array().map_err(map_wire_err)
     }
 
     pub(super) fn byte(&mut self) -> Result<u8, FretAssetError> {
-        self.array().map(u8::from_le_bytes)
+        self.0.u8().map_err(map_wire_err)
     }
 
     pub(super) fn u16(&mut self) -> Result<u16, FretAssetError> {
-        self.array().map(u16::from_le_bytes)
+        self.0.u16().map_err(map_wire_err)
     }
 
     pub(super) fn u32(&mut self) -> Result<u32, FretAssetError> {
-        self.array().map(u32::from_le_bytes)
+        self.0.u32().map_err(map_wire_err)
     }
 
     pub(super) fn floats(&mut self) -> Result<[f32; 4], FretAssetError> {
-        let mut values = [0.0; 4];
-        for value in &mut values {
-            *value = f32::from_le_bytes(self.array()?);
-        }
-        Ok(values)
+        self.0.floats().map_err(map_wire_err)
     }
 
     pub(super) fn string(&mut self) -> Result<&'a str, FretAssetError> {
-        let length = self.u16()? as usize;
+        let length = usize::from(self.u16()?);
         check_limit(length, MAX_FRET_PATH_BYTES, "string bytes")?;
         Ok(std::str::from_utf8(self.take(length)?)?)
     }
 
     fn names(&mut self) -> Result<Vec<String>, FretAssetError> {
-        let count = self.u16()? as usize;
+        let count = usize::from(self.u16()?);
         check_limit(count, MAX_FRET_LINKS, "host name count")?;
-        (0..count)
-            .map(|_| self.string().map(str::to_owned))
-            .collect()
+        let mut out = self
+            .0
+            .reserve_vec::<String>(count, MAX_FRET_LINKS, size_of::<u16>())
+            .map_err(map_wire_err)?;
+        for _ in 0..count {
+            out.push(self.string()?.to_owned());
+        }
+        Ok(out)
     }
 
     pub(super) fn product(&mut self) -> Result<AssetProductRef, FretAssetError> {
@@ -230,13 +252,10 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn remaining(&self) -> usize {
-        self.0.len()
+        self.0.remaining()
     }
 
     pub(super) fn finish(self) -> Result<(), FretAssetError> {
-        if !self.0.is_empty() {
-            return Err(FretAssetError::Invalid("trailing payload"));
-        }
-        Ok(())
+        self.0.finish().map_err(map_wire_err)
     }
 }

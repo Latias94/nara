@@ -19,6 +19,7 @@ tempfile.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 nara_app.workspace = true
+nara_cook = { workspace = true, features = ["test-fixtures"] }
 nara_ecs.workspace = true
 nara_import_baozi.workspace = true
 nara_scene = { workspace = true, features = ["authoring", "runtime"] }
@@ -28,7 +29,6 @@ blake3 = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true, features = ["authoring"] }
 nara_bake_lighting = { workspace = true, optional = true }
 nara_cook = { workspace = true, optional = true, features = ["schema-2d", "schema-3d"] }
-nara_editor_ipc = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true, features = ["replay", "serde"] }
 nara_nav = { workspace = true, optional = true, features = ["bake-3d"] }
 nara_physics = { workspace = true, optional = true }
@@ -39,8 +39,8 @@ nara_scene = { workspace = true, optional = true, features = ["authoring"] }
 serde_json = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true, optional = true }
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
@@ -63,12 +63,11 @@ delivery = [
     "nara_scene/cook",
 ]
 workflow = [
-    "dep:libc",
     "dep:nara_asset",
     "nara_asset/heightfield-import",
     "dep:nara_cook",
     "dep:nara_dev_protocol",
-    "dep:nara_editor_ipc",
+    "nara_dev_protocol/editor-ipc-transport",
     "dep:nara_physics",
     "dep:nara_physics2d",
     "dep:nara_physics3d",
@@ -76,5 +75,6 @@ workflow = [
     "dep:nara_render_data",
     "dep:nara_scene",
     "dep:serde_json",
+    "nara_core/native-fs",
     "nara_core/serde",
 ]

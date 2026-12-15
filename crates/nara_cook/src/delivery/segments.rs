@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::{self, Read, Seek, Write},
+    io::{self, Seek, Write},
     path::Path,
 };
 
@@ -17,7 +16,12 @@ use nara_asset::{
     },
     source::{SourceDirectory, StagedSourceFile},
 };
-use nara_core::AssetId;
+use nara_core::{
+    AssetId,
+    fs::journal::{
+        JournalSpec, JournaledDirCommit, hash_file as hash, optional_not_found as optional,
+    },
+};
 use nara_scene::cooked::boot::{BOOT_INDEX_PRODUCT, boot_index_entry, encode_boot_index};
 #[cfg(feature = "web-export")]
 use std::fs;
@@ -319,8 +323,6 @@ fn prune_packs(directory: &mut SourceDirectory, manifest: &AssetBuildManifest) {
 const COOK_LOCK: &str = "cook.lock";
 const PENDING_COOK: &str = "cook-pending";
 const JOURNAL_MAGIC: &[u8; 4] = b"NCP1";
-// A missing PSO artifact is part of the committed 2D generation.
-const ABSENT_DIGEST: blake3::Hash = blake3::Hash::from_bytes([0; 32]);
 const ROLLBACK_FILES: [(&str, &str); 5] = [
     (GAME_ARCHIVE, "cook-rollback.npak"),
     (PSO_MANIFEST, "cook-rollback.pso.json"),
@@ -328,6 +330,14 @@ const ROLLBACK_FILES: [(&str, &str); 5] = [
     (ASSET_BUILD_MANIFEST, "cook-rollback.assets.manifest"),
     (ARCHIVE_RECEIPT, "cook-rollback.receipt.json"),
 ];
+const COOK_JOURNAL: JournalSpec<'static> = JournalSpec {
+    magic: JOURNAL_MAGIC,
+    pending_name: PENDING_COOK,
+    entries: &ROLLBACK_FILES,
+    public_backups: false,
+    record_next_digests: true,
+};
+#[cfg(test)]
 const JOURNAL_BYTES: u64 = 4 + ROLLBACK_FILES.len() as u64 * (32 + 33);
 
 /// Opens one coherent Cook generation under a shared reader lock. Open every required
@@ -350,7 +360,7 @@ pub(super) fn read_snapshot<T>(
     if !wait_for_lock(|| lock.try_lock_shared(), &mut stop)? || stop() {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    if optional(state.open_file(PENDING_COOK))?.is_some() {
+    if JournaledDirCommit::new(&state, COOK_JOURNAL).has_pending()? {
         return Err(io::Error::other("an interrupted Cook needs recovery"));
     }
     read(&state)
@@ -358,224 +368,16 @@ pub(super) fn read_snapshot<T>(
 
 fn commit(
     state: &SourceDirectory,
-    mut staged: [Option<StagedSourceFile<'_>>; ROLLBACK_FILES.len()],
+    staged: [Option<StagedSourceFile<'_>>; ROLLBACK_FILES.len()],
     archive_hash: blake3::Hash,
 ) -> io::Result<()> {
-    let mut next = [ABSENT_DIGEST; ROLLBACK_FILES.len()];
-    next[0] = archive_hash;
-    for (file, digest) in staged.iter_mut().zip(&mut next).skip(1) {
-        if let Some(file) = file {
-            file.file().rewind()?;
-            *digest = hash(file.file())?;
-        }
-    }
-    let mut previous = [None; ROLLBACK_FILES.len()];
-    for (digest, (name, backup)) in previous.iter_mut().zip(ROLLBACK_FILES) {
-        *digest = backup_file(state, name, backup)?;
-    }
-    let mut journal = state.stage_file(false)?;
-    write_journal(journal.file(), next, previous)?;
-    journal.file().sync_all()?;
-    // Backups and the packs directory link must be durable before any replacement.
-    state.sync_entries()?;
-    journal.publish(PENDING_COOK, false)?;
-    state.sync_entries()?;
-    let result = staged
-        .into_iter()
-        .zip(ROLLBACK_FILES)
-        .try_for_each(|(file, (name, _))| match file {
-            Some(mut file) => file.publish(name, true),
-            None => remove_if_present(state, name),
-        })
-        .and_then(|()| {
-            if publication_matches(state, next)? {
-                Ok(())
-            } else {
-                Err(io::Error::other(
-                    "published Cook files do not match their digests",
-                ))
-            }
-        });
-    if let Err(error) = result {
-        rollback(state, previous)
-            .and_then(|()| finish_commit(state, journal))
-            .map_err(|rollback| {
-                io::Error::other(format!(
-                    "Cook publication failed ({error}); recovery failed ({rollback})"
-                ))
-            })?;
-        return Err(error);
-    }
-    finish_commit(state, journal)
-}
-
-fn backup_file(
-    state: &SourceDirectory,
-    name: &str,
-    backup: &str,
-) -> io::Result<Option<blake3::Hash>> {
-    let Some(mut old) = optional(state.open_file(name))? else {
-        return Ok(None);
-    };
-    let mut file = state.stage_file(false)?;
-    io::copy(&mut old, file.file())?;
-    file.file().rewind()?;
-    let digest = hash(file.file())?;
-    file.file().sync_all()?;
-    file.publish(backup, true)?;
-    Ok(Some(digest))
-}
-
-fn write_journal(
-    file: &mut File,
-    next: [blake3::Hash; ROLLBACK_FILES.len()],
-    previous: [Option<blake3::Hash>; ROLLBACK_FILES.len()],
-) -> io::Result<()> {
-    file.write_all(JOURNAL_MAGIC)?;
-    for digest in next {
-        file.write_all(digest.as_bytes())?;
-    }
-    for old in previous {
-        file.write_all(&[u8::from(old.is_some())])?;
-        file.write_all(old.unwrap_or(blake3::Hash::from_bytes([0; 32])).as_bytes())?;
-    }
-    Ok(())
+    let precomputed = [Some(archive_hash), None, None, None, None];
+    JournaledDirCommit::new(state, COOK_JOURNAL)
+        .commit_staged(staged.into_iter().collect(), &precomputed)
 }
 
 fn recover(state: &SourceDirectory) -> io::Result<()> {
-    let Some(mut journal) = optional(state.open_publish_file(PENDING_COOK))? else {
-        return remove_backups(state);
-    };
-    let file = journal.file();
-    if file.metadata()?.len() != JOURNAL_BYTES {
-        return Err(invalid_journal());
-    }
-    let mut magic = [0; JOURNAL_MAGIC.len()];
-    file.read_exact(&mut magic)?;
-    if &magic != JOURNAL_MAGIC {
-        return Err(invalid_journal());
-    }
-    let mut next = [blake3::Hash::from_bytes([0; 32]); ROLLBACK_FILES.len()];
-    for digest in &mut next {
-        *digest = read_digest(file)?;
-    }
-    let mut previous = [None; ROLLBACK_FILES.len()];
-    for old in &mut previous {
-        *old = read_previous(file)?;
-    }
-    if !publication_matches(state, next)? {
-        rollback(state, previous)?;
-    }
-    finish_commit(state, journal)
-}
-
-fn read_previous(file: &mut File) -> io::Result<Option<blake3::Hash>> {
-    let mut present = [0];
-    file.read_exact(&mut present)?;
-    let digest = read_digest(file)?;
-    match present[0] {
-        0 if digest == blake3::Hash::from_bytes([0; 32]) => Ok(None),
-        1 => Ok(Some(digest)),
-        _ => Err(invalid_journal()),
-    }
-}
-
-fn publication_matches(
-    state: &SourceDirectory,
-    next: [blake3::Hash; ROLLBACK_FILES.len()],
-) -> io::Result<bool> {
-    for ((name, _), digest) in ROLLBACK_FILES.into_iter().zip(next) {
-        let actual = match optional(state.open_file(name))? {
-            Some(mut file) if digest != ABSENT_DIGEST => hash(&mut file)?,
-            None if digest == ABSENT_DIGEST => ABSENT_DIGEST,
-            _ => return Ok(false),
-        };
-        if actual != digest {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-fn read_digest(file: &mut File) -> io::Result<blake3::Hash> {
-    let mut digest = [0; 32];
-    file.read_exact(&mut digest)?;
-    Ok(blake3::Hash::from_bytes(digest))
-}
-
-fn invalid_journal() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid pending Cook record")
-}
-
-enum RestoreAction<'a> {
-    Remove(&'a str),
-    KeepCurrent,
-    PublishBackup {
-        name: &'a str,
-        backup: StagedSourceFile<'a>,
-    },
-}
-
-fn rollback(
-    state: &SourceDirectory,
-    previous: [Option<blake3::Hash>; ROLLBACK_FILES.len()],
-) -> io::Result<()> {
-    let mut plan = Vec::with_capacity(ROLLBACK_FILES.len());
-    for ((name, backup), digest) in ROLLBACK_FILES.into_iter().zip(previous) {
-        plan.push(plan_restore(state, name, backup, digest)?);
-    }
-    for action in plan {
-        match action {
-            RestoreAction::Remove(name) => remove_if_present(state, name)?,
-            RestoreAction::KeepCurrent => {}
-            RestoreAction::PublishBackup { name, mut backup } => backup.publish(name, true)?,
-        }
-    }
-    Ok(())
-}
-
-fn plan_restore<'a>(
-    state: &'a SourceDirectory,
-    name: &'a str,
-    backup: &str,
-    previous: Option<blake3::Hash>,
-) -> io::Result<RestoreAction<'a>> {
-    let Some(previous) = previous else {
-        return Ok(RestoreAction::Remove(name));
-    };
-    if let Some(mut current) = optional(state.open_file(name))?
-        && hash(&mut current)? == previous
-    {
-        return Ok(RestoreAction::KeepCurrent);
-    }
-    if let Some(mut backup) = optional(state.open_publish_file(backup))? {
-        if hash(backup.file())? != previous {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Cook rollback file for {name} has an invalid digest"),
-            ));
-        }
-        return Ok(RestoreAction::PublishBackup { name, backup });
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("missing Cook rollback file for {name}"),
-    ))
-}
-
-fn finish_commit(state: &SourceDirectory, journal: StagedSourceFile<'_>) -> io::Result<()> {
-    // Keep the recovery record until all published names are durable.
-    state.sync_entries()?;
-    journal.remove()?;
-    state.sync_entries()?;
-    remove_backups(state)
-}
-
-fn remove_backups(state: &SourceDirectory) -> io::Result<()> {
-    for (_, backup) in ROLLBACK_FILES {
-        remove_if_present(state, backup)?;
-    }
-    Ok(())
+    JournaledDirCommit::new(state, COOK_JOURNAL).recover()
 }
 
 fn remove_if_present(state: &SourceDirectory, name: &str) -> io::Result<()> {
@@ -583,14 +385,6 @@ fn remove_if_present(state: &SourceDirectory, name: &str) -> io::Result<()> {
         file.remove()?;
     }
     Ok(())
-}
-
-fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
 }
 
 fn publish_packs(
@@ -701,12 +495,6 @@ fn publish_packs(
     }
     let manifest = AssetBuildManifest::new(boot, descriptors.collect(), index)?;
     Ok(PublishedPacks { manifest, bytes })
-}
-
-fn hash(file: &mut File) -> io::Result<blake3::Hash> {
-    let mut digest = blake3::Hasher::new();
-    digest.update_reader(file)?;
-    Ok(digest.finalize())
 }
 
 #[cfg(test)]

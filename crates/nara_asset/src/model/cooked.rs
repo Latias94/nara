@@ -1,6 +1,6 @@
 use std::{collections::TryReserveError, str};
 
-use nara_core::{Affine3A, EntityUuid};
+use nara_core::{Affine3A, EntityUuid, wire::ByteReader};
 use uuid::Uuid;
 
 use crate::{AssetProductIdentityError, AssetProductRef, cooked::MAX_NPAK_ENTRY_BYTES};
@@ -303,7 +303,7 @@ fn write_optional_product(bytes: &mut Vec<u8>, product: Option<AssetProductRef>)
     }
 }
 
-struct Reader<'a>(&'a [u8]);
+struct Reader<'a>(ByteReader<'a>);
 
 impl<'a> Reader<'a> {
     fn open_version(
@@ -314,11 +314,14 @@ impl<'a> Reader<'a> {
         if bytes.len() > MAX_NPAK_ENTRY_BYTES {
             return Err(CookedModelAssetError::TooLarge);
         }
-        let mut reader = Self(bytes);
+        let mut reader = Self(ByteReader::new(bytes));
         if reader.take(magic.len())? != magic {
             return Err(InvalidCooked("incorrect magic"));
         }
-        let version = u16::from_le_bytes(reader.array()?);
+        let version = reader
+            .0
+            .u16()
+            .map_err(|_| InvalidCooked("truncated field"))?;
         if version != expected {
             return Err(CookedModelAssetError::UnsupportedVersion(version));
         }
@@ -326,46 +329,35 @@ impl<'a> Reader<'a> {
     }
 
     fn take(&mut self, count: usize) -> Result<&'a [u8], CookedModelAssetError> {
-        let (head, tail) = self
-            .0
-            .split_at_checked(count)
-            .ok_or(InvalidCooked("truncated field"))?;
-        self.0 = tail;
-        Ok(head)
+        self.0
+            .take(count)
+            .map_err(|_| InvalidCooked("truncated field"))
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N], CookedModelAssetError> {
-        let (array, tail) = self
-            .0
-            .split_first_chunk()
-            .ok_or(InvalidCooked("truncated field"))?;
-        self.0 = tail;
-        Ok(*array)
+        self.0.array().map_err(|_| InvalidCooked("truncated field"))
     }
 
     fn count(&mut self) -> Result<usize, CookedModelAssetError> {
-        usize::try_from(u32::from_le_bytes(self.array()?))
+        usize::try_from(self.0.u32().map_err(|_| InvalidCooked("truncated field"))?)
             .map_err(|_| CookedModelAssetError::TooLarge)
     }
 
     fn floats<const N: usize>(&mut self) -> Result<[f32; N], CookedModelAssetError> {
-        let mut result = [0.0; N];
-        for value in &mut result {
-            *value = self.float()?;
-        }
-        Ok(result)
+        self.0
+            .floats()
+            .map_err(|_| InvalidCooked("truncated field"))
     }
 
     fn float(&mut self) -> Result<f32, CookedModelAssetError> {
-        Ok(f32::from_le_bytes(self.array()?))
+        self.0.f32().map_err(|_| InvalidCooked("truncated field"))
     }
 
     fn boolean(&mut self) -> Result<bool, CookedModelAssetError> {
-        match self.array()? {
-            [0] => Ok(false),
-            [1] => Ok(true),
-            _ => Err(InvalidCooked("invalid boolean or presence tag")),
-        }
+        self.0.bool().map_err(|error| match error {
+            nara_core::wire::WireError::Truncated => InvalidCooked("truncated field"),
+            _ => InvalidCooked("invalid boolean or presence tag"),
+        })
     }
 
     fn optional<T>(
@@ -398,7 +390,7 @@ impl<'a> Reader<'a> {
     }
 
     fn check_rows(&self, count: usize, min_row_bytes: usize) -> Result<(), CookedModelAssetError> {
-        if count > self.0.len() / min_row_bytes {
+        if count > self.0.remaining() / min_row_bytes {
             return Err(InvalidCooked("record count exceeds remaining bytes"));
         }
         Ok(())

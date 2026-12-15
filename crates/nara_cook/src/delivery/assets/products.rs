@@ -50,7 +50,7 @@ impl Cooker {
                 dependencies.extend_from_slice(scene.asset_dependencies());
                 deferred_dependencies.extend_from_slice(scene.deferred_asset_dependencies());
                 let prepared = scene
-                    .prepare_with_policy(&link_registry(asset)?, UnknownComponentPolicy::Skip)
+                    .prepare_with_policy(link_registry(asset)?, UnknownComponentPolicy::Skip)
                     .map_err(|error| asset.error(error))?;
                 record_component_links(asset, reference, &prepared, links)?;
             }
@@ -59,7 +59,7 @@ impl Cooker {
                 dependencies.extend_from_slice(prefab.asset_dependencies());
                 deferred_dependencies.extend_from_slice(prefab.deferred_asset_dependencies());
                 let prepared = prefab
-                    .prepare_template(&link_registry(asset)?, UnknownComponentPolicy::Skip)
+                    .prepare_template(link_registry(asset)?, UnknownComponentPolicy::Skip)
                     .map_err(|error| asset.error(error))?;
                 record_component_links(asset, reference, &prepared, links)?;
             }

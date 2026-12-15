@@ -1,0 +1,592 @@
+//! Multi-file crash-recovery journal commits over a confined [`SafeDir`].
+
+use std::{
+    fs::File,
+    io::{self, Read as _, Seek as _, Write as _},
+};
+
+use super::{SafeDir, StagedFile};
+
+const ABSENT_DIGEST: blake3::Hash = blake3::Hash::from_bytes([0; 32]);
+
+/// Static descriptor for a multi-file journaled directory commit.
+#[derive(Clone, Copy, Debug)]
+pub struct JournalSpec<'a> {
+    /// Four-byte format magic written at the start of the journal record.
+    pub magic: &'a [u8; 4],
+    /// Filename of the durable pending-commit marker inside the directory.
+    pub pending_name: &'a str,
+    /// `(published_name, backup_name)` for each slot in commit order.
+    pub entries: &'a [(&'a str, &'a str)],
+    /// Whether backup copies use ordinary creation permissions (`true`) or private (`false`).
+    pub public_backups: bool,
+    /// When `true`, records expected target digests alongside previous digests so crash recovery
+    /// can roll forward if every target already matches the new generation.
+    pub record_next_digests: bool,
+}
+
+impl JournalSpec<'_> {
+    fn record_bytes(&self) -> u64 {
+        let per_entry = if self.record_next_digests {
+            32 + 33
+        } else {
+            33
+        };
+        4 + self.entries.len() as u64 * per_entry
+    }
+}
+
+/// Phase of a journal operation reported to custom error mappers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalOp {
+    OpenJournal,
+    StageJournal,
+    WriteJournal,
+    ReadJournal,
+    PublishJournal,
+    RemoveJournal,
+    OpenTarget,
+    BackupTarget,
+    RestoreTarget,
+    RemoveBackup,
+    SyncDirectory,
+}
+
+/// Crash-recoverable multi-file publisher operating on a single [`SafeDir`].
+pub struct JournaledDirCommit<'dir, 'spec> {
+    directory: &'dir SafeDir,
+    spec: JournalSpec<'spec>,
+}
+
+/// An active, durable journal transaction whose pending record has been published to disk.
+///
+/// Dropping a `PendingJournal` without calling [`Self::finish`] leaves the pending record on disk
+/// so the next caller recovers cleanly.
+pub struct PendingJournal<'dir, 'spec> {
+    directory: &'dir SafeDir,
+    spec: JournalSpec<'spec>,
+    previous: Vec<Option<blake3::Hash>>,
+    journal: StagedFile<'dir>,
+}
+
+impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
+    #[must_use]
+    pub const fn new(directory: &'dir SafeDir, spec: JournalSpec<'spec>) -> Self {
+        Self { directory, spec }
+    }
+
+    /// Returns whether an unfinished commit record exists in the directory.
+    pub fn has_pending(&self) -> io::Result<bool> {
+        Ok(optional_not_found(self.directory.open_file(self.spec.pending_name))?.is_some())
+    }
+
+    /// Recovers an interrupted commit (rolling forward if `record_next_digests` matches, or
+    /// rolling back to verified backups) and cleans up stale backup files.
+    pub fn recover(&self) -> io::Result<()> {
+        self.recover_with(|_, _, error| error)
+    }
+
+    /// Like [`Self::recover`], mapping each I/O failure with its phase and optional slot index.
+    pub fn recover_with<E>(
+        &self,
+        mut map_io: impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
+    ) -> Result<(), E> {
+        let Some(mut journal) =
+            optional_not_found(self.directory.open_publish_file(self.spec.pending_name))
+                .map_err(|error| map_io(JournalOp::OpenJournal, None, error))?
+        else {
+            return self.remove_backups_with(&mut map_io);
+        };
+        let (next, previous) = read_journal(journal.file(), &self.spec)
+            .map_err(|error| map_io(JournalOp::ReadJournal, None, error))?;
+        let already_committed = match next {
+            Some(ref expected) => self
+                .publication_matches(expected)
+                .map_err(|error| map_io(JournalOp::ReadJournal, None, error))?,
+            None => false,
+        };
+        if !already_committed {
+            if self.spec.record_next_digests {
+                rollback_planned(self.directory, &self.spec, &previous, &mut map_io)?;
+            } else {
+                rollback_reverse(self.directory, &self.spec, &previous, &mut map_io)?;
+            }
+        }
+        finish_commit_with(self.directory, &self.spec, journal, &mut map_io)
+    }
+
+    /// Backs up existing target files and publishes the durable pending journal record.
+    pub fn begin(
+        &self,
+        next: Option<&[Option<blake3::Hash>]>,
+    ) -> io::Result<PendingJournal<'dir, 'spec>> {
+        self.begin_with(next, |_, _| Ok(()), |_, _, error| error)
+    }
+
+    /// Like [`Self::begin`], invoking `check_prior(slot_index, exists)` after opening each
+    /// existing target file and before backing it up.
+    pub fn begin_with<E>(
+        &self,
+        next: Option<&[Option<blake3::Hash>]>,
+        mut check_prior: impl FnMut(usize, bool) -> Result<(), E>,
+        mut map_io: impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
+    ) -> Result<PendingJournal<'dir, 'spec>, E> {
+        if self.spec.record_next_digests {
+            let expected = next.ok_or_else(|| {
+                map_io(
+                    JournalOp::WriteJournal,
+                    None,
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "expected next digests for roll-forward journal",
+                    ),
+                )
+            })?;
+            if expected.len() != self.spec.entries.len() {
+                return Err(map_io(
+                    JournalOp::WriteJournal,
+                    None,
+                    io::Error::new(io::ErrorKind::InvalidInput, "journal digest count mismatch"),
+                ));
+            }
+        }
+        self.remove_backups_with(&mut map_io)?;
+        let mut previous = Vec::with_capacity(self.spec.entries.len());
+        for (index, &(name, backup)) in self.spec.entries.iter().enumerate() {
+            let prior = optional_not_found(self.directory.open_file(name))
+                .map_err(|error| map_io(JournalOp::OpenTarget, Some(index), error))?;
+            check_prior(index, prior.is_some())?;
+            let digest = match prior {
+                Some(file) => Some(
+                    backup_file(self.directory, file, backup, self.spec.public_backups)
+                        .map_err(|error| map_io(JournalOp::BackupTarget, Some(index), error))?,
+                ),
+                None => None,
+            };
+            previous.push(digest);
+        }
+        let mut journal = self
+            .directory
+            .stage_file(false)
+            .map_err(|error| map_io(JournalOp::StageJournal, None, error))?;
+        write_journal(journal.file(), &self.spec, next, &previous)
+            .and_then(|()| journal.file().sync_all())
+            .map_err(|error| map_io(JournalOp::WriteJournal, None, error))?;
+        // Backups must be durable before any publication begins.
+        self.directory
+            .sync_entries()
+            .map_err(|error| map_io(JournalOp::SyncDirectory, None, error))?;
+        journal
+            .publish(self.spec.pending_name, false)
+            .map_err(|error| map_io(JournalOp::PublishJournal, None, error))?;
+        self.directory
+            .sync_entries()
+            .map_err(|error| map_io(JournalOp::SyncDirectory, None, error))?;
+        Ok(PendingJournal {
+            directory: self.directory,
+            spec: self.spec,
+            previous,
+            journal,
+        })
+    }
+
+    /// Commits a full set of staged files (with optional precomputed digests) atomically,
+    /// rolling back to verified backups on any publication or digest-verification error.
+    pub fn commit_staged(
+        &self,
+        mut staged: Vec<Option<StagedFile<'_>>>,
+        precomputed: &[Option<blake3::Hash>],
+    ) -> io::Result<()> {
+        if staged.len() != self.spec.entries.len() || precomputed.len() != self.spec.entries.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staged file count does not match journal specification",
+            ));
+        }
+        let mut next = Vec::with_capacity(self.spec.entries.len());
+        for (file, &known) in staged.iter_mut().zip(precomputed) {
+            let digest = match (file, known) {
+                (Some(_), Some(digest)) => Some(digest),
+                (Some(file), None) => {
+                    file.file().rewind()?;
+                    Some(hash_file(file.file())?)
+                }
+                (None, _) => None,
+            };
+            next.push(digest);
+        }
+        let pending = self.begin(self.spec.record_next_digests.then_some(next.as_slice()))?;
+        let result = staged
+            .into_iter()
+            .zip(self.spec.entries)
+            .try_for_each(|(file, &(name, _))| match file {
+                Some(mut file) => file.publish(name, true),
+                None => remove_if_present(self.directory, name),
+            })
+            .and_then(|()| {
+                if self.publication_matches(&next)? {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(
+                        "published files do not match their expected digests",
+                    ))
+                }
+            });
+        if let Err(error) = result {
+            pending
+                .rollback_planned()
+                .and_then(|()| pending.finish())
+                .map_err(|rollback| {
+                    io::Error::other(format!(
+                        "publication failed ({error}); recovery failed ({rollback})"
+                    ))
+                })?;
+            return Err(error);
+        }
+        pending.finish()
+    }
+
+    fn publication_matches(&self, next: &[Option<blake3::Hash>]) -> io::Result<bool> {
+        for (&(name, _), expected) in self.spec.entries.iter().zip(next) {
+            match (
+                optional_not_found(self.directory.open_file(name))?,
+                expected,
+            ) {
+                (Some(mut file), Some(digest)) => {
+                    if hash_file(&mut file)? != *digest {
+                        return Ok(false);
+                    }
+                }
+                (None, None) => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    fn remove_backups_with<E>(
+        &self,
+        map_io: &mut impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
+    ) -> Result<(), E> {
+        remove_backups_with(self.directory, &self.spec, map_io)
+    }
+}
+
+impl PendingJournal<'_, '_> {
+    /// BLAKE3 digests of the pre-existing target files backed up by [`JournaledDirCommit::begin`].
+    #[must_use]
+    pub fn previous(&self) -> &[Option<blake3::Hash>] {
+        &self.previous
+    }
+
+    /// Validates all backups and restores every slot to its pre-commit state.
+    pub fn rollback_planned(&self) -> io::Result<()> {
+        rollback_planned(self.directory, &self.spec, &self.previous, &mut |_, _, e| e)
+    }
+
+    /// Restores slots `0..count` in reverse order, attempting every slot and returning the first error.
+    pub fn rollback_prefix_with<E>(
+        &self,
+        count: usize,
+        mut map_io: impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
+    ) -> Result<(), E> {
+        let limit = count.min(self.previous.len());
+        rollback_reverse(
+            self.directory,
+            &self.spec,
+            &self.previous[..limit],
+            &mut map_io,
+        )
+    }
+
+    /// Syncs directory entries, removes the durable journal marker, and cleans up backup copies.
+    pub fn finish(self) -> io::Result<()> {
+        self.finish_with(|_, _, error| error)
+    }
+
+    /// Like [`Self::finish`], mapping I/O failures through `map_io`.
+    pub fn finish_with<E>(
+        self,
+        mut map_io: impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
+    ) -> Result<(), E> {
+        finish_commit_with(self.directory, &self.spec, self.journal, &mut map_io)
+    }
+}
+
+/// Computes the BLAKE3 digest of the remaining bytes of an open file.
+pub fn hash_file(file: &mut File) -> io::Result<blake3::Hash> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(file)?;
+    Ok(hasher.finalize())
+}
+
+/// Maps [`io::ErrorKind::NotFound`] to `Ok(None)`.
+pub fn optional_not_found<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn backup_file(
+    directory: &SafeDir,
+    mut original: File,
+    backup_name: &str,
+    public: bool,
+) -> io::Result<blake3::Hash> {
+    let mut staged = directory.stage_file(public)?;
+    io::copy(&mut original, staged.file())?;
+    staged.file().sync_all()?;
+    staged.file().rewind()?;
+    let digest = hash_file(staged.file())?;
+    staged.publish(backup_name, true)?;
+    Ok(digest)
+}
+
+fn write_journal(
+    file: &mut File,
+    spec: &JournalSpec<'_>,
+    next: Option<&[Option<blake3::Hash>]>,
+    previous: &[Option<blake3::Hash>],
+) -> io::Result<()> {
+    file.write_all(spec.magic)?;
+    if spec.record_next_digests
+        && let Some(next) = next
+    {
+        for digest in next {
+            file.write_all(digest.unwrap_or(ABSENT_DIGEST).as_bytes())?;
+        }
+    }
+    for old in previous {
+        file.write_all(&[u8::from(old.is_some())])?;
+        file.write_all(old.unwrap_or(ABSENT_DIGEST).as_bytes())?;
+    }
+    Ok(())
+}
+
+type DigestList = Vec<Option<blake3::Hash>>;
+
+fn read_journal(
+    file: &mut File,
+    spec: &JournalSpec<'_>,
+) -> io::Result<(Option<DigestList>, DigestList)> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid pending recovery record",
+        )
+    };
+    if file.metadata()?.len() != spec.record_bytes() {
+        return Err(invalid());
+    }
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic)?;
+    if &magic != spec.magic {
+        return Err(invalid());
+    }
+    let next = if spec.record_next_digests {
+        let mut digests = Vec::with_capacity(spec.entries.len());
+        for _ in 0..spec.entries.len() {
+            let digest = read_digest(file)?;
+            digests.push((digest != ABSENT_DIGEST).then_some(digest));
+        }
+        Some(digests)
+    } else {
+        None
+    };
+    let mut previous = Vec::with_capacity(spec.entries.len());
+    for _ in 0..spec.entries.len() {
+        let mut present = [0];
+        file.read_exact(&mut present)?;
+        let digest = read_digest(file)?;
+        match present[0] {
+            0 if digest == ABSENT_DIGEST => previous.push(None),
+            1 => previous.push(Some(digest)),
+            _ => return Err(invalid()),
+        }
+    }
+    Ok((next, previous))
+}
+
+fn read_digest(file: &mut File) -> io::Result<blake3::Hash> {
+    let mut bytes = [0; 32];
+    file.read_exact(&mut bytes)?;
+    Ok(blake3::Hash::from_bytes(bytes))
+}
+
+enum RestoreAction<'a> {
+    Remove(&'a str),
+    KeepCurrent,
+    PublishBackup {
+        name: &'a str,
+        backup: StagedFile<'a>,
+    },
+}
+
+fn plan_restore<'a>(
+    directory: &'a SafeDir,
+    name: &'a str,
+    backup_name: &str,
+    previous: Option<blake3::Hash>,
+) -> io::Result<RestoreAction<'a>> {
+    let Some(previous) = previous else {
+        return Ok(RestoreAction::Remove(name));
+    };
+    if let Some(mut current) = optional_not_found(directory.open_file(name))?
+        && hash_file(&mut current)? == previous
+    {
+        return Ok(RestoreAction::KeepCurrent);
+    }
+    if let Some(mut backup) = optional_not_found(directory.open_publish_file(backup_name))? {
+        if hash_file(backup.file())? != previous {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("rollback file for {name} has an invalid digest"),
+            ));
+        }
+        return Ok(RestoreAction::PublishBackup { name, backup });
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("missing rollback file for {name}"),
+    ))
+}
+
+fn rollback_planned<E>(
+    directory: &SafeDir,
+    spec: &JournalSpec<'_>,
+    previous: &[Option<blake3::Hash>],
+    map_io: &mut impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
+) -> Result<(), E> {
+    let mut plan = Vec::with_capacity(previous.len());
+    for (index, (&(name, backup), &digest)) in spec.entries.iter().zip(previous).enumerate() {
+        plan.push((
+            index,
+            plan_restore(directory, name, backup, digest)
+                .map_err(|error| map_io(JournalOp::RestoreTarget, Some(index), error))?,
+        ));
+    }
+    for (index, action) in plan {
+        let outcome = match action {
+            RestoreAction::Remove(name) => remove_if_present(directory, name),
+            RestoreAction::KeepCurrent => Ok(()),
+            RestoreAction::PublishBackup { name, mut backup } => backup.publish(name, true),
+        };
+        outcome.map_err(|error| map_io(JournalOp::RestoreTarget, Some(index), error))?;
+    }
+    Ok(())
+}
+
+fn rollback_reverse<E>(
+    directory: &SafeDir,
+    spec: &JournalSpec<'_>,
+    previous: &[Option<blake3::Hash>],
+    map_io: &mut impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
+) -> Result<(), E> {
+    let mut failure = None;
+    for (index, &expected) in previous.iter().enumerate().rev() {
+        let (name, backup) = spec.entries[index];
+        let outcome =
+            plan_restore(directory, name, backup, expected).and_then(|action| match action {
+                RestoreAction::Remove(name) => remove_if_present(directory, name),
+                RestoreAction::KeepCurrent => Ok(()),
+                RestoreAction::PublishBackup { name, mut backup } => backup.publish(name, true),
+            });
+        if let Err(error) = outcome {
+            failure.get_or_insert_with(|| map_io(JournalOp::RestoreTarget, Some(index), error));
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+fn finish_commit_with<E>(
+    directory: &SafeDir,
+    spec: &JournalSpec<'_>,
+    journal: StagedFile<'_>,
+    map_io: &mut impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
+) -> Result<(), E> {
+    // Keep the recovery record until all published names are durable.
+    directory
+        .sync_entries()
+        .map_err(|error| map_io(JournalOp::SyncDirectory, None, error))?;
+    journal
+        .remove()
+        .map_err(|error| map_io(JournalOp::RemoveJournal, None, error))?;
+    directory
+        .sync_entries()
+        .map_err(|error| map_io(JournalOp::SyncDirectory, None, error))?;
+    remove_backups_with(directory, spec, map_io)
+}
+
+fn remove_backups_with<E>(
+    directory: &SafeDir,
+    spec: &JournalSpec<'_>,
+    map_io: &mut impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
+) -> Result<(), E> {
+    for (index, &(_, backup)) in spec.entries.iter().enumerate() {
+        remove_if_present(directory, backup)
+            .map_err(|error| map_io(JournalOp::RemoveBackup, Some(index), error))?;
+    }
+    Ok(())
+}
+
+fn remove_if_present(directory: &SafeDir, name: &str) -> io::Result<()> {
+    if let Some(file) = optional_not_found(directory.open_publish_file(name))? {
+        file.remove()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    const SPEC: JournalSpec<'static> = JournalSpec {
+        magic: b"TST1",
+        pending_name: "pending",
+        entries: &[("a.bin", ".a.bak"), ("b.bin", ".b.bak")],
+        public_backups: false,
+        record_next_digests: true,
+    };
+
+    fn stage_bytes<'a>(dir: &'a SafeDir, data: &[u8]) -> StagedFile<'a> {
+        let mut staged = dir.stage_file(false).unwrap();
+        staged.file().write_all(data).unwrap();
+        staged.file().sync_all().unwrap();
+        staged
+    }
+
+    #[test]
+    fn commit_and_crash_recovery_roll_back_partial_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SafeDir::open_root(tmp.path()).unwrap();
+        let journal = JournaledDirCommit::new(&dir, SPEC);
+
+        journal
+            .commit_staged(
+                vec![
+                    Some(stage_bytes(&dir, b"v1-a")),
+                    Some(stage_bytes(&dir, b"v1-b")),
+                ],
+                &[None, None],
+            )
+            .unwrap();
+        assert_eq!(fs::read(tmp.path().join("a.bin")).unwrap(), b"v1-a");
+        assert_eq!(fs::read(tmp.path().join("b.bin")).unwrap(), b"v1-b");
+
+        let next = [Some(blake3::hash(b"v2-a")), Some(blake3::hash(b"v2-b"))];
+        let pending = journal.begin(Some(&next)).unwrap();
+        let mut partial = stage_bytes(&dir, b"v2-a");
+        partial.publish("a.bin", true).unwrap();
+        drop(pending);
+
+        assert!(journal.has_pending().unwrap());
+        journal.recover().unwrap();
+        assert!(!journal.has_pending().unwrap());
+        assert_eq!(fs::read(tmp.path().join("a.bin")).unwrap(), b"v1-a");
+        assert_eq!(fs::read(tmp.path().join("b.bin")).unwrap(), b"v1-b");
+    }
+}

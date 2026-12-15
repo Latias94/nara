@@ -16,7 +16,7 @@ ctrlc = { version = "3.5", features = ["termination"] }
 nara_bake_lighting = { workspace = true, optional = true }
 nara_core.workspace = true
 nara_cook.workspace = true
-nara_dev_protocol.workspace = true
+nara_dev_protocol = { workspace = true, features = ["editor-ipc-transport"] }
 nara_project = { workspace = true, features = ["replay"] }
 nara_reflect = { workspace = true, features = ["serde"] }
 nara_ui = { workspace = true, features = ["fret-source"] }
@@ -28,7 +28,6 @@ blake3.workspace = true
 nara_app = { workspace = true, features = ["profiling"] }
 nara_asset = { workspace = true, features = ["cook"] }
 nara_ecs.workspace = true
-nara_editor_ipc.workspace = true
 nara_input = { workspace = true, features = ["replay"] }
 nara_manifest.workspace = true
 nara_scene = { workspace = true, features = ["cook"] }

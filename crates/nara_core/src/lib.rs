@@ -2,6 +2,8 @@
 
 mod affine;
 pub mod diagnostic;
+#[cfg(all(feature = "native-fs", any(unix, windows)))]
+pub mod fs;
 mod geometry;
 pub mod identity;
 mod layers;
@@ -12,6 +14,7 @@ pub mod source;
 pub mod time;
 pub mod vfs;
 pub mod viewport;
+pub mod wire;
 
 pub use affine::try_decompose_affine_trs;
 pub use diagnostic::{Diagnostic, DiagnosticSeverity, SourceLoc};

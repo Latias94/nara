@@ -131,19 +131,28 @@ pub fn serve_io(
             }
             Ok(())
         })?;
+    let mut write_error = None;
     for reply in replies {
-        match reply {
-            Reply::Encoded(bytes) => {
-                output.write_all(&bytes)?;
-                output.flush()?;
-            }
-            Reply::Rejected(id, error) => rpc::send_error(&mut output, &id, error)?,
+        let step = match reply {
+            Reply::Encoded(bytes) => output.write_all(&bytes).and_then(|()| output.flush()),
+            Reply::Rejected(id, error) => rpc::send_error(&mut output, &id, error),
+        };
+        if let Err(error) = step {
+            write_error = Some(error);
+            break;
         }
     }
-    match executor.join() {
-        Ok(result) => result?,
+    // Always signal shutdown and join the session executor before returning so in-flight
+    // tool work cannot outlive `serve_io` even after a stdout / pipe failure.
+    _shutdown.0.store(true, Ordering::Relaxed);
+    let executor_result = match executor.join() {
+        Ok(result) => result,
         Err(panic) => resume_unwind(panic),
+    };
+    if let Some(error) = write_error {
+        return Err(error);
     }
+    executor_result?;
     reader
         .join()
         .map_err(|_| io::Error::other("MCP input reader panicked"))?

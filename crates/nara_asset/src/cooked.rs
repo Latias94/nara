@@ -26,12 +26,7 @@ use std::{
 };
 
 #[cfg(any(unix, windows))]
-use std::{
-    fs::{self, File},
-    io::BufReader,
-    path::Path,
-    sync::Mutex,
-};
+use std::{fs::File, io::BufReader, path::Path, sync::Mutex};
 
 use nara_core::{
     AssetId,
@@ -224,13 +219,7 @@ impl NpakArchive {
     /// immutable. Short reads caused by truncation fail at the affected entry.
     #[cfg(any(unix, windows))]
     pub fn open(path: impl AsRef<Path>) -> Result<Self, NpakError> {
-        let path = path.as_ref();
-        if !fs::metadata(path)?.is_file() {
-            return Err(
-                io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file").into(),
-            );
-        }
-        Self::from_file(File::open(path)?)
+        Self::from_file(nara_core::vfs::open_regular(path.as_ref())?)
     }
 
     /// Parses the directory of an already opened file and retains it for product reads.

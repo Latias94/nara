@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Wire DTOs and local user-private IPC transports for Nara development tooling."
+
+[features]
+default = []
+editor-ipc-transport = ["dep:serde_json", "dep:thiserror", "dep:windows-sys"]
 
 [dependencies]
 blake3.workspace = true
@@ -13,8 +19,19 @@ serde.workspace = true
 [target.'cfg(any(unix, windows))'.dependencies]
 getrandom.workspace = true
 
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true, features = [
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 serde_json.workspace = true

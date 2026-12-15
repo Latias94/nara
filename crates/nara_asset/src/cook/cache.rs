@@ -530,7 +530,7 @@ fn lock_with_stop(
 }
 
 fn coordination_file(directory: &SourceDirectory) -> io::Result<File> {
-    let lock = directory.cache_file(LOCK_FILE, CacheFileAccess::Lock)?;
+    let lock = directory.open_file_with(LOCK_FILE, CacheFileAccess::Lock)?;
     if !single_link(&lock)? {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
