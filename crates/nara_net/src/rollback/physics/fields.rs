@@ -148,7 +148,13 @@ mod planar {
     fields!(RigidBody2d, mode);
     fields!(CollisionGroups2d, memberships, filters);
     fields!(PhysicsPose2d, translation, rotation);
-    fields!(PhysicsQueryFilter2d, exclude, include_sensors, groups);
+    fields!(
+        PhysicsQueryFilter2d,
+        exclude,
+        exclude_entities,
+        include_sensors,
+        groups
+    );
     fields!(
         PointGravity2d,
         center_offset,

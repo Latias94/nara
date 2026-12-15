@@ -128,7 +128,7 @@ fn publication(app: &App, asset: AssetHandleId) -> (AssetVersion, AssetSlotRevis
     let states = app.world().resource::<AssetStates>();
     (
         states.state(asset).unwrap().usable_version().unwrap(),
-        states.published_slot_revision(asset).unwrap().clone(),
+        *states.published_slot_revision(asset).unwrap(),
     )
 }
 

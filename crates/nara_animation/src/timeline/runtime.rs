@@ -736,7 +736,7 @@ fn commit(world: &mut World) {
             player.time_secs = sample.step.cursor.time as f32;
             player.seek = None;
             player.error = None;
-            player.revision = Some((sample.controls.timeline, sample.revision.clone()));
+            player.revision = Some((sample.controls.timeline, sample.revision));
             if sample.step.finished {
                 player.state = TimelinePlaybackState::Finished;
             }

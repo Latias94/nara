@@ -203,7 +203,7 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
     assert_eq!(draw(&mut renderer, world), red);
     let states = world.resource::<AssetStates>();
     let usable = states.version(handle.id());
-    let revision = states.published_slot_revision(handle.id()).unwrap().clone();
+    let revision = *states.published_slot_revision(handle.id()).unwrap();
     for source in [
         "return vec3f(1.0;",
         "return 1.0;",

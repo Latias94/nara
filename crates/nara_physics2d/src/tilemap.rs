@@ -293,7 +293,7 @@ pub(super) fn hydrate_scene_tilemap_colliders(
             continue;
         };
         let scale = global.and_then(tile_scale).unwrap_or(Vec2::ZERO);
-        let grid_source = GridSource::Cooked(handle, revision.clone());
+        let grid_source = GridSource::Cooked(handle, *revision);
         if built.as_ref().is_some_and(|built| {
             !built.grid_changed
                 && built.source == grid_source

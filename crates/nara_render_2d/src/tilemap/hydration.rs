@@ -119,7 +119,7 @@ fn hydrate_tilemaps(
                 let visual =
                     TileSet::from_image(image, tileset.layout).with_sampler(tileset.sampler);
                 let new = new.take();
-                let revision = revision.clone();
+                let revision = *revision;
                 let source_revision = source.last_changed();
                 commands.entity(entity).queue_handled(
                     move |mut entity: EntityWorldMut| {

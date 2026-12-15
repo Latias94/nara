@@ -463,7 +463,7 @@ impl Clone for NodeState {
                 handle: *handle,
                 play_id: *play_id,
                 elapsed: *elapsed,
-                revision: revision.clone(),
+                revision: *revision,
             },
             Self::Blend { cycles } => Self::Blend { cycles: *cycles },
             Self::Blend2D {

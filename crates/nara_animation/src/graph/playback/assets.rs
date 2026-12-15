@@ -64,7 +64,7 @@ pub(super) fn resolve_graph(
     let graph = graph.clone();
     let resolution = request_links(world, &graph, true).map(|clips| ResolvedGraph {
         handle,
-        revision: revision.clone(),
+        revision,
         graph,
         resident_clips: if all_resident(world, &clips) {
             clip_stamp(world)

@@ -324,10 +324,7 @@ impl ColliderAssets<'_> {
         }
         let hulls = sets
             .iter()
-            .map(|(&reference, set)| {
-                set.as_ref()
-                    .map(|(_, revision)| (reference, revision.clone()))
-            })
+            .map(|(&reference, set)| set.as_ref().map(|(_, revision)| (reference, *revision)))
             .collect::<Option<Vec<_>>>()?;
         let sets = sets
             .into_values()

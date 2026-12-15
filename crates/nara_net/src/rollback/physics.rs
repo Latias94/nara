@@ -83,6 +83,7 @@ mod two_d {
             for e in entities_with::<CharacterMotor2d>(world) {
                 let filter = &world.get::<CharacterMotor2d>(e).unwrap().filter;
                 related.extend(filter.exclude);
+                related.extend(filter.exclude_entities.into_iter().flatten());
             }
             for e in entities_with::<OneWayPassThrough2d>(world) {
                 related.extend(

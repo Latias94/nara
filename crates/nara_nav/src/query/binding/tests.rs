@@ -98,7 +98,7 @@ fn runtime_reload_preserves_last_good_link_and_invalidates_handles_on_commit() {
     let query = app.world().resource::<NavMesh3dQuery>();
     let binding = query.asset_binding().unwrap();
     assert_eq!(binding.target, NavBindingTarget::Product(product));
-    let old_revision = binding.last_accepted_revision.clone().unwrap();
+    let old_revision = binding.last_accepted_revision.unwrap();
     let old_path = query.find_path(TAKEOFF, GOAL, 0.0).unwrap();
     let old_link = old_path.links()[0];
     assert_eq!(old_link.tag, 10);
@@ -196,9 +196,7 @@ fn reinserted_slot_reapplies_carves_and_preserves_filter_overrides() {
         .asset_binding()
         .unwrap()
         .last_accepted_revision
-        .as_ref()
-        .unwrap()
-        .clone();
+        .unwrap();
     assert!(query.set_carves(vec![Carve {
         base: LANDING.as_dvec3(),
         radius: 0.2,

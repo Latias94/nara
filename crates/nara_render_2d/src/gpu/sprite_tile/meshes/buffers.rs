@@ -127,7 +127,7 @@ impl MeshBuffers2d {
             ),
         };
         revisions.push(Residence {
-            revision: mesh.revision.clone(),
+            revision: mesh.revision,
             buffers: buffers.clone(),
             last_used: frame,
         });

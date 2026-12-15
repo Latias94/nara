@@ -197,7 +197,7 @@ impl LiveMaterialSnapshots {
                 resolved.material_gen = next_material_gen();
                 resolved.shader = Arc::clone(shader);
             }
-            source.revision = revision.clone();
+            source.revision = *revision;
         }
         Some(resolved)
     }
