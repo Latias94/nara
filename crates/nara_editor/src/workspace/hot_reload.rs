@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -12,18 +13,19 @@ use std::{
 use anyhow::{Context as _, Result};
 use nara_asset::watch::{AssetWatcher, RELOAD_RETRY_DELAYS, is_transient_reload_error};
 use nara_core::{AssetId, vfs::DirAssetSource};
-use nara_editor_core::{EditorProject, EditorSession, ProjectError};
+use nara_editor_core::{DocumentStamp, EditorDocument, EditorProject, EditorSession, ProjectError};
+use nara_scene::authoring::SceneDocument;
 
 use crate::viewport::PreviewAssets;
 
-const PREVIEW: u8 = 1;
-const EXTERNAL: u8 = 2;
-const DISCOVER: u8 = 4;
+pub(super) const PREVIEW: u8 = 1;
+pub(super) const EXTERNAL: u8 = 2;
+pub(super) const DISCOVER: u8 = 4;
 const WATCH_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReloadGuard {
-    pub scene: u64,
+    pub scene: DocumentStamp,
     pub index: u64,
     pub active_asset: Option<AssetId>,
     pub dirty: bool,
@@ -36,19 +38,21 @@ pub struct ReloadRequest {
     pub session: EditorSession,
     pub assets: Arc<PreviewAssets>,
     pub flags: u8,
+    pub sources: BTreeMap<AssetId, SceneDocument>,
 }
 
 pub struct PreparedReload {
     pub guard: ReloadGuard,
     pub project: EditorProject,
-    pub session: EditorSession,
-    pub scene_changed: bool,
+    pub disk: Option<EditorDocument>,
+    pub prefabs: BTreeMap<AssetId, SceneDocument>,
     pub assets: PreviewAssets,
 }
 
 pub enum HotReloadMessage {
     ChangesDetected(u8),
-    Prepared(Result<Box<PreparedReload>, String>),
+    Prepared(u8, Result<Box<PreparedReload>, String>),
+    WorkerExited,
     Warning(String),
 }
 
@@ -71,7 +75,7 @@ pub struct HotReload {
     last_error: Option<String>,
     watcher_thread: Option<JoinHandle<()>>,
     loader_thread: Option<JoinHandle<()>>,
-    in_flight: bool,
+    in_flight: Option<u8>,
 }
 
 impl HotReload {
@@ -80,7 +84,7 @@ impl HotReload {
         asset_directory: PathBuf,
         initially_empty: bool,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let requests = Arc::new(AtomicU8::new(
             PREVIEW | if initially_empty { EXTERNAL } else { 0 },
         ));
@@ -96,6 +100,10 @@ impl HotReload {
         let watcher_thread = thread::Builder::new()
             .name("nara-editor-watch".into())
             .spawn(move || {
+                let _exit = WorkerExit {
+                    tx: w_tx.clone(),
+                    wake: w_wake.clone(),
+                };
                 let watcher = match AssetWatcher::under(&project_root, &asset_directory)
                     .with_context(|| format!("Could not watch '{}'", asset_directory.display()))
                 {
@@ -106,6 +114,7 @@ impl HotReload {
                         None
                     }
                 };
+                let mut tick = std::time::Instant::now();
                 while !w_stop.load(Ordering::Relaxed) {
                     let external =
                         match watcher.as_ref().map(AssetWatcher::take_changed).transpose() {
@@ -126,10 +135,14 @@ impl HotReload {
                         }
                         fire_wake(&w_wake);
                     }
+                    // ControlTransport is polled by the owner, including when the UI is idle.
+                    if tick.elapsed() >= Duration::from_millis(75) {
+                        tick = std::time::Instant::now();
+                        fire_wake(&w_wake);
+                    }
                     thread::sleep(WATCH_INTERVAL);
                 }
-            })
-            .ok();
+            })?;
 
         let l_stop = Arc::clone(&stop);
         let l_tx = msg_tx;
@@ -137,23 +150,36 @@ impl HotReload {
         let loader_thread = thread::Builder::new()
             .name("nara-editor-assets".into())
             .spawn(move || {
+                let _exit = WorkerExit {
+                    tx: l_tx.clone(),
+                    wake: l_wake.clone(),
+                };
                 while let Ok(request) = prepare_rx.recv() {
                     if l_stop.load(Ordering::Relaxed) {
                         break;
                     }
+                    let flags = request.flags;
                     let result = prepare_with_retries(request, &l_stop);
                     if l_stop.load(Ordering::Relaxed) {
                         break;
                     }
                     let _ = l_tx.send(HotReloadMessage::Prepared(
+                        flags,
                         result.map(Box::new).map_err(|error| format!("{error:#}")),
                     ));
                     fire_wake(&l_wake);
                 }
-            })
-            .ok();
+            });
+        let loader_thread = match loader_thread {
+            Ok(handle) => handle,
+            Err(error) => {
+                stop.store(true, Ordering::Relaxed);
+                let _ = watcher_thread.join();
+                return Err(error);
+            }
+        };
 
-        Self {
+        Ok(Self {
             assets: Arc::new(PreviewAssets::default()),
             requests,
             stop,
@@ -161,10 +187,10 @@ impl HotReload {
             messages: msg_rx,
             prepare_tx: Some(prepare_tx),
             last_error: None,
-            watcher_thread,
-            loader_thread,
-            in_flight: false,
-        }
+            watcher_thread: Some(watcher_thread),
+            loader_thread: Some(loader_thread),
+            in_flight: None,
+        })
     }
 
     pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
@@ -188,24 +214,25 @@ impl HotReload {
     }
 
     pub fn is_in_flight(&self) -> bool {
-        self.in_flight
+        self.in_flight.is_some()
     }
 
     pub fn submit_prepare(&mut self, request: ReloadRequest) -> bool {
+        let flags = request.flags;
         if self
             .prepare_tx
             .as_ref()
             .is_some_and(|tx| tx.send(request).is_ok())
         {
-            self.in_flight = true;
+            self.in_flight = Some(flags);
             true
         } else {
             false
         }
     }
 
-    pub fn finish_in_flight(&mut self) {
-        self.in_flight = false;
+    pub fn finish_in_flight(&mut self) -> u8 {
+        self.in_flight.take().unwrap_or_default()
     }
 
     pub fn set_assets(&mut self, assets: PreviewAssets) {
@@ -219,6 +246,18 @@ impl HotReload {
         }
         self.last_error = Some(error);
         true
+    }
+}
+
+struct WorkerExit {
+    tx: Sender<HotReloadMessage>,
+    wake: WakeSlot,
+}
+
+impl Drop for WorkerExit {
+    fn drop(&mut self) {
+        let _ = self.tx.send(HotReloadMessage::WorkerExited);
+        fire_wake(&self.wake);
     }
 }
 
@@ -244,6 +283,7 @@ fn prepare_with_retries(request: ReloadRequest, stop: &AtomicBool) -> Result<Pre
             request.session.snapshot_for_background()?,
             Arc::clone(&request.assets),
             request.flags,
+            &request.sources,
         );
         match attempt {
             Ok(prepared) => return Ok(prepared),
@@ -267,8 +307,10 @@ fn prepare_once(
     mut session: EditorSession,
     previous_assets: Arc<PreviewAssets>,
     flags: u8,
+    sources: &BTreeMap<AssetId, SceneDocument>,
 ) -> Result<PreparedReload> {
-    let mut scene_changed = false;
+    let mut disk = None;
+    let mut prefabs = BTreeMap::new();
     if flags & (EXTERNAL | DISCOVER) != 0 {
         if flags & DISCOVER != 0 {
             project.refresh_assets().map_err(project_reload_error)?;
@@ -276,7 +318,7 @@ fn prepare_once(
             project.rescan_assets().map_err(project_reload_error)?;
         }
         let schemas = session.registry().catalog().components();
-        let disk = guard
+        disk = guard
             .active_asset
             .map(|id| {
                 project
@@ -289,10 +331,11 @@ fn prepare_once(
             .as_ref()
             .filter(|_| !guard.dirty)
             .map_or(session.document().scene(), |disk| disk.scene());
-        let prefabs = project
+        prefabs = project
             .reload_prefabs(source, schemas)
             .map_err(project_reload_error)?;
-        scene_changed = session.reload_sources(disk, prefabs)?;
+        prefabs.extend(sources.clone());
+        session.reload_sources(disk.clone(), prefabs.clone())?;
     }
     let source = DirAssetSource::new(project.directory())?;
     let assets = PreviewAssets::load(
@@ -304,8 +347,8 @@ fn prepare_once(
     Ok(PreparedReload {
         guard,
         project,
-        session,
-        scene_changed,
+        disk,
+        prefabs,
         assets,
     })
 }
@@ -316,4 +359,25 @@ fn project_reload_error(error: ProjectError) -> anyhow::Error {
         ProjectError::Io(error) => error.into(),
         error => error.into(),
     }
+}
+#[cfg(test)]
+#[test]
+fn worker_exit_clears_in_flight_and_restarts_with_original_intent() {
+    let (_copy, mut ws) = super::fixture();
+    let hr = ws.hot_reload.as_mut().unwrap();
+    hr.in_flight = Some(EXTERNAL | DISCOVER);
+    drop(hr.prepare_tx.take());
+    hr.loader_thread.take().unwrap().join().unwrap();
+    assert!(ws.poll_hot_reload(true));
+    assert!(!ws.hot_reload.as_ref().unwrap().is_in_flight());
+    assert_eq!(
+        ws.pending_reload_flags & (EXTERNAL | DISCOVER),
+        EXTERNAL | DISCOVER
+    );
+    assert!(
+        ws.console
+            .entries()
+            .iter()
+            .any(|line| line.message.contains("worker exited"))
+    );
 }

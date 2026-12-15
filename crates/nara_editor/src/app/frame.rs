@@ -1,0 +1,293 @@
+use super::*;
+impl EditorApp {
+    pub(super) fn sync_shared_bindings(&self, store: &mut DataStore) {
+        let Some(ws) = &self.workspace else {
+            set_bool(store, "nara.project.open", false);
+            set_str(store, "nara.project.name", "No Project");
+            return;
+        };
+        let playing = ws.status.is_playing();
+        set_bool(store, "nara.project.open", true);
+        set_str(store, "nara.project.name", ws.project_name());
+        set_bool(
+            store,
+            "nara.project.trusted",
+            ws.trust == ProjectTrust::Trusted,
+        );
+        set_bool(store, "nara.play.active", playing);
+        set_str(store, "nara.play.status_label", ws.status.label());
+        for (binding, id) in [
+            ("nara.play.can_start", CMD_PLAY),
+            ("nara.play.can_pause", CMD_PAUSE),
+            ("nara.play.can_step", CMD_STEP),
+            ("nara.play.can_stop", CMD_STOP),
+        ] {
+            set_bool(
+                store,
+                binding,
+                action(id).is_some_and(|a| a.enabled(Some(ws))),
+            );
+        }
+        set_str(
+            store,
+            "nara.play.steps_label",
+            if ws.steps > 0 {
+                format!("Step {}", ws.steps)
+            } else {
+                String::new()
+            },
+        );
+        set_i64(store, "nara.live.count", ws.live_deltas.len() as i64);
+        set_bool(store, "nara.live.post_play_open", ws.post_play_review_open);
+        set_str(store, "nara.live.post_play_summary", &ws.post_play_summary);
+    }
+
+    pub(super) fn sync_scene_pane(&mut self, store: &mut DataStore) {
+        self.sync_shared_bindings(store);
+        set_bool(store, "nara.palette.open", self.palette_open);
+        set_value(
+            store,
+            "nara.scene.menus",
+            menu_bar_items(self.workspace.as_ref()),
+        );
+        let query = get_str(store, "nara.palette.query")
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        set_value(
+            store,
+            "nara.palette.rows",
+            palette_items(&query, self.workspace.as_ref()),
+        );
+
+        if let Some(ws) = &self.workspace {
+            let tabs: Vec<_> = ws
+                .tabs
+                .iter()
+                .enumerate()
+                .map(|(idx, tab)| {
+                    obj([
+                        ("id", UiValue::U64(idx as u64 + 1)),
+                        ("title", tab.title.as_str().into()),
+                        ("active", UiValue::Bool(idx == ws.active_tab)),
+                        (
+                            "dirty",
+                            UiValue::Bool(ws.documents.session(tab.id).is_ok_and(|s| s.is_dirty())),
+                        ),
+                    ])
+                })
+                .collect();
+            set_value(store, "nara.scene.tabs", list(tabs));
+            set_value(
+                store,
+                "nara.scene.tools",
+                toolbar_items(
+                    Some(ws),
+                    self.viewport.show_grid,
+                    self.viewport.show_colliders,
+                ),
+            );
+            set_value(
+                store,
+                "nara.scene.active_tool",
+                UiValue::U64(tool_to_id(self.viewport.tool)),
+            );
+            let badge = if ws.status.is_playing() {
+                format!(
+                    "PLAYING · {} · {}",
+                    self.viewport.mode.label(),
+                    ws.status.label()
+                )
+            } else {
+                format!("{} · {:?}", self.viewport.mode.label(), self.viewport.tool)
+            };
+            set_str(store, "nara.scene.hud_badge", badge);
+            set_str(
+                store,
+                "nara.scene.hud_camera",
+                self.viewport.camera_summary(),
+            );
+
+            let status = if let Some(err) = &self.viewport.last_error {
+                format!("Viewport error: {err}")
+            } else {
+                ws.delivery_summary()
+            };
+            set_str(store, "nara.status.text", status);
+            let sel_len = ws.session().selection().entities().len();
+            set_str(
+                store,
+                "nara.status.metric",
+                format!(
+                    "{sel_len} selected · {} sprites · Undo:{}",
+                    self.viewport.stats().extraction.extracted_sprites,
+                    if ws.session().can_undo() { "yes" } else { "no" }
+                ),
+            );
+            set_value(
+                store,
+                "nara.status.frame",
+                UiValue::F64(self.viewport.stats().rendered_frames as f64),
+            );
+        }
+
+        // Close confirmation modal bindings
+        let close_open = self.pending_close.is_some();
+        set_bool(store, "nara.close.open", close_open);
+        if close_open {
+            let has_drafts = self.inspector_panel.has_drafts();
+            let has_dirty = self
+                .workspace
+                .as_ref()
+                .is_some_and(Workspace::has_dirty_documents);
+            set_bool(store, "nara.close.has_drafts", has_drafts);
+            set_bool(store, "nara.close.has_dirty", has_dirty);
+            set_str(
+                store,
+                "nara.close.title",
+                if has_drafts {
+                    "Review Inspector drafts before closing?"
+                } else {
+                    "Save unsaved scene changes before closing?"
+                },
+            );
+            set_str(
+                store,
+                "nara.close.detail",
+                if has_drafts {
+                    "You have uncommitted Inspector text edits. Review or discard them before exiting Nara Editor."
+                } else {
+                    "Save writes all modified scenes and prefabs to disk. Discard closes Nara Editor without saving."
+                },
+            );
+        }
+
+        // Prefab Apply confirmation modal bindings
+        let prefab_open = self.inspector_panel.pending_prefab_apply.is_some();
+        set_bool(store, "nara.prefab.open", prefab_open);
+        if let Some((_, edit)) = &self.inspector_panel.pending_prefab_apply {
+            set_bool(store, "nara.prefab.blocked", false);
+            set_str(
+                store,
+                "nara.prefab.detail",
+                format!(
+                    "Apply {} to the shared prefab and clear this override? Undo restores both documents.",
+                    edit.address
+                ),
+            );
+        }
+    }
+
+    pub(super) fn prepare_frame(
+        &mut self,
+        id: SurfaceId,
+        ui: &mut HostedSurface,
+        gpu: &mut SharedGpuContext,
+        input: SurfaceFrameInput,
+        text: &mut TextLayoutCache,
+    ) -> FrameRequests {
+        let mut siblings = Vec::new();
+        let has_drafts = self.inspector_panel.has_drafts();
+        if id == SCENE {
+            if let Some(ws) = &mut self.workspace {
+                if ws.poll_background(has_drafts) {
+                    self.dirty_panes = PANE_BITS_ALL;
+                    siblings = Self::all_siblings();
+                }
+                self.viewport.sync_scene(
+                    ws.session().preview_scene(),
+                    ws.preview_assets(),
+                    ws.preview_revision(),
+                    ws.session().selection().entities(),
+                );
+            }
+            if ui
+                .tree
+                .bounds(ui.root)
+                .is_none_or(|b| (b.width, b.height) != input.render_surface().logical_size())
+            {
+                let _ = ui.layout_with_app(SCENE, input, text, self);
+            }
+            if let Some(ws) = &self.workspace {
+                let scale = input.render_surface().scale_factor();
+                let rendered = self.viewport.render_if_needed(
+                    &self.instance,
+                    gpu,
+                    &mut ui.tree,
+                    self.viewport_node,
+                    scale,
+                    ws.session(),
+                );
+                if rendered {
+                    siblings = Self::all_siblings();
+                }
+            }
+            self.sync_scene_pane(&mut ui.store);
+
+            // Capture full ScenePane workbench screenshot after layout + draw_list exists
+            if !self.workbench_capture_done
+                && let Some(path) = self
+                    .verify
+                    .as_mut()
+                    .and_then(|v| v.want_workbench_screenshot.take())
+            {
+                let _ = ui.step_with_app(SCENE, input, text, self);
+                if let Err(error) = self.capture_scene_surface_png(ui, gpu, text, &path) {
+                    eprintln!("Workbench screenshot failed: {error:#}");
+                }
+                self.workbench_capture_done = true;
+            }
+
+            // Advance automated verification driver if enabled
+            if let (Some(verify), Some(ws)) = (&mut self.verify, &mut self.workspace) {
+                let mut verify_cmds = Vec::new();
+                let mutated = verify.tick(
+                    ws,
+                    &mut self.viewport,
+                    self.dock_items,
+                    self.last_dock_surface.as_ref(),
+                    self.gpu_errors.as_ref(),
+                    &mut verify_cmds,
+                );
+                if mutated {
+                    self.dirty_panes = PANE_BITS_ALL;
+                    siblings = Self::all_siblings();
+                }
+                if !verify_cmds.is_empty()
+                    && let Some(proxy) = &self.proxy
+                {
+                    let _ = proxy.send_event(HostEvent::Commands(verify_cmds));
+                }
+            }
+            self.dirty_panes &= !PANE_BIT_SCENE;
+        } else if let Some(ws) = &self.workspace {
+            let bit = pane_bit(id);
+            let force = (self.dirty_panes & bit) != 0;
+            self.dirty_panes &= !bit;
+            self.sync_shared_bindings(&mut ui.store);
+            match id {
+                HIERARCHY => self.hierarchy_panel.sync(&mut ui.store, ws, force),
+                INSPECTOR => {
+                    self.inspector_panel
+                        .sync(&mut ui.store, ws, self.inspector_floating, force)
+                }
+                ASSETS => self.assets_panel.sync(&mut ui.store, ws, force),
+                CONSOLE => self
+                    .console_panel
+                    .sync(&mut ui.store, ws, self.console_floating, force),
+                _ => {}
+            }
+        }
+
+        let redraw = if id == SCENE
+            && (self.viewport.has_requested_frames()
+                || self.verify.as_ref().is_some_and(|v| !v.finished()))
+        {
+            RedrawPolicy::Continuous
+        } else {
+            RedrawPolicy::OnDemand
+        };
+
+        FrameRequests { redraw, siblings }
+    }
+}

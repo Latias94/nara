@@ -6,7 +6,8 @@ mod snap;
 
 use std::collections::HashSet;
 
-use nara_core::EntityUuid;
+use crate::{DocumentWorkspace, EditorGesture};
+use nara_core::{DocumentId, EntityUuid};
 use nara_reflect::{ComponentCodecError, ComponentSchemaVersion, ComponentTypeId, Schema};
 use nara_scene::authoring::{SceneComponent, SceneComponentError};
 use thiserror::Error;
@@ -37,6 +38,53 @@ impl From<ComponentCodecError> for GizmoTransformError {
     }
 }
 
+pub(crate) trait GestureTarget {
+    fn poll(&mut self) -> Result<(), EditorError>;
+    fn session(&self) -> Result<&EditorSession, EditorError>;
+    fn begin_lease(
+        &mut self,
+        entities: impl Iterator<Item = EntityUuid>,
+    ) -> Result<GizmoLease, EditorError>;
+    fn edit(&mut self, owner: &EditorGesture, command: EditorCommand) -> Result<bool, EditorError>;
+}
+
+impl GestureTarget for EditorSession {
+    fn poll(&mut self) -> Result<(), EditorError> {
+        self.poll_gizmo_lease();
+        Ok(())
+    }
+    fn session(&self) -> Result<&EditorSession, EditorError> {
+        Ok(self)
+    }
+    fn begin_lease(
+        &mut self,
+        entities: impl Iterator<Item = EntityUuid>,
+    ) -> Result<GizmoLease, EditorError> {
+        self.begin_gizmo_gesture(entities)
+    }
+    fn edit(&mut self, owner: &EditorGesture, command: EditorCommand) -> Result<bool, EditorError> {
+        self.apply_gesture(owner, command)
+    }
+}
+
+impl GestureTarget for (&mut DocumentWorkspace, DocumentId) {
+    fn poll(&mut self) -> Result<(), EditorError> {
+        self.0.poll_gizmo_lease().map(drop)
+    }
+    fn session(&self) -> Result<&EditorSession, EditorError> {
+        self.0.session(self.1)
+    }
+    fn begin_lease(
+        &mut self,
+        entities: impl Iterator<Item = EntityUuid>,
+    ) -> Result<GizmoLease, EditorError> {
+        self.0.begin_gizmo_gesture(self.1, entities)
+    }
+    fn edit(&mut self, owner: &EditorGesture, command: EditorCommand) -> Result<bool, EditorError> {
+        self.0.apply_gesture(self.1, owner, command)
+    }
+}
+
 /// One leased edit over a fixed set of hierarchy roots. All samples use the press baseline.
 #[derive(Debug)]
 #[must_use = "commit or cancel the selection gesture"]
@@ -57,12 +105,13 @@ struct TransformTarget<T, A> {
 
 impl<T: Schema + Copy + Default + PartialEq, A: Copy + Default> GizmoSession<T, A> {
     pub(crate) fn begin(
-        session: &mut EditorSession,
+        target: &mut impl GestureTarget,
         parent_world: impl Fn(EntityUuid) -> Option<A>,
         finite_transform: impl Fn(T) -> bool,
         invertible_parent: impl Fn(A) -> bool,
     ) -> Result<Option<Self>, GizmoTransformError> {
-        session.poll_gizmo_lease();
+        target.poll()?;
+        let session = target.session()?;
         if session.gesture_active() {
             return Err(EditorError::GestureActive.into());
         }
@@ -110,7 +159,7 @@ impl<T: Schema + Copy + Default + PartialEq, A: Copy + Default> GizmoSession<T, 
         let component = ComponentTypeId::new(T::COMPONENT_ID);
         session.registry().editable(&component)?;
         let version = T::type_schema()?.version();
-        let lease = session.begin_gizmo_gesture(targets.iter().map(|target| target.entity))?;
+        let lease = target.begin_lease(targets.iter().map(|target| target.entity))?;
         Ok(Some(Self {
             lease,
             component,
@@ -121,11 +170,11 @@ impl<T: Schema + Copy + Default + PartialEq, A: Copy + Default> GizmoSession<T, 
 
     pub(crate) fn apply(
         &mut self,
-        session: &mut EditorSession,
+        target: &mut impl GestureTarget,
         sample: impl Fn(EntityUuid, T, A) -> Result<T, GizmoTransformError>,
     ) -> Result<bool, GizmoTransformError> {
         let owner = self.lease.gesture();
-        if !session.owns_gesture(owner) {
+        if !target.session()?.owns_gesture(owner) {
             return Err(EditorError::StaleGesture.into());
         }
         let mut edits = Vec::new();
@@ -159,11 +208,36 @@ impl<T: Schema + Copy + Default + PartialEq, A: Copy + Default> GizmoSession<T, 
         if edits.is_empty() {
             return Ok(false);
         }
-        let changed = session.apply_gesture(owner, EditorCommand::Batch(edits))?;
+        let changed = target.edit(owner, EditorCommand::Batch(edits))?;
         for (index, transform) in updated {
             self.targets[index].current = transform;
         }
         Ok(changed)
+    }
+
+    pub(crate) fn finish_in_workspace(
+        self,
+        documents: &mut DocumentWorkspace,
+        id: DocumentId,
+        commit: bool,
+    ) -> Result<bool, EditorError> {
+        let owner = self.lease.gesture();
+        if commit
+            && self
+                .targets
+                .iter()
+                .any(|target| target.current != target.original)
+        {
+            match documents.end_gesture(id, owner) {
+                Ok(changed) => return Ok(changed),
+                Err(error) => {
+                    documents.cancel_gesture(id, owner)?;
+                    return Err(error);
+                }
+            }
+        }
+        documents.cancel_gesture(id, owner)?;
+        Ok(false)
     }
 
     /// Publishes one Undo entry if the gesture changed a pose. Returning to the starting pose

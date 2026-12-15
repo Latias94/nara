@@ -96,7 +96,7 @@ pub struct HierarchyRow {
     pub has_children: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HierarchyModel {
     collapsed: Arc<BTreeSet<EntityUuid>>,
 }

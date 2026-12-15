@@ -1,8 +1,10 @@
 use super::{Gizmo2D, GizmoDelta2D};
+use crate::{DocumentWorkspace, viewport_common::GestureTarget};
 use crate::{
     EditorSession,
     viewport_common::{GizmoSession, GizmoTransformError},
 };
+use nara_core::DocumentId;
 use nara_core::{Affine2, EntityUuid, Vec2};
 use nara_scene::spatial::Transform2d;
 
@@ -31,6 +33,39 @@ impl GizmoSelection2D {
         )
     }
 
+    pub fn begin_in_workspace(
+        documents: &mut DocumentWorkspace,
+        id: DocumentId,
+        gizmo: Gizmo2D,
+        parent_world: impl Fn(EntityUuid) -> Option<Affine2>,
+    ) -> Result<Option<Self>, GizmoTransformError> {
+        Ok(GizmoSession::begin(
+            &mut (documents, id),
+            parent_world,
+            finite_transform,
+            invertible_parent,
+        )?
+        .map(|gesture| Self { gizmo, gesture }))
+    }
+
+    pub fn apply_in_workspace(
+        &mut self,
+        documents: &mut DocumentWorkspace,
+        id: DocumentId,
+        delta: GizmoDelta2D,
+    ) -> Result<bool, GizmoTransformError> {
+        self.sample(&mut (documents, id), delta)
+    }
+
+    pub fn finish_in_workspace(
+        self,
+        documents: &mut DocumentWorkspace,
+        id: DocumentId,
+        commit: bool,
+    ) -> Result<bool, GizmoTransformError> {
+        Ok(self.gesture.finish_in_workspace(documents, id, commit)?)
+    }
+
     #[must_use]
     pub const fn gizmo(&self) -> Gizmo2D {
         self.gizmo
@@ -42,6 +77,14 @@ impl GizmoSelection2D {
     pub fn apply(
         &mut self,
         session: &mut EditorSession,
+        delta: GizmoDelta2D,
+    ) -> Result<bool, GizmoTransformError> {
+        self.sample(session, delta)
+    }
+
+    fn sample(
+        &mut self,
+        session: &mut impl GestureTarget,
         delta: GizmoDelta2D,
     ) -> Result<bool, GizmoTransformError> {
         match delta {

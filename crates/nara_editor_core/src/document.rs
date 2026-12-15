@@ -42,8 +42,10 @@ pub(crate) use edits::compact_assets;
 use edits::{RowSlot, row_index, row_mut};
 use gesture::ActiveGesture;
 use history::{CommandHistory, ScenePatch};
+#[cfg(any(unix, windows))]
+pub use paired::{CloseRequirements, SavePlan};
 pub use paired::{
-    PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan, PrefabApplyWorkspace,
+    DocumentWorkspace, PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan,
 };
 pub use prefabs::PrefabFieldOverride;
 pub(crate) use prefabs::check_editable_field;
@@ -53,6 +55,12 @@ static NEXT_DOCUMENT_REVISION: AtomicU64 = AtomicU64::new(1);
 /// An incarnation of the authored document and its validated projection, including after Undo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DocumentRevision(u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DocumentStamp {
+    pub id: DocumentId,
+    pub revision: DocumentRevision,
+}
 
 impl DocumentRevision {
     fn fresh() -> Self {
@@ -395,6 +403,13 @@ impl EditorSession {
     /// The current scene projected through its prefab instances for selection and preview.
     pub fn preview_scene(&self) -> &SceneDocument {
         self.projection.scene(&self.document.scene)
+    }
+
+    pub fn stamp(&self) -> DocumentStamp {
+        DocumentStamp {
+            id: self.document.scene.id,
+            revision: self.revision,
+        }
     }
 
     pub fn revision(&self) -> DocumentRevision {

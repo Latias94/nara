@@ -28,10 +28,15 @@ pub struct PrefabFieldOverride {
     asset: AssetId,
     pub instance: EntityUuid,
     pub address: String,
+    path: PrefabOverridePath,
     pub raw: RawRon,
 }
 
 impl PrefabFieldOverride {
+    pub fn path(&self) -> &PrefabOverridePath {
+        &self.path
+    }
+
     pub fn prefab_id(&self) -> AssetId {
         self.asset
     }
@@ -64,17 +69,18 @@ impl EditorSession {
         instance
             .overrides
             .iter()
-            .filter(|(address, _)| {
-                expanded
+            .filter_map(|(address, raw)| {
+                let path = expanded
                     .parse_override(origin.instance, address, self.registry.catalog())
-                    .is_ok_and(|path| path.child_path() == origin.child_path)
-            })
-            .map(|(address, raw)| PrefabFieldOverride {
-                document: self.document.scene.id,
-                asset: instance.asset,
-                instance: origin.instance,
-                address: address.clone(),
-                raw: raw.clone(),
+                    .ok()?;
+                (path.child_path() == origin.child_path).then(|| PrefabFieldOverride {
+                    document: self.document.scene.id,
+                    asset: instance.asset,
+                    instance: origin.instance,
+                    address: address.clone(),
+                    path,
+                    raw: raw.clone(),
+                })
             })
             .collect()
     }

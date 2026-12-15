@@ -6,7 +6,7 @@ use std::{
 
 use nara_asset::{
     AssetRecord, AssetSourceKind, AssetSourcePath, ProjectAssetDatabase,
-    image::{ImageAsset, ImageColorSpace, ImageContentHash, decode_png_source},
+    image::{ImageAsset, ImageColorSpace, ImageContentHash, MAX_PNG_BYTES, decode_png_source},
 };
 use nara_core::{
     AssetId,
@@ -17,7 +17,17 @@ use nara_scene::authoring::{SceneDocument, SpriteSource};
 
 use super::{ViewportError, ViewportImageDecodeError, ViewportMaterialError, scene::typed};
 
-const MAX_PNG_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) fn supports_image(path: &str) -> bool {
+    use nara_asset::{IMAGE_IMPORTER, SuffixClassification, classify_authoring_filename};
+    matches!(
+        classify_authoring_filename(path),
+        Some(SuffixClassification::Importer {
+            importer: IMAGE_IMPORTER,
+            suffix: "png",
+            ..
+        })
+    )
+}
 const MAX_MATERIAL_BYTES: u64 = 64 * 1024;
 const MAX_SHADER_BYTES: u64 = 1024 * 1024;
 
@@ -140,6 +150,9 @@ fn image_record(
             kind: record.source_kind().clone(),
         });
     }
+    if !supports_image(record.path().as_str()) {
+        return Err(ViewportError::UnsupportedImage(record.path().to_string()));
+    }
     Ok(record)
 }
 
@@ -157,7 +170,7 @@ fn material_path<'a>(
 
 fn read_png(source: &DirAssetSource, record: &AssetRecord) -> Result<ImageAsset, ViewportError> {
     let path = record.path();
-    let bytes = read_bytes(source, path, MAX_PNG_BYTES, |source| {
+    let bytes = read_bytes(source, path, MAX_PNG_BYTES as u64, |source| {
         ViewportError::ReadImage {
             path: path.to_string(),
             source,

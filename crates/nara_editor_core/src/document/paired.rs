@@ -17,6 +17,8 @@ mod gestures;
 mod replay;
 #[cfg(any(unix, windows))]
 mod save;
+#[cfg(any(unix, windows))]
+pub use save::{CloseRequirements, SavePlan};
 mod spatial;
 
 /// Workspace-local identity shared by the two history entries of one prefab apply.
@@ -78,7 +80,7 @@ type Library = BTreeMap<AssetId, SceneDocument>;
 type Projections = BTreeMap<DocumentId, (Library, SceneProjection)>;
 
 /// Owns open sessions so no caller can advance one side of a paired history or bypass save order.
-pub struct PrefabApplyWorkspace {
+pub struct DocumentWorkspace {
     identity: DocumentRevision,
     sessions: BTreeMap<DocumentId, EditorSession>,
     sources: BTreeMap<AssetId, DocumentId>,
@@ -88,7 +90,7 @@ pub struct PrefabApplyWorkspace {
     obligations: BTreeMap<(DocumentId, EntityUuid, PrefabOverridePath), ApplyTarget>,
 }
 
-impl Default for PrefabApplyWorkspace {
+impl Default for DocumentWorkspace {
     fn default() -> Self {
         Self {
             identity: DocumentRevision::fresh(),
@@ -102,7 +104,7 @@ impl Default for PrefabApplyWorkspace {
     }
 }
 
-impl PrefabApplyWorkspace {
+impl DocumentWorkspace {
     pub fn new() -> Self {
         Self::default()
     }
@@ -157,6 +159,58 @@ impl PrefabApplyWorkspace {
         self.sessions
             .get(&document)
             .ok_or(EditorError::DocumentNotOpen(document))
+    }
+
+    /// Rebind all histories and validate their reachable projections before publishing any tab.
+    pub fn set_registry_all(
+        &mut self,
+        registry: crate::EditorRegistry,
+    ) -> Result<Vec<super::SceneDocumentError>, EditorError> {
+        self.require_idle_for_edit()?;
+        let mut diagnostics = Vec::new();
+        let mut staged = Vec::with_capacity(self.sessions.len());
+        for (&id, current) in &self.sessions {
+            let mut next = current.stage_edit();
+            diagnostics.extend(next.set_registry(registry.clone())?);
+            staged.push((id, next));
+        }
+        let refs: Vec<_> = staged.iter().map(|(id, session)| (*id, session)).collect();
+        let projections = self.validate(&self.sources, &refs, None, true)?;
+        self.publish(staged, projections);
+        Ok(diagnostics)
+    }
+
+    pub fn open_sources(&self) -> impl Iterator<Item = (AssetId, &SceneDocument)> {
+        self.sources
+            .iter()
+            .map(|(&asset, id)| (asset, self.sessions[id].document.scene()))
+    }
+
+    #[cfg(any(unix, windows))]
+    pub fn reload_sources(
+        &mut self,
+        id: DocumentId,
+        disk: Option<super::EditorDocument>,
+        mut prefabs: Library,
+    ) -> Result<bool, EditorError> {
+        self.require_idle_for_edit()?;
+        let mut next = self.session(id)?.stage_edit();
+        prefabs.extend(
+            self.open_sources()
+                .map(|(asset, scene)| (asset, scene.clone())),
+        );
+        if !next.reload_sources(disk, prefabs)?
+            && self.session(id)?.document.path() == next.document.path()
+        {
+            return Ok(false);
+        }
+        if !next.is_dirty() {
+            self.validate_saved_reload(id, next.document.scene())?;
+        }
+        let projections = self.validate(&self.sources, &[(id, &next)], None, true)?;
+        self.publish([(id, next)], projections);
+        self.prune_records();
+        Ok(true)
     }
 
     fn session_mut(&mut self, document: DocumentId) -> Result<&mut EditorSession, EditorError> {

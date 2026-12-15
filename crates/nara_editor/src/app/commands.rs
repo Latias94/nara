@@ -1,0 +1,169 @@
+use super::*;
+impl EditorApp {
+    pub(super) fn execute_command(&mut self, cmd_id: u64, commands: &mut Vec<HostCommand>) -> bool {
+        let Some(action) = action(cmd_id) else {
+            return false;
+        };
+        if !action.enabled(self.workspace.as_ref()) {
+            return false;
+        }
+        let mut changed = false;
+        match action.command {
+            Command::Palette => {
+                self.palette_open = true;
+                changed = true;
+            }
+            Command::Save => {
+                if let Some(ws) = &mut self.workspace {
+                    changed = ws.save();
+                }
+            }
+            Command::Undo => {
+                if let Some(ws) = &mut self.workspace {
+                    changed = ws.undo();
+                }
+            }
+            Command::Redo => {
+                if let Some(ws) = &mut self.workspace {
+                    changed = ws.redo();
+                }
+            }
+            Command::CreateEntity => {
+                if let Some(ws) = &mut self.workspace {
+                    let center = self.viewport.camera_2d.center().0;
+                    changed = ws.create(center, None, None).is_some();
+                }
+            }
+            Command::DeleteSelection => {
+                if let Some(ws) = &mut self.workspace {
+                    changed = ws.delete_selection();
+                }
+            }
+            Command::Frame => {
+                if let Some(ws) = &self.workspace {
+                    self.viewport
+                        .frame_selection(ws.session().selection().entities());
+                    changed = true;
+                }
+            }
+            Command::ToggleGrid => {
+                self.viewport.show_grid = !self.viewport.show_grid;
+                self.viewport.mark_dirty();
+                changed = true;
+            }
+            Command::ToggleColliders => {
+                self.viewport.show_colliders = !self.viewport.show_colliders;
+                self.viewport.mark_dirty();
+                changed = true;
+            }
+            Command::Trust => {
+                if let Some(ws) = &mut self.workspace {
+                    ws.trust_project();
+                    changed = true;
+                }
+            }
+            Command::RefreshSchema => {
+                if let Some(ws) = &mut self.workspace {
+                    ws.refresh_schema();
+                    changed = true;
+                }
+            }
+            Command::RefreshAssets => {
+                if let Some(ws) = &mut self.workspace {
+                    ws.refresh_assets();
+                    changed = true;
+                }
+            }
+            Command::Play => {
+                if let Some(ws) = &mut self.workspace {
+                    ws.play();
+                    changed = true;
+                }
+            }
+            Command::Pause => {
+                if let Some(ws) = &mut self.workspace {
+                    let ctrl = if ws.status == JobStatus::Paused {
+                        PlayControl::Resume
+                    } else {
+                        PlayControl::Pause
+                    };
+                    ws.control(ctrl);
+                    changed = true;
+                }
+            }
+            Command::Step => {
+                if let Some(ws) = &mut self.workspace {
+                    ws.control(PlayControl::Step);
+                    changed = true;
+                }
+            }
+            Command::Stop => {
+                if let Some(ws) = &mut self.workspace {
+                    ws.stop();
+                    changed = true;
+                }
+            }
+            Command::KeepLive => {
+                if let Some(ws) = &mut self.workspace {
+                    changed = ws.keep_live_all();
+                }
+            }
+            Command::FloatInspector => {
+                commands.push(if self.inspector_floating {
+                    HostCommand::DockPane(INSPECTOR)
+                } else {
+                    HostCommand::FloatPane(INSPECTOR)
+                });
+                changed = true;
+            }
+            Command::FloatConsole => {
+                commands.push(if self.console_floating {
+                    HostCommand::DockPane(CONSOLE)
+                } else {
+                    HostCommand::FloatPane(CONSOLE)
+                });
+                changed = true;
+            }
+            Command::DockAll => {
+                commands.push(HostCommand::DockPane(INSPECTOR));
+                commands.push(HostCommand::DockPane(CONSOLE));
+                commands.push(HostCommand::DockPane(HIERARCHY));
+                commands.push(HostCommand::DockPane(ASSETS));
+                changed = true;
+            }
+            Command::SaveLayout => {
+                self.save_layout_on_snapshot = true;
+                commands.push(HostCommand::SnapshotWorkspace);
+            }
+            Command::Quit => {
+                commands.push(HostCommand::Exit);
+            }
+            Command::Select => {
+                self.viewport.tool = ToolMode::Select;
+                self.viewport.mark_dirty();
+                changed = true;
+            }
+            Command::Move => {
+                self.viewport.tool = ToolMode::Move;
+                self.viewport.mark_dirty();
+                changed = true;
+            }
+            Command::Rotate => {
+                self.viewport.tool = ToolMode::Rotate;
+                self.viewport.mark_dirty();
+                changed = true;
+            }
+            Command::Scale => {
+                self.viewport.tool = ToolMode::Scale;
+                self.viewport.mark_dirty();
+                changed = true;
+            }
+            Command::Brush => {
+                self.viewport.tool = ToolMode::TileBrush;
+                self.viewport.mark_dirty();
+                changed = true;
+            }
+        }
+        changed
+    }
+}

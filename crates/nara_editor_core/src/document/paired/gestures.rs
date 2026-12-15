@@ -5,7 +5,7 @@ use crate::{
     viewport_common::{GizmoLease, GizmoLeaseInfo},
 };
 
-impl PrefabApplyWorkspace {
+impl DocumentWorkspace {
     pub fn begin_gesture(&mut self, document: DocumentId) -> Result<EditorGesture, EditorError> {
         self.require_idle_for_edit()?;
         let owner = self.session_mut(document)?.begin_gesture()?;

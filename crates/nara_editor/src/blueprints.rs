@@ -55,7 +55,7 @@ pub fn compile_editor_blueprint() -> anyhow::Result<UiBlueprint> {
         ),
         (
             "nara-editor/src/editor.fret".into(),
-            EDITOR_FRET.as_bytes().to_vec(),
+            crate::app::editor_source(EDITOR_FRET).into_bytes(),
         ),
     ];
 

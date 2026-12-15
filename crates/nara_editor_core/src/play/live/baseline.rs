@@ -116,7 +116,7 @@ impl PlayBaselineSnapshot {
         }
     }
 
-    pub(super) fn compared_values(
+    pub fn compared_values(
         &self,
         authoring: &EditorSession,
         sample: &LiveFieldSample,

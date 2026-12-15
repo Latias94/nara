@@ -8,7 +8,7 @@ use crate::spatial_ai::{
     ProposalDecisionResult, ProposalError, ProposalStatus, SpatialQueryProvider, check_references,
 };
 
-impl PrefabApplyWorkspace {
+impl DocumentWorkspace {
     pub fn with_spatial_queries(query: impl SpatialQueryProvider + 'static) -> Self {
         Self {
             proposals: ProposalStore::new(query),

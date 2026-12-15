@@ -1,0 +1,303 @@
+use super::*;
+
+pub(super) struct ActionDescriptor {
+    pub(super) command: Command,
+    id: u64,
+    group: &'static str,
+    label: &'static str,
+    tool: &'static str,
+    shortcuts: &'static [&'static str],
+    trigger: &'static str,
+}
+
+macro_rules! actions {
+    ($($id:ident: $variant:ident = $number:literal, $group:literal, $label:literal, $tool:literal, $keys:expr, $trigger:literal;)*) => {
+        #[derive(Clone,Copy)]
+        pub(super) enum Command { $($variant,)* }
+        $(pub(super) const $id: u64 = $number;)*
+        const ACTIONS: &[ActionDescriptor] = &[$(ActionDescriptor { command:Command::$variant,id:$id, group:$group, label:$label, tool:$tool, shortcuts:&$keys, trigger:$trigger }),*];
+    };
+}
+actions! {
+    CMD_SAVE: Save = 1, "File", "Save All", "Save", ["Primary+S"], "editor_save";
+    CMD_SAVE_LAYOUT: SaveLayout = 21, "File", "Save Editor Layout", "", [], "";
+    CMD_QUIT: Quit = 22, "File", "Quit Nara Editor", "", [], "";
+    CMD_UNDO: Undo = 2, "Edit", "Undo", "Undo", ["Primary+Z"], "editor_undo";
+    CMD_REDO: Redo = 3, "Edit", "Redo", "Redo", ["Primary+Shift+Z","Primary+Y"], "editor_redo";
+    CMD_CREATE_ENTITY: CreateEntity = 4, "Edit", "Create Entity", "", [], "";
+    CMD_DELETE_SELECTION: DeleteSelection = 5, "Edit", "Delete Selection", "", ["Delete"], "";
+    CMD_PALETTE: Palette = 23, "View", "Command Palette", "", ["Primary+Shift+P"], "editor_palette_open";
+    TOOL_SELECT: Select = 101, "View", "Select", "Select", ["Q"], "";
+    TOOL_MOVE: Move = 102, "View", "Move", "Move", ["W"], "";
+    TOOL_ROTATE: Rotate = 103, "View", "Rotate", "Rotate", ["E"], "";
+    TOOL_SCALE: Scale = 104, "View", "Scale", "Scale", ["R"], "";
+    TOOL_BRUSH: Brush = 105, "View", "Brush", "Brush", ["B"], "";
+    CMD_FRAME: Frame = 6, "View", "Frame Selection", "Frame", ["F"], "";
+    CMD_TOGGLE_GRID: ToggleGrid = 7, "View", "Toggle Grid", "Grid", [], "";
+    CMD_TOGGLE_COLLIDERS: ToggleColliders = 8, "View", "Toggle Colliders", "Colliders", [], "";
+    CMD_FLOAT_INSPECTOR: FloatInspector = 18, "View", "Float / Dock Inspector", "", [], "";
+    CMD_FLOAT_CONSOLE: FloatConsole = 19, "View", "Float / Dock Console", "", [], "";
+    CMD_DOCK_ALL: DockAll = 20, "View", "Dock All Panes", "", [], "";
+    CMD_TRUST: Trust = 10, "Project", "Trust Project", "", [], "";
+    CMD_REFRESH_SCHEMA: RefreshSchema = 11, "Project", "Refresh Schema", "", [], "";
+    CMD_REFRESH_ASSETS: RefreshAssets = 12, "Project", "Refresh Assets", "", [], "";
+    CMD_PLAY: Play = 13, "Project", "Play Scene", "", [], "";
+    CMD_PAUSE: Pause = 14, "Project", "Pause / Resume", "", [], "";
+    CMD_STEP: Step = 15, "Project", "Step", "", [], "";
+    CMD_STOP: Stop = 16, "Project", "Stop", "", [], "";
+    CMD_KEEP_LIVE: KeepLive = 17, "Project", "Keep Live Changes", "", ["K"], "editor_keep_live_all";
+}
+
+pub(super) fn action(id: u64) -> Option<&'static ActionDescriptor> {
+    ACTIONS.iter().find(|a| a.id == id)
+}
+
+impl ActionDescriptor {
+    pub(super) fn enabled(&self, ws: Option<&Workspace>) -> bool {
+        if matches!(
+            self.id,
+            CMD_QUIT
+                | CMD_PALETTE
+                | CMD_FLOAT_INSPECTOR
+                | CMD_FLOAT_CONSOLE
+                | CMD_DOCK_ALL
+                | CMD_SAVE_LAYOUT
+        ) {
+            return true;
+        }
+        let Some(ws) = ws else {
+            return false;
+        };
+        let session = ws.session();
+        let idle = !session.gesture_active();
+        match self.id {
+            CMD_SAVE => idle && ws.has_dirty_documents(),
+            CMD_UNDO => session.can_undo(),
+            CMD_REDO => session.can_redo(),
+            CMD_DELETE_SELECTION | CMD_FRAME => idle && !session.selection().entities().is_empty(),
+            CMD_TRUST => ws.trust != ProjectTrust::Trusted,
+            CMD_PLAY | CMD_REFRESH_SCHEMA => {
+                idle && ws.status == JobStatus::Idle
+                    && ws.trust == ProjectTrust::Trusted
+                    && !ws.post_play_review_open
+            }
+            CMD_PAUSE => {
+                matches!(ws.status, JobStatus::Running | JobStatus::Paused) && !ws.control_pending()
+            }
+            CMD_STEP => ws.status == JobStatus::Paused && !ws.control_pending(),
+            CMD_STOP => !matches!(ws.status, JobStatus::Idle | JobStatus::Stopping),
+            CMD_KEEP_LIVE => idle && !ws.live_deltas.is_empty(),
+            _ => idle,
+        }
+    }
+    fn shortcut(&self) -> Option<&'static str> {
+        self.shortcuts.first().copied()
+    }
+}
+
+pub(crate) fn editor_source(source: &str) -> String {
+    let mut bindings = String::new();
+    for action in ACTIONS.iter().filter(|a| !a.trigger.is_empty()) {
+        for key in action.shortcuts {
+            let trigger = action.trigger;
+            let options = if action.id == CMD_PALETTE {
+                ", allow_in_text_input: true"
+            } else {
+                ""
+            };
+            bindings.push_str(&format!("    @shortcut(\"{key}\", {trigger}{options})\n"));
+        }
+    }
+    source.replace("    // Editor command shortcuts", &bindings)
+}
+
+pub(super) fn viewport_shortcut(surface: SurfaceId, key: &KeyCode) -> Option<u64> {
+    let key = match key {
+        KeyCode::Delete => "Delete",
+        KeyCode::Character(ch) if surface == SCENE => ch.as_str(),
+        _ => return None,
+    };
+    ACTIONS
+        .iter()
+        .find(|a| a.trigger.is_empty() && a.shortcuts.iter().any(|s| s.eq_ignore_ascii_case(key)))
+        .map(|a| a.id)
+}
+
+const GROUPS: [&str; 4] = ["File", "Edit", "View", "Project"];
+pub(super) fn menu_bar_items(ws: Option<&Workspace>) -> UiValue {
+    list(GROUPS.iter().enumerate().map(|(index, group)| {
+        menu_item(
+            index as u64 + 1,
+            group,
+            ACTIONS
+                .iter()
+                .filter(|a| a.group == *group)
+                .map(|a| menu_entry(a.id, a.label, a.shortcut(), !a.enabled(ws)))
+                .collect(),
+        )
+    }))
+}
+
+pub(super) fn toolbar_items(ws: Option<&Workspace>, grid: bool, colliders: bool) -> UiValue {
+    list(ACTIONS.iter().filter(|a| !a.tool.is_empty()).map(|a| {
+        let checked = match a.id {
+            CMD_TOGGLE_GRID => Some(grid),
+            CMD_TOGGLE_COLLIDERS => Some(colliders),
+            _ => None,
+        };
+        tool_item(a.id, a.tool, a.shortcut(), checked, !a.enabled(ws))
+    }))
+}
+
+pub(super) fn palette_items(query: &str, ws: Option<&Workspace>) -> UiValue {
+    list(ACTIONS.iter().filter_map(|a| {
+        let label = format!("{} · {}", a.group, a.label);
+        label.to_lowercase().contains(query).then(|| {
+            obj([
+                ("id", UiValue::U64(a.id)),
+                ("label", label.into()),
+                ("disabled", UiValue::Bool(!a.enabled(ws))),
+                ("shortcut", a.shortcut().map_or(UiValue::Null, Into::into)),
+            ])
+        })
+    }))
+}
+pub(super) fn tool_to_id(tool: ToolMode) -> u64 {
+    match tool {
+        ToolMode::Select => TOOL_SELECT,
+        ToolMode::Move => TOOL_MOVE,
+        ToolMode::Rotate => TOOL_ROTATE,
+        ToolMode::Scale => TOOL_SCALE,
+        ToolMode::TileBrush => TOOL_BRUSH,
+    }
+}
+
+fn menu_entry(id: u64, label: &str, shortcut: Option<&str>, disabled: bool) -> UiValue {
+    obj([
+        ("id", UiValue::U64(id)),
+        ("label", label.into()),
+        ("icon", UiValue::Null),
+        ("shortcut", shortcut.map_or(UiValue::Null, Into::into)),
+        ("disabled", UiValue::Bool(disabled)),
+        ("separator", UiValue::Bool(false)),
+        ("destructive", UiValue::Bool(false)),
+        ("kind", UiValue::U64(0)), // MenuEntryKind::Command
+        ("group", "".into()),
+        ("checked", UiValue::Null),
+        ("default_checked", UiValue::Bool(false)),
+        ("close_on_select", UiValue::Null),
+        ("items", list([])),
+    ])
+}
+
+fn menu_item(id: u64, label: &str, entries: Vec<UiValue>) -> UiValue {
+    obj([
+        ("id", UiValue::U64(id)),
+        ("label", label.into()),
+        ("icon", UiValue::Null),
+        ("shortcut", UiValue::Null),
+        ("disabled", UiValue::Bool(false)),
+        ("close_on_select", UiValue::Null),
+        ("items", list(entries)),
+    ])
+}
+
+fn tool_item(
+    id: u64,
+    label: &str,
+    shortcut: Option<&str>,
+    checked: Option<bool>,
+    disabled: bool,
+) -> UiValue {
+    obj([
+        ("id", UiValue::U64(id)),
+        ("label", label.into()),
+        ("icon", UiValue::Null),
+        ("shortcut", shortcut.map_or(UiValue::Null, Into::into)),
+        ("checked", checked.map_or(UiValue::Null, UiValue::Bool)),
+        ("disabled", UiValue::Bool(disabled)),
+    ])
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn ids(items: &UiValue) -> BTreeSet<u64> {
+        items
+            .as_list()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                row.as_object()
+                    .unwrap()
+                    .get("id")
+                    .unwrap()
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn descriptors_cover_both_directions_of_every_command_surface() {
+        let all: BTreeSet<_> = ACTIONS.iter().map(|a| a.id).collect();
+        assert_eq!(all.len(), ACTIONS.len());
+        let menu = menu_bar_items(None);
+        let menu_ids: BTreeSet<_> = menu
+            .as_list()
+            .unwrap()
+            .iter()
+            .flat_map(|group| ids(group.as_object().unwrap().get("items").unwrap()))
+            .collect();
+        assert_eq!(all, menu_ids);
+        assert_eq!(all, ids(&palette_items("", None)));
+        assert_eq!(
+            ids(&toolbar_items(None, true, false)),
+            ACTIONS
+                .iter()
+                .filter(|a| !a.tool.is_empty())
+                .map(|a| a.id)
+                .collect()
+        );
+        let source = editor_source(include_str!("../../ui/editor.fret"));
+        let mut shortcuts = BTreeSet::new();
+        for a in ACTIONS {
+            for &key in a.shortcuts {
+                assert!(shortcuts.insert(key));
+                if !a.trigger.is_empty() {
+                    assert!(source.contains(&format!("@shortcut(\"{key}\", {}", a.trigger)));
+                    assert!(source.contains(&format!("action {}()", a.trigger)));
+                } else {
+                    let code = if key == "Delete" {
+                        KeyCode::Delete
+                    } else {
+                        KeyCode::Character(key.into())
+                    };
+                    assert_eq!(viewport_shortcut(SCENE, &code), Some(a.id));
+                }
+            }
+        }
+        assert_eq!(
+            source.matches("@shortcut(").count(),
+            ACTIONS
+                .iter()
+                .filter(|a| !a.trigger.is_empty())
+                .map(|a| a.shortcuts.len())
+                .sum::<usize>()
+        );
+        let (_copy, mut ws) = crate::workspace::fixture();
+        let undo_disabled = |ws: &Workspace| {
+            palette_items("undo", Some(ws)).as_list().unwrap()[0]
+                .as_object()
+                .unwrap()
+                .get("disabled")
+                .unwrap()
+                .as_bool()
+                .unwrap()
+        };
+        assert!(undo_disabled(&ws));
+        ws.create(nara_core::Vec2::ZERO, None, None).unwrap();
+        assert!(!undo_disabled(&ws));
+    }
+}

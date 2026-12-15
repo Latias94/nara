@@ -4,9 +4,10 @@ pub mod scene;
 
 use std::{io, path::Path};
 
-use fret_core::input::{CursorIcon, PointerCapture};
+use crate::workspace::{PreviewStamp, Workspace};
+use fret_core::input::{CursorIcon, InputDeviceId, PointerCapture, PointerId};
 use fret_core::{
-    InputEvent, InputResponse, KeyCode, Modifiers, NodeId, PointerButton, TextureResolution, UiTree,
+    InputEvent, InputResponse, KeyCode, NodeId, PointerButton, TextureResolution, UiTree,
 };
 use fret_host::SharedGpuContext;
 use nara_app::{AddPluginsError, AppRunError, PluginError, RuntimeDriveError, RuntimeScopeError};
@@ -34,6 +35,8 @@ use self::scene::PreviewScene;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ViewportError {
+    #[error("Unsupported image preview for {0}. KTX2 placement is unavailable. Use PNG.")]
+    UnsupportedImage(String),
     #[error(transparent)]
     Document(#[from] SceneDocumentError),
     #[error("entity {entity} has an invalid {component} component: {source}")]
@@ -164,6 +167,12 @@ enum DragAction {
     },
 }
 
+struct ActiveDrag {
+    device: InputDeviceId,
+    pointer: PointerId,
+    action: DragAction,
+}
+
 /// Manages the Nara preview scene, 2D/3D editor cameras, picking, gizmo drags,
 /// zero-copy `ExternalTextureDesc::with_owner` publication, and Device-Loss recovery.
 pub struct EditorViewport {
@@ -177,12 +186,12 @@ pub struct EditorViewport {
     pub show_colliders: bool,
     pub dirty: bool,
     requested_frames: u32,
-    last_revision: Option<(u64, u64)>,
+    last_revision: Option<PreviewStamp>,
     last_extent: Option<Extent2d>,
     last_selection: Vec<EntityUuid>,
     presented_selection: Vec<EntityUuid>,
     picks: Vec<PickCandidate2D>,
-    drag: Option<DragAction>,
+    drag: Option<ActiveDrag>,
     stats: ViewportStats,
     pub last_error: Option<String>,
 }
@@ -254,30 +263,9 @@ impl EditorViewport {
         self.dirty = true;
     }
 
-    pub fn set_mode(&mut self, mode: ViewportMode) {
-        if self.mode != mode {
-            self.mode = mode;
-            self.dirty = true;
-        }
-    }
-
-    pub fn detect_scene_mode(&mut self, document: &SceneDocument) {
-        let has_3d = document.entities.iter().any(|entity| {
-            entity.components.keys().any(|id| {
-                let name = id.as_str();
-                name.contains("3d") || name.contains("ModelScene") || name.contains("Mesh3d")
-            })
-        });
-        let has_2d = document.entities.iter().any(|entity| {
-            entity.components.keys().any(|id| {
-                id.as_str().contains("SpriteSource") || id.as_str().contains("Transform2d")
-            })
-        });
-        self.mode = if has_3d && !has_2d {
-            ViewportMode::ThreeD
-        } else {
-            ViewportMode::TwoD
-        };
+    pub fn detect_scene_mode(&mut self, _document: &SceneDocument) {
+        // Only a 2D render pass is installed until M15C.
+        self.mode = ViewportMode::TwoD;
         self.dirty = true;
     }
 
@@ -285,7 +273,7 @@ impl EditorViewport {
         &mut self,
         document: &SceneDocument,
         assets: &PreviewAssets,
-        revision: (u64, u64),
+        revision: PreviewStamp,
         selection: &[EntityUuid],
     ) {
         if self.last_revision != Some(revision) {
@@ -509,15 +497,30 @@ impl EditorViewport {
     }
 
     /// Handles pointer and keyboard interactions targeting the scene viewport node.
-    /// Returns `(changed, optional_editor_command, optional_selection)`.
+    /// Returns `(changed, optional_selection)`.
     pub fn handle_input(
         &mut self,
         tree: &mut UiTree,
         viewport_node: NodeId,
         event: &InputEvent,
         response: &mut InputResponse,
-        session: &mut EditorSession,
+        workspace: &mut Workspace,
     ) -> (bool, Option<Vec<EntityUuid>>) {
+        let document = workspace.active_tab().id;
+        let device = response.pointer_device;
+        if let Some(active) = &self.drag {
+            match event {
+                InputEvent::PointerDown { .. } => return (false, None),
+                InputEvent::PointerMove { id, .. }
+                | InputEvent::PointerUp { id, .. }
+                | InputEvent::PointerCancel { id }
+                    if device != active.device || *id != active.pointer =>
+                {
+                    return (false, None);
+                }
+                _ => {}
+            }
+        }
         let hit = response
             .viewport_hit
             .and_then(|(node, local)| (node == viewport_node).then_some(local));
@@ -548,49 +551,34 @@ impl EditorViewport {
             }
             InputEvent::PointerDown {
                 id,
-                button: PointerButton::Middle,
+                button: button @ (PointerButton::Middle | PointerButton::Secondary),
                 point,
-            } if hit.is_some() => {
-                self.drag = Some(DragAction::Pan {
-                    last: Vec2::new(point[0], point[1]),
-                });
-                let _ = tree.capture_pointer_for_device(
-                    response.pointer_device,
+            } if hit.is_some() && !response.suppressed => {
+                if tree.capture_pointer_for_device(
+                    device,
                     PointerCapture {
                         id: *id,
-                        button: PointerButton::Middle,
+                        button: *button,
                         target: viewport_node,
                         pointer_lock: false,
                         cancel_on_escape: true,
                     },
-                );
-                response.consumed = true;
-            }
-            InputEvent::PointerDown {
-                id,
-                button: PointerButton::Secondary,
-                point,
-            } if hit.is_some() => {
-                self.drag = Some(if self.mode == ViewportMode::ThreeD {
-                    DragAction::Orbit3D {
-                        last: Vec2::new(point[0], point[1]),
-                    }
-                } else {
-                    DragAction::Pan {
-                        last: Vec2::new(point[0], point[1]),
-                    }
-                });
-                let _ = tree.capture_pointer_for_device(
-                    response.pointer_device,
-                    PointerCapture {
-                        id: *id,
-                        button: PointerButton::Secondary,
-                        target: viewport_node,
-                        pointer_lock: false,
-                        cancel_on_escape: true,
-                    },
-                );
-                response.consumed = true;
+                ) {
+                    let last = Vec2::from_array(*point);
+                    let action = if *button == PointerButton::Secondary
+                        && self.mode == ViewportMode::ThreeD
+                    {
+                        DragAction::Orbit3D { last }
+                    } else {
+                        DragAction::Pan { last }
+                    };
+                    self.drag = Some(ActiveDrag {
+                        device,
+                        pointer: *id,
+                        action,
+                    });
+                    response.consumed = true;
+                }
             }
             InputEvent::PointerDown {
                 id,
@@ -601,15 +589,16 @@ impl EditorViewport {
                     let panel_pt = PanelPoint(Vec2::new(lx, ly));
                     let modifiers = tree.input_modifiers();
                     // Check gizmo hit first if selection exists
-                    if let Some(gizmo) = self.active_gizmo(session)
+                    if let Some(gizmo) = self.active_gizmo(workspace.session())
                         && let Some(drag) = gizmo.begin_drag(&self.camera_2d, self.tool, panel_pt)
-                        && let Ok(Some(selection)) =
-                            GizmoSelection2D::begin(session, gizmo, |parent| {
-                                self.scene.world_affine(parent)
-                            })
+                        && let Ok(Some(selection)) = GizmoSelection2D::begin_in_workspace(
+                            &mut workspace.documents,
+                            document,
+                            gizmo,
+                            |parent| self.scene.world_affine(parent),
+                        )
                     {
-                        self.drag = Some(DragAction::Gizmo { drag, selection });
-                        let _ = tree.capture_pointer_for_device(
+                        if tree.capture_pointer_for_device(
                             response.pointer_device,
                             PointerCapture {
                                 id: *id,
@@ -618,13 +607,23 @@ impl EditorViewport {
                                 pointer_lock: false,
                                 cancel_on_escape: true,
                             },
-                        );
+                        ) {
+                            self.drag = Some(ActiveDrag {
+                                device,
+                                pointer: *id,
+                                action: DragAction::Gizmo { drag, selection },
+                            });
+                        } else if let Err(error) =
+                            selection.finish_in_workspace(&mut workspace.documents, document, false)
+                        {
+                            workspace.warn(error.to_string());
+                        }
                         response.consumed = true;
                     } else {
                         // CPU picking in 2D scene
                         let picked = self.camera_2d.pick(panel_pt, &self.picks);
                         let next = if modifiers.shift {
-                            let mut list = session.selection().entities().to_vec();
+                            let mut list = workspace.session().selection().entities().to_vec();
                             if let Some(entity) = picked {
                                 if let Some(pos) = list.iter().position(|e| *e == entity) {
                                     list.remove(pos);
@@ -645,7 +644,7 @@ impl EditorViewport {
             InputEvent::PointerMove { point, .. } => {
                 let current = Vec2::new(point[0], point[1]);
                 let modifiers = tree.input_modifiers();
-                match &mut self.drag {
+                match self.drag.as_mut().map(|drag| &mut drag.action) {
                     Some(DragAction::Pan { last }) => {
                         let delta = current - *last;
                         *last = current;
@@ -678,7 +677,11 @@ impl EditorViewport {
                                 ..Default::default()
                             };
                             if let Some(delta) = drag.update(local, snap)
-                                && let Ok(true) = selection.apply(session, delta)
+                                && let Ok(true) = selection.apply_in_workspace(
+                                    &mut workspace.documents,
+                                    document,
+                                    delta,
+                                )
                             {
                                 self.dirty = true;
                                 changed = true;
@@ -689,70 +692,36 @@ impl EditorViewport {
                     None => {}
                 }
             }
-            InputEvent::PointerUp { id, .. } | InputEvent::PointerCancel { id } => {
-                if let Some(action) = self.drag.take() {
-                    let _ = tree.release_pointer_capture_for_device(
-                        response.pointer_device,
-                        *id,
-                        viewport_node,
-                    );
-                    if let DragAction::Gizmo { selection, .. } = action {
-                        if matches!(event, InputEvent::PointerCancel { .. }) {
-                            let _ = selection.cancel(session);
-                        } else {
-                            let _ = selection.commit(session);
-                        }
-                        self.dirty = true;
-                        changed = true;
-                    }
-                    response.consumed = true;
-                }
-            }
-            InputEvent::KeyDown { stroke, .. }
-                if stroke.key == KeyCode::Escape && self.drag.is_some() =>
+            InputEvent::PointerUp { .. }
+            | InputEvent::PointerCancel { .. }
+            | InputEvent::WindowFocus(false)
+            | InputEvent::KeyDown { .. }
+                if self.drag.is_some()
+                    && !matches!(event, InputEvent::KeyDown{stroke,..} if stroke.key != KeyCode::Escape) =>
             {
-                if let Some(DragAction::Gizmo { selection, .. }) = self.drag.take() {
-                    let _ = selection.cancel(session);
+                let active = self.drag.take().expect("active pointer");
+                let _ = tree.release_pointer_capture_for_device(
+                    active.device,
+                    active.pointer,
+                    viewport_node,
+                );
+                if let DragAction::Gizmo { selection, .. } = active.action {
+                    let commit = matches!(event, InputEvent::PointerUp { .. });
+                    if let Err(error) =
+                        selection.finish_in_workspace(&mut workspace.documents, document, commit)
+                    {
+                        workspace.warn(error.to_string());
+                    }
                     self.dirty = true;
                     changed = true;
                 }
                 response.consumed = true;
             }
-            InputEvent::KeyDown { stroke, .. }
-                if stroke.modifiers == Modifiers::default() && !response.consumed =>
-            {
-                let tool = match &stroke.key {
-                    KeyCode::Character(ch) if ch.eq_ignore_ascii_case("q") => {
-                        Some(ToolMode::Select)
-                    }
-                    KeyCode::Character(ch) if ch.eq_ignore_ascii_case("w") => Some(ToolMode::Move),
-                    KeyCode::Character(ch) if ch.eq_ignore_ascii_case("e") => {
-                        Some(ToolMode::Rotate)
-                    }
-                    KeyCode::Character(ch) if ch.eq_ignore_ascii_case("r") => Some(ToolMode::Scale),
-                    KeyCode::Character(ch) if ch.eq_ignore_ascii_case("b") => {
-                        Some(ToolMode::TileBrush)
-                    }
-                    KeyCode::Character(ch) if ch.eq_ignore_ascii_case("f") => {
-                        self.frame_selection(session.selection().entities());
-                        response.consumed = true;
-                        changed = true;
-                        None
-                    }
-                    _ => None,
-                };
-                if let Some(tool) = tool {
-                    self.tool = tool;
-                    self.dirty = true;
-                    response.consumed = true;
-                    changed = true;
-                }
-            }
             _ => {}
         }
 
         if let Ok(mut node) = tree.node_mut(viewport_node) {
-            let cursor = match self.drag {
+            let cursor = match self.drag.as_ref().map(|drag| &drag.action) {
                 Some(DragAction::Pan { .. } | DragAction::Orbit3D { .. }) => CursorIcon::Grabbing,
                 Some(DragAction::Gizmo { .. }) => CursorIcon::Move,
                 None if hit.is_some() => CursorIcon::Crosshair,

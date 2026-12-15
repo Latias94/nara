@@ -62,7 +62,7 @@ fn set(entity: u64, path: &str, value: ComponentValue) -> EditorCommand {
     }
 }
 
-fn projected(workspace: &PrefabApplyWorkspace, document: DocumentId) -> ComponentValue {
+fn projected(workspace: &DocumentWorkspace, document: DocumentId) -> ComponentValue {
     workspace
         .session(document)
         .unwrap()
@@ -76,7 +76,7 @@ fn projected(workspace: &PrefabApplyWorkspace, document: DocumentId) -> Componen
 }
 
 struct Fixture {
-    workspace: PrefabApplyWorkspace,
+    workspace: DocumentWorkspace,
     source: DocumentId,
     first: DocumentId,
     sibling: DocumentId,
@@ -85,7 +85,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(folder: Option<&Path>) -> Self {
-        let mut workspace = PrefabApplyWorkspace::new();
+        let mut workspace = DocumentWorkspace::new();
         let asset = AssetId::try_from_uuid(id(99).as_uuid()).unwrap();
         let mut prefab = doc(11);
         let mut root = SceneEntity::new(id(1), "Inventory");
@@ -382,7 +382,7 @@ fn ordered_saves_protect_the_on_disk_value_in_both_directions() {
         ..
     } = fixture;
     workspace.save(first).unwrap();
-    let disk = |workspace: &PrefabApplyWorkspace| {
+    let disk = |workspace: &DocumentWorkspace| {
         let read = |document| {
             let session = workspace.session(document).unwrap();
             SceneDocument::read_with(
@@ -394,7 +394,7 @@ fn ordered_saves_protect_the_on_disk_value_in_both_directions() {
         (read(source), read(first))
     };
     let before = disk(&workspace);
-    let check_disk = |workspace: &PrefabApplyWorkspace| {
+    let check_disk = |workspace: &DocumentWorkspace| {
         let (source, first) = disk(workspace);
         let expanded =
             nara_scene::authoring::prefab::expand_prefabs(&first, registry().catalog(), |_| {
@@ -900,7 +900,7 @@ fn opposite_field_applies_reject_the_unsaveable_cycle_and_succeed_after_ordered_
             registry(),
         )
     };
-    let mut reopened = PrefabApplyWorkspace::new();
+    let mut reopened = DocumentWorkspace::new();
     reopened
         .open_prefab(*workspace.sources.keys().next().unwrap(), open(source))
         .unwrap();
@@ -1070,4 +1070,32 @@ fn unrelated_documents_keep_their_projection_revision() {
         OutlinerSnapshot::from_session(tab, &BTreeSet::new()).stamp(),
         snapshot.stamp()
     );
+}
+
+#[test]
+fn failed_schema_refresh_keeps_every_open_session_and_revision() {
+    let mut workspace = DocumentWorkspace::new();
+    let first = workspace.open_scene(session(doc(1), None)).unwrap();
+    let mut second = doc(2);
+    let mut row = SceneEntity::new(id(3), "Unbound");
+    row.components.insert(
+        ComponentTypeId::new("example.MissingSchema"),
+        SceneComponent::known(ComponentSchemaVersion::ONE, ComponentValue::U64(42)),
+    );
+    second.entities.push(row);
+    let second = workspace.open_scene(session(second, None)).unwrap();
+    let before = workspace.revisions();
+    let next = EditorRegistry::new([], ComponentSchemaCatalog::default()).unwrap();
+    assert!(workspace.set_registry_all(next).is_err());
+    assert_eq!(workspace.revisions(), before);
+    for id in [first, second] {
+        assert!(
+            workspace
+                .session(id)
+                .unwrap()
+                .registry()
+                .schema(&component())
+                .is_some()
+        );
+    }
 }

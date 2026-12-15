@@ -15,7 +15,7 @@ struct Replay<'a> {
     cursors: BTreeMap<DocumentId, usize>,
 }
 
-impl PrefabApplyWorkspace {
+impl DocumentWorkspace {
     pub(super) fn validate(
         &self,
         sources: &BTreeMap<AssetId, DocumentId>,
