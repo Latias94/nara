@@ -36,15 +36,32 @@ impl<'a> Evaluation<'a, '_> {
         let mut remaining = span;
         let mut allow_immediate =
             !std::mem::replace(&mut self.scratch.visited_machines[slot], true);
-        while let Some((delay, rule)) =
-            self.transition(slot, machine, &state, remaining.len(), allow_immediate)?
-        {
+        let mut requested = self
+            .scratch
+            .navigation
+            .remove(&slot)
+            .and_then(|(id, to, duration)| {
+                self.scratch.resolved_requests.push(id);
+                (to != state.current).then_some((Duration::ZERO, to, duration, &[][..]))
+            });
+        loop {
+            let next = match requested.take() {
+                Some(request) => Some(request),
+                None => self
+                    .transition(slot, machine, &state, remaining.len(), allow_immediate)?
+                    .map(|(delay, rule)| {
+                        (delay, rule.to, rule.crossfade, rule.conditions.as_slice())
+                    }),
+            };
+            let Some((delay, to, crossfade, conditions)) = next else {
+                break;
+            };
             allow_immediate = false;
             if self.transitions_left == 0 {
                 return Err(AnimationGraphError::TransitionLimit.into());
             }
             self.transitions_left -= 1;
-            for condition in &rule.conditions {
+            for condition in conditions {
                 if condition.value == AnimParam::Trigger {
                     self.scratch
                         .machine_triggers
@@ -66,8 +83,8 @@ impl<'a> Evaluation<'a, '_> {
                 phase_cycles += prefix.phase_cycles;
                 self.scratch.poses.recycle(prefix);
             }
-            let destination = machine.states[rule.to].node;
-            let resume = if rule.crossfade.is_zero() {
+            let destination = machine.states[to].node;
+            let resume = if crossfade.is_zero() {
                 for &(index, _) in &state.fade.sources {
                     if index != state.current {
                         self.scratch.deactivate_subtree(
@@ -95,7 +112,7 @@ impl<'a> Evaluation<'a, '_> {
                         .iter()
                         .any(|&(source, _)| source == index)
                 };
-                if state.current != rule.to && !active(state.current) {
+                if state.current != to && !active(state.current) {
                     self.scratch.deactivate_subtree(
                         self.data,
                         machine.states[state.current].node,
@@ -103,7 +120,7 @@ impl<'a> Evaluation<'a, '_> {
                         start,
                     );
                 }
-                active(rule.to)
+                active(to)
             };
             self.scratch.queue_state_events(
                 self.entity,
@@ -113,7 +130,7 @@ impl<'a> Evaluation<'a, '_> {
             );
             self.scratch.queue_state_events(
                 self.entity,
-                &machine.states[rule.to],
+                &machine.states[to],
                 AnimationStateEventKind::Enter,
                 start,
             );
@@ -122,11 +139,11 @@ impl<'a> Evaluation<'a, '_> {
                 self.scratch.nodes[subtree.clone()].fill(NodeState::New);
                 self.scratch.visited_machines[subtree].fill(false);
             }
-            state.current = rule.to;
+            state.current = to;
             state.age = Duration::ZERO;
             state.cycles = 0.0;
             state.fade.elapsed = Duration::ZERO;
-            state.fade.duration = rule.crossfade;
+            state.fade.duration = crossfade;
             remaining.start = start;
         }
         let mut pose = self.machine_pose(machine, &mut state, remaining)?;

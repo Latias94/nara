@@ -1,7 +1,4 @@
-use std::{
-    cmp::Reverse,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::{cmp::Reverse, collections::BTreeMap};
 
 use nara_core::Vec2;
 use nara_ecs::{Entity, Messages, Query};
@@ -148,7 +145,6 @@ impl PhysicsWorld2d {
         messages: &mut Messages<PhysicsAreaEvent2d>,
         mut forces: Option<&mut BodyAreas<'a>>,
     ) {
-        let mut present = BTreeSet::new();
         let queries = self
             .native
             .query_pipeline_with_filter(QueryFilter::only_dynamic());
@@ -179,7 +175,7 @@ impl PhysicsWorld2d {
                     continue;
                 }
                 let body = Entity::from_bits(collider.user_data as u64);
-                present.insert((area.entity, body));
+                self.areas.overlaps.sample(area.entity, body);
                 if let Some(overlapping) = forces.as_deref_mut() {
                     overlapping
                         .entry((self.body_order_key(body), body))
@@ -194,8 +190,7 @@ impl PhysicsWorld2d {
         let entries = &self.bodies;
         let retired = &self.retired_order;
         let order = |entity| super::entity_order(entries, retired, entity);
-        self.areas.overlaps.update(
-            present,
+        self.areas.overlaps.finish_sample(
             |area, body| (order(area), order(body)),
             |area, body, entered| {
                 messages.write(if entered {

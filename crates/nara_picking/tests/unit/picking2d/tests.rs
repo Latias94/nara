@@ -70,6 +70,84 @@ fn queue_inputs(world: &mut World, kinds: impl IntoIterator<Item = InputEdgeKind
     );
 }
 
+#[test]
+fn stationary_2d_pointer_enters_when_a_new_camera_mapping_covers_it() {
+    use PointerPickEvent2d as Event;
+
+    let runtime = RuntimeInstance::start(App::new()).unwrap();
+    let generation = runtime.generation();
+    runtime.finish().unwrap();
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, InputPlugin, RayPick2dPlugin))
+        .unwrap();
+    let window = Window {
+        resolution: WindowResolution::new(100, 100),
+        focused: true,
+        ..Default::default()
+    };
+    let world = app.world_mut().unwrap();
+    world.spawn(window.clone());
+    let camera = world.spawn_empty().id();
+    let sprite = world
+        .spawn((
+            Sprite::from_color(Vec2::splat(10.0), Color::WHITE),
+            Transform2d::IDENTITY,
+            Pickable2d,
+        ))
+        .id();
+    let view = RenderViewId::try_acquire().unwrap();
+    let viewport = ViewportRect::new(0, 0, 100, 100).unwrap();
+    let present = |app: &mut App, frame, offset| {
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            id: view,
+            camera_entity: camera,
+            target: RenderTarget::PrimaryWindow,
+            viewport,
+            mapping: mapping_2d(offset, viewport).into(),
+            order: 0,
+            load: ViewLoadOp::Clear(Color::BLACK),
+        });
+        let packet = build_render_frame_packet_with_world_canvas(
+            generation,
+            frame,
+            Some(window.id),
+            [&window],
+            &views,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        publish_presented_world_frame(
+            app.world_mut().unwrap(),
+            &packet,
+            Some(WorldInputMapping2d::identity()),
+        );
+    };
+    let center = Vec2::splat(50.0);
+    present(&mut app, 1, Vec2::X * 25.0);
+    assert!(
+        send(
+            &mut app,
+            true,
+            [InputEdgeKind::PointerMoved {
+                pointer: InputPointerId::PRIMARY,
+                position: center
+            }]
+        )
+        .is_empty()
+    );
+    present(&mut app, 2, Vec2::ZERO);
+    assert!(
+        matches!(send(&mut app, false, []).as_slice(), [Event::Over(pick)] if pick.hit.entity == sprite && pick.logical_position == center)
+    );
+    assert!(send(&mut app, true, []).is_empty());
+    present(&mut app, 3, Vec2::X * 25.0);
+    assert!(
+        matches!(send(&mut app, true, []).as_slice(), [Event::Out(pick)] if pick.hit.entity == sprite && pick.logical_position == center)
+    );
+}
+
 fn send(
     app: &mut App,
     exact: bool,

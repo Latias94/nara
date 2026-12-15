@@ -4,7 +4,7 @@ use nara_core::{Vec2, Vec3};
 use nara_ecs::Entity;
 use nara_nav::{
     MotionMode, Nav2dPlugin, Nav3dPlugin, NavAgent2d, NavAgent3d, NavAreaMask, NavMesh2dAsset,
-    NavMesh2dQuery, NavMesh3dAsset, NavMesh3dQuery, TiledNavMesh3d,
+    NavMesh2dQuery, NavMesh3dAsset, NavMesh3dQuery, NavPathStatus, NavQueryFilter, TiledNavMesh3d,
 };
 use nara_scene::spatial::{Transform2d, Transform3d};
 use std::sync::Arc;
@@ -69,6 +69,104 @@ fn assert_path(app: &App, id: Entity, expected: bool) {
         app.world().get::<NavAgent3d>(id).unwrap().has_path(),
         expected
     );
+}
+
+#[test]
+fn zero_acceleration_reaches_the_same_speed_in_both_dimensions_from_rest() {
+    let (mut app, ids) = fixture(1, false);
+    let id = ids[0];
+    let world = app.world_mut().unwrap();
+    let mut xy = world.get_mut::<NavAgent2d>(id).unwrap();
+    xy.speed = 4.0;
+    xy.acceleration = 0.0;
+    assert_eq!(xy.path_status(), NavPathStatus::Pending);
+    let mut xz = world.get_mut::<NavAgent3d>(id).unwrap();
+    xz.speed = 4.0;
+    xz.acceleration = 0.0;
+    xz.stopping_distance = 0.0;
+    assert_eq!(xz.path_status(), NavPathStatus::Pending);
+    step(&mut app);
+    let xy = app.world().get::<NavAgent2d>(id).unwrap();
+    let xz = app.world().get::<NavAgent3d>(id).unwrap();
+    assert_eq!(xy.path_status(), NavPathStatus::Following);
+    assert_eq!(xz.path_status(), NavPathStatus::Following);
+    assert!((xy.velocity().length() - 4.0).abs() < 1e-5);
+    assert!(xyz(xy.velocity()).abs_diff_eq(xz.velocity(), 1e-5));
+}
+
+#[test]
+fn planar_default_filter_revision_stops_closed_routes_and_keeps_cost_only_edits() {
+    let (mut app, ids) = fixture(1, false);
+    let id = ids[0];
+    step(&mut app);
+    let status = |app: &App| app.world().get::<NavAgent2d>(id).unwrap().path_status();
+    let mut filter = NavQueryFilter::default();
+    filter.set_area_cost(nara_nav::NavAreaId(0), 2.0).unwrap();
+    let install = |app: &mut App, filter| {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<NavMesh2dQuery>()
+            .set_filter(filter)
+    };
+    install(&mut app, filter.clone());
+    step(&mut app);
+    assert_eq!(status(&app), NavPathStatus::Following);
+    filter.area_mask = NavAreaMask::NONE;
+    install(&mut app, filter);
+    step(&mut app);
+    assert_eq!(status(&app), NavPathStatus::Invalidated);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<NavAgent2d>(id)
+        .unwrap()
+        .request_repath();
+    step(&mut app);
+    assert_eq!(status(&app), NavPathStatus::WaitingForSurface);
+    install(&mut app, NavQueryFilter::default());
+    step(&mut app);
+    assert_eq!(status(&app), NavPathStatus::Following);
+}
+
+#[test]
+fn planar_filter_can_close_an_area_already_traversed_on_the_current_segment() {
+    use nara_nav::NavAreaId;
+
+    let (mut app, ids) = fixture(1, false);
+    let id = ids[0];
+    let mesh = NavMesh2dAsset::new(
+        vec![
+            Vec2::ZERO,
+            Vec2::X * 12.0,
+            Vec2::splat(12.0),
+            Vec2::Y * 12.0,
+        ],
+        vec![[0, 1, 2], [0, 2, 3]],
+    )
+    .unwrap()
+    .with_navigation(vec![NavAreaId(0), NavAreaId(1)], [1.0; 64], Vec::new())
+    .unwrap();
+    let start = Vec2::new(1.0, 2.0);
+    let goal = Vec2::new(10.0, 2.0);
+    let world = app.world_mut().unwrap();
+    world.insert_resource(NavMesh2dQuery::new(Arc::new(mesh)).unwrap());
+    world.get_mut::<Transform2d>(id).unwrap().translation = start;
+    world
+        .get_mut::<NavAgent2d>(id)
+        .unwrap()
+        .set_destination(goal);
+    step(&mut app);
+    let agent = app.world().get::<NavAgent2d>(id).unwrap();
+    assert_eq!(agent.remaining(), &[goal]);
+
+    let world = app.world_mut().unwrap();
+    world.get_mut::<Transform2d>(id).unwrap().translation = Vec2::new(4.0, 2.0);
+    let mut filter = NavQueryFilter::default();
+    filter.area_mask = NavAreaMask::from_area(NavAreaId(0));
+    world.resource_mut::<NavMesh2dQuery>().set_filter(filter);
+    step(&mut app);
+    let agent = app.world().get::<NavAgent2d>(id).unwrap();
+    assert_eq!(agent.path_status(), NavPathStatus::Following);
+    assert!(agent.velocity().x > 0.0);
 }
 
 #[test]
@@ -146,6 +244,9 @@ fn track(app: &mut App, entities: &[Entity], tick: usize) -> Vec<bool> {
             if flat.has_path() {
                 assert_eq!(flat.remaining().last(), Some(&goal));
                 assert_eq!(spatial.remaining().last(), Some(&xyz(goal)));
+            } else {
+                assert_eq!(flat.path_status(), NavPathStatus::Pending);
+                assert_eq!(spatial.path_status(), NavPathStatus::Pending);
             }
             flat.has_path()
         })

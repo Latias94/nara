@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
 use bevy_ecs::prelude::Component;
 use kira::sound::{PlaybackState as KiraPlaybackState, static_sound::StaticSoundHandle};
@@ -37,12 +37,57 @@ impl Default for OneShotOptions {
     }
 }
 
+impl OneShotOptions {
+    #[must_use]
+    pub fn with_volume(mut self, volume: f32) -> Self {
+        self.volume = volume;
+        self
+    }
+
+    #[must_use]
+    pub fn with_pitch(mut self, pitch: f32) -> Self {
+        self.pitch = pitch;
+        self
+    }
+
+    #[must_use]
+    pub fn with_pan(mut self, pan: f32) -> Self {
+        self.pan = pan;
+        self
+    }
+
+    #[must_use]
+    pub fn with_bus(mut self, bus: impl Into<AudioBusId>) -> Self {
+        self.bus = bus.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_pitch_jitter(mut self, jitter: f32) -> Self {
+        self.pitch_jitter = jitter;
+        self
+    }
+
+    #[must_use]
+    pub fn with_volume_jitter(mut self, jitter: f32) -> Self {
+        self.volume_jitter = jitter;
+        self
+    }
+
+    #[must_use]
+    pub fn with_priority(mut self, priority: u8) -> Self {
+        self.priority = priority;
+        self
+    }
+}
+
 /// A deterministic collection of variations of the same sound cue.
 #[derive(Component, Clone, Debug)]
 pub struct AudioClipBank {
     pub clips: Vec<Handle<AudioClip>>,
     pub pitch_range: (f32, f32),
     pub volume_range: (f32, f32),
+    pub bus: AudioBusId,
     cursor: usize,
     previous: Option<Handle<AudioClip>>,
     random: AudioRandom,
@@ -61,10 +106,29 @@ impl AudioClipBank {
             clips: clips.into(),
             pitch_range: (1.0, 1.0),
             volume_range: (1.0, 1.0),
+            bus: AudioBusId::SFX,
             cursor: 0,
             previous: None,
             random: AudioRandom::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_pitch_range(mut self, min: f32, max: f32) -> Self {
+        self.pitch_range = (min, max);
+        self
+    }
+
+    #[must_use]
+    pub fn with_volume_range(mut self, min: f32, max: f32) -> Self {
+        self.volume_range = (min, max);
+        self
+    }
+
+    #[must_use]
+    pub fn with_bus(mut self, bus: impl Into<AudioBusId>) -> Self {
+        self.bus = bus.into();
+        self
     }
 
     /// Plays the next selected variation. Returns `Ok(None)` for an empty bank or a selected
@@ -112,6 +176,7 @@ impl AudioClipBank {
             OneShotOptions {
                 pitch: self.random.between(min_pitch, max_pitch),
                 volume: self.random.between(min_volume, max_volume),
+                bus: self.bus.clone(),
                 ..OneShotOptions::default()
             },
         )))
@@ -120,6 +185,15 @@ impl AudioClipBank {
 
 /// Observes a one-shot. Dropping it leaves the sound playing on its bus.
 pub struct OneShot(RoutedVoice<StaticSoundHandle>);
+
+impl fmt::Debug for OneShot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OneShot")
+            .field("state", &self.state())
+            .field("position", &self.position())
+            .finish_non_exhaustive()
+    }
+}
 
 impl OneShot {
     #[must_use]
@@ -133,6 +207,21 @@ impl OneShot {
         } else {
             PlaybackState::Playing
         }
+    }
+
+    #[must_use]
+    pub fn is_playing(&self) -> bool {
+        self.state() == PlaybackState::Playing
+    }
+
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.state() == PlaybackState::Paused
+    }
+
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.state() == PlaybackState::Finished
     }
 
     /// Returns the last published playback position on the audio clock.

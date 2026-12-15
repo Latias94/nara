@@ -21,7 +21,7 @@ use spring_arm::ArmGoal;
 pub use spring_arm::SpringArmCollision3d;
 pub use spring_arm::SpringArmState3d;
 use virtual_camera::{
-    CameraBlendTiming3d, advance_camera_frame, discard_brain_timing, publish_brain_poses,
+    CameraBrainPose3d, advance_camera_frame, discard_brain_pose, publish_brain_poses,
     queue_fixed_timeline_cuts, rebase_brain, rebase_brain_poses, resample_active_brains,
     restore_brain_poses,
 };
@@ -89,10 +89,10 @@ impl Plugin for CameraRig3dPlugin {
         crate::input::install(app)?;
         nara_render_3d::camera::install_camera3d_extraction(app)?;
         app.register_required_components::<CameraBrain3d, Camera3d>(CAMERA_RIG_3D_PLUGIN_ID)?;
-        app.register_required_components::<CameraBrain3d, CameraBlendTiming3d>(
+        app.register_required_components::<CameraBrain3d, CameraBrainPose3d>(
             CAMERA_RIG_3D_PLUGIN_ID,
         )?;
-        app.add_observer(discard_brain_timing)?;
+        app.add_observer(discard_brain_pose)?;
         app.register_required_components::<OrbitCamera3d, OrbitCameraState3d>(
             CAMERA_RIG_3D_PLUGIN_ID,
         )?;
@@ -246,10 +246,9 @@ fn rebase_rigs(world: &mut World) {
             }
         }
     }
-    let mut brains =
-        query_including_disabled::<(&mut CameraBrain3d, &mut CameraBlendTiming3d), ()>(world);
-    for (mut brain, mut timing) in brains.iter_mut(world) {
-        rebase_brain(&mut brain, &mut timing, delta);
+    let mut brains = query_including_disabled::<&mut CameraBrain3d, ()>(world);
+    for mut brain in brains.iter_mut(world) {
+        rebase_brain(&mut brain, delta);
     }
 }
 

@@ -73,25 +73,99 @@ impl<T: Add<Output = T> + Copy> AreaProperty<T> {
 
 /// The last sampled area/body intersections, used to publish ordered transitions.
 #[derive(Clone, Default)]
-pub struct AreaOverlaps(BTreeSet<(Entity, Entity)>);
+pub struct AreaOverlaps {
+    previous: Vec<(Entity, Entity)>,
+    sampled: Vec<(Entity, Entity)>,
+    changed: Vec<((Entity, Entity), bool)>,
+}
 
 impl AreaOverlaps {
     pub fn pairs(&self) -> impl Iterator<Item = (Entity, Entity)> + '_ {
-        self.0.iter().copied()
+        self.previous.iter().copied()
     }
 
     pub fn update<K: Ord>(
         &mut self,
         next: BTreeSet<(Entity, Entity)>,
         order: impl Fn(Entity, Entity) -> K,
+        transition: impl FnMut(Entity, Entity, bool),
+    ) {
+        self.sampled.clear();
+        self.sampled.extend(next);
+        self.finish_sample(order, transition);
+    }
+
+    /// Adds a detected pair to the next sample. Duplicate pairs are coalesced.
+    pub fn sample(&mut self, area: Entity, body: Entity) {
+        self.sampled.push((area, body));
+    }
+
+    /// Commits the sample, including exits from an empty sample.
+    pub fn finish_sample<K: Ord>(
+        &mut self,
+        order: impl Fn(Entity, Entity) -> K,
         mut transition: impl FnMut(Entity, Entity, bool),
     ) {
-        let mut changed: Vec<_> = self.0.symmetric_difference(&next).copied().collect();
-        changed.sort_by_key(|&(area, body)| order(area, body));
-        for (area, body) in changed {
-            transition(area, body, next.contains(&(area, body)));
+        self.sampled.sort_unstable();
+        self.sampled.dedup();
+        let mut previous = self.previous.iter().copied().peekable();
+        let mut sampled = self.sampled.iter().copied().peekable();
+        while let (Some(&old), Some(&new)) = (previous.peek(), sampled.peek()) {
+            match old.cmp(&new) {
+                std::cmp::Ordering::Less => {
+                    self.changed.push((old, false));
+                    previous.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    self.changed.push((new, true));
+                    sampled.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    previous.next();
+                    sampled.next();
+                }
+            }
         }
-        self.0 = next;
+        self.changed.extend(previous.map(|pair| (pair, false)));
+        self.changed.extend(sampled.map(|pair| (pair, true)));
+        self.changed
+            .sort_unstable_by_key(|&((area, body), _)| (order(area, body), area, body));
+        for ((area, body), entered) in self.changed.drain(..) {
+            transition(area, body, entered);
+        }
+        std::mem::swap(&mut self.previous, &mut self.sampled);
+        self.sampled.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlap_samples_coalesce_duplicates_and_preserve_tied_enter_exit_order() {
+        let mut world = nara_ecs::World::new();
+        let area = world.spawn_empty().id();
+        let mut bodies: [Entity; 3] = std::array::from_fn(|_| world.spawn_empty().id());
+        bodies.sort_unstable();
+        let [first, second, third] = bodies;
+        let mut overlaps = AreaOverlaps::default();
+        let mut events = Vec::new();
+        for body in [third, first, first] {
+            overlaps.sample(area, body);
+        }
+        overlaps.finish_sample(|_, _| (), |a, b, entered| events.push((a, b, entered)));
+        assert_eq!(events, [(area, first, true), (area, third, true)]);
+        events.clear();
+        for body in [third, second, second] {
+            overlaps.sample(area, body);
+        }
+        overlaps.finish_sample(|_, _| (), |a, b, entered| events.push((a, b, entered)));
+        assert_eq!(events, [(area, first, false), (area, second, true)]);
+        assert_eq!(
+            overlaps.pairs().collect::<Vec<_>>(),
+            [(area, second), (area, third)]
+        );
     }
 }
 

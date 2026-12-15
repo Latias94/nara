@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use nara_ecs::{Entity, World};
+use nara_ecs::{Disabled as DisabledEntity, Entity, World, query_including_disabled};
+use nara_scene::spatial::{GlobalTransform3d, Transform3d};
 
 use super::{
-    BoneSocket, FabrikIk3d, IkPole3d, LookAtIk3d, TwoBoneIk3d, fabrik, hierarchy_path, joint,
-    socket, two_bone,
+    BoneSocket, FabrikIk3d, IkPole3d, LookAtIk3d, PoseConstraintStatus, TwoBoneIk3d, fabrik,
+    hierarchy_path, joint, socket, two_bone,
 };
 
 pub(super) enum Operation {
@@ -56,7 +57,34 @@ struct Candidate {
     inputs: Vec<Entity>,
 }
 
-pub(super) fn prepare(world: &mut World) -> Vec<PreparedOperation> {
+pub(super) type Statuses = BTreeMap<Entity, PoseConstraintStatus>;
+
+pub(super) fn report(statuses: &mut Statuses, entity: Entity, status: PoseConstraintStatus) {
+    statuses
+        .entry(entity)
+        .and_modify(|prior| {
+            if *prior == PoseConstraintStatus::Ready {
+                *prior = status;
+            }
+        })
+        .or_insert(status);
+}
+
+pub(super) fn prepare(world: &mut World) -> (Vec<PreparedOperation>, Statuses) {
+    use PoseConstraintStatus::*;
+    let mut statuses = Statuses::new();
+    type Constraint = nara_ecs::Or<(
+        nara_ecs::With<BoneSocket>,
+        nara_ecs::With<LookAtIk3d>,
+        nara_ecs::With<TwoBoneIk3d>,
+        nara_ecs::With<FabrikIk3d>,
+    )>;
+    for entity in
+        query_including_disabled::<Entity, (Constraint, nara_ecs::With<DisabledEntity>)>(world)
+            .iter(world)
+    {
+        statuses.insert(entity, Disabled);
+    }
     let mut candidates = Vec::new();
     let mut socket_entities = BTreeSet::new();
     for (entity, socket) in world.query::<(Entity, &BoneSocket)>().iter(world) {
@@ -76,6 +104,12 @@ pub(super) fn prepare(world: &mut World) -> Vec<PreparedOperation> {
             inputs.extend(joint_path);
             true
         });
+        let status = match (joint, depth) {
+            (Some(_), _) => Ready,
+            (None, usize::MAX) => InvalidChain,
+            _ => UnresolvedTarget,
+        };
+        report(&mut statuses, entity, status);
         candidates.push(Candidate {
             entity,
             depth,
@@ -85,59 +119,80 @@ pub(super) fn prepare(world: &mut World) -> Vec<PreparedOperation> {
         socket_entities.insert(entity);
     }
     for (entity, &solver) in world.query::<(Entity, &LookAtIk3d)>().iter(world) {
-        if solver.enabled
-            && solver.weight.is_finite()
-            && solver.weight > 0.0
-            && joint(world, entity).is_some()
-            && let Some(mut inputs) = hierarchy_path(world, entity)
-        {
+        let assemble = || {
+            if !solver.enabled || solver.weight <= 0.0 {
+                return Err(Disabled);
+            }
+            if world.get::<Transform3d>(entity).is_none()
+                || world.get::<GlobalTransform3d>(entity).is_none()
+            {
+                return Err(MissingJoint);
+            }
+            if !solver.weight.is_finite() || joint(world, entity).is_none() {
+                return Err(InvalidChain);
+            }
+            let mut inputs = hierarchy_path(world, entity).ok_or(InvalidChain)?;
             let depth = inputs.len();
             if let Some(target) = solver.target_entity {
-                let Some(target) = target.resolve(world, entity) else {
-                    continue;
-                };
+                let target = target.resolve(world, entity).ok_or(UnresolvedTarget)?;
                 add_input(world, &mut inputs, Some(target));
             }
-            candidates.push(Candidate {
+            Ok(Candidate {
                 entity,
                 depth,
                 operation: Operation::LookAt(solver),
                 inputs,
-            });
-        }
+            })
+        };
+        admit(&mut candidates, &mut statuses, entity, assemble());
     }
     for (entity, &solver) in world.query::<(Entity, &TwoBoneIk3d)>().iter(world) {
-        if solver.enabled
-            && solver.weight.is_finite()
-            && solver.weight > 0.0
-            && let Some(solver) = two_bone::ResolvedTwoBone::resolve(world, entity, solver)
-            && let Some((depth, mut inputs)) = two_bone::validate_chain(world, &solver)
-        {
+        let assemble = || {
+            if !solver.enabled || solver.weight <= 0.0 {
+                return Err(Disabled);
+            }
+            if !solver.weight.is_finite() {
+                return Err(InvalidChain);
+            }
+            let solver = two_bone::ResolvedTwoBone::resolve(world, entity, solver)?;
+            if [solver.root, solver.mid, solver.tip]
+                .into_iter()
+                .any(|joint| {
+                    world.get::<Transform3d>(joint).is_none()
+                        || world.get::<GlobalTransform3d>(joint).is_none()
+                })
+            {
+                return Err(MissingJoint);
+            }
+            let (depth, mut inputs) =
+                two_bone::validate_chain(world, &solver).ok_or(InvalidChain)?;
             add_input(world, &mut inputs, solver.target_entity);
             if let Some(IkPole3d::Entity(pole)) = solver.pole {
                 add_input(world, &mut inputs, pole.resolve(world, entity));
             }
-            candidates.push(Candidate {
+            Ok(Candidate {
                 entity,
                 depth,
                 operation: Operation::TwoBone(solver),
                 inputs,
-            });
-        }
+            })
+        };
+        admit(&mut candidates, &mut statuses, entity, assemble());
     }
     for (entity, settings) in world.query::<(Entity, &FabrikIk3d)>().iter(world) {
-        if let Some((solver, depth, mut inputs)) =
-            fabrik::ResolvedFabrik::prepare(world, entity, settings)
-        {
+        let assemble = || {
+            let (solver, depth, mut inputs) =
+                fabrik::ResolvedFabrik::prepare(world, entity, settings)?;
             add_input(world, &mut inputs, solver.target_entity);
             add_input(world, &mut inputs, solver.pole_entity);
-            candidates.push(Candidate {
+            Ok(Candidate {
                 entity,
                 depth,
                 operation: Operation::Fabrik(solver),
                 inputs,
-            });
-        }
+            })
+        };
+        admit(&mut candidates, &mut statuses, entity, assemble());
     }
     // Resolve write ownership before data dependencies. A shallower chain keeps its joints even
     // if a target dependency moves it later in the execution order.
@@ -151,6 +206,7 @@ pub(super) fn prepare(world: &mut World) -> Vec<PreparedOperation> {
                 .writes(candidate.entity)
                 .any(|joint| socket_entities.contains(&joint) || producers.contains_key(&joint))
         {
+            report(&mut statuses, candidate.entity, WriteConflict);
             continue;
         }
         for joint in candidate.operation.writes(candidate.entity) {
@@ -207,9 +263,25 @@ pub(super) fn prepare(world: &mut World) -> Vec<PreparedOperation> {
     // still run, and unresolved sockets use their normal visibility policy.
     ordered.extend(prepared.into_iter().flatten().map(|mut operation| {
         operation.cyclic = true;
+        statuses.insert(operation.entity, DependencyCycle);
         operation
     }));
-    ordered
+    (ordered, statuses)
+}
+
+fn admit(
+    candidates: &mut Vec<Candidate>,
+    statuses: &mut Statuses,
+    entity: Entity,
+    candidate: Result<Candidate, PoseConstraintStatus>,
+) {
+    match candidate {
+        Ok(candidate) => {
+            report(statuses, entity, PoseConstraintStatus::Ready);
+            candidates.push(candidate);
+        }
+        Err(status) => report(statuses, entity, status),
+    }
 }
 
 fn add_input(world: &World, inputs: &mut Vec<Entity>, entity: Option<Entity>) {

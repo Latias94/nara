@@ -1,5 +1,5 @@
 use bevy_ecs::entity::Entity;
-use nara_core::Vec3;
+use nara_core::{Quat, Vec3};
 use rapier3d::{
     math::{Pose, Vector},
     parry::{
@@ -82,6 +82,16 @@ pub struct ShapeHit3d {
     pub point: Vec3,
     /// The solver's world-space outward normal on the hit collider.
     pub normal: Vec3,
+}
+
+/// A validated shape that can be reused across fixed-step collision queries.
+#[derive(Clone, Debug)]
+pub struct PreparedShape3d(SharedShape);
+
+impl PreparedShape3d {
+    pub fn new(shape: &Collider3d) -> Result<Self, PhysicsError3d> {
+        Ok(Self(shape.native_shape()?))
+    }
 }
 
 impl PhysicsWorld3d {
@@ -183,6 +193,25 @@ impl PhysicsWorld3d {
         Ok(self.with_queries(filter, |query| self.point_projection(query, point, solid)))
     }
 
+    /// Returns colliders containing a world point in identity order.
+    pub fn colliders_at_point(
+        &self,
+        point: Vec3,
+        filter: PhysicsQueryFilter3d,
+    ) -> Result<Vec<Entity>, PhysicsError3d> {
+        if !point.is_finite() {
+            return Err(PhysicsError3d::InvalidQueryPoint);
+        }
+        let mut hits: Vec<_> = self.with_queries(filter, |query| {
+            query
+                .intersect_point(native_vector(point))
+                .filter_map(|(handle, _)| self.collider_entity(handle))
+                .collect()
+        });
+        hits.sort_unstable_by_key(|&entity| self.entity_order(entity));
+        Ok(hits)
+    }
+
     fn point_projection(
         &self,
         query: QueryPipeline<'_>,
@@ -235,7 +264,7 @@ impl PhysicsWorld3d {
         displacement: Vec3,
         filter: PhysicsQueryFilter3d,
     ) -> Result<Option<ShapeHit3d>, PhysicsError3d> {
-        self.with_queries(filter, |query| self.sweep(query, shape, pose, displacement))
+        self.cast_prepared(&PreparedShape3d::new(shape)?, pose, displacement, filter)
     }
 
     /// Sweeps as in [`Self::cast_shape`], additionally requiring `include` to accept the
@@ -248,21 +277,53 @@ impl PhysicsWorld3d {
         filter: PhysicsQueryFilter3d,
         include: impl Fn(Entity) -> bool,
     ) -> Result<Option<ShapeHit3d>, PhysicsError3d> {
-        self.with_queries_matching(filter, include, |query| {
-            self.sweep(query, shape, pose, displacement)
-        })
+        self.cast_prepared_with_predicate(
+            &PreparedShape3d::new(shape)?,
+            pose,
+            displacement,
+            filter,
+            include,
+        )
     }
 
-    fn sweep(
+    pub fn cast_prepared(
         &self,
-        query: QueryPipeline<'_>,
-        shape: &Collider3d,
+        shape: &PreparedShape3d,
         pose: PhysicsPose3d,
         displacement: Vec3,
+        filter: PhysicsQueryFilter3d,
     ) -> Result<Option<ShapeHit3d>, PhysicsError3d> {
-        let shape = shape.native_shape()?;
-        let pose = validate_sweep(&shape, pose, displacement)?;
-        Ok(self.nearest_shape_hit(query, &shape, &pose, native_vector(displacement)))
+        self.cast_prepared_with_predicate(shape, pose, displacement, filter, |_| true)
+    }
+
+    pub fn cast_prepared_with_predicate(
+        &self,
+        shape: &PreparedShape3d,
+        pose: PhysicsPose3d,
+        displacement: Vec3,
+        filter: PhysicsQueryFilter3d,
+        include: impl Fn(Entity) -> bool,
+    ) -> Result<Option<ShapeHit3d>, PhysicsError3d> {
+        let pose = validate_sweep(&shape.0, pose, displacement)?;
+        Ok(self.with_queries_matching(filter, include, |query| {
+            self.nearest_shape_hit(query, &shape.0, &pose, native_vector(displacement))
+        }))
+    }
+
+    /// Sweeps a sphere along a world displacement, returning the first hit.
+    pub fn sphere_cast(
+        &self,
+        center: Vec3,
+        radius: f32,
+        displacement: Vec3,
+        filter: PhysicsQueryFilter3d,
+    ) -> Result<Option<ShapeHit3d>, PhysicsError3d> {
+        self.cast_shape(
+            &Collider3d::Sphere { radius },
+            PhysicsPose3d::new(center, Quat::IDENTITY),
+            displacement,
+            filter,
+        )
     }
 
     fn nearest_shape_hit(
@@ -333,17 +394,83 @@ impl PhysicsWorld3d {
         pose: PhysicsPose3d,
         filter: PhysicsQueryFilter3d,
     ) -> Result<Vec<Entity>, PhysicsError3d> {
-        let shape = shape.native_shape()?;
+        let mut hits = Vec::new();
+        self.overlap_prepared_into(&PreparedShape3d::new(shape)?, pose, filter, &mut hits)?;
+        Ok(hits)
+    }
+
+    /// Replaces `hits` with the ordered results, retaining its allocation for the next query.
+    pub fn overlap_prepared_into(
+        &self,
+        shape: &PreparedShape3d,
+        pose: PhysicsPose3d,
+        filter: PhysicsQueryFilter3d,
+        hits: &mut Vec<Entity>,
+    ) -> Result<(), PhysicsError3d> {
         let pose = pose.native()?;
-        validate_shape_pose(&shape, &pose)?;
-        let mut entities: Vec<_> = self.with_queries(filter, |query| {
-            query
-                .intersect_shape(pose, shape.as_ref())
-                .filter_map(|(handle, _)| self.collider_entity(handle))
-                .collect()
+        validate_shape_pose(&shape.0, &pose)?;
+        hits.clear();
+        self.with_queries(filter, |query| {
+            hits.extend(
+                query
+                    .intersect_shape(pose, shape.0.as_ref())
+                    .filter_map(|(handle, _)| self.collider_entity(handle)),
+            );
         });
-        entities.sort_unstable_by_key(|&entity| self.entity_order(entity));
-        Ok(entities)
+        hits.sort_unstable_by_key(|&entity| self.entity_order(entity));
+        Ok(())
+    }
+
+    pub fn intersects_shape(
+        &self,
+        shape: &Collider3d,
+        pose: PhysicsPose3d,
+        filter: PhysicsQueryFilter3d,
+    ) -> Result<bool, PhysicsError3d> {
+        let shape = PreparedShape3d::new(shape)?;
+        let pose = pose.native()?;
+        validate_shape_pose(&shape.0, &pose)?;
+        Ok(self.with_queries(filter, |query| {
+            query
+                .intersect_shape(pose, shape.0.as_ref())
+                .next()
+                .is_some()
+        }))
+    }
+
+    pub fn overlap_sphere(
+        &self,
+        center: Vec3,
+        radius: f32,
+        filter: PhysicsQueryFilter3d,
+    ) -> Result<Vec<Entity>, PhysicsError3d> {
+        self.overlap_shape(
+            &Collider3d::Sphere { radius },
+            PhysicsPose3d::new(center, Quat::IDENTITY),
+            filter,
+        )
+    }
+
+    pub fn overlap_box(
+        &self,
+        pose: PhysicsPose3d,
+        half_extents: Vec3,
+        filter: PhysicsQueryFilter3d,
+    ) -> Result<Vec<Entity>, PhysicsError3d> {
+        self.overlap_shape(&Collider3d::Cuboid { half_extents }, pose, filter)
+    }
+
+    pub fn check_sphere(
+        &self,
+        center: Vec3,
+        radius: f32,
+        filter: PhysicsQueryFilter3d,
+    ) -> Result<bool, PhysicsError3d> {
+        self.intersects_shape(
+            &Collider3d::Sphere { radius },
+            PhysicsPose3d::new(center, Quat::IDENTITY),
+            filter,
+        )
     }
 
     pub(super) fn with_queries<T>(

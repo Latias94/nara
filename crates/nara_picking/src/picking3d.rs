@@ -248,8 +248,7 @@ impl RayPickQuery3d<'_, '_> {
 /// A pointer and its 3D hit through a specific displayed camera view.
 pub type PointerPick3d = PointerPick<RayPickHit3d>;
 
-/// Ordered 3D scene pointer events (`Over`, `Out`, `Down`, `Drag`, `Up`, `Click`, `Cancel`)
-/// after UI and cross-dimension topmost-view arbitration.
+/// Ordered 3D scene pointer and drag-and-drop events after UI and topmost-view arbitration.
 pub type PointerPickEvent3d = PointerPickEvent<RayPickHit3d>;
 
 pub const RAY_PICK_3D_PLUGIN_ID: PluginId = PluginId::new("nara.picking-3d");
@@ -308,9 +307,9 @@ fn rebase_pointer_routes(
 fn dispatch_scene_picks(
     input: Res<InputFrame>,
     pointer: WorldPointer<'_, '_>,
-    cameras: Query<&RayPick3d>,
+    scene: PresentedScene,
     entities: &Entities,
-    hits: Res<WorldPointerHits3d>,
+    (hits, windows): (Res<WorldPointerHits3d>, Res<PickWindows3d>),
     mut routes: ResMut<PointerRoutes<RayPickHit3d>>,
     mut events: MessageWriter<PointerPickEvent3d>,
 ) {
@@ -320,7 +319,7 @@ fn dispatch_scene_picks(
     routes.prune(
         entities,
         |window, pick| {
-            cameras.contains(pick.camera) && pointer.is_3d_view_presented(window, pick.view)
+            scene.camera(pick.camera).0.is_some() && pointer.is_3d_view_presented(window, pick.view)
         },
         &mut events,
     );
@@ -328,22 +327,42 @@ fn dispatch_scene_picks(
         &input,
         &mut (),
         |_, _, _| {},
-        |_, index, edge, window, source, logical_position| {
+        |_, index, (window, seat, source), logical_position| {
             let (ray, hit) = hits.get(index)?;
             Some(PointerPick3d {
                 window,
                 camera: ray.camera,
                 view: ray.view,
-                seat: edge.seat,
+                seat,
                 pointer: source,
                 logical_position,
                 hit: hit?,
             })
         },
         |camera| {
-            cameras
-                .get(camera)
+            scene
+                .camera(camera)
+                .0
                 .map_or(4.0, |camera| camera.drag_threshold)
+        },
+        &mut events,
+    );
+    routes.refresh_hover(
+        |(window, seat, source), logical_position| {
+            if windows.stale.contains_key(&window) || !windows.focus.is_focused(window) {
+                return None;
+            }
+            let ray = pointer.topmost_ray_3d(window, logical_position)?;
+            let (options, layers) = scene.camera(ray.camera);
+            Some(PointerPick3d {
+                window,
+                camera: ray.camera,
+                view: ray.view,
+                seat,
+                pointer: source,
+                logical_position,
+                hit: scene.query.cast_presented(ray, options?, layers)?,
+            })
         },
         &mut events,
     );
@@ -373,12 +392,15 @@ struct PresentedScene<'w, 's> {
 }
 
 impl PresentedScene<'_, '_> {
-    fn intersections(&self, ray: PresentedRay3d) -> (Option<RayPickHit3d>, Option<f32>) {
-        let (pick_options, view_layers) = self
-            .cameras
-            .get(ray.camera)
+    fn camera(&self, entity: Entity) -> (Option<RayPick3d>, RenderLayers) {
+        self.cameras
+            .get(entity)
             .map(|(pick, layers)| (pick.copied(), layers.copied().unwrap_or_default()))
-            .unwrap_or((None, RenderLayers::DEFAULT));
+            .unwrap_or((None, RenderLayers::DEFAULT))
+    }
+
+    fn intersections(&self, ray: PresentedRay3d) -> (Option<RayPickHit3d>, Option<f32>) {
+        let (pick_options, view_layers) = self.camera(ray.camera);
         let scene_hit =
             pick_options.and_then(|options| self.query.cast_presented(ray, options, view_layers));
         let occluder_distance = self

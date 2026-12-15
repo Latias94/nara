@@ -160,6 +160,10 @@ pub struct PhysicsWorld2d {
     identity: Arc<()>,
     #[cfg(test)]
     synced_last_tick: usize,
+    #[cfg(test)]
+    written_back_last_tick: usize,
+    #[cfg(test)]
+    writeback_candidates_last_tick: usize,
     synchronized: bool,
     configured: bool,
     custom_gravity: bool,
@@ -172,6 +176,10 @@ pub struct PhysicsWorld2d {
     removed_colliders: Vec<ColliderHandle>,
     visual_bodies: Vec<Entity>,
     moving_bodies: Vec<Entity>,
+    awake: Vec<Entity>,
+    writeback: Vec<Entity>,
+    velocity_kinematics: EntityHashSet,
+    committed_tick: u64,
     errors: EntityHashMap<PhysicsError2d>,
     joints: EntityHashMap<JointEntry>,
     joint_errors: EntityHashMap<PhysicsError2d>,
@@ -442,16 +450,27 @@ impl PhysicsWorld2d {
 
         let order = input.order_key();
         let entry = self.bodies.entry(entity).or_insert_with(|| BodyEntry {
-            handle: self
-                .native
-                .insert_body(RigidBodyBuilder::new(body_type).pose(pose)),
+            handle: self.native.insert_body(
+                RigidBodyBuilder::new(body_type)
+                    .pose(pose)
+                    .user_data(entity.to_bits().into()),
+            ),
             collider: None,
             pose: PreviousPhysicsPose2d::new(local_pose),
             order,
         });
         entry.order = order;
+        if velocity_driven {
+            self.velocity_kinematics.insert(entity);
+        } else {
+            self.velocity_kinematics.remove(&entity);
+        }
         let body = &self.native.bodies[entry.handle];
         let type_changed = body.body_type() != body_type;
+        if type_changed && body_type == RigidBodyType::Fixed {
+            // Freeze the last effective commit tick when leaving the moving body set.
+            entry.pose.tick = self.committed_tick;
+        }
         entry.pose.snap |= edited || type_changed || input.teleport;
         entry.pose.character_target = None;
         if type_changed || reposition {
@@ -591,6 +610,7 @@ impl PhysicsWorld2d {
 
     fn retire_body(&mut self, entity: Entity) {
         self.retire_character_passages(entity);
+        self.velocity_kinematics.remove(&entity);
         if let Some(entry) = self.bodies.remove(&entity) {
             self.retired_order.insert(entity, entry.order);
             if let Some(collider) = &entry.collider {

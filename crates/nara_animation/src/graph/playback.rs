@@ -14,7 +14,7 @@ use nara_reflect::Schema;
 use super::{
     AnimParam, AnimationEvent, AnimationGraph, AnimationGraphError, AnimationPlayId,
     AnimationStateEvent, AnimationStateEventKind, RootMotion3d, RootMotionDelta,
-    definition::State,
+    definition::{MAX_NAME_BYTES, MAX_NODES, Machine, State},
     loader::RuntimeNode as Node,
     pose::{Bindings, Motion, MotionScratch, Pose, PoseScratch, Sample},
     root_motion::{RootMotionContext, preserve_owner_plane},
@@ -50,6 +50,8 @@ pub struct AnimationGraphPlayer {
     graph: Handle<AnimationGraph>,
     pub clock: SimClock,
     parameters: BTreeMap<String, AnimParam>,
+    navigation: BTreeMap<String, StateRequest>,
+    next_request: u64,
     marker_threshold: f32,
     marker_overlays: HashMap<Handle<PropertyAnimationClip>, Vec<PropertyMarker>>,
     playing: bool,
@@ -71,6 +73,8 @@ impl AnimationGraphPlayer {
             graph,
             clock: SimClock::Fixed,
             parameters: BTreeMap::new(),
+            navigation: BTreeMap::new(),
+            next_request: 0,
             marker_threshold: 0.5,
             marker_overlays: HashMap::new(),
             playing: true,
@@ -101,6 +105,7 @@ impl AnimationGraphPlayer {
     /// Starts from the initial state, keeping overrides and armed triggers.
     pub fn restart(&mut self) {
         self.runtime = None;
+        self.navigation.clear();
         self.candidate = None;
         self.snapshot = Snapshot::new();
         self.dead_blend = None;
@@ -141,6 +146,67 @@ impl AnimationGraphPlayer {
 
     pub fn clear_parameter(&mut self, name: &str) {
         self.parameters.remove(name);
+    }
+
+    pub fn trigger_param(&mut self, name: impl AsRef<str>) -> Result<(), AnimationGraphError> {
+        self.set_parameter(name, AnimParam::Trigger)
+    }
+
+    /// Inspects a resident machine. Use `root` for the base machine and state paths such as
+    /// `Combat/Melee` for machines nested in those states. Layer nodes expose their base input.
+    #[must_use]
+    pub fn machine(&self, name: &str) -> Option<AnimationMachine<'_>> {
+        let runtime = self.runtime.as_ref()?;
+        let (slot, machine) = runtime.asset.graph.0.machine_at(name)?;
+        let state = match &runtime.nodes[slot] {
+            NodeState::Machine(state) => Some(state),
+            _ => None,
+        };
+        Some(AnimationMachine { machine, state })
+    }
+
+    /// Requests a cut to a state the next time the machine samples successfully.
+    pub fn travel_state(&mut self, machine: &str, state: &str) -> Result<(), AnimationGraphError> {
+        self.cross_fade_state(machine, state, Duration::ZERO)
+    }
+
+    /// Requests a transition by name. The most recent request for a machine takes precedence.
+    /// An inactive nested machine retains its request until it samples. The current state is a no-op.
+    pub fn cross_fade_state(
+        &mut self,
+        machine: &str,
+        state: &str,
+        duration: Duration,
+    ) -> Result<(), AnimationGraphError> {
+        if machine.is_empty() || machine.len() > (MAX_NAME_BYTES + 1) * MAX_NODES {
+            return Err(AnimationGraphError::InvalidGraph(
+                "invalid state machine path",
+            ));
+        }
+        if state.is_empty() || state.len() > MAX_NAME_BYTES {
+            return Err(AnimationGraphError::InvalidStateName(state.to_owned()));
+        }
+        if let Some(runtime) = &self.runtime {
+            runtime.asset.graph.0.navigation_target(machine, state)?;
+        }
+        let machine = if machine == "root" || machine.starts_with("root/") {
+            machine.to_owned()
+        } else {
+            format!("root/{machine}")
+        };
+        if self.navigation.len() == MAX_NODES && !self.navigation.contains_key(&machine) {
+            return Err(AnimationGraphError::TransitionLimit);
+        }
+        self.next_request = self.next_request.wrapping_add(1);
+        self.navigation.insert(
+            machine,
+            StateRequest {
+                id: self.next_request,
+                state: state.to_owned(),
+                duration,
+            },
+        );
+        Ok(())
     }
 
     /// Sets the minimum positive clip influence at the moment a crossed marker is emitted.
@@ -196,26 +262,13 @@ impl AnimationGraphPlayer {
     /// Layer nodes expose the state machine of their base input.
     #[must_use]
     pub fn current_state(&self) -> Option<&str> {
-        let runtime = self.runtime.as_ref()?;
-        let graph = &runtime.asset.graph.0;
-        let slot = runtime.base_slot();
-        let Node::Machine(machine) = &graph.nodes[slot].kind else {
-            return None;
-        };
-        let NodeState::Machine(state) = &runtime.nodes[slot] else {
-            return None;
-        };
-        Some(machine.states[state.current].name.as_str())
+        self.machine("root")?.current_state()
     }
 
     /// Elapsed graph time in the current state reported by [`Self::current_state`].
     #[must_use]
     pub fn state_elapsed(&self) -> Option<Duration> {
-        let runtime = self.runtime.as_ref()?;
-        match &runtime.nodes[runtime.base_slot()] {
-            NodeState::Machine(state) => Some(state.age),
-            _ => None,
-        }
+        self.machine("root")?.state_elapsed()
     }
 
     /// Reads the active value for a resident graph parameter. An unarmed trigger returns `None`.
@@ -238,6 +291,36 @@ impl AnimationGraphPlayer {
     }
 }
 
+/// Read-only view of a state machine and its last committed activation.
+#[derive(Clone, Copy)]
+pub struct AnimationMachine<'a> {
+    machine: &'a Machine,
+    state: Option<&'a MachineState>,
+}
+
+impl<'a> AnimationMachine<'a> {
+    #[must_use]
+    pub fn current_state(self) -> Option<&'a str> {
+        Some(self.machine.states[self.state?.current].name.as_str())
+    }
+
+    #[must_use]
+    pub fn state_elapsed(self) -> Option<Duration> {
+        Some(self.state?.age)
+    }
+
+    pub fn states(self) -> impl Iterator<Item = &'a str> {
+        self.machine.states.iter().map(|state| state.name.as_str())
+    }
+}
+
+#[derive(Clone)]
+struct StateRequest {
+    id: u64,
+    state: String,
+    duration: Duration,
+}
+
 #[derive(Clone)]
 struct Playback {
     asset: ResolvedGraph,
@@ -253,19 +336,45 @@ struct ResolvedGraph {
     resident_clips: Option<(u64, AssetSlotRevision)>,
 }
 
-impl Playback {
-    fn base_slot(&self) -> usize {
-        self.asset.graph.0.base_slot()
-    }
-}
-
 impl super::loader::RuntimeGraph {
-    fn base_slot(&self) -> usize {
-        let mut slot = self.root();
+    fn base_slot(&self, mut slot: usize) -> usize {
         while let Node::Layer { base, .. } = self.nodes[slot].kind {
             slot = base;
         }
         slot
+    }
+
+    fn machine_at(&self, path: &str) -> Option<(usize, &Machine)> {
+        let mut slot = self.base_slot(self.root());
+        if path != "root" {
+            let path = path.strip_prefix("root/").unwrap_or(path);
+            for name in path.split('/') {
+                let Node::Machine(machine) = &self.nodes[slot].kind else {
+                    return None;
+                };
+                slot = self.base_slot(machine.states.iter().find(|state| state.name == name)?.node);
+            }
+        }
+        let Node::Machine(machine) = &self.nodes[slot].kind else {
+            return None;
+        };
+        Some((slot, machine))
+    }
+
+    fn navigation_target(
+        &self,
+        machine: &str,
+        state: &str,
+    ) -> Result<(usize, usize), AnimationGraphError> {
+        let (slot, machine) = self
+            .machine_at(machine)
+            .ok_or_else(|| AnimationGraphError::UnknownMachine(machine.to_owned()))?;
+        let state = machine
+            .states
+            .iter()
+            .position(|entry| entry.name == state)
+            .ok_or_else(|| AnimationGraphError::UnknownState(state.to_owned()))?;
+        Ok((slot, state))
     }
 }
 
@@ -382,6 +491,8 @@ pub(crate) struct TickScratch {
     consumed: Vec<bool>,
     machine_triggers: HashSet<(usize, usize)>,
     visited_machines: Vec<bool>,
+    navigation: HashMap<usize, (u64, usize, Duration)>,
+    resolved_requests: Vec<u64>,
     pending_bindings: Bindings,
     despawned_targets: Vec<Entity>,
     binding_remap: Vec<Option<usize>>,
@@ -634,6 +745,15 @@ fn commit(
             player.parameters.remove(&parameter.name);
         }
     }
+    if !scratch.resolved_requests.is_empty() {
+        scratch.resolved_requests.sort_unstable();
+        player.navigation.retain(|_, request| {
+            scratch
+                .resolved_requests
+                .binary_search(&request.id)
+                .is_err()
+        });
+    }
     player.bindings.commit(&mut scratch.pending_bindings);
     std::mem::swap(&mut player.layer_only, &mut scratch.layer_only);
     if tick.installing {
@@ -802,6 +922,22 @@ fn prepare(
     scratch.machine_triggers.clear();
     scratch.visited_machines.clear();
     scratch.visited_machines.resize(data.nodes.len(), false);
+    scratch.navigation.clear();
+    scratch.resolved_requests.clear();
+    let mut navigation_error = None;
+    for (name, request) in &player.navigation {
+        match data.navigation_target(name, &request.state) {
+            Ok((slot, state)) => {
+                scratch
+                    .navigation
+                    .insert(slot, (request.id, state, request.duration));
+            }
+            Err(error) => {
+                navigation_error.get_or_insert(error);
+                scratch.resolved_requests.push(request.id);
+            }
+        }
+    }
     scratch.motions.clear();
     scratch.masks.clear();
     scratch.influences.clear();
@@ -894,7 +1030,7 @@ fn prepare(
             installing,
             swapping,
             blend,
-            reload_error: None,
+            reload_error: navigation_error,
         })
     })();
     scratch.poses.recycle(pose);
@@ -1070,6 +1206,12 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
                 }
                 AnimParam::Trigger => out.tag(3),
             }
+        }
+        out.len_prefix(self.navigation.len());
+        for (machine, request) in &self.navigation {
+            out.text(machine);
+            out.text(&request.state);
+            out.duration(request.duration);
         }
         let mut overlays: Vec<_> = self
             .marker_overlays

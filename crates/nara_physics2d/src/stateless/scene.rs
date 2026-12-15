@@ -126,10 +126,21 @@ impl StaticCollisionScene {
         max_distance: f32,
         filter: StaticQueryFilter<'_>,
     ) -> Result<Option<StaticRayHit<Vec2>>, CollisionError> {
-        Ok(self
-            .cast_ray_all(origin, direction, max_distance, filter)?
-            .into_iter()
-            .next())
+        let ray = validate_ray(origin, direction, max_distance)?;
+        let max_toi = max_distance.next_up().min(f32::MAX);
+        self.with_static_queries(filter, |query| {
+            query
+                .intersect_ray(ray, max_toi, false)
+                .filter(|(_, _, hit)| (0.0..=max_distance).contains(&hit.time_of_impact))
+                .try_fold(None, |nearest, (handle, collider, hit)| {
+                    let hit = self.ray_hit(handle, collider, &ray, hit)?;
+                    Ok(Some(
+                        nearest
+                            .filter(|prior| !StaticRayHit::compare(prior, &hit).is_gt())
+                            .unwrap_or(hit),
+                    ))
+                })
+        })
     }
 
     /// Returns the first surface hit for each collider, ordered by distance and then ID.

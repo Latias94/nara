@@ -7,7 +7,7 @@ use nara_scene::spatial::Transform3d;
 
 use crate::repath::RepathPolicy;
 use crate::tiled::query::{CorridorCursor, SearchWatch};
-use crate::{MotionMode, NavAreaMask, NavObstacleShape3d, NavPath3d};
+use crate::{MotionMode, NavAreaMask, NavObstacleShape3d, NavPath3d, NavPathStatus};
 
 mod planner;
 pub(crate) mod pose;
@@ -76,7 +76,7 @@ impl NavObstacle3d {
 pub struct NavAgent3d {
     /// Travel speed in scene units per second. Nonpositive or nonfinite values stop steering.
     pub speed: f32,
-    /// Speed change in scene units per second squared. ORCA can redirect the preferred motion.
+    /// Speed change in scene units per second squared. Zero allows an immediate speed change.
     pub acceleration: f32,
     /// Maximum yaw change in radians per second. A nonpositive value leaves rotation to the game.
     pub turn_speed: f32,
@@ -111,6 +111,7 @@ pub struct NavAgent3d {
     external_step: Option<(Vec3, CorridorCursor)>,
     partial: bool,
     unreachable: bool,
+    invalidated: bool,
     traversing_link: bool,
     velocity: Vec3,
     desired_velocity: Vec3,
@@ -171,6 +172,7 @@ impl Default for NavAgent3d {
             external_step: None,
             partial: false,
             unreachable: false,
+            invalidated: false,
             traversing_link: false,
             velocity: Vec3::ZERO,
             desired_velocity: Vec3::ZERO,
@@ -259,6 +261,37 @@ impl NavAgent3d {
         self.partial
     }
 
+    #[must_use]
+    pub fn path_status(&self) -> NavPathStatus {
+        use NavPathStatus::*;
+        if self.target.is_some() {
+            match &self.plan {
+                None => return Pending,
+                Some(PlanStamp::Standalone(plan)) if plan.waiting_for_surface => {
+                    return WaitingForSurface;
+                }
+                Some(PlanStamp::Tiled(plan)) if plan.waiting_for_surface => {
+                    return WaitingForSurface;
+                }
+                Some(PlanStamp::Tiled(plan)) if plan.needs_search => return Pending,
+                _ => {}
+            }
+        }
+        if self.invalidated {
+            Invalidated
+        } else if self.partial {
+            Partial
+        } else if self.has_path() {
+            Following
+        } else if self.path.is_some() {
+            Arrived
+        } else if self.target.is_some() {
+            Unreachable
+        } else {
+            Idle
+        }
+    }
+
     /// Whether the last tiled plan found the target unreachable on the published mesh.
     #[must_use]
     pub fn is_unreachable(&self) -> bool {
@@ -295,6 +328,7 @@ impl NavAgent3d {
         self.next = 0;
         self.partial = false;
         self.unreachable = false;
+        self.invalidated = false;
         self.traversing_link = false;
         self.motion_remainder = None;
     }
@@ -307,14 +341,9 @@ impl NavAgent3d {
     }
 
     fn route_distance(&self, position: DVec3) -> f64 {
-        self.remaining()
-            .iter()
-            .copied()
-            .fold((0.0, position), |(distance, previous), point| {
-                let point = point.as_dvec3();
-                (distance + previous.distance(point), point)
-            })
-            .0
+        self.path
+            .as_ref()
+            .map_or(0.0, |path| path.route_distance(self.next, position))
     }
 
     /// Waypoints still to be reached, including the current target waypoint.
@@ -473,6 +502,26 @@ mod tests {
         let mut world = nara_ecs::World::new();
         let obstacle = world.spawn(NavObstacle3d::default());
         assert_eq!(obstacle.get::<Transform3d>(), Some(&Transform3d::default()));
+    }
+
+    #[test]
+    fn remaining_route_length_survives_a_rebase_that_rounds_local_waypoints() {
+        let mesh =
+            NavMesh3dAsset::new(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 1, 2]]).unwrap();
+        let query = NavMesh3dQuery::new(Arc::new(mesh)).unwrap();
+        let goal = Vec3::new(0.75, 0.0, 0.125);
+        let route = query.find_path(Vec3::ZERO, goal, 0.0).unwrap();
+        let mut agent = NavAgent3d::default();
+        agent.follow_path(route);
+        let distance = agent.remaining_distance(Vec3::ZERO);
+        assert_eq!(distance, goal.length());
+        let delta = Vec3::splat(100_000_000.0);
+        agent.translate_origin(delta);
+        assert_eq!(agent.remaining(), &[delta, delta]);
+        assert_eq!(
+            agent.remaining_distance(delta).to_bits(),
+            distance.to_bits()
+        );
     }
 
     #[test]

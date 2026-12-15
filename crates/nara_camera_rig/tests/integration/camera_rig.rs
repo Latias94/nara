@@ -72,6 +72,57 @@ fn resize(app: &mut App, window: Entity, width: u32, height: u32) {
 }
 
 #[test]
+fn explicit_2d_cut_overrides_the_brain_blend_and_respects_channels() {
+    use nara_camera_rig::{CameraBrain2d, CameraTransition, VirtualCamera2d};
+    use nara_scene::Easing;
+
+    let mut app = app(false);
+    let world = app.world_mut().unwrap();
+    let output = world
+        .spawn((
+            image_camera(100.0),
+            CameraBrain2d::new(7).with_default_blend(2.0, Easing::Linear),
+        ))
+        .id();
+    let start = world
+        .spawn(VirtualCamera2d {
+            channel: 7,
+            ..Default::default()
+        })
+        .id();
+    world.spawn(VirtualCamera2d {
+        channel: 9,
+        priority: 100,
+        ..Default::default()
+    });
+    advance(&mut app, 0);
+    assert_eq!(
+        app.world().get::<CameraBrain2d>(output).unwrap().active(),
+        Some(start)
+    );
+    let position = Vec2::new(18.0, -12.0);
+    let shot = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            VirtualCamera2d {
+                channel: 7,
+                priority: 1,
+                blend_duration: 3.0,
+                ..Default::default()
+            }
+            .with_transition(CameraTransition::Cut),
+            Transform2d::from_translation(position),
+        ))
+        .id();
+    advance(&mut app, 0);
+    let brain = app.world().get::<CameraBrain2d>(output).unwrap();
+    assert_eq!(brain.active(), Some(shot));
+    assert!(brain.transition().is_none());
+    assert!(center(&app, output).abs_diff_eq(position, 1e-5));
+}
+
+#[test]
 fn fixed_timeline_cut_survives_batches_without_2d_presentation() {
     use nara_animation::{AnimationPlugin, timeline::TimelinePlugin};
     use nara_asset::AssetPlugin;

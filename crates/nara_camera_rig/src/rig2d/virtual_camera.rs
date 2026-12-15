@@ -1,8 +1,11 @@
 use std::f32::consts::{PI, TAU};
 
-use crate::{blend::CameraBlendState, effects::CameraCutReader};
+use crate::{
+    CameraBlendState, CameraBlendTransition, CameraTransition, blend::ShotIndex,
+    effects::CameraCutReader,
+};
 use nara_core::{Affine2, Vec2};
-use nara_ecs::{Component, Entity, Query, With};
+use nara_ecs::{Component, Entity, Query, ResMut, With};
 use nara_reflect::Schema;
 use nara_scene::{
     Easing, Name, SceneMember,
@@ -30,6 +33,9 @@ pub struct VirtualCamera2d {
     /// A positive duration uses this shot's easing. Zero uses the brain's default transition.
     pub blend_duration: f32,
     pub blend_easing: Easing,
+    /// Runtime transition override.
+    #[schema(skip)]
+    pub transition: CameraTransition,
 }
 
 impl Default for VirtualCamera2d {
@@ -42,7 +48,16 @@ impl Default for VirtualCamera2d {
             zoom: None,
             blend_duration: 0.0,
             blend_easing: Easing::Linear,
+            transition: CameraTransition::Inherit,
         }
+    }
+}
+
+impl VirtualCamera2d {
+    #[must_use]
+    pub fn with_transition(mut self, transition: CameraTransition) -> Self {
+        self.transition = transition;
+        self
     }
 }
 
@@ -99,6 +114,11 @@ impl CameraBrain2d {
         self.state.progress()
     }
 
+    #[must_use]
+    pub const fn transition(&self) -> Option<CameraBlendTransition<CameraShot2d>> {
+        self.state.transition()
+    }
+
     /// Restores priority selection after a timeline cut. Cuts hold their shot until released,
     /// superseded, or the shot becomes ineligible on this channel.
     pub fn clear_timeline_override(&mut self) {
@@ -108,21 +128,22 @@ impl CameraBrain2d {
     pub(super) fn advance(
         &mut self,
         shots: &VirtualCameras2d<'_, '_>,
+        index: &ShotIndex,
         fallback: CameraShot2d,
         delta: f64,
     ) -> CameraShot2d {
         let channel = self.channel;
         let live_shot = self.state.timeline_shot(|entity| {
             let item = shots.get(entity).ok()?;
-            eligible(item, channel).then_some(item)
+            (item.1.channel == channel && eligible(item)).then_some(item)
         });
         let (chosen, cut) = live_shot.map_or_else(
             || {
                 (
-                    shots
-                        .iter()
-                        .filter(|&item| eligible(item, channel))
-                        .min_by_key(priority),
+                    index
+                        .channel(channel)
+                        .next()
+                        .and_then(|entity| shots.get(entity).ok()),
                     None,
                 )
             },
@@ -142,13 +163,12 @@ impl CameraBrain2d {
                 },
             )
         });
-        let (duration, easing) = chosen
-            .map(|(_, settings, ..)| settings)
-            .filter(|settings| settings.blend_duration.is_finite() && settings.blend_duration > 0.0)
-            .map_or(
-                (self.default_blend_duration, self.default_blend_easing),
-                |settings| (settings.blend_duration, settings.blend_easing),
-            );
+        let default = (self.default_blend_duration, self.default_blend_easing);
+        let (duration, easing) = chosen.map_or(default, |(_, settings, ..)| {
+            settings
+                .transition
+                .resolve((settings.blend_duration, settings.blend_easing), default)
+        });
         let retargeted = self.state.retarget(
             entity,
             fallback,
@@ -157,7 +177,7 @@ impl CameraBrain2d {
             cut.is_some(),
         );
         self.state
-            .advance(if retargeted { 0.0 } else { delta }, shot, blend_shot)
+            .sample(if retargeted { 0.0 } else { delta }, shot, blend_shot)
     }
 }
 
@@ -171,8 +191,8 @@ type Candidate<'a> = (
 );
 pub(super) type VirtualCameras2d<'w, 's> = Query<'w, 's, Candidate<'static>>;
 
-fn eligible((_, settings, global, visibility, ..): Candidate<'_>, channel: u32) -> bool {
-    if !(settings.enabled && settings.channel == channel && visibility.get()) {
+fn eligible((_, settings, global, visibility, ..): Candidate<'_>) -> bool {
+    if !(settings.enabled && visibility.get()) {
         return false;
     }
     let pose = global.affine();
@@ -180,22 +200,36 @@ fn eligible((_, settings, global, visibility, ..): Candidate<'_>, channel: u32) 
     pose.is_finite() && determinant.is_finite() && determinant != 0.0
 }
 
-fn priority(&(entity, settings, ..): &Candidate<'_>) -> (std::cmp::Reverse<i32>, u64) {
-    (std::cmp::Reverse(settings.priority), entity.to_bits())
+fn index_shots(shots: &VirtualCameras2d<'_, '_>, index: &mut ShotIndex) {
+    index.rebuild(
+        shots
+            .iter()
+            .filter(|&item| eligible(item))
+            .map(|(entity, settings, ..)| (settings.channel, settings.priority, entity)),
+    );
 }
 
 pub(super) fn queue_timeline_cuts<const FIXED: bool>(
     mut brains: Query<&mut CameraBrain2d, With<Camera2d>>,
     shots: VirtualCameras2d,
     mut cuts: CameraCutReader,
+    mut index: ResMut<ShotIndex>,
 ) {
+    // The presentation systems share this index. Fixed cuts only need it if a cut arrives.
+    let mut indexed = !FIXED;
+    if indexed {
+        index_shots(&shots, &mut index);
+    }
     cuts.for_each::<FIXED>(|cut| {
+        if !indexed {
+            index_shots(&shots, &mut index);
+            indexed = true;
+        }
         for mut brain in &mut brains {
-            if let Some((entity, ..)) = shots
-                .iter()
-                .filter(|&item @ (entity, _, _, _, name, member)| {
-                    eligible(item, brain.channel) && cut.matches(entity, name, member)
-                })
+            if let Some((entity, ..)) = index
+                .channel(brain.channel)
+                .filter_map(|entity| shots.get(entity).ok())
+                .filter(|&(entity, _, _, _, name, member)| cut.matches(entity, name, member))
                 .min_by_key(|(entity, ..)| entity.to_bits())
             {
                 brain.state.queue_cut(entity, cut.duration());

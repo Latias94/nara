@@ -1,7 +1,7 @@
 use nara_render_data::Projection3d;
 
 use super::CameraLens3d;
-use crate::blend::CameraBlendState;
+use crate::{CameraBlendState, CameraBlendTransition, CameraTransition};
 use nara_core::Affine3A;
 use nara_ecs::{Component, Entity};
 use nara_reflect::Schema;
@@ -25,6 +25,9 @@ pub struct VirtualCamera3d {
     /// A positive duration uses this shot's easing. Zero uses the brain's default transition.
     pub blend_duration: f32,
     pub blend_easing: Easing,
+    /// Runtime transition override.
+    #[schema(skip)]
+    pub transition: CameraTransition,
 }
 
 impl Default for VirtualCamera3d {
@@ -36,7 +39,16 @@ impl Default for VirtualCamera3d {
             projection: None,
             blend_duration: 0.0,
             blend_easing: Easing::Linear,
+            transition: CameraTransition::Inherit,
         }
+    }
+}
+
+impl VirtualCamera3d {
+    #[must_use]
+    pub fn with_transition(mut self, transition: CameraTransition) -> Self {
+        self.transition = transition;
+        self
     }
 }
 
@@ -92,6 +104,11 @@ impl CameraBrain3d {
         self.state.progress()
     }
 
+    #[must_use]
+    pub const fn transition(&self) -> Option<CameraBlendTransition<CameraShot3d>> {
+        self.state.transition()
+    }
+
     /// Restores priority selection after a timeline cut. Cuts hold their shot until released,
     /// superseded, or the shot becomes ineligible on this channel.
     pub fn clear_timeline_override(&mut self) {
@@ -105,9 +122,13 @@ impl CameraBrain3d {
     pub fn blend_state_mut(&mut self) -> &mut CameraBlendState<CameraShot3d> {
         &mut self.state
     }
+
+    pub(super) fn is_directed_blend(&self) -> bool {
+        self.state.is_directed_blend()
+    }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraShot3d {
     pub pose: Affine3A,
     pub projection: Projection3d,

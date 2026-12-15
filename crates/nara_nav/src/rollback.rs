@@ -88,10 +88,7 @@ impl NavCheckpoint2d {
         optional(
             digest,
             world.get_resource::<NavMesh2dQuery>(),
-            |digest, query| {
-                query.write_digest(digest);
-                Ok(())
-            },
+            |digest, query| query.write_digest(digest),
         )?;
         optional(
             digest,

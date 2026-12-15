@@ -76,6 +76,52 @@ fn brain(app: &App, entity: Entity) -> &CameraBrain3d {
     app.world().get::<CameraBrain3d>(entity).unwrap()
 }
 
+#[test]
+fn explicit_3d_transition_exposes_timing_and_can_cut_mid_blend() {
+    use nara_camera_rig::CameraTransition;
+
+    let mut app = app();
+    let camera = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            camera(),
+            CameraBrain3d::default().with_default_blend(2.0, Easing::Linear),
+        ))
+        .id();
+    let lens = perspective(0.8, 0.25, 20.0);
+    spawn_shot(&mut app, 0, 2.0, 0.0, lens);
+    advance(&mut app, 0);
+    let blended = spawn_shot(&mut app, 1, 10.0, 0.0, lens);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<VirtualCamera3d>(blended)
+        .unwrap()
+        .transition = CameraTransition::Blend {
+        duration: 0.5,
+        easing: Easing::Linear,
+    };
+    advance(&mut app, 0);
+    advance(&mut app, 125);
+    let blend = brain(&app, camera).transition().unwrap();
+    assert_eq!(blend.duration, 0.5);
+    assert_eq!(blend.elapsed, 0.125);
+    assert_eq!(Vec3::from(blend.from.pose.translation), Vec3::X * 2.0);
+    let cut = spawn_shot(&mut app, 2, 20.0, 0.0, lens);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<VirtualCamera3d>(cut)
+        .unwrap()
+        .transition = CameraTransition::Cut;
+    advance(&mut app, 0);
+    assert_eq!(brain(&app, camera).active(), Some(cut));
+    assert!(brain(&app, camera).transition().is_none());
+    assert_eq!(
+        Vec3::from(brain(&app, camera).current_shot().unwrap().pose.translation),
+        Vec3::X * 20.0
+    );
+}
+
 fn perspective(fov_y: f32, near: f32, far: f32) -> Projection3d {
     Projection3d::Perspective {
         fov_y,

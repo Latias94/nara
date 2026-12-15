@@ -32,6 +32,8 @@ pub mod rig2d;
 pub mod rig3d;
 
 #[cfg(any(feature = "2d", feature = "3d"))]
+pub use blend::{CameraBlendState, CameraBlendTransition, CameraTransition};
+#[cfg(any(feature = "2d", feature = "3d"))]
 pub use input::CameraInputTarget;
 #[cfg(feature = "2d")]
 pub use rig2d::*;
@@ -40,10 +42,10 @@ pub use rig3d::*;
 
 /// Camera controls, tracking, and virtual shots for the enabled dimensions.
 pub mod prelude {
-    #[cfg(any(feature = "2d", feature = "3d"))]
-    pub use crate::CameraInputTarget;
     #[cfg(feature = "physics-3d")]
     pub use crate::SpringArmCollision3d;
+    #[cfg(any(feature = "2d", feature = "3d"))]
+    pub use crate::{CameraBlendState, CameraBlendTransition, CameraInputTarget, CameraTransition};
     #[cfg(feature = "2d")]
     pub use crate::{
         CameraBounds2d, CameraBrain2d, CameraFraming2d, CameraRig2d, CameraRig2dPlugin,

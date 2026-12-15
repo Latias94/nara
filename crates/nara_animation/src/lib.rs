@@ -29,7 +29,9 @@ pub mod timeline;
 #[cfg(feature = "skeletal-3d")]
 pub use model_instance::ModelInstance3d;
 #[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
-pub use pose::{POSE_POST_PROCESS_PLUGIN_ID, PosePostProcessPlugin, PosePostProcessSet};
+pub use pose::{
+    POSE_POST_PROCESS_PLUGIN_ID, PoseConstraintStatus, PosePostProcessPlugin, PosePostProcessSet,
+};
 #[cfg(feature = "skeletal-3d")]
 pub use pose3d::{
     BoneSocket, BoneSocketTarget, FabrikIk3d, IkPole3d, LookAtIk3d, PoseEntity3d, SpringBone3d,

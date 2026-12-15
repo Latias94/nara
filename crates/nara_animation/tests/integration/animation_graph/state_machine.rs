@@ -1,6 +1,166 @@
 use super::*;
 
 #[test]
+fn named_travel_and_cross_fade_commit_only_after_the_pose_can_be_written() {
+    use AnimationStateEventKind::{Enter, Exit};
+    use nara_animation::graph::StateMachineBuilder;
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let idle = once(world, 100, [translation(None, [(0, Vec3::ZERO)])]);
+    let run = once(world, 100, [translation(None, [(0, Vec3::X * 10.0)])]);
+    let mut machine = StateMachineBuilder::new();
+    machine
+        .add_state(event_state("idle", idle))
+        .unwrap()
+        .add_state(event_state("run", run))
+        .unwrap()
+        .alias("moving", ["run"])
+        .unwrap()
+        .transition_from_alias(
+            "moving",
+            "idle",
+            [AnimCondition::Trigger {
+                parameter: "stop".into(),
+            }],
+            None,
+            Duration::ZERO,
+        )
+        .unwrap();
+    let root = machine.build("idle").unwrap();
+    let graph = graph(
+        world,
+        root,
+        [AnimParameter::new("stop", AnimParam::Trigger)],
+    );
+    let entity = world
+        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .id();
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!(
+        player(&app, entity)
+            .machine("root")
+            .unwrap()
+            .states()
+            .collect::<Vec<_>>(),
+        ["idle", "run"]
+    );
+    assert_eq!(state_events(&mut app).len(), 1);
+
+    let world = app.world_mut().unwrap();
+    world.entity_mut(entity).remove::<Transform3d>();
+    world
+        .get_mut::<AnimationGraphPlayer>(entity)
+        .unwrap()
+        .cross_fade_state("root", "run", ms(40))
+        .unwrap();
+    app.step_fixed(ms(10)).unwrap();
+    assert_eq!(player(&app, entity).current_state(), Some("idle"));
+    assert!(state_events(&mut app).is_empty());
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .insert(Transform3d::IDENTITY);
+    app.step_fixed(ms(10)).unwrap();
+    assert_state(&app, entity, "run", 10);
+    assert!(
+        pose(&app, entity)
+            .translation
+            .abs_diff_eq(Vec3::X * 2.5, EPSILON)
+    );
+    let events = state_events(&mut app);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| (event.state.as_str(), event.kind))
+            .collect::<Vec<_>>(),
+        [("idle", Exit), ("run", Enter)]
+    );
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(entity)
+        .unwrap()
+        .trigger_param("stop")
+        .unwrap();
+    app.step_fixed(ms(10)).unwrap();
+    assert_state(&app, entity, "idle", 10);
+    assert_eq!(state_events(&mut app).len(), 2);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(entity)
+        .unwrap()
+        .travel_state("root", "run")
+        .unwrap();
+    app.step_fixed(ms(10)).unwrap();
+    assert_state(&app, entity, "run", 10);
+    assert_eq!(pose(&app, entity).translation, Vec3::X * 10.0);
+    assert_eq!(state_events(&mut app).len(), 2);
+    app.step_fixed(ms(10)).unwrap();
+    assert!(state_events(&mut app).is_empty());
+}
+
+#[test]
+fn inactive_nested_machine_travel_survives_rollback_until_the_machine_is_entered() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let idle = once(world, 100, [translation(None, [(0, Vec3::ZERO)])]);
+    let charge = once(world, 100, [translation(None, [(0, Vec3::X)])]);
+    let attack = once(world, 100, [translation(None, [(0, Vec3::Y)])]);
+    let combat = machine([("charge", charge), ("attack", attack)], Vec::new());
+    let root = machine([("idle", idle), ("combat", combat)], Vec::new());
+    let graph = graph(world, root, []);
+    let entity = world
+        .spawn((Transform3d::IDENTITY, AnimationGraphPlayer::new(graph)))
+        .id();
+    app.step_fixed_simulation(ms(10)).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(entity)
+        .unwrap()
+        .travel_state("combat", "attack")
+        .unwrap();
+    app.step_fixed_simulation(ms(10)).unwrap();
+    assert_eq!(
+        player(&app, entity)
+            .machine("root/combat")
+            .unwrap()
+            .current_state(),
+        None
+    );
+    let saved = app.capture_fixed_timeline().unwrap();
+    let bytes = |app: &App| {
+        let mut out = nara_app::FixedBytes::new(&|entity| Some(entity.to_bits()));
+        app.encode_fixed_checkpoints(&[entity], &mut out);
+        out.finish()
+    };
+    let before = bytes(&app);
+    let mut expected = None;
+    for _ in 0..3 {
+        app.restore_fixed_timeline(&saved).unwrap();
+        assert_eq!(bytes(&app), before);
+        app.world_mut()
+            .unwrap()
+            .get_mut::<AnimationGraphPlayer>(entity)
+            .unwrap()
+            .travel_state("root", "combat")
+            .unwrap();
+        app.step_fixed_simulation(ms(10)).unwrap();
+        let player = player(&app, entity);
+        assert_eq!(player.current_state(), Some("combat"));
+        assert_eq!(
+            player.machine("combat").unwrap().current_state(),
+            Some("attack")
+        );
+        assert_eq!(pose(&app, entity).translation, Vec3::Y);
+        let after = bytes(&app);
+        assert_ne!(before, after);
+        assert_eq!(expected.get_or_insert(after.clone()), &after);
+    }
+}
+
+#[test]
 fn alias_cuts_timed_chains_and_self_transitions_emit_only_on_commit() {
     let mut app = app();
     let world = app.world_mut().unwrap();

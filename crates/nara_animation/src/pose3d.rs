@@ -230,6 +230,23 @@ pub struct TwoBoneIk3d {
 
 impl TwoBoneIk3d {
     #[must_use]
+    pub const fn with_pole(mut self, pole: IkPole3d) -> Self {
+        self.pole = Some(pole);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_weight(mut self, weight: f32) -> Self {
+        self.weight = weight;
+        self
+    }
+
+    #[must_use]
+    pub fn with_target_entity(mut self, target: impl Into<PoseEntity3d>) -> Self {
+        self.target_entity = Some(target.into());
+        self
+    }
+    #[must_use]
     pub fn new(root: Entity, mid: Entity, tip: Entity, target: Vec3) -> Self {
         Self {
             root: root.into(),

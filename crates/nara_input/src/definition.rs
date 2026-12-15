@@ -10,8 +10,8 @@ use nara_core::{ByteLimit, ItemLimit};
 use crate::{
     ActionBinding, ActionContext, ActionId, ActionIdError, ActionMap, ActionTransform,
     ActionValueKind, Axis2dBinding, AxisDeadZone, AxisDirection, BindingId, BindingOverride,
-    GamepadAxis, GamepadButton, InputBinding, InputLimits, KeyCode, MouseAxis, PausePolicy,
-    RadialDeadZone, RebindOverrideRecovery, RebindOverrides,
+    GamepadAxis, GamepadButton, InputBinding, InputLimits, KeyCode, MouseAxis, MouseButton,
+    PausePolicy, RadialDeadZone, RebindOverrideRecovery, RebindOverrides,
 };
 
 #[cfg(feature = "serde")]
@@ -644,7 +644,7 @@ impl ActionMapBindings {
 }
 
 /// Bounded authoring input. Context declarations are always explicit, including `gameplay`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ActionMapBuilder {
     limits: ActionMapLimits,
     contexts: Vec<ActionContextDefinition>,
@@ -759,6 +759,51 @@ impl ActionMapBuilder {
         ActionMapError: From<A::Error>,
     {
         self.bind(ActionBinding::key(action.try_into()?, key).with_context(context))
+    }
+
+    pub fn bind_key_axis<A: TryInto<ActionId>>(
+        &mut self,
+        action: A,
+        key: KeyCode,
+        direction: AxisDirection,
+    ) -> Result<&mut Self, ActionMapError>
+    where
+        ActionMapError: From<A::Error>,
+    {
+        self.bind(ActionBinding::key_axis(action.try_into()?, key, direction))
+    }
+
+    pub fn bind_mouse<A: TryInto<ActionId>>(
+        &mut self,
+        action: A,
+        button: MouseButton,
+    ) -> Result<&mut Self, ActionMapError>
+    where
+        ActionMapError: From<A::Error>,
+    {
+        self.bind(ActionBinding::mouse(action.try_into()?, button))
+    }
+
+    pub fn bind_mouse_motion<A: TryInto<ActionId>>(
+        &mut self,
+        action: A,
+        axis: MouseAxis,
+    ) -> Result<&mut Self, ActionMapError>
+    where
+        ActionMapError: From<A::Error>,
+    {
+        self.bind(ActionBinding::mouse_motion_axis(action.try_into()?, axis))
+    }
+
+    pub fn bind_mouse_wheel<A: TryInto<ActionId>>(
+        &mut self,
+        action: A,
+        axis: MouseAxis,
+    ) -> Result<&mut Self, ActionMapError>
+    where
+        ActionMapError: From<A::Error>,
+    {
+        self.bind(ActionBinding::mouse_wheel_axis(action.try_into()?, axis))
     }
 
     /// Binds A/D and S/W to the X and Y components of a gameplay action.
@@ -1228,10 +1273,10 @@ impl ActionMapBuilder {
     }
 
     /// Compiles the bindings and builds a live map for one input seat.
-    pub fn build(self) -> Result<ActionMap, ActionMapError> {
+    pub fn build(&self) -> Result<ActionMap, ActionMapError> {
         let state_limit = ByteLimit::new(ActionMap::required_state_bytes())
             .expect("the state allowance is nonzero");
-        ActionMap::new(self.compile()?.into_bindings(), state_limit)
+        ActionMap::new(self.clone().compile()?.into_bindings(), state_limit)
     }
 
     pub fn compile(self) -> Result<ActionMapDefinition, ActionMapError> {

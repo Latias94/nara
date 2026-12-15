@@ -9,7 +9,7 @@ use rapier2d::{
         bounding_volume::Aabb,
         query::{RayIntersection, ShapeCastOptions},
     },
-    prelude::{ColliderHandle, QueryFilter, QueryPipeline, Ray, SharedShape},
+    prelude::{Collider, ColliderHandle, QueryFilter, QueryPipeline, Ray, SharedShape},
 };
 
 use crate::{
@@ -26,10 +26,24 @@ use crate::{
 pub struct PhysicsQueryFilter2d {
     /// Omit the collider on this entity, for example when casting from a moving character.
     pub exclude: Option<Entity>,
+    /// Additional omitted entities. Empty slots do no filtering.
+    pub exclude_entities: [Option<Entity>; 4],
     /// Include sensor colliders alongside solid shapes. The default includes only solid shapes.
     pub include_sensors: bool,
     /// Apply bilateral collision groups. `None` queries every group.
     pub groups: Option<CollisionGroups2d>,
+}
+
+impl PhysicsQueryFilter2d {
+    #[must_use]
+    pub const fn with_excluded_entities(mut self, entities: [Option<Entity>; 4]) -> Self {
+        self.exclude_entities = entities;
+        self
+    }
+
+    fn includes(self, entity: Entity) -> bool {
+        self.exclude != Some(entity) && !self.exclude_entities.contains(&Some(entity))
+    }
 }
 
 /// Keep the motor body separate from caller filtering so one-way passage bookkeeping
@@ -48,9 +62,9 @@ impl From<PhysicsQueryFilter2d> for SweepFilter {
     }
 }
 impl SweepFilter {
-    pub fn includes(&self, collider: &rapier2d::prelude::Collider) -> bool {
-        self.owner
-            .is_none_or(|entity| entity.to_bits() != collider.user_data as u64)
+    pub fn includes(&self, collider: &Collider) -> bool {
+        let entity = Entity::from_bits(collider.user_data as u64);
+        self.owner != Some(entity) && self.query.includes(entity)
     }
 }
 
@@ -81,6 +95,16 @@ pub struct ShapeHit2d {
     /// The world-space witness point and outward normal on the hit collider.
     pub point: Vec2,
     pub normal: Vec2,
+}
+
+/// A validated shape that can be reused across fixed-step collision queries.
+#[derive(Clone, Debug)]
+pub struct PreparedShape2d(SharedShape);
+
+impl PreparedShape2d {
+    pub fn new(shape: impl Into<ColliderShape2d>) -> Result<Self, PhysicsError2d> {
+        Ok(Self(shape.into().native_shape()?))
+    }
 }
 
 /// A reusable native character shape with top-down sliding and an absolute separation margin.
@@ -137,8 +161,49 @@ impl PhysicsWorld2d {
         max_distance: f32,
         filter: PhysicsQueryFilter2d,
     ) -> Result<Option<RayHit2d>, PhysicsError2d> {
+        self.cast_ray_with_predicate(origin, direction, max_distance, filter, |_| true)
+    }
+
+    /// Finds the nearest solid hit among colliders accepted by the predicate.
+    pub fn cast_ray_with_predicate(
+        &self,
+        origin: Vec2,
+        direction: Vec2,
+        max_distance: f32,
+        filter: PhysicsQueryFilter2d,
+        include: impl Fn(Entity) -> bool,
+    ) -> Result<Option<RayHit2d>, PhysicsError2d> {
         let ray = validate_ray(origin, direction, max_distance)?;
-        Ok(self.nearest_ray_hit(self.queries(filter), ray, max_distance))
+        Ok(self.with_queries_matching(filter, include, |query| {
+            self.nearest_ray_hit(query, ray, max_distance)
+        }))
+    }
+
+    /// Tests for any solid-ray hit, including a hit at the origin inside a collider.
+    pub fn intersects_ray(
+        &self,
+        origin: Vec2,
+        direction: Vec2,
+        max_distance: f32,
+        filter: PhysicsQueryFilter2d,
+    ) -> Result<bool, PhysicsError2d> {
+        self.intersects_ray_with_predicate(origin, direction, max_distance, filter, |_| true)
+    }
+
+    pub fn intersects_ray_with_predicate(
+        &self,
+        origin: Vec2,
+        direction: Vec2,
+        max_distance: f32,
+        filter: PhysicsQueryFilter2d,
+        include: impl Fn(Entity) -> bool,
+    ) -> Result<bool, PhysicsError2d> {
+        let ray = validate_ray(origin, direction, max_distance)?;
+        Ok(self.with_queries_matching(filter, include, |query| {
+            query
+                .cast_ray(&ray, max_distance.next_up(), true)
+                .is_some_and(|(_, distance)| distance <= max_distance)
+        }))
     }
 
     /// Returns one solid-ray hit per collider, ordered by distance, then by UUID or entity.
@@ -150,14 +215,17 @@ impl PhysicsWorld2d {
         filter: PhysicsQueryFilter2d,
     ) -> Result<Vec<RayHit2d>, PhysicsError2d> {
         let ray = validate_ray(origin, direction, max_distance)?;
-        let mut hits: Vec<_> = {
-            let query = self.queries(filter);
-            query
-                .intersect_ray(ray, max_distance.next_up(), true)
-                .filter(|(_, _, hit)| hit.time_of_impact <= max_distance)
-                .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
-                .collect()
-        };
+        let mut hits: Vec<_> = self.with_queries_matching(
+            filter,
+            |_| true,
+            |query| {
+                query
+                    .intersect_ray(ray, max_distance.next_up(), true)
+                    .filter(|(_, _, hit)| hit.time_of_impact <= max_distance)
+                    .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
+                    .collect()
+            },
+        );
         hits.sort_unstable_by(|a, b| self.compare_hits(a.distance, a.entity, b.distance, b.entity));
         Ok(hits)
     }
@@ -171,11 +239,16 @@ impl PhysicsWorld2d {
         if !point.is_finite() {
             return Err(PhysicsError2d::InvalidQueryPoint);
         }
-        let mut hits: Vec<_> = self
-            .queries(filter)
-            .intersect_point(native_vector(point))
-            .filter_map(|(handle, _)| self.collider_entity(handle))
-            .collect();
+        let mut hits: Vec<_> = self.with_queries_matching(
+            filter,
+            |_| true,
+            |query| {
+                query
+                    .intersect_point(native_vector(point))
+                    .filter_map(|(handle, _)| self.collider_entity(handle))
+                    .collect()
+            },
+        );
         hits.sort_unstable_by(|a, b| self.compare_hits(0.0, *a, 0.0, *b));
         Ok(hits)
     }
@@ -191,7 +264,11 @@ impl PhysicsWorld2d {
         if !point.is_finite() {
             return Err(PhysicsError2d::InvalidQueryPoint);
         }
-        Ok(self.point_projection(self.queries(filter), point, solid))
+        Ok(self.with_queries_matching(
+            filter,
+            |_| true,
+            |query| self.point_projection(query, point, solid),
+        ))
     }
 
     fn nearest_ray_hit(
@@ -262,13 +339,21 @@ impl PhysicsWorld2d {
         displacement: Vec2,
         filter: PhysicsQueryFilter2d,
     ) -> Result<Option<ShapeHit2d>, PhysicsError2d> {
-        let shape = shape.into().native_shape()?;
-        let pose = validate_sweep(&shape, pose, displacement)?;
-        Ok(self.nearest_shape_hit(
-            self.queries(filter),
-            &shape,
-            &pose,
-            native_vector(displacement),
+        self.cast_prepared(&PreparedShape2d::new(shape)?, pose, displacement, filter)
+    }
+
+    pub fn cast_prepared(
+        &self,
+        shape: &PreparedShape2d,
+        pose: PhysicsPose2d,
+        displacement: Vec2,
+        filter: PhysicsQueryFilter2d,
+    ) -> Result<Option<ShapeHit2d>, PhysicsError2d> {
+        let pose = validate_sweep(&shape.0, pose, displacement)?;
+        Ok(self.with_queries_matching(
+            filter,
+            |_| true,
+            |query| self.nearest_shape_hit(query, &shape.0, &pose, native_vector(displacement)),
         ))
     }
 
@@ -343,16 +428,56 @@ impl PhysicsWorld2d {
         pose: PhysicsPose2d,
         filter: PhysicsQueryFilter2d,
     ) -> Result<Vec<Entity>, PhysicsError2d> {
-        let shape = shape.into().native_shape()?;
+        let mut hits = Vec::new();
+        self.overlap_prepared_into(&PreparedShape2d::new(shape)?, pose, filter, &mut hits)?;
+        Ok(hits)
+    }
+
+    /// Replaces `hits` with the ordered results, retaining its allocation for the next query.
+    pub fn overlap_prepared_into(
+        &self,
+        shape: &PreparedShape2d,
+        pose: PhysicsPose2d,
+        filter: PhysicsQueryFilter2d,
+        hits: &mut Vec<Entity>,
+    ) -> Result<(), PhysicsError2d> {
         let pose = pose.native()?;
-        validate_shape_pose(&shape, &pose)?;
-        let mut entities: Vec<_> = self
-            .queries(filter)
-            .intersect_shape(pose, shape.as_ref())
-            .filter_map(|(handle, _)| self.collider_entity(handle))
-            .collect();
-        entities.sort_unstable_by_key(|&entity| self.body_order_key(entity));
-        Ok(entities)
+        validate_shape_pose(&shape.0, &pose)?;
+        hits.clear();
+        self.with_queries_matching(
+            filter,
+            |_| true,
+            |query| {
+                hits.extend(
+                    query
+                        .intersect_shape(pose, shape.0.as_ref())
+                        .filter_map(|(handle, _)| self.collider_entity(handle)),
+                );
+            },
+        );
+        hits.sort_unstable_by_key(|&entity| self.body_order_key(entity));
+        Ok(())
+    }
+
+    pub fn intersects_shape(
+        &self,
+        shape: impl Into<ColliderShape2d>,
+        pose: PhysicsPose2d,
+        filter: PhysicsQueryFilter2d,
+    ) -> Result<bool, PhysicsError2d> {
+        let shape = PreparedShape2d::new(shape)?;
+        let pose = pose.native()?;
+        validate_shape_pose(&shape.0, &pose)?;
+        Ok(self.with_queries_matching(
+            filter,
+            |_| true,
+            |query| {
+                query
+                    .intersect_shape(pose, shape.0.as_ref())
+                    .next()
+                    .is_some()
+            },
+        ))
     }
 
     /// Returns collider entities intersecting a world-space circle, in identity order.
@@ -476,6 +601,21 @@ impl PhysicsWorld2d {
         ))
     }
 
+    fn with_queries_matching<T>(
+        &self,
+        filter: PhysicsQueryFilter2d,
+        include: impl Fn(Entity) -> bool,
+        run: impl FnOnce(QueryPipeline<'_>) -> T,
+    ) -> T {
+        let predicate = |_, collider: &Collider| {
+            let entity = Entity::from_bits(collider.user_data as u64);
+            filter.includes(entity) && include(entity)
+        };
+        let query = self.queries(filter);
+        run(query.with_filter(query.filter.predicate(&predicate)))
+    }
+
+    // Character sweeps compose their own predicate using SweepFilter::includes.
     pub(super) fn queries(&self, filter: PhysicsQueryFilter2d) -> QueryPipeline<'_> {
         let mut native = QueryFilter::default();
         if !filter.include_sensors {

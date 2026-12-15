@@ -6,13 +6,25 @@ use nara_ecs::{Entity, World, error::BevyError};
 use nara_scene::spatial::{ChildOf, GlobalTransform3d};
 
 use super::{
-    IkPole3d, PoseState,
+    IkPole3d, PoseConstraintStatus, PoseState,
     chain::{BoneLink, perpendicular},
     hierarchy_path, math, propagate_pose, reach, set_rotation,
     socket::SocketPoses,
 };
 
 const MAX_ITERATIONS: u32 = 128;
+
+#[derive(Default)]
+pub(super) struct FabrikScratch {
+    links: Vec<BoneLink>,
+    hierarchy: Vec<Entity>,
+    points: Vec<Vec3>,
+    lengths: Vec<f32>,
+    best: Vec<Quat>,
+    rotations: Vec<Quat>,
+    previous: Vec<Quat>,
+    frames: Vec<(Affine3A, Vec3)>,
+}
 
 pub(super) struct ResolvedFabrik {
     pub joints: Vec<Entity>,
@@ -25,44 +37,57 @@ impl ResolvedFabrik {
         world: &World,
         owner: Entity,
         settings: &FabrikIk3d,
-    ) -> Option<(Self, usize, Vec<Entity>)> {
-        if !settings.enabled
-            || !settings.weight.is_finite()
-            || settings.weight <= 0.0
+    ) -> Result<(Self, usize, Vec<Entity>), PoseConstraintStatus> {
+        use PoseConstraintStatus::*;
+        if !settings.enabled || settings.weight <= 0.0 {
+            return Err(Disabled);
+        }
+        if !settings.weight.is_finite()
             || settings.joints.len() < 2
             || settings.max_iterations == 0
+            || !settings.epsilon.is_finite()
         {
-            return None;
+            return Err(InvalidChain);
         }
         let joints = settings
             .joints
             .iter()
-            .map(|joint| joint.resolve(world, owner))
-            .collect::<Option<Vec<_>>>()?;
+            .map(|joint| {
+                joint
+                    .resolve(world, owner)
+                    .filter(|&entity| {
+                        world
+                            .get::<nara_scene::spatial::Transform3d>(entity)
+                            .is_some()
+                    })
+                    .ok_or(MissingJoint)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         if joints
             .windows(2)
             .any(|pair| BoneLink::between(world, pair[0], pair[1]).is_none())
         {
-            return None;
+            return Err(InvalidChain);
         }
-        let mut path = hierarchy_path(world, *joints.last()?)?;
+        let mut path =
+            hierarchy_path(world, *joints.last().ok_or(InvalidChain)?).ok_or(InvalidChain)?;
         let mut ancestors = path.iter();
         for joint in joints.iter().rev() {
             if !ancestors.any(|entity| entity == joint) {
-                return None;
+                return Err(InvalidChain);
             }
         }
         let depth = ancestors.len() + 1;
         path.remove(0); // The tip's own orientation does not affect its position.
         let target_entity = match settings.target_entity {
-            Some(target) => Some(target.resolve(world, owner)?),
+            Some(target) => Some(target.resolve(world, owner).ok_or(UnresolvedTarget)?),
             None => None,
         };
         let pole_entity = match settings.pole {
             Some(IkPole3d::Entity(entity)) => entity.resolve(world, owner),
             _ => None,
         };
-        Some((
+        Ok((
             Self {
                 joints,
                 target_entity,
@@ -84,17 +109,26 @@ pub(super) fn solve(
     owner: Entity,
     resolved: &ResolvedFabrik,
 ) -> Result<(), BevyError> {
-    let Some(rotations) = solution(world, owner, resolved, &state.socket_poses) else {
+    let mut scratch = std::mem::take(&mut state.fabrik);
+    let Some(weight) = solution(world, owner, resolved, &state.socket_poses, &mut scratch) else {
+        state.fabrik = scratch;
         return Ok(());
     };
-    if rotations.is_empty() {
-        return Ok(());
+    let mut changed = false;
+    for (link, &rotation) in scratch.links.iter().zip(&scratch.best) {
+        let base = link.local.rotation;
+        if base != rotation {
+            let output = math::blend(link.local.orientation(), rotation, weight);
+            state.remember_rotation(link.entity, base, output);
+            set_rotation(world, link.entity, output);
+            changed = true;
+        }
     }
-    for (entity, base, rotation) in rotations {
-        state.remember_rotation(entity, base, rotation);
-        set_rotation(world, entity, rotation);
+    state.fabrik = scratch;
+    if changed {
+        propagate_pose(world, state, resolved.joints[0])?;
     }
-    propagate_pose(world, state, resolved.joints[0])
+    Ok(())
 }
 
 fn solution(
@@ -102,25 +136,35 @@ fn solution(
     owner: Entity,
     resolved: &ResolvedFabrik,
     sockets: &SocketPoses,
-) -> Option<Vec<(Entity, Quat, Quat)>> {
+    scratch: &mut FabrikScratch,
+) -> Option<f32> {
     let settings = world.get::<FabrikIk3d>(owner)?;
     if !settings.epsilon.is_finite() {
         return None;
     }
-    let mut links = resolved
-        .joints
-        .windows(2)
-        .map(|pair| BoneLink::between(world, pair[0], pair[1]))
-        .collect::<Option<Vec<_>>>()?;
+    let FabrikScratch {
+        links,
+        hierarchy,
+        points,
+        lengths,
+        best,
+        rotations,
+        previous,
+        frames,
+    } = scratch;
+    links.clear();
+    for pair in resolved.joints.windows(2) {
+        links.push(BoneLink::between(world, pair[0], pair[1])?);
+    }
     let mut root = links[0];
-    let world_affine = |entity| {
-        let affine = sockets
-            .world_path(world, entity)?
-            .into_iter()
-            .fold(Affine3A::IDENTITY.as_daffine3(), |parent, local| {
-                parent * local.affine().as_daffine3()
-            });
-        Some(affine)
+    let mut world_affine = |entity| {
+        sockets.fold_world_path(
+            world,
+            entity,
+            hierarchy,
+            Affine3A::IDENTITY.as_daffine3(),
+            |parent, local| parent * local.affine().as_daffine3(),
+        )
     };
     let parent = match world.get::<ChildOf>(root.entity) {
         Some(parent) => world_affine(parent.parent())?,
@@ -131,7 +175,7 @@ fn solution(
     }
     let origin = parent.transform_point3(root.local.translation.as_dvec3());
     let inverse = parent.matrix3.inverse();
-    let entity_point = |entity, offset: Vec3| {
+    let mut entity_point = |entity, offset: Vec3| {
         world.get::<GlobalTransform3d>(entity)?;
         Some(world_affine(entity)?.transform_point3(offset.as_dvec3()))
     };
@@ -160,10 +204,10 @@ fn solution(
     links[0] = root;
     let solve_parent = Affine3A::IDENTITY;
     let mut parent = solve_parent;
-    let mut points = Vec::with_capacity(links.len() + 1);
+    points.clear();
     points.push(Vec3::ZERO);
-    let mut best = Vec::with_capacity(links.len());
-    for link in &links {
+    best.clear();
+    for link in links.iter() {
         let (next, tip) = link.advance(parent, link.local.rotation);
         parent = next;
         points.push(tip);
@@ -171,10 +215,8 @@ fn solution(
     }
     let epsilon = settings.epsilon.max(1e-6);
     let mut best_error = points.last()?.distance(target);
-    let mut lengths: Vec<_> = points
-        .windows(2)
-        .map(|pair| pair[0].distance(pair[1]))
-        .collect();
+    lengths.clear();
+    lengths.extend(points.windows(2).map(|pair| pair[0].distance(pair[1])));
     let reach: f32 = lengths.iter().sum();
     if !reach.is_finite() || reach <= 0.0 || !best_error.is_finite() {
         return None;
@@ -208,10 +250,10 @@ fn solution(
     let far = distance >= reach && (!scaled_reach || f64::from(distance) >= reach_bound);
     if !far && best_error > epsilon {
         let fallback = root.local.orientation() * Vec3::Y;
-        seed_bend(&mut points, line, fallback, pole, reach, distance);
+        seed_bend(points, line, fallback, pole, reach, distance);
     }
-    let mut rotations = best.clone();
-    let mut previous = rotations.clone();
+    rotations.clone_from(best);
+    previous.clone_from(rotations);
     for _ in 0..settings.max_iterations.min(MAX_ITERATIONS) {
         let previous_tip = *points.last()?;
         if !far {
@@ -224,41 +266,27 @@ fn solution(
             points[0] = Vec3::ZERO;
         }
         let stretch = far.then_some(line);
-        fit(
-            &links,
-            settings,
-            solve_parent,
-            &mut points,
-            &mut rotations,
-            stretch,
-        )?;
+        fit(links, settings, solve_parent, points, rotations, stretch)?;
         if let Some(pole) = pole.filter(|_| !far && pole_influence > 0.0) {
-            orient_bends(&mut points, pole, fade_distance, pole_influence);
-            fit(
-                &links,
-                settings,
-                solve_parent,
-                &mut points,
-                &mut rotations,
-                None,
-            )?;
+            orient_bends(points, pole, fade_distance, pole_influence);
+            fit(links, settings, solve_parent, points, rotations, None)?;
         }
         let error = points.last()?.distance(target);
         if error < best_error || (error <= epsilon && best_error <= epsilon) {
             best_error = error;
-            best.copy_from_slice(&rotations);
+            best.copy_from_slice(rotations);
         }
         if far
             || best_error <= epsilon
             || (points.last()?.abs_diff_eq(previous_tip, epsilon * 0.01)
                 && rotations
                     .iter()
-                    .zip(&previous)
+                    .zip(previous.iter())
                     .all(|(rotation, &previous)| rotation.abs_diff_eq(previous, 1e-7)))
         {
             break;
         }
-        previous.copy_from_slice(&rotations);
+        previous.copy_from_slice(rotations);
         // With scaled joint hierarchies the current affine changes the effective link lengths.
         for (length, pair) in lengths.iter_mut().zip(points.windows(2)) {
             *length = pair[0].distance(pair[1]);
@@ -267,26 +295,10 @@ fn solution(
     if scaled_reach && !far && distance >= reach && best_error > epsilon {
         // The usual backward pass can keep a straight chain at its incoming length. Find a
         // bend that uses the actual scaled reach of the downstream chain before giving up.
-        extend_scaled_chain(&links, settings, solve_parent, target, pole, &mut best);
+        extend_scaled_chain(links, settings, solve_parent, target, pole, best, frames);
     }
 
-    let weight = settings.weight.clamp(0.0, 1.0);
-    Some(
-        links
-            .iter()
-            .zip(best)
-            .filter_map(|(link, rotation)| {
-                let base = link.local.rotation;
-                (base != rotation).then(|| {
-                    (
-                        link.entity,
-                        base,
-                        math::blend(link.local.orientation(), rotation, weight),
-                    )
-                })
-            })
-            .collect(),
-    )
+    Some(settings.weight.clamp(0.0, 1.0))
 }
 
 fn extend_scaled_chain(
@@ -296,22 +308,20 @@ fn extend_scaled_chain(
     target: Vec3,
     pole: Option<Vec3>,
     rotations: &mut [Quat],
+    frames: &mut Vec<(Affine3A, Vec3)>,
 ) {
     let root = links[0];
     let root_limit = swing_limit(settings, 0);
     if root_limit == 0.0 {
         return;
     }
-    let frames: Vec<_> = links
-        .iter()
-        .zip(rotations.iter())
-        .map(|(link, &rotation)| {
-            let (next, tip) = link.advance(parent, rotation);
-            parent = next;
-            // The frame maps an aggregate lower link from this joint's parent coordinates.
-            (next, tip)
-        })
-        .collect();
+    frames.clear();
+    frames.extend(links.iter().zip(rotations.iter()).map(|(link, &rotation)| {
+        let (next, tip) = link.advance(parent, rotation);
+        parent = next;
+        // The frame maps an aggregate lower link from this joint's parent coordinates.
+        (next, tip)
+    }));
     let Some(&(_, tip)) = frames.last() else {
         return;
     };

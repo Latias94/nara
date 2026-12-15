@@ -1,4 +1,6 @@
 use std::{
+    borrow::Borrow,
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
     time::Duration,
@@ -53,6 +55,7 @@ pub struct ActionState {
 struct ActionEdges {
     frame: Vec<ActionEdge>,
     pending: Option<PendingFixedInput>,
+    steady: Option<Arc<RecordedActions>>,
 }
 
 #[derive(Debug, Default)]
@@ -311,11 +314,14 @@ impl ActionState {
         }
     }
 
-    pub(crate) fn take_fixed_input(&mut self) -> Option<RecordedActions> {
+    pub(crate) fn take_fixed_input(&mut self) -> Option<Arc<RecordedActions>> {
         let pending = self.edges.pending.get_or_insert_default();
         if pending.overflowed {
             *self = Self::default();
             return None;
+        }
+        if pending.events.is_empty() && pending.buffer_discards.is_empty() {
+            return self.steady_fixed_input();
         }
         let mut edges = Vec::new();
         let events = std::mem::take(&mut pending.events);
@@ -325,12 +331,8 @@ impl ActionState {
         let mut actions = BTreeMap::new();
         let mut continuous = Vec::new();
         for (key, held) in &self.held {
-            let scripted = held.contributions.is_empty();
-            let mut totals = held.continuous_totals();
-            if scripted {
-                totals.add(held.value, held.progress);
-            }
-            if totals.is_visible() || scripted && held.visible {
+            let (totals, scripted_visible) = held.fixed_totals();
+            if totals.is_visible() || scripted_visible {
                 continuous.push((
                     key.seat,
                     key.action.clone(),
@@ -338,10 +340,7 @@ impl ActionState {
                     totals.value(held.value.kind()),
                 ));
             }
-            actions.insert(
-                key.clone(),
-                (held.value.kind(), totals, scripted && held.visible),
-            );
+            actions.insert(key.clone(), (held.value.kind(), totals, scripted_visible));
         }
         // Restore the continuous sums from before the first event for each action.
         // Keep hold progress from the end of the tick.
@@ -440,7 +439,64 @@ impl ActionState {
             *self = Self::default();
             return None;
         }
-        Some(snapshot)
+        Some(Arc::new(snapshot))
+    }
+
+    fn steady_fixed_input(&mut self) -> Option<Arc<RecordedActions>> {
+        let held = || {
+            self.held.iter().filter_map(|(key, held)| {
+                let (totals, scripted_visible) = held.fixed_totals();
+                (totals.is_visible() || scripted_visible).then(|| {
+                    (
+                        key.seat,
+                        &key.action,
+                        &key.context,
+                        totals.value(held.value.kind()),
+                    )
+                })
+            })
+        };
+        let progress = || {
+            self.held.iter().filter_map(|(key, held)| {
+                let (totals, _) = held.fixed_totals();
+                (totals.progress > 0.0).then_some((
+                    key.seat,
+                    &key.action,
+                    &key.context,
+                    totals.progress,
+                ))
+            })
+        };
+        if let Some(cached) = &self.edges.steady
+            && held().eq(cached
+                .held
+                .iter()
+                .map(|(seat, action, context, value)| (*seat, action, context, *value)))
+            && progress().eq(cached
+                .progress
+                .iter()
+                .map(|(seat, action, context, value)| (*seat, action, context, *value)))
+        {
+            return Some(Arc::clone(cached));
+        }
+        let snapshot = RecordedActions {
+            held: held()
+                .map(|(seat, action, context, value)| {
+                    (seat, action.clone(), context.clone(), value)
+                })
+                .collect(),
+            progress: progress()
+                .map(|(seat, action, context, value)| {
+                    (seat, action.clone(), context.clone(), value)
+                })
+                .collect(),
+            ..RecordedActions::default()
+        };
+        if !snapshot.within_limits() {
+            *self = Self::default();
+            return None;
+        }
+        Some(Arc::clone(self.edges.steady.insert(Arc::new(snapshot))))
     }
 }
 
@@ -449,6 +505,49 @@ struct ActionKey {
     seat: InputSeatId,
     context: ActionContext,
     action: ActionId,
+}
+
+// BTreeMap can compare a borrowed address in the same seat/context/action order as owned keys.
+trait ActionAddress {
+    fn parts(&self) -> (InputSeatId, &str, &str);
+}
+
+impl ActionAddress for ActionKey {
+    fn parts(&self) -> (InputSeatId, &str, &str) {
+        (self.seat, self.context.as_str(), self.action.as_str())
+    }
+}
+
+impl ActionAddress for (InputSeatId, &str, &str) {
+    fn parts(&self) -> (InputSeatId, &str, &str) {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn ActionAddress + 'a> for ActionKey {
+    fn borrow(&self) -> &(dyn ActionAddress + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn ActionAddress + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn ActionAddress + '_ {}
+
+impl PartialOrd for dyn ActionAddress + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn ActionAddress + '_ {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.parts().cmp(&other.parts())
+    }
 }
 
 type RelativeSources<'a> = Vec<(&'a ActionBinding, Vec2)>;
@@ -538,6 +637,16 @@ impl HeldAction {
             }
         }
         totals
+    }
+
+    fn fixed_totals(&self) -> (ActionTotals, bool) {
+        if self.contributions.is_empty() {
+            let mut totals = ActionTotals::default();
+            totals.add(self.value, self.progress);
+            (totals, self.visible)
+        } else {
+            (self.continuous, false)
+        }
     }
 }
 

@@ -27,6 +27,36 @@ pub struct SpatialAudio2d {
     pub max_distance: f32,
 }
 
+impl Default for SpatialAudio2d {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl SpatialAudio2d {
+    pub(crate) const DEFAULT: Self = Self::new(1.0, 10.0);
+
+    #[must_use]
+    pub const fn new(min_distance: f32, max_distance: f32) -> Self {
+        Self {
+            min_distance,
+            max_distance,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_min_distance(mut self, distance: f32) -> Self {
+        self.min_distance = distance;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_max_distance(mut self, distance: f32) -> Self {
+        self.max_distance = distance;
+        self
+    }
+}
+
 /// Distance response between the emitter's near and far distances.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum AttenuationModel {
@@ -469,6 +499,7 @@ pub(super) struct ResolvedReverbZone {
     center: Vec3,
     inner: f64,
     outer: f64,
+    outer_sq: f64,
     wet: f32,
     listener_level: f32,
     priority: i32,
@@ -478,10 +509,11 @@ pub(super) struct ResolvedReverbZone {
 
 impl ResolvedReverbZone {
     fn level_at(&self, position: Vec3) -> f32 {
-        let distance = self.center.as_dvec3().distance(position.as_dvec3());
-        if distance >= self.outer {
+        let distance_squared = self.center.as_dvec3().distance_squared(position.as_dvec3());
+        if distance_squared >= self.outer_sq {
             return 0.0;
         }
+        let distance = distance_squared.sqrt();
         let t = ((self.outer - distance) / (self.outer - self.inner)).min(1.0) as f32;
         self.wet * t * t * (3.0 - 2.0 * t)
     }
@@ -522,6 +554,7 @@ pub(super) fn resolve_reverb_zones<'a>(
             center,
             inner,
             outer,
+            outer_sq: outer * outer,
             wet,
             listener_level: 0.0,
             priority: zone.priority,

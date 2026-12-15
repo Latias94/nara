@@ -68,7 +68,7 @@ pub use nara_physics::{
     PhysicsAreaOverrideMode, PhysicsInterpolation, PhysicsInterpolationSettings, RigidBodyMode,
 };
 pub use nara_scene::components::{RigidBody3d, Sensor3d};
-pub use query::{PhysicsQueryFilter3d, PointProjection3d, RayHit3d, ShapeHit3d};
+pub use query::{PhysicsQueryFilter3d, PointProjection3d, PreparedShape3d, RayHit3d, ShapeHit3d};
 pub use simulation::{
     ColliderGeometry3d, ColliderSpec as CommittedCollider3d, CompoundColliderGeometry3d,
     PhysicsCheckpoint3d, PhysicsWorld3d,
@@ -93,8 +93,8 @@ pub mod prelude {
         Physics3dPlugin, Physics3dSet, PhysicsArea3d, PhysicsAreaEvent3d, PhysicsAreaOverrideMode,
         PhysicsBodyOwner3d, PhysicsError3d, PhysicsInterpolation, PhysicsInterpolationSettings,
         PhysicsMaterial3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, PointGravity3d,
-        PointProjection3d, RayHit3d, RaycastVehicle3d, RigidBody3d, RigidBodyMode, Sensor3d,
-        SensorEvent3d, ShapeHit3d, Sleeping3d, StepForce3d, Teleport3d, VehicleInput3d,
+        PointProjection3d, PreparedShape3d, RayHit3d, RaycastVehicle3d, RigidBody3d, RigidBodyMode,
+        Sensor3d, SensorEvent3d, ShapeHit3d, Sleeping3d, StepForce3d, Teleport3d, VehicleInput3d,
         VehicleWheel3d, VehicleWheelState3d, Velocity3d,
     };
     #[cfg(feature = "debug-draw")]

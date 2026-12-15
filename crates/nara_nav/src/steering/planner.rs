@@ -1,4 +1,4 @@
-use crate::nonnegative;
+use crate::{nonnegative, velocity_step};
 
 use std::sync::Arc;
 
@@ -60,8 +60,10 @@ impl NavAgent3d {
                 nav.route_is_open(path, self.next, position, filter)
             };
             if !open {
+                self.invalidated = true;
                 return None;
             }
+            self.invalidated = false;
         }
         let position = self.precise_position(position);
         self.consume_waypoints(position);
@@ -90,6 +92,8 @@ impl NavAgent3d {
         {
             if self.target.is_some() {
                 self.invalidate_tiled_route();
+            } else {
+                self.invalidated = true;
             }
             return None;
         }
@@ -110,10 +114,12 @@ impl NavAgent3d {
         let requested = arrival_speed.min(braking_speed).min(distance / dt);
         // Advance along the next segment, with acceleration measured in that direction.
         let current = self.velocity.as_dvec3().dot(heading).max(0.0);
-        let change = acceleration * dt;
-        let preferred = (current + (requested - current).clamp(-change, change))
-            .min(speed)
-            .min(distance / dt);
+        let preferred = velocity_step(
+            current,
+            requested,
+            acceleration * dt,
+            speed.min(distance / dt),
+        );
         Some(Steering {
             target,
             preferred: heading * preferred,
@@ -214,6 +220,7 @@ impl NavAgent3d {
             .is_some();
         if replan || invalid {
             self.reset_route();
+            self.invalidated = invalid && !replan;
         }
         if replan && !budget.take() {
             self.plan = None;
@@ -252,6 +259,8 @@ impl NavAgent3d {
         let policy = self.policy();
         let (previous, waiting) = self.previous_request();
         let switched = matches!(self.plan, Some(PlanStamp::Standalone(_)));
+        let had_route = self.path.is_some();
+        let was_invalidated = self.invalidated;
         let mut plan = if let Some(PlanStamp::Tiled(plan)) = self.plan.take() {
             plan
         } else {
@@ -280,6 +289,7 @@ impl NavAgent3d {
                 .is_some_and(|path| !nav.remaining_is_open(path, self.corridor, filter));
         if invalid || scene_changed {
             self.reset_route();
+            self.invalidated = had_route || was_invalidated;
         }
         let watched_change = self.auto_repath
             && self.path.is_none()
@@ -328,6 +338,7 @@ impl NavAgent3d {
 
     pub(super) fn invalidate_tiled_route(&mut self) {
         self.reset_route();
+        self.invalidated = true;
         if let Some(PlanStamp::Tiled(plan)) = &mut self.plan {
             plan.needs_search = self.auto_repath;
         }

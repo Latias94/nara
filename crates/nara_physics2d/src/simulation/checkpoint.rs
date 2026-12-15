@@ -53,6 +53,10 @@ impl PhysicsWorld2d {
             identity,
             #[cfg(test)]
                 synced_last_tick: _,
+            #[cfg(test)]
+                written_back_last_tick: _,
+            #[cfg(test)]
+                writeback_candidates_last_tick: _,
             synchronized: _,
             configured,
             custom_gravity,
@@ -65,6 +69,10 @@ impl PhysicsWorld2d {
             removed_colliders,
             visual_bodies,
             moving_bodies,
+            awake,
+            writeback: _,
+            velocity_kinematics,
+            committed_tick,
             errors,
             joints,
             joint_errors,
@@ -74,6 +82,10 @@ impl PhysicsWorld2d {
             identity: identity.clone(),
             #[cfg(test)]
             synced_last_tick: 0,
+            #[cfg(test)]
+            written_back_last_tick: 0,
+            #[cfg(test)]
+            writeback_candidates_last_tick: 0,
             synchronized: false,
             configured: *configured,
             custom_gravity: *custom_gravity,
@@ -86,6 +98,10 @@ impl PhysicsWorld2d {
             removed_colliders: removed_colliders.clone(),
             visual_bodies: visual_bodies.clone(),
             moving_bodies: moving_bodies.clone(),
+            awake: awake.clone(),
+            writeback: Vec::new(),
+            velocity_kinematics: velocity_kinematics.clone(),
+            committed_tick: *committed_tick,
             errors: errors.clone(),
             joints: joints.clone(),
             joint_errors: joint_errors.clone(),
@@ -195,7 +211,12 @@ impl PhysicsWorld2d {
                 pose(out, entry.pose.current);
                 out.option(entry.pose.character_target, pose);
                 out.flag(entry.pose.snap);
-                out.u64(entry.pose.tick);
+                // Stationary nonfixed bodies implicitly commit their unchanged pose each tick.
+                out.u64(if body.is_fixed() {
+                    entry.pose.tick
+                } else {
+                    self.committed_tick
+                });
 
                 out.option(entry.collider.as_ref(), |out, c| {
                     let collider = &self.native.colliders[c.handle];
