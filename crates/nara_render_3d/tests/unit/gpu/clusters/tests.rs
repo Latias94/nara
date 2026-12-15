@@ -23,6 +23,42 @@ fn grid_with_pose(projection: Projection3d, pose: Mat4) -> ClusterGrid {
 }
 
 #[test]
+fn dense_and_sparse_packing_match_independent_cell_lists() {
+    let grid = grid(Projection3d::default());
+    let mut lists = ClusterLists::default();
+    for count in [0usize, 1, 3, 15, 16, 63, 64, 65, 257, 1024] {
+        let entries = || {
+            (0..count).filter_map(|i| {
+                let center = Vec3::new((i % 7) as f32 - 3.0, 0.0, -10.0);
+                let radius = if count == 64 || i % 11 < 8 { 32.0 } else { 0.5 };
+                let id = ((i * 71) % 97) as u32;
+                Some((id, grid.sphere(center, radius)?))
+            })
+        };
+        let mut cells = vec![Vec::new(); CELLS];
+        for (id, span) in entries() {
+            for cell in span.cells() {
+                cells[cell].push(id);
+            }
+        }
+        let words = lists.pack(entries(), 128 << 20).unwrap();
+        assert_eq!(words[0] as usize, HEADER_WORDS);
+        assert_eq!(words[CELLS] as usize, words.len());
+        for (i, expected) in cells.iter().enumerate() {
+            assert_eq!(&words[words[i] as usize..words[i + 1] as usize], expected);
+        }
+        let bytes = size_of_val(words) as u64;
+        assert!(lists.pack(entries(), bytes - 1).is_err());
+        assert!(lists.pack(entries(), bytes).is_ok());
+        let (both, second) = lists
+            .pack_view(Some(entries()), Some(entries()), bytes * 2)
+            .unwrap();
+        assert_eq!(u64::from(second) * 4, bytes);
+        assert_eq!(both[..second as usize], both[second as usize..]);
+    }
+}
+
+#[test]
 fn spheres_cross_view_edges_and_depth_slices_without_leaking_into_distant_cells() {
     for projection in [
         Projection3d::default(),

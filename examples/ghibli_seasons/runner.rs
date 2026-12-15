@@ -15,7 +15,7 @@ use nara::{
 };
 
 use crate::{
-    DemoResult,
+    DemoResult, ShowcaseQuality,
     seasons::{SeasonController, SeasonId, TimeOfDay},
     setup_world,
     showcase_verify::submission_timeout,
@@ -96,7 +96,7 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult<()> {
         ),
     ];
     prepare_output(out_dir)?;
-    let (mut runner, target) = build_runner(EXTENT, spring)?;
+    let (mut runner, target) = build_runner(EXTENT, spring, ShowcaseQuality::default())?;
     let cpu_device =
         runner.renderer().context().adapter().get_info().device_type == wgpu::DeviceType::Cpu;
     warm_up(&mut runner, spring, cpu_device)?;
@@ -166,7 +166,7 @@ pub fn run_full_matrix(out_dir: Option<&Path>) -> DemoResult<()> {
     let start = Instant::now();
     let initial = Preset::new(SeasonId::Spring, Noon, HeroPanorama);
     prepare_output(out_dir)?;
-    let (mut runner, target) = build_runner(EXTENT, initial)?;
+    let (mut runner, target) = build_runner(EXTENT, initial, ShowcaseQuality::default())?;
     let cpu_device =
         runner.renderer().context().adapter().get_info().device_type == wgpu::DeviceType::Cpu;
     warm_up(&mut runner, initial, cpu_device)?;
@@ -227,21 +227,30 @@ pub fn run_bench(
     time: TimeOfDay,
     shot: CameraShotKind,
     raw_pbr: bool,
+    quality: ShowcaseQuality,
 ) -> DemoResult<()> {
     let preset = Preset {
         raw: raw_pbr,
         ..Preset::new(season, time, shot)
     };
-    let (mut runner, _) = build_runner(extent, preset)?;
+    let (mut runner, _) = build_runner(extent, preset, quality)?;
+    let cpu_device =
+        runner.renderer().context().adapter().get_info().device_type == wgpu::DeviceType::Cpu;
+    let warmup_frames = if cpu_device {
+        CPU_WARMUP_FRAMES
+    } else {
+        WARMUP_FRAMES
+    };
     println!(
-        "Benchmark {} | {} | {} | {}x{} | raw PBR={raw_pbr} | {frames} frames",
+        "Benchmark {} | {} | {} | {}x{} | quality={} | raw PBR={raw_pbr} | {frames} frames",
         season.label(),
         time.label(),
         shot.label(),
         extent.width,
-        extent.height
+        extent.height,
+        quality.tier,
     );
-    runner.step_frames(WARMUP_FRAMES, STEP)?;
+    runner.step_frames(warmup_frames, STEP)?;
     let mut totals = [0; 5];
     let mut peaks = [0; 5];
     for _ in 0..frames {
@@ -275,7 +284,11 @@ pub fn run_bench(
     Ok(runner.finish()?)
 }
 
-fn build_runner(extent: Extent2d, preset: Preset) -> DemoResult<(OffscreenRunner, RenderTarget)> {
+fn build_runner(
+    extent: Extent2d,
+    preset: Preset,
+    quality: ShowcaseQuality,
+) -> DemoResult<(OffscreenRunner, RenderTarget)> {
     let gpu = OffscreenRunner::request_gpu(None, None)?;
     let info = gpu.adapter().get_info();
     println!(
@@ -309,11 +322,9 @@ fn build_runner(extent: Extent2d, preset: Preset) -> DemoResult<(OffscreenRunner
     setup_world(
         builder.app_mut(),
         target,
-        Extent2d {
-            width: 640,
-            height: 360,
-        },
+        quality.reflection_extent(),
         ctrl,
+        quality,
         false,
     )?;
     let mut runner = builder.start()?;

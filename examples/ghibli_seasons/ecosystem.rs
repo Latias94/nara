@@ -1,7 +1,7 @@
 //! A single high-detail cherry and eight seeded stands. The GPU selects detail, animates
 //! foliage and integrates every particle, including contact with the world fields.
 use crate::{
-    DemoResult,
+    DemoResult, ShowcaseQuality,
     materials::{Finish, dress},
     seasons::{SeasonClimate, SeasonController},
     terrain_river::ValleyHydrologyRig,
@@ -187,11 +187,19 @@ fn forest(world: &mut World) -> DemoResult<()> {
         canopy.instances = canopy_instances;
         canopy.displacement_margin = 0.56;
         dress(world, grove.canopy, Finish::Canopy);
+        if world.resource::<ShowcaseQuality>().skip_tree_shadows {
+            world.entity_mut(grove.bark).insert(NotShadowCaster);
+            world.entity_mut(grove.canopy).insert(NotShadowCaster);
+        }
     }
     Ok(())
 }
 
 fn meadows(world: &mut World) -> DemoResult<[Entity; 3]> {
+    let quality = *world.resource::<ShowcaseQuality>();
+    let dist_scale = quality.tier.foliage_distance_scale();
+    let density_scale = quality.tier.foliage_density_scale().max(0.1);
+    let spacing_scale = density_scale.sqrt().recip();
     let terrain = world.resource::<ValleyHydrologyRig>().terrain;
     let field = world
         .get::<Terrain3d>(terrain)
@@ -204,15 +212,17 @@ fn meadows(world: &mut World) -> DemoResult<[Entity; 3]> {
         .enumerate()
     {
         let mut grass = FoliageField3d::new(field.clone()).with_terrain(terrain);
+        let max_blades = (([260_000, 36_000, 59_000][i] as f32) * density_scale).round() as u32;
         grass.settings = FoliageSettings3d {
-            max_blades: [260_000, 36_000, 59_000][i],
+            enabled: !quality.skip_grass,
+            max_blades: max_blades.max(1024),
             seed: 219 + i as u32,
-            spacing,
+            spacing: spacing * spacing_scale,
             blade_width: width,
             splat_channel: Some(i as u8),
             splat_threshold: [0.42, 0.22, 0.24][i],
-            view_distance: 68.0,
-            lod_distance: 29.0,
+            view_distance: 68.0 * dist_scale,
+            lod_distance: 29.0 * dist_scale,
             min_elevation: -0.08,
             max_slope_cos: 0.69,
             wind_strength: 0.31,
@@ -515,8 +525,11 @@ pub fn reset_particles_for_climate(world: &mut World, climate: &SeasonClimate) {
 }
 
 pub fn spawn_ecosystem(world: &mut World, climate: &SeasonClimate) -> DemoResult<()> {
+    let quality = *world.resource::<ShowcaseQuality>();
     cherry(world)?;
-    forest(world)?;
+    if !quality.skip_forest {
+        forest(world)?;
+    }
     let meadows = meadows(world)?;
     meadow_climate(world, meadows, climate);
     let emitters = particles(world, climate)?;

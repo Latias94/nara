@@ -84,8 +84,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             let toward_eye = select(-view.camera.forward.xyz, normalize(view.camera.eye.xyz - point), view.camera.eye.w != 0.0);
             let biased = point + normal * view.settings.x + toward_eye * view.settings.y;
             let fine = cascade(view.near, near_irradiance, near_distance, biased, normal);
-            let coarse = cascade(view.far, far_irradiance, far_distance, biased, normal);
-            let probes = mix(coarse.rgb * coarse.a, fine.rgb, fine.a) * view.settings.z;
+            var probes: vec3f;
+            if fine.a >= 0.9999 {
+                probes = fine.rgb * view.settings.z;
+            } else {
+                let coarse = cascade(view.far, far_irradiance, far_distance, biased, normal);
+                probes = mix(coarse.rgb * coarse.a, fine.rgb, fine.a) * view.settings.z;
+            }
             // Screen bounce has first claim on overlapping radiance.
             result = vec4f(max(screen.rgb, probes), screen.a);
         }

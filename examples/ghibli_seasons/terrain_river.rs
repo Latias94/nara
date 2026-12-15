@@ -146,7 +146,7 @@ fn tune(water: &mut Water3d, c: &SeasonClimate) {
 
 pub fn spawn_terrain_and_river(
     world: &mut World,
-    reflection_rig: &mut WaterPlanarReflectionRig3d,
+    reflection_rig: Option<&mut WaterPlanarReflectionRig3d>,
     climate: &SeasonClimate,
 ) -> DemoResult<()> {
     let land = valley()?;
@@ -168,7 +168,7 @@ pub fn spawn_terrain_and_river(
         ..Default::default()
     };
     tune(&mut water, climate);
-    let binding = reflection_rig.bind_water(&mut water);
+    let binding = reflection_rig.map(|rig| rig.bind_water(&mut water));
     // Keep the middle reach active in both CPU and GPU hydrology fields (`hydrology_only: true`)
     // while letting the planar-reflected millpond sheet render its calm water surface cleanly.
     let head = ribbon.points.partition_point(|p| p.position.z < -30.0);
@@ -184,14 +184,15 @@ pub fn spawn_terrain_and_river(
             hydrology_only,
         });
     }
-    let pond = world
-        .spawn((
-            water,
-            binding,
-            Transform3d::from_xyz(river_center_x(5.0), BASIN_WATER_Y, 5.0)
-                .with_rotation(Quat::from_rotation_y(-0.054)),
-        ))
-        .id();
+    let mut pond_entity = world.spawn((
+        water,
+        Transform3d::from_xyz(river_center_x(5.0), BASIN_WATER_Y, 5.0)
+            .with_rotation(Quat::from_rotation_y(-0.054)),
+    ));
+    if let Some(binding) = binding {
+        pond_entity.insert(binding);
+    }
+    let pond = pond_entity.id();
     let field = SurfaceAccumulation3d {
         cascade_extents_m: [48.0, 116.0, 240.0],
         resolution: 256,

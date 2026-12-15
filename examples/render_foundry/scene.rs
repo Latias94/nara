@@ -346,6 +346,7 @@ pub fn setup_foundry(
             enabled: true,
             radius: 0.85,
             intensity: 1.0,
+            ..Default::default()
         },
         Fog3d {
             mode: FogMode3d::Exponential { density: 0.012 },

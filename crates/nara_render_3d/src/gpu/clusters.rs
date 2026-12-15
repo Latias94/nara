@@ -190,6 +190,7 @@ impl ClusterSpan {
 pub struct ClusterLists {
     words: Vec<u32>,
     spans: Vec<(u32, ClusterSpan)>,
+    masks: Vec<AxisMasks>,
 }
 
 impl ClusterLists {
@@ -245,27 +246,43 @@ impl ClusterLists {
             .try_reserve(HEADER_WORDS)
             .map_err(|_| Self::CAPACITY)?;
         self.words.resize(start + HEADER_WORDS, 0);
-        let header = &mut self.words[start..];
+        let mut words = HEADER_WORDS;
         for (index, span) in entries {
-            for cell in span.cells() {
-                header[cell + 1] = header[cell + 1].checked_add(1).ok_or(Self::CAPACITY)?;
+            let count = span.columns.len() * span.rows.len() * span.slices.len();
+            words = words.checked_add(count).ok_or(Self::CAPACITY)?;
+            if words > table_limit {
+                return Err(Self::CAPACITY);
             }
             self.spans.try_reserve(1).map_err(|_| Self::CAPACITY)?;
             self.spans.push((index, span));
         }
+        self.words
+            .try_reserve(words - HEADER_WORDS)
+            .map_err(|_| Self::CAPACITY)?;
+        self.words.resize(start + words, 0);
+        let table = &mut self.words[start..];
+        // Amortize the fixed per-cell mask scan only for dense assignments.
+        if self.spans.len() >= 16 && (words - HEADER_WORDS) / self.spans.len() >= 128 {
+            self.masks.clear();
+            self.masks
+                .try_reserve(self.spans.len().div_ceil(64))
+                .map_err(|_| Self::CAPACITY)?;
+            self.masks.extend(self.spans.chunks(64).map(AxisMasks::new));
+            pack_dense(table, &self.masks);
+            return Ok(());
+        }
+        // Every count and offset is bounded by the checked table length above.
+        let header = &mut table[..HEADER_WORDS];
+        for (_, span) in &self.spans {
+            for cell in span.cells() {
+                header[cell + 1] += 1;
+            }
+        }
         let mut end = HEADER_WORDS as u32;
         for offset in header {
-            end = end.checked_add(*offset).ok_or(Self::CAPACITY)?;
+            end += *offset;
             *offset = end;
         }
-        if end as usize > table_limit {
-            return Err(Self::CAPACITY);
-        }
-        self.words
-            .try_reserve(end as usize - HEADER_WORDS)
-            .map_err(|_| Self::CAPACITY)?;
-        self.words.resize(start + end as usize, 0);
-        let table = &mut self.words[start..];
         for (index, span) in &self.spans {
             for cell in span.cells() {
                 let offset = table[cell];
@@ -278,6 +295,67 @@ impl ClusterLists {
         table[0] = HEADER_WORDS as u32;
         Ok(())
     }
+}
+
+// One bit per input position. IDs can repeat or be out of order.
+struct AxisMasks {
+    x: [u64; COLUMNS],
+    y: [u64; ROWS],
+    z: [u64; SLICES],
+    ids: [u32; 64],
+}
+
+impl AxisMasks {
+    fn new(group: &[(u32, ClusterSpan)]) -> Self {
+        let mut masks = Self {
+            x: [0; COLUMNS],
+            y: [0; ROWS],
+            z: [0; SLICES],
+            ids: [0; 64],
+        };
+        for (bit, (id, span)) in group.iter().enumerate() {
+            masks.ids[bit] = *id;
+            for x in &mut masks.x[span.columns.clone()] {
+                *x |= 1 << bit;
+            }
+            for y in &mut masks.y[span.rows.clone()] {
+                *y |= 1 << bit;
+            }
+            for z in &mut masks.z[span.slices.clone()] {
+                *z |= 1 << bit;
+            }
+        }
+        masks
+    }
+}
+
+// Intersect the three intervals and emit in insertion order, writing each
+// cell's entire list contiguously instead of scattering across a large table.
+fn pack_dense(table: &mut [u32], groups: &[AxisMasks]) {
+    let mut cursor = HEADER_WORDS;
+    for z in 0..SLICES {
+        for y in 0..ROWS {
+            for x in 0..COLUMNS {
+                let cell = (z * ROWS + y) * COLUMNS + x;
+                table[cell] = cursor as u32;
+                for group in groups {
+                    let mut bits = group.x[x] & group.y[y] & group.z[z];
+                    if bits == u64::MAX {
+                        table[cursor..cursor + 64].copy_from_slice(&group.ids);
+                        cursor += 64;
+                        continue;
+                    }
+                    while bits != 0 {
+                        table[cursor] = group.ids[bits.trailing_zeros() as usize];
+                        cursor += 1;
+                        bits &= bits - 1;
+                    }
+                }
+            }
+        }
+    }
+    debug_assert_eq!(cursor, table.len());
+    table[CELLS] = cursor as u32;
 }
 
 #[cfg(test)]

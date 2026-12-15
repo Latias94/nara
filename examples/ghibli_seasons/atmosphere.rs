@@ -3,7 +3,7 @@
 use nara::{prelude::*, render_wgpu::desktop::DesktopPresentation};
 
 use crate::{
-    DemoResult,
+    DemoResult, ShowcaseQuality,
     cameras::ShowcaseCameraRig,
     seasons::{self, SeasonClimate, SeasonController, TimeOfDay},
     world_layout::{BRIDGE_XZ, CameraShotKind, LANTERN_ANCHORS, MILL_XZ},
@@ -88,6 +88,7 @@ pub fn retire_lut_warmup(world: &mut World) {
 }
 
 pub fn spawn_atmosphere_and_gi(world: &mut World, climate: &SeasonClimate) -> DemoResult<()> {
+    let quality = *world.resource::<ShowcaseQuality>();
     let image = weather_tile()?;
     let sun = world
         .spawn((DirectionalLight::default(), Transform3d::IDENTITY))
@@ -95,9 +96,9 @@ pub fn spawn_atmosphere_and_gi(world: &mut World, climate: &SeasonClimate) -> De
     let ambient = world.spawn(AmbientLight::default()).id();
     let weather = world
         .spawn((
-            cloud_deck(climate),
-            godrays(climate),
-            volume_fog(climate),
+            cloud_deck(climate, quality),
+            godrays(climate, quality),
+            volume_fog(climate, quality),
             CloudWeatherMap3d {
                 image: Some(image.into()),
                 world_origin: Vec2::new(-900.0, -1_350.0),
@@ -138,9 +139,11 @@ pub fn spawn_atmosphere_and_gi(world: &mut World, climate: &SeasonClimate) -> De
             ))
             .id()
     });
+    let shadow_res =
+        ((2048.0 * quality.tier.shadow_resolution_scale()).round() as u32).clamp(512, 2048);
     world.insert_resource(ShadowConfig3d {
-        cascade_resolution: 2048,
-        shadow_distance: 140.0,
+        cascade_resolution: shadow_res,
+        shadow_distance: 140.0 * quality.tier.shadow_distance_scale(),
         cascade_overlap: 0.16,
         softness: 1.65,
         ..Default::default()
@@ -160,7 +163,10 @@ pub fn spawn_atmosphere_and_gi(world: &mut World, climate: &SeasonClimate) -> De
 }
 
 pub fn install_camera_effects(world: &mut World, camera: Entity) {
+    let quality = *world.resource::<ShowcaseQuality>();
+    let gi_active = quality.tier.gi_enabled() && !quality.skip_gi;
     world.entity_mut(camera).insert((
+        quality.tier,
         HdrSettings::agx(),
         TaaSettings {
             enabled: true,
@@ -178,7 +184,7 @@ pub fn install_camera_effects(world: &mut World, camera: Entity) {
             ..Default::default()
         },
         SscsSettings {
-            enabled: true,
+            enabled: quality.tier.sscs_enabled() && !quality.skip_shadows,
             max_distance: 2.4,
             intensity: 0.7,
             ..Default::default()
@@ -187,14 +193,22 @@ pub fn install_camera_effects(world: &mut World, camera: Entity) {
             enabled: true,
             radius: 1.65,
             intensity: 0.68,
+            half_resolution: quality.tier.gtao_half_resolution(),
         },
         SsilSettings {
-            enabled: true,
+            enabled: gi_active,
             intensity: 0.24,
             radius: 2.8,
             ..Default::default()
         },
-        DdgiVolume3d {
+        DepthOfFieldSettings {
+            enabled: false,
+            max_blur_px: 13.0,
+            ..Default::default()
+        },
+    ));
+    if gi_active {
+        world.entity_mut(camera).insert(DdgiVolume3d {
             near: DdgiCascade3d {
                 spacing: 3.5,
                 counts: UVec3::new(10, 5, 10),
@@ -207,13 +221,8 @@ pub fn install_camera_effects(world: &mut World, camera: Entity) {
             adaptive_hysteresis_strength: 0.85,
             intensity: 0.66,
             ..Default::default()
-        },
-        DepthOfFieldSettings {
-            enabled: false,
-            max_blur_px: 13.0,
-            ..Default::default()
-        },
-    ));
+        });
+    }
 }
 
 pub fn sync_atmosphere_and_gi(
@@ -223,6 +232,7 @@ pub fn sync_atmosphere_and_gi(
     dt: f32,
     snap: bool,
 ) {
+    let quality = *world.resource::<ShowcaseQuality>();
     let camera = world.resource::<ShowcaseCameraRig>().camera_entity;
     world.resource_scope(|world, mut rig: Mut<AtmosphereRig>| {
         let [spring, summer, autumn, winter] = climate.weights;
@@ -232,7 +242,7 @@ pub fn sync_atmosphere_and_gi(
             DirectionalLight {
                 color: climate.sun_color,
                 intensity: climate.sun_intensity,
-                shadows_enabled: true,
+                shadows_enabled: !quality.skip_shadows,
             },
             Transform3d::IDENTITY.with_looking_to(climate.sun_direction, Vec3::Y),
         ));
@@ -240,10 +250,12 @@ pub fn sync_atmosphere_and_gi(
             color: rgb(climate.sky_shadow_tint),
             intensity: 0.45 * climate.ambient_intensity,
         });
-        let clouds = cloud_deck(climate);
-        world
-            .entity_mut(rig.weather)
-            .insert((clouds, godrays(climate), volume_fog(climate)));
+        let clouds = cloud_deck(climate, quality);
+        world.entity_mut(rig.weather).insert((
+            clouds,
+            godrays(climate, quality),
+            volume_fog(climate, quality),
+        ));
 
         let moonlight = climate.time_of_day == TimeOfDay::Moonlight;
         let twilight = climate.time_of_day == TimeOfDay::BlueHour;
@@ -421,14 +433,17 @@ fn tower(climate: &SeasonClimate, index: usize, radii: Vec3) -> HeroCloudVolume3
     }
 }
 
-fn cloud_deck(climate: &SeasonClimate) -> VolumetricClouds3d {
+fn cloud_deck(climate: &SeasonClimate, quality: ShowcaseQuality) -> VolumetricClouds3d {
     let twilight_lift = match climate.time_of_day {
         TimeOfDay::Noon => Vec3::new(1.75, 1.82, 1.95),
         TimeOfDay::GoldenHour => Vec3::new(1.95, 1.38, 1.08),
         TimeOfDay::BlueHour => Vec3::new(1.05, 1.18, 1.68),
         TimeOfDay::Moonlight => Vec3::new(0.52, 0.68, 1.08),
     };
+    let step_scale = quality.tier.cloud_step_scale();
+    let res_scale = (0.5 * quality.tier.cloud_resolution_scale()).clamp(0.25, 1.0);
     VolumetricClouds3d {
+        enabled: !quality.skip_clouds,
         base_altitude: 148.0,
         layer_thickness: 84.0,
         coverage: climate.cloud_coverage * 0.42,
@@ -438,17 +453,19 @@ fn cloud_deck(climate: &SeasonClimate) -> VolumetricClouds3d {
         anvil_bias: 0.32 + 0.28 * climate.weights[1],
         detail_erosion: 0.38,
         temporal_blend: 0.72,
-        ray_steps: 36,
-        light_steps: 5,
+        ray_steps: (36.0 * step_scale).round().clamp(16.0, 56.0) as u32,
+        light_steps: (5.0 * step_scale).round().clamp(3.0, 8.0) as u32,
         shadow_extent: 1_200.0,
         shadow_strength: 0.34,
         ambient_tint: rgb(twilight_lift.lerp(climate.sky_shadow_tint * 2.3, 0.22)),
+        resolution_scale: res_scale,
         ..Default::default()
     }
 }
 
-fn godrays(climate: &SeasonClimate) -> VolumetricGodrays3d {
+fn godrays(climate: &SeasonClimate, quality: ShowcaseQuality) -> VolumetricGodrays3d {
     VolumetricGodrays3d {
+        enabled: !quality.skip_fog,
         intensity: 0.22,
         density: climate.fog_density * 3.6,
         dust_strength: 0.24,
@@ -457,9 +474,16 @@ fn godrays(climate: &SeasonClimate) -> VolumetricGodrays3d {
     }
 }
 
-fn volume_fog(climate: &SeasonClimate) -> VolumetricFog3d {
+fn volume_fog(climate: &SeasonClimate, quality: ShowcaseQuality) -> VolumetricFog3d {
     let tint = LinearRgb::from(climate.fog_color);
+    let fog_scale = quality.tier.fog_grid_scale();
+    let grid = [
+        ((96.0 * fog_scale).round() as u32).clamp(32, 160),
+        ((54.0 * fog_scale).round() as u32).clamp(18, 90),
+        ((48.0 * fog_scale).round() as u32).clamp(16, 80),
+    ];
     VolumetricFog3d {
+        enabled: !quality.skip_fog,
         base_density: 0.65 * climate.fog_density,
         base_height: 5.0,
         height_falloff: 0.064,
@@ -468,7 +492,7 @@ fn volume_fog(climate: &SeasonClimate) -> VolumetricFog3d {
         anisotropy: 0.41,
         max_distance: 240.0,
         temporal_blend: 0.74,
-        grid_dimensions: FogGridDimensions([96, 54, 48]),
+        grid_dimensions: FogGridDimensions(grid),
         sky_coupling: 0.21,
         ..Default::default()
     }

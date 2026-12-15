@@ -265,6 +265,7 @@ pub(crate) fn build(world: &mut World, kit: &Kit, target: RenderTarget) -> DemoR
                 enabled: true,
                 radius: 0.75,
                 intensity: 0.85,
+                ..Default::default()
             },
             View::Overview.transform(),
         ))

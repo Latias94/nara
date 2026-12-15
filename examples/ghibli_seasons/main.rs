@@ -50,11 +50,14 @@ Usage:
   ghibli_seasons [--season spring|summer|autumn|winter]
                  [--time noon|golden|blue_hour|moonlight]
                  [--shot panorama|creek_walk|closeup|witness|orbit]
+                 [--quality low|medium|high|ultra] [--lite]
+                 [--skip grass,forest,tree-shadows,clouds,shadows,gi,fog,reflection]
                  [--raw-pbr]
   ghibli_seasons --verify [--output-dir DIR]
   ghibli_seasons --full-matrix [--output-dir DIR]
   ghibli_seasons --bench [--frames N] [--resolution WxH]
-                 [--season SEASON] [--time TIME] [--shot SHOT] [--raw-pbr]
+                 [--season SEASON] [--time TIME] [--shot SHOT]
+                 [--quality TIER] [--lite] [--skip LIST] [--raw-pbr]
   ghibli_seasons --help
 
 Controls:
@@ -63,30 +66,101 @@ Controls:
   Drag the season slider to preview, release to commit, or press Escape to cancel
   Free Orbit: right-drag to orbit, scroll to zoom";
 
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShowcaseQuality {
+    pub tier: RenderQualityTier,
+    pub skip_grass: bool,
+    pub skip_forest: bool,
+    pub skip_tree_shadows: bool,
+    pub skip_clouds: bool,
+    pub skip_shadows: bool,
+    pub skip_gi: bool,
+    pub skip_fog: bool,
+    pub skip_reflection: bool,
+}
+
+impl Default for ShowcaseQuality {
+    fn default() -> Self {
+        Self {
+            tier: RenderQualityTier::High,
+            skip_grass: false,
+            skip_forest: false,
+            skip_tree_shadows: false,
+            skip_clouds: false,
+            skip_shadows: false,
+            skip_gi: false,
+            skip_fog: false,
+            skip_reflection: false,
+        }
+    }
+}
+
+impl ShowcaseQuality {
+    pub fn apply_skip(&mut self, list: &str) -> DemoResult<()> {
+        for raw in list.split(',') {
+            let token = raw.trim().to_ascii_lowercase();
+            if token.is_empty() {
+                continue;
+            }
+            match token.as_str() {
+                "grass" | "foliage" => self.skip_grass = true,
+                "forest" | "trees" => self.skip_forest = true,
+                "tree-shadows" | "tree_shadows" => self.skip_tree_shadows = true,
+                "clouds" => self.skip_clouds = true,
+                "shadows" => self.skip_shadows = true,
+                "gi" | "ddgi" => self.skip_gi = true,
+                "fog" => self.skip_fog = true,
+                "reflection" | "reflections" => self.skip_reflection = true,
+                other => {
+                    return Err(format!(
+                        "unknown --skip target {other:?} (expected grass|forest|tree-shadows|clouds|shadows|gi|fog|reflection)"
+                    )
+                    .into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reflection_extent(self) -> Extent2d {
+        let scale = self.tier.reflection_resolution_scale();
+        Extent2d {
+            width: ((640.0 * scale).round() as u32).clamp(160, 1280),
+            height: ((360.0 * scale).round() as u32).clamp(90, 720),
+        }
+    }
+}
+
 pub fn setup_world(
     app: &mut App,
     target: RenderTarget,
     reflection_extent: Extent2d,
     initial_ctrl: SeasonController,
+    quality: ShowcaseQuality,
     install_interactive_hud: bool,
 ) -> DemoResult<Entity> {
     let climate = initial_ctrl.climate();
     let env_history = EnvironmentHistory3d::new(climate.to_environment_frame());
 
     app.insert_resource(initial_ctrl.clone())?
+        .insert_resource(quality)?
         .insert_resource(env_history)?;
 
     let camera_entity = {
         let world = app.world_mut()?;
         materials::build_material_palette(world, &climate)?;
-        let mut reflection_rig = WaterPlanarReflectionRig3d::create(
-            world,
-            Vec3::new(0.0, BASIN_WATER_Y, 0.0),
-            Vec3::Y,
-            reflection_extent,
-        )?;
-        terrain_river::spawn_terrain_and_river(world, &mut reflection_rig, &climate)?;
-        world.spawn(reflection_rig);
+        if quality.skip_reflection {
+            terrain_river::spawn_terrain_and_river(world, None, &climate)?;
+        } else {
+            let mut reflection_rig = WaterPlanarReflectionRig3d::create(
+                world,
+                Vec3::new(0.0, BASIN_WATER_Y, 0.0),
+                Vec3::Y,
+                reflection_extent,
+            )?;
+            terrain_river::spawn_terrain_and_river(world, Some(&mut reflection_rig), &climate)?;
+            world.spawn(reflection_rig);
+        }
         architecture::spawn_architecture(world, &climate)?;
         ecosystem::spawn_ecosystem(world, &climate)?;
         atmosphere::spawn_atmosphere_and_gi(world, &climate)?;
@@ -203,9 +277,18 @@ fn main() -> DemoResult<()> {
     let mut time = TimeOfDay::Noon;
     let mut shot = CameraShotKind::HeroPanorama;
     let mut raw_pbr = false;
+    let mut quality = ShowcaseQuality::default();
     let options = Options {
         benchmark_warmup: Some(runner::WARMUP_FRAMES),
-        scene_flags: &["--season", "--time", "--shot", "--raw-pbr"],
+        scene_flags: &[
+            "--season",
+            "--time",
+            "--shot",
+            "--raw-pbr",
+            "--quality",
+            "--lite",
+            "--skip",
+        ],
         standalone_flag: None,
     };
     let Some(mode) = showcase_cli::parse(HELP, options, |flag, args| {
@@ -228,6 +311,9 @@ fn main() -> DemoResult<()> {
                 };
             }
             "--raw-pbr" => raw_pbr = true,
+            "--quality" => quality.tier = args.text(flag)?.parse()?,
+            "--lite" => quality.tier = RenderQualityTier::Medium,
+            "--skip" => quality.apply_skip(&args.text(flag)?)?,
             _ => unreachable!("undeclared showcase option {flag}"),
         }
         Ok(())
@@ -237,9 +323,15 @@ fn main() -> DemoResult<()> {
 
     match mode {
         Mode::Verify { output_dir } => runner::run_verify(output_dir.as_deref()),
-        Mode::Bench { extent, frames } => {
-            runner::run_bench(extent, u64::from(frames), season, time, shot, raw_pbr)
-        }
+        Mode::Bench { extent, frames } => runner::run_bench(
+            extent,
+            u64::from(frames),
+            season,
+            time,
+            shot,
+            raw_pbr,
+            quality,
+        ),
         Mode::Interactive => {
             let mut app = App::new();
             app.add_plugins(
@@ -256,8 +348,9 @@ fn main() -> DemoResult<()> {
             setup_world(
                 &mut app,
                 RenderTarget::PrimaryWindow,
-                Extent2d::new(640, 360).expect("valid reflection extent"),
+                quality.reflection_extent(),
                 ctrl,
+                quality,
                 true,
             )?;
             app.run()?;

@@ -101,6 +101,7 @@ pub(crate) fn install_camera(app: &mut App, target: RenderTarget) -> GameResult<
                 enabled: true,
                 radius: 0.85,
                 intensity: 0.60,
+                ..Default::default()
             },
             Fog3d {
                 mode: FogMode3d::Exponential { density: 0.042 },
