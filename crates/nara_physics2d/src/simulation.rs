@@ -29,10 +29,10 @@ use rapier2d::prelude::{
 };
 
 use crate::{
-    Ccd2d, Collider2d, ColliderShape2d, CollisionGroups2d, CompoundBox2d, CompoundCollider2d,
-    ExternalImpulse2d, ExternalImpulseAtPoint2d, Joint2d, MassProperties2d, OneWayCollider2d,
-    OneWayPassThrough2d, PhysicsError2d, PhysicsMaterial2d, PhysicsPose2d, RigidBody2d, Sensor2d,
-    Teleport2d, Velocity2d,
+    Ccd2d, Collider2d, CollisionGroups2d, CompoundBox2d, CompoundCollider2d, ExternalImpulse2d,
+    ExternalImpulseAtPoint2d, Joint2d, MassProperties2d, OneWayCollider2d, OneWayPassThrough2d,
+    PhysicsError2d, PhysicsMaterial2d, PhysicsPose2d, RigidBody2d, Sensor2d, Teleport2d,
+    Velocity2d,
     dynamics::{ConsumedImpulses, DynamicsInput},
     native_groups, native_vector,
     one_way::{OneWayPhysicsHooks, OneWayState},
@@ -185,11 +185,11 @@ pub struct PhysicsWorld2d {
     joint_errors: EntityHashMap<PhysicsError2d>,
 }
 
-/// Primitive shape data for drawing world-space debug outlines from the last completed step.
+/// Single shape data for drawing world-space debug outlines from the last completed step.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ColliderGeometry2d {
+pub struct ColliderGeometry2d<'a> {
     pub entity: Entity,
-    pub shape: Collider2d,
+    pub shape: &'a Collider2d,
     pub pose: PhysicsPose2d,
     pub sensor: bool,
 }
@@ -258,15 +258,13 @@ impl PhysicsWorld2d {
         self.joints.contains_key(&owner)
     }
 
-    /// Iterates committed primitive shapes, including sensors. See [`Self::compound_colliders`]
+    /// Iterates committed single shapes, including sensors. See [`Self::compound_colliders`]
     /// for compound shapes.
-    pub fn colliders(&self) -> impl Iterator<Item = ColliderGeometry2d> + '_ {
+    pub fn colliders(&self) -> impl Iterator<Item = ColliderGeometry2d<'_>> {
         self.bodies.iter().filter_map(|(&entity, entry)| {
             let entry = entry.collider.as_ref()?;
-            let shape = match &entry.spec {
-                ColliderSpec::Primitive(shape)
-                | ColliderSpec::Extended(ColliderShape2d::Primitive(shape)) => *shape,
-                _ => return None,
+            let ColliderSpec::Primitive(shape) = &entry.spec else {
+                return None;
             };
             let collider = self.native.colliders.get(entry.handle)?;
             Some(ColliderGeometry2d {
@@ -383,7 +381,7 @@ impl PhysicsWorld2d {
         if let Some(mass) = mass {
             mass.validate()?;
         }
-        if body_type.is_dynamic() && input.extended.is_some_and(ColliderShape2d::is_line) {
+        if body_type.is_dynamic() && input.collider.is_some_and(Collider2d::is_line) {
             return Err(PhysicsError2d::MasslessDynamicCollider);
         }
         let material = input.material.copied().unwrap_or_default();
@@ -422,19 +420,15 @@ impl PhysicsWorld2d {
 
         let prior_collider = prior.and_then(|entry| entry.collider.as_ref());
         let prior_spec = prior_collider.map(|entry| &entry.spec);
-        let has_collider =
-            input.collider.is_some() || input.extended.is_some() || input.compound.is_some();
-        let replacement = match (input.collider, input.extended, input.compound) {
-            (Some(_), Some(_), _) | (_, Some(_), Some(_)) | (Some(_), _, Some(_)) => {
+        let has_collider = input.collider.is_some() || input.compound.is_some();
+        let replacement = match (input.collider, input.compound) {
+            (Some(_), Some(_)) => {
                 return Err(PhysicsError2d::ConflictingColliders);
             }
-            (Some(spec), None, None) if !matches!(prior_spec, Some(ColliderSpec::Primitive(previous)) if spec == previous) => {
-                Some((ColliderSpec::Primitive(*spec), spec.native_shape()?))
+            (Some(spec), None) if !matches!(prior_spec, Some(ColliderSpec::Primitive(previous)) if spec == previous) => {
+                Some((ColliderSpec::Primitive(spec.clone()), spec.native_shape()?))
             }
-            (None, Some(spec), None) if !matches!(prior_spec, Some(ColliderSpec::Extended(previous)) if spec == previous) => {
-                Some((ColliderSpec::Extended(spec.clone()), spec.native_shape()?))
-            }
-            (None, None, Some(spec)) if !matches!(prior_spec, Some(ColliderSpec::Compound(previous)) if spec == previous) => {
+            (None, Some(spec)) if !matches!(prior_spec, Some(ColliderSpec::Compound(previous)) if spec == previous) => {
                 Some((ColliderSpec::Compound(spec.clone()), spec.shape.clone()))
             }
             _ => None,
@@ -709,7 +703,6 @@ struct BodyCollider {
 /// Collider definition in the committed solver, which can lag a pending ECS edit.
 pub enum ColliderSpec {
     Primitive(Collider2d),
-    Extended(ColliderShape2d),
     Compound(CompoundCollider2d),
 }
 
@@ -722,7 +715,6 @@ pub(super) struct BodyInput {
     global: Option<&'static GlobalTransform2d>,
     kind: Option<&'static RigidBody2d>,
     collider: Option<&'static Collider2d>,
-    extended: Option<&'static ColliderShape2d>,
     compound: Option<&'static CompoundCollider2d>,
     groups: Option<&'static CollisionGroups2d>,
     material: Option<&'static PhysicsMaterial2d>,
@@ -818,7 +810,6 @@ impl ColliderSettings {
 type BodyFilter = Or<(
     With<RigidBody2d>,
     With<Collider2d>,
-    With<ColliderShape2d>,
     With<CompoundCollider2d>,
 )>;
 

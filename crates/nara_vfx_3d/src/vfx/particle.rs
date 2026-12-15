@@ -430,7 +430,7 @@ pub(super) fn emitter_orientation(transform: Affine3A) -> Quat {
         .map(|(_, rotation, _)| rotation)
         .or_else(|| {
             // Preserve the emitter's forward and up directions when ancestors introduce shear.
-            Transform3d::looking_to(
+            Transform3d::from_looking_to(
                 Vec3::ZERO,
                 -Vec3::from(transform.matrix3.z_axis),
                 transform.matrix3.y_axis.into(),

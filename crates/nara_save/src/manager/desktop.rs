@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
-use bevy_ecs::resource::Resource;
 use nara_app::tasks::{Task, block_on, io_pool, poll_once};
+use nara_ecs::Resource;
 use nara_reflect::Schema;
 
 use super::{

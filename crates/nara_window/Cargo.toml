@@ -8,7 +8,6 @@ repository.workspace = true
 description = "Window lifecycle, surface creation, DPI scaling, and host event loop for Nara."
 
 [dependencies]
-bevy_ecs = { workspace = true, optional = true }
 bevy_platform = { workspace = true, optional = true, features = ["std"] }
 nara_app = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
@@ -57,7 +56,6 @@ windows-sys = { workspace = true, optional = true, features = [
 [features]
 default = []
 runtime = [
-    "dep:bevy_ecs",
     "dep:nara_app",
     "dep:nara_ecs",
     "dep:raw-window-handle",

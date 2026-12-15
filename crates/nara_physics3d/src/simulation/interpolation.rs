@@ -1,7 +1,7 @@
-use bevy_ecs::change_detection::DetectChanges;
-use bevy_ecs::prelude::{Has, Mut, Query, Res, ResMut, World};
 use nara_app::{FixedTime, RenderTime};
 use nara_core::Vec3;
+use nara_ecs::DetectChanges;
+use nara_ecs::{Has, Mut, Query, Res, ResMut, World};
 use nara_physics::{PhysicsInterpolation, PhysicsInterpolationSettings};
 use nara_scene::spatial::Transform3d;
 

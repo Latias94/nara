@@ -684,7 +684,6 @@ fn nloc_checks_version_counts_order_and_exact_consumption() {
 fn runtime_hot_switches_and_refreshes_a_mounted_catalog_atomically() {
     use std::time::Duration;
 
-    use bevy_ecs::message::{MessageCursor, Messages};
     use nara_app::App;
     use nara_asset::{
         AssetAppExt, AssetPlugin, AssetProductRef, NpakEntryKind, RuntimeAssetMode,
@@ -693,6 +692,7 @@ fn runtime_hot_switches_and_refreshes_a_mounted_catalog_atomically() {
     };
     use nara_content::loc::{LocaleChanged, LocalizationPlugin};
     use nara_core::AssetId;
+    use nara_ecs::{MessageCursor, Messages};
 
     let id: AssetId = "10000000-0000-0000-0000-000000000024".parse().unwrap();
     let source = |mode, bytes| {
@@ -790,10 +790,10 @@ fn runtime_hot_switches_and_refreshes_a_mounted_catalog_atomically() {
 fn standalone_locale_switches_do_not_queue_messages() {
     use std::time::Duration;
 
-    use bevy_ecs::message::{MessageCursor, Messages};
     use nara_app::App;
     use nara_asset::AssetPlugin;
     use nara_content::loc::{LocaleChanged, LocalizationPlugin};
+    use nara_ecs::{MessageCursor, Messages};
 
     let mut loc = Localization::default();
     for _ in 0..4096 {

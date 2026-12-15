@@ -1,7 +1,7 @@
 use std::sync::mpsc;
 
-use bevy_ecs::prelude::Entity;
 use nara_core::Vec3;
+use nara_ecs::Entity;
 use rapier3d::{
     geometry::ContactPair as RapierContactPair,
     math::Pose,
@@ -251,12 +251,12 @@ impl RapierEvents {
 
 #[cfg(test)]
 mod tests {
-    use bevy_ecs::{prelude::World, system::SystemState};
     use nara_app::App;
+    use nara_ecs::{World, bevy_ecs::system::SystemState};
     use rapier3d::geometry::CollisionEventFlags;
 
     use crate::{CollisionEvent3d, ContactEvent3d, SensorEvent3d};
-    use bevy_ecs::prelude::{Message, Messages, ResMut};
+    use nara_ecs::{Message, Messages, ResMut};
 
     use super::*;
     use crate::Physics3dPlugin;
@@ -390,7 +390,7 @@ mod tests {
     fn retiring_multiple_bodies_and_joints_reuses_native_slots_in_entity_order() {
         use std::time::Duration;
 
-        use bevy_ecs::prelude::Component;
+        use nara_ecs::Component;
 
         use crate::{Collider3d, Joint3d, JointKind3d, RigidBody3d};
 

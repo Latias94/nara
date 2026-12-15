@@ -236,7 +236,8 @@ fn clouds_and_godrays_follow_each_views_atmosphere() {
         Vec3::new(2.0, 8.0, 1.5),
     );
     let cameras = [noon, night].map(|sky| world.spawn((Camera3d::default(), sky)).id());
-    let pose = Transform3d::looking_to(Vec3::Y * 2.0, Vec3::new(0.0, 0.5, -1.0), Vec3::Y).unwrap();
+    let pose =
+        Transform3d::from_looking_to(Vec3::Y * 2.0, Vec3::new(0.0, 0.5, -1.0), Vec3::Y).unwrap();
     let mut render = Offscreen::new(cameras, [pose; 2]);
 
     let clear = render.draw(&world);
@@ -297,7 +298,8 @@ fn integrated_environment_keeps_cloud_phase_across_rate_changes_in_two_views() {
     let sky = AtmosphericSky3d::noon();
     let cameras = [(); 2].map(|_| world.spawn((Camera3d::default(), sky)).id());
     let poses = [0.0, 25.0].map(|x| {
-        Transform3d::looking_to(Vec3::new(x, 2.0, 0.0), Vec3::new(0.0, 0.5, -1.0), Vec3::Y).unwrap()
+        Transform3d::from_looking_to(Vec3::new(x, 2.0, 0.0), Vec3::new(0.0, 0.5, -1.0), Vec3::Y)
+            .unwrap()
     });
     world.spawn(VolumetricClouds3d {
         base_altitude: 60.0,
@@ -371,7 +373,7 @@ fn spatial_wind_warps_clouds_cloud_shadows_and_dust_at_fixed_mean_flow() {
     let cameras = [(); 2].map(|_| world.spawn(Camera3d::default()).id());
     // A 256 m shift repeats both density fields but puts each view in a different wind tile phase.
     let poses = [0.0, 256.0].map(|x| {
-        Transform3d::looking_to(Vec3::new(x, 5.0, 10.0), Vec3::new(0.0, 0.11, -1.0), Vec3::Y)
+        Transform3d::from_looking_to(Vec3::new(x, 5.0, 10.0), Vec3::new(0.0, 0.11, -1.0), Vec3::Y)
             .unwrap()
     });
     let mut render = Offscreen::new(cameras, poses);
@@ -503,13 +505,13 @@ fn world_features_preserve_surface_and_volume_history_at_fifty_kilometres() {
     };
     let light = sun(world, toward_sun);
     let poses = [
-        Transform3d::looking_to(
+        Transform3d::from_looking_to(
             base + Vec3::new(0.0, 4.0, 16.0),
             Vec3::new(0.0, 0.45, -1.0),
             Vec3::Y,
         )
         .unwrap(),
-        Transform3d::looking_to(
+        Transform3d::from_looking_to(
             base + Vec3::new(0.0, 9.0, 16.0),
             Vec3::new(0.0, -0.42, -1.0),
             Vec3::Y,

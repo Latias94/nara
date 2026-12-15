@@ -97,9 +97,9 @@ pub use runtime_access::{
     RuntimeComponentPermissions,
 };
 pub use runtime_actions::{
-    ActionDescriptor, ActionId, ActionIdError, ActionParamSchema, RegisterRuntimeAction,
-    RuntimeActionError, RuntimeActionQueue, RuntimeActionRegistrationError, RuntimeActionRegistry,
-    drain_runtime_action_queue,
+    ActionDescriptor, ActionParamSchema, RegisterRuntimeAction, RuntimeActionError,
+    RuntimeActionId, RuntimeActionIdError, RuntimeActionQueue, RuntimeActionRegistrationError,
+    RuntimeActionRegistry, drain_runtime_action_queue,
 };
 pub use schema::{
     AliasError, BitmaskPatch, CatalogFingerprint, CatalogFingerprintParseError,

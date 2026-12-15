@@ -9,7 +9,6 @@ use std::{
     time::Duration,
 };
 
-use bevy_ecs::prelude::Resource;
 use kira::{
     Decibels, Frame, Panning, PlaySoundError, PlaybackRate, Tween,
     effect::{Effect, EffectBuilder},
@@ -20,6 +19,7 @@ use kira::{
     },
     track::{MainTrackBuilder, TrackBuilder, TrackHandle},
 };
+use nara_ecs::Resource;
 
 use nara_reflect::{
     ComponentCodecError, ComponentValue, ComponentValueRef, ComponentValueShape,

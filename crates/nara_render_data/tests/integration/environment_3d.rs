@@ -12,7 +12,7 @@ use nara_scene::{
 #[test]
 fn atmospheric_sun_points_back_along_the_directional_light() {
     let to_sun = Vec3::new(2.0, 3.0, -1.0).normalize();
-    let light = Transform3d::looking_to(Vec3::new(4.0, 10.0, 5.0), -to_sun, Vec3::Y)
+    let light = Transform3d::from_looking_to(Vec3::new(4.0, 10.0, 5.0), -to_sun, Vec3::Y)
         .unwrap()
         .with_scale(Vec3::splat(2.0));
     let sky = AtmosphericSky3d::from_directional_light_transform(&light);

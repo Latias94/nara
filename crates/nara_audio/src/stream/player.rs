@@ -1,16 +1,15 @@
 use std::{sync::Arc, time::Duration};
 
-use bevy_ecs::{
-    lifecycle::HookContext,
-    prelude::{Changed, Commands, Component, Entity, Query, Res, ResMut},
-    world::DeferredWorld,
-};
 use kira::Tween;
 use nara_app::tasks::{Task, block_on, io_pool};
 use nara_asset::{
     AssetProductRef, AssetServer, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
 };
 use nara_core::AssetId;
+use nara_ecs::{
+    Changed, Commands, Component, Entity, Query, Res, ResMut,
+    bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
+};
 use nara_reflect::Schema;
 
 use crate::{
@@ -554,7 +553,7 @@ impl PlayerVoice {
     }
 }
 
-#[derive(bevy_ecs::system::SystemParam)]
+#[derive(nara_ecs::SystemParam)]
 pub(crate) struct StreamPlayerUpdate<'w, 's> {
     commands: Commands<'w, 's>,
     mixer: ResMut<'w, AudioMixer>,

@@ -21,7 +21,7 @@ fn both_ecs_controllers_submit_and_publish_kinematic_motion() {
         ..Default::default()
     };
     let top_down = world
-        .spawn((motor, circle, PhysicsInterpolation::Interpolate))
+        .spawn((motor, circle.clone(), PhysicsInterpolation::Interpolate))
         .id();
     let platformer = world
         .spawn((
@@ -120,4 +120,68 @@ fn motor_uses_the_live_collider_and_reports_resolved_motion() {
     app.step_fixed(step).unwrap();
     let pose = app.world().get::<Transform2d>(character).unwrap();
     assert!((1.65..1.75).contains(&pose.translation.x), "{pose:?}");
+}
+
+#[test]
+fn platformer_rebuilds_its_sweep_and_committed_geometry_for_every_collider() {
+    use nara_physics2d::{PhysicsPose2d, PhysicsQueryFilter2d};
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    let actor = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform2d::IDENTITY,
+            CharacterMotor2d {
+                velocity: Vec2::X,
+                mode: CharacterMotorMode2d::Platformer(PlatformerConfig::default()),
+                ..Default::default()
+            },
+        ))
+        .id();
+    let step = FixedTime::DEFAULT_TIMESTEP;
+    for shape in [
+        Collider2d::rect(Vec2::ONE),
+        Collider2d::circle(0.5),
+        Collider2d::capsule_x(0.25, 0.25),
+        Collider2d::capsule_y(0.25, 0.25),
+        Collider2d::segment(Vec2::NEG_X, Vec2::X),
+        Collider2d::polyline([Vec2::NEG_X, Vec2::ZERO, Vec2::ONE]),
+        Collider2d::convex_polygon([Vec2::NEG_X, Vec2::X, Vec2::Y]),
+    ] {
+        app.world_mut()
+            .unwrap()
+            .entity_mut(actor)
+            .insert(shape.clone());
+        app.step_fixed(step).unwrap();
+        let world = app.world();
+        let state = world.get::<CharacterState2d>(actor).unwrap();
+        let CharacterMovement2d::Platformer(motion) = state.movement.unwrap().unwrap() else {
+            panic!("expected a platformer sweep")
+        };
+        assert!(
+            motion
+                .translation
+                .abs_diff_eq(Vec2::X * step.as_secs_f32(), 1e-5),
+            "{shape:?}"
+        );
+        let physics = world.resource::<PhysicsWorld2d>();
+        let committed = physics.colliders().next().unwrap();
+        assert_eq!(committed.entity, actor);
+        assert_eq!(committed.shape, &shape);
+        let filter = PhysicsQueryFilter2d::default();
+        let pose = PhysicsPose2d::new(committed.pose.translation, 0.0);
+        assert_eq!(
+            physics
+                .overlap_shape(Collider2d::circle(0.1), pose, filter)
+                .unwrap(),
+            [actor]
+        );
+        assert!(
+            physics
+                .cast_ray(pose.translation + Vec2::Y * 2.0, Vec2::NEG_Y, 4.0, filter)
+                .unwrap()
+                .is_some_and(|hit| hit.entity == actor)
+        );
+    }
 }

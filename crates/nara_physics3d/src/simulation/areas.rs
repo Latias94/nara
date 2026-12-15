@@ -1,10 +1,7 @@
 use std::{cmp::Reverse, collections::BTreeMap};
 
-use bevy_ecs::{
-    prelude::{Entity, Messages, Query, Res},
-    system::SystemParam,
-};
 use nara_core::Vec3;
+use nara_ecs::{Entity, Messages, Query, Res, SystemParam};
 use nara_physics::{
     AreaOverlaps, AreaProperty, FluidEffects, point_acceleration, submerged_fraction,
 };

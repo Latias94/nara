@@ -844,11 +844,11 @@ fn postcard_bridge_rejects_oversized_component_value_trees_during_decode() {
 
 #[test]
 fn in_process_runtime_batch_enforces_response_budget_on_heap_values() {
-    use nara_reflect::{ActionDescriptor, ActionId, ComponentValue, RegisterRuntimeAction};
+    use nara_reflect::{ActionDescriptor, ComponentValue, RegisterRuntimeAction, RuntimeActionId};
     use nara_scene::bridge::MAX_RUNTIME_BRIDGE_RESPONSE_BYTES;
 
     let mut fixture = Fixture::new();
-    let action_id = ActionId::new("test.huge_payload").unwrap();
+    let action_id = RuntimeActionId::new("test.huge_payload").unwrap();
     let descriptor = ActionDescriptor {
         id: action_id.clone(),
         doc: "Returns a payload exceeding the bridge response budget.".into(),

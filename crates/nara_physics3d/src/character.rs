@@ -3,8 +3,8 @@ use std::{
     time::Duration,
 };
 
-use bevy_ecs::prelude::{Component, Entity};
 use nara_core::Vec3;
+use nara_ecs::{Component, Entity};
 use rapier3d::{
     control::{
         CharacterAutostep, CharacterCollision, CharacterLength, KinematicCharacterController,

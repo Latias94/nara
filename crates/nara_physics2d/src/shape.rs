@@ -5,15 +5,33 @@ use nara_ecs::Component;
 use nara_scene::spatial::Transform2d;
 use rapier2d::prelude::SharedShape;
 
-use crate::{Collider2d, PhysicsError2d, native_vector, positive_finite, validate_local_shape};
+use crate::{PhysicsError2d, native_vector, positive_finite, validate_local_shape};
 
-/// Local geometry for line colliders and convex polygons. The primitive variants of
-/// [`Collider2d`] are also accepted by queries that take this type.
+/// One collision shape centered on its entity. Sizes are explicit scene units.
+///
+/// Visual scale and draw depth do not resize or offset the shape. Parent transforms can move
+/// static and kinematic colliders. Their orientation follows the transformed local X axis
+/// (or Y if X is collapsed), excluding the collider entity's own visual scale.
 #[derive(Component, Clone, Debug, PartialEq)]
 #[require(Transform2d)]
 #[component(summary_tick)]
-pub enum ColliderShape2d {
-    Primitive(Collider2d),
+pub enum Collider2d {
+    Box {
+        half_extents: Vec2,
+    },
+    Circle {
+        radius: f32,
+    },
+    /// `half_height` measures half the length between the two cap centers.
+    CapsuleY {
+        half_height: f32,
+        radius: f32,
+    },
+    /// `half_height` measures half the horizontal distance between the two cap centers.
+    CapsuleX {
+        half_height: f32,
+        radius: f32,
+    },
     /// A two-sided line segment. Attach to a static or kinematic body.
     Segment {
         a: Vec2,
@@ -30,34 +48,55 @@ pub enum ColliderShape2d {
     },
 }
 
-impl From<Collider2d> for ColliderShape2d {
-    fn from(primitive: Collider2d) -> Self {
-        Self::Primitive(primitive)
-    }
-}
-
 impl Collider2d {
+    /// A centered rectangle with the supplied full width and height.
     #[must_use]
-    pub fn segment(a: Vec2, b: Vec2) -> ColliderShape2d {
-        ColliderShape2d::Segment { a, b }
+    pub fn rect(size: Vec2) -> Self {
+        Self::Box {
+            half_extents: size * 0.5,
+        }
     }
 
     #[must_use]
-    pub fn polyline(vertices: impl Into<Arc<[Vec2]>>) -> ColliderShape2d {
-        ColliderShape2d::Polyline {
+    pub const fn circle(radius: f32) -> Self {
+        Self::Circle { radius }
+    }
+
+    #[must_use]
+    pub const fn capsule_y(half_height: f32, radius: f32) -> Self {
+        Self::CapsuleY {
+            half_height,
+            radius,
+        }
+    }
+
+    #[must_use]
+    pub const fn capsule_x(half_height: f32, radius: f32) -> Self {
+        Self::CapsuleX {
+            half_height,
+            radius,
+        }
+    }
+
+    #[must_use]
+    pub fn segment(a: Vec2, b: Vec2) -> Self {
+        Self::Segment { a, b }
+    }
+
+    #[must_use]
+    pub fn polyline(vertices: impl Into<Arc<[Vec2]>>) -> Self {
+        Self::Polyline {
             vertices: vertices.into(),
         }
     }
 
     #[must_use]
-    pub fn convex_polygon(points: impl Into<Arc<[Vec2]>>) -> ColliderShape2d {
-        ColliderShape2d::ConvexPolygon {
+    pub fn convex_polygon(points: impl Into<Arc<[Vec2]>>) -> Self {
+        Self::ConvexPolygon {
             points: points.into(),
         }
     }
-}
 
-impl ColliderShape2d {
     pub(super) fn is_line(&self) -> bool {
         matches!(self, Self::Segment { .. } | Self::Polyline { .. })
     }
@@ -65,7 +104,24 @@ impl ColliderShape2d {
     pub(super) fn native_shape(&self) -> Result<SharedShape, PhysicsError2d> {
         let valid_edge = |a: Vec2, b: Vec2| positive_finite((b - a).length_squared());
         let shape = match self {
-            Self::Primitive(shape) => return shape.native_shape(),
+            Self::Box { half_extents }
+                if half_extents.is_finite() && half_extents.min_element() > 0.0 =>
+            {
+                SharedShape::cuboid(half_extents.x, half_extents.y)
+            }
+            Self::Circle { radius } if positive_finite(*radius) => SharedShape::ball(*radius),
+            Self::CapsuleY {
+                half_height,
+                radius,
+            } if positive_finite(*half_height) && positive_finite(*radius) => {
+                SharedShape::capsule_y(*half_height, *radius)
+            }
+            Self::CapsuleX {
+                half_height,
+                radius,
+            } if positive_finite(*half_height) && positive_finite(*radius) => {
+                SharedShape::capsule_x(*half_height, *radius)
+            }
             Self::Segment { a, b } if valid_edge(*a, *b) => {
                 SharedShape::segment(native_vector(*a), native_vector(*b))
             }

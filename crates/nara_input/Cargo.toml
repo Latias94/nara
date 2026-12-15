@@ -8,7 +8,6 @@ repository.workspace = true
 description = "Action maps, virtual pulses, keyboard, mouse, and gamepad input for Nara."
 
 [dependencies]
-bevy_ecs.workspace = true
 blake3 = { workspace = true, optional = true }
 nara_app.workspace = true
 nara_core.workspace = true

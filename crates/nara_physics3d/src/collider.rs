@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use bevy_ecs::component::Component;
 use nara_asset::{convex_hull::ConvexHullSetAsset, model::MeshTopology};
 use nara_core::{Affine3A, Mat3, Vec3};
+use nara_ecs::Component;
 use nara_physics::CollisionGroups3d;
 use nara_reflect::Schema;
 use nara_scene::{

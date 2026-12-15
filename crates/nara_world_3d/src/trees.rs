@@ -1072,7 +1072,7 @@ mod wind_render_tests {
                     ..Default::default()
                 },
                 GlobalTransform3d::from_transform(
-                    Transform3d::looking_to(Vec3::ZERO, Vec3::new(0.25, -1.0, 0.5), Vec3::Y)
+                    Transform3d::from_looking_to(Vec3::ZERO, Vec3::new(0.25, -1.0, 0.5), Vec3::Y)
                         .unwrap(),
                 ),
             ));

@@ -195,7 +195,7 @@ fn motor_excludes_both_self_and_requested_collider() {
     let world = app.world_mut().unwrap();
     let shape = Collider2d::Circle { radius: 0.4 };
     let wall = world
-        .spawn((shape, Transform2d::from_translation(Vec2::X * 1.5)))
+        .spawn((shape.clone(), Transform2d::from_translation(Vec2::X * 1.5)))
         .id();
     let actor = world.spawn((shape, CharacterMotor2d::default())).id();
     let dt = std::time::Duration::from_millis(100);

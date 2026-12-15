@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::BTreeMap;
 
+#[cfg(any(feature = "authoring", feature = "cooked"))]
 use nara_asset::AssetProductRef;
 use nara_reflect::{
     ComponentCodecError, ComponentNumericDomain, ComponentValue, ComponentValueKind,
@@ -10,10 +11,8 @@ use super::TableKey;
 
 pub const MAX_TABLE_COLUMNS: usize = 256;
 pub const MAX_TABLE_ROWS: usize = 65_536;
-const MAX_TABLE_CELLS: usize = 262_144;
+#[cfg(any(feature = "authoring", feature = "cooked"))]
 pub(super) const MAX_LIST_ITEMS: usize = 65_536;
-const MAX_TABLE_LIST_ITEMS: usize = 524_288;
-const MAX_TABLE_REFLECTED_RECORDS: usize = 32_768;
 
 /// The supported column types. Each has a stable NTBL v1 tag and a reflection value shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,12 +167,15 @@ pub(super) struct TableSchema {
     pub positions: BTreeMap<String, usize>,
 }
 
+#[cfg(any(feature = "authoring", feature = "cooked"))]
 impl TableSchema {
     pub fn new(
         table_id: String,
         primary_key: &str,
         columns: Vec<TableColumnSchema>,
     ) -> Result<Self, DataTableError> {
+        use std::collections::btree_map::Entry;
+
         if table_id.is_empty() {
             return Err(DataTableError::EmptyTableId);
         }
@@ -238,7 +240,9 @@ impl TableSchema {
         }
         Ok(())
     }
+}
 
+impl TableSchema {
     pub fn resolve_cell<'a>(
         &'a self,
         row: &'a [ComponentValue],
@@ -250,7 +254,9 @@ impl TableSchema {
     }
 }
 
+#[cfg(any(feature = "authoring", feature = "cooked"))]
 pub(super) fn check_row_count(count: usize, columns: usize) -> Result<(), DataTableError> {
+    const MAX_TABLE_CELLS: usize = 262_144;
     if count > MAX_TABLE_ROWS {
         return Err(DataTableError::Limit("row count"));
     }
@@ -260,13 +266,17 @@ pub(super) fn check_row_count(count: usize, columns: usize) -> Result<(), DataTa
     Ok(())
 }
 
+#[cfg(any(feature = "authoring", feature = "cooked"))]
 pub(super) struct ValueBudget {
     list_items: usize,
     records: usize,
 }
 
+#[cfg(any(feature = "authoring", feature = "cooked"))]
 impl Default for ValueBudget {
     fn default() -> Self {
+        const MAX_TABLE_LIST_ITEMS: usize = 524_288;
+        const MAX_TABLE_REFLECTED_RECORDS: usize = 32_768;
         Self {
             list_items: MAX_TABLE_LIST_ITEMS,
             records: MAX_TABLE_REFLECTED_RECORDS,
@@ -274,6 +284,7 @@ impl Default for ValueBudget {
     }
 }
 
+#[cfg(any(feature = "authoring", feature = "cooked"))]
 impl ValueBudget {
     pub fn reserve_list(&mut self, len: usize) -> Result<(), DataTableError> {
         if len > MAX_LIST_ITEMS || len > self.list_items {

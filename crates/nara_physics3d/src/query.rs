@@ -1,5 +1,5 @@
-use bevy_ecs::entity::Entity;
 use nara_core::{Quat, Vec3};
+use nara_ecs::Entity;
 use rapier3d::{
     math::{Pose, Vector},
     parry::{

@@ -1,12 +1,9 @@
 use std::{f32::consts::FRAC_PI_2, time::Duration};
 
-use bevy_ecs::{
-    entity_disabling::Disabled,
-    prelude::{IntoScheduleConfigs, MessageReader, ResMut, Resource},
-};
 use nara_app::{App, CoreStage, FixedTime, SpatialDiscontinuity};
 use nara_asset::model::{MeshAsset, MeshAttributes};
 use nara_core::{Quat, Vec3};
+use nara_ecs::{Disabled, IntoScheduleConfigs, MessageReader, ResMut, Resource};
 use nara_physics3d::{
     Ccd3d, Collider3d, CollisionEvent3d, CollisionGroups3d, ExternalForce3d, ExternalImpulse3d,
     GravityScale3d, Joint3d, JointKind3d, LockedAxes3d, Physics3dPlugin, Physics3dSet,

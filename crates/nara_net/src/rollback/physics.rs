@@ -66,7 +66,6 @@ mod two_d {
             &[
                 world.component_id::<RigidBody2d>(),
                 world.component_id::<Collider2d>(),
-                world.component_id::<ColliderShape2d>(),
                 world.component_id::<CompoundCollider2d>(),
                 world.component_id::<TilemapColliders2d>(),
                 world.component_id::<TilemapColliderGrid2d>(),
@@ -116,7 +115,6 @@ mod two_d {
             TilemapColliderGrid2d,
             RigidBody2d,
             Collider2d,
-            ColliderShape2d,
             CompoundCollider2d,
             PhysicsArea2d,
             GravityScale2d,
@@ -202,10 +200,6 @@ mod two_d {
                     }
                     CommittedCollider2d::Compound(shape) => {
                         o.tag(1);
-                        stream.field(cache, e, shape)?;
-                    }
-                    CommittedCollider2d::Extended(shape) => {
-                        o.tag(2);
                         stream.field(cache, e, shape)?;
                     }
                 }

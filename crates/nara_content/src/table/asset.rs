@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 
 use nara_asset::{AssetDependencyEdge, AssetDependencyKind, AssetProductRef};
 use nara_reflect::{ComponentValue, SchemaValue};
@@ -77,13 +77,14 @@ pub(super) struct TableData {
 }
 
 impl DataTableAsset {
+    #[cfg(any(feature = "authoring", feature = "cooked"))]
     pub(super) fn from_sorted(
         schema: TableSchema,
         rows: Vec<Row>,
         #[cfg(feature = "cooked")] schema_hash: [u8; 32],
     ) -> Result<Self, DataTableError> {
         let mut indexes = Vec::with_capacity(schema.columns.len());
-        let mut dependencies = BTreeSet::new();
+        let mut dependencies = std::collections::BTreeSet::new();
         for (column_index, column) in schema.columns.iter().enumerate() {
             let mut index = Vec::new();
             if column.indexed {

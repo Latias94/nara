@@ -217,7 +217,7 @@ pub(super) fn light(world: &mut World, sun: Vec3, strength: f32) {
             shadows_enabled: false,
         },
         GlobalTransform3d::from_transform(
-            Transform3d::looking_to(Vec3::ZERO, -sun, Vec3::Y).unwrap(),
+            Transform3d::from_looking_to(Vec3::ZERO, -sun, Vec3::Y).unwrap(),
         ),
     ));
 }

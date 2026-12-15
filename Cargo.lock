@@ -3329,7 +3329,6 @@ dependencies = [
 name = "nara_audio"
 version = "0.1.0"
 dependencies = [
- "bevy_ecs",
  "cpal",
  "kira",
  "nara_animation",
@@ -3423,11 +3422,11 @@ dependencies = [
 name = "nara_content"
 version = "0.1.0"
 dependencies = [
- "bevy_ecs",
  "blake3",
  "nara_app",
  "nara_asset",
  "nara_core",
+ "nara_ecs",
  "nara_reflect",
  "ron",
  "serde",
@@ -3648,7 +3647,6 @@ dependencies = [
 name = "nara_input"
 version = "0.1.0"
 dependencies = [
- "bevy_ecs",
  "blake3",
  "block2 0.6.2",
  "dispatch2",
@@ -3782,7 +3780,6 @@ dependencies = [
 name = "nara_physics3d"
 version = "0.1.0"
 dependencies = [
- "bevy_ecs",
  "nara_animation",
  "nara_app",
  "nara_asset",
@@ -4022,10 +4019,10 @@ dependencies = [
 name = "nara_save"
 version = "0.1.0"
 dependencies = [
- "bevy_ecs",
  "blake3",
  "nara_app",
  "nara_core",
+ "nara_ecs",
  "nara_reflect",
  "send_wrapper",
  "tempfile",
@@ -4165,7 +4162,6 @@ dependencies = [
 name = "nara_window"
 version = "0.1.0"
 dependencies = [
- "bevy_ecs",
  "bevy_platform",
  "js-sys",
  "nara_app",

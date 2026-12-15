@@ -1,7 +1,8 @@
 use nara_app::App;
 use nara_asset::AssetPlugin;
 use nara_reflect::{
-    ActionId, ComponentRegistryPlugin, RegisterRuntimeAccess, RuntimeComponentPermissions, Schema,
+    ComponentRegistryPlugin, RegisterRuntimeAccess, RuntimeActionId, RuntimeComponentPermissions,
+    Schema,
     runtime_wire::{decode_json, encode_json},
 };
 
@@ -44,7 +45,7 @@ impl Fixture {
         app.register_runtime_access::<Transform2d>(RuntimeComponentPermissions::read_write())
             .unwrap();
         let action = ActionDescriptor {
-            id: ActionId::new("game.reset").unwrap(),
+            id: RuntimeActionId::new("game.reset").unwrap(),
             doc: String::new(),
             params: Vec::new(),
             side_effects: false,

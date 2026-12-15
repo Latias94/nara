@@ -1,8 +1,8 @@
 pub(crate) mod origin;
 
-use bevy_ecs::prelude::{Component, Entity};
 use kira::Decibels;
 use nara_core::{Vec2, Vec3};
+use nara_ecs::{Component, Entity};
 use nara_reflect::Schema;
 use nara_scene::spatial::{GlobalTransform2d, GlobalTransform3d, InheritedVisibility, Transform2d};
 

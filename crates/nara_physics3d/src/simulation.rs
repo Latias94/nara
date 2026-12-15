@@ -1,11 +1,7 @@
 use std::collections::HashMap;
 
-use bevy_ecs::{
-    change_detection::Tick,
-    entity::{EntityHashMap, EntityHashSet},
-    prelude::{Entity, Resource},
-};
 use nara_core::{Mat3, Vec3};
+use nara_ecs::{Entity, EntityHashMap, EntityHashSet, Resource, bevy_ecs::change_detection::Tick};
 use nara_physics::ContactPair;
 use nara_scene::EntityOrderKey;
 use rapier3d::{

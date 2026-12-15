@@ -120,6 +120,11 @@ impl DefaultPlugins {
         self
     }
 
+    /// Replaces an existing plugin in place, including members of nested groups.
+    pub fn set<P: Plugin>(self, plugin: P) -> PluginGroupBuilder {
+        self.build().set(plugin)
+    }
+
     /// Builds the default group with the selected plugin type disabled.
     pub fn disable<P: Plugin>(self) -> PluginGroupBuilder {
         self.build().disable::<P>()
@@ -137,6 +142,14 @@ impl DefaultPlugins {
     /// On browser Wasm this selects the ordinary browser gamepad provider.
     pub const fn with_process_owned_gamepad(mut self, force_feedback: bool) -> Self {
         self.gamepad = gamepad_slot::Slot::process_owned(force_feedback);
+        self
+    }
+
+    /// Uses the supplied primary window for desktop or browser presentation.
+    #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
+    #[must_use]
+    pub fn with_window(mut self, window: nara_window::Window) -> Self {
+        self.window = Some(window);
         self
     }
 

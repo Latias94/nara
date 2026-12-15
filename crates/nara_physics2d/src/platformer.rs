@@ -15,7 +15,7 @@ use rapier2d::{
 };
 
 use crate::{
-    CharacterMovement, ColliderShape2d, OneWayPassThrough2d, PhysicsError2d, PhysicsPose2d,
+    CharacterMovement, Collider2d, OneWayPassThrough2d, PhysicsError2d, PhysicsPose2d,
     PhysicsQueryFilter2d, PhysicsWorld2d, TopDownCharacter,
     character::sweep_character,
     native_vector, nonnegative_finite,
@@ -90,7 +90,7 @@ impl PlatformerConfig {
 /// check placement when starting inside geometry is possible.
 #[derive(Component, Clone, Debug)]
 pub struct PlatformerCharacter {
-    source: ColliderShape2d,
+    source: Collider2d,
     pub(super) shape: SharedShape,
     pub(super) config: PlatformerConfig,
 }
@@ -103,14 +103,12 @@ impl PartialEq for PlatformerCharacter {
 
 impl PlatformerCharacter {
     /// Validated shape and sweep parameters from which the native controller was built.
-    pub fn definition(&self) -> (&ColliderShape2d, PlatformerConfig) {
+    pub fn definition(&self) -> (&Collider2d, PlatformerConfig) {
         (&self.source, self.config)
     }
+
     /// Validates the character shape and settings. Slope angles are in `[0, π/2]`.
-    pub fn new(
-        shape: impl Into<ColliderShape2d>,
-        mut config: PlatformerConfig,
-    ) -> Result<Self, PhysicsError2d> {
+    pub fn new(source: Collider2d, mut config: PlatformerConfig) -> Result<Self, PhysicsError2d> {
         if !positive_finite(config.margin) {
             return Err(PhysicsError2d::InvalidMargin);
         }
@@ -131,11 +129,7 @@ impl PlatformerCharacter {
         {
             return Err(PhysicsError2d::InvalidCharacterDistance);
         }
-        let source = shape.into();
         let shape = source.native_shape()?;
-        if !shape.is_convex() {
-            return Err(PhysicsError2d::ConcaveQueryShape);
-        }
         Ok(Self {
             source,
             shape,

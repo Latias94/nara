@@ -25,15 +25,15 @@ mod simulation;
 pub mod stateless;
 pub mod vehicle;
 
-use bevy_ecs::{
-    prelude::{Component, Entity, IntoScheduleConfigs, SystemSet},
-    system::{ParamBuilder, SystemParamBuilder},
-};
 use nara_app::{
     App, CoreStage, FixedSimSet, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId,
 };
 use nara_core::{Quat, Vec3, Vec4};
+use nara_ecs::{
+    Component, Entity, IntoScheduleConfigs, SystemSet,
+    bevy_ecs::system::{ParamBuilder, SystemParamBuilder},
+};
 use nara_physics::{PhysicsStep, install_physics_schedule};
 use nara_reflect::Schema;
 use nara_scene::{
@@ -382,7 +382,7 @@ pub enum PhysicsError3d {
     #[error("a joint needs two different bodies")]
     JointSameBody,
     #[error("joint body {0:?} is absent from the physics world")]
-    JointBodyUnavailable(bevy_ecs::entity::Entity),
+    JointBodyUnavailable(nara_ecs::Entity),
     #[error("joint frames, axes, limits, and motor parameters must be valid and finite")]
     InvalidJoint,
     #[error("the query point must be finite")]
@@ -460,12 +460,12 @@ pub use ragdoll::{
 
 /// Query the relationship between an animated rig, its joints and simulated proxy bodies.
 /// Consumers can use this without enabling any particular proxy producer.
-#[derive(bevy_ecs::system::SystemParam)]
+#[derive(nara_ecs::SystemParam)]
 pub struct PhysicsProxyLookup3d<'w, 's> {
     #[cfg(feature = "ragdoll")]
-    bodies: Option<bevy_ecs::prelude::Res<'w, RagdollBodies3d>>,
+    bodies: Option<nara_ecs::Res<'w, RagdollBodies3d>>,
     #[cfg(feature = "ragdoll")]
-    rigs: bevy_ecs::prelude::Query<'w, 's, &'static Ragdoll3d>,
+    rigs: nara_ecs::Query<'w, 's, &'static Ragdoll3d>,
     #[cfg(not(feature = "ragdoll"))]
     marker: std::marker::PhantomData<(&'w (), &'s ())>,
 }

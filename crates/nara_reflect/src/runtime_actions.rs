@@ -20,13 +20,13 @@ use crate::{ComponentTypeId, ComponentValue, ComponentValueKind};
     derive(serde::Serialize, serde::Deserialize)
 )]
 #[cfg_attr(any(feature = "serde", feature = "postcard"), serde(transparent))]
-pub struct ActionId(ComponentTypeId);
+pub struct RuntimeActionId(ComponentTypeId);
 
-impl ActionId {
-    pub fn new(name: impl Into<String>) -> Result<Self, ActionIdError> {
+impl RuntimeActionId {
+    pub fn new(name: impl Into<String>) -> Result<Self, RuntimeActionIdError> {
         ComponentTypeId::try_new(name)
             .map(Self)
-            .map_err(|_| ActionIdError)
+            .map_err(|_| RuntimeActionIdError)
     }
 
     #[must_use]
@@ -35,14 +35,14 @@ impl ActionId {
     }
 }
 
-impl fmt::Display for ActionId {
+impl fmt::Display for RuntimeActionId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }
 }
 
-impl FromStr for ActionId {
-    type Err = ActionIdError;
+impl FromStr for RuntimeActionId {
+    type Err = RuntimeActionIdError;
 
     fn from_str(name: &str) -> Result<Self, Self::Err> {
         Self::new(name)
@@ -53,7 +53,7 @@ impl FromStr for ActionId {
 #[error(
     "an action ID must have 1 to 128 ASCII letters, digits, dots, hyphens or underscores, starting with a letter or digit"
 )]
-pub struct ActionIdError;
+pub struct RuntimeActionIdError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
@@ -73,7 +73,7 @@ pub struct ActionParamSchema {
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ActionDescriptor {
-    pub id: ActionId,
+    pub id: RuntimeActionId,
     pub doc: String,
     pub params: Vec<ActionParamSchema>,
     /// Declares to callers that a validated call may change the live world.
@@ -91,14 +91,20 @@ pub struct ActionDescriptor {
 )]
 pub enum RuntimeActionError {
     #[error("unknown action '{0}'")]
-    UnknownAction(ActionId),
+    UnknownAction(RuntimeActionId),
     #[error("action '{action}' requires argument '{name}'")]
-    MissingArgument { action: ActionId, name: String },
+    MissingArgument {
+        action: RuntimeActionId,
+        name: String,
+    },
     #[error("action '{action}' has no argument '{name}'")]
-    UnknownArgument { action: ActionId, name: String },
+    UnknownArgument {
+        action: RuntimeActionId,
+        name: String,
+    },
     #[error("action '{action}' argument '{name}' expects {expected:?}, got {actual:?}")]
     ArgumentKind {
-        action: ActionId,
+        action: RuntimeActionId,
         name: String,
         expected: ComponentValueKind,
         actual: ComponentValueKind,
@@ -112,11 +118,17 @@ pub enum RuntimeActionError {
 #[derive(Debug, Error)]
 pub enum RuntimeActionRegistrationError {
     #[error("action '{0}' is already registered")]
-    DuplicateAction(ActionId),
+    DuplicateAction(RuntimeActionId),
     #[error("action '{action}' has an invalid parameter name '{name}'")]
-    InvalidParameter { action: ActionId, name: String },
+    InvalidParameter {
+        action: RuntimeActionId,
+        name: String,
+    },
     #[error("action '{action}' declares parameter '{name}' more than once")]
-    DuplicateParameter { action: ActionId, name: String },
+    DuplicateParameter {
+        action: RuntimeActionId,
+        name: String,
+    },
     #[error(transparent)]
     App(#[from] PluginError),
 }
@@ -132,7 +144,7 @@ struct RegisteredAction {
 
 /// Registration opts a handler in for runtime invocation and installs no systems.
 #[derive(Default, Resource)]
-pub struct RuntimeActionRegistry(BTreeMap<ActionId, RegisteredAction>);
+pub struct RuntimeActionRegistry(BTreeMap<RuntimeActionId, RegisteredAction>);
 
 impl RuntimeActionRegistry {
     pub fn register(
@@ -169,7 +181,7 @@ impl RuntimeActionRegistry {
     /// Validates and commits one action at an exclusive world boundary before returning its result.
     pub fn invoke_action(
         world: &mut World,
-        id: &ActionId,
+        id: &RuntimeActionId,
         args: ActionArgs,
     ) -> Result<ComponentValue, RuntimeActionError> {
         let entry = world
@@ -270,7 +282,7 @@ fn validate_arguments(
 
 /// FIFO calls awaiting a caller-selected schedule boundary.
 #[derive(Default, Resource)]
-pub struct RuntimeActionQueue(VecDeque<(ActionId, ActionArgs)>);
+pub struct RuntimeActionQueue(VecDeque<(RuntimeActionId, ActionArgs)>);
 
 impl RuntimeActionQueue {
     pub const MAX_CALLS: usize = 256;
@@ -278,7 +290,7 @@ impl RuntimeActionQueue {
     /// Accepts a call for later validation and execution. The drain returns its acknowledgment.
     pub fn enqueue(
         &mut self,
-        action: ActionId,
+        action: RuntimeActionId,
         args: ActionArgs,
     ) -> Result<(), RuntimeActionError> {
         if self.0.len() >= Self::MAX_CALLS {

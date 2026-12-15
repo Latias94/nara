@@ -1,5 +1,5 @@
-use bevy_ecs::prelude::Component;
 use nara_core::Vec3;
+use nara_ecs::Component;
 use nara_reflect::{Schema, SchemaValue};
 
 use crate::{CollisionLayerMask, PhysicsAreaOverrideMode, nonnegative_finite};

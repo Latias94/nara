@@ -1,6 +1,6 @@
 //! Fixed-step 2D physics for Nara's ECS. Distances and velocities use scene units and seconds.
 //!
-//! Install [`Physics2dPlugin`] and spawn [`RigidBody2d`] with [`Collider2d`], [`ColliderShape2d`],
+//! Install [`Physics2dPlugin`] and spawn [`RigidBody2d`] with [`Collider2d`]
 //! or [`CompoundCollider2d`]. Systems before [`Physics2dSet::Step`] can author kinematic
 //! targets and dynamic inputs. Systems after it can read collision messages, queries, scene
 //! transforms, and dynamic velocities from the latest step.
@@ -109,7 +109,7 @@ pub use query::{
     PhysicsQueryFilter2d, PointProjection2d, PreparedShape2d, RayHit2d, ShapeHit2d,
     TopDownCharacter,
 };
-pub use shape::ColliderShape2d;
+pub use shape::Collider2d;
 pub use simulation::{
     ColliderGeometry2d, ColliderSpec as CommittedCollider2d, CompoundColliderGeometry2d,
     Physics2dConfig, PhysicsCheckpoint2d, PhysicsWorld2d,
@@ -123,19 +123,19 @@ pub use tilemap::{
 pub mod prelude {
     pub use crate::{
         Buoyancy2d, Ccd2d, CharacterMotor2d, CharacterMotorMode2d, CharacterMovement,
-        CharacterMovement2d, CharacterState2d, Collider2d, ColliderShape2d, CollisionEvent2d,
-        CollisionGroups2d, CollisionLayerMask, CompoundBox2d, CompoundCollider2d, ContactEvent2d,
-        ContactForceEvent2d, ContactPair, CoyoteTimer, Damping2d, Dominance2d, ExternalForce2d,
-        ExternalForceAtPoint2d, ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d,
-        Joint2d, JointKind2d, JumpBuffer, JumpTimers, LockedAxes2d, MassProperties2d,
-        OneWayCollider2d, OneWayPassThrough2d, Physics2dConfig, Physics2dPlugin, Physics2dSet,
-        PhysicsArea2d, PhysicsAreaEvent2d, PhysicsAreaOverrideMode, PhysicsError2d,
-        PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial2d, PhysicsPose2d,
-        PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter,
-        PlatformerConfig, PlatformerMovement, PointGravity2d, PointProjection2d, PreparedShape2d,
-        RayHit2d, RigidBody2d, RigidBodyMode, Sensor2d, SensorEvent2d, ShapeHit2d,
-        TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, Teleport2d, TileCollision2d,
-        TilemapColliderGrid2d, TilemapColliders2d, TopDownCharacter, Velocity2d,
+        CharacterMovement2d, CharacterState2d, Collider2d, CollisionEvent2d, CollisionGroups2d,
+        CollisionLayerMask, CompoundBox2d, CompoundCollider2d, ContactEvent2d, ContactForceEvent2d,
+        ContactPair, CoyoteTimer, Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d,
+        ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d, Joint2d, JointKind2d,
+        JumpBuffer, JumpTimers, LockedAxes2d, MassProperties2d, OneWayCollider2d,
+        OneWayPassThrough2d, Physics2dConfig, Physics2dPlugin, Physics2dSet, PhysicsArea2d,
+        PhysicsAreaEvent2d, PhysicsAreaOverrideMode, PhysicsError2d, PhysicsInterpolation,
+        PhysicsInterpolationSettings, PhysicsMaterial2d, PhysicsPose2d, PhysicsQueryFilter2d,
+        PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter, PlatformerConfig,
+        PlatformerMovement, PointGravity2d, PointProjection2d, PreparedShape2d, RayHit2d,
+        RigidBody2d, RigidBodyMode, Sensor2d, SensorEvent2d, ShapeHit2d, TILEMAP_ONE_WAY_GROUP,
+        TILEMAP_SOLID_GROUP, Teleport2d, TileCollision2d, TilemapColliderGrid2d,
+        TilemapColliders2d, TopDownCharacter, Velocity2d,
     };
     #[cfg(feature = "debug-draw")]
     pub use crate::{PhysicsDebugDraw2dConfig, PhysicsDebugDraw2dPlugin};
@@ -330,90 +330,6 @@ impl RigidBody2d {
     }
 }
 
-/// One collision shape centered on its entity. Sizes are explicit scene units.
-///
-/// Visual scale and draw depth do not resize or offset the shape. Parent transforms can move
-/// static and kinematic colliders. Their orientation follows the transformed local X axis
-/// (or Y if X is collapsed), excluding the collider entity's own visual scale.
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
-#[require(Transform2d)]
-#[component(summary_tick)]
-pub enum Collider2d {
-    Box {
-        half_extents: Vec2,
-    },
-    Circle {
-        radius: f32,
-    },
-    /// `half_height` measures half the length between the two cap centers.
-    CapsuleY {
-        half_height: f32,
-        radius: f32,
-    },
-    /// `half_height` measures half the horizontal distance between the two cap centers.
-    CapsuleX {
-        half_height: f32,
-        radius: f32,
-    },
-}
-
-impl Collider2d {
-    /// A centered rectangle with the supplied full width and height.
-    #[must_use]
-    pub fn rect(size: Vec2) -> Self {
-        Self::Box {
-            half_extents: size * 0.5,
-        }
-    }
-
-    #[must_use]
-    pub const fn circle(radius: f32) -> Self {
-        Self::Circle { radius }
-    }
-
-    #[must_use]
-    pub const fn capsule_y(half_height: f32, radius: f32) -> Self {
-        Self::CapsuleY {
-            half_height,
-            radius,
-        }
-    }
-
-    #[must_use]
-    pub const fn capsule_x(half_height: f32, radius: f32) -> Self {
-        Self::CapsuleX {
-            half_height,
-            radius,
-        }
-    }
-
-    fn native_shape(self) -> Result<SharedShape, PhysicsError2d> {
-        let shape = match self {
-            Self::Box { half_extents }
-                if half_extents.is_finite() && half_extents.min_element() > 0.0 =>
-            {
-                SharedShape::cuboid(half_extents.x, half_extents.y)
-            }
-            Self::Circle { radius } if positive_finite(radius) => SharedShape::ball(radius),
-            Self::CapsuleY {
-                half_height,
-                radius,
-            } if positive_finite(half_height) && positive_finite(radius) => {
-                SharedShape::capsule_y(half_height, radius)
-            }
-            Self::CapsuleX {
-                half_height,
-                radius,
-            } if positive_finite(half_height) && positive_finite(radius) => {
-                SharedShape::capsule_x(half_height, radius)
-            }
-            _ => return Err(PhysicsError2d::InvalidCollider),
-        };
-        validate_local_shape(&shape)?;
-        Ok(shape)
-    }
-}
-
 fn native_groups(groups: CollisionGroups2d) -> InteractionGroups {
     InteractionGroups::new(
         Group::from_bits_retain(groups.memberships.0),
@@ -484,7 +400,7 @@ pub enum PhysicsError2d {
     MissingBodyTransform,
     #[error("the collider must have positive, representable dimensions and bounds")]
     InvalidCollider,
-    #[error("an entity can have either a primitive or a compound collider")]
+    #[error("an entity can have either a single shape or a compound collider")]
     ConflictingColliders,
     #[error("a line collider requires a static or kinematic body")]
     MasslessDynamicCollider,
@@ -540,8 +456,6 @@ pub enum PhysicsError2d {
     InvalidDisplacement,
     #[error("the character's separation margin must be finite and positive")]
     InvalidMargin,
-    #[error("a character's shape must be convex")]
-    ConcaveQueryShape,
     #[error("the character's up vector must be finite and nonzero")]
     InvalidCharacterUp,
     #[error("slope angles must be finite and in [0, pi/2] radians")]

@@ -1,12 +1,10 @@
 use std::f64::consts::FRAC_PI_2;
 
-use bevy_ecs::{
-    change_detection::DetectChangesMut,
-    prelude::{Entity, Query, With, Without},
-    query::QueryData,
-    system::SystemParam,
-};
 use nara_core::{Mat3, Quat, Vec3};
+use nara_ecs::{
+    DetectChangesMut, Entity, Query, SystemParam, With, Without,
+    bevy_ecs::{self, query::QueryData},
+};
 use nara_scene::{
     EntityIdentity, EntityOrderKey,
     spatial::{ChildOf, Transform3d},

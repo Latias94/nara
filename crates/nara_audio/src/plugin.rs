@@ -1,12 +1,9 @@
-use bevy_ecs::{
-    prelude::{Res, ResMut},
-    schedule::{IntoScheduleConfigs, SystemSet, common_conditions::resource_exists},
-};
 use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId, RealTime, RuntimeTimeSettings, VirtualTime,
 };
 use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt, AssetLoader, AssetServer, RuntimeAssetSource};
+use nara_ecs::{IntoScheduleConfigs, Res, ResMut, SystemSet, resource_exists};
 use nara_scene::{WorldOriginRebaseSet, spatial::SpatialSet};
 
 use crate::{
@@ -112,9 +109,7 @@ impl Plugin for AudioPlugin {
                     .in_set(AudioSpatialSet),
             )
                 .chain()
-                .run_if(bevy_ecs::schedule::common_conditions::not(
-                    resource_exists::<nara_app::FixedSimulation>,
-                ))
+                .run_if(nara_ecs::not(resource_exists::<nara_app::FixedSimulation>))
                 .after(SpatialSet::AfterFixed)
                 .after(WorldOriginRebaseSet)
                 .in_set(FixedUpdateSet::Finalize),

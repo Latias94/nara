@@ -1,8 +1,8 @@
 use std::time::Duration;
 
-use bevy_ecs::prelude::{Component, Entity, IntoScheduleConfigs, Query, Res};
 use nara_app::{App, CoreStage, FixedTime, FixedUpdateSet, RenderTime};
 use nara_core::Vec3;
+use nara_ecs::{Component, Entity, IntoScheduleConfigs, Query, Res};
 use nara_physics3d::{
     Collider3d, Physics3dPlugin, PhysicsInterpolation, PhysicsInterpolationSettings,
     PhysicsWorld3d, RigidBody3d, Teleport3d, Velocity3d,

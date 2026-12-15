@@ -6,8 +6,8 @@ use nara_app::{
     RuntimeFrameStatus, RuntimeTimeSettings, State, StateTransition, TimeFrameError, VirtualTime,
 };
 use nara_ecs::{
-    IntoScheduleConfigs, Message, MessageReader, MessageWriter, Messages, Res, ResMut, Resource,
-    World, bevy_ecs::message::MessageCursor,
+    IntoScheduleConfigs, Message, MessageCursor, MessageReader, MessageWriter, Messages, Res,
+    ResMut, Resource, World,
 };
 use nara_input::{
     ActionBuffer, ActionMapBuilder, ActionMaps, ButtonTransitionPhase, FixedActionState, InputEdge,

@@ -26,7 +26,7 @@ mod authoring {
         event::{EntityEvent, Event},
         hierarchy::{ChildOf, Children},
         lifecycle::RemovedComponents,
-        message::{Message, MessageReader, MessageWriter, Messages},
+        message::{Message, MessageCursor, MessageReader, MessageWriter, Messages},
         observer::On,
         query::{Added, Allow, AnyOf, Changed, Has, Or, QueryState, With, Without},
         resource::Resource,
@@ -100,7 +100,7 @@ pub mod bundle {
 /// struct Jump;
 /// ```
 pub mod message {
-    pub use crate::{Message, MessageReader, MessageWriter, Messages};
+    pub use crate::{Message, MessageCursor, MessageReader, MessageWriter, Messages};
 }
 
 /// Errors and results for fallible systems and commands.

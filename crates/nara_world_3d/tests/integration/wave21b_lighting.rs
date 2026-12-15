@@ -88,7 +88,8 @@ fn river_summer_caustics_and_winter_banks_reuse_gpu_resources() {
             shadows_enabled: false,
         },
         GlobalTransform3d::from_transform(
-            Transform3d::looking_to(Vec3::ZERO, Vec3::new(0.28, -1.0, -0.25), Vec3::Z).unwrap(),
+            Transform3d::from_looking_to(Vec3::ZERO, Vec3::new(0.28, -1.0, -0.25), Vec3::Z)
+                .unwrap(),
         ),
     ));
     world.spawn((AmbientLight {
@@ -234,7 +235,7 @@ fn gerstner_water_with_zero_wave_amplitude_animates_caustics() {
             ..Default::default()
         },
         GlobalTransform3d::from_transform(
-            Transform3d::looking_to(Vec3::ZERO, Vec3::new(0.1, -1.0, 0.2), Vec3::Z).unwrap(),
+            Transform3d::from_looking_to(Vec3::ZERO, Vec3::new(0.1, -1.0, 0.2), Vec3::Z).unwrap(),
         ),
     ));
     world.spawn((
@@ -420,7 +421,7 @@ fn foliage_receives_warm_point_light_and_feature_atlas_shadow() {
         brightest_increase(&ambient, &warm, 0) > 28,
         "point light failed to warm the grass"
     );
-    let spot = Transform3d::looking_to(
+    let spot = Transform3d::from_looking_to(
         Vec3::new(1.4, 4.5, -1.0),
         Vec3::new(0.0, -1.0, 0.24),
         Vec3::Z,
@@ -533,7 +534,7 @@ fn terrain_receives_local_lights_and_casts_local_shadows() {
     );
 
     // Cool spotlight shining from +X across x=1.2 toward the flat receiving plain on x < 0.
-    let spot_pose = Transform3d::looking_to(
+    let spot_pose = Transform3d::from_looking_to(
         Vec3::new(6.2, 2.8, 0.0),
         Vec3::new(-1.0, -0.34, 0.0).normalize(),
         Vec3::Y,

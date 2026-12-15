@@ -4,7 +4,7 @@ use rapier2d::{
     prelude::{Collider, ColliderBuilder},
 };
 
-use crate::{ColliderShape2d, PhysicsPose2d, validate_shape_pose};
+use crate::{Collider2d, PhysicsPose2d, validate_shape_pose};
 
 use super::CollisionError;
 
@@ -15,10 +15,7 @@ const RELATIVE_CORNER_BUDGET: f64 = 1e-5;
 ///
 /// Shape dimensions are in scene units. Use [`affine_box_collider`] for a box whose dimensions
 /// and corners should follow a complete visual affine transform.
-pub fn shape_collider(
-    shape: &ColliderShape2d,
-    pose: PhysicsPose2d,
-) -> Result<Collider, CollisionError> {
+pub fn shape_collider(shape: &Collider2d, pose: PhysicsPose2d) -> Result<Collider, CollisionError> {
     let shape = shape.native_shape()?;
     let pose = pose.native()?;
     validate_shape_pose(&shape, &pose)?;

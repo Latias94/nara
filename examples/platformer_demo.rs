@@ -130,7 +130,7 @@ fn setup(world: &mut World) -> SystemResult {
     ));
     let collider = Collider2d::capsule_y(0.22, 0.28);
     let controller = PlatformerCharacter::new(
-        collider,
+        collider.clone(),
         PlatformerConfig {
             snap_to_ground: Some(0.24),
             ..Default::default()

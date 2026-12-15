@@ -1,8 +1,8 @@
 use std::time::Duration;
 
-use bevy_ecs::prelude::Entity;
 use nara_app::App;
 use nara_core::Vec3;
+use nara_ecs::Entity;
 use nara_physics3d::{
     Collider3d, Physics3dPlugin, PhysicsError3d, PhysicsPose3d, PhysicsQueryFilter3d,
     PhysicsWorld3d, RigidBody3d, Teleport3d, Velocity3d,
@@ -70,7 +70,7 @@ fn reset_ball(app: &mut App, entity: Entity, start: Vec3, linear: Vec3) {
     ));
 }
 
-use bevy_ecs::{message::MessageCursor, prelude::Messages};
+use nara_ecs::{MessageCursor, Messages};
 use nara_physics3d::{
     Buoyancy3d, CollisionGroups3d, CollisionLayerMask, Damping3d, ExternalForce3d, GravityScale3d,
     MassProperties3d, PhysicsArea3d, PhysicsAreaEvent3d, PhysicsAreaOverrideMode as Mode,

@@ -133,11 +133,8 @@ fn build_collider(
             half_extents: source.half_extents,
         },
     };
-    shape_collider(
-        &shape.into(),
-        PhysicsPose2d::new(frame.translation, rotation),
-    )
-    .map_err(GeometryProblem::invalid::<ColliderSource>)
+    shape_collider(&shape, PhysicsPose2d::new(frame.translation, rotation))
+        .map_err(GeometryProblem::invalid::<ColliderSource>)
 }
 
 fn tile_colliders(
@@ -212,7 +209,7 @@ fn tile_colliders(
             let shape = Collider2d::Box {
                 half_extents: half * map.tile_size * scale,
             };
-            shape_collider(&shape.into(), pose).map_err(GeometryProblem::invalid::<TilemapSource>)
+            shape_collider(&shape, pose).map_err(GeometryProblem::invalid::<TilemapSource>)
         })
         .collect()
 }

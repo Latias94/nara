@@ -23,7 +23,11 @@ fn prepared_queries_match_convenience_methods_and_filter_multiple_entities() {
     let world = app.world_mut().unwrap();
     let [near, excluded, far] = [2.0, 4.0, 6.0].map(|x| {
         world
-            .spawn((RigidBody2d::Static, ball, Transform2d::from_xy(x, 0.0)))
+            .spawn((
+                RigidBody2d::Static,
+                ball.clone(),
+                Transform2d::from_xy(x, 0.0),
+            ))
             .id()
     });
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
@@ -62,7 +66,7 @@ fn prepared_queries_match_convenience_methods_and_filter_multiple_entities() {
                 == near)
             .unwrap()
     );
-    let shape = PreparedShape2d::new(ball).unwrap();
+    let shape = PreparedShape2d::new(ball.clone()).unwrap();
     let start = PhysicsPose2d::new(Vec2::ZERO, 0.0);
     let end = PhysicsPose2d::new(Vec2::X * 6.0, 0.0);
     let displacement = Vec2::X * 6.0;
@@ -71,7 +75,7 @@ fn prepared_queries_match_convenience_methods_and_filter_multiple_entities() {
             .cast_prepared(&shape, start, displacement, filter)
             .unwrap(),
         physics
-            .cast_shape(ball, start, displacement, filter)
+            .cast_shape(ball.clone(), start, displacement, filter)
             .unwrap()
     );
     assert!(physics.intersects_shape(ball, end, filter).unwrap());

@@ -3,18 +3,13 @@ use std::{
     collections::{BTreeMap, btree_map::Entry},
 };
 
-use bevy_ecs::{
-    change_detection::DetectChanges,
-    message::{Message, MessageWriter},
-    schedule::IntoScheduleConfigs,
-    system::{Res, ResMut},
-};
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::{
     ASSET_PLUGIN_ID, AssetAppExt, AssetEvents, AssetHandleId, AssetLoadContext, AssetLoadSet,
     AssetLoader, AssetProductRef, AssetServer, AssetSlotRevision, Assets, Handle, NpakEntryKind,
     RuntimeAssetMode,
 };
+use nara_ecs::{DetectChanges, IntoScheduleConfigs, Message, MessageWriter, Res, ResMut};
 
 use super::{CookedLocalizationError, LocaleId, Localization, LocalizationCatalog};
 
@@ -233,7 +228,7 @@ fn sync_localization(
     assets: Res<Assets<LocalizationCatalog>>,
     server: Option<Res<AssetServer>>,
     events: Res<AssetEvents>,
-    mut cursor: bevy_ecs::system::Local<u64>,
+    mut cursor: nara_ecs::Local<u64>,
     mut localization: ResMut<Localization>,
     mut changes: MessageWriter<LocaleChanged>,
 ) {

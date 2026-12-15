@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use bevy_ecs::change_detection::DetectChanges;
 use nara_app::{App, FixedTime};
+use nara_ecs::DetectChanges;
 use nara_scene::spatial::{ChildOf, Transform3d};
 
 use super::*;
@@ -181,7 +181,7 @@ fn two_thousand_settled_bodies_do_no_sync_or_writeback_work() {
 
 #[test]
 fn custom_disabling_retires_and_restores_the_same_ecs_body() {
-    #[derive(bevy_ecs::prelude::Component)]
+    #[derive(nara_ecs::Component)]
     #[component(storage = "SparseSet")]
     struct CustomDisabled;
 
@@ -368,7 +368,7 @@ fn falling_asleep_publishes_the_last_pose_and_velocity_once() {
     let final_tick = transform.last_changed();
     let world = app.world_mut().unwrap();
     let reused_tick = Tick::new(world.read_change_tick().get().wrapping_add(128));
-    use bevy_ecs::change_detection::DetectChangesMut;
+    use nara_ecs::DetectChangesMut;
     world
         .get_mut::<Velocity3d>(entity)
         .unwrap()

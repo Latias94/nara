@@ -13,8 +13,8 @@ use rapier2d::{
 };
 
 use crate::{
-    CharacterMovement, Collider2d, ColliderShape2d, CollisionGroups2d, OneWayPassThrough2d,
-    PhysicsError2d, PhysicsPose2d, PhysicsWorld2d,
+    CharacterMovement, Collider2d, CollisionGroups2d, OneWayPassThrough2d, PhysicsError2d,
+    PhysicsPose2d, PhysicsWorld2d,
     character::{sweep_character, top_down_controller},
     native_vector,
     one_way::CharacterPath,
@@ -102,8 +102,8 @@ pub struct ShapeHit2d {
 pub struct PreparedShape2d(SharedShape);
 
 impl PreparedShape2d {
-    pub fn new(shape: impl Into<ColliderShape2d>) -> Result<Self, PhysicsError2d> {
-        Ok(Self(shape.into().native_shape()?))
+    pub fn new(shape: Collider2d) -> Result<Self, PhysicsError2d> {
+        Ok(Self(shape.native_shape()?))
     }
 }
 
@@ -113,7 +113,7 @@ impl PreparedShape2d {
 /// before moving if the character could start in penetration.
 #[derive(Component, Clone, Debug)]
 pub struct TopDownCharacter {
-    source: ColliderShape2d,
+    source: Collider2d,
     pub(super) shape: SharedShape,
     pub(super) controller: KinematicCharacterController,
     pub(super) margin: f32,
@@ -128,19 +128,16 @@ impl PartialEq for TopDownCharacter {
 
 impl TopDownCharacter {
     /// Validated shape and sweep parameters from which the native controller was built.
-    pub fn definition(&self) -> (&ColliderShape2d, f32) {
+    pub fn definition(&self) -> (&Collider2d, f32) {
         (&self.source, self.margin)
     }
+
     /// Builds the shape and validates its separation margin once.
-    pub fn new(shape: impl Into<ColliderShape2d>, margin: f32) -> Result<Self, PhysicsError2d> {
+    pub fn new(source: Collider2d, margin: f32) -> Result<Self, PhysicsError2d> {
         if !positive_finite(margin) {
             return Err(PhysicsError2d::InvalidMargin);
         }
-        let source = shape.into();
         let shape = source.native_shape()?;
-        if !shape.is_convex() {
-            return Err(PhysicsError2d::ConcaveQueryShape);
-        }
         Ok(Self {
             source,
             shape,
@@ -334,7 +331,7 @@ impl PhysicsWorld2d {
     /// Ties use the same ordering as [`Self::cast_ray`].
     pub fn cast_shape(
         &self,
-        shape: impl Into<ColliderShape2d>,
+        shape: Collider2d,
         pose: PhysicsPose2d,
         displacement: Vec2,
         filter: PhysicsQueryFilter2d,
@@ -424,7 +421,7 @@ impl PhysicsWorld2d {
     /// Returns intersecting collider entities in identity order.
     pub fn overlap_shape(
         &self,
-        shape: impl Into<ColliderShape2d>,
+        shape: Collider2d,
         pose: PhysicsPose2d,
         filter: PhysicsQueryFilter2d,
     ) -> Result<Vec<Entity>, PhysicsError2d> {
@@ -461,7 +458,7 @@ impl PhysicsWorld2d {
 
     pub fn intersects_shape(
         &self,
-        shape: impl Into<ColliderShape2d>,
+        shape: Collider2d,
         pose: PhysicsPose2d,
         filter: PhysicsQueryFilter2d,
     ) -> Result<bool, PhysicsError2d> {

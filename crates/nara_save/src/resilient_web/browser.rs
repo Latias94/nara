@@ -6,9 +6,9 @@ use std::{
     },
 };
 
-use bevy_ecs::prelude::Resource;
 use nara_app::{App, PluginError};
 use nara_core::DocumentId;
+use nara_ecs::Resource;
 use send_wrapper::SendWrapper;
 use web_sys::{
     BroadcastChannel, MessageEvent, StorageManager,

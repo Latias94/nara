@@ -221,7 +221,7 @@ pub(crate) fn update_day_night(
         } else {
             Vec3::Y
         };
-        if let Some(pose) = Transform3d::looking_to(position, toward_origin, up) {
+        if let Some(pose) = Transform3d::from_looking_to(position, toward_origin, up) {
             transform.set_if_neq(pose);
         }
     }

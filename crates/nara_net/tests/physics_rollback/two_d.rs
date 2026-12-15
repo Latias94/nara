@@ -322,3 +322,62 @@ fn equidistant_rays_and_sweeps_use_the_same_identity_in_both_2d_spawn_orders() {
     }
     assert_eq!(observations[0], observations[1]);
 }
+
+#[test]
+fn every_collider_restores_both_committed_and_pending_geometry() {
+    let mut app = App::new();
+    app.add_plugins((InputPlugin, Physics2dPlugin)).unwrap();
+    let e = app
+        .world_mut()
+        .unwrap()
+        .spawn((identity(1), RigidBody2d::Static))
+        .id();
+    let mut runner = RollbackWorldRunner::new(app).unwrap();
+    let points = [Vec2::NEG_X, Vec2::X, Vec2::Y];
+    let shapes = [
+        Collider2d::rect(Vec2::ONE),
+        Collider2d::circle(0.5),
+        Collider2d::capsule_x(0.25, 0.25),
+        Collider2d::capsule_y(0.25, 0.25),
+        Collider2d::segment(Vec2::NEG_X, Vec2::X),
+        Collider2d::polyline(points),
+        Collider2d::convex_polygon(points),
+    ];
+    for (i, shape) in shapes.iter().enumerate() {
+        runner
+            .app_mut()
+            .world_mut()
+            .unwrap()
+            .entity_mut(e)
+            .insert(shape.clone());
+        runner.step(STEP, RecordedActions::default()).unwrap();
+        let committed = runner.canonical_digest().unwrap();
+        let next = &shapes[(i + 1) % shapes.len()];
+        runner
+            .app_mut()
+            .world_mut()
+            .unwrap()
+            .entity_mut(e)
+            .insert(next.clone());
+        let pending = runner.canonical_digest().unwrap();
+        assert_ne!(pending, committed);
+        let checkpoint = runner.capture_checkpoint().unwrap();
+        runner.step(STEP, RecordedActions::default()).unwrap();
+        let advanced = runner.canonical_digest().unwrap();
+        runner.restore_checkpoint(&checkpoint).unwrap();
+        let world = runner.app().world();
+        assert_eq!(world.get::<Collider2d>(e), Some(next));
+        assert_eq!(
+            world
+                .resource::<PhysicsWorld2d>()
+                .colliders()
+                .next()
+                .unwrap()
+                .shape,
+            shape
+        );
+        assert_eq!(runner.canonical_digest().unwrap(), pending);
+        runner.step(STEP, RecordedActions::default()).unwrap();
+        assert_eq!(runner.canonical_digest().unwrap(), advanced);
+    }
+}

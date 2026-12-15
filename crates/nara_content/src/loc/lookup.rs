@@ -12,7 +12,7 @@ use super::{
 
 /// Locale selection and lookup for headless games and ECS apps.
 #[derive(Debug, Default)]
-#[cfg_attr(feature = "runtime", derive(bevy_ecs::resource::Resource))]
+#[cfg_attr(feature = "runtime", derive(nara_ecs::Resource))]
 pub struct Localization {
     catalogs: BTreeMap<LocaleId, LocalizationCatalog>,
     active_locale: LocaleId,

@@ -143,7 +143,7 @@ fn live_world_fields_couple_terrain_river_and_gpu_mesh_particles() {
                 intensity: 1.8,
                 shadows_enabled: false,
             },
-            Transform3d::looking_to(Vec3::ZERO, Vec3::new(0.25, -1.0, -0.3), Vec3::Y).unwrap(),
+            Transform3d::from_looking_to(Vec3::ZERO, Vec3::new(0.25, -1.0, -0.3), Vec3::Y).unwrap(),
         ));
         // Warm lantern lighting the dry terrain plateau via unified SCENE_LIGHTING.
         world.spawn((

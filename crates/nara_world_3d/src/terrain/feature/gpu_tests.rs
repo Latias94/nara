@@ -307,7 +307,7 @@ fn terrain_lighting_releases_bind_groups_when_the_cookie_atlas_is_replaced() {
                 ..Default::default()
             },
             GlobalTransform3d::from_transform(
-                Transform3d::looking_to(Vec3::ZERO, Vec3::NEG_Y, Vec3::NEG_Z).unwrap(),
+                Transform3d::from_looking_to(Vec3::ZERO, Vec3::NEG_Y, Vec3::NEG_Z).unwrap(),
             ),
         ))
         .id();

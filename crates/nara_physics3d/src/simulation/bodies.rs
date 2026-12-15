@@ -1,12 +1,10 @@
 use std::sync::Arc;
 
-use bevy_ecs::{
-    change_detection::{DetectChanges, Ref},
-    entity::EntityHashSet,
-    prelude::{Entity, Has, Or, With},
-    query::QueryData,
-};
 use nara_core::Mat3;
+use nara_ecs::{
+    DetectChanges, Entity, EntityHashSet, Has, Or, Ref, With,
+    bevy_ecs::{self, query::QueryData},
+};
 use nara_physics::{PhysicsInterpolation, RigidBodyMode};
 use nara_scene::{
     EntityIdentity, EntityOrderKey,

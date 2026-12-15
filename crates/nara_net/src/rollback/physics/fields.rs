@@ -283,31 +283,20 @@ mod planar {
                 half_height.write(o);
                 radius.write(o);
             }
-        }
-    );
-    field!(
-        ColliderShape2d,
-        v,
-        o,
-        match v {
-            ColliderShape2d::Primitive(value) => {
-                o.tag(0);
-                value.write(o);
-            }
-            ColliderShape2d::Segment { a, b } => {
-                o.tag(1);
+            Collider2d::Segment { a, b } => {
+                o.tag(4);
                 a.write(o);
                 b.write(o);
             }
-            ColliderShape2d::Polyline { vertices } => {
-                o.tag(2);
+            Collider2d::Polyline { vertices } => {
+                o.tag(5);
                 vertices.write(o);
             }
-            ColliderShape2d::ConvexPolygon { points } => {
-                o.tag(3);
+            Collider2d::ConvexPolygon { points } => {
+                o.tag(6);
                 points.write(o);
             }
-        }, cache_if matches!(v, ColliderShape2d::Polyline{..} | ColliderShape2d::ConvexPolygon{..}), PartialEq::eq
+        }, cache_if matches!(v, Collider2d::Polyline{..} | Collider2d::ConvexPolygon{..}), PartialEq::eq
     );
     field!(
         CharacterMotorMode2d,

@@ -8,10 +8,10 @@ repository.workspace = true
 description = "Deterministic save slots, atomic storage backends, and IndexedDB persistence for Nara."
 
 [dependencies]
-bevy_ecs.workspace = true
 blake3.workspace = true
 nara_app = { workspace = true, features = ["tasks"] }
 nara_core.workspace = true
+nara_ecs.workspace = true
 nara_reflect = { workspace = true, features = ["postcard"] }
 thiserror.workspace = true
 

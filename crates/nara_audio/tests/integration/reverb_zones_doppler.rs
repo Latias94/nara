@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use bevy_ecs::prelude::{Entity, Mut, World};
 use nara_app::App;
 use nara_asset::{Assets, allocate_anonymous_handle};
 use nara_audio::{
@@ -9,6 +8,7 @@ use nara_audio::{
     SendPoolConfig, SpatialAudio3d,
 };
 use nara_core::Vec3;
+use nara_ecs::{Entity, Mut, World};
 use nara_reflect::{ComponentSchemaCatalog, Schema};
 use nara_scene::{
     authoring::{SceneDocument, builtin_component_schemas},

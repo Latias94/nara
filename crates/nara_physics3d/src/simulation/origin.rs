@@ -1,8 +1,5 @@
 use crate::ContactEvent3d;
-use bevy_ecs::{
-    message::{MessageCursor, Messages},
-    prelude::{Local, Query, Res, ResMut},
-};
+use nara_ecs::{Local, MessageCursor, Messages, Query, Res, ResMut};
 use nara_scene::{SpatialRoots3d, WorldOriginRebaseEvent, WorldOriginRebasePoses3d};
 use rapier3d::prelude::{
     ActiveHooks, EventHandler, ImpulseJointSet, PairFilterContext, PhysicsHooks, PhysicsWorld,

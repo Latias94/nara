@@ -1,7 +1,7 @@
-use bevy_ecs::{entity::Entity, world::World};
 use nara_app::{App, FixedTime};
 use nara_asset::source::content_digest;
 use nara_core::{EntityUuid, Quat, Vec3};
+use nara_ecs::{Entity, World};
 use nara_input::replay::CanonicalDigest;
 use nara_physics3d::{
     Collider3d, ExternalForce3d, MassProperties3d, Physics3dPlugin, PhysicsQueryFilter3d,

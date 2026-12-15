@@ -1,10 +1,7 @@
 use std::time::Duration;
 
-use bevy_ecs::{
-    entity::EntityHashMap,
-    prelude::{Entity, Res, ResMut, Resource},
-};
 use nara_core::Vec3;
+use nara_ecs::{Entity, EntityHashMap, Res, ResMut, Resource};
 use nara_scene::{WorldOriginRebaseEvent, WorldOriginRebasePoses3d};
 
 use crate::{AudioClockMode, AudioVelocity3d};

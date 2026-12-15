@@ -1,15 +1,12 @@
 use std::{num::NonZeroU32, time::Duration};
 
-use bevy_ecs::{
-    prelude::{Component, Entity, World},
-    schedule::IntoScheduleConfigs,
-};
 use nara_app::{App, CoreStage, FixedTime, FixedUpdateSet, RealTime, RuntimeTimeSettings};
 use nara_asset::{Assets, Handle, allocate_anonymous_handle};
 use nara_audio::{
     AudioClip, AudioClockMode, AudioListener3d, AudioMixer, AudioPlayback, AudioPlayer,
     AudioPlugin, SpatialAudio3d, setup_audio, update_audio_players,
 };
+use nara_ecs::{Component, Entity, IntoScheduleConfigs, World};
 use nara_scene::{
     FloatingOrigin3d, WorldOriginOffset3d, WorldOriginRebaseSet,
     spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, SpatialSet, Transform3d},

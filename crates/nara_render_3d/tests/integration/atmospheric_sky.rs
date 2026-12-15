@@ -772,7 +772,7 @@ mod gpu_tests {
             } else {
                 Vec3::Y
             };
-            let pose = Transform3d::looking_to(eye, direction, up).unwrap();
+            let pose = Transform3d::from_looking_to(eye, direction, up).unwrap();
             let projection = Projection3d::Perspective {
                 fov_y,
                 near: 0.1,

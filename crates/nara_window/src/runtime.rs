@@ -3,7 +3,7 @@ use nara_app::{
     RuntimeWorldAccessError,
 };
 use nara_ecs::{
-    Query, ResMut, Resource, World,
+    Messages, Query, ResMut, Resource, World,
     schedule::{IntoScheduleConfigs, SystemSet},
 };
 
@@ -201,6 +201,14 @@ fn valid_event_geometry(event: &WindowEvent) -> bool {
     !matches!(event, WindowEvent::Resized { resolution, .. } if !resolution.safe_area_insets.is_valid())
 }
 
+fn publish_window_event(world: &mut World, event: WindowEvent) {
+    // Direct pushes also support a standalone World without WindowPlugin.
+    if let Some(mut messages) = world.get_resource_mut::<Messages<WindowEvent>>() {
+        messages.write(event.clone());
+    }
+    world.resource_mut::<WindowEvents>().push(event);
+}
+
 pub fn push_window_event(world: &mut World, event: WindowEvent) {
     if !valid_event_geometry(&event) {
         return;
@@ -209,7 +217,7 @@ pub fn push_window_event(world: &mut World, event: WindowEvent) {
         world.insert_resource(WindowEvents::default());
     }
     apply_window_event(world, &event);
-    world.resource_mut::<WindowEvents>().push(event);
+    publish_window_event(world, event);
 }
 
 /// Queues a platform event for state synchronization and publishes its frame observation.
@@ -244,7 +252,7 @@ pub fn push_window_driver_event(
             .resource_mut::<PendingWindowEvents>()
             .0
             .push(event.clone());
-        world.resource_mut::<WindowEvents>().push(event);
+        publish_window_event(world, event);
         Ok(())
     })
 }
@@ -356,6 +364,7 @@ impl Plugin for WindowPlugin {
         app.init_resource::<PendingWindowEvents>()?;
         app.init_resource::<WindowCloseRequests>()?;
         app.init_resource::<Monitors>()?;
+        app.add_message::<WindowEvent>()?;
         app.add_message::<FileDropEvent>()?;
         app.init_resource::<backend::BackendWindowHandles>()?;
         app.insert_resource(PrimaryWindowId::default())?;

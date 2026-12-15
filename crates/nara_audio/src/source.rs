@@ -1,14 +1,11 @@
-use bevy_ecs::{
-    change_detection::{DetectChanges, Ref},
-    lifecycle::HookContext,
-    prelude::{Component, Entity, Query, Res, ResMut},
-    system::Commands,
-    world::{DeferredWorld, EntityWorldMut},
-};
 use nara_asset::{
     AssetProductRef, AssetServer, AssetStates, Assets, Handle, LoadState, NpakEntryKind,
 };
 use nara_core::AssetId;
+use nara_ecs::{
+    Commands, Component, DetectChanges, Entity, EntityWorldMut, Query, Ref, Res, ResMut,
+    bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
+};
 use nara_reflect::Schema;
 
 use crate::{

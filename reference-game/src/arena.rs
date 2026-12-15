@@ -220,8 +220,7 @@ impl ArenaPlan {
             }
             let binding = row.bind()?;
             if let Some(role) = binding.actor
-                && let Some((previous, _, _)) =
-                    actors.insert(role, (row.name, binding.pose, binding.collider))
+                && let Some((previous, _)) = actors.insert(role, (row.name, bindings.len()))
             {
                 return Err(format!(
                     "{previous} and {} both bind the {role} role",
@@ -234,13 +233,17 @@ impl ArenaPlan {
             .ok_or("Night Relay requires exactly one Run Rules component")?
             .checked()?;
         let marker = |actor| -> Result<Marker, String> {
-            let &(name, pose, collider) = actors
+            let &(name, index) = actors
                 .get(&actor)
                 .ok_or_else(|| format!("Night Relay is missing its {actor} entity"))?;
-            let Some(Collider2d::Circle { radius }) = collider else {
+            let row = &bindings[index];
+            let Some(Collider2d::Circle { radius }) = &row.collider else {
                 return Err(format!("{name} requires a circular collider"));
             };
-            Ok(Marker { pose, radius })
+            Ok(Marker {
+                pose: row.pose,
+                radius: *radius,
+            })
         };
         let arena = Arena {
             pilot: marker(Actor::Pilot)?,

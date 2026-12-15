@@ -852,10 +852,6 @@ mod fixtures {
 fn runtime_registry_commits_all_views_and_messages_as_one_revision() {
     use std::time::Duration;
 
-    use bevy_ecs::{
-        message::{MessageCursor, Messages},
-        world::World,
-    };
     use nara_app::App;
     use nara_asset::{
         AssetAppExt, AssetPlugin, AssetProductRef, Assets, NpakEntryKind, RuntimeAssetMode,
@@ -864,6 +860,7 @@ fn runtime_registry_commits_all_views_and_messages_as_one_revision() {
     };
     use nara_content::table::{DataTablePlugin, DataTableRegistry, DataTableReloaded};
     use nara_core::AssetId;
+    use nara_ecs::{MessageCursor, Messages, World};
 
     let id: AssetId = "20000000-0000-0000-0000-000000000024".parse().unwrap();
     let memory = |mode, bytes| {
@@ -1000,10 +997,10 @@ fn runtime_registry_commits_all_views_and_messages_as_one_revision() {
 fn runtime_registry_treats_reinserted_handles_as_new_generations() {
     use std::time::Duration;
 
-    use bevy_ecs::message::{MessageCursor, Messages};
     use nara_app::App;
     use nara_asset::{AssetPlugin, Assets, allocate_anonymous_handle};
     use nara_content::table::{DataTablePlugin, DataTableRegistry, DataTableReloaded};
+    use nara_ecs::{MessageCursor, Messages};
 
     let mut app = App::new();
     app.add_plugins((AssetPlugin, DataTablePlugin)).unwrap();

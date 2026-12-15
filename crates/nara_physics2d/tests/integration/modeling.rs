@@ -10,7 +10,7 @@ use nara_physics2d::{
 use nara_scene::spatial::Transform2d;
 
 #[test]
-fn extended_shapes_participate_in_rays_sweeps_and_point_projections() {
+fn lines_and_polygons_participate_in_rays_sweeps_and_point_projections() {
     let mut app = App::new();
     app.add_plugin(Physics2dPlugin).unwrap();
     let world = app.world_mut().unwrap();
@@ -144,4 +144,42 @@ fn degenerate_convex_polygons_return_invalid_collider_without_panicking() {
             .body_pose(entity)
             .is_none()
     );
+}
+
+#[test]
+fn lines_can_land_on_a_floor_but_cannot_supply_dynamic_mass() {
+    use nara_physics2d::{PlatformerCharacter, PlatformerConfig};
+
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn(Collider2d::rect(Vec2::new(8.0, 1.0)));
+    let lines = [
+        Collider2d::segment(Vec2::NEG_X, Vec2::X),
+        Collider2d::polyline([Vec2::NEG_X, Vec2::ZERO, Vec2::ONE]),
+    ];
+    let bodies = lines
+        .each_ref()
+        .map(|line| world.spawn((RigidBody2d::Dynamic, line.clone())).id());
+    let step = Duration::from_millis(16);
+    app.step_fixed(step).unwrap();
+    let physics = app.world().resource::<PhysicsWorld2d>();
+    for (line, body) in lines.into_iter().zip(bodies) {
+        assert_eq!(
+            physics.body_error(body),
+            Some(PhysicsError2d::MasslessDynamicCollider)
+        );
+        let character = PlatformerCharacter::new(line, PlatformerConfig::default()).unwrap();
+        let motion = physics
+            .move_platformer(
+                &character,
+                PhysicsPose2d::new(Vec2::Y * 2.0, 0.0),
+                Vec2::NEG_Y * 3.0,
+                step,
+                PhysicsQueryFilter2d::default(),
+            )
+            .unwrap();
+        assert!(motion.grounded, "{motion:?}");
+        assert!((motion.translation.y + 1.49).abs() < 0.002, "{motion:?}");
+    }
 }

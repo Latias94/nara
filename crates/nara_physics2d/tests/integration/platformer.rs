@@ -407,7 +407,7 @@ fn platformer_steps_up_a_small_solid_ledge() {
     let shape = Collider2d::Box {
         half_extents: Vec2::new(0.2, 0.25),
     };
-    let blocked = PlatformerCharacter::new(shape, PlatformerConfig::default()).unwrap();
+    let blocked = PlatformerCharacter::new(shape.clone(), PlatformerConfig::default()).unwrap();
     let stepping = PlatformerCharacter::new(
         shape,
         PlatformerConfig {
@@ -688,7 +688,7 @@ fn platformer_lands_during_takeoff_carry_from_a_descending_lift() {
     let platform = world
         .spawn((
             RigidBody2d::KinematicPosition,
-            shape,
+            shape.clone(),
             Transform2d::from_xy(0.0, transform.translation.y + 0.4),
             surface,
         ))
@@ -724,7 +724,7 @@ fn platformer_takeoff_carry_lands_on_a_solid_floor() {
     let lift = world
         .spawn((
             RigidBody2d::KinematicPosition,
-            shape,
+            shape.clone(),
             Transform2d::from_xy(0.0, 0.325),
         ))
         .id();
@@ -861,7 +861,7 @@ fn platformer_one_way_corner_landing_keeps_round_shapes_supported() {
         radius: 0.25,
     };
     for shape in [CIRCLE, capsule] {
-        let character = PlatformerCharacter::new(shape, config).unwrap();
+        let character = PlatformerCharacter::new(shape.clone(), config).unwrap();
         let start = Vec2::new(1.1, 1.0);
         let landing = move_at(&app, &character, start, Vec2::NEG_Y);
         assert!(landing.grounded, "{shape:?}: {landing:?}");
@@ -897,7 +897,7 @@ fn platformer_moves_inward_over_one_way_corners_without_overlapping() {
         radius: 0.25,
     };
     for (shape, half_height) in [(CIRCLE, 0.0), (capsule, 0.25)] {
-        let character = PlatformerCharacter::new(shape, config).unwrap();
+        let character = PlatformerCharacter::new(shape.clone(), config).unwrap();
         let start = Vec2::new(1.28, 1.0 + half_height);
         let landing = move_at(&app, &character, start, Vec2::new(-0.36, -1.5));
         let end = start + landing.translation;
@@ -1025,7 +1025,7 @@ fn ground_snap_reaches_a_lower_one_way_platform() {
     let shape = Collider2d::Box {
         half_extents: Vec2::new(2.0, 0.5),
     };
-    world.spawn((shape, Transform2d::from_xy(-2.0, -0.5)));
+    world.spawn((shape.clone(), Transform2d::from_xy(-2.0, -0.5)));
     world.spawn((
         shape,
         Transform2d::from_xy(2.0, -0.7),

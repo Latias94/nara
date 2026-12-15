@@ -133,17 +133,17 @@ pub(super) struct DerivedController {
 }
 
 impl DerivedController {
-    fn new(collider: Collider2d, mode: CharacterMotorMode2d) -> Self {
+    fn new(collider: &Collider2d, mode: CharacterMotorMode2d) -> Self {
         let controller = match mode {
             CharacterMotorMode2d::TopDown { margin } => {
-                TopDownCharacter::new(collider, margin).map(MotorController::TopDown)
+                TopDownCharacter::new(collider.clone(), margin).map(MotorController::TopDown)
             }
             CharacterMotorMode2d::Platformer(config) => {
-                PlatformerCharacter::new(collider, config).map(MotorController::Platformer)
+                PlatformerCharacter::new(collider.clone(), config).map(MotorController::Platformer)
             }
         };
         Self {
-            collider,
+            collider: collider.clone(),
             mode,
             controller,
         }
@@ -239,7 +239,7 @@ fn controller<'a>(
     {
         return Err(PhysicsError2d::InvalidCharacterBody);
     }
-    let Some(&collider) = input.collider else {
+    let Some(collider) = input.collider else {
         derived.remove(&entity);
         return input
             .platformer
@@ -257,7 +257,7 @@ fn controller<'a>(
     let cached = derived
         .entry(entity)
         .or_insert_with(|| DerivedController::new(collider, mode));
-    if cached.collider != collider || cached.mode != mode {
+    if &cached.collider != collider || cached.mode != mode {
         *cached = DerivedController::new(collider, mode);
     }
     match cached.controller.as_ref().map_err(|&error| error)? {

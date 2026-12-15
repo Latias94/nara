@@ -9,11 +9,11 @@ mod solver;
 
 use std::f32::consts::FRAC_PI_2;
 
-use bevy_ecs::{
-    change_detection::DetectChangesMut, component::Component, lifecycle::HookContext,
-    world::DeferredWorld,
-};
 use nara_core::Vec3;
+use nara_ecs::{
+    Component, DetectChangesMut,
+    bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
+};
 use nara_reflect::{ComponentCodecError, Schema};
 use nara_scene::spatial::Transform3d;
 

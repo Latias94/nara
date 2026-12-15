@@ -4,19 +4,13 @@ use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
 };
 
-use bevy_ecs::{
-    change_detection::DetectChanges,
-    message::{Message, MessageWriter},
-    resource::Resource,
-    schedule::IntoScheduleConfigs,
-    system::{Res, ResMut},
-};
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::{
     ASSET_PLUGIN_ID, AssetAppExt, AssetEvents, AssetHandleId, AssetLoadContext, AssetLoadSet,
     AssetLoader, AssetProductRef, AssetServer, AssetSlotRevision, Assets, Handle, NpakEntryKind,
     RuntimeAssetMode,
 };
+use nara_ecs::{DetectChanges, IntoScheduleConfigs, Message, MessageWriter, Res, ResMut, Resource};
 
 use super::{
     CookedDataTableError, DataTableAsset, DataTableError, TableKeyType, TableRow, TypedDataTable,
@@ -393,7 +387,7 @@ fn sync_tables(
     assets: Res<Assets<DataTableAsset>>,
     server: Option<Res<AssetServer>>,
     events: Res<AssetEvents>,
-    mut cursor: bevy_ecs::system::Local<u64>,
+    mut cursor: nara_ecs::Local<u64>,
     mut registry: ResMut<DataTableRegistry>,
     mut messages: MessageWriter<DataTableReloaded>,
 ) {
@@ -412,8 +406,8 @@ fn sync_tables(
 mod tests {
     use std::time::Duration;
 
-    use bevy_ecs::message::{MessageCursor, Messages};
     use nara_asset::{AssetPlugin, allocate_anonymous_handle};
+    use nara_ecs::{MessageCursor, Messages};
     use nara_reflect::ComponentValue;
 
     use super::*;

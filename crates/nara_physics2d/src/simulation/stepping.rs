@@ -246,7 +246,7 @@ mod tests {
         world.spawn_batch((0..2_000).map(|index| {
             (
                 RigidBody2d::Static,
-                ball,
+                ball.clone(),
                 Transform2d::from_xy(index as f32 * 4.0, 0.0),
             )
         }));

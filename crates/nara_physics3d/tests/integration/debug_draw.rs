@@ -1,8 +1,8 @@
 use std::{f32::consts::FRAC_PI_2, num::NonZeroU32, time::Duration};
 
-use bevy_ecs::prelude::{Bundle, IntoScheduleConfigs, Res, ResMut};
 use nara_app::{App, CoreStage, PluginGroupBuilder, RuntimeTimeSettings};
 use nara_core::{Color, Quat, Vec3};
+use nara_ecs::{Bundle, IntoScheduleConfigs, Res, ResMut};
 use nara_physics3d::{
     Collider3d, ColliderOffset3d, CompoundCollider3d, Joint3d, JointKind3d, PHYSICS_3D_PLUGIN_ID,
     Physics3dPlugin, PhysicsDebugDraw3dConfig, PhysicsDebugDraw3dPlugin, PhysicsPose3d,

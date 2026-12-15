@@ -1,5 +1,8 @@
-use bevy_ecs::{component::Component, query::QueryData};
 use nara_core::Vec3;
+use nara_ecs::{
+    Component,
+    bevy_ecs::{self, query::QueryData},
+};
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
 use rapier3d::{
     math::Pose,

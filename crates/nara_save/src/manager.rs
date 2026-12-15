@@ -10,7 +10,7 @@
 //!
 //! ```
 //! # use nara_reflect::Schema;
-//! use bevy_ecs::error::Result as EcsResult;
+//! use nara_ecs::EcsResult;
 //! use nara_app::App;
 //! use nara_save::prelude::*;
 //!
@@ -28,11 +28,11 @@ use std::{
     time::Duration,
 };
 
-use bevy_ecs::prelude::{Res, ResMut, Resource};
 use nara_app::{
     App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, RealTime,
 };
 use nara_core::DocumentId;
+use nara_ecs::{Res, ResMut, Resource};
 use nara_reflect::Schema;
 
 use crate::{

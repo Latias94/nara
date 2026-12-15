@@ -3,9 +3,9 @@ use std::{
     f32::consts::{PI, TAU},
 };
 
-use bevy_ecs::prelude::{IntoScheduleConfigs, Res, ResMut, Resource};
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_core::{Color, Vec3};
+use nara_ecs::{IntoScheduleConfigs, Res, ResMut, Resource};
 use nara_render_core::{
     DEBUG_DRAW_PLUGIN_ID, DebugDraw3d, DebugDrawDeveloperSet, DebugDrawLayers,
     DeveloperDebugGeometry,

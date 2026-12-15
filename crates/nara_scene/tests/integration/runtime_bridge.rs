@@ -5,11 +5,12 @@ use nara_asset::AssetPlugin;
 use nara_core::{AssetId, EntityUuid, Vec2};
 use nara_ecs::{Changed, Component, Entity, Query, ResMut, Resource, Schedule, World};
 use nara_reflect::{
-    ActionDescriptor, ActionId, ActionParamSchema, ComponentFieldPath, ComponentRegistryPlugin,
+    ActionDescriptor, ActionParamSchema, ComponentFieldPath, ComponentRegistryPlugin,
     ComponentTypeId, ComponentValue, ComponentValueKind, RegisterRuntimeAccess,
     RegisterRuntimeAction, RegisterSchema, RuntimeAccessError, RuntimeAccessOperation,
-    RuntimeAccessRegistrationError, RuntimeActionError, RuntimeActionQueue, RuntimeActionRegistry,
-    RuntimeCapabilities, RuntimeComponentPermissions, Schema, drain_runtime_action_queue,
+    RuntimeAccessRegistrationError, RuntimeActionError, RuntimeActionId, RuntimeActionQueue,
+    RuntimeActionRegistry, RuntimeCapabilities, RuntimeComponentPermissions, Schema,
+    drain_runtime_action_queue,
 };
 use nara_scene::{
     LiveEntityAddress, SceneAsset, SceneInstanceId, SceneManager, SceneMember, ScenePlugin,
@@ -209,7 +210,7 @@ fn list(
 
 fn action_descriptor(id: &str, params: Vec<ActionParamSchema>) -> ActionDescriptor {
     ActionDescriptor {
-        id: ActionId::new(id).unwrap(),
+        id: RuntimeActionId::new(id).unwrap(),
         doc: "Fixture action".into(),
         params,
         side_effects: true,
@@ -241,7 +242,7 @@ fn register_record_action(app: &mut App) -> ActionDescriptor {
     descriptor
 }
 
-fn invoke(action: &ActionId, args: BTreeMap<String, ComponentValue>) -> RuntimeOp {
+fn invoke(action: &RuntimeActionId, args: BTreeMap<String, ComponentValue>) -> RuntimeOp {
     RuntimeOp::InvokeAction {
         action: action.clone(),
         args,
@@ -1178,8 +1179,8 @@ fn a_scene_switch_rechecks_the_revision_before_the_next_operation() {
 fn deferred_action_queue_is_bounded_and_acknowledges_committed_calls() {
     let mut fixture = Fixture::new();
     let record = register_record_action(&mut fixture.app);
-    assert!(ActionId::new("").is_err());
-    assert!(ActionId::new("physics / apply").is_err());
+    assert!(RuntimeActionId::new("").is_err());
+    assert!(RuntimeActionId::new("physics / apply").is_err());
     let world = fixture.world();
     assert!(!world.contains_resource::<RuntimeActionQueue>());
     world.init_resource::<RuntimeActionQueue>();

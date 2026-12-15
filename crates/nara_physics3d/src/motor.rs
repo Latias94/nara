@@ -1,13 +1,11 @@
 use std::time::Duration;
 
-use bevy_ecs::{
-    change_detection::{DetectChanges, Ref, Tick},
-    entity::EntityHashMap,
-    prelude::{Component, Entity, Has, Local, Query, Res, ResMut},
-    query::QueryData,
-};
 use nara_app::FixedTime;
 use nara_core::Vec3;
+use nara_ecs::{
+    Component, DetectChanges, Entity, EntityHashMap, Has, Local, Query, Ref, Res, ResMut,
+    bevy_ecs::{self, change_detection::Tick, query::QueryData},
+};
 use nara_scene::{
     EntityIdentity, EntityOrderKey,
     spatial::{ChildOf, Transform3d},
@@ -128,7 +126,7 @@ pub(super) struct DerivedController {
 pub(super) fn drive_characters(
     time: Res<FixedTime>,
     mut physics: ResMut<PhysicsWorld3d>,
-    entities: Query<(Entity, Option<&EntityIdentity>), bevy_ecs::query::With<CharacterMotor3d>>,
+    entities: Query<(Entity, Option<&EntityIdentity>), nara_ecs::With<CharacterMotor3d>>,
     mut characters: Query<MotorInput>,
     owners: Query<&PhysicsBodyOwner3d>,
     mut ordered: Local<Vec<(EntityOrderKey, Entity)>>,

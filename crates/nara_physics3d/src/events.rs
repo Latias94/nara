@@ -1,7 +1,7 @@
-use bevy_ecs::prelude::{Entity, Message, Messages, ResMut};
-use bevy_ecs::system::SystemParam;
 use nara_app::{App, PluginError};
 use nara_core::Vec3;
+use nara_ecs::SystemParam;
+use nara_ecs::{Entity, Message, Messages, ResMut};
 use nara_physics::ContactPair;
 
 /// Solid colliders began or ended touching. Pairs use identity order, and stopped pairs can

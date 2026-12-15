@@ -1,3 +1,62 @@
+#[cfg(all(
+    feature = "desktop-winit",
+    feature = "render-wgpu",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+#[test]
+fn configured_window_is_installed_and_can_be_replaced_in_place() {
+    use nara::{
+        DefaultPlugins,
+        app::App,
+        window::{Window, WindowPlugin, WindowResolution},
+    };
+
+    let window = Window::new("Configured", WindowResolution::new(800, 600)).with_resizable(false);
+    let plugins = DefaultPlugins::headless().with_window(window.clone());
+    let mut app = App::new();
+    app.add_plugins(plugins.clone()).unwrap();
+    let world = app.world_mut().unwrap();
+    assert_eq!(world.query::<&Window>().single(world).unwrap(), &window);
+
+    let replacement = Window::new("Replacement", WindowResolution::new(1024, 768));
+    let mut app = App::new();
+    app.add_plugins(plugins.set(WindowPlugin {
+        primary_window: Some(replacement.clone()),
+    }))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    assert_eq!(
+        world.query::<&Window>().single(world).unwrap(),
+        &replacement
+    );
+}
+
+#[cfg(all(
+    feature = "supervised-play",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+#[test]
+fn live_bridge_is_a_typed_plugin_with_the_window_endpoint() {
+    use nara::{
+        LiveBridgePlugin,
+        app::{App, PluginGroupBuilder, PluginId},
+        window::winit::supervised::LiveBridgePlugin as Endpoint,
+    };
+
+    assert_eq!(std::mem::size_of::<LiveBridgePlugin>(), 0);
+    let mut app = App::new();
+    app.add_plugins(
+        PluginGroupBuilder::new()
+            .add(LiveBridgePlugin)
+            .disable::<LiveBridgePlugin>(),
+    )
+    .unwrap();
+    assert!(!app.world().contains_resource::<Endpoint>());
+    app.add_plugins(LiveBridgePlugin).unwrap();
+    assert!(app.has_plugin(PluginId::new("nara.live-bridge")));
+    assert!(app.world().contains_resource::<Endpoint>());
+}
+
 #[cfg(feature = "scene-cooked")]
 #[test]
 fn minimal_plugins_can_disable_scene_plugin() {

@@ -97,6 +97,7 @@ jobs:
           python-version: 3.13.17
       - name: Install Linux dependencies
         run: >-
+          sudo rm -f /etc/apt/sources.list.d/microsoft* &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
           libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev libxkbcommon-dev pkg-config
@@ -156,6 +157,7 @@ jobs:
           python-version: 3.13.17
       - name: Install Linux dependencies
         run: >-
+          sudo rm -f /etc/apt/sources.list.d/microsoft* &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
           libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev pkg-config
@@ -179,7 +181,7 @@ jobs:
   workspace:
     name: Workspace (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
@@ -219,6 +221,7 @@ jobs:
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: >-
+          sudo rm -f /etc/apt/sources.list.d/microsoft* &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
           libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev libxkbcommon-dev pkg-config
@@ -347,6 +350,7 @@ jobs:
       - name: Install Linux device and software Vulkan dependencies
         if: runner.os == 'Linux'
         run: >-
+          sudo rm -f /etc/apt/sources.list.d/microsoft* &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
           libasound2-dev libfontconfig1-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-0 mesa-vulkan-drivers pkg-config xauth xvfb
@@ -643,6 +647,7 @@ jobs:
           cache-on-failure: true
       - name: Install browser delivery and analysis tools
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft* &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends libasound2-dev libudev-dev pkg-config
           bash tools/ci/install_wasm_opt.sh
@@ -701,6 +706,7 @@ jobs:
           cache-on-failure: true
       - name: Install Linux device libraries
         run: >-
+          sudo rm -f /etc/apt/sources.list.d/microsoft* &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
           libasound2-dev libudev-dev pkg-config
@@ -742,6 +748,7 @@ jobs:
           cache-on-failure: true
       - name: Install Linux dependencies
         run: >-
+          sudo rm -f /etc/apt/sources.list.d/microsoft* &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
           libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev libxkbcommon-dev pkg-config
@@ -776,6 +783,7 @@ jobs:
           cache-on-failure: true
       - name: Install Linux dependencies
         run: >-
+          sudo rm -f /etc/apt/sources.list.d/microsoft* &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
           libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev libxkbcommon-dev pkg-config

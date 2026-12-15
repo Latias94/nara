@@ -303,7 +303,7 @@ fn sensors_and_body_activation_use_distinct_configured_colors() {
         .spawn((
             Transform2d::from_xy(-50.0, 0.0),
             RigidBody2d::Dynamic,
-            shape,
+            shape.clone(),
             Velocity2d {
                 linear: Vec2::X,
                 angular: 0.0,
@@ -314,17 +314,19 @@ fn sensors_and_body_activation_use_distinct_configured_colors() {
         .spawn((
             Transform2d::from_xy(-10.0, 0.0),
             RigidBody2d::Dynamic,
-            shape,
+            shape.clone(),
         ))
         .id();
     let kinematic = world
         .spawn((
             Transform2d::from_xy(0.0, 0.0),
             RigidBody2d::KinematicPosition,
-            shape,
+            shape.clone(),
         ))
         .id();
-    let fixed = world.spawn((Transform2d::from_xy(10.0, 0.0), shape)).id();
+    let fixed = world
+        .spawn((Transform2d::from_xy(10.0, 0.0), shape.clone()))
+        .id();
     let sensor = world
         .spawn((
             Transform2d::from_xy(20.0, 0.0),

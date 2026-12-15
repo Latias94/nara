@@ -367,7 +367,7 @@ fn directional_cookie_projection_matches_mesh_water_froxel_terrain_and_grass() {
     const SIDE: u32 = 96;
     let mut world = World::new();
     let camera = world.spawn(Camera3d::default()).id();
-    let projector = Transform3d::looking_to(Vec3::ZERO, Vec3::NEG_Y, Vec3::NEG_Z).unwrap();
+    let projector = Transform3d::from_looking_to(Vec3::ZERO, Vec3::NEG_Y, Vec3::NEG_Z).unwrap();
     let texture = ImageAsset::new(
         ImageExtent::new(2, 1),
         ImageFormat::Rgba8,
@@ -461,7 +461,7 @@ fn directional_cookie_projection_matches_mesh_water_froxel_terrain_and_grass() {
 fn black_spot_cookie_blocks_light_on_mesh_water_and_froxel() {
     let mut world = World::new();
     let camera = world.spawn(Camera3d::default()).id();
-    let projector = Transform3d::looking_to(Vec3::Y * 4.0, Vec3::NEG_Y, Vec3::NEG_Z).unwrap();
+    let projector = Transform3d::from_looking_to(Vec3::Y * 4.0, Vec3::NEG_Y, Vec3::NEG_Z).unwrap();
     let light = world
         .spawn((
             SpotLight {
@@ -688,7 +688,8 @@ fn two_unshadowed_directional_lights_both_illuminate_water() {
         (0.6, Color::rgb(0.0, 0.0, 1.0)),
     ]
     .map(|(x, color)| {
-        let pose = Transform3d::looking_to(Vec3::ZERO, Vec3::new(x, -1.0, 0.0), Vec3::Y).unwrap();
+        let pose =
+            Transform3d::from_looking_to(Vec3::ZERO, Vec3::new(x, -1.0, 0.0), Vec3::Y).unwrap();
         world
             .spawn((
                 DirectionalLight {
@@ -882,7 +883,7 @@ fn local_light_highlights_and_ssr_use_opaque_geometry_without_steady_allocations
     world
         .entity_mut(spot)
         .insert(GlobalTransform3d::from_transform(
-            Transform3d::looking_to(spot_pose.translation, Vec3::Y, Vec3::Z).unwrap(),
+            Transform3d::from_looking_to(spot_pose.translation, Vec3::Y, Vec3::Z).unwrap(),
         ));
     let (away, _) = render.render(&world, camera, pose, projection);
     assert!(
@@ -1323,7 +1324,7 @@ fn textured_cliff_reflects_in_physically_lit_water() {
             shadows_enabled: false,
         },
         GlobalTransform3d::from_transform(
-            Transform3d::looking_to(Vec3::ZERO, -sun, Vec3::Y).unwrap(),
+            Transform3d::from_looking_to(Vec3::ZERO, -sun, Vec3::Y).unwrap(),
         ),
     ));
     world.spawn(AmbientLight {

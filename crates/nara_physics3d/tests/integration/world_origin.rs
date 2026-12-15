@@ -1,12 +1,8 @@
 use std::time::Duration;
 
-use bevy_ecs::{
-    entity_disabling::Disabled,
-    message::{Message, MessageCursor},
-    prelude::{Component, Entity, Messages},
-};
 use nara_app::App;
 use nara_core::{Quat, Vec3};
+use nara_ecs::{Component, Disabled, Entity, Message, MessageCursor, Messages};
 use nara_physics3d::{
     Buoyancy3d, Collider3d, CollisionEvent3d, ContactEvent3d, ExternalForceAtPoint3d,
     ExternalImpulseAtPoint3d, MassProperties3d, Physics3dPlugin, PhysicsArea3d, PhysicsWorld3d,

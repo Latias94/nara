@@ -3,10 +3,11 @@
 This directory contains the published `winit` 0.30.13 crate from crates.io. Its upstream Git
 revision is `e9809ef54b18499bb4f2cac945719ecc2a61061b`, also recorded in
 `.cargo_vcs_info.json`. The original Apache-2.0 license and upstream sources are retained.
-Registry download markers/checksums are not part of this path dependency. `rustfmt.toml` is
-restored from that same upstream revision so maintained files retain the original formatting;
-its unstable formatting options use the installed nightly rustfmt, separately from the qualified
-Rust 1.95.0 production compiler.
+Registry download markers/checksums are not part of this path dependency. `rustfmt-nightly.toml`
+retains the complete upstream configuration from that revision. Use it explicitly with
+`rustfmt +nightly --config-path vendor/winit/rustfmt-nightly.toml` when checking upstream style.
+`rustfmt.toml` contains the same stable options for `cargo +1.100.0 fmt --all`, which also
+visits this path dependency.
 
 ## Windows DPI Repair
 

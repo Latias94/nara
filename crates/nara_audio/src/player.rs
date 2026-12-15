@@ -1,19 +1,16 @@
 use std::{fmt, time::Duration};
 
-use bevy_ecs::{
-    lifecycle::HookContext,
-    prelude::{Changed, Component, Entity, EntityEvent, Query, Res, ResMut, With, World},
-    query::Has,
-    schedule::{IntoScheduleConfigs, Schedules},
-    system::{Commands, Local, SystemParam},
-    world::DeferredWorld,
-};
 use kira::{
     Panning, PlaybackRate, Tween,
     sound::{PlaybackState as KiraPlaybackState, static_sound::StaticSoundHandle},
 };
 use nara_app::{FixedTime, RealTime, RuntimeFrameStatus, RuntimeTimeSettings};
 use nara_asset::{AssetStates, Assets, Handle, LoadState};
+use nara_ecs::{
+    Changed, Commands, Component, Entity, EntityEvent, Has, IntoScheduleConfigs, Local, Query, Res,
+    ResMut, SystemParam, With, World,
+    bevy_ecs::{lifecycle::HookContext, schedule::Schedules, world::DeferredWorld},
+};
 use nara_scene::{
     WorldOriginRebase, WorldOriginRebaseSet,
     spatial::{ChildOf, GlobalTransform2d, GlobalTransform3d, InheritedVisibility, Transform2d},
@@ -890,10 +887,10 @@ pub(super) fn update_realtime_players(mut players: AudioPlayerUpdate) {
 mod tests {
     use std::cell::Cell;
 
-    use bevy_ecs::system::RunSystemOnce;
     use kira::{Frame, sound::static_sound::StaticSoundData};
     use nara_asset::allocate_anonymous_handle;
     use nara_core::Vec3;
+    use nara_ecs::bevy_ecs::system::RunSystemOnce;
 
     use crate::{AudioSendId, ReverbSendConfig};
 

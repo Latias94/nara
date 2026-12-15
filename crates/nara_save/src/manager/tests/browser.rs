@@ -1,4 +1,4 @@
-use bevy_ecs::world::World;
+use nara_ecs::World;
 use web_sys::{
     js_sys::{Promise, futures::JsFuture},
     wasm_bindgen::{JsValue, prelude::wasm_bindgen},

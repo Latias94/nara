@@ -1,13 +1,10 @@
 use crate::events::PhysicsMessages3d;
-use bevy_ecs::{
-    change_detection::DetectChanges,
-    entity::EntityHashSet,
-    error::warn,
-    prelude::{Commands, Entity, Local, Query, Res, ResMut, With},
-    query::QueryData,
-    world::EntityWorldMut,
-};
 use nara_app::{FixedTime, SpatialDiscontinuity};
+use nara_ecs::{
+    Commands, DetectChanges, Entity, EntityHashSet, EntityWorldMut, Local, Query, Res, ResMut,
+    With,
+    bevy_ecs::{self, error::warn, query::QueryData},
+};
 use nara_physics::PhysicsInterpolationSettings;
 use nara_scene::{EntityOrderKey, spatial::Transform3d};
 use rapier3d::prelude::RigidBodyType;

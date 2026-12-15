@@ -493,14 +493,33 @@ def tool_commands(root):
                 yield f"{document}:{line_number}", shlex.split(match[1]), None
 
 
-def check_tool_targets(root=Path(".")):
+def check_ecs_dependencies(packages):
+    # Cargo reports the original package name even for renamed and inherited dependencies.
+    for package in packages:
+        if package["name"] in {"nara_ecs", "nara_ecs_derive", "nara_app"}:
+            continue
+        for dependency in package["dependencies"]:
+            if dependency["name"] in {"bevy_ecs", "bevy_ecs_macro_logic"}:
+                kind = dependency["kind"] or "normal"
+                raise SystemExit(
+                    f'{package["name"]} has a direct {kind} dependency on {dependency["name"]}. '
+                    'Use nara_ecs instead.'
+                )
+
+
+def check_workspace_manifests(root=Path(".")):
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
         cwd=root, encoding="utf-8",
     ))
-    packages_by_name = {package["name"]: package for package in metadata["packages"]}
+    check_ecs_dependencies(metadata["packages"])
+    check_tool_targets(root, metadata["packages"])
+
+
+def check_tool_targets(root, packages):
+    packages_by_name = {package["name"]: package for package in packages}
     packages_by_manifest = {
-        Path(package["manifest_path"]).resolve(): package for package in metadata["packages"]
+        Path(package["manifest_path"]).resolve(): package for package in packages
     }
     selectors = {"-p", "--package", "--path", "--bin", "--example", "--manifest-path"}
     for location, (command, *arguments), required_binary in tool_commands(root):
@@ -977,6 +996,7 @@ def main(argv=None):
     parser.add_argument("--skip-webgpu-tests", action="store_true",
                         help="Skip the WebGPU shader unit-test build and run")
     args = parser.parse_args(argv)
+    check_workspace_manifests()
     check_packaging_escapes()
     check_core_dependency_boundaries()
     check_network_boundaries()
@@ -1118,7 +1138,6 @@ def main(argv=None):
             check_dependencies(package, DEPENDENCY_BANS, "--all-features", "--target", "all")
     check_locked_versions()
     check_fret_adr()
-    check_tool_targets()
     check_rust_sources()
     check_source_size()
     check_release_files()

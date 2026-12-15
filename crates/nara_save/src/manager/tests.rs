@@ -139,8 +139,8 @@ mod native {
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    use bevy_ecs::world::World;
     use nara_app::tasks::block_on;
+    use nara_ecs::World;
     use nara_reflect::{ComponentCodecError, ComponentValue, ComponentValueRef, TypeSchema};
 
     use super::*;
@@ -805,7 +805,7 @@ mod native {
 
     #[test]
     fn independent_modules_register_each_schema_once() {
-        use bevy_ecs::schedule::Schedules;
+        use nara_ecs::bevy_ecs::schedule::Schedules;
 
         let mut app = App::new();
         let name = format!("test-{}", SaveOperationId::generate().unwrap().0);

@@ -464,7 +464,7 @@ fn ecs_stream_reports_typed_errors_and_retries_on_manual_play() {
 
 #[test]
 fn entity_cloning_reuses_the_stream_and_creates_an_independent_voice() {
-    use bevy_ecs::entity::EntityCloner;
+    use nara_ecs::bevy_ecs::entity::EntityCloner;
 
     let mut app = App::new();
     app.add_plugin(AudioPlugin::mock()).unwrap();

@@ -9,9 +9,9 @@ use nara_ecs::{Entity, Resource, World, bevy_ecs::world::WorldId};
 #[cfg(any(feature = "serde", feature = "postcard"))]
 use nara_reflect::ComponentValueDecodeBudget;
 use nara_reflect::{
-    ActionDescriptor, ActionId, ActionParamSchema, ComponentFieldPath, ComponentFieldPathSegment,
+    ActionDescriptor, ActionParamSchema, ComponentFieldPath, ComponentFieldPathSegment,
     ComponentTypeId, ComponentValue, FieldScope, RuntimeAccessError, RuntimeActionError,
-    RuntimeActionRegistry, RuntimeCapabilities, RuntimeComponentCapability,
+    RuntimeActionId, RuntimeActionRegistry, RuntimeCapabilities, RuntimeComponentCapability,
 };
 use thiserror::Error;
 
@@ -174,7 +174,7 @@ pub enum RuntimeOp {
         component: ComponentTypeId,
     },
     InvokeAction {
-        action: ActionId,
+        action: RuntimeActionId,
         #[cfg_attr(
             any(feature = "serde", feature = "postcard"),
             serde(deserialize_with = "wire::deserialize_action_args")

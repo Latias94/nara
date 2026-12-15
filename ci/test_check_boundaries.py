@@ -645,7 +645,7 @@ class ToolTargetTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.metadata = {"packages": [
-            {"name": name, "manifest_path": str(self.root / path / "Cargo.toml"),
+            {"name": name, "dependencies": [], "manifest_path": str(self.root / path / "Cargo.toml"),
              "targets": [{"name": target, "kind": [kind]}]}
             for name, path, target, kind in (
                 ("nara", ".", "nara", "lib"),
@@ -660,13 +660,31 @@ class ToolTargetTests(unittest.TestCase):
         with patch.object(check_boundaries, "TOOL_COMMAND_DOCS", ("README.md",)), patch.object(
             check_boundaries.subprocess, "check_output", return_value=json.dumps(self.metadata),
         ) as metadata:
-            check_boundaries.check_tool_targets(self.root)
+            check_boundaries.check_workspace_manifests(self.root)
         metadata.assert_called_once_with(
             ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
             cwd=self.root, encoding="utf-8",
         )
 
     def test_accepts_the_resolved_binary_and_example_owners(self):
+        self.check()
+
+    def test_rejects_direct_ecs_dependencies_even_when_renamed_or_target_specific(self):
+        for name in ("bevy_ecs", "bevy_ecs_macro_logic"):
+            for kind in (None, "dev", "build"):
+                with self.subTest(name=name, kind=kind):
+                    self.metadata["packages"][0]["dependencies"] = [
+                        {"name": name, "rename": "ecs", "kind": kind, "target": "cfg(unix)"}
+                    ]
+                    with self.assertRaisesRegex(SystemExit, f"nara has a direct .* dependency on {name}"):
+                        self.check()
+
+    def test_accepts_ecs_owners_and_facade_clients(self):
+        check_boundaries.check_ecs_dependencies([
+            {"name": name, "dependencies": [{"name": "bevy_ecs"}, {"name": "bevy_ecs_macro_logic"}]}
+            for name in ("nara_ecs", "nara_ecs_derive", "nara_app")
+        ])
+        self.metadata["packages"][0]["dependencies"] = [{"name": "nara_ecs"}]
         self.check()
 
     def test_rejects_a_stale_qualifier_package(self):

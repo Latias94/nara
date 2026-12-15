@@ -588,6 +588,7 @@ impl FileDropEvent {
 
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "runtime", derive(nara_ecs::Message))]
 pub enum WindowEvent {
     Occluded {
         window_id: WindowId,

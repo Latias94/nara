@@ -49,7 +49,7 @@ fn low_light_toe_retains_starry_night_and_bright_to_dim_adaptation() {
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let image_packet = RenderImagePacket::new(image, extent).unwrap();
     let source = RenderFrameSourceGeneration::try_acquire().unwrap();
-    let pose = Transform3d::looking_to(Vec3::ZERO, Vec3::Y, Vec3::Z).unwrap();
+    let pose = Transform3d::from_looking_to(Vec3::ZERO, Vec3::Y, Vec3::Z).unwrap();
     let projection = Projection3d::Perspective {
         fov_y: 0.9,
         near: 0.1,

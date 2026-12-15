@@ -250,7 +250,7 @@ fn same_tree_entities_render_four_seasons_without_mesh_uploads() {
             intensity: 3.2,
             shadows_enabled: true,
         },
-        Transform3d::looking_to(Vec3::ZERO, Vec3::new(0.43, -0.81, -0.31), Vec3::Y).unwrap(),
+        Transform3d::from_looking_to(Vec3::ZERO, Vec3::new(0.43, -0.81, -0.31), Vec3::Y).unwrap(),
     ));
     world.spawn((
         Mesh3d::from_mesh(geometry::plane(Vec2::splat(160.0)).unwrap()),

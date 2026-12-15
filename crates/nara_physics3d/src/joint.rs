@@ -1,11 +1,7 @@
 use nara_scene::{EntityIdentity, EntityOrderKey};
 
-use bevy_ecs::{
-    component::Component,
-    entity::EntityHashMap,
-    prelude::{Entity, Query},
-};
 use nara_core::{Quat, Vec3};
+use nara_ecs::{Component, Entity, EntityHashMap, Query};
 use rapier3d::math::Rotation;
 use rapier3d::prelude::{
     GenericJoint, ImpulseJointHandle, InteractionGroups, JointAxesMask, JointAxis, PhysicsWorld,

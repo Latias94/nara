@@ -161,12 +161,6 @@ impl Transform3d {
         })
     }
 
-    /// Builds a unit-scale pose with local `-Z` aligned to `direction`.
-    #[must_use]
-    pub fn looking_to(translation: Vec3, direction: Vec3, up: Vec3) -> Option<Self> {
-        Self::from_looking_to(translation, direction, up)
-    }
-
     /// Rotates this transform in place so local `-Z` faces `target`. Returns `false` if inputs are
     /// degenerate or nearly parallel to `up`.
     pub fn look_at(&mut self, target: Vec3, up: Vec3) -> bool {
@@ -523,11 +517,11 @@ mod tests {
     }
 
     #[test]
-    fn looking_to_constructor_keeps_the_legacy_call_and_uniform_scale() {
+    fn from_looking_to_matches_fluent_rotation_and_preserves_position() {
         let position = Vec3::new(1.0, 2.0, 3.0);
         let local = Transform3d::from_looking_to(position, Vec3::X, Vec3::Y).unwrap();
         assert_eq!(
-            Transform3d::looking_to(position, Vec3::X, Vec3::Y),
+            Transform3d::from_translation(position).try_looking_to(Vec3::X, Vec3::Y),
             Some(local)
         );
         assert!(local.forward().abs_diff_eq(Vec3::X, 1e-6));

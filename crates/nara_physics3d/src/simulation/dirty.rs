@@ -1,12 +1,14 @@
-use bevy_ecs::{
-    change_detection::{ContiguousRef, DetectChanges, Mut, Ref, Tick},
-    entity::EntityHashSet,
-    entity_disabling::DefaultQueryFilters,
-    lifecycle::{AddEvent, Insert, Remove, RemoveEvent, RemovedComponents},
-    observer::{Observer, On},
-    prelude::{Component, Entity, Local, Or, Query, Res, ResMut, Resource, With, World},
-    query::ArchetypeFilter,
-    system::{SystemChangeTick, SystemParam, SystemState},
+use nara_ecs::{
+    Component, DetectChanges, Entity, EntityHashSet, Local, Mut, On, Or, Query, Ref,
+    RemovedComponents, Res, ResMut, Resource, SystemParam, With, World,
+    bevy_ecs::{
+        change_detection::{ContiguousRef, Tick},
+        entity_disabling::DefaultQueryFilters,
+        lifecycle::{AddEvent, Insert, Remove, RemoveEvent},
+        observer::Observer,
+        query::ArchetypeFilter,
+        system::{SystemChangeTick, SystemState},
+    },
 };
 use nara_scene::{
     EntityIdentity, EntityOrderKey,

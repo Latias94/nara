@@ -1,12 +1,5 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use bevy_ecs::{
-    change_detection::{DetectChanges, Ref, Tick},
-    entity::EntityHashSet,
-    prelude::{Bundle, Commands, Component, Entity, Local, Or, Query, Res, ResMut, With},
-    query::QueryData,
-    system::{EntityCommands, SystemParam},
-};
 use nara_app::{App, PluginError};
 use nara_asset::{
     Asset, AssetAppExt, AssetError, AssetProductRef, AssetServer, AssetSlotRevision, AssetStates,
@@ -18,6 +11,11 @@ use nara_asset::{
     },
 };
 use nara_core::{Affine3A, Mat3};
+use nara_ecs::{
+    Bundle, Commands, Component, DetectChanges, Entity, EntityCommands, EntityHashSet, Local, Or,
+    Query, Ref, Res, ResMut, SystemParam, With,
+    bevy_ecs::{self, change_detection::Tick, query::QueryData},
+};
 use nara_scene::{
     components::{Collider3dSource, MeshCollider3d, ModelScene3dSource},
     spatial::{ChildOf, GlobalTransform3d, Transform3d},

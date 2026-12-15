@@ -15,6 +15,8 @@ replaceable without changing game systems.
 
 - Expose `bevy_ecs = "=0.20.1"` through `nara_ecs`, including `#[require]`, hooks, observers, and
   `ChildOf`/`Children`. Enable its `async_executor` and `backtrace` features on non-`wasm32` targets.
+  **Enforced** by `ci/check_boundaries.py`, only `nara_ecs`, `nara_ecs_derive`, and `nara_app`
+  may depend directly on `bevy_ecs` or `bevy_ecs_macro_logic`, including dev and build dependencies.
   Use thin optional `bevy_tasks` 0.20 pools for `Future`-based work, with multithreaded pools on native.
   Games use `Event`, `EntityEvent`, and `On<E>` through the facade. Use `Allow<T>` for one disabling
   component or `query_including_disabled` to build a query state without world default filters.

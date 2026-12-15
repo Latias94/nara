@@ -1,8 +1,8 @@
 use std::{fmt, time::Duration};
 
-use bevy_ecs::prelude::Component;
 use kira::sound::{PlaybackState as KiraPlaybackState, static_sound::StaticSoundHandle};
 use nara_asset::{Assets, Handle};
+use nara_ecs::Component;
 
 use crate::{
     AudioBusId, AudioClip, AudioError, AudioMixer, PlaybackState,

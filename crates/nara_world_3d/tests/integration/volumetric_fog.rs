@@ -454,7 +454,7 @@ mod native {
             shadow_distance: 36.0,
             ..Default::default()
         });
-        let sun_pose = Transform3d::looking_to(Vec3::ZERO, Vec3::NEG_Y, Vec3::Z).unwrap();
+        let sun_pose = Transform3d::from_looking_to(Vec3::ZERO, Vec3::NEG_Y, Vec3::Z).unwrap();
         world.spawn((
             DirectionalLight {
                 color: Color::rgb(1.0, 0.83, 0.63),
@@ -541,7 +541,8 @@ mod native {
             ))
             .id();
         let spot_pose =
-            Transform3d::looking_to(Vec3::new(2.55, 1.65, -8.0), Vec3::NEG_Y, Vec3::Z).unwrap();
+            Transform3d::from_looking_to(Vec3::new(2.55, 1.65, -8.0), Vec3::NEG_Y, Vec3::Z)
+                .unwrap();
         let spot = world
             .spawn((
                 SpotLight {
