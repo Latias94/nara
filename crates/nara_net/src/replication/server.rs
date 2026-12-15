@@ -12,8 +12,8 @@ use crate::{
 };
 
 use super::{
-    InterestFilter, NetComponentRemoval, NetDelta, NetEntitySnapshot, NetSnapshot,
-    ReplicationEntity, ReplicationRegistry,
+    InterestFilter, NetComponentRemoval, NetDelta, NetEntityKey, NetEntitySnapshot, NetSnapshot,
+    ReplicationEntity, ReplicationPosition, ReplicationRegistry,
     client::build_state,
     snapshot::{Replica, ReplicaState, payload},
 };
@@ -44,12 +44,14 @@ pub struct ServerReplicator {
     pub(super) limits: NetDecodeLimits,
     history_size: NonZeroUsize,
     clients: BTreeMap<NetClientId, ClientHistory>,
+    disconnected: BTreeMap<NetClientId, NetTick>,
 }
 
 type Authority = BTreeMap<NetEntityId, (NetGeneration, bool)>;
 
 #[derive(Default)]
 struct ClientHistory {
+    last_sent_tick: Option<NetTick>,
     acknowledged: Option<NetTick>,
     sent: VecDeque<Sent>,
     /// Includes entities outside interest, so a visibility change cannot look like ID reuse.
@@ -71,6 +73,7 @@ impl ServerReplicator {
             limits,
             history_size,
             clients: BTreeMap::new(),
+            disconnected: BTreeMap::new(),
         }
     }
 
@@ -80,12 +83,30 @@ impl ServerReplicator {
 
     pub fn connect(&mut self, client: NetClientId, peer: &NetHandshake) -> Result<(), NetError> {
         self.handshake.verify(peer)?;
-        self.clients.entry(client).or_default();
+        self.clients.entry(client).or_insert_with(|| ClientHistory {
+            last_sent_tick: self.disconnected.remove(&client),
+            ..Default::default()
+        });
         Ok(())
     }
 
     pub fn disconnect(&mut self, client: NetClientId) {
-        self.clients.remove(&client);
+        if let Some(tick) = self.clients.remove(&client).and_then(|h| h.last_sent_tick) {
+            self.disconnected.insert(client, tick);
+        }
+    }
+
+    /// Discard this peer's baselines, including in-flight ACKs. The next packet is a full
+    /// snapshot. Keep client history at least as long as server history, or request a
+    /// resync when a delta refers to a baseline the client has already evicted.
+    pub fn request_resync(&mut self, client: NetClientId) -> Result<(), NetError> {
+        let history = self
+            .clients
+            .get_mut(&client)
+            .ok_or(NetError::HandshakeRequired)?;
+        history.acknowledged = None;
+        history.sent.clear();
+        Ok(())
     }
 
     pub fn acknowledged(&self, client: NetClientId) -> Option<NetTick> {
@@ -141,7 +162,14 @@ impl ServerReplicator {
             &limits,
             self.prepared.as_ref().map(|p| &p.state),
         )?;
-        self.install_tick(tick, entities.to_vec(), state)
+        self.install_tick(
+            tick,
+            entities
+                .iter()
+                .map(|e| (e.state.entity, e.position))
+                .collect(),
+            state,
+        )
     }
 
     pub(super) fn check_tick(&self, tick: NetTick) -> Result<(), NetError> {
@@ -159,11 +187,11 @@ impl ServerReplicator {
     pub(super) fn install_tick(
         &mut self,
         tick: NetTick,
-        entities: Vec<ReplicationEntity>,
+        entities: Vec<(NetEntityKey, Option<ReplicationPosition>)>,
         state: ReplicaState,
     ) -> Result<(), NetError> {
         let authority = validate_authority(
-            &entities,
+            entities.iter().map(|row| row.0),
             self.prepared
                 .as_ref()
                 .map_or(&BTreeMap::new(), |p| &p.authority),
@@ -200,9 +228,20 @@ impl ServerReplicator {
             AuthorityInput::Prepared(prepared),
             |_| {
                 let mut visible = ReplicaState::new();
-                for row in prepared.entities.iter().filter(|row| filter.includes(row)) {
-                    let id = row.state.entity.id;
-                    visible.insert(id, prepared.state[&id].clone());
+                for &(key, position) in &prepared.entities {
+                    let row = &prepared.state[&key.id];
+                    // Only custom filters need the public, owned component representation.
+                    let included = match filter {
+                        InterestFilter::Custom(predicate) => predicate(&ReplicationEntity {
+                            state: row.row(key.id),
+                            position,
+                        }),
+                        _ => filter.includes_position(position),
+                    };
+                    if !included {
+                        continue;
+                    }
+                    visible.insert(key.id, row.clone());
                     cap("visible entities", visible.len(), self.limits.max_entities)?;
                 }
                 Ok(visible)
@@ -264,7 +303,7 @@ impl ServerReplicator {
 
 pub(super) struct PreparedTick {
     tick: NetTick,
-    entities: Vec<ReplicationEntity>,
+    entities: Vec<(NetEntityKey, Option<ReplicationPosition>)>,
     pub(super) state: ReplicaState,
     authority: Arc<Authority>,
 }
@@ -284,22 +323,26 @@ impl ClientHistory {
         input: AuthorityInput<'_>,
         build: impl FnOnce(Option<&ReplicaState>) -> Result<ReplicaState, NetError>,
     ) -> Result<NetPacket, NetError> {
-        if let Some(current) = self.sent.back().filter(|current| tick <= current.tick) {
+        if let Some(current) = self.last_sent_tick.filter(|&current| tick <= current) {
             return Err(NetError::StalePacket {
                 received: tick,
-                current: current.tick,
+                current,
             });
         }
         // A client using only prepared ticks shares the session generation ledger.
         // Mixing in individual ticks requires preserving its own additional ID history.
         let authority = match input {
             AuthorityInput::Prepared(tick) if !self.individual => tick.authority.clone(),
-            AuthorityInput::Prepared(tick) => {
-                Arc::new(validate_authority(&tick.entities, &self.authority, limits)?)
-            }
-            AuthorityInput::Individual(rows) => {
-                Arc::new(validate_authority(rows, &self.authority, limits)?)
-            }
+            AuthorityInput::Prepared(tick) => Arc::new(validate_authority(
+                tick.entities.iter().map(|row| row.0),
+                &self.authority,
+                limits,
+            )?),
+            AuthorityInput::Individual(rows) => Arc::new(validate_authority(
+                rows.iter().map(|row| row.state.entity),
+                &self.authority,
+                limits,
+            )?),
         };
         let baseline = self
             .sent
@@ -352,6 +395,7 @@ impl ClientHistory {
             });
         self.individual |= matches!(input, AuthorityInput::Individual(_));
         self.authority = authority;
+        self.last_sent_tick = Some(tick);
         self.sent.push_back(Sent {
             tick,
             state,
@@ -365,7 +409,7 @@ impl ClientHistory {
 }
 
 fn validate_authority(
-    entities: &[ReplicationEntity],
+    entities: impl ExactSizeIterator<Item = NetEntityKey>,
     prior: &Authority,
     limits: &NetDecodeLimits,
 ) -> Result<Authority, NetError> {
@@ -378,8 +422,7 @@ fn validate_authority(
     for (_, present) in next.values_mut() {
         *present = false;
     }
-    for row in entities {
-        let key = row.state.entity;
+    for key in entities {
         key.validate()?;
         if let Some(&(generation, present)) = prior.get(&key.id)
             && (key.generation < generation || (key.generation == generation && !present))

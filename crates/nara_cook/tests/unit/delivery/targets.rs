@@ -142,7 +142,7 @@ fn host_web_host_delivery_keeps_release_catalogs_and_cached_bundles_separate() {
             &mut emit,
         )
         .unwrap();
-        let roots = cooker.resolve_roots(profile).unwrap();
+        let roots = cooker.resolve_roots(profile, &mut || false).unwrap();
         let pack = cooker
             .build_pack(&roots.scenes, &roots.assets, &mut || false)
             .unwrap();

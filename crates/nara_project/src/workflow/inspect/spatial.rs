@@ -30,6 +30,8 @@ pub use query::{
 #[cfg(feature = "replay")]
 pub(in crate::workflow) use verify::verify_static_spatial_with_context;
 pub use verify::{StaticSpatialVerification, verify_static_spatial};
+#[cfg(feature = "replay")]
+pub(in crate::workflow) use {digest::digest_interruptible, query::query_interruptible};
 
 struct SpatialScene<'a> {
     index: &'a Inspection,
@@ -47,6 +49,7 @@ impl<'a> SpatialScene<'a> {
     fn open(
         context: &'a InspectionContext,
         selector: Option<&str>,
+        stop: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Self>, InspectError> {
         let manifest = context.session.manifest();
         let index = &context.index;
@@ -84,7 +87,7 @@ impl<'a> SpatialScene<'a> {
             Ok(source) => source,
             Err(error) => return Err(error.with_context(diagnostics)),
         };
-        let expanded = expand(index, asset, &source, catalog, &mut diagnostics);
+        let expanded = expand(index, asset, &source, catalog, &mut diagnostics, stop)?;
         let snapshot = expanded.as_ref().map_or_else(
             || AuthoringSpatialSnapshot::from_document_without_prefabs(source.id, &source, catalog),
             |expanded| {
@@ -113,8 +116,10 @@ impl<'a> SpatialScene<'a> {
     fn required(
         context: &'a InspectionContext,
         selector: Option<&str>,
+        stop: &mut dyn FnMut() -> bool,
     ) -> Result<Self, InspectError> {
-        Self::open(context, selector)?.ok_or_else(|| no_scene(DiagnosticSeverity::Error).into())
+        Self::open(context, selector, stop)?
+            .ok_or_else(|| no_scene(DiagnosticSeverity::Error).into())
     }
 
     fn document(&self) -> &SceneDocument {

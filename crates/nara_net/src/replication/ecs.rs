@@ -155,7 +155,16 @@ impl EcsClientReplicator {
         // Bevy cascades despawn through ChildOf. Detach first so a retired parent
         // cannot destroy host presentation or a surviving replica.
         for child in edits.detach {
-            world.entity_mut(child).remove::<ChildOf>();
+            let mut child = world.entity_mut(child);
+            #[cfg(feature = "rollback")]
+            if !self
+                .entities
+                .key(child.id())
+                .is_some_and(|key| edits.retire.binary_search(&key.id).is_ok())
+            {
+                promote_world_transform(&mut child);
+            }
+            child.remove::<ChildOf>();
         }
         for id in edits.retire {
             world.despawn(self.entities.remove(id));
@@ -269,6 +278,28 @@ impl EcsClientReplicator {
             }
         }
         Ok(edits)
+    }
+}
+
+// The scene data dependency is available in the rollback profile.
+#[cfg(feature = "rollback")]
+fn promote_world_transform(child: &mut EntityWorldMut<'_>) {
+    use nara_scene_data::spatial::{
+        GlobalTransform2d, GlobalTransform3d, Transform2d, Transform3d,
+    };
+    if let Some(global) = child.get::<GlobalTransform3d>().copied()
+        && let Some(mut local) = child.get_mut::<Transform3d>()
+    {
+        *local = global.to_transform().unwrap_or_else(|| Transform3d {
+            translation: global.translation(),
+            rotation: global.rotation(),
+            scale: global.scale(),
+        });
+    }
+    if let Some(global) = child.get::<GlobalTransform2d>().copied()
+        && let Some(mut local) = child.get_mut::<Transform2d>()
+    {
+        *local = global.to_transform();
     }
 }
 

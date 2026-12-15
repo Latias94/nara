@@ -14,6 +14,8 @@ use nara_core::{EntityUuid, Vec2, Vec3};
 
 pub use output::{open_regular, validate_png_output};
 
+pub const DEFAULT_CHANNEL_TOLERANCE: u8 = 2;
+
 #[derive(Clone, Copy, Debug)]
 pub enum CameraOverride {
     ThreeD {
@@ -194,7 +196,7 @@ impl Default for CaptureSettings {
             backend: Backend::Auto,
             compare: None,
             budget: Budget {
-                channel_tolerance: 2,
+                channel_tolerance: DEFAULT_CHANNEL_TOLERANCE,
                 max_channel_diff: None,
                 max_mean_abs_error: None,
                 max_outlier_ratio: None,
@@ -505,16 +507,16 @@ impl CaptureSettings {
                 "use --camera or a single --camera-2d / --camera-3d override".into(),
             ));
         }
-        for camera in self
-            .camera
-            .into_iter()
-            .chain(self.cameras.iter().filter_map(|target| match target {
-                CameraTarget::Override(camera) => Some(*camera),
-                _ => None,
-            }))
-        {
-            if let CameraOverride::TwoD { zoom, .. } = camera {
-                viewport_height(self.height, zoom).map_err(Error::Camera)?;
+        if let Some(camera) = self.camera {
+            validate_camera_override(camera, Some(self.height)).map_err(Error::Camera)?;
+        }
+        for target in &self.cameras {
+            match target {
+                CameraTarget::Override(camera) => {
+                    validate_camera_override(*camera, Some(self.height)).map_err(Error::Camera)?
+                }
+                CameraTarget::Name(name) => validate_camera_name(name).map_err(Error::Camera)?,
+                CameraTarget::Uuid(_) => {}
             }
         }
         if self.compare.is_some() && !self.budget.has_limit() {
@@ -522,7 +524,11 @@ impl CaptureSettings {
                 "--compare requires an explicit --max-channel-diff, --max-mean-abs-error, or --max-outlier-ratio",
             ));
         }
-        if self.compare.is_none() && (self.budget.has_limit() || self.explicit_channel_tolerance) {
+        if self.compare.is_none()
+            && (self.budget.has_limit()
+                || self.explicit_channel_tolerance
+                || self.budget.channel_tolerance != DEFAULT_CHANNEL_TOLERANCE)
+        {
             return Err(Error::Comparison(
                 "comparison tolerances require --compare <ref.png>",
             ));
@@ -600,14 +606,53 @@ fn parse_camera_target(value: &str) -> Result<CameraTarget, String> {
         return camera_3d(spec).map(CameraTarget::Override);
     }
     if let Some(name) = value.strip_prefix("name:") {
-        if name.is_empty() {
-            return Err("--camera name must not be empty".into());
-        }
+        validate_camera_name(name)?;
         return Ok(CameraTarget::Name(name.into()));
     }
+    validate_camera_name(value)?;
     Ok(value
         .parse()
         .map_or_else(|_| CameraTarget::Name(value.into()), CameraTarget::Uuid))
+}
+
+fn validate_camera_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("--camera name must not be empty".into());
+    }
+    Ok(())
+}
+
+// During option parsing the final viewport height may not yet be known.
+fn validate_camera_override(camera: CameraOverride, height: Option<u32>) -> Result<(), String> {
+    match camera {
+        CameraOverride::TwoD { center, zoom } => {
+            if !center.is_finite() {
+                return Err("--camera-2d requires finite x,y coordinates".into());
+            }
+            if !zoom.is_finite() || zoom <= 0.0 {
+                return Err("--camera-2d zoom must be finite and positive".into());
+            }
+            if let Some(height) = height {
+                viewport_height(height, zoom)?;
+            }
+        }
+        CameraOverride::ThreeD {
+            eye,
+            target,
+            fov_deg,
+        } => {
+            if !eye.is_finite() || !target.is_finite() {
+                return Err("--camera-3d requires finite eye and target coordinates".into());
+            }
+            if eye == target {
+                return Err("--camera-3d eye and target must be different".into());
+            }
+            if !(1.0..=170.0).contains(&fov_deg) {
+                return Err("--camera-3d fov_deg requires a number in 1..=170".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn camera_override_argument(camera: CameraOverride) -> (&'static str, String) {
@@ -654,15 +699,14 @@ fn coordinates<const COUNT: usize>(input: &str) -> Option<[f32; COUNT]> {
 fn camera_2d(value: &str) -> Result<CameraOverride, String> {
     let (center, zoom) = value.split_once(':').unwrap_or((value, "1"));
     let center = coordinates(center).ok_or("--camera-2d requires finite x,y coordinates")?;
-    let zoom = zoom
-        .parse::<f32>()
-        .ok()
-        .filter(|zoom| zoom.is_finite() && *zoom > 0.0)
-        .ok_or("--camera-2d zoom must be finite and positive")?;
-    Ok(CameraOverride::TwoD {
+    let camera = CameraOverride::TwoD {
         center: Vec2::from_array(center),
-        zoom,
-    })
+        zoom: zoom
+            .parse()
+            .map_err(|_| "--camera-2d zoom must be finite and positive")?,
+    };
+    validate_camera_override(camera, None)?;
+    Ok(camera)
 }
 
 fn camera_3d(value: &str) -> Result<CameraOverride, String> {
@@ -676,19 +720,15 @@ fn camera_3d(value: &str) -> Result<CameraOverride, String> {
     let target = Vec3::from_array(
         coordinates(aim).ok_or("--camera-3d target requires finite x,y,z coordinates")?,
     );
-    if eye == target {
-        return Err("--camera-3d eye and target must be different".into());
-    }
-    let fov_deg = fov
-        .parse::<f32>()
-        .ok()
-        .filter(|v| (1.0..=170.0).contains(v))
-        .ok_or("--camera-3d fov_deg requires a number in 1..=170")?;
-    Ok(CameraOverride::ThreeD {
+    let camera = CameraOverride::ThreeD {
         eye,
         target,
-        fov_deg,
-    })
+        fov_deg: fov
+            .parse()
+            .map_err(|_| "--camera-3d fov_deg requires a number in 1..=170")?,
+    };
+    validate_camera_override(camera, None)?;
+    Ok(camera)
 }
 
 /// The capture result exchanged by the standalone GPU helper and the CLI.
@@ -1157,6 +1197,78 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn invalid_cameras_are_rejected_for_single_and_multi_view_requests() {
+        for camera in [
+            CameraOverride::TwoD {
+                center: Vec2::NAN,
+                zoom: 1.0,
+            },
+            CameraOverride::TwoD {
+                center: Vec2::ZERO,
+                zoom: -1.0,
+            },
+            CameraOverride::TwoD {
+                center: Vec2::ZERO,
+                zoom: f32::from_bits(1),
+            },
+            CameraOverride::ThreeD {
+                eye: Vec3::ZERO,
+                target: Vec3::ZERO,
+                fov_deg: 60.0,
+            },
+            CameraOverride::ThreeD {
+                eye: Vec3::NAN,
+                target: Vec3::ZERO,
+                fov_deg: 60.0,
+            },
+            CameraOverride::ThreeD {
+                eye: Vec3::X,
+                target: Vec3::ZERO,
+                fov_deg: 171.0,
+            },
+        ] {
+            let mut settings = CaptureSettings {
+                camera: Some(camera),
+                ..Default::default()
+            };
+            assert!(matches!(
+                settings.validate_request(None, None, false),
+                Err(CaptureValidationError::Camera(_))
+            ));
+            settings.camera = None;
+            settings.cameras.push(CameraTarget::Override(camera));
+            assert!(settings.validate().is_err());
+        }
+        for selector in [" ", "name:  ", "3d:0,0,0:0,0,0", "2d:1,2:0"] {
+            assert!(parse_camera_target(selector).is_err());
+        }
+        let settings = CaptureSettings {
+            cameras: vec![CameraTarget::Name("  ".into())],
+            ..Default::default()
+        };
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn channel_tolerance_requires_a_reference_even_without_cli_flags() {
+        let mut settings = CaptureSettings::default();
+        assert!(settings.validate().is_ok());
+        settings.budget.channel_tolerance = 3;
+        assert!(matches!(
+            settings.validate_request(None, None, false),
+            Err(CaptureValidationError::Comparison(_))
+        ));
+        settings
+            .parse_option(
+                "--channel-tolerance",
+                &mut [OsString::from("2")].into_iter(),
+            )
+            .unwrap();
+        assert_eq!(settings.budget.channel_tolerance, DEFAULT_CHANNEL_TOLERANCE);
+        assert!(settings.validate().is_err());
+    }
 
     #[test]
     fn typed_capture_bounds_cover_programmatic_requests() {

@@ -538,13 +538,14 @@ pub(crate) fn inspect_delivery_closure(
     additional: &[crate::source::IndexedAsset<'_>],
     catalog: &ComponentSchemaCatalog,
     diagnostics: &mut Vec<crate::diagnostics::Diagnostic>,
-    stop: &mut impl FnMut() -> bool,
+    (mode, stop): (crate::source::InspectionMode, &mut impl FnMut() -> bool),
 ) -> Result<Vec<DeliveryScene>, DeliveryError> {
     let pinned = profile.map_or(&[][..], |profile| profile.pinned_baked_scenes.as_slice());
     Cooker::for_inspection(index, catalog, pinned).inspect_closure(
         profile,
         additional,
         diagnostics,
+        mode,
         stop,
     )
 }
@@ -664,7 +665,7 @@ pub fn cook_capture_archive(
         .delivery
         .as_ref()
         .ok_or(DeliveryError::MissingDeliveryProfile)?;
-    let roots = cooker.resolve_roots(profile)?;
+    let roots = cooker.resolve_roots(profile, &mut stop)?;
     let pack = cooker.build_pack(&roots.scenes, &roots.assets, &mut stop)?;
     check_stop(&mut stop)?;
     let archive = tempfile::Builder::new()
@@ -697,7 +698,7 @@ fn cook_with_policy(
         .as_ref()
         .ok_or(DeliveryError::MissingDeliveryProfile)?;
     let mut cooker = prepare(&session, ExportTarget::Host, policy, &mut stop, &mut emit)?;
-    let roots = cooker.resolve_roots(profile)?;
+    let roots = cooker.resolve_roots(profile, &mut stop)?;
     let mut inputs = CookInputs::default();
     let pack = cooker.build_pack_with_inputs(
         &roots.scenes,
@@ -833,7 +834,7 @@ pub fn export_project_for_target_with_importers(
         &mut stop,
         &mut emit,
     )?;
-    let roots = cooker.resolve_roots(profile)?;
+    let roots = cooker.resolve_roots(profile, &mut stop)?;
     let pack = cooker.build_pack(&roots.scenes, &roots.assets, &mut stop)?;
     #[cfg(feature = "web-export")]
     let web_packs = if target == ExportTarget::Web {
@@ -1107,7 +1108,7 @@ fn ensure_new_destination(output: &Path) -> Result<(), DeliveryError> {
     }
 }
 
-fn check_stop(stop: &mut impl FnMut() -> bool) -> Result<(), DeliveryError> {
+fn check_stop(stop: &mut dyn FnMut() -> bool) -> Result<(), DeliveryError> {
     if stop() {
         Err(DeliveryError::Interrupted)
     } else {

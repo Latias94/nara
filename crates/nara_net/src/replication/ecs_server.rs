@@ -10,8 +10,7 @@ use nara_ecs::{
 use nara_reflect::Schema;
 
 use super::{
-    InterestFilter, NetEntityKey, ReplicationEntity, ReplicationPosition, ReplicationRegistry,
-    ServerReplicator,
+    InterestFilter, NetEntityKey, ReplicationPosition, ReplicationRegistry, ServerReplicator,
     snapshot::{Replica, ReplicaState},
 };
 use crate::{
@@ -118,6 +117,12 @@ impl EcsServerReplicator {
         self.server.disconnect(client);
     }
 
+    /// Force a full snapshot after a client drops its baseline. Configure client history
+    /// at least as long as the server window to avoid routine resyncs.
+    pub fn request_resync(&mut self, client: NetClientId) -> Result<(), NetError> {
+        self.server.request_resync(client)
+    }
+
     pub fn acknowledged(&self, client: NetClientId) -> Option<NetTick> {
         self.server.acknowledged(client)
     }
@@ -166,14 +171,14 @@ impl EcsServerReplicator {
         for (&id, &entity) in &entities {
             let marker = world.get::<Replicated>(entity).unwrap();
             let generation = marker.key.generation;
-            let previous = self
-                .server
-                .prepared
-                .as_ref()
-                .and_then(|p| p.state.get(&id))
-                .filter(|row| {
-                    row.generation == generation && self.entities.get(&id) == Some(&entity)
-                });
+            let previous = self.server.prepared.as_ref().and_then(|p| p.state.get(&id));
+            if let Some(old) = previous
+                && self.entities.get(&id) != Some(&entity)
+                && generation <= old.generation
+            {
+                return Err(marker.key.generation_error());
+            }
+            let previous = previous.filter(|row| row.generation == generation);
             let mut components = BTreeMap::new();
             for (component, ops) in self.server.registry.ecs_entries() {
                 let prior = previous
@@ -198,10 +203,7 @@ impl EcsServerReplicator {
                 generation,
                 components,
             };
-            rows.push(ReplicationEntity {
-                state: replica.row(id),
-                position: marker.position,
-            });
+            rows.push((marker.key, marker.position));
             state.insert(id, replica);
         }
         self.server.install_tick(tick, rows, state)?;
@@ -256,15 +258,41 @@ fn dirty_component_encoded_once_for_sixteen_clients() {
             .connect(NetClientId(id), &server.handshake())
             .unwrap();
     }
+    let mut previous = None;
     ENCODINGS.set(0);
     for tick in 1..=3 {
         if tick == 3 {
             world.get_mut::<Counter>(first).unwrap().value = 3;
         }
         server.prepare_tick(&mut world, NetTick(tick)).unwrap();
+        let row = &server.server.prepared.as_ref().unwrap().state[&NetEntityId(2)];
+        let bytes = row.components.values().next().unwrap();
+        if let Some(prior) = previous.replace(bytes.clone()) {
+            assert!(Arc::ptr_eq(&prior, bytes));
+        }
         for id in 1..=16 {
             server.build_for_client(NetClientId(id)).unwrap();
         }
         assert_eq!(ENCODINGS.get(), if tick == 3 { 3 } else { 2 });
     }
+}
+
+#[test]
+fn replacing_an_ecs_entity_requires_a_new_network_generation() {
+    let mut world = World::new();
+    let mut server = EcsServerReplicator::new(NetSessionId(1));
+    let key = NetEntityKey {
+        id: NetEntityId(42),
+        generation: crate::NetGeneration(1),
+    };
+    let first = world.spawn(Replicated::new(key)).id();
+    server.prepare_tick(&mut world, NetTick(1)).unwrap();
+    world.despawn(first);
+    let second = world.spawn(Replicated::new(key)).id();
+    assert!(matches!(
+        server.prepare_tick(&mut world, NetTick(2)),
+        Err(NetError::InvalidGeneration { .. })
+    ));
+    world.get_mut::<Replicated>(second).unwrap().key.generation = crate::NetGeneration(2);
+    server.prepare_tick(&mut world, NetTick(2)).unwrap();
 }

@@ -21,7 +21,10 @@ use crate::delivery::freshness::CookInputs;
 impl Cooker {
     /// Stock single-product binary leaves cannot introduce any dependency edges.
     /// Verify the sidecar, confinement and size without running their codecs.
-    pub(super) fn inspect_leaf(&self, source: Source<'_>) -> Result<bool, DeliveryError> {
+    pub(super) fn inspect_leaf(
+        &self,
+        source: Source<'_>,
+    ) -> Result<Option<(NpakEntryKind, usize)>, DeliveryError> {
         let importer = source.meta.importer();
         if !matches!(
             importer,
@@ -30,7 +33,7 @@ impl Cooker {
                 | nara_asset::FONT_IMPORTER
                 | RAW_IMPORTER
         ) {
-            return Ok(false);
+            return Ok(None);
         }
         if importer == RAW_IMPORTER && requires_cooked_importer(source.record.path()) {
             return Err(source.error("authoring files require a cooked importer"));
@@ -44,19 +47,29 @@ impl Cooker {
             .get(importer)
             .is_some_and(|stock| std::ptr::addr_eq(adapter, stock))
         {
-            return Ok(false);
+            return Ok(None);
+        }
+        if importer == nara_asset::IMAGE_IMPORTER {
+            nara_asset::image::ImageImportSettings::from_meta(source.meta)
+                .map_err(|error| source.error(error))?;
         }
         let file = self.open_source(source)?;
         let limit = adapter.source_limit();
-        if file
+        let len = file
             .metadata()
             .map_err(|error| source.io_error(error))?
-            .len()
-            > limit as u64
-        {
+            .len();
+        if len > limit as u64 {
             return Err(source.error(format!("source exceeds {limit} bytes")));
         }
-        Ok(true)
+        // Only byte-preserving adapters have a known cooked length before import.
+        Ok(Some(match importer {
+            RAW_IMPORTER => (NpakEntryKind::Raw, len as usize),
+            nara_asset::FONT_IMPORTER => (NpakEntryKind::Font, len as usize),
+            nara_asset::IMAGE_IMPORTER => (NpakEntryKind::Image, 0),
+            nara_asset::AUDIO_IMPORTER => (NpakEntryKind::Audio, 0),
+            _ => unreachable!(),
+        }))
     }
 
     pub(super) fn cook_asset(

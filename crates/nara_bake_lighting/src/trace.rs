@@ -312,17 +312,17 @@ impl Tracer {
         }
     }
 
-    fn direct(
-        &self,
-        origin: Vec3,
-        normal: Vec3,
-        geometric: Vec3,
-        layers: RenderLayers,
-        receives_shadows: bool,
-    ) -> Vec3 {
-        self.direct_samples(origin, geometric, layers, receives_shadows)
-            .map(|sample| sample.radiance * (normal.dot(sample.direction).max(0.0) / PI))
-            .sum()
+    fn checked_lights<'a>(
+        &'a self,
+        stop: &'a dyn Fn() -> bool,
+    ) -> impl Iterator<Item = Result<&'a Light, BakeError>> {
+        self.lights.iter().enumerate().map(move |(i, light)| {
+            if i.is_multiple_of(32) && stop() {
+                Err(BakeError::Interrupted)
+            } else {
+                Ok(light)
+            }
+        })
     }
 
     fn direct_samples(
@@ -331,31 +331,47 @@ impl Tracer {
         geometric: Vec3,
         layers: RenderLayers,
         receives_shadows: bool,
-    ) -> impl Iterator<Item = LightSample> + '_ {
+        stop: &dyn Fn() -> bool,
+        mut visit: impl FnMut(LightSample),
+    ) -> Result<(), BakeError> {
         let start = offset(origin, geometric);
-        self.lights
-            .iter()
-            .filter(move |light| layers.intersects(light.layers))
-            .flat_map(move |light| light.samples_at(origin).map(move |sample| (light, sample)))
-            .filter_map(move |(light, sample)| {
-                (geometric.dot(sample.direction) > 0.0
+        for light in self.checked_lights(stop) {
+            let light = light?;
+            if !layers.intersects(light.layers) {
+                continue;
+            }
+            for sample in light.samples_at(origin) {
+                if geometric.dot(sample.direction) > 0.0
                     && self.visible(
                         start,
                         sample.direction,
                         sample.distance,
                         layers,
                         receives_shadows && light.shadows_enabled,
-                    ))
-                .then_some(sample)
-            })
+                    )
+                {
+                    visit(sample);
+                }
+            }
+        }
+        Ok(())
     }
 
-    fn ambient(&self, layers: RenderLayers) -> Vec3 {
-        self.ambient
-            .iter()
-            .filter(|(mask, _)| layers.intersects(*mask))
-            .map(|(_, rgb)| *rgb)
-            .sum()
+    fn ambient(
+        &self,
+        include: impl Fn(RenderLayers) -> bool,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec3, BakeError> {
+        let mut sum = Vec3::ZERO;
+        for (i, &(mask, rgb)) in self.ambient.iter().enumerate() {
+            if i.is_multiple_of(32) && stop() {
+                return Err(BakeError::Interrupted);
+            }
+            if include(mask) {
+                sum += rgb;
+            }
+        }
+        Ok(sum)
     }
 
     fn visible(
@@ -391,7 +407,8 @@ impl Tracer {
         rng: &mut Sampler,
         layers: RenderLayers,
         environment: &Environment,
-    ) -> Vec3 {
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec3, BakeError> {
         let mut ray = Ray {
             origin,
             direction,
@@ -420,8 +437,18 @@ impl Tracer {
             let geometric = triangle.normal * sign;
             let normal = triangle.normal_at(bary) * sign;
             weight *= triangle.albedo_at(bary);
-            result +=
-                weight * self.direct(point, normal, geometric, layers, triangle.receives_shadows);
+            let mut direct = Vec3::ZERO;
+            self.direct_samples(
+                point,
+                geometric,
+                layers,
+                triangle.receives_shadows,
+                stop,
+                |sample| {
+                    direct += sample.radiance * (normal.dot(sample.direction).max(0.0) / PI);
+                },
+            )?;
+            result += weight * direct;
             if weight.max_element() == 0.0 {
                 break;
             }
@@ -442,7 +469,7 @@ impl Tracer {
                 limit: f32::INFINITY,
             };
         }
-        limit(result)
+        Ok(limit(result))
     }
 
     pub(super) fn irradiance(
@@ -473,8 +500,14 @@ impl Tracer {
                 hemisphere(normal, uv)
             };
             if direction.dot(triangle.normal) > 0.0 {
-                let radiance =
-                    self.incoming(start, direction, &mut sampler, triangle.layers, environment);
+                let radiance = self.incoming(
+                    start,
+                    direction,
+                    &mut sampler,
+                    triangle.layers,
+                    environment,
+                    stop,
+                )?;
                 if layout.directional {
                     add_l1(
                         &mut coefficients,
@@ -490,27 +523,31 @@ impl Tracer {
             coefficients[0] /= self.samples as f32;
         }
         if self.include_direct {
-            coefficients[0] += self.ambient(triangle.layers);
-            for sample in self.direct_samples(
+            coefficients[0] += self.ambient(|mask| triangle.layers.intersects(mask), stop)?;
+            self.direct_samples(
                 point,
                 triangle.normal,
                 triangle.layers,
                 triangle.receives_shadows,
-            ) {
-                let irradiance = sample.radiance / PI;
-                if layout.directional {
-                    add_l1(&mut coefficients, sample.direction, irradiance);
-                } else {
-                    coefficients[0] += irradiance * normal.dot(sample.direction).max(0.0);
-                }
-            }
+                stop,
+                |sample| {
+                    let irradiance = sample.radiance / PI;
+                    if layout.directional {
+                        add_l1(&mut coefficients, sample.direction, irradiance);
+                    } else {
+                        coefficients[0] += irradiance * normal.dot(sample.direction).max(0.0);
+                    }
+                },
+            )?;
         }
         let mut shadowmask = [1.0; 4];
         if triangle.receives_shadows {
             for (value, &uuid) in shadowmask.iter_mut().zip(&layout.shadowmask_lights) {
-                if let Some(light) = self.lights.iter().find(|light| {
-                    light.uuid == Some(uuid) && light.layers.intersects(triangle.layers)
-                }) {
+                for light in self.checked_lights(stop) {
+                    let light = light?;
+                    if light.uuid != Some(uuid) || !light.layers.intersects(triangle.layers) {
+                        continue;
+                    }
                     *value = u8::from(light.samples_at(point).all(|sample| {
                         self.visible(
                             start,
@@ -520,6 +557,7 @@ impl Tracer {
                             true,
                         )
                     })) as f32;
+                    break;
                 }
             }
         }
@@ -592,17 +630,21 @@ impl Tracer {
             }
             let mut sampler = Sampler::new(seed, sample);
             let direction = sphere(sampler.stratified(sample, self.samples));
-            let irradiance = self.incoming(point, direction, &mut sampler, layers, environment)
-                * (4.0 / self.samples as f32);
+            let irradiance =
+                self.incoming(point, direction, &mut sampler, layers, environment, stop)?
+                    * (4.0 / self.samples as f32);
             add_cube(&mut cube, direction, irradiance);
         }
-        let (ambient, direct) = self.probe_direct(point, layers, stripped_layers);
+        let ambient = self.ambient(
+            |mask| layers.intersects(mask) && mask.bits() & !stripped_layers.bits() == 0,
+            stop,
+        )?;
         for face in &mut cube {
             *face += ambient;
         }
-        for sample in direct {
+        self.probe_direct(point, layers, stripped_layers, stop, |sample| {
             add_cube(&mut cube, sample.direction, sample.radiance / PI);
-        }
+        })?;
         Ok(cube)
     }
 
@@ -611,32 +653,29 @@ impl Tracer {
         point: Vec3,
         layers: RenderLayers,
         stripped_layers: RenderLayers,
-    ) -> (Vec3, impl Iterator<Item = LightSample> + '_) {
-        let stripped = move |mask: RenderLayers| {
-            layers.intersects(mask) && mask.bits() & !stripped_layers.bits() == 0
-        };
-        let ambient = self
-            .ambient
-            .iter()
-            .filter(|(mask, _)| stripped(*mask))
-            .map(|(_, rgb)| *rgb)
-            .sum();
-        let direct = self
-            .lights
-            .iter()
-            .filter(move |light| stripped(light.layers))
-            .flat_map(move |light| {
-                light.samples_at(point).filter(move |sample| {
-                    self.visible(
-                        point,
-                        sample.direction,
-                        sample.distance,
-                        layers,
-                        light.shadows_enabled,
-                    )
-                })
-            });
-        (ambient, direct)
+        stop: &dyn Fn() -> bool,
+        mut visit: impl FnMut(LightSample),
+    ) -> Result<(), BakeError> {
+        for light in self.checked_lights(stop) {
+            let light = light?;
+            if !layers.intersects(light.layers)
+                || light.layers.bits() & !stripped_layers.bits() != 0
+            {
+                continue;
+            }
+            for sample in light.samples_at(point) {
+                if self.visible(
+                    point,
+                    sample.direction,
+                    sample.distance,
+                    layers,
+                    light.shadows_enabled,
+                ) {
+                    visit(sample);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn probe(
@@ -648,24 +687,31 @@ impl Tracer {
         environment: &Environment,
         stop: &dyn Fn() -> bool,
     ) -> Result<IrradianceSh3d, BakeError> {
+        if stop() {
+            return Err(BakeError::Interrupted);
+        }
         let mut bands = [Vec3::ZERO; 9];
-        let (ambient, direct) = self.probe_direct(position, layers, stripped_layers);
+        let ambient = self.ambient(
+            |mask| layers.intersects(mask) && mask.bits() & !stripped_layers.bits() == 0,
+            stop,
+        )?;
         let [r, g, b] = ambient.to_array();
         add_sh(
             &mut bands,
             IrradianceSh3d::from_constant(nara_core::Color::rgb(r, g, b)),
         );
-        for sample in direct {
+        self.probe_direct(position, layers, stripped_layers, stop, |sample| {
             project_radiance(&mut bands, sample.direction, sample.radiance);
-        }
+        })?;
         for sample in 0..self.samples {
             if sample.is_multiple_of(64) && stop() {
                 return Err(BakeError::Interrupted);
             }
             let mut sampler = Sampler::new(seed, sample);
             let direction = sphere(sampler.stratified(sample, self.samples));
-            let rgb = self.incoming(position, direction, &mut sampler, layers, environment)
-                * (4.0 * PI / self.samples as f32);
+            let rgb =
+                self.incoming(position, direction, &mut sampler, layers, environment, stop)?
+                    * (4.0 * PI / self.samples as f32);
             project_radiance(&mut bands, direction, rgb);
         }
         Ok(IrradianceSh3d::from_coefficients(

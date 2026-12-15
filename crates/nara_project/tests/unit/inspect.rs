@@ -963,3 +963,48 @@ fn authoring_session_reports_missing_and_invalid_manifests() {
         Err(ProjectCheckError::Parse { .. })
     ));
 }
+
+#[test]
+fn static_verification_validates_binary_leaves_and_interrupts_during_inspection() {
+    use crate::workflow::verify::{VerifyOptions, verify_project};
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    fs::create_dir(root.join("assets")).unwrap();
+    fs::write(root.join("assets/test.png"), b"bad PNG").unwrap();
+    fs::write(
+        root.join("assets/test.png.meta"),
+        format!(r#"AssetMeta(id: "{SCENE}", importer: "nara.image", settings: ())"#),
+    )
+    .unwrap();
+    fs::write(
+        root.join("nara.toml"),
+        format!("[project]\nname='Fixture'\nversion='0.1.0'\n[delivery]\nassets=['{SCENE}']\n"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='fixture'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    assert!(inspect_project(root).unwrap().ok);
+    let run = |stop: &mut dyn FnMut() -> bool| {
+        verify_project(root, &VerifyOptions::default(), stop, |_| {}, |_| {})
+    };
+    let report = run(&mut || false);
+    assert!(!report.ok);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("test.png")),
+        "{:?}",
+        report.diagnostics
+    );
+    let mut polls = 0;
+    let report = run(&mut || {
+        polls += 1;
+        polls == 4
+    });
+    assert_eq!(report.diagnostics.len(), 1);
+    assert_eq!(report.diagnostics[0].code, "nara.verify.interrupted");
+}

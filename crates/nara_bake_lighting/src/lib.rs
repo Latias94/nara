@@ -140,6 +140,10 @@ pub struct BakedLightingScene {
 
 #[derive(Debug, thiserror::Error)]
 enum BakeError {
+    #[error("could not start lighting worker: {0}")]
+    WorkerSpawn(#[source] io::Error),
+    #[error("lighting worker panicked")]
+    WorkerPanic,
     #[error("lighting bake interrupted")]
     Interrupted,
     #[error("{0}")]
@@ -506,6 +510,9 @@ fn bake_diagnostic(error: BakeError, fallback: &str) -> Diagnostic {
             Diagnostic::error("nara.bake_lighting.io", "lighting", error.to_string())
                 .at_path(path.to_string_lossy())
         }
+        BakeError::WorkerPanic | BakeError::WorkerSpawn(_) => {
+            Diagnostic::error("nara.bake_lighting.worker", "lighting", error.to_string())
+        }
         BakeError::Archive(error) => Diagnostic::from(&error),
         BakeError::UncoveredLightLayers { entity, .. } => {
             let mut diagnostic = Diagnostic::error(
@@ -613,6 +620,14 @@ fn bake_scene(
         .into_iter()
         .partition(|probe| environments[&probe.layers].replaces_diffuse_ibl());
     summary.probe_count = probes.len();
+    let atlas_ids = plan_atlas_ids(
+        asset.id(),
+        document.entities.iter().map(|row| row.id),
+        pages.keys().copied(),
+    )?;
+    if stop() {
+        return Err(BakeError::Interrupted);
+    }
     let tracer = (!report.dry_run).then(|| {
         trace::Tracer::new(
             triangles,
@@ -627,7 +642,7 @@ fn bake_scene(
     let mut bound = BTreeSet::new();
     let mut retained_lights = BTreeSet::new();
     let mut baked_layers = RenderLayers::NONE;
-    for ((key, faces), layout) in pages.into_iter().zip(page_layouts) {
+    for (((key, faces), layout), atlas_id) in pages.into_iter().zip(page_layouts).zip(atlas_ids) {
         let baked = atlas::bake(
             tracer.as_ref(),
             &faces,
@@ -650,7 +665,7 @@ fn bake_scene(
                     .iter()
                     .map(|id| frames[id].row),
             );
-            let atlas_id = insert_atlas(&mut document.entities, asset.id(), key, &atlas)?;
+            insert_atlas(&mut document.entities, atlas_id, &atlas)?;
             for &(row, mut source) in &bindings[&key] {
                 let layers = frames[&document.entities[row].id].layers;
                 source.atlas = Some(atlas_id);
@@ -692,6 +707,9 @@ fn bake_scene(
         row, mut component, ..
     } in unbaked_probes
     {
+        if stop() {
+            return Err(BakeError::Interrupted);
+        }
         // A probe replaces the runtime environment within its bounds. Leave the
         // runtime environment active when its irradiance could not be baked.
         component.enabled = false;
@@ -703,6 +721,9 @@ fn bake_scene(
         mut component,
     } in ambient_grids
     {
+        if stop() {
+            return Err(BakeError::Interrupted);
+        }
         let environment = &environments[&layers];
         if environment.replaces_diffuse_ibl() {
             tracer.bake_ambient_grid(
@@ -725,6 +746,9 @@ fn bake_scene(
         stop,
         |_, tile, cancelled| {
             for probe in tile {
+                if cancelled() {
+                    return Err(BakeError::Interrupted);
+                }
                 probe.component.sh = tracer.probe(
                     probe.position,
                     probe.row as u64,
@@ -738,6 +762,9 @@ fn bake_scene(
         },
     )?;
     for probe in probes {
+        if stop() {
+            return Err(BakeError::Interrupted);
+        }
         document.entities[probe.row].set(&probe.component)?;
     }
     let mut stripped = BTreeSet::new();
@@ -783,21 +810,41 @@ fn bake_scene(
     Ok(summary)
 }
 
+fn plan_atlas_ids(
+    scene: AssetId,
+    existing: impl Iterator<Item = EntityUuid>,
+    pages: impl Iterator<Item = input::Page>,
+) -> Result<Vec<EntityUuid>, BakeError> {
+    let mut used: BTreeSet<_> = existing.collect();
+    pages
+        .map(|(owner, layer)| {
+            let id = generated_id(scene, &format!("nara.bake-lighting.atlas:{owner}:{layer}"))?;
+            if !used.insert(id) {
+                return Err(invalid("generated atlas identity already exists"));
+            }
+            Ok(id)
+        })
+        .collect()
+}
+
+#[test]
+fn atlas_plan_rejects_collisions_with_scene_and_sibling_pages() {
+    let scene = "0193f300-657f-7000-8000-000000000101".parse().unwrap();
+    let page = (generated_id(scene, "owner").unwrap(), 0);
+    let ids = plan_atlas_ids(scene, std::iter::empty(), [page].into_iter()).unwrap();
+    assert!(plan_atlas_ids(scene, ids.into_iter(), [page].into_iter()).is_err());
+    assert!(plan_atlas_ids(scene, std::iter::empty(), [page, page].into_iter()).is_err());
+}
+
 fn insert_atlas(
     entities: &mut Vec<SceneEntity>,
-    scene: AssetId,
-    (owner, layer): input::Page,
+    id: EntityUuid,
     atlas: &LightmapAtlas3d,
-) -> Result<EntityUuid, BakeError> {
-    let name = format!("nara.bake-lighting.atlas:{owner}:{layer}");
-    let id = generated_id(scene, &name)?;
-    if entities.iter().any(|row| row.id == id) {
-        return Err(invalid("generated atlas identity already exists"));
-    }
+) -> Result<(), BakeError> {
     let mut row = SceneEntity::new(id, "Baked lightmap");
     row.set(atlas)?;
     entities.push(row);
-    Ok(id)
+    Ok(())
 }
 
 fn generated_id(owner: AssetId, name: &str) -> Result<EntityUuid, BakeError> {

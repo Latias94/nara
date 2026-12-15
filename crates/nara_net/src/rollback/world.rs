@@ -510,9 +510,9 @@ impl RollbackWorldRunner {
         }
         #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
         {
-            let mut cache = self.geometry.borrow_mut();
-            super::physics::digest(world, &scope, &mut digest, &mut cache)?;
-            cache.finish_pass();
+            self.geometry
+                .borrow_mut()
+                .pass(|cache| super::physics::digest(world, &scope, &mut digest, cache))?;
             for encode in self.physics_fields.values() {
                 encode(&self.app, &scope, &mut digest)?;
             }

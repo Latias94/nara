@@ -232,6 +232,7 @@ pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError>
         pass.finish(app.world());
     }
     let mut writer = ViewWriter {
+        batch: options.strict.then(pixels::PngBatch::default),
         options,
         protected: &protected,
         reference: reference.as_ref(),
@@ -270,6 +271,7 @@ pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError>
             },
         )?);
     }
+    writer.finish()?;
     let light_atlas = views
         .iter()
         .any(|view| matches!(view.image.camera.pose, CaptureCameraPose::ThreeD { .. }))

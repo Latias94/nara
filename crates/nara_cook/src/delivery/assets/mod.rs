@@ -131,6 +131,7 @@ impl Cooker {
         profile: Option<&ProjectDelivery>,
         additional: &[IndexedAsset<'_>],
         diagnostics: &mut Vec<Diagnostic>,
+        mode: crate::source::InspectionMode,
         stop: &mut impl FnMut() -> bool,
     ) -> Result<Vec<DeliveryScene>, DeliveryError> {
         let mut scenes = Vec::new();
@@ -164,14 +165,18 @@ impl Cooker {
         }
         for id in freshness {
             super::check_stop(stop)?;
-            if let Err(error) = self.record_delivery_scene(id, Vec::new()) {
+            if let Err(error) = self.record_delivery_scene(id, Vec::new(), stop) {
+                if error.is_interrupted() {
+                    return Err(error);
+                }
                 diagnostics.push(Diagnostic::from(&error));
             }
         }
-        self.inspect_products(&scenes, &assets, diagnostics, stop)?;
+        self.inspect_products(&scenes, &assets, diagnostics, mode, stop)?;
         diagnostics.extend(self.scene_diagnostics());
         if let Some(unknowns) = self.inspection_unknowns.as_ref() {
             for (&id, components) in unknowns.borrow().iter() {
+                super::check_stop(stop)?;
                 let Ok(asset) = self.asset(id) else { continue };
                 let mut diagnostic = Diagnostic::new(
                     "nara.delivery.partial_schema_inspection",
@@ -197,12 +202,14 @@ impl Cooker {
     pub(super) fn resolve_roots(
         &mut self,
         profile: &ProjectDelivery,
+        stop: &mut dyn FnMut() -> bool,
     ) -> Result<DeliveryRoots, DeliveryError> {
         let mut scenes = Vec::new();
         let mut assets = Vec::new();
         let mut boot_assets = Vec::new();
         let mut freshness = Vec::new();
         for (field, entry) in delivery_entries(profile) {
+            super::check_stop(stop)?;
             let id = resolve_delivery_asset(&self.database, &self.scope, field.as_str(), entry)?;
             if field.checks_scene_freshness(self.asset(id)?.meta.importer()) {
                 freshness.push(id);
@@ -218,7 +225,7 @@ impl Cooker {
         }
         self.pinned_baked_scenes = profile.pinned_baked_scenes.iter().copied().collect();
         for id in freshness {
-            self.record_delivery_scene(id, Vec::new())?;
+            self.record_delivery_scene(id, Vec::new(), stop)?;
         }
         DeliveryError::check_baked_scenes(&self.delivery_scenes)?;
         let mut orphans = Vec::new();
@@ -263,7 +270,9 @@ impl Cooker {
         &mut self,
         id: AssetId,
         mut chain: Vec<nara_asset::AssetProductRef>,
+        stop: &mut dyn FnMut() -> bool,
     ) -> Result<(), DeliveryError> {
+        super::check_stop(stop)?;
         if self.delivery_scene_indices.contains_key(&id) {
             return Ok(());
         }
@@ -274,13 +283,20 @@ impl Cooker {
                 asset,
                 self.pinned_baked_scenes.contains(&id),
                 Some(&self.catalog),
+                stop,
                 BakeValidation {
                     importers: &self.importers,
                     target: &self.platform,
                     inspecting: self.inspection_unknowns.is_some(),
                 },
             )
-            .map_err(|error| source.error(error))?;
+            .map_err(|error| {
+                if error.is_cancelled() {
+                    DeliveryError::Interrupted
+                } else {
+                    source.error(error)
+                }
+            })?;
         if chain.len() > 1 {
             if let Some(last) = chain.last_mut() {
                 *last = nara_asset::AssetProductRef::primary(id);

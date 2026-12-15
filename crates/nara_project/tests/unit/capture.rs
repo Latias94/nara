@@ -2,6 +2,26 @@ use super::*;
 use nara_asset::cooked::{NpakCompression, NpakEntryKind, NpakError, NpakInput, write_npak};
 use nara_dev_protocol::visual_verification::{Aov, CaptureViewOutput};
 
+#[test]
+fn invalid_output_retains_path_and_domain_failure() {
+    let options = ShotOptions {
+        scene: None,
+        out: "bad.jpg".into(),
+        archive: ArchiveSelection::Existing,
+        helper: None,
+        settings: CaptureSettings::default(),
+        timeout: Duration::from_secs(1),
+    };
+    let report = capture_project(Path::new("."), &options, || false, |_| {}, |_| {});
+    assert!(!report.ok);
+    assert_eq!(report.diagnostics[0].code, "nara.shot.output_failed");
+    assert_eq!(report.diagnostics[0].path.as_deref(), Some("bad.jpg"));
+    assert_eq!(
+        FailureKind::from_diagnostics(&report.diagnostics),
+        Some(FailureKind::Domain)
+    );
+}
+
 fn archive(payload: &[u8]) -> File {
     let mut file = tempfile::tempfile().unwrap();
     let id = "0193f300-657f-7000-8000-000000000101".parse().unwrap();

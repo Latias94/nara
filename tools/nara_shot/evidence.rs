@@ -34,6 +34,7 @@ pub struct SubmittedView<'a> {
 }
 
 pub struct ViewWriter<'a> {
+    pub batch: Option<pixels::PngBatch>,
     pub options: &'a Options,
     pub protected: &'a [&'a Path],
     pub reference: Option<&'a RgbaImage>,
@@ -44,6 +45,15 @@ pub struct ViewWriter<'a> {
 }
 
 impl ViewWriter<'_> {
+    pub fn finish(self) -> Result<(), CaptureError> {
+        if let Some(batch) = self.batch {
+            batch
+                .commit()
+                .map_err(|err| CaptureError::Output(err.into()))?;
+        }
+        Ok(())
+    }
+
     pub fn write(
         &mut self,
         index: usize,
@@ -91,11 +101,14 @@ impl ViewWriter<'_> {
             .transpose()?;
         renderer.check_errors()?;
 
-        pixels::convert(&mut rgba, self.options.conversion);
-        if self.options.strict {
-            pixels::validate_pixels(&rgba, self.options.width, self.options.height)
-                .map_err(CaptureError::Strict)?;
-        }
+        pixels::convert_view(
+            &mut rgba,
+            self.options.width,
+            self.options.height,
+            self.options.conversion,
+            self.options.strict,
+        )
+        .map_err(CaptureError::Strict)?;
         let comparison = (index == 0)
             .then_some(self.reference.zip(self.options.compare.as_deref()))
             .flatten()
@@ -251,7 +264,7 @@ impl ViewWriter<'_> {
     }
 
     fn publish(
-        &self,
+        &mut self,
         path: &Path,
         bytes: &[u8],
         format: ExtendedColorType,
@@ -260,6 +273,7 @@ impl ViewWriter<'_> {
         let out = validate_png_output(path, self.protected)
             .map_err(|error| CaptureError::Output(error.into()))?;
         let hash = pixels::write_png(
+            self.batch.as_mut(),
             &out,
             bytes,
             self.options.width,

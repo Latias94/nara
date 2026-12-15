@@ -28,6 +28,8 @@ pub fn project_archive(project: &Path) -> PathBuf {
 
 #[derive(Debug, Error)]
 pub enum ProjectCheckError {
+    #[error(transparent)]
+    Cancelled(#[from] crate::source::Cancelled),
     #[error("could not read {}: {source}", .path.display())]
     Read {
         path: PathBuf,

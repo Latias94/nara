@@ -1,11 +1,18 @@
-use std::{io::Cursor, path::Path};
+use std::{
+    fs,
+    io::{self, Cursor, Write},
+    path::{Path, PathBuf},
+};
 
 use crate::wire::{CaptureComparison, CaptureComparisonBudgets, CapturePixelSummary};
 use image::{
     DynamicImage, ImageDecoder, ImageEncoder, Limits, RgbaImage,
     codecs::png::{PngDecoder, PngEncoder},
 };
-use nara::core::vfs::write_atomic;
+use nara::core::{
+    identity::try_uuid_v7,
+    vfs::{open_regular, sync_parent_directory, write_atomic},
+};
 use nara_dev_protocol::visual_verification::{Budget, ColorConversion};
 
 const MAX_REFERENCE_BYTES: usize = 64 * 1024 * 1024;
@@ -50,8 +57,28 @@ fn decode_reference(bytes: &[u8], width: u32, height: u32) -> Result<RgbaImage, 
     Ok(DynamicImage::from_decoder(decoder)?.into_rgba8())
 }
 
-/// Validate the converted view before publishing any of its attachments.
-pub fn validate_pixels(pixels: &[u8], width: u32, height: u32) -> Result<(), PixelError> {
+/// Inspect alpha before opaque conversion discards it, then check the displayed color.
+pub fn convert_view(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    conversion: ColorConversion,
+    strict: bool,
+) -> Result<(), PixelError> {
+    if strict {
+        validate_raw(pixels, width, height)?;
+    }
+    convert(pixels, conversion);
+    if strict {
+        let pixels = pixels.as_chunks::<4>().0;
+        if pixels.iter().all(|pixel| pixel == &pixels[0]) {
+            return Err(PixelError::Blank);
+        }
+    }
+    Ok(())
+}
+
+fn validate_raw(pixels: &[u8], width: u32, height: u32) -> Result<(), PixelError> {
     if !(1..=4096).contains(&width)
         || !(1..=4096).contains(&height)
         || pixels.len() != (width * height * 4) as usize
@@ -59,7 +86,7 @@ pub fn validate_pixels(pixels: &[u8], width: u32, height: u32) -> Result<(), Pix
         return Err(PixelError::InvalidRgba(width, height));
     }
     let pixels = pixels.as_chunks::<4>().0;
-    if pixels.iter().all(|pixel| pixel == &pixels[0]) || pixels.iter().all(|pixel| pixel[3] == 0) {
+    if pixels.iter().all(|pixel| pixel[3] == 0) {
         return Err(PixelError::Blank);
     }
     Ok(())
@@ -79,7 +106,105 @@ fn validate_encoded_png(
     Ok(())
 }
 
+/// Private sibling of a validated destination. Drop removes abandoned staging files.
+struct StagedPng(PathBuf);
+
+impl StagedPng {
+    fn create(
+        target: &Path,
+        write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let path = target.with_file_name(format!(".nara-shot-{}.tmp", try_uuid_v7()?));
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        let guard = Self(path);
+        write(&mut file)?;
+        file.sync_all()?;
+        Ok(guard)
+    }
+}
+
+impl Drop for StagedPng {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// All views and attachments share the primary PNG's already validated directory.
+/// Each publication is atomic. Keep backups until the last publication succeeds.
+#[derive(Default)]
+pub struct PngBatch {
+    files: Vec<PendingPng>,
+}
+
+struct PendingPng {
+    target: PathBuf,
+    staged: StagedPng,
+    backup: Option<StagedPng>,
+}
+
+impl PngBatch {
+    fn stage(&mut self, target: &Path, png: &[u8]) -> io::Result<()> {
+        let staged = StagedPng::create(target, |file| file.write_all(png))?;
+        self.files.push(PendingPng {
+            target: target.to_owned(),
+            staged,
+            backup: None,
+        });
+        Ok(())
+    }
+
+    pub fn commit(mut self) -> io::Result<()> {
+        for file in &mut self.files {
+            match open_regular(&file.target) {
+                Ok(mut original) => {
+                    file.backup = Some(StagedPng::create(&file.target, |copy| {
+                        io::copy(&mut original, copy).map(|_| ())
+                    })?);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for (index, file) in self.files.iter().enumerate() {
+            let result = if file.backup.is_some() {
+                fs::rename(&file.staged.0, &file.target)
+            } else {
+                // Atomic no-replace publication. The staging name is unlinked on drop.
+                fs::hard_link(&file.staged.0, &file.target)
+            };
+            if let Err(error) = result {
+                let mut failure = error;
+                for previous in self.files[..index].iter().rev() {
+                    let restored = match &previous.backup {
+                        Some(backup) => fs::rename(&backup.0, &previous.target),
+                        None => fs::remove_file(&previous.target),
+                    };
+                    if let Err(restore) = restored {
+                        failure = io::Error::other(format!(
+                            "{failure}, could not restore {}: {restore}",
+                            previous.target.display()
+                        ));
+                    }
+                }
+                return Err(failure);
+            }
+        }
+        if let Some(file) = self.files.first() {
+            sync_parent_directory(&file.target)?;
+        }
+        Ok(())
+    }
+}
+
 pub fn write_png(
+    batch: Option<&mut PngBatch>,
     path: &Path,
     pixels: &[u8],
     width: u32,
@@ -92,7 +217,10 @@ pub fn write_png(
     if strict {
         validate_encoded_png(&png, pixels, width, height)?;
     }
-    write_atomic(path, &png)?;
+    match batch {
+        Some(batch) => batch.stage(path, &png)?,
+        None => write_atomic(path, &png)?,
+    }
     Ok(blake3::hash(&png).to_hex().to_string())
 }
 
@@ -195,6 +323,83 @@ pub fn compare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn validate_pixels(pixels: &[u8], width: u32, height: u32) -> Result<(), PixelError> {
+        convert_view(
+            &mut pixels.to_vec(),
+            width,
+            height,
+            ColorConversion::Straight,
+            true,
+        )
+    }
+
+    #[test]
+    fn opaque_conversion_cannot_hide_transparency_or_create_a_uniform_view() {
+        let mut transparent = [1, 2, 3, 0, 4, 5, 6, 0];
+        assert!(matches!(
+            convert_view(&mut transparent, 2, 1, ColorConversion::Opaque, true),
+            Err(PixelError::Blank)
+        ));
+        assert_eq!(transparent, [1, 2, 3, 0, 4, 5, 6, 0]);
+        let mut alpha_only = [1, 2, 3, 10, 1, 2, 3, 30];
+        assert!(matches!(
+            convert_view(&mut alpha_only, 2, 1, ColorConversion::Opaque, true),
+            Err(PixelError::Blank)
+        ));
+    }
+
+    #[test]
+    fn strict_batch_publishes_only_after_all_views_pass_and_cleans_staging() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first.png");
+        let second = temp.path().join("second.png");
+        let original = b"\x89PNG\r\n\x1a\noriginal";
+        std::fs::write(&first, original).unwrap();
+        let valid = [1, 2, 3, 255, 4, 5, 6, 255];
+        let capture = |last: [u8; 8]| -> Result<(), PixelError> {
+            let mut batch = PngBatch::default();
+            for (path, pixels) in [(&first, valid), (&second, last)] {
+                validate_pixels(&pixels, 2, 1)?;
+                write_png(
+                    Some(&mut batch),
+                    path,
+                    &pixels,
+                    2,
+                    1,
+                    image::ExtendedColorType::Rgba8,
+                    true,
+                )?;
+                assert_eq!(std::fs::read(&first).unwrap(), original);
+                assert!(!second.exists());
+            }
+            Ok(batch.commit()?)
+        };
+        assert!(matches!(capture([0; 8]), Err(PixelError::Blank)));
+        assert_eq!(std::fs::read(&first).unwrap(), original);
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+        capture(valid).unwrap();
+        for path in [&first, &second] {
+            assert_eq!(read_reference(path, 2, 1).unwrap().as_raw(), &valid);
+        }
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn strict_batch_rolls_back_a_failed_rename() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("previous.png");
+        let new_file = temp.path().join("new.png");
+        std::fs::write(&original, b"old").unwrap();
+        let mut batch = PngBatch::default();
+        batch.stage(&original, b"replacement").unwrap();
+        batch.stage(&new_file, b"new").unwrap();
+        // Force a no-replace collision after publishing both earlier files.
+        batch.stage(&new_file, b"duplicate").unwrap();
+        assert!(batch.commit().is_err());
+        assert_eq!(std::fs::read(&original).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn strict_rejects_uniform_transparent_and_malformed_views() {

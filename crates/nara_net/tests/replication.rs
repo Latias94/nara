@@ -1019,10 +1019,111 @@ fn correction_keeps_unaffected_predictions_and_local_children() {
     let other = client.entities().get(NetEntityId(2)).unwrap().0;
     world.entity_mut(other).insert(Health { value: 9 });
     let cosmetic = world.spawn((ChildOf(parent), Health { value: 7 })).id();
+    #[cfg(feature = "rollback")]
+    {
+        use nara_scene_data::spatial::{
+            GlobalTransform2d, GlobalTransform3d, Transform2d, Transform3d,
+        };
+        let local_2d = Transform2d::from_xy(2., 0.);
+        world.entity_mut(cosmetic).insert((
+            local_2d,
+            GlobalTransform2d::from_transform(
+                Transform2d::from_xy(100., 0.).mul_transform(local_2d),
+            ),
+        ));
+        let parent_pose = Transform3d::from_translation(nara_core::Vec3::X * 100.);
+        let local = Transform3d::from_translation(nara_core::Vec3::X * 2.);
+        world.entity_mut(parent).insert(parent_pose);
+        world.entity_mut(cosmetic).insert((
+            local,
+            GlobalTransform3d::from_transform(parent_pose.mul_transform(local)),
+        ));
+    }
     client.apply(&mut world, &snapshot(2, &[1, 2])).unwrap();
     assert_eq!(world.get::<Position>(parent).unwrap().x, 2.);
     assert_eq!(world.get::<Health>(other).unwrap().value, 9);
     client.apply(&mut world, &snapshot(3, &[2])).unwrap();
     assert_eq!(world.get::<Health>(cosmetic).unwrap().value, 7);
     assert!(world.get::<ChildOf>(cosmetic).is_none());
+    #[cfg(feature = "rollback")]
+    assert_eq!(
+        world
+            .get::<nara_scene_data::spatial::Transform3d>(cosmetic)
+            .unwrap()
+            .translation,
+        nara_core::Vec3::X * 102.
+    );
+    #[cfg(feature = "rollback")]
+    assert_eq!(
+        world
+            .get::<nara_scene_data::spatial::Transform2d>(cosmetic)
+            .unwrap()
+            .translation,
+        Vec2::X * 102.
+    );
+}
+
+#[test]
+fn reconnect_and_resync_require_fresh_client_baselines() {
+    let registry = Arc::new(registry());
+    let mut server = ServerReplicator::new(
+        SESSION,
+        registry.clone(),
+        NetDecodeLimits::default(),
+        history(4),
+    );
+    let peer = server.handshake();
+    server.connect(CLIENT, &peer).unwrap();
+    let rows = [entity(&registry, 1, 4., 10, true)];
+    let ack = |tick| NetPacket {
+        session_id: SESSION,
+        message: NetMessage::Ack(NetTick(tick)),
+    };
+    server.prepare_tick(NetTick(100), &rows).unwrap();
+    server
+        .build_for_client(CLIENT, &InterestFilter::Always)
+        .unwrap();
+    server.disconnect(CLIENT);
+    server.connect(CLIENT, &peer).unwrap();
+    let filter = InterestFilter::Radius2d {
+        origin: Vec2::ZERO,
+        radius: 1.,
+    };
+    assert!(matches!(
+        server.build_for_client(CLIENT, &filter),
+        Err(NetError::StalePacket { .. })
+    ));
+    assert!(matches!(
+        server.replicate(CLIENT, NetTick(100), &rows, &filter),
+        Err(NetError::StalePacket { .. })
+    ));
+    for tick in [101, 102] {
+        let packet = server
+            .replicate(CLIENT, NetTick(tick), &rows, &filter)
+            .unwrap();
+        assert!(matches!(packet.message,NetMessage::Snapshot(s) if s.entities.is_empty()));
+        assert!(matches!(
+            server.apply_ack(CLIENT, &ack(100)),
+            Err(NetError::MissingBaseline(_))
+        ));
+        assert_eq!(server.acknowledged(CLIENT), None);
+    }
+    server.apply_ack(CLIENT, &ack(102)).unwrap();
+    assert!(matches!(
+        server
+            .replicate(CLIENT, NetTick(103), &rows, &filter)
+            .unwrap()
+            .message,
+        NetMessage::Delta(_)
+    ));
+    server.request_resync(CLIENT).unwrap();
+    assert_eq!(server.acknowledged(CLIENT), None);
+    assert!(server.apply_ack(CLIENT, &ack(103)).is_err());
+    assert!(matches!(
+        server
+            .replicate(CLIENT, NetTick(104), &rows, &filter)
+            .unwrap()
+            .message,
+        NetMessage::Snapshot(_)
+    ));
 }

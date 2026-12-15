@@ -24,7 +24,16 @@ pub(in crate::rollback) struct GeometryCache {
 }
 
 impl GeometryCache {
-    // Retain exactly the previous successful pass's working set. A retained
+    pub(in crate::rollback) fn pass<T, E>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let result = run(self);
+        self.finish_pass();
+        result
+    }
+
+    // Retain exactly the last pass's working set. A retained
     // source value also prevents pointer reuse for immutable Arc-backed meshes.
     pub(in crate::rollback) fn finish_pass(&mut self) {
         self.entries
@@ -145,4 +154,17 @@ fn geometry_cache_preserves_wire_bytes_and_invalidates_mutations() {
     assert_ne!(first, encode(&mut cache, &shape));
     assert_eq!(cache.encodes, 2);
     assert_eq!(cache.blobs.len(), 1);
+}
+
+#[test]
+fn failed_passes_do_not_accumulate_orphaned_blobs() {
+    let mut cache = GeometryCache::default();
+    for value in 0..10u32 {
+        let result: Result<(), _> = cache.pass(|cache| {
+            cache.get(Entity::PLACEHOLDER, &value, PartialEq::eq)?;
+            Err(FixedDigestError::NonFinite)
+        });
+        assert!(result.is_err());
+        assert_eq!(cache.blobs.len(), 1);
+    }
 }

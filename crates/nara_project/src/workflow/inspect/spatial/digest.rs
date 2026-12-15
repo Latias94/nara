@@ -70,8 +70,16 @@ pub fn inspect_spatial_digest(
     project_dir: &Path,
     scene: Option<&str>,
 ) -> Result<SpatialDigestInspection, InspectError> {
+    digest_interruptible(project_dir, scene, &mut || false)
+}
+
+pub(in crate::workflow) fn digest_interruptible(
+    project_dir: &Path,
+    scene: Option<&str>,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<SpatialDigestInspection, InspectError> {
     let context = super::InspectionContext::open(project_dir)?;
-    let mut scene = SpatialScene::required(&context, scene)?;
+    let mut scene = SpatialScene::required(&context, scene, stop)?;
     let mut diagnostics = std::mem::take(&mut scene.diagnostics);
     diagnostics.extend(scene.asset_dependency_diagnostics());
     let frames_2d = frames_2d(&scene);

@@ -175,7 +175,7 @@ fn renamed_and_reordered_delivery_scenes_boot_on_desktop_and_web() {
         )
         .unwrap();
         let roots = cooker
-            .resolve_roots(manifest.delivery.as_ref().unwrap())
+            .resolve_roots(manifest.delivery.as_ref().unwrap(), &mut || false)
             .unwrap();
         let pack = cooker
             .build_pack(&roots.scenes, &roots.assets, &mut || false)

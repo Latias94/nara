@@ -65,12 +65,15 @@ pub struct PrefabExpansion {
 
 /// Inspects the authored entity table and expands its prefab hierarchy in memory.
 pub fn inspect_scene(project_dir: &Path, target: &str) -> Result<SceneInspection, InspectError> {
-    inspect_scene_with_context(&InspectionContext::open(project_dir)?, target)
+    inspect_scene_with_context(&InspectionContext::open(project_dir)?, target, &mut || {
+        false
+    })
 }
 
 pub(in crate::workflow) fn inspect_scene_with_context(
     context: &InspectionContext,
     target: &str,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<SceneInspection, InspectError> {
     let index = &context.index;
     let asset = index.resolve(target)?;
@@ -78,7 +81,7 @@ pub(in crate::workflow) fn inspect_scene_with_context(
         asset.meta().importer(),
         nara_asset::SCENE_IMPORTER | nara_asset::BAKED_SCENE_IMPORTER
     )
-    .then(|| context.delivery_scene(asset))
+    .then(|| context.delivery_scene(asset, stop))
     .transpose()?;
     let mut diagnostics = index.diagnostics();
     diagnostics.extend(context.schema_diagnostics.iter().cloned());
@@ -92,8 +95,13 @@ pub(in crate::workflow) fn inspect_scene_with_context(
             .map_or_else(Vec::new, |profile| profile.pinned_baked_scenes.clone()),
         ..Default::default()
     };
-    let closure =
-        index.delivery_dependencies(Some(&profile), &[asset], context.catalog.as_deref().ok());
+    let closure = index.inspect_dependencies(
+        Some(&profile),
+        &[asset],
+        context.catalog.as_deref().ok(),
+        super::InspectionMode::MetadataOnly,
+        stop,
+    )?;
     nara_cook::source::DeliveryDependencyReport::retain_inventory_diagnostics(
         &closure.scenes,
         &mut diagnostics,
@@ -149,7 +157,7 @@ pub(in crate::workflow) fn inspect_scene_with_context(
     };
     document.entities.sort_unstable_by_key(|entity| entity.id);
     let expanded_entity_count = if document.entities.iter().any(|row| row.prefab.is_some()) {
-        expand(index, asset, &document, catalog, &mut diagnostics)
+        expand(index, asset, &document, catalog, &mut diagnostics, stop)?
             .map(|expanded| expanded.document.entities.len())
     } else {
         Some(document.entities.len())
@@ -220,17 +228,26 @@ pub(super) fn expand(
     document: &SceneDocument,
     catalog: &ComponentSchemaCatalog,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Option<ExpandedScene> {
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<Option<ExpandedScene>, super::Cancelled> {
+    let mut cancelled = false;
     let mut load_failure = None;
     let expanded = expand_prefabs_for_editor(document, catalog, |id| {
+        if stop() {
+            cancelled = true;
+            return Err(super::Cancelled.into());
+        }
         let result = load_prefab(index, id, catalog.components());
         if let Err(error) = &result {
             load_failure = error.diagnostics().first().cloned();
         }
         result
     });
+    if cancelled || stop() {
+        return Err(super::Cancelled);
+    }
     match expanded {
-        Ok(expanded) => Some(expanded),
+        Ok(expanded) => Ok(Some(expanded)),
         Err(error) => {
             let mut diagnostic = load_failure.unwrap_or_else(|| Diagnostic::from(&error));
             diagnostic.document_id.get_or_insert(document.id);
@@ -242,7 +259,7 @@ pub(super) fn expand(
                     .get_or_insert_with(|| record.path().to_string());
             }
             diagnostics.push(diagnostic);
-            None
+            Ok(None)
         }
     }
 }

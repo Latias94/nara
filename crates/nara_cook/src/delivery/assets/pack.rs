@@ -17,7 +17,7 @@ use super::{
     Cooker, DeliveryError, PSO_MANIFEST, PSO_MANIFEST_COOKED, links::ProductLinks, source::Source,
 };
 use crate::delivery::{check_stop, freshness::CookInputs};
-use crate::diagnostics::Diagnostic;
+use crate::{diagnostics::Diagnostic, source::InspectionMode};
 
 pub(in crate::delivery) const COOK_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
 
@@ -116,11 +116,19 @@ impl PackBudget {
         source: Source<'_>,
         product: &ImportedProduct,
     ) -> Result<(), DeliveryError> {
-        self.reserve_entry(source, product.reference)?;
-        self.bytes = self.bytes.checked_sub(product.bytes.len()).ok_or_else(|| {
+        self.reserve_bytes(source, product.reference, product.bytes.len())
+    }
+
+    fn reserve_bytes(
+        &mut self,
+        source: Source<'_>,
+        reference: AssetProductRef,
+        bytes: usize,
+    ) -> Result<(), DeliveryError> {
+        self.reserve_entry(source, reference)?;
+        self.bytes = self.bytes.checked_sub(bytes).ok_or_else(|| {
             source.error(format!(
-                "cooked pack payload byte budget exceeded at product {}",
-                product.reference
+                "cooked pack payload byte budget exceeded at product {reference}"
             ))
         })?;
         Ok(())
@@ -175,6 +183,7 @@ impl Cooker {
         scenes: &[AssetId],
         assets: &[AssetId],
         diagnostics: &mut Vec<Diagnostic>,
+        mode: InspectionMode,
         stop: &mut impl FnMut() -> bool,
     ) -> Result<(), DeliveryError> {
         if let Err(error) = self.walk_products(
@@ -183,7 +192,7 @@ impl Cooker {
             None,
             stop,
             PackBudget::default(),
-            Some(diagnostics),
+            Some((mode, diagnostics)),
         ) {
             if matches!(error, DeliveryError::Interrupted) {
                 return Err(error);
@@ -202,7 +211,7 @@ impl Cooker {
         mut inputs: Option<&mut CookInputs>,
         stop: &mut impl FnMut() -> bool,
         mut budget: PackBudget,
-        mut diagnostics: Option<&mut Vec<Diagnostic>>,
+        inspection: Option<(InspectionMode, &mut Vec<Diagnostic>)>,
     ) -> Result<
         (
             BTreeMap<AssetProductRef, Payload>,
@@ -211,16 +220,20 @@ impl Cooker {
         ),
         DeliveryError,
     > {
+        let metadata_only = matches!(inspection, Some((InspectionMode::MetadataOnly, _)));
+        let mut diagnostics = inspection.map(|(_, diagnostics)| diagnostics);
         let mut walk = DependencyWalk::default();
         for &id in scenes.iter().chain(assets) {
+            check_stop(stop)?;
             walk.schedule(AssetProductRef::primary(id), None);
         }
         let mut imported = BTreeSet::new();
         let mut pack = BTreeMap::new();
-        // The inspection sink needs only product presence after scheduling edges.
-        let mut inspected = BTreeSet::new();
+        // Keep only the kind for cross-product checks after scheduling dependency edges.
+        let mut inspected = BTreeMap::new();
         let mut links = ProductLinks::default();
         for &id in scenes {
+            check_stop(stop)?;
             links.require_primary(AssetProductRef::primary(id), id, NpakEntryKind::Scene);
         }
         while let Some(reference) = walk.pending.pop_first() {
@@ -241,9 +254,9 @@ impl Cooker {
                         }
                         error => error,
                     })?;
-                    if diagnostics.is_some() && self.inspect_leaf(source)? {
-                        budget.reserve_entry(source, AssetProductRef::primary(id))?;
-                        inspected.insert(AssetProductRef::primary(id));
+                    if metadata_only && let Some((kind, bytes)) = self.inspect_leaf(source)? {
+                        budget.reserve_bytes(source, AssetProductRef::primary(id), bytes)?;
+                        inspected.insert(AssetProductRef::primary(id), kind);
                         if !reference.is_primary() {
                             return Err(self.missing_product(reference, owner));
                         }
@@ -251,7 +264,7 @@ impl Cooker {
                     }
                     if source.meta.importer() == BAKED_SCENE_IMPORTER {
                         let chain = walk.chain(reference);
-                        self.record_delivery_scene(id, chain)?;
+                        self.record_delivery_scene(id, chain, stop)?;
                         self.check_baked_scene(id)?;
                     }
                     let source = self.asset(id)?;
@@ -266,6 +279,7 @@ impl Cooker {
                     )?;
                     check_stop(stop)?;
                     for product in bundle.products() {
+                        check_stop(stop)?;
                         budget.reserve(source, product)?;
                     }
                     for product in bundle.into_products() {
@@ -274,7 +288,7 @@ impl Cooker {
                         if product_ref != reference {
                             walk.schedule(product_ref, Some(reference));
                         }
-                        if diagnostics.is_some()
+                        if metadata_only
                             && matches!(
                                 product.kind,
                                 NpakEntryKind::Image
@@ -287,19 +301,21 @@ impl Cooker {
                             )
                         {
                             for dependency in product.dependencies {
+                                check_stop(stop)?;
                                 walk.schedule(dependency, Some(product_ref));
                             }
-                            inspected.insert(product_ref);
+                            inspected.insert(product_ref, product.kind);
                             continue;
                         }
                         let payload = self
-                            .pack_product(source, product, &mut links)
+                            .pack_product(source, product, &mut links, stop)
                             .map_err(|error| walk.locate(error, product_ref))?;
                         for dependency in payload.all_dependencies() {
+                            check_stop(stop)?;
                             walk.schedule(dependency, Some(product_ref));
                         }
                         if diagnostics.is_some() {
-                            inspected.insert(product_ref);
+                            inspected.insert(product_ref, payload.kind);
                         } else {
                             pack.insert(product_ref, payload);
                         }
@@ -307,7 +323,7 @@ impl Cooker {
                     self.cache_hits += usize::from(hit);
                     self.cache_misses += usize::from(!hit);
                 }
-                if !pack.contains_key(&reference) && !inspected.contains(&reference) {
+                if !pack.contains_key(&reference) && !inspected.contains_key(&reference) {
                     return Err(self.missing_product(reference, owner));
                 }
                 Ok(())
@@ -326,6 +342,12 @@ impl Cooker {
                 }
             }
         }
+        if let Some(diagnostics) = diagnostics {
+            links.check_inspected_kinds(&inspected, stop, |error, reference| {
+                diagnostics.push(Diagnostic::from(&walk.locate(error, reference)));
+            })?;
+        }
+        check_stop(stop)?;
         Ok((pack, links, walk))
     }
 }
@@ -470,6 +492,35 @@ mod tests {
                 .len(),
             2
         );
+        let mut diagnostics = Vec::new();
+        cooker
+            .walk_products(
+                &[],
+                &ids,
+                None,
+                &mut || false,
+                PackBudget { bytes, entries },
+                Some((InspectionMode::MetadataOnly, &mut diagnostics)),
+            )
+            .unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].message.contains(expected));
+        let mut wrong = Vec::new();
+        cooker
+            .inspect_products(
+                &ids[..1],
+                &[],
+                &mut wrong,
+                InspectionMode::MetadataOnly,
+                &mut || false,
+            )
+            .unwrap();
+        assert!(
+            wrong
+                .iter()
+                .any(|d| d.message.contains("Scene") && d.message.contains("Raw")),
+            "{wrong:?}"
+        );
         match cooker.build_pack_with_budget(
             &[],
             &ids,
@@ -484,6 +535,33 @@ mod tests {
             }
             _ => panic!("expected a structured budget failure for the second asset"),
         }
+    }
+
+    #[test]
+    fn metadata_checks_image_settings_before_opening_pixels() {
+        let project = tempfile::tempdir().unwrap();
+        let assets = project.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        let id = "0193f300-657f-7000-8000-000000000101".parse().unwrap();
+        fs::write(assets.join("test.png"), b"invalid").unwrap();
+        fs::write(assets.join("test.png.meta"), format!(r#"AssetMeta(id: "{id}", importer: "nara.image", settings: (srgb:true, normal_map:true))"#)).unwrap();
+        fs::write(
+            project.path().join("nara.toml"),
+            "[project]\nname='Test'\nversion='1.0.0'\n",
+        )
+        .unwrap();
+        let cooker = Cooker::open(
+            &AuthoringSession::open(project.path()).unwrap(),
+            ExportTarget::Host,
+            ProjectTrust::Untrusted.into(),
+            ComponentSchemaCatalog::default(),
+        )
+        .unwrap();
+        let error = cooker.inspect_leaf(cooker.asset(id).unwrap()).unwrap_err();
+        assert!(
+            error.to_string().to_lowercase().contains("normal"),
+            "{error}"
+        );
     }
 
     #[test]

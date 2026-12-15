@@ -19,7 +19,7 @@ use nara_cook::{
 };
 use nara_dev_protocol::visual_verification::{
     CaptureEvidence, CaptureOutputPlan, CaptureReport, CaptureSettings, CaptureSeverity,
-    open_regular,
+    CaptureValidationError, open_regular,
 };
 use serde::Serialize;
 
@@ -106,7 +106,13 @@ pub fn capture_project(
         options
             .settings
             .validate_request(Some(options.timeout), Some(&options.out), false)
-            .map_err(|error| vec![failure("invalid_arguments", error.to_string())])?;
+            .map_err(|error| {
+                vec![match error {
+                    CaptureValidationError::Output => failure("output_failed", error.to_string())
+                        .at_path(options.out.to_string_lossy()),
+                    _ => failure("invalid_arguments", error.to_string()),
+                }]
+            })?;
         let out = absolute(&options.out, "output_failed")?;
         let compare = options
             .settings

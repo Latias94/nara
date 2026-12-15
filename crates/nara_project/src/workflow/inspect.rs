@@ -19,11 +19,11 @@ use nara_cook::baked_scene::DeliveryScene;
 #[cfg(feature = "replay")]
 use nara_cook::baked_scene::SceneFreshness;
 #[cfg(feature = "replay")]
-use nara_cook::check::check_inventory;
+use nara_cook::check::check_inventory_interruptible;
 use nara_cook::schema::SCHEMA_CACHE_PATH;
 pub use nara_cook::source::InspectError;
 use nara_cook::source::{
-    DeliveryDependencyReport, IndexedAsset, Inspection, cached_schema,
+    Cancelled, DeliveryDependencyReport, IndexedAsset, Inspection, InspectionMode, cached_schema,
     inspection_catalog_with_cache,
 };
 use nara_core::{AssetId, EntityUuid};
@@ -245,20 +245,25 @@ impl InspectionContext {
     }
 
     #[cfg(feature = "replay")]
-    pub(super) fn pin_scene_documents(&mut self) {
-        self.index.pin_scene_documents();
+    pub(super) fn pin_scene_documents(
+        &mut self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Cancelled> {
+        self.index.pin_scene_documents_interruptible(stop)
     }
 
     #[cfg(feature = "replay")]
     pub(super) fn check(
         &self,
         project: &Path,
+        stop: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<Diagnostic>, super::ProjectCheckError> {
-        check_inventory(
+        check_inventory_interruptible(
             project,
             self.session.manifest(),
             &self.index,
             self.session.importers(),
+            stop,
         )
     }
 
@@ -266,16 +271,18 @@ impl InspectionContext {
         &self,
         project: &Path,
         selected: Option<&str>,
+        mode: InspectionMode,
+        stop: &mut dyn FnMut() -> bool,
     ) -> Result<ProjectInspection, InspectError> {
         let manifest = self.session.manifest();
         let index = &self.index;
         let cargo = CargoPackage::read(project).map_err(|error| Diagnostic::from(&error))?;
         let mut diagnostics = index.diagnostics();
         diagnostics.extend(self.schema_diagnostics.iter().cloned());
-        let closure = self.delivery_dependencies(selected);
+        let closure = self.delivery_dependencies(selected, mode, stop)?;
         DeliveryDependencyReport::retain_inventory_diagnostics(&closure.scenes, &mut diagnostics);
         diagnostics.extend(closure.diagnostics);
-        Ok(ProjectInspection {
+        let report = ProjectInspection {
             schema_version: INSPECT_SCHEMA_VERSION,
             ok: diagnostics_ok(&diagnostics),
             name: manifest.project.name.clone(),
@@ -292,6 +299,7 @@ impl InspectionContext {
                 .scan_report()
                 .database
                 .records()
+                .take_while(|_| !stop())
                 .filter_map(|record| {
                     let asset = IndexedAsset::new(record)?;
                     Some(AssetSummary {
@@ -304,10 +312,18 @@ impl InspectionContext {
                 })
                 .collect(),
             diagnostics,
-        })
+        };
+        if stop() {
+            return Err(Cancelled.into());
+        }
+        Ok(report)
     }
 
-    fn delivery_scene(&self, asset: IndexedAsset<'_>) -> Result<DeliveryScene, InspectError> {
+    fn delivery_scene(
+        &self,
+        asset: IndexedAsset<'_>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<DeliveryScene, InspectError> {
         let pinned = self
             .session
             .manifest()
@@ -315,15 +331,22 @@ impl InspectionContext {
             .as_ref()
             .map_or(&[][..], |profile| profile.pinned_baked_scenes.as_slice());
         self.index
-            .delivery_scene(asset, pinned, self.catalog.as_deref().ok())
+            .delivery_scene_interruptible(asset, pinned, self.catalog.as_deref().ok(), stop)
     }
 
-    pub(super) fn delivery_dependencies(&self, selected: Option<&str>) -> DeliveryDependencyReport {
+    pub(super) fn delivery_dependencies(
+        &self,
+        selected: Option<&str>,
+        mode: InspectionMode,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<DeliveryDependencyReport, Cancelled> {
         let asset = selected.and_then(|target| self.index.resolve_scoped(target).ok());
-        self.index.delivery_dependencies(
+        self.index.inspect_dependencies(
             self.session.manifest().delivery.as_ref(),
             asset.as_slice(),
             self.catalog.as_deref().ok(),
+            mode,
+            stop,
         )
     }
 
@@ -377,13 +400,29 @@ pub(super) fn authored_scene_unavailable(scene: &DeliveryScene) -> Diagnostic {
 
 /// Reads project metadata and inventories all admissible assets, with diagnostics for rejected entries.
 pub fn inspect_project(project_dir: &Path) -> Result<ProjectInspection, InspectError> {
-    InspectionContext::open(project_dir)?.inventory(project_dir, None)
+    InspectionContext::open(project_dir)?.inventory(
+        project_dir,
+        None,
+        InspectionMode::MetadataOnly,
+        &mut || false,
+    )
 }
 
 /// Resolves an asset by UUID, project-relative path, or asset-root-relative path.
 /// Heightfield and supported model products are imported in memory.
 pub fn inspect_asset(project_dir: &Path, target: &str) -> Result<AssetInspection, InspectError> {
+    inspect_asset_interruptible(project_dir, target, &mut || false)
+}
+
+pub(super) fn inspect_asset_interruptible(
+    project_dir: &Path,
+    target: &str,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<AssetInspection, InspectError> {
     let index = Inspection::open(project_dir)?;
+    if stop() {
+        return Err(Cancelled.into());
+    }
     let asset = index.resolve(target)?;
     let mut report = AssetInspection {
         schema_version: INSPECT_SCHEMA_VERSION,
@@ -405,7 +444,7 @@ pub fn inspect_asset(project_dir: &Path, target: &str) -> Result<AssetInspection
     };
     if report.importer == MODEL_IMPORTER {
         #[cfg(feature = "baozi-importer")]
-        if let Err(error) = model::inspect(&index, asset, &mut report) {
+        if let Err(error) = model::inspect(&index, asset, &mut report, stop) {
             return Err(error.with_context(report.diagnostics));
         }
         #[cfg(not(feature = "baozi-importer"))]
@@ -425,6 +464,9 @@ pub fn inspect_asset(project_dir: &Path, target: &str) -> Result<AssetInspection
         && let Err(error) = heightfield::inspect(&index, asset, &mut report)
     {
         return Err(error.with_context(report.diagnostics));
+    }
+    if stop() {
+        return Err(Cancelled.into());
     }
     report.ok = diagnostics_ok(&report.diagnostics);
     Ok(report)

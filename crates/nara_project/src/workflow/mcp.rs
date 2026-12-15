@@ -316,6 +316,7 @@ impl<'a> ToolControl<'a> {
     }
 
     fn finish(&self, tool: Tool, mut output: ToolOutput) -> ToolOutput {
+        self.stop();
         let Some(diagnostic) = self.interruption_diagnostic(tool) else {
             return output;
         };

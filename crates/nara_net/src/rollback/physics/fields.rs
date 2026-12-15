@@ -16,13 +16,13 @@ pub(in crate::rollback) fn register<T: Component + Field>(runner: &mut RollbackW
         Box::new(move |app, scope, digest| {
             let ordinal = |e| scope.ordinal(e);
             let mut stream = Stream::new(&ordinal);
-            let mut cache = cache.borrow_mut();
-            for (e, v) in scope.rows::<T>(app.world()) {
-                stream.out.entity(e);
-                stream.field(&mut cache, e, v)?;
-            }
-            let bytes = stream.finish()?;
-            cache.finish_pass();
+            let bytes = cache.borrow_mut().pass(|cache| {
+                for (e, v) in scope.rows::<T>(app.world()) {
+                    stream.out.entity(e);
+                    stream.field(cache, e, v)?;
+                }
+                stream.finish()
+            })?;
             if !bytes.is_empty() {
                 digest.push_str(key);
                 digest.push_bytes(&bytes);
