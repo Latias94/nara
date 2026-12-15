@@ -2,7 +2,7 @@
 use std::io::{self, Write};
 use std::{collections::HashMap, sync::Arc};
 
-use nara_render_core::gpu::premultiplied_clear_color;
+use nara_render_core::gpu::{GpuAllocationId, GraphTexture, premultiplied_clear_color};
 use nara_render_core::{ExtractedView, RenderTarget, RenderViewId, ViewLoadOp};
 use nara_window::WindowId;
 
@@ -46,7 +46,8 @@ pub(super) struct LightingLayers<'a> {
     pub lit: RenderTargetView<'a>,
     pub unlit: Option<RenderTargetView<'a>>,
     pub separate_alpha: bool,
-    pub shadow: Option<[wgpu::TextureView; 2]>,
+    pub shadow: Option<[GraphTexture<'a>; 2]>,
+    pub residency: [Option<GpuAllocationId>; 2],
 }
 
 pub(super) struct PreparedLighting {
@@ -61,7 +62,7 @@ impl LightPass2d {
         self.diagnostics_frame = None;
         self.frame = self.frame.saturating_add(1);
         if let Some(pipelines) = &mut self.pipelines {
-            pipelines.prune(self.frame);
+            pipelines.begin_frame();
         }
         self.views.retain(|_, views| {
             views.retain(|view| self.frame.saturating_sub(view.last_used) <= RETAIN_VIEW_FRAMES);
@@ -132,6 +133,7 @@ impl LightPass2d {
             view,
             LightingLayers {
                 lit: source,
+                residency: [None; 2],
                 unlit: None,
                 separate_alpha: false,
                 shadow: None,
@@ -158,7 +160,7 @@ impl LightPass2d {
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
         lighting: &LightingSnapshot2d,
-        shadow_views: Option<[wgpu::TextureView; 2]>,
+        shadow_views: Option<[GraphTexture<'_>; 2]>,
     ) -> Result<PreparedLighting, WgpuRenderError> {
         let rect = view.viewport;
         let grid = ShadowGrid::for_view(view, lighting);

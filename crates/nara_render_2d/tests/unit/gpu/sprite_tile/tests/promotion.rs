@@ -15,6 +15,7 @@ use super::super::promotion::ValidationState;
 
 #[derive(Default)]
 struct Completion {
+    polls: u32,
     result: Option<Result<(), WgpuRenderError>>,
     waker: Option<Waker>,
 }
@@ -25,6 +26,7 @@ impl Completion {
         let signal = Rc::clone(&completion);
         let validation = poll_fn(move |context| {
             let mut signal = signal.borrow_mut();
+            signal.polls += 1;
             if let Some(result) = signal.result.take() {
                 Poll::Ready(result)
             } else {
@@ -34,7 +36,7 @@ impl Completion {
         });
         (
             completion,
-            ValidationState::Pending(value, Box::pin(validation)),
+            ValidationState::pending(value, Box::pin(validation)),
         )
     }
 
@@ -68,6 +70,7 @@ fn pending_validation_waits_for_completion_and_uses_the_latest_redraw_waker() {
     assert!(matches!(state.poll(0, None), Poll::Pending));
     assert!(matches!(state.poll(0, Some(&first_waker)), Poll::Pending));
     assert!(matches!(state.poll(0, Some(&latest_waker)), Poll::Pending));
+    assert_eq!(signal.borrow().polls, 1);
     Completion::settle(&signal, Ok(()));
     assert_eq!(first.0.load(Ordering::Relaxed), 0);
     assert_eq!(latest.0.load(Ordering::Relaxed), 1);

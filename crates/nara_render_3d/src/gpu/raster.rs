@@ -85,7 +85,7 @@ impl DeviceData {
         let wireframe = record.batches.shading == CameraShading3d::Wireframe;
         let mut sky = None;
         let mesh_lighting = !wireframe && record.batches.has_pbr;
-        let feature_lighting = record.batches.feature_lighting;
+        let feature_lighting = record.batches.shadows.feature_lighting;
         let mut lighting = None;
         if mesh_lighting
             || feature_lighting
@@ -292,9 +292,10 @@ impl DeviceData {
             ColorLayer::SceneColorOpaque(scene_color),
             None,
         )?;
-        self.color_bindings =
-            (record.transparent || record.batches.feature_lighting || record.surface_replay)
-                .then_some(bindings);
+        self.color_bindings = (record.transparent
+            || record.batches.shadows.feature_lighting
+            || record.surface_replay)
+            .then_some(bindings);
         Ok(())
     }
 
@@ -490,7 +491,7 @@ impl DeviceData {
             context.record_world_instances(vfx.instance_count());
         }
         self.color_bindings =
-            (record.batches.feature_lighting || record.surface_replay).then_some(bindings);
+            (record.batches.shadows.feature_lighting || record.surface_replay).then_some(bindings);
         Ok(())
     }
 

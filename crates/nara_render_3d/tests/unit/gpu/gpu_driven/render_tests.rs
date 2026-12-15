@@ -447,58 +447,74 @@ fn gpu_driven_one_shot_rtt_leases_bound_view_residency() {
 #[ignore = "requires a native WGPU adapter"]
 fn gpu_driven_off_frustum_pbr_does_not_create_rtt_shadow_feedback() {
     let mut probe = Probe::new();
-    let image = image_target(32, 32);
-    let mut world = World::new();
-    let view = spawn_view(&mut world, image);
-    let offscreen = Vec3::new(12.0, 0.0, -3.0);
-    let pbr = world
-        .spawn((
-            Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
-            Transform3d::from_translation(offscreen),
-            StandardMaterial::default(),
-        ))
-        .id();
-    world.spawn((
-        Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
-        Transform3d::from_translation(offscreen - Vec3::Z),
-        unlit([255; 3])
-            .with_alpha_mode(AlphaMode::Mask { cutoff: 0.5 })
-            .unwrap()
-            .base_color_texture(nara_asset::TextureRef::render_target(image.image())),
-    ));
-    world.spawn((
-        SpotLight {
-            shadows_enabled: true,
-            range: 12.0,
-            ..Default::default()
-        },
-        Transform3d::from_translation(Vec3::X * 12.0),
-    ));
-    propagate_scene(&mut world);
     for mode in [GpuDrivenMode::Auto, GpuDrivenMode::Indirect] {
-        world.insert_resource(GpuDrivenConfig::new(mode));
-        let output = probe.render(&world, [(image, view)]);
-        assert_eq!(output.images.len(), 1);
-        probe.assert_cull_counts(view, 0, 0, 0);
-        probe.finish(output);
-        assert_eq!(probe.stats(view).eligible_indirect_draws, 1);
+        for (visible, x, transmission, cycle) in [
+            (false, 5., false, false),
+            (true, 5., false, true),
+            (true, 12., false, false),
+            (true, 5., true, true),
+        ] {
+            let image = image_target(32, 32);
+            let mut world = World::new();
+            let view = spawn_view(&mut world, image);
+            world.insert_resource(GpuDrivenConfig::new(mode));
+            let offscreen = Vec3::new(x, 0., -3.);
+            world.spawn((
+                Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
+                Transform3d::from_translation(if visible { Vec3::NEG_Z * 3. } else { offscreen }),
+                StandardMaterial::default(),
+            ));
+            let caster = if transmission {
+                StandardMaterial::default().transmission(0.75)
+            } else {
+                unlit([255; 3])
+                    .with_alpha_mode(AlphaMode::Mask { cutoff: 0.5 })
+                    .unwrap()
+            };
+            world.spawn((
+                Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
+                Transform3d::from_translation(offscreen - Vec3::Z),
+                caster.base_color_texture(nara_asset::TextureRef::render_target(image.image())),
+            ));
+            world.spawn((
+                SpotLight {
+                    shadows_enabled: true,
+                    range: 12.,
+                    ..Default::default()
+                },
+                Transform3d::from_translation(Vec3::X * x),
+            ));
+            propagate_scene(&mut world);
+            if cycle {
+                let mut views = ExtractedViews::default();
+                views.push(view);
+                let packet = build_image_render_frame_packet(probe.generation, 3, &views, image)
+                    .unwrap()
+                    .unwrap();
+                let error = probe
+                    .renderer
+                    .render_to_image(&world, &RenderInput::capture(&world, packet))
+                    .err();
+                assert!(
+                    matches!(
+                        error,
+                        Some(WgpuRenderError::Frame(
+                            RenderFramePacketError::TargetCycle { .. }
+                        ))
+                    ),
+                    "{mode:?}, x={x}, transmission={transmission}, got {error:?}"
+                );
+            } else {
+                let output = probe.render(&world, [(image, view)]);
+                assert_eq!(output.images.len(), 1);
+                if !visible {
+                    probe.assert_cull_counts(view, 0, 0, 0);
+                }
+                probe.finish(output);
+                assert_eq!(probe.stats(view).eligible_indirect_draws, 1);
+            }
+        }
     }
-    // Bringing a PBR receiver into view legitimately requires the masked caster's texture.
-    world.get_mut::<Transform3d>(pbr).unwrap().translation = Vec3::NEG_Z * 3.0;
-    propagate_scene(&mut world);
-    let mut views = ExtractedViews::default();
-    views.push(view);
-    let packet = build_image_render_frame_packet(probe.generation, 3, &views, image)
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        probe
-            .renderer
-            .render_to_image(&world, &RenderInput::capture(&world, packet)),
-        Err(WgpuRenderError::Frame(
-            RenderFramePacketError::TargetCycle { .. }
-        ))
-    ));
 }
 
 #[test]

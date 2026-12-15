@@ -81,7 +81,11 @@ type SourceHierarchy<'w, 's> = Query<
     Allow<Disabled>,
 >;
 
-/// Opt in when a headless consumer needs the world-space sprite snapshot.
+/// Insert this resource before extraction to refresh the world-space sprite snapshot even
+/// when no 2D camera is active. Headless consumers and editors that retain packets should
+/// opt in to keep sprite data and texture requests current across camera-free frames.
+/// A retained packet describes its capture time. This does not create views or draw batches
+/// for a missing camera. Remove the resource to skip this work when views are absent.
 #[derive(Resource, Default)]
 pub struct ExtractSpritesWithoutViews;
 

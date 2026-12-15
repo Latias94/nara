@@ -129,30 +129,8 @@ impl RenderFeature3d for FoliageFeature3d {
         }
     }
 
-    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
-        self.stamp = frames.first().map(|frame| frame.presentation_stamp());
-        self.draws = 0..0;
-        self.depth_draws.clear();
-        self.pipeline = None;
-        self.lighting = None;
-        if self
-            .stamp
-            .is_some_and(|stamp| stamp.submission_id.is_some())
-        {
-            self.begin_recording_submission();
-        }
-        let time = frames
-            .first()
-            .and_then(|frame| frame.captured_time())
-            .map(|time| time.virtual_time())
-            .or_else(|| world.get_resource::<VirtualTime>().copied())
-            .unwrap_or_default();
-        self.elapsed = time.elapsed_seconds();
+    fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.fields.clear();
-        self.heightfield_buffers.prune();
-        if let Some(state) = &mut self.gpu {
-            state.prune_bindings();
-        }
         self.views.clear();
         self.reflections.clear();
         self.views.extend(
@@ -217,6 +195,35 @@ impl RenderFeature3d for FoliageFeature3d {
                     })
                 },
             ));
+        }
+    }
+    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.inspect_demand(world, frames);
+        self.extract_inspected(world, frames);
+    }
+    fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.stamp = frames.first().map(|frame| frame.presentation_stamp());
+        self.draws = 0..0;
+        self.depth_draws.clear();
+        self.pipeline = None;
+        self.lighting = None;
+        if self
+            .stamp
+            .is_some_and(|stamp| stamp.submission_id.is_some())
+        {
+            self.begin_recording_submission();
+        }
+        let time = frames
+            .first()
+            .and_then(|frame| frame.captured_time())
+            .map(|time| time.virtual_time())
+            .or_else(|| world.get_resource::<VirtualTime>().copied())
+            .unwrap_or_default();
+        self.elapsed = time.elapsed_seconds();
+
+        self.heightfield_buffers.prune();
+        if let Some(state) = &mut self.gpu {
+            state.prune_bindings();
         }
         if !self.fields.is_empty() {
             self.footprints.extract(world, time);

@@ -12,7 +12,7 @@ use crate::gpu::{finite, texture_layout};
 
 use super::{AccumulationFrame, FALLBACK_HEIGHT, HeightFrame};
 
-const SHADER: &str = include_str!("../../shaders/world3d/surface_accumulation.wesl");
+use crate::shader::builtin::{self, SURFACE_ACCUMULATION as SHADER};
 const DIRTY_CASCADES: [u32; 3] = [0, 1, 2];
 
 #[repr(C)]
@@ -124,6 +124,7 @@ fn accumulation_layout() -> [wgpu::BindGroupLayoutEntry; 5] {
 }
 
 struct Compute {
+    workgroup: [u32; 3],
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
     params: wgpu::Buffer,
@@ -134,6 +135,7 @@ impl Compute {
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
         entry: &'static str,
+        workgroup: [u32; 3],
         entries: &[wgpu::BindGroupLayoutEntry],
         param_size: usize,
     ) -> Self {
@@ -164,6 +166,7 @@ impl Compute {
             wgpu::BufferUsages::UNIFORM,
         );
         Self {
+            workgroup,
             layout,
             pipeline,
             params,
@@ -181,7 +184,9 @@ impl Compute {
         let mut pass = gpu.encoder.begin_compute_pass(&Default::default());
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, group, &[]);
-        pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), layers);
+        let [x, y, z] =
+            builtin::dispatch::dispatch_workgroups_3d([width, height, layers], self.workgroup);
+        pass.dispatch_workgroups(x, y, z);
     }
 }
 
@@ -251,6 +256,7 @@ impl AccumulationGpu {
             device,
             &shader,
             "export_height",
+            builtin::SURFACE_ACCUMULATION_EXPORT_HEIGHT_WORKGROUP_SIZE,
             &height_layout(),
             size_of::<HeightParams>(),
         );
@@ -258,6 +264,7 @@ impl AccumulationGpu {
             device,
             &shader,
             "accumulate",
+            builtin::SURFACE_ACCUMULATION_ACCUMULATE_WORKGROUP_SIZE,
             &accumulation_layout(),
             size_of::<AccumulationParams>(),
         );
@@ -517,10 +524,18 @@ impl AccumulationGpu {
             self.scope.key(WorldFieldShared::ACCUMULATION),
             &DIRTY_CASCADES[..layers as usize],
         )?;
-        snapshots.retain(|&id, _| Some(id) == previous_id);
-        snapshots.insert(id, frame);
+        record_snapshot(snapshots, id, frame);
         Ok(())
     }
+}
+
+// Only the field allocator knows which side committed for each scope.
+fn record_snapshot(
+    snapshots: &mut HashMap<GpuAllocationId, AccumulationFrame>,
+    id: GpuAllocationId,
+    frame: AccumulationFrame,
+) {
+    snapshots.insert(id, frame);
 }
 
 impl AccumulationParams {
@@ -652,4 +667,57 @@ fn zero_rise_and_absolute_fallback_height_are_encoded_in_shader_parameters() {
     assert_eq!(params.rise, [0.0, 0.2, 0.0, 0.1]);
     assert_eq!(params.climate[3], 0.0);
     assert_eq!(params.terrain[3], -80.0);
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    #[test]
+    fn dual_scope_ping_pong_preserves_both_histories_across_failed_submission() {
+        use nara_render_3d::RenderFeature3d;
+        use nara_render_core::gpu::GpuAllocation;
+        let mut world = nara_ecs::World::new();
+        let camera = world.spawn_empty().id();
+        world.spawn(super::super::SurfaceAccumulation3d::default());
+        let packet = crate::gpu::test_frame([(
+            camera,
+            nara_render_core::ViewMapping3d::new(nara_core::Mat4::IDENTITY).unwrap(),
+        )]);
+        let mut producer = super::super::SurfaceAccumulationFeature3d::default();
+        producer.extract(&world, &[&packet]);
+        let mut frame = producer
+            .scopes
+            .values()
+            .next()
+            .unwrap()
+            .accumulation
+            .unwrap();
+        let ids: [[GpuAllocation; 2]; 2] = Default::default();
+        let mut committed = 0;
+        let mut last = None;
+        for (step, order, success) in [
+            (1, [0, 1], true),
+            (2, [1, 0], true),
+            (3, [0, 1], false),
+            (4, [1, 0], true),
+            (5, [0, 1], true),
+        ] {
+            producer.history.prune(world.id());
+            for scope in order {
+                let history = &mut producer.history.snapshots;
+                if let Some(previous) = last {
+                    assert_eq!(
+                        history[&ids[scope][committed].id()].basis[0],
+                        (previous * 10 + scope) as f64
+                    );
+                }
+                frame.basis[0] = (step * 10 + scope) as f64;
+                record_snapshot(history, ids[scope][committed ^ 1].id(), frame);
+            }
+            if success {
+                committed ^= 1;
+                last = Some(step);
+            }
+        }
+    }
 }

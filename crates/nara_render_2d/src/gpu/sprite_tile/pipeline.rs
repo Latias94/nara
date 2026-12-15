@@ -9,12 +9,12 @@ use crate::shader::builtin::{
 };
 use crate::sprite_render::PreparedTexture2d;
 use crate::sprite_render::batching::{SpriteBatch, SpriteBatchKind};
+#[cfg(not(target_family = "wasm"))]
+use nara_render_core::gpu::validate_custom_pipeline;
 use nara_render_core::gpu::{
     BindGroupKind, GpuContext, GpuEpoch, RenderPipelineCache, WgpuRenderError,
     bind_group_with_kind, texture_layout_entry,
 };
-#[cfg(not(target_family = "wasm"))]
-use nara_render_core::{gpu::validate_custom_pipeline, shader::NativePipelineJob};
 
 use super::{
     TILE_VIEW_BYTES,
@@ -322,26 +322,21 @@ impl Pipelines {
             #[cfg(not(target_family = "wasm"))]
             let validation = if replaces_active() {
                 let device = device.clone();
-                match NativePipelineJob::start(move || {
-                    validate_custom_pipeline(&device, || create(&device))
-                }) {
-                    Ok(job) => {
-                        job.set_waker(gpu.callbacks().redraw_waker().as_ref());
-                        ValidationState::Compiling {
-                            job,
-                            polled_at: frame,
-                        }
-                    }
-                    Err(WgpuRenderError::TargetsBusy) => return,
-                    Err(error) => ValidationState::Ready(Err(error)),
-                }
+                let Some(validation) = ValidationState::queue(
+                    frame,
+                    gpu.callbacks().redraw_waker().as_ref(),
+                    move || validate_custom_pipeline(&device, || create(&device)),
+                ) else {
+                    return;
+                };
+                validation
             } else {
-                ValidationState::start(device, || create(device))
+                ValidationState::start(device, || Ok(create(device)))
             };
             #[cfg(target_family = "wasm")]
             let validation = {
                 let _ = replaces_active;
-                ValidationState::start(device, || create(device))
+                ValidationState::start(device, || Ok(create(device)))
             };
             validation
         };

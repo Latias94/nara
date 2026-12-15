@@ -28,14 +28,15 @@ use crate::{
 use super::{
     MOTION_VECTORS_DEMAND, PostProcessInvocation, PostProcessPass, PostProcessStage,
     PostProcessViewScope,
-    pipeline::{BindingCache, binding, buffer_layout, create_fullscreen_pipeline},
+    pipeline::{binding, buffer_layout, create_fullscreen_pipeline},
 };
 use scene::SceneBindings;
 
+#[cfg(not(target_family = "wasm"))]
+use crate::gpu::validate_custom_pipeline;
 #[cfg(target_family = "wasm")]
 use crate::gpu::work::ValidationRedraw;
-#[cfg(not(target_family = "wasm"))]
-use crate::{gpu::validate_custom_pipeline, shader::NativePipelineJob};
+use crate::shader::PipelineValidation;
 
 const LABEL: &str = "nara_fullscreen_material";
 const PIPELINE_CAPACITY: usize = 8;
@@ -650,8 +651,7 @@ impl PostProcessPass for MaterialPass {
         programs.retain(|_, program| {
             if let Some(gpu) = &mut program.gpu {
                 gpu.pipelines.prune(self.frame, PIPELINE_GRACE_FRAMES);
-                gpu.bindings
-                    .retain(|ids| ids.iter().flatten().all(|id| id.is_live()));
+                gpu.bindings.begin_frame();
             }
             self.frame.saturating_sub(program.last_used) <= PIPELINE_GRACE_FRAMES
         });
@@ -737,7 +737,7 @@ impl PostProcessPass for MaterialPass {
                 &self.bytes,
             )?)
         };
-        let group = gpu.bind_source(context, pass.read(0)?, scene, uniform, self.frame)?;
+        let group = gpu.bind_source(context, pass.read(0)?, scene, uniform)?;
         let mut pass = context.begin_color_pass(LABEL, wgpu::LoadOp::Load);
         pass.set_pipeline(&active.pipeline);
         pass.set_bind_group(0, &group, &[]);
@@ -898,13 +898,13 @@ type PipelineKey = (blake3::Hash, wgpu::TextureFormat);
 
 struct CustomGpu {
     pipelines: RenderPipelineCache<PipelineKey>,
-    validation: Option<PipelineValidation>,
+    validation: Option<Candidate>,
     stock_vertex: Option<wgpu::ShaderModule>,
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     parameter_size: Option<u32>,
     scene_inputs: PostProcessSceneInputs,
-    bindings: BindingCache<[Option<GpuAllocationId>; 6], wgpu::BindGroup>,
+    bindings: crate::gpu::ResidencyBindGroupCache<[Option<GpuAllocationId>; 6]>,
 }
 
 impl CustomGpu {
@@ -939,7 +939,7 @@ impl CustomGpu {
             pipeline_layout,
             parameter_size,
             scene_inputs,
-            bindings: BindingCache::default(),
+            bindings: Default::default(),
         }
     }
 
@@ -964,14 +964,13 @@ impl CustomGpu {
             .map(|(pipeline, ())| Some(pipeline))
     }
 
-    #[cfg(not(target_family = "wasm"))]
     fn plan_pipeline(
         &mut self,
         device: &wgpu::Device,
         shader: &PostProcessShaderAsset,
         key: PipelineKey,
         frame: u64,
-        (_, callbacks, replacement): (crate::RenderTarget, Option<&GpuCallbackHub>, bool),
+        (_target, callbacks, _replacement): (crate::RenderTarget, Option<&GpuCallbackHub>, bool),
     ) -> Result<Option<wgpu::RenderPipeline>, WgpuRenderError> {
         use std::task::Poll;
 
@@ -979,139 +978,60 @@ impl CustomGpu {
             self.validation = None;
             return Ok(Some(pipeline));
         }
-        if !replacement {
-            let (pipeline, ()) = self.pipelines.get_or_try_create(key, frame, |device| {
-                validate_custom_pipeline(device, || {
-                    let pipeline = create_pipeline(
-                        device,
-                        shader,
-                        &self.pipeline_layout,
-                        &mut self.stock_vertex,
-                        key.1,
-                    );
-                    (pipeline, ())
-                })
-            })?;
-            return Ok(Some(pipeline));
-        }
+        #[cfg(not(target_family = "wasm"))]
         let redraw = callbacks.and_then(GpuCallbackHub::redraw_waker);
-        let mut validation = if let Some(validation) = self
-            .validation
-            .take()
-            .filter(|validation| validation.key == key)
-        {
-            validation
-        } else {
-            let device = device.clone();
-            let shader = shader.clone();
-            let layout = self.pipeline_layout.clone();
-            let mut stock_vertex = self.stock_vertex.clone();
-            let job = NativePipelineJob::start(move || {
-                let pipeline = validate_custom_pipeline(&device, || {
-                    create_pipeline(&device, &shader, &layout, &mut stock_vertex, key.1)
-                })?;
-                Ok((pipeline, stock_vertex))
-            });
-            match job {
-                Ok(job) => {
-                    job.set_waker(redraw.as_ref());
-                    self.validation = Some(PipelineValidation {
-                        key,
-                        job,
-                        last_poll: frame,
-                    });
-                    return Ok(None);
-                }
-                Err(WgpuRenderError::TargetsBusy) => {
-                    if let Some(redraw) = redraw {
-                        redraw.wake();
-                    }
-                    return Ok(None);
-                }
-                Err(error) => return Err(error),
-            }
-        };
-        if validation.last_poll == frame {
-            self.validation = Some(validation);
-            return Ok(None);
-        }
-        validation.last_poll = frame;
-        match validation.job.poll(redraw.as_ref()) {
-            Poll::Pending => {
-                self.validation = Some(validation);
-                Ok(None)
-            }
-            Poll::Ready(result) => {
-                let (pipeline, stock_vertex) = result?;
-                self.stock_vertex = stock_vertex;
-                self.admit_pipeline(key, frame, pipeline)
-            }
-        }
-    }
-
-    #[cfg(target_family = "wasm")]
-    fn plan_pipeline(
-        &mut self,
-        device: &wgpu::Device,
-        shader: &PostProcessShaderAsset,
-        key: PipelineKey,
-        frame: u64,
-        (target, callbacks, _): (crate::RenderTarget, Option<&GpuCallbackHub>, bool),
-    ) -> Result<Option<wgpu::RenderPipeline>, WgpuRenderError> {
-        use std::task::{Context, Poll, Waker};
-
-        if let Some((pipeline, ())) = self.pipelines.resident(&key, frame) {
+        if self.validation.as_ref().is_none_or(|v| v.key != key) {
             self.validation = None;
-            return Ok(Some(pipeline));
-        }
-        let mut validation = self
-            .validation
-            .take()
-            .filter(|validation| validation.key == key)
-            .unwrap_or_else(|| {
-                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-                let pipeline = create_pipeline(
-                    device,
-                    shader,
-                    &self.pipeline_layout,
-                    &mut self.stock_vertex,
-                    key.1,
-                );
-                PipelineValidation {
-                    key,
-                    pipeline,
-                    error: Box::pin(scope.pop()),
-                    redraw: ValidationRedraw::default(),
-                    waker: None,
-                    last_poll: None,
-                }
+            #[cfg(not(target_family = "wasm"))]
+            let state = if _replacement {
+                let mut stock = self.stock_vertex.clone();
+                let device = device.clone();
+                let shader = shader.clone();
+                let layout = self.pipeline_layout.clone();
+                let Some(state) = PipelineValidation::queue(frame, redraw.as_ref(), move || {
+                    let pipeline = validate_custom_pipeline(&device, || {
+                        create_pipeline(&device, &shader, &layout, &mut stock, key.1)
+                    })?;
+                    Ok((pipeline, stock))
+                }) else {
+                    return Ok(None);
+                };
+                Some(state)
+            } else {
+                None
+            };
+            #[cfg(target_family = "wasm")]
+            let state = None;
+            let mut stock = self.stock_vertex.clone();
+            let state = state.unwrap_or_else(|| {
+                PipelineValidation::start(device, || {
+                    Ok((
+                        create_pipeline(device, shader, &self.pipeline_layout, &mut stock, key.1),
+                        stock,
+                    ))
+                })
             });
-        validation.redraw.insert(target);
-        if let Some(callbacks) = callbacks {
-            validation
-                .waker
-                .get_or_insert_with(|| validation.redraw.waker(callbacks));
+            self.validation = Some(Candidate {
+                key,
+                state,
+                #[cfg(target_family = "wasm")]
+                redraw: Default::default(),
+            });
         }
-        if validation.last_poll == Some(frame) {
-            self.validation = Some(validation);
+        let validation = self.validation.as_mut().unwrap();
+        #[cfg(target_family = "wasm")]
+        let redraw = {
+            validation.redraw.insert(_target);
+            callbacks.map(|hub| validation.redraw.waker(hub))
+        };
+        let Poll::Ready(result) = validation.state.poll(frame, redraw.as_ref()) else {
             return Ok(None);
-        }
-        validation.last_poll = Some(frame);
-        // Every destination using this candidate can retry when the browser settles the scope.
-        // A direct call to plan with only a wgpu::Device can still poll the result manually.
-        let waker = validation.waker.as_ref().unwrap_or_else(|| Waker::noop());
-        match validation
-            .error
-            .as_mut()
-            .poll(&mut Context::from_waker(waker))
-        {
-            Poll::Pending => {
-                self.validation = Some(validation);
-                Ok(None)
-            }
-            Poll::Ready(Some(error)) => Err(WgpuRenderError::Validation(error.to_string())),
-            Poll::Ready(None) => self.admit_pipeline(key, frame, validation.pipeline),
-        }
+        };
+        let result = result.cloned().map_err(Clone::clone);
+        self.validation = None;
+        let (pipeline, stock) = result?;
+        self.stock_vertex = stock;
+        self.admit_pipeline(key, frame, pipeline)
     }
 
     fn bind_source(
@@ -1120,7 +1040,6 @@ impl CustomGpu {
         source: GraphTexture<'_>,
         scene: SceneBindings,
         uniform: Option<(wgpu::Buffer, GpuAllocationId)>,
-        frame: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let source_id = source.allocation_id.ok_or(WgpuRenderError::InvalidTarget(
             "fullscreen material source is not pooled",
@@ -1134,57 +1053,43 @@ impl CustomGpu {
             view_uniform,
             uniform.as_ref().map(|(_, id)| *id),
         ];
-        Ok(self
-            .bindings
-            .get_or_create(&key, frame, || {
-                let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
-                let mut entries = vec![
-                    binding(0, wgpu::BindingResource::TextureView(source.target.view)),
-                    binding(1, wgpu::BindingResource::Sampler(&sampler)),
-                ];
-                if let Some((buffer, _)) = &uniform {
-                    entries.push(binding(
-                        2,
-                        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer,
-                            offset: 0,
-                            size: self
-                                .parameter_size
-                                .map(u64::from)
-                                .and_then(wgpu::BufferSize::new),
-                        }),
-                    ));
-                }
-                scene.append_entries(&mut entries);
-                crate::gpu::bind_group_with_kind(
-                    context.device,
-                    crate::gpu::BindGroupKind::PostProcess,
-                    LABEL,
-                    &self.layout,
-                    &entries,
-                )
-            })
-            .clone())
+        Ok(self.bindings.optional(key, key, || {
+            let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
+            let mut entries = vec![
+                binding(0, wgpu::BindingResource::TextureView(source.target.view)),
+                binding(1, wgpu::BindingResource::Sampler(&sampler)),
+            ];
+            if let Some((buffer, _)) = &uniform {
+                entries.push(binding(
+                    2,
+                    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer,
+                        offset: 0,
+                        size: self
+                            .parameter_size
+                            .map(u64::from)
+                            .and_then(wgpu::BufferSize::new),
+                    }),
+                ));
+            }
+            scene.append_entries(&mut entries);
+            crate::gpu::bind_group_with_kind(
+                context.device,
+                crate::gpu::BindGroupKind::PostProcess,
+                LABEL,
+                &self.layout,
+                &entries,
+            )
+        }))
     }
 }
 
-#[cfg(target_family = "wasm")]
-struct PipelineValidation {
+struct Candidate {
     key: PipelineKey,
-    pipeline: wgpu::RenderPipeline,
-    error: std::pin::Pin<Box<dyn std::future::Future<Output = Option<wgpu::Error>>>>,
+    state: PipelineValidation<(wgpu::RenderPipeline, Option<wgpu::ShaderModule>)>,
+    #[cfg(target_family = "wasm")]
     redraw: ValidationRedraw,
-    waker: Option<std::task::Waker>,
-    last_poll: Option<u64>,
 }
-
-#[cfg(not(target_family = "wasm"))]
-struct PipelineValidation {
-    key: PipelineKey,
-    job: NativePipelineJob<(wgpu::RenderPipeline, Option<wgpu::ShaderModule>)>,
-    last_poll: u64,
-}
-
 fn create_pipeline(
     device: &wgpu::Device,
     shader: &PostProcessShaderAsset,

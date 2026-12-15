@@ -1,9 +1,10 @@
 use nara_render_core::gpu::GpuAllocationId;
 use nara_render_core::gpu::mesh_asset::{MeshPool, PageCapacity, Vertex};
+use nara_render_core::gpu::{ViewResourceMap, ViewTarget};
 use std::{collections::HashMap, mem::size_of};
 
 use nara_core::{Mat4, Vec4};
-use nara_ecs::{Entity, Resource};
+use nara_ecs::Entity;
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, RenderFrameSourceGeneration,
     RenderPresentationStamp, RenderTarget, RenderViewId, ViewportRect,
@@ -186,19 +187,7 @@ use cull::{
 };
 use nara_render_core::gpu::{DepthPyramid, GpuDrivenMode, GpuDrivenStats, HizPipelines};
 
-/// World resource read at the start of each render submission.
-#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct GpuDrivenConfig {
-    pub mode: GpuDrivenMode,
-}
-
-impl GpuDrivenConfig {
-    #[must_use]
-    pub const fn new(mode: GpuDrivenMode) -> Self {
-        Self { mode }
-    }
-}
-
+pub use nara_render_core::gpu::GpuDrivenConfig;
 #[derive(Clone, Copy)]
 pub(super) struct CullLimits {
     pub(super) pool: PageCapacity,
@@ -390,8 +379,7 @@ pub(super) struct GpuDriven {
     epoch: Option<GpuEpoch>,
     limits: Option<CullLimits>,
     pub(super) requested: GpuDrivenMode,
-    views: HashMap<ViewKey, CullView>,
-    retired: Vec<ViewKey>,
+    views: ViewResourceMap<ViewKey, CullView>,
     pipelines: Option<(CullPipeline, HizPipelines)>,
     scratch: CullScratch,
     pub(super) pool: MeshPool,
@@ -424,27 +412,21 @@ impl GpuDriven {
     }
 
     pub(super) fn stage_retirements(&mut self, frames: &[&RenderFramePacket], complete: bool) {
-        self.retired.clear();
-        if complete {
-            self.retired
-                .extend(self.views.keys().copied().filter(|&(target, id)| {
-                    !frames.iter().any(|frame| {
-                        frame.target().logical_id() == target
-                            && frame.views().iter().any(|view| view.id == id)
-                    })
-                }));
-        }
+        self.views
+            .begin(ViewTarget::Output, frames, complete, |_| true);
     }
-
     pub(super) fn finish_retirements(&mut self, submitted: bool) {
-        if submitted {
-            for key in &self.retired {
-                self.views.remove(key);
+        self.views.finish_retirements(submitted);
+    }
+    pub(super) fn discard(&mut self, frame: &RenderFramePacket) {
+        self.views.finish_target(ViewTarget::Output, frame, false);
+        for view in frame.views() {
+            if let Some(entry) = self.views.get_mut(&(frame.target().logical_id(), view.id)) {
+                entry.recorded = None;
+                entry.history.pending = None;
             }
         }
-        self.retired.clear();
     }
-
     pub(super) fn retire_target(
         &mut self,
         target: RenderTarget,
@@ -490,14 +472,12 @@ impl GpuDriven {
     }
 
     pub(super) fn abort_frame(&mut self) {
+        self.views.abort();
         for view in self.views.values_mut() {
             view.recorded = None;
-            if view.history.pending.take().is_some() {
-                view.history.previous = None;
-            }
+            view.history.pending = None;
         }
     }
-
     fn empty_stats(&self) -> GpuDrivenStats {
         GpuDrivenStats {
             requested_mode: self.requested,
@@ -535,10 +515,12 @@ impl GpuDriven {
                         })
                         .sum::<usize>();
                 stats.cpu_fallback_draws = batches.direct_draws(scene);
-                let entry = self
-                    .views
-                    .entry((frame.target().logical_id(), view.id))
-                    .or_default();
+                let entry = self.views.prepare(
+                    (frame.target().logical_id(), view.id),
+                    frame.presentation_stamp(),
+                    |_| true,
+                    CullView::default,
+                );
                 entry.recorded = Some((frame.presentation_stamp(), stats));
             }
         }
@@ -546,9 +528,6 @@ impl GpuDriven {
 
     pub(super) fn publish(&mut self, frame: &RenderFramePacket, pool: (usize, u64)) {
         let target = frame.target().logical_id();
-        self.views.retain(|&(resident, id), _| {
-            resident != target || frame.views().iter().any(|view| view.id == id)
-        });
         let empty = self.empty_stats();
         let stamp = frame.presentation_stamp();
         for view in frame
@@ -556,7 +535,10 @@ impl GpuDriven {
             .iter()
             .filter(|view| view.mapping_3d().is_some())
         {
-            let entry = self.views.entry((target, view.id)).or_default();
+            // Empty 3D views still publish zero draw counters for the submitted frame.
+            let entry = self
+                .views
+                .prepare((target, view.id), stamp, |_| true, CullView::default);
             let mut stats = entry
                 .recorded
                 .take()
@@ -567,6 +549,7 @@ impl GpuDriven {
             entry.stats = Some(stats);
             entry.history.publish(stamp);
         }
+        self.views.finish_target(ViewTarget::Output, frame, true);
     }
 
     pub(super) fn stats(&self, target: RenderTarget, view: RenderViewId) -> Option<GpuDrivenStats> {
@@ -600,11 +583,21 @@ impl GpuDriven {
             samples,
         };
         let stamp = context.frame.presentation_stamp();
-        let entry = self
-            .views
-            .entry((context.frame.target().logical_id(), view.id))
-            .or_default();
         let extent = key.viewport.extent();
+        let view_key = (context.frame.target().logical_id(), view.id);
+        let recorded = self
+            .views
+            .recording(&view_key)
+            .and_then(|entry| entry.recorded);
+        let entry = self.views.prepare(
+            view_key,
+            stamp,
+            |entry| entry.pyramid.as_ref().is_some_and(|p| p.extent == extent),
+            || CullView {
+                recorded,
+                ..Default::default()
+            },
+        );
         let metadata = context.view_frame_context_3d(view.id).copied();
         let basis = context.frame.world_origin_offset();
         let clip = metadata.map_or_else(
@@ -720,7 +713,7 @@ impl GpuDriven {
         id: RenderViewId,
     ) -> Result<&CullView, WgpuRenderError> {
         self.views
-            .get(&(context.frame.target().logical_id(), id))
+            .recording(&(context.frame.target().logical_id(), id))
             .ok_or(missing_cull_data())
     }
 

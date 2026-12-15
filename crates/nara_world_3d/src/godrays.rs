@@ -139,13 +139,19 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
         }
     }
 
-    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+    fn inspect_demand(&mut self, world: &World, _frames: &[&RenderFramePacket]) {
         self.config = self
             .query
             .first_enabled(world, |rays| rays.enabled)
             .map(|(_, settings)| settings)
             .map(VolumetricGodrays3d::sanitized)
             .filter(|rays| rays.intensity > 0.0 && rays.density > 0.0 && rays.max_distance > 0.0);
+    }
+    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.inspect_demand(world, frames);
+        self.extract_inspected(world, frames);
+    }
+    fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         if self.config.is_some()
             && frames
                 .iter()

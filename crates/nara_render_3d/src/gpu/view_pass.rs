@@ -44,7 +44,6 @@ struct CapturedTarget {
     draws: ViewDraws,
     material_requests: MaterialRequests,
     shared_plans: HashMap<RenderViewId, schedule::SharedPlan>,
-    csm_views: Vec<RenderViewId>,
     normal_views: Vec<RenderViewId>,
 }
 
@@ -128,13 +127,21 @@ impl Gpu3dPass {
                     self.material_requests.get_mut(),
                 );
                 swap(&mut capture.shared_plans, self.shared_plans.get_mut());
-                swap(&mut capture.csm_views, &mut self.csm_views);
                 swap(&mut capture.normal_views, &mut self.normal_views);
             }
         }
     }
 
-    fn capture_draws(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
+    fn capture_draws(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
+    ) {
+        let outlines = frame
+            .views()
+            .iter()
+            .any(|v| has_consumer(v.id, crate::Outline3d::MASK_LABEL));
         let stamp = (world.id(), world.read_change_tick());
         if self.target_captures.stamp != Some(stamp) {
             self.target_captures.clear();
@@ -162,6 +169,13 @@ impl Gpu3dPass {
             frame: frame_number,
         });
         self.draws.prepare(&self.scene, frame, culling);
+        self.draws.plan_shadows(
+            &self.scene,
+            frame.views(),
+            self.features.each_ref().map(Vec::as_slice),
+            self.shadow_texture_limit.unwrap_or(u32::MAX),
+            |v| has_consumer(v.id, Render3dShared::CSM_LABEL),
+        );
     }
 
     fn prepare_target(
@@ -170,15 +184,10 @@ impl Gpu3dPass {
         frame: &RenderFramePacket,
         has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
     ) {
-        let outlines = frame
-            .views()
-            .iter()
-            .any(|view| has_consumer(view.id, crate::Outline3d::MASK_LABEL));
-        self.capture_draws(world, frame, outlines);
+        self.capture_draws(world, frame, has_consumer);
         *self.material_requests.get_mut() = MaterialRequests::default();
         self.shared_plans.get_mut().clear();
         self.wind = crate::wind::ExtractedWind3d::capture(world);
-        self.csm_views.clear();
         self.normal_views.clear();
         for view in frame
             .views()
@@ -195,15 +204,16 @@ impl Gpu3dPass {
                 settings.ssr = settings.shading == crate::CameraShading3d::Lit
                     && has_consumer(view.id, Render3dShared::SSR_SURFACE_LABEL);
             }
-            if has_consumer(view.id, Render3dShared::CSM_LABEL) {
-                self.csm_views.push(view.id);
-            }
             if has_consumer(view.id, Render3dShared::NORMAL_LABEL) {
                 self.normal_views.push(view.id);
             }
         }
-        self.active_features_for_target = self.capture_features(frame, |view| {
-            has_consumer(view.id, Render3dShared::CSM_LABEL)
+        self.active_features_for_target = frame.views().iter().any(|view| {
+            self.draws.view(view.id).is_ok_and(|b| {
+                self.feature_stages().into_iter().flatten().any(|f| {
+                    schedule::feature_active(f.as_ref(), view, b.shadows.cascades.is_some())
+                })
+            })
         });
         self.scene.capture_probes(world, &self.draws);
         self.prepare_gi_status(world, frame);
@@ -228,24 +238,6 @@ impl Gpu3dPass {
             effects.extract(world, target, layers, &mut receivers);
             effects.select_target(target);
         }
-    }
-
-    fn capture_features(
-        &mut self,
-        frame: &RenderFramePacket,
-        publish_csm: impl Fn(&ExtractedView) -> bool,
-    ) -> bool {
-        let resolution = self
-            .scene
-            .shadow_config
-            .cascade_resolution
-            .min(self.shadow_texture_limit.unwrap_or(u32::MAX));
-        self.draws.capture_features(
-            &self.scene,
-            frame.views(),
-            self.features.each_ref().map(Vec::as_slice),
-            (resolution, publish_csm),
-        )
     }
 }
 
@@ -280,6 +272,7 @@ impl RenderViewPass for Gpu3dPass {
         self.gi.prune_dead(world);
         for feature in self.submission_features_mut() {
             feature.begin_frame_extraction(world, frames, complete);
+            feature.inspect_demand(world, frames);
         }
         self.mesh_presentation.set_enabled(world);
         self.view_jitters.lock().stage_retirements(
@@ -338,13 +331,18 @@ impl RenderViewPass for Gpu3dPass {
 
     fn begin_frame(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.frame = self.frame.saturating_add(1);
-        if !std::mem::take(&mut self.extraction_started) {
+        let inspected = std::mem::take(&mut self.extraction_started);
+        if !inspected {
             self.target_captures.clear();
             self.lod_views.capture(world, frames, false);
             self.scene.instances.begin_extraction();
         }
         for feature in self.submission_features_mut() {
-            feature.extract(world, frames);
+            if inspected {
+                feature.extract_inspected(world, frames);
+            } else {
+                feature.extract(world, frames);
+            }
         }
 
         self.mesh_presentation.abort_recording();
@@ -357,7 +355,10 @@ impl RenderViewPass for Gpu3dPass {
             gpu.pipelines.begin_frame(self.frame);
             gpu.geometry.begin_frame(self.frame);
             gpu.motion.prune(self.frame);
-            gpu.normal.prune(self.frame);
+            if let Some(exposure) = &mut gpu.auto_exposure {
+                exposure.begin_frame();
+            }
+            gpu.normal.begin_frame();
             gpu.prune_surface_resolve_groups(self.frame);
             gpu.images.begin_frame(self.frame);
             gpu.custom_bindings.begin_frame(world, self.frame);
@@ -433,6 +434,7 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        self.driven.discard(frame);
         self.gi.finish(frame, submitted);
         self.scene
             .instances
@@ -470,12 +472,12 @@ impl RenderViewPass for Gpu3dPass {
         &mut self,
         world: &World,
         frame: &RenderFramePacket,
-        device: &wgpu::Device,
-        has_consumer: &dyn Fn(&'static str) -> bool,
+        _device: &wgpu::Device,
+        has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
         read: &mut dyn FnMut(Handle<RenderImage2d>),
     ) -> Result<(), WgpuRenderError> {
-        self.capture_draws(world, frame, has_consumer(crate::Outline3d::MASK_LABEL));
-        frame_images::declare(&self.scene, &self.draws, device, read)
+        self.capture_draws(world, frame, has_consumer);
+        frame_images::declare(&self.scene, &self.draws, read)
     }
 
     fn requires_linear_scene(&self) -> bool {

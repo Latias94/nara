@@ -1,5 +1,6 @@
+#[cfg(test)]
 use nara_render_core::gpu::GpuAllocationId;
-use std::collections::VecDeque;
+use nara_render_core::gpu::ResidencyBindGroupCache;
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Color, Vec3};
@@ -114,24 +115,15 @@ pub(crate) fn shadow_view<'a, const LOCAL: bool>(
     view
 }
 
-struct WorldLightingEntry {
-    shadow: wgpu::TextureView,
-    ao: wgpu::TextureView,
-    contact_shadows: wgpu::TextureView,
-    cloud_shadow: wgpu::TextureView,
-    residency: [Option<GpuAllocationId>; 6],
-    cookies: Option<CookieBindingKey>,
-    group: wgpu::BindGroup,
-}
-
-#[derive(PartialEq, Eq)]
+type LightingKey = ([wgpu::TextureView; 4], Option<CookieBindingKey>);
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct CookieBindingKey {
     atlas: wgpu::TextureView,
     view: BufferBindingKey,
     lights: BufferBindingKey,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct BufferBindingKey(wgpu::Buffer, u64, Option<wgpu::BufferSize>);
 
 impl From<&wgpu::BufferBinding<'_>> for BufferBindingKey {
@@ -156,7 +148,7 @@ pub(crate) struct WorldLighting {
     linear_clamp: wgpu::Sampler,
     fallback: wgpu::TextureView,
     screen_fallbacks: Option<nara_render_3d::ScreenLightingFallbacks>,
-    bindings: VecDeque<WorldLightingEntry>,
+    bindings: ResidencyBindGroupCache<LightingKey>,
     directional_cookies: bool,
     used: bool,
 }
@@ -255,20 +247,15 @@ impl WorldLighting {
             linear_clamp,
             fallback,
             screen_fallbacks: None,
-            bindings: VecDeque::new(),
+            bindings: ResidencyBindGroupCache::new(16, 3),
             directional_cookies,
             used: false,
         }
     }
 
-    fn prune_bindings(&mut self) {
-        self.bindings
-            .retain(|entry| entry.residency.iter().flatten().all(|id| id.is_live()));
-    }
-
     pub(crate) fn finish_frame(&mut self) {
         if std::mem::take(&mut self.used) {
-            self.prune_bindings();
+            self.bindings.begin_frame();
         } else {
             self.bindings.clear();
         }
@@ -276,9 +263,7 @@ impl WorldLighting {
 
     #[cfg(test)]
     pub(crate) fn binds_allocation(&self, id: GpuAllocationId) -> bool {
-        self.bindings
-            .iter()
-            .any(|entry| entry.residency.contains(&Some(id)))
+        self.bindings.binds(id)
     }
 
     pub(crate) fn prepare(
@@ -299,7 +284,7 @@ impl WorldLighting {
             None
         };
         let cookie_key = cookies.map(CookieBindingKey::from);
-        self.prune_bindings();
+
         let shadow = view
             .shadow_cascades
             .map_or(&self.fallback, |csm| csm.shadow_map);
@@ -326,19 +311,18 @@ impl WorldLighting {
             cookies.map(|cookie| cookie.atlas_residency),
             cookies.map(|cookie| cookie.buffer_residency),
         ];
-        let entry = self
-            .bindings
-            .iter()
-            .position(|entry| {
-                entry.shadow == *shadow
-                    && entry.ao == ao
-                    && entry.contact_shadows == contact_shadows
-                    && entry.cloud_shadow == cloud_shadow
-                    && entry.cookies == cookie_key
-                    && entry.residency == residency
-            })
-            .and_then(|index| self.bindings.remove(index))
-            .unwrap_or_else(|| {
+        let group = self.bindings.optional(
+            (
+                [
+                    shadow.clone(),
+                    ao.clone(),
+                    contact_shadows.clone(),
+                    cloud_shadow.clone(),
+                ],
+                cookie_key,
+            ),
+            residency,
+            || {
                 let mut entries = vec![
                     texture_entry(0, shadow),
                     sampler_entry(1, &self.comparison),
@@ -360,22 +344,9 @@ impl WorldLighting {
                         },
                     ]);
                 }
-                let group = bind_group(gpu.device(), "nara_world_lighting", &self.layout, &entries);
-                WorldLightingEntry {
-                    shadow: shadow.clone(),
-                    ao,
-                    contact_shadows,
-                    cloud_shadow,
-                    residency,
-                    cookies: cookie_key,
-                    group,
-                }
-            });
-        let group = entry.group.clone();
-        if self.bindings.len() == 16 {
-            self.bindings.pop_front();
-        }
-        self.bindings.push_back(entry);
+                bind_group(gpu.device(), "nara_world_lighting", &self.layout, &entries)
+            },
+        );
         self.used = true;
         Ok(group)
     }

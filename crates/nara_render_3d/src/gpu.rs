@@ -116,7 +116,7 @@ pub struct Gpu3dPass {
     material_requests: RefCell<MaterialRequests>,
     shared_plans: RefCell<HashMap<RenderViewId, schedule::SharedPlan>>,
     selected_for_target: bool,
-    csm_views: Vec<RenderViewId>,
+
     normal_views: Vec<RenderViewId>,
     shadow_texture_limit: Option<u32>,
     active_features_for_target: bool,
@@ -533,27 +533,6 @@ impl<'a> ViewRecord<'a> {
 }
 
 type FeatureSlice<'a> = &'a mut [Box<dyn RenderFeature3d>];
-
-fn feature_csm_requested(stages: [&[Box<dyn RenderFeature3d>]; 4], view: &ExtractedView) -> bool {
-    stages.into_iter().enumerate().any(|(stage, features)| {
-        features.iter().any(|feature| {
-            feature.is_active_for_view(view)
-                && (feature
-                    .descriptor()
-                    .flags
-                    .contains(crate::FeatureFlags::SHADOW_CASCADES)
-                    || feature
-                        .descriptor()
-                        .flags
-                        .contains(crate::FeatureFlags::REQUIRE_SHADOW_CASCADES)
-                    || (stage != 0
-                        && feature
-                            .descriptor()
-                            .flags
-                            .contains(crate::FeatureFlags::SCENE_LIGHTING)))
-        })
-    })
-}
 
 fn color_load(load: ViewLoadOp) -> wgpu::LoadOp<wgpu::Color> {
     match load {

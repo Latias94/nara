@@ -1,4 +1,4 @@
-use nara_render_core::gpu::GpuAllocationId;
+use nara_render_core::gpu::ResidencyBindGroupCache;
 use std::{
     collections::{HashMap, hash_map::Entry},
     sync::Arc,
@@ -251,14 +251,7 @@ impl RenderFeature3d for GpuParticles {
             gpu.compact_indices.prune(self.capture);
             gpu.emitters.retain(|&entity, state| {
                 state.views.retain(|_, view_state| {
-                    view_state.bindings.retain(|binding| {
-                        self.capture.wrapping_sub(binding.used) <= 120
-                            && binding
-                                .residency
-                                .iter()
-                                .flatten()
-                                .all(|token| token.is_live())
-                    });
+                    view_state.bindings.begin_frame();
                     self.capture.wrapping_sub(view_state.used) <= 120
                 });
                 world.get::<GpuParticleEmitter3d>(entity).is_some()
@@ -419,7 +412,7 @@ impl RenderFeature3d for GpuParticles {
                     ),
                     collision_uniform: None,
                     used: self.capture,
-                    bindings: Vec::new(),
+                    bindings: ResidencyBindGroupCache::new(16, 120),
                 });
             view_state.used = self.capture;
             if collision.is_some() && view_state.collision_uniform.is_none() {
@@ -430,16 +423,11 @@ impl RenderFeature3d for GpuParticles {
                 ));
             }
             let uses_collision = collision.is_some();
-            let index = view_state
-                .bindings
-                .iter()
-                .position(|binding| {
-                    binding.uses_collision == uses_collision
-                        && binding.residency == residency
-                        && binding.textures.iter().eq(textures)
-                })
-                .unwrap_or_else(|| {
-                    view_state.bindings.push(ViewBinding::new(
+            let binding = view_state.bindings.optional(
+                (uses_collision, textures.map(Clone::clone)),
+                residency,
+                || {
+                    ViewBinding::new(
                         device,
                         [&gpu.compute_layout, &gpu.draw_layout],
                         [&gpu.wind_sampler, &gpu.atlas_sampler],
@@ -451,12 +439,9 @@ impl RenderFeature3d for GpuParticles {
                         ),
                         &state.storage,
                         textures,
-                        residency,
-                    ));
-                    view_state.bindings.len() - 1
-                });
-            let binding = &mut view_state.bindings[index];
-            binding.used = self.capture;
+                    )
+                },
+            );
             let params = |camera: ParticleCamera, collide: bool| {
                 let mut params = Params::new(view, emitter, self.time, range, camera);
                 if let Some(image) = &image {
@@ -910,7 +895,7 @@ struct EmitterViewState {
     uniform: wgpu::Buffer,
     collision_uniform: Option<wgpu::Buffer>,
     used: u64,
-    bindings: Vec<ViewBinding>,
+    bindings: ResidencyBindGroupCache<(bool, [wgpu::TextureView; 8]), ViewBinding>,
 }
 
 struct Storage {
@@ -968,13 +953,10 @@ fn buffer(
     })
 }
 
+#[derive(Clone)]
 struct ViewBinding {
-    uses_collision: bool,
-    textures: [wgpu::TextureView; 8],
     compute: wgpu::BindGroup,
     draw: wgpu::BindGroup,
-    used: u64,
-    residency: [Option<GpuAllocationId>; 8],
 }
 
 impl ViewBinding {
@@ -985,7 +967,6 @@ impl ViewBinding {
         (uniform, collision_uniform): (&wgpu::Buffer, Option<&wgpu::Buffer>),
         storage: &Storage,
         textures: [&wgpu::TextureView; 8],
-        residency: [Option<GpuAllocationId>; 8],
     ) -> Self {
         fn buffer(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry {
@@ -1037,14 +1018,7 @@ impl ViewBinding {
                 sampler_binding(15, atlas_sampler),
             ],
         );
-        Self {
-            uses_collision: collision_uniform.is_some(),
-            textures: textures.map(Clone::clone),
-            compute,
-            draw,
-            used: 0,
-            residency,
-        }
+        Self { compute, draw }
     }
 }
 

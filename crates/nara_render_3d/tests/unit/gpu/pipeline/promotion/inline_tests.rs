@@ -6,7 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    task::Wake,
+    task::{Wake, Waker},
 };
 
 use crate::material::{Material3d, MaterialParameters};
@@ -61,11 +61,11 @@ fn parameter_edits_keep_the_pending_pipeline_and_promote_the_latest_values() {
     };
     let redraws = Arc::new(Redraws::default());
     let waker = Waker::from(Arc::clone(&redraws));
-    let mut validation = ValidationState::Pending(digest, Box::pin(future));
+    let mut validation = ValidationState::pending(digest, Box::pin(future));
     for tint in [0.25, 0.5, 0.75] {
         material.set_parameters(&Parameters { tint }).unwrap();
         assert_eq!(material.digest(), digest);
-        validation = validation.poll(Some(&waker));
+        let _ = validation.poll(0, Some(&waker));
         assert!(matches!(validation, ValidationState::Pending(..)));
         promotion.apply(Poll::Pending);
         assert_eq!(
@@ -79,11 +79,11 @@ fn parameter_edits_keep_the_pending_pipeline_and_promote_the_latest_values() {
         .waker
         .take()
         .expect("validation registered a waker");
-    assert!(registered.will_wake(&waker));
+    // The shared validation waker forwards completion to the latest redraw request.
     registered.wake();
     assert_eq!(redraws.0.load(Ordering::Relaxed), 1);
     assert!(
-        matches!(validation.poll(Some(&waker)), ValidationState::Ready(Ok(key)) if key == material.digest())
+        matches!(validation.poll(1,Some(&waker)), Poll::Ready(Ok(key)) if *key == material.digest())
     );
     let latest = material.material_gen();
     promotion.apply(Poll::Ready(Ok(material)));

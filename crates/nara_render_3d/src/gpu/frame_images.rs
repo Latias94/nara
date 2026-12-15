@@ -1,8 +1,6 @@
 use nara_asset::Handle;
-use nara_core::Affine3A;
 use nara_pbr_shader::PsoAlphaMode;
 use nara_render_core::{RenderImage2d, gpu::WgpuRenderError};
-use nara_scene::spatial::Frustum;
 
 use crate::CameraShading3d;
 
@@ -19,9 +17,19 @@ fn custom_targets(material: &Material) -> impl Iterator<Item = Handle<RenderImag
 pub(super) fn declare(
     scene: &Scene,
     draws: &ViewDraws,
-    device: &wgpu::Device,
     read: &mut dyn FnMut(Handle<RenderImage2d>),
 ) -> Result<(), WgpuRenderError> {
+    // Avoid scanning every instance for each shadowed view in scenes without RTT materials.
+    let has_targets = scene
+        .instances
+        .materials
+        .entries
+        .iter()
+        .flatten()
+        .any(|m| m.images.targets().next().is_some() || custom_targets(m).next().is_some());
+    if !has_targets {
+        return Ok(());
+    }
     for &id in &scene.view_order {
         let view = draws.view(id)?;
         let wireframe = view.shading == CameraShading3d::Wireframe;
@@ -46,55 +54,25 @@ pub(super) fn declare(
                 }
             }
         }
-    }
-
-    // Masked casters sample base color in shadow maps even outside the camera's frustum.
-    if !draws.needs_lighting()
-        || !scene
-            .instances
-            .materials
-            .entries
-            .iter()
-            .flatten()
-            .any(|material| {
-                (material.alpha == PsoAlphaMode::Mask && material.images.targets().next().is_some())
-                    || custom_targets(material).next().is_some()
-            })
-    {
-        return Ok(());
-    }
-    let mut frusta = Vec::new();
-    for &id in &scene.view_order {
-        let view = draws.view(id)?;
-        let cascades = view.cascades(scene, shadows::resolution(scene.shadow_config, device));
-        let locals = view.local_shadows(scene, id, device.limits().max_texture_dimension_2d);
-        let matrices = cascades
-            .into_iter()
-            .flat_map(|cascades| &cascades.matrices)
-            .chain(locals.into_iter().flat_map(|locals| &locals.matrices));
-        frusta.extend(matrices.copied().filter_map(|projection| {
-            Frustum::from_clip_matrix(projection.relative)
-                .map(|frustum| (&view.visibility, frustum, projection.origin))
-        }));
-    }
-    for draw in &scene.instances.draws {
-        let material = scene.instances.materials.get(draw.material);
-        let targets = material
-            .images
-            .targets()
-            .filter(|_| material.alpha == PsoAlphaMode::Mask);
-        let custom = custom_targets(material);
-        if (targets.clone().next().is_some() || custom_targets(material).next().is_some())
-            && shadows::casts_shadow(scene, draw)
-            && frusta.iter().any(|(visibility, frustum, origin)| {
-                visibility.includes(draw)
-                    && draw
-                        .bounds
-                        .and_then(|bounds| bounds.transformed(Affine3A::from_translation(-*origin)))
-                        .is_none_or(|bounds| frustum.intersects_aabb(bounds))
-            })
-        {
-            targets.chain(custom).for_each(&mut *read);
+        let plan = &view.shadows;
+        if plan.cascades.is_none() && plan.local.is_none() {
+            continue;
+        }
+        let frusta: Vec<_> = plan.frusta(false).collect();
+        for draw in &scene.instances.draws {
+            let material = scene.instances.materials.get(draw.material);
+            let masked = shadows::coverage_alpha(material.alpha, draw.route.stock_transmission)
+                == PsoAlphaMode::Mask;
+            if (masked || material.custom.is_some())
+                && view.visibility.includes(draw)
+                && shadows::casts_shadow(scene, draw)
+                && plan.intersects(draw, &frusta)
+            {
+                if masked {
+                    material.images.targets().for_each(&mut *read);
+                }
+                custom_targets(material).for_each(&mut *read);
+            }
         }
     }
     Ok(())

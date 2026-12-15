@@ -55,7 +55,7 @@ impl RenderFeature3d for ContactShadows {
         }
     }
 
-    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+    fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.settings.clear();
         self.settings.extend(
             frames
@@ -67,6 +67,11 @@ impl RenderFeature3d for ContactShadows {
                 }),
         );
     }
+    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.inspect_demand(world, frames);
+        self.extract_inspected(world, frames);
+    }
+    fn extract_inspected(&mut self, _world: &World, _frames: &[&RenderFramePacket]) {}
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
         self.settings.contains_key(&view.id)
@@ -142,7 +147,11 @@ impl RenderFeature3d for ContactShadows {
         });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(extent.width.div_ceil(8), extent.height.div_ceil(8), 1);
+        let [x, y, z] = crate::shader::dispatch::dispatch_workgroups_2d(
+            [extent.width, extent.height],
+            crate::shader::SSCS_MAIN_WORKGROUP_SIZE,
+        );
+        pass.dispatch_workgroups(x, y, z);
         Ok(())
     }
 

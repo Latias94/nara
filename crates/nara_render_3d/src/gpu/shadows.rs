@@ -234,13 +234,12 @@ pub(super) fn coverage_alpha(alpha: PsoAlphaMode, stock_transmission: bool) -> P
 
 pub(super) fn casts_shadow(scene: &Scene, draw: &Draw) -> bool {
     !draw.no_shadow_caster
-        && scene
-            .instances
-            .materials
-            .get(draw.material)
-            .alpha
-            .blend()
-            .is_none()
+        && coverage_alpha(
+            scene.instances.materials.get(draw.material).alpha,
+            draw.route.stock_transmission,
+        )
+        .blend()
+        .is_none()
         && draw.mesh.0.topology() == MeshTopology::TriangleList
 }
 

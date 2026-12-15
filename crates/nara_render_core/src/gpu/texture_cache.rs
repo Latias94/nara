@@ -276,6 +276,44 @@ struct TexturePool {
     reused: u64,
 }
 
+fn lock_pool(cache: &Mutex<TexturePool>) -> std::sync::MutexGuard<'_, TexturePool> {
+    loop {
+        let poison = match cache.lock() {
+            Ok(pool) => return pool,
+            Err(e) => e,
+        };
+        static WARNED: OnceLock<()> = OnceLock::new();
+        let mut pool = poison.into_inner();
+        // Active reservations are RAII-owned. Idle handles can always be retired and recreated.
+        pool.active = pool.active.min(pool.max_active);
+        let count = pool.textures.len();
+        let bytes = pool
+            .textures
+            .iter()
+            .try_fold(0u64, |n, t| n.checked_add(t.estimated_bytes));
+        let obsolete = if count > pool.max_active.max(MAX_IDLE_TEXTURES)
+            || bytes.is_none_or(|b| b > pool.idle_budget_bytes)
+        {
+            Some(std::mem::take(&mut pool.textures))
+        } else {
+            None
+        };
+        pool.created = pool.created.max((pool.active + pool.textures.len()) as u64);
+        cache.clear_poison();
+        drop(pool);
+        if let Some(textures) = obsolete {
+            super::work::retire_on_worker(Box::new(textures));
+        }
+        if WARNED.set(()).is_ok() {
+            nara_app::diagnostics::emit_diagnostic_to_tracing(&nara_core::Diagnostic {
+                code: Some("nara.render.texture_pool_poison".into()),
+                location: None,
+                severity: nara_core::DiagnosticSeverity::Warning,
+                message: "Recovered a poisoned texture pool and reconciled its accounting".into(),
+            })
+        }
+    }
+}
 impl TexturePool {
     fn estimated_idle_bytes(&self) -> u64 {
         // Admission bounds this sum by the previous budget.
@@ -306,7 +344,7 @@ impl Default for TextureCache {
 
 impl TextureCache {
     pub const MAX_ACTIVE: usize = MAX_ACTIVE_TEXTURES;
-    pub const DEFAULT_IDLE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+    pub const DEFAULT_IDLE_BUDGET_BYTES: u64 = super::RenderMemoryBudget::DEFAULT_IDLE_BUDGET_BYTES;
 
     /// Creates a cache with a byte budget for the estimated backing memory of idle textures.
     #[must_use]
@@ -329,7 +367,7 @@ impl TextureCache {
     /// Changes the idle byte budget and immediately evicts the oldest entries as needed.
     pub fn set_idle_budget_bytes(&self, budget_bytes: u64) {
         let mut retired = Vec::new();
-        let mut pool = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut pool = lock_pool(&self.0);
         if pool.idle_budget_bytes != budget_bytes {
             pool.idle_budget_bytes = budget_bytes;
             pool.trim_idle(budget_bytes, &mut retired);
@@ -338,14 +376,14 @@ impl TextureCache {
 
     pub(super) fn reset(&mut self) {
         let (budget, max_active) = {
-            let pool = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            let pool = lock_pool(&self.0);
             (pool.idle_budget_bytes, pool.max_active)
         };
         *self = Self::with_limits(budget, max_active);
     }
 
     pub fn stats(&self) -> TextureCacheStats {
-        let idle = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let idle = lock_pool(&self.0);
         TextureCacheStats {
             created: idle.created,
             reused: idle.reused,
@@ -359,14 +397,14 @@ impl TextureCache {
     }
 
     pub(super) fn residency(&self) -> (u64, usize) {
-        let pool = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let pool = lock_pool(&self.0);
         (pool.estimated_idle_bytes(), pool.active)
     }
 
     /// Check room for a frame's leases before acquiring any of them. Only the renderer acquires
     /// leases. The epoch owner returns completed leases before recording the next frame.
     pub fn check_available(&self, count: usize) -> Result<(), WgpuRenderError> {
-        let pool = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let pool = lock_pool(&self.0);
         if count > pool.max_active {
             return Err(WgpuRenderError::Capacity("render frame texture leases"));
         }
@@ -388,7 +426,7 @@ impl TextureCache {
         let epoch = context.epoch();
         let descriptor = descriptor.normalized();
         let cached = {
-            let mut idle = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            let mut idle = lock_pool(&self.0);
             check_pool(&idle, epoch)?;
             let cached = idle
                 .textures
@@ -405,7 +443,7 @@ impl TextureCache {
         } else {
             descriptor.validate_on(context)?;
             let reservation = {
-                let mut idle = self.0.lock().unwrap_or_else(|error| error.into_inner());
+                let mut idle = lock_pool(&self.0);
                 check_pool(&idle, epoch)?;
                 idle.epoch = Some(epoch);
                 idle.created += 1;
@@ -466,7 +504,7 @@ impl<'a> ActiveReservation<'a> {
 impl Drop for ActiveReservation<'_> {
     fn drop(&mut self) {
         if let Some(cache) = self.0 {
-            let mut pool = cache.lock().unwrap_or_else(|error| error.into_inner());
+            let mut pool = lock_pool(cache);
             pool.active = pool.active.saturating_sub(1);
         }
     }
@@ -557,7 +595,7 @@ impl Drop for TextureLease {
         let mut retired = Vec::new();
         let mut texture = Some(texture);
         if let Some(cache) = self.cache.upgrade() {
-            let mut idle = cache.lock().unwrap_or_else(|error| error.into_inner());
+            let mut idle = lock_pool(&cache);
             idle.active = idle.active.saturating_sub(1);
             if self.is_live()
                 && let Some(remaining) = idle

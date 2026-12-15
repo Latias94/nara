@@ -168,17 +168,17 @@ fn previous_coverage(xz: vec2f, start: u32) -> vec4f {
 fn random_unit(seed: u32) -> f32 {
     var hash = seed * 747796405u + 2891336453u;
     hash = ((hash >> ((hash >> 28u) + 4u)) ^ hash) * 277803737u;
-    return f32((hash >> 22u ^ hash) >> 8u) * (1.0 / 16777216.0);
+    return f32(((hash >> 22u) ^ hash) >> 8u) * (1.0 / 16777216.0);
 }
 
 // Preserve sub-half-ULP changes in expectation, so long time constants still converge.
 fn stochastic_half(value: f32, seed: u32) -> f32 {
-    let bits = pack2x16float(vec2f(value, 0.0));
-    let nearest = unpack2x16float(bits).x;
-    if nearest == value {
-        return value;
-    }
-    let other = unpack2x16float(select(bits + 1u, bits - 1u, nearest > value)).x;
+    // For coverage in [0, 1], binary16 has ten fraction bits and a minimum step of 2^-24.
+    let exponent = max(bitcast<u32>(value) >> 23u, 113u);
+    let step_size = bitcast<f32>((exponent - 10u) << 23u);
+    let nearest = round(value / step_size) * step_size;
+    if nearest == value { return value; }
+    let other = nearest + select(step_size, -step_size, nearest > value);
     let fraction = abs(value - nearest) / abs(other - nearest);
     return select(nearest, other, random_unit(seed) < fraction);
 }

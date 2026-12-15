@@ -229,8 +229,8 @@ pub(super) struct NormalPipelines {
 }
 
 impl NormalPipelines {
-    pub(super) fn prune(&mut self, frame: u64) {
-        self.groups.prune(frame);
+    pub(super) fn begin_frame(&mut self) {
+        self.groups.begin_frame();
     }
 
     pub(super) fn record(
@@ -239,7 +239,6 @@ impl NormalPipelines {
         (view, jitter): (&ExtractedView, ViewJitter3d),
         graph: ViewPassResources<'_>,
         step: ViewStepId,
-        frame: u64,
     ) -> Result<(), WgpuRenderError> {
         let preserve = step == schedule::NORMAL_LOAD;
         let settings = GtaoView::for_reconstruction(view, 0.0, 0.0, jitter).ok_or(
@@ -282,7 +281,6 @@ impl NormalPipelines {
                     .ok()
                     .and_then(|binding| binding.allocation_id),
             ],
-            frame,
         );
         let mut raster = begin_color_pass(
             context.encoder,

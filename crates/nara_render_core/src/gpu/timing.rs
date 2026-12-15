@@ -1,13 +1,8 @@
-use std::{
-    collections::{HashMap, VecDeque},
-    num::NonZeroU32,
-    ops::Range,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use nara_app::profiling::{ChromeTraceRecorder, GpuTraceSpan, TraceInstant};
-use nara_ecs::Resource;
+#[cfg(test)]
+use std::num::NonZeroU32;
 
 use crate::{
     RenderFramePacket, RenderFrameSourceGeneration, RenderTarget, RenderViewId, graph::PassId,
@@ -651,96 +646,10 @@ fn read_mapped<T>(
     (map.status(epoch) == GpuWorkStatus::Complete).then_some(value)
 }
 
-pub const GPU_COUNTER_COUNT: usize = 128;
+pub use nara_render_settings::{
+    GPU_COUNTER_COUNT, GpuCounterRange, GpuCounterReservationError, GpuProfilerConfig,
+};
 const COUNTER_BUFFER_SIZE: u64 = (GPU_COUNTER_COUNT * size_of::<u32>()) as u64;
-
-/// An exclusive contiguous range of `u32` indices in the renderer's counter buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GpuCounterRange {
-    start: u32,
-    count: NonZeroU32,
-}
-
-impl GpuCounterRange {
-    pub const fn indices(self) -> Range<u32> {
-        self.start..self.start + self.count.get()
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum GpuCounterReservationError {
-    #[error(
-        "GPU counter range {name:?} was reserved with {existing} counters, requested {requested}"
-    )]
-    SizeMismatch {
-        name: &'static str,
-        existing: u32,
-        requested: u32,
-    },
-    #[error("GPU counter range {name:?} needs {requested} counters, {remaining} remaining")]
-    Capacity {
-        name: &'static str,
-        requested: u32,
-        remaining: u32,
-    },
-}
-
-/// Profiling options sampled from ECS on each render submission.
-#[derive(Debug, Default, Resource)]
-pub struct GpuProfilerConfig {
-    /// Records graph passes and their containing target and view intervals.
-    pub pass_profiling: bool,
-    /// Records nested feature scopes in addition to graph passes.
-    pub scope_profiling: bool,
-    ranges: HashMap<&'static str, GpuCounterRange>,
-    next_counter: u32,
-}
-
-impl GpuProfilerConfig {
-    /// Reserves stable, non-overlapping indices in the submission's `array<atomic<u32>>`.
-    /// Reserving the same name and size returns the same range and enables GPU readback.
-    pub fn reserve_gpu_counters(
-        &mut self,
-        name: &'static str,
-        count: NonZeroU32,
-    ) -> Result<GpuCounterRange, GpuCounterReservationError> {
-        let requested = count.get();
-        if let Some(&range) = self.ranges.get(name) {
-            return if range.count == count {
-                Ok(range)
-            } else {
-                Err(GpuCounterReservationError::SizeMismatch {
-                    name,
-                    existing: range.count.get(),
-                    requested,
-                })
-            };
-        }
-        let remaining = GPU_COUNTER_COUNT as u32 - self.next_counter;
-        if requested > remaining {
-            return Err(GpuCounterReservationError::Capacity {
-                name,
-                requested,
-                remaining,
-            });
-        }
-        let range = GpuCounterRange {
-            start: self.next_counter,
-            count,
-        };
-        self.next_counter += requested;
-        self.ranges.insert(name, range);
-        Ok(range)
-    }
-
-    pub fn counter_range(&self, name: &str) -> Option<GpuCounterRange> {
-        self.ranges.get(name).copied()
-    }
-
-    pub(super) fn uses_counters(&self) -> bool {
-        self.next_counter > 0
-    }
-}
 
 /// Latest completed counter bank and the submission whose commands wrote it.
 #[derive(Clone, Debug)]

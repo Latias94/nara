@@ -348,7 +348,7 @@ impl GpuFrameResources {
             // A probe-only mesh can be visible in just one face of an amortized cube capture.
             meshes.prune(self.frame, 6);
         }
-        self.residency_bind_groups.prune();
+        self.residency_bind_groups.begin_frame();
         self.uploads.begin_frame(epoch);
     }
 

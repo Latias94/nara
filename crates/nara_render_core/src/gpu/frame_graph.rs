@@ -67,19 +67,23 @@ pub(super) struct FramePlan {
     pub shared_outputs: Arc<[&'static str]>,
 }
 
-impl FrameDeclaration {
-    pub fn new(
+/// Immutable per-destination demand shared by dependency ordering and graph declaration.
+pub(super) struct FrameRequirements {
+    candidates: Vec<EffectCandidate>,
+    target_consumers: Vec<&'static str>,
+    pub shared_consumers: Vec<Vec<&'static str>>,
+}
+impl FrameRequirements {
+    pub fn inspect(
         world: &World,
         frame: &RenderInput,
         gpu: &GpuContext,
-        target_format: wgpu::TextureFormat,
-        passes: &mut RenderPassRegistry,
-        submission: Option<&SubmissionPlan>,
-    ) -> Result<Self, WgpuRenderError> {
+        passes: &RenderPassRegistry,
+    ) -> Self {
         let packet = frame.packet();
-        let target_extent = packet.target().extent();
-        let canvas = packet.world_canvas();
-        let extent = canvas.map_or(target_extent, |canvas| canvas.extent());
+        let extent = packet
+            .world_canvas()
+            .map_or(packet.target().extent(), |canvas| canvas.extent());
         let candidates = plan_effects(world, packet, extent, gpu, passes);
         let target_consumers: Vec<_> = candidates
             .iter()
@@ -101,6 +105,32 @@ impl FrameDeclaration {
                 labels
             })
             .collect();
+        Self {
+            candidates,
+            target_consumers,
+            shared_consumers,
+        }
+    }
+}
+impl FrameDeclaration {
+    pub fn new(
+        world: &World,
+        frame: &RenderInput,
+        gpu: &GpuContext,
+        target_format: wgpu::TextureFormat,
+        passes: &mut RenderPassRegistry,
+        submission: Option<&SubmissionPlan>,
+        requirements: FrameRequirements,
+    ) -> Result<Self, WgpuRenderError> {
+        let packet = frame.packet();
+        let target_extent = packet.target().extent();
+        let canvas = packet.world_canvas();
+
+        let FrameRequirements {
+            candidates,
+            target_consumers,
+            shared_consumers,
+        } = requirements;
         let needs_hdr = passes.extract_views(world, packet, &shared_consumers);
         let enabled = packet.post_process_mode() == PostProcessMode::Inherit;
         let wants_composite = frame.has_camera_post_process()
@@ -622,7 +652,7 @@ fn shared_resource(
     })
 }
 
-pub(super) fn plan_effects(
+fn plan_effects(
     world: &World,
     packet: &RenderFramePacket,
     extent: Extent2d,

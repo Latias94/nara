@@ -132,7 +132,7 @@ pub trait RenderViewPass: Any {
         _world: &World,
         _frame: &RenderFramePacket,
         _device: &wgpu::Device,
-        _has_consumer: &dyn Fn(&'static str) -> bool,
+        _has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
         _read: &mut dyn FnMut(Handle<RenderImage2d>),
     ) -> Result<(), WgpuRenderError> {
         Ok(())

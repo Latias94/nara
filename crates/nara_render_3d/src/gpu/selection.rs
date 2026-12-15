@@ -30,6 +30,7 @@ struct Draw {
 /// Register as an overlay on a mask image, then composite with `SelectionOutline::from_frame_image`.
 /// Mesh buffers use the same device residency and vertex layout as the main renderer.
 pub struct SelectionMask3dPass {
+    clock: nara_render_core::gpu::SubmissionSequence,
     image: Handle<RenderImage2d>,
     camera: Entity,
     classify: fn(&World, Entity) -> Option<bool>,
@@ -59,11 +60,15 @@ impl SelectionMask3dPass {
             joints: vec![],
             pipeline: None,
             groups: Default::default(),
+            clock: Default::default(),
         }
     }
 }
 
 impl RenderPass for SelectionMask3dPass {
+    fn begin_frame(&mut self) {
+        self.groups.prune(self.clock.advance());
+    }
     fn scratch_textures(
         &self,
         _: &World,
@@ -196,21 +201,18 @@ impl RenderPass for SelectionMask3dPass {
                 RasterPipeline {
                     vertex: (&shader, "vs"),
                     buffers: &[Some(mesh_asset::Vertex::LAYOUT)],
-                    depth: Some(wgpu::DepthStencilState {
-                        format: DEPTH,
-                        depth_write_enabled: Some(true),
-                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                        stencil: Default::default(),
-                        bias: Default::default(),
-                    }),
+                    depth: Some(nara_render_core::gpu::depth_state(
+                        DEPTH,
+                        true,
+                        wgpu::CompareFunction::GreaterEqual,
+                    )),
                     ..RasterPipeline::fullscreen(LABEL, &shader, "fs", &[Some(format.into())])
                 }
                 .create(ctx.device),
             ));
         }
         let pipeline = &self.pipeline.as_ref().unwrap().1;
-        let frame = ctx.frame.frame_index();
-        self.groups.prune(frame);
+        let frame = self.clock.current();
         let group = self
             .groups
             .get_or_create(&(draws.clone(), joints.clone()), frame, || {

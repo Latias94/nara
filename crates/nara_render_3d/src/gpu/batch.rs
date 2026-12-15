@@ -17,7 +17,6 @@ use super::{
     local_shadows::LocalShadows,
     pipeline::FrameMaterial,
     scene::{Camera, Scene, ViewVisibility},
-    schedule::StageNeeds,
     shadows::Cascades,
 };
 
@@ -149,13 +148,8 @@ impl ViewDraws {
                     has_pbr: false,
                     has_visible_pbr: false,
                     has_unlit: false,
-                    cascades: OnceCell::new(),
-                    local_shadows: OnceCell::new(),
+                    shadows: Default::default(),
                     shadow_casters: false,
-                    feature_local_casters: false,
-                    feature_casters: false,
-                    feature_lighting: false,
-                    feature_caster_bounds: Vec::new(),
                     has_decal_exclusions: false,
                 });
             }
@@ -166,11 +160,7 @@ impl ViewDraws {
             batches.visibility = settings
                 .map(|view| view.visibility.clone())
                 .unwrap_or_default();
-            batches.cascades.take();
-            batches.feature_casters = false;
-            batches.feature_lighting = false;
-            batches.feature_caster_bounds.clear();
-            batches.local_shadows.take();
+            batches.shadows = ShadowPlan::default();
             (batches.shadow_casters, batches.has_decal_exclusions) = self.scratch.append_view(
                 scene,
                 (
@@ -221,63 +211,92 @@ impl ViewDraws {
         Ok(())
     }
 
-    pub(super) fn capture_features(
+    pub(super) fn plan_shadows(
         &mut self,
         scene: &Scene,
         views: &[ExtractedView],
         stages: [&[Box<dyn RenderFeature3d>]; 4],
-        (resolution, publish_csm): (u32, impl Fn(&ExtractedView) -> bool),
-    ) -> bool {
-        let mut active = false;
-        self.shared_atlas.take();
+        limit: u32,
+        publish: impl Fn(&ExtractedView) -> bool,
+    ) {
+        use crate::FeatureFlags as F;
         for view in views {
             let Some(&slot) = self.views.get(&view.id) else {
                 continue;
             };
-            let batches = &mut self.batches[slot];
-            batches.cascades.take();
-            batches.local_shadows.take();
-            batches.feature_casters = false;
-            batches.feature_lighting = false;
-            batches.feature_caster_bounds.clear();
-            for feature in stages.into_iter().flatten().filter(|f| {
-                f.descriptor()
-                    .flags
-                    .contains(crate::FeatureFlags::CAST_SHADOWS)
-                    && f.is_active_for_view(view)
-            }) {
-                batches.feature_casters = true;
-                feature.shadow_caster_bounds(view, &mut |bounds| {
-                    batches.feature_caster_bounds.push(bounds)
-                });
+            let b = &mut self.batches[slot];
+            let mut bounds = Vec::new();
+            let mut flags = F::empty();
+            let mut conditional = F::empty();
+            for feature in stages.into_iter().flatten() {
+                let f = feature.descriptor().flags;
+                if !f.intersects(
+                    F::SCENE_LIGHTING
+                        | F::CAST_SHADOWS
+                        | F::CAST_LOCAL_SHADOWS
+                        | F::SHADOW_CASCADES
+                        | F::REQUIRE_SHADOW_CASCADES,
+                ) || !feature.is_active_for_view(view)
+                {
+                    continue;
+                }
+                if f.contains(F::CAST_SHADOWS) {
+                    feature.shadow_caster_bounds(view, &mut |a| bounds.push(a));
+                }
+                if f.contains(F::REQUIRE_SHADOW_CASCADES) {
+                    conditional |= f;
+                } else {
+                    flags |= f;
+                }
             }
-            let csm_consumer = publish_csm(view) || super::feature_csm_requested(stages, view);
-            let has_csm = batches
-                .cascades_for(scene, resolution, csm_consumer)
-                .is_some();
-            let [opaque, before, composite, after] =
-                stages.map(|features| StageNeeds::new(features, view, has_csm));
-            batches.feature_lighting = opaque.scene_lighting
-                || before.scene_lighting
-                || composite.scene_lighting
-                || after.scene_lighting;
-            batches.feature_local_casters = stages.into_iter().flatten().any(|feature| {
-                feature
-                    .descriptor()
-                    .flags
-                    .contains(crate::FeatureFlags::CAST_LOCAL_SHADOWS)
-                    && super::schedule::feature_active(feature.as_ref(), view, has_csm)
-            });
-            active |= opaque.active || before.active || composite.active || after.active;
-            active |= stages.into_iter().flatten().any(|feature| {
-                feature
-                    .descriptor()
-                    .flags
-                    .contains(crate::FeatureFlags::OPAQUE_HISTORY)
-                    && super::schedule::feature_active(feature.as_ref(), view, has_csm)
-            });
+            let requested = flags | conditional;
+            let eye = b
+                .camera
+                .relative_origin(scene.views.get(&view.id).and_then(|s| s.camera_position));
+            let casts = requested.contains(F::CAST_SHADOWS);
+            let want = publish(view)
+                || b.needs_lighting()
+                || casts
+                || requested.intersects(
+                    F::SCENE_LIGHTING | F::SHADOW_CASCADES | F::REQUIRE_SHADOW_CASCADES,
+                );
+            let cascades = if want && (casts || b.shadow_casters) {
+                Cascades::new(
+                    scene,
+                    b.camera,
+                    &b.visibility,
+                    scene.shadow_config.cascade_resolution.min(limit),
+                    &bounds,
+                )
+            } else {
+                None
+            };
+            if cascades.is_some() {
+                flags |= conditional;
+            }
+            let feature_lighting = flags.contains(F::SCENE_LIGHTING);
+            let feature_local = flags.contains(F::CAST_LOCAL_SHADOWS);
+            let local = if (feature_lighting || b.needs_lighting())
+                && (b.shadow_casters || feature_local)
+            {
+                LocalShadows::new(
+                    scene.lighting(b.visibility.layers),
+                    eye,
+                    &b.frustum,
+                    scene.shadow_config,
+                    limit,
+                )
+            } else {
+                None
+            };
+            b.shadows = ShadowPlan {
+                cascades,
+                local,
+                eye,
+                feature_lighting,
+                feature_local,
+            };
         }
-        active
     }
 
     /// Regroups the captured visible draws. Their layers and graph inputs come from planning.
@@ -374,12 +393,6 @@ impl ViewDraws {
             ))
     }
 
-    pub(super) fn needs_lighting(&self) -> bool {
-        self.views
-            .values()
-            .any(|&slot| self.batches[slot].needs_lighting())
-    }
-
     pub(super) fn uses_scene_color(&self) -> bool {
         self.views.values().any(|&slot| {
             self.batches[slot].uses_scene_color || self.batches[slot].stock_transmission
@@ -387,28 +400,26 @@ impl ViewDraws {
     }
 
     /// Views can reuse the atlas when both their casters and admitted lights match.
-    pub(super) fn shared_atlas_owner(
-        &self,
-        scene: &Scene,
-        max_dimension: u32,
-    ) -> Option<RenderViewId> {
+    pub(super) fn shared_atlas_owner(&self, scene: &Scene) -> Option<RenderViewId> {
         *self.shared_atlas.get_or_init(|| {
             if self
                 .views
                 .values()
-                .any(|&slot| self.batches[slot].feature_local_casters)
+                .any(|&slot| self.batches[slot].shadows.feature_local)
             {
                 return None;
             }
             let mut plans = scene.view_order.iter().filter_map(|&id| {
                 let view = self.view(id).ok()?;
-                let plan = view.local_shadows(scene, id, max_dimension)?;
-                Some((id, &view.visibility, &plan.light_tiles))
+                let plan = view.shadows.local.as_ref()?;
+                Some((id, view, &plan.light_tiles))
             });
-            let (first, visibility, lights) = plans.next()?;
+            let (first, owner, lights) = plans.next()?;
             plans
                 .all(|(_, other_visibility, other_lights)| {
-                    visibility == other_visibility && lights == other_lights
+                    owner.visibility == other_visibility.visibility
+                        && lights == other_lights
+                        && owner.atlas_lods_match(scene, other_visibility)
                 })
                 .then_some(first)
         })
@@ -432,16 +443,66 @@ pub(super) struct ViewBatches {
     transmission_opaque: usize,
     transparent: usize,
     pub(super) indirect_arguments: u32,
-    cascades: OnceCell<Option<Cascades>>,
-    local_shadows: OnceCell<Option<LocalShadows>>,
+    pub(super) shadows: ShadowPlan,
     shadow_casters: bool,
-    feature_local_casters: bool,
-    pub(super) feature_casters: bool,
-    pub(super) feature_lighting: bool,
-    feature_caster_bounds: Vec<nara_core::Aabb3d>,
 }
-
+#[derive(Default)]
+pub(super) struct ShadowPlan {
+    pub(super) cascades: Option<Cascades>,
+    pub(super) local: Option<LocalShadows>,
+    pub(super) feature_lighting: bool,
+    feature_local: bool,
+    eye: nara_core::Vec3,
+}
+impl ShadowPlan {
+    pub(super) fn lod(&self, scene: &Scene, draw: &Draw) -> u8 {
+        if draw.multi.is_none() {
+            return 0;
+        }
+        super::shadow_pass::distance_lod(
+            draw.bounds,
+            self.eye,
+            scene.shadow_config.lod_distance_scale,
+            scene
+                .instances
+                .multi_lods(draw.entity)
+                .map(|lod| lod.transition[0]),
+        )
+    }
+    pub(super) fn frusta(&self, local_only: bool) -> impl Iterator<Item = Frustum> + '_ {
+        self.cascades
+            .iter()
+            .filter(move |_| !local_only)
+            .flat_map(|c| &c.matrices)
+            .chain(self.local.iter().flat_map(|l| &l.matrices))
+            .filter_map(|p| Frustum::from_clip_matrix(p.relative_to(self.eye)))
+    }
+    pub(super) fn intersects(&self, draw: &Draw, frusta: &[Frustum]) -> bool {
+        !frusta.is_empty()
+            && draw
+                .bounds
+                .and_then(|b| b.transformed(nara_core::Affine3A::from_translation(-self.eye)))
+                .is_none_or(|b| frusta.iter().any(|f| f.intersects_aabb(b)))
+    }
+}
 impl ViewBatches {
+    fn atlas_lods_match(&self, scene: &Scene, other: &Self) -> bool {
+        if self.shadows.eye == other.shadows.eye || scene.shadow_config.lod_distance_scale <= 0.0 {
+            return true;
+        }
+        let frusta: Vec<_> = self.shadows.frusta(true).collect();
+        scene
+            .instances
+            .draws
+            .iter()
+            .filter(|draw| {
+                draw.multi.is_some()
+                    && self.visibility.includes(draw)
+                    && super::shadows::casts_shadow(scene, draw)
+                    && self.shadows.intersects(draw, &frusta)
+            })
+            .all(|draw| self.shadows.lod(scene, draw) == other.shadows.lod(scene, draw))
+    }
     fn partition_layers(&mut self, scene: &Scene) {
         self.scene_color_opaque = self
             .batches
@@ -491,7 +552,8 @@ impl ViewBatches {
     }
 
     pub(super) fn needs_lighting(&self) -> bool {
-        self.feature_lighting || (self.shading == CameraShading3d::Lit && self.has_visible_pbr)
+        self.shadows.feature_lighting
+            || (self.shading == CameraShading3d::Lit && self.has_visible_pbr)
     }
 
     pub(super) fn has_decal_receivers(&self, after_opaque: bool) -> bool {
@@ -531,61 +593,6 @@ impl ViewBatches {
 
     pub(super) fn transparent(&self) -> &[DrawBatch] {
         &self.batches[self.transmission_opaque..]
-    }
-
-    pub(super) fn cascades(&self, scene: &Scene, resolution: u32) -> Option<&Cascades> {
-        self.cascades_for(scene, resolution, false)
-    }
-
-    pub(super) fn cascades_for(
-        &self,
-        scene: &Scene,
-        resolution: u32,
-        include_unlit_consumers: bool,
-    ) -> Option<&Cascades> {
-        if (!self.needs_lighting() && !include_unlit_consumers && !self.feature_casters)
-            || !(self.shadow_casters || self.feature_casters)
-        {
-            return None;
-        }
-        self.cascades
-            .get_or_init(|| {
-                Cascades::new(
-                    scene,
-                    self.camera,
-                    &self.visibility,
-                    resolution,
-                    &self.feature_caster_bounds,
-                )
-            })
-            .as_ref()
-    }
-
-    pub(super) fn local_shadows(
-        &self,
-        scene: &Scene,
-        id: RenderViewId,
-        max_dimension: u32,
-    ) -> Option<&LocalShadows> {
-        if !self.needs_lighting() || !(self.shadow_casters || self.feature_local_casters) {
-            return None;
-        }
-        self.local_shadows
-            .get_or_init(|| {
-                LocalShadows::new(
-                    scene.lighting(self.visibility.layers),
-                    self.camera.relative_origin(
-                        scene
-                            .views
-                            .get(&id)
-                            .and_then(|settings| settings.camera_position),
-                    ),
-                    &self.frustum,
-                    scene.shadow_config,
-                    max_dimension,
-                )
-            })
-            .as_ref()
     }
 }
 

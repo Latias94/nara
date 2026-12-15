@@ -41,7 +41,7 @@ fn ddgi_bindings_prune_retired_texture_residency() {
     let live = GpuAllocation::default();
     let mut groups = Groups::default();
     groups.get([(&view, Some(retired.id())); 7], create);
-    let active = groups.get([(&view, Some(live.id())); 7], create).clone();
+    let active = groups.get([(&view, Some(live.id())); 7], create);
     groups.prune();
     assert_eq!(groups.0.len(), 2);
     drop(retired);
@@ -51,6 +51,6 @@ fn ddgi_bindings_prune_retired_texture_residency() {
         groups.get([(&view, Some(live.id())); 7], || panic!(
             "live binding was evicted"
         )),
-        &active
+        active
     );
 }

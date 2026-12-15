@@ -130,21 +130,26 @@ pub struct Line<Point> {
     pub entity: Option<Entity>,
 }
 
-/// World-space outlines for 2D views. Colors are linear sRGB with straight alpha.
+/// World-space outlines for 2D views.
+pub type DebugDraw2d = DebugLines<Vec2>;
+/// World-space outlines for 3D views.
+pub type DebugDraw3d = DebugLines<Vec3>;
+
+/// Bounded debug geometry queue. Colors are linear sRGB with straight alpha.
 /// Color channels are clamped to the unit interval. Empty or invalid segments are skipped.
 #[derive(Debug, Resource)]
-pub struct DebugDraw2d {
-    lines: Vec<Line<Vec2>>,
+pub struct DebugLines<P> {
+    lines: Vec<Line<P>>,
     max_lines: usize,
 }
 
-impl Default for DebugDraw2d {
+impl<P> Default for DebugLines<P> {
     fn default() -> Self {
         Self::with_max_lines(DEFAULT_MAX_LINES)
     }
 }
 
-impl DebugDraw2d {
+impl<P> DebugLines<P> {
     /// Creates an empty queue with the given line limit. A limit of zero disables drawing.
     #[must_use]
     pub const fn with_max_lines(max_lines: usize) -> Self {
@@ -167,7 +172,7 @@ impl DebugDraw2d {
 
     /// Borrows the queued lines in insertion order.
     #[must_use]
-    pub fn lines(&self) -> &[Line<Vec2>] {
+    pub fn lines(&self) -> &[Line<P>] {
         &self.lines
     }
 
@@ -176,7 +181,9 @@ impl DebugDraw2d {
     pub fn remaining_lines(&self) -> usize {
         self.max_lines - self.lines.len()
     }
+}
 
+impl DebugDraw2d {
     pub fn line(&mut self, from: Vec2, to: Vec2, color: Color) {
         self.line_in_space(None, from, to, color);
     }
@@ -244,53 +251,7 @@ impl DebugDraw2d {
     }
 }
 
-/// World-space outlines for 3D views. Colors are linear sRGB with straight alpha.
-/// Color channels are clamped to the unit interval. Empty or invalid segments are skipped.
-#[derive(Debug, Resource)]
-pub struct DebugDraw3d {
-    lines: Vec<Line<Vec3>>,
-    max_lines: usize,
-}
-
-impl Default for DebugDraw3d {
-    fn default() -> Self {
-        Self::with_max_lines(DEFAULT_MAX_LINES)
-    }
-}
-
 impl DebugDraw3d {
-    /// Creates an empty queue with the given line limit. A limit of zero disables drawing.
-    #[must_use]
-    pub const fn with_max_lines(max_lines: usize) -> Self {
-        Self {
-            lines: Vec::new(),
-            max_lines,
-        }
-    }
-
-    /// Changes the line limit, retaining the oldest queued lines up to the new limit.
-    pub fn set_max_lines(&mut self, max_lines: usize) {
-        self.max_lines = max_lines;
-        self.lines.truncate(max_lines);
-    }
-
-    /// Removes all queued geometry and retains the allocation and line limit.
-    pub fn clear(&mut self) {
-        self.lines.clear();
-    }
-
-    /// Borrows the queued lines in insertion order.
-    #[must_use]
-    pub fn lines(&self) -> &[Line<Vec3>] {
-        &self.lines
-    }
-
-    /// Number of additional lines the queue can hold.
-    #[must_use]
-    pub fn remaining_lines(&self) -> usize {
-        self.max_lines - self.lines.len()
-    }
-
     pub fn line(&mut self, from: Vec3, to: Vec3, color: Color) {
         if from.is_finite() && to.is_finite() {
             append_lines(

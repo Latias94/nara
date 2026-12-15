@@ -21,6 +21,8 @@ const PBR_FEATURES: &[(&str, bool)] = &[
 
 #[cfg(feature = "render")]
 const SHADERS: &[BuiltinShader] = &[
+    BuiltinShader::stock("HYDROLOGY", "world3d::hydrology"),
+    BuiltinShader::stock("SURFACE_ACCUMULATION", "world3d::surface_accumulation"),
     BuiltinShader {
         capabilities: BuiltinCapabilities::Empty,
         features: PBR_FEATURES,

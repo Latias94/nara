@@ -13,37 +13,7 @@ use super::{
     WgpuRenderError,
 };
 
-/// Selects how the main 3D raster submits static opaque and masked geometry.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum GpuDrivenMode {
-    /// Use indirect draws on devices with the required WebGPU capabilities.
-    #[default]
-    Auto,
-    /// Request indirect draws, falling back to direct draws on an incapable device.
-    Indirect,
-    /// Use CPU frustum culling and direct draws for all instances.
-    CpuDirect,
-}
-
-/// Counters from the most recent submission of one 3D view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GpuDrivenStats {
-    pub requested_mode: GpuDrivenMode,
-    /// The resolved device mode, which can still submit individual draws directly.
-    pub active_mode: GpuDrivenMode,
-    /// Main color draw commands eligible for GPU culling, including zero-count commands.
-    pub eligible_indirect_draws: usize,
-    /// Main color draw commands submitted directly, after CPU frustum culling and batching.
-    pub cpu_fallback_draws: usize,
-    /// Previous Hi-Z was available for temporal occlusion testing.
-    pub hiz_pass1_active: bool,
-    /// Current Hi-Z was used for disocclusion recovery.
-    pub hiz_pass2_active: bool,
-    /// Device-wide geometry pool residency at the time of submission.
-    pub pool_pages: usize,
-    pub pool_bytes: u64,
-}
-
+pub use nara_render_settings::{GpuDrivenMode, GpuDrivenStats};
 /// GPU observations published by the desktop and offscreen hosts. GPU readbacks can arrive
 /// after submission. Each sample retains its original frame or submission identity.
 #[derive(Debug, Default, Resource)]

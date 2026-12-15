@@ -528,7 +528,7 @@ fn shared_rejected_unlit_candidate_keeps_the_pbr_members_shadow_inputs() {
     }
     let view = pass.draws.view(packet.views()[0].id).unwrap();
     assert_eq!(view.opaque().len(), 2);
-    assert!(view.cascades(&pass.scene, 128).is_some());
+    assert!(view.shadows.cascades.as_ref().is_some());
     renderer.publish_telemetry(&mut world);
     let errors = world.resource::<nara_render_core::gpu::RenderShaderErrors>();
     for entity in entities {

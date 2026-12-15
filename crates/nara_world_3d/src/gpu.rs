@@ -108,3 +108,73 @@ mod volume_view_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn scene_lighting_demand_is_available_before_world_feature_extraction() {
+    use crate::{
+        Heightfield3dAsset, Terrain3d, TerrainFeature3d, VolumetricFogFeature3d, Water3d,
+        WaterFeature3d,
+    };
+    use nara_core::{Mat4, Vec2, Vec3};
+    use nara_ecs::World;
+    use nara_render_3d::{FeatureFlags, Projection3d, RenderFeature3d};
+    use nara_render_data::{RenderLayers, VolumetricFog3d};
+    use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+    let mut world = World::new();
+    let active = world.spawn(RenderLayers::DEFAULT).id();
+    let excluded = world.spawn(RenderLayers::layer(5)).id();
+    let mapping = Projection3d::Orthographic {
+        viewport_height: 24.,
+        near: 0.1,
+        far: 50.,
+    }
+    .view_mapping(
+        Mat4::from_translation(Vec3::Y * 15.) * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+        nara_render_core::ViewportRect::new(0, 0, 32, 32).unwrap(),
+    )
+    .unwrap();
+    world.spawn((
+        Water3d::default(),
+        GlobalTransform3d::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+    world.spawn((
+        Terrain3d::new(Heightfield3dAsset::flat(4, 4, Vec2::splat(8.), 0.25).unwrap()),
+        GlobalTransform3d::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+    world.spawn((
+        VolumetricFog3d {
+            enabled: true,
+            base_density: 0.1,
+            ..Default::default()
+        },
+        RenderLayers::DEFAULT,
+    ));
+    let mut features: [Box<dyn RenderFeature3d>; 3] = [
+        Box::new(WaterFeature3d::default()),
+        Box::new(TerrainFeature3d::default()),
+        Box::new(VolumetricFogFeature3d::default()),
+    ];
+    for cameras in [[active, excluded], [excluded, active]] {
+        let frame = test_frame(cameras.map(|camera| (camera, mapping)));
+        for (index, feature) in features.iter_mut().enumerate() {
+            feature.inspect_demand(&world, &[&frame]);
+            assert!(
+                feature
+                    .descriptor()
+                    .flags
+                    .contains(FeatureFlags::SCENE_LIGHTING)
+            );
+            for view in frame.views() {
+                assert_eq!(
+                    feature.is_active_for_view(view),
+                    view.camera_entity == active,
+                    "feature {index}, camera {:?}",
+                    view.camera_entity
+                );
+            }
+        }
+    }
+}

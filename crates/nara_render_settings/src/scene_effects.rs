@@ -1,13 +1,12 @@
-use nara_ecs::World;
-
-use crate::{ExtractedView, ViewDimension};
+use nara_ecs::{Entity, World};
 
 use super::{
     BloomSettings, HdrSettings, ScreenFadeSettings, SharpenSettings, ToneMapping, VignetteSettings,
 };
 
+/// Resolved camera settings captured for one immutable render input.
 #[derive(Clone, Copy)]
-pub(in crate::gpu) struct CameraPostProcess {
+pub struct CameraPostProcess {
     pub tone_mapping: ToneMapping,
     pub bloom: Option<BloomSettings>,
     pub vignette: Option<VignetteSettings>,
@@ -28,15 +27,14 @@ impl Default for CameraPostProcess {
 }
 
 impl CameraPostProcess {
-    pub fn capture(world: &World, view: &ExtractedView) -> Self {
-        let camera = view.camera_entity;
+    pub fn capture(world: &World, camera: Entity, three_d: bool) -> Self {
         let hdr = world
             .get::<HdrSettings>(camera)
             .copied()
             .unwrap_or_default();
         Self {
             tone_mapping: match hdr.tone_mapping {
-                ToneMapping::Auto if view.dimension() == ViewDimension::ThreeD => ToneMapping::AgX,
+                ToneMapping::Auto if three_d => ToneMapping::AgX,
                 ToneMapping::Auto => ToneMapping::None,
                 mapping => mapping,
             },
@@ -68,18 +66,18 @@ impl CameraPostProcess {
     }
 }
 
-pub(super) fn opacity(fade: ScreenFadeSettings) -> f32 {
+pub fn opacity(fade: ScreenFadeSettings) -> f32 {
     unit(fade.alpha) * unit(fade.color.a)
 }
 
-pub(super) fn unit(value: f32) -> f32 {
+pub fn unit(value: f32) -> f32 {
     nonnegative(value).min(1.0)
 }
 
-pub(super) fn nonnegative(value: f32) -> f32 {
+pub fn nonnegative(value: f32) -> f32 {
     finite_or(value, 0.0).max(0.0)
 }
 
-pub(super) fn finite_or(value: f32, fallback: f32) -> f32 {
+pub fn finite_or(value: f32, fallback: f32) -> f32 {
     if value.is_finite() { value } else { fallback }
 }

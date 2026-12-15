@@ -1,24 +1,18 @@
-use std::{
-    borrow::Cow,
-    collections::HashMap,
-    rc::Rc,
-    sync::{Arc, Mutex},
-    task::{Poll, Waker},
+use crate::{
+    material::{Material2dBinding, Material2dGeneration},
+    sprite_render::batching::{PreparedMaterial2d, SpriteBatch, SpriteBatchKind, SpriteBatches},
 };
-#[cfg(any(target_family = "wasm", test))]
-use std::{future::Future, pin::Pin, task::Context};
-
 use nara_ecs::{Entity, World};
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderFrameSourceGeneration, RenderTarget, RenderViewId,
     gpu::{GpuEpoch, RenderPassContext, WgpuRenderError},
 };
-#[cfg(not(target_family = "wasm"))]
-use nara_render_core::{gpu::validate_custom_pipeline, shader::NativePipelineJob};
-
-use crate::{
-    material::{Material2dBinding, Material2dGeneration},
-    sprite_render::batching::{PreparedMaterial2d, SpriteBatch, SpriteBatchKind, SpriteBatches},
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    task::Waker,
 };
 
 use super::{
@@ -27,78 +21,7 @@ use super::{
     textures::SpriteTextureCache,
 };
 
-#[cfg(any(target_family = "wasm", test))]
-type Validation = Pin<Box<dyn Future<Output = Result<(), WgpuRenderError>>>>;
-
-pub(super) enum ValidationState<T> {
-    Ready(Result<T, WgpuRenderError>),
-    #[cfg(any(target_family = "wasm", test))]
-    Pending(T, Validation),
-    #[cfg(not(target_family = "wasm"))]
-    Compiling {
-        job: NativePipelineJob<T>,
-        polled_at: u64,
-    },
-}
-
-impl<T: Clone> ValidationState<T> {
-    pub(super) fn start(device: &wgpu::Device, create: impl FnOnce() -> T) -> Self {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            Self::Ready(validate_custom_pipeline(device, create))
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let candidate = create();
-            let validation = scope.pop();
-            Self::Pending(
-                candidate,
-                Box::pin(async move {
-                    validation.await.map_or(Ok(()), |error| {
-                        Err(WgpuRenderError::Validation(error.to_string()))
-                    })
-                }),
-            )
-        }
-    }
-
-    pub(super) fn poll(
-        &mut self,
-        frame: u64,
-        waker: Option<&Waker>,
-    ) -> Poll<Result<&T, &WgpuRenderError>> {
-        #[cfg(any(target_family = "wasm", test))]
-        if let Self::Pending(candidate, validation) = self {
-            let mut context = Context::from_waker(waker.unwrap_or_else(|| Waker::noop()));
-            if let Poll::Ready(result) = validation.as_mut().poll(&mut context) {
-                *self = Self::Ready(result.map(|()| candidate.clone()));
-            }
-        }
-        #[cfg(not(target_family = "wasm"))]
-        if let Self::Compiling { job, polled_at } = self {
-            // A native job first yields to its staging frame, then polls once per submission.
-            if *polled_at == frame {
-                job.set_waker(waker);
-            } else {
-                *polled_at = frame;
-                if let Poll::Ready(result) = job.poll(waker) {
-                    *self = Self::Ready(result);
-                }
-            }
-        }
-        #[cfg(target_family = "wasm")]
-        let _ = frame;
-        match self {
-            Self::Ready(result) => Poll::Ready(result.as_ref()),
-            #[cfg(any(target_family = "wasm", test))]
-            Self::Pending(..) => Poll::Pending,
-            #[cfg(not(target_family = "wasm"))]
-            Self::Compiling { .. } => Poll::Pending,
-        }
-    }
-}
-
+pub(super) use nara_render_core::shader::PipelineValidation as ValidationState;
 /// The PSOs and sampled bindings that were ready together for one draw. Uniform bytes are
 /// uploaded into the current frame ring each time, including when reusing a previous material.
 pub(super) struct BoundMaterial {

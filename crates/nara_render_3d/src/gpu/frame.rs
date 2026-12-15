@@ -28,7 +28,7 @@ use super::{
     pipeline::{PbrViewLayoutKey, PbrViewPass, Pipelines},
     reflections::ProbeBinding,
     scene::{Background, Scene},
-    shadows::{self, CASCADE_COUNT},
+    shadows::CASCADE_COUNT,
 };
 
 mod geometry;
@@ -207,11 +207,10 @@ impl FrameData {
         view_draws: &ViewDraws,
         cluster_lists: &mut ClusterLists,
         bytes: &mut Vec<u8>,
-        (draws, geometry, wind, csm_consumer, extensions): (
+        (draws, geometry, wind, extensions): (
             &wgpu::Buffer,
             &mut GeometryBindings,
             crate::WindField3d,
-            impl Fn(&nara_render_core::ExtractedView) -> bool,
             impl Fn(&nara_render_core::ExtractedView) -> Option<&'a crate::ViewMetadata>,
         ),
     ) -> Result<Self, WgpuRenderError> {
@@ -225,8 +224,8 @@ impl FrameData {
         let environments = scene.environments(context.device, Some(ibl));
         let empty_clusters = append(bytes, bytemuck::bytes_of(&0u32), storage_alignment)?;
         let empty_tiles = append_storage(bytes, bytemuck::bytes_of(&TileData::zeroed()), &limits)?;
-        let max_dimension = limits.max_texture_dimension_2d;
-        let shared_atlas = view_draws.shared_atlas_owner(scene, max_dimension);
+
+        let shared_atlas = view_draws.shared_atlas_owner(scene);
         let mut lighting_cache = HashMap::new();
         let mut shadow_views = Vec::new();
         let mut irradiance_grids = Vec::new();
@@ -257,7 +256,7 @@ impl FrameData {
             let camera = batches.camera;
             let lights = scene.lighting(batches.visibility.layers);
             let local_lights = &lights.data[lights.directional_count..];
-            let local_shadows = batches.local_shadows(scene, view.id, max_dimension);
+            let local_shadows = batches.shadows.local.as_ref();
             let settings = scene.views.get(&view.id);
             let origin =
                 camera.relative_origin(settings.and_then(|settings| settings.camera_position));
@@ -367,11 +366,7 @@ impl FrameData {
                 } else {
                     empty_clusters
                 };
-            let first_cascade = if let Some(cascades) = batches.cascades_for(
-                scene,
-                shadows::resolution(scene.shadow_config, context.device),
-                csm_consumer(view),
-            ) {
+            let first_cascade = if let Some(cascades) = &batches.shadows.cascades {
                 cascades.write_view(&mut data, camera);
                 shadow_views
                     .try_reserve(CASCADE_COUNT)
