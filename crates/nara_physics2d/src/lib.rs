@@ -178,6 +178,7 @@ impl Plugin for Physics2dPlugin {
         nara_scene::install_tilemap_resolution(app)?;
         app.init_resource::<Physics2dConfig>()?
             .init_resource::<PhysicsWorld2d>()?
+            .init_resource::<simulation::Membership>()?
             .configure_sets(
                 CoreStage::FixedUpdate,
                 (
@@ -308,6 +309,7 @@ fn propagate_physics_spatial(spatial: SpatialPropagation) {
     authoring_initial,
     alias = "Rigid Body 2D"
 )]
+#[component(summary_tick)]
 pub struct RigidBody2d {
     pub mode: RigidBodyMode,
 }
@@ -332,6 +334,7 @@ impl RigidBody2d {
 /// (or Y if X is collapsed), excluding the collider entity's own visual scale.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 #[require(Transform2d)]
+#[component(summary_tick)]
 pub enum Collider2d {
     Box {
         half_extents: Vec2,
@@ -424,6 +427,7 @@ fn native_groups(groups: CollisionGroups2d) -> InteractionGroups {
     group = "Physics",
     authoring_initial
 )]
+#[component(summary_tick)]
 pub struct Sensor2d;
 
 /// Use the authored [`Transform2d`] as an immediate pose once, before the next physics step.
@@ -431,6 +435,7 @@ pub struct Sensor2d;
 /// Insert alongside a transform edit. Physics removes the marker when it accepts the pose.
 /// Dynamic velocity is preserved, and the object can move again during the same step.
 #[derive(Component, Clone, Copy, Debug, Default)]
+#[component(summary_tick)]
 pub struct Teleport2d;
 
 /// World-space translation and counterclockwise angle in radians.

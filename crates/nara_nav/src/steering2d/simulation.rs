@@ -148,6 +148,12 @@ pub(crate) fn update(
     budget.begin_tick(time.tick());
     current.clear();
     cache.entries.clear();
+    // Keep measuring idle poses for next tick's avoidance and rollback history.
+    let active = agents.iter().any(|(_, agent)| {
+        agent.enabled
+            && agent.motion_mode != MotionMode::Manual
+            && (agent.target.is_some() || agent.has_path())
+    });
     let mut crowd = Vec::new();
     let mut moving = Vec::new();
     let mut filter = NavQueryFilter::default();
@@ -167,6 +173,9 @@ pub(crate) fn update(
             if let Some(pose) = cache.resolve(entity, &poses) {
                 let position = pose.affine.translation;
                 current.insert(entity, position);
+                if !active {
+                    continue;
+                }
                 crowd.push(Body {
                     entity,
                     order: order(entity).0,
@@ -178,13 +187,36 @@ pub(crate) fn update(
                 });
             }
         }
-        entities.clear();
-        entities.extend(agents.iter().map(|(entity, _)| entity));
         budget.history.retain(|&entity, _| {
             agents
                 .get(entity)
                 .is_ok_and(|(_, agent)| agent.enabled && agent.destination().is_some())
         });
+        if !active {
+            for (entity, mut agent) in &mut agents {
+                if agent.enabled
+                    && let Some(pose) = cache.resolve(entity, &poses)
+                {
+                    let position = pose.affine.translation;
+                    current.insert(entity, position);
+                    if let Some((applied, _)) = agent.motion_remainder
+                        && (agent.motion_mode != MotionMode::Transform
+                            || applied != position
+                            || !previous.contains_key(&entity))
+                    {
+                        agent.motion_remainder = None;
+                    }
+                }
+                stop_steering(&mut agent);
+            }
+            budget
+                .history
+                .retain(|entity, _| current.contains_key(entity));
+            std::mem::swap(previous, current);
+            return;
+        }
+        entities.clear();
+        entities.extend(agents.iter().map(|(entity, _)| entity));
         entities.sort_unstable_by_key(|&entity| (budget.priority(entity), order(entity)));
         let mut ordered = agents.iter_many_mut(entities.iter().copied());
         while let Some(Ok((entity, mut agent))) = ordered.fetch_next() {

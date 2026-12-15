@@ -218,7 +218,7 @@ impl EcsClientReplicator {
         after: &Replica,
     ) -> Result<Vec<Edit>, NetError> {
         let mut edits: Vec<Edit> = Vec::new();
-        for (&id, bytes) in &after.components {
+        for (&id, bytes) in after.components.iter() {
             if before.and_then(|row| row.components.get(&id)) != Some(bytes) {
                 let entry = self.client.registry.entry(id)?;
                 let ops = entry.ecs.as_ref().ok_or(NetError::UnknownComponent(id))?;

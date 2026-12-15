@@ -173,6 +173,10 @@ impl AssetStates {
         self.states.is_empty()
     }
 
+    pub(crate) fn forget_retired(&mut self, id: AssetHandleId) {
+        self.states.remove(&id);
+    }
+
     pub(crate) fn next_version(&self, id: AssetHandleId) -> Result<AssetVersion, AssetStateError> {
         let current = self.version(id).unwrap_or(AssetVersion::ZERO);
         current
@@ -438,6 +442,26 @@ impl AssetEvents {
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &AssetEvent> {
         self.events.iter()
+    }
+
+    /// Tests new events and advances a consumer cursor. A drained or truncated interval
+    /// conservatively reports a change so readers can reconcile from resident slots.
+    pub fn any_since(
+        &self,
+        cursor: &mut u64,
+        mut matches: impl FnMut(AssetHandleId) -> bool,
+    ) -> bool {
+        let previous = std::mem::replace(cursor, self.sequence);
+        let Some(count) = self.sequence.checked_sub(previous) else {
+            return true;
+        };
+        count > self.events.len() as u64
+            || self
+                .events
+                .iter()
+                .rev()
+                .take(count as usize)
+                .any(|event| matches(event.id()))
     }
 
     pub fn drain(&mut self) -> Vec<AssetEvent> {

@@ -342,19 +342,19 @@ impl NavAgent2d {
             )
             .is_some();
         if replan || revised {
-            let waiting_for_surface = replan && !nav.can_project_start(position, snap, filter);
             self.reset_route();
-            if replan && !waiting_for_surface {
-                if !budget.take() {
-                    self.plan = None;
-                    return;
-                }
-                if let Some(result) =
+            if replan && !budget.take() {
+                self.plan = None;
+                return;
+            }
+            let waiting_for_surface = replan && !nav.can_project_start(position, snap, filter);
+            if replan
+                && !waiting_for_surface
+                && let Some(result) =
                     nav.find_path_with_options(position, target, snap, filter, true)
-                {
-                    self.path = Some(result.path);
-                    self.partial = result.is_partial;
-                }
+            {
+                self.path = Some(result.path);
+                self.partial = result.is_partial;
             }
             self.plan = Some(Plan {
                 generation: Arc::clone(nav.generation()),

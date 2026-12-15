@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -70,7 +71,7 @@ pub struct NetDelta {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Replica {
     pub generation: NetGeneration,
-    pub components: BTreeMap<NetComponentId, Vec<u8>>,
+    pub components: Arc<BTreeMap<NetComponentId, Arc<[u8]>>>,
 }
 
 pub(crate) type ReplicaState = BTreeMap<NetEntityId, Replica>;
@@ -91,10 +92,12 @@ impl Replica {
     }
 }
 
-pub(crate) fn payload((&component_id, bytes): (&NetComponentId, &Vec<u8>)) -> NetComponentPayload {
+pub(crate) fn payload(
+    (&component_id, bytes): (&NetComponentId, &Arc<[u8]>),
+) -> NetComponentPayload {
     NetComponentPayload {
         component_id,
-        bytes: bytes.clone(),
+        bytes: bytes.to_vec(),
     }
 }
 

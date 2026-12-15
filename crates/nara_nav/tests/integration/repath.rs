@@ -270,3 +270,19 @@ mod rollback {
         }
     }
 }
+
+#[test]
+fn off_surface_starts_share_the_projection_budget_with_valid_requests() {
+    for tiled in [false, true] {
+        let (mut app, entities) = fixture(65, tiled);
+        let world = app.world_mut().unwrap();
+        for &id in &entities[..64] {
+            world.get_mut::<Transform2d>(id).unwrap().translation = Vec2::splat(-100.);
+            world.get_mut::<Transform3d>(id).unwrap().translation = xyz(Vec2::splat(-100.));
+        }
+        for expected in [false, false, true] {
+            step(&mut app);
+            assert_path(&app, entities[64], expected);
+        }
+    }
+}

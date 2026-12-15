@@ -1,6 +1,7 @@
+mod bvh;
 use nara_asset::{
     Asset, AssetResolver, AssetServer, AssetSlot, AssetStates, Assets,
-    model::{AlphaMode, Indices, Material3dAsset, MeshAsset, MeshTopology},
+    model::{AlphaMode, Material3dAsset, MeshAsset, MeshTopology},
 };
 use nara_core::{Aabb3d, Affine3A, Mat3, Ray3d, Vec3};
 use nara_ecs::{Entity, Has, Query, Res, SystemParam, bevy_ecs::entity::Entities};
@@ -289,7 +290,7 @@ impl MeshPicker<'_, '_> {
             {
                 continue;
             }
-            let Some(hit) = cast_mesh(
+            let Some(hit) = cast_mesh::<true>(
                 candidate.entity,
                 candidate.mesh,
                 candidate.surface,
@@ -313,7 +314,7 @@ impl MeshPicker<'_, '_> {
     }
 }
 
-fn cast_mesh(
+fn cast_mesh<const ACCELERATED: bool>(
     entity: Entity,
     mesh: &MeshAsset,
     surface: Surface,
@@ -364,7 +365,8 @@ fn cast_mesh(
         }
         Surface::Triangles { double_sided } => {
             let mut closest = None;
-            for [first, second, third] in triangles(mesh) {
+            let mut test = |ordinal: u32, vertices: [u32; 3], best_t: &mut f64| {
+                let [first, second, third] = vertices.map(|index| mesh.positions()[index as usize]);
                 let first = first.as_dvec3();
                 let first_edge = second.as_dvec3() - first;
                 let second_edge = third.as_dvec3() - first;
@@ -374,15 +376,17 @@ fn cast_mesh(
                     || determinant == 0.0
                     || (!double_sided && determinant < 0.0)
                 {
-                    continue;
+                    return;
                 }
 
                 let offset = local_origin - first;
                 let distance = normal.dot(offset) / determinant;
                 if !(0.0..=limit).contains(&distance)
-                    || closest.is_some_and(|(best, _)| distance >= best)
+                    || closest.is_some_and(|(best, _, index)| {
+                        distance > best || (distance == best && ordinal >= index)
+                    })
                 {
-                    continue;
+                    return;
                 }
                 // Keep barycentric weights scaled by the determinant at shared edges.
                 let side = determinant.signum();
@@ -392,10 +396,26 @@ fn cast_mesh(
                     && second_weight >= 0.0
                     && first_weight + second_weight <= determinant.abs()
                 {
-                    closest = Some((distance, normal * side));
+                    closest = Some((distance, normal * side, ordinal));
+                    *best_t = distance;
+                }
+            };
+            if ACCELERATED && mesh.indices().len() >= 64 * 3 {
+                bvh::visit(
+                    mesh,
+                    local_origin.to_array(),
+                    local_direction.to_array(),
+                    limit,
+                    test,
+                );
+            } else {
+                let mut best_t = limit;
+                for (ordinal, vertices) in mesh.draw_triangles().enumerate() {
+                    test(ordinal as u32, vertices, &mut best_t);
                 }
             }
-            closest?
+            let (distance, normal, _) = closest?;
+            (distance, normal)
         }
     };
 
@@ -470,28 +490,6 @@ fn intersect_bounds(
         }
     }
     Some(hit)
-}
-
-fn triangles(mesh: &MeshAsset) -> impl Iterator<Item = [Vec3; 3]> + '_ {
-    mesh.submeshes()
-        .is_empty()
-        .then(|| 0..mesh.indices().len())
-        .into_iter()
-        .chain(mesh.submeshes().iter().map(|range| {
-            let first = range.first_index as usize;
-            first..first + range.index_count as usize
-        }))
-        .flat_map(|range| {
-            let (short, wide) = match mesh.indices() {
-                Indices::U16(indices) => (indices[range].as_chunks::<3>().0, &[][..]),
-                Indices::U32(indices) => (&[][..], indices[range].as_chunks::<3>().0),
-            };
-            short
-                .iter()
-                .map(|triangle| triangle.map(u32::from))
-                .chain(wide.iter().copied())
-        })
-        .map(|triangle| triangle.map(|index| mesh.positions()[index as usize]))
 }
 
 #[cfg(test)]

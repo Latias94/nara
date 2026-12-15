@@ -97,6 +97,12 @@ pub(crate) fn update(
     } = &mut *scratch;
     budget.begin_tick(time.tick());
     current.clear();
+    // Keep measuring idle poses for next tick's avoidance and rollback history.
+    let active = agents.iter().any(|(_, agent)| {
+        agent.enabled
+            && agent.motion_mode != MotionMode::Manual
+            && (agent.target.is_some() || agent.has_path())
+    });
     let mut crowd = Vec::new();
     let mut moving = Vec::new();
     let mut shapes = Vec::new();
@@ -130,7 +136,7 @@ pub(crate) fn update(
             let position = Vec3::from(pose.affine.translation);
             current.insert(entity, position);
             let velocity = measured_velocity(previous, entity, position, dt);
-            if tiled.is_some() {
+            if active && tiled.is_some() {
                 shapes.push(ShapeBody {
                     entity,
                     order: order(entity).0,
@@ -145,7 +151,7 @@ pub(crate) fn update(
             }
             if tiled.is_none() || obstacle.carve {
                 let (radius, half_height) = world_shape.cylinder_bounds();
-                if tiled.is_none() {
+                if active && tiled.is_none() {
                     let center = position.as_dvec3();
                     crowd.push(Body {
                         entity,
@@ -178,13 +184,36 @@ pub(crate) fn update(
             nav.set_changed();
         }
 
-        entities.clear();
-        entities.extend(agents.iter().map(|(entity, _)| entity));
         budget.history.retain(|&entity, _| {
             agents
                 .get(entity)
                 .is_ok_and(|(_, agent)| agent.enabled && agent.destination().is_some())
         });
+        if !active {
+            for (entity, mut agent) in &mut agents {
+                if agent.enabled
+                    && let Some(pose) = cache.resolve(entity, &poses)
+                {
+                    let position = Vec3::from(pose.affine.translation);
+                    current.insert(entity, position);
+                    if let Some((applied, _)) = agent.motion_remainder
+                        && (agent.motion_mode != MotionMode::Transform
+                            || applied != position
+                            || !previous.contains_key(&entity))
+                    {
+                        agent.motion_remainder = None;
+                    }
+                }
+                zero_velocity(&mut agent);
+            }
+            budget
+                .history
+                .retain(|entity, _| current.contains_key(entity));
+            std::mem::swap(previous, current);
+            return;
+        }
+        entities.clear();
+        entities.extend(agents.iter().map(|(entity, _)| entity));
         entities.sort_unstable_by_key(|&entity| (budget.priority(entity), order(entity)));
         let mut ordered = agents.iter_many_mut(entities.iter().copied());
         while let Some(Ok((entity, mut agent))) = ordered.fetch_next() {

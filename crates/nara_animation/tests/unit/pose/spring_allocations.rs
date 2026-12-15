@@ -89,3 +89,83 @@ fn spring_stage_reuses_storage_for_wind_collision_and_pose_writeback() {
         });
     }
 }
+#[test]
+fn broadphase_keeps_cross_character_contacts_under_nonuniform_scale() {
+    let mut world = World::new();
+    register_spatial_3d(&mut world);
+    let host = world
+        .spawn(Transform3d {
+            scale: Vec3::new(12., 1., 0.5),
+            ..Transform3d::IDENTITY
+        })
+        .id();
+    let root = world.spawn((Transform3d::IDENTITY, ChildOf(host))).id();
+    let tip = world
+        .spawn((Transform3d::from_translation(Vec3::X), ChildOf(root)))
+        .id();
+    // The nearby capsule belongs to another character. Neither distant character
+    // should reach the narrow phase even when the animated root is stretched.
+    for x in [12., 500., -900.] {
+        let other = world.spawn(Transform3d::from_xyz(x, 0., 0.)).id();
+        world.spawn((
+            ChildOf(other),
+            SpringCollider3d::Capsule {
+                start: Vec3::ZERO,
+                end: Vec3::Y,
+                radius: 0.3,
+            },
+        ));
+    }
+    world.run_system_cached(propagate_spatial_3d).unwrap();
+    let sockets = SocketPoses::default();
+    let mut path = Vec::new();
+    let mut colliders: Vec<_> = world
+        .query::<(Entity, &SpringCollider3d, &GlobalTransform3d)>()
+        .iter(&world)
+        .map(|(id, shape, global)| {
+            let origin = sockets
+                .precise_point(&world, id, Vec3::ZERO, &mut path)
+                .unwrap();
+            let collider = Collider::from_world(origin, *shape, global).unwrap();
+            (id, collider, Bounds::collider(collider))
+        })
+        .collect();
+    colliders.sort_unstable_by_key(|c| c.0);
+    let frame = Frame {
+        dt: 1. / 60.,
+        time: 0.,
+        wind: None,
+        colliders: &colliders,
+    };
+    let mut spring = SpringBone3d::new([root, tip]);
+    let mut work = ChainWork::default();
+    simulate(
+        &world,
+        host,
+        &spring,
+        frame,
+        &sockets,
+        &mut History::default(),
+        &mut work,
+    )
+    .unwrap();
+    assert_eq!(work.colliders.len(), 1);
+    let filtered = work.rotations[0];
+    assert_ne!(filtered, Quat::IDENTITY);
+    spring.colliders = colliders.iter().map(|c| c.0.into()).collect();
+    simulate(
+        &world,
+        host,
+        &spring,
+        frame,
+        &sockets,
+        &mut History::default(),
+        &mut work,
+    )
+    .unwrap();
+    assert_eq!(work.colliders.len(), 3);
+    assert_eq!(
+        filtered.to_array().map(f32::to_bits),
+        work.rotations[0].to_array().map(f32::to_bits)
+    );
+}

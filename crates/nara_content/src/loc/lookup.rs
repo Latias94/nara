@@ -18,6 +18,7 @@ pub struct Localization {
     active_locale: LocaleId,
     default_fallback: LocaleId,
     revision: u64,
+    chain: Vec<LocaleId>,
     #[cfg(feature = "runtime")]
     pub(super) mounts: CatalogMounts,
 }
@@ -37,8 +38,9 @@ impl Localization {
         &mut self,
         catalog: LocalizationCatalog,
     ) -> Option<LocalizationCatalog> {
+        let previous = self.catalogs.insert(catalog.locale().clone(), catalog);
         self.bump_revision();
-        self.catalogs.insert(catalog.locale().clone(), catalog)
+        previous
     }
 
     #[must_use]
@@ -65,16 +67,18 @@ impl Localization {
         if locale == self.active_locale {
             return false;
         }
+        let previous = std::mem::replace(&mut self.active_locale, locale);
         self.bump_revision();
         #[cfg(feature = "runtime")]
         if self.mounts.emit_locale_changes {
             self.mounts.locale_changes.push(LocaleChanged {
-                previous_locale: self.active_locale.clone(),
-                locale: locale.clone(),
+                previous_locale: previous,
+                locale: self.active_locale.clone(),
                 revision: self.revision,
             });
         }
-        self.active_locale = locale;
+        #[cfg(not(feature = "runtime"))]
+        drop(previous);
         true
     }
 
@@ -94,16 +98,8 @@ impl Localization {
 
     pub(super) fn bump_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
-    }
-
-    fn resolve(&self, key: &str) -> Option<(&LocaleId, &LocEntry)> {
+        let mut chain = Vec::new();
         let active = self.active_locale.as_str();
-        if let Some(catalog) = self.catalog(active)
-            && let Some(value) = catalog.get(key)
-        {
-            return Some((catalog.locale(), value));
-        }
-
         // A fallback's own chain is exhausted before trying the next fallback.
         let mut pending = vec![self.default_fallback.as_str(), active];
         let mut visited = BTreeSet::new();
@@ -113,13 +109,18 @@ impl Localization {
             }
             pending.extend(parent_tag(tag));
             if let Some(catalog) = self.catalog(tag) {
-                if let Some(value) = catalog.get(key) {
-                    return Some((catalog.locale(), value));
-                }
+                chain.push(catalog.locale().clone());
                 pending.extend(catalog.fallbacks().iter().rev().map(LocaleId::as_str));
             }
         }
-        None
+        self.chain = chain;
+    }
+
+    fn resolve(&self, key: &str) -> Option<(&LocaleId, &LocEntry)> {
+        self.chain.iter().find_map(|locale| {
+            let catalog = self.catalog(locale.as_str())?;
+            Some((catalog.locale(), catalog.get(key)?))
+        })
     }
 
     /// Returns `None` when the key is absent from the entire fallback chain.

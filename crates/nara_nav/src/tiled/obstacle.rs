@@ -185,7 +185,8 @@ impl SourceObstacle {
 #[derive(Debug, Default)]
 #[cfg_attr(feature = "rollback", derive(Clone))]
 pub(super) struct ObstacleTracking {
-    active: BTreeMap<Entity, (SourceObstacle, u64)>,
+    active: BTreeMap<Entity, (SourceObstacle, u64, bool)>,
+    seen_generation: bool,
     index: RTree<GeomWithData<Rectangle<[f64; 2]>, Entity>>,
     revision: u64,
 }
@@ -207,7 +208,7 @@ impl ObstacleTracking {
             .collect();
         rows.sort_unstable_by_key(|row| row.0);
         digest.push_u64(rows.len() as u64);
-        for (ordinal, (obstacle, revision)) in rows {
+        for (ordinal, (obstacle, revision, _)) in rows {
             digest.push_u64(ordinal);
             digest.push_u64(*revision);
             obstacle.obstacle.write_checkpoint_digest(digest)?;
@@ -228,28 +229,34 @@ impl ObstacleTracking {
     ) -> Vec<SourceBounds> {
         let mut changes = Vec::new();
         let revision = self.revision + 1;
-        let mut previous = std::mem::take(&mut self.active);
+        // Every retained entry was seen last pass, so one generation bit suffices.
+        self.seen_generation = !self.seen_generation;
         for current in obstacles.filter(|obstacle| obstacle.obstacle.carve) {
             let rect = current.bounds();
-            if let Some((old, old_revision)) = previous.remove(&current.entity) {
+            if let Some((old, _, seen)) = self.active.get_mut(&current.entity) {
                 let old_rect = old.bounds();
                 if old.same_shape_and_pose(current, epsilon)
                     && overlap(config, old_rect) == overlap(config, rect)
                 {
-                    self.active.insert(current.entity, (old, old_revision));
+                    *seen = self.seen_generation;
                     continue;
                 }
-                self.index.remove(&indexed(old));
+                self.index.remove(&indexed(*old));
                 changes.push(old_rect);
             }
             self.index.insert(indexed(current));
             changes.push(rect);
-            self.active.insert(current.entity, (current, revision));
+            self.active
+                .insert(current.entity, (current, revision, self.seen_generation));
         }
-        for (obstacle, _) in previous.into_values() {
-            self.index.remove(&indexed(obstacle));
+        self.active.retain(|_, (obstacle, _, seen)| {
+            if *seen == self.seen_generation {
+                return true;
+            }
+            self.index.remove(&indexed(*obstacle));
             changes.push(obstacle.bounds());
-        }
+            false
+        });
         if !changes.is_empty() {
             self.revision = revision;
         }
@@ -275,7 +282,7 @@ impl ObstacleTracking {
         self.index
             .locate_in_envelope_intersecting(rectangle(bounds).envelope())
             .filter_map(move |entry| {
-                let (obstacle, updated) = self.active[&entry.data];
+                let (obstacle, updated, _) = self.active[&entry.data];
                 (updated > revision).then_some(obstacle)
             })
     }

@@ -109,6 +109,7 @@ struct Slot<T> {
 pub struct Assets<T: Asset> {
     values: HashMap<AssetHandleId, Slot<T>>,
     identity: Arc<()>,
+    changes: RevisionCounter,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     pub(crate) reload_preview: HashMap<AssetHandleId, crate::PreparedAsset<T>>,
 }
@@ -127,6 +128,7 @@ impl<T: Asset> Default for Assets<T> {
         Self {
             values: HashMap::new(),
             identity: Arc::new(()),
+            changes: RevisionCounter::default(),
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             reload_preview: HashMap::new(),
         }
@@ -141,6 +143,7 @@ impl<T: Asset> Assets<T> {
     }
 
     pub fn insert(&mut self, handle: Handle<T>, value: T) -> Option<T> {
+        self.changes.advance();
         match self.values.entry(handle.id()) {
             Entry::Occupied(mut entry) => {
                 let slot = entry.get_mut();
@@ -245,6 +248,7 @@ impl<T: Asset> Assets<T> {
 
     pub fn get_mut(&mut self, handle: Handle<T>) -> Option<&mut T> {
         let slot = self.values.get_mut(&handle.id())?;
+        self.changes.advance();
         slot.revision.advance();
         Some(&mut slot.value)
     }
@@ -261,6 +265,7 @@ impl<T: Asset> Assets<T> {
             return Ok(None);
         };
         let version = states.next_version(id)?;
+        self.changes.advance();
         slot.revision.advance();
         let revision = AssetSlotRevision(RevisionIdentity::capture(
             &self.identity,
@@ -272,7 +277,51 @@ impl<T: Asset> Assets<T> {
     }
 
     pub fn remove(&mut self, handle: Handle<T>) -> Option<T> {
-        self.values.remove(&handle.id()).map(|slot| slot.value)
+        let slot = self.values.remove(&handle.id())?;
+        self.changes.advance();
+        Some(slot.value)
+    }
+
+    /// Changes on every resident edit, eviction or replacement of this typed store.
+    #[must_use]
+    pub fn store_revision(&self) -> AssetSlotRevision {
+        AssetSlotRevision(RevisionIdentity::capture(
+            &self.identity,
+            Some(&self.changes),
+        ))
+    }
+
+    /// Permanently releases a server-allocated anonymous handle, including any prior removal
+    /// record. Product and path handles are never retired. IDs are never reused.
+    pub fn retire(
+        &mut self,
+        handle: Handle<T>,
+        server: &mut AssetServer,
+        states: &mut AssetStates,
+        events: &mut AssetEvents,
+    ) -> Result<Option<T>, AssetStateError> {
+        let id = handle.id();
+        if server.get_handle::<T>(id).is_none()
+            || server.product(id).is_some()
+            || server.path(id).is_some()
+            || states.state(id).is_some_and(|state| {
+                matches!(
+                    state.load_state(),
+                    LoadState::Loading | LoadState::NotResident { .. }
+                )
+            })
+        {
+            return Ok(None);
+        }
+        // Dependency edges, requests and leases are keyed exclusively by products.
+        let value = if self.contains_id(id) {
+            self.remove_with_state(handle, states, events)?
+        } else {
+            None
+        };
+        server.release_anonymous(id);
+        states.forget_retired(id);
+        Ok(value)
     }
 
     /// Returns the latest revision at a slot. Re-insertion creates a fresh revision.

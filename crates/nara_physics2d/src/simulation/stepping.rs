@@ -1,4 +1,5 @@
 use super::*;
+use nara_ecs::DetectChanges;
 
 // Keep the solver's runtime fallback in ECS index order, including slot reuse.
 pub(super) fn registration_order(key: BodyOrder) -> (Option<u32>, BodyOrder) {
@@ -11,7 +12,7 @@ pub(super) fn registration_order(key: BodyOrder) -> (Option<u32>, BodyOrder) {
 
 pub(crate) fn step_physics(
     (time, settings): (Res<FixedTime>, Res<PhysicsInterpolationSettings>),
-    mut physics: ResMut<PhysicsWorld2d>,
+    (mut physics, mut edits): (ResMut<PhysicsWorld2d>, dirty::BodyEdits),
     (bodies, area_inputs, mut drop_throughs): (
         Query<BodyInput, BodyFilter>,
         AreaInputs,
@@ -28,30 +29,25 @@ pub(crate) fn step_physics(
     ),
 ) {
     let physics = &mut *physics;
-    physics.errors.clear();
-    ordered.extend(
-        physics
-            .bodies
-            .keys()
-            .filter(|&&entity| !bodies.contains(entity)),
-    );
-    ordered.sort_unstable_by_key(|&entity| registration_order(physics.body_order_key(entity)));
-    for entity in ordered.drain(..) {
-        physics.retire_body(entity);
+    let changes = edits.collect(physics, &bodies, settings.is_changed());
+    #[cfg(test)]
+    {
+        physics.synced_last_tick = 0;
     }
-    ordered.extend(bodies.iter().map(|input| input.entity));
-    ordered.sort_unstable_by_key(|&entity| {
-        registration_order(
-            bodies
-                .get(entity)
-                .expect("collected body input")
-                .order_key(),
-        )
-    });
-    for entity in ordered.drain(..) {
+    physics.synchronized = true;
+    physics.errors.clear();
+    for (present, entity) in changes {
+        if !present {
+            physics.retire_body(entity);
+            continue;
+        }
         let Ok(input) = bodies.get(entity) else {
             continue;
         };
+        #[cfg(test)]
+        {
+            physics.synced_last_tick += 1;
+        }
         let teleport = input.teleport;
         match physics.synchronize(input, settings.default_mode) {
             Ok(consumed) => {

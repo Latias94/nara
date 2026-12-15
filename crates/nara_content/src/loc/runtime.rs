@@ -233,11 +233,15 @@ fn sync_localization(
     assets: Res<Assets<LocalizationCatalog>>,
     server: Option<Res<AssetServer>>,
     events: Res<AssetEvents>,
+    mut cursor: bevy_ecs::system::Local<u64>,
     mut localization: ResMut<Localization>,
     mut changes: MessageWriter<LocaleChanged>,
 ) {
     // Slot identity also detects direct Assets edits and changes whose events were drained.
-    if localization.mounts.dirty || assets.is_changed() || events.is_changed() {
+    let relevant = events.any_since(&mut cursor, |id| {
+        localization.mounts.handles.contains_key(&id)
+    });
+    if localization.mounts.dirty || assets.is_changed() || relevant {
         localization.refresh_mounts(&assets, server.as_deref());
     }
     if !localization.mounts.locale_changes.is_empty() {

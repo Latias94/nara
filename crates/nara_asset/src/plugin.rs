@@ -84,6 +84,14 @@ impl<T: Asset> AssetStore<'_, T> {
         Ok(previous)
     }
 
+    /// Permanently releases an anonymous procedural asset. Use `remove` to retain its
+    /// identity for later insertion. Product-backed assets remain untouched.
+    pub fn retire(&mut self, handle: Handle<T>) -> Result<Option<T>, AddAssetError> {
+        Ok(self
+            .assets
+            .retire(handle, &mut self.server, &mut self.states, &mut self.events)?)
+    }
+
     /// Removes a resident asset unless a product lease still pins it.
     pub fn remove(&mut self, handle: Handle<T>) -> Result<Option<T>, AddAssetError> {
         if !self.assets.contains_id(handle.id()) {

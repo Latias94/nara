@@ -212,22 +212,22 @@ impl NavAgent3d {
                 },
             )
             .is_some();
-        let waiting_for_surface =
-            replan && !nav.can_project_start(position, self.max_snap_distance, filter);
         if replan || invalid {
             self.reset_route();
         }
-        if replan && !waiting_for_surface {
-            if !budget.take() {
-                self.plan = None;
-                return;
-            }
-            if let Some(result) =
+        if replan && !budget.take() {
+            self.plan = None;
+            return;
+        }
+        let waiting_for_surface =
+            replan && !nav.can_project_start(position, self.max_snap_distance, filter);
+        if replan
+            && !waiting_for_surface
+            && let Some(result) =
                 nav.find_path_with_options(position, goal, self.max_snap_distance, filter, true)
-            {
-                self.path = Some(result.path);
-                self.partial = result.is_partial;
-            }
+        {
+            self.path = Some(result.path);
+            self.partial = result.is_partial;
         }
         if replan || changed {
             self.plan = Some(PlanStamp::Standalone(StandalonePlan {
@@ -298,12 +298,14 @@ impl NavAgent3d {
             .is_some();
         if plan.needs_search {
             self.reset_route();
+        }
+        if plan.needs_search && budget.take() {
             plan.waiting_for_surface =
                 !nav.can_project_start(position, self.max_snap_distance, filter);
             plan.needs_search = !plan.waiting_for_surface;
             if plan.waiting_for_surface {
                 self.unreachable = true;
-            } else if budget.take() {
+            } else {
                 plan.watch = SearchWatch::default();
                 self.path = nav.find_path_observed(
                     position,

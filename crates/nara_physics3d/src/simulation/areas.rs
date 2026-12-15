@@ -110,7 +110,8 @@ impl PhysicsWorld3d {
         } else {
             self.areas.refresh_query_bounds(&mut self.native);
         }
-        let overlapping = self.sample_areas(active, messages);
+        let mut overlapping = BodyAreas::new();
+        self.sample_areas(active, messages, Some(&mut overlapping));
         let mut applied = BTreeMap::new();
         for ((_, entity), (bounds, collider, areas)) in overlapping {
             let entry = &self.bodies[&entity];
@@ -163,16 +164,16 @@ impl PhysicsWorld3d {
         active: &[ActiveArea<'_>],
         messages: &mut Messages<PhysicsAreaEvent3d>,
     ) {
-        self.sample_areas(active, messages);
+        self.sample_areas(active, messages, None);
     }
 
     fn sample_areas<'a>(
         &mut self,
         areas: &'a [ActiveArea<'a>],
         messages: &mut Messages<PhysicsAreaEvent3d>,
-    ) -> BodyAreas<'a> {
+        mut forces: Option<&mut BodyAreas<'a>>,
+    ) {
         let mut present = BTreeSet::new();
-        let mut overlapping = BTreeMap::<_, (_, _, Vec<_>)>::new();
         let queries = self
             .native
             .query_pipeline_with_filter(QueryFilter::only_dynamic());
@@ -204,11 +205,15 @@ impl PhysicsWorld3d {
                 }
                 let body = Entity::from_bits(collider.user_data as u64);
                 present.insert((area.entity, body));
-                overlapping
-                    .entry((self.entity_order(body), body))
-                    .or_insert_with(|| (collider.shape().compute_aabb(&pose), handle, Vec::new()))
-                    .2
-                    .push(area);
+                if let Some(overlapping) = forces.as_deref_mut() {
+                    overlapping
+                        .entry((self.entity_order(body), body))
+                        .or_insert_with(|| {
+                            (collider.shape().compute_aabb(&pose), handle, Vec::new())
+                        })
+                        .2
+                        .push(area);
+                }
             }
         }
         let entries = &self.bodies;
@@ -225,7 +230,6 @@ impl PhysicsWorld3d {
                 });
             },
         );
-        overlapping
     }
 }
 

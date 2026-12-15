@@ -539,6 +539,7 @@ impl Plugin for ScenePlugin {
             .register_asset_loader(PrefabAssetLoader::new(loader.clone()))?
             .register_asset_loader(nara_asset::tilemap::TileSetLoader)?
             .insert_resource(SceneRegistry { native, loader })?
+            .init_resource::<manager::SceneMemberIndex>()?
             .init_resource::<SceneManager>()?;
         let transitions = app
             .world()
