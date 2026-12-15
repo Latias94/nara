@@ -23,7 +23,7 @@ pub(super) fn tile_grid(viewport: ViewportRect) -> [u32; 2] {
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct ShadowGrid {
     pub(in crate::gpu) extent: Extent2d,
-    coordinates: [f32; 4],
+    pub(super) coordinates: [f32; 4],
 }
 
 impl ShadowGrid {
@@ -35,9 +35,11 @@ impl ShadowGrid {
             return None;
         }
         let mapping = view.mapping_2d()?;
-        let (min, max) = view_world_bounds(mapping, SHADOW_OVERSCAN)?;
-        let span = max.as_dvec2() - min.as_dvec2();
+        let (min, _) = view_world_bounds(mapping, SHADOW_OVERSCAN)?;
         let matrix = mapping.clip_to_world_matrix();
+        // Derive scale independently of translation to keep the cache key bit-stable.
+        let half = matrix.x_axis.truncate().abs() + matrix.y_axis.truncate().abs();
+        let span = (half * (1.0 + 2.0 * SHADOW_OVERSCAN)).as_dvec2() * 2.0;
         let x = matrix.x_axis.truncate().as_dvec2().length();
         let y = matrix.y_axis.truncate().as_dvec2().length();
         let pixels = view.viewport.extent();
@@ -49,6 +51,15 @@ impl ShadowGrid {
             Vec2::splat(MAX_FIELD_AXIS as f32).as_dvec2(),
         );
         let texel = (span / size).as_vec2();
+        // Anchor on the camera center so odd extents do not place a snap boundary at zero.
+        let center = matrix.z_axis.truncate().as_dvec2();
+        let snapped = (((center / texel.as_dvec2()).round() - (size * 0.5).floor())
+            * texel.as_dvec2())
+        .as_vec2();
+        // Very small viewports may have less than half a texel of overscan.
+        let (lo, hi) = view_world_bounds(mapping, 0.0)?;
+        let covered = snapped.cmple(lo) & (snapped + texel * size.as_vec2()).cmpge(hi);
+        let min = Vec2::select(covered, snapped, min);
         (texel.is_finite() && texel.cmpgt(Vec2::ZERO).all()).then_some(Self {
             extent: Extent2d {
                 width: size.x as u32,
@@ -129,7 +140,7 @@ pub(super) struct ViewData {
 }
 
 impl ViewData {
-    fn same_field(&self, other: &Self) -> bool {
+    pub(super) fn same_field(&self, other: &Self) -> bool {
         self.uniform.field == other.uniform.field
             && self.uniform.field_extent == other.uniform.field_extent
             && self.contours == other.contours
@@ -216,6 +227,7 @@ pub(super) struct GpuView {
     pub(super) lights: ViewBuffer,
     pub(super) tiles: ViewBuffer,
     pub(super) seeds: ViewBuffer,
+    scratch: super::seed_raster::SeedRasterScratch,
     standalone_seeds: Option<[wgpu::TextureView; 2]>,
     distance: Option<(Extent2d, wgpu::TextureView)>,
     pub(super) shadow_valid: bool,
@@ -267,7 +279,7 @@ impl GpuView {
         self.tiles
             .reserve(ctx, "nara_2d_tile_masks", storage, data.tile_bytes)?;
         if !data.contours.is_empty() && !same_field {
-            let seeds = super::seed_raster::rasterize(
+            let seeds = self.scratch.rasterize(
                 data.uniform.field_extent,
                 data.uniform.field,
                 &data.contours,
@@ -276,7 +288,7 @@ impl GpuView {
                 ctx,
                 "nara_2d_shadow_seeds",
                 storage,
-                bytemuck::cast_slice(&seeds),
+                bytemuck::cast_slice(seeds),
                 None,
             )?;
         }

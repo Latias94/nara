@@ -514,6 +514,76 @@ impl QueuedSpriteItems {
     }
 }
 
+/// A slice of the frame's shared projection stream. Retained packets own their snapshot.
+#[derive(Clone)]
+pub struct SpriteInstances {
+    pub(super) data: Arc<Vec<SpriteInstance>>,
+    pub(super) range: std::ops::Range<usize>,
+}
+
+impl SpriteInstances {
+    pub fn as_slice(&self) -> &[SpriteInstance] {
+        &self.data[self.range.clone()]
+    }
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn slice(&self, range: std::ops::Range<usize>) -> Self {
+        assert!(range.start <= range.end && range.end <= self.len());
+        Self {
+            data: self.data.clone(),
+            range: self.range.start + range.start..self.range.start + range.end,
+        }
+    }
+}
+impl std::fmt::Debug for SpriteInstances {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+impl PartialEq for SpriteInstances {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+impl PartialEq<Vec<SpriteInstance>> for SpriteInstances {
+    fn eq(&self, other: &Vec<SpriteInstance>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+impl From<Vec<SpriteInstance>> for SpriteInstances {
+    fn from(data: Vec<SpriteInstance>) -> Self {
+        Self {
+            range: 0..data.len(),
+            data: Arc::new(data),
+        }
+    }
+}
+impl FromIterator<SpriteInstance> for SpriteInstances {
+    fn from_iter<T: IntoIterator<Item = SpriteInstance>>(iter: T) -> Self {
+        Vec::from_iter(iter).into()
+    }
+}
+impl std::ops::Deref for SpriteInstances {
+    type Target = [SpriteInstance];
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+impl std::ops::DerefMut for SpriteInstances {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        if Arc::get_mut(&mut self.data).is_none() {
+            *self = self.as_slice().to_vec().into();
+        }
+        &mut Arc::get_mut(&mut self.data).unwrap()[self.range.clone()]
+    }
+}
+impl<'a> IntoIterator for &'a SpriteInstances {
+    type Item = &'a SpriteInstance;
+    type IntoIter = std::slice::Iter<'a, SpriteInstance>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpriteBatch {
     pub view_index: usize,
@@ -528,7 +598,7 @@ pub struct SpriteBatch {
     pub normal_map: NormalMapState,
     pub material_extension: Option<Arc<PreparedMaterial2d>>,
     /// Visible clip-space quads. Resident tiles reference their world-space geometry separately.
-    pub instances: Vec<SpriteInstance>,
+    pub instances: SpriteInstances,
     pub tile_chunk: Option<SpriteTileChunk>,
 }
 
@@ -549,7 +619,7 @@ impl SpriteBatch {
 
 #[derive(Debug, Default, Clone, PartialEq, Resource)]
 pub struct SpriteBatches {
-    batches: Arc<[SpriteBatch]>,
+    pub(super) batches: Arc<Vec<SpriteBatch>>,
     #[cfg(feature = "wgpu")]
     pub(super) views: Option<Arc<[nara_render_core::ExtractedView]>>,
     #[cfg(feature = "wgpu")]
@@ -567,6 +637,7 @@ impl SpriteBatches {
         Self::default()
     }
 
+    #[cfg(all(test, feature = "wgpu"))]
     pub(crate) fn replace(&mut self, batches: Vec<SpriteBatch>) {
         self.batches = batches.into();
         #[cfg(feature = "wgpu")]

@@ -260,6 +260,27 @@ fn shadow_grid_includes_world_margin_and_halves_to_one() {
     let capture = capture_view_lighting_2d(&world, &view).unwrap();
     assert_eq!(capture.occluders().len(), 1);
     let grid = ShadowGrid::for_view(&view, &capture).unwrap();
+    let moved = |x| {
+        let mapping =
+            ViewMapping2d::orthographic(Mat3::from_translation(Vec2::new(x, 0.)), 10., viewport)
+                .unwrap();
+        let shifted = ExtractedView {
+            mapping: mapping.into(),
+            ..view
+        };
+        let grid = ShadowGrid::for_view(&shifted, &capture).unwrap();
+        let data = super::resources::ViewData::capture(&shifted, &capture, Some(grid)).unwrap();
+        (grid, data)
+    };
+    let (initial, base) = moved(0.);
+    let (_, subpixel) = moved(0.03125);
+    assert!(base.same_field(&subpixel));
+    let (moved, far) = moved(7.03);
+    assert!(!base.same_field(&far));
+    assert_ne!(initial.coordinates, moved.coordinates);
+    let [x, y, dx, dy] = moved.coordinates;
+    assert!(x <= 2.03 && x + dx * moved.extent.width as f32 >= 12.03);
+    assert!(y <= -5. && y + dy * moved.extent.height as f32 >= 5.);
     assert_eq!(grid.extent.width, 112);
     assert_eq!(grid.extent.height, 112);
     assert_eq!(grid.jumps().collect::<Vec<_>>(), [64, 32, 16, 8, 4, 2, 1]);

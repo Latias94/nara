@@ -5,20 +5,20 @@ use nara_render_data::{MultiMesh3d, MultiMeshLod3d};
 
 use super::{
     CachedQuery, Deformation, DrawRequest, DrawSource, Entity, EntityRef, GlobalTransform3d,
-    InheritedVisibility, InstanceKey, InstanceTable, MeshKey, MultiMesh3dInstance, RenderLayers,
-    Variant, World, has_deformation,
+    InheritedVisibility, InstanceTable, MeshKey, MultiMesh3dInstance, RenderLayers, World,
+    has_deformation,
 };
 
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct MultiDraw {
     pub(super) ordinal: usize,
     pub(super) local_bounds: Option<Aabb3d>,
-    pub(super) receive_shadows: bool,
     pub(in crate::gpu) history: (usize, usize, u64),
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct MultiSource<'a> {
+    pub(super) host: &'a super::Host,
     pub(super) draw: MultiDraw,
     pub(super) record: &'a MultiMesh3dInstance,
     pub(super) deformation: Option<&'a Deformation>,
@@ -35,10 +35,31 @@ type Query = (
 #[derive(Default)]
 pub(super) struct MultiExtractor {
     query: CachedQuery<Query>,
-    revisions: HashMap<Entity, (Affine3A, u64)>,
-    lods: HashMap<Entity, [Option<ResolvedLod>; 2]>,
+    hosts: HashMap<Entity, CachedHost>,
 }
 
+struct CachedHost {
+    fingerprint: Fingerprint,
+    revision: u64,
+    // The order slice is the stable ordinal -> dense slot mapping. Compaction repairs
+    // it in place. A shifted prefix or a rejected transform forces a full rebuild.
+    start: Option<usize>,
+    seen: bool,
+}
+
+#[derive(PartialEq)]
+struct Fingerprint {
+    host: super::Host,
+    mesh: MeshKey,
+    levels: [Option<ResolvedLod>; 2],
+    transform: Affine3A,
+    layers: RenderLayers,
+    padding: f32,
+    history: (usize, usize, u64),
+    origin: Option<nara_scene::spatial::WorldOriginOffset3d>,
+}
+
+#[derive(PartialEq)]
 pub(in crate::gpu) struct ResolvedLod {
     pub(in crate::gpu) mesh: MeshKey,
     pub(in crate::gpu) transition: [f32; 2],
@@ -46,7 +67,12 @@ pub(in crate::gpu) struct ResolvedLod {
 
 impl InstanceTable {
     pub(in crate::gpu) fn multi_lods(&self, entity: Entity) -> impl Iterator<Item = &ResolvedLod> {
-        self.multi.lods.get(&entity).into_iter().flatten().flatten()
+        self.multi
+            .hosts
+            .get(&entity)
+            .into_iter()
+            .flat_map(|cached| &cached.fingerprint.levels)
+            .flatten()
     }
 }
 
@@ -56,9 +82,10 @@ impl MultiExtractor {
         world: &World,
         table: &mut InstanceTable,
     ) -> Result<(), &'static str> {
-        self.lods.clear();
-        self.revisions
-            .retain(|entity, _| world.get::<MultiMesh3d>(*entity).is_some());
+        for host in self.hosts.values_mut() {
+            host.seen = false;
+        }
+        let origin = world.get_resource().copied();
         for (entity, multi, transform, visibility) in self.query.iter(world) {
             let records = multi.visible_instances();
             if !visibility.get() || records.is_empty() {
@@ -68,9 +95,8 @@ impl MultiExtractor {
                 continue;
             };
             let mut bounds = mesh.bounds();
-            let mut has_lods = false;
+            let mut levels = [None, None];
             if !has_deformation(&mesh) && MultiMeshLod3d::valid_levels(&multi.lods) {
-                let mut levels = [None, None];
                 for (slot, level) in levels.iter_mut().zip(&multi.lods) {
                     let Some(lod) =
                         table
@@ -94,11 +120,8 @@ impl MultiExtractor {
                         ],
                     });
                 }
-                if levels[0].is_some() {
-                    self.lods.insert(entity.id(), levels);
-                    has_lods = true;
-                }
             }
+            let has_lods = levels[0].is_some();
             let padding = multi.displacement_margin;
             let padding = if padding.is_finite() {
                 padding.max(0.0)
@@ -125,45 +148,58 @@ impl MultiExtractor {
             } else {
                 None
             };
-            let dirty = self
-                .revisions
-                .insert(entity.id(), (world_from_host, multi.instances.revision()))
-                .filter(|&(previous, _)| previous == world_from_host)
-                .map_or(0..records.len(), |(_, revision)| {
-                    multi.instances.dirty_range_since(revision)
-                });
             let history = (
                 multi.instances.as_slice().len(),
                 records.len(),
                 multi.motion_revision(),
             );
+            let (resolved, material) = table.resolve_host(
+                world,
+                entity,
+                material.as_ref(),
+                multi.cast_shadows,
+                multi.receive_shadows,
+            );
+            let fingerprint = Fingerprint {
+                host: resolved,
+                mesh: MeshKey(mesh.clone()),
+                levels,
+                transform: world_from_host,
+                layers,
+                padding,
+                history,
+                origin,
+            };
+            let start = table.live;
+            let dirty = self
+                .hosts
+                .get(&entity.id())
+                .filter(|cached| {
+                    deformation.is_none()
+                        && cached.start == Some(start)
+                        && cached.fingerprint == fingerprint
+                })
+                .map_or(0..records.len(), |cached| {
+                    multi.instances.dirty_range_since(cached.revision)
+                });
             let host = Mat4::from(world_from_host).as_dmat4();
             let host_origin = host.w_axis.truncate();
-            for (ordinal, record) in records.iter().enumerate() {
-                let key = InstanceKey(entity.id(), Variant::Authored, Some(ordinal));
-                let cached = table.slots.get(&key).filter(|_| !dirty.contains(&ordinal));
-                let (transform, translation_low) = cached.map_or_else(
-                    || {
-                        let offset =
-                            host.transform_vector3(record.transform.translation.as_dvec3());
-                        // Keep the rounding residual until projection subtracts its origin.
-                        let high = (host_origin + offset).as_vec3();
-                        let low = ((host_origin - high.as_dvec3()) + offset).as_vec3();
-                        (
-                            Affine3A {
-                                matrix3: world_from_host.matrix3 * record.transform.matrix3,
-                                translation: high.into(),
-                            },
-                            low,
-                        )
-                    },
-                    |&slot| {
-                        (
-                            table.draws[slot].transform,
-                            table.data[slot].translation_low(),
-                        )
-                    },
-                );
+            let mut ordinal = dirty.start.min(records.len());
+            table.live += ordinal;
+            while ordinal < records.len() {
+                if ordinal >= dirty.end && table.live == start + ordinal {
+                    table.live = start + records.len();
+                    break;
+                }
+                let record = &records[ordinal];
+                let offset = host.transform_vector3(record.transform.translation.as_dvec3());
+                // Keep the rounding residual until projection subtracts its origin.
+                let high = (host_origin + offset).as_vec3();
+                let translation_low = ((host_origin - high.as_dvec3()) + offset).as_vec3();
+                let transform = Affine3A {
+                    matrix3: world_from_host.matrix3 * record.transform.matrix3,
+                    translation: high.into(),
+                };
                 table.extract_draw(
                     world,
                     DrawSource {
@@ -178,6 +214,7 @@ impl MultiExtractor {
                         lod_group: false,
                         override_material: material.as_ref(),
                         multi: Some(MultiSource {
+                            host: &fingerprint.host,
                             draw: MultiDraw {
                                 ordinal,
                                 local_bounds: if let Some(pose) = &deformation {
@@ -196,7 +233,6 @@ impl MultiExtractor {
                                 } else {
                                     record.bounds
                                 },
-                                receive_shadows: multi.receive_shadows,
                                 history,
                             },
                             record,
@@ -205,8 +241,19 @@ impl MultiExtractor {
                         }),
                     },
                 )?;
+                ordinal += 1;
             }
+            self.hosts.insert(
+                entity.id(),
+                CachedHost {
+                    fingerprint,
+                    revision: multi.instances.revision(),
+                    start: (table.live == start + records.len()).then_some(start),
+                    seen: true,
+                },
+            );
         }
+        self.hosts.retain(|_, host| host.seen);
         Ok(())
     }
 }

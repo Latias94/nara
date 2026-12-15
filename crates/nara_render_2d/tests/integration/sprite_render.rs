@@ -110,6 +110,9 @@ fn sprite_app() -> App {
         SpriteRenderPlugin,
     ))
     .unwrap();
+    // This suite inspects extraction and material diagnostics even after the last camera retires.
+    app.init_resource::<nara_render_2d::sprite_render::batching::ExtractSpritesWithoutViews>()
+        .unwrap();
     app
 }
 

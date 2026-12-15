@@ -120,6 +120,8 @@ fn retire_runtime(runtime: RuntimeInstance) {
 #[test]
 fn extraction_clears_stale_sprites_and_uses_explicit_identity_transform() {
     let mut app = sprite_app();
+    app.init_resource::<batching::ExtractSpritesWithoutViews>()
+        .unwrap();
     app.world_mut()
         .expect("app should allow world mutation")
         .resource_mut::<ExtractedSprites>()
@@ -172,6 +174,8 @@ fn extraction_clears_stale_sprites_and_uses_explicit_identity_transform() {
 fn missing_global_transform_preserves_the_prior_extraction() {
     for tilemap in [false, true] {
         let mut app = sprite_app();
+        app.init_resource::<batching::ExtractSpritesWithoutViews>()
+            .unwrap();
         let prior = placeholder_extracted_sprite();
         let world = app.world_mut().unwrap();
         world.resource_mut::<ExtractedSprites>().push(prior.clone());
@@ -708,6 +712,8 @@ fn tilemap_extraction_context_is_scoped_to_each_map_and_frame() {
     }
     tilesets.insert(untextured, TileSet::new(Vec2::ONE));
     let mut app = sprite_app();
+    app.init_resource::<batching::ExtractSpritesWithoutViews>()
+        .unwrap();
     let world = app.world_mut().unwrap();
     world.insert_resource(tilesets);
     let entities = std::array::from_fn::<_, 3, _>(|map_index| {
@@ -960,4 +966,45 @@ fn material_key() -> SpriteMaterialKey {
         sampler: SamplerDescriptor::default(),
         alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Straight),
     }
+}
+
+#[test]
+fn no_view_skips_source_validation_and_clears_stale_extraction() {
+    let mut app = sprite_app();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<ExtractedSprites>()
+        .push(placeholder_extracted_sprite());
+    world
+        .spawn(Sprite::from_color(Vec2::ONE, Color::WHITE))
+        .remove::<GlobalTransform2d>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().resource::<ExtractedSprites>().is_empty());
+    assert!(app.world().resource::<SpriteBatches>().is_empty());
+    assert_eq!(
+        *app.world().resource::<SpriteRenderStats>(),
+        SpriteRenderStats::default()
+    );
+}
+
+#[test]
+fn distinct_keys_share_one_stream_and_retained_ranges_keep_their_frame() {
+    let mut items: Vec<_> = (0..1024)
+        .map(|i| QueuedSpriteItem {
+            sort_key: i as i32,
+            ..queued_item(i)
+        })
+        .collect();
+    let mut batches = build_sprite_batches(&items);
+    assert_eq!(batches.len(), items.len());
+    let ptr = batches[0].instances.as_ptr();
+    for (i, batch) in batches.iter().enumerate() {
+        assert_eq!(batch.instances.as_ptr(), ptr.wrapping_add(i));
+    }
+    queue::fill_batches(&items, &mut batches);
+    assert_eq!(batches[0].instances.as_ptr(), ptr);
+    let retained = batches[0].clone();
+    items[0].instance.center.x += 1.;
+    queue::fill_batches(&items, &mut batches);
+    assert_ne!(retained.instances[0], batches[0].instances[0]);
 }

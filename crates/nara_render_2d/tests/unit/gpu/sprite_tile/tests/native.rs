@@ -52,7 +52,8 @@ fn native_alpha_mask_discards_fragments_and_writes_opaque_coverage() {
             Vec2::new(0.5, 1.0),
             Color::rgba(0.0, 1.0, 0.0, 0.75),
         ),
-    ];
+    ]
+    .into();
     let frame = harness.input(&[view], vec![sprite]);
     let (pixels, _) = harness.draw(&frame);
     assert_eq!(pixels[0], [BLUE, BLUE, GREEN, GREEN]);

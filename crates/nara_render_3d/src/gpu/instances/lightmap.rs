@@ -6,6 +6,7 @@ use crate::{
     ModelScene3d,
 };
 
+#[derive(Clone)]
 pub(in crate::gpu) struct DrawLightmap {
     pub(in crate::gpu) atlas: LightmapAtlas3d,
     pub(in crate::gpu) instance: Option<SceneInstanceId>,
@@ -84,4 +85,16 @@ fn bound_lightmap(
         intensity: map.intensity,
         replaces_diffuse_ibl: map.replaces_diffuse_ibl,
     })
+}
+
+impl PartialEq for DrawLightmap {
+    fn eq(&self, other: &Self) -> bool {
+        self.atlas.generation() == other.atlas.generation()
+            && self.instance == other.instance
+            && self.layer == other.layer
+            && self.uv_rect == other.uv_rect
+            && self.uv_set == other.uv_set
+            && self.intensity == other.intensity
+            && self.replaces_diffuse_ibl == other.replaces_diffuse_ibl
+    }
 }

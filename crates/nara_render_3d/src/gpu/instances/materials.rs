@@ -80,7 +80,7 @@ impl<'a> MaterialInputs<'a> {
         self.base.map(|base| Arc::as_ptr(base) as usize)
     }
 
-    fn key(&self) -> MaterialKey {
+    pub(super) fn key(&self) -> MaterialKey {
         MaterialKey {
             base: self.base_key(),
             shader: self.shader.map(|shader| ShaderKey {
@@ -90,20 +90,6 @@ impl<'a> MaterialInputs<'a> {
                 resources: shader.resource_digest(),
             }),
         }
-    }
-
-    pub(super) fn matches(&self, key: &MaterialKey) -> bool {
-        self.base_key() == key.base
-            && match (self.shader, &key.shader) {
-                (None, None) => true,
-                (Some(shader), Some(key)) => {
-                    shader.material_gen() == key.generation
-                        && shader.digest() == key.digest
-                        && shader.uniform_data() == key.uniforms.as_ref()
-                        && shader.resource_digest() == key.resources
-                }
-                _ => false,
-            }
     }
 }
 
@@ -124,7 +110,7 @@ pub(in crate::gpu) struct MaterialTable {
     pub(super) keys: HashMap<MaterialKey, usize>,
     pub(super) free: BTreeSet<usize>,
     default: Material3dAsset,
-    image_ticks: [Option<Tick>; 2],
+    image_ticks: [Option<Tick>; 3],
 }
 
 impl Material {
@@ -202,6 +188,13 @@ impl MaterialTable {
         Ok(slot)
     }
 
+    pub(super) fn retain(&mut self, slot: usize) {
+        self.entries[slot]
+            .as_mut()
+            .expect("resident material")
+            .references += 1;
+    }
+
     pub(super) fn release(&mut self, slot: usize) {
         let material = self.entries[slot].as_mut().expect("referenced material");
         material.references -= 1;
@@ -237,6 +230,9 @@ impl MaterialTable {
 
     pub(super) fn refresh_images(&mut self, world: &World, since: Option<Tick>) {
         let ticks = [
+            world
+                .get_resource_ref::<nara_asset::AssetStates>()
+                .map(|states| states.last_changed()),
             world
                 .get_resource_ref::<AssetServer>()
                 .map(|assets| assets.last_changed()),

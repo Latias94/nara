@@ -592,3 +592,216 @@ fn vertex_padding_is_conservative_at_fifty_million_meters() {
     );
     assert_eq!(padded.max().to_array(), center.to_array().map(f32::next_up));
 }
+
+fn grove(count: usize) -> MultiMesh3d {
+    MultiMesh3d::from_mesh(
+        triangle(MeshAttributes::default()),
+        MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default(); count]).unwrap(),
+    )
+}
+
+#[test]
+fn static_grove_reuses_order_and_extracts_only_the_changed_ordinal() {
+    let mut world = World::new();
+    let owner = world.spawn(grove(2048)).id();
+    let mut table = InstanceTable::default();
+    assert_eq!(refresh(&mut table, &world).len(), 2048);
+    assert_eq!(table.extracted, 2048);
+    let order = table.order.clone();
+    assert!(refresh(&mut table, &world).is_empty());
+    assert_eq!(table.extracted, 0);
+    let edit = MultiMesh3dInstance {
+        transform: Affine3A::from_translation(Vec3::X),
+        ..Default::default()
+    };
+    world
+        .get_mut::<MultiMesh3d>(owner)
+        .unwrap()
+        .instances
+        .set_range(1357, &[edit])
+        .unwrap();
+    assert_eq!(refresh(&mut table, &world), [order[1357]]);
+    assert_eq!(table.extracted, 1);
+    assert_eq!(table.order, order);
+    assert_eq!(table.draws[order[1357]].transform, edit.transform);
+    assert!(refresh(&mut table, &world).is_empty());
+    assert_eq!(table.extracted, 0);
+    world.get_mut::<MultiMesh3d>(owner).unwrap().visible_count = Some(100);
+    refresh(&mut table, &world);
+    assert_eq!(table.draws.len(), 100);
+    world
+        .get_mut::<MultiMesh3d>(owner)
+        .unwrap()
+        .instances
+        .set_range(1023, &[edit])
+        .unwrap();
+    assert!(refresh(&mut table, &world).is_empty());
+    assert_eq!(table.extracted, 0);
+    world.get_mut::<MultiMesh3d>(owner).unwrap().visible_count = None;
+    refresh(&mut table, &world);
+    assert_eq!(table.draws[table.order[1023]].transform, edit.transform);
+}
+
+#[test]
+fn grove_host_changes_and_dense_slot_swaps_invalidate_cached_ranges() {
+    let mut world = World::new();
+    let first = world.spawn(grove(4)).id();
+    let owner = world.spawn(grove(8)).id();
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    world.entity_mut(first).insert(InheritedVisibility::HIDDEN);
+    refresh(&mut table, &world);
+    assert_eq!(table.draws.len(), 8);
+    assert!(refresh(&mut table, &world).is_empty());
+    assert_eq!(table.extracted, 0);
+    for (ordinal, &slot) in table.order.iter().enumerate() {
+        assert_eq!(table.draws[slot].instance_ordinal(), Some(ordinal));
+    }
+    world.entity_mut(first).insert(InheritedVisibility::VISIBLE);
+    refresh(&mut table, &world);
+    assert_eq!(table.draws.len(), 12);
+    world.get_mut::<Transform3d>(owner).unwrap().translation = Vec3::Y;
+    propagate(&mut world);
+    refresh(&mut table, &world);
+    assert_eq!(table.extracted, 8);
+    let material = Arc::new(
+        Material3dAsset::new(Material3dDescriptor {
+            double_sided: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    world.entity_mut(owner).insert((
+        StandardMaterial::from_asset(material.clone()),
+        NotShadowCaster,
+        NotShadowReceiver,
+        NotDecalReceiver,
+        crate::Lightmap3d::new(crate::LightmapAtlas3d::default(), 0),
+    ));
+    refresh(&mut table, &world);
+    for (slot, draw) in table
+        .draws
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.entity == owner)
+    {
+        assert_eq!(Vec3::from(draw.transform.translation), Vec3::Y);
+        assert!(draw.no_shadow_caster && draw.no_decal_receiver && draw.double_sided);
+        assert_ne!(table.data[slot].flags & NO_SHADOW_RECEIVER, 0);
+        assert!(Arc::ptr_eq(
+            table.materials.get(draw.material).source.as_ref().unwrap(),
+            &material
+        ));
+        assert_eq!(draw.lightmap.as_ref().unwrap().intensity, 1.);
+    }
+    world.get_mut::<crate::Lightmap3d>(owner).unwrap().intensity = 2.;
+    world
+        .entity_mut(owner)
+        .remove::<(NotShadowCaster, NotShadowReceiver, NotDecalReceiver)>();
+    refresh(&mut table, &world);
+    for draw in table.draws.iter().filter(|d| d.entity == owner) {
+        assert!(!draw.no_shadow_caster && !draw.no_decal_receiver);
+        assert_eq!(draw.lightmap.as_ref().unwrap().intensity, 2.);
+    }
+    let mut teleport = nara_app::SpatialDiscontinuity::default();
+    teleport.bump();
+    world.entity_mut(owner).insert(teleport);
+    let mut multi = world.get_mut::<MultiMesh3d>(owner).unwrap();
+    multi.reset_motion_history();
+    multi.lods.push(nara_render_data::MultiMeshLod3d {
+        mesh: nara_asset::AssetSlot::inline(triangle(MeshAttributes::default())),
+        min_distance: 20.,
+        max_screen_fraction: None,
+    });
+    refresh(&mut table, &world);
+    assert_eq!(table.multi_lods(owner).count(), 1);
+    for draw in table.draws.iter().filter(|d| d.entity == owner) {
+        assert_eq!(draw.teleport_generation, 1);
+        assert_eq!(draw.multi.unwrap().history, (8, 8, 1));
+    }
+    world.despawn(owner);
+    refresh(&mut table, &world);
+    assert_eq!(table.multi_lods(owner).count(), 0);
+    assert_eq!(table.draws.len(), 4);
+    assert!(table.draws.iter().all(|draw| draw.entity == first));
+}
+
+#[test]
+fn static_mesh_tables_check_membership_ticks_origin_and_asset_replacement() {
+    let mut world = World::new();
+    let handle = allocate_anonymous_handle().unwrap();
+    world
+        .get_resource_or_init::<Assets<MeshAsset>>()
+        .insert(handle, triangle(MeshAttributes::default()));
+    let ids: Vec<_> = world
+        .spawn_batch((0..1024).map(|_| Mesh3d::handle(handle)))
+        .collect();
+    let entity = ids[42];
+    let mut table = InstanceTable::default();
+    propagate(&mut world);
+    refresh(&mut table, &world);
+    world.increment_change_tick();
+    assert!(refresh(&mut table, &world).is_empty());
+    assert_eq!(table.extracted, 0);
+    world.get_mut::<Transform3d>(entity).unwrap().translation = Vec3::Z;
+    propagate(&mut world);
+    assert_eq!(refresh(&mut table, &world), [42]);
+    world.entity_mut(entity).insert(InheritedVisibility::HIDDEN);
+    refresh(&mut table, &world);
+    assert!(table.authored_slot(entity).is_none());
+    world
+        .entity_mut(entity)
+        .insert(InheritedVisibility::VISIBLE);
+    refresh(&mut table, &world);
+    assert!(table.authored_slot(entity).is_some());
+    world
+        .entity_mut(entity)
+        .insert((StandardMaterial::default(), NotShadowCaster));
+    refresh(&mut table, &world);
+    let draw = &table.draws[table.authored_slot(entity).unwrap()];
+    assert!(draw.no_shadow_caster && table.materials.get(draw.material).source.is_some());
+    world
+        .entity_mut(entity)
+        .remove::<(NotShadowCaster, StandardMaterial)>();
+    refresh(&mut table, &world);
+    let draw = &table.draws[table.authored_slot(entity).unwrap()];
+    assert!(!draw.no_shadow_caster && table.materials.get(draw.material).source.is_none());
+    let before = draw.mesh.clone();
+    world
+        .resource_mut::<Assets<MeshAsset>>()
+        .insert(handle, triangle(MeshAttributes::default()));
+    refresh(&mut table, &world);
+    assert!(table.draws.iter().all(|d| d.mesh != before));
+    let replacement = Arc::new(triangle(MeshAttributes::default()));
+    world.get_mut::<Mesh3d>(entity).unwrap().0 = replacement.clone().into();
+    refresh(&mut table, &world);
+    assert!(Arc::ptr_eq(
+        &table.draws[table.authored_slot(entity).unwrap()].mesh.0,
+        &replacement
+    ));
+    world.increment_change_tick();
+    refresh(&mut table, &world);
+    world.insert_resource(nara_scene::spatial::WorldOriginOffset3d::default());
+    refresh(&mut table, &world);
+    assert_eq!(table.extracted, 1024);
+    world.despawn(entity);
+    let other = world.spawn(Mesh3d::handle(handle)).id();
+    refresh(&mut table, &world);
+    assert!(table.authored_slot(entity).is_none());
+    assert!(table.authored_slot(other).is_some());
+}
+
+#[test]
+fn dynamic_table_does_not_invalidate_other_static_tables() {
+    let mut world = World::new();
+    let mesh = Mesh3d::from_mesh(triangle(MeshAttributes::default()));
+    world.spawn_batch((0..2048).map(|_| mesh.clone()));
+    let actor = world.spawn((mesh, MaterialInstanceData3d(Vec4::ONE))).id();
+    propagate(&mut world);
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    world.get_mut::<MaterialInstanceData3d>(actor).unwrap().0 = Vec4::ZERO;
+    let slot = table.authored_slot(actor).unwrap();
+    assert_eq!(refresh(&mut table, &world), [slot]);
+    assert_eq!(table.extracted, 1);
+}

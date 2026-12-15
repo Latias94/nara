@@ -523,7 +523,7 @@ fn fallback_batch(
 ) -> SelectedBatch<'_> {
     let start = range.start;
     let mut batch = SpriteBatch {
-        instances: batch.instances[range].to_vec(),
+        instances: batch.instances.slice(range),
         material_extension: active.as_ref().map(|active| Arc::clone(&active.capture)),
         view_index: batch.view_index,
         view_order: batch.view_order,
@@ -538,7 +538,7 @@ fn fallback_batch(
         tile_chunk: batch.tile_chunk.clone(),
     };
     if let Some(extent) = active.as_ref().and_then(|active| active.image_extent) {
-        for instance in &mut batch.instances {
+        for instance in batch.instances.iter_mut() {
             instance.retarget_slice_uv(extent);
         }
     }

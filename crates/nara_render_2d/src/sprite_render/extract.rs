@@ -81,10 +81,30 @@ type SourceHierarchy<'w, 's> = Query<
     Allow<Disabled>,
 >;
 
+/// Opt in when a headless consumer needs the world-space sprite snapshot.
+#[derive(Resource, Default)]
+pub struct ExtractSpritesWithoutViews;
+
+fn needs_sprites(views: Option<&nara_render_core::ExtractedViews>, headless: bool) -> bool {
+    headless
+        || views.is_none_or(|views| {
+            views
+                .as_slice()
+                .iter()
+                .any(|view| view.mapping_2d().is_some())
+        })
+}
+
 pub(super) fn request_textures(
     world: &mut nara_ecs::World,
     mut pending: nara_ecs::Local<std::collections::BTreeSet<nara_asset::AssetProductRef>>,
 ) {
+    if !needs_sprites(
+        world.get_resource(),
+        world.contains_resource::<ExtractSpritesWithoutViews>(),
+    ) {
+        return;
+    }
     pending.clear();
     let mut note = |texture: &TextureRef| {
         pending.extend(texture.product_ref());
@@ -117,6 +137,8 @@ pub(super) fn request_textures(
 
 #[derive(SystemParam)]
 pub(crate) struct SpriteAssets<'w> {
+    views: Option<Res<'w, nara_render_core::ExtractedViews>>,
+    headless: Option<Res<'w, ExtractSpritesWithoutViews>>,
     server: Option<Res<'w, AssetServer>>,
     tilesets: Option<Res<'w, Assets<TileSet>>>,
     states: Option<Res<'w, AssetStates>>,
@@ -144,6 +166,12 @@ pub(crate) fn extract_sprites(
     scratch.branches.clear();
     scratch.pending.clear();
 
+    if !needs_sprites(assets.views.as_deref(), assets.headless.is_some()) {
+        extracted.clear();
+        *stats = SpriteRenderStats::default();
+        scratch.tile_chunks = TileChunkCache::default();
+        return Ok(());
+    }
     for source in &sources {
         if source
             .visibility

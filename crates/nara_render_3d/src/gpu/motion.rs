@@ -51,7 +51,11 @@ pub(super) struct MotionFrame {
 
 #[derive(Default)]
 pub(super) struct Snapshot {
-    poses: HashMap<(Entity, MeshKey, Option<usize>), Pose>,
+    poses: Vec<Pose>,
+    lookup: HashMap<PoseKey, usize>,
+    // Pose keys use pointer identity. Pin each distinct allocation until this sample retires.
+    meshes: HashMap<usize, MeshKey>,
+    materials: HashMap<Entity, Option<MotionMaterial>>,
     skin: SkinUniforms,
     morph_weights: Vec<u32>,
     globals: nara_render_data::GlobalShaderParams,
@@ -99,11 +103,34 @@ impl SkinUniforms {
     }
 }
 
+type PoseKey = (Entity, usize, Option<usize>);
+
+fn pose_key(draw: &super::instances::Draw) -> PoseKey {
+    (
+        draw.entity,
+        Arc::as_ptr(&draw.mesh.0) as usize,
+        draw.instance_ordinal(),
+    )
+}
+
+impl Snapshot {
+    fn pose(&self, key: PoseKey, position: usize) -> Option<&Pose> {
+        // Ordinary LOD variants can share a key. Preserve last-insertion semantics there.
+        if key.2.is_some()
+            && let Some(pose) = self.poses.get(position)
+            && pose.key == key
+        {
+            return Some(pose);
+        }
+        self.lookup.get(&key).map(|&i| &self.poses[i])
+    }
+}
+
 struct Pose {
+    key: PoseKey,
     data: DrawData,
     teleport_generation: u64,
     multi_history: Option<(usize, usize, u64)>,
-    material: Option<MotionMaterial>,
     draw_index: u32,
 }
 
@@ -235,7 +262,7 @@ struct MotionUpload {
     buffer: wgpu::Buffer,
     residency: GpuAllocationId,
     uniform: Binding,
-    geometry: Option<(Binding, Binding)>,
+    joints: Option<Binding>,
 }
 
 impl MotionFrame {
@@ -273,12 +300,14 @@ impl MotionFrame {
             let Some(range) = instance_range(batches.all_opaque()) else {
                 continue;
             };
-            for &index in &draws.instances[range.start as usize..range.end as usize] {
+            for (position, &index) in draws.instances[range.start as usize..range.end as usize]
+                .iter()
+                .enumerate()
+            {
                 let draw = &table.draws[index as usize];
-                let key = (draw.entity, draw.mesh.clone(), draw.instance_ordinal());
+                let key = pose_key(draw);
                 let Some(old) = previous
-                    .poses
-                    .get(&key)
+                    .pose(key, position)
                     .filter(|pose| {
                         pose.data.morph[2] != 0
                             && pose.teleport_generation == draw.teleport_generation
@@ -312,7 +341,8 @@ impl MotionFrame {
         pipelines: &Pipelines,
     ) -> Result<MotionUpload, WgpuRenderError> {
         let mut next = self.history.take_recycled(view.id).unwrap_or_default();
-        next.poses.clear();
+        next.meshes.clear();
+        next.materials.clear();
         next.skin.clear();
         next.morph_weights.clear();
         next.material_origin = inputs.origin;
@@ -325,44 +355,66 @@ impl MotionFrame {
         self.bytes.clear();
         let uniform = MotionUniform::new(inputs, previous, draws.map_or(0, |(_, _, first)| first));
         let uniform = append(&mut self.bytes, bytemuck::bytes_of(&uniform), 1)?;
-        let geometry = if let Some((table, indices, _)) = draws {
+        let joints = if let Some((table, indices, _)) = draws {
+            let mut rebuild = next.poses.len() != indices.len();
+            next.poses.truncate(indices.len());
             next.poses
-                .try_reserve(indices.len())
+                .try_reserve(indices.len() - next.poses.len())
                 .map_err(|_| HISTORY_CAPACITY)?;
             self.previous_poses
                 .try_reserve(indices.len())
                 .map_err(|_| HISTORY_CAPACITY)?;
-            for &index in indices {
+            let mut last_mesh = None;
+            let mut last_entity = None;
+            let mut compatible = false;
+            let mut parameters = None;
+            for (position, &index) in indices.iter().enumerate() {
                 let draw = &table.draws[index as usize];
-                let key = (draw.entity, draw.mesh.clone(), draw.instance_ordinal());
+                let key = pose_key(draw);
                 let multi_history = draw.multi.map(|multi| multi.history);
                 let mut data = table.data[index as usize];
                 next.skin.capture(&table.joints, &mut data)?;
-                let material = pipelines.motion_material(draw.entity);
+                if last_mesh != Some(key.1) {
+                    next.meshes
+                        .entry(key.1)
+                        .or_insert_with(|| draw.mesh.clone());
+                    last_mesh = Some(key.1);
+                }
+                if last_entity != Some(draw.entity) {
+                    let material = next
+                        .materials
+                        .entry(draw.entity)
+                        .or_insert_with(|| pipelines.motion_material(draw.entity));
+                    let old = previous
+                        .and_then(|sample| sample.materials.get(&draw.entity))
+                        .and_then(Option::as_ref);
+                    compatible = compatible_material(old, material.as_ref());
+                    parameters = old.and_then(|m| m.parameters.as_ref());
+                    last_entity = Some(draw.entity);
+                }
                 if !inputs.temporal.reset_geometry {
                     // Replay uses the submitted pose and camera origin in their original basis.
                     let mut old = DrawData::zeroed();
                     old.skin_offset = CAMERA_ONLY;
-                    if let Some(pose) = previous.and_then(|sample| sample.poses.get(&key)) {
+                    if let Some(pose) = previous.and_then(|sample| sample.pose(key, position)) {
                         if pose.teleport_generation == draw.teleport_generation
                             && pose.multi_history == multi_history
-                            && compatible_material(pose.material.as_ref(), material.as_ref())
+                            && compatible
                         {
-                            if let Some(parameters) = pose
-                                .material
-                                .as_ref()
-                                .and_then(|old| old.parameters.as_ref())
-                            {
+                            if let Some(parameters) = parameters.take() {
                                 self.previous_parameters
                                     .entry(draw.entity)
                                     .or_insert_with(|| Arc::clone(parameters));
                             }
                             old = pose.data;
-                            old.morph = self
-                                .previous_morphs
-                                .get(&(view.id, index))
-                                .copied()
-                                .unwrap_or_default();
+                            old.morph = if old.morph[2] == 0 {
+                                [0; 4]
+                            } else {
+                                self.previous_morphs
+                                    .get(&(view.id, index))
+                                    .copied()
+                                    .unwrap_or_default()
+                            };
                             // The replay only uses the first three lanes for morphing.
                             old.morph[3] = pose.draw_index;
                         } else {
@@ -381,42 +433,47 @@ impl MotionFrame {
                         .map_err(|_| HISTORY_CAPACITY)?;
                     next.morph_weights.extend_from_slice(weights);
                 }
-                next.poses.insert(
+                let pose = Pose {
                     key,
-                    Pose {
-                        data,
-                        teleport_generation: draw.teleport_generation,
-                        multi_history,
-                        material,
-                        draw_index: index,
-                    },
-                );
+                    data,
+                    teleport_generation: draw.teleport_generation,
+                    multi_history,
+                    draw_index: index,
+                };
+                if let Some(slot) = next.poses.get_mut(position) {
+                    rebuild |= slot.key != key;
+                    *slot = pose;
+                } else {
+                    next.poses.push(pose);
+                }
+            }
+            if rebuild {
+                next.lookup.clear();
+                next.lookup
+                    .try_reserve(indices.len())
+                    .map_err(|_| HISTORY_CAPACITY)?;
+                next.lookup
+                    .extend(next.poses.iter().enumerate().map(|(i, p)| (p.key, i)));
             }
             if inputs.temporal.reset_geometry {
                 None
             } else {
-                let limits = context.device.limits();
-                Some((
-                    append_storage(
-                        &mut self.bytes,
-                        bytemuck::cast_slice(&self.previous_poses),
-                        &limits,
-                    )?,
-                    append_storage(
-                        &mut self.bytes,
-                        nonempty(
-                            previous.map_or(&[], |frame| frame.skin.matrices.as_slice()),
-                            &Matrix::zeroed(),
-                        ),
-                        &limits,
-                    )?,
-                ))
+                Some(append_storage(
+                    &mut self.bytes,
+                    nonempty(
+                        previous.map_or(&[], |frame| frame.skin.matrices.as_slice()),
+                        &Matrix::zeroed(),
+                    ),
+                    &context.device.limits(),
+                )?)
             }
         } else {
+            next.poses.clear();
+            next.lookup.clear();
             None
         };
         let usage = wgpu::BufferUsages::UNIFORM
-            | if geometry.is_some() {
+            | if joints.is_some() {
                 wgpu::BufferUsages::STORAGE
             } else {
                 wgpu::BufferUsages::empty()
@@ -429,13 +486,89 @@ impl MotionFrame {
             buffer,
             residency,
             uniform,
-            geometry,
+            joints,
         })
+    }
+}
+
+// Unlike submitted history, this mirror tracks actual queue writes, including writes
+// made before a recording was rejected. The next replay compares against those bytes.
+#[derive(Default)]
+struct PoseBuffer {
+    used: u64,
+    buffer: Option<wgpu::Buffer>,
+    resident: Vec<DrawData>,
+}
+
+fn pose_changes(resident: &[DrawData], next: &[DrawData]) -> Range<usize> {
+    let common = resident.len().min(next.len());
+    if bytemuck::cast_slice::<_, u8>(&resident[..common])
+        == bytemuck::cast_slice::<_, u8>(&next[..common])
+    {
+        return common..next.len();
+    }
+    let different = |i: &usize| bytemuck::bytes_of(&resident[*i]) != bytemuck::bytes_of(&next[*i]);
+    let first = (0..common).find(different).unwrap();
+    let end = if common < next.len() {
+        next.len()
+    } else {
+        (first..common).rfind(different).unwrap() + 1
+    };
+    first..end
+}
+
+impl PoseBuffer {
+    fn upload(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        frame: u64,
+        data: &[DrawData],
+    ) -> Result<&wgpu::Buffer, WgpuRenderError> {
+        self.used = frame;
+        let bytes = std::mem::size_of_val(data) as u64;
+        let limits = context.device.limits();
+        let limit = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        if bytes == 0 || bytes > limit {
+            return Err(HISTORY_CAPACITY);
+        }
+        if self
+            .buffer
+            .as_ref()
+            .is_none_or(|buffer| buffer.size() < bytes)
+        {
+            self.buffer = Some(context.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("3D previous poses"),
+                size: bytes.next_power_of_two().min(limit),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.resident.clear();
+        }
+        let buffer = self.buffer.as_ref().unwrap();
+        let dirty = pose_changes(&self.resident, data);
+        if !dirty.is_empty() {
+            if data.len() > self.resident.len() {
+                self.resident
+                    .try_reserve(data.len() - self.resident.len())
+                    .map_err(|_| HISTORY_CAPACITY)?;
+                self.resident.resize(data.len(), DrawData::zeroed());
+            }
+            context.write_buffer(
+                buffer,
+                (dirty.start * size_of::<DrawData>()) as u64,
+                bytemuck::cast_slice(&data[dirty.clone()]),
+            );
+            self.resident[dirty.clone()].copy_from_slice(&data[dirty]);
+        }
+        Ok(buffer)
     }
 }
 
 #[derive(Default)]
 pub(super) struct MotionPipelines {
+    poses: HashMap<(nara_render_core::RenderTarget, RenderViewId), PoseBuffer>,
     shader: Option<wgpu::ShaderModule>,
     fullscreen: [Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>; 4],
     groups: MotionBindings,
@@ -545,6 +678,8 @@ impl MotionBindings {
 impl MotionPipelines {
     pub(super) fn prune(&mut self, frame: u64) {
         self.groups.prune(frame);
+        self.poses
+            .retain(|_, poses| frame.saturating_sub(poses.used) <= 3);
     }
 
     fn fullscreen(
@@ -669,7 +804,7 @@ impl DeviceData {
         });
         let upload = motion.upload(context, record.view, inputs, instances, &self.pipelines)?;
         let mut views = super::frame::PbrViewGroups::default();
-        if let Some((poses, joints)) = upload.geometry {
+        if let Some(joints) = upload.joints {
             self.custom_bindings.prepare_previous(
                 context,
                 record.view.id,
@@ -691,13 +826,26 @@ impl DeviceData {
                 (scene_color, None),
                 false,
             )?;
+            let poses = self
+                .motion
+                .poses
+                .entry((inputs.temporal.target, record.view.id))
+                .or_default()
+                .upload(context, record.frame, &motion.previous_poses)?;
             let view = record.data.view_uniform_entry(record.view.id)?;
             let wind = &record.data.wind;
             views.prepare(self.commands.iter().map(|command| command.view), |key| {
                 let mut entries = vec![
                     view.clone(),
                     upload.uniform.entry(VIEW_BINDING, &upload.buffer),
-                    poses.entry(POSE_BINDING, &upload.buffer),
+                    nara_render_core::gpu::buffer_binding(
+                        POSE_BINDING,
+                        poses,
+                        0,
+                        wgpu::BufferSize::new(std::mem::size_of_val(
+                            motion.previous_poses.as_slice(),
+                        ) as u64),
+                    ),
                     joints.entry(JOINT_BINDING, &upload.buffer),
                 ];
                 if key.wind_field {
@@ -745,7 +893,7 @@ impl DeviceData {
         set_viewport(&mut pass, record.view.viewport);
         draw_fullscreen(&mut pass, &pipeline, &group);
         let mut draws = 1;
-        if upload.geometry.is_some() {
+        if upload.joints.is_some() {
             pass.set_bind_group(1, &record.data.geometry, &[]);
             let mut bound_view = None;
             for (command, batch) in self.commands.iter().zip(batches) {
@@ -824,4 +972,32 @@ fn fullscreen_pipeline(
         )
     }
     .create(device)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn static_previous_poses_write_zero_bytes_and_one_move_writes_one_pose() {
+        let resident = vec![
+            DrawData::from_transform(nara_core::Affine3A::IDENTITY, Vec3::ZERO)
+                .unwrap();
+            4700
+        ];
+        let mut next = resident.clone();
+        let upload = |data: &[DrawData]| {
+            let dirty = pose_changes(&resident, data);
+            (dirty.start, std::mem::size_of_val(&data[dirty]))
+        };
+        assert_eq!(upload(&next).1, 0);
+        assert_eq!(upload(&next[..4000]).1, 0);
+        next[1500] =
+            DrawData::from_transform(nara_core::Affine3A::from_translation(Vec3::X), Vec3::ZERO)
+                .unwrap();
+        assert_eq!(upload(&next), (1500, 256));
+        assert_eq!(pose_changes(&next, &next).len(), 0);
+        next[42].skin_offset = INVALID_POSE;
+        assert_eq!(pose_changes(&resident, &next), 42..1501);
+        assert_eq!(pose_changes(&[], &next), 0..4700);
+    }
 }
