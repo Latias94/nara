@@ -32,12 +32,24 @@ impl CloseRequirements {
 
 impl DocumentWorkspace {
     pub fn prepare_save_all(&self) -> Result<SavePlan, EditorError> {
+        self.plan_save_all(|_| true)
+    }
+
+    /// Plans disk-backed writes in dependency order while leaving untitled scenes for Save As.
+    pub fn prepare_save_path_backed(&self) -> Result<SavePlan, EditorError> {
+        self.plan_save_all(|session| session.document.path().is_some())
+    }
+
+    fn plan_save_all(
+        &self,
+        include: impl Fn(&EditorSession) -> bool,
+    ) -> Result<SavePlan, EditorError> {
         self.require_idle()?;
         let state = self.save_state();
         let mut order = Vec::new();
         let mut checked = BTreeSet::new();
         for (&id, session) in &self.sessions {
-            if session.is_dirty() {
+            if session.is_dirty() && include(session) {
                 state.visit(id, &mut Vec::new(), &mut checked, &mut order)?;
             }
         }
@@ -54,9 +66,9 @@ impl DocumentWorkspace {
         for (&id, session) in &self.sessions {
             if session.is_dirty() {
                 requirements.dirty_documents.push(id);
-            }
-            if session.document.path().is_none() {
-                requirements.untitled_documents.push(id);
+                if session.document.path().is_none() {
+                    requirements.untitled_documents.push(id);
+                }
             }
         }
         Ok(requirements)
@@ -135,27 +147,34 @@ impl DocumentWorkspace {
         }
     }
 
-    pub(super) fn validate_saved_reload(
+    pub(super) fn validate_saved_reloads(
         &self,
-        document: DocumentId,
-        scene: &SceneDocument,
+        replacements: &[(DocumentId, &EditorSession)],
+        changed: &BTreeSet<DocumentId>,
     ) -> Result<(), EditorError> {
-        let session = self.session(document)?;
-        let (_, mut saved) = self.save_state().libraries(session);
-        project(session, scene, &saved).map_err(|error| document_error(document, error))?;
-        if let Some((&asset, _)) = self.sources.iter().find(|&(_, id)| *id == document) {
-            saved.insert(asset, scene.clone());
-            for (&consumer, tab) in &self.sessions {
-                if consumer != document
-                    && let Some(consumer_scene) = &tab.document.saved_scene
-                {
-                    let (_, mut library) = self.save_state().libraries(tab);
-                    substitute(&mut library, &saved, asset);
-                    if dependencies(consumer_scene, [&library, &library]).contains(&asset) {
-                        project(tab, consumer_scene, &library)
-                            .map_err(|error| document_error(consumer, error))?;
-                    }
-                }
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let state = SaveState {
+            sessions: self.save_sessions(replacements),
+            sources: &self.sources,
+            obligations: &self.obligations,
+        };
+        let changed_sources: BTreeSet<_> = self
+            .sources
+            .iter()
+            .filter_map(|(&asset, id)| changed.contains(id).then_some(asset))
+            .collect();
+        for (&id, &session) in &state.sessions {
+            let Some(scene) = &session.document.saved_scene else {
+                continue;
+            };
+            let (_, library) = state.libraries(session);
+            if changed.contains(&id)
+                || (!changed_sources.is_empty()
+                    && !dependencies(scene, [&library, &library]).is_disjoint(&changed_sources))
+            {
+                project(session, scene, &library).map_err(|error| document_error(id, error))?;
             }
         }
         Ok(())
@@ -205,6 +224,39 @@ impl DocumentWorkspace {
         self.save_as(document, path)
     }
 
+    /// Creates an indexed scene for an untitled tab, retaining its identity and Undo history.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub fn save_new_scene(
+        &mut self,
+        project: &mut crate::EditorProject,
+        document: DocumentId,
+        path: &nara_core::vfs::VfsPath,
+    ) -> Result<AssetId, crate::ProjectError> {
+        self.require_idle_for_edit()?;
+        let session = self.session(document)?;
+        if session.document.path().is_some() || self.sources.values().any(|&id| id == document) {
+            return Err(EditorError::WorkspaceManagedDocument.into());
+        }
+        let mut staged = session.stage_edit();
+        staged.refresh_asset_hints(|id| project.asset_hint(id));
+        let replacements = [(document, &staged)];
+        let projections = self.validate(&self.sources, &replacements, None, true)?;
+        let state = SaveState {
+            sessions: self.save_sessions(&replacements),
+            sources: &self.sources,
+            obligations: &self.obligations,
+        };
+        for id in state.admit(document)? {
+            self.session(id)?.document.check_baseline()?;
+        }
+        let destination =
+            nara_core::vfs::join_native_path(project.asset_directory(), path.as_str());
+        let asset = project.write_new_scene(&mut staged, &destination)?;
+        self.publish([(document, staged)], projections);
+        self.prune_obligations();
+        Ok(asset)
+    }
+
     /// Establishes a new path or saves an existing document in place.
     pub fn save_as(
         &mut self,
@@ -214,15 +266,7 @@ impl DocumentWorkspace {
         self.require_idle_for_edit()?;
         let path = path.as_ref();
         let session = self.session(document)?;
-        let state = self.save_state();
-        let (prerequisites, checked) = state.analyze(document)?;
-        if !prerequisites.is_empty() {
-            state.check_cycle(document)?;
-            return Err(EditorError::SavePrerequisites {
-                document,
-                prerequisites: prerequisites.into_iter().collect(),
-            });
-        }
+        let checked = self.save_state().admit(document)?;
         let moved = session
             .document
             .path()
@@ -259,6 +303,18 @@ struct SaveState<'a> {
 }
 
 impl SaveState<'_> {
+    fn admit(&self, document: DocumentId) -> Result<BTreeSet<DocumentId>, EditorError> {
+        let (prerequisites, checked) = self.analyze(document)?;
+        if !prerequisites.is_empty() {
+            self.check_cycle(document)?;
+            return Err(EditorError::SavePrerequisites {
+                document,
+                prerequisites: prerequisites.into_iter().collect(),
+            });
+        }
+        Ok(checked)
+    }
+
     fn libraries(&self, session: &EditorSession) -> (Library, Library) {
         let mut working = session.prefabs.clone();
         let mut saved = session.prefabs.clone();

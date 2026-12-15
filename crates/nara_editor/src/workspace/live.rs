@@ -43,7 +43,7 @@ impl Workspace {
         self.bind_control_at(&runtime_dir);
     }
 
-    pub(super) fn bind_control_at(&mut self, runtime_dir: &Path) {
+    pub(crate) fn bind_control_at(&mut self, runtime_dir: &Path) {
         static EPOCH: AtomicU64 = AtomicU64::new(1);
         match EditorControlServer::bind(
             runtime_dir,
@@ -66,6 +66,10 @@ impl Workspace {
             .baseline
             .as_ref()
             .map(PlayBaselineSnapshot::document_id)
+    }
+
+    pub fn has_pending_live_review(&self) -> bool {
+        !self.status.is_playing() && !self.live_deltas.is_empty()
     }
 
     pub(super) fn poll_control(&mut self) -> bool {

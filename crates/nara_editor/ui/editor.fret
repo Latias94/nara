@@ -34,6 +34,10 @@ action editor_keep_live_all() = "nara.live.keep_all"
 action editor_keep_live_field(String) = "nara.live.keep_field"
 action editor_post_play_action(String) = "nara.live.post_play"
 action editor_close_action(String) = "nara.close.resolve"
+action editor_file_action(String) = "nara.file.resolve"
+action editor_proposal_navigate(String) = "nara.proposal.navigate"
+action editor_proposal_accept(String) = "nara.proposal.accept"
+action editor_proposal_reject(String) = "nara.proposal.reject"
 action editor_prefab_apply_confirm(String) = "nara.prefab.confirm_apply"
 action editor_open_project() = "nara.project.open"
 action editor_open_preset(String) = "nara.project.open_preset"
@@ -164,6 +168,22 @@ extern readonly close_modal_title: String = "nara.close.title"
 extern readonly close_modal_detail: String = "nara.close.detail"
 extern readonly close_modal_has_drafts: Bool = "nara.close.has_drafts"
 extern readonly close_modal_has_dirty: Bool = "nara.close.has_dirty"
+extern readonly close_modal_has_untitled: Bool = "nara.close.has_untitled"
+extern readonly close_modal_has_live: Bool = "nara.close.has_live"
+extern readonly close_save_label: String = "nara.close.save_label"
+extern readonly file_dialog_open: Bool = "nara.file.open"
+extern readonly file_dialog_has_path: Bool = "nara.file.has_path"
+extern readonly file_dialog_title: String = "nara.file.title"
+extern readonly file_dialog_detail: String = "nara.file.detail"
+extern readonly file_dialog_error: String = "nara.file.error"
+extern readonly file_dialog_confirm: String = "nara.file.confirm"
+extern file_dialog_path: String = "nara.file.path"
+extern readonly proposal_open: Bool = "nara.proposal.open"
+extern readonly proposal_can_accept: Bool = "nara.proposal.can_accept"
+extern readonly proposal_multiple: Bool = "nara.proposal.multiple"
+extern readonly proposal_id: String = "nara.proposal.id"
+extern readonly proposal_title: String = "nara.proposal.title"
+extern readonly proposal_details: String = "nara.proposal.details"
 extern readonly prefab_modal_open: Bool = "nara.prefab.open"
 extern readonly prefab_modal_detail: String = "nara.prefab.detail"
 extern readonly prefab_modal_blocked: Bool = "nara.prefab.blocked"
@@ -568,33 +588,109 @@ export component ScenePane() {
             }
         }
 
-        // Close confirmation modal
+        if proposal_open && !file_dialog_open && !close_modal_open {
+            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal, hit: .opaque) {
+                col(key: "proposal-review", anchor: .center, skin: ModalCardSkin) {
+                    text("Review AI Proposal", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
+                    text(proposal_title, w: .fill, overflow_wrap: .anywhere, color: $Studio.text.secondary, selectable: false)
+                    scroll_view(w: .fill, h: 180dp, axis: .y, overscroll: .contain) {
+                        text(proposal_details, w: .fill, overflow_wrap: .anywhere, selectable: true)
+                    }
+                    if proposal_multiple {
+                        row(w: .fill, gap: $Studio.space.sm) {
+                            button(skin: ActionButtonSkin(), a11y_label: "Previous proposal") {
+                                on click => emit editor_proposal_navigate("previous")
+                                text("Previous", selectable: false)
+                            }
+                            button(skin: ActionButtonSkin(), a11y_label: "Next proposal") {
+                                on click => emit editor_proposal_navigate("next")
+                                text("Next", selectable: false)
+                            }
+                        }
+                    }
+                    row(w: .fill, gap: $Studio.space.sm) {
+                        button(key: "proposal-close", skin: ActionButtonSkin(), a11y_label: "Close proposal review") {
+                            on click => emit editor_proposal_navigate("close")
+                            text("Close", selectable: false)
+                        }
+                        spacer(1fr)
+                        button(key: "proposal-reject", skin: ActionButtonSkin(danger: true), a11y_label: "Reject proposal") {
+                            on click => emit editor_proposal_reject(proposal_id)
+                            text("Reject", selectable: false)
+                        }
+                        button(key: "proposal-accept", skin: ActionButtonSkin(accent: true), disabled: !proposal_can_accept, a11y_label: "Accept proposal") {
+                            on click => emit editor_proposal_accept(proposal_id)
+                            text("Accept", selectable: false)
+                        }
+                    }
+                }
+            }
+        }
+
+        if file_dialog_open && !close_modal_open {
+            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal, hit: .opaque) {
+                col(key: "file-dialog", anchor: .center, skin: ModalCardSkin) {
+                    text(file_dialog_title, font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
+                    text(file_dialog_detail, w: .fill, color: $Studio.text.secondary, selectable: false)
+                    if file_dialog_has_path {
+                        text_input(key: "file-path", skin: SmallInputSkin, value <=> file_dialog_path using .change, a11y_label: "Path")
+                    }
+                    if file_dialog_error != "" {
+                        text(file_dialog_error, w: .fill, overflow_wrap: .anywhere, selectable: true)
+                    }
+                    row(w: .fill, gap: $Studio.space.sm) {
+                        spacer(1fr)
+                        button(key: "file-cancel", skin: ActionButtonSkin(), a11y_label: "Cancel file action") {
+                            on click => emit editor_file_action("cancel")
+                            text("Cancel", selectable: false)
+                        }
+                        button(key: "file-confirm", skin: ActionButtonSkin(accent: file_dialog_has_path, danger: !file_dialog_has_path), a11y_label: file_dialog_confirm) {
+                            on click => emit editor_file_action("confirm")
+                            text(file_dialog_confirm, selectable: false)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Close and project-switch confirmation
         if close_modal_open {
-            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal) {
+            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal, hit: .opaque) {
                 col(key: "close-modal", anchor: .center, skin: ModalCardSkin) {
                     text(close_modal_title, font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
-                    text(close_modal_detail, color: $Studio.text.secondary, selectable: false)
+                    text(close_modal_detail, w: .fill, color: $Studio.text.secondary, selectable: false)
                     row(w: .fill, gap: $Studio.space.sm) {
                         spacer(1fr)
                         button(key: "close-cancel", skin: ActionButtonSkin(), a11y_label: "Cancel close") {
                             on click => emit editor_close_action("cancel")
                             text("Cancel", selectable: false)
                         }
-                        if close_modal_has_drafts {
-                            button(key: "review-drafts", skin: ActionButtonSkin(accent: true), a11y_label: "Review in Inspector") {
-                                on click => emit editor_close_action("review_drafts")
-                                text("Review Drafts", selectable: false)
+                        if close_modal_has_live {
+                            button(key: "close-discard-live", skin: ActionButtonSkin(danger: true), a11y_label: "Discard live changes") {
+                                on click => emit editor_close_action("discard_live")
+                                text("Discard Live", selectable: false)
                             }
-                        }
-                        if close_modal_has_dirty && !close_modal_has_drafts {
-                            button(key: "save-close", skin: ActionButtonSkin(accent: true), a11y_label: "Save and Close") {
-                                on click => emit editor_close_action("save")
-                                text("Save & Close", selectable: false)
+                            button(key: "close-keep-live", skin: ActionButtonSkin(accent: true), a11y_label: "Keep live changes") {
+                                on click => emit editor_close_action("keep_live")
+                                text("Keep Live", selectable: false)
                             }
-                        }
-                        button(key: "close-discard", skin: ActionButtonSkin(danger: true), a11y_label: "Discard and Close") {
-                            on click => emit editor_close_action("discard")
-                            text("Discard", selectable: false)
+                        } else {
+                            if close_modal_has_drafts {
+                                button(key: "review-drafts", skin: ActionButtonSkin(accent: true), a11y_label: "Review in Inspector") {
+                                    on click => emit editor_close_action("review_drafts")
+                                    text("Review Drafts", selectable: false)
+                                }
+                            }
+                            if close_modal_has_dirty && !close_modal_has_drafts && !close_modal_has_untitled {
+                                button(key: "save-close", skin: ActionButtonSkin(accent: true), a11y_label: close_save_label) {
+                                    on click => emit editor_close_action("save")
+                                    text(close_save_label, selectable: false)
+                                }
+                            }
+                            button(key: "close-discard", skin: ActionButtonSkin(danger: true), a11y_label: "Discard unsaved edits") {
+                                on click => emit editor_close_action("discard")
+                                text("Discard", selectable: false)
+                            }
                         }
                     }
                 }
@@ -602,7 +698,7 @@ export component ScenePane() {
         }
 
         // Prefab Apply confirmation modal
-        if prefab_modal_open {
+        if prefab_modal_open && !close_modal_open && !file_dialog_open && !proposal_open {
             stack(w: .fill, h: .fill, bg: $Studio.scrim.modal) {
                 col(key: "prefab-modal", anchor: .center, skin: ModalCardSkin) {
                     text("Apply Override to Shared Prefab", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
@@ -625,7 +721,7 @@ export component ScenePane() {
         }
 
         // PostPlayReview modal
-        if post_play_open {
+        if post_play_open && !close_modal_open && !file_dialog_open && !proposal_open {
             stack(w: .fill, h: .fill, bg: $Studio.scrim.modal) {
                 col(key: "post-play-modal", anchor: .center, skin: ModalCardSkin) {
                     text("Post-Play Live Changes Review", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)

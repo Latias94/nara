@@ -533,8 +533,21 @@ impl EditorProject {
         session: &mut EditorSession,
         destination: &Path,
     ) -> Result<AssetId, ProjectError> {
+        session.require_unmanaged()?;
         session.poll_gizmo_lease();
-        let mut staged_session = session.snapshot_for_background()?;
+        let mut staged = session.snapshot_for_background()?;
+        staged.refresh_asset_hints(|id| self.asset_hint(id));
+        let asset = self.write_new_scene(&mut staged, destination)?;
+        *session = staged;
+        Ok(asset)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn write_new_scene(
+        &mut self,
+        staged_session: &mut EditorSession,
+        destination: &Path,
+    ) -> Result<AssetId, ProjectError> {
         let filename = destination
             .file_name()
             .and_then(|name| name.to_str())
@@ -576,8 +589,7 @@ impl EditorProject {
         database.insert(AssetRecord::from_meta(key, AssetMeta::from_ron(&meta)?))?;
         let entry = self.resolve_entry(&database)?;
 
-        staged_session.refresh_asset_hints(|id| self.asset_hint(id));
-        let staged_scene = staged_session.stage_new(&destination)?;
+        let staged_scene = staged_session.stage_new_admitted(&destination)?;
         let sidecar = parent.join(format!("{filename}.meta"));
         let staged_sidecar = stage_new_file(&sidecar, meta.as_bytes())?;
         drop(
@@ -600,7 +612,6 @@ impl EditorProject {
         }
         self.database = database;
         (self.entry_scene, self.entry_asset) = entry;
-        *session = staged_session;
         Ok(id)
     }
 
@@ -646,7 +657,9 @@ impl EditorProject {
         schemas: &[ComponentSchema],
     ) -> Result<BTreeMap<AssetId, SceneDocument>, ProjectError> {
         self.validate_bitmask_labels(schemas)?;
-        self.load_prefabs_using(scene, |path| read_editor_source(path, schemas))
+        self.load_prefabs_using([scene], &BTreeMap::new(), |path| {
+            read_editor_source(path, schemas)
+        })
     }
 
     /// Parses changed prefab sources strictly against the same schema as the preview.
@@ -655,8 +668,18 @@ impl EditorProject {
         scene: &SceneDocument,
         schemas: &[ComponentSchema],
     ) -> Result<BTreeMap<AssetId, SceneDocument>, ProjectError> {
+        self.reload_workspace_prefabs([scene], schemas, &BTreeMap::new())
+    }
+
+    /// Reads one dependency graph for a workspace cut, using its staged open prefab sources.
+    pub fn reload_workspace_prefabs<'a>(
+        &self,
+        scenes: impl IntoIterator<Item = &'a SceneDocument>,
+        schemas: &[ComponentSchema],
+        open: &BTreeMap<AssetId, &SceneDocument>,
+    ) -> Result<BTreeMap<AssetId, SceneDocument>, ProjectError> {
         self.validate_bitmask_labels(schemas)?;
-        self.load_prefabs_using(scene, |path| {
+        self.load_prefabs_using(scenes, open, |path| {
             DocumentLock::acquire(path)?.read_scene(path, schemas)
         })
     }
@@ -667,17 +690,25 @@ impl EditorProject {
             .map_err(ProjectError::from)
     }
 
-    fn load_prefabs_using(
+    fn load_prefabs_using<'a>(
         &self,
-        scene: &SceneDocument,
+        scenes: impl IntoIterator<Item = &'a SceneDocument>,
+        open: &BTreeMap<AssetId, &SceneDocument>,
         read: impl Fn(&Path) -> Result<SceneDocument, EditorError>,
     ) -> Result<BTreeMap<AssetId, SceneDocument>, ProjectError> {
-        let mut pending = prefab_references(scene).collect::<Vec<_>>();
+        let mut pending = scenes
+            .into_iter()
+            .flat_map(prefab_references)
+            .collect::<Vec<_>>();
         let mut prefabs = BTreeMap::new();
         while let Some(id) = pending.pop() {
             if let std::collections::btree_map::Entry::Vacant(entry) = prefabs.entry(id) {
-                let path = self.prefab_path(&self.database, id)?;
-                let prefab = read(&path).map_err(|error| authored_document_error(&path, error))?;
+                let prefab = if let Some(&scene) = open.get(&id) {
+                    scene.clone()
+                } else {
+                    let path = self.prefab_path(&self.database, id)?;
+                    read(&path).map_err(|error| authored_document_error(&path, error))?
+                };
                 pending.extend(prefab_references(&prefab));
                 entry.insert(prefab);
             }

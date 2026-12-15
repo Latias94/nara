@@ -368,6 +368,13 @@ impl SceneProjection {
 }
 
 impl EditorSession {
+    /// Starts a blank document with a clean history even before it has a save destination.
+    pub fn new_untitled(id: DocumentId, registry: EditorRegistry) -> Result<Self, EditorError> {
+        let mut session = Self::new(EditorDocument::new(SceneDocument::new(id))?, registry);
+        session.saved_revision = Some(session.history.revision());
+        Ok(session)
+    }
+
     pub fn new(document: EditorDocument, registry: EditorRegistry) -> Self {
         #[cfg(any(unix, windows))]
         let saved_revision = document.path.is_some().then_some(0);

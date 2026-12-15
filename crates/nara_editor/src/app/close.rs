@@ -1,8 +1,19 @@
 use super::*;
+
+pub(super) enum PendingClose {
+    Window(ClosePlan),
+    Project(PathBuf),
+}
+
 impl EditorApp {
     pub(super) fn request_close(&mut self, plan: &ClosePlan, reason: CloseReason) -> CloseDecision {
         // Automated verification exits cleanly without interactive confirmation prompts.
-        if self.verify.is_some() {
+        if self.verify.is_some()
+            && !self
+                .workspace
+                .as_ref()
+                .is_some_and(Workspace::has_pending_live_review)
+        {
             return CloseDecision::Allow;
         }
         // Keep core editor panes open during ordinary tab close clicks.
@@ -12,15 +23,15 @@ impl EditorApp {
             }
             return CloseDecision::Cancel;
         }
-        let dirty = self.workspace.as_ref().is_some_and(|ws| {
-            !ws.prepare_close(self.inspector_panel.draft_count())
-                .is_ok_and(|requirements| requirements.is_clean())
-        });
-        if dirty || self.inspector_panel.has_drafts() {
-            if self.pending_close.is_some() {
-                return CloseDecision::Defer;
-            }
-            self.pending_close = Some(plan.clone());
+        if let Some(pending) = &self.pending_close {
+            return match pending {
+                PendingClose::Window(_) => CloseDecision::Defer,
+                PendingClose::Project(_) => CloseDecision::Cancel,
+            };
+        }
+        let decision = check_close(self.workspace.as_ref(), self.inspector_panel.draft_count());
+        if decision == CloseDecision::Defer {
+            self.pending_close = Some(PendingClose::Window(plan.clone()));
             self.dirty_panes |= PANE_BIT_SCENE;
             if let Some(proxy) = &self.proxy {
                 let _ = proxy.send_event(HostEvent::Commands(vec![
@@ -28,34 +39,135 @@ impl EditorApp {
                     HostCommand::Redraw(SCENE),
                 ]));
             }
-            return CloseDecision::Defer;
         }
+        decision
+    }
+
+    pub(super) fn open_project_dir(&mut self, dir: &Path) -> bool {
+        if self.pending_close.is_some() {
+            return false;
+        }
+        if check_close(self.workspace.as_ref(), self.inspector_panel.draft_count())
+            == CloseDecision::Defer
+        {
+            self.pending_close = Some(PendingClose::Project(dir.to_owned()));
+            return true;
+        }
+        self.replace_project(dir)
+    }
+
+    pub(super) fn resolve_close(&mut self, choice: &str, commands: &mut Vec<HostCommand>) -> bool {
+        let Some(target) = self.pending_close.take() else {
+            return false;
+        };
+        let drafts = self.inspector_panel.draft_count();
+        let reviewing_live = self
+            .workspace
+            .as_ref()
+            .is_some_and(Workspace::has_pending_live_review);
+        let decision = if choice == "review_drafts" && !reviewing_live {
+            if let Some(ws) = &mut self.workspace {
+                self.inspector_panel.review_drafts(ws);
+            }
+            commands.push(HostCommand::Show(INSPECTOR));
+            CloseDecision::Cancel
+        } else {
+            decide_close(self.workspace.as_mut(), drafts, choice)
+        };
+        if decision == CloseDecision::Defer {
+            self.pending_close = Some(target);
+        } else {
+            match target {
+                PendingClose::Window(plan) => {
+                    if let Some(proxy) = &self.proxy {
+                        let _ = proxy.send_event(HostEvent::ResolveClose { plan, decision });
+                    }
+                }
+                PendingClose::Project(dir) if decision == CloseDecision::Allow => {
+                    self.replace_project(&dir);
+                }
+                PendingClose::Project(_) => {}
+            }
+        }
+        true
+    }
+
+    pub(super) fn sync_close(&self, store: &mut DataStore) {
+        set_bool(store, "nara.close.open", self.pending_close.is_some());
+        if let (Some(target), Some(ws)) = (&self.pending_close, &self.workspace) {
+            let has_drafts = self.inspector_panel.has_drafts();
+            let has_untitled = ws.has_dirty_untitled();
+            let has_live = ws.has_pending_live_review();
+            let switching = matches!(target, PendingClose::Project(_));
+            let title = if switching {
+                "Switch Projects"
+            } else {
+                "Close Editor"
+            };
+            let detail = if has_live {
+                format!(
+                    "Keep {} runtime change(s) from Play as authoring edits, or discard them.",
+                    ws.live_deltas.len()
+                )
+            } else if has_drafts {
+                "Review or discard your uncommitted Inspector drafts.".to_owned()
+            } else if has_untitled {
+                "Untitled has unsaved edits. Cancel to use Save Untitled As, or discard all changes.".to_owned()
+            } else {
+                "Save or discard changes to your scenes and prefabs.".to_owned()
+            };
+            set_str(store, "nara.close.title", title);
+            set_str(store, "nara.close.detail", detail);
+            set_str(
+                store,
+                "nara.close.save_label",
+                if switching {
+                    "Save & Switch"
+                } else {
+                    "Save & Close"
+                },
+            );
+            set_bool(store, "nara.close.has_drafts", has_drafts);
+            set_bool(store, "nara.close.has_dirty", ws.has_dirty_documents());
+            set_bool(store, "nara.close.has_untitled", has_untitled);
+            set_bool(store, "nara.close.has_live", has_live);
+        }
+    }
+}
+
+fn check_close(workspace: Option<&Workspace>, drafts: usize) -> CloseDecision {
+    if drafts > 0
+        || workspace.is_some_and(|ws| {
+            ws.has_pending_live_review()
+                || !ws
+                    .prepare_close(drafts)
+                    .is_ok_and(|requirements| requirements.is_clean())
+        })
+    {
+        CloseDecision::Defer
+    } else {
         CloseDecision::Allow
     }
 }
 
-impl EditorApp {
-    pub(super) fn resolve_close(
-        &mut self,
-        choice: &str,
-        plan: ClosePlan,
-        commands: &mut Vec<HostCommand>,
-    ) {
-        let decision = match choice {
-            "save" => save_and_close(self.workspace.as_mut(), self.inspector_panel.draft_count()),
-            "discard" => CloseDecision::Allow,
-            "review_drafts" => {
-                if let Some(ws) = &mut self.workspace {
-                    self.inspector_panel.review_drafts(ws);
-                }
-                commands.push(HostCommand::Show(INSPECTOR));
-                CloseDecision::Cancel
+fn decide_close(workspace: Option<&mut Workspace>, drafts: usize, choice: &str) -> CloseDecision {
+    if choice == "cancel" {
+        return CloseDecision::Cancel;
+    }
+    match workspace {
+        Some(ws) if ws.has_pending_live_review() => {
+            match choice {
+                "keep_live" if ws.keep_live_all() => {}
+                "discard_live" => ws.dismiss_post_play(),
+                _ => return CloseDecision::Defer,
             }
-            _ => CloseDecision::Cancel,
-        };
-        if let Some(proxy) = &self.proxy {
-            let _ = proxy.send_event(HostEvent::ResolveClose { plan, decision });
+            check_close(Some(ws), drafts)
         }
+        other => match choice {
+            "save" => save_and_close(other, drafts),
+            "discard" => CloseDecision::Allow,
+            _ => CloseDecision::Cancel,
+        },
     }
 }
 
@@ -73,7 +185,7 @@ fn save_and_close(workspace: Option<&mut Workspace>, drafts: usize) -> CloseDeci
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::fixture;
+    use crate::workspace::{fixture, stage_post_play_review};
     use nara_core::{Vec2, vfs::VfsPath};
     use nara_editor_core::EditorDocument;
 
@@ -133,6 +245,9 @@ mod tests {
         std::fs::write(copy.path().join(".nara.ron"), "()").unwrap();
         let mut ws = Workspace::open(copy.path(), ProjectTrust::Untrusted, None).unwrap();
         assert!(ws.open_asset(&VfsPath::new("sector-2.scene.ron").unwrap()));
+        let untitled = ws.tabs[0].id;
+        assert!(ws.switch_tab(untitled));
+        ws.create(Vec2::ZERO, None, None).unwrap();
         assert!(matches!(
             save_and_close(Some(&mut ws), 0),
             CloseDecision::Cancel
@@ -146,6 +261,33 @@ mod tests {
                 .contains("Untitled")
         );
     }
+
+    #[test]
+    fn window_close_requires_review_with_clean_documents_and_no_drafts() {
+        let (_copy, mut ws) = fixture();
+        let entity = ws.create(Vec2::ZERO, None, None).unwrap();
+        assert!(ws.save());
+        stage_post_play_review(&mut ws, entity);
+        // The Inspector review action can hide the initial modal before the window is closed.
+        ws.post_play_review_open = false;
+        assert!(ws.prepare_close(0).unwrap().is_clean());
+        assert_eq!(check_close(Some(&ws), 0), CloseDecision::Defer);
+        assert_eq!(
+            decide_close(Some(&mut ws), 0, "cancel"),
+            CloseDecision::Cancel
+        );
+        assert_eq!(ws.live_deltas.len(), 1);
+        assert_eq!(
+            decide_close(Some(&mut ws), 0, "discard"),
+            CloseDecision::Defer
+        );
+        assert_eq!(
+            decide_close(Some(&mut ws), 0, "discard_live"),
+            CloseDecision::Allow
+        );
+        assert!(ws.live_deltas.is_empty());
+        assert!(ws.prepare_close(0).unwrap().is_clean());
+    }
 }
 
 #[cfg(test)]
@@ -155,7 +297,12 @@ fn close_choices_and_page_controls_fit_their_panes() {
     with_workbench_stack(|| {
         let blueprint = compile_editor_blueprint().unwrap();
         let mut text = editor_text_cache(false);
-        for (case, width) in [("drafts", 800.0), ("dirty", 800.0), ("paging", 300.0)] {
+        for (case, width) in [
+            ("drafts", 800.0),
+            ("dirty", 800.0),
+            ("live", 620.0),
+            ("paging", 300.0),
+        ] {
             let mut store = DataStore::new();
             seed_shared(&mut store, "Test", true, false);
             let (template, keys) = if case == "paging" {
@@ -176,20 +323,28 @@ fn close_choices_and_page_controls_fit_their_panes() {
                 set_bool(&mut store, "nara.close.open", true);
                 set_bool(&mut store, "nara.close.has_dirty", true);
                 set_bool(&mut store, "nara.close.has_drafts", case == "drafts");
+                set_bool(&mut store, "nara.close.has_live", case == "live");
                 set_str(&mut store, "nara.close.title", "Close Editor");
                 set_str(&mut store, "nara.close.detail", "Review unsaved changes.");
-                (
-                    "ScenePane",
-                    [
-                        "close-cancel",
-                        if case == "drafts" {
-                            "review-drafts"
-                        } else {
-                            "save-close"
-                        },
-                        "close-discard",
-                    ],
-                )
+                if case == "live" {
+                    (
+                        "ScenePane",
+                        ["close-cancel", "close-discard-live", "close-keep-live"],
+                    )
+                } else {
+                    (
+                        "ScenePane",
+                        [
+                            "close-cancel",
+                            if case == "drafts" {
+                                "review-drafts"
+                            } else {
+                                "save-close"
+                            },
+                            "close-discard",
+                        ],
+                    )
+                }
             };
             let (mut surface, _mount) =
                 mount_pane_surface(blueprint.clone(), template, store, &mut text).unwrap();

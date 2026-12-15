@@ -191,24 +191,59 @@ impl DocumentWorkspace {
         &mut self,
         id: DocumentId,
         disk: Option<super::EditorDocument>,
+        prefabs: Library,
+    ) -> Result<bool, EditorError> {
+        self.session(id)?;
+        self.reload_open_sources(disk.map(|disk| (id, disk)).into_iter().collect(), prefabs)
+    }
+
+    /// Adopts clean disk versions and records dirty conflicts as one workspace update. Open
+    /// prefab definitions come from the staged tabs, and all consumer histories are checked
+    /// before publishing any of the new baselines or projections.
+    #[cfg(any(unix, windows))]
+    pub fn reload_open_sources(
+        &mut self,
+        disks: BTreeMap<DocumentId, super::EditorDocument>,
         mut prefabs: Library,
     ) -> Result<bool, EditorError> {
         self.require_idle_for_edit()?;
-        let mut next = self.session(id)?.stage_edit();
-        prefabs.extend(
-            self.open_sources()
-                .map(|(asset, scene)| (asset, scene.clone())),
-        );
-        if !next.reload_sources(disk, prefabs)?
-            && self.session(id)?.document.path() == next.document.path()
-        {
+        let mut staged = BTreeMap::new();
+        let mut locks = Vec::with_capacity(disks.len());
+        let mut saved_changes = BTreeSet::new();
+        for (id, disk) in disks {
+            let local = self.session(id)?;
+            let (next, lock) = local.stage_disk_source(disk)?;
+            locks.push(lock);
+            if let Some(next) = next {
+                if next.document.saved_scene != local.document.saved_scene {
+                    saved_changes.insert(id);
+                }
+                staged.insert(id, next);
+            }
+        }
+        prefabs.retain(|asset, _| !self.sources.contains_key(asset));
+        for (&id, local) in &self.sessions {
+            if prefabs
+                .iter()
+                .any(|(asset, scene)| local.prefabs.get(asset) != Some(scene))
+            {
+                staged
+                    .entry(id)
+                    .or_insert_with(|| local.stage_edit())
+                    .prefabs
+                    .extend(prefabs.clone());
+            }
+        }
+        if staged.is_empty() {
             return Ok(false);
         }
-        if !next.is_dirty() {
-            self.validate_saved_reload(id, next.document.scene())?;
+        let replacements: Vec<_> = staged.iter().map(|(&id, session)| (id, session)).collect();
+        self.validate_saved_reloads(&replacements, &saved_changes)?;
+        let projections = self.validate(&self.sources, &replacements, None, true)?;
+        self.publish(staged, projections);
+        for session in self.sessions.values_mut() {
+            session.prune_selection();
         }
-        let projections = self.validate(&self.sources, &[(id, &next)], None, true)?;
-        self.publish([(id, next)], projections);
         self.prune_records();
         Ok(true)
     }
@@ -284,7 +319,6 @@ impl DocumentWorkspace {
         let Some(disk_scene) = reload.scene() else {
             return Ok(false);
         };
-        self.validate_saved_reload(document, disk_scene)?;
         let mut staged = local.stage_edit();
         let authored_changed = *disk_scene != local.document.scene;
         if authored_changed {
@@ -294,6 +328,7 @@ impl DocumentWorkspace {
         }
         staged.saved_revision = Some(staged.history.revision());
         reload.publish(&mut staged.document);
+        self.validate_saved_reloads(&[(document, &staged)], &BTreeSet::from([document]))?;
         let projections = self.validate(
             &self.sources,
             &[(document, &staged)],

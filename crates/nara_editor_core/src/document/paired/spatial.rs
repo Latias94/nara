@@ -45,6 +45,16 @@ impl DocumentWorkspace {
             .status(proposal_id, self.sessions.get(&document))
     }
 
+    /// Lists undecided proposals across all open documents, excluding retained decision receipts.
+    pub fn queued_proposals(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.proposals.queued_ids()
+    }
+
+    /// Returns the exact submitted operations for local review while the proposal is queued.
+    pub fn proposal_submission(&self, proposal_id: &str) -> Option<&SubmitProposalWire> {
+        self.proposals.submission(proposal_id)
+    }
+
     /// This local review entry point uses the same edit and history path as human authoring.
     pub fn decide_proposal(
         &mut self,

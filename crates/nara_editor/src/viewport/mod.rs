@@ -170,6 +170,7 @@ enum DragAction {
 struct ActiveDrag {
     device: InputDeviceId,
     pointer: PointerId,
+    button: PointerButton,
     action: DragAction,
 }
 
@@ -518,6 +519,9 @@ impl EditorViewport {
                 {
                     return (false, None);
                 }
+                InputEvent::PointerUp { button, .. } if *button != active.button => {
+                    return (false, None);
+                }
                 _ => {}
             }
         }
@@ -575,6 +579,7 @@ impl EditorViewport {
                     self.drag = Some(ActiveDrag {
                         device,
                         pointer: *id,
+                        button: *button,
                         action,
                     });
                     response.consumed = true;
@@ -611,6 +616,7 @@ impl EditorViewport {
                             self.drag = Some(ActiveDrag {
                                 device,
                                 pointer: *id,
+                                button: PointerButton::Primary,
                                 action: DragAction::Gizmo { drag, selection },
                             });
                         } else if let Err(error) =
@@ -777,6 +783,9 @@ fn append_gizmo_2d(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 pub(crate) fn physical_extent(
     camera: &ViewportCamera2D,

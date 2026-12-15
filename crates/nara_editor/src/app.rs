@@ -37,9 +37,13 @@ pub const DEFAULT_WINDOW_SIZE: [u32; 2] = [1440, 900];
 
 mod close;
 mod commands;
+mod files;
 mod frame;
 mod input;
 mod menu;
+mod proposals;
+#[cfg(test)]
+mod tests;
 pub(crate) use menu::editor_source;
 use menu::*;
 
@@ -95,7 +99,9 @@ pub struct EditorApp {
     inspector_floating: bool,
     console_floating: bool,
     palette_open: bool,
-    pending_close: Option<ClosePlan>,
+    pending_close: Option<close::PendingClose>,
+    file_dialog: Option<files::FileDialog>,
+    proposal_review: Option<proposals::ProposalReview>,
     save_layout_on_snapshot: bool,
     proxy: Option<HostEventProxy>,
     trust_default: ProjectTrust,
@@ -187,6 +193,7 @@ impl EditorApp {
             &mut assets,
             &mut console,
         ] {
+            register_shortcut_commands(surface);
             let _ = surface.layout(screen, text);
         }
 
@@ -223,6 +230,8 @@ impl EditorApp {
             console_floating: false,
             palette_open: false,
             pending_close: None,
+            file_dialog: None,
+            proposal_review: None,
             save_layout_on_snapshot: false,
             proxy: None,
             trust_default: trust,
@@ -251,38 +260,6 @@ impl EditorApp {
 
     fn all_siblings() -> Vec<SurfaceId> {
         vec![SCENE, HIERARCHY, INSPECTOR, ASSETS, CONSOLE]
-    }
-
-    fn open_project_dir(&mut self, dir: &Path) -> bool {
-        if let Some(ws) = &mut self.workspace
-            && (ws.has_dirty_documents() || self.inspector_panel.has_drafts())
-        {
-            ws.warn("Resolve drafts and save all documents before switching projects");
-            return false;
-        }
-        let wake = self.make_wake();
-        match Workspace::open(dir, self.trust_default, wake) {
-            Ok(mut ws) => {
-                // Release the previous endpoint before reopening the same project.
-                drop(self.workspace.take());
-                ws.bind_control();
-                self.viewport
-                    .detect_scene_mode(ws.session().document().scene());
-                self.viewport.sync_scene(
-                    ws.session().preview_scene(),
-                    ws.preview_assets(),
-                    ws.preview_revision(),
-                    ws.session().selection().entities(),
-                );
-                self.workspace = Some(ws);
-                self.dirty_panes = PANE_BITS_ALL;
-                true
-            }
-            Err(error) => {
-                eprintln!("Could not open project '{}': {error:#}", dir.display());
-                false
-            }
-        }
     }
 
     fn make_wake(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
@@ -543,6 +520,11 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
     set_str(store, "nara.close.detail", "");
     set_bool(store, "nara.close.has_drafts", false);
     set_bool(store, "nara.close.has_dirty", false);
+    set_bool(store, "nara.close.has_untitled", false);
+    set_bool(store, "nara.close.has_live", false);
+    set_str(store, "nara.close.save_label", "Save & Close");
+    files::seed_file_dialog(store);
+    proposals::seed_proposal_review(store);
     set_bool(store, "nara.prefab.open", false);
     set_str(store, "nara.prefab.detail", "");
     set_bool(store, "nara.prefab.blocked", false);
