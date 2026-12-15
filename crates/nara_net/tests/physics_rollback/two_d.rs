@@ -324,6 +324,59 @@ fn equidistant_rays_and_sweeps_use_the_same_identity_in_both_2d_spawn_orders() {
 }
 
 #[test]
+fn replacing_a_polyline_during_passage_replays_after_checkpoint_restore() {
+    let mut app = App::new();
+    app.add_plugins((InputPlugin, Physics2dPlugin)).unwrap();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<PhysicsWorld2d>()
+        .set_gravity(Vec2::ZERO)
+        .unwrap();
+    let platform = world
+        .spawn((
+            identity(1),
+            Collider2d::polyline([0.0, 1.0, 2.0, 3.0, 4.0, 5.0].map(|x| Vec2::new(x, 0.0))),
+            OneWayCollider2d::default(),
+        ))
+        .id();
+    let body = world
+        .spawn((
+            identity(2),
+            Transform2d::from_xy(4.5, -0.2),
+            Collider2d::circle(0.25),
+            RigidBody2d::Dynamic,
+            Velocity2d {
+                linear: Vec2::Y,
+                angular: 0.0,
+            },
+        ))
+        .id();
+    let mut runner = RollbackWorldRunner::new(app).unwrap();
+    runner.step(STEP, RecordedActions::default()).unwrap();
+    let checkpoint = runner.capture_checkpoint().unwrap();
+    let replace = |runner: &mut RollbackWorldRunner| {
+        runner
+            .app_mut()
+            .world_mut()
+            .unwrap()
+            .entity_mut(platform)
+            .insert(Collider2d::polyline([Vec2::ZERO, Vec2::X]));
+        runner.step(STEP, RecordedActions::default()).unwrap();
+        let world = runner.app().world();
+        let physics = world.resource::<PhysicsWorld2d>();
+        assert_eq!(physics.body_error(platform), None);
+        assert_eq!(physics.body_error(body), None);
+        assert!(physics.contacts_with(body).is_empty());
+        let y = world.get::<Transform2d>(body).unwrap().translation.y;
+        assert!((y - (-0.2 + 2.0 * STEP.as_secs_f32())).abs() < 1e-5, "{y}");
+        runner.canonical_digest().unwrap()
+    };
+    let expected = replace(&mut runner);
+    runner.restore_checkpoint(&checkpoint).unwrap();
+    assert_eq!(replace(&mut runner), expected);
+}
+
+#[test]
 fn every_collider_restores_both_committed_and_pending_geometry() {
     let mut app = App::new();
     app.add_plugins((InputPlugin, Physics2dPlugin)).unwrap();

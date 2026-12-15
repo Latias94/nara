@@ -5,7 +5,7 @@ import unittest
 from contextlib import ExitStack, redirect_stdout
 from io import StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from ci import check_boundaries
 
@@ -656,15 +656,26 @@ class ToolTargetTests(unittest.TestCase):
             )
         ]}
 
-    def check(self):
+    def check(self, game_dependency=None):
+        def workspace_metadata(command, *, cwd, encoding):
+            if cwd == self.root:
+                return json.dumps(self.metadata)
+            dependencies = [game_dependency] if game_dependency and cwd.name == "reference-game" else []
+            return json.dumps({"packages": [{"name": f"nara-{cwd.name}", "dependencies": dependencies}]})
+
         with patch.object(check_boundaries, "TOOL_COMMAND_DOCS", ("README.md",)), patch.object(
-            check_boundaries.subprocess, "check_output", return_value=json.dumps(self.metadata),
+            check_boundaries.subprocess, "check_output", side_effect=workspace_metadata,
         ) as metadata:
             check_boundaries.check_workspace_manifests(self.root)
-        metadata.assert_called_once_with(
-            ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
-            cwd=self.root, encoding="utf-8",
-        )
+        self.assertEqual(metadata.call_args_list, [
+            call(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+                 cwd=self.root / workspace, encoding="utf-8")
+            for workspace in (".", "reference-game", "reference-game-3d")
+        ])
+
+    def test_rejects_direct_ecs_dependency_in_reference_game(self):
+        with self.assertRaisesRegex(SystemExit, "nara-reference-game has a direct normal dependency on bevy_ecs"):
+            self.check({"name": "bevy_ecs", "kind": None})
 
     def test_accepts_the_resolved_binary_and_example_owners(self):
         self.check()

@@ -638,6 +638,7 @@ impl WindowEvent {
 
 /// Platform observations available immediately after the driver publishes them.
 /// `WindowPlugin` clears this snapshot at the end of the ordinary frame (`Last`).
+/// With `runtime`, use `push_window_event` to also notify message readers.
 #[derive(Debug, Default, Clone, PartialEq)]
 #[cfg_attr(feature = "runtime", derive(Resource))]
 pub struct WindowEvents {
@@ -645,7 +646,12 @@ pub struct WindowEvents {
 }
 
 impl WindowEvents {
+    #[cfg(not(feature = "runtime"))]
     pub fn push(&mut self, event: WindowEvent) {
+        self.record(event);
+    }
+
+    fn record(&mut self, event: WindowEvent) {
         self.events.push(event);
     }
 

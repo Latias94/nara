@@ -508,12 +508,15 @@ def check_ecs_dependencies(packages):
 
 
 def check_workspace_manifests(root=Path(".")):
-    metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
-        cwd=root, encoding="utf-8",
-    ))
-    check_ecs_dependencies(metadata["packages"])
-    check_tool_targets(root, metadata["packages"])
+    for lockfile in LOCKFILES:
+        workspace = (root / lockfile).parent
+        metadata = json.loads(subprocess.check_output(
+            ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+            cwd=workspace, encoding="utf-8",
+        ))
+        check_ecs_dependencies(metadata["packages"])
+        if workspace == root:
+            check_tool_targets(root, metadata["packages"])
 
 
 def check_tool_targets(root, packages):

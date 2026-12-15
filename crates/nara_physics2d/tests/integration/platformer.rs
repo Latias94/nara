@@ -887,6 +887,61 @@ fn platformer_one_way_corner_landing_keeps_round_shapes_supported() {
 }
 
 #[test]
+fn polyline_and_segment_share_one_way_edge_support_and_snap() {
+    let mut app = physics_app();
+    let world = app.world_mut().unwrap();
+    world.spawn(one_way_floor(1.0));
+    world.spawn((
+        Collider2d::rect(Vec2::new(2.0, 0.25)),
+        Transform2d::from_xy(-2.0, -0.325),
+        OneWayCollider2d::default(),
+    ));
+    app.step_fixed(STEP).unwrap();
+    // The low endpoint hangs past the right edge. Walking left must lift it onto the face.
+    let a = Vec2::new(-0.25, 0.125);
+    let b = -a;
+    let walk = |shape| {
+        let character = PlatformerCharacter::new(
+            shape,
+            PlatformerConfig {
+                snap_to_ground: Some(0.3),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let start = Vec2::new(1.0, 1.0);
+        let landing = move_at(&app, &character, start, Vec2::NEG_Y * 1.5);
+        let edge = start + landing.translation;
+        let inward = move_at(&app, &character, edge, Vec2::NEG_X * 0.75);
+        let snap = move_at(
+            &app,
+            &character,
+            edge + inward.translation,
+            Vec2::NEG_X * 2.0,
+        );
+        [landing, inward, snap]
+    };
+    let segment = walk(Collider2d::segment(a, b));
+    let polyline = walk(Collider2d::polyline([a, b]));
+    assert!(segment[1].translation.y > 0.1, "{segment:?}");
+    assert!(
+        (segment[2].translation.y + 0.2).abs() < 0.002,
+        "{segment:?}"
+    );
+    for (expected, actual) in segment.into_iter().zip(polyline) {
+        assert!(
+            expected.grounded && actual.grounded,
+            "{expected:?} {actual:?}"
+        );
+        assert!(
+            expected.translation.abs_diff_eq(actual.translation, 1e-4),
+            "{expected:?} {actual:?}"
+        );
+        assert_eq!(expected.collision_count, actual.collision_count);
+    }
+}
+
+#[test]
 fn platformer_moves_inward_over_one_way_corners_without_overlapping() {
     let mut app = physics_app();
     app.world_mut().unwrap().spawn(one_way_floor(1.0));

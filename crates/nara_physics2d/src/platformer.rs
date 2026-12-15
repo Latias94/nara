@@ -19,7 +19,9 @@ use crate::{
     PhysicsQueryFilter2d, PhysicsWorld2d, TopDownCharacter,
     character::sweep_character,
     native_vector, nonnegative_finite,
-    one_way::{CharacterPath, OneWayState, OneWaySurface, shapes_intersect},
+    one_way::{
+        CharacterPath, OneWayState, OneWaySurface, for_each_part_in_bounds, shapes_intersect,
+    },
     positive_finite,
     query::validate_sweep,
     scene_vector, validate_shape_pose,
@@ -935,10 +937,8 @@ impl<'a> PlatformerSweep<'a> {
             if surface.is_some() && direction.dot(outward) > motion_epsilon {
                 continue;
             }
-            let feet = surface
-                .and_then(|_| shape.as_support_map())
-                .map(|shape| shape.support_point(pose, -outward));
-            let mut consider_part = |index, part_pose: &Pose, part: &dyn Shape| {
+            let feet = surface.and_then(|_| character_support_point(shape, pose, -outward));
+            for_each_part_in_bounds(collider, &bounds, |index, part_pose, part| {
                 if surface.is_some()
                     && self.surfaces.ignores_sweep_part(self.entity, handle, index)
                     && shapes_intersect(pose, shape, part_pose, part)
@@ -1004,22 +1004,24 @@ impl<'a> PlatformerSweep<'a> {
                 {
                     nearest = Some(hit);
                 }
-            };
-            if let Some(compound) = collider.shape().as_compound() {
-                let local_bounds = bounds.transform_by(&collider_pose.inverse());
-                for part in compound
-                    .bvh()
-                    .leaves(|node| node.aabb().intersects(&local_bounds))
-                {
-                    let (part_pose, part_shape) = &compound.shapes()[part as usize];
-                    consider_part(part, &(*collider_pose * *part_pose), part_shape.as_ref());
-                }
-            } else {
-                consider_part(0, collider_pose, collider.shape());
-            }
+            });
         }
         nearest
     }
+}
+
+fn character_support_point(shape: &dyn Shape, pose: &Pose, direction: Vector) -> Option<Vector> {
+    if let Some(map) = shape.as_support_map() {
+        return Some(map.support_point(pose, direction));
+    }
+    // A polyline has no convex support map, but its extreme vertex still defines foot height.
+    let local = pose.rotation.inverse() * direction;
+    let vertex = shape
+        .as_polyline()?
+        .vertices()
+        .iter()
+        .max_by(|a, b| a.dot(local).total_cmp(&b.dot(local)))?;
+    Some(*pose * *vertex)
 }
 
 fn project_tangent(vector: Vector, normal: Vector) -> Vector {

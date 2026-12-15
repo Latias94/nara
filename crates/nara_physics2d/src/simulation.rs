@@ -492,6 +492,7 @@ impl PhysicsWorld2d {
                 .is_some_and(|collider| !has_collider || collider.mass != mass);
         if let Some((spec, shape)) = replacement {
             let handle = if let Some(collider) = &entry.collider {
+                self.one_way.invalidate_geometry(collider.handle, entity);
                 self.native.colliders[collider.handle].set_shape(shape);
                 collider.handle
             } else {

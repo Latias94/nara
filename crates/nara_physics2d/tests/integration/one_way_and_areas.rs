@@ -124,6 +124,138 @@ fn dynamic_jump_crosses_then_lands_and_stays_supported_in_both_collider_orders()
 }
 
 #[test]
+fn replacing_a_polyline_during_passage_retires_the_old_segment() {
+    let mut app = app(Vec2::ZERO);
+    let platform = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Collider2d::polyline([0.0, 1.0, 2.0, 3.0, 4.0, 5.0].map(|x| Vec2::new(x, 0.0))),
+            OneWayCollider2d::default(),
+        ))
+        .id();
+    let body = ball(&mut app, Vec2::new(4.5, -0.2), Vec2::Y);
+    step(&mut app, 5);
+    near(position(&app, body).y, -0.15, 1e-5);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(platform)
+        .insert(Collider2d::polyline([Vec2::ZERO, Vec2::X]));
+    step(&mut app, 50);
+    near(position(&app, body).y, 0.35, 1e-5);
+    near(velocity(&app, body).linear.y, 1.0, 1e-5);
+    let physics = app.world().resource::<PhysicsWorld2d>();
+    assert_eq!(physics.body_error(platform), None);
+    assert_eq!(physics.body_error(body), None);
+    assert!(physics.contacts_with(body).is_empty());
+}
+
+#[test]
+fn replacing_geometry_clears_natural_passages_but_keeps_explicit_drops() {
+    for explicit in [false, true] {
+        let mut app = app(Vec2::ZERO);
+        let world = app.world_mut().unwrap();
+        let platform = world
+            .spawn((
+                Collider2d::polyline([Vec2::NEG_X, Vec2::X]),
+                OneWayCollider2d::default(),
+            ))
+            .id();
+        let body = world.spawn_empty().id();
+        step(&mut app, 1);
+        let character = PlatformerCharacter::new(BALL, PlatformerConfig::default()).unwrap();
+        let filter = PhysicsQueryFilter2d {
+            exclude: Some(body),
+            ..Default::default()
+        };
+        let pass = OneWayPassThrough2d {
+            ignored_platforms: vec![platform],
+            ..Default::default()
+        };
+        let rise = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<PhysicsWorld2d>()
+            .move_platformer_with_pass(
+                &character,
+                PhysicsPose2d::new(Vec2::NEG_Y * 0.5, 0.0),
+                Vec2::Y * 0.74,
+                STEP,
+                filter,
+                explicit.then_some(&pass),
+            )
+            .unwrap();
+        near(rise.translation.y, 0.74, 1e-5);
+        // The new segment has the same index and still overlaps the character.
+        app.world_mut()
+            .unwrap()
+            .entity_mut(platform)
+            .insert(Collider2d::polyline([Vec2::NEG_X, Vec2::X * 2.0]));
+        step(&mut app, 1);
+        let reverse = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<PhysicsWorld2d>()
+            .move_platformer_with_pass(
+                &character,
+                PhysicsPose2d::new(Vec2::Y * 0.24, 0.0),
+                Vec2::NEG_Y * 0.74,
+                STEP,
+                filter,
+                None,
+            )
+            .unwrap();
+        assert_eq!(reverse.grounded, !explicit, "{reverse:?}");
+        near(
+            reverse.translation.y,
+            if explicit { -0.74 } else { 0.0 },
+            1e-5,
+        );
+    }
+}
+
+#[test]
+fn each_one_way_polyline_segment_tracks_its_own_passage() {
+    let mut app = app(Vec2::ZERO);
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        Collider2d::polyline([Vec2::NEG_X * 2.0, Vec2::ZERO, Vec2::X * 2.0]),
+        OneWayCollider2d::default(),
+    ));
+    let body = world.spawn_empty().id();
+    step(&mut app, 1);
+    let character = PlatformerCharacter::new(BALL, PlatformerConfig::default()).unwrap();
+    let filter = PhysicsQueryFilter2d {
+        exclude: Some(body),
+        ..Default::default()
+    };
+    let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+    let mut sweep = |x, y, dy| {
+        physics
+            .move_platformer_with_pass(
+                &character,
+                PhysicsPose2d::new(Vec2::new(x, y), 0.0),
+                Vec2::Y * dy,
+                STEP,
+                filter,
+                None,
+            )
+            .unwrap()
+    };
+    for x in [-1.0, 1.0] {
+        // Reverse just inside the contact tolerance. Only the latched part is passable.
+        let rise = sweep(x, -0.5, 0.74);
+        near(rise.translation.y, 0.74, 1e-5);
+        let reverse = sweep(x, 0.24, -0.74);
+        near(reverse.translation.y, -0.74, 1e-5);
+        assert!(!reverse.grounded);
+        let landing = sweep(x, 0.5, -1.0);
+        assert!(landing.grounded, "{landing:?}");
+        near(landing.translation.y, -0.24, 0.001);
+    }
+}
+
+#[test]
 fn reversing_while_halfway_through_keeps_the_pair_passable_until_separation() {
     let mut app = app(Vec2::ZERO);
     platform(&mut app);

@@ -19,6 +19,10 @@ pub(super) fn with_part<R>(
     let pose = collider.position();
     let shape = collider.shape();
     if let Some(composite) = shape.as_composite_shape() {
+        // Nara's compounds and polylines use dense leaf ids. Parry indexes them unchecked.
+        if part >= composite.bvh().leaf_count() {
+            return None;
+        }
         let mut f = Some(f);
         let mut result = None;
         composite.map_part_at(part, &mut |local, shape, _| {

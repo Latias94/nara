@@ -201,26 +201,21 @@ fn valid_event_geometry(event: &WindowEvent) -> bool {
     !matches!(event, WindowEvent::Resized { resolution, .. } if !resolution.safe_area_insets.is_valid())
 }
 
-fn publish_window_event(world: &mut World, event: WindowEvent) {
-    // Direct pushes also support a standalone World without WindowPlugin.
-    if let Some(mut messages) = world.get_resource_mut::<Messages<WindowEvent>>() {
-        messages.write(event.clone());
-    }
-    world.resource_mut::<WindowEvents>().push(event);
-}
-
+/// Applies and publishes an event immediately, including before plugin registration.
 pub fn push_window_event(world: &mut World, event: WindowEvent) {
     if !valid_event_geometry(&event) {
         return;
     }
-    if !world.contains_resource::<WindowEvents>() {
-        world.insert_resource(WindowEvents::default());
-    }
+    world.init_resource::<WindowEvents>();
+    world.init_resource::<Messages<WindowEvent>>();
     apply_window_event(world, &event);
-    publish_window_event(world, event);
+    world
+        .resource_mut::<Messages<WindowEvent>>()
+        .write(event.clone());
+    world.resource_mut::<WindowEvents>().record(event);
 }
 
-/// Queues a platform event for state synchronization and publishes its frame observation.
+/// Records the host snapshot now and queues state and message delivery together for `First`.
 pub fn push_window_driver_event(
     scope: &mut RuntimeDriverScope<'_>,
     event: WindowEvent,
@@ -244,6 +239,12 @@ pub fn push_window_driver_event(
             }
             .into());
         }
+        if !world.contains_resource::<Messages<WindowEvent>>() {
+            return Err(RuntimeWorldAccessError::MissingResource {
+                type_name: std::any::type_name::<Messages<WindowEvent>>(),
+            }
+            .into());
+        }
         if pending.0.len() >= MAX_PENDING_WINDOW_EVENTS {
             return Err(WindowDriverEventError::CapacityExceeded);
         }
@@ -252,7 +253,7 @@ pub fn push_window_driver_event(
             .resource_mut::<PendingWindowEvents>()
             .0
             .push(event.clone());
-        publish_window_event(world, event);
+        world.resource_mut::<WindowEvents>().record(event);
         Ok(())
     })
 }
@@ -396,6 +397,7 @@ impl Plugin for WindowPlugin {
 
 fn apply_pending_window_events(
     mut pending: ResMut<PendingWindowEvents>,
+    mut messages: ResMut<Messages<WindowEvent>>,
     mut close_requests: ResMut<WindowCloseRequests>,
     mut resize_sync: Option<ResMut<WindowResizeSync>>,
     mut windows: Query<&mut Window>,
@@ -429,6 +431,7 @@ fn apply_pending_window_events(
                 }
             }
         }
+        messages.write(event);
     }
 }
 

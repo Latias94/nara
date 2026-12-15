@@ -165,6 +165,27 @@ fn assert_synced_extent(state: &WinitApp, expected: (u32, u32)) {
 }
 
 #[test]
+fn resize_without_window_messages_leaves_surface_geometry_unchanged() {
+    let (mut state, _) = resize_test_app();
+    let id = WindowId::PRIMARY;
+    let before = state.backend_windows.surface_lifecycle(id).unwrap();
+    state
+        .runtime
+        .apply_command(|world: &mut nara_ecs::World| {
+            world.remove_resource::<nara_ecs::Messages<WindowEvent>>();
+        })
+        .unwrap();
+    assert!(
+        state
+            .publish_window_resize(id, WindowResolution::new(900, 700))
+            .is_err()
+    );
+    assert_eq!(state.backend_windows.surface_lifecycle(id), Some(before));
+    assert_synced_extent(&state, (800, 600));
+    finish_unit_app(state);
+}
+
+#[test]
 fn resize_reports_never_echo_or_overwrite_a_newer_app_proposal() {
     let (mut state, entity) = resize_test_app();
     let id = WindowId::PRIMARY;

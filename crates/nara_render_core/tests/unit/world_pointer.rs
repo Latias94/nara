@@ -15,7 +15,7 @@ use crate::{
 };
 use nara_core::{Mat3, Mat4, Vec2, Vec3};
 use nara_ecs::{Entity, World};
-use nara_window::{Window, WindowEvent, WindowEvents};
+use nara_window::{Window, WindowEvent, WindowEvents, push_window_event};
 
 struct PointerFixture {
     world: World,
@@ -337,14 +337,15 @@ fn window_event_round_trip_retires_the_mapping_until_a_new_present() {
     fixture.present(Some(WorldInputMapping2d::identity()));
     assert!(fixture.pick(center).is_some());
 
-    let mut events = WindowEvents::default();
     for resolution in [WindowResolution::new(0, 0), fixture.window.resolution] {
-        events.push(WindowEvent::Resized {
-            window_id: fixture.window.id,
-            resolution,
-        });
+        push_window_event(
+            &mut fixture.world,
+            WindowEvent::Resized {
+                window_id: fixture.window.id,
+                resolution,
+            },
+        );
     }
-    fixture.world.insert_resource(events);
     fixture
         .world
         .run_system_once(invalidate_window_presentation)

@@ -9,7 +9,7 @@ use nara_ecs::{Component, Entity, bevy_ecs::entity::Entities};
 use nara_reflect::Schema;
 use rapier2d::{
     math::{Pose, Vector},
-    parry::bounding_volume::BoundingVolume,
+    parry::bounding_volume::{Aabb, BoundingVolume},
     parry::query::{ShapeCastOptions, ShapeCastStatus, cast_shapes, contact, intersection_test},
     prelude::{Collider, ColliderHandle, RigidBodyType, Shape},
 };
@@ -173,6 +173,29 @@ impl OneWayState {
         } else {
             self.surfaces.remove(&key);
         }
+    }
+
+    pub(super) fn invalidate_geometry(&mut self, collider: ColliderHandle, entity: Entity) {
+        // set_shape preserves the handle, but the old leaf ids no longer identify contacts.
+        // Explicit drop-through requests belong to the pair, independent of its geometry.
+        let key = collider.into_raw_parts();
+        let solver = self
+            .solver
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let unaffected = |pair: &SubshapePair| pair.colliders.0 != key && pair.colliders.1 != key;
+        solver.natural.retain(unaffected);
+        solver.pending_natural.retain(unaffected);
+        self.sweep_pairs.retain(|&body, platforms| {
+            platforms.retain(|&platform, passage| {
+                if body == entity || platform == key {
+                    passage.natural.clear();
+                    return passage.explicit;
+                }
+                true
+            });
+            !platforms.is_empty()
+        });
     }
 
     pub(super) fn finish_step(
@@ -372,7 +395,8 @@ impl PhysicsWorld2d {
             if !explicit {
                 let previous = self.one_way.character_passage(Some(entity), handle);
                 let normal = surface.normal(platform.position());
-                let mut consider = |part, pose: &Pose, platform_shape: &dyn Shape| {
+                let bounds = shape.compute_aabb(end);
+                for_each_part_in_bounds(platform, &bounds, |part, pose, platform_shape| {
                     if !shapes_intersect(end, shape, pose, platform_shape) {
                         return;
                     }
@@ -389,20 +413,7 @@ impl PhysicsWorld2d {
                     if latched || !started_supported {
                         natural.insert(part);
                     }
-                };
-                if let Some(composite) = platform.shape().as_composite_shape() {
-                    let bounds = shape
-                        .compute_aabb(end)
-                        .transform_by(&platform.position().inverse());
-                    for part in composite
-                        .bvh()
-                        .leaves(|node| node.aabb().intersects(&bounds))
-                    {
-                        with_part(platform, part, |pose, shape| consider(part, pose, shape));
-                    }
-                } else {
-                    consider(0, platform.position(), platform.shape());
-                }
+                });
             }
             if explicit || !natural.is_empty() {
                 active.insert(
@@ -453,6 +464,25 @@ impl PhysicsWorld2d {
 
     pub(super) fn retire_character_passages(&mut self, entity: Entity) {
         self.one_way.sweep_pairs.remove(&entity);
+    }
+}
+
+/// Use the same leaf ids for support casts and for latching character passages.
+pub(super) fn for_each_part_in_bounds(
+    collider: &Collider,
+    bounds: &Aabb,
+    mut visit: impl FnMut(u32, &Pose, &dyn Shape),
+) {
+    if let Some(composite) = collider.shape().as_composite_shape() {
+        let local = bounds.transform_by(&collider.position().inverse());
+        for part in composite
+            .bvh()
+            .leaves(|node| node.aabb().intersects(&local))
+        {
+            with_part(collider, part, |pose, shape| visit(part, pose, shape));
+        }
+    } else {
+        visit(0, collider.position(), collider.shape());
     }
 }
 
@@ -575,6 +605,20 @@ mod tests {
 
     use super::*;
     use crate::{Collider2d, Physics2dPlugin, PhysicsPose2d, TopDownCharacter};
+
+    #[test]
+    fn stale_polyline_indices_do_not_reach_parry() {
+        let collider =
+            rapier2d::prelude::ColliderBuilder::polyline(vec![Vector::ZERO, Vector::X], None)
+                .build();
+        assert_eq!(
+            with_part(&collider, 0, |_, shape| shape.as_segment().is_some()),
+            Some(true)
+        );
+        for stale in [1, 4, u32::MAX] {
+            assert_eq!(with_part(&collider, stale, |_, _| ()), None);
+        }
+    }
 
     #[test]
     fn despawning_a_query_only_character_reclaims_its_passage() {
