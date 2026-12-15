@@ -1,5 +1,9 @@
 use nara_render_core::gpu::ViewStepId;
-use std::{collections::HashMap, mem::swap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    mem::swap,
+    sync::Arc,
+};
 
 use nara_asset::Handle;
 use nara_ecs::{
@@ -137,7 +141,7 @@ impl Gpu3dPass {
         world: &World,
         frame: &RenderFramePacket,
         has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
-    ) {
+    ) -> bool {
         let outlines = frame
             .views()
             .iter()
@@ -149,33 +153,33 @@ impl Gpu3dPass {
         }
         let (index, reused) = self.target_captures.capture_index(frame, outlines);
         self.select_capture(index);
-        if reused {
-            return;
+        if !reused {
+            self.scene.capture(world, frame, outlines, &self.lod_views);
+            if self.scene.instances.draws.is_empty()
+                && let Some(gpu) = &mut self.gpu
+                && gpu.instances.release_resident()
+            {
+                gpu.clear_instance_bindings();
+                self.driven.pool = MeshPool::default();
+                self.draws = ViewDraws::default();
+                self.upload_bytes = Vec::new();
+            }
+            let frame_number = self.frame;
+            let culling = self.driven.cull_limits().map(|limits| CullAdmission {
+                limits,
+                pool: &mut self.driven.pool,
+                frame: frame_number,
+            });
+            self.draws.prepare(&self.scene, frame, culling);
         }
-        self.scene.capture(world, frame, outlines, &self.lod_views);
-        if self.scene.instances.draws.is_empty()
-            && let Some(gpu) = &mut self.gpu
-            && gpu.instances.release_resident()
-        {
-            gpu.clear_instance_bindings();
-            self.driven.pool = MeshPool::default();
-            self.draws = ViewDraws::default();
-            self.upload_bytes = Vec::new();
-        }
-        let frame_number = self.frame;
-        let culling = self.driven.cull_limits().map(|limits| CullAdmission {
-            limits,
-            pool: &mut self.driven.pool,
-            frame: frame_number,
-        });
-        self.draws.prepare(&self.scene, frame, culling);
-        self.draws.plan_shadows(
+        let changed = self.draws.plan_shadows(
             &self.scene,
             frame.views(),
             self.features.each_ref().map(Vec::as_slice),
             self.shadow_texture_limit.unwrap_or(u32::MAX),
             |v| has_consumer(v.id, Render3dShared::CSM_LABEL),
         );
+        reused && changed
     }
 
     fn prepare_target(
@@ -184,7 +188,15 @@ impl Gpu3dPass {
         frame: &RenderFramePacket,
         has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
     ) {
-        self.capture_draws(world, frame, has_consumer);
+        if self.capture_draws(world, frame, has_consumer)
+            && let Some(inspected) = &self.draws.inspected_image_reads
+        {
+            let mut reads = HashSet::new();
+            let result = frame_images::declare(&self.scene, &self.draws, &mut |image| {
+                reads.insert(image);
+            });
+            self.draws.shadow_image_reads_changed = result.is_ok() && reads != *inspected;
+        }
         *self.material_requests.get_mut() = MaterialRequests::default();
         self.shared_plans.get_mut().clear();
         self.wind = crate::wind::ExtractedWind3d::capture(world);
@@ -435,11 +447,11 @@ impl RenderViewPass for Gpu3dPass {
 
     fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
         self.driven.discard(frame);
-        self.gi.finish(frame, submitted);
+        self.gi.finish(frame, false);
         self.scene
             .instances
             .lods
-            .finish_target(frame.target().logical_id(), submitted);
+            .finish_target(frame.target().logical_id(), false);
         self.view_jitters.lock().finish(frame, false);
         self.motion.history.finish(frame, false);
         for feature in self.features_mut() {
@@ -477,7 +489,14 @@ impl RenderViewPass for Gpu3dPass {
         read: &mut dyn FnMut(Handle<RenderImage2d>),
     ) -> Result<(), WgpuRenderError> {
         self.capture_draws(world, frame, has_consumer);
-        frame_images::declare(&self.scene, &self.draws, read)
+        let mut reads = HashSet::new();
+        frame_images::declare(&self.scene, &self.draws, &mut |image| {
+            if reads.insert(image) {
+                read(image);
+            }
+        })?;
+        self.draws.inspected_image_reads = Some(reads);
+        Ok(())
     }
 
     fn requires_linear_scene(&self) -> bool {
@@ -503,6 +522,11 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {
+        if self.draws.shadow_image_reads_changed {
+            return Err(WgpuRenderError::InvalidTarget(
+                "3D feature changed shadow image reads after demand inspection",
+            ));
+        }
         schedule::plan(self, graph, view)?;
         if self
             .scene

@@ -241,6 +241,18 @@ bitflags::bitflags! {
     }
 }
 
+impl FeatureFlags {
+    pub(crate) fn affects_shadow_plan(self) -> bool {
+        self.intersects(
+            Self::SCENE_LIGHTING
+                | Self::CAST_SHADOWS
+                | Self::CAST_LOCAL_SHADOWS
+                | Self::SHADOW_CASCADES
+                | Self::REQUIRE_SHADOW_CASCADES,
+        )
+    }
+}
+
 /// Static graph contract for a feature. View hooks can read submission fields by name.
 /// `PreVisibility` uses submission declarations in `RenderFeature3d::plan_pre_visibility`.
 #[derive(Clone, Copy, Debug)]
@@ -845,7 +857,8 @@ pub trait RenderFeature3d: Send + Sync + 'static {
     ) {
     }
 
-    /// The answer must remain stable from extraction through recording.
+    /// The answer must remain stable from extraction through recording. Features that affect
+    /// shadows supply their activity during [`Self::inspect_demand`] for image ordering.
     fn is_active_for_view(&self, _view: &ExtractedView) -> bool {
         true
     }
@@ -953,17 +966,26 @@ pub trait RenderFeature3d: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Snapshot visibility, lighting demand and caster bounds before image ordering. This
-    /// may run for a redraw query alone. Leave simulation, GPU state and history untouched.
-    fn inspect_demand(&mut self, _world: &World, _frames: &[&RenderFramePacket]) {}
-
-    /// Finish extraction after dependency ordering. Features that cache inspection results
-    /// can override this to reuse them. Standalone callers can still call `extract` directly.
-    fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
-        self.extract(world, frames);
+    /// Snapshot visibility, lighting demand and caster bounds before image ordering.
+    /// The default runs `extract` here for features whose flags affect shadow planning.
+    /// This may run for a redraw query alone. Leave simulation, GPU state and history untouched.
+    fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        if self.descriptor().flags.affects_shadow_plan() {
+            self.extract(world, frames);
+        }
     }
 
-    /// Captures ECS data once for the submission's views, before graph planning.
+    /// Finish extraction for admitted targets after dependency ordering. Override both hooks
+    /// to split shadow demand from work that needs the ordered packets or submission stamp.
+    /// A split must preserve the shadow image reads declared during inspection.
+    fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        if !self.descriptor().flags.affects_shadow_plan() {
+            self.extract(world, frames);
+        }
+    }
+
+    /// Captures ECS data for the views before graph planning. The default inspection calls this
+    /// with candidate views before ordering when the feature's flags affect shadow planning.
     fn extract(&mut self, _world: &World, _frames: &[&RenderFramePacket]) {}
 
     /// Prepares a tile before the atlas render pass begins. Keep per-tile draw state until recording.

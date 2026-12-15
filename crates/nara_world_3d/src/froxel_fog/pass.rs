@@ -91,12 +91,12 @@ impl RenderFeature3d for VolumetricFogFeature3d {
     }
     fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
         if let Some(gpu) = &mut self.gpu {
-            gpu.views
-                .finish_target(ViewTarget::Temporal, frame, submitted);
-            gpu.views.retain(|&(target, id), view| {
-                target != frame.temporal_target()
-                    || !frame.views().iter().any(|v| v.id == id)
-                    || view.finish(submitted.then(|| frame.presentation_stamp()))
+            let stamp = gpu
+                .views
+                .finish_target(ViewTarget::Temporal, frame, submitted)
+                .then(|| frame.presentation_stamp());
+            gpu.views.retain(|&(target, _), view| {
+                target != frame.temporal_target() || view.finish(stamp)
             });
         }
     }

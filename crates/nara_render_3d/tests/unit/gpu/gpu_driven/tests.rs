@@ -246,6 +246,56 @@ fn image_invalidation_preserves_newer_cull_submissions() {
     assert!(driven.views.is_empty());
 }
 
+#[test]
+fn retired_image_recording_keeps_the_current_cull_views() {
+    use nara_render_core::{
+        ExtractedViews, RenderFrameBuilder, RenderImagePacket, RenderImageTargets,
+    };
+
+    let image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(7, 9).unwrap(),
+    )
+    .unwrap();
+    let target = RenderTarget::Image(image.image());
+    let id = RenderViewId::try_acquire().unwrap();
+    let old = RenderPresentationStamp {
+        source_generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+        frame_index: 1,
+        submission_id: None,
+    };
+    let current = RenderPresentationStamp {
+        frame_index: 2,
+        ..old
+    };
+    let mut views = ExtractedViews::default();
+    views.push(cull_frame(target, id, old).views()[0]);
+    let mut targets = RenderImageTargets::default();
+    targets.insert(image);
+    let mut builder = RenderFrameBuilder::new(old.source_generation, old.frame_index, &views);
+    builder.add_image_targets(&targets);
+    let expired = builder.build().unwrap();
+    targets.remove(image.image());
+
+    let mut driven = GpuDriven::default();
+    driven.publish(&cull_frame(target, id, current), (0, 0));
+    let key = (target, id);
+    driven.views.prepare(key, old, |_| false, CullView::default);
+    let expired = &expired.packets()[0];
+    assert!(!expired.image_registration().unwrap().is_live());
+    assert!(
+        !driven
+            .views
+            .finish_target(ViewTarget::Output, expired, true)
+    );
+    assert_eq!(
+        driven.views.recording(&key).unwrap().published,
+        Some(current)
+    );
+    assert!(!driven.retire_target(target, Some(old)));
+    assert!(driven.retire_target(target, Some(current)));
+}
+
 // Each level represents a partition of the base pixels. An odd tail belongs to
 // the final cell even when the next level has already shrunk to one texel.
 fn reduce(base: &[f32], width: usize, height: usize) -> Vec<f32> {

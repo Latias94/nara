@@ -320,7 +320,7 @@ fn local_atlas_sharing_compares_effective_caster_lods() {
     }
 }
 #[test]
-fn feature_only_lighting_declares_transmission_rtt_before_extraction() {
+fn feature_only_lighting_updates_transmission_rtt_when_demand_changes() {
     struct Receiver;
     impl RenderFeature3d for Receiver {
         fn descriptor(&self) -> crate::FeatureDescriptor {
@@ -328,9 +328,6 @@ fn feature_only_lighting_declares_transmission_rtt_before_extraction() {
                 flags: crate::FeatureFlags::SCENE_LIGHTING,
                 ..crate::FeatureDescriptor::new(crate::RenderFeature3dStage::AfterOpaque)
             }
-        }
-        fn extract(&mut self, _: &World, _: &[&RenderFramePacket]) {
-            panic!("dependency ordering must not run extraction");
         }
     }
     let mut world = World::new();
@@ -359,9 +356,9 @@ fn feature_only_lighting_declares_transmission_rtt_before_extraction() {
     let mut scene = Scene::default();
     scene.capture(&world, &packet, false, &crate::gpu::LodViews::default());
     let features: Vec<Box<dyn RenderFeature3d>> = vec![Box::new(Receiver)];
-    for enabled in [false, true] {
-        let mut draws = ViewDraws::default();
-        draws.prepare(&scene, &packet, None);
+    let mut draws = ViewDraws::default();
+    draws.prepare(&scene, &packet, None);
+    for enabled in [false, true, false] {
         draws.plan_shadows(
             &scene,
             packet.views(),

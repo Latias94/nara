@@ -420,10 +420,22 @@ impl GpuDriven {
     }
     pub(super) fn discard(&mut self, frame: &RenderFramePacket) {
         self.views.finish_target(ViewTarget::Output, frame, false);
+        let stamp = frame.presentation_stamp();
         for view in frame.views() {
             if let Some(entry) = self.views.get_mut(&(frame.target().logical_id(), view.id)) {
-                entry.recorded = None;
-                entry.history.pending = None;
+                if entry
+                    .recorded
+                    .is_some_and(|(recorded, _)| recorded == stamp)
+                {
+                    entry.recorded = None;
+                }
+                if entry
+                    .history
+                    .pending
+                    .is_some_and(|(pending, _)| pending == stamp)
+                {
+                    entry.history.pending = None;
+                }
             }
         }
     }
@@ -549,7 +561,12 @@ impl GpuDriven {
             entry.stats = Some(stats);
             entry.history.publish(stamp);
         }
-        self.views.finish_target(ViewTarget::Output, frame, true);
+        if self.views.finish_target(ViewTarget::Output, frame, true) {
+            // Single-target renders commit a new view set without a complete extraction.
+            self.views.retain(|&(resident, id), _| {
+                resident != target || frame.views().iter().any(|view| view.id == id)
+            });
+        }
     }
 
     pub(super) fn stats(&self, target: RenderTarget, view: RenderViewId) -> Option<GpuDrivenStats> {

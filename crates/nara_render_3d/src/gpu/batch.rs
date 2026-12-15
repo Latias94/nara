@@ -1,15 +1,22 @@
+use nara_asset::Handle;
+use nara_core::Aabb3d;
 use nara_pbr_shader::PsoAlphaMode;
 use nara_render_core::gpu::mesh_asset::{MeshPool, index_ranges};
-use std::{cell::OnceCell, collections::HashMap, ops::Range};
+use std::{
+    cell::OnceCell,
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
 
 use nara_ecs::Entity;
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, RenderTarget, RenderViewId, gpu::WgpuRenderError,
+    ExtractedView, RenderFramePacket, RenderImage2d, RenderTarget, RenderViewId,
+    gpu::WgpuRenderError,
 };
 
 use nara_scene::spatial::Frustum;
 
-use crate::{CameraShading3d, Material3d, RenderFeature3d};
+use crate::{CameraShading3d, FeatureFlags, Material3d, RenderFeature3d};
 
 use super::{
     gpu_driven::CullLimits,
@@ -89,6 +96,8 @@ pub(super) struct ViewDraws {
     pub(super) instances: Vec<u32>,
     capacity_error: Option<&'static str>,
     shared_atlas: OnceCell<Option<RenderViewId>>,
+    pub(super) inspected_image_reads: Option<HashSet<Handle<RenderImage2d>>>,
+    pub(super) shadow_image_reads_changed: bool,
 }
 
 impl ViewDraws {
@@ -101,6 +110,8 @@ impl ViewDraws {
         self.views.clear();
         self.shared_atlas.take();
         self.instances.clear();
+        self.inspected_image_reads = None;
+        self.shadow_image_reads_changed = false;
         self.capacity_error = self.capture(scene, frame, culling).err();
     }
 
@@ -218,44 +229,43 @@ impl ViewDraws {
         stages: [&[Box<dyn RenderFeature3d>]; 4],
         limit: u32,
         publish: impl Fn(&ExtractedView) -> bool,
-    ) {
+    ) -> bool {
         use crate::FeatureFlags as F;
+        let mut changed = false;
         for view in views {
             let Some(&slot) = self.views.get(&view.id) else {
                 continue;
             };
             let b = &mut self.batches[slot];
-            let mut bounds = Vec::new();
-            let mut flags = F::empty();
-            let mut conditional = F::empty();
+            let mut demand = ShadowDemand {
+                publish: publish(view),
+                ..Default::default()
+            };
             for feature in stages.into_iter().flatten() {
                 let f = feature.descriptor().flags;
-                if !f.intersects(
-                    F::SCENE_LIGHTING
-                        | F::CAST_SHADOWS
-                        | F::CAST_LOCAL_SHADOWS
-                        | F::SHADOW_CASCADES
-                        | F::REQUIRE_SHADOW_CASCADES,
-                ) || !feature.is_active_for_view(view)
-                {
+                if !f.affects_shadow_plan() || !feature.is_active_for_view(view) {
                     continue;
                 }
                 if f.contains(F::CAST_SHADOWS) {
-                    feature.shadow_caster_bounds(view, &mut |a| bounds.push(a));
+                    feature.shadow_caster_bounds(view, &mut |a| demand.bounds.push(a));
                 }
                 if f.contains(F::REQUIRE_SHADOW_CASCADES) {
-                    conditional |= f;
+                    demand.conditional |= f;
                 } else {
-                    flags |= f;
+                    demand.flags |= f;
                 }
             }
-            let requested = flags | conditional;
+            if b.shadows.demand.as_ref() == Some(&demand) {
+                continue;
+            }
+            let mut flags = demand.flags;
+            let requested = flags | demand.conditional;
             let eye = b
                 .camera
                 .relative_origin(scene.views.get(&view.id).and_then(|s| s.camera_position));
             let casts = requested.contains(F::CAST_SHADOWS);
-            let want = publish(view)
-                || b.needs_lighting()
+            let want = demand.publish
+                || b.mesh_needs_lighting()
                 || casts
                 || requested.intersects(
                     F::SCENE_LIGHTING | F::SHADOW_CASCADES | F::REQUIRE_SHADOW_CASCADES,
@@ -266,17 +276,17 @@ impl ViewDraws {
                     b.camera,
                     &b.visibility,
                     scene.shadow_config.cascade_resolution.min(limit),
-                    &bounds,
+                    &demand.bounds,
                 )
             } else {
                 None
             };
             if cascades.is_some() {
-                flags |= conditional;
+                flags |= demand.conditional;
             }
             let feature_lighting = flags.contains(F::SCENE_LIGHTING);
             let feature_local = flags.contains(F::CAST_LOCAL_SHADOWS);
-            let local = if (feature_lighting || b.needs_lighting())
+            let local = if (feature_lighting || b.mesh_needs_lighting())
                 && (b.shadow_casters || feature_local)
             {
                 LocalShadows::new(
@@ -290,13 +300,19 @@ impl ViewDraws {
                 None
             };
             b.shadows = ShadowPlan {
+                demand: Some(demand),
                 cascades,
                 local,
                 eye,
                 feature_lighting,
                 feature_local,
             };
+            changed = true;
         }
+        if changed {
+            self.shared_atlas.take();
+        }
+        changed
     }
 
     /// Regroups the captured visible draws. Their layers and graph inputs come from planning.
@@ -446,8 +462,17 @@ pub(super) struct ViewBatches {
     pub(super) shadows: ShadowPlan,
     shadow_casters: bool,
 }
+#[derive(Default, PartialEq)]
+struct ShadowDemand {
+    publish: bool,
+    flags: FeatureFlags,
+    conditional: FeatureFlags,
+    bounds: Vec<Aabb3d>,
+}
+
 #[derive(Default)]
 pub(super) struct ShadowPlan {
+    demand: Option<ShadowDemand>,
     pub(super) cascades: Option<Cascades>,
     pub(super) local: Option<LocalShadows>,
     pub(super) feature_lighting: bool,
@@ -552,8 +577,11 @@ impl ViewBatches {
     }
 
     pub(super) fn needs_lighting(&self) -> bool {
-        self.shadows.feature_lighting
-            || (self.shading == CameraShading3d::Lit && self.has_visible_pbr)
+        self.shadows.feature_lighting || self.mesh_needs_lighting()
+    }
+
+    fn mesh_needs_lighting(&self) -> bool {
+        self.shading == CameraShading3d::Lit && self.has_visible_pbr
     }
 
     pub(super) fn has_decal_receivers(&self, after_opaque: bool) -> bool {
