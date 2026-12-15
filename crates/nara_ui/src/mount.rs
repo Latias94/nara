@@ -122,6 +122,8 @@ impl UiMount {
         crate::binding::validate_mount(
             app,
             self.id,
+            self.mode,
+            &self.source,
             self.bindings
                 .iter()
                 .map(|b| (b.prefix.as_str(), (b.fields)())),

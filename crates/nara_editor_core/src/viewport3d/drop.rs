@@ -163,6 +163,20 @@ pub fn commit_project_asset_drop_3d(
     asset_id: AssetId,
     preview: PlacementPreview3D,
 ) -> Result<EntityUuid, AssetDropError3D> {
+    let command = project_asset_drop_command_3d(project, session, entity, asset_id, preview)?;
+    session.apply(command)?;
+    Ok(entity)
+}
+
+/// Validate placement without bypassing a workspace's paired history.
+#[cfg(any(unix, windows))]
+pub fn project_asset_drop_command_3d(
+    project: &EditorProject,
+    session: &EditorSession,
+    entity: EntityUuid,
+    asset_id: AssetId,
+    preview: PlacementPreview3D,
+) -> Result<EditorCommand, AssetDropError3D> {
     if session.gesture_active() {
         return Err(EditorError::GestureActive.into());
     }
@@ -184,7 +198,7 @@ pub fn commit_project_asset_drop_3d(
             importer: importer.to_owned(),
         });
     }
-    commit_asset_drop_3d(
+    asset_drop_command_3d(
         session,
         entity,
         SceneAssetRecord {
@@ -217,6 +231,17 @@ pub fn commit_asset_drop_3d(
     if session.gesture_active() {
         return Err(EditorError::GestureActive.into());
     }
+    let command = asset_drop_command_3d(session, entity, asset, preview)?;
+    session.apply(command)?;
+    Ok(entity)
+}
+
+fn asset_drop_command_3d(
+    session: &EditorSession,
+    entity: EntityUuid,
+    asset: SceneAssetRecord,
+    preview: PlacementPreview3D,
+) -> Result<EditorCommand, AssetDropError3D> {
     let Some((stem, prefab)) = drop_source(&asset.hint) else {
         return Err(AssetDropError3D::UnsupportedAsset(asset.hint));
     };
@@ -265,8 +290,7 @@ pub fn commit_asset_drop_3d(
         EditorCommand::Create(instance),
     ];
     commands.extend(transform_edit);
-    session.apply(EditorCommand::Batch(commands))?;
-    Ok(entity)
+    Ok(EditorCommand::Batch(commands))
 }
 
 fn inherited_transform(

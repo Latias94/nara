@@ -1,4 +1,4 @@
-use nara_app::{App, CoreStage, PluginError};
+use nara_app::{App, CoreStage, FrameCleanup, FrameCleanupSet, PluginError};
 use nara_asset::{
     AssetResolver, AssetServer, AssetSlot, AssetSlotRevision, AssetStates, Assets, Handle,
 };
@@ -158,13 +158,22 @@ impl Default for WorldSurfaceSettings {
 pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
     app.register_required_components::<WorldUi3d, WorldUiMount>(crate::UI_PLUGIN_ID)?;
     // Extract runs after PostUpdate spatial propagation.
-    app.init_resource::<DiscardedMounts>()?.add_systems(
-        CoreStage::Extract,
-        (maintain_mounts, sync_world_ui)
-            .chain()
-            .before(mounted_asset::patch_bundles)
-            .before(crate::binding::UiBindingSet),
-    )
+    app.init_resource::<DiscardedMounts>()?
+        .add_systems(
+            CoreStage::Extract,
+            (maintain_mounts, sync_world_ui)
+                .chain()
+                .before(mounted_asset::patch_bundles)
+                .before(crate::binding::UiBindingSet),
+        )?
+        .add_systems(
+            FrameCleanup,
+            (maintain_mounts, sync_world_ui)
+                .chain()
+                .in_set(FrameCleanupSet::Prepare)
+                .before(crate::binding::UiBindingSet)
+                .run_if(crate::binding::is_exact_step),
+        )
 }
 
 type WorldUiPanelItem<'a> = (
@@ -255,8 +264,31 @@ fn sync_world_ui(
         let pose = spatial
             .filter(|_| !disabled && resolution.is_some())
             .map(|(global, visibility)| (*global, visibility.get()));
-        if let Some(mount) = mounts.get_mut(&entity)
-            && let Some(id) = mount.id
+        let mount = match mounts.entry(entity) {
+            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                let Some(source) = panel_source(panel, live, &mut server, &assets, &states) else {
+                    continue;
+                };
+                slot.insert(MountedWorldSurface {
+                    source,
+                    last: None,
+                    #[cfg(test)]
+                    sync_count: 0,
+                    id: None,
+                    error: None,
+                })
+            }
+        };
+        if mount.id.is_some_and(|id| ui.surface_mode(id).is_none()) {
+            mount.id = None;
+        }
+        if mount.id.is_none()
+            && let LiveSource::Mounted(id) = mount.source
+        {
+            mount.id = ui.claim_world_surface(id, entity);
+        }
+        if let Some(id) = mount.id
             && let Some(mode) = ui.surface_mode(id)
         {
             let revision = ui
@@ -308,28 +340,9 @@ fn sync_world_ui(
             double_sided: panel.double_sided,
             depth_test: panel.depth_test,
         };
-        let mount = match mounts.entry(entity) {
-            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                let Some(source) = panel_source(panel, live, &mut server, &assets, &states) else {
-                    continue;
-                };
-                slot.insert(MountedWorldSurface {
-                    source,
-                    last: None,
-                    #[cfg(test)]
-                    sync_count: 0,
-                    id: None,
-                    error: None,
-                })
-            }
-        };
-        if mount.id.is_some_and(|id| ui.surface_mode(id).is_none()) {
-            mount.id = None;
-        }
         if mount.id.is_none() {
             mount.id = match &mount.source {
-                LiveSource::Mounted(id) => ui.claim_world_surface(*id, entity),
+                LiveSource::Mounted(_) => None,
                 LiveSource::Document { handle, template } if assets.get(*handle).is_some() => {
                     let revision = assets.slot_revision(*handle);
                     if mount

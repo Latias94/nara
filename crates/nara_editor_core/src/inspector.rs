@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{
@@ -329,9 +329,22 @@ impl InspectorModel {
         session: &EditorSession,
         samples: &BTreeMap<InspectorFieldAddress, InspectorFieldSample>,
     ) -> Self {
+        Self::session_targets(session, session.selection().entities(), samples)
+    }
+
+    /// Uses the session's sorted preview for pinned or otherwise independent targets.
+    pub fn for_session_targets(session: &EditorSession, targets: &[EntityUuid]) -> Self {
+        Self::session_targets(session, targets, &BTreeMap::new())
+    }
+
+    fn session_targets(
+        session: &EditorSession,
+        targets: &[EntityUuid],
+        samples: &BTreeMap<InspectorFieldAddress, InspectorFieldSample>,
+    ) -> Self {
         Self::build(
             session.preview_scene(),
-            session.selection().entities(),
+            targets,
             session.registry(),
             session
                 .expanded_scene()
@@ -459,12 +472,21 @@ impl InspectorModel {
             }
         }
         if !samples.is_empty() {
-            let selected_ids: BTreeSet<_> = model.targets.iter().copied().collect();
-            for (address, sample) in samples {
-                if selected_ids.contains(&address.entity)
-                    && matches!(sample.source, EffectiveValue::LiveRuntime { .. })
+            // Field addresses sort by entity first. Seek to each requested entity so
+            // unrelated runtime samples never enter the intersection.
+            for &entity in &model.targets {
+                let start = InspectorFieldAddress {
+                    entity,
+                    component: ComponentTypeId::new(""),
+                    path: Default::default(),
+                };
+                for (address, sample) in samples
+                    .range(start..)
+                    .take_while(|(a, _)| a.entity == entity)
                 {
-                    by_component.entry(&address.component).or_default();
+                    if matches!(sample.source, EffectiveValue::LiveRuntime { .. }) {
+                        by_component.entry(&address.component).or_default();
+                    }
                 }
             }
         }

@@ -90,6 +90,7 @@ impl DocumentWorkspace {
         let original = self.sessions.insert(id, next).expect("open document");
         if let Err(error) = self.save_as(id, path) {
             self.sessions.insert(id, original);
+            self.note_history_conflict(&error);
             return Err(error);
         }
         self.publish([], projections);
@@ -247,7 +248,10 @@ impl DocumentWorkspace {
             obligations: &self.obligations,
         };
         for id in state.admit(document)? {
-            self.session(id)?.document.check_baseline()?;
+            self.session(id)?
+                .document
+                .check_baseline()
+                .inspect_err(|error| self.note_history_conflict(error))?;
         }
         let destination =
             nara_core::vfs::join_native_path(project.asset_directory(), path.as_str());
@@ -283,10 +287,15 @@ impl DocumentWorkspace {
         }
         for id in checked {
             if id != document || moved {
-                self.session(id)?.document.check_baseline()?;
+                self.session(id)?
+                    .document
+                    .check_baseline()
+                    .inspect_err(|error| self.note_history_conflict(error))?;
             }
         }
-        self.session_mut(document)?.save_as_admitted(path)?;
+        self.session_mut(document)?
+            .save_as_admitted(path)
+            .inspect_err(|error| self.note_history_conflict(error))?;
         self.prune_obligations();
         Ok(())
     }

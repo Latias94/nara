@@ -568,3 +568,33 @@ fn steady_world_panels_skip_sync_and_invalidate_on_geometry_visibility_and_data(
     tick(&mut app, 5);
     tick(&mut app, 5);
 }
+
+#[test]
+fn world_mount_starts_disabled_and_recovers() {
+    for disabled in [true, false] {
+        let mut app = app();
+        let (id, (mut panel, mount)) = mount(&mut app);
+        if !disabled {
+            panel.resolution.width = 0;
+        }
+        let mut entity = app.world_mut().unwrap().spawn((panel, mount));
+        if disabled {
+            entity.insert(Disabled);
+        }
+        let entity = entity.id();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let ui = app.world().non_send::<Ui>();
+        assert_eq!(ui.world_ui_id(entity), Some(id));
+        assert!(!ui.surfaces.borrow()[&id].world.visible);
+        #[cfg(feature = "wgpu")]
+        assert!(!ui.surfaces.borrow()[&id].world.interactive);
+        let mut panel = app.world_mut().unwrap().entity_mut(entity);
+        panel.remove::<Disabled>();
+        panel.get_mut::<WorldUi3d>().unwrap().resolution.width = 100;
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let ui = app.world().non_send::<Ui>();
+        assert!(ui.surfaces.borrow()[&id].world.visible);
+        #[cfg(feature = "wgpu")]
+        assert!(ui.surfaces.borrow()[&id].world.interactive);
+    }
+}

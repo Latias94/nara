@@ -449,18 +449,21 @@ impl PreviewScene {
 
 pub(super) fn is_3d(entity: &SceneEntity) -> bool {
     entity.components.keys().any(|key| {
-        matches!(
-            key.as_str(),
-            "nara.Transform3d"
-                | "nara.Camera3dSource"
-                | "nara.Camera3d"
-                | "nara.Mesh3d"
-                | "nara.ModelScene3dSource"
-                | "nara.DirectionalLight"
-                | "nara.SpotLight"
-                | "nara.PointLight"
-                | "nara.Collider3dSource"
-        )
+        let Some(name) = key.as_str().strip_prefix("nara.") else {
+            return false;
+        };
+        name.strip_suffix("Source").unwrap_or(name).ends_with("3d")
+            || matches!(
+                name,
+                "DirectionalLight"
+                    | "PointLight"
+                    | "SpotLight"
+                    | "AmbientLight"
+                    | "ProceduralSky"
+                    | "SkyboxSource"
+                    | "NotShadowCaster"
+                    | "NotShadowReceiver"
+            )
     })
 }
 
@@ -498,7 +501,27 @@ impl SpatialMarker {
             })
         };
         let mut half = Vec3::splat(if light.is_some() { 0.28 } else { 0.5 });
-        let collider = typed::<Collider3dSource>(entity)?.map(|c| {
+        let source = typed::<Collider3dSource>(entity)?;
+        if let Some(c) = &source {
+            let measured = match c.shape.as_str() {
+                "trimesh" | "convex_hull" => Some(Aabb3d::from_points(c.vertices.iter().copied())),
+                "heightfield" => {
+                    let scale = c.heightfield_scale;
+                    Some(Aabb3d::from_points(c.heights.0.iter().flat_map(|height| {
+                        [-0.5, 0.5].map(|edge| Vec3::new(edge, *height, edge) * scale)
+                    })))
+                }
+                _ => None,
+            };
+            if let Some(bounds) = measured {
+                return Ok(Self {
+                    bounds: bounds.ok_or(ViewportError::InvalidExtent)?,
+                    collider: None,
+                    light,
+                });
+            }
+        }
+        let collider = source.map(|c| {
             let radius = c.radius;
             let half_height = c.half_height;
             match c.shape.as_str() {

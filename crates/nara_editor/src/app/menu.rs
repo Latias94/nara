@@ -37,6 +37,8 @@ actions! {
     TOOL_BRUSH: Brush = 105, "View", "Brush", "Brush", ["B"], "";
     CMD_FRAME: Frame = 6, "View", "Frame Selection", "Frame", ["F"], "";
     CMD_TOGGLE_MODE: ToggleMode = 28, "View", "Toggle 2D / 3D", "2D / 3D", [], "";
+    CMD_PROJECTION: ToggleProjection = 29, "View", "Perspective / Orthographic", "", ["P"], "";
+    CMD_GIZMO_SPACE: ToggleSpace = 30, "View", "World / Local Gizmo", "", ["L"], "";
     CMD_TOGGLE_GRID: ToggleGrid = 7, "View", "Toggle Grid", "Grid", [], "";
     CMD_TOGGLE_COLLIDERS: ToggleColliders = 8, "View", "Toggle Colliders", "Colliders", [], "";
     CMD_FLOAT_INSPECTOR: FloatInspector = 18, "View", "Float / Dock Inspector", "", [], "";

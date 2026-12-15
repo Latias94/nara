@@ -249,6 +249,17 @@ pub struct EditorDocument {
 }
 
 impl EditorDocument {
+    fn has_disk_conflict(&self) -> bool {
+        #[cfg(any(unix, windows))]
+        {
+            self.reload_conflict.is_some()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    }
+
     pub fn new(mut scene: SceneDocument) -> Result<Self, EditorError> {
         scene.validate()?;
         scene.entities.sort_unstable_by_key(|row| row.id);

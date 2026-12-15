@@ -106,7 +106,7 @@ impl EditorApp {
             );
             ws.discard_untitled()?;
             self.viewport
-                .detect_scene_mode(ws.session().document().scene());
+                .detect_scene_mode(ws.session().preview_scene());
         }
         Ok(())
     }
@@ -121,7 +121,7 @@ impl EditorApp {
                 self.inspector_panel = InspectorPanel::default();
                 self.proposal_review = None;
                 self.viewport
-                    .detect_scene_mode(ws.session().document().scene());
+                    .detect_scene_mode(ws.session().preview_scene());
                 self.viewport.sync_scene(
                     ws.session().preview_scene(),
                     ws.preview_assets(),

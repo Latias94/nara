@@ -16,11 +16,13 @@ use nara_core::{Aabb3d, Mat4, Ray3d, Vec2, Vec3};
 
 pub use crate::viewport::{PanelPoint, PanelSize};
 pub use crate::viewport_common::{AngleSnap, GizmoSnap, GizmoTransformError, GridSnap, ScaleSnap};
-#[cfg(any(unix, windows))]
-pub use drop::commit_project_asset_drop_3d;
 pub use drop::{AssetDropError3D, PlacementPreview3D, PlacementSurface3D, commit_asset_drop_3d};
+#[cfg(any(unix, windows))]
+pub use drop::{commit_project_asset_drop_3d, project_asset_drop_command_3d};
 pub use gizmo::{Gizmo3d, GizmoDelta3d, GizmoDrag3d};
-pub use nara_dev_protocol::gizmo::{GizmoHandle3d, GizmoMode3d, GizmoShape3d, GizmoSpace};
+pub use nara_dev_protocol::gizmo::{
+    GizmoGeometry3d, GizmoHandle3d, GizmoMode3d, GizmoShape3d, GizmoSpace,
+};
 pub use picking::{PickCandidate3D, PickHit3D, pick_box_3d, pick_ray_3d};
 pub use transform::GizmoSelection3d;
 
@@ -356,6 +358,16 @@ impl ViewportCamera3D {
     pub fn panel_to_ray(self, point: PanelPoint) -> Option<Ray3d> {
         let (origin, direction) = self.panel_ray_f64(point)?;
         Ray3d::new(narrow_vec3(origin), narrow_vec3(direction))
+    }
+
+    /// Pick from the exact near-plane origin. No narrow world point is reprojected.
+    pub fn pick(self, point: PanelPoint, candidates: &[PickCandidate3D]) -> Option<PickHit3D> {
+        if !self.contains(point) {
+            return None;
+        }
+        let (origin, direction) = self.panel_ray_f64(point)?;
+        let (near, far) = self.depth_range();
+        picking::pick_wide(origin, direction, far.map(|far| far - near), candidates)
     }
 
     /// Returns a pane-local point and its positive-forward depth in world units. Points outside

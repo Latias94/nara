@@ -130,7 +130,7 @@ impl EditorApp {
                 if accept {
                     ws.switch_tab(result.status.document_id);
                     self.viewport
-                        .detect_scene_mode(ws.session().document().scene());
+                        .detect_scene_mode(ws.session().preview_scene());
                     ws.request_preview_assets();
                     ws.success(&format!("Accepted AI proposal {id}"));
                 } else {

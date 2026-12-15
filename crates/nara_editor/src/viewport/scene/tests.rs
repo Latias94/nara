@@ -545,3 +545,67 @@ fn incremental_preview_only_reads_delta_rows_and_preserves_surviving_children() 
         .unwrap();
     assert_eq!(position(&scene, other), Vec3::Z * 10.);
 }
+
+#[test]
+fn authored_complex_collider_bounds_include_offsets_and_scaled_heights() {
+    let bounds = |source: Collider3dSource| {
+        let mut row = SceneEntity::new(entity_id(1), "geometry");
+        row.set(&source).unwrap();
+        SpatialMarker::read(&row).unwrap().bounds
+    };
+    for shape in ["trimesh", "convex_hull"] {
+        let mut c = Collider3dSource {
+            shape: shape.into(),
+            vertices: vec![
+                Vec3::new(4., 2., 3.),
+                Vec3::new(6., 2., 3.),
+                Vec3::new(4., 5., 3.),
+                Vec3::new(4., 2., 7.),
+            ],
+            ..Default::default()
+        };
+        c.indices.0 = vec![0, 1, 2, 0, 2, 3];
+        let b = bounds(c);
+        assert_eq!(b.min(), Vec3::new(4., 2., 3.));
+        assert_eq!(b.max(), Vec3::new(6., 5., 7.));
+    }
+    let mut c = Collider3dSource {
+        shape: "heightfield".into(),
+        heightfield_rows: 2,
+        heightfield_columns: 2,
+        heightfield_scale: Vec3::new(4., 3., 6.),
+        ..Default::default()
+    };
+    c.heights.0 = vec![2., 3., -1., 4.];
+    let b = bounds(c);
+    assert_eq!(b.min(), Vec3::new(-2., -3., -3.));
+    assert_eq!(b.max(), Vec3::new(2., 12., 3.));
+}
+
+#[test]
+fn spatial_only_components_select_3d_mode() {
+    use nara_reflect::{ComponentSchemaVersion, ComponentTypeId, ComponentValue};
+    for component in [
+        "nara.RigidBody3d",
+        "nara.Billboard3dSource",
+        "nara.WorldUi3d",
+        "nara.Light3d",
+        "nara.SpotLight",
+        "nara.Decal3dSource",
+        "nara.PointLight2d",
+        "nara.SpriteSource",
+    ] {
+        let mut row = SceneEntity::new(entity_id(1), "marker");
+        row.components.insert(
+            ComponentTypeId::new(component),
+            nara_scene::authoring::SceneComponent::known(
+                ComponentSchemaVersion::ONE,
+                ComponentValue::Bool(true),
+            ),
+        );
+        assert_eq!(
+            is_3d(&row),
+            !matches!(component, "nara.PointLight2d" | "nara.SpriteSource")
+        );
+    }
+}

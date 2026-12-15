@@ -155,6 +155,8 @@ pub struct Ui {
     #[cfg(feature = "wgpu")]
     pub(crate) detached_routes: RefCell<std::collections::BTreeSet<WindowId>>,
     mount_order: u64,
+    #[cfg(feature = "wgpu")]
+    pub(crate) gpu_contract_changed: Rc<std::cell::Cell<bool>>,
 }
 
 impl Ui {
@@ -207,6 +209,9 @@ impl Ui {
                 mode,
                 source_contract: Default::default(),
                 contract_revision: 0,
+                missing_sources: Default::default(),
+                #[cfg(feature = "wgpu")]
+                gpu_contract_changed: self.gpu_contract_changed.clone(),
                 overlay_z_order: 0,
                 #[cfg(feature = "wgpu")]
                 mount_order: self.mount_order,
@@ -463,6 +468,9 @@ pub(crate) struct Surface {
     pub(crate) mode: UiSurfaceMode,
     pub(crate) source_contract: crate::UiDataSource,
     pub(crate) contract_revision: u64,
+    pub(crate) missing_sources: std::collections::BTreeSet<std::sync::Arc<str>>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) gpu_contract_changed: Rc<std::cell::Cell<bool>>,
     pub(crate) overlay_z_order: i32,
     #[cfg(feature = "wgpu")]
     mount_order: u64,
@@ -530,6 +538,12 @@ impl WorldTargetPresentation {
 
 #[cfg(feature = "wgpu")]
 impl Surface {
+    pub(crate) fn notify_gpu_contract(&self, previous: u64) {
+        if self.document.contract_revision() != previous {
+            self.gpu_contract_changed.set(true);
+        }
+    }
+
     pub(crate) fn overlay_order(&self) -> (i32, u64) {
         (self.overlay_z_order, self.mount_order)
     }

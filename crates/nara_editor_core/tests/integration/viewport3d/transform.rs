@@ -520,3 +520,73 @@ fn inherited_child_without_transform_is_rejected_before_opening_a_gesture() {
     assert!(!session.can_undo());
     assert_eq!(session.document().scene(), &before);
 }
+
+#[test]
+fn local_scale_under_nonuniform_parent_preserves_authored_rotation() {
+    let parent = Transform3d {
+        scale: Vec3::new(2., 1., 1.),
+        ..Default::default()
+    };
+    let child = Transform3d {
+        rotation: Quat::from_rotation_z(FRAC_PI_2 / 2.),
+        translation: Vec3::new(1., 2., 3.),
+        ..Default::default()
+    };
+    let world = parent.affine() * child.affine();
+    assert!(Transform3d::try_from_affine(world).is_none());
+    let gizmo =
+        Gizmo3d::local_scale(world.translation.into(), parent.affine(), child.rotation).unwrap();
+    assert_vec(
+        gizmo.rotation() * Vec3::X,
+        Vec3::new(2., 1., 0.).normalize(),
+    );
+    use nara_editor_core::viewport3d::{GizmoHandle3d, GizmoShape3d, PanelSize, ViewportCamera3D};
+    let pivot = gizmo.pivot();
+    let camera = ViewportCamera3D::new(
+        PanelSize::new(500., 500.).unwrap(),
+        pivot + Vec3::Z * 8.,
+        pivot,
+        Default::default(),
+    )
+    .unwrap();
+    let geometry = gizmo.geometry(&camera, None, None).unwrap();
+    for (handle, axis) in [
+        (GizmoHandle3d::ScaleX, Vec3::X),
+        (GizmoHandle3d::ScaleY, Vec3::Y),
+    ] {
+        let item = geometry
+            .handles
+            .iter()
+            .find(|item| item.handle == handle)
+            .unwrap();
+        let GizmoShape3d::Cube { center, .. } = item.shape else {
+            panic!("scale handle")
+        };
+        assert_vec(
+            (center - pivot).normalize(),
+            parent
+                .affine()
+                .transform_vector3(child.rotation * axis)
+                .normalize(),
+        );
+    }
+    let mut session = session([row(1, None, Some(parent)), row(2, Some(1), Some(child))]);
+    session.selection_mut().replace([id(2)]);
+    let mut drag = GizmoSelection3d::begin(&mut session, gizmo, |_| Some(parent.affine()))
+        .unwrap()
+        .unwrap();
+    assert!(
+        drag.apply(&mut session, GizmoDelta3d::Scale(Vec3::new(2., 1., 1.)))
+            .unwrap()
+    );
+    assert!(drag.commit(&mut session));
+    let expected = Transform3d {
+        scale: Vec3::new(2., 1., 1.),
+        ..child
+    };
+    assert_eq!(authored(&session, 2), Some(expected));
+    assert!(session.undo().unwrap());
+    assert_eq!(authored(&session, 2), Some(child));
+    assert!(session.redo().unwrap());
+    assert_eq!(authored(&session, 2), Some(expected));
+}

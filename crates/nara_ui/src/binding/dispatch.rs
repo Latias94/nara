@@ -82,7 +82,7 @@ pub(super) fn retire_edit(
 }
 
 impl Bindings {
-    fn prune(&mut self, host: &Ui, overlays: &Query<&UiOverlay, Allow<Disabled>>) {
+    pub(super) fn prune(&mut self, host: &Ui, overlays: &Query<&UiOverlay, Allow<Disabled>>) {
         let mounted = |ui| host.surface_mode(ui).is_some();
         let owned: std::collections::HashSet<_> = overlays.iter().map(UiOverlay::id).collect();
         let live = |ui| mounted(ui) || owned.contains(&ui);

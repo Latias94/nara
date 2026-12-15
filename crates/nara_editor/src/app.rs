@@ -127,7 +127,7 @@ impl EditorApp {
         };
         let mut viewport = EditorViewport::new()?;
         if let Some(ws) = &workspace {
-            viewport.detect_scene_mode(ws.session().document().scene());
+            viewport.detect_scene_mode(ws.session().preview_scene());
             viewport.sync_scene(
                 ws.session().preview_scene(),
                 ws.preview_assets(),
@@ -153,6 +153,11 @@ impl EditorApp {
         let (mut scene, scene_mount) =
             mount_pane_surface(blueprint.clone(), "ScenePane", scene_store, text)?;
         let viewport_node = find_key(&scene, "viewport")?;
+        let mut target = fret_core::input::DropTarget::default();
+        target.accepts.push(fret_core::input::DragKindId(
+            crate::panels::assets::ASSET_DRAG_KIND as u32,
+        ));
+        scene.tree.set_drop_target(viewport_node, Some(target));
 
         // 2. Hierarchy pane
         let mut hierarchy_store = DataStore::new();
@@ -206,7 +211,7 @@ impl EditorApp {
         if let Some(ws) = &mut workspace {
             hierarchy_panel.sync(&mut hierarchy.store, ws, true);
             inspector_panel.sync(&mut inspector.store, ws, false, true);
-            assets_panel.sync(&mut assets.store, ws, true);
+            assets_panel.sync_mode(&mut assets.store, ws, true, viewport.mode);
             console_panel.sync(&mut console.store, ws, false, true);
         }
 
@@ -434,10 +439,13 @@ impl HostApp for EditorApp {
 
     fn presented(
         &mut self,
-        _surface: SurfaceId,
+        surface: SurfaceId,
         _window: HostWindowId,
         _stats: FrameStats,
     ) -> Vec<HostCommand> {
+        if surface == SCENE {
+            self.viewport.presented();
+        }
         Vec::new()
     }
 
@@ -449,6 +457,14 @@ impl HostApp for EditorApp {
         let Some(items) = self.dock_items else {
             return;
         };
+        // A dock frame can be presented while a different pane has keyboard focus.
+        if surface
+            .layout()
+            .all_panes()
+            .any(|pane| pane.item == items.scene)
+        {
+            self.viewport.presented();
+        }
         let mut commands = Vec::new();
         let next_inspector = docking::is_pane_floating(surface, items.inspector);
         if std::mem::replace(&mut self.inspector_floating, next_inspector) != next_inspector {

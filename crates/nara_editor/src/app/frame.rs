@@ -190,8 +190,16 @@ impl EditorApp {
             {
                 let _ = ui.layout_with_app(SCENE, input, text, self);
             }
-            if let Some(ws) = &self.workspace {
+            if let Some(ws) = &mut self.workspace {
                 let scale = input.render_surface().scale_factor();
+                if self
+                    .viewport
+                    .cancel_if_resized(&mut ui.tree, self.viewport_node, scale, ws)
+                {
+                    self.viewport.sync_workspace(ws);
+                    self.dirty_panes = PANE_BITS_ALL;
+                }
+                self.viewport.tick_fly(input.delta_seconds);
                 let rendered = self.viewport.render_if_needed(
                     &self.instance,
                     gpu,
@@ -253,7 +261,9 @@ impl EditorApp {
                     self.inspector_panel
                         .sync(&mut ui.store, ws, self.inspector_floating, force)
                 }
-                ASSETS => self.assets_panel.sync(&mut ui.store, ws, force),
+                ASSETS => self
+                    .assets_panel
+                    .sync_mode(&mut ui.store, ws, force, self.viewport.mode),
                 CONSOLE => self
                     .console_panel
                     .sync(&mut ui.store, ws, self.console_floating, force),
@@ -263,6 +273,7 @@ impl EditorApp {
 
         let redraw = if id == SCENE
             && (self.viewport.has_requested_frames()
+                || self.viewport.flying()
                 || self.verify.as_ref().is_some_and(|v| !v.finished()))
         {
             RedrawPolicy::Continuous

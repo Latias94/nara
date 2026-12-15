@@ -282,13 +282,28 @@ pub(super) struct Bindings {
 pub(crate) fn validate_mount<'a>(
     app: &App,
     ui: UiId,
+    mode: crate::UiSurfaceMode,
+    manual: &super::UiDataSource,
     sources: impl Iterator<Item = (&'a str, Vec<Cow<'static, str>>)>,
 ) -> Result<(), PluginError> {
     let existing = app
         .world()
         .get_resource::<Bindings>()
         .and_then(|state| state.documents.get(&ui));
+    if matches!(mode, crate::UiSurfaceMode::WorldSpace3d { .. }) && mode.world_surface().is_none() {
+        return Err(binding_error("invalid world panel geometry".into()));
+    }
     let mut paths = HashSet::new();
+    for path in &manual.paths {
+        if path.split('.').any(str::is_empty)
+            || existing.is_some_and(|doc| doc.contains_key(path.as_str()))
+        {
+            return Err(binding_error(format!(
+                "invalid or conflicting UI path {path:?}"
+            )));
+        }
+        paths.insert(Arc::<str>::from(path.as_str()));
+    }
     for (prefix, names) in sources {
         for field in binding_fields(prefix, names)?.iter() {
             if existing.is_some_and(|document| document.contains_key(&field.path))
@@ -352,6 +367,17 @@ fn install<M>(
     project: impl IntoScheduleConfigs<ScheduleSystem, M> + Clone,
     source: BoundSource,
 ) -> Result<&mut App, PluginError> {
+    if let Some(host) = app.world().get_non_send::<Ui>()
+        && let Some(surface) = host.surfaces.borrow().get(&ui)
+        && let Some(field) = fields
+            .iter()
+            .find(|f| surface.source_contract.paths.contains(f.path.as_ref()))
+    {
+        return Err(binding_error(format!(
+            "UI path {:?} already has a manual binding",
+            field.path
+        )));
+    }
     if let Some(document) = app
         .world()
         .get_resource::<Bindings>()
@@ -400,7 +426,7 @@ fn install<M>(
                 project
                     .in_set(FrameCleanupSet::Prepare)
                     .in_set(UiBindingSet)
-                    .run_if(is_exact_step),
+                    .run_if(needs_cleanup_projection),
             )?;
     }
 
@@ -437,15 +463,26 @@ pub(crate) fn is_exact_step(time: Res<RealTime>, start: Option<Res<FrameExecutio
     start.is_none_or(|start| start.frame() != time.frame)
 }
 
+pub(super) fn needs_cleanup_projection(
+    time: Res<RealTime>,
+    start: Option<Res<FrameExecutionStart>>,
+    #[cfg(feature = "wgpu")] host: Option<nara_ecs::NonSend<Ui>>,
+) -> bool {
+    #[cfg(feature = "wgpu")]
+    if host.is_some_and(|host| host.gpu_contract_changed.get()) {
+        return true;
+    }
+    is_exact_step(time, start)
+}
+
 fn project_resources<R: Resource + UiBindable>(
     host: Option<NonSendMut<Ui>>,
     source: Option<Res<R>>,
     mut bindings: ResMut<Bindings>,
     mut rejections: MessageWriter<UiProjectionRejection>,
 ) {
-    let (Some(mut host), Some(source), Some(projections)) = (
+    let (Some(host), Some(projections)) = (
         host,
-        source,
         bindings
             .projected
             .get_mut(&(TypeId::of::<R>(), BindingKind::Resource)),
@@ -453,18 +490,32 @@ fn project_resources<R: Resource + UiBindable>(
         return;
     };
     for projection in projections {
-        if let Some(mut document) = host.document_mut(projection.ui)
-            && (source.is_changed() || projection.contract != document.contract_revision())
+        let present = source.is_some();
+        if let Some(surface) = host.surfaces.borrow_mut().get_mut(&projection.ui)
+            && (projection.previous != Some((None, present))
+                || source.as_ref().is_some_and(DetectChanges::is_changed)
+                || projection.contract != surface.document.contract_revision())
         {
+            if projection.previous != Some((None, present)) {
+                for field in projection.fields.iter() {
+                    if present {
+                        surface.missing_sources.remove(&field.path);
+                    } else {
+                        surface.missing_sources.insert(field.path.clone());
+                    }
+                }
+                surface.contract_revision = surface.contract_revision.wrapping_add(1);
+            }
+            let document = &mut surface.document;
             projection.contract = document.contract_revision();
             publish_fields(
                 projection.ui,
                 document.data_mut(),
                 &projection.fields,
-                Some(&*source),
+                source.as_deref(),
                 &mut rejections,
             );
-            projection.previous = Some((None, true));
+            projection.previous = Some((None, present));
         }
     }
 }

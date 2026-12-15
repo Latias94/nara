@@ -1436,3 +1436,17 @@ fn preview_cursors_are_independent_and_expired_or_foreign_cursors_reset() {
     assert_eq!(changes.updated, [id(1)]);
     assert!(changes.added.is_empty() && changes.removed.is_empty() && !changes.structural_reset);
 }
+
+#[test]
+fn pinned_inspector_does_not_scan_entire_scene() {
+    let mut scene = document();
+    scene.entities = (1..=2000).rev().map(|i| actor(i, i)).collect();
+    let mut session = EditorSession::new(EditorDocument::new(scene).unwrap(), registry());
+    session.selection_mut().replace([id(1)]);
+    for n in 1..100 {
+        let model = InspectorModel::for_session_targets(&session, &[id(2000), id(2001), id(n)]);
+        assert_eq!(model.targets, [id(2000), id(n)]);
+        assert_eq!(model.components.len(), 2);
+    }
+    assert_eq!(session.selection().entities(), [id(1)]);
+}

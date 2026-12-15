@@ -249,9 +249,6 @@ impl DocumentWorkspace {
         self.validate_saved_reloads(&replacements, &saved_changes)?;
         let projections = self.validate(&self.sources, &replacements, None, true)?;
         self.publish(staged, projections);
-        for session in self.sessions.values_mut() {
-            session.prune_selection();
-        }
         self.prune_records();
         Ok(true)
     }
@@ -301,9 +298,13 @@ impl DocumentWorkspace {
         let steps = if forward { redo } else { undo };
         UndoActionStatus {
             available: self.require_idle().is_ok()
-                && entry
-                    .pair
-                    .is_none_or(|pair| self.partner_step(document, forward, pair).is_ok()),
+                && entry.pair.is_none_or(|pair| {
+                    self.partner_step(document, forward, pair).is_ok()
+                        && !self
+                            .sessions
+                            .values()
+                            .any(|session| session.document.has_disk_conflict())
+                }),
             label: Some(
                 if entry.pair.is_some() {
                     "Apply Prefab Override"
@@ -357,8 +358,15 @@ impl DocumentWorkspace {
         let path = local.document.path().ok_or(EditorError::NoPath)?;
         let lock = super::disk::DocumentLock::acquire(path)?;
         let disk = lock.read(path, local.registry.catalog().components())?;
-        let reload = local.plan_disk_reload(disk, accept_disk)?;
+        let reload = match local.plan_disk_reload(disk, accept_disk) {
+            Err(EditorError::ExternalModification(path)) => {
+                self.session_mut(document)?.document.reload_conflict = Some(path.clone());
+                return Err(EditorError::ExternalModification(path));
+            }
+            other => other?,
+        };
         let Some(disk_scene) = reload.scene() else {
+            self.session_mut(document)?.document.reload_conflict = None;
             return Ok(false);
         };
         let mut staged = local.stage_edit();
@@ -370,6 +378,7 @@ impl DocumentWorkspace {
         }
         staged.saved_revision = Some(staged.history.revision());
         reload.publish(&mut staged.document);
+        staged.document.reload_conflict = None;
         self.validate_saved_reloads(&[(document, &staged)], &BTreeSet::from([document]))?;
         let projections = self.validate(
             &self.sources,
@@ -501,7 +510,8 @@ impl DocumentWorkspace {
         }
         let transaction = PairedTransactionId(DocumentRevision::fresh());
         let (staged, projections) = self.stage_apply(&plan, transaction)?;
-        self.check_baselines()?;
+        self.check_baselines()
+            .inspect_err(|error| self.note_history_conflict(error))?;
         #[cfg(any(unix, windows))]
         self.record_obligation(&plan.target);
         self.pairs.insert(transaction, plan.target);
@@ -693,7 +703,10 @@ impl DocumentWorkspace {
                 &projections[&target.scene],
             )?;
         }
-        self.check_baselines()?;
+        if let Err(error) = self.check_baselines() {
+            self.note_history_conflict(&error);
+            return Err(error);
+        }
         #[cfg(any(unix, windows))]
         {
             self.reject_save_cycles(&replacements, target)?;
@@ -710,7 +723,11 @@ impl DocumentWorkspace {
         replacements: impl IntoIterator<Item = (DocumentId, EditorSession)>,
         projections: Projections,
     ) {
-        self.sessions.extend(replacements);
+        let mut replaced = BTreeSet::new();
+        for (id, session) in replacements {
+            replaced.insert(id);
+            self.sessions.insert(id, session);
+        }
         for (id, (library, projection)) in projections {
             let session = self
                 .sessions
@@ -720,8 +737,14 @@ impl DocumentWorkspace {
             if session.projection != projection {
                 session.projection = projection;
                 session.advance_revision();
-                session.prune_selection();
+                replaced.insert(id);
             }
+        }
+        for id in replaced {
+            self.sessions
+                .get_mut(&id)
+                .expect("published tab")
+                .prune_selection();
         }
         self.proposals.invalidate_consumer_conflicts();
     }
@@ -736,6 +759,21 @@ impl DocumentWorkspace {
         self.pairs.retain(|id, _| reachable.contains(id));
         #[cfg(any(unix, windows))]
         self.prune_obligations();
+    }
+
+    // A failed write or replay can reveal an external modification before the watcher.
+    fn note_history_conflict(&mut self, error: &EditorError) {
+        #[cfg(any(unix, windows))]
+        if let EditorError::ExternalModification(path) = error
+            && let Some(tab) = self
+                .sessions
+                .values_mut()
+                .find(|s| s.document.path() == Some(path))
+        {
+            tab.document.reload_conflict = Some(path.clone());
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = error;
     }
 
     fn check_baselines(&self) -> Result<(), EditorError> {

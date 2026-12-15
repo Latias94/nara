@@ -4,7 +4,25 @@ impl EditorApp {
         let Some(action) = action(cmd_id) else {
             return false;
         };
-        if !action.enabled(self.workspace.as_ref()) {
+        if !action.enabled(self.workspace.as_ref())
+            || (self.viewport.dragging()
+                && matches!(
+                    action.command,
+                    Command::Frame
+                        | Command::Select
+                        | Command::Move
+                        | Command::Rotate
+                        | Command::Scale
+                        | Command::Brush
+                        | Command::ToggleMode
+                        | Command::ToggleProjection
+                        | Command::ToggleSpace
+                        | Command::CreateEntity
+                        | Command::DeleteSelection
+                        | Command::Undo
+                        | Command::Redo
+                ))
+        {
             return false;
         }
         let mut changed = false;
@@ -68,6 +86,8 @@ impl EditorApp {
                 self.viewport.toggle_mode();
                 changed = true;
             }
+            Command::ToggleProjection => changed = self.viewport.toggle_projection(),
+            Command::ToggleSpace => changed = self.viewport.toggle_space(),
             Command::ToggleGrid => {
                 self.viewport.show_grid = !self.viewport.show_grid;
                 self.viewport.mark_dirty();

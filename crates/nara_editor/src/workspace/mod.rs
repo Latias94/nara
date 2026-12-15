@@ -414,6 +414,45 @@ impl Workspace {
         true
     }
 
+    pub fn place_3d(
+        &mut self,
+        path: &VfsPath,
+        preview: nara_editor_core::viewport3d::PlacementPreview3D,
+    ) -> Result<()> {
+        use nara_scene::authoring::{PrefabInstance, SceneDocument};
+        let asset = self
+            .project
+            .asset_reference(path)
+            .context("Asset is not indexed")?;
+        let entity =
+            EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).context("Invalid entity ID")?;
+        let document = self.active_tab().id;
+        if self.project.asset_importer(asset.id) == Some(nara_asset::PREFAB_IMPORTER)
+            && !self.session().prefab_sources().contains_key(&asset.id)
+        {
+            let mut probe = SceneDocument::new(document);
+            let mut row = SceneEntity::new(entity, "Placement");
+            row.prefab = Some(PrefabInstance::new(asset.id));
+            probe.entities.push(row);
+            let prefabs = self.project.reload_workspace_prefabs(
+                [&probe],
+                self.session().registry().catalog().components(),
+                &self.documents.open_sources().collect(),
+            )?;
+            self.documents.reload_sources(document, None, prefabs)?;
+        }
+        let command = nara_editor_core::viewport3d::project_asset_drop_command_3d(
+            &self.project,
+            self.session(),
+            entity,
+            asset.id,
+            preview,
+        )?;
+        anyhow::ensure!(self.apply(command), "Could not place asset");
+        self.select([entity]);
+        Ok(())
+    }
+
     pub fn create_3d(&mut self, position: nara_core::Vec3) -> Option<EntityUuid> {
         let id = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).ok()?;
         let mut row = SceneEntity::new(id, "New 3D Entity");

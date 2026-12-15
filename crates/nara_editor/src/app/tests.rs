@@ -484,6 +484,21 @@ fn offscreen_reference_viewports_publish_and_reuse_gpu_textures() {
                 None,
             )
             .unwrap();
+            let scene = &mut panes.scene;
+            let input =
+                SurfaceFrameInput::new(scene.root, ViewportMetrics::new([1440., 900.]), 1., 0.);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut render = |app: &mut EditorApp| {
+                app.viewport.request_frames(1);
+                let before = app.viewport.stats().rendered_frames;
+                while before == app.viewport.stats().rendered_frames {
+                    assert!(Instant::now() < deadline, "{:?}", app.viewport.last_error);
+                    app.prepare_frame(SCENE, scene, &mut gpu, input, &mut text);
+                    scene.step_with_app(SCENE, input, &mut text, app).unwrap();
+                }
+                app.viewport.presented();
+            };
+            render(&mut app);
             if mode == ViewportMode::ThreeD {
                 let ws = app.workspace.as_mut().unwrap();
                 let target = ws
@@ -502,20 +517,6 @@ fn offscreen_reference_viewports_publish_and_reuse_gpu_textures() {
                 assert_eq!(app.viewport.pick_3d(point), Some(target.id));
                 assert!(ws.select([target.id]));
             }
-            let scene = &mut panes.scene;
-            let input =
-                SurfaceFrameInput::new(scene.root, ViewportMetrics::new([1440., 900.]), 1., 0.);
-            let deadline = Instant::now() + Duration::from_secs(30);
-            let mut render = |app: &mut EditorApp| {
-                app.viewport.request_frames(1);
-                let before = app.viewport.stats().rendered_frames;
-                while before == app.viewport.stats().rendered_frames {
-                    assert!(Instant::now() < deadline, "{:?}", app.viewport.last_error);
-                    app.prepare_frame(SCENE, scene, &mut gpu, input, &mut text);
-                    scene.step_with_app(SCENE, input, &mut text, app).unwrap();
-                }
-            };
-            render(&mut app);
             while mode == ViewportMode::TwoD
                 && app.viewport.stats().extraction.extracted_sprites <= 16
             {

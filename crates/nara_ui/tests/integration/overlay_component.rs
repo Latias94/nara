@@ -356,3 +356,146 @@ fn unified_world_component_mount_preflights_all_fields_before_registration() {
     let path = doc.data().find_path("hud.score").unwrap();
     assert_eq!(doc.data().get(path), Some(&UiValue::I64(17)));
 }
+
+#[derive(Resource, UiBindable)]
+struct ProjectedScore {
+    score: i32,
+}
+
+#[test]
+fn fixed_step_retires_world_mount_bindings_and_diagnostics() {
+    use nara_core::{Mat4, Vec2};
+    use nara_ui::{Extent2d, UiBinding, UiBindingDiagnostics, UiMount, WorldUiMount};
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        InputPlugin,
+        nara_scene::spatial::Spatial3dPlugin,
+        UiPlugin,
+    ))
+    .unwrap();
+    let size = Extent2d::new(32, 32).unwrap();
+    let id = UiMount::world(document(), Mat4::IDENTITY, Vec2::ONE, size)
+        .with_binding(UiBinding::resource::<ProjectedScore>("hud"))
+        .mount(&mut app)
+        .unwrap();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn(WorldUiMount::from_ui_id(id, Vec2::ONE, size))
+        .id();
+    let step = |app: &mut App| app.step_fixed(Duration::from_millis(16)).unwrap();
+    step(&mut app);
+    assert_eq!(app.world().non_send::<Ui>().world_ui_id(entity), Some(id));
+    assert!(
+        !app.world()
+            .resource::<UiBindingDiagnostics>()
+            .entries
+            .is_empty()
+    );
+    app.world_mut().unwrap().despawn(entity);
+    step(&mut app);
+    assert!(app.world().non_send::<Ui>().document(id).is_none());
+    assert!(
+        app.world()
+            .resource::<UiBindingDiagnostics>()
+            .entries
+            .is_empty()
+    );
+    step(&mut app);
+    assert!(
+        app.world()
+            .resource::<UiBindingDiagnostics>()
+            .entries
+            .is_empty()
+    );
+}
+
+#[test]
+fn restricted_bundle_contract_honors_host_allowlist() {
+    let doc = UiDocument::from_fretb_with_bindings(
+        include_bytes!("../fixtures/control_reload.fretb"),
+        "Hud",
+        nara_ui::FretHostBindings {
+            externs: vec!["label".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        doc.host_contract(),
+        nara_ui::UiDataSource::default().with_path("label")
+    );
+}
+
+#[test]
+fn resource_removal_and_reinsertion_refresh_projection_state() {
+    use nara_ui::{UiBinding, UiBindingDiagnostics, UiBindingIssue, UiMount};
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, InputPlugin, UiPlugin))
+        .unwrap();
+    app.insert_resource(ProjectedScore { score: 42 }).unwrap();
+    let id = UiMount::screen(document())
+        .with_binding(UiBinding::resource::<ProjectedScore>("hud"))
+        .mount(&mut app)
+        .unwrap();
+    let check = |app: &mut App, score: Option<i64>| {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let diagnostics = app.world().resource::<UiBindingDiagnostics>();
+        assert_eq!(
+            diagnostics.entries.iter().any(|entry| entry.ui == id
+                && entry.path == "hud.score"
+                && entry.issue == UiBindingIssue::MissingSource),
+            score.is_none()
+        );
+        let doc = app.world().non_send::<Ui>().document(id).unwrap();
+        let value = doc
+            .data()
+            .get(doc.data().find_path("hud.score").unwrap())
+            .unwrap();
+        if let Some(score) = score {
+            assert_eq!(value, &UiValue::I64(score));
+        } else {
+            assert!(matches!(value, UiValue::Null | UiValue::I64(0)));
+        }
+        diagnostics.revision
+    };
+    let initial = check(&mut app, Some(42));
+    app.world_mut().unwrap().remove_resource::<ProjectedScore>();
+    assert_eq!(check(&mut app, None), initial + 1);
+    assert_eq!(check(&mut app, None), initial + 1);
+    app.world_mut()
+        .unwrap()
+        .insert_resource(ProjectedScore { score: 19 });
+    assert_eq!(check(&mut app, Some(19)), initial + 2);
+}
+
+#[test]
+fn invalid_world_geometry_and_manual_path_conflicts_leave_no_registration() {
+    use nara_core::{Mat4, Vec2};
+    use nara_ui::{Extent2d, UiBinding, UiDataSource, UiMount};
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, InputPlugin, UiPlugin))
+        .unwrap();
+    let invalid = [0., -1., f32::NAN].map(|x| {
+        UiMount::world(
+            document(),
+            Mat4::IDENTITY,
+            Vec2::new(x, 1.),
+            Extent2d::new(2, 2).unwrap(),
+        )
+    });
+    for mount in invalid.into_iter().chain([UiMount::screen(document())
+        .with_data_source(UiDataSource::default().with_path("hud.score"))])
+    {
+        let id = mount.id();
+        assert!(matches!(
+            mount
+                .with_binding(UiBinding::resource::<ProjectedScore>("hud"))
+                .mount(&mut app),
+            Err(nara_app::PluginError::SetupFailed { .. })
+        ));
+        assert!(app.world().non_send::<Ui>().document(id).is_none());
+        app.bind_ui_resource::<ProjectedScore>(id, "hud").unwrap();
+    }
+}

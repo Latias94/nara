@@ -447,7 +447,10 @@ impl UiDocument {
                         .externs()
                         .unwrap_or_default()
                         .into_iter()
-                        .filter(|e| !e.is_secret())
+                        .filter(|e| {
+                            !e.is_secret()
+                                && program.bindings.externs.iter().any(|name| name == e.name)
+                        })
                         .map(|e| e.name.to_owned()),
                 );
                 contract.actions.extend(
@@ -455,11 +458,9 @@ impl UiDocument {
                         .image
                         .actions()
                         .into_iter()
-                        .filter_map(|a| a.name.map(str::to_owned)),
+                        .filter_map(|a| a.name.map(str::to_owned))
+                        .filter(|name| program.bindings.actions.contains(name)),
                 );
-                contract
-                    .actions
-                    .extend(program.bindings.actions.iter().cloned());
             }
             #[cfg(feature = "fret-source")]
             DocumentMount::Source(mount) => {

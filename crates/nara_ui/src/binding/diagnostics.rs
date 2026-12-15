@@ -1,7 +1,7 @@
 use super::ecs::Bindings;
 use crate::{Ui, UiId};
 use nara_app::{App, CoreStage, FrameCleanup, FrameCleanupSet, PluginError};
-use nara_ecs::{IntoScheduleConfigs, NonSend, Res, ResMut, Resource};
+use nara_ecs::{IntoScheduleConfigs, NonSend, ResMut, Resource};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Contract for values supplied manually and actions consumed through `UiActionEvent`.
@@ -38,6 +38,7 @@ impl Ui {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum UiBindingIssue {
     MissingState,
+    MissingSource,
     MissingAction,
     UndeclaredBinding,
 }
@@ -75,17 +76,23 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
             validate
                 .in_set(FrameCleanupSet::Prepare)
                 .after(super::UiBindingSet)
-                .run_if(super::is_exact_step),
+                .run_if(super::ecs::needs_cleanup_projection),
         )?;
     Ok(())
 }
 
 fn validate(
     host: NonSend<Ui>,
-    bindings: Option<Res<Bindings>>,
+    bindings: Option<ResMut<Bindings>>,
+    overlays: nara_ecs::Query<
+        &crate::UiOverlay,
+        nara_ecs::bevy_ecs::query::Allow<nara_ecs::Disabled>,
+    >,
     mut checked: ResMut<Checked>,
     mut output: ResMut<UiBindingDiagnostics>,
 ) {
+    #[cfg(feature = "wgpu")]
+    host.gpu_contract_changed.set(false);
     let surfaces = host.surfaces.borrow();
     let mut changed = checked.0.len() != surfaces.len();
     for (&ui, surface) in surfaces.iter() {
@@ -117,6 +124,9 @@ fn validate(
                 push(path, UiBindingIssue::MissingState);
             }
         }
+        for path in &surface.missing_sources {
+            push(path, UiBindingIssue::MissingSource);
+        }
         for name in declared.actions.difference(&source.actions) {
             push(name, UiBindingIssue::MissingAction);
         }
@@ -129,7 +139,14 @@ fn validate(
         checked.0.insert(ui, CheckedDocument { key, entries });
     }
     if changed {
+        let count = checked.0.len();
         checked.0.retain(|id, _| surfaces.contains_key(id));
+        // Exact steps can retire world surfaces after FrameIntent has already pruned.
+        if count != checked.0.len()
+            && let Some(mut bindings) = bindings
+        {
+            bindings.prune(&host, &overlays);
+        }
         let entries: Vec<_> = checked
             .0
             .values()

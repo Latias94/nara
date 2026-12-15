@@ -168,6 +168,10 @@ impl<T: Schema + Copy + Default + PartialEq, A: Copy + Default> GizmoSession<T, 
         }))
     }
 
+    pub(crate) fn single_target(&self) -> bool {
+        self.targets.len() == 1
+    }
+
     pub(crate) fn apply(
         &mut self,
         target: &mut impl GestureTarget,

@@ -20,6 +20,10 @@ impl EditorApp {
         }
 
         if !response.consumed
+            && !response.suppressed
+            && !response.accepts_text
+            && !response.ime_owned
+            && !self.viewport.dragging()
             && (id == SCENE || id == HIERARCHY)
             && let Some(InputEvent::KeyDown { stroke, .. }) = event
             && stroke.modifiers == Modifiers::default()
@@ -49,6 +53,38 @@ impl EditorApp {
             let action = published.action;
             let edit_key = ui.controls.edit_key_for_action(&action);
             match &action {
+                UiAction::DragDrop {
+                    target, payload, ..
+                } if id == SCENE
+                    && *target == self.viewport_node
+                    && i64::from(payload.kind.0) == crate::panels::assets::ASSET_DRAG_KIND =>
+                {
+                    if let [key] = payload.handles.as_slice()
+                        && let Some(path) = self.assets_panel.path_for_key(*key).cloned()
+                        && let Some(ws) = &mut self.workspace
+                    {
+                        let drop_point = match event {
+                            Some(InputEvent::PointerUp { point, .. }) => Some(*point),
+                            _ => ui.tree.pointer_position_in_for_device(
+                                ui.root,
+                                response.pointer_device,
+                                fret_core::PointerId::Mouse,
+                            ),
+                        };
+                        let point = drop_point.zip(ui.tree.bounds(*target)).map(|(point, b)| {
+                            nara_editor_core::viewport::PanelPoint(nara_core::Vec2::new(
+                                point[0] - b.x,
+                                point[1] - b.y,
+                            ))
+                        });
+                        mutated |= self.viewport.place_asset(
+                            ws,
+                            path,
+                            point,
+                            ui.tree.input_modifiers().shift,
+                        );
+                    }
+                }
                 UiAction::Trigger {
                     action: action_id,
                     payload,
@@ -151,7 +187,7 @@ impl EditorApp {
                                 && ws.switch_tab(tab.id)
                             {
                                 self.viewport
-                                    .detect_scene_mode(ws.session().document().scene());
+                                    .detect_scene_mode(ws.session().preview_scene());
                                 mutated = true;
                             }
                         }
@@ -390,7 +426,7 @@ impl EditorApp {
                                 && ws.open_asset(&path)
                             {
                                 self.viewport
-                                    .detect_scene_mode(ws.session().document().scene());
+                                    .detect_scene_mode(ws.session().preview_scene());
                                 mutated = true;
                             }
                         }
@@ -400,8 +436,12 @@ impl EditorApp {
                                 &mut self.workspace,
                             ) && let Some(path) = self.assets_panel.path_for_key(key).cloned()
                             {
-                                let center = self.viewport.camera_2d.center().0;
-                                mutated |= ws.create(center, Some(path), None).is_some();
+                                mutated |= self.viewport.place_asset(
+                                    ws,
+                                    path,
+                                    None,
+                                    ui.tree.input_modifiers().shift,
+                                );
                             }
                         }
                         "nara.assets.refresh" => {

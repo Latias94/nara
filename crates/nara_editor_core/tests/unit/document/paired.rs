@@ -1109,3 +1109,56 @@ fn failed_schema_refresh_keeps_every_open_session_and_revision() {
         );
     }
 }
+
+#[test]
+fn paired_history_status_tracks_known_disk_conflicts() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new(Some(folder.path()));
+    apply_override(&mut fixture, &[10, 11]);
+    let Fixture {
+        mut workspace,
+        first,
+        source,
+        sibling,
+        ..
+    } = fixture;
+    for forward in [false, true] {
+        let tab = workspace.session(sibling).unwrap();
+        let path = tab.document.path().unwrap().to_owned();
+        let mut replacement = tab.document.scene.clone();
+        replacement.entities[0].name.push('x');
+        replacement.write(&path).unwrap();
+        assert!(workspace.history_status(first, forward).available);
+        assert!(matches!(
+            workspace.step_history(source, forward),
+            Err(EditorError::ExternalModification(_))
+        ));
+        assert!(!workspace.history_status(first, forward).available);
+        assert!(!workspace.history_status(source, forward).available);
+        assert!(workspace.reload_document(sibling).unwrap());
+        assert!(workspace.history_status(first, forward).available);
+        assert!(workspace.step_history(first, forward).unwrap());
+    }
+}
+
+#[test]
+fn reload_removes_deleted_range_anchor() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("anchor.scene.ron");
+    let mut scene = doc(8);
+    scene.entities = vec![SceneEntity::new(id(1), "A"), SceneEntity::new(id(2), "B")];
+    let mut workspace = DocumentWorkspace::new();
+    let tab = workspace
+        .open_scene(session(scene.clone(), Some(&path)))
+        .unwrap();
+    let selection = workspace.selection_mut(tab).unwrap();
+    selection.replace([id(1)]);
+    selection.select(id(2), crate::SelectionMode::Range, &[id(2)]);
+    assert_eq!(selection.anchor(), Some(id(1)));
+    scene.entities.remove(0);
+    scene.write(&path).unwrap();
+    assert!(workspace.reload_document(tab).unwrap());
+    let selection = workspace.session(tab).unwrap().selection();
+    assert_eq!(selection.entities(), [id(2)]);
+    assert_eq!(selection.anchor(), Some(id(2)));
+}

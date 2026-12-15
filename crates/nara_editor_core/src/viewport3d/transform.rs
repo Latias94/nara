@@ -75,7 +75,8 @@ impl GizmoSelection3d {
 
     /// Applies a cumulative delta against the press snapshot. The captured inverse parent
     /// affine maps world motion to each local translation. Rotation and scale work about the
-    /// shared pivot. When their conjugated local basis has shear, orthogonalization keeps the
+    /// shared pivot. Local scaling about a single origin preserves the exact authored pose.
+    /// Axis scales that require a sheared local pose are rejected. For rotations the fit keeps the
     /// first transformed axis and the perpendicular components of the others in X, Y, Z order.
     /// Axes with zero authored scale are considered last. The fit preserves the translation
     /// and the starting scale signs, and stores the representable rotation and diagonal scale.
@@ -135,10 +136,36 @@ impl GizmoSelection3d {
             }
             _ => return Err(GizmoTransformError::InvalidDelta),
         }
+        let local_scale = match delta {
+            GizmoDelta3d::Scale(factors)
+                if self.gizmo.space() == super::GizmoSpace::Local
+                    && self.gesture.single_target() =>
+            {
+                Some(factors)
+            }
+            _ => None,
+        };
         let linear_delta = linear - identity;
         let pivot = self.gizmo.pivot().as_dvec3();
         self.gesture
             .apply(session, |entity, original, parent_world| {
+                if let Some(factors) = local_scale {
+                    let origin = Vec3::from((parent_world * original.affine()).translation);
+                    if origin == self.gizmo.pivot() {
+                        let scale = original.scale * factors;
+                        if !scale.is_finite()
+                            || (original.scale.cmpne(Vec3::ZERO) & scale.cmpeq(Vec3::ZERO)).any()
+                        {
+                            return Err(GizmoTransformError::InvalidTransform(entity));
+                        }
+                        return Ok(Transform3d { scale, ..original });
+                    }
+                    if uniform_scale.is_none()
+                        && Transform3d::try_from_affine(parent_world * original.affine()).is_none()
+                    {
+                        return Err(GizmoTransformError::InvalidTransform(entity));
+                    }
+                }
                 let parent = parent_world.as_daffine3();
                 let inverse_parent = parent.matrix3.inverse();
                 let local_origin = original.translation.as_dvec3();
@@ -157,6 +184,17 @@ impl GizmoSelection3d {
                     let orientation = original_orientation.as_dquat().normalize();
                     let basis = [identity.x_axis, identity.y_axis, identity.z_axis]
                         .map(|axis| axes * (orientation * axis));
+                    if self.gizmo.mode() == GizmoMode3d::Scale {
+                        for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                            if original.scale[a] != 0.
+                                && original.scale[b] != 0.
+                                && basis[a].dot(basis[b]).abs()
+                                    > 1e-6 * basis[a].length() * basis[b].length()
+                            {
+                                return Err(invalid());
+                            }
+                        }
+                    }
                     let mut order = [0, 1, 2];
                     order.sort_by_key(|&axis| original.scale[axis] == 0.0);
                     let [first, second, third] = order;
