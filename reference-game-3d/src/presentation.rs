@@ -98,6 +98,7 @@ pub(crate) fn install_camera(app: &mut App, target: RenderTarget) -> GameResult<
                 ..Default::default()
             },
             GtaoSettings {
+                enabled: true,
                 radius: 0.85,
                 intensity: 0.60,
             },

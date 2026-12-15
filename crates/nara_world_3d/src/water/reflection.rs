@@ -474,7 +474,7 @@ pub(crate) fn install_planar_reflection_extraction(app: &mut App) -> Result<(), 
 
 fn rebase_planar_reflection_rigs(
     event: Res<WorldOriginRebaseEvent>,
-    mut rigs: Query<&mut WaterPlanarReflectionRig3d>,
+    mut rigs: Query<&mut WaterPlanarReflectionRig3d, nara_ecs::Allow<nara_ecs::Disabled>>,
 ) {
     for mut rig in &mut rigs {
         rig.plane_origin -= event.delta;
@@ -525,8 +525,17 @@ fn extract_planar_reflections(world: &mut World) {
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    for image in stale_images {
-        retire_managed_reflection(world, &mut managed, image, true);
+    if !stale_images.is_empty() {
+        // A disabled rig still owns its producer. Only the default query above may schedule
+        // a draw. Look through disabling filters only when an image would be retired.
+        let all_rigs = nara_ecs::query_including_disabled::<&WaterPlanarReflectionRig3d, ()>(world);
+        managed
+            .seen_images
+            .extend(all_rigs.iter_manual(world).map(|rig| rig.target.image()));
+        for image in stale_images {
+            let permanent = !managed.seen_images.contains(&image);
+            retire_managed_reflection(world, &mut managed, image, permanent);
+        }
     }
 
     if managed.rigs_scratch.is_empty() {

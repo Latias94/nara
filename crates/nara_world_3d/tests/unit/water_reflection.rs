@@ -221,3 +221,82 @@ fn producer_cuts_follow_the_primary_and_change_once_on_a_camera_swap() {
         .unwrap();
     assert_eq!(cuts(&world), (cut, switched.1));
 }
+
+#[test]
+fn disabled_planar_reflection_rig_preserves_producer_camera_and_reappears_on_enable() {
+    use nara_ecs::Disabled;
+    use nara_render_3d::Projection3d;
+    use nara_scene::spatial::Transform3d;
+
+    let mut world = World::new();
+    let extent = Extent2d::new(64, 64).unwrap();
+    let mut rig =
+        WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent).unwrap();
+    let mut water = Water3d::default();
+    let binding = rig.bind_water(&mut water);
+    world.spawn((water, binding));
+    let owner = world.spawn(rig).id();
+    let camera = world.spawn((Camera3d::default(), RenderLayers::ALL)).id();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let pose = Transform3d::from_translation(Vec3::new(0., 3., 6.))
+        .try_looking_at(Vec3::ZERO, Vec3::Y)
+        .unwrap()
+        .affine()
+        .into();
+    let main = ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        camera,
+        RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
+        viewport,
+        Projection3d::Perspective {
+            fov_y: 0.7,
+            near: 0.1,
+            far: None,
+        }
+        .view_mapping(pose, viewport)
+        .unwrap(),
+        0,
+        None,
+    );
+
+    let extract_views = |world: &mut World| -> usize {
+        let mut views = AdditionalViews::default();
+        views.extend(ViewDimension::ThreeD, [main]);
+        world.insert_resource(views);
+        extract_planar_reflections(world);
+        world
+            .resource::<AdditionalViews>()
+            .views(ViewDimension::ThreeD)
+            .unwrap()
+            .len()
+    };
+
+    let first = extract_views(&mut world);
+    world.entity_mut(owner).insert(Disabled);
+    let disabled = extract_views(&mut world);
+    assert!(world.get::<Camera3d>(rig.camera_entity).is_some());
+    world.entity_mut(owner).remove::<Disabled>();
+    let reenabled = extract_views(&mut world);
+    assert_eq!([first, disabled, reenabled], [2, 1, 2]);
+    assert!(world.get::<Camera3d>(rig.camera_entity).is_some());
+
+    // Actual despawn permanently retires the managed camera.
+    world.despawn(owner);
+    let despawned = extract_views(&mut world);
+    assert_eq!(despawned, 1);
+    assert!(world.get::<Camera3d>(rig.camera_entity).is_none());
+}
+
+#[test]
+fn manually_held_rig_survives_automatic_extraction() {
+    let mut world = World::new();
+    let rig = WaterPlanarReflectionRig3d::create(
+        &mut world,
+        Vec3::ZERO,
+        Vec3::Y,
+        Extent2d::new(64, 64).unwrap(),
+    )
+    .unwrap();
+    extract_planar_reflections(&mut world);
+    assert!(world.get::<Camera3d>(rig.camera_entity).is_some());
+}

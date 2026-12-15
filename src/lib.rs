@@ -283,7 +283,9 @@ pub mod prelude {
         feature = "presentation-ui",
         feature = "render-wgpu"
     ))]
-    pub use nara_render_data::{AlphaMode, RenderLayers, builtin_render_data_schemas};
+    pub use nara_render_data::{
+        AlphaMode, RenderLayers, builtin_render_data_schemas, prelude::*,
+    };
     #[cfg(any(
         feature = "runtime-2d",
         feature = "camera-rig-3d",

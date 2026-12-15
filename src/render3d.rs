@@ -16,7 +16,8 @@ pub use nara_gi_3d::{
 };
 #[cfg(feature = "render-3d")]
 pub use nara_post_process_3d::{
-    InkCreasePass3d, InkCreaseSettings3d, PainterlyPass3d, PainterlySettings3d, PostProcess3dPlugin,
+    InkCreasePass3d, InkCreaseSettings3d, MultiPassEffect, PainterlyPass3d, PainterlySettings3d,
+    PostProcess3dPlugin,
 };
 pub use nara_render_3d::*;
 
@@ -46,8 +47,8 @@ pub mod prelude {
     };
     #[cfg(feature = "render-3d")]
     pub use super::{
-        InkCreasePass3d, InkCreaseSettings3d, PainterlyPass3d, PainterlySettings3d,
-        PostProcess3dPlugin, Render3dPlugin,
+        InkCreasePass3d, InkCreaseSettings3d, MultiPassEffect, PainterlyPass3d,
+        PainterlySettings3d, PostProcess3dPlugin, Render3dPlugin,
     };
     pub use nara_render_3d::prelude::*;
 }
