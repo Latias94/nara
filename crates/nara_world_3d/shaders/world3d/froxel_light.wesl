@@ -50,7 +50,7 @@ import package::world3d::froxel_grid::{
     let rotation = shadow_rotation(pixel);
     // Fog samples are points in a medium, so they have no receiver normal or tangent plane.
     let point = vec3f(0.0);
-    let gradients = MaterialGradients(point, point, vec4f(0.0), vec4f(0.0), 0.0);
+    let gradients = MaterialGradients(point, point, vec4f(0.0), vec4f(0.0), 0.0, 1.0);
     let local_range = cluster_lights(pixel, world);
     let count = view.counts.w + local_range.y - local_range.x;
     let cloud = cloud_shadow_visibility(cloud_map, cloud_sampler, fog.cloud_bounds, relative.xz);

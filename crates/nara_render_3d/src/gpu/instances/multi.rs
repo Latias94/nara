@@ -44,6 +44,7 @@ struct CachedHost {
     // The order slice is the stable ordinal -> dense slot mapping. Compaction repairs
     // it in place. A shifted prefix or a rejected transform forces a full rebuild.
     start: Option<usize>,
+    caster_buckets: Vec<Aabb3d>,
     seen: bool,
 }
 
@@ -73,6 +74,13 @@ impl InstanceTable {
             .into_iter()
             .flat_map(|cached| &cached.fingerprint.levels)
             .flatten()
+    }
+
+    pub(in crate::gpu) fn multi_caster_buckets(&self, entity: Entity) -> Option<&[Aabb3d]> {
+        self.multi
+            .hosts
+            .get(&entity)
+            .map(|cached| cached.caster_buckets.as_slice())
     }
 }
 
@@ -243,12 +251,27 @@ impl MultiExtractor {
                 )?;
                 ordinal += 1;
             }
+            let mut caster_buckets = self
+                .hosts
+                .remove(&entity.id())
+                .filter(|cached| {
+                    dirty.is_empty()
+                        && deformation.is_none()
+                        && cached.start == Some(start)
+                        && cached.fingerprint == fingerprint
+                })
+                .map(|cached| cached.caster_buckets)
+                .unwrap_or_default();
+            if caster_buckets.is_empty() && start < table.live {
+                caster_buckets = build_caster_buckets(table, start..table.live);
+            }
             self.hosts.insert(
                 entity.id(),
                 CachedHost {
                     fingerprint,
                     revision: multi.instances.revision(),
                     start: (table.live == start + records.len()).then_some(start),
+                    caster_buckets,
                     seen: true,
                 },
             );
@@ -260,4 +283,40 @@ impl MultiExtractor {
 
 fn union_bounds(a: Aabb3d, b: Aabb3d) -> Aabb3d {
     Aabb3d::new(a.min().min(b.min()), a.max().max(b.max())).expect("finite AABB union")
+}
+
+fn build_caster_buckets(table: &InstanceTable, order_range: std::ops::Range<usize>) -> Vec<Aabb3d> {
+    const GRID: usize = 8;
+    let count = order_range.len();
+    if count <= GRID * GRID {
+        return table.order[order_range]
+            .iter()
+            .filter_map(|&slot| table.draws[slot].bounds)
+            .collect();
+    }
+    let mut overall: Option<Aabb3d> = None;
+    for &slot in &table.order[order_range.clone()] {
+        if let Some(b) = table.draws[slot].bounds {
+            overall = Some(overall.map_or(b, |acc| union_bounds(acc, b)));
+        }
+    }
+    let Some(overall) = overall else {
+        return Vec::new();
+    };
+    let span_x = (overall.max().x - overall.min().x).max(1e-3);
+    let span_z = (overall.max().z - overall.min().z).max(1e-3);
+    let mut cells: [Option<Aabb3d>; GRID * GRID] = [None; GRID * GRID];
+    for &slot in &table.order[order_range] {
+        let Some(b) = table.draws[slot].bounds else {
+            continue;
+        };
+        let c = b.center();
+        let gx = (((c.x - overall.min().x) / span_x) * GRID as f32).clamp(0.0, (GRID - 1) as f32)
+            as usize;
+        let gz = (((c.z - overall.min().z) / span_z) * GRID as f32).clamp(0.0, (GRID - 1) as f32)
+            as usize;
+        let cell = &mut cells[gz * GRID + gx];
+        *cell = Some(cell.map_or(b, |acc| union_bounds(acc, b)));
+    }
+    cells.into_iter().flatten().collect()
 }

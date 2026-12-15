@@ -7,10 +7,10 @@ use nara_render_3d::{
     RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage, ViewBlackboard,
 };
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, RenderViewId,
+    ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId,
     gpu::{
-        GraphResourceKey, PooledTextureDescriptor, WgpuRenderError, bind_group, buffer_binding,
-        texture_binding,
+        GpuAllocationId, GraphResourceKey, PooledTextureDescriptor, ResidencyBindGroupCache,
+        ViewResourceMap, ViewTarget, WgpuRenderError, bind_group, buffer_binding, texture_binding,
     },
 };
 
@@ -26,10 +26,21 @@ pub(super) const ENTRIES: [wgpu::BindGroupLayoutEntry; 3] = [
     super::compute_entry(2, super::storage(wgpu::TextureFormat::R32Float)),
 ];
 
+type SscsViewKey = (RenderTarget, RenderViewId);
+type SscsGroupKey = [(wgpu::TextureView, Option<GpuAllocationId>); 2];
+
+struct SscsViewGpu {
+    recording_stamp: RenderPresentationStamp,
+    published_stamp: Option<RenderPresentationStamp>,
+    uniform: wgpu::Buffer,
+    groups: ResidencyBindGroupCache<SscsGroupKey>,
+}
+
 #[derive(Default)]
 pub(super) struct ContactShadows {
     settings: HashMap<RenderViewId, SscsSettings>,
     pipeline: Option<wgpu::ComputePipeline>,
+    views: ViewResourceMap<SscsViewKey, SscsViewGpu>,
 }
 
 #[repr(C)]
@@ -73,6 +84,18 @@ impl RenderFeature3d for ContactShadows {
     }
     fn extract_inspected(&mut self, _world: &World, _frames: &[&RenderFramePacket]) {}
 
+    fn begin_frame_extraction(
+        &mut self,
+        _world: &World,
+        frames: &[&RenderFramePacket],
+        complete: bool,
+    ) {
+        self.views.begin(ViewTarget::Output, frames, complete, |v| {
+            v.groups.begin_frame();
+            true
+        });
+    }
+
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
         self.settings.contains_key(&view.id)
     }
@@ -103,11 +126,11 @@ impl RenderFeature3d for ContactShadows {
         let depth = view.opaque_depth.ok_or(WgpuRenderError::InvalidTarget(
             "contact shadows require resolved depth",
         ))?;
-        let (output, _) = board.write(Render3dShared::CONTACT_SHADOWS)?;
+        let (output, output_id) = board.write(Render3dShared::CONTACT_SHADOWS)?;
         let extent = viewport_extent(view.view).ok_or(WgpuRenderError::InvalidTarget(
             "invalid contact shadow viewport",
         ))?;
-        let uniform = ContactView {
+        let uniform_data = ContactView {
             camera: ScreenCamera::new(view),
             toward_light: caster.toward_light.extend(0.0).to_array(),
             settings: [
@@ -118,28 +141,55 @@ impl RenderFeature3d for ContactShadows {
             ],
             caster: [caster.index + 1, settings.step_count, 0, 0],
         };
-        let uniform = gpu.upload_buffer(
-            LABEL,
-            wgpu::BufferUsages::UNIFORM,
-            bytemuck::bytes_of(&uniform),
-        )?;
         let pipeline = self.pipeline.get_or_insert_with(|| {
             super::compute_pipeline(gpu.device(), LABEL, crate::shader::SSCS, &ENTRIES)
         });
-        let group = bind_group(
-            gpu.device(),
-            LABEL,
-            &pipeline.get_bind_group_layout(0),
-            &[
-                buffer_binding(
-                    0,
-                    &uniform,
-                    0,
-                    wgpu::BufferSize::new(size_of::<ContactView>() as u64),
-                ),
-                texture_binding(1, depth),
-                texture_binding(2, output),
-            ],
+        let stamp = gpu.frame_packet().presentation_stamp();
+        let key = (gpu.frame_packet().target().logical_id(), view.view.id);
+        let view_gpu = self.views.prepare(
+            key,
+            stamp,
+            |_| true,
+            || SscsViewGpu {
+                recording_stamp: stamp,
+                published_stamp: None,
+                uniform: gpu.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(LABEL),
+                    size: size_of::<ContactView>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                groups: ResidencyBindGroupCache::new(8, 3),
+            },
+        );
+        view_gpu.recording_stamp = stamp;
+        gpu.write_buffer(&view_gpu.uniform, 0, bytemuck::bytes_of(&uniform_data));
+        let group_key: SscsGroupKey = [
+            (depth.clone(), view.opaque_depth_residency),
+            (output.clone(), Some(output_id)),
+        ];
+        let device = gpu.device();
+        let uniform_buf = &view_gpu.uniform;
+        let group = view_gpu.groups.optional(
+            group_key,
+            [view.opaque_depth_residency, Some(output_id)],
+            || {
+                bind_group(
+                    device,
+                    LABEL,
+                    &pipeline.get_bind_group_layout(0),
+                    &[
+                        buffer_binding(
+                            0,
+                            uniform_buf,
+                            0,
+                            wgpu::BufferSize::new(size_of::<ContactView>() as u64),
+                        ),
+                        texture_binding(1, depth),
+                        texture_binding(2, output),
+                    ],
+                )
+            },
         );
         let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(LABEL),
@@ -155,7 +205,43 @@ impl RenderFeature3d for ContactShadows {
         Ok(())
     }
 
+    fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        if self
+            .views
+            .finish_target(ViewTarget::Output, frame, submitted)
+        {
+            let target = frame.target().logical_id();
+            let stamp = frame.presentation_stamp();
+            self.views.retain(|&(resident, id), view| {
+                if resident != target {
+                    return true;
+                }
+                if view.recording_stamp == stamp
+                    && self.settings.contains_key(&id)
+                    && frame.views().iter().any(|v| v.id == id)
+                {
+                    view.published_stamp = Some(stamp);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    fn finish_frame_extraction(&mut self, submitted: bool) {
+        self.views.finish_retirements(submitted);
+    }
+
+    fn retire_targets(&mut self, retired: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool) {
+        self.views.retain(|&(target, _), view| {
+            view.published_stamp
+                .is_none_or(|stamp| !retired(target, stamp))
+        });
+    }
+
     fn clear_caches(&mut self) {
         self.pipeline = None;
+        self.views.clear();
     }
 }

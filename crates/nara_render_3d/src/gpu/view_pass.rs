@@ -165,12 +165,14 @@ impl Gpu3dPass {
                 self.upload_bytes = Vec::new();
             }
             let frame_number = self.frame;
+            let min_screen_pixels = self.driven.config.resolved_min_screen_pixels();
             let culling = self.driven.cull_limits().map(|limits| CullAdmission {
                 limits,
                 pool: &mut self.driven.pool,
                 frame: frame_number,
             });
-            self.draws.prepare(&self.scene, frame, culling);
+            self.draws
+                .prepare(&self.scene, frame, culling, min_screen_pixels);
         }
         let changed = self.draws.plan_shadows(
             &self.scene,
@@ -297,11 +299,10 @@ impl RenderViewPass for Gpu3dPass {
             frames,
             complete,
         );
-        self.driven.requested = world
+        self.driven.config = world
             .get_resource::<GpuDrivenConfig>()
             .copied()
-            .unwrap_or_default()
-            .mode;
+            .unwrap_or_default();
         self.driven.stage_retirements(frames, complete);
         *self.material_requests.get_mut() = MaterialRequests::default();
         self.lod_views.capture(world, frames, complete);
@@ -332,7 +333,22 @@ impl RenderViewPass for Gpu3dPass {
         self.scene.instances.lods.prune(world, &self.lod_views);
         self.scene.instances.last_good.clear();
         if let Some(gpu) = &mut self.gpu {
-            gpu.ibl.prune_captures(world);
+            gpu.ibl.prune_captures(
+                |&(owner, entity)| owner == world.id() && world.get_entity(entity).is_ok(),
+                |(owner, entity)| {
+                    owner == world.id()
+                        && (world.get::<crate::ReflectionProbe3d>(entity).is_some()
+                            || world
+                                .get::<nara_scene::components::ReflectionProbe3dSource>(entity)
+                                .is_some())
+                        && world
+                            .get::<nara_render_data::ReflectionCapture3d>(entity)
+                            .is_some_and(|capture| {
+                                capture.mode != nara_render_data::ReflectionCaptureMode::Static
+                                    && capture.validate().is_ok()
+                            })
+                },
+            );
             gpu.pipelines
                 .capture_last_good(world, &mut self.scene.instances.last_good);
         }
@@ -369,6 +385,9 @@ impl RenderViewPass for Gpu3dPass {
             gpu.motion.prune(self.frame);
             if let Some(exposure) = &mut gpu.auto_exposure {
                 exposure.begin_frame();
+            }
+            if let Some(gtao) = &mut gpu.gtao {
+                gtao.begin_frame();
             }
             gpu.normal.begin_frame();
             gpu.prune_surface_resolve_groups(self.frame);

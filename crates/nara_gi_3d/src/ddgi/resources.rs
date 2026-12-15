@@ -3,7 +3,10 @@ use nara_ecs::Entity;
 use nara_render_3d::RenderFeature3dPrepare;
 use nara_render_core::{
     RenderPresentationStamp,
-    gpu::{GpuAllocationId, bind_group, buffer_binding, dispatch_compute, texture_binding},
+    gpu::{
+        GpuAllocationId, bind_group, buffer_binding, dispatch_compute, sampler_binding,
+        texture_binding,
+    },
 };
 
 use super::{RESOLVE, Resolve, UPDATE, Update, influences::Influences};
@@ -113,6 +116,7 @@ impl ViewGpu {
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         pipeline: &wgpu::ComputePipeline,
+        sampler: &wgpu::Sampler,
         uniform: &Resolve,
         textures: [TextureBinding<'_>; 7],
         workgroups: [u32; 3],
@@ -121,7 +125,7 @@ impl ViewGpu {
         gpu.write_buffer(&self.uniforms, offset, bytemuck::bytes_of(uniform));
         let device = gpu.device();
         let group = self.resolve_groups.get(textures, || {
-            let mut entries = Vec::with_capacity(8);
+            let mut entries = Vec::with_capacity(9);
             entries.push(buffer_binding(
                 0,
                 &self.uniforms,
@@ -134,6 +138,7 @@ impl ViewGpu {
                     .enumerate()
                     .map(|(i, (view, _))| texture_binding(i as u32 + 1, view)),
             );
+            entries.push(sampler_binding(8, sampler));
             bind_group(
                 device,
                 RESOLVE,

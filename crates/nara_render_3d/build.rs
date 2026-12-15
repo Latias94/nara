@@ -32,22 +32,6 @@ const SHADERS: &[BuiltinShader] = &[
         ..BuiltinShader::stock("PBR_PACK_LAYER", "pbr::pack_layer")
     },
     BuiltinShader {
-        name: "IBL_BAKE",
-        entry: "pbr::ibl_bake",
-        hooks: &[],
-        hook_metadata: HookMetadata::None,
-        features: &[("ATMOSPHERIC_IBL", false)],
-        capabilities: BuiltinCapabilities::Default,
-    },
-    BuiltinShader {
-        name: "IBL_ATMOSPHERIC_PROJECT",
-        entry: "pbr::ibl_bake",
-        hooks: &[],
-        hook_metadata: HookMetadata::None,
-        features: &[("ATMOSPHERIC_IBL", true)],
-        capabilities: BuiltinCapabilities::Default,
-    },
-    BuiltinShader {
         name: "ATMOSPHERIC_SKY",
         entry: "pbr::sky",
         hooks: &[],
@@ -65,6 +49,7 @@ const SHADERS: &[BuiltinShader] = &[
     },
     BuiltinShader::stock("AUTO_EXPOSURE", "pbr::auto_exposure"),
     BuiltinShader::stock("PBR_CULL", "pbr::cull"),
+    BuiltinShader::stock("PBR_SHADOW_CULL", "pbr::shadow_cull"),
     BuiltinShader::stock("GTAO", "pbr::gtao"),
     BuiltinShader::stock("SELECTION", "pbr::selection"),
     BuiltinShader::stock("SSR_RESOLVE", "pbr::reflectance_resolve"),

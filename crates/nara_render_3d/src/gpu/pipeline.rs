@@ -217,6 +217,10 @@ impl PassPipeline {
                 output,
                 cloud,
             )),
+            Self::Shadow(key) => Some(Self::Shadow(MeshPipeline {
+                indirect: true,
+                ..key
+            })),
             _ => None,
         }
     }
@@ -292,6 +296,18 @@ mod requests {
                     for passes in [&mut request.recorded, &mut request.candidate] {
                         let variants: Vec<_> = passes
                             .iter()
+                            .filter_map(|pass| pass.indirect_variant())
+                            .collect();
+                        passes.extend(variants);
+                    }
+                }
+            }
+            if view.shadows.cascades.is_some() || view.shadows.local.is_some() {
+                for request in self.0.direct.0.values_mut() {
+                    for passes in [&mut request.recorded, &mut request.candidate] {
+                        let variants: Vec<_> = passes
+                            .iter()
+                            .filter(|pass| matches!(pass, super::PassPipeline::Shadow(..)))
                             .filter_map(|pass| pass.indirect_variant())
                             .collect();
                         passes.extend(variants);

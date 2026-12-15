@@ -51,11 +51,13 @@ impl BatchScratch {
     pub(super) fn append_view(
         &mut self,
         scene: &Scene,
-        (target, view, camera, frustum, visibility, culling): (
+        (target, view, camera, frustum, viewport, min_screen_pixels, visibility, culling): (
             RenderTarget,
             RenderViewId,
             Camera,
             Frustum,
+            nara_render_core::ViewportRect,
+            f32,
             &ViewVisibility,
             Option<&mut CullAdmission<'_>>,
         ),
@@ -67,16 +69,29 @@ impl BatchScratch {
         self.admitted_multis.clear();
         let mut shadow_casters = false;
         let mut decal_exclusions = false;
+        let mut has_visible_pbr = false;
         let mut culling = culling;
         let (mut arguments, mut instances) = culling.as_ref().map_or((0, 0), |admission| {
             (admission.limits.arguments, admission.limits.instances)
         });
+        let clip = camera.mapping.world_to_clip_matrix();
+        let viewport_size = [
+            viewport.physical_width as f32,
+            viewport.physical_height as f32,
+        ];
         for (index, draw) in scene.instances.draws.iter().enumerate() {
             if !visibility.includes(draw) {
                 continue;
             }
             shadow_casters |= !shadow_casters && casts_shadow(scene, draw);
             if !scene.instances.shows(target, view, draw) {
+                continue;
+            }
+            if min_screen_pixels > 0.0
+                && draw.bounds.is_some_and(|bounds| {
+                    too_small_projected(bounds, clip, viewport_size, min_screen_pixels)
+                })
+            {
                 continue;
             }
             let material = scene.instances.materials.get(draw.material);
@@ -87,13 +102,9 @@ impl BatchScratch {
                 .map(|_| (draw.entity, draw.double_sided, draw.reflected));
             let already_admitted = multi.is_some_and(|key| self.admitted_multis.contains(&key));
             let lods = scene.instances.multi_lods(draw.entity);
-            let (lod_count, lod_args) = lods.fold((0, 0), |(count, args), lod| {
-                (count + 1, args + index_ranges(&lod.mesh.0).count())
-            });
-            let slot_cost = 1 + lod_count;
-            let argument_cost = index_ranges(mesh).count()
-                + lod_args
-                + if lod_count > 0 { lod_count + 2 } else { 0 };
+            let lod_args: usize = lods.map(|lod| index_ranges(&lod.mesh.0).count()).sum();
+            let slot_cost = 1;
+            let argument_cost = index_ranges(mesh).count() + lod_args;
             let standalone = standalone_indirect(scene, draw);
             let indirect = shading != CameraShading3d::Wireframe
                 && layer == DrawLayer::Opaque
@@ -126,9 +137,14 @@ impl BatchScratch {
             } else {
                 false
             };
-            let in_frustum = draw
-                .bounds
-                .is_none_or(|bounds| frustum.intersects_aabb(bounds));
+            let needs_cpu_frustum =
+                !indirect || draw.no_decal_receiver || (!has_visible_pbr && draw.route.pbr);
+            let in_frustum = if needs_cpu_frustum {
+                draw.bounds
+                    .is_none_or(|bounds| frustum.intersects_aabb(bounds))
+            } else {
+                false
+            };
             if indirect {
                 instances -= slot_cost;
                 if !already_admitted {
@@ -146,6 +162,7 @@ impl BatchScratch {
             self.visible
                 .try_reserve(1)
                 .map_err(|_| "3D visible draws")?;
+            has_visible_pbr |= draw.route.pbr && in_frustum;
             decal_exclusions |= in_frustum && layer == DrawLayer::Opaque && draw.no_decal_receiver;
             self.visible.push((
                 index,

@@ -5,7 +5,7 @@ use super::{
 use crate::shader::builtin::GTAO;
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat4, Vec3};
-use nara_render_core::gpu::ViewStepId;
+use nara_render_core::gpu::{GpuAllocationId, ResidencyBindGroupCache, ViewStepId};
 use nara_render_core::{
     Extent2d, ExtractedView, RenderViewId, ViewportRect,
     gpu::{
@@ -55,10 +55,28 @@ pub(super) const fn normal_descriptor(extent: Extent2d) -> PooledTextureDescript
     PooledTextureDescriptor::target(extent, NORMAL_FORMAT)
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct GtaoEvalKey {
+    uniform: wgpu::Buffer,
+    depth: wgpu::TextureView,
+    history: [wgpu::TextureView; 3],
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct GtaoBlurKey {
+    uniform: wgpu::Buffer,
+    depth: wgpu::TextureView,
+    raw: wgpu::TextureView,
+}
+
 pub(super) struct GtaoPipelines {
     evaluate: wgpu::RenderPipeline,
+    evaluate_layout: wgpu::BindGroupLayout,
     blur: wgpu::RenderPipeline,
-    pending: Option<(RenderViewId, wgpu::Buffer, Extent2d)>,
+    blur_layout: wgpu::BindGroupLayout,
+    evaluate_groups: ResidencyBindGroupCache<GtaoEvalKey>,
+    blur_groups: ResidencyBindGroupCache<GtaoBlurKey>,
+    pending: Option<(RenderViewId, wgpu::Buffer, GpuAllocationId, Extent2d)>,
     history: history::OpaqueHistory,
 }
 
@@ -75,18 +93,33 @@ impl GtaoPipelines {
             label: Some(EVALUATE),
             source: wgpu::ShaderSource::Wgsl(GTAO.into()),
         });
+        let evaluate =
+            create_pipeline(device, &shader, EVALUATE, "fs_gtao", &[Some(FORMAT.into())]);
+        let evaluate_layout = evaluate.get_bind_group_layout(0);
+        let blur = create_pipeline(
+            device,
+            &shader,
+            BLUR,
+            "fs_gtao_blur",
+            &[Some(FORMAT.into())],
+        );
+        let blur_layout = blur.get_bind_group_layout(0);
         Self {
-            evaluate: create_pipeline(device, &shader, EVALUATE, "fs_gtao", &[Some(FORMAT.into())]),
-            blur: create_pipeline(
-                device,
-                &shader,
-                BLUR,
-                "fs_gtao_blur",
-                &[Some(FORMAT.into())],
-            ),
+            evaluate,
+            evaluate_layout,
+            blur,
+            blur_layout,
+            evaluate_groups: ResidencyBindGroupCache::default(),
+            blur_groups: ResidencyBindGroupCache::default(),
             pending: None,
             history: history::OpaqueHistory::new(device, &shader),
         }
+    }
+
+    pub(super) fn begin_frame(&mut self) {
+        self.evaluate_groups.begin_frame();
+        self.blur_groups.begin_frame();
+        self.history.begin_frame();
     }
 
     pub(super) fn clear_pending(&mut self) {
@@ -99,7 +132,11 @@ impl GtaoPipelines {
         context: &mut RenderPassContext<'_>,
         (view, jitter, temporal): (&ExtractedView, ViewJitter3d, ViewTemporalContext),
         (ao, ssil): (Option<GtaoSettings>, Option<SsilSettings>),
-        (depth, raw): (RenderTargetView<'_>, RenderTargetView<'_>),
+        (depth, depth_alloc, raw): (
+            RenderTargetView<'_>,
+            Option<GpuAllocationId>,
+            RenderTargetView<'_>,
+        ),
         neutral: &wgpu::TextureView,
     ) -> Result<SsilHistoryAdmission, WgpuRenderError> {
         self.clear_pending();
@@ -150,16 +187,41 @@ impl GtaoPipelines {
             (Some(_), Some(_)) => SsilHistoryAdmission::Reserved,
             (Some(_), None) => SsilHistoryAdmission::Exhausted,
         };
-        let history = history.map_or_else(
-            || std::array::from_fn(|_| neutral.clone()),
-            |history| history.views,
+        let (history, history_residencies) = history.map_or_else(
+            || (std::array::from_fn(|_| neutral.clone()), [None; 3]),
+            |history| (history.views, history.residencies),
         );
-        let uniform = context.upload_buffer(
+        let (uniform, uniform_alloc) = context.upload_buffer_with_allocation(
             "nara_3d_gtao_view",
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&uniform),
         )?;
-        record(
+        let key = GtaoEvalKey {
+            uniform: uniform.clone(),
+            depth: depth.view.clone(),
+            history: history.clone(),
+        };
+        let binding = self.evaluate_groups.optional(
+            key,
+            [
+                Some(uniform_alloc),
+                depth_alloc,
+                history_residencies[0],
+                history_residencies[1],
+                history_residencies[2],
+            ],
+            || {
+                let entries = [
+                    buffer_binding(0, &uniform, 0, VIEW_SIZE),
+                    texture_binding(1, depth.view),
+                    texture_binding(3, &history[0]),
+                    texture_binding(4, &history[1]),
+                    texture_binding(5, &history[2]),
+                ];
+                bind_group(context.device, EVALUATE, &self.evaluate_layout, &entries)
+            },
+        );
+        record_bound(
             context,
             (
                 &self.evaluate,
@@ -171,13 +233,11 @@ impl GtaoPipelines {
             } else {
                 view.viewport
             },
-            &uniform,
-            depth,
-            LightingInput::History(&history),
+            &binding,
             raw,
         );
         // The graph records evaluate and then blur before advancing to the next view.
-        self.pending = Some((view.id, uniform, extent));
+        self.pending = Some((view.id, uniform, uniform_alloc, extent));
         Ok(admission)
     }
 
@@ -186,11 +246,11 @@ impl GtaoPipelines {
         &mut self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
-        depth: RenderTargetView<'_>,
-        raw: RenderTargetView<'_>,
+        (depth, depth_alloc): (RenderTargetView<'_>, Option<GpuAllocationId>),
+        (raw, raw_alloc): (RenderTargetView<'_>, Option<GpuAllocationId>),
         filtered: RenderTargetView<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let (_, uniform, extent) = self
+        let (_, uniform, uniform_alloc, extent) = self
             .pending
             .take()
             .filter(|(id, ..)| *id == view.id)
@@ -198,13 +258,26 @@ impl GtaoPipelines {
                 "3D GTAO blur requires evaluation of the same view",
             ))?;
         validate_attachments(view.viewport, depth, raw, extent, filtered)?;
-        record(
+        let key = GtaoBlurKey {
+            uniform: uniform.clone(),
+            depth: depth.view.clone(),
+            raw: raw.view.clone(),
+        };
+        let binding =
+            self.blur_groups
+                .optional(key, [Some(uniform_alloc), depth_alloc, raw_alloc], || {
+                    let entries = [
+                        buffer_binding(0, &uniform, 0, VIEW_SIZE),
+                        texture_binding(1, depth.view),
+                        texture_binding(2, raw.view),
+                    ];
+                    bind_group(context.device, BLUR, &self.blur_layout, &entries)
+                });
+        record_bound(
             context,
             (&self.blur, BLUR, wgpu::LoadOp::Clear(NEUTRAL_INDIRECT)),
             view.viewport,
-            &uniform,
-            depth,
-            LightingInput::Raw(raw.view),
+            &binding,
             filtered,
         );
         Ok(())
@@ -389,44 +462,18 @@ fn validate_attachments(
     Ok(())
 }
 
-enum LightingInput<'a> {
-    Raw(&'a wgpu::TextureView),
-    History(&'a [wgpu::TextureView; 3]),
-}
-
-fn record(
+fn record_bound(
     context: &mut RenderPassContext<'_>,
     (pipeline, label, load): (&wgpu::RenderPipeline, &str, wgpu::LoadOp<wgpu::Color>),
     viewport: ViewportRect,
-    uniform: &wgpu::Buffer,
-    depth: RenderTargetView<'_>,
-    input: LightingInput<'_>,
+    binding: &wgpu::BindGroup,
     output: RenderTargetView<'_>,
 ) {
-    let mut entries = vec![
-        buffer_binding(0, uniform, 0, VIEW_SIZE),
-        texture_binding(1, depth.view),
-    ];
-    match input {
-        LightingInput::Raw(raw) => entries.push(texture_binding(2, raw)),
-        LightingInput::History(history) => entries.extend(
-            history
-                .iter()
-                .enumerate()
-                .map(|(i, view)| texture_binding(3 + i as u32, view)),
-        ),
-    }
-    let binding = bind_group(
-        context.device,
-        label,
-        &pipeline.get_bind_group_layout(0),
-        &entries,
-    );
     {
         let mut pass = begin_color_pass(context.encoder, output.view, label, load);
         set_viewport(&mut pass, viewport);
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &binding, &[]);
+        pass.set_bind_group(0, binding, &[]);
         pass.draw(0..3, 0..1);
     }
     context.record_draw_calls(1);

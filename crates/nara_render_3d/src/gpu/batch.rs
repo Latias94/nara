@@ -69,6 +69,52 @@ pub(super) struct CullAdmission<'a> {
     pub(super) frame: u64,
 }
 
+pub(super) fn too_small_projected(
+    bounds: Aabb3d,
+    clip: nara_core::Mat4,
+    viewport: [f32; 2],
+    min_pixels: f32,
+) -> bool {
+    if min_pixels <= 0.0 {
+        return false;
+    }
+    let row3 = clip.row(3);
+    if row3.truncate().length_squared() <= 1e-12 {
+        let w = row3.w.abs();
+        if !w.is_finite() || w <= 1e-5 {
+            return false;
+        }
+        let half = bounds.half_extents();
+        let px_x = clip.row(0).truncate().abs().dot(half) * viewport[0] / w;
+        let px_y = clip.row(1).truncate().abs().dot(half) * viewport[1] / w;
+        return px_x.max(px_y) < min_pixels;
+    }
+    let min = bounds.min();
+    let max = bounds.max();
+    let mut ndc_min = nara_core::Vec2::splat(f32::INFINITY);
+    let mut ndc_max = nara_core::Vec2::splat(f32::NEG_INFINITY);
+    for corner_index in 0..8u32 {
+        let corner = nara_core::Vec3::new(
+            if corner_index & 1 != 0 { max.x } else { min.x },
+            if corner_index & 2 != 0 { max.y } else { min.y },
+            if corner_index & 4 != 0 { max.z } else { min.z },
+        );
+        let clip_pos = clip * corner.extend(1.0);
+        if !clip_pos.w.is_finite() || clip_pos.w <= 1e-5 {
+            return false;
+        }
+        let ndc = nara_core::Vec2::new(clip_pos.x, clip_pos.y) / clip_pos.w;
+        if !ndc.is_finite() {
+            return false;
+        }
+        ndc_min = ndc_min.min(ndc);
+        ndc_max = ndc_max.max(ndc);
+    }
+    let span_x = (ndc_max.x - ndc_min.x) * 0.5 * viewport[0];
+    let span_y = (ndc_max.y - ndc_min.y) * 0.5 * viewport[1];
+    span_x.max(span_y) < min_pixels
+}
+
 fn visibility_clip(
     clip: nara_core::Mat4,
     viewport: nara_render_core::ViewportRect,
@@ -106,13 +152,14 @@ impl ViewDraws {
         scene: &Scene,
         frame: &RenderFramePacket,
         culling: Option<CullAdmission<'_>>,
+        min_screen_pixels: f32,
     ) {
         self.views.clear();
         self.shared_atlas.take();
         self.instances.clear();
         self.inspected_image_reads = None;
         self.shadow_image_reads_changed = false;
-        self.capacity_error = self.capture(scene, frame, culling).err();
+        self.capacity_error = self.capture(scene, frame, culling, min_screen_pixels).err();
     }
 
     fn capture(
@@ -120,6 +167,7 @@ impl ViewDraws {
         scene: &Scene,
         frame: &RenderFramePacket,
         mut culling: Option<CullAdmission<'_>>,
+        min_screen_pixels: f32,
     ) -> Result<(), &'static str> {
         if let Some(error) = scene.instances.capacity_error {
             return Err(error);
@@ -179,6 +227,8 @@ impl ViewDraws {
                     view.id,
                     camera,
                     frustum,
+                    view.viewport,
+                    min_screen_pixels,
                     &batches.visibility,
                     culling.as_mut(),
                 ),
@@ -494,6 +544,10 @@ impl ShadowPlan {
                 .map(|lod| lod.transition[0]),
         )
     }
+    pub(super) fn eye(&self) -> nara_core::Vec3 {
+        self.eye
+    }
+
     pub(super) fn frusta(&self, local_only: bool) -> impl Iterator<Item = Frustum> + '_ {
         self.cascades
             .iter()

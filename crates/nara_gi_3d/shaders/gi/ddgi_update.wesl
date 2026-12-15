@@ -221,6 +221,36 @@ fn distance_moments(texel: vec2u, oct: u32) -> vec4f {
 }
 
 var<workgroup> probe_dirty: vec2f;
+var<workgroup> tile_scratch: array<vec4f, 256>;
+
+fn border_mapping(b: u32, oct: u32) -> vec3u {
+    if b < oct {
+        return vec3u(1u + b, 0u, oct - 1u - b);
+    }
+    if b < 2u * oct {
+        let i = b - oct;
+        return vec3u(1u + i, oct + 1u, (oct - 1u) * oct + (oct - 1u - i));
+    }
+    if b < 3u * oct {
+        let i = b - 2u * oct;
+        return vec3u(0u, 1u + i, (oct - 1u - i) * oct);
+    }
+    if b < 4u * oct {
+        let i = b - 3u * oct;
+        return vec3u(oct + 1u, 1u + i, (oct - 1u - i) * oct + (oct - 1u));
+    }
+    let corner = b - 4u * oct;
+    if corner == 0u {
+        return vec3u(0u, 0u, (oct - 1u) * oct + (oct - 1u));
+    }
+    if corner == 1u {
+        return vec3u(oct + 1u, 0u, (oct - 1u) * oct);
+    }
+    if corner == 2u {
+        return vec3u(0u, oct + 1u, oct - 1u);
+    }
+    return vec3u(oct + 1u, oct + 1u, 0u);
+}
 
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) slot: vec3u, @builtin(local_invocation_index) lane: u32) {
@@ -254,7 +284,7 @@ fn main(@builtin(workgroup_id) slot: vec3u, @builtin(local_invocation_index) lan
     let distance_origin = tile_origin(slot, counts, distance_oct);
     for (var index_in_tile = lane; index_in_tile < ir_oct * ir_oct; index_in_tile += RAYS) {
         let texel = vec2u(index_in_tile % ir_oct, index_in_tile / ir_oct);
-        let pixel = vec2i(ir_origin + texel);
+        let pixel = vec2i(ir_origin + vec2u(1u) + texel);
         var value = vec4f(0.0);
         if retained {
             value = textureLoad(previous_irradiance, pixel, 0);
@@ -264,11 +294,18 @@ fn main(@builtin(workgroup_id) slot: vec3u, @builtin(local_invocation_index) lan
             let adaptive = adaptive_hysteresis(sample.rgb, value.rgb, lattice.blending.x);
             value = mix(sample, value, min(adaptive, dirty.x) * value.a);
         }
+        tile_scratch[index_in_tile] = value;
         textureStore(current_irradiance, pixel, value);
     }
+    workgroupBarrier();
+    for (var b = lane; b < 4u * ir_oct + 4u; b += RAYS) {
+        let map = border_mapping(b, ir_oct);
+        textureStore(current_irradiance, vec2i(ir_origin + map.xy), tile_scratch[map.z]);
+    }
+    workgroupBarrier();
     for (var index_in_tile = lane; index_in_tile < distance_oct * distance_oct; index_in_tile += RAYS) {
         let texel = vec2u(index_in_tile % distance_oct, index_in_tile / distance_oct);
-        let pixel = vec2i(distance_origin + texel);
+        let pixel = vec2i(distance_origin + vec2u(1u) + texel);
         var value = vec4f(0.0);
         if retained {
             value = textureLoad(previous_distance, pixel, 0);
@@ -276,6 +313,12 @@ fn main(@builtin(workgroup_id) slot: vec3u, @builtin(local_invocation_index) lan
         if refresh {
             value = mix(distance_moments(texel, distance_oct), value, dirty.x * value.a);
         }
+        tile_scratch[index_in_tile] = value;
         textureStore(current_distance, pixel, value);
+    }
+    workgroupBarrier();
+    for (var b = lane; b < 4u * distance_oct + 4u; b += RAYS) {
+        let map = border_mapping(b, distance_oct);
+        textureStore(current_distance, vec2i(distance_origin + map.xy), tile_scratch[map.z]);
     }
 }

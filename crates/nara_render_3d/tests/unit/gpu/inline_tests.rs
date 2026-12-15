@@ -203,7 +203,7 @@ fn image_capture_cache_restores_targets_in_dependency_order() {
         pass.select_capture(index);
         pass.scene
             .capture(&world, frame, false, &LodViews::default());
-        pass.draws.prepare(&pass.scene, frame, None);
+        pass.draws.prepare(&pass.scene, frame, None, 0.0);
     }
     for (frame, id) in [(producer, producer_id), (consumer.clone(), consumer_id)] {
         assert!(pass.target_captures.capture_index(&frame, false).1);

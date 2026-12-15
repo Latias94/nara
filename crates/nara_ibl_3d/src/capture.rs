@@ -1,17 +1,29 @@
-use std::ops::Range;
-
-use nara_render_data::ReflectionCaptureMode;
-
-use super::{
-    Arc, BakePass, Baker, CUBE_LAYERS, CUBE_MIPS, CUBE_SIZE, CacheEntry, CacheKey, CaptureKey,
-    EnvironmentViews, FORMAT, HashSet, IblBindings, IblCache, RenderPassContext, SAMPLED,
-    SamplerDescriptor, SpecularAtlas, WgpuRenderError, bake_shader, fallback, sampler_entry,
-    square, storage_view, texture_entry,
+use std::{
+    collections::HashSet,
+    ops::Range,
+    sync::{Arc, Weak},
 };
-use crate::gpu::{pipeline::DEPTH_FORMAT, reflections::CaptureRequest};
 
+use nara_asset::image::SamplerDescriptor;
+use nara_ecs::{Entity, bevy_ecs::world::WorldId};
+use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
+use nara_render_data::{ReflectionCapture3d, ReflectionCaptureMode};
+
+use crate::{
+    atlas::SpecularAtlas,
+    baker::{BakePass, Baker, bake_shader},
+    cache::{
+        CUBE_LAYERS, CUBE_MIPS, CUBE_SIZE, CacheEntry, CacheKey, EnvironmentViews, FORMAT,
+        IblBindings, IblCache, SAMPLED, fallback, sampler_entry, square, storage_view,
+        texture_entry,
+    },
+};
+
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const CAPTURE_CACHE_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
-const FILTERED_CUBE_BYTES: u64 = {
+
+/// Estimated GPU byte footprint of one prefiltered specular capture cubemap.
+pub const FILTERED_CUBE_BYTES: u64 = {
     const RGBA16_FLOAT_BYTES: u64 = 8;
     let mut bytes = 0;
     let mut mip = 0;
@@ -23,8 +35,50 @@ const FILTERED_CUBE_BYTES: u64 = {
     bytes
 };
 
+/// Unique runtime identity for a reflection probe capture owned by an ECS world.
+pub type CaptureKey = (WorldId, Entity);
+
+/// Validated probe capture parameters submitted to [`IblCache`].
+#[derive(Clone, Copy, PartialEq)]
+pub struct CaptureRequest {
+    key: CaptureKey,
+    absolute_origin: [f64; 3],
+    settings: ReflectionCapture3d,
+}
+
+impl CaptureRequest {
+    /// Validates `settings` and constructs a capture request for [`IblCache`].
+    pub fn try_new(
+        key: CaptureKey,
+        absolute_origin: [f64; 3],
+        settings: ReflectionCapture3d,
+    ) -> Result<Self, nara_render_data::ReflectionCaptureError> {
+        settings.validate()?;
+        Ok(Self {
+            key,
+            absolute_origin,
+            settings,
+        })
+    }
+
+    #[must_use]
+    pub const fn key(self) -> CaptureKey {
+        self.key
+    }
+
+    #[must_use]
+    pub const fn absolute_origin(self) -> [f64; 3] {
+        self.absolute_origin
+    }
+
+    #[must_use]
+    pub const fn settings(self) -> ReflectionCapture3d {
+        self.settings
+    }
+}
+
 #[derive(Clone)]
-pub(super) struct CaptureProgress {
+pub(crate) struct CaptureProgress {
     request: CaptureRequest,
     pending: Option<PendingCapture>,
     completed: Option<CompletedCapture>,
@@ -55,15 +109,17 @@ impl CaptureProgress {
     }
 }
 
-pub(in crate::gpu) struct CaptureWork {
-    pub(in crate::gpu) request: CaptureRequest,
-    pub(in crate::gpu) faces: Range<u32>,
-    pub(in crate::gpu) targets: Arc<CaptureTargets>,
+/// Active probe capture face batch scheduled by [`IblCache::prepare_capture`].
+pub struct CaptureWork {
+    pub request: CaptureRequest,
+    pub faces: Range<u32>,
+    pub targets: Arc<CaptureTargets>,
 }
 
-pub(in crate::gpu) struct CaptureTargets {
-    pub(in crate::gpu) color: [wgpu::TextureView; CUBE_LAYERS as usize],
-    pub(in crate::gpu) depth: wgpu::TextureView,
+/// Offscreen cubemap color and depth render targets for capturing probe faces.
+pub struct CaptureTargets {
+    pub color: [wgpu::TextureView; CUBE_LAYERS as usize],
+    pub depth: wgpu::TextureView,
     source: wgpu::TextureView,
 }
 
@@ -113,11 +169,12 @@ impl CaptureTargets {
 }
 
 impl IblCache {
-    pub(super) fn trim_captures(&mut self) {
+    pub(crate) fn trim_captures(&mut self) {
         self.trim_capture_cache(CAPTURE_CACHE_BUDGET_BYTES);
     }
 
-    fn trim_capture_cache(&mut self, budget_bytes: u64) {
+    /// Evicts idle completed probe captures down to `budget_bytes` (LRU order).
+    pub fn trim_capture_cache(&mut self, budget_bytes: u64) {
         let captures = &self.published.captures;
         let mut bytes = captures
             .values()
@@ -167,7 +224,7 @@ impl IblCache {
         self.recorded = Arc::clone(&self.published);
     }
 
-    pub(in crate::gpu) fn has_capture(&self, key: CaptureKey) -> bool {
+    pub fn has_capture(&self, key: CaptureKey) -> bool {
         self.recorded
             .captures
             .get(&key)
@@ -175,7 +232,32 @@ impl IblCache {
             .is_some()
     }
 
-    pub(in crate::gpu) fn capture_slot(&self, key: CaptureKey) -> Option<(u32, [f64; 3])> {
+    pub fn has_pending_capture(&self, key: CaptureKey) -> bool {
+        self.published
+            .captures
+            .get(&key)
+            .is_some_and(|capture| capture.pending.is_some())
+    }
+
+    pub fn pending_capture_targets(&self, key: CaptureKey) -> Option<Weak<CaptureTargets>> {
+        self.published
+            .captures
+            .get(&key)
+            .and_then(|capture| capture.pending.as_ref())
+            .map(|pending| Arc::downgrade(&pending.targets))
+    }
+
+    pub fn is_capture_evicted(&self, key: CaptureKey) -> bool {
+        matches!(
+            self.published
+                .captures
+                .get(&key)
+                .and_then(|capture| capture.completed.as_ref()),
+            Some(CompletedCapture::Evicted)
+        )
+    }
+
+    pub fn capture_slot(&self, key: CaptureKey) -> Option<(u32, [f64; 3])> {
         let CompletedCapture::Resident {
             absolute_origin, ..
         } = self.recorded.captures.get(&key)?.completed.as_ref()?
@@ -190,7 +272,7 @@ impl IblCache {
         Some((entry.maps.slot, *absolute_origin))
     }
 
-    pub(in crate::gpu) fn plan_capture(
+    pub fn plan_capture(
         cache: Option<&Self>,
         request: CaptureRequest,
     ) -> Option<(CaptureRequest, Range<u32>)> {
@@ -213,7 +295,7 @@ impl IblCache {
         Some((locked, first..(first + budget).min(CUBE_LAYERS)))
     }
 
-    pub(in crate::gpu) fn capture_bindings(
+    pub fn capture_bindings(
         &mut self,
         context: &mut RenderPassContext<'_>,
     ) -> Result<IblBindings, WgpuRenderError> {
@@ -226,7 +308,7 @@ impl IblCache {
         Ok(bindings)
     }
 
-    pub(in crate::gpu) fn prepare_capture(
+    pub fn prepare_capture(
         &mut self,
         context: &mut RenderPassContext<'_>,
         request: CaptureRequest,
@@ -264,7 +346,7 @@ impl IblCache {
         })
     }
 
-    pub(in crate::gpu) fn restore_capture(
+    pub fn restore_capture(
         &mut self,
         context: &mut RenderPassContext<'_>,
         capture: CaptureKey,
@@ -311,7 +393,7 @@ impl IblCache {
         Ok(())
     }
 
-    pub(in crate::gpu) fn finish_capture(
+    pub fn finish_capture(
         &mut self,
         context: &mut RenderPassContext<'_>,
         work: &CaptureWork,
@@ -365,8 +447,54 @@ impl IblCache {
         });
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(crate) fn insert_evicted_capture_for_test(&mut self, request: CaptureRequest) {
+        Arc::make_mut(&mut self.published).captures.insert(
+            request.key,
+            CaptureProgress {
+                request,
+                pending: None,
+                completed: Some(CompletedCapture::Evicted),
+                last_used: 0,
+            },
+        );
+        self.recorded = Arc::clone(&self.published);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_capture_record(&self, key: CaptureKey) -> bool {
+        self.recorded.captures.contains_key(&key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture_record_count(&self) -> usize {
+        self.recorded.captures.len()
+    }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
-#[path = "../../../tests/unit/gpu/ibl_capture_tests.rs"]
-mod tests;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_ecs::World;
+
+    #[test]
+    fn pruning_retains_only_live_capture_predicates() {
+        let mut world = World::new();
+        let settings = ReflectionCapture3d::new(ReflectionCaptureMode::OnDemand);
+        let removed = world.spawn_empty().id();
+        let live = world.spawn_empty().id();
+        let world_id = world.id();
+        let mut cache = IblCache::default();
+        for entity in [removed, live] {
+            cache.insert_evicted_capture_for_test(
+                CaptureRequest::try_new((world_id, entity), [0.0; 3], settings).unwrap(),
+            );
+        }
+        cache.prune_captures(|_| true, |key| key == (world_id, live));
+        assert!(!cache.contains_capture_record((world_id, removed)));
+        assert!(cache.contains_capture_record((world_id, live)));
+        cache.prune_captures(|_| true, |_| false);
+        assert_eq!(cache.capture_record_count(), 0);
+    }
+}

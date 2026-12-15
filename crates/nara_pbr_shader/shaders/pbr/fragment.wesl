@@ -35,10 +35,18 @@ struct MaterialGradients {
     uv_dx: vec4f,
     uv_dy: vec4f,
     lod_bias: f32,
+    lod_scale: f32,
 };
 
 fn material_gradients_with_bias(input: Varyings, lod_bias: f32) -> MaterialGradients {
-    return MaterialGradients(dpdx(input.relative), dpdy(input.relative), dpdx(input.uv), dpdy(input.uv), lod_bias);
+    return MaterialGradients(
+        dpdx(input.relative),
+        dpdy(input.relative),
+        dpdx(input.uv),
+        dpdy(input.uv),
+        lod_bias,
+        exp2(lod_bias),
+    );
 }
 
 fn material_gradients(input: Varyings) -> MaterialGradients {
@@ -50,6 +58,7 @@ struct TextureCoordinates {
     dx: vec2f,
     dy: vec2f,
     lod_bias: f32,
+    lod_scale: f32,
 };
 
 fn material_coordinates(input: Varyings, surface: SurfaceData, g: MaterialGradients, slot: u32) -> TextureCoordinates {
@@ -61,13 +70,13 @@ fn material_coordinates(input: Varyings, surface: SurfaceData, g: MaterialGradie
         transform_uv(vec3f(select(g.uv_dx.xy, g.uv_dx.zw, second), 0.0), rows),
         transform_uv(vec3f(select(g.uv_dy.xy, g.uv_dy.zw, second), 0.0), rows),
         g.lod_bias,
+        g.lod_scale,
     );
 }
 
 fn sample_material(map: texture_2d<f32>, filter_sampler: sampler, coord: TextureCoordinates) -> vec4f {
     // Explicit gradients retain transformed UVs and remain valid in non-uniform material branches.
-    let bias = exp2(coord.lod_bias);
-    return textureSampleGrad(map, filter_sampler, coord.uv, coord.dx * bias, coord.dy * bias);
+    return textureSampleGrad(map, filter_sampler, coord.uv, coord.dx * coord.lod_scale, coord.dy * coord.lod_scale);
 }
 
 @if(PBR_FULL)

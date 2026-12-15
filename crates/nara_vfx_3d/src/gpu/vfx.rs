@@ -7,7 +7,10 @@ use nara_asset::{
 };
 use nara_render_core::{
     ExtractedView,
-    gpu::{GpuMesh, RenderPassContext, RenderTargetView, WgpuRenderError, validate_viewport},
+    gpu::{
+        GpuMesh, RenderPassContext, RenderTargetView, ResidencyBindGroupCache, WgpuRenderError,
+        validate_viewport,
+    },
 };
 
 use crate::vfx::{VfxBlendMode, VfxScene, VfxStyle};
@@ -43,6 +46,7 @@ impl GpuVfx {
     pub(super) fn begin_frame(&mut self, frame: u64) {
         self.abort_frame();
         if let Some(gpu) = &mut self.gpu {
+            gpu.view_groups.begin_frame();
             gpu.images
                 .retain(|_, group| frame.saturating_sub(group.used) <= CACHE_FRAMES);
         }
@@ -66,6 +70,7 @@ impl GpuVfx {
         view: EffectView3d<'_>,
         color: RenderTargetView<'_>,
         depth: RenderTargetView<'_>,
+        depth_residency: Option<nara_render_core::gpu::GpuAllocationId>,
     ) -> Result<Option<&mut dyn SortedTransparency3d>, WgpuRenderError> {
         self.abort_frame();
         let EffectView3d {
@@ -100,14 +105,19 @@ impl GpuVfx {
             self.bytes
                 .extend_from_slice(bytemuck::bytes_of(&item.instance));
         }
-        let buffer = context.upload_buffer(
+        let (buffer, buffer_alloc) = context.upload_buffer_with_allocation(
             "nara_3d_vfx_frame",
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::VERTEX,
             &self.bytes,
         )?;
-        let view_group = gpu
-            .pipelines
-            .view_group(context.device, &buffer, depth.view);
+        let view_group = gpu.view_groups.optional(
+            (buffer.clone(), depth.view.clone()),
+            [Some(buffer_alloc), depth_residency],
+            || {
+                gpu.pipelines
+                    .view_group(context.device, &buffer, depth.view)
+            },
+        );
         let commands = gpu.prepare_commands(
             context,
             scene,
@@ -197,6 +207,7 @@ fn validate_target(
 struct DeviceVfx {
     device: wgpu::Device,
     pipelines: Pipelines,
+    view_groups: ResidencyBindGroupCache<(wgpu::Buffer, wgpu::TextureView)>,
     images: HashMap<Option<ImageContentHash>, ImageBinding>,
 }
 
@@ -211,6 +222,7 @@ impl DeviceVfx {
         Self {
             device: device.clone(),
             pipelines: Pipelines::new(device),
+            view_groups: ResidencyBindGroupCache::default(),
             images: HashMap::new(),
         }
     }

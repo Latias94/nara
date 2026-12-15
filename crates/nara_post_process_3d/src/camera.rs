@@ -291,6 +291,11 @@ impl MotionBlurPass {
             // Partial views already preserve the previous scene through the graph seed.
             return Ok(());
         }
+        let [dx, dy] = if context.scene_color_dejittered() {
+            view.jitter_pixels.to_array()
+        } else {
+            [0.0; 2]
+        };
         let tile_size = (radius.ceil() as u32).max(MIN_TILE_SIZE);
         let uniform = CameraUniform::new(
             view,
@@ -300,7 +305,7 @@ impl MotionBlurPass {
                 settings.sample_count.clamp(2, 32) as f32,
                 bounded(settings.velocity_threshold, 0.0, 64.0),
             ],
-            [tile_size as f32, 0.0, 0.0, 0.0],
+            [tile_size as f32, dx, dy, 0.0],
         );
         let scene = graph.read(0)?.target.view;
         let depth = graph.read(1)?.target.view;
@@ -384,7 +389,12 @@ impl DepthOfFieldPass {
         let focus = bounded(settings.focus_distance, focal_length + 0.001, 1e8);
         let f_stop = bounded(settings.aperture_f_stop, 0.5, 128.0);
         let scale = coc_radius_scale(view.projection, view.viewport, focal_length, focus, f_stop);
-        let uniform = CameraUniform::new(view, [focus, scale, radius, 0.0], [0.0; 4]);
+        let [dx, dy] = if context.scene_color_dejittered() {
+            view.jitter_pixels.to_array()
+        } else {
+            [0.0; 2]
+        };
+        let uniform = CameraUniform::new(view, [focus, scale, radius, 0.0], [dx, dy, 0.0, 0.0]);
         let scene = graph.read(0)?.target.view;
         self.0.kernel.upload(context, &uniform)?.draw(
             context,

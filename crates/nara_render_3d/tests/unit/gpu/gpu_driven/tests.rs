@@ -389,13 +389,13 @@ fn frustum_and_reverse_z_bounds_are_conservative_at_clip_edges() {
 
 #[test]
 fn webgpu_core_gpu_lod_shader_validates() {
-    let source = cull::lod_source();
-    let module = naga::front::wgsl::parse_str(&source)
-        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+    let source = crate::shader::builtin::PBR_CULL;
+    let module = naga::front::wgsl::parse_str(source)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
     naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::empty(),
     )
     .validate(&module)
-    .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+    .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
 }

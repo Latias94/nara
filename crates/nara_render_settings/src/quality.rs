@@ -79,6 +79,14 @@ impl RenderQualityTier {
     pub const fn sscs_enabled(self) -> bool {
         !matches!(self, Self::Low)
     }
+    #[must_use]
+    pub const fn min_screen_pixels(self) -> f32 {
+        [2.0, 1.25, 0.75, 0.0][self as usize]
+    }
+    #[must_use]
+    pub const fn shadow_min_texels(self) -> f32 {
+        [3.0, 2.0, 1.25, 0.0][self as usize]
+    }
 }
 #[test]
 fn tier_round_trip() {

@@ -275,6 +275,11 @@ impl Gpu3dPass {
                 .then(|| pass.write(texture::RESOLVE_COLOR))
                 .transpose()?
                 .map(|output| output.target);
+            let depth = pass.read(texture::DEPTH)?;
+            let excluded = batches
+                .has_decal_exclusions
+                .then(|| pass.read(texture::DECAL_EXCLUSIONS))
+                .transpose()?;
             let effects = self.effects.as_mut().expect("planned decal effects");
             return effects.record_decals(
                 context,
@@ -286,15 +291,13 @@ impl Gpu3dPass {
                     frame: self.frame,
                 },
                 DecalTargets3d {
-                    depth: pass.read(texture::DEPTH)?.target,
+                    depth: depth.target,
+                    depth_residency: depth.allocation_id,
                     color: pass.write(texture::COLOR)?.target,
                     resolve,
                     preserve_color: continues_color,
-                    excluded: batches
-                        .has_decal_exclusions
-                        .then(|| pass.read(texture::DECAL_EXCLUSIONS))
-                        .transpose()?
-                        .map(|read| read.target),
+                    excluded: excluded.as_ref().map(|read| read.target),
+                    excluded_residency: excluded.and_then(|read| read.allocation_id),
                 },
             );
         }
@@ -573,7 +576,9 @@ impl Gpu3dPass {
                 let pipelines = gpu
                     .gtao
                     .get_or_insert_with(|| GtaoPipelines::new(context.device));
-                let depth = pass.read(texture::DEPTH)?.target;
+                let depth_res = pass.read(texture::DEPTH)?;
+                let depth = depth_res.target;
+                let depth_alloc = depth_res.allocation_id;
                 let output = pass
                     .write(if step == schedule::GTAO {
                         texture::GTAO_RAW
@@ -592,7 +597,7 @@ impl Gpu3dPass {
                             settings.and_then(|settings| settings.gtao),
                             settings.and_then(|settings| settings.ssil),
                         ),
-                        (depth, output),
+                        (depth, depth_alloc, output),
                         &fallback.indirect,
                     )?;
                     if let Some(status) = self.gi.pending.get_mut(&view.id) {
@@ -603,11 +608,12 @@ impl Gpu3dPass {
                     }
                     Ok(())
                 } else {
+                    let raw_res = pass.read(texture::GTAO_RAW)?;
                     pipelines.blur(
                         context,
                         view,
-                        depth,
-                        pass.read(texture::GTAO_RAW)?.target,
+                        (depth, depth_alloc),
+                        (raw_res.target, raw_res.allocation_id),
                         output,
                     )
                 };
@@ -717,7 +723,7 @@ impl Gpu3dPass {
             let environments = self.scene.environments(context.device, Some(&gpu.ibl));
             for request in environments.captures(&self.scene) {
                 gpu.ibl
-                    .restore_capture(context, request.key, environments.keys())?;
+                    .restore_capture(context, request.key(), environments.keys())?;
             }
             let instances = gpu.instances.upload(context, &mut self.scene.instances)?;
             self.uploaded = Some(FrameData::upload(
@@ -741,6 +747,59 @@ impl Gpu3dPass {
             .ok_or(WgpuRenderError::InvalidTarget(
                 "3D view requires uploaded frame data",
             ))?;
+        let seed_prior = matches!(view.load, ViewLoadOp::Load)
+            || (matches!(view.load, ViewLoadOp::ClearViewport(_))
+                && context
+                    .frame
+                    .views()
+                    .iter()
+                    .position(|candidate| candidate.id == view.id)
+                    .is_some_and(|index| index > 0));
+        if matches!(step, schedule::CSM | schedule::ATLAS) {
+            let record = ViewRecord {
+                indirect: None,
+                pool: None,
+                scene: &self.scene,
+                batches,
+                draw_indices: &self.draws.instances,
+                data,
+                view,
+                background,
+                samples,
+                before_transparent,
+                transparent,
+                after_transparent,
+                after_opaque_needs_cascades: opaque.cascades,
+                after_opaque: opaque.active,
+                has_decals,
+                cloud_shadow,
+                surface_replay: false,
+                seed_prior,
+                frame: self.frame,
+            };
+            let extensions = &mut shared_plans
+                .get_mut(&view.id)
+                .expect("planned view")
+                .metadata;
+            let mut phases = self.features.each_mut().map(Vec::as_mut_slice);
+            return if step == schedule::CSM {
+                gpu.record_cascades(
+                    context,
+                    record,
+                    &mut self.driven,
+                    pass,
+                    (feature_base, &mut phases, extensions),
+                )
+            } else {
+                gpu.record_atlas(
+                    context,
+                    record,
+                    &mut self.driven,
+                    pass,
+                    (feature_base, &mut phases, extensions),
+                )
+            };
+        }
         let indirect = (batches.indirect_arguments != 0
             && matches!(
                 step,
@@ -755,14 +814,6 @@ impl Gpu3dPass {
             ))
         .then(|| self.driven.indirect(context, view.id))
         .transpose()?;
-        let seed_prior = matches!(view.load, ViewLoadOp::Load)
-            || (matches!(view.load, ViewLoadOp::ClearViewport(_))
-                && context
-                    .frame
-                    .views()
-                    .iter()
-                    .position(|candidate| candidate.id == view.id)
-                    .is_some_and(|index| index > 0));
         let record = ViewRecord {
             indirect,
             pool: self.driven.cull_limits().map(|_| &self.driven.pool),
@@ -816,12 +867,7 @@ impl Gpu3dPass {
                     step == schedule::MOTION_LOAD,
                 )
             }
-            schedule::CSM => {
-                gpu.record_cascades(context, record, pass, feature_base, &mut phases, extensions)
-            }
-            schedule::ATLAS => {
-                gpu.record_atlas(context, record, pass, feature_base, &mut phases, extensions)
-            }
+            schedule::CSM | schedule::ATLAS => unreachable!("shadow steps handled above"),
             schedule::DEPTH | schedule::DEPTH_LOAD => gpu.record_depth(
                 context,
                 record,
@@ -862,6 +908,7 @@ impl Gpu3dPass {
                 let effects = if let Some(effects) = &mut self.effects
                     && effects.has_transparency(&batches.visibility)
                 {
+                    let depth = pass.read(texture::DEPTH)?;
                     effects.prepare_transparency(
                         context,
                         EffectView3d {
@@ -872,7 +919,8 @@ impl Gpu3dPass {
                             frame: self.frame,
                         },
                         pass.write(texture::COLOR)?.target,
-                        pass.read(texture::DEPTH)?.target,
+                        depth.target,
+                        depth.allocation_id,
                     )?
                 } else {
                     None

@@ -1,7 +1,7 @@
 use nara_ecs::World;
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderTarget,
-    gpu::{RenderPassContext, RenderTargetView, WgpuRenderError},
+    gpu::{GpuAllocationId, RenderPassContext, RenderTargetView, WgpuRenderError},
 };
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
@@ -21,8 +21,10 @@ pub struct EffectView3d<'a> {
 /// Attachments for projected decals, at the opaque pass's raster sample count.
 pub struct DecalTargets3d<'a> {
     pub depth: RenderTargetView<'a>,
+    pub depth_residency: Option<GpuAllocationId>,
     /// Reverse-Z depth of visible surfaces marked as decal exclusions.
     pub excluded: Option<RenderTargetView<'a>>,
+    pub excluded_residency: Option<GpuAllocationId>,
     pub color: RenderTargetView<'a>,
     pub resolve: Option<RenderTargetView<'a>>,
     pub preserve_color: bool,
@@ -70,5 +72,6 @@ pub trait RenderEffects3d: Send + Sync + 'static {
         view: EffectView3d<'_>,
         color: RenderTargetView<'_>,
         depth: RenderTargetView<'_>,
+        depth_residency: Option<GpuAllocationId>,
     ) -> Result<Option<&mut dyn SortedTransparency3d>, WgpuRenderError>;
 }

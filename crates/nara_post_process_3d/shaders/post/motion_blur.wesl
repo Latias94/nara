@@ -1,7 +1,7 @@
-import package::post::camera_inputs::{aux_at, camera, depth_at, linear_depth, scene_at, scratch};
+import package::post::camera_inputs::{aux_at, camera, depth_at, jittered_raster_pixel, linear_depth, scene_at, scratch};
 
 fn screen_motion(pixel: vec2i) -> vec2f {
-    let velocity = aux_at(pixel).xy * camera.viewport.zw * camera.parameters.x;
+    let velocity = aux_at(jittered_raster_pixel(pixel, camera.extra.yz)).xy * camera.viewport.zw * camera.parameters.x;
     let speed = length(velocity);
     if !(speed >= max(camera.parameters.w, 1e-5)) {
         return vec2f(0.0);
@@ -54,7 +54,7 @@ fn blur_motion(position: vec2f) -> vec4f {
         return center;
     }
 
-    let z = linear_depth(depth_at(pixel));
+    let z = linear_depth(depth_at(jittered_raster_pixel(pixel, camera.extra.yz)));
     let count = max(2, min(i32(camera.parameters.z), i32(ceil(speed)) + 1));
     let direction = ray / speed;
     var color = vec4f(0.0);
@@ -63,7 +63,7 @@ fn blur_motion(position: vec2f) -> vec4f {
         let distance = speed * f32(i) / f32(count - 1);
         let offset = direction * distance;
         let tap = vec2i(floor(position + offset));
-        let tap_depth = linear_depth(depth_at(tap));
+        let tap_depth = linear_depth(depth_at(jittered_raster_pixel(tap, camera.extra.yz)));
         let soft_z = max(0.015, min(z, tap_depth) * 0.025);
         let foreground = 1.0 - smoothstep(-soft_z, soft_z, tap_depth - z);
         let velocity = screen_motion(tap);

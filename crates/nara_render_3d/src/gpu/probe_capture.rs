@@ -77,7 +77,7 @@ impl Gpu3dPass {
             .probes
             .extend(probes.iter().filter_map(|probe| {
                 let (request, _) = IblCache::plan_capture(ibl, probe.capture_request()?)?;
-                Some((request, basis.world_f64_to_local(request.absolute_origin)))
+                Some((request, basis.world_f64_to_local(request.absolute_origin())))
             }));
     }
 
@@ -137,11 +137,13 @@ impl Gpu3dPass {
             let origin = self
                 .scene
                 .world_origin
-                .world_f64_to_local(request.absolute_origin);
+                .world_f64_to_local(request.absolute_origin());
             let faces = faces
                 .map(|index| face_camera(request, origin, index))
                 .collect::<Result<Vec<_>, _>>()?;
-            let lights = self.scene.capture_lighting(request.settings.capture_layers);
+            let lights = self
+                .scene
+                .capture_lighting(request.settings().capture_layers);
             lightmaps.add_cookies(
                 lights.visible_cookies(|center, radius| {
                     let relative = center - origin;
@@ -242,9 +244,9 @@ impl Gpu3dPass {
 fn captures_draw(scene: &Scene, index: usize, request: CaptureRequest) -> bool {
     let draw = &scene.instances.draws[index];
     let material = scene.instances.materials.get(draw.material);
-    draw.entity != request.key.1
-        && request.settings.capture_layers.intersects(draw.layers)
-        && scene.instances.shows_probe(request.key.1, draw)
+    draw.entity != request.key().1
+        && request.settings().capture_layers.intersects(draw.layers)
+        && scene.instances.shows_probe(request.key().1, draw)
         && !draw.route.scene_color
         && material.images.targets().next().is_none()
         && material.custom.as_ref().is_none_or(|custom| {
@@ -282,9 +284,9 @@ impl DeviceData {
         let request = work.request;
         let origin = scene
             .world_origin
-            .world_f64_to_local(request.absolute_origin);
+            .world_f64_to_local(request.absolute_origin());
         let limits = context.device.limits();
-        let lights = scene.capture_lighting(request.settings.capture_layers);
+        let lights = scene.capture_lighting(request.settings().capture_layers);
         bytes.clear();
         let tiles = append_storage(bytes, bytemuck::bytes_of(&TileData::zeroed()), &limits)?;
         let lighting = append_lighting(
@@ -453,7 +455,7 @@ const CAPTURE_CAMERA: WgpuRenderError =
     WgpuRenderError::InvalidTarget("invalid reflection capture camera");
 
 fn face_viewport(request: CaptureRequest) -> Result<(Extent2d, ViewportRect), WgpuRenderError> {
-    let side = request.settings.resolution;
+    let side = request.settings().resolution;
     let extent = Extent2d::new(side, side).ok_or(CAPTURE_CAMERA)?;
     let viewport = ViewportRect::from_extent(extent).ok_or(CAPTURE_CAMERA)?;
     Ok((extent, viewport))
@@ -470,8 +472,8 @@ fn face_camera(
         Mat4::from_translation(origin) * look_to_mat4(Vec3::ZERO, direction, up).inverse();
     let projection = Projection3d::Perspective {
         fov_y: FRAC_PI_2,
-        near: request.settings.near,
-        far: Some(request.settings.far),
+        near: request.settings().near,
+        far: Some(request.settings().far),
     };
     let camera = projection
         .view_mapping(transform, viewport)
@@ -491,7 +493,7 @@ fn capture_face(
     (camera, direction, origin): (Camera, Vec3, Vec3),
 ) -> Result<ViewBindings, WgpuRenderError> {
     let (extent, viewport) = face_viewport(request)?;
-    let side = request.settings.resolution;
+    let side = request.settings().resolution;
     let clip = camera.relative_clip(origin);
     let mut data = ViewData::zeroed();
     data.world_to_clip = clip.to_cols_array_2d();
@@ -509,7 +511,7 @@ fn capture_face(
         lights.directional_count as u32,
     ];
     data.set_scene_color_viewport(viewport, extent);
-    data.globals = wind.globals(request.absolute_origin);
+    data.globals = wind.globals(request.absolute_origin());
     let local = &lights.data[lights.directional_count..];
     let grid = ClusterGrid::new(camera, viewport, Default::default());
     data.cluster = grid.view;

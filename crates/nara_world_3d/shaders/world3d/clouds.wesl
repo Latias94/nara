@@ -534,6 +534,8 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
         let moon = clouds.moon_direction.xyz;
         let sun_phase = cloud_phase(ray.direction, sun);
         let moon_phase = cloud_phase(ray.direction, moon);
+        let hero_silver_scale = 0.8 * pow(max(dot(ray.direction, sun), 0.0), 5.0);
+        let has_moon = moon.y > -0.05 && any(clouds.moon_radiance.rgb > vec3f(0.0));
         let sunlight = clouds.sun_radiance.rgb;
         var color = vec3f(0.0);
         var visible_opacity = 0.0;
@@ -597,12 +599,14 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
                 let weight = transmittance * (1.0 - step_transmittance);
                 let rim_density = max(clouds.layer.w, select(1e-6, 0.035, has_hero));
                 let rim_weight = 1.0 - clamp(density / rim_density, 0.0, 1.0);
-                let hero_silver = 0.8 * hero_rim * pow(max(dot(ray.direction, sun), 0.0), 5.0) / density;
-                let light = (clouds.ambient.rgb
+                let hero_silver = hero_silver_scale * hero_rim / density;
+                var scatter = clouds.ambient.rgb
                     + cloud_scattering(point, footprint, sunlight, sun,
-                        sun_phase + vec2f(0.0, hero_silver), rim_weight)
-                    + cloud_scattering(point, footprint, clouds.moon_radiance.rgb, moon, moon_phase, rim_weight))
-                    * (1.0 - 0.65 * deck_sample.y / density);
+                        sun_phase + vec2f(0.0, hero_silver), rim_weight);
+                if has_moon {
+                    scatter += cloud_scattering(point, footprint, clouds.moon_radiance.rgb, moon, moon_phase, rim_weight);
+                }
+                let light = scatter * (1.0 - 0.65 * deck_sample.y / density);
                 let relative = ray.origin + ray.direction * distance;
                 let fog_t = volume_fog_transmittance(clouds.view, relative);
                 color += (fog_t * clouds.view.fog.near_center.w) * light * weight;

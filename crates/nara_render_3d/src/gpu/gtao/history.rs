@@ -12,28 +12,47 @@ pub(in crate::gpu) fn history_descriptors(
 
 pub(super) struct PreviousLighting {
     pub(super) views: [wgpu::TextureView; 3],
+    pub(super) residencies: [Option<nara_render_core::gpu::GpuAllocationId>; 3],
     pub(super) valid: bool,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct CaptureGroupKey {
+    depth: wgpu::TextureView,
+    indirect: wgpu::TextureView,
+    opaque_color: wgpu::TextureView,
+    normalization: wgpu::Buffer,
 }
 
 pub(super) struct OpaqueHistory {
     capture: wgpu::RenderPipeline,
+    capture_layout: wgpu::BindGroupLayout,
+    groups: ResidencyBindGroupCache<CaptureGroupKey>,
 }
 
 impl OpaqueHistory {
     pub(super) fn new(device: &wgpu::Device, shader: &wgpu::ShaderModule) -> Self {
+        let capture = create_pipeline(
+            device,
+            shader,
+            LABEL,
+            "fs_opaque_history",
+            &[
+                Some(FORMAT.into()),
+                Some(wgpu::TextureFormat::R32Float.into()),
+                Some(FORMAT.into()),
+            ],
+        );
+        let capture_layout = capture.get_bind_group_layout(0);
         Self {
-            capture: create_pipeline(
-                device,
-                shader,
-                LABEL,
-                "fs_opaque_history",
-                &[
-                    Some(FORMAT.into()),
-                    Some(wgpu::TextureFormat::R32Float.into()),
-                    Some(FORMAT.into()),
-                ],
-            ),
+            capture,
+            capture_layout,
+            groups: ResidencyBindGroupCache::default(),
         }
+    }
+
+    pub(super) fn begin_frame(&mut self) {
+        self.groups.begin_frame();
     }
 
     pub(super) fn previous(
@@ -48,10 +67,16 @@ impl OpaqueHistory {
         let requests =
             history_descriptors(context.target.extent).map(|(slot, desc)| (slot, desc, reset));
         match context.prepare_history_group(view.id, requests) {
-            Ok(pairs) => Ok(Some(PreviousLighting {
-                valid: !reset && pairs.iter().all(|pair| pair.history_valid),
-                views: pairs.map(|pair| pair.prev.unwrap_or(neutral).clone()),
-            })),
+            Ok(pairs) => {
+                let valid = !reset && pairs.iter().all(|pair| pair.history_valid);
+                let residencies = pairs.each_ref().map(|pair| pair.prev_residency);
+                let views = pairs.map(|pair| pair.prev.unwrap_or(neutral).clone());
+                Ok(Some(PreviousLighting {
+                    valid,
+                    views,
+                    residencies,
+                }))
+            }
             Err(WgpuRenderError::Capacity(_) | WgpuRenderError::TargetsBusy) => Ok(None),
             Err(error) => Err(error),
         }
@@ -73,26 +98,46 @@ impl OpaqueHistory {
             Err(error) => return Err(error),
         };
         let normalization = [exposure.recip(), 0.0, 0.0, 0.0];
-        let normalization = context.upload_buffer(
+        let (normalization, norm_alloc) = context.upload_buffer_with_allocation(
             LABEL,
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&normalization),
         )?;
-        let indirect = if pass.has_read(texture::GTAO) {
-            pass.read(texture::GTAO)?.target.view
+        let depth_res = pass.read(texture::DEPTH)?;
+        let opaque_res = pass.read(texture::OPAQUE_COLOR)?;
+        let (indirect, indirect_alloc) = if pass.has_read(texture::GTAO) {
+            let res = pass.read(texture::GTAO)?;
+            (res.target.view, res.allocation_id)
         } else {
-            neutral
+            (neutral, None)
         };
-        let group = bind_group(
-            context.device,
-            LABEL,
-            &self.capture.get_bind_group_layout(0),
-            &[
-                texture_binding(1, pass.read(texture::DEPTH)?.target.view),
-                texture_binding(2, indirect),
-                texture_binding(6, pass.read(texture::OPAQUE_COLOR)?.target.view),
-                buffer_binding(7, &normalization, 0, wgpu::BufferSize::new(16)),
+        let key = CaptureGroupKey {
+            depth: depth_res.target.view.clone(),
+            indirect: indirect.clone(),
+            opaque_color: opaque_res.target.view.clone(),
+            normalization: normalization.clone(),
+        };
+        let group = self.groups.optional(
+            key,
+            [
+                Some(norm_alloc),
+                depth_res.allocation_id,
+                indirect_alloc,
+                opaque_res.allocation_id,
             ],
+            || {
+                bind_group(
+                    context.device,
+                    LABEL,
+                    &self.capture_layout,
+                    &[
+                        texture_binding(1, depth_res.target.view),
+                        texture_binding(2, indirect),
+                        texture_binding(6, opaque_res.target.view),
+                        buffer_binding(7, &normalization, 0, wgpu::BufferSize::new(16)),
+                    ],
+                )
+            },
         );
         let targets = [
             wgpu::Color::BLACK,

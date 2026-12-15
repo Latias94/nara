@@ -18,6 +18,7 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 [[profile.default.overrides]]
 filter = '''
   (binary_id(/^nara_render_(2d|3d|core)$/) & test(/^gpu::/))
+  | (binary_id(=nara_ibl_3d) & test(/^(cache::tests::|ibl_tests::)/))
   | (binary_id(=nara_render_core::integration) & test(/^(compute_graph|offscreen_runner|renderer|shader_post_process)::/))
   | binary_id(=nara_render_core::history_capacity)
   | (binary_id(=nara_render_2d::integration) & test(/^(multimesh_and_canvas_group|normal_map_lighting|skeleton2d_and_gpu_particles)::/))
@@ -79,6 +80,7 @@ inherits = "ci"
 [[profile.ci-sw-gpu.overrides]]
 filter = '''
   (binary_id(/^nara_render_(2d|3d|core)$/) & test(/^gpu::/))
+  | (binary_id(=nara_ibl_3d) & test(/^(cache::tests::|ibl_tests::)/))
   | (binary_id(=nara_render_core::integration) & test(/^(compute_graph|offscreen_runner|renderer|shader_post_process)::/))
   | binary_id(=nara_render_core::history_capacity)
   | (binary_id(=nara_render_2d::integration) & test(/^(multimesh_and_canvas_group|normal_map_lighting|skeleton2d_and_gpu_particles)::/))

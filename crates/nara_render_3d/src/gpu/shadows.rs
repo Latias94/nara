@@ -68,17 +68,23 @@ impl Cascades {
                 .transformed(Affine3A::from_translation(-origin))?
                 .transformed(light_transform)
         };
-        let caster_bounds: Vec<_> = scene
-            .instances
-            .draws
-            .iter()
-            .filter_map(|draw| {
-                let bounds = (visibility.includes(draw) && casts_shadow(scene, draw))
-                    .then_some(draw.bounds)??;
-                relative_to_light(bounds)
-            })
-            .chain(feature_bounds.iter().copied().filter_map(relative_to_light))
-            .collect();
+        let mut caster_bounds = Vec::new();
+        let mut seen_multi = std::collections::HashSet::new();
+        for draw in &scene.instances.draws {
+            if !visibility.includes(draw) || !casts_shadow(scene, draw) {
+                continue;
+            }
+            if draw.multi.is_some() {
+                if seen_multi.insert(draw.entity)
+                    && let Some(buckets) = scene.instances.multi_caster_buckets(draw.entity)
+                {
+                    caster_bounds.extend(buckets.iter().copied().filter_map(relative_to_light));
+                }
+            } else if let Some(bounds) = draw.bounds.and_then(relative_to_light) {
+                caster_bounds.push(bounds);
+            }
+        }
+        caster_bounds.extend(feature_bounds.iter().copied().filter_map(relative_to_light));
 
         let distance = |point: Vec3| (point - near_center_relative).dot(camera.depth_axis);
         let far_center_clip = mapping.clip_to_world_matrix().w_axis;

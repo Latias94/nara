@@ -3,7 +3,7 @@ use std::{collections::HashSet, mem::size_of};
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::ImageAsset;
 use nara_core::{BoundingSphere, Mat3, Mat4, Vec3};
-use nara_ecs::{Entity, EntityRef, World, bevy_ecs::world::WorldId};
+use nara_ecs::{Entity, EntityRef, World};
 use nara_render_core::{
     MAX_VIEWS_PER_TARGET, RenderFramePacket, RenderViewId,
     gpu::{RenderPassContext, WgpuRenderError},
@@ -15,7 +15,7 @@ use nara_scene::{
     spatial::{Frustum, GlobalTransform3d},
 };
 
-use crate::{ReflectionProbe3d, environment_map::RadianceMap, resolve_image_product};
+use crate::{RadianceMap, ReflectionProbe3d, resolve_image_product};
 
 use super::{
     CachedQuery,
@@ -68,7 +68,7 @@ impl Environments {
         let mut probes = Vec::new();
         for (index, probe) in scene.probes.iter().enumerate() {
             if let Some(request) = probe.capture_request()
-                && !ibl.is_some_and(|ibl| ibl.has_capture(request.key))
+                && !ibl.is_some_and(|ibl| ibl.has_capture(request.key()))
                 && IblCache::plan_capture(ibl, request).is_none()
             {
                 continue;
@@ -126,7 +126,7 @@ impl Environments {
         self.probes(scene).filter(|probe| {
             probe
                 .capture_request()
-                .is_none_or(|capture| ibl.capture_slot(capture.key).is_some())
+                .is_none_or(|capture| ibl.capture_slot(capture.key()).is_some())
         })
     }
 }
@@ -285,12 +285,12 @@ impl ProbeBuffer {
         for probe in environments.probes(scene) {
             let data = match probe.capture_request() {
                 Some(capture) => {
-                    let Some((slot, captured_origin)) = cache.capture_slot(capture.key) else {
+                    let Some((slot, captured_origin)) = cache.capture_slot(capture.key()) else {
                         continue;
                     };
                     let mut data = probe.data(slot);
                     let offset: [f32; 3] = std::array::from_fn(|axis| {
-                        (captured_origin[axis] - capture.absolute_origin[axis]) as f32
+                        (captured_origin[axis] - capture.absolute_origin()[axis]) as f32
                     });
                     for (column, delta) in data.world_to_box.iter_mut().zip(offset) {
                         column[3] = delta;
@@ -456,35 +456,24 @@ enum ProbeImage {
     Capture(CaptureRequest),
 }
 
-pub(super) type CaptureKey = (WorldId, Entity);
+pub(super) use super::ibl::CaptureRequest;
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) struct CaptureRequest {
-    pub(super) key: CaptureKey,
-    pub(super) absolute_origin: [f64; 3],
-    pub(super) settings: ReflectionCapture3d,
-}
-
-impl CaptureRequest {
-    fn new(
-        world: &World,
-        entity: Entity,
-        origin: Vec3,
-        settings: Option<&ReflectionCapture3d>,
-    ) -> Option<Self> {
-        let settings = *settings?;
-        (settings.mode != ReflectionCaptureMode::Static && settings.validate().is_ok()).then(|| {
-            Self {
-                key: (world.id(), entity),
-                absolute_origin: world
-                    .get_resource::<WorldOriginOffset3d>()
-                    .copied()
-                    .unwrap_or_default()
-                    .local_to_world_f64(origin),
-                settings,
-            }
-        })
+fn capture_request(
+    world: &World,
+    entity: Entity,
+    origin: Vec3,
+    settings: Option<&ReflectionCapture3d>,
+) -> Option<CaptureRequest> {
+    let settings = *settings?;
+    if settings.mode == ReflectionCaptureMode::Static {
+        return None;
     }
+    let absolute_origin = world
+        .get_resource::<WorldOriginOffset3d>()
+        .copied()
+        .unwrap_or_default()
+        .local_to_world_f64(origin);
+    CaptureRequest::try_new((world.id(), entity), absolute_origin, settings).ok()
 }
 
 type RuntimeProbeQuery = (
@@ -582,7 +571,7 @@ impl Probe {
         if view_mask == 0 {
             return None;
         }
-        let image = CaptureRequest::new(
+        let image = capture_request(
             world,
             entity.id(),
             transform.translation(),
@@ -607,7 +596,7 @@ impl Probe {
         match &self.image {
             ProbeImage::Hdr(map) => IblSource::Hdr(map).key(),
             ProbeImage::Ldr(image) => IblSource::Ldr(image).key(),
-            ProbeImage::Capture(capture) => CacheKey::Capture(capture.key),
+            ProbeImage::Capture(capture) => CacheKey::Capture(capture.key()),
         }
     }
 

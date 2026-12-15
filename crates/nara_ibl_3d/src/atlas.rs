@@ -1,20 +1,20 @@
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
 
-use super::{CUBE_LAYERS, CUBE_MIPS, CUBE_SIZE, FORMAT, OUTPUT, SAMPLED, STORAGE, square};
+use crate::cache::{CUBE_LAYERS, CUBE_MIPS, CUBE_SIZE, FORMAT, OUTPUT, SAMPLED, STORAGE, square};
 
 #[derive(Clone)]
-pub(super) struct SpecularAtlas {
-    pub(super) texture: wgpu::Texture,
-    pub(super) view: wgpu::TextureView,
-    pub(super) slots: u32,
+pub(crate) struct SpecularAtlas {
+    pub(crate) texture: wgpu::Texture,
+    pub(crate) view: wgpu::TextureView,
+    pub(crate) slots: u32,
 }
 
 impl SpecularAtlas {
-    pub(super) fn max_slots(device: &wgpu::Device) -> u32 {
+    pub(crate) fn max_slots(device: &wgpu::Device) -> u32 {
         device.limits().max_texture_array_layers / CUBE_LAYERS
     }
 
-    pub(super) fn grow(
+    pub(crate) fn grow(
         context: &mut RenderPassContext<'_>,
         current: Option<&Self>,
         required_slots: u32,
@@ -49,7 +49,7 @@ impl SpecularAtlas {
         Ok(atlas)
     }
 
-    pub(super) fn copy_from(
+    pub(crate) fn copy_from(
         &self,
         context: &mut RenderPassContext<'_>,
         source: &Self,
@@ -66,7 +66,7 @@ impl SpecularAtlas {
     }
 }
 
-pub(super) fn cube_array_view(texture: &wgpu::Texture) -> wgpu::TextureView {
+pub(crate) fn cube_array_view(texture: &wgpu::Texture) -> wgpu::TextureView {
     texture.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::CubeArray),
         usage: Some(SAMPLED),
@@ -74,7 +74,7 @@ pub(super) fn cube_array_view(texture: &wgpu::Texture) -> wgpu::TextureView {
     })
 }
 
-pub(super) fn storage_slot(texture: &wgpu::Texture, slot: u32, mip: u32) -> wgpu::TextureView {
+pub(crate) fn storage_slot(texture: &wgpu::Texture, slot: u32, mip: u32) -> wgpu::TextureView {
     texture.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         usage: Some(STORAGE),
@@ -86,7 +86,7 @@ pub(super) fn storage_slot(texture: &wgpu::Texture, slot: u32, mip: u32) -> wgpu
     })
 }
 
-pub(super) fn copy_slot(
+pub(crate) fn copy_slot(
     texture: &wgpu::Texture,
     slot: u32,
     mip: u32,

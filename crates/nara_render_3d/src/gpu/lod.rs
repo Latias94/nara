@@ -357,7 +357,7 @@ impl LodFrame {
             );
         }
         for &(probe, origin) in &views.probes {
-            if probe.key.1 == entity.id() || !layers.intersects(probe.settings.capture_layers) {
+            if probe.key().1 == entity.id() || !layers.intersects(probe.settings().capture_layers) {
                 continue;
             }
             let distance = origin.distance(transform.translation());
@@ -369,7 +369,7 @@ impl LodFrame {
             };
             if let Some(variant) = variant(selected) {
                 self.probe_selections
-                    .insert((probe.key.1, entity.id()), variant);
+                    .insert((probe.key().1, entity.id()), variant);
                 add_request(&mut self.requests, variant, 0.0, false);
             }
         }

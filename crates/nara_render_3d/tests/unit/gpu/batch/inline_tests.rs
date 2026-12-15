@@ -109,7 +109,7 @@ fn steady_state_does_not_rebatch_for_a_frustum_culled_custom_material() {
     assert_eq!(scene.instances.draws.len(), 2);
     let mut draws = ViewDraws::default();
     for _ in 0..2 {
-        draws.prepare(&scene, &frame, None);
+        draws.prepare(&scene, &frame, None, 0.0);
         assert_eq!(draws.instances.len(), 1);
         let selections = Cell::new(0);
         draws.select_materials(&scene, |entity, material| {
@@ -199,7 +199,7 @@ fn camera_visibility_filters_draws_and_shadow_casters_before_batching() {
     let mut scene = Scene::default();
     scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
     let mut draws = ViewDraws::default();
-    draws.prepare(&scene, &frame, None);
+    draws.prepare(&scene, &frame, None, 0.0);
     draws.plan_shadows(&scene, frame.views(), [&[]; 4], 128, |_| false);
     for (id, entities) in expected {
         let view = draws.view(id).unwrap();
@@ -304,7 +304,7 @@ fn local_atlas_sharing_compares_effective_caster_lods() {
         let mut scene = Scene::default();
         scene.capture(&world, &packet, false, &crate::gpu::LodViews::default());
         let mut draws = ViewDraws::default();
-        draws.prepare(&scene, &packet, None);
+        draws.prepare(&scene, &packet, None, 0.0);
         draws.plan_shadows(&scene, packet.views(), [&[]; 4], 4096, |_| false);
         assert!(
             packet
@@ -357,7 +357,7 @@ fn feature_only_lighting_updates_transmission_rtt_when_demand_changes() {
     scene.capture(&world, &packet, false, &crate::gpu::LodViews::default());
     let features: Vec<Box<dyn RenderFeature3d>> = vec![Box::new(Receiver)];
     let mut draws = ViewDraws::default();
-    draws.prepare(&scene, &packet, None);
+    draws.prepare(&scene, &packet, None, 0.0);
     for enabled in [false, true, false] {
         draws.plan_shadows(
             &scene,
@@ -370,4 +370,64 @@ fn feature_only_lighting_updates_transmission_rtt_when_demand_changes() {
         super::super::frame_images::declare(&scene, &draws, &mut |t| reads.push(t)).unwrap();
         assert_eq!(reads, if enabled { vec![image.image()] } else { vec![] });
     }
+}
+
+#[test]
+fn too_small_projected_handles_perspective_ortho_near_plane_and_zero_threshold() {
+    let extent = Extent2d::new(1000, 1000).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let size = [1000.0, 1000.0];
+
+    let ortho_clip = Projection3d::Orthographic {
+        viewport_height: 10.0,
+        near: 0.1,
+        far: 100.0,
+    }
+    .view_mapping(Mat4::IDENTITY, viewport)
+    .unwrap()
+    .world_to_clip_matrix();
+    // Tiny box (~0.004 world diameter => ~0.69px sphere diameter at 100px/unit)
+    let tiny = nara_core::Aabb3d::new(
+        Vec3::new(-0.002, -0.002, -5.002),
+        Vec3::new(0.002, 0.002, -4.998),
+    )
+    .unwrap();
+    // Large box (~1.0 world diameter => >100px)
+    let large =
+        nara_core::Aabb3d::new(Vec3::new(-0.5, -0.5, -5.5), Vec3::new(0.5, 0.5, -4.5)).unwrap();
+    assert!(!too_small_projected(tiny, ortho_clip, size, 0.0));
+    assert!(too_small_projected(tiny, ortho_clip, size, 2.0));
+    assert!(!too_small_projected(large, ortho_clip, size, 2.0));
+
+    let persp_clip = Projection3d::Perspective {
+        fov_y: std::f32::consts::FRAC_PI_2,
+        near: 0.1,
+        far: Some(1000.0),
+    }
+    .view_mapping(Mat4::IDENTITY, viewport)
+    .unwrap()
+    .world_to_clip_matrix();
+    let far_tiny = nara_core::Aabb3d::new(
+        Vec3::new(-0.01, -0.01, -500.01),
+        Vec3::new(0.01, 0.01, -499.99),
+    )
+    .unwrap();
+    let near_small =
+        nara_core::Aabb3d::new(Vec3::new(-0.01, -0.01, -0.21), Vec3::new(0.01, 0.01, -0.19))
+            .unwrap();
+    // Straddling the camera / near plane: near_w <= 1e-5 must NEVER cull.
+    let straddling =
+        nara_core::Aabb3d::new(Vec3::new(-0.5, -0.5, -0.4), Vec3::new(0.5, 0.5, 0.4)).unwrap();
+    // Off-axis perspective counterexample: actual projected width is ~1.52px (>= 1.25px),
+    // which a bounding-sphere radius / near_w approximation would underestimate (~1.14px).
+    let off_axis = nara_core::Aabb3d::new(
+        Vec3::new(9.0 - 0.008, -0.001, -10.0 - 0.008),
+        Vec3::new(9.0 + 0.008, 0.001, -10.0 + 0.008),
+    )
+    .unwrap();
+    assert!(too_small_projected(far_tiny, persp_clip, size, 2.0));
+    assert!(!too_small_projected(near_small, persp_clip, size, 2.0));
+    assert!(!too_small_projected(straddling, persp_clip, size, 1000.0));
+    assert!(!too_small_projected(off_axis, persp_clip, size, 1.25));
+    assert!(too_small_projected(off_axis, persp_clip, size, 1.6));
 }

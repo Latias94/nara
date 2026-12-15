@@ -24,6 +24,10 @@ fn clamp_pixel(pixel: vec2i) -> vec2i {
     return clamp(pixel, edge, edge + vec2i(camera.viewport.zw) - 1);
 }
 
+fn jittered_raster_pixel(pixel: vec2i, jitter: vec2f) -> vec2i {
+    return vec2i(floor(vec2f(pixel) + vec2f(0.5) + jitter));
+}
+
 fn scene_at(pixel: vec2i) -> vec4f {
     return textureLoad(scene, clamp_pixel(pixel), 0);
 }

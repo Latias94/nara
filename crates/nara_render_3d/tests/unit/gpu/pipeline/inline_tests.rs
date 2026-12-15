@@ -21,10 +21,12 @@ fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
     let expected = [
         ("vs_mesh", ShaderStage::Vertex),
         ("vs_shadow", ShaderStage::Vertex),
+        ("vs_shadow_indirect", ShaderStage::Vertex),
         ("vs_mesh_aux", ShaderStage::Vertex),
         ("vs_mesh_indirect", ShaderStage::Vertex),
         ("vs_mesh_indirect_aux", ShaderStage::Vertex),
         ("vs_shadow_aux", ShaderStage::Vertex),
+        ("vs_shadow_indirect_aux", ShaderStage::Vertex),
         ("fs_opaque", ShaderStage::Fragment),
         ("fs_mask", ShaderStage::Fragment),
         ("fs_blend", ShaderStage::Fragment),
@@ -80,8 +82,10 @@ fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
                     | "vs_mesh_indirect"
                     | "vs_mesh_indirect_aux"
                     | "vs_shadow"
+                    | "vs_shadow_indirect"
                     | "vs_mesh_aux"
                     | "vs_shadow_aux"
+                    | "vs_shadow_indirect_aux"
             ) {
                 let output = entry.function.result.as_ref().unwrap();
                 let position = Some(Binding::BuiltIn(BuiltIn::Position { invariant: true }));

@@ -14,7 +14,7 @@ use nara_render_data::RenderLayers;
 
 use crate::camera::parallax::{ParallaxPlacement, ParallaxScene};
 
-use super::tile_chunks::TileChunkGeometry;
+use super::tile_chunks::{ExtractedTilemap, TileChunk};
 
 use crate::sprite_render::{
     ExtractedSprite, ExtractedSprites, NormalMapState, PreparedMaterial2d, PreparedTexture2d,
@@ -157,7 +157,7 @@ fn queue_for_views(
                     sort_y: sprite_sort_y(sprite, pose),
                 },
             );
-            if let Some(item) = queue_item(view, sprite, &material, pose, None) {
+            if let Some(item) = queue_item(view, sprite, &material, pose) {
                 queued.push(item);
             }
         }
@@ -210,10 +210,7 @@ fn queue_for_views(
                     continue;
                 }
                 for index in chunk.data.drawable_indices() {
-                    let sprite = map.sprite(chunk, index);
-                    if let Some(item) =
-                        queue_item(view, &sprite, &material, pose, Some((&chunk.data, index)))
-                    {
+                    if let Some(item) = queue_tile_item(view, map, chunk, index, &material, pose) {
                         queued.push(item);
                     }
                 }
@@ -229,29 +226,10 @@ fn queue_item(
     sprite: &ExtractedSprite,
     material: &ResolvedMaterial<'_>,
     placement: Option<ParallaxPlacement>,
-    chunk: Option<(&TileChunkGeometry, usize)>,
 ) -> Option<QueuedSpriteItem> {
     let mapping = view.mapping;
     let instance = project_sprite(mapping, sprite, placement);
-    let translation = placement.map_or(Vec2::ZERO, |pose| pose.presented - pose.authored);
-    let margin = chunk.map_or(Vec2::ZERO, |_| {
-        tile_projection_margin(mapping, sprite, translation)
-    });
-    // Large authored coordinates can lose the original tile offsets. Project on the CPU in
-    // that case and for shifted custom tiles, whose fragments use the camera's own uniform.
-    let viewport = view.view.viewport;
-    let retain = placement.is_none()
-        || (material.extension.is_none()
-            && (margin
-                * Vec2::new(
-                    viewport.physical_width as f32,
-                    viewport.physical_height as f32,
-                ))
-            .max_element()
-                <= 0.125);
-    if !clip_quad_may_intersect(&instance, Vec2::ZERO)
-        && (chunk.is_none() || !retain || !clip_quad_may_intersect(&instance, margin))
-    {
+    if !clip_quad_may_intersect(&instance, Vec2::ZERO) {
         return None;
     }
 
@@ -272,17 +250,89 @@ fn queue_item(
         material_extension: material.extension.cloned(),
         source_order: sprite.source_order,
         instance,
-        tile_chunk: chunk
-            .filter(|_| retain)
-            .map(|(chunk, first_instance)| SpriteTileChunk {
-                view: view.view.id,
-                entity: sprite.entity,
-                change: chunk.change,
-                geometry: Arc::clone(&chunk.geometry),
-                first_instance,
-                world_translation: translation,
-            }),
+        tile_chunk: None,
         pickable: sprite.pickable,
+    })
+}
+
+fn queue_tile_item(
+    view: &SpriteView,
+    map: &ExtractedTilemap,
+    chunk: &TileChunk,
+    index: usize,
+    material: &ResolvedMaterial<'_>,
+    placement: Option<ParallaxPlacement>,
+) -> Option<QueuedSpriteItem> {
+    let tile = map.tile_view(chunk, index);
+    let mapping = view.mapping;
+    let world_center = placement.map_or(tile.instance.center, |pose| {
+        pose.presented + tile.center_from_entity
+    });
+    let mut instance = world_to_clip_instance_with_uv(
+        mapping,
+        world_center,
+        tile.instance.x_axis,
+        tile.instance.y_axis,
+        tile.instance.color,
+        tile.instance.uv,
+    );
+    instance.normal = tile.instance.normal;
+    let translation = placement.map_or(Vec2::ZERO, |pose| pose.presented - pose.authored);
+    let margin = tile_projection_margin_quad(
+        mapping,
+        tile.instance.center,
+        tile.instance.x_axis,
+        tile.instance.y_axis,
+        translation,
+    );
+    // Large authored coordinates can lose the original tile offsets. Project on the CPU in
+    // that case and for shifted custom tiles, whose fragments use the camera's own uniform.
+    let viewport = view.view.viewport;
+    let retain = placement.is_none()
+        || (material.extension.is_none()
+            && (margin
+                * Vec2::new(
+                    viewport.physical_width as f32,
+                    viewport.physical_height as f32,
+                ))
+            .max_element()
+                <= 0.125);
+    if !clip_quad_may_intersect(&instance, Vec2::ZERO)
+        && (!retain || !clip_quad_may_intersect(&instance, margin))
+    {
+        return None;
+    }
+    let world_sort_y = match (placement, tile.sort_y_from_entity) {
+        (Some(pose), Some(offset)) => pose.presented.y + offset,
+        _ => tile.world_sort_y,
+    };
+
+    Some(QueuedSpriteItem {
+        entity: map.entity,
+        view_index: view.index,
+        view_order: view.view.order,
+        target: view.view.target,
+        kind: SpriteBatchKind::Tilemap,
+        unlit: map.unlit,
+        layer: map.layer,
+        world_z: map.world_z,
+        sort_key: map.sort_key,
+        world_sort_y,
+        material: material.key,
+        image: material.image.clone(),
+        normal_map: material.normal_map.clone(),
+        material_extension: material.extension.cloned(),
+        source_order: tile.source_order,
+        instance,
+        tile_chunk: retain.then(|| SpriteTileChunk {
+            view: view.view.id,
+            entity: map.entity,
+            change: chunk.data.change,
+            geometry: Arc::clone(&chunk.data.geometry),
+            first_instance: index,
+            world_translation: translation,
+        }),
+        pickable: false,
     })
 }
 
@@ -519,17 +569,16 @@ fn world_to_clip_instance_with_uv(
     }
 }
 
-fn tile_projection_margin(
+fn tile_projection_margin_quad(
     mapping: ViewMapping2d,
-    sprite: &ExtractedSprite,
+    world_center: Vec2,
+    world_x_axis: Vec2,
+    world_y_axis: Vec2,
     translation: Vec2,
 ) -> Vec2 {
     // The GPU can contract affine operations. Bound error before cancellation of large world
     // coordinates against the camera translation, in addition to the clip-space corner error.
-    let bounds = sprite.world_center.abs()
-        + translation.abs()
-        + sprite.world_x_axis.abs()
-        + sprite.world_y_axis.abs();
+    let bounds = world_center.abs() + translation.abs() + world_x_axis.abs() + world_y_axis.abs();
     let matrix = mapping.world_to_clip_matrix();
     let magnitude = matrix.x_axis.truncate().abs() * bounds.x
         + matrix.y_axis.truncate().abs() * bounds.y

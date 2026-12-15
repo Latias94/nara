@@ -1,31 +1,38 @@
 use std::borrow::Cow;
 
-use nara_asset::image::AddressMode;
+use nara_asset::image::{AddressMode, SamplerDescriptor};
+use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
+use nara_render_data::atmosphere3d::AtmosphereParams;
 
-use crate::shader::builtin::{
-    IBL_ATMOSPHERIC_PROJECT, IBL_ATMOSPHERIC_PROJECT_PROJECT_ATMOSPHERIC_SKY_WORKGROUP_SIZE,
-    IBL_BAKE, IBL_BAKE_DOWNSAMPLE_RADIANCE_WORKGROUP_SIZE, IBL_BAKE_INTEGRATE_BRDF_WORKGROUP_SIZE,
-    IBL_BAKE_PREFILTER_SPECULAR_WORKGROUP_SIZE, IBL_BAKE_PROJECT_DIFFUSE_WORKGROUP_SIZE,
-    IBL_BAKE_PROJECT_HDR_WORKGROUP_SIZE, IBL_BAKE_PROJECT_LDR_WORKGROUP_SIZE, dispatch,
-};
-
-use super::{
+use crate::{
     atlas::{copy_slot, storage_slot},
-    *,
+    cache::{
+        CUBE_LAYERS, CUBE_MIPS, CUBE_SIZE, CloudIblParams, EnvironmentViews, IRRADIANCE_TERMS,
+        IblSource, LUT_BYTES, LUT_SIZE, SAMPLED, buffer_entry, cube_view, sampler_entry, square,
+        storage_view, texture_entry,
+    },
+    environment_map::RadianceMap,
+    shader::builtin::{
+        IBL_ATMOSPHERIC_PROJECT, IBL_ATMOSPHERIC_PROJECT_PROJECT_ATMOSPHERIC_SKY_WORKGROUP_SIZE,
+        IBL_BAKE, IBL_BAKE_DOWNSAMPLE_RADIANCE_WORKGROUP_SIZE,
+        IBL_BAKE_INTEGRATE_BRDF_WORKGROUP_SIZE, IBL_BAKE_PREFILTER_SPECULAR_WORKGROUP_SIZE,
+        IBL_BAKE_PROJECT_DIFFUSE_WORKGROUP_SIZE, IBL_BAKE_PROJECT_HDR_WORKGROUP_SIZE,
+        IBL_BAKE_PROJECT_LDR_WORKGROUP_SIZE, dispatch,
+    },
 };
 
-pub(super) struct Baker {
+pub(crate) struct Baker {
     project_hdr: BakePass,
     project_ldr: BakePass,
     project_atmospheric: Option<BakePass>,
     downsample: BakePass,
     diffuse: BakePass,
     prefilter: BakePass,
-    pub(super) project_capture: Option<BakePass>,
+    pub(crate) project_capture: Option<BakePass>,
 }
 
 impl Baker {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
         let shader = bake_shader(device);
         let pass = |name, workgroup| BakePass::new(device, &shader, name, workgroup);
         Self {
@@ -45,7 +52,7 @@ impl Baker {
         }
     }
 
-    pub(super) fn bake(
+    pub(crate) fn bake(
         &mut self,
         context: &mut RenderPassContext<'_>,
         source: IblSource<'_>,
@@ -134,7 +141,7 @@ impl Baker {
         Ok(())
     }
 
-    pub(super) fn downsample(
+    pub(crate) fn downsample(
         &self,
         context: &mut RenderPassContext<'_>,
         radiance: &wgpu::Texture,
@@ -147,7 +154,7 @@ impl Baker {
         }
     }
 
-    pub(super) fn prefilter(
+    pub(crate) fn prefilter(
         &self,
         context: &mut RenderPassContext<'_>,
         radiance: &wgpu::Texture,
@@ -168,14 +175,14 @@ impl Baker {
     }
 }
 
-pub(super) fn bake_shader(device: &wgpu::Device) -> wgpu::ShaderModule {
+pub(crate) fn bake_shader(device: &wgpu::Device) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nara_ibl_bake"),
         source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(IBL_BAKE)),
     })
 }
 
-pub(super) fn bake_lut(context: &mut RenderPassContext<'_>) -> wgpu::Buffer {
+pub(crate) fn bake_lut(context: &mut RenderPassContext<'_>) -> wgpu::Buffer {
     let buffer = context.create_buffer(&wgpu::BufferDescriptor {
         label: Some("nara_ibl_brdf_lut"),
         size: LUT_BYTES,
@@ -193,15 +200,15 @@ pub(super) fn bake_lut(context: &mut RenderPassContext<'_>) -> wgpu::Buffer {
     buffer
 }
 
-pub(super) struct BakePass {
-    pub(super) pipeline: wgpu::ComputePipeline,
-    pub(super) layout: wgpu::BindGroupLayout,
+pub(crate) struct BakePass {
+    pub(crate) pipeline: wgpu::ComputePipeline,
+    pub(crate) layout: wgpu::BindGroupLayout,
     label: &'static str,
     workgroup: [u32; 3],
 }
 
 impl BakePass {
-    pub(super) fn new(
+    pub(crate) fn new(
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
         label: &'static str,
@@ -248,7 +255,7 @@ impl BakePass {
         );
     }
 
-    pub(super) fn record(
+    pub(crate) fn record(
         &self,
         context: &mut RenderPassContext<'_>,
         size: wgpu::Extent3d,

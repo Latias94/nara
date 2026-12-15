@@ -9,8 +9,7 @@ use nara_ecs::{
     Resource, With, Without, World, bevy_ecs::entity::EntityIndex,
 };
 pub(crate) use nara_render_data::atmosphere3d::{
-    AtmosphereParams, DEFAULT_IBL_SUN_ANGLE, DayNightClock, environment_intensity,
-    scale_atmosphere_radiance, unit,
+    AtmosphereParams, DayNightClock, environment_intensity, scale_atmosphere_radiance, unit,
 };
 pub use nara_render_data::atmosphere3d::{AtmosphericSky3d, DayNightCycle3d, DayNightSample};
 use nara_scene::components::EnvironmentMapSource;

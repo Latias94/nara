@@ -11,7 +11,12 @@ pub use stylized::{InkCreasePass3d, PainterlyPass3d};
 
 pub mod prelude {
     pub use crate::{
-        InkCreasePass3d, InkCreaseSettings3d, MultiPassEffect, PainterlyPass3d, PainterlySettings3d,
+        DepthOfFieldPass, InkCreasePass3d, InkCreaseSettings3d, MotionBlurPass, MultiPassEffect,
+        PainterlyPass3d, PainterlySettings3d, PostProcess3dPlugin, SsrPass, TaaPass,
+        register_camera_post_process,
+    };
+    pub use nara_render_data::{
+        DepthOfFieldSettings, MotionBlurSettings, SsrSettings, TaaSettings,
     };
 }
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
@@ -96,6 +101,15 @@ pub fn register_camera_post_process(
             ]),
         )
         .map_err(WgpuRenderError::from)?;
+    // Resolve temporal subpixel jitter before spatial depth-of-field and motion blur.
+    effects
+        .register_pipeline_post_process(
+            pipeline,
+            PassId("nara.3d.taa"),
+            stage,
+            TaaPass::new([depth, velocity, Render3dShared::REACTIVE_MASK_LABEL]),
+        )
+        .map_err(WgpuRenderError::from)?;
     effects
         .register_pipeline_post_process(
             pipeline,
@@ -110,14 +124,6 @@ pub fn register_camera_post_process(
             PassId("nara.3d.motion_blur"),
             stage,
             MotionBlurPass::new([depth, velocity]),
-        )
-        .map_err(WgpuRenderError::from)?;
-    effects
-        .register_pipeline_post_process(
-            pipeline,
-            PassId("nara.3d.taa"),
-            stage,
-            TaaPass::new([depth, velocity, Render3dShared::REACTIVE_MASK_LABEL]),
         )
         .map_err(WgpuRenderError::from)?;
     effects

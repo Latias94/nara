@@ -262,9 +262,15 @@ struct Candidate {
     seed: u32,
 }
 
-fn candidate(priority: u32) -> Candidate {
+fn blade_density(distance: f32) -> f32 {
+    let thin = smoothstep(grass.limits.w, grass.limits.z, distance);
+    let edge_fade = 1.0 - smoothstep(grass.limits.z * 0.85, grass.limits.z, distance);
+    return (1.0 - 0.76 * thin) * edge_fade;
+}
+
+fn candidate(priority: u32, skip_verified: bool) -> Candidate {
     let offset = priority_cell(priority);
-    if any(offset >= grass.cells.xy) {
+    if !skip_verified && any(offset >= grass.cells.xy) {
         return Candidate();
     }
     let cell = bitcast<vec2i>(grass.cell_origin.xy + offset);
@@ -272,13 +278,21 @@ fn candidate(priority: u32) -> Candidate {
     let jitter = vec2f(random(seed ^ 0xb2d42115u), random(seed ^ 0x52170ba3u));
     let within_grid = vec2f(offset) + vec2f(0.11) + jitter * 0.78;
     let from_eye = fma(within_grid, vec2f(grass.camera_spacing.w), grass.grid_offsets.xy);
-    if length(from_eye) >= grass.limits.z {
+    let horizontal_distance = length(from_eye);
+    if !skip_verified && horizontal_distance >= grass.limits.z {
+        return Candidate();
+    }
+    let rank = random(seed ^ 0x75bb4eb7u);
+    // grid_axes is orthonormal, so length(root) >= horizontal_distance and density is
+    // monotonically non-increasing with distance. Reject far thinned cells before splat
+    // sampling and clipmap terrain reconstruction.
+    if !skip_verified && rank >= blade_density(horizontal_distance) {
         return Candidate();
     }
     let from_field = fma(within_grid, vec2f(grass.camera_spacing.w), grass.grid_offsets.zw);
     let local = grass.local_from_grid[0].xy * from_field.x + grass.local_from_grid[1].xy * from_field.y;
     let uv = local / grass.terrain.xy + 0.5;
-    if any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || !splat_allowed(local) {
+    if !skip_verified && (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || !splat_allowed(local)) {
         return Candidate();
     }
 
@@ -286,27 +300,26 @@ fn candidate(priority: u32) -> Candidate {
     let normal = unit(grass.normal_from_local * ground.normal, vec3f(0.0));
     let height_from_eye = dot(grass.height_from_eye, vec4f(local.x, ground.height, local.y, 1.0));
     let root = grass.grid_axes * vec3f(from_eye.x, height_from_eye, from_eye.y);
-    if !(root.y + grass.camera_spacing.y >= grass.terrain.w && normal.y >= grass.limits.x && dot(normal, normal) > 0.0) {
+    if !skip_verified && !(root.y + grass.camera_spacing.y >= grass.terrain.w && normal.y >= grass.limits.x && dot(normal, normal) > 0.0) {
         return Candidate();
     }
     let distance_to_eye = length(root);
-    if distance_to_eye >= grass.limits.z {
+    if !skip_verified && distance_to_eye >= grass.limits.z {
         return Candidate();
     }
-    let thin = smoothstep(grass.limits.w, grass.limits.z, distance_to_eye);
-    let edge_fade = 1.0 - smoothstep(grass.limits.z * 0.85, grass.limits.z, distance_to_eye);
-    let density = (1.0 - 0.76 * thin) * edge_fade;
-    let rank = random(seed ^ 0x75bb4eb7u);
-    if rank >= density {
+    let density = blade_density(distance_to_eye);
+    if !skip_verified && rank >= density {
         return Candidate();
     }
     // Shrink disappearing blades through a short band at each rank's LOD boundary.
     let lod = smoothstep(0.0, max(0.0001, min(0.16, (1.0 - density) * 0.5)), density - rank);
     let height = mix(grass.blade.y, grass.blade.z, random(seed ^ 0x0b9d263du)) * lod;
     let width = grass.blade.x * mix(0.70, 1.27, random(seed ^ 0xb8e168abu)) * lod;
-    let maximum_bend = max(0.97, grass.wind.z + 0.31);
-    if !in_frustum(root, height * (1.0 + maximum_bend) + width) {
-        return Candidate();
+    if !skip_verified {
+        let maximum_bend = max(0.97, grass.wind.z + 0.31);
+        if !in_frustum(root, height * (1.0 + maximum_bend) + width) {
+            return Candidate();
+        }
     }
     return Candidate(root, normal, height, width, cell, seed);
 }
@@ -320,7 +333,7 @@ fn candidate(priority: u32) -> Candidate {
         atomicStore(&accepted[lane], 0u);
     }
     workgroupBarrier();
-    if invocation.x < priority_count() && candidate(invocation.x).height > 0.0 {
+    if invocation.x < priority_count() && candidate(invocation.x, false).height > 0.0 {
         atomicOr(&accepted[lane / 32u], 1u << (lane % 32u));
     }
     workgroupBarrier();
@@ -368,6 +381,10 @@ fn candidate(priority: u32) -> Candidate {
     @builtin(local_invocation_index) lane: u32,
 ) {
     let record = groups[group.x];
+    let limit = u32(grass.blade.w);
+    if record.offset >= limit {
+        return;
+    }
     let word = record.mask[lane / 32u];
     let bit = 1u << (lane % 32u);
     if (word & bit) == 0u {
@@ -375,10 +392,10 @@ fn candidate(priority: u32) -> Candidate {
     }
     let earlier = select(0u, countOneBits(record.mask.x), lane >= 32u);
     let slot = record.offset + earlier + countOneBits(word & (bit - 1u));
-    if slot >= u32(grass.blade.w) {
+    if slot >= limit {
         return;
     }
-    let blade = candidate(invocation.x);
+    let blade = candidate(invocation.x, true);
     let angle = random(blade.seed ^ 0xa1e3592fu) * (2.0 * PI);
     let lean = mix(-0.21, 0.31, random(blade.seed ^ 0x458de747u));
     let tint = mix(patch_tint(blade.cell), random(blade.seed ^ 0x4e8219e5u), 0.28);

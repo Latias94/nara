@@ -1,4 +1,4 @@
-import package::post::camera_inputs::{camera, depth_at, linear_depth, scene_at};
+import package::post::camera_inputs::{camera, depth_at, jittered_raster_pixel, linear_depth, scene_at};
 
 const GOLDEN_ANGLE: f32 = 2.39996323;
 const BOKEH_TAPS: u32 = 32u;
@@ -17,7 +17,7 @@ fn disk(index: u32) -> vec2f {
 fn gather_bokeh(position: vec2f) -> vec4f {
     let pixel = vec2i(position);
     let center = scene_at(pixel);
-    let z = linear_depth(depth_at(pixel));
+    let z = linear_depth(depth_at(jittered_raster_pixel(pixel, camera.extra.xy)));
     let center_coc = coc(z);
     let radius = abs(center_coc);
     let max_near = camera.parameters.z;
@@ -30,7 +30,7 @@ fn gather_bokeh(position: vec2f) -> vec4f {
         let offset = disk(i);
         if radius > 0.5 {
             let tap = vec2i(floor(position + offset * radius));
-            let tap_coc = coc(linear_depth(depth_at(tap)));
+            let tap_coc = coc(linear_depth(depth_at(jittered_raster_pixel(tap, camera.extra.xy))));
             // Blur only compatible coverage on this layer. In-focus foreground
             // cannot contribute to the background's blur disk.
             let same_sign_radius = tap_coc * sign(center_coc);
@@ -42,7 +42,7 @@ fn gather_bokeh(position: vec2f) -> vec4f {
 
         let near_offset = offset * max_near;
         let near_tap = vec2i(floor(position + near_offset));
-        let near_z = linear_depth(depth_at(near_tap));
+        let near_z = linear_depth(depth_at(jittered_raster_pixel(near_tap, camera.extra.xy)));
         let near_radius = -coc(near_z);
         // Gather the forward scatter footprint of each defocused foreground tap.
         // Separate coverage lets a near disk soften over sharp or far pixels.

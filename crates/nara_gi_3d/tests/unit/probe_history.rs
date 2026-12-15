@@ -21,6 +21,7 @@ fn gpu_ddgi_seeds_every_entered_slot_across_signed_scroll_and_full_wrap() {
     let pipeline = crate::compute_pipeline(device, UPDATE, shader::DDGI_UPDATE, &UPDATE_ENTRIES);
     let counts = UVec3::new(4, 3, 3);
     let oct = 4;
+    let stride = oct + 2;
     let layout = Layout {
         cascade: crate::DdgiCascade3d {
             counts,
@@ -29,8 +30,8 @@ fn gpu_ddgi_seeds_every_entered_slot_across_signed_scroll_and_full_wrap() {
         oct: [oct; 2],
     };
     let size = wgpu::Extent3d {
-        width: counts.x * oct,
-        height: counts.y * counts.z * oct,
+        width: counts.x * stride,
+        height: counts.y * counts.z * stride,
         depth_or_array_layers: 1,
     };
     let texture = |size, format, usage| {
@@ -60,7 +61,7 @@ fn gpu_ddgi_seeds_every_entered_slot_across_signed_scroll_and_full_wrap() {
     let seed: Vec<_> = (0..size.height)
         .flat_map(|y| {
             (0..size.width).map(move |x| {
-                let probe = (y / oct) * counts.x + x / oct;
+                let probe = (y / stride) * counts.x + x / stride;
                 [0x3000 + probe as u16, 0x3100, 0x3200, 0x3c00]
             })
         })
@@ -206,8 +207,8 @@ fn gpu_ddgi_seeds_every_entered_slot_across_signed_scroll_and_full_wrap() {
                     );
                     for x in 0..size.width {
                         let index = (y * size.width + x) as usize;
-                        let slot_x = x / oct;
-                        let probe = (y / oct) * counts.x + slot_x;
+                        let slot_x = x / stride;
+                        let probe = (y / stride) * counts.x + slot_x;
                         let actual = data[x as usize];
                         // Coverage uses both alpha channels. An unseeded texel makes its
                         // probe contribute nothing, even on a later lit resolve.

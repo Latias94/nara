@@ -2,17 +2,16 @@ use naga::ShaderStage;
 use nara_render_core::material::shader::{parse_wgsl, validate_wgsl};
 
 use super::*;
-use crate::shader::builtin::IBL_BAKE;
-
-#[cfg(not(target_family = "wasm"))]
-#[path = "ibl_render_tests.rs"]
-mod render;
+use crate::{
+    baker::{BakePass, bake_shader},
+    shader::builtin::{IBL_ATMOSPHERIC_PROJECT, IBL_BAKE, IBL_BAKE_INTEGRATE_BRDF_WORKGROUP_SIZE},
+};
 
 #[test]
 fn webgpu_core_atmospheric_cloud_ibl_bindings() {
     let entries = nara_pbr_shader::binding_budget::assert_webgpu_core(
         "Atmospheric IBL",
-        crate::shader::builtin::IBL_ATMOSPHERIC_PROJECT,
+        IBL_ATMOSPHERIC_PROJECT,
         false,
     );
     let (name, counts) = entries
@@ -71,8 +70,6 @@ fn charlie_sheen_lut_stays_below_saturation_at_every_angle_and_roughness() {
 
     use nara_render_core::gpu::GpuContext;
 
-    use crate::gpu::readback::wait_for_submission;
-
     let gpu = GpuContext::request(
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
         None,
@@ -95,7 +92,7 @@ fn charlie_sheen_lut_stays_below_saturation_at_every_angle_and_roughness() {
         device,
         &bake_shader(device),
         "integrate_brdf",
-        crate::shader::builtin::IBL_BAKE_INTEGRATE_BRDF_WORKGROUP_SIZE,
+        IBL_BAKE_INTEGRATE_BRDF_WORKGROUP_SIZE,
     );
     let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("nara_charlie_test_lut"),
@@ -116,11 +113,14 @@ fn charlie_sheen_lut_stays_below_saturation_at_every_angle_and_roughness() {
     slice.map_async(wgpu::MapMode::Read, move |result| {
         send.send(result).unwrap()
     });
-    wait_for_submission(&gpu, submission);
-    receive
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap()
+    let timeout = Duration::from_secs(10);
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(timeout),
+        })
         .unwrap();
+    receive.recv_timeout(timeout).unwrap().unwrap();
     let bytes = slice.get_mapped_range().unwrap();
     let packed: &[[u32; 2]] = bytemuck::cast_slice(&bytes);
     let albedo = |word: u32| (word & 0xffff) as f32 / 65535.0;
@@ -149,13 +149,14 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
         RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
         build_image_render_frame_packet,
         gpu::{
-            GpuContext, RenderInput, RenderPresentationHook, RenderViewPass, Renderer, ViewGraph,
-            WgpuNativeWorkStats,
+            GpuContext, GraphResourceKey, RenderInput, RenderPresentationHook, RenderViewPass,
+            Renderer, ViewGraph, WgpuNativeWorkStats,
         },
         graph::PassId,
     };
 
     const REJECT: &str = "test rejects the first recorded IBL bake";
+    const ENV_BAKE: GraphResourceKey = GraphResourceKey::new("nara.ibl", "3d.environment_bake");
 
     struct Probe {
         cache: IblCache,
@@ -194,10 +195,7 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
             _view: &ExtractedView,
         ) -> Result<(), WgpuRenderError> {
             if self.cache.needs_bake(IblSource::Ldr(&self.image)) {
-                let scratch = graph.transient(
-                    crate::gpu::schedule::texture::ENVIRONMENT_BAKE,
-                    radiance_descriptor(),
-                );
+                let scratch = graph.transient(ENV_BAKE, radiance_descriptor());
                 graph.add_pass(
                     PassId("test.ibl_bake"),
                     nara_render_core::gpu::ViewStepId::new("main"),
@@ -224,7 +222,7 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
             let source = IblSource::Ldr(&self.image);
             if step == nara_render_core::gpu::ViewStepId::new("main") {
                 let scratch = pass
-                    .write(crate::gpu::schedule::texture::ENVIRONMENT_BAKE)?
+                    .write(ENV_BAKE)?
                     .texture
                     .ok_or(WgpuRenderError::DeviceLost)?;
                 return self

@@ -13,7 +13,7 @@ fn wrap_index(index: vec3i, counts: vec3u) -> vec3u {
 }
 
 fn tile_origin(slot: vec3u, counts: vec3u, oct: u32) -> vec2u {
-    return vec2u(slot.x, slot.y + counts.y * slot.z) * oct;
+    return vec2u(slot.x, slot.y + counts.y * slot.z) * (oct + 2u);
 }
 
 fn sign_nonzero(v: vec2f) -> vec2f {

@@ -15,42 +15,36 @@ use nara_render_core::{
         texture_layout_entry,
     },
 };
-use nara_render_data::CloudIblSummary3d;
-
-use crate::{
-    AtmosphericSky3d,
-    environment_map::RadianceMap,
-    sky::{AtmosphereParams, DEFAULT_IBL_SUN_ANGLE},
+use nara_render_data::{
+    CloudIblSummary3d,
+    atmosphere3d::{AtmosphereParams, AtmosphericSky3d, DEFAULT_IBL_SUN_ANGLE},
 };
 
-mod atlas;
-mod baker;
-mod capture;
+use crate::{
+    atlas::{SpecularAtlas, cube_array_view},
+    baker::{Baker, bake_lut},
+    capture::{CaptureKey, CaptureProgress},
+    environment_map::RadianceMap,
+};
 
-use atlas::{SpecularAtlas, cube_array_view};
-use baker::{BakePass, Baker, bake_lut, bake_shader};
-use capture::CaptureProgress;
-pub(super) use capture::CaptureWork;
+pub(crate) const CUBE_SIZE: u32 = 256;
+pub(crate) const CUBE_MIPS: u32 = CUBE_SIZE.ilog2() + 1;
+pub(crate) const LUT_SIZE: u32 = 128;
+pub(crate) const IRRADIANCE_TERMS: u32 = 18;
+pub(crate) const IRRADIANCE_BYTES: u64 = size_of::<[f32; 4]>() as u64 * IRRADIANCE_TERMS as u64;
+pub(crate) const LUT_BYTES: u64 = size_of::<[u32; 2]>() as u64 * (LUT_SIZE * LUT_SIZE) as u64;
+pub const CUBE_LAYERS: u32 = 6;
+pub(crate) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub(crate) const SAMPLED: wgpu::TextureUsages = wgpu::TextureUsages::TEXTURE_BINDING;
+pub(crate) const STORAGE: wgpu::TextureUsages = wgpu::TextureUsages::STORAGE_BINDING;
+pub(crate) const OUTPUT: wgpu::TextureUsages =
+    SAMPLED.union(STORAGE).union(wgpu::TextureUsages::COPY_SRC);
 
-use super::reflections::CaptureKey;
-
-const CUBE_SIZE: u32 = 256;
-const CUBE_MIPS: u32 = CUBE_SIZE.ilog2() + 1;
-const LUT_SIZE: u32 = 128;
-const IRRADIANCE_TERMS: u32 = 18;
-const IRRADIANCE_BYTES: u64 = size_of::<[f32; 4]>() as u64 * IRRADIANCE_TERMS as u64;
-const LUT_BYTES: u64 = size_of::<[u32; 2]>() as u64 * (LUT_SIZE * LUT_SIZE) as u64;
-pub(super) const CUBE_LAYERS: u32 = 6;
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const SAMPLED: wgpu::TextureUsages = wgpu::TextureUsages::TEXTURE_BINDING;
-const STORAGE: wgpu::TextureUsages = wgpu::TextureUsages::STORAGE_BINDING;
-const OUTPUT: wgpu::TextureUsages = SAMPLED.union(STORAGE).union(wgpu::TextureUsages::COPY_SRC);
-
-pub(super) fn max_slots(device: &wgpu::Device) -> usize {
+pub fn max_slots(device: &wgpu::Device) -> usize {
     SpecularAtlas::max_slots(device) as usize
 }
 
-pub(super) const fn radiance_descriptor() -> PooledTextureDescriptor {
+pub const fn radiance_descriptor() -> PooledTextureDescriptor {
     PooledTextureDescriptor {
         size: square(CUBE_SIZE, CUBE_LAYERS),
         dimension: wgpu::TextureDimension::D2,
@@ -63,7 +57,7 @@ pub(super) const fn radiance_descriptor() -> PooledTextureDescriptor {
     }
 }
 
-pub(super) const VIEW_LAYOUT_ENTRIES: [wgpu::BindGroupLayoutEntry; 4] = [
+pub const VIEW_LAYOUT_ENTRIES: [wgpu::BindGroupLayoutEntry; 4] = [
     buffer_layout_entry(9, IRRADIANCE_BYTES, wgpu::BufferBindingType::Uniform),
     wgpu::BindGroupLayoutEntry {
         ty: wgpu::BindingType::Texture {
@@ -98,18 +92,28 @@ const fn buffer_layout_entry(
     }
 }
 
-pub(super) struct AtmosphericEnvironment {
+/// Extracted atmospheric sky state ready for throttled IBL projection.
+pub struct AtmosphericEnvironment {
     camera: (WorldId, Entity),
     selected: std::cell::Cell<[u8; 32]>,
-    pub(super) params: AtmosphereParams,
-    clouds: CloudIblParams,
+    pub(crate) params: AtmosphereParams,
+    pub(crate) clouds: CloudIblParams,
     interval: u64,
     displacement_squared: f32,
 }
 
+impl AtmosphericEnvironment {
+    /// Returns the immutable atmospheric sky parameters used when computing this environment's
+    /// cache digest. Construct a new `AtmosphericEnvironment` to change parameters.
+    #[must_use]
+    pub const fn params(&self) -> &AtmosphereParams {
+        &self.params
+    }
+}
+
 #[repr(C, align(16))]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct CloudIblParams {
+pub(crate) struct CloudIblParams {
     sunlit_coverage: [f32; 4],
     shadow_altitude: [f32; 4],
     directions: [[f32; 4]; 4],
@@ -173,7 +177,7 @@ impl CloudIblParams {
 }
 
 impl AtmosphericEnvironment {
-    pub(super) fn new(world: WorldId, camera: Entity, sky: &AtmosphericSky3d) -> Self {
+    pub fn new(world: WorldId, camera: Entity, sky: &AtmosphericSky3d) -> Self {
         let angle = sky.ibl_sun_angle_threshold_rad;
         let angle = if angle.is_finite() {
             angle.clamp(0.0, PI)
@@ -202,7 +206,7 @@ impl AtmosphericEnvironment {
 
     // Freeze the admitted content for this extracted view across planning, recording and replay.
     // Camera identity only controls refresh cadence, never the atlas key.
-    pub(super) fn select(&self, cache: Option<&IblCache>) {
+    pub fn select(&self, cache: Option<&IblCache>) {
         let Some(cache) = cache else {
             return;
         };
@@ -258,7 +262,7 @@ impl AtmosphericEnvironment {
 }
 
 #[derive(Clone, Copy)]
-struct BakedAtmosphere {
+pub(crate) struct BakedAtmosphere {
     radiance_key: [i32; 40],
     clouds: CloudIblParams,
     sun: Vec3,
@@ -267,14 +271,14 @@ struct BakedAtmosphere {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum IblSource<'a> {
+pub enum IblSource<'a> {
     Hdr(&'a RadianceMap),
     Ldr(&'a ImageAsset),
     Atmospheric(&'a AtmosphericEnvironment),
 }
 
 impl IblSource<'_> {
-    pub(super) fn key(self) -> CacheKey {
+    pub fn key(self) -> CacheKey {
         match self {
             Self::Hdr(map) => CacheKey::Hdr(map.content_hash()),
             Self::Ldr(image) => CacheKey::Ldr(image.content_hash()),
@@ -284,22 +288,23 @@ impl IblSource<'_> {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(super) enum CacheKey {
+pub enum CacheKey {
     Hdr([u8; 32]),
     Ldr(ImageContentHash),
     Atmospheric([u8; 32]),
     Capture(CaptureKey),
 }
 
-pub(super) struct IblBindings {
-    maps: EnvironmentViews,
-    specular: wgpu::TextureView,
+/// GPU bindings for sampling one view's diffuse irradiance, specular cubemap atlas, and BRDF LUT.
+pub struct IblBindings {
+    pub(crate) maps: EnvironmentViews,
+    pub(crate) specular: wgpu::TextureView,
     brdf_lut: wgpu::Buffer,
     sampler: wgpu::Sampler,
 }
 
 impl IblBindings {
-    pub(super) fn entries(&self) -> [wgpu::BindGroupEntry<'_>; 4] {
+    pub fn entries(&self) -> [wgpu::BindGroupEntry<'_>; 4] {
         [
             buffer_entry(9, &self.maps.irradiance),
             texture_entry(10, &self.specular),
@@ -310,34 +315,34 @@ impl IblBindings {
 }
 
 #[derive(Clone)]
-struct EnvironmentViews {
-    irradiance: wgpu::Buffer,
-    slot: u32,
+pub(crate) struct EnvironmentViews {
+    pub(crate) irradiance: wgpu::Buffer,
+    pub(crate) slot: u32,
 }
 
-struct Fallback {
-    irradiance: wgpu::Buffer,
-    specular: wgpu::TextureView,
+pub(crate) struct Fallback {
+    pub(crate) irradiance: wgpu::Buffer,
+    pub(crate) specular: wgpu::TextureView,
 }
 
 #[derive(Clone)]
-struct CacheEntry {
-    key: CacheKey,
-    maps: EnvironmentViews,
-    atmosphere: Option<BakedAtmosphere>,
+pub(crate) struct CacheEntry {
+    pub(crate) key: CacheKey,
+    pub(crate) maps: EnvironmentViews,
+    pub(crate) atmosphere: Option<BakedAtmosphere>,
 }
 
 #[derive(Clone, Default)]
-struct IblResidency {
-    entries: VecDeque<CacheEntry>,
+pub(crate) struct IblResidency {
+    pub(crate) entries: VecDeque<CacheEntry>,
     recycled: Vec<EnvironmentViews>,
     sky_history: HashMap<(WorldId, Entity), [u8; 32]>,
-    captures: HashMap<CaptureKey, CaptureProgress>,
-    atlas: Option<SpecularAtlas>,
+    pub(crate) captures: HashMap<CaptureKey, CaptureProgress>,
+    pub(crate) atlas: Option<SpecularAtlas>,
     lut: Option<wgpu::Buffer>,
 }
 
-type TargetStamp = (RenderTarget, RenderPresentationStamp);
+pub(crate) type TargetStamp = (RenderTarget, RenderPresentationStamp);
 
 struct StagedTarget {
     stamp: TargetStamp,
@@ -346,28 +351,29 @@ struct StagedTarget {
 
 /// GPU products shared by targets whose commands execute in queue order.
 #[derive(Default)]
-pub(super) struct IblCache {
-    frame: u64,
-    published: Arc<IblResidency>,
-    recorded: Arc<IblResidency>,
+pub struct IblCache {
+    pub(crate) frame: u64,
+    pub(crate) published: Arc<IblResidency>,
+    pub(crate) recorded: Arc<IblResidency>,
     staged: VecDeque<StagedTarget>,
-    fallback: Option<Fallback>,
-    baker: Option<Baker>,
-    captured: Vec<(TargetStamp, CaptureKey)>,
+    pub(crate) fallback: Option<Fallback>,
+    pub(crate) baker: Option<Baker>,
+    pub(crate) captured: Vec<(TargetStamp, CaptureKey)>,
 }
 
 impl IblCache {
-    pub(super) fn begin_frame(&mut self) {
+    pub fn begin_frame(&mut self) {
         self.abort_frame();
         self.recycle_orphaned_atmospheric();
         self.frame = self.frame.saturating_add(1);
     }
 
-    pub(super) fn prune_captures(&mut self, world: &nara_ecs::World) {
+    pub fn prune_captures(
+        &mut self,
+        live_camera: impl Fn(&(WorldId, Entity)) -> bool,
+        live_capture: impl Fn(CaptureKey) -> bool,
+    ) {
         self.abort_frame();
-        let live_camera = |&(owner, entity): &(WorldId, Entity)| {
-            owner == world.id() && world.get_entity(entity).is_ok()
-        };
         if self
             .published
             .sky_history
@@ -380,36 +386,28 @@ impl IblCache {
             self.recycle_orphaned_atmospheric();
             self.recorded = Arc::clone(&self.published);
         }
-        let live = |(owner, entity): CaptureKey| {
-            owner == world.id()
-                && (world.get::<crate::ReflectionProbe3d>(entity).is_some()
-                    || world
-                        .get::<nara_scene::components::ReflectionProbe3dSource>(entity)
-                        .is_some())
-                && world
-                    .get::<nara_render_data::ReflectionCapture3d>(entity)
-                    .is_some_and(|capture| {
-                        capture.mode != nara_render_data::ReflectionCaptureMode::Static
-                            && capture.validate().is_ok()
-                    })
-        };
-        if self.published.captures.keys().any(|&key| !live(key)) {
+        if self
+            .published
+            .captures
+            .keys()
+            .any(|&key| !live_capture(key))
+        {
             let state = Arc::make_mut(&mut self.published);
-            state.captures.retain(|&key, _| live(key));
+            state.captures.retain(|&key, _| live_capture(key));
             state
                 .entries
-                .retain(|entry| !matches!(entry.key, CacheKey::Capture(key) if !live(key)));
+                .retain(|entry| !matches!(entry.key, CacheKey::Capture(key) if !live_capture(key)));
             self.recorded = Arc::clone(&self.published);
         }
     }
 
-    pub(super) fn abort_frame(&mut self) {
+    pub fn abort_frame(&mut self) {
         self.staged.clear();
         self.captured.clear();
         self.recorded = Arc::clone(&self.published);
     }
 
-    fn stage(&mut self, frame: &RenderFramePacket) -> &mut IblResidency {
+    pub(crate) fn stage(&mut self, frame: &RenderFramePacket) -> &mut IblResidency {
         let stamp = Self::target_stamp(frame);
         if self
             .staged
@@ -424,7 +422,7 @@ impl IblCache {
         Arc::make_mut(&mut self.recorded)
     }
 
-    pub(super) fn submitted(&mut self, frame: &RenderFramePacket) {
+    pub fn submitted(&mut self, frame: &RenderFramePacket) {
         let stamp = Self::target_stamp(frame);
         if let Some(index) = self.staged.iter().position(|target| target.stamp == stamp) {
             // The next target's starting state is this target's completed state. A rejected
@@ -471,7 +469,7 @@ impl IblCache {
         self.stage(frame).recycled.pop()
     }
 
-    pub(super) fn discard(&mut self, target: RenderTarget, stamp: Option<RenderPresentationStamp>) {
+    pub fn discard(&mut self, target: RenderTarget, stamp: Option<RenderPresentationStamp>) {
         // A recording rejection is reported before the next target starts. Later presentation
         // invalidations can only refer to products that have already been submitted.
         if self.staged.back().is_some_and(|pending| {
@@ -483,11 +481,11 @@ impl IblCache {
         }
     }
 
-    fn target_stamp(frame: &RenderFramePacket) -> TargetStamp {
+    pub(crate) fn target_stamp(frame: &RenderFramePacket) -> TargetStamp {
         (frame.target().logical_id(), frame.presentation_stamp())
     }
 
-    pub(super) fn needs_bake(&self, source: IblSource<'_>) -> bool {
+    pub fn needs_bake(&self, source: IblSource<'_>) -> bool {
         Self::needs_bake_at(&self.published, source)
     }
 
@@ -496,7 +494,7 @@ impl IblCache {
         !residency.entries.iter().any(|entry| entry.key == key)
     }
 
-    pub(super) fn slot(&mut self, frame: &RenderFramePacket, source: IblSource<'_>) -> Option<u32> {
+    pub fn slot(&mut self, frame: &RenderFramePacket, source: IblSource<'_>) -> Option<u32> {
         self.touch(frame, source).map(|maps| maps.slot)
     }
 
@@ -524,7 +522,7 @@ impl IblCache {
         self.recorded.entries.back().map(|entry| &entry.maps)
     }
 
-    pub(super) fn bake(
+    pub fn bake(
         &mut self,
         context: &mut RenderPassContext<'_>,
         source: IblSource<'_>,
@@ -605,7 +603,7 @@ impl IblCache {
         Ok(())
     }
 
-    pub(super) fn restore(
+    pub fn restore(
         &mut self,
         context: &mut RenderPassContext<'_>,
         source: IblSource<'_>,
@@ -654,7 +652,7 @@ impl IblCache {
         Ok(true)
     }
 
-    fn reserve_slot(
+    pub(crate) fn reserve_slot(
         &mut self,
         context: &mut RenderPassContext<'_>,
         target_environments: &HashSet<CacheKey>,
@@ -713,7 +711,7 @@ impl IblCache {
         Ok(slot)
     }
 
-    pub(super) fn bindings(
+    pub fn bindings(
         &mut self,
         context: &mut RenderPassContext<'_>,
         source: Option<IblSource<'_>>,
@@ -764,7 +762,7 @@ impl IblCache {
     }
 }
 
-fn fallback(context: &mut RenderPassContext<'_>) -> Fallback {
+pub(crate) fn fallback(context: &mut RenderPassContext<'_>) -> Fallback {
     // WebGPU initializes the fallback cube and coefficients to zero.
     let texture = context.create_texture(&wgpu::TextureDescriptor {
         label: Some("nara_ibl_black"),
@@ -794,14 +792,14 @@ fn irradiance_buffer(
     })
 }
 
-fn buffer_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+pub(crate) fn buffer_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
         resource: buffer.as_entire_binding(),
     }
 }
 
-const fn square(side: u32, layers: u32) -> wgpu::Extent3d {
+pub(crate) const fn square(side: u32, layers: u32) -> wgpu::Extent3d {
     wgpu::Extent3d {
         width: side,
         height: side,
@@ -809,7 +807,7 @@ const fn square(side: u32, layers: u32) -> wgpu::Extent3d {
     }
 }
 
-fn cube_view(
+pub(crate) fn cube_view(
     texture: &wgpu::Texture,
     base_mip_level: u32,
     mip_level_count: Option<u32>,
@@ -823,7 +821,7 @@ fn cube_view(
     })
 }
 
-fn storage_view(
+pub(crate) fn storage_view(
     texture: &wgpu::Texture,
     dimension: wgpu::TextureViewDimension,
     mip: u32,
@@ -837,14 +835,14 @@ fn storage_view(
     })
 }
 
-fn texture_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+pub(crate) fn texture_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
         resource: wgpu::BindingResource::TextureView(view),
     }
 }
 
-fn sampler_entry(binding: u32, sampler: &wgpu::Sampler) -> wgpu::BindGroupEntry<'_> {
+pub(crate) fn sampler_entry(binding: u32, sampler: &wgpu::Sampler) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
         resource: wgpu::BindingResource::Sampler(sampler),
@@ -852,7 +850,7 @@ fn sampler_entry(binding: u32, sampler: &wgpu::Sampler) -> wgpu::BindGroupEntry<
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/gpu/ibl_tests.rs"]
+#[path = "../tests/unit/ibl_tests.rs"]
 mod tests;
 
 #[test]

@@ -231,7 +231,7 @@ impl NativeScene {
                     source: wgpu::ShaderSource::Wgsl(MSAA_DEPTH.into()),
                 })
         });
-        let (pipeline, ()) =
+        let (pipeline, layout) =
             self.clear_pipelines
                 .get_or_try_create(target.format, self.frame, |device| {
                     let target_state = Some(wgpu::ColorTargetState {
@@ -239,33 +239,32 @@ impl NativeScene {
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     });
-                    Ok((
-                        nara_render_core::gpu::GpuContext::create_render_pipeline(
-                            device,
-                            &wgpu::RenderPipelineDescriptor {
-                                label: Some("nara_2d_viewport_clear_color"),
-                                layout: None,
-                                vertex: wgpu::VertexState {
-                                    module: shader,
-                                    entry_point: Some("vs_fullscreen"),
-                                    compilation_options: Default::default(),
-                                    buffers: &[],
-                                },
-                                fragment: Some(wgpu::FragmentState {
-                                    module: shader,
-                                    entry_point: Some("fs_clear_color"),
-                                    compilation_options: Default::default(),
-                                    targets: &[target_state],
-                                }),
-                                primitive: Default::default(),
-                                depth_stencil: None,
-                                multisample: Default::default(),
-                                multiview_mask: None,
-                                cache: None,
+                    let pipeline = nara_render_core::gpu::GpuContext::create_render_pipeline(
+                        device,
+                        &wgpu::RenderPipelineDescriptor {
+                            label: Some("nara_2d_viewport_clear_color"),
+                            layout: None,
+                            vertex: wgpu::VertexState {
+                                module: shader,
+                                entry_point: Some("vs_fullscreen"),
+                                compilation_options: Default::default(),
+                                buffers: &[],
                             },
-                        ),
-                        (),
-                    ))
+                            fragment: Some(wgpu::FragmentState {
+                                module: shader,
+                                entry_point: Some("fs_clear_color"),
+                                compilation_options: Default::default(),
+                                targets: &[target_state],
+                            }),
+                            primitive: Default::default(),
+                            depth_stencil: None,
+                            multisample: Default::default(),
+                            multiview_mask: None,
+                            cache: None,
+                        },
+                    );
+                    let layout = pipeline.get_bind_group_layout(0);
+                    Ok((pipeline, layout))
                 })?;
         let linear = premultiplied_clear_color(color);
         let rgba = [
@@ -274,20 +273,26 @@ impl NativeScene {
             linear.b as f32,
             linear.a as f32,
         ];
-        let uniform = ctx.upload_buffer(
+        let (uniform, uniform_alloc) = ctx.upload_buffer_with_allocation(
             "nara_2d_viewport_clear_color",
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&rgba),
         )?;
-        let binding = nara_render_core::gpu::GpuContext::create_bind_group(
-            ctx.device,
-            &wgpu::BindGroupDescriptor {
-                label: Some("nara_2d_viewport_clear_color"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: uniform.as_entire_binding(),
-                }],
+        let binding = self.clear_groups.optional(
+            (layout.clone(), uniform.clone()),
+            [Some(uniform_alloc)],
+            || {
+                nara_render_core::gpu::GpuContext::create_bind_group(
+                    ctx.device,
+                    &wgpu::BindGroupDescriptor {
+                        label: Some("nara_2d_viewport_clear_color"),
+                        layout: &layout,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: uniform.as_entire_binding(),
+                        }],
+                    },
+                )
             },
         );
         let load = if preserve_outside {

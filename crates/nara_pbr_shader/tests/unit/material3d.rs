@@ -729,7 +729,9 @@ fn hook_resources_are_reachable_from_the_expected_passes() {
             | "vs_mesh_indirect"
             | "vs_mesh_indirect_aux"
             | "vs_shadow"
-            | "vs_shadow_aux" => &[1],
+            | "vs_shadow_aux"
+            | "vs_shadow_indirect"
+            | "vs_shadow_indirect_aux" => &[1],
             "fs_opaque" | "fs_opaque_lod" | "fs_mask" | "fs_mask_lod" | "fs_blend"
             | "fs_blend_lod" => &[0, 2, 3],
             "fs_shadow_mask"

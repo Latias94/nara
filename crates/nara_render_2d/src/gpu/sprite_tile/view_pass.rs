@@ -110,6 +110,7 @@ impl RenderViewPass for SpriteTilePass {
             native.multi_mesh_uniforms.prune(self.frame);
             native.textures.prune(self.frame);
             native.uniforms.prune(self.frame);
+            native.clear_groups.begin_frame();
             if let Some(canvas) = &mut native.canvas {
                 canvas.prune(self.frame);
             }

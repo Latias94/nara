@@ -192,8 +192,15 @@ impl PipelineCompiler {
                 None,
             ),
         };
-        let indirect = matches!(kind, PassPipeline::Mesh(key, ..) | PassPipeline::Depth(key, ..)
-            | PassPipeline::Motion(key, ..) | PassPipeline::SurfaceReplay(key, ..) if key.indirect);
+        let indirect = matches!(
+            kind,
+            PassPipeline::Mesh(key, ..)
+                | PassPipeline::Depth(key, ..)
+                | PassPipeline::Motion(key, ..)
+                | PassPipeline::SurfaceReplay(key, ..)
+                | PassPipeline::Shadow(key)
+                if key.indirect
+        );
         let has_aux = match kind {
             PassPipeline::Mesh(key, ..)
             | PassPipeline::Depth(key, ..)
@@ -208,7 +215,9 @@ impl PipelineCompiler {
             ("vs_mesh", true, true) => "vs_mesh_indirect_aux",
             ("vs_mesh", true, false) => "vs_mesh_indirect",
             ("vs_mesh", false, true) => "vs_mesh_aux",
-            ("vs_shadow", _, true) => "vs_shadow_aux",
+            ("vs_shadow", true, true) => "vs_shadow_indirect_aux",
+            ("vs_shadow", true, false) => "vs_shadow_indirect",
+            ("vs_shadow", false, true) => "vs_shadow_aux",
             ("vs", true, true) => "vs_indirect_aux",
             ("vs", true, false) => "vs_indirect",
             ("vs", false, true) => "vs_aux",

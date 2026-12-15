@@ -24,8 +24,9 @@ enum EnvironmentSource {
     Image(AssetSlot<ImageAsset>),
 }
 
+/// Validated linear HDR equirectangular or cubemap radiance texels ready for IBL baking.
 #[derive(Clone)]
-pub(crate) struct RadianceMap {
+pub struct RadianceMap {
     extent: ImageExtent,
     layers: Arc<[Vec<[f32; 3]>]>,
     content_hash: [u8; 32],
@@ -37,20 +38,20 @@ impl EnvironmentMap {
         Self(EnvironmentSource::Image(image.into()))
     }
 
-    pub(crate) fn image_slot(&self) -> Option<&AssetSlot<ImageAsset>> {
+    pub fn image_slot(&self) -> Option<&AssetSlot<ImageAsset>> {
         match &self.0 {
             EnvironmentSource::Image(slot) => Some(slot),
             EnvironmentSource::Radiance(_) => None,
         }
     }
 
-    pub(crate) fn image<'a>(&'a self, world: &'a World) -> Option<&'a ImageAsset> {
+    pub fn image<'a>(&'a self, world: &'a World) -> Option<&'a ImageAsset> {
         let image = AssetResolver::resolve(world, self.image_slot()).value?;
         let ImageExtent { width, height } = image.extent();
         (width <= MAX_ENV_MAP_DIMENSION && height.checked_mul(2) == Some(width)).then_some(image)
     }
 
-    pub(crate) fn radiance(&self) -> Option<&RadianceMap> {
+    pub fn radiance(&self) -> Option<&RadianceMap> {
         match &self.0 {
             EnvironmentSource::Radiance(map) => Some(map),
             EnvironmentSource::Image(_) => None,
@@ -100,15 +101,15 @@ impl EnvironmentMap {
 }
 
 impl RadianceMap {
-    pub(crate) const fn extent(&self) -> ImageExtent {
+    pub const fn extent(&self) -> ImageExtent {
         self.extent
     }
 
-    pub(crate) const fn content_hash(&self) -> [u8; 32] {
+    pub const fn content_hash(&self) -> [u8; 32] {
         self.content_hash
     }
 
-    pub(crate) fn layers(&self) -> &[Vec<[f32; 3]>] {
+    pub fn layers(&self) -> &[Vec<[f32; 3]>] {
         &self.layers
     }
 
@@ -185,5 +186,73 @@ pub enum EnvironmentMapError {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/environment_map/inline_tests.rs"]
-mod tests;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_environment_defaults_to_unit_intensity_and_zero_rotation() {
+        assert_eq!(
+            EnvironmentSettings3d::default(),
+            EnvironmentSettings3d {
+                intensity: 1.0,
+                rotation_y: 0.0,
+            }
+        );
+    }
+
+    #[test]
+    fn validates_projection_extents_and_each_faces_texel_count() {
+        assert!(matches!(
+            EnvironmentMap::try_equirectangular(3, 2, Vec::new()),
+            Err(EnvironmentMapError::InvalidPanoramaExtent { .. })
+        ));
+        assert!(matches!(
+            EnvironmentMap::try_cubemap(4_096, std::array::from_fn(|_| Vec::new())),
+            Err(EnvironmentMapError::InvalidExtent { .. })
+        ));
+        let mut faces = std::array::from_fn(|_| vec![[0.0; 3]; 4]);
+        faces[4].pop();
+        assert!(matches!(
+            EnvironmentMap::try_cubemap(2, faces),
+            Err(EnvironmentMapError::TexelCount {
+                layer: 4,
+                expected: 4,
+                actual: 3,
+            })
+        ));
+    }
+
+    #[test]
+    fn validates_linear_half_float_radiance_and_keys_the_immutable_content() {
+        let texels = vec![[0.0, 4.0, MAX_RADIANCE]; 2];
+        let a = EnvironmentMap::try_equirectangular(2, 1, texels.clone()).unwrap();
+        let b = EnvironmentMap::try_equirectangular(2, 1, texels).unwrap();
+        assert!(!a.is_cubemap());
+        assert_eq!(
+            a.radiance().unwrap().content_hash(),
+            b.radiance().unwrap().content_hash()
+        );
+        assert!(Arc::ptr_eq(
+            &a.radiance().unwrap().layers,
+            &a.clone().radiance().unwrap().layers
+        ));
+        let mut faces = std::array::from_fn(|_| vec![[3.0; 3]]);
+        faces[2][0] = [1.0; 3];
+        let a = EnvironmentMap::try_cubemap(1, faces.clone()).unwrap();
+        faces.swap(2, 3);
+        let b = EnvironmentMap::try_cubemap(1, faces).unwrap();
+        assert!(a.is_cubemap());
+        assert_ne!(
+            a.radiance().unwrap().content_hash(),
+            b.radiance().unwrap().content_hash()
+        );
+
+        for bad in [-1.0, f32::NAN, f32::INFINITY, MAX_RADIANCE + 1.0] {
+            let pixels = vec![[3.0; 3], [2.0, bad, 1.0]];
+            assert!(matches!(
+                EnvironmentMap::try_equirectangular(2, 1, pixels),
+                Err(EnvironmentMapError::InvalidRadiance { layer: 0, texel: 1 })
+            ));
+        }
+    }
+}

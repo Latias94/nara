@@ -240,10 +240,10 @@ fn ddgi_dirty_region_halves_convergence_time_without_steady_allocations() {
     for _ in 0..8 {
         let frame = history_only.draw();
         assert!(frame.passes().contains(&"3d.opaque_history"));
-        assert_eq!(allocate_counts(&frame), [0, 0, 1, 0]);
+        assert_eq!(allocate_counts(&frame), [0, 0, 0, 0]);
     }
     eprintln!(
-        "stock opaque history only: 0 buffers, 0 textures, 1 bind group, 0 pipelines per frame"
+        "stock opaque history only: 0 buffers, 0 textures, 0 bind groups, 0 pipelines per frame"
     );
 
     let mut comparisons = Vec::new();
@@ -303,7 +303,7 @@ fn ddgi_dirty_region_halves_convergence_time_without_steady_allocations() {
             "dirty box contains the receiver probe neighborhood={inside}, frame 4 amber gain={:.2}, frame 48={:.2}, allocations={max_allocations:?}",
             samples[3], samples[47]
         );
-        assert_eq!(max_allocations, [0, 0, 1, 0]);
+        assert_eq!(max_allocations, [0, 0, 0, 0]);
         comparisons.push((samples, comparison.unwrap()));
     }
     let [(outside, left), (inside, right)] = comparisons.try_into().ok().unwrap();

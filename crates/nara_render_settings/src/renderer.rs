@@ -132,15 +132,81 @@ pub struct GpuDrivenStats {
 }
 
 /// World resource read at the start of each render submission.
-#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Resource, Debug, Clone, Copy, PartialEq)]
 pub struct GpuDrivenConfig {
     pub mode: GpuDrivenMode,
+    /// Conservative minimum projected screen diameter in physical pixels for main-view small-feature
+    /// culling. Values `<= 0.0` (the default) disable small-feature culling.
+    pub min_screen_pixels: f32,
+    /// Conservative minimum projected shadow-map diameter in shadow texels for shadow small-feature
+    /// culling. Values `<= 0.0` (the default) disable shadow sub-texel culling.
+    pub shadow_min_texels: f32,
+    /// Use GPU-driven single-pass atomic indirect culling for eligible shadow casters whenever
+    /// indirect rendering is active on the device.
+    pub shadow_indirect: bool,
+}
+
+impl Default for GpuDrivenConfig {
+    fn default() -> Self {
+        Self::new(GpuDrivenMode::Auto)
+    }
 }
 
 impl GpuDrivenConfig {
     #[must_use]
     pub const fn new(mode: GpuDrivenMode) -> Self {
-        Self { mode }
+        Self {
+            mode,
+            min_screen_pixels: 0.0,
+            shadow_min_texels: 0.0,
+            shadow_indirect: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn for_quality_tier(tier: crate::RenderQualityTier) -> Self {
+        Self {
+            mode: GpuDrivenMode::Auto,
+            min_screen_pixels: tier.min_screen_pixels(),
+            shadow_min_texels: tier.shadow_min_texels(),
+            shadow_indirect: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_min_screen_pixels(mut self, pixels: f32) -> Self {
+        self.min_screen_pixels = pixels;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_shadow_min_texels(mut self, texels: f32) -> Self {
+        self.shadow_min_texels = texels;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_shadow_indirect(mut self, enabled: bool) -> Self {
+        self.shadow_indirect = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn resolved_min_screen_pixels(self) -> f32 {
+        if self.min_screen_pixels.is_finite() && self.min_screen_pixels > 0.0 {
+            self.min_screen_pixels
+        } else {
+            0.0
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_shadow_min_texels(self) -> f32 {
+        if self.shadow_min_texels.is_finite() && self.shadow_min_texels > 0.0 {
+            self.shadow_min_texels
+        } else {
+            0.0
+        }
     }
 }
 
@@ -220,5 +286,42 @@ struct ReservedBytes {
 impl Drop for ReservedBytes {
     fn drop(&mut self) {
         self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RenderQualityTier;
+
+    #[test]
+    fn gpu_driven_config_quality_tiers_and_sanitization() {
+        let default = GpuDrivenConfig::default();
+        assert_eq!(default.mode, GpuDrivenMode::Auto);
+        assert_eq!(default.resolved_min_screen_pixels(), 0.0);
+        assert_eq!(default.resolved_shadow_min_texels(), 0.0);
+        assert!(default.shadow_indirect);
+
+        let tiers = [
+            (RenderQualityTier::Low, 2.0, 3.0),
+            (RenderQualityTier::Medium, 1.25, 2.0),
+            (RenderQualityTier::High, 0.75, 1.25),
+            (RenderQualityTier::Ultra, 0.0, 0.0),
+        ];
+        for (tier, screen_px, shadow_tex) in tiers {
+            let cfg = GpuDrivenConfig::for_quality_tier(tier);
+            assert_eq!(cfg.mode, GpuDrivenMode::Auto);
+            assert_eq!(cfg.resolved_min_screen_pixels(), screen_px);
+            assert_eq!(cfg.resolved_shadow_min_texels(), shadow_tex);
+            assert!(cfg.shadow_indirect);
+        }
+
+        let sanitized = GpuDrivenConfig::new(GpuDrivenMode::Indirect)
+            .with_min_screen_pixels(f32::NAN)
+            .with_shadow_min_texels(-2.5)
+            .with_shadow_indirect(false);
+        assert_eq!(sanitized.resolved_min_screen_pixels(), 0.0);
+        assert_eq!(sanitized.resolved_shadow_min_texels(), 0.0);
+        assert!(!sanitized.shadow_indirect);
     }
 }

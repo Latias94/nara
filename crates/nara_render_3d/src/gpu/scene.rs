@@ -22,9 +22,7 @@ use nara_scene::{
 use crate::{
     Camera3d, CameraEntityExclusions3d, CameraShading3d, EnvironmentMap, EnvironmentSettings3d,
     Fog3d, GtaoSettings, ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, ProceduralSky,
-    ShadowConfig3d, Skybox,
-    environment_map::RadianceMap,
-    resolve_image_product,
+    RadianceMap, ShadowConfig3d, Skybox, resolve_image_product,
     sky::{environment_intensity, scale_atmosphere_radiance},
 };
 
@@ -558,7 +556,7 @@ impl Scene {
             Some(Background::Atmosphere(sky)) => {
                 let intensity =
                     settings.map_or(1.0, |view| environment_intensity(view.environment));
-                let (horizon, zenith) = sky.params.sample_horizon_zenith();
+                let (horizon, zenith) = sky.params().sample_horizon_zenith();
                 (
                     scale_atmosphere_radiance(horizon, intensity),
                     scale_atmosphere_radiance(zenith, intensity),

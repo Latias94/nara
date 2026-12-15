@@ -28,7 +28,13 @@ mod frame_images;
 pub(crate) mod gi_status;
 mod gpu_driven;
 mod gtao;
-mod ibl;
+use nara_ibl_3d as ibl;
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../tests/unit/gpu/ibl_capture_tests.rs"]
+mod ibl_capture_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../tests/unit/gpu/ibl_render_tests.rs"]
+mod ibl_render_tests;
 mod instances;
 pub(crate) mod lighting;
 mod lightmap;
@@ -376,6 +382,9 @@ struct DeviceData {
     custom_bindings: CustomBindings,
     commands: Vec<DrawCommand>,
     shadow_commands: Vec<ShadowCommand>,
+    indirect_shadow_groups: Vec<shadow_pass::IndirectShadowGroup>,
+    indirect_shadow_map: std::collections::HashMap<shadow_pass::IndirectShadowKey, usize>,
+    pending_shadow_groups: Vec<shadow_pass::PendingIndirectGroup>,
     shadow_layers:
         std::collections::HashMap<(nara_render_core::gpu::GpuAllocationId, u32), wgpu::TextureView>,
     shadow_fallback: Option<ShadowFallback>,
@@ -412,6 +421,9 @@ impl DeviceData {
             custom_bindings: CustomBindings::default(),
             commands: Vec::new(),
             shadow_commands: Vec::new(),
+            indirect_shadow_groups: Vec::new(),
+            indirect_shadow_map: Default::default(),
+            pending_shadow_groups: Vec::new(),
             shadow_layers: Default::default(),
             shadow_fallback: None,
             empty_froxel_lut: fog::empty_froxel_lut(device),
@@ -434,6 +446,9 @@ impl DeviceData {
         self.vertex_scratch = Vec::new();
         self.commands = Vec::new();
         self.shadow_commands = Vec::new();
+        self.indirect_shadow_groups = Vec::new();
+        self.indirect_shadow_map.clear();
+        self.pending_shadow_groups = Vec::new();
         self.shadow_layers.clear();
         self.color_bindings = None;
     }

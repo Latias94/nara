@@ -37,6 +37,8 @@ use resources::{TextureBinding, ViewGpu};
 const UPDATE: &str = "nara_3d_ddgi_update";
 const RESOLVE: &str = "nara_3d_ddgi_resolve";
 const FLOAT: wgpu::BindingType = sampled(wgpu::TextureSampleType::Float { filterable: false });
+const FILTERABLE_FLOAT: wgpu::BindingType =
+    sampled(wgpu::TextureSampleType::Float { filterable: true });
 const DEPTH: wgpu::BindingType = sampled(wgpu::TextureSampleType::Depth);
 pub(super) const UPDATE_ENTRIES: [wgpu::BindGroupLayoutEntry; 9] = [
     compute_entry(0, uniform::<Update>()),
@@ -56,15 +58,19 @@ pub(super) const UPDATE_ENTRIES: [wgpu::BindGroupLayoutEntry; 9] = [
         },
     ),
 ];
-pub(super) const RESOLVE_ENTRIES: [wgpu::BindGroupLayoutEntry; 8] = [
+pub(super) const RESOLVE_ENTRIES: [wgpu::BindGroupLayoutEntry; 9] = [
     compute_entry(0, uniform::<Resolve>()),
     compute_entry(1, DEPTH),
     compute_entry(2, FLOAT),
-    compute_entry(3, FLOAT),
-    compute_entry(4, FLOAT),
-    compute_entry(5, FLOAT),
-    compute_entry(6, FLOAT),
+    compute_entry(3, FILTERABLE_FLOAT),
+    compute_entry(4, FILTERABLE_FLOAT),
+    compute_entry(5, FILTERABLE_FLOAT),
+    compute_entry(6, FILTERABLE_FLOAT),
     compute_entry(7, storage(FORMAT)),
+    compute_entry(
+        8,
+        wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+    ),
 ];
 type ViewKey = (RenderTarget, RenderViewId);
 
@@ -86,6 +92,7 @@ struct Committed {
 struct Pipelines {
     update: wgpu::ComputePipeline,
     resolve: wgpu::ComputePipeline,
+    sampler: wgpu::Sampler,
     neutral: ScreenLightingFallbacks,
 }
 
@@ -210,6 +217,12 @@ impl RenderFeature3d for DiffuseProbes {
                 shader::DDGI_RESOLVE,
                 &RESOLVE_ENTRIES,
             ),
+            sampler: gpu.device().create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("nara_3d_ddgi_probe_sampler"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
             neutral: ScreenLightingFallbacks::new(gpu.device(), gpu.queue()),
         });
         let camera = view.view.camera_entity;
@@ -569,6 +582,7 @@ fn resolve(
     resources.resolve(
         gpu,
         &pipelines.resolve,
+        &pipelines.sampler,
         &uniform,
         [
             (depth, view.opaque_depth_residency),

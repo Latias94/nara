@@ -11,9 +11,9 @@ use nara_ecs::{CachedQuery, Entity, World};
 use nara_render_core::{
     ExtractedView,
     gpu::{
-        RasterPipeline, RenderPassContext, RenderPipelineCache, RenderTargetView, WgpuRenderError,
-        begin_raster_pass, bind_group, buffer_binding, color_attachment, sampler_binding,
-        set_viewport, texture_binding, validate_viewport,
+        RasterPipeline, RenderPassContext, RenderPipelineCache, RenderTargetView,
+        ResidencyBindGroupCache, WgpuRenderError, begin_raster_pass, bind_group, buffer_binding,
+        color_attachment, sampler_binding, set_viewport, texture_binding, validate_viewport,
     },
 };
 use nara_render_data::RenderLayers;
@@ -195,9 +195,23 @@ struct DecalView {
     _padding: [u32; 3],
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct DecalGroupKey {
+    layout: wgpu::BindGroupLayout,
+    buffer: wgpu::Buffer,
+    view: Range<usize>,
+    decals: Range<usize>,
+    clusters: Range<usize>,
+    depth: wgpu::TextureView,
+    excluded: wgpu::TextureView,
+    image: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+}
+
 #[derive(Default)]
 pub(super) struct GpuDecals {
     gpu: Option<DecalPipelines>,
+    groups: ResidencyBindGroupCache<DecalGroupKey>,
     data: Vec<DecalData>,
     clusters: ClusterLists,
     bytes: Vec<u8>,
@@ -206,8 +220,13 @@ pub(super) struct GpuDecals {
 }
 
 impl GpuDecals {
+    pub(super) fn begin_frame(&mut self) {
+        self.groups.begin_frame();
+    }
+
     pub(super) fn clear_caches(&mut self) {
         self.gpu = None;
+        self.groups.clear();
     }
 
     /// Loads scene color and reconstructs the projection at the matching depth sample.
@@ -229,7 +248,9 @@ impl GpuDecals {
         let samples = validate_targets(view, &targets)?;
         let DecalTargets3d {
             depth,
+            depth_residency,
             excluded,
+            excluded_residency,
             color,
             resolve,
             preserve_color,
@@ -259,15 +280,15 @@ impl GpuDecals {
         let gpu = self
             .gpu
             .get_or_insert_with(|| DecalPipelines::new(context.device));
-        let pipeline = gpu.get(color.format, samples, frame)?;
-        let buffer = context.upload_buffer(
+        let (pipeline, bind_group_layout) = gpu.get(color.format, samples, frame)?;
+        let (buffer, buffer_alloc) = context.upload_buffer_with_allocation(
             "nara_3d_decal_frame",
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
             &self.bytes,
         )?;
-        let bind_group_layout = pipeline.get_bind_group_layout(0);
         let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
         let excluded_depth = excluded.unwrap_or(depth).view;
+        let excluded_alloc = excluded_residency.or(depth_residency);
         let mut groups = Vec::new();
         groups
             .try_reserve_exact(self.runs.len())
@@ -277,19 +298,36 @@ impl GpuDecals {
                 Some(image) => context.sampled_image(image)?,
                 None => context.white_image()?,
             };
-            let group = bind_group(
-                context.device,
-                LABEL,
-                &bind_group_layout,
-                &[
-                    buffer_entry(0, &buffer, &layout.view),
-                    texture_binding(1, depth.view),
-                    buffer_entry(2, &buffer, &layout.decals),
-                    buffer_entry(3, &buffer, &run.clusters),
-                    texture_binding(4, excluded_depth),
-                    texture_binding(5, &image),
-                    sampler_binding(6, &sampler),
-                ],
+            let key = DecalGroupKey {
+                layout: bind_group_layout.clone(),
+                buffer: buffer.clone(),
+                view: layout.view.clone(),
+                decals: layout.decals.clone(),
+                clusters: run.clusters.clone(),
+                depth: depth.view.clone(),
+                excluded: excluded_depth.clone(),
+                image: image.clone(),
+                sampler: sampler.clone(),
+            };
+            let group = self.groups.optional(
+                key,
+                [Some(buffer_alloc), depth_residency, excluded_alloc],
+                || {
+                    bind_group(
+                        context.device,
+                        LABEL,
+                        &bind_group_layout,
+                        &[
+                            buffer_entry(0, &buffer, &layout.view),
+                            texture_binding(1, depth.view),
+                            buffer_entry(2, &buffer, &layout.decals),
+                            buffer_entry(3, &buffer, &run.clusters),
+                            texture_binding(4, excluded_depth),
+                            texture_binding(5, &image),
+                            sampler_binding(6, &sampler),
+                        ],
+                    )
+                },
             );
             groups.push(group);
         }
@@ -546,7 +584,7 @@ fn begin_pass<'a>(
 
 struct DecalPipelines {
     shaders: [Option<wgpu::ShaderModule>; 2],
-    pipelines: RenderPipelineCache<(wgpu::TextureFormat, u32)>,
+    pipelines: RenderPipelineCache<(wgpu::TextureFormat, u32), wgpu::BindGroupLayout>,
 }
 
 impl DecalPipelines {
@@ -562,39 +600,36 @@ impl DecalPipelines {
         format: wgpu::TextureFormat,
         count: u32,
         frame: u64,
-    ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
+    ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroupLayout), WgpuRenderError> {
         let multisampled = count == 4;
         let shader = &mut self.shaders[usize::from(multisampled)];
-        let (pipeline, ()) =
-            self.pipelines
-                .get_or_try_create((format, count), frame, |device| {
-                    let shader = shader.get_or_insert_with(|| {
-                        device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some(LABEL),
-                            source: wgpu::ShaderSource::Wgsl(
-                                if multisampled { DECALS_MSAA } else { DECALS }.into(),
-                            ),
-                        })
-                    });
-                    Ok((
-                        RasterPipeline {
-                            samples: count,
-                            ..RasterPipeline::fullscreen(
-                                LABEL,
-                                shader,
-                                "fs_decals",
-                                &[Some(wgpu::ColorTargetState {
-                                    format,
-                                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                                    write_mask: wgpu::ColorWrites::ALL,
-                                })],
-                            )
-                        }
-                        .create(device),
-                        (),
-                    ))
-                })?;
-        Ok(pipeline)
+        self.pipelines
+            .get_or_try_create((format, count), frame, |device| {
+                let shader = shader.get_or_insert_with(|| {
+                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(LABEL),
+                        source: wgpu::ShaderSource::Wgsl(
+                            if multisampled { DECALS_MSAA } else { DECALS }.into(),
+                        ),
+                    })
+                });
+                let pipeline = RasterPipeline {
+                    samples: count,
+                    ..RasterPipeline::fullscreen(
+                        LABEL,
+                        shader,
+                        "fs_decals",
+                        &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    )
+                }
+                .create(device);
+                let layout = pipeline.get_bind_group_layout(0);
+                Ok((pipeline, layout))
+            })
     }
 }
 

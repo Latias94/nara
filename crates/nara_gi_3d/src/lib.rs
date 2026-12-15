@@ -122,7 +122,7 @@ fn webgpu_core_gi_binding_budget() {
     let layouts = [
         (&sscs::ENTRIES[..], [1, 0, 0, 1, 1]),
         (&ddgi::UPDATE_ENTRIES[..], [5, 0, 1, 2, 1]),
-        (&ddgi::RESOLVE_ENTRIES[..], [6, 0, 0, 1, 1]),
+        (&ddgi::RESOLVE_ENTRIES[..], [6, 1, 0, 1, 1]),
     ];
     assert_eq!(layouts.len(), shader::ALL_BUILTINS.len());
     for (&(name, wgsl), (entries, expected)) in shader::ALL_BUILTINS.iter().zip(layouts) {

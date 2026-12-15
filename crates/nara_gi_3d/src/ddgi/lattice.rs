@@ -27,9 +27,9 @@ impl Layout {
 
     pub(super) fn textures(self, index: usize) -> [(&'static str, PooledTextureDescriptor); 2] {
         std::array::from_fn(|map| {
-            let oct = self.oct[map];
+            let stride = self.oct[map] + 2;
             let counts = self.cascade.counts;
-            let extent = Extent2d::new(counts.x * oct, counts.y * counts.z * oct)
+            let extent = Extent2d::new(counts.x * stride, counts.y * counts.z * stride)
                 .expect("nonempty probe lattice");
             (
                 SLOTS[index][map],

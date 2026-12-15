@@ -7,7 +7,9 @@ use nara_render_3d::{
 };
 use nara_render_core::{
     RenderFramePacket, RenderTarget, ViewPipelineId,
-    gpu::{RenderPassContext, RenderPassRegistry, RenderTargetView, WgpuRenderError},
+    gpu::{
+        GpuAllocationId, RenderPassContext, RenderPassRegistry, RenderTargetView, WgpuRenderError,
+    },
 };
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
@@ -80,6 +82,7 @@ impl RenderEffects3d for Effects {
                 .any(|packet| !packet.views().is_empty() && packet.target().logical_id() == *target)
         });
         self.transparency.begin_frame(frame);
+        self.decals.begin_frame();
     }
 
     fn abort_frame(&mut self) {
@@ -141,6 +144,7 @@ impl RenderEffects3d for Effects {
         view: EffectView3d<'_>,
         color: RenderTargetView<'_>,
         depth: RenderTargetView<'_>,
+        depth_residency: Option<GpuAllocationId>,
     ) -> Result<Option<&mut dyn SortedTransparency3d>, WgpuRenderError> {
         let capture = self
             .active
@@ -148,7 +152,13 @@ impl RenderEffects3d for Effects {
             .ok_or(WgpuRenderError::InvalidTarget(
                 "missing 3D transparency capture",
             ))?;
-        self.transparency
-            .prepare(context, &capture.transparency, view, color, depth)
+        self.transparency.prepare(
+            context,
+            &capture.transparency,
+            view,
+            color,
+            depth,
+            depth_residency,
+        )
     }
 }

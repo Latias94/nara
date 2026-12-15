@@ -155,7 +155,8 @@ pub(super) const SHADOW_UNIFORM_SIZE: u64 = size_of::<[[f32; 4]; 6]>() as u64;
 
 pub(super) struct ShadowCamera {
     pub(super) frustum: Frustum,
-    origin: Vec3,
+    pub(super) origin: Vec3,
+    pub(super) relative_clip: Mat4,
     pub(super) offset: u32,
     pub(super) projection: ShadowProjection,
 }
@@ -187,6 +188,7 @@ impl ShadowCamera {
         Ok(Self {
             frustum,
             origin,
+            relative_clip: relative,
             offset,
             projection,
         })
@@ -403,7 +405,7 @@ impl FrameData {
             {
                 Some(Background::Atmosphere(sky)) => Some(append(
                     bytes,
-                    bytemuck::bytes_of(&sky.params),
+                    bytemuck::bytes_of(sky.params()),
                     uniform_alignment,
                 )?),
                 _ => None,

@@ -4,14 +4,18 @@ struct CullParams {
     argument_count: u32,
     current_clip: mat4x4f,
     previous_clip: mat4x4f,
+    camera_origin: vec3f,
+    min_screen_pixels: f32,
+    viewport_size: vec2f,
     previous_valid: u32,
+    slot_stride: u32,
 }
 
 struct InstanceBounds {
     minimum: vec3f,
     draw_slot: u32,
     maximum: vec3f,
-    padding: u32,
+    lod_group_plus_one: u32,
 }
 
 struct DrawIndexedIndirectArgs {
@@ -26,10 +30,17 @@ struct DrawTemplate {
     index_count: u32,
     first_index: u32,
     base_vertex: i32,
-    instance_base: u32,
+    bounds_base: u32,
+    slot_base: u32,
     instance_count: u32,
     submesh_count: u32,
     view_instance_base: u32,
+    lod_level: u32,
+    lod_count: u32,
+    _pad0: u32,
+    _pad1: u32,
+    lod1_transition: vec2f,
+    lod2_transition: vec2f,
 }
 
 const OCCLUDED: u32 = 1u;
@@ -45,6 +56,7 @@ const RECOVERED: u32 = 4u;
 @group(0) @binding(6) var<storage, read_write> draw_slots: array<vec2u>;
 
 var<workgroup> batch_info: vec4u;
+var<workgroup> batch_meta: vec2u;
 var<workgroup> scan: array<vec2u, 64>;
 
 fn row(matrix: mat4x4f, index: u32) -> vec4f {
@@ -70,6 +82,41 @@ fn outside_frustum(aabb: InstanceBounds, matrix: mat4x4f) -> bool {
         if distance + dot(abs(normal), half_size) < -tolerance { return true; }
     }
     return false;
+}
+
+fn too_small_on_screen(aabb: InstanceBounds, matrix: mat4x4f, viewport: vec2f, min_pixels: f32) -> bool {
+    if min_pixels <= 0.0 {
+        return false;
+    }
+    let row3 = row(matrix, 3u);
+    if dot(row3.xyz, row3.xyz) <= 1e-12 {
+        let w = abs(row3.w);
+        if !(w > 1e-5) {
+            return false;
+        }
+        let half = aabb.maximum * 0.5 - aabb.minimum * 0.5;
+        let px_x = dot(abs(row(matrix, 0u).xyz), half) * viewport.x / w;
+        let px_y = dot(abs(row(matrix, 1u).xyz), half) * viewport.y / w;
+        return max(px_x, px_y) < min_pixels;
+    }
+    var ndc_min = vec2f(1e30);
+    var ndc_max = vec2f(-1e30);
+    for (var corner_index = 0u; corner_index < 8u; corner_index++) {
+        let corner = select(aabb.minimum, aabb.maximum, (vec3u(corner_index) & vec3u(1u, 2u, 4u)) != vec3u(0u));
+        let clip_pos = matrix * vec4f(corner, 1.0);
+        if !(clip_pos.w > 1e-5) {
+            return false;
+        }
+        let ndc = clip_pos.xy / clip_pos.w;
+        ndc_min = min(ndc_min, ndc);
+        ndc_max = max(ndc_max, ndc);
+    }
+    let span = (ndc_max - ndc_min) * 0.5 * viewport;
+    return max(span.x, span.y) < min_pixels;
+}
+
+fn meets_transition(distance_to_camera: f32, footprint: f32, transition: vec2f) -> bool {
+    return distance_to_camera >= transition.x && footprint <= transition.y;
 }
 
 fn hidden(aabb: InstanceBounds, matrix: mat4x4f) -> bool {
@@ -119,29 +166,54 @@ fn cull_main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) 
     let slot = id.x + id.y * groups.x * 64u;
     if slot >= params.instance_count { return; }
     let aabb = bounds[slot];
-    let in_frustum = !outside_frustum(aabb, params.current_clip);
-    let behind_depth = in_frustum && params.previous_valid != 0u && hidden(aabb, params.previous_clip);
-    flags[slot] = select(0u, MAIN, in_frustum && !behind_depth) | select(0u, OCCLUDED, behind_depth);
+    if outside_frustum(aabb, params.current_clip)
+        || too_small_on_screen(aabb, params.current_clip, params.viewport_size, params.min_screen_pixels)
+    {
+        flags[slot] = 0u;
+        return;
+    }
+    var selected_lod = 0u;
+    if aabb.lod_group_plus_one != 0u {
+        let head = templates[aabb.lod_group_plus_one - 1u];
+        let center = aabb.minimum * 0.5 + aabb.maximum * 0.5;
+        let diameter = length(aabb.maximum - aabb.minimum);
+        let distance_to_camera = distance(center, params.camera_origin);
+        let clip_w = (params.current_clip * vec4f(center, 1.0)).w;
+        let footprint = diameter * length(row(params.current_clip, 1u).xyz) * 0.5 / max(clip_w, 1e-6);
+        if head.lod_count > 1u && meets_transition(distance_to_camera, footprint, head.lod1_transition) {
+            selected_lod = 1u;
+            if head.lod_count > 2u && meets_transition(distance_to_camera, footprint, head.lod2_transition) {
+                selected_lod = 2u;
+            }
+        }
+    }
+    let occluded = params.previous_valid != 0u && hidden(aabb, params.previous_clip);
+    flags[slot] = select(MAIN, OCCLUDED, occluded) | (selected_lod << 8u);
 }
 
 @compute @workgroup_size(64)
 fn cull_recover(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) groups: vec3u) {
     let slot = id.x + id.y * groups.x * 64u;
-    if slot >= params.instance_count || flags[slot] != OCCLUDED { return; }
+    if slot >= params.instance_count { return; }
+    let flag = flags[slot];
+    if (flag & 0xffu) != OCCLUDED { return; }
     if !hidden(bounds[slot], params.current_clip) {
-        flags[slot] = OCCLUDED | RECOVERED;
+        flags[slot] = flag | RECOVERED;
     }
 }
 
 fn compact(argument: u32, lane: u32, recover: bool) {
     if lane == 0u {
         batch_info = vec4u(0u);
+        batch_meta = vec2u(0u);
         if argument < params.argument_count {
             let head = templates[argument];
-            batch_info = vec4u(head.instance_base, head.instance_count, head.submesh_count, head.view_instance_base);
+            batch_info = vec4u(head.bounds_base, head.instance_count, head.submesh_count, head.view_instance_base);
+            batch_meta = vec2u(head.slot_base, head.lod_level);
         }
     }
     let batch = workgroupUniformLoad(&batch_info);
+    let lod_info = workgroupUniformLoad(&batch_meta);
     if batch.z == 0u { return; }
     var counts = vec2u(0u);
     // One workgroup produces all commands sharing this ordered instance stream.
@@ -151,7 +223,10 @@ fn compact(argument: u32, lane: u32, recover: bool) {
         var visible = vec2u(0u);
         if member < batch.y {
             let flag = flags[slot];
-            visible = vec2u(u32((flag & (MAIN | RECOVERED)) != 0u), u32((flag & RECOVERED) != 0u));
+            let lod_match = ((flag >> 8u) & 3u) == lod_info.y;
+            if lod_match {
+                visible = vec2u(u32((flag & (MAIN | RECOVERED)) != 0u), u32((flag & RECOVERED) != 0u));
+            }
         }
         scan[lane] = visible;
         workgroupBarrier();
@@ -166,9 +241,9 @@ fn compact(argument: u32, lane: u32, recover: bool) {
         if visible.x != 0u {
             // Keep the original view instance index for the motion history lookup.
             let draw_instance = vec2u(bounds[slot].draw_slot, batch.w + member);
-            draw_slots[batch.x + prefix.x - 1u] = draw_instance;
+            draw_slots[lod_info.x + prefix.x - 1u] = draw_instance;
             if visible.y != 0u {
-                draw_slots[params.instance_count + batch.x + prefix.y - 1u] = draw_instance;
+                draw_slots[params.slot_stride + lod_info.x + prefix.y - 1u] = draw_instance;
             }
         }
         counts += scan[63u];

@@ -3,7 +3,10 @@ use std::collections::HashMap;
 use nara_core::Vec2;
 use nara_render_core::{
     CapturedRenderTime, ExtractedView,
-    gpu::{GpuContext, RenderPassContext, RenderPipelineCache, ViewGraph, WgpuRenderError},
+    gpu::{
+        GpuContext, RenderPassContext, RenderPipelineCache, ResidencyBindGroupCache, ViewGraph,
+        WgpuRenderError,
+    },
 };
 
 use crate::sprite_render::batching::{SpriteBatch, SpriteBatchKind};
@@ -49,7 +52,8 @@ pub(super) struct NativeScene {
     pub(super) uniforms: UniformBindings,
     pub(super) canvas: Option<CanvasComposite>,
     pub(super) clear_shader: Option<wgpu::ShaderModule>,
-    pub(super) clear_pipelines: RenderPipelineCache<wgpu::TextureFormat>,
+    pub(super) clear_pipelines: RenderPipelineCache<wgpu::TextureFormat, wgpu::BindGroupLayout>,
+    pub(super) clear_groups: ResidencyBindGroupCache<(wgpu::BindGroupLayout, wgpu::Buffer)>,
 }
 
 impl SpriteTilePass {
@@ -377,6 +381,7 @@ impl NativeScene {
             canvas: None,
             clear_shader: None,
             clear_pipelines: RenderPipelineCache::new(device, 8),
+            clear_groups: ResidencyBindGroupCache::default(),
         })
     }
 

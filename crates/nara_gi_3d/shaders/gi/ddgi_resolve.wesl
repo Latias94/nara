@@ -16,15 +16,11 @@ struct Resolve {
 @group(0) @binding(5) var far_irradiance: texture_2d<f32>;
 @group(0) @binding(6) var far_distance: texture_2d<f32>;
 @group(0) @binding(7) var indirect: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(8) var probe_sampler: sampler;
 
 fn oct_sample(map: texture_2d<f32>, origin: vec2u, oct: u32, direction: vec3f) -> vec4f {
-    let coordinate = clamp(oct_uv(direction) * f32(oct) - 0.5, vec2f(0.0), vec2f(f32(oct - 1u)));
-    let a = vec2u(coordinate);
-    let b = min(a + 1u, vec2u(oct - 1u));
-    let t = fract(coordinate);
-    let bottom = mix(textureLoad(map, vec2i(origin + a), 0), textureLoad(map, vec2i(origin + vec2u(b.x, a.y)), 0), t.x);
-    let top = mix(textureLoad(map, vec2i(origin + vec2u(a.x, b.y)), 0), textureLoad(map, vec2i(origin + b), 0), t.x);
-    return mix(bottom, top, t.y);
+    let uv = (vec2f(origin) + 1.0 + oct_uv(direction) * f32(oct)) / vec2f(textureDimensions(map));
+    return textureSampleLevel(map, probe_sampler, uv, 0.0);
 }
 
 fn cascade(lattice: Lattice, irradiance: texture_2d<f32>, distances: texture_2d<f32>, point: vec3f, normal: vec3f) -> vec4f {

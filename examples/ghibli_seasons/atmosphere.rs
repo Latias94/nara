@@ -148,6 +148,7 @@ pub fn spawn_atmosphere_and_gi(world: &mut World, climate: &SeasonClimate) -> De
         softness: 1.65,
         ..Default::default()
     });
+    world.insert_resource(GpuDrivenConfig::for_quality_tier(quality.tier));
     world.insert_resource(AtmosphereRig {
         sun,
         ambient,

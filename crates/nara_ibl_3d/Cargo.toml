@@ -1,0 +1,28 @@
+[package]
+name = "nara_ibl_3d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+links = "nara_ibl_3d_shaders"
+repository.workspace = true
+description = "3D image-based lighting, environment maps, specular cubemap atlas, and reflection probe capture baking for Nara."
+
+[dependencies]
+blake3.workspace = true
+bytemuck.workspace = true
+nara_asset = { workspace = true, features = ["cooked"] }
+nara_core.workspace = true
+nara_ecs.workspace = true
+nara_pbr_shader.workspace = true
+nara_render_core = { workspace = true, features = ["wgpu", "image-runtime"] }
+nara_render_data = { workspace = true, features = ["runtime"] }
+thiserror.workspace = true
+wgpu.workspace = true
+
+[build-dependencies]
+nara_shader_build = { workspace = true, features = ["wesl"] }
+
+[dev-dependencies]
+naga.workspace = true
+nara_shader_build.workspace = true

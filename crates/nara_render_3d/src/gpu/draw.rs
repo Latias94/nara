@@ -200,6 +200,66 @@ impl DrawCommand {
         level.min(self.lods.iter().flatten().count())
     }
 
+    pub(super) fn lod_count(&self) -> usize {
+        1 + self.lods.iter().flatten().count()
+    }
+
+    pub(super) fn lod_mesh_offsets<'a>(
+        &'a self,
+        scene: &'a Scene,
+        level: usize,
+    ) -> (&'a nara_asset::model::MeshAsset, u32, i32) {
+        if level == 0 {
+            let offsets = match &self.mesh {
+                CommandMesh::Pooled(mesh) => (mesh.first_index(), mesh.base_vertex()),
+                CommandMesh::Standalone(_) => (0, 0),
+            };
+            (
+                &scene.instances.draws[self.index].mesh.0,
+                offsets.0,
+                offsets.1,
+            )
+        } else {
+            (&self.lods[level - 1].as_ref().unwrap().1.0, 0, 0)
+        }
+    }
+
+    pub(super) fn bind_shadow_indirect(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        level: usize,
+        clear_custom_group: bool,
+    ) -> bool {
+        self.bind_pipeline(pass);
+        if self.custom_group.is_none() && clear_custom_group {
+            pass.set_bind_group(MATERIAL_BIND_GROUP, None, &[]);
+        }
+        if level != 0 {
+            bind_indirect_mesh(pass, &self.lods[level - 1].as_ref().unwrap().0);
+        } else {
+            match &self.mesh {
+                CommandMesh::Pooled(mesh) => mesh.bind(pass, true),
+                CommandMesh::Standalone(mesh) => {
+                    if mesh
+                        .indices
+                        .as_ref()
+                        .is_none_or(|indices| indices.count == 0)
+                    {
+                        return false;
+                    }
+                    bind_indirect_mesh(pass, mesh);
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn unbind_aux(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if matches!(&self.mesh, CommandMesh::Standalone(mesh) if mesh.aux_buffer.is_some()) {
+            pass.set_vertex_buffer(AuxVertex::BUFFER_SLOT, None);
+        }
+    }
+
     /// Shadow draws can reuse all bindings across gaps in the instance stream.
     pub(super) fn bind_shadow_lod(&self, pass: &mut wgpu::RenderPass<'_>, level: usize) -> bool {
         self.bind_pipeline(pass);

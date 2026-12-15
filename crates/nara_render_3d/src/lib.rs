@@ -18,8 +18,6 @@ mod components;
 #[cfg(all(feature = "debug-draw", feature = "wgpu"))]
 pub mod debug_draw;
 #[cfg(feature = "wgpu")]
-mod environment_map;
-#[cfg(feature = "wgpu")]
 mod fog;
 #[cfg(feature = "wgpu")]
 pub mod geometry;
@@ -80,13 +78,15 @@ pub use camera::{
 #[cfg(feature = "wgpu")]
 pub use components::*;
 #[cfg(feature = "wgpu")]
-pub use environment_map::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d};
-#[cfg(feature = "wgpu")]
 pub use fog::{Fog3d, FogMode3d};
 #[cfg(feature = "wgpu")]
 pub use material_shader_loader::Material3dShaderLoader;
 #[cfg(feature = "runtime")]
 pub use nara_asset::model::{Material3dAsset, Material3dDescriptor};
+#[cfg(feature = "wgpu")]
+pub(crate) use nara_ibl_3d::RadianceMap;
+#[cfg(feature = "wgpu")]
+pub use nara_ibl_3d::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d};
 #[cfg(feature = "runtime")]
 pub use nara_render_core::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes, ViewDraws};
 #[cfg(feature = "runtime")]
@@ -172,11 +172,12 @@ pub mod prelude {
         AmbientLight, AreaLight3d, AtmosphereLut, AtmosphericSky3d, AutoExposure3d,
         DayNightCycle3d, DayNightMoonLight, DayNightSample, DayNightSunLight, DirectionalLight,
         EnvironmentMap, EnvironmentSettings3d, FeatureDescriptor, FeatureFlags,
-        FeatureSurfaceOutputs, Fog3d, FogMode3d, GtaoSettings, IrradianceProbe3d, IrradianceSh3d,
-        LightCookie3d, Lightmap3d, Lightmap3dSource, LightmapAtlas3d, LightmapPageLayout,
-        LightmapUvRect, LightmapUvSet, LodGroup3d, LodLevel3d, LodSettings3d, LodState, Material3d,
-        Material3dOptions, Material3dShaderAsset, MaterialInstanceData3d, MaterialLayoutTier,
-        Mesh3d, MeshColliderMode, ModelAnimations, ModelNode3d, ModelScene3d, ModelSceneOverrides,
+        FeatureSurfaceOutputs, Fog3d, FogMode3d, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats,
+        GtaoSettings, IrradianceProbe3d, IrradianceSh3d, LightCookie3d, Lightmap3d,
+        Lightmap3dSource, LightmapAtlas3d, LightmapPageLayout, LightmapUvRect, LightmapUvSet,
+        LodGroup3d, LodLevel3d, LodSettings3d, LodState, Material3d, Material3dOptions,
+        Material3dShaderAsset, MaterialInstanceData3d, MaterialLayoutTier, Mesh3d,
+        MeshColliderMode, ModelAnimations, ModelNode3d, ModelScene3d, ModelSceneOverrides,
         MorphTargetNames3d, MotionVectors3d, MultiMesh3d, MultiMesh3dInstance,
         MultiMesh3dInstances, MultiMeshLod3d, NotShadowCaster, NotShadowReceiver, Outline3d,
         PointLight, ProceduralSky, ProjectedLightMask, ReflectionCapture3d, ReflectionCaptureMode,

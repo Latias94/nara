@@ -4,7 +4,7 @@ use nara_app::{App, CoreStage, PluginError};
 use nara_asset::Handle;
 use nara_core::{Color, Mat4, Vec3, Vec4, ViewMapping3d, ViewportRect};
 use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, Query, QueryState, Res, Resource, World,
+    CachedQuery, Component, Entity, IntoScheduleConfigs, Query, QueryState, Res, Resource, World,
     bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
 };
 use nara_render_3d::{
@@ -321,8 +321,13 @@ impl WaterPlanarReflectionRig3d {
         &self,
         world: &mut World,
         main: &ExtractedView,
+        bindings_query: &mut CachedQuery<(
+            Entity,
+            &'static Water3d,
+            &'static WaterPlanarReflection,
+        )>,
     ) -> Result<PlanarReflectionView3d, PlanarReflectionError> {
-        let plan = self.configure_producer_camera(world, main)?;
+        let plan = self.configure_producer_camera_with(world, main, Some(bindings_query))?;
         world.resource_mut::<WaterPlanarReflections>().0.insert(
             plan.target.image(),
             PlanarReflection::Extracted {
@@ -337,6 +342,17 @@ impl WaterPlanarReflectionRig3d {
         &self,
         world: &mut World,
         main: &ExtractedView,
+    ) -> Result<PlanarReflectionView3d, PlanarReflectionError> {
+        self.configure_producer_camera_with(world, main, None)
+    }
+
+    fn configure_producer_camera_with(
+        &self,
+        world: &mut World,
+        main: &ExtractedView,
+        bindings_query: Option<
+            &mut CachedQuery<(Entity, &'static Water3d, &'static WaterPlanarReflection)>,
+        >,
     ) -> Result<PlanarReflectionView3d, PlanarReflectionError> {
         world
             .get_resource_or_init::<WaterPlanarReflections>()
@@ -363,7 +379,13 @@ impl WaterPlanarReflectionRig3d {
             .get::<CameraEntityExclusions3d>(main.camera_entity)
             .cloned()
             .unwrap_or_default();
-        if let Some(bindings) =
+        if let Some(bindings) = bindings_query {
+            exclusions
+                .0
+                .extend(bindings.iter(world).filter_map(|(entity, _, binding)| {
+                    (binding.0 == self.target.image()).then_some(entity)
+                }));
+        } else if let Some(bindings) =
             QueryState::<(Entity, &Water3d, &WaterPlanarReflection)>::try_new(world)
         {
             exclusions.0.extend(
@@ -449,8 +471,20 @@ fn manage_reflection_camera(mut world: DeferredWorld<'_>, context: HookContext) 
     }
 }
 
+type ReflectionReceiverQuery = (
+    Entity,
+    &'static Water3d,
+    &'static WaterPlanarReflection,
+    &'static nara_scene::spatial::GlobalTransform3d,
+    Option<&'static InheritedVisibility>,
+);
+
 #[derive(Default, Resource)]
 struct ManagedPlanarReflections {
+    rigs_query: CachedQuery<(Entity, &'static WaterPlanarReflectionRig3d)>,
+    owned_cameras_query: CachedQuery<(Entity, &'static OwnedPlanarReflectionCamera)>,
+    receivers_query: CachedQuery<ReflectionReceiverQuery>,
+    bindings_query: CachedQuery<(Entity, &'static Water3d, &'static WaterPlanarReflection)>,
     active_consumers: HashMap<Handle<RenderImage2d>, RenderTarget>,
     owned_cameras: HashMap<Handle<RenderImage2d>, Entity>,
     rigs_scratch: Vec<(Entity, WaterPlanarReflectionRig3d)>,
@@ -490,17 +524,16 @@ fn extract_planar_reflections(world: &mut World) {
         .remove_resource::<ManagedPlanarReflections>()
         .unwrap_or_default();
     managed.rigs_scratch.clear();
-    if let Some(query) = QueryState::<(Entity, &WaterPlanarReflectionRig3d)>::try_new(world) {
+    managed.rigs_scratch.extend(
         managed
-            .rigs_scratch
-            .extend(query.iter_manual(world).map(|(entity, rig)| (entity, *rig)));
-    }
+            .rigs_query
+            .iter(world)
+            .map(|(entity, rig)| (entity, *rig)),
+    );
     // Also discover owned cameras whose rig was dropped before its first successful extract.
-    if let Some(query) = QueryState::<(Entity, &OwnedPlanarReflectionCamera)>::try_new(world) {
-        for (entity, owned) in query.iter_manual(world) {
-            if owned.managed {
-                managed.owned_cameras.entry(owned.image).or_insert(entity);
-            }
+    for (entity, owned) in managed.owned_cameras_query.iter(world) {
+        if owned.managed {
+            managed.owned_cameras.entry(owned.image).or_insert(entity);
         }
     }
 
@@ -560,21 +593,12 @@ fn extract_planar_reflections(world: &mut World) {
     let environment = EnvironmentSnapshot3d::capture(world);
     let wakes = super::wake_count(super::world_interactor_samples(world));
     managed.receivers.clear();
-    if let Some(query) = QueryState::<(
-        Entity,
-        &Water3d,
-        &WaterPlanarReflection,
-        &nara_scene::spatial::GlobalTransform3d,
-        Option<&InheritedVisibility>,
-    )>::try_new(world)
-    {
-        for (entity, water, binding, pose, visibility) in query.iter_manual(world) {
-            if visibility.is_some_and(|v| !v.get()) || !water.has_surface() {
-                continue;
-            }
-            if let Some(surface) = Surface::new(entity, *water, pose.affine()) {
-                managed.receivers.push((binding.0, surface));
-            }
+    for (entity, water, binding, pose, visibility) in managed.receivers_query.iter(world) {
+        if visibility.is_some_and(|v| !v.get()) || !water.has_surface() {
+            continue;
+        }
+        if let Some(surface) = Surface::new(entity, *water, pose.affine()) {
+            managed.receivers.push((binding.0, surface));
         }
     }
 
@@ -613,7 +637,9 @@ fn extract_planar_reflections(world: &mut World) {
             {
                 continue;
             }
-            if let Ok(plan) = rig.prepare_extracted_reflection_view(world, view) {
+            if let Ok(plan) =
+                rig.prepare_extracted_reflection_view(world, view, &mut managed.bindings_query)
+            {
                 planned = Some(plan);
                 break;
             }

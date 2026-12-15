@@ -8,7 +8,7 @@ use nara_asset::{
         ShadingModel3d, SubMeshRange, TextureBinding3d, TextureUvSet, UvTransform2d,
     },
 };
-use nara_core::{Affine3A, Color, Mat4, Vec2, Vec3, Vec4};
+use nara_core::{Affine3A, Color, Mat4, Quat, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, Schedule, World};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameBuilder,
@@ -23,9 +23,10 @@ use nara_scene::{
 use wgpu::util::DrawIndexedIndirectArgs;
 
 use crate::{
-    Camera3d, FeatureDescriptor, FeatureFlags, Gpu3dPass, Mesh3d, MsaaSamples, MultiMesh3d,
-    MultiMesh3dInstance, MultiMesh3dInstances, Projection3d, RenderFeature3d, RenderFeature3dStage,
-    RenderLayers, SpotLight, StandardMaterial, geometry,
+    Camera3d, DirectionalLight, FeatureDescriptor, FeatureFlags, Gpu3dPass, Mesh3d, MsaaSamples,
+    MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d, Projection3d,
+    RenderFeature3d, RenderFeature3dStage, RenderLayers, ShadowConfig3d, SpotLight,
+    StandardMaterial, geometry,
     gpu::readback::{ImageReadback, capture_pixels, wait_for_submission},
 };
 
@@ -793,6 +794,208 @@ fn gpu_driven_hiz_seed_groups_reuse_alternating_depth_attachments() {
         render(&mut probe, frame);
         assert_eq!(bindings(&mut probe), warm);
     }
+}
+
+#[test]
+#[ignore = "requires native Vulkan WGPU"]
+fn indirect_shadow_culling_matches_direct_for_csm_atlas_and_multimesh_lods() {
+    let mut probe = Probe::new();
+    let image = image_target(128, 128);
+    let readback = ImageReadback::new(&probe.gpu, image.extent());
+    let mut world = World::new();
+    world.insert_resource(ShadowConfig3d {
+        cascade_resolution: 256,
+        local_shadow_resolution: 512,
+        shadow_distance: 25.0,
+        ..Default::default()
+    });
+    let matte = StandardMaterial::from_asset(Arc::new(
+        Material3dAsset::new(Material3dDescriptor {
+            base_color: Color::from_srgb_u8(220, 220, 220, 255),
+            roughness: 0.9,
+            ..Default::default()
+        })
+        .unwrap(),
+    ));
+    // Receiver wall lit by both directional CSM and spotlight local atlas.
+    world.spawn((
+        Mesh3d::from_mesh(geometry::quad(Vec2::splat(9.0)).unwrap()),
+        Transform3d::from_translation(Vec3::new(0.0, 0.0, -10.0)),
+        matte.clone(),
+    ));
+    // Single opaque caster.
+    world.spawn((
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.7)).unwrap()),
+        Transform3d::from_translation(Vec3::new(-1.6, 0.1, -6.5)),
+        matte.clone(),
+    ));
+    // 3-LOD MultiMesh3d with near (LOD 0) and far (LOD 1) instances casting shadows.
+    let instances = MultiMesh3dInstances::new(vec![
+        MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::new(0.0, 0.1, -4.5)),
+            ..Default::default()
+        },
+        MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::new(1.5, -0.2, -8.2)),
+            ..Default::default()
+        },
+    ])
+    .unwrap();
+    let mut multi = MultiMesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.6)).unwrap(), instances);
+    multi.lods = vec![
+        MultiMeshLod3d {
+            mesh: geometry::cuboid(Vec3::new(0.45, 0.95, 0.45))
+                .unwrap()
+                .into(),
+            min_distance: 6.5,
+            max_screen_fraction: None,
+        },
+        MultiMeshLod3d {
+            mesh: geometry::cuboid(Vec3::splat(0.4)).unwrap().into(),
+            min_distance: 14.0,
+            max_screen_fraction: None,
+        },
+    ];
+    world.spawn((multi, matte));
+    world.spawn((
+        DirectionalLight {
+            color: Color::WHITE,
+            intensity: 3.0,
+            shadows_enabled: true,
+        },
+        Transform3d {
+            rotation: Quat::from_rotation_x(-0.18) * Quat::from_rotation_y(0.14),
+            ..Default::default()
+        },
+    ));
+    world.spawn((
+        SpotLight {
+            color: Color::from_srgb_u8(255, 220, 180, 255),
+            intensity: 600.0,
+            range: 20.0,
+            inner_angle: 0.35,
+            outer_angle: 0.7,
+            shadows_enabled: true,
+        },
+        Transform3d::from_translation(Vec3::new(1.4, 0.6, -2.5)),
+    ));
+    let view = spawn_view(&mut world, image);
+    propagate_scene(&mut world);
+
+    // Compare direct shadow pass vs GPU indirect shadow pass (same indirect main-view LOD path).
+    world
+        .insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect).with_shadow_indirect(false));
+    let direct_shadow = probe.render_pixels(&world, image, view, &readback);
+    assert!(
+        direct_shadow.iter().any(|&px| px[0] > 80) && direct_shadow.iter().any(|&px| px[0] < 30),
+        "test scene must contain both lit and shadowed pixels"
+    );
+
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect).with_shadow_indirect(true));
+    for _ in 0..3 {
+        let output = probe.render(&world, [(image, view)]);
+        probe.finish(output);
+    }
+    let steady = probe.render(&world, [(image, view)]);
+    assert_eq!(steady.report.work.created_buffer_calls, 0);
+    assert_eq!(steady.report.work.created_other_bind_group_calls, 0);
+    assert_eq!(steady.report.work.created_pipeline_calls, 0);
+    let indirect_shadow = probe.pixels(&readback, &steady, image);
+    let state = &probe.driven().views[&(view.target, view.id)];
+    assert!(
+        state.csm_shadow.is_some(),
+        "CSM pass must execute GPU indirect shadow culling"
+    );
+    assert!(
+        state.atlas_shadow.is_some(),
+        "Local Shadow Atlas pass must execute GPU indirect shadow culling"
+    );
+    assert_pixel_parity(
+        &direct_shadow,
+        &indirect_shadow,
+        "GPU indirect shadow culling vs CPU direct shadow pass (CSM + Local Atlas + 3-LOD MultiMesh)",
+    );
+}
+
+#[test]
+#[ignore = "requires native Vulkan WGPU"]
+fn small_feature_and_shadow_texel_culling_match_between_cpu_direct_and_indirect() {
+    let mut probe = Probe::new();
+    let image = image_target(128, 128);
+    let readback = ImageReadback::new(&probe.gpu, image.extent());
+    let mut world = World::new();
+    world.insert_resource(ShadowConfig3d {
+        cascade_resolution: 256,
+        shadow_distance: 25.0,
+        ..Default::default()
+    });
+    let matte = StandardMaterial::from_asset(Arc::new(
+        Material3dAsset::new(Material3dDescriptor {
+            base_color: Color::from_srgb_u8(210, 210, 210, 255),
+            roughness: 0.9,
+            ..Default::default()
+        })
+        .unwrap(),
+    ));
+    // Receiver plane on the left half; dark background on the right where tiny green quad sits.
+    world.spawn((
+        Mesh3d::from_mesh(geometry::quad(Vec2::new(3.6, 5.0)).unwrap()),
+        Transform3d::from_translation(Vec3::new(-1.1, 0.0, -10.0)),
+        matte.clone(),
+    ));
+    // Large caster (~1.0 world => >20px screen & >16 shadow texels): must survive culling.
+    world.spawn((
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.9)).unwrap()),
+        Transform3d::from_translation(Vec3::new(-1.2, 0.0, -5.0)),
+        matte,
+    ));
+    // Tiny green unlit quad (0.12 world => ~3.6px projected diameter on 128px / 6.0 ortho):
+    // visible at threshold=0.0, culled at min_screen_pixels=18.0!
+    let tiny_pos = Vec3::new(1.8, 0.0, -4.0);
+    spawn_quad(&mut world, Vec2::splat(0.12), tiny_pos, GREEN);
+    world.spawn((
+        DirectionalLight {
+            color: Color::WHITE,
+            intensity: 3.0,
+            shadows_enabled: true,
+        },
+        Transform3d {
+            rotation: Quat::from_rotation_x(-0.15) * Quat::from_rotation_y(0.12),
+            ..Default::default()
+        },
+    ));
+    let view = spawn_view(&mut world, image);
+    propagate_scene(&mut world);
+
+    // Baseline: small-feature culling disabled -> tiny green quad is visible.
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
+    let unculled = probe.render_pixels(&world, image, view, &readback);
+    assert_pixel(&unculled, view, tiny_pos, GREEN);
+
+    // Threshold enabled: tiny quad culled in BOTH CpuDirect and Indirect, matching pixel-for-pixel.
+    let culled_cpu_cfg = GpuDrivenConfig::new(GpuDrivenMode::CpuDirect)
+        .with_min_screen_pixels(18.0)
+        .with_shadow_min_texels(12.0);
+    world.insert_resource(culled_cpu_cfg);
+    let culled_cpu = probe.render_pixels(&world, image, view, &readback);
+    assert_pixel(&culled_cpu, view, tiny_pos, [0, 0, 0]);
+
+    let culled_gpu_cfg = GpuDrivenConfig::new(GpuDrivenMode::Indirect)
+        .with_min_screen_pixels(18.0)
+        .with_shadow_min_texels(12.0)
+        .with_shadow_indirect(true);
+    world.insert_resource(culled_gpu_cfg);
+    for _ in 0..3 {
+        let output = probe.render(&world, [(image, view)]);
+        probe.finish(output);
+    }
+    let culled_gpu = probe.render_pixels(&world, image, view, &readback);
+    assert_pixel(&culled_gpu, view, tiny_pos, [0, 0, 0]);
+    assert_pixel_parity(
+        &culled_cpu,
+        &culled_gpu,
+        "small-feature + shadow-texel culling parity between CpuDirect and Indirect",
+    );
 }
 
 fn image_target(width: u32, height: u32) -> RenderImagePacket {

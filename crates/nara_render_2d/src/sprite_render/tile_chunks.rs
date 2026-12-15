@@ -211,16 +211,38 @@ pub(super) struct ExtractedTilemap {
     pub(super) chunks: Arc<TilemapChunks>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct TileCellView {
+    pub(super) source_order: u64,
+    pub(super) world_sort_y: f32,
+    pub(super) sort_y_from_entity: Option<f32>,
+    pub(super) center_from_entity: Vec2,
+    pub(super) instance: SpriteInstance,
+}
+
 impl ExtractedTilemap {
-    pub(super) fn sprite(&self, chunk: &TileChunk, index: usize) -> ExtractedSprite {
+    #[inline]
+    pub(super) fn tile_view(&self, chunk: &TileChunk, index: usize) -> TileCellView {
         let cell = &chunk.data.cells[index];
         let instance = chunk.data.geometry[index];
         let order = chunk.column_starts[column_index(cell.coord)] + usize::from(cell.column_offset);
+        TileCellView {
+            source_order: self.first_sprite + order as u64,
+            world_sort_y: cell.world_sort_y,
+            sort_y_from_entity: cell.sort_y_from_entity,
+            center_from_entity: cell.center_from_entity,
+            instance,
+        }
+    }
+
+    pub(super) fn sprite(&self, chunk: &TileChunk, index: usize) -> ExtractedSprite {
+        let cell = &chunk.data.cells[index];
+        let view = self.tile_view(chunk, index);
         ExtractedSprite {
             entity: self.entity,
             layers: self.layers,
             unlit: self.unlit,
-            source_order: self.first_sprite + order as u64,
+            source_order: view.source_order,
             kind: ExtractedSpriteKind::TilemapCell {
                 coord: cell.coord,
                 tile: cell.tile,
@@ -228,22 +250,22 @@ impl ExtractedTilemap {
             material: self.material.clone(),
             normal_map: None,
             material_extension: self.material_extension.clone(),
-            texture_region: instance.uv,
-            world_center: instance.center,
-            world_x_axis: instance.x_axis,
-            world_y_axis: instance.y_axis,
-            color: instance.color,
+            texture_region: view.instance.uv,
+            world_center: view.instance.center,
+            world_x_axis: view.instance.x_axis,
+            world_y_axis: view.instance.y_axis,
+            color: view.instance.color,
             layer: self.layer,
             world_z: self.world_z,
             sort_key: self.sort_key,
-            world_sort_y: cell.world_sort_y,
-            tracks_world_sort_y: cell.sort_y_from_entity.is_some(),
-            center_from_entity: Some(cell.center_from_entity),
+            world_sort_y: view.world_sort_y,
+            tracks_world_sort_y: view.sort_y_from_entity.is_some(),
+            center_from_entity: Some(view.center_from_entity),
             parallax_anchor: None,
-            sort_y_from_entity: cell.sort_y_from_entity,
+            sort_y_from_entity: view.sort_y_from_entity,
             pickable: false,
             trail: None,
-            normal: instance.normal,
+            normal: view.instance.normal,
             slice_uv: None,
         }
     }

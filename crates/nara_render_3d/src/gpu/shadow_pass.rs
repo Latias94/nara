@@ -1,26 +1,68 @@
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
-use super::schedule::texture;
-use crate::render_feature::RenderFeature3dLocalShadowView;
-use crate::{FeatureHook, RenderFeature3dPrepare, RenderFeature3dShadowCasterView};
-use nara_core::Aabb3d;
-use nara_render_core::gpu::{RenderPassContext, ViewPassResources, WgpuRenderError};
+use nara_core::{Aabb3d, Affine3A};
+use nara_pbr_shader::PsoAlphaMode;
+use nara_render_core::gpu::{
+    RenderPassContext, ViewPassResources, WgpuRenderError, mesh_asset::index_ranges,
+};
+
+use crate::{
+    FeatureHook, RenderFeature3dPrepare, RenderFeature3dShadowCasterView,
+    render_feature::RenderFeature3dLocalShadowView,
+};
 
 use super::{
-    DeviceData, DrawCommand, DrawPass, FeatureSlice, FeatureViewBase, ViewRecord, begin_depth_pass,
+    DeviceData, DrawCommand, DrawPass, FeatureSlice, FeatureViewBase, ViewRecord,
+    batch::too_small_projected,
+    begin_depth_pass,
     frame::{PbrViewGroups, ShadowCamera},
-    local_shadows, set_viewport, shadows,
+    gpu_driven::{
+        GpuDriven, INDIRECT_INSTANCE_STRIDE, ShadowDrawTemplate, ShadowHostGroup,
+        ShadowIndirectView, ShadowInstanceBounds, ShadowLayerCamera, ShadowTarget,
+    },
+    local_shadows,
+    schedule::texture,
+    set_viewport, shadows,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct IndirectShadowKey {
+    entity: Option<nara_ecs::Entity>,
+    mesh: usize,
+    material: Option<usize>,
+    alpha: PsoAlphaMode,
+    dithered: bool,
+    reflected: bool,
+    double_sided: bool,
+    has_aux: bool,
+}
+
+pub(super) struct PendingIndirectGroup {
+    sample_draw: usize,
+    instance_count: u32,
+}
+
+pub(super) struct IndirectShadowGroup {
+    command: u32,
+    lod_count: usize,
+    lod_commands: [u32; 3],
+    lod_submeshes: [u32; 3],
+    lod_slot_bases: [u32; 3],
+    instance_count: u32,
+}
 
 impl DeviceData {
     pub(super) fn record_cascades(
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
+        driven: &mut GpuDriven,
         graph: ViewPassResources<'_>,
-        feature_base: FeatureViewBase<'_>,
-        features: &mut [FeatureSlice<'_>],
-        metadata: &mut crate::ViewMetadata,
+        (feature_base, features, metadata): (
+            FeatureViewBase<'_>,
+            &mut [FeatureSlice<'_>],
+            &mut crate::ViewMetadata,
+        ),
     ) -> Result<(), WgpuRenderError> {
         let attachment = graph.write(texture::CSM)?;
         let texture = attachment.texture.ok_or(WgpuRenderError::DeviceLost)?;
@@ -29,8 +71,23 @@ impl DeviceData {
             .ok_or(WgpuRenderError::DeviceLost)?;
         self.shadow_layers.retain(|(id, _), _| id.is_live());
         let cameras = record.data.cascades(record.view.id);
-        self.prepare_shadow_commands(context, record, cameras)?;
+        let cascade_res = texture.width() as f32;
+        let cascade_bias = record.scene.shadow_config.cascade_lod_bias;
+        let resolutions = |_: usize| [cascade_res, cascade_res];
+        let lod_biases = |layer: usize| if cascade_bias { layer.min(2) as u32 } else { 0 };
+        self.prepare_shadow_commands(context, record, driven, cameras, resolutions, lod_biases)?;
         let views = self.shadow_view_groups(context.device, record)?;
+        let indirect_shadows = if !driven.shadow_scratch.is_empty() {
+            Some(driven.cull_shadows(
+                context,
+                record.view.id,
+                ShadowTarget::Csm,
+                record.batches.shadows.eye(),
+                record.scene.shadow_config.lod_distance_scale,
+            )?)
+        } else {
+            None
+        };
         let mut draws = 0;
         let casts = |feature: &dyn crate::RenderFeature3d| {
             feature
@@ -89,6 +146,17 @@ impl DeviceData {
             }
             let mut pass = begin_depth_pass(context.encoder, "nara_3d_shadow_cascade", depth);
             pass.set_bind_group(1, &record.data.geometry, &[]);
+            if let Some(indirect) = indirect_shadows {
+                draws += record_indirect_shadow_groups(
+                    &mut pass,
+                    &self.commands,
+                    &self.indirect_shadow_groups,
+                    &views,
+                    camera.offset,
+                    indirect,
+                    (layer as u32, lod_biases(layer) as usize),
+                )?;
+            }
             draws += record_spans(
                 &mut pass,
                 record.scene,
@@ -96,7 +164,7 @@ impl DeviceData {
                 &self.shadow_commands,
                 &views,
                 camera.offset,
-                (layer, record.scene.shadow_config.cascade_lod_bias),
+                (layer, cascade_bias),
             )?;
             for (index, feature) in features
                 .iter_mut()
@@ -120,6 +188,7 @@ impl DeviceData {
         context.record_draw_calls(draws);
         self.commands.clear();
         self.shadow_commands.clear();
+        self.indirect_shadow_groups.clear();
         Ok(())
     }
 
@@ -127,10 +196,13 @@ impl DeviceData {
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
+        driven: &mut GpuDriven,
         graph: ViewPassResources<'_>,
-        feature_base: FeatureViewBase<'_>,
-        features: &mut [FeatureSlice<'_>],
-        metadata: &mut crate::ViewMetadata,
+        (feature_base, features, metadata): (
+            FeatureViewBase<'_>,
+            &mut [FeatureSlice<'_>],
+            &mut crate::ViewMetadata,
+        ),
     ) -> Result<(), WgpuRenderError> {
         let (layout, cameras) =
             record
@@ -140,8 +212,24 @@ impl DeviceData {
                     "3D shadow atlas requires a tile layout",
                 ))?;
         let depth = graph.write(texture::ATLAS)?.target;
-        self.prepare_shadow_commands(context, record, cameras)?;
+        let resolutions = |index: usize| {
+            let vp = layout.tile(index as u32);
+            [vp.physical_width as f32, vp.physical_height as f32]
+        };
+        let lod_biases = |_: usize| 0u32;
+        self.prepare_shadow_commands(context, record, driven, cameras, resolutions, lod_biases)?;
         let views = self.shadow_view_groups(context.device, record)?;
+        let indirect_shadows = if !driven.shadow_scratch.is_empty() {
+            Some(driven.cull_shadows(
+                context,
+                record.view.id,
+                ShadowTarget::Atlas,
+                record.batches.shadows.eye(),
+                record.scene.shadow_config.lod_distance_scale,
+            )?)
+        } else {
+            None
+        };
         let make_tile = |index: usize, camera: &ShadowCamera, format| {
             let viewport = layout.tile(index as u32);
             let mut view = feature_base.build(format, None, None, None);
@@ -201,6 +289,17 @@ impl DeviceData {
             let viewport = layout.tile(index as u32);
             set_viewport(&mut pass, viewport);
             pass.set_bind_group(1, &record.data.geometry, &[]);
+            if let Some(indirect) = indirect_shadows {
+                draws += record_indirect_shadow_groups(
+                    &mut pass,
+                    &self.commands,
+                    &self.indirect_shadow_groups,
+                    &views,
+                    camera.offset,
+                    indirect,
+                    (index as u32, 0),
+                )?;
+            }
             draws += record_spans(
                 &mut pass,
                 record.scene,
@@ -234,6 +333,7 @@ impl DeviceData {
         context.record_draw_calls(draws);
         self.commands.clear();
         self.shadow_commands.clear();
+        self.indirect_shadow_groups.clear();
         Ok(())
     }
 
@@ -255,11 +355,52 @@ impl DeviceData {
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
+        driven: &mut GpuDriven,
         cameras: &[ShadowCamera],
+        resolution_for: impl Fn(usize) -> [f32; 2],
+        lod_bias_for: impl Fn(usize) -> u32,
     ) -> Result<(), WgpuRenderError> {
         self.commands.clear();
         self.shadow_commands.clear();
+        self.indirect_shadow_groups.clear();
+        self.indirect_shadow_map.clear();
+        self.pending_shadow_groups.clear();
+        driven.shadow_scratch.clear();
+
+        let min_texels = driven.config.resolved_shadow_min_texels();
+        let limits = driven.shadow_limits().filter(|_| !cameras.is_empty());
+        let layer_count = cameras.len() as u64;
+        let max_slots_per_layer = limits.map_or(0u32, |limits| {
+            let max_total = limits.max_storage_bytes / INDIRECT_INSTANCE_STRIDE;
+            (max_total / layer_count.max(1)).min(u64::from(u32::MAX / 2)) as u32
+        });
+        let max_templates = limits.map_or(0u32, |limits| {
+            let arg_stride = std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>() as u64;
+            let max_flat = limits.max_storage_bytes / (2 * arg_stride);
+            (max_flat / layer_count.max(1)).min(u64::from(u32::MAX / 4)) as u32
+        });
+        let max_bounds = limits.map_or(0u32, |limits| {
+            (limits.max_storage_bytes / std::mem::size_of::<ShadowInstanceBounds>() as u64)
+                .min(u64::from(u32::MAX / 2)) as u32
+        });
+        let max_groups = limits.map_or(0u32, |limits| {
+            (limits.max_storage_bytes / std::mem::size_of::<ShadowHostGroup>() as u64)
+                .min(u64::from(u32::MAX / 2)) as u32
+        });
+
+        let mut remaining_slots = max_slots_per_layer;
+        let mut remaining_templates = max_templates;
+        let mut remaining_bounds = max_bounds;
+        let mut remaining_groups = max_groups;
         let mut host = HostCommands::default();
+        let mesh_ctx = (
+            record.scene,
+            driven.cull_limits().map(|_| &driven.pool),
+            record.frame,
+            false,
+            false,
+        );
+
         for &index in &record.scene.instances.order {
             let draw = &record.scene.instances.draws[index];
             if !record.batches.visibility.includes(draw)
@@ -267,13 +408,84 @@ impl DeviceData {
             {
                 continue;
             }
-            let visible_in = shadow_mask(cameras, draw.bounds);
+            let material = record.scene.instances.materials.get(draw.material);
+            let mesh = &draw.mesh.0;
+            let alpha = shadows::coverage_alpha(material.alpha, draw.route.stock_transmission);
+            let eligible_indirect = limits.is_some_and(|limits| {
+                draw.bounds.is_some()
+                    && mesh.attributes().skin.is_none()
+                    && mesh.morph_targets().is_empty()
+                    && !mesh.indices().is_empty()
+                    && material.images.targets().next().is_none()
+                    && material.custom.as_ref().is_none_or(|custom| {
+                        custom.textures().all(|image| image.target().is_none())
+                    })
+                    && limits.standalone(mesh.aux().is_some(), material.custom.is_some())
+            });
+
+            if eligible_indirect && let Some(bounds) = draw.bounds {
+                let key = IndirectShadowKey {
+                    entity: (draw.multi.is_some() || material.custom.is_some())
+                        .then_some(draw.entity),
+                    mesh: Arc::as_ptr(mesh) as usize,
+                    material: (alpha == PsoAlphaMode::Mask || material.custom.is_some())
+                        .then_some(draw.material),
+                    alpha,
+                    dithered: draw.dithered,
+                    reflected: draw.reflected,
+                    double_sided: draw.double_sided,
+                    has_aux: mesh.aux().is_some(),
+                };
+                let (lod_count, template_cost) = if draw.multi.is_some() {
+                    let mut count = 1u32;
+                    let mut submeshes = index_ranges(mesh).count() as u32;
+                    for lod in record.scene.instances.multi_lods(draw.entity).take(2) {
+                        count += 1;
+                        submeshes += index_ranges(&lod.mesh.0).count() as u32;
+                    }
+                    (count, submeshes)
+                } else {
+                    (1u32, index_ranges(mesh).count() as u32)
+                };
+                let existing = self.indirect_shadow_map.get(&key).copied();
+                let fits = remaining_bounds > 0
+                    && remaining_slots >= lod_count
+                    && (existing.is_some()
+                        || (remaining_groups > 0 && remaining_templates >= template_cost));
+                if fits {
+                    let group_index = match existing {
+                        Some(group_index) => group_index,
+                        None => {
+                            let group_index = self.pending_shadow_groups.len();
+                            self.pending_shadow_groups.push(PendingIndirectGroup {
+                                sample_draw: index,
+                                instance_count: 0,
+                            });
+                            self.indirect_shadow_map.insert(key, group_index);
+                            remaining_groups -= 1;
+                            remaining_templates -= template_cost;
+                            group_index
+                        }
+                    };
+                    self.pending_shadow_groups[group_index].instance_count += 1;
+                    remaining_bounds -= 1;
+                    remaining_slots -= lod_count;
+                    driven.shadow_scratch.bounds.push(ShadowInstanceBounds::new(
+                        bounds,
+                        index as u32,
+                        group_index as u32,
+                    ));
+                    continue;
+                }
+            }
+
+            let visible_in = shadow_mask(cameras, draw.bounds, &resolution_for, min_texels);
             if visible_in != 0 {
                 let base_lod = record.batches.shadows.lod(record.scene, draw);
                 let slot = u32::try_from(index)
                     .ok()
                     .and_then(|slot| slot.checked_add(1).map(|end| slot..end))
-                    .ok_or(WgpuRenderError::Capacity("3D shadow draw commands"))?;
+                    .ok_or(SHADOW_CAPACITY)?;
                 let cached = draw
                     .multi
                     .map(|_| host.slot(draw.entity, draw.reflected, draw.double_sided));
@@ -285,7 +497,7 @@ impl DeviceData {
                     self.commands.try_reserve(1).map_err(|_| SHADOW_CAPACITY)?;
                     let prepared = self.command(
                         context,
-                        record.mesh_draw_context(),
+                        mesh_ctx,
                         index,
                         DrawPass::Shadow,
                         (None, None),
@@ -315,6 +527,95 @@ impl DeviceData {
                         slots: slot,
                     });
                 }
+            }
+        }
+
+        if !self.pending_shadow_groups.is_empty() {
+            let mut slot_cursor = 0u32;
+            let group_count = self.pending_shadow_groups.len();
+            self.indirect_shadow_groups
+                .try_reserve(group_count)
+                .map_err(|_| SHADOW_CAPACITY)?;
+            driven
+                .shadow_scratch
+                .groups
+                .try_reserve(group_count)
+                .map_err(|_| SHADOW_CAPACITY)?;
+            for pending_index in 0..group_count {
+                let sample_draw = self.pending_shadow_groups[pending_index].sample_draw;
+                let instance_count = self.pending_shadow_groups[pending_index].instance_count;
+                let command_index =
+                    u32::try_from(self.commands.len()).map_err(|_| SHADOW_CAPACITY)?;
+                self.commands.try_reserve(1).map_err(|_| SHADOW_CAPACITY)?;
+                let prepared = self.command(
+                    context,
+                    mesh_ctx,
+                    sample_draw,
+                    DrawPass::Shadow,
+                    (None, None),
+                    true,
+                )?;
+                let lod_count = prepared.lod_count();
+                let mut lod_commands = [0u32; 3];
+                let mut lod_submeshes = [0u32; 3];
+                let mut lod_slot_bases = [0u32; 3];
+                for level in 0..lod_count {
+                    let (mesh, first_index_base, base_vertex) =
+                        prepared.lod_mesh_offsets(record.scene, level);
+                    let submeshes = index_ranges(mesh).count() as u32;
+                    lod_commands[level] = driven.shadow_scratch.templates.len() as u32;
+                    lod_submeshes[level] = submeshes;
+                    lod_slot_bases[level] = slot_cursor;
+                    slot_cursor += instance_count;
+                    for (submesh_idx, range) in index_ranges(mesh).enumerate() {
+                        driven.shadow_scratch.templates.push(ShadowDrawTemplate {
+                            index_count: range.end - range.start,
+                            first_index: first_index_base + range.start,
+                            base_vertex,
+                            submesh_count: if submesh_idx == 0 { submeshes } else { 0 },
+                        });
+                    }
+                }
+                let draw = &record.scene.instances.draws[sample_draw];
+                let mut thresholds = [f32::INFINITY; 2];
+                if draw.multi.is_some() {
+                    for (slot, level) in thresholds
+                        .iter_mut()
+                        .zip(record.scene.instances.multi_lods(draw.entity).take(2))
+                    {
+                        *slot = level.transition[0];
+                    }
+                }
+                driven.shadow_scratch.groups.push(ShadowHostGroup {
+                    lod_commands: [
+                        lod_commands[0],
+                        lod_commands[1],
+                        lod_commands[2],
+                        (lod_count - 1) as u32,
+                    ],
+                    lod_slot_bases: [lod_slot_bases[0], lod_slot_bases[1], lod_slot_bases[2], 0],
+                    lod_thresholds: thresholds,
+                    _pad: [0; 2],
+                });
+                self.commands.push(prepared);
+                self.indirect_shadow_groups.push(IndirectShadowGroup {
+                    command: command_index,
+                    lod_count,
+                    lod_commands,
+                    lod_submeshes,
+                    lod_slot_bases,
+                    instance_count,
+                });
+            }
+            driven.shadow_scratch.slots_per_layer = slot_cursor;
+            for (index, camera) in cameras.iter().enumerate() {
+                driven.shadow_scratch.layers.push(ShadowLayerCamera::new(
+                    camera.relative_clip,
+                    camera.origin,
+                    resolution_for(index),
+                    min_texels,
+                    lod_bias_for(index),
+                ));
             }
         }
         Ok(())
@@ -350,6 +651,42 @@ pub(super) struct ShadowCommand {
     visible_in: u64,
     base_lod: u8,
     slots: Range<u32>,
+}
+
+fn record_indirect_shadow_groups(
+    pass: &mut wgpu::RenderPass<'_>,
+    commands: &[DrawCommand],
+    groups: &[IndirectShadowGroup],
+    views: &PbrViewGroups,
+    offset: u32,
+    indirect: ShadowIndirectView<'_>,
+    (layer, min_lod_bias): (u32, usize),
+) -> Result<usize, WgpuRenderError> {
+    let mut bound_view = None;
+    let mut draws = 0;
+    for group in groups {
+        let draw = &commands[group.command as usize];
+        if bound_view != Some(draw.view) {
+            pass.set_bind_group(0, views.get(draw.view)?, &[offset]);
+            bound_view = Some(draw.view);
+        }
+        let first_lod = min_lod_bias.min(group.lod_count - 1);
+        for level in first_lod..group.lod_count {
+            if !draw.bind_shadow_indirect(pass, level, indirect.clear_custom_group) {
+                continue;
+            }
+            draws += indirect.draw(
+                pass,
+                layer,
+                group.lod_commands[level],
+                group.lod_submeshes[level],
+                group.lod_slot_bases[level],
+                group.instance_count,
+            );
+        }
+        draw.unbind_aux(pass);
+    }
+    Ok(draws)
 }
 
 fn layer_spans(
@@ -412,14 +749,33 @@ fn record_spans(
     Ok(draws)
 }
 
-fn shadow_mask(cameras: &[ShadowCamera], bounds: Option<Aabb3d>) -> u64 {
+fn shadow_mask(
+    cameras: &[ShadowCamera],
+    bounds: Option<Aabb3d>,
+    resolution_for: &impl Fn(usize) -> [f32; 2],
+    min_texels: f32,
+) -> u64 {
     const _: () = assert!(local_shadows::MAX_TILES <= u64::BITS);
     cameras.iter().enumerate().fold(0, |mask, (index, camera)| {
-        if bounds.is_none_or(|bounds| camera.intersects(bounds)) {
-            mask | (1 << index)
-        } else {
-            mask
-        }
+        let visible = bounds.is_none_or(|bounds| {
+            if !camera.intersects(bounds) {
+                return false;
+            }
+            if min_texels > 0.0
+                && let Some(relative) =
+                    bounds.transformed(Affine3A::from_translation(-camera.origin))
+                && too_small_projected(
+                    relative,
+                    camera.relative_clip,
+                    resolution_for(index),
+                    min_texels,
+                )
+            {
+                return false;
+            }
+            true
+        });
+        if visible { mask | (1 << index) } else { mask }
     })
 }
 

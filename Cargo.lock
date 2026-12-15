@@ -3612,6 +3612,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_ibl_3d"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytemuck",
+ "naga",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_pbr_shader",
+ "nara_render_core",
+ "nara_render_data",
+ "nara_shader_build",
+ "thiserror 2.0.21",
+ "wgpu",
+]
+
+[[package]]
 name = "nara_import_baozi"
 version = "0.1.0"
 dependencies = [
@@ -3922,6 +3940,7 @@ dependencies = [
  "nara_camera_rig",
  "nara_core",
  "nara_ecs",
+ "nara_ibl_3d",
  "nara_input",
  "nara_pbr_shader",
  "nara_physics3d",
