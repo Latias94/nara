@@ -333,44 +333,62 @@ pub(super) fn publish_edit(
     readback: Option<Option<UiValue>>,
     commit: Option<(&UiAction, &Result<bool, UiCommitError>)>,
 ) {
+    let mut rejection = None;
     if let Some(mut host) = world.get_non_send_mut::<Ui>()
         && let Some(mut document) = host.document_mut(ui)
     {
         let store = document.data_mut();
         if let Some(readback) = readback
             && store.origin(root_path) == Some(PathOrigin::Host)
+            && let Some(value_kind) = publish_value(store, root_path, readback)
         {
-            publish_value(store, root_path, readback);
-        }
-        let Some((action, outcome)) = commit else {
-            return;
-        };
-        let receipt = outcome.as_ref().ok().and_then(|_| {
-            let canonical = if let Some(channel) = channel {
-                channel.project(store.public_value(base)?)?
-            } else {
-                store.public_value(path)?.clone()
-            };
-            Some(WriteOutcome::Accepted {
-                canonical,
-                revision: store.revision(base)?,
-            })
-        });
-        if !receipt.is_some_and(|receipt| document.acknowledge_control_write(action, receipt)) {
-            let rejected = document.acknowledge_control_write(
-                action,
-                WriteOutcome::Rejected(WriteRejection {
-                    code: "ecs_binding".into(),
-                    message: outcome.as_ref().err().map_or_else(
-                        || "The ECS field has no compatible control value".into(),
-                        |error| error.to_string().into(),
-                    ),
-                }),
+            let path_name = store
+                .resolve_path(root_path)
+                .unwrap_or("<unknown>")
+                .to_owned();
+            tracing::warn!(
+                ui = ?ui,
+                path = %path_name,
+                value_kind,
+                "UI host readback projection rejected by Fret data store"
             );
-            if rejected {
-                document.cancel_rejected_control_edit(action);
+            rejection = Some(super::UiProjectionRejection {
+                ui,
+                path: path_name,
+                value_kind,
+            });
+        }
+        if let Some((action, outcome)) = commit {
+            let receipt = outcome.as_ref().ok().and_then(|_| {
+                let canonical = if let Some(channel) = channel {
+                    channel.project(store.public_value(base)?)?
+                } else {
+                    store.public_value(path)?.clone()
+                };
+                Some(WriteOutcome::Accepted {
+                    canonical,
+                    revision: store.revision(base)?,
+                })
+            });
+            if !receipt.is_some_and(|receipt| document.acknowledge_control_write(action, receipt)) {
+                let rejected = document.acknowledge_control_write(
+                    action,
+                    WriteOutcome::Rejected(WriteRejection {
+                        code: "ecs_binding".into(),
+                        message: outcome.as_ref().err().map_or_else(
+                            || "The ECS field has no compatible control value".into(),
+                            |error| error.to_string().into(),
+                        ),
+                    }),
+                );
+                if rejected {
+                    document.cancel_rejected_control_edit(action);
+                }
             }
         }
+    }
+    if let Some(rejection) = rejection {
+        world.write_message(rejection);
     }
 }
 

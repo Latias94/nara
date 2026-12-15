@@ -250,6 +250,9 @@ mod tests {
                     && playback.state() == PlaybackState::Playing)
         );
 
+        app.world_mut()?
+            .resource_mut::<Campaign>()
+            .flush_save_blocking();
         let store = SaveStore::in_dir(temporary.path());
         let key = SaveSlotKey::new("progress")?;
         let first = nara::tasks::block_on(store.load_async::<SaveSnapshot>(&key))?;
@@ -267,6 +270,10 @@ mod tests {
             Vec2::new(-256.0, -96.0)
         );
         follow_points(&mut resumed, crate::route::SECOND_ESCAPE_ROUTE)?;
+        resumed
+            .world_mut()?
+            .resource_mut::<Campaign>()
+            .flush_save_blocking();
         let round = resumed.world().resource::<Round>();
         assert_eq!(round.status(), RoundStatus::Escaped);
         assert_eq!(round.collected(), CELL_COUNT);
@@ -282,6 +289,7 @@ mod tests {
         stale.sector = Sector::One;
         stale.clear(Duration::from_millis(1));
         stale.checkpoint();
+        stale.flush_save_blocking();
         let merged = SaveSnapshot {
             sector_one_best_ms: Some(1),
             ..completed

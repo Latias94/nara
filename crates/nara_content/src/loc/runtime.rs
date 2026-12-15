@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, btree_map::Entry},
+};
 
 use bevy_ecs::{
     change_detection::DetectChanges,
@@ -9,7 +12,8 @@ use bevy_ecs::{
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::{
     ASSET_PLUGIN_ID, AssetAppExt, AssetEvents, AssetHandleId, AssetLoadContext, AssetLoadSet,
-    AssetLoader, AssetSlotRevision, Assets, Handle, NpakEntryKind, RuntimeAssetMode,
+    AssetLoader, AssetProductRef, AssetServer, AssetSlotRevision, Assets, Handle, NpakEntryKind,
+    RuntimeAssetMode,
 };
 
 use super::{CookedLocalizationError, LocaleId, Localization, LocalizationCatalog};
@@ -75,23 +79,59 @@ pub(super) struct CatalogMounts {
 #[derive(Debug)]
 struct Mount {
     handle: Handle<LocalizationCatalog>,
+    priority: i32,
+    product_ref: Option<AssetProductRef>,
     revision: Option<AssetSlotRevision>,
     catalog: Option<LocalizationCatalog>,
 }
 
 impl Localization {
     /// Follows a handle after asset publication, including handles that are still loading.
-    /// For the same locale, the mounted catalog with the lowest handle ID takes priority.
+    /// Equivalent to [`Self::mount_with_priority`] with priority `0`.
     pub fn mount(&mut self, handle: Handle<LocalizationCatalog>) -> bool {
+        self.mount_with_priority(handle, 0)
+    }
+
+    /// Follows a handle after asset publication with an explicit conflict-resolution priority.
+    ///
+    /// For the same locale, higher `priority` wins; ties resolve deterministically by stable
+    /// [`AssetProductRef`] order (product-backed assets ahead of anonymous in-memory handles),
+    /// falling back to [`AssetHandleId`] only for anonymous handles with equal priority.
+    pub fn mount_with_priority(
+        &mut self,
+        handle: Handle<LocalizationCatalog>,
+        priority: i32,
+    ) -> bool {
         let Entry::Vacant(entry) = self.mounts.handles.entry(handle.id()) else {
             return false;
         };
         entry.insert(Mount {
             handle,
+            priority,
+            product_ref: None,
             revision: None,
             catalog: None,
         });
         self.mounts.dirty = true;
+        true
+    }
+
+    /// Updates the conflict-resolution priority of an already-mounted handle.
+    pub fn set_mount_priority(
+        &mut self,
+        handle: Handle<LocalizationCatalog>,
+        priority: i32,
+    ) -> bool {
+        let Some(mount) = self.mounts.handles.get_mut(&handle.id()) else {
+            return false;
+        };
+        if mount.priority != priority {
+            mount.priority = priority;
+            self.mounts.dirty = true;
+            if mount.catalog.is_some() {
+                self.rebuild_mounted_catalogs();
+            }
+        }
         true
     }
 
@@ -105,10 +145,19 @@ impl Localization {
         true
     }
 
-    fn refresh_mounts(&mut self, assets: &Assets<LocalizationCatalog>) {
+    fn refresh_mounts(
+        &mut self,
+        assets: &Assets<LocalizationCatalog>,
+        server: Option<&AssetServer>,
+    ) {
         self.mounts.dirty = false;
         let mut catalogs_changed = false;
         for mount in self.mounts.handles.values_mut() {
+            let product_ref = server.and_then(|server| server.product(mount.handle.id()));
+            if mount.product_ref != product_ref {
+                mount.product_ref = product_ref;
+                catalogs_changed |= mount.catalog.is_some();
+            }
             let revision = assets.slot_revision(mount.handle);
             if mount.revision.as_ref() != Some(&revision) {
                 mount.revision = Some(revision);
@@ -123,13 +172,22 @@ impl Localization {
     }
 
     fn rebuild_mounted_catalogs(&mut self) {
-        let mut catalogs = BTreeMap::new();
-        for catalog in self
+        let mut ordered: Vec<_> = self
             .mounts
             .handles
-            .values()
-            .filter_map(|mount| mount.catalog.as_ref())
-        {
+            .iter()
+            .filter_map(|(&id, mount)| Some((id, mount, mount.catalog.as_ref()?)))
+            .collect();
+        ordered.sort_by_key(|&(id, mount, _)| {
+            (
+                Reverse(mount.priority),
+                mount.product_ref.is_none(),
+                mount.product_ref,
+                id,
+            )
+        });
+        let mut catalogs = BTreeMap::new();
+        for (_, _, catalog) in ordered {
             catalogs
                 .entry(catalog.locale().clone())
                 .or_insert_with(|| catalog.clone());
@@ -173,13 +231,14 @@ impl Plugin for LocalizationPlugin {
 
 fn sync_localization(
     assets: Res<Assets<LocalizationCatalog>>,
+    server: Option<Res<AssetServer>>,
     events: Res<AssetEvents>,
     mut localization: ResMut<Localization>,
     mut changes: MessageWriter<LocaleChanged>,
 ) {
     // Slot identity also detects direct Assets edits and changes whose events were drained.
     if localization.mounts.dirty || assets.is_changed() || events.is_changed() {
-        localization.refresh_mounts(&assets);
+        localization.refresh_mounts(&assets, server.as_deref());
     }
     if !localization.mounts.locale_changes.is_empty() {
         changes.write_batch(localization.mounts.locale_changes.drain(..));

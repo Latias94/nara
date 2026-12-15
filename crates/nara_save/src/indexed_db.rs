@@ -372,6 +372,10 @@ impl Drop for ProbeDeadline {
 }
 
 impl SaveBackend for IndexedDbSaveBackend {
+    fn backend_name(&self) -> &'static str {
+        "indexeddb"
+    }
+
     fn capabilities(&self) -> SaveCapabilities {
         SaveCapabilities {
             writable: self.write_unavailable.is_none(),

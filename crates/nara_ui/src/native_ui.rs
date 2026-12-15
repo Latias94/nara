@@ -19,7 +19,7 @@ use nara_input::{
 };
 use nara_render_core::{ViewDimension, gpu::RenderPassRegistry, graph::PassId};
 use nara_window::{
-    Window,
+    Window, WindowId,
     backend::{BackendWindowHandles, WindowPresentationRequirement},
 };
 
@@ -99,13 +99,49 @@ impl ActiveUiSeats<'_> {
     }
 }
 
+/// Routing state for a single `(WindowId, InputSeatId)` pair.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UiSeatFocusState {
+    pub(super) hovered: Option<UiId>,
+    pub(super) focused: Option<UiId>,
+    pub(super) pointer_capture: bool,
+    pub(super) keyboard_capture: bool,
+}
+
+impl UiSeatFocusState {
+    pub const fn is_over_ui(&self) -> bool {
+        self.hovered.is_some()
+    }
+
+    pub const fn is_capturing_pointer(&self) -> bool {
+        self.pointer_capture
+    }
+
+    /// Whether a text editor, modal, or another keyboard-owning control wants keyboard input.
+    pub const fn is_capturing_keyboard(&self) -> bool {
+        self.keyboard_capture
+    }
+
+    pub const fn hovered_ui(&self) -> Option<UiId> {
+        self.hovered
+    }
+
+    pub const fn focused_ui(&self) -> Option<UiId> {
+        self.focused
+    }
+}
+
 /// Routing state for the focused windows and active seats, published before gameplay resolves input.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Resource)]
+///
+/// The top-level accessors report the aggregate across focused windows and active seats. Multi-window
+/// or local split-seat callers can query [`Self::for_window`] or [`Self::for_seat`] directly.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Resource)]
 pub struct UiPointerState {
     hovered: Option<UiId>,
     focused: Option<UiId>,
     pointer_capture: bool,
     keyboard_capture: bool,
+    per_seat: BTreeMap<(WindowId, InputSeatId), UiSeatFocusState>,
 }
 
 impl UiPointerState {
@@ -128,6 +164,50 @@ impl UiPointerState {
 
     pub const fn focused_ui(&self) -> Option<UiId> {
         self.focused
+    }
+
+    /// Returns the UI routing state for a specific window and input seat.
+    #[must_use]
+    pub fn for_seat(&self, window: WindowId, seat: InputSeatId) -> UiSeatFocusState {
+        self.per_seat
+            .get(&(window, seat))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Returns the aggregate UI routing state across all active seats on `window`.
+    #[must_use]
+    pub fn for_window(&self, window: WindowId) -> UiSeatFocusState {
+        let mut combined = UiSeatFocusState::default();
+        for (&(entry_window, _), entry) in &self.per_seat {
+            if entry_window != window {
+                continue;
+            }
+            if combined.hovered.is_none() {
+                combined.hovered = entry.hovered;
+            }
+            if combined.focused.is_none() {
+                combined.focused = entry.focused;
+            }
+            combined.pointer_capture |= entry.pointer_capture;
+            combined.keyboard_capture |= entry.keyboard_capture;
+        }
+        combined
+    }
+
+    /// Iterates every tracked `(WindowId, InputSeatId)` with non-empty routing state.
+    pub fn seats(&self) -> impl Iterator<Item = (WindowId, InputSeatId, UiSeatFocusState)> + '_ {
+        self.per_seat
+            .iter()
+            .map(|(&(window, seat), &state)| (window, seat, state))
+    }
+
+    pub(super) fn seat_mut(
+        &mut self,
+        window: WindowId,
+        seat: InputSeatId,
+    ) -> &mut UiSeatFocusState {
+        self.per_seat.entry((window, seat)).or_default()
     }
 }
 

@@ -9,7 +9,8 @@ use web_sys::{
 };
 
 use super::{
-    RETRY_INTERVAL, SaveManagerConfig, SaveSlotStatus, StartupDeadline,
+    RETRY_INTERVAL, SaveManagerConfig, SaveRequestState, SaveSlotStatus, SaveStorageIdentity,
+    StartupDeadline,
     session::{SaveView, Session},
 };
 use crate::{
@@ -27,6 +28,7 @@ struct Work<T> {
 pub struct WebSaveSlot<T> {
     config: SaveManagerConfig<T>,
     role: Arc<str>,
+    backend_name: &'static str,
     startup: Option<StartupDeadline>,
     view: SaveView<T>,
     task: Option<Work<T>>,
@@ -37,9 +39,10 @@ pub struct WebSaveSlot<T> {
 }
 
 impl<T: Schema + Clone> WebSaveSlot<T> {
-    /// Starts loading in the background. The default IndexedDB role is `game`.
+    /// Starts loading in the background using the role configured on `config` (default `"game"`).
     pub fn new(config: SaveManagerConfig<T>) -> Result<Self, SaveError> {
-        Ok(Self::with_role(config, "game"))
+        let role = Arc::clone(&config.role);
+        Ok(Self::with_role(config, role))
     }
 
     /// Opens and retries browser storage for the given role while retaining queued checkpoints.
@@ -61,7 +64,10 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
                 actual: actual.to_owned(),
             });
         }
-        let role: Arc<str> = backend.role().unwrap_or("game").into();
+        let role: Arc<str> = backend
+            .role()
+            .map(Arc::from)
+            .unwrap_or_else(|| Arc::clone(&config.role));
         Ok(Self::start(config, role, Some(backend)))
     }
 
@@ -70,11 +76,15 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
         role: Arc<str>,
         backend: Option<ResilientWebSaveBackend>,
     ) -> Self {
+        let backend_name = backend
+            .as_ref()
+            .map_or("indexeddb", SaveBackend::backend_name);
         let task = Self::open(config.clone(), role.clone(), backend);
         Self {
             startup: Some(StartupDeadline(config.startup_timeout)),
             config,
             role,
+            backend_name,
             view: SaveView::default(),
             task: Some(task),
             idle: None,
@@ -128,7 +138,18 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
             self.retry_in = RETRY_INTERVAL;
             match result {
                 Ok(session) => {
+                    self.backend_name = session.store.backend().backend_name();
+                    let writable = session.store.backend().capabilities().writable;
                     self.view = session.view.clone();
+                    if !writable && self.queued.take().is_some() {
+                        let reason = match &self.view.status {
+                            SaveSlotStatus::ReadOnly(msg) | SaveSlotStatus::Error(msg) => {
+                                msg.clone()
+                            }
+                            _ => SaveError::PermissionDenied.to_string(),
+                        };
+                        self.view.request_state = SaveRequestState::Rejected(reason);
+                    }
                     self.idle = Some(session);
                     self.retry_open = false;
                 }
@@ -141,6 +162,16 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
                             | SaveError::VersionChange
                     );
                     self.view.status = SaveSlotStatus::from_error(&error);
+                    if !self.retry_open {
+                        // Drop queued writes when startup failed permanently so callers do not
+                        // wait forever on `has_pending_write()`.
+                        self.queued = None;
+                        self.view.request_state = SaveRequestState::Rejected(error.to_string());
+                    } else if self.queued.is_some() {
+                        self.view.request_state = SaveRequestState::Retrying {
+                            reason: error.to_string(),
+                        };
+                    }
                 }
             }
         }
@@ -154,8 +185,26 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
         &self.view.status
     }
 
+    /// Observable lifecycle of the most recent write or delete request.
+    pub fn request_state(&self) -> &SaveRequestState {
+        &self.view.request_state
+    }
+
+    /// Durable storage coordinates (namespace, role, backend kind) for diagnostics and telemetry.
+    pub fn storage_identity(&self) -> SaveStorageIdentity {
+        SaveStorageIdentity {
+            namespace: Arc::clone(&self.config.namespace),
+            role: Arc::clone(&self.role),
+            backend: self.backend_name,
+        }
+    }
+
     pub fn namespace(&self) -> &str {
         self.config.namespace()
+    }
+
+    pub fn role(&self) -> &str {
+        &self.role
     }
 
     pub fn has_pending_write(&self) -> bool {
@@ -200,20 +249,25 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
             .as_ref()
             .is_some_and(|session| !session.store.backend().capabilities().writable)
         {
+            self.view.request_state =
+                SaveRequestState::Rejected(SaveError::PermissionDenied.to_string());
             return Err(SaveError::PermissionDenied);
         }
         if self.task.is_none() && self.idle.is_none() && !self.retry_open {
+            let message = match &self.view.status {
+                SaveSlotStatus::Error(message) | SaveSlotStatus::ReadOnly(message) => {
+                    message.clone()
+                }
+                _ => "Save storage is unavailable.".into(),
+            };
+            self.view.request_state = SaveRequestState::Rejected(message.clone());
             return Err(SaveError::Backend {
                 location: self.config.slot.location(),
-                message: match &self.view.status {
-                    SaveSlotStatus::Error(message) | SaveSlotStatus::ReadOnly(message) => {
-                        message.clone()
-                    }
-                    _ => "Save storage is unavailable.".into(),
-                },
+                message,
             });
         }
         self.queued = Some((value, self.view.reload_generation));
+        self.view.request_state = SaveRequestState::Accepted;
         self.start_write();
         Ok(())
     }
@@ -237,8 +291,11 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
             }
             None => {}
         }
-        if has_write && self.view.status == SaveSlotStatus::Ready {
-            self.view.status = SaveSlotStatus::Saving;
+        if has_write {
+            if self.view.status == SaveSlotStatus::Ready {
+                self.view.status = SaveSlotStatus::Saving;
+            }
+            self.view.request_state = SaveRequestState::Writing;
         }
         let may_write = session.has_pending_write() || self.config.migration.is_some();
         let task = io_pool().spawn_local(async move {

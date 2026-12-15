@@ -501,10 +501,20 @@ pub(super) fn route_world_ui(
             has_screen_route = true;
             let mouse_updated = surface.routing.take_cursor().is_some();
             if focused {
-                if surface.routing.hovered(&surface.document) {
+                let hovered = surface.routing.hovered(&surface.document);
+                let capturing = surface.routing.capturing(&surface.document);
+                let pointer_seat = seats.pointer_seat(id).unwrap_or(InputSeatId::PRIMARY);
+                if hovered {
                     state.hovered.get_or_insert(id);
                 }
-                state.pointer_capture |= surface.routing.capturing(&surface.document);
+                state.pointer_capture |= capturing;
+                if hovered || capturing {
+                    let seat_state = state.seat_mut(window_id, pointer_seat);
+                    if hovered {
+                        seat_state.hovered.get_or_insert(id);
+                    }
+                    seat_state.pointer_capture |= capturing;
+                }
                 let cursor = if mouse_updated {
                     surface.routing.cursor()
                 } else {
@@ -513,7 +523,7 @@ pub(super) fn route_world_ui(
                 if cursor != WindowCursorHint::Inherit {
                     screen_cursor.get_or_insert(cursor);
                 }
-                record_keyboard_state(&mut state, id, surface, seats);
+                record_keyboard_state(&mut state, window_id, id, surface, seats);
             }
         }
         let world_mouse = active.iter().find_map(|(&(owner, _, pointer), route)| {
@@ -524,20 +534,27 @@ pub(super) fn route_world_ui(
             let cursor = cursor_hint(tree.cursor_icon(PointerId::Mouse));
             Some((route.captured, cursor))
         });
-        for (_, route) in active
+        for (&(_, seat, _), route) in active
             .iter()
             .filter(|((owner, ..), _)| focused && *owner == window_id)
         {
             if let Some(surface) = surfaces.get(&route.ui) {
-                if surface
+                let hovered = surface
                     .document
                     .tree()
                     .hit_test(surface.document.root(), route.point.to_array())
-                    .is_some()
-                {
+                    .is_some();
+                if hovered {
                     state.hovered.get_or_insert(route.ui);
                 }
                 state.pointer_capture |= route.captured;
+                if hovered || route.captured {
+                    let seat_state = state.seat_mut(window_id, seat);
+                    if hovered {
+                        seat_state.hovered.get_or_insert(route.ui);
+                    }
+                    seat_state.pointer_capture |= route.captured;
+                }
             }
         }
         if focused && let Some(stamp) = world_stamp {
@@ -546,7 +563,7 @@ pub(super) fn route_world_ui(
                 .rev()
                 .filter(|(_, surface)| surface.world_focus_presentation(window_id, stamp).is_some())
             {
-                record_keyboard_state(&mut state, id, surface, seats);
+                record_keyboard_state(&mut state, window_id, id, surface, seats);
             }
         }
         if cursor_invalidated || has_screen_route || world_mouse.is_some() {
@@ -583,24 +600,36 @@ pub(super) fn route_world_ui(
 
 fn record_keyboard_state(
     state: &mut UiPointerState,
+    window: WindowId,
     ui: UiId,
     surface: &Surface,
     seats: &ActiveUiSeats<'_>,
 ) {
     let document = &surface.document;
-    if document.tree().focused_seats().any(|(seat, _)| {
-        if seat == SeatId::PRIMARY {
-            seats.pointer_seat(ui).is_some()
+    let wants_keyboard = document.tree().wants_keyboard(document.root());
+    let mut focused_any = false;
+    for (seat, _) in document.tree().focused_seats() {
+        let input_seat = if seat == SeatId::PRIMARY {
+            seats.pointer_seat(ui)
         } else {
-            seats.contains(InputSeatId::new(seat.0))
-                && seats
-                    .target(InputSeatId::new(seat.0))
-                    .is_none_or(|target| target == ui)
+            let candidate = InputSeatId::new(seat.0);
+            (seats.contains(candidate) && seats.target(candidate).is_none_or(|target| target == ui))
+                .then_some(candidate)
+        };
+        if let Some(input_seat) = input_seat {
+            focused_any = true;
+            state.focused.get_or_insert(ui);
+            let seat_state = state.seat_mut(window, input_seat);
+            seat_state.focused.get_or_insert(ui);
+            seat_state.keyboard_capture |= wants_keyboard;
         }
-    }) {
-        state.focused.get_or_insert(ui);
     }
-    state.keyboard_capture |= document.tree().wants_keyboard(document.root());
+    if wants_keyboard {
+        state.keyboard_capture = true;
+        if !focused_any && let Some(pointer_seat) = seats.pointer_seat(ui) {
+            state.seat_mut(window, pointer_seat).keyboard_capture = true;
+        }
+    }
 }
 
 fn blur_presented(surfaces: &mut Surfaces, output: &mut Output, window: Option<WindowId>) {

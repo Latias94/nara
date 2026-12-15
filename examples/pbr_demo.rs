@@ -80,13 +80,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         _ => {}
     }
     if matches!(mode, Some("--verify" | "--verify-cooked" | "--stress")) {
-        app.add_plugins(DefaultPlugins::headless())?
-            .add_plugins(RenderPlugin::default())?;
-        #[cfg(feature = "render-2d")]
-        app.add_plugins((
-            nara::render_core::image::ImagePreparePlugin,
-            nara::render2d::sprite_render::SpriteRenderPlugin,
-        ))?;
+        app.add_plugins(DefaultPlugins::offscreen())?;
         if mode == Some("--stress") {
             #[cfg(all(feature = "render-2d", feature = "gpu-timestamps"))]
             return stress::run(app);

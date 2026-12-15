@@ -26,7 +26,7 @@ fn navigation_layer_draws_resident_tiles_and_falls_back_to_standalone() {
         .unwrap()
     };
     let mut app = App::new();
-    app.add_plugins(crate::DefaultPlugins::headless()).unwrap();
+    app.add_plugins(crate::DefaultPlugins::offscreen()).unwrap();
     let world = app.world_mut().unwrap();
     world.resource_mut::<DebugDrawLayers>().navigation = true;
     world.insert_resource(NavMesh3dQuery::new(Arc::new(square(Vec3::Y))).unwrap());
@@ -81,7 +81,7 @@ fn navigation_layer_draws_resident_tiles_and_falls_back_to_standalone() {
 #[test]
 fn paused_extract_rebuilds_developer_layers_from_propagated_transforms() {
     let mut app = App::new();
-    app.add_plugins(crate::DefaultPlugins::headless()).unwrap();
+    app.add_plugins(crate::DefaultPlugins::offscreen()).unwrap();
     #[cfg(not(feature = "render-3d"))]
     app.add_systems(
         CoreStage::Extract,

@@ -1,5 +1,6 @@
 use std::{
     any::{Any, TypeId},
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
 };
 
@@ -12,8 +13,9 @@ use bevy_ecs::{
 };
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::{
-    ASSET_PLUGIN_ID, AssetAppExt, AssetEvents, AssetLoadContext, AssetLoadSet, AssetLoader,
-    AssetSlotRevision, Assets, Handle, NpakEntryKind, RuntimeAssetMode,
+    ASSET_PLUGIN_ID, AssetAppExt, AssetEvents, AssetHandleId, AssetLoadContext, AssetLoadSet,
+    AssetLoader, AssetProductRef, AssetServer, AssetSlotRevision, Assets, Handle, NpakEntryKind,
+    RuntimeAssetMode,
 };
 
 use super::{
@@ -78,11 +80,14 @@ pub struct DataTableReloaded {
 /// `DataTablePlugin` accepts the first revision and follows subsequent accepted revisions.
 ///
 /// The first resident handle for an ID stays selected until removal. If multiple handles first
-/// become resident together, the lowest ID wins, unless an explicit handle was registered.
+/// become resident together, higher explicit priority wins, then stable [`AssetProductRef`] order
+/// (product-backed assets ahead of anonymous in-memory handles), falling back to handle ID only
+/// for anonymous handles with equal priority — unless an explicit handle was registered.
 /// Table IDs are stable within a slot generation.
 #[derive(Default, Resource)]
 pub struct DataTableRegistry {
     tables: BTreeMap<String, Registration>,
+    priorities: BTreeMap<AssetHandleId, i32>,
     dirty: bool,
 }
 
@@ -188,12 +193,21 @@ impl DataTableRegistry {
             .downcast_ref()
     }
 
+    /// Sets an explicit discovery priority for a data table handle (higher wins on conflict).
+    pub fn set_priority(&mut self, handle: Handle<DataTableAsset>, priority: i32) {
+        if self.priorities.insert(handle.id(), priority) != Some(priority) {
+            self.dirty = true;
+        }
+    }
+
     fn sync(
         &mut self,
         assets: &Assets<DataTableAsset>,
+        server: Option<&AssetServer>,
         messages: &mut MessageWriter<DataTableReloaded>,
     ) {
         self.dirty = false;
+        let mut pinned_handles = BTreeSet::new();
         for (table_id, entry) in &mut self.tables {
             let Some(handle) = entry.selected_handle() else {
                 continue;
@@ -203,36 +217,53 @@ impl DataTableRegistry {
                 && (entry.target.is_some() || entry.is_generation(handle, &revision))
             {
                 entry.observe(table_id, handle, candidate, revision, messages);
+                if entry.target.is_some() || candidate.table_id() != table_id {
+                    pinned_handles.insert(handle.id());
+                }
             } else {
                 entry.clear_slot();
             }
         }
 
-        let registered: BTreeSet<_> = self
-            .tables
-            .values()
-            .filter_map(|entry| entry.selected_handle().map(Handle::id))
-            .collect();
-        let mut new = BTreeMap::<&str, (Handle<DataTableAsset>, &DataTableAsset)>::new();
+        let rank = |handle: Handle<DataTableAsset>| {
+            let priority = self.priorities.get(&handle.id()).copied().unwrap_or(0);
+            let product = server.and_then(|server| server.product(handle.id()));
+            (Reverse(priority), product.is_none(), product, handle.id())
+        };
+        let mut best_implicit = BTreeMap::<
+            &str,
+            (
+                (Reverse<i32>, bool, Option<AssetProductRef>, AssetHandleId),
+                Handle<DataTableAsset>,
+                &DataTableAsset,
+            ),
+        >::new();
         for (handle, table) in assets.iter() {
             let id = table.table_id();
-            if registered.contains(&handle.id())
+            if pinned_handles.contains(&handle.id())
                 || self
                     .tables
                     .get(id)
-                    .and_then(Registration::selected_handle)
-                    .is_some()
+                    .is_some_and(|entry| entry.target.is_some())
             {
                 continue;
             }
-            let candidate = new.entry(id).or_insert((handle, table));
-            if handle.id() < candidate.0.id() {
-                *candidate = (handle, table);
+            let key = rank(handle);
+            let candidate = best_implicit.entry(id).or_insert((key, handle, table));
+            if key < candidate.0 {
+                *candidate = (key, handle, table);
             }
         }
-        for (id, (handle, table)) in new {
-            let entry = self.tables.entry(id.to_owned()).or_default();
-            entry.observe(id, handle, table, assets.slot_revision(handle), messages);
+        for (id, (best_rank, handle, table)) in best_implicit {
+            let should_switch = self
+                .tables
+                .get(id)
+                .and_then(Registration::selected_handle)
+                .is_none_or(|current| current != handle && best_rank < rank(current));
+            if should_switch {
+                let entry = self.tables.entry(id.to_owned()).or_default();
+                entry.observe(id, handle, table, assets.slot_revision(handle), messages);
+            }
         }
         self.tables
             .retain(|_, entry| entry.selected_handle().is_some() || !entry.decoders.is_empty());
@@ -360,12 +391,13 @@ impl Plugin for DataTablePlugin {
 
 fn sync_tables(
     assets: Res<Assets<DataTableAsset>>,
+    server: Option<Res<AssetServer>>,
     events: Res<AssetEvents>,
     mut registry: ResMut<DataTableRegistry>,
     mut messages: MessageWriter<DataTableReloaded>,
 ) {
     if registry.dirty || assets.is_changed() || events.is_changed() {
-        registry.sync(&assets, &mut messages);
+        registry.sync(&assets, server.as_deref(), &mut messages);
     }
 }
 
@@ -583,6 +615,78 @@ mod tests {
                 .unwrap()
                 .0,
             12
+        );
+    }
+
+    #[cfg(feature = "cooked")]
+    #[test]
+    fn implicit_table_conflicts_prefer_priority_then_product_ref_deterministically() {
+        use nara_asset::{
+            AssetAppExt, AssetServer, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
+            load_asset_sync,
+            source::{MemoryAssetSource, asset_id_path},
+        };
+        use nara_core::AssetId;
+
+        let id_low: AssetId = "10000000-0000-0000-0000-000000000001".parse().unwrap();
+        let id_high: AssetId = "10000000-0000-0000-0000-000000000002".parse().unwrap();
+        let mut files = MemoryAssetSource::new();
+        files
+            .insert(
+                &asset_id_path(id_low),
+                table("inventory", 10).encode_cooked().unwrap(),
+            )
+            .unwrap();
+        files
+            .insert(
+                &asset_id_path(id_high),
+                table("inventory", 20).encode_cooked().unwrap(),
+            )
+            .unwrap();
+
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, DataTablePlugin)).unwrap();
+        app.set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
+            RuntimeAssetMode::Cooked,
+            files,
+            [
+                (id_low, NpakEntryKind::DataTable),
+                (id_high, NpakEntryKind::DataTable),
+            ],
+        ))
+        .unwrap();
+
+        // Allocate an anonymous handle first (lower handle id) and load higher AssetId before lower AssetId.
+        let anon = allocate_anonymous_handle().unwrap();
+        publish(&mut app, anon, table("inventory", 99));
+        let handle_high =
+            load_asset_sync::<DataTableAsset>(app.world_mut().unwrap(), id_high).unwrap();
+        let handle_low =
+            load_asset_sync::<DataTableAsset>(app.world_mut().unwrap(), id_low).unwrap();
+        assert!(
+            app.world()
+                .resource::<AssetServer>()
+                .product(handle_low.id())
+                .is_some()
+        );
+        app.update_with_delta(Duration::ZERO).unwrap();
+
+        // At equal priority (0), stable AssetProductRef order beats anonymous handles and load order.
+        let registry = app.world().resource::<DataTableRegistry>();
+        assert_eq!(registry.handle("inventory"), Some(handle_low));
+        assert_eq!(registry.table("inventory").unwrap().len(), 1);
+
+        // Explicit priority overrides product ref order.
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<DataTableRegistry>()
+            .set_priority(handle_high, 5);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<DataTableRegistry>()
+                .handle("inventory"),
+            Some(handle_high)
         );
     }
 }

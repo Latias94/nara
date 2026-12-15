@@ -41,6 +41,21 @@ mod native {
         );
     }
 
+    #[cfg(not(feature = "render-wgpu"))]
+    #[test]
+    fn default_plugins_offscreen_requires_render_wgpu_feature() {
+        let mut app = App::new();
+        let error = app
+            .add_plugins(DefaultPlugins::offscreen())
+            .err()
+            .expect("offscreen rendering requires render-wgpu")
+            .to_string();
+        assert!(
+            error.contains("render-wgpu") && error.contains("DefaultPlugins::headless()"),
+            "unexpected error: {error}"
+        );
+    }
+
     #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
     #[test]
     fn default_plugins_new_requires_window_and_render_features() {
@@ -264,8 +279,27 @@ mod native {
             World3dRenderPlugin, WorldInteractorState3d,
         };
 
+        let mut headless = App::new();
+        headless.add_plugins(DefaultPlugins::headless()).unwrap();
+        assert!(headless.has_plugin(WORLD_3D_SIMULATION_PLUGIN_ID));
+        assert!(
+            !headless.has_plugin(WORLD_3D_RENDER_PLUGIN_ID),
+            "DefaultPlugins::headless() must not install GPU render plugins"
+        );
+        assert!(
+            headless
+                .world()
+                .contains_resource::<WorldInteractorState3d>()
+        );
+        assert!(
+            !headless
+                .world()
+                .contains_resource::<WaterPlanarReflections>()
+        );
+        headless.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+
         let mut app = App::new();
-        app.add_plugins(DefaultPlugins::headless()).unwrap();
+        app.add_plugins(DefaultPlugins::offscreen()).unwrap();
         let installed: Vec<_> = app.installed_plugins().map(|plugin| plugin.id).collect();
         let simulation = installed
             .iter()
@@ -278,7 +312,7 @@ mod native {
         assert!(simulation < render);
 
         let mut app = App::new();
-        app.add_plugins(DefaultPlugins::headless().disable::<World3dRenderPlugin>())
+        app.add_plugins(DefaultPlugins::offscreen().disable::<World3dRenderPlugin>())
             .unwrap();
         assert!(app.has_plugin(WORLD_3D_SIMULATION_PLUGIN_ID));
         assert!(!app.has_plugin(WORLD_3D_RENDER_PLUGIN_ID));

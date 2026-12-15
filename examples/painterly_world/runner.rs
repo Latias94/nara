@@ -164,7 +164,7 @@ fn build_runner(
 ) -> DemoResult<(OffscreenRunner, RenderImagePacket)> {
     let start = Instant::now();
     let mut app = App::new();
-    app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
+    app.add_plugins(DefaultPlugins::offscreen())?;
     let device_type = gpu.adapter().get_info().device_type;
     let config = OffscreenRunnerConfig {
         warmup_frames: WARMUP_FRAMES,

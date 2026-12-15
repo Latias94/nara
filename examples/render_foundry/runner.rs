@@ -78,7 +78,7 @@ fn run_offscreen_session(
     let gpu = OffscreenRunner::request_gpu(None, None)?;
     let info = gpu.adapter().get_info();
     let mut app = App::new();
-    app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
+    app.add_plugins(DefaultPlugins::offscreen())?;
     let config = OffscreenRunnerConfig {
         warmup_frames: WARMUP_FRAMES,
         assert_zero_steady_allocations: true,

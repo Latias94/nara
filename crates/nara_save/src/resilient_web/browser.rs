@@ -202,6 +202,13 @@ impl ResilientWebSaveBackend {
 }
 
 impl SaveBackend for ResilientWebSaveBackend {
+    fn backend_name(&self) -> &'static str {
+        match self.kind() {
+            WebSaveBackendKind::IndexedDb => "indexeddb",
+            WebSaveBackendKind::MemoryFallback => "memory-fallback",
+        }
+    }
+
     fn capabilities(&self) -> SaveCapabilities {
         self.selected.backend().capabilities()
     }

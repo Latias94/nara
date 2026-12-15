@@ -14,7 +14,12 @@ use nara_app::{
 use nara_ecs::{
     Component, DetectChanges, Entity, IntoScheduleConfigs, NonSendMut, Query, Ref, Res, ResMut,
     Resource, SystemSet, World,
-    bevy_ecs::{self, component::Mutable, message::MessageCursor, system::ScheduleSystem},
+    bevy_ecs::{
+        self,
+        component::Mutable,
+        message::{Message, MessageCursor, MessageWriter},
+        system::ScheduleSystem,
+    },
 };
 use nara_input::InputSet;
 
@@ -24,6 +29,15 @@ use super::{
     live::{LiveEdits, UiLivePreviewMode, UiTransactionOutcome, flush_live_edits},
 };
 use crate::{UI_PLUGIN_ID, Ui, UiActionEvent, UiId};
+
+/// Emitted when projecting an ECS host field into a Fret [`DataStore`] is rejected
+/// (for example due to an incompatible value type or read-only/untyped host path).
+#[derive(Debug, Clone, PartialEq, Eq, Message)]
+pub struct UiProjectionRejection {
+    pub ui: UiId,
+    pub path: String,
+    pub value_kind: &'static str,
+}
 
 /// Projects changed ECS values in [`CoreStage::Extract`], before Fret prepares the document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
@@ -325,7 +339,8 @@ fn install<M>(
         )));
     }
     app.add_message::<UiActionEvent>()?
-        .add_message::<UiBindingResult>()?;
+        .add_message::<UiBindingResult>()?
+        .add_message::<UiProjectionRejection>()?;
     if !app.world().contains_resource::<Bindings>() {
         app.init_resource::<Bindings>()?
             .init_resource::<CommitOrigins>()?
@@ -398,6 +413,7 @@ fn project_resources<R: Resource + UiBindable>(
     host: Option<NonSendMut<Ui>>,
     source: Option<Res<R>>,
     mut bindings: ResMut<Bindings>,
+    mut rejections: MessageWriter<UiProjectionRejection>,
 ) {
     let (Some(mut host), Some(source), Some(projections)) = (
         host,
@@ -412,7 +428,13 @@ fn project_resources<R: Resource + UiBindable>(
         if (source.is_changed() || projection.previous.is_none())
             && let Some(mut document) = host.document_mut(projection.ui)
         {
-            publish_fields(document.data_mut(), &projection.fields, Some(&*source));
+            publish_fields(
+                projection.ui,
+                document.data_mut(),
+                &projection.fields,
+                Some(&*source),
+                &mut rejections,
+            );
             projection.previous = Some((None, true));
         }
     }
@@ -422,6 +444,7 @@ fn project_components<C: Component + UiBindable>(
     host: Option<NonSendMut<Ui>>,
     sources: Query<Ref<C>>,
     mut bindings: ResMut<Bindings>,
+    mut rejections: MessageWriter<UiProjectionRejection>,
 ) {
     let (Some(mut host), Some(projections)) = (
         host,
@@ -443,30 +466,80 @@ fn project_components<C: Component + UiBindable>(
                 || projection.previous.is_some_and(|(_, present)| present))
             && let Some(mut document) = host.document_mut(projection.ui)
         {
-            publish_fields(document.data_mut(), &projection.fields, source.as_deref());
+            publish_fields(
+                projection.ui,
+                document.data_mut(),
+                &projection.fields,
+                source.as_deref(),
+                &mut rejections,
+            );
             projection.previous = Some(current);
         }
     }
 }
 
-fn publish_fields<T: UiBindable>(store: &mut DataStore, fields: &[Field], source: Option<&T>) {
+fn publish_fields<T: UiBindable>(
+    ui: UiId,
+    store: &mut DataStore,
+    fields: &[Field],
+    source: Option<&T>,
+    rejections: &mut MessageWriter<UiProjectionRejection>,
+) {
     for field in fields {
         let path = store.path(&field.path);
         if store.origin(path) == Some(PathOrigin::Host) {
             let value = source.and_then(|source| source.ui_field(&field.relative));
-            publish_value(store, path, value);
+            if let Some(value_kind) = publish_value(store, path, value) {
+                tracing::warn!(
+                    ui = ?ui,
+                    path = %field.path,
+                    value_kind,
+                    "UI host projection rejected by Fret data store"
+                );
+                rejections.write(UiProjectionRejection {
+                    ui,
+                    path: field.path.to_string(),
+                    value_kind,
+                });
+            }
         }
     }
 }
 
-pub(super) fn publish_value(store: &mut DataStore, path: PathId, value: Option<UiValue>) {
+fn ui_value_kind(value: &UiValue) -> &'static str {
+    match value {
+        UiValue::Null => "null",
+        UiValue::Bool(_) => "bool",
+        UiValue::I64(_) => "i64",
+        UiValue::U64(_) => "u64",
+        UiValue::F64(_) => "f64",
+        UiValue::Vec2(_) => "vec2",
+        UiValue::Vec3(_) => "vec3",
+        UiValue::Vec4(_) => "vec4",
+        UiValue::Color(_) => "color",
+        UiValue::Length(_) => "length",
+        UiValue::Str(_) => "str",
+        UiValue::Texture(_) => "texture",
+        UiValue::List(_) => "list",
+        UiValue::Object(_) => "object",
+    }
+}
+
+pub(super) fn publish_value(
+    store: &mut DataStore,
+    path: PathId,
+    value: Option<UiValue>,
+) -> Option<&'static str> {
     if let Some(value) = value {
-        let _ = store.set(path, value);
+        let kind = ui_value_kind(&value);
+        if !store.set(path, value) {
+            return Some(kind);
+        }
     } else if !store.set(path, UiValue::Null)
         && let Some(current) = store.get(path)
     {
         let empty = match current {
-            UiValue::Null => return,
+            UiValue::Null => return None,
             UiValue::Bool(_) => UiValue::Bool(false),
             UiValue::I64(_) => UiValue::I64(0),
             UiValue::U64(_) => UiValue::U64(0),
@@ -481,6 +554,9 @@ pub(super) fn publish_value(store: &mut DataStore, path: PathId, value: Option<U
             UiValue::List(_) => UiValue::List(Arc::from([])),
             UiValue::Object(_) => UiValue::Object(Arc::default()),
         };
-        let _ = store.set(path, empty);
+        if !store.set(path, empty) {
+            return Some("null");
+        }
     }
+    None
 }

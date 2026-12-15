@@ -193,4 +193,32 @@ fn split_viewports_route_motion_and_wheel_to_their_own_rigs_on_one_seat() {
     );
     app.update_with_delta(Duration::ZERO).unwrap();
     assert_eq!(left_shot(&app), (center, half_width_sample));
+
+    // Releasing a cross-viewport drag outside the rig's viewport must clear held movement keys
+    // so movement does not leak after capture ends without a subsequent PointerMoved edge.
+    let key = |code: nara_input::KeyCode, phase: ButtonTransitionPhase| InputEdgeKind::Key {
+        key: code,
+        phase,
+    };
+    let before_cross_release = *app.world().get::<Transform3d>(right).unwrap();
+    send(
+        &mut app,
+        [
+            button(MouseButton::Right, active, 150.0),
+            key(nara_input::KeyCode::KeyW, active),
+            InputEdgeKind::PointerMoved {
+                pointer: InputPointerId::PRIMARY,
+                position: Vec2::new(50.0, 50.0),
+            },
+            button(MouseButton::Right, release, 50.0),
+        ],
+    );
+    let after_release = *app.world().get::<Transform3d>(right).unwrap();
+    assert_eq!(after_release.translation, before_cross_release.translation);
+    // Advancing another frame with no new pointer movement must keep the rig stationary.
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    assert_eq!(
+        app.world().get::<Transform3d>(right).unwrap().translation,
+        after_release.translation
+    );
 }

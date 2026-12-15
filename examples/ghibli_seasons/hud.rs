@@ -324,7 +324,7 @@ mod tests {
         let gpu = OffscreenRunner::request_gpu(None, None)?;
         let extent = Extent2d::new(1280, 720).unwrap();
         let mut app = App::new();
-        app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
+        app.add_plugins(DefaultPlugins::offscreen())?;
         let mut builder =
             OffscreenRunner::builder(gpu, app, extent, OffscreenRunnerConfig::default())?;
         let target = RenderTarget::Image(builder.primary_image().image());

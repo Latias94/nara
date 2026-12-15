@@ -59,7 +59,7 @@ pub(crate) fn run(output_dir: Option<&Path>) -> DemoResult {
         mapped_at_creation: false,
     });
     let mut app = App::new();
-    app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
+    app.add_plugins(DefaultPlugins::offscreen())?;
     let mut builder = OffscreenRunner::builder(
         gpu,
         app,

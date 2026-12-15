@@ -23,7 +23,7 @@ use nara_render_core::{
 use nara_window::WindowId;
 
 use crate::{
-    UiAssetError, UiDocument,
+    FontFace, UiAssetError, UiDocument,
     world_ui::{MountedWorldSurface, WorldSurfaceSettings},
 };
 
@@ -151,12 +151,33 @@ pub struct Ui {
     pub(crate) surfaces: Rc<RefCell<BTreeMap<UiId, Surface>>>,
     pub(crate) world_mounts: BTreeMap<Entity, MountedWorldSurface>,
     pub(crate) overlay_mounts: BTreeMap<Entity, UiId>,
+    fallback_fonts: Vec<FontFace>,
     #[cfg(feature = "wgpu")]
     pub(crate) detached_routes: RefCell<std::collections::BTreeSet<WindowId>>,
     mount_order: u64,
 }
 
 impl Ui {
+    /// Registers a validated fallback font on every mounted document and all future mounts.
+    pub fn register_fallback_font(&mut self, font: FontFace) {
+        if self
+            .fallback_fonts
+            .iter()
+            .any(|existing| existing.id() == font.id())
+        {
+            return;
+        }
+        for surface in self.surfaces.borrow_mut().values_mut() {
+            surface.document.register_font_face(&font);
+        }
+        self.fallback_fonts.push(font);
+    }
+
+    /// Returns the global fallback fonts automatically attached to mounted documents.
+    pub fn fallback_fonts(&self) -> &[FontFace] {
+        &self.fallback_fonts
+    }
+
     pub fn mount(&mut self, document: UiDocument, mode: UiSurfaceMode) -> UiId {
         let id = UiId::allocate();
         self.mount_at(id, document, mode);
@@ -173,7 +194,10 @@ impl Ui {
         )
     }
 
-    pub(crate) fn mount_at(&mut self, id: UiId, document: UiDocument, mode: UiSurfaceMode) {
+    pub(crate) fn mount_at(&mut self, id: UiId, mut document: UiDocument, mode: UiSurfaceMode) {
+        for font in &self.fallback_fonts {
+            document.register_font_face(font);
+        }
         self.mount_order = self.mount_order.wrapping_add(1);
         self.surfaces.borrow_mut().insert(
             id,

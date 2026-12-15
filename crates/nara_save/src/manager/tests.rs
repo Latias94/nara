@@ -153,10 +153,11 @@ mod native {
         store.save(key.as_str(), &initial).unwrap();
         assert_eq!(store.load::<Progress>(key.as_str()).unwrap(), initial);
 
-        let mut managed = ManagedSaveSlot::with_store(config, SaveStore::with_backend(backend));
+        let mut managed =
+            ManagedSaveSlot::with_store_blocking(config, SaveStore::with_backend(backend));
         assert_eq!(managed.snapshot(), Some(&initial));
         let updated = Progress::new(4, 6);
-        managed.checkpoint(updated.clone()).unwrap();
+        managed.checkpoint_blocking(updated.clone()).unwrap();
         assert_eq!(managed.snapshot(), Some(&updated));
         assert_eq!(store.load::<Progress>(key.as_str()).unwrap(), updated);
     }
@@ -189,13 +190,13 @@ mod native {
         let other_key = SaveSlotKey::new("slot_two").unwrap();
         let other = SaveManagerConfig::with_namespace(old.namespace.clone(), other_key.clone());
         manager
-            .try_insert(ManagedSaveSlot::with_store(
+            .try_insert(ManagedSaveSlot::with_store_blocking(
                 current,
                 SaveStore::in_dir(directory.path()),
             ))
             .unwrap();
         manager
-            .try_insert(ManagedSaveSlot::with_store(
+            .try_insert(ManagedSaveSlot::with_store_blocking(
                 other,
                 SaveStore::in_dir(directory.path()),
             ))
@@ -220,10 +221,10 @@ mod native {
         manager
             .get_mut(other_key.as_str())
             .unwrap()
-            .checkpoint(migrated.clone())
+            .checkpoint_blocking(migrated.clone())
             .unwrap();
         let slot = manager.get_mut(old.slot.as_str()).unwrap();
-        slot.delete().unwrap();
+        slot.delete_blocking().unwrap();
         assert!(slot.snapshot().is_none());
         assert!(
             block_on(store.backend().load_slot(&old.slot))
@@ -242,13 +243,15 @@ mod native {
     fn desktop_merges_a_file_conflict_through_the_managed_resource() {
         let dir = tempfile::tempdir().unwrap();
         let config = config();
-        let mut first = DesktopSaveSlot::with_store(config.clone(), SaveStore::in_dir(dir.path()));
-        let second = DesktopSaveSlot::with_store(config.clone(), SaveStore::in_dir(dir.path()));
+        let mut first =
+            DesktopSaveSlot::with_store_blocking(config.clone(), SaveStore::in_dir(dir.path()));
+        let second =
+            DesktopSaveSlot::with_store_blocking(config.clone(), SaveStore::in_dir(dir.path()));
         let mut world = World::new();
         world.insert_resource(second);
-        first.checkpoint(Progress::new(4, 0)).unwrap();
+        first.checkpoint_blocking(Progress::new(4, 0)).unwrap();
         let mut second = world.resource_mut::<ManagedSaveSlot<Progress>>();
-        second.checkpoint(Progress::new(1, 9)).unwrap();
+        second.checkpoint_blocking(Progress::new(1, 9)).unwrap();
         assert_eq!(second.snapshot(), Some(&Progress::new(4, 9)));
         assert_eq!(second.last_receipt().unwrap().revision.revision, 2);
         assert_eq!(
@@ -321,11 +324,13 @@ mod native {
     fn a_redundant_local_checkpoint_still_observes_external_updates() {
         let backend = MemorySaveBackend::default();
         let config = config().with_merge(LastWriteWins);
-        let mut slot =
-            DesktopSaveSlot::with_store(config.clone(), SaveStore::with_backend(backend.clone()));
-        slot.checkpoint(Progress::new(5, 1)).unwrap();
+        let mut slot = DesktopSaveSlot::with_store_blocking(
+            config.clone(),
+            SaveStore::with_backend(backend.clone()),
+        );
+        slot.checkpoint_blocking(Progress::new(5, 1)).unwrap();
         let original = slot.last_receipt().unwrap();
-        slot.checkpoint(Progress::new(5, 1)).unwrap();
+        slot.checkpoint_blocking(Progress::new(5, 1)).unwrap();
         assert_eq!(slot.last_receipt(), Some(original));
         let remote = SaveStore::with_backend(backend);
         let updated = remote
@@ -336,7 +341,7 @@ mod native {
                 &Progress::new(3, 2),
             )
             .unwrap();
-        slot.checkpoint(Progress::new(5, 1)).unwrap();
+        slot.checkpoint_blocking(Progress::new(5, 1)).unwrap();
         assert_eq!(
             slot.last_receipt().unwrap().revision.revision,
             updated.revision.revision + 1
@@ -355,7 +360,7 @@ mod native {
         let slot_path = store.backend().path(&config.slot, ".slot.nsav");
         let value = Progress::new(5, 1);
         let receipt = store.save(config.slot.as_str(), &value).unwrap();
-        let mut slot = DesktopSaveSlot::with_store(config, SaveStore::in_dir(dir.path()));
+        let mut slot = DesktopSaveSlot::with_store_blocking(config, SaveStore::in_dir(dir.path()));
         assert_eq!(slot.snapshot(), Some(&value));
 
         let original = std::fs::read(&slot_path).unwrap();
@@ -368,13 +373,14 @@ mod native {
         damaged[primary + wire::HEADER_BYTES] ^= 1;
         std::fs::write(&slot_path, damaged).unwrap();
         assert!(matches!(
-            slot.checkpoint(value.clone()),
+            slot.checkpoint_blocking(value.clone()),
             Err(SaveError::Corrupt { .. })
         ));
         assert!(matches!(slot.status(), SaveSlotStatus::Error(_)));
 
         std::fs::write(&slot_path, original).unwrap();
         slot.poll(RETRY_INTERVAL);
+        slot.flush_blocking().unwrap();
         assert_eq!(slot.status(), &SaveSlotStatus::Ready);
         assert_eq!(slot.snapshot(), Some(&value));
         assert_eq!(slot.last_receipt(), None);
@@ -429,7 +435,7 @@ mod native {
         let config = config();
         let backend = MemorySaveBackend::default();
         let blocked = Arc::new(AtomicBool::new(true));
-        let mut slot = DesktopSaveSlot::with_store(
+        let mut slot = DesktopSaveSlot::with_store_blocking(
             config.clone(),
             SaveStore::with_backend(InspectFault {
                 backend: backend.clone(),
@@ -440,7 +446,7 @@ mod native {
             .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
             .unwrap();
         assert!(matches!(
-            slot.checkpoint(Progress::new(1, 0)),
+            slot.checkpoint_blocking(Progress::new(1, 0)),
             Err(SaveError::Aborted)
         ));
         let remote = SaveStore::with_backend(backend);
@@ -453,6 +459,7 @@ mod native {
 
         blocked.store(false, Ordering::Relaxed);
         slot.poll(RETRY_INTERVAL);
+        slot.flush_blocking().unwrap();
         assert_eq!(slot.status(), &SaveSlotStatus::Ready);
         assert_eq!(slot.snapshot(), Some(&newer));
         assert_eq!(
@@ -466,7 +473,7 @@ mod native {
         let config = config();
         let backend = MemorySaveBackend::default();
         let blocked = Arc::new(AtomicBool::new(true));
-        let mut slot = DesktopSaveSlot::with_store(
+        let mut slot = DesktopSaveSlot::with_store_blocking(
             config.clone(),
             SaveStore::with_backend(InspectFault {
                 backend: backend.clone(),
@@ -477,7 +484,7 @@ mod native {
             .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
             .unwrap();
         assert!(matches!(
-            slot.checkpoint(Progress::new(100, 0)),
+            slot.checkpoint_blocking(Progress::new(100, 0)),
             Err(SaveError::Aborted)
         ));
         assert_eq!(slot.last_receipt(), None);
@@ -490,6 +497,7 @@ mod native {
         }
         blocked.store(false, Ordering::Relaxed);
         slot.poll(RETRY_INTERVAL);
+        slot.flush_blocking().unwrap();
         assert_eq!(slot.status(), &SaveSlotStatus::Ready);
         assert_eq!(slot.snapshot(), Some(&Progress::new(100, 32)));
         assert_eq!(slot.last_receipt().unwrap().revision.revision, 34);
@@ -499,9 +507,11 @@ mod native {
     fn stale_delete_returns_conflict_without_deleting_unseen_remote_revision() {
         let config = config();
         let backend = MemorySaveBackend::default();
-        let mut slot =
-            DesktopSaveSlot::with_store(config.clone(), SaveStore::with_backend(backend.clone()));
-        slot.checkpoint(Progress::new(1, 0)).unwrap();
+        let mut slot = DesktopSaveSlot::with_store_blocking(
+            config.clone(),
+            SaveStore::with_backend(backend.clone()),
+        );
+        slot.checkpoint_blocking(Progress::new(1, 0)).unwrap();
 
         let remote = SaveStore::with_backend(backend);
         remote.load::<Progress>(config.slot.as_str()).unwrap();
@@ -509,7 +519,10 @@ mod native {
             .save(config.slot.as_str(), &Progress::new(9, 4))
             .unwrap();
 
-        assert!(matches!(slot.delete(), Err(SaveError::Conflict { .. })));
+        assert!(matches!(
+            slot.delete_blocking(),
+            Err(SaveError::Conflict { .. })
+        ));
         assert_eq!(slot.snapshot(), Some(&Progress::new(9, 4)));
         let stored = remote
             .load_with_backup::<Progress>(config.slot.as_str())
@@ -518,7 +531,7 @@ mod native {
         assert_eq!(stored.value, Progress::new(9, 4));
 
         // Once the newer revision is observed, an explicit delete succeeds.
-        slot.delete().unwrap();
+        slot.delete_blocking().unwrap();
         assert_eq!(slot.snapshot(), None);
         assert!(
             block_on(remote.backend().load_slot(&config.slot))
@@ -577,11 +590,12 @@ mod native {
         let dir = tempfile::tempdir().unwrap();
         let blocked = dir.path().join("blocked");
         std::fs::write(&blocked, b"regular file").unwrap();
-        let mut old = ManagedSaveSlot::with_store(config(), SaveStore::in_dir(&blocked));
-        assert!(old.checkpoint(Progress::new(3, 1)).is_err());
+        let mut old = ManagedSaveSlot::with_store_blocking(config(), SaveStore::in_dir(&blocked));
+        assert!(old.checkpoint_blocking(Progress::new(3, 1)).is_err());
         let mut manager = SaveManager::default();
         manager.try_insert(old).unwrap();
-        let make_slot = || ManagedSaveSlot::with_store(config(), SaveStore::in_dir(dir.path()));
+        let make_slot =
+            || ManagedSaveSlot::with_store_blocking(config(), SaveStore::in_dir(dir.path()));
         assert!(
             matches!(manager.try_insert(make_slot()), Err(SaveError::SlotAlreadyRegistered(name)) if name == "progress")
         );
@@ -590,7 +604,7 @@ mod native {
         assert!(previous.slot.has_pending_write());
         let new = manager.get_mut("progress").unwrap();
         assert!(!new.has_pending_write());
-        new.checkpoint(Progress::new(4, 2)).unwrap();
+        new.checkpoint_blocking(Progress::new(4, 2)).unwrap();
         assert_eq!(new.snapshot(), Some(&Progress::new(4, 2)));
     }
 
@@ -599,9 +613,9 @@ mod native {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("saves");
         std::fs::write(&path, b"blocked").unwrap();
-        let mut slot = ManagedSaveSlot::with_store(config(), SaveStore::in_dir(&path));
+        let mut slot = ManagedSaveSlot::with_store_blocking(config(), SaveStore::in_dir(&path));
         let progress = Progress::new(3, 1);
-        assert!(slot.checkpoint(progress.clone()).is_err());
+        assert!(slot.checkpoint_blocking(progress.clone()).is_err());
         assert!(slot.has_pending_write());
         std::fs::remove_file(&path).unwrap();
 
@@ -614,10 +628,84 @@ mod native {
             .try_insert(slot)
             .unwrap();
         app.step_fixed(RETRY_INTERVAL).unwrap();
+        for _ in 0..200 {
+            if !app
+                .world()
+                .resource::<SaveManager<Progress>>()
+                .get("progress")
+                .unwrap()
+                .has_pending_write()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            app.step_fixed(Duration::from_millis(16)).unwrap();
+        }
         let manager = app.world().resource::<SaveManager<Progress>>();
         let slot = manager.get("progress").unwrap();
         assert_eq!(slot.snapshot(), Some(&progress));
         assert!(!slot.has_pending_write());
+    }
+
+    #[test]
+    fn desktop_slot_runs_non_blocking_and_reports_request_state_and_identity() {
+        let backend = MemorySaveBackend::default();
+        let cfg = config().with_role("profile");
+        let mut slot =
+            DesktopSaveSlot::with_store(cfg.clone(), SaveStore::with_backend(backend.clone()));
+        let identity = slot.storage_identity();
+        assert_eq!(identity.namespace.as_ref(), cfg.namespace());
+        assert_eq!(identity.role.as_ref(), "profile");
+        assert_eq!(identity.backend, "memory");
+        assert!(matches!(
+            slot.request_state(),
+            SaveRequestState::Opening | SaveRequestState::Idle
+        ));
+
+        let progress = Progress::new(7, 3);
+        slot.checkpoint(progress.clone()).unwrap();
+        assert!(matches!(
+            slot.request_state(),
+            SaveRequestState::Accepted | SaveRequestState::Writing
+        ));
+        for _ in 0..200 {
+            slot.poll(Duration::from_millis(16));
+            if matches!(slot.request_state(), SaveRequestState::Committed(_)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(matches!(
+            slot.request_state(),
+            SaveRequestState::Committed(_)
+        ));
+        assert_eq!(slot.snapshot(), Some(&progress));
+        assert!(!slot.has_pending_write());
+    }
+
+    #[test]
+    fn terminal_write_error_clears_pending_write_and_transitions_to_rejected() {
+        let backend = MemorySaveBackend::default();
+        let mut slot = DesktopSaveSlot::with_store_blocking(
+            config(),
+            SaveStore::with_backend(backend.clone()),
+        );
+        backend
+            .fail_next_commit(MemorySaveFault::QuotaExceeded)
+            .unwrap();
+        assert!(matches!(
+            slot.checkpoint_blocking(Progress::new(2, 1)),
+            Err(SaveError::QuotaExceeded)
+        ));
+        assert!(
+            !slot.has_pending_write(),
+            "terminal write error must not leave has_pending_write stuck true"
+        );
+        assert!(matches!(
+            slot.request_state(),
+            SaveRequestState::Rejected(_)
+        ));
+        assert!(matches!(slot.status(), SaveSlotStatus::ReadOnly(_)));
     }
 
     #[test]

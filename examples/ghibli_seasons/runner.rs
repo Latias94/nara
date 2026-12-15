@@ -283,7 +283,7 @@ fn build_runner(extent: Extent2d, preset: Preset) -> DemoResult<(OffscreenRunner
         info.name, info.backend, info.device_type
     );
     let mut app = App::new();
-    app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
+    app.add_plugins(DefaultPlugins::offscreen())?;
     let warmup_frames = if info.device_type == wgpu::DeviceType::Cpu {
         CPU_WARMUP_FRAMES
     } else {

@@ -290,6 +290,10 @@ impl FileSaveBackend {
 }
 
 impl SaveBackend for FileSaveBackend {
+    fn backend_name(&self) -> &'static str {
+        "desktop-file"
+    }
+
     fn capabilities(&self) -> SaveCapabilities {
         SaveCapabilities {
             writable: true,

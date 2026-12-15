@@ -112,7 +112,7 @@ pub(super) fn install(
     world.init_resource::<SettingsStorage>();
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(store) = store {
-        let slot = ManagedSaveSlot::with_store(save_config()?, store);
+        let slot = ManagedSaveSlot::with_store_blocking(save_config()?, store);
         if let SaveSlotStatus::Error(error) = slot.status() {
             eprintln!("Night Relay could not load settings: {error}");
         }

@@ -332,7 +332,20 @@ impl RoutedInput {
                     }
                     match phase {
                         ButtonTransitionPhase::Pressed if !consumed && accepted => *active = true,
-                        ButtonTransitionPhase::Released => *active = false,
+                        ButtonTransitionPhase::Released => {
+                            *active = false;
+                            if !self.is_dragging()
+                                && matches!(
+                                    target,
+                                    CameraInputTarget::Viewport { window, view, .. }
+                                        if self.position.is_none_or(|position| {
+                                            input.views.view_at(window, position) != Some(view)
+                                        })
+                                )
+                            {
+                                self.held = 0;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -377,6 +390,9 @@ impl RoutedInput {
                 | InputEdgeKind::PointerCaptureLost {
                     pointer: InputPointerId::PRIMARY,
                 } => {
+                    if matches!(target, CameraInputTarget::Viewport { .. }) {
+                        self.held = 0;
+                    }
                     self.cancel_pointer(&mut controls);
                     raw_look = Vec2::ZERO;
                     raw_pan = Vec2::ZERO;

@@ -105,7 +105,7 @@ fn world_portraits() -> DemoResult<()> {
     let info = gpu.adapter().get_info();
     eprintln!("{} {:?}", info.name, info.backend);
     let mut app = App::new();
-    app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
+    app.add_plugins(DefaultPlugins::offscreen())?;
     let config = OffscreenRunnerConfig {
         gpu_timeout: crate::showcase_verify::submission_timeout(
             info.device_type,

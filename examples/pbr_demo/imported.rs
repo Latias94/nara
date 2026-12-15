@@ -36,8 +36,7 @@ pub(super) fn verify(
         args,
         "usage: pbr_demo --verify-model <source-uuid> [archive.npak]",
     )?;
-    app.add_plugins(DefaultPlugins::headless())?
-        .add_plugins(RenderPlugin::default())?;
+    app.add_plugins(DefaultPlugins::offscreen())?;
     let extent = Extent2d::new(320, 240).unwrap();
     let mut builder = offscreen_builder(app, extent, Some(2))?;
     let target = RenderTarget::Image(builder.primary_image().image());

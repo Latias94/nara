@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use nara_reflect::Schema;
 
-use super::{PrepareMigration, SaveManagerConfig, SaveMerge, SaveSlotStatus};
+use super::{PrepareMigration, SaveManagerConfig, SaveMerge, SaveRequestState, SaveSlotStatus};
 use crate::{
     SaveBackend, SaveCommitReceipt, SaveCommitRequest, SaveError, SaveMutation, SaveOperationId,
     SaveRevision, SaveSlotKey, SaveStore,
@@ -11,6 +11,7 @@ use crate::{
 #[derive(Clone)]
 pub(super) struct SaveView<T> {
     pub(super) status: SaveSlotStatus,
+    pub(super) request_state: SaveRequestState,
     pub(super) snapshot: Option<Arc<T>>,
     pub(super) receipt: Option<SaveCommitReceipt>,
     // A reload can publish external changes while a newer Web checkpoint waits for the worker.
@@ -21,11 +22,29 @@ impl<T> Default for SaveView<T> {
     fn default() -> Self {
         Self {
             status: SaveSlotStatus::Loading,
+            request_state: SaveRequestState::Opening,
             snapshot: None,
             receipt: None,
             reload_generation: 0,
         }
     }
+}
+
+pub(super) fn is_terminal_write_error(error: &SaveError) -> bool {
+    matches!(
+        error,
+        SaveError::PermissionDenied
+            | SaveError::QuotaExceeded
+            | SaveError::InvalidSlot(_)
+            | SaveError::InvalidAppId(_)
+            | SaveError::WrongNamespace { .. }
+            | SaveError::PayloadTooLarge(_)
+            | SaveError::InvalidSchemaVersion(_)
+            | SaveError::Codec(_)
+            | SaveError::UnsupportedFormatVersion(_)
+            | SaveError::UnsupportedContainerVersion(_)
+            | SaveError::RevisionExhausted
+    )
 }
 
 enum Baseline {
@@ -69,6 +88,7 @@ pub(super) struct Session<T, B> {
     verified_primary: bool,
     queued: Option<Pending<T>>,
     unresolved: Option<Attempt<T>>,
+    pending_remote_merge: bool,
     read_only_reason: Option<String>,
     #[cfg(any(unix, windows))]
     direct_blocking: bool,
@@ -87,6 +107,7 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
             verified_primary: false,
             queued: None,
             unresolved: None,
+            pending_remote_merge: false,
             read_only_reason: None,
             #[cfg(any(unix, windows))]
             direct_blocking: false,
@@ -110,12 +131,14 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
         let needs_merge =
             |pending: &Pending<T>| matches!(pending, Pending::Put(checkpoint) if checkpoint.merge);
         let merge = merge
+            || self.pending_remote_merge
             || self.queued.as_ref().is_some_and(needs_merge)
             || self
                 .unresolved
                 .as_ref()
                 .and_then(|attempt| attempt.pending.as_ref())
                 .is_some_and(needs_merge);
+        self.pending_remote_merge = false;
         self.queued = Some(Pending::Put(Checkpoint {
             value: Arc::new(value),
             merge,
@@ -150,6 +173,8 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
         operation_id: impl FnMut(&B) -> Result<SaveOperationId, SaveError>,
         refresh: bool,
     ) -> Result<(), SaveError> {
+        let had_write = self.queued.is_some() || self.unresolved.is_some();
+        let previous_receipt = self.view.receipt;
         let result = self.write_checkpoints(operation_id, refresh).await;
         // Keep the original decode error visible while the quarantined revision is unchanged.
         self.view.status = match (&result, &self.baseline) {
@@ -168,6 +193,52 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
             }
             (Err(error), _) => SaveSlotStatus::from_error(error),
         };
+        match &result {
+            Ok(()) => {
+                if self.view.receipt == previous_receipt
+                    && (had_write
+                        || matches!(
+                            self.view.request_state,
+                            SaveRequestState::Opening
+                                | SaveRequestState::Accepted
+                                | SaveRequestState::Writing
+                                | SaveRequestState::Retrying { .. }
+                        ))
+                {
+                    self.view.request_state = SaveRequestState::Idle;
+                }
+            }
+            Err(error) => {
+                let terminal =
+                    !self.store.backend().capabilities().writable || is_terminal_write_error(error);
+                if terminal {
+                    if let Some(Pending::Put(checkpoint)) = self.queued.take()
+                        && checkpoint.merge
+                    {
+                        self.pending_remote_merge = true;
+                    } else {
+                        self.queued = None;
+                    }
+                }
+                if had_write {
+                    if terminal || (self.queued.is_none() && self.unresolved.is_none()) {
+                        self.view.request_state = SaveRequestState::Rejected(error.to_string());
+                    } else {
+                        self.view.request_state = SaveRequestState::Retrying {
+                            reason: error.to_string(),
+                        };
+                    }
+                } else if matches!(self.view.request_state, SaveRequestState::Opening) {
+                    self.view.request_state = if terminal {
+                        SaveRequestState::Rejected(error.to_string())
+                    } else {
+                        SaveRequestState::Retrying {
+                            reason: error.to_string(),
+                        }
+                    };
+                }
+            }
+        }
         result
     }
 
@@ -474,7 +545,9 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
         self.verified_primary = primary.is_some();
         self.view.snapshot = snapshot;
         self.view.receipt = Some(receipt);
+        self.view.request_state = SaveRequestState::Committed(receipt);
         self.unresolved = None;
+        self.pending_remote_merge = false;
     }
 }
 

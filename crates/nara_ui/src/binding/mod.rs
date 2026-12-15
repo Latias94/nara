@@ -14,7 +14,7 @@ pub use commit::{
 pub(crate) use dispatch::CommitOrigins;
 pub use dispatch::UiBindingResult;
 pub(crate) use ecs::is_exact_step;
-pub use ecs::{UiBindingAppExt, UiBindingSet};
+pub use ecs::{UiBindingAppExt, UiBindingSet, UiProjectionRejection};
 #[doc(hidden)]
 pub use field::UiField;
 pub use fret_core::TransactionId;

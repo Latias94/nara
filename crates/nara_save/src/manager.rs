@@ -83,6 +83,7 @@ type PrepareMigration = dyn Fn(LoadedSaveSlot, SaveSlotKey, SaveOperationId) -> 
 #[derive(Clone)]
 pub struct SaveManagerConfig<T> {
     namespace: Arc<str>,
+    role: Arc<str>,
     pub slot: SaveSlotKey,
     /// How long Web startup may block on the initial snapshot. `None` waits for the load.
     pub startup_timeout: Option<Duration>,
@@ -108,6 +109,7 @@ impl<T: Clone> SaveManagerConfig<T> {
     fn with_namespace(namespace: Arc<str>, slot: SaveSlotKey) -> Self {
         Self {
             namespace,
+            role: Arc::from("game"),
             slot,
             startup_timeout: Some(Duration::from_secs(5)),
             merge: Arc::new(LastWriteWins),
@@ -161,6 +163,25 @@ impl<T: Schema + Clone> SaveManager<T> {
             Entry::Vacant(entry) => {
                 let namespace = Arc::clone(&config.namespace);
                 let slot = ManagedSaveSlot::new(config)?;
+                self.namespace.get_or_insert(namespace);
+                Ok(entry.insert(slot))
+            }
+        }
+    }
+
+    /// Opens a new named slot backed by an explicit browser backend, or returns the already open slot.
+    #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
+    pub fn open_with_backend(
+        &mut self,
+        config: SaveManagerConfig<T>,
+        backend: crate::ResilientWebSaveBackend,
+    ) -> Result<&mut ManagedSaveSlot<T>, SaveError> {
+        self.check_namespace(config.namespace())?;
+        match self.slots.entry(config.slot.as_str().to_owned()) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let namespace = Arc::clone(&config.namespace);
+                let slot = WebSaveSlot::with_backend(config, backend)?;
                 self.namespace.get_or_insert(namespace);
                 Ok(entry.insert(slot))
             }
@@ -255,6 +276,24 @@ impl SaveAppExt for App {
         config: SaveManagerConfig<T>,
     ) -> Result<&mut Self, RegisterSaveSlotError> {
         install_slots::<T>(self)?;
+        #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
+        {
+            let installed = self
+                .world()
+                .get_resource::<crate::ResilientWebSaveBackend>()
+                .filter(|backend| {
+                    backend.namespace().is_none()
+                        || (backend.namespace() == Some(config.namespace())
+                            && backend.role().is_none_or(|role| role == config.role()))
+                })
+                .cloned();
+            if let Some(backend) = installed {
+                self.world_mut()?
+                    .resource_mut::<SaveManager<T>>()
+                    .open_with_backend(config, backend)?;
+                return Ok(self);
+            }
+        }
         self.world_mut()?
             .resource_mut::<SaveManager<T>>()
             .open(config)?;
@@ -315,6 +354,18 @@ impl<T> SaveManagerConfig<T> {
         &self.namespace
     }
 
+    pub fn role(&self) -> &str {
+        &self.role
+    }
+
+    /// Selects the storage role (for example `"game"` or `"settings"`).
+    /// On Web this picks the IndexedDB database role and matches a host-installed backend.
+    #[must_use]
+    pub fn with_role(mut self, role: impl Into<Arc<str>>) -> Self {
+        self.role = role.into();
+        self
+    }
+
     #[must_use]
     pub fn with_merge(mut self, merge: impl SaveMerge<T>) -> Self {
         self.merge = Arc::new(merge);
@@ -326,6 +377,29 @@ impl<T> SaveManagerConfig<T> {
         self.startup_timeout = timeout;
         self
     }
+}
+
+/// Durable storage coordinates for a managed save slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveStorageIdentity {
+    pub namespace: Arc<str>,
+    pub role: Arc<str>,
+    pub backend: &'static str,
+}
+
+/// Unified observable lifecycle of the most recent write/delete request across desktop and Web.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SaveRequestState {
+    #[default]
+    Idle,
+    Accepted,
+    Opening,
+    Writing,
+    Retrying {
+        reason: String,
+    },
+    Committed(crate::SaveCommitReceipt),
+    Rejected(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

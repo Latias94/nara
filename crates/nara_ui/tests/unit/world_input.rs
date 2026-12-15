@@ -1177,10 +1177,21 @@ export component Hud() {
         [moved(point), button(MouseButton::Left, Pressed, point)],
         false,
     );
-    let state = *fixture.app.world().resource::<UiPointerState>();
+    let state = fixture.app.world().resource::<UiPointerState>().clone();
     assert_eq!(state.hovered_ui(), Some(id));
     assert_eq!(state.focused_ui(), Some(id));
     assert!(state.is_over_ui() && state.is_capturing_pointer() && state.is_capturing_keyboard());
+    let per_seat = state.for_seat(fixture.window.id, InputSeatId::PRIMARY);
+    assert_eq!(per_seat.hovered_ui(), Some(id));
+    assert_eq!(per_seat.focused_ui(), Some(id));
+    assert!(per_seat.is_capturing_pointer() && per_seat.is_capturing_keyboard());
+    assert_eq!(state.for_window(fixture.window.id), per_seat);
+    assert_eq!(
+        state
+            .for_seat(fixture.window.id, InputSeatId::new(9))
+            .hovered_ui(),
+        None
+    );
     let ime = |fixture: &Fixture| {
         *fixture
             .app
@@ -1248,9 +1259,10 @@ export component Hud() {
         [InputEdgeKind::Window(InputWindowEvent::Focused(false))],
         false,
     );
-    let state = *fixture.app.world().resource::<UiPointerState>();
+    let state = fixture.app.world().resource::<UiPointerState>().clone();
     assert_eq!(state.focused_ui(), None);
     assert!(!state.is_over_ui() && !state.is_capturing_pointer() && !state.is_capturing_keyboard());
+    assert_eq!(state.for_window(fixture.window.id), Default::default());
     assert!(!ime(&fixture).enabled);
 }
 
@@ -1456,7 +1468,7 @@ fn pointer_hits_follow_overlay_z_order_with_ui_id_ties() {
         assert!(ui.set_overlay_z_order(lower, 4));
     }
     assert_eq!(fixture.click(true), ["earlier"]);
-    let state = *fixture.app.world().resource::<UiPointerState>();
+    let state = fixture.app.world().resource::<UiPointerState>().clone();
     assert_eq!(state.hovered_ui(), Some(lower));
     assert_eq!(state.focused_ui(), Some(lower));
     assert!(state.is_over_ui());

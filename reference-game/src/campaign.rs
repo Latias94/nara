@@ -90,7 +90,7 @@ pub(crate) struct Campaign {
 impl Campaign {
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
     pub fn load(store: SaveStore<FileSaveBackend>, slot: &str) -> Result<Self, SaveError> {
-        let save = ManagedSaveSlot::with_store(progress_config(slot)?, store);
+        let save = ManagedSaveSlot::with_store_blocking(progress_config(slot)?, store);
         if let SaveSlotStatus::Error(error) = save.status() {
             eprintln!("Night Relay could not load progress: {error}");
         }
@@ -163,6 +163,16 @@ impl Campaign {
             if let Err(error) = save.checkpoint(self.progress) {
                 eprintln!("Night Relay could not save progress: {error}");
             }
+            if let Some(saved) = save.snapshot() {
+                self.progress = self.progress.merged(*saved);
+            }
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), test))]
+    pub(crate) fn flush_save_blocking(&mut self) {
+        if let Some(save) = &mut self.save {
+            let _ = save.flush_blocking();
             if let Some(saved) = save.snapshot() {
                 self.progress = self.progress.merged(*saved);
             }
@@ -255,8 +265,10 @@ mod tests {
     fn desktop_progress_merges_bests_and_retries_a_stale_revision() {
         let backend = MemorySaveBackend::default();
         let config = progress_config("progress").unwrap();
-        let mut slot =
-            ManagedSaveSlot::with_store(config.clone(), SaveStore::with_backend(backend.clone()));
+        let mut slot = ManagedSaveSlot::with_store_blocking(
+            config.clone(),
+            SaveStore::with_backend(backend.clone()),
+        );
         let remote = SaveStore::with_backend(backend);
         let remote_progress = SaveSnapshot {
             sector_one_best_ms: Some(5_000),
@@ -265,7 +277,7 @@ mod tests {
         let remote_commit = remote
             .commit(&config.slot, None, SaveOperationId(1), &remote_progress)
             .unwrap();
-        slot.checkpoint(SaveSnapshot {
+        slot.checkpoint_blocking(SaveSnapshot {
             sector_one_best_ms: Some(4_000),
             sector_two_best_ms: None,
         })
@@ -291,8 +303,10 @@ mod tests {
     fn progress_recovers_lost_receipts_and_retries_in_unscaled_time() {
         let backend = MemorySaveBackend::default();
         let config = progress_config("progress").unwrap();
-        let mut slot =
-            ManagedSaveSlot::with_store(config.clone(), SaveStore::with_backend(backend.clone()));
+        let mut slot = ManagedSaveSlot::with_store_blocking(
+            config.clone(),
+            SaveStore::with_backend(backend.clone()),
+        );
         let local = SaveSnapshot {
             sector_one_best_ms: Some(4_000),
             sector_two_best_ms: None,
@@ -300,17 +314,18 @@ mod tests {
         backend
             .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
             .unwrap();
-        slot.checkpoint(local).unwrap();
+        slot.checkpoint_blocking(local).unwrap();
         let first = slot.last_receipt().unwrap();
         backend.fail_next_commit(MemorySaveFault::Blocked).unwrap();
         let next = SaveSnapshot {
             sector_two_best_ms: Some(7_000),
             ..local
         };
-        assert!(slot.checkpoint(next).is_err());
+        assert!(slot.checkpoint_blocking(next).is_err());
         assert_eq!(slot.snapshot(), Some(&local));
         assert_eq!(slot.last_receipt(), Some(first));
         slot.poll(Duration::from_secs(1));
+        slot.flush_blocking().unwrap();
         assert_eq!(slot.snapshot(), Some(&next));
         assert_eq!(
             slot.last_receipt().unwrap().revision.revision,
@@ -342,8 +357,10 @@ mod tests {
         let backend = MemorySaveBackend::default();
         let config = progress_config("progress").unwrap();
         let store = SaveStore::with_backend(backend.clone());
-        let mut slot =
-            ManagedSaveSlot::with_store(config.clone(), SaveStore::with_backend(backend.clone()));
+        let mut slot = ManagedSaveSlot::with_store_blocking(
+            config.clone(),
+            SaveStore::with_backend(backend.clone()),
+        );
         for (index, fault) in [MemorySaveFault::Indeterminate, MemorySaveFault::Abort]
             .into_iter()
             .enumerate()
@@ -353,7 +370,7 @@ mod tests {
                 sector_two_best_ms: (index > 0).then_some(7_500),
             };
             backend.fail_next_commit(fault).unwrap();
-            slot.checkpoint(progress).unwrap();
+            slot.checkpoint_blocking(progress).unwrap();
             assert_eq!(slot.status(), &SaveSlotStatus::Ready);
             let receipt = slot.last_receipt().unwrap();
             assert_eq!(receipt.revision.revision, index as u64 + 1);
@@ -405,7 +422,7 @@ mod tests {
         let memory = MemorySaveBackend::default();
         let blocked = Arc::new(AtomicBool::new(true));
         let config = progress_config("progress").unwrap();
-        let mut slot = ManagedSaveSlot::with_store(
+        let mut slot = ManagedSaveSlot::with_store_blocking(
             config.clone(),
             SaveStore::with_backend(DelayedRecovery {
                 memory: memory.clone(),
@@ -419,7 +436,10 @@ mod tests {
         memory
             .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
             .unwrap();
-        assert!(matches!(slot.checkpoint(local), Err(SaveError::Blocked)));
+        assert!(matches!(
+            slot.checkpoint_blocking(local),
+            Err(SaveError::Blocked)
+        ));
         assert!(slot.last_receipt().is_none());
 
         let store = SaveStore::with_backend(memory);
@@ -436,6 +456,7 @@ mod tests {
         }
         blocked.store(false, Ordering::Relaxed);
         slot.poll(Duration::from_secs(1));
+        slot.flush_blocking().unwrap();
         let loaded = block_on(store.load_async::<SaveSnapshot>(&config.slot)).unwrap();
         assert_eq!(loaded.value, Some(local.merged(remote)));
         assert_eq!(slot.status(), &SaveSlotStatus::Ready);
@@ -448,7 +469,7 @@ mod tests {
         let memory = MemorySaveBackend::default();
         let blocked = Arc::new(AtomicBool::new(true));
         let config = progress_config("progress").unwrap();
-        let mut slot = ManagedSaveSlot::with_store(
+        let mut slot = ManagedSaveSlot::with_store_blocking(
             config.clone(),
             SaveStore::with_backend(DelayedRecovery {
                 memory: memory.clone(),
@@ -462,7 +483,10 @@ mod tests {
             sector_one_best_ms: Some(5_000),
             sector_two_best_ms: None,
         };
-        assert!(matches!(slot.checkpoint(first), Err(SaveError::Blocked)));
+        assert!(matches!(
+            slot.checkpoint_blocking(first),
+            Err(SaveError::Blocked)
+        ));
         assert!(slot.last_receipt().is_none());
 
         let latest = SaveSnapshot {
@@ -470,7 +494,7 @@ mod tests {
             sector_two_best_ms: Some(7_500),
         };
         blocked.store(false, Ordering::Relaxed);
-        slot.checkpoint(latest).unwrap();
+        slot.checkpoint_blocking(latest).unwrap();
         let store = SaveStore::with_backend(memory);
         let loaded = block_on(store.load_async::<SaveSnapshot>(&config.slot)).unwrap();
         assert_eq!(loaded.value, Some(latest));
@@ -500,8 +524,10 @@ mod tests {
                 },
             )
             .unwrap();
-        let mut slot =
-            ManagedSaveSlot::with_store(config.clone(), SaveStore::with_backend(backend));
+        let mut slot = ManagedSaveSlot::with_store_blocking(
+            config.clone(),
+            SaveStore::with_backend(backend),
+        );
         let invalid = WrongSchema {
             label: "invalid".into(),
         };
@@ -511,8 +537,9 @@ mod tests {
             sector_one_best_ms: Some(4_500),
             sector_two_best_ms: None,
         };
-        assert!(slot.checkpoint(edited).is_err());
+        assert!(slot.checkpoint_blocking(edited).is_err());
         slot.poll(Duration::from_secs(1));
+        let _ = slot.flush_blocking();
         assert!(matches!(slot.status(), SaveSlotStatus::Error(_)));
         assert!(slot.last_receipt().is_none());
         assert_eq!(
@@ -527,6 +554,7 @@ mod tests {
         };
         let receipt = store.save(key, &repaired).unwrap();
         slot.poll(Duration::from_secs(1));
+        slot.flush_blocking().unwrap();
         assert_eq!(slot.status(), &SaveSlotStatus::Ready);
         assert_eq!(slot.snapshot(), Some(&edited.merged(repaired)));
         assert_eq!(
@@ -546,14 +574,16 @@ mod tests {
             sector_two_best_ms: Some(9_000),
         };
         store.save(key, &baseline).unwrap();
-        let mut slot =
-            ManagedSaveSlot::with_store(config.clone(), SaveStore::with_backend(backend));
+        let mut slot = ManagedSaveSlot::with_store_blocking(
+            config.clone(),
+            SaveStore::with_backend(backend),
+        );
         let better = SaveSnapshot {
             sector_one_best_ms: Some(4_000),
             sector_two_best_ms: Some(7_000),
         };
         let remote = store.save(key, &better).unwrap();
-        slot.checkpoint(SaveSnapshot {
+        slot.checkpoint_blocking(SaveSnapshot {
             sector_one_best_ms: Some(5_000),
             ..baseline
         })

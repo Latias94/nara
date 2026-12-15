@@ -25,7 +25,7 @@ pub(super) fn verify(renderer: Renderer) -> Result<(), Box<dyn Error>> {
     let extent = Extent2d::new(2 * VIEW_SIDE, VIEW_SIDE).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle()?, extent)?;
     let mut app = App::new();
-    app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
+    app.add_plugins(DefaultPlugins::offscreen())?;
     let target = RenderTarget::Image(image.image());
     let world = app.world_mut()?;
     // The renderer already owns the stock passes and the depth probe used by this world.

@@ -90,7 +90,7 @@ pub(super) fn studio_camera(
 }
 
 pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
-    app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
+    app.add_plugins(DefaultPlugins::offscreen())?;
     let extent = Extent2d::new(320, 240).unwrap();
     let mut builder = offscreen_builder(app, extent, None)?;
     let target = RenderTarget::Image(builder.primary_image().image());

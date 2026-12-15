@@ -845,3 +845,82 @@ fn runtime_localization_source_mode_respects_authoring_feature() {
         ));
     }
 }
+
+#[cfg(all(feature = "runtime", feature = "cooked"))]
+#[test]
+fn mounted_locale_conflicts_prefer_priority_then_product_ref_deterministically() {
+    use std::time::Duration;
+
+    use nara_app::App;
+    use nara_asset::{
+        AssetAppExt, AssetPlugin, Assets, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
+        allocate_anonymous_handle, load_asset_sync,
+        source::{MemoryAssetSource, asset_id_path},
+    };
+    use nara_content::loc::LocalizationPlugin;
+    use nara_core::AssetId;
+
+    let id_low: AssetId = "20000000-0000-0000-0000-000000000001".parse().unwrap();
+    let id_high: AssetId = "20000000-0000-0000-0000-000000000002".parse().unwrap();
+    let mut files = MemoryAssetSource::new();
+    files
+        .insert(
+            &asset_id_path(id_low),
+            catalog("fr", &[], &[("hello", text("Low"))])
+                .encode_cooked()
+                .unwrap(),
+        )
+        .unwrap();
+    files
+        .insert(
+            &asset_id_path(id_high),
+            catalog("fr", &[], &[("hello", text("High"))])
+                .encode_cooked()
+                .unwrap(),
+        )
+        .unwrap();
+
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, LocalizationPlugin)).unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
+        RuntimeAssetMode::Cooked,
+        files,
+        [
+            (id_low, NpakEntryKind::LocalizationCatalog),
+            (id_high, NpakEntryKind::LocalizationCatalog),
+        ],
+    ))
+    .unwrap();
+
+    let anon = allocate_anonymous_handle().unwrap();
+    assert!(
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Assets<LocalizationCatalog>>()
+            .insert(anon, catalog("fr", &[], &[("hello", text("Anon"))]))
+            .is_none()
+    );
+    let handle_high =
+        load_asset_sync::<LocalizationCatalog>(app.world_mut().unwrap(), id_high).unwrap();
+    let handle_low =
+        load_asset_sync::<LocalizationCatalog>(app.world_mut().unwrap(), id_low).unwrap();
+    {
+        let mut loc = app.world_mut().unwrap().resource_mut::<Localization>();
+        loc.set_locale(locale("fr"));
+        assert!(loc.mount(anon));
+        assert!(loc.mount(handle_high));
+        assert!(loc.mount(handle_low));
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    // Product-backed catalogs beat anonymous handles, and lower stable AssetProductRef wins ties.
+    assert_eq!(app.world().resource::<Localization>().tr("hello"), "Low");
+
+    // Explicit higher priority overrides product-ref ordering immediately.
+    {
+        let mut loc = app.world_mut().unwrap().resource_mut::<Localization>();
+        assert!(loc.set_mount_priority(handle_high, 10));
+        assert_eq!(loc.tr("hello"), "High");
+        assert!(loc.set_mount_priority(anon, 20));
+        assert_eq!(loc.tr("hello"), "Anon");
+    }
+}

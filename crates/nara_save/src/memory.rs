@@ -54,6 +54,10 @@ impl MemorySaveBackend {
 }
 
 impl SaveBackend for MemorySaveBackend {
+    fn backend_name(&self) -> &'static str {
+        "memory"
+    }
+
     fn capabilities(&self) -> SaveCapabilities {
         SaveCapabilities {
             writable: true,

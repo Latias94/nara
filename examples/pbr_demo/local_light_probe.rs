@@ -5,7 +5,7 @@ use nara::{prelude::*, render3d::geometry};
 use super::{offscreen_builder, read_pixels};
 
 pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
-    app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
+    app.add_plugins(DefaultPlugins::offscreen())?;
     let extent = Extent2d::new(192, 144).unwrap();
     let mut builder = offscreen_builder(app, extent, Some(2))?;
     let target = RenderTarget::Image(builder.primary_image().image());

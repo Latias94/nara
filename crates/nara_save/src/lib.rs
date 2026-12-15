@@ -53,7 +53,8 @@ pub mod prelude {
     ))]
     pub use crate::manager::{
         LastWriteWins, ManagedSaveSlot, RegisterSaveSlotError, ReplacedSaveSlot, SaveAppExt,
-        SaveManager, SaveManagerConfig, SaveMerge, SavePlugin, SaveSlotStatus,
+        SaveManager, SaveManagerConfig, SaveMerge, SavePlugin, SaveRequestState, SaveSlotStatus,
+        SaveStorageIdentity,
     };
     #[cfg(any(unix, windows))]
     pub use crate::{FileSaveBackend, manager::DesktopSaveSlot};
@@ -181,6 +182,11 @@ pub struct SaveCommitReceipt {
 /// acknowledges publication. Dropping an in-flight future need not cancel publication.
 pub trait SaveBackend {
     fn capabilities(&self) -> SaveCapabilities;
+
+    /// Stable backend kind identifier used in [`manager::SaveStorageIdentity`].
+    fn backend_name(&self) -> &'static str {
+        "custom"
+    }
 
     /// An empty slot can carry revision zero when its storage incarnation is known.
     /// `None` means no slot and no observed incarnation. A tombstone has a positive revision.

@@ -2523,3 +2523,65 @@ fn live_retired_transactions_stay_bounded_after_ten_thousand_commits() {
         "retired transaction table grew unbounded: {retired}"
     );
 }
+
+#[test]
+fn rejected_host_projection_emits_ui_projection_rejection_message() {
+    #[derive(Resource)]
+    struct BadProjection(bool);
+
+    impl UiBindable for BadProjection {
+        const FIELDS: &'static [&'static str] = &["count"];
+
+        fn ui_field(&self, field: &str) -> Option<UiValue> {
+            (field == "count").then_some(UiValue::Bool(self.0))
+        }
+    }
+
+    let mut app = App::new();
+    let ui = mount_source(
+        &mut app,
+        r#"@fret(1)
+extern count: Int
+export component Hud() { frame }"#,
+    );
+    app.insert_resource(BadProjection(true))
+        .unwrap()
+        .bind_ui_resource::<BadProjection>(ui, "")
+        .unwrap();
+    let mut cursor = app
+        .world()
+        .resource::<Messages<super::UiProjectionRejection>>()
+        .get_cursor_current();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let rejections: Vec<_> = cursor
+        .read(
+            app.world()
+                .resource::<Messages<super::UiProjectionRejection>>(),
+        )
+        .cloned()
+        .collect();
+    assert_eq!(
+        rejections,
+        vec![super::UiProjectionRejection {
+            ui,
+            path: "count".into(),
+            value_kind: "bool",
+        }]
+    );
+}
+
+#[test]
+fn register_fallback_font_applies_to_existing_and_future_documents_and_deduplicates() {
+    let font_bytes = include_bytes!("../../assets/FiraSans-Regular.ttf");
+    let face = crate::FontFace::from_bytes(font_bytes.to_vec(), 0).unwrap();
+    let mut ui = Ui::default();
+    let first = UiDocument::from_fretb(include_bytes!("../fixtures/panel.fretb"), "Panel").unwrap();
+    let _first_id = ui.mount_overlay(first);
+    ui.register_fallback_font(face.clone());
+    ui.register_fallback_font(face);
+    assert_eq!(ui.fallback_fonts().len(), 1);
+    let second =
+        UiDocument::from_fretb(include_bytes!("../fixtures/panel.fretb"), "Panel").unwrap();
+    let second_id = ui.mount_overlay(second);
+    assert!(ui.document(second_id).is_some());
+}

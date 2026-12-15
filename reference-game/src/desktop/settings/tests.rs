@@ -82,11 +82,13 @@ fn settings_round_trip_writes_only_dirty_settings() {
     apply(&mut world).unwrap();
     let expected = world.resource::<Settings>().clone();
     save(&mut world).unwrap();
+    flush_settings_save(&mut world);
     let revision = block_on(observer.load_async::<SettingsSnapshot>(&settings_key))
         .unwrap()
         .revision
         .unwrap();
     save(&mut world).unwrap();
+    flush_settings_save(&mut world);
     assert_eq!(
         block_on(observer.load_async::<SettingsSnapshot>(&settings_key))
             .unwrap()
@@ -123,6 +125,15 @@ fn settings_round_trip_writes_only_dirty_settings() {
     }));
 }
 
+fn flush_settings_save(world: &mut World) {
+    if let Some(mut slot) = world.get_resource_mut::<ManagedSaveSlot<SettingsSnapshot>>() {
+        let _ = slot.flush_blocking();
+    }
+    if settle_save(world) {
+        apply(world).unwrap();
+    }
+}
+
 #[test]
 fn failed_save_keeps_the_edit_pending_for_retry() {
     let directory = tempfile::tempdir().unwrap();
@@ -133,10 +144,12 @@ fn failed_save_keeps_the_edit_pending_for_retry() {
 
     fs::write(&save_dir, []).unwrap();
     save(&mut world).unwrap();
+    flush_settings_save(&mut world);
     assert_eq!(world.resource::<Settings>().master, 0.25);
     fs::remove_file(&save_dir).unwrap();
 
     save(&mut world).unwrap();
+    flush_settings_save(&mut world);
     let mut reopened = World::new();
     install(&mut reopened, Some(SaveStore::in_dir(&save_dir))).unwrap();
     assert_eq!(reopened.resource::<Settings>().master, 0.25);
@@ -152,6 +165,7 @@ fn settings_remain_unsaved_until_the_matching_operation_receipt() {
     world.resource_mut::<Settings>().master = 0.25;
     fs::write(&root, []).unwrap();
     save(&mut world).unwrap();
+    flush_settings_save(&mut world);
     assert!(
         world
             .resource::<ManagedSaveSlot<SettingsSnapshot>>()
@@ -177,6 +191,7 @@ fn settings_remain_unsaved_until_the_matching_operation_receipt() {
     fs::remove_file(root).unwrap();
     world.resource_mut::<RealTime>().delta = Duration::from_secs(1);
     poll_save(&mut world).unwrap();
+    flush_settings_save(&mut world);
     let slot = world.resource::<ManagedSaveSlot<SettingsSnapshot>>();
     assert!(slot.last_receipt().is_some());
     let persisted = slot.snapshot().unwrap().clone().into_settings();
@@ -437,7 +452,7 @@ fn desktop_settings_reapplies_pending_edits_to_a_concurrent_save() {
         .save(SAVE_SLOT, &SettingsSnapshot::from(&Settings::default()))
         .unwrap();
     let config = save_config().unwrap();
-    let mut slot = ManagedSaveSlot::with_store(config, store);
+    let mut slot = ManagedSaveSlot::with_store_blocking(config, store);
     let saved = slot.snapshot().unwrap().clone().into_settings();
     let mut edited = saved.clone();
     edited.master = 0.25;
@@ -458,7 +473,7 @@ fn desktop_settings_reapplies_pending_edits_to_a_concurrent_save() {
         .save(SAVE_SLOT, &SettingsSnapshot::from(&remote))
         .unwrap();
 
-    slot.checkpoint(SettingsSnapshot::checkpoint(&edited, &saved, None))
+    slot.checkpoint_blocking(SettingsSnapshot::checkpoint(&edited, &saved, None))
         .unwrap();
     let edited = slot.snapshot().unwrap().clone().into_settings();
     assert_eq!(edited.master, 0.25);

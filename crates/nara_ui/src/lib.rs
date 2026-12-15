@@ -85,7 +85,7 @@ pub fn compile_fretb(source: &str) -> Result<Vec<u8>, fret_data::BlueprintError>
 pub use fret_devtools as devtools;
 #[cfg(feature = "runtime")]
 pub use {
-    binding::UiBindable,
+    binding::{UiBindable, UiProjectionRejection},
     document::UiDocument,
     font::FontFaceLoader,
     fret_core::{self as core, UiAction as FretAction},
@@ -110,8 +110,8 @@ pub use {
 pub use {
     input_route::UiNavigationRepeatSettings,
     native_ui::{
-        SCREEN_UI_PASS, UiCueEvent, UiInputSeat, UiInputSeats, UiPointerState, UiSounds,
-        WORLD_UI_PASS,
+        SCREEN_UI_PASS, UiCueEvent, UiInputSeat, UiInputSeats, UiPointerState, UiSeatFocusState,
+        UiSounds, WORLD_UI_PASS,
     },
     surface::WorldUiPresentation,
 };

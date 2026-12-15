@@ -16,12 +16,7 @@ struct ProbeParameters {
 }
 
 pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
-    app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
-    #[cfg(feature = "render-2d")]
-    app.add_plugins((
-        nara::render_core::image::ImagePreparePlugin,
-        nara::render2d::sprite_render::SpriteRenderPlugin,
-    ))?;
+    app.add_plugins(DefaultPlugins::offscreen())?;
     let extent = Extent2d::new(64, 64).unwrap();
     let mut builder = offscreen_builder(app, extent, Some(1))?;
     let image = builder.primary_image();
