@@ -801,3 +801,54 @@ fn window_pixel(gpu: &GpuContext, texture: &wgpu::Texture) -> [u8; 4] {
     let mapped = readback.slice(..).get_mapped_range().unwrap();
     (*mapped).try_into().unwrap()
 }
+
+#[test]
+fn mobile_upload_selects_only_enabled_formats_and_preserves_color_space() {
+    use ImageFormat::*;
+    use wgpu::{Features as F, TextureFormat as T};
+    for (i, format) in [
+        Etc2Rgb8Unorm,
+        Etc2Rgb8UnormSrgb,
+        Etc2Rgba8Unorm,
+        Etc2Rgba8UnormSrgb,
+        Astc4x4Unorm,
+        Astc4x4UnormSrgb,
+        Astc6x6Unorm,
+        Astc6x6UnormSrgb,
+        Astc8x8Unorm,
+        Astc8x8UnormSrgb,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let side = format.block_width();
+        let color = format.mobile_color_space().unwrap();
+        let make = |w| {
+            ImageAsset::new(
+                ImageExtent::new(w, side),
+                format,
+                color,
+                vec![0; format.bytes_per_block() as usize],
+            )
+            .unwrap()
+        };
+        let image = make(side);
+        let features = if i < 4 {
+            F::TEXTURE_COMPRESSION_ETC2
+        } else {
+            F::TEXTURE_COMPRESSION_ASTC
+        };
+        let native = upload_format(&image, features);
+        assert_eq!(native.required_features(), features);
+        assert_eq!(native.is_srgb(), i % 2 == 1);
+        assert_eq!(native.block_dimensions(), (side, side));
+        assert_eq!(native.block_copy_size(None), Some(format.bytes_per_block()));
+        let fallback = if i % 2 == 0 {
+            T::Rgba8Unorm
+        } else {
+            T::Rgba8UnormSrgb
+        };
+        assert_eq!(upload_format(&image, F::all() - features), fallback);
+        assert_eq!(upload_format(&make(side - 1), features), fallback);
+    }
+}

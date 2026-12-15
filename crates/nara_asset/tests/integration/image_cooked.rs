@@ -462,3 +462,53 @@ mod png {
         }
     }
 }
+
+#[test]
+fn mobile_random_access_is_independent_of_a_corrupted_base_level() {
+    use nara_asset::image::{ImageMip, decode_block_compressed_to_rgba8};
+    let extent = ImageExtent::new(72, 72);
+    for (format, block, expected) in [
+        (
+            ImageFormat::Astc6x6UnormSrgb,
+            vec![
+                252, 253, 255, 255, 255, 255, 255, 255, 0, 21, 0, 22, 0, 23, 0, 255,
+            ],
+            [21, 22, 23, 255],
+        ),
+        (
+            ImageFormat::Etc2Rgb8UnormSrgb,
+            vec![17, 34, 51, 0, 0, 0, 0, 0],
+            [19, 36, 53, 255],
+        ),
+    ] {
+        let side = 72 / format.block_width();
+        let image = ImageAsset::with_mips(
+            extent,
+            format,
+            ImageColorSpace::Srgb,
+            2,
+            block.repeat((side * side * 5 / 4) as usize),
+        )
+        .unwrap();
+        for codec in [NimgCompression::Lz4, NimgCompression::Zstd] {
+            let mut bytes = encode(&image, codec);
+            let header = ImageAsset::inspect_cooked(&bytes).unwrap();
+            let base = header.mip(0).unwrap();
+            assert!(base.is_compressed());
+            let start = HEADER + 2 * ROW;
+            let end = start + base.stored_len as usize;
+            bytes[start..end].fill(255);
+            assert!(ImageAsset::from_cooked(&bytes).is_err());
+            let mip = ImageAsset::decode_cooked_mip(&bytes, 1).unwrap();
+            let pixels = decode_block_compressed_to_rgba8(
+                format,
+                ImageMip {
+                    extent: ImageExtent::new(36, 36),
+                    bytes: &mip,
+                },
+            )
+            .unwrap();
+            assert_eq!(pixels, expected.repeat(36 * 36));
+        }
+    }
+}

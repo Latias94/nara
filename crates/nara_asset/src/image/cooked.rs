@@ -269,6 +269,17 @@ impl ImageAsset {
             2 => ImageFormat::Bc4,
             3 => ImageFormat::Bc5,
             4 => ImageFormat::Bc7,
+            5 => ImageFormat::Etc2Rgb8Unorm,
+            6 => ImageFormat::Etc2Rgb8UnormSrgb,
+            7 => ImageFormat::Etc2Rgba8Unorm,
+            8 => ImageFormat::Etc2Rgba8UnormSrgb,
+            9 => ImageFormat::Astc4x4Unorm,
+            10 => ImageFormat::Astc4x4UnormSrgb,
+            11 => ImageFormat::Astc6x6Unorm,
+            12 => ImageFormat::Astc6x6UnormSrgb,
+            13 => ImageFormat::Astc8x8Unorm,
+            14 => ImageFormat::Astc8x8UnormSrgb,
+
             _ => return Err(CookedImageError::InvalidHeader("unknown pixel format")),
         };
         let color_space = match reader.u8().map_err(truncated)? {

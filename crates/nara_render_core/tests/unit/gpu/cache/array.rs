@@ -1,5 +1,5 @@
 #[cfg(not(target_family = "wasm"))]
-use super::super::bc;
+use super::super::{bc, image_format};
 use nara_asset::image::{ImageColorSpace, ImageExtent, ImageFormat};
 
 use super::*;
@@ -254,6 +254,60 @@ mod native {
         assert_eq!(work.total_uploaded_bytes, (14 * row) as u64);
         assert_eq!(work.created_texture_calls, 1);
         assert_eq!(sample(&gpu, &view), values.concat());
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU compute adapter"]
+    fn mobile_array_fallback_samples_all_mips_and_layers() {
+        let gpu = no_bc_gpu();
+        let _scopes = lock_error_scopes();
+        let scope = gpu.device().push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut cache = GpuImageCache::new(&gpu, "mobile array", 4);
+        for format in [ImageFormat::Astc6x6Unorm, ImageFormat::Etc2Rgb8Unorm] {
+            let side = format.block_width();
+            let layers = Arc::from([1u8, 5].map(|base| {
+                let bytes = (base..base + 3)
+                    .flat_map(|v| {
+                        if side == 6 {
+                            vec![
+                                252,
+                                253,
+                                255,
+                                255,
+                                255,
+                                255,
+                                255,
+                                255,
+                                0,
+                                v * 17 + 2,
+                                0,
+                                0,
+                                0,
+                                0,
+                                255,
+                                255,
+                            ]
+                        } else {
+                            vec![17 * v, 0, 0, 0, 0, 0, 0, 0]
+                        }
+                    })
+                    .collect();
+                ImageAsset::with_mips(
+                    ImageExtent::new(side, side),
+                    format,
+                    ImageColorSpace::Linear,
+                    3,
+                    bytes,
+                )
+                .unwrap()
+            }));
+            let mut work = WgpuNativeWorkStats::default();
+            let view = cache.array_view(&gpu, &mut work, &layers, 1).unwrap();
+            assert_eq!(view.texture().format(), wgpu::TextureFormat::Rgba8Unorm);
+            assert_eq!(sample(&gpu, &view), [19, 36, 53, 87, 104, 121]);
+            assert_eq!(work.created_texture_calls, 1);
+        }
+        assert!(pollster::block_on(scope.pop()).is_none());
     }
 
     fn sample(gpu: &GpuContext, view: &wgpu::TextureView) -> Vec<u8> {

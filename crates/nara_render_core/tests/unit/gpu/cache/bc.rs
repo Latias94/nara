@@ -29,7 +29,7 @@ fn strips_match_reference_blocks_at_every_texel() {
                     ImageFormat::Bc4 => bcdec_rs::bc4(&block, &mut decoded, 4, false),
                     ImageFormat::Bc5 => bcdec_rs::bc5(&block, &mut decoded, 8, false),
                     ImageFormat::Bc7 => bcdec_rs::bc7(&block, &mut decoded, 16),
-                    ImageFormat::Rgba8 => unreachable!(),
+                    _ => unreachable!("test covers BC blocks"),
                 }
                 decoded
             });
@@ -77,4 +77,53 @@ fn strips_match_reference_blocks_at_every_texel() {
             assert_eq!(decoder.scratch.as_ref().unwrap().len(), STRIP_BUDGET);
         }
     }
+}
+
+#[test]
+fn mobile_strips_crop_partial_blocks_with_one_row_per_frame() {
+    use nara_asset::image::decode_block_compressed_to_rgba8;
+    let mut decoder = StripDecoder::default();
+    for format in [
+        ImageFormat::Etc2Rgb8Unorm,
+        ImageFormat::Etc2Rgba8UnormSrgb,
+        ImageFormat::Astc4x4Unorm,
+        ImageFormat::Astc6x6UnormSrgb,
+        ImageFormat::Astc8x8Unorm,
+    ] {
+        let side = format.block_width();
+        let extent = ImageExtent::new(side + 1, side + 3);
+        let mut bytes = Vec::new();
+        for v in [17, 34, 51, 68] {
+            let block = [
+                252, 253, 255, 255, 255, 255, 255, 255, 0, v, 0, v, 0, v, 255, 255,
+            ];
+            bytes.extend_from_slice(&block[16 - format.bytes_per_block() as usize..]);
+        }
+        let mip = ImageMip {
+            extent,
+            bytes: &bytes,
+        };
+        let reference = decode_block_compressed_to_rgba8(format, mip).unwrap();
+        let pitch = extent.width as usize * 4;
+        for y in 0..extent.height {
+            let strip = decoder
+                .decode(format, mip, y, ROW_ALIGNMENT)
+                .unwrap()
+                .unwrap();
+            assert_eq!(strip.rows, 1);
+            assert_eq!(
+                &strip.bytes[..pitch],
+                &reference[y as usize * pitch..][..pitch]
+            );
+        }
+    }
+    let invalid = ImageMip {
+        extent: ImageExtent::new(4, 4),
+        bytes: &[0; 16],
+    };
+    assert!(
+        decoder
+            .decode(ImageFormat::Astc4x4Unorm, invalid, 0, ROW_ALIGNMENT)
+            .is_err()
+    );
 }

@@ -261,7 +261,9 @@ impl GpuContext {
             ),
         });
         let supported_features = adapter.features();
-        let optional_features = wgpu::Features::TEXTURE_COMPRESSION_BC;
+        let optional_features = wgpu::Features::TEXTURE_COMPRESSION_BC
+            | wgpu::Features::TEXTURE_COMPRESSION_ETC2
+            | wgpu::Features::TEXTURE_COMPRESSION_ASTC;
         #[cfg(feature = "timestamp-support")]
         let optional_features = if cfg!(feature = "gpu-timestamps") || render_stats_enabled() {
             optional_features

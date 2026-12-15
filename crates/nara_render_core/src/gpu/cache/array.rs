@@ -2,7 +2,7 @@ use std::sync::{Arc, atomic::Ordering};
 
 use super::{
     GpuContext, GpuImageCache, ImageAsset, ImageContentHash, StagedImage, StripProgress,
-    WgpuNativeWorkStats, WgpuRenderError, create_image_texture, image_format, make_pending_space,
+    WgpuNativeWorkStats, WgpuRenderError, create_image_texture, make_pending_space, upload_format,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -48,11 +48,7 @@ impl GpuImageCache {
             ));
         }
 
-        let bc = context
-            .device()
-            .features()
-            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
-        let format = image_format(first.format(), first.color_space(), bc);
+        let format = upload_format(first, context.device().features());
         let pitch = self.start_strip_upload(first, format, frame)?;
         let mut staged = if let Some(staged) = self.pending_arrays.remove(&key) {
             staged

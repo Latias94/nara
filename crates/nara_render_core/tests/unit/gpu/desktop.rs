@@ -23,20 +23,6 @@ fn a1_fake_windows_skip_non_ready_surfaces_and_reject_stale_geometry() {
     use nara_window::{WindowImeRect, WindowImeState, backend::WindowHandleProvider};
     use std::sync::atomic::AtomicBool;
 
-    struct FakeNative;
-
-    impl wgpu::rwh::HasWindowHandle for FakeNative {
-        fn window_handle(&self) -> Result<wgpu::rwh::WindowHandle<'_>, wgpu::rwh::HandleError> {
-            Err(wgpu::rwh::HandleError::NotSupported)
-        }
-    }
-
-    impl wgpu::rwh::HasDisplayHandle for FakeNative {
-        fn display_handle(&self) -> Result<wgpu::rwh::DisplayHandle<'_>, wgpu::rwh::HandleError> {
-            Err(wgpu::rwh::HandleError::NotSupported)
-        }
-    }
-
     let handles = BackendWindowHandles::default();
     let extent = WindowResolution::new(1152, 768);
     let first = WindowId::PRIMARY;
@@ -685,4 +671,66 @@ fn render_stats_enables_desktop_pass_timing() {
     stats.start -= Duration::from_secs(1);
     stats.record(renderer, 1);
     assert_eq!(stats.presents, 0);
+}
+
+struct FakeNative;
+
+impl wgpu::rwh::HasWindowHandle for FakeNative {
+    fn window_handle(&self) -> Result<wgpu::rwh::WindowHandle<'_>, wgpu::rwh::HandleError> {
+        Err(wgpu::rwh::HandleError::NotSupported)
+    }
+}
+
+impl wgpu::rwh::HasDisplayHandle for FakeNative {
+    fn display_handle(&self) -> Result<wgpu::rwh::DisplayHandle<'_>, wgpu::rwh::HandleError> {
+        Err(wgpu::rwh::HandleError::NotSupported)
+    }
+}
+
+#[test]
+fn resumed_surface_retries_only_the_replaced_window_on_the_same_frame() {
+    use nara_window::backend::WindowHandleProvider;
+    let provider = || WindowHandleProvider::new(Arc::new(FakeNative));
+    let id = WindowId::PRIMARY;
+    let sibling = WindowId::new(42);
+    let handles = BackendWindowHandles::default();
+    let mut world = World::new();
+    let mut driver = DesktopPresentationDriver {
+        last_frame: Some(12),
+        ..Default::default()
+    };
+    for window in [id, sibling] {
+        handles.insert(window, provider()).unwrap();
+        driver.surfaces.insert(window, SurfaceSlot::default());
+    }
+    let (_other, sibling_lease) = handles.acquire_surface(sibling).unwrap().into_parts();
+    let (old, stale) = handles.acquire_surface(id).unwrap().into_parts();
+    let before = stale.ready().unwrap().stamp;
+    driver.surfaces.get_mut(&id).unwrap().retry =
+        SurfaceRetry::after_attempt(before, Instant::now());
+    handles.detach_surface(id).unwrap();
+    handles
+        .reattach_surface(id, provider(), WindowResolution::default())
+        .unwrap();
+    assert!(
+        driver
+            .sync_surfaces(&mut world, &handles)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(driver.surfaces[&id].retry.is_none());
+    drop(old);
+    let targets = driver.sync_surfaces(&mut world, &handles).unwrap();
+    assert_eq!(targets, HashSet::from([RenderTarget::Window(id)]));
+    assert!(
+        driver
+            .sync_surfaces(&mut world, &handles)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(driver.last_frame, Some(12));
+    let (_owner, lease) = handles.acquire_surface(id).unwrap().into_parts();
+    assert!(lease.ready().unwrap().stamp.binding > before.binding);
+    assert!(sibling_lease.can_acquire_frame());
+    assert!(!stale.can_acquire_frame());
 }
