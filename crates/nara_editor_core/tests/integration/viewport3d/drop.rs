@@ -3,8 +3,8 @@ use nara_core::{AssetId, EntityUuid, Quat, Vec2, Vec3, vfs::VfsPath};
 use nara_editor_core::{
     EditorDocument, EditorError, EditorRegistry, EditorSession,
     viewport3d::{
-        AssetDropError3D, GridSnap3d, PanelPoint, PanelSize, PlacementPreview3D,
-        PlacementSurface3D, ViewportCamera3D, ViewportProjection3D, commit_asset_drop_3d,
+        AssetDropError3D, GridSnap, PanelPoint, PanelSize, PlacementPreview3D, PlacementSurface3D,
+        ViewportCamera3D, ViewportProjection3D, commit_asset_drop_3d,
     },
 };
 #[cfg(any(unix, windows))]
@@ -82,7 +82,7 @@ fn ground_placement_intersects_and_snaps_in_world_coordinates() {
         camera(),
         PanelPoint(Vec2::new(126.0, 84.0)),
         None,
-        GridSnap3d::new(0.5),
+        GridSnap::new(0.5),
     )
     .unwrap();
     assert_eq!(snapped.position(), Vec3::new(1.5, 0.0, -1.0));
@@ -97,7 +97,7 @@ fn tilted_surface_keeps_the_snapped_preview_on_the_support_plane() {
     };
     let cursor = camera.world_to_panel(surface.point).unwrap().0;
     let preview =
-        PlacementPreview3D::project(camera, cursor, Some(surface), GridSnap3d::new(0.5)).unwrap();
+        PlacementPreview3D::project(camera, cursor, Some(surface), GridSnap::new(0.5)).unwrap();
     assert!(
         (preview.position() - surface.point)
             .dot(preview.normal())

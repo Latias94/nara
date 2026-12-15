@@ -11,10 +11,11 @@ mod transform;
 
 use nara_core::{Mat3, Vec2};
 
+pub use crate::viewport_common::{AngleSnap, GizmoSnap, GizmoTransformError, GridSnap, ScaleSnap};
 pub use gizmo::{
     Gizmo2D, GizmoAxes2D, GizmoDelta2D, GizmoDrag2D, GizmoGeometry2D, GizmoHandle, GizmoRing2D,
 };
-pub use picking::{LocalBounds2D, PickCandidate2D};
+pub use picking::{LocalBounds2D, PickCandidate2D, pick_box_2d};
 pub use transform::GizmoSelection2D;
 
 const FLIP_Y: Vec2 = Vec2::new(1.0, -1.0);
@@ -96,10 +97,14 @@ impl ViewportCamera2D {
     /// or result.
     #[must_use]
     pub fn world_to_panel(self, point: WorldPoint) -> Option<PanelPoint> {
+        finite_vec2(Vec2::from_array(self.project(point).map(|x| x as f32))).map(PanelPoint)
+    }
+
+    fn project(self, point: WorldPoint) -> [f64; 2] {
         let offset = point.0.as_dvec2() - self.center.0.as_dvec2();
         let panel =
             offset * FLIP_Y.as_dvec2() * f64::from(self.zoom) + self.panel_size.0.as_dvec2() * 0.5;
-        finite_vec2(panel.as_vec2()).map(PanelPoint)
+        panel.to_array()
     }
 
     /// Unprojects a logical pane position without clipping it to the pane.
@@ -157,34 +162,6 @@ pub enum ToolMode {
     Rotate,
     Scale,
     TileBrush,
-}
-
-/// A square grid with positive spacing in world units.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GridSnap2D(f32);
-
-impl GridSnap2D {
-    #[must_use]
-    pub fn new(step: f32) -> Option<Self> {
-        (step.is_finite() && step > 0.0).then_some(Self(step))
-    }
-
-    #[must_use]
-    pub const fn step(self) -> f32 {
-        self.0
-    }
-
-    /// Rounds to the nearest world grid intersection, with ties away from zero.
-    #[must_use]
-    pub fn snap_point(self, point: WorldPoint) -> Option<WorldPoint> {
-        let snapped = point.0.as_dvec2().map(|value| self.snap_distance(value));
-        finite_vec2(snapped.as_vec2()).map(WorldPoint)
-    }
-
-    fn snap_distance(self, distance: f64) -> f64 {
-        let step = f64::from(self.0);
-        (distance / step).round() * step
-    }
 }
 
 fn finite_vec2(value: Vec2) -> Option<Vec2> {

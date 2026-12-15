@@ -20,9 +20,7 @@ impl NavMesh2dQuery {
     }
 
     pub(crate) fn checkpoint_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.generation, &other.generation)
-            && self.binding == other.binding
-            && self.bound_handle == other.bound_handle
+        Arc::ptr_eq(&self.generation, &other.generation) && self.binding == other.binding
     }
 
     pub(crate) fn write_digest(&self, digest: &mut CanonicalDigest) {

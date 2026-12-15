@@ -93,10 +93,7 @@ impl NavAgent3d {
                 digest.push_bool(query.is_some_and(|query| {
                     Arc::ptr_eq(&plan.surface_revision, query.carve_revision())
                 }));
-                digest.push_bool(plan.has_mesh);
-                digest.push_u64(plan.area_mask.0);
-                digest.push_f32(plan.max_snap_distance)?;
-                digest.push_bool(plan.auto_repath);
+                plan.policy.write_digest(digest)?;
                 digest.push_bool(plan.waiting_for_surface);
             }
             Some(PlanStamp::Tiled(plan)) => {
@@ -111,9 +108,7 @@ impl NavAgent3d {
                 digest.push_bool(tiled.is_some_and(|tiled| {
                     Arc::ptr_eq(&plan.surface_publication, tiled.surface_publication())
                 }));
-                digest.push_u64(plan.area_mask.0);
-                digest.push_f32(plan.max_snap_distance)?;
-                digest.push_bool(plan.auto_repath);
+                plan.policy.write_digest(digest)?;
                 digest.push_bool(plan.needs_search);
                 digest.push_bool(plan.waiting_for_surface);
                 plan.watch.write_digest(digest);

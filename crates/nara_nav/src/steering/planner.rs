@@ -5,7 +5,10 @@ use std::sync::Arc;
 use glam::DVec3;
 use nara_core::Vec3;
 
-use crate::{NavMesh3dQuery, NavQueryFilter, RepathBudget, TiledNavMesh3d};
+use crate::{
+    NavMesh3dQuery, NavQueryFilter, TiledNavMesh3d,
+    repath::{Invalidation, RepathPolicy, RepathRequest},
+};
 
 use crate::tiled::query::{CorridorCursor, SearchWatch};
 
@@ -36,7 +39,7 @@ impl NavAgent3d {
         filter: &NavQueryFilter,
         position: Vec3,
         dt: f64,
-        budget: &mut RepathBudget,
+        budget: &mut RepathRequest<'_>,
     ) -> Option<Steering> {
         if let Some((expected, cursor)) = self.external_step.take()
             && waypoint_reached(expected, position.as_dvec3())
@@ -148,13 +151,31 @@ impl NavAgent3d {
         }
     }
 
+    fn policy(&self) -> RepathPolicy {
+        RepathPolicy {
+            area_mask: self.area_mask,
+            max_snap_distance: self.max_snap_distance,
+            auto_repath: self.auto_repath,
+        }
+    }
+
+    // Changing the backend is a surface update, not an explicit goal. Preserve pending
+    // first projections and policy changes even while all streamed tiles are unloaded.
+    fn previous_request(&self) -> (Option<RepathPolicy>, bool) {
+        match &self.plan {
+            None => (None, false),
+            Some(PlanStamp::Standalone(p)) => (Some(p.policy), p.waiting_for_surface),
+            Some(PlanStamp::Tiled(p)) => (Some(p.policy), p.waiting_for_surface || p.needs_search),
+        }
+    }
+
     fn update_plan(
         &mut self,
         nav: &NavMesh3dQuery,
         filter: &NavQueryFilter,
         position: Vec3,
         goal: Vec3,
-        budget: &mut RepathBudget,
+        budget: &mut RepathRequest<'_>,
     ) {
         if self.traversing_link
             && self
@@ -177,57 +198,46 @@ impl NavAgent3d {
                 .path
                 .as_ref()
                 .is_some_and(|path| !nav.route_is_open(path, self.next, position, filter));
-        let has_mesh = nav.mesh().is_some();
-        let replan = plan.is_none_or(|plan| {
-            plan.waiting_for_surface
-                || plan.area_mask != self.area_mask
-                || canonical_f32_bits(plan.max_snap_distance)
-                    != canonical_f32_bits(self.max_snap_distance)
-                || (self.auto_repath
-                    && (!plan.auto_repath
-                        || revised
-                        || invalid
-                        || (carve_changed && (self.partial || self.path.is_none()))))
-                || (!plan.has_mesh && has_mesh)
-        });
-        let mut waiting_for_surface = false;
-        if replan {
+        let policy = self.policy();
+        let (previous, waiting) = self.previous_request();
+        let replan = budget
+            .reason(
+                policy,
+                Invalidation {
+                    previous,
+                    surface_changed: revised
+                        || (carve_changed && (self.partial || self.path.is_none())),
+                    invalid,
+                    waiting,
+                },
+            )
+            .is_some();
+        let waiting_for_surface =
+            replan && !nav.can_project_start(position, self.max_snap_distance, filter);
+        if replan || invalid {
             self.reset_route();
-            if has_mesh {
-                waiting_for_surface =
-                    !nav.can_project_start(position, self.max_snap_distance, filter);
-                if !waiting_for_surface {
-                    if !budget.take() {
-                        self.plan = None;
-                        return;
-                    }
-                    if let Some(result) = nav.find_path_with_options(
-                        position,
-                        goal,
-                        self.max_snap_distance,
-                        filter,
-                        true,
-                    ) {
-                        self.path = Some(result.path);
-                        self.partial = result.is_partial;
-                    }
-                }
+        }
+        if replan && !waiting_for_surface {
+            if !budget.take() {
+                self.plan = None;
+                return;
             }
-        } else if invalid {
-            self.reset_route();
+            if let Some(result) =
+                nav.find_path_with_options(position, goal, self.max_snap_distance, filter, true)
+            {
+                self.path = Some(result.path);
+                self.partial = result.is_partial;
+            }
         }
         if replan || changed {
             self.plan = Some(PlanStamp::Standalone(StandalonePlan {
                 revision: Arc::clone(nav.revision()),
                 surface_revision: Arc::clone(nav.carve_revision()),
-                has_mesh,
-                area_mask: self.area_mask,
-                max_snap_distance: self.max_snap_distance,
-                auto_repath: self.auto_repath,
+                policy,
                 waiting_for_surface,
             }));
         } else if let Some(PlanStamp::Standalone(stamp)) = self.plan.as_mut() {
-            stamp.auto_repath = self.auto_repath;
+            stamp.policy = policy;
         }
     }
 
@@ -237,8 +247,11 @@ impl NavAgent3d {
         filter: &NavQueryFilter,
         position: Vec3,
         goal: Vec3,
-        budget: &mut RepathBudget,
+        budget: &mut RepathRequest<'_>,
     ) {
+        let policy = self.policy();
+        let (previous, waiting) = self.previous_request();
+        let switched = matches!(self.plan, Some(PlanStamp::Standalone(_)));
         let mut plan = if let Some(PlanStamp::Tiled(plan)) = self.plan.take() {
             plan
         } else {
@@ -248,19 +261,14 @@ impl NavAgent3d {
                 filter_revision: Arc::clone(nav.filter_revision()),
                 surface_revision: nav.surface_revision(),
                 surface_publication: Arc::clone(nav.surface_publication()),
-                area_mask: self.area_mask,
-                max_snap_distance: self.max_snap_distance,
-                auto_repath: self.auto_repath,
+                policy,
                 watch: SearchWatch::default(),
-                needs_search: true,
+                needs_search: false,
                 waiting_for_surface: false,
             }
         };
-        let scene_changed = !Arc::ptr_eq(&plan.identity, nav.identity());
-        let filter_changed = !Arc::ptr_eq(&plan.filter_revision, nav.filter_revision())
-            || plan.area_mask != self.area_mask;
-        let snap_changed = canonical_f32_bits(plan.max_snap_distance)
-            != canonical_f32_bits(self.max_snap_distance);
+        let scene_changed = switched || !Arc::ptr_eq(&plan.identity, nav.identity());
+        let filter_changed = !Arc::ptr_eq(&plan.filter_revision, nav.filter_revision());
         let revision_changed = plan.surface_revision != nav.surface_revision();
         let publication_changed =
             !Arc::ptr_eq(&plan.surface_publication, nav.surface_publication());
@@ -273,27 +281,29 @@ impl NavAgent3d {
         if invalid || scene_changed {
             self.reset_route();
         }
-        if self.auto_repath {
-            plan.needs_search |= invalid
-                || scene_changed
-                || filter_changed
-                || snap_changed
-                || (!plan.auto_repath && self.path.is_none())
-                || (self.path.is_none()
-                    && (publication_changed && !revision_changed
-                        || nav.changed_since(plan.surface_revision, |coord| {
-                            plan.watch.observes(coord)
-                        })));
-        }
-        if plan.needs_search || plan.waiting_for_surface {
+        let watched_change = self.auto_repath
+            && self.path.is_none()
+            && (publication_changed && !revision_changed
+                || nav.changed_since(plan.surface_revision, |coord| plan.watch.observes(coord)));
+        plan.needs_search = budget
+            .reason(
+                policy,
+                Invalidation {
+                    previous,
+                    surface_changed: scene_changed || filter_changed || watched_change,
+                    invalid,
+                    waiting,
+                },
+            )
+            .is_some();
+        if plan.needs_search {
+            self.reset_route();
             plan.waiting_for_surface =
                 !nav.can_project_start(position, self.max_snap_distance, filter);
             plan.needs_search = !plan.waiting_for_surface;
             if plan.waiting_for_surface {
-                self.reset_route();
                 self.unreachable = true;
             } else if budget.take() {
-                self.reset_route();
                 plan.watch = SearchWatch::default();
                 self.path = nav.find_path_observed(
                     position,
@@ -310,9 +320,7 @@ impl NavAgent3d {
         plan.filter_revision = Arc::clone(nav.filter_revision());
         plan.surface_revision = nav.surface_revision();
         plan.surface_publication = Arc::clone(nav.surface_publication());
-        plan.area_mask = self.area_mask;
-        plan.max_snap_distance = self.max_snap_distance;
-        plan.auto_repath = self.auto_repath;
+        plan.policy = policy;
         self.plan = Some(PlanStamp::Tiled(plan));
     }
 
@@ -324,10 +332,6 @@ impl NavAgent3d {
     }
 }
 
-fn canonical_f32_bits(value: f32) -> u32 {
-    if value == 0.0 { 0 } else { value.to_bits() }
-}
-
 fn waypoint_reached(waypoint: Vec3, position: DVec3) -> bool {
     waypoint.as_dvec3().distance_squared(position) <= WAYPOINT_TOLERANCE.powi(2)
 }
@@ -337,7 +341,9 @@ mod tests {
     use nara_core::Vec2;
 
     use super::*;
+    use crate::RepathBudget;
     use crate::{NavMesh3dAsset, NavMeshTile3d, NavTileCoord};
+    use nara_ecs::Entity;
 
     fn insert_flat_tile(nav: &mut TiledNavMesh3d, coord: NavTileCoord) {
         let bounds = nav.config().tile_bounds(coord).unwrap();
@@ -372,9 +378,21 @@ mod tests {
             let mut budget = RepathBudget::default();
             let plan = |agent: &mut NavAgent3d, budget: &mut RepathBudget| {
                 if let Some(grid) = grid {
-                    agent.update_tiled_plan(grid, &filter, start, goal, budget);
+                    agent.update_tiled_plan(
+                        grid,
+                        &filter,
+                        start,
+                        goal,
+                        &mut budget.request(Entity::PLACEHOLDER),
+                    );
                 } else {
-                    agent.update_plan(&query, &filter, start, goal, budget);
+                    agent.update_plan(
+                        &query,
+                        &filter,
+                        start,
+                        goal,
+                        &mut budget.request(Entity::PLACEHOLDER),
+                    );
                 }
             };
             agent.max_snap_distance = 0.0;
@@ -386,9 +404,9 @@ mod tests {
 
             agent.max_snap_distance = -0.0;
             budget.begin_tick(2);
-            let capacity = budget.remaining;
+            let before = budget.attempts;
             plan(&mut agent, &mut budget);
-            assert_eq!(budget.remaining, capacity);
+            assert_eq!(budget.attempts, before);
             #[cfg(feature = "rollback")]
             {
                 let digest = |agent: &NavAgent3d| {
@@ -415,21 +433,39 @@ mod tests {
         let filter = NavQueryFilter::default();
         let mut budget = RepathBudget::default();
         budget.begin_tick(1);
-        let capacity = budget.remaining;
-        agent.update_tiled_plan(&nav, &filter, start, goal, &mut budget);
+        let before = budget.attempts;
+        agent.update_tiled_plan(
+            &nav,
+            &filter,
+            start,
+            goal,
+            &mut budget.request(Entity::PLACEHOLDER),
+        );
         assert!(agent.is_unreachable());
-        assert_eq!(budget.remaining, capacity - 1);
+        assert_eq!(budget.attempts, before + 1);
 
         for tick in 2..=5 {
             budget.begin_tick(tick);
             insert_flat_tile(&mut nav, NavTileCoord::new(200, tick as i32));
-            agent.update_tiled_plan(&nav, &filter, start, goal, &mut budget);
+            agent.update_tiled_plan(
+                &nav,
+                &filter,
+                start,
+                goal,
+                &mut budget.request(Entity::PLACEHOLDER),
+            );
             assert!(agent.is_unreachable());
-            assert_eq!(budget.remaining, capacity);
+            assert_eq!(budget.attempts, before);
         }
         insert_flat_tile(&mut nav, NavTileCoord::new(1, 0));
-        agent.update_tiled_plan(&nav, &filter, start, goal, &mut budget);
+        agent.update_tiled_plan(
+            &nav,
+            &filter,
+            start,
+            goal,
+            &mut budget.request(Entity::PLACEHOLDER),
+        );
         assert!(agent.has_path());
-        assert_eq!(budget.remaining, capacity - 1);
+        assert_eq!(budget.attempts, before + 1);
     }
 }

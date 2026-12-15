@@ -15,10 +15,7 @@ pub use overlay3d::{
 #[cfg(all(test, not(target_family = "wasm")))]
 mod native_tests;
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
-};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use nara_core::{Color, Vec2};
 use nara_render_core::{
@@ -103,7 +100,7 @@ impl Default for OverlayGrid {
 /// An empty frame clears the overlay on the next render.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OverlayFrame {
-    /// `None` uses the last extracted view. An explicit ID absent from the packet draws nothing.
+    /// `None` uses the last extracted 2D view. An explicit ID absent from the packet draws nothing.
     pub view: Option<RenderViewId>,
     pub grid: Option<OverlayGrid>,
     pub primitives: Vec<OverlayPrimitive>,
@@ -133,10 +130,10 @@ impl OverlayState {
 /// Register it on the render host's [`RenderPassRegistry`].
 pub struct EditorOverlayPass {
     state: OverlayState,
+    snapshot: Arc<OverlayFrame>,
     instances: Vec<Instance>,
     geometry: Option<PreparedGeometry>,
-    device: Option<wgpu::Device>,
-    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    pipelines: Option<pipeline::PipelineCache<wgpu::TextureFormat>>,
 }
 
 struct PreparedGeometry {
@@ -146,7 +143,7 @@ struct PreparedGeometry {
 }
 
 impl EditorOverlayPass {
-    const ID: PassId = PassId("nara.editor.gizmo");
+    pub const ID: PassId = PassId("nara.editor.gizmo");
 
     pub fn register(self, passes: &mut RenderPassRegistry) -> Result<(), GraphError> {
         passes.register_overlay(Self::ID, self)
@@ -163,18 +160,33 @@ impl EditorOverlayPass {
     #[must_use]
     pub fn with_state(state: OverlayState) -> Self {
         Self {
+            snapshot: state.snapshot(),
             state,
             instances: Vec::new(),
             geometry: None,
-            device: None,
-            pipelines: HashMap::new(),
+            pipelines: None,
         }
     }
 }
 
 impl RenderPass for EditorOverlayPass {
+    fn begin_frame(&mut self) {
+        self.snapshot = self.state.snapshot();
+        if self.snapshot.grid.is_none() && self.snapshot.primitives.is_empty() {
+            self.geometry = None;
+            self.instances.clear();
+        }
+    }
+
     fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
-        let frame = self.state.snapshot();
+        if self
+            .pipelines
+            .as_ref()
+            .is_some_and(|cache| cache.device != *context.device)
+        {
+            self.clear_caches();
+        }
+        let frame = Arc::clone(&self.snapshot);
         if frame.grid.is_none() && frame.primitives.is_empty() {
             self.geometry = None;
             return Ok(());
@@ -182,7 +194,10 @@ impl RenderPass for EditorOverlayPass {
         let packet = context.frame;
         let view = match frame.view {
             Some(id) => packet.views().iter().find(|view| view.id == id),
-            None => packet.views().last(),
+            None => packet
+                .views()
+                .iter()
+                .rfind(|v| v.dimension() == nara_render_core::ViewDimension::TwoD),
         };
         let Some(view) = view else {
             return Ok(());
@@ -192,66 +207,81 @@ impl RenderPass for EditorOverlayPass {
         else {
             return Ok(());
         };
-        if self.device.as_ref() != Some(context.device) {
-            self.clear_caches();
-            self.device = Some(context.device.clone());
-        }
+
         let [x, y, width, height] = projection.scissor;
-        let existing = self
+        let repeated = self
             .geometry
-            .as_mut()
-            .filter(|geometry| geometry.projection == projection && geometry.frame == frame);
-        let buffer = if let Some(geometry) = existing {
-            // Promote repeated geometry once. Moving overlays keep using the frame ring.
-            geometry
-                .resident
-                .get_or_insert_with(|| {
-                    let bytes = bytemuck::cast_slice(&self.instances);
-                    let buffer = context.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("nara_editor_overlay_resident"),
-                        size: bytes.len() as u64,
-                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    });
-                    context.write_buffer(&buffer, 0, bytes);
-                    buffer
-                })
-                .clone()
-        } else {
-            self.geometry = None;
+            .as_ref()
+            .is_some_and(|geometry| geometry.projection == projection && geometry.frame == frame);
+        if !repeated {
             projection.collect(&frame, &mut self.instances);
-            if self.instances.is_empty() {
-                return Ok(());
-            }
-            let buffer = context.upload_buffer(
-                "nara_editor_overlay_instances",
-                wgpu::BufferUsages::VERTEX,
-                bytemuck::cast_slice(&self.instances),
-            )?;
-            self.geometry = Some(PreparedGeometry {
+            self.geometry = (!self.instances.is_empty()).then_some(PreparedGeometry {
                 frame,
                 projection,
                 resident: None,
             });
-            buffer
+        }
+        let Some(geometry) = &mut self.geometry else {
+            return Ok(());
         };
         let instance_count = u32::try_from(self.instances.len())
             .map_err(|_| WgpuRenderError::Capacity("editor overlay instances"))?;
-        let pipeline = self
+        let pipelines = self
             .pipelines
-            .entry(context.target.format)
-            .or_insert_with(|| pipeline::create(context.device, context.target.format));
+            .get_or_insert_with(|| pipeline::cache(context.device));
+        let buffer = upload(
+            context,
+            "nara_editor_overlay_instances",
+            bytemuck::cast_slice(&self.instances),
+            repeated,
+            &mut geometry.resident,
+        )?;
+        let pipeline = pipelines.variant(context.target.format, pipeline::create);
         let mut pass = context.begin_color_pass("nara_editor_overlay", wgpu::LoadOp::Load);
         pass.set_scissor_rect(x, y, width, height);
         pass.set_pipeline(pipeline);
         pass.set_vertex_buffer(0, buffer.slice(..));
         pass.draw(0..4, 0..instance_count);
+        drop(pass);
+        context.record_draw_calls(1);
         Ok(())
     }
 
     fn clear_caches(&mut self) {
         self.geometry = None;
-        self.pipelines.clear();
-        self.device = None;
+        self.instances.clear();
+        self.pipelines = None;
     }
+}
+
+const MAX_POOLED_UPLOAD: usize = 32 * 1024 * 1024;
+
+/// Changing geometry uses the frame ring. Promote a repeat or an oversized upload to
+/// a dedicated immutable buffer. The caller invalidates it with the projection and frame.
+fn upload(
+    context: &mut RenderPassContext<'_>,
+    label: &'static str,
+    bytes: &[u8],
+    repeated: bool,
+    resident: &mut Option<wgpu::Buffer>,
+) -> Result<wgpu::Buffer, WgpuRenderError> {
+    if let Some(buffer) = resident {
+        return Ok(buffer.clone());
+    }
+    if !repeated && bytes.len() <= MAX_POOLED_UPLOAD {
+        return context.upload_buffer(label, wgpu::BufferUsages::VERTEX, bytes);
+    }
+    let size = bytes.len() as u64;
+    if size > context.device.limits().max_buffer_size {
+        return Err(WgpuRenderError::Capacity("editor overlay buffer"));
+    }
+    let buffer = context.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    context.write_buffer(&buffer, 0, bytes);
+    *resident = Some(buffer.clone());
+    Ok(buffer)
 }

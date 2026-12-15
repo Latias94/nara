@@ -5,6 +5,7 @@ use nara_core::Vec3;
 use nara_ecs::{Component, SystemSet};
 use nara_scene::spatial::Transform3d;
 
+use crate::repath::RepathPolicy;
 use crate::tiled::query::{CorridorCursor, SearchWatch};
 use crate::{MotionMode, NavAreaMask, NavObstacleShape3d, NavPath3d};
 
@@ -87,6 +88,8 @@ pub struct NavAgent3d {
     pub height: f32,
     /// Repairs invalidated routes and retries partial routes when carves change. Complete routes
     /// that remain walkable survive carve edits. With replanning disabled, invalid routes stop.
+    /// Explicit destinations, repath requests and changes to area mask or snap distance
+    /// always request a search. Disable this to stop on invalidation without automatic repair.
     pub auto_repath: bool,
     /// Combined with the active query's default area mask.
     pub area_mask: NavAreaMask,
@@ -126,10 +129,7 @@ enum PlanStamp {
 struct StandalonePlan {
     revision: Arc<()>,
     surface_revision: Arc<()>,
-    has_mesh: bool,
-    area_mask: NavAreaMask,
-    max_snap_distance: f32,
-    auto_repath: bool,
+    policy: RepathPolicy,
     waiting_for_surface: bool,
 }
 
@@ -140,9 +140,7 @@ struct TiledPlan {
     filter_revision: Arc<()>,
     surface_revision: u64,
     surface_publication: Arc<()>,
-    area_mask: NavAreaMask,
-    max_snap_distance: f32,
-    auto_repath: bool,
+    policy: RepathPolicy,
     watch: SearchWatch,
     needs_search: bool,
     waiting_for_surface: bool,

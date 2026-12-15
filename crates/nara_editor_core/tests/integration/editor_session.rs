@@ -141,15 +141,14 @@ fn gizmo_applies_one_world_space_edit_across_selected_roots() {
     let mut session = EditorSession::new(EditorDocument::new(scene).unwrap(), registry());
     session.selection_mut().replace([id(1), id(2), id(3)]);
     let gizmo = Gizmo2D::new(WorldPoint(Vec2::new(10.0, 0.0)), 0.0).unwrap();
-    let selection = GizmoSelection2D::capture(&session, gizmo, |entity| {
-        Some(if entity == id(1) {
-            outer.affine()
-        } else {
-            Affine2::IDENTITY
+    let begin = |session: &mut EditorSession| {
+        GizmoSelection2D::begin(session, gizmo, |parent| {
+            assert_eq!(parent, id(4));
+            Some(outer.affine())
         })
-    })
-    .unwrap()
-    .unwrap();
+        .unwrap()
+        .unwrap()
+    };
     let transform = |session: &EditorSession, entity| {
         session
             .preview_scene()
@@ -174,14 +173,15 @@ fn gizmo_applies_one_world_space_edit_across_selected_roots() {
         );
     };
 
-    let gesture = session.begin_gesture().unwrap();
+    let mut selection = begin(&mut session);
     for distance in [Vec2::new(1.0, 0.0), Vec2::new(4.0, -2.0)] {
-        let command = selection
-            .command(GizmoDelta2D::Translation(distance))
-            .unwrap();
-        assert!(session.apply_gesture(&gesture, command).unwrap());
+        assert!(
+            selection
+                .apply(&mut session, GizmoDelta2D::Translation(distance))
+                .unwrap()
+        );
     }
-    assert!(session.end_gesture(&gesture));
+    assert!(selection.commit(&mut session));
     assert_position(&session, id(1), Vec2::new(12.0, 2.0));
     assert_position(&session, id(3), Vec2::new(14.0, -2.0));
     assert_eq!(transform(&session, id(2)), Transform2d::from_xy(2.0, 0.0));
@@ -190,20 +190,27 @@ fn gizmo_applies_one_world_space_edit_across_selected_roots() {
     assert_position(&session, id(1), Vec2::new(8.0, 4.0));
     assert_position(&session, id(3), Vec2::new(10.0, 0.0));
 
-    let gesture = session.begin_gesture().unwrap();
-    let command = selection
-        .command(GizmoDelta2D::Rotation(std::f32::consts::FRAC_PI_2))
-        .unwrap();
-    assert!(session.apply_gesture(&gesture, command).unwrap());
+    let mut selection = begin(&mut session);
+    assert!(
+        selection
+            .apply(
+                &mut session,
+                GizmoDelta2D::Rotation(std::f32::consts::FRAC_PI_2)
+            )
+            .unwrap()
+    );
     assert_position(&session, id(1), Vec2::new(6.0, -2.0));
     assert_position(&session, id(3), Vec2::new(10.0, 0.0));
     assert!((transform(&session, id(1)).rotation - std::f32::consts::FRAC_PI_2).abs() < 0.0001);
-    assert!(session.cancel_gesture(&gesture));
+    assert!(selection.cancel(&mut session));
 
-    let gesture = session.begin_gesture().unwrap();
+    let mut selection = begin(&mut session);
     let factors = Vec2::new(2.0, 0.5);
-    let command = selection.command(GizmoDelta2D::Scale(factors)).unwrap();
-    assert!(session.apply_gesture(&gesture, command).unwrap());
+    assert!(
+        selection
+            .apply(&mut session, GizmoDelta2D::Scale(factors))
+            .unwrap()
+    );
     assert_position(&session, id(1), Vec2::new(6.0, 2.0));
     assert_position(&session, id(3), Vec2::new(10.0, 0.0));
     assert!(
@@ -216,7 +223,7 @@ fn gizmo_applies_one_world_space_edit_across_selected_roots() {
             .scale
             .abs_diff_eq(factors, 0.0001)
     );
-    assert!(session.cancel_gesture(&gesture));
+    assert!(selection.cancel(&mut session));
     assert_position(&session, id(1), Vec2::new(8.0, 4.0));
 }
 
@@ -267,31 +274,35 @@ fn local_gizmo_ticks_keep_authored_and_preview_tables_and_roll_back_failed_batch
 
     session.selection_mut().replace([id(2)]);
     let gizmo = Gizmo2D::new(WorldPoint(Vec2::ZERO), 0.0).unwrap();
-    let selected = GizmoSelection2D::capture(&session, gizmo, |_| Some(Affine2::IDENTITY))
+    let mut selected = GizmoSelection2D::begin(&mut session, gizmo, |_| Some(Affine2::IDENTITY))
         .unwrap()
         .unwrap();
-    let gesture = session.begin_gesture().unwrap();
+    let gesture = session.gizmo_lease().unwrap().gesture().clone();
     for distance in [1.0, 2.0, 3.0] {
-        let command = selected
-            .command(GizmoDelta2D::Translation(Vec2::X * distance))
-            .unwrap();
-        assert!(session.apply_gesture(&gesture, command).unwrap());
+        assert!(
+            selected
+                .apply(&mut session, GizmoDelta2D::Translation(Vec2::X * distance))
+                .unwrap()
+        );
         assert_eq!(storage(&session), before);
     }
     let committed_tick = session.preview_scene().clone();
     assert!(matches!(
-        session.apply_gesture(&gesture, EditorCommand::SetField {
-            entities: vec![id(2), id(3)],
-            component: component(),
-            path: field(),
-            value: ComponentValue::U64(9),
-        }),
-        Err(EditorError::MissingComponent { entity, .. }) if entity == id(3)
+        session.apply_gesture(
+            &gesture,
+            EditorCommand::SetField {
+                entities: vec![id(2), id(3)],
+                component: component(),
+                path: field(),
+                value: ComponentValue::U64(9),
+            }
+        ),
+        Err(EditorError::GizmoLeaseScope)
     ));
     assert_eq!(session.preview_scene(), &committed_tick);
     let authored = scene_row(session.document().scene(), id(2));
     assert_eq!(authored, scene_row(&committed_tick, id(2)));
-    assert!(session.end_gesture(&gesture));
+    assert!(selected.commit(&mut session));
     assert!(session.undo().unwrap());
     assert!(!session.can_undo());
     assert_eq!(session.preview_scene(), &baseline);
@@ -299,6 +310,12 @@ fn local_gizmo_ticks_keep_authored_and_preview_tables_and_roll_back_failed_batch
     assert_eq!(session.preview_scene(), &committed_tick);
 
     let gesture = session.begin_gesture().unwrap();
+    assert!(
+        matches!(session.apply_gesture(&gesture,EditorCommand::SetField {
+            entities: vec![id(2), id(3)],component:component(),path:field(),value:ComponentValue::U64(9),
+        }),Err(EditorError::MissingComponent { entity, .. }) if entity == id(3))
+    );
+    assert_eq!(session.preview_scene(), &committed_tick);
     assert!(session.apply_gesture(&gesture, rename("Rollback")).unwrap());
     assert!(session.cancel_gesture(&gesture));
     assert_eq!(session.preview_scene(), &committed_tick);
@@ -1176,4 +1193,89 @@ fn saving_after_moving_a_png_and_its_sidecar_updates_the_hint_and_keeps_the_id()
             .image,
         Some(image.id)
     );
+}
+
+#[test]
+fn gizmo_2d_rejects_read_only_and_missing_inherited_transforms_before_leasing() {
+    use nara_editor_core::viewport_common::GizmoTransformError;
+    let gizmo = Gizmo2D::new(WorldPoint(Vec2::ZERO), 0.0).unwrap();
+    let mut scene = document();
+    scene.entities.push(actor(1, 1));
+    let readonly = EditorRegistry::new(
+        [ComponentSchema::new(
+            ComponentTypeId::new(<Transform2d as nara_reflect::Schema>::COMPONENT_ID),
+            "Transform",
+            ComponentSchemaVersion::ONE,
+        )],
+        ComponentSchemaCatalog::default(),
+    )
+    .unwrap();
+    let mut session = EditorSession::new(EditorDocument::new(scene).unwrap(), readonly);
+    session.selection_mut().replace([id(1)]);
+    assert!(matches!(
+        GizmoSelection2D::begin(&mut session, gizmo, |_| panic!()),
+        Err(GizmoTransformError::Editor(EditorError::ReadOnlyComponent(
+            _
+        )))
+    ));
+    assert!(!session.gesture_active());
+    let asset = prefab_asset(104, "prop.prefab.ron");
+    let mut source = document();
+    let mut child = SceneEntity::new(id(12), "child");
+    child.parent = Some(id(11));
+    source.entities = vec![actor(11, 5), child];
+    let mut scene = document();
+    scene.assets.insert("prop".into(), asset.clone());
+    scene.entities.push(prefab_mount(1, asset.id));
+    let mut session = EditorSession::new(EditorDocument::new(scene).unwrap(), registry());
+    session.set_prefabs([(asset.id, source)].into()).unwrap();
+    let child = session
+        .preview_scene()
+        .entities
+        .iter()
+        .find(|row| row.parent == Some(id(1)))
+        .unwrap()
+        .id;
+    session.selection_mut().replace([child]);
+    assert!(matches!(
+        GizmoSelection2D::begin(&mut session, gizmo, |_| panic!()),
+        Err(GizmoTransformError::Editor(
+            EditorError::InheritedPrefabChild
+        ))
+    ));
+    assert!(!session.gesture_active());
+}
+#[test]
+fn abandoned_or_stale_2d_gizmo_cannot_modify_another_gesture() {
+    let mut scene = document();
+    scene.entities.push(actor(1, 1));
+    let mut session = EditorSession::new(EditorDocument::new(scene.clone()).unwrap(), registry());
+    session.selection_mut().replace([id(1)]);
+    let gizmo = Gizmo2D::new(WorldPoint(Vec2::ZERO), 0.0).unwrap();
+    let begin = |s: &mut EditorSession| {
+        GizmoSelection2D::begin(s, gizmo, |_| panic!())
+            .unwrap()
+            .unwrap()
+    };
+    let delta = GizmoDelta2D::Translation(Vec2::X);
+    let mut selection = begin(&mut session);
+    assert!(selection.apply(&mut session, delta).unwrap());
+    assert!(!selection.apply(&mut session, delta).unwrap());
+    drop(selection);
+    let mut stale = begin(&mut session);
+    assert_eq!(session.document().scene(), &scene);
+    let owner = session.gizmo_lease().unwrap().gesture().clone();
+    session.cancel_gesture(&owner);
+    let fresh = begin(&mut session);
+    assert!(matches!(
+        stale.apply(&mut session, delta),
+        Err(
+            nara_editor_core::viewport_common::GizmoTransformError::Editor(
+                EditorError::StaleGesture
+            )
+        )
+    ));
+    assert!(!stale.cancel(&mut session));
+    assert!(session.gesture_active());
+    assert!(!fresh.commit(&mut session));
 }

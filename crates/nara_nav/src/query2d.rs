@@ -1,13 +1,14 @@
 use std::{collections::HashMap, sync::Arc};
 
 use glam::DVec2;
-use nara_asset::{AssetProductRef, AssetServer, AssetSlotRevision, Assets, Handle};
+use nara_asset::{AssetProductRef, AssetServer, Assets, Handle};
 use nara_core::Vec2;
 use nara_ecs::{DetectChangesMut, Res, ResMut, Resource};
 
 use crate::{
-    NavMesh2dAsset, NavMeshError, NavQueryFilter, NavReachability, OffMeshLinkId,
-    asset::{AssetBinding, LinkAnchor2d, ResolvedLink2d},
+    NavBinding, NavBindingTarget, NavMesh2dAsset, NavMeshError, NavQueryFilter, NavReachability,
+    OffMeshLinkId,
+    asset::{LinkAnchor2d, ResolvedLink2d},
     search::{ArrivalId, DirectedLink, SearchQueue},
 };
 
@@ -67,14 +68,16 @@ pub struct NavMesh2dQuery {
     outgoing: Arc<HashMap<u32, Vec<DirectedLink>>>,
     link_bound: f64,
     generation: Arc<()>,
-    binding: Option<AssetBinding>,
-    bound_handle: Option<(Handle<NavMesh2dAsset>, Option<AssetSlotRevision>)>,
+    binding: Option<NavBinding<NavMesh2dAsset>>,
     #[cfg(feature = "rollback")]
     rollback_digest: std::sync::OnceLock<[u8; 32]>,
 }
 
 impl NavMesh2dQuery {
     pub fn new(mesh: Arc<NavMesh2dAsset>) -> Result<Self, NavMeshError> {
+        if mesh.triangle_areas().len() != mesh.triangles().len() {
+            return Err(NavMeshError::InvalidAreaCount);
+        }
         let mut nav = Self {
             link_bound: 1.0,
             ..Self::default()
@@ -111,81 +114,56 @@ impl NavMesh2dQuery {
         self.mesh.as_deref()
     }
 
-    /// Follows a typed asset slot. The plugin installs the mesh when it is resident and
-    /// refreshes it on publication. Unavailable or invalid replacements keep the current mesh.
+    /// Follow a slot, including one that has not loaded yet. Keep the installed surface
+    /// until a complete replacement can be published.
     pub fn bind_handle(&mut self, handle: Handle<NavMesh2dAsset>) {
-        if self
-            .bound_handle
-            .as_ref()
-            .is_none_or(|(bound, _)| *bound != handle)
-        {
-            self.bound_handle = Some((handle, None));
-        }
-        self.binding = None;
+        NavBinding::bind(&mut self.binding, NavBindingTarget::Handle(handle));
     }
 
-    fn refresh_handle(&mut self, assets: &Assets<NavMesh2dAsset>) -> Result<bool, NavMeshError> {
-        let Some((handle, previous)) = &self.bound_handle else {
-            return Ok(false);
-        };
-        let Some(asset) = assets.get(*handle) else {
-            return Ok(false);
-        };
-        let revision = assets.slot_revision(*handle);
-        if previous.as_ref() == Some(&revision) {
-            return Ok(false);
-        }
-        let mut replacement = Self::new(Arc::new(asset.clone()))?;
-        replacement.bound_handle = Some((*handle, Some(revision)));
-        *self = replacement;
-        Ok(true)
+    /// Follow the source-scoped product even before the asset server allocates its handle.
+    pub fn bind_product(&mut self, product: AssetProductRef) {
+        NavBinding::bind(&mut self.binding, NavBindingTarget::Product(product));
     }
 
-    /// Refreshes a resident product. Missing products leave the current surface usable.
-    /// [`crate::Nav2dPlugin`] observes subsequent publications for a bound query.
+    #[must_use]
+    pub fn asset_binding(&self) -> Option<&NavBinding<NavMesh2dAsset>> {
+        self.binding.as_ref()
+    }
+
+    #[must_use]
+    pub fn last_reload_error(&self) -> Option<&NavMeshError> {
+        self.binding.as_ref()?.last_reload_error.as_ref()
+    }
+
+    /// Bind and poll immediately. Unavailable products remain pending and rejected revisions
+    /// keep returning the cached error until a new publication arrives.
     pub fn refresh_from_assets(
         &mut self,
         product: AssetProductRef,
         server: &AssetServer,
         assets: &Assets<NavMesh2dAsset>,
     ) -> Result<bool, NavMeshError> {
-        let handle = server
-            .get_product_handle(product)
-            .ok_or(NavMeshError::NotResident(product))?;
-        let asset = assets
-            .get(handle)
-            .ok_or(NavMeshError::NotResident(product))?;
-        let revision = assets.slot_revision(handle);
-        if self
-            .binding
-            .as_ref()
-            .is_some_and(|binding| binding.product == product && binding.revision == revision)
-        {
-            return Ok(false);
+        self.bind_product(product);
+        let changed = self.refresh_bound(server, assets);
+        if self.binding.as_ref().is_some_and(|b| b.pending) {
+            return Err(NavMeshError::NotResident(product));
         }
-        let mut replacement = Self::new(Arc::new(asset.clone()))?;
-        replacement.binding = Some(AssetBinding { product, revision });
-        *self = replacement;
-        Ok(true)
+        if let Some(error) = self.last_reload_error() {
+            return Err(error.clone());
+        }
+        Ok(changed)
     }
 
-    #[must_use]
-    pub fn asset_binding(&self) -> Option<(AssetProductRef, &AssetSlotRevision)> {
-        self.binding
-            .as_ref()
-            .map(|binding| (binding.product, &binding.revision))
-    }
-
-    fn refresh_bound(
-        &mut self,
-        server: &AssetServer,
-        assets: &Assets<NavMesh2dAsset>,
-    ) -> Result<bool, NavMeshError> {
-        if let Some((product, _)) = self.asset_binding() {
-            self.refresh_from_assets(product, server, assets)
-        } else {
-            self.refresh_handle(assets)
+    fn refresh_bound(&mut self, server: &AssetServer, assets: &Assets<NavMesh2dAsset>) -> bool {
+        let Some(binding) = &mut self.binding else {
+            return false;
+        };
+        let (changed, candidate) = binding.poll(server, assets, Self::new);
+        if let Some(mut candidate) = candidate {
+            candidate.binding = self.binding.take();
+            *self = candidate;
         }
+        changed
     }
 
     /// Finds the nearest point on triangles whose area passes `filter`.
@@ -452,7 +430,6 @@ pub(crate) fn refresh_bound_mesh(
     if query
         .bypass_change_detection()
         .refresh_bound(&server, &assets)
-        .is_ok_and(|changed| changed)
     {
         query.set_changed();
     }

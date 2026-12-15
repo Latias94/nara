@@ -64,6 +64,10 @@ impl NavCheckpoint2d {
         let mut steering = world.get_resource::<NavSteeringState2d>().cloned();
         if let Some(state) = &mut steering {
             state.previous.retain(|&entity, _| live_simulated(entity));
+            state
+                .budget
+                .history
+                .retain(|entity, _| state.previous.contains_key(entity));
         }
         Self {
             query: world.get_resource::<NavMesh2dQuery>().cloned(),
@@ -93,7 +97,7 @@ impl NavCheckpoint2d {
             digest,
             world.get_resource::<NavSteeringState2d>(),
             |digest, state| {
-                write_budget(digest, &state.budget);
+                write_budget(digest, &state.budget, &ordinal)?;
                 write_rows(digest, &state.previous, &ordinal, |digest, value| {
                     digest.push_vec2(*value)
                 })
@@ -141,6 +145,10 @@ impl NavCheckpoint3d {
         let mut steering = world.get_resource::<NavSteeringState3d>().cloned();
         if let Some(state) = &mut steering {
             state.previous.retain(|&entity, _| live_simulated(entity));
+            state
+                .budget
+                .history
+                .retain(|entity, _| state.previous.contains_key(entity));
         }
         let mut origins = world.get_resource::<ObstacleOrigins>().cloned();
         if let Some(origins) = &mut origins {
@@ -185,7 +193,7 @@ impl NavCheckpoint3d {
             digest,
             world.get_resource::<NavSteeringState3d>(),
             |digest, state| {
-                write_budget(digest, &state.budget);
+                write_budget(digest, &state.budget, &ordinal)?;
                 write_rows(digest, &state.previous, &ordinal, |digest, value| {
                     digest.push_vec3(*value)
                 })
@@ -257,12 +265,33 @@ pub(crate) fn optional<T>(
     Ok(())
 }
 
-fn write_budget(digest: &mut CanonicalDigest, budget: &RepathBudget) {
+fn write_budget(
+    digest: &mut CanonicalDigest,
+    budget: &RepathBudget,
+    ordinal: &impl Fn(Entity) -> Option<u64>,
+) -> DigestResult {
     digest.push_bool(budget.tick.is_some());
     if let Some(tick) = budget.tick {
         digest.push_u64(tick);
     }
-    digest.push_u64(budget.remaining as u64);
+    digest.push_u64(budget.attempts as u64);
+    write_rows(digest, &budget.history, ordinal, |digest, priority| {
+        use crate::repath::Priority;
+        match priority {
+            Priority::Initial => digest.push_u8(0),
+            Priority::Serviced(tick, order) => {
+                digest.push_u8(1);
+                digest.push_u64(*tick);
+                digest.push_u64(*order as u64);
+            }
+            Priority::Deferred(tick, order) => {
+                digest.push_u8(2);
+                digest.push_u64(*tick);
+                digest.push_u64(*order as u64);
+            }
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn write_rows<T>(

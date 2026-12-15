@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use crate::pipeline::PipelineCache;
 
 use crate::shader::builtin::EDITOR_GIZMO_3D;
 
@@ -13,31 +13,17 @@ pub(super) enum Stage {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct PipelineKey {
+pub(super) struct PipelineKey {
     color: wgpu::TextureFormat,
     depth: Option<wgpu::TextureFormat>,
     stage: Stage,
 }
 
-pub(super) struct PipelineCache {
-    pub(super) device: wgpu::Device,
-    shader: wgpu::ShaderModule,
-    pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
+pub(super) fn cache(device: &wgpu::Device) -> PipelineCache<PipelineKey> {
+    PipelineCache::new(device, "nara_editor_overlay_3d", EDITOR_GIZMO_3D)
 }
 
-impl PipelineCache {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("nara_editor_overlay_3d"),
-            source: wgpu::ShaderSource::Wgsl(EDITOR_GIZMO_3D.into()),
-        });
-        Self {
-            device: device.clone(),
-            shader,
-            pipelines: HashMap::new(),
-        }
-    }
-
+impl PipelineCache<PipelineKey> {
     pub(super) fn get(
         &mut self,
         color: wgpu::TextureFormat,
@@ -53,9 +39,7 @@ impl PipelineCache {
                 stage
             },
         };
-        self.pipelines
-            .entry(key)
-            .or_insert_with(|| create(&self.device, &self.shader, key))
+        self.variant(key, create)
     }
 }
 

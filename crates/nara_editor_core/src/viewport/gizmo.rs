@@ -2,14 +2,13 @@ use std::f32::consts::FRAC_1_SQRT_2;
 
 use nara_core::Vec2;
 
-use super::{FLIP_Y, GridSnap2D, PanelPoint, ToolMode, ViewportCamera2D, WorldPoint, finite_vec2};
+use super::{FLIP_Y, GizmoSnap, PanelPoint, ToolMode, ViewportCamera2D, WorldPoint, finite_vec2};
 
 const AXIS_LENGTH: f32 = 48.0;
 const CENTER_RADIUS: f32 = 8.0;
 const HANDLE_RADIUS: f32 = 6.0;
 const RING_RADIUS: f32 = 44.0;
 const RING_HIT_HALF_WIDTH: f32 = 6.0;
-const MIN_SCALE_FACTOR: f32 = 0.01;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GizmoHandle {
@@ -251,17 +250,9 @@ impl GizmoDrag2D {
     /// the signed angle between consecutive samples and reacquires direction after crossing the
     /// pivot's one-logical-pixel dead zone. Uniform scale increases on an up-right drag. Scale
     /// factors stop at `0.01` so the gesture keeps the starting signs.
-    pub fn update(&mut self, cursor: PanelPoint) -> Option<GizmoDelta2D> {
-        self.resolve(cursor, None)
-    }
-
-    /// Samples the pointer with translation snapped relative to the press. Constrained moves
-    /// snap along the captured axis in world units. Rotation and scale use their usual units.
-    pub fn update_snapped(&mut self, cursor: PanelPoint, grid: GridSnap2D) -> Option<GizmoDelta2D> {
-        self.resolve(cursor, Some(grid))
-    }
-
-    fn resolve(&mut self, cursor: PanelPoint, grid: Option<GridSnap2D>) -> Option<GizmoDelta2D> {
+    /// Snapping is relative to the press and preserves the unsnapped accumulated angle.
+    pub fn update(&mut self, cursor: PanelPoint, snap: GizmoSnap) -> Option<GizmoDelta2D> {
+        let grid = snap.grid;
         if !cursor.0.is_finite() {
             return None;
         }
@@ -294,7 +285,7 @@ impl GizmoDrag2D {
                     previous.perp_dot(next).atan2(previous.dot(next))
                 });
                 let total = *radians + step;
-                let result = total as f32;
+                let result = snap.angle.map_or(total, |angle| angle.snap(total)) as f32;
                 if !result.is_finite() {
                     return None;
                 }
@@ -307,8 +298,10 @@ impl GizmoDrag2D {
                 affected,
             } => {
                 let distance = movement.dot(direction.as_dvec2());
-                let factor = (1.0 + distance / f64::from(AXIS_LENGTH))
-                    .max(f64::from(MIN_SCALE_FACTOR)) as f32;
+                let factor = crate::viewport_common::scale_factor(
+                    distance / f64::from(AXIS_LENGTH),
+                    snap.scale,
+                )?;
                 let factors = Vec2::ONE - *affected + *affected * factor;
                 finite_vec2(factors).map(GizmoDelta2D::Scale)
             }

@@ -2,8 +2,8 @@ use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 use nara_core::{Affine2, EntityUuid, Mat3, Vec2};
 use nara_editor_core::viewport::{
-    Gizmo2D, GizmoDelta2D, GizmoGeometry2D, GizmoHandle, GridSnap2D, LocalBounds2D, PanelPoint,
-    PanelSize, PickCandidate2D, ToolMode, ViewportCamera2D, WorldPoint,
+    Gizmo2D, GizmoDelta2D, GizmoGeometry2D, GizmoHandle, GizmoSnap, GridSnap, LocalBounds2D,
+    PanelPoint, PanelSize, PickCandidate2D, ToolMode, ViewportCamera2D, WorldPoint,
 };
 
 fn camera(zoom: f32) -> ViewportCamera2D {
@@ -288,18 +288,19 @@ fn free_and_axis_moves_are_cumulative_world_deltas_at_the_captured_zoom() {
     assert_eq!(free.gizmo(), gizmo);
     camera.zoom_at(center, 3.0).unwrap();
 
-    let Some(GizmoDelta2D::Translation(delta)) =
-        axis.update(PanelPoint(start.0 + Vec2::new(30.0, -18.0)))
-    else {
+    let Some(GizmoDelta2D::Translation(delta)) = axis.update(
+        PanelPoint(start.0 + Vec2::new(30.0, -18.0)),
+        GizmoSnap::default(),
+    ) else {
         panic!("expected translation");
     };
     assert_near(delta, Vec2::new(0.0, 9.0));
     assert_eq!(
-        axis.update(start),
+        axis.update(start, GizmoSnap::default()),
         Some(GizmoDelta2D::Translation(Vec2::ZERO))
     );
     assert_eq!(
-        free.update(PanelPoint(Vec2::new(-20.0, 420.0))),
+        free.update(PanelPoint(Vec2::new(-20.0, 420.0)), GizmoSnap::default()),
         Some(GizmoDelta2D::Translation(Vec2::new(-210.0, -60.0)))
     );
 }
@@ -320,16 +321,23 @@ fn rotation_is_counterclockwise_and_continuous_across_the_angle_wrap() {
         (down, PI + FRAC_PI_2),
         (right, TAU),
     ] {
-        let Some(GizmoDelta2D::Rotation(radians)) = drag.update(sample) else {
+        let Some(GizmoDelta2D::Rotation(radians)) = drag.update(sample, GizmoSnap::default())
+        else {
             panic!("expected rotation");
         };
         assert!((radians - expected).abs() < 0.00001);
     }
-    assert_eq!(drag.update(PanelPoint(center)), None);
-    assert_eq!(drag.update(left), Some(GizmoDelta2D::Rotation(TAU)));
-    assert_eq!(drag.update(PanelPoint(Vec2::splat(f32::NAN))), None);
+    assert_eq!(drag.update(PanelPoint(center), GizmoSnap::default()), None);
     assert_eq!(
-        drag.update(up),
+        drag.update(left, GizmoSnap::default()),
+        Some(GizmoDelta2D::Rotation(TAU))
+    );
+    assert_eq!(
+        drag.update(PanelPoint(Vec2::splat(f32::NAN)), GizmoSnap::default()),
+        None
+    );
+    assert_eq!(
+        drag.update(up, GizmoSnap::default()),
         Some(GizmoDelta2D::Rotation(PI + FRAC_PI_2))
     );
 }
@@ -345,21 +353,26 @@ fn scale_uses_multipliers_in_the_gizmo_basis() {
         .begin_drag(&camera, ToolMode::Scale, PanelPoint(center))
         .unwrap();
 
-    let Some(GizmoDelta2D::Scale(factors)) =
-        axis.update(PanelPoint(x_end.0 + Vec2::new(14.0, -24.0)))
-    else {
+    let Some(GizmoDelta2D::Scale(factors)) = axis.update(
+        PanelPoint(x_end.0 + Vec2::new(14.0, -24.0)),
+        GizmoSnap::default(),
+    ) else {
         panic!("expected axis scale");
     };
     assert_near(factors, Vec2::new(1.5, 1.0));
     assert_eq!(
-        axis.update(PanelPoint(center + Vec2::Y * 100.0)),
+        axis.update(PanelPoint(center + Vec2::Y * 100.0), GizmoSnap::default()),
         Some(GizmoDelta2D::Scale(Vec2::new(0.01, 1.0)))
     );
-    assert_eq!(axis.update(x_end), Some(GizmoDelta2D::Scale(Vec2::ONE)));
+    assert_eq!(
+        axis.update(x_end, GizmoSnap::default()),
+        Some(GizmoDelta2D::Scale(Vec2::ONE))
+    );
 
-    let Some(GizmoDelta2D::Scale(factors)) = uniform.update(PanelPoint(
-        center + Vec2::new(1.0, -1.0) * (48.0 * FRAC_1_SQRT_2),
-    )) else {
+    let Some(GizmoDelta2D::Scale(factors)) = uniform.update(
+        PanelPoint(center + Vec2::new(1.0, -1.0) * (48.0 * FRAC_1_SQRT_2)),
+        GizmoSnap::default(),
+    ) else {
         panic!("expected uniform scale");
     };
     assert_near(factors, Vec2::splat(2.0));
@@ -367,10 +380,10 @@ fn scale_uses_multipliers_in_the_gizmo_basis() {
 
 #[test]
 fn snapping_preserves_the_axis_and_uses_world_grid_units() {
-    let grid = GridSnap2D::new(2.0).unwrap();
-    assert_eq!(GridSnap2D::new(0.0), None);
+    let grid = GridSnap::new(2.0).unwrap();
+    assert_eq!(GridSnap::new(0.0), None);
     assert_eq!(
-        grid.snap_point(WorldPoint(Vec2::new(-5.0, 7.0))),
+        grid.snap_point_2d(WorldPoint(Vec2::new(-5.0, 7.0))),
         Some(WorldPoint(Vec2::new(-6.0, 8.0)))
     );
 
@@ -383,14 +396,24 @@ fn snapping_preserves_the_axis_and_uses_world_grid_units() {
     let start = camera.world_to_panel(axes.x_end).unwrap();
     let mut axis = gizmo.begin_drag(&camera, ToolMode::Move, start).unwrap();
     let mut free = gizmo.begin_drag(&camera, ToolMode::Move, center).unwrap();
-    let Some(GizmoDelta2D::Translation(delta)) =
-        axis.update_snapped(PanelPoint(start.0 + Vec2::new(8.0, -8.0)), grid)
-    else {
+    let Some(GizmoDelta2D::Translation(delta)) = axis.update(
+        PanelPoint(start.0 + Vec2::new(8.0, -8.0)),
+        GizmoSnap {
+            grid: Some(grid),
+            ..Default::default()
+        },
+    ) else {
         panic!("expected snapped translation");
     };
     assert_near(delta, Vec2::splat(6.0 * FRAC_1_SQRT_2));
     assert_eq!(
-        free.update_snapped(PanelPoint(center.0 + Vec2::new(6.8, 4.2)), grid),
+        free.update(
+            PanelPoint(center.0 + Vec2::new(6.8, 4.2)),
+            GizmoSnap {
+                grid: Some(grid),
+                ..Default::default()
+            }
+        ),
         Some(GizmoDelta2D::Translation(Vec2::new(4.0, -2.0)))
     );
 }
@@ -411,5 +434,52 @@ fn gizmos_reject_invalid_or_unrepresentable_geometry() {
         gizmo
             .begin_drag(&camera, ToolMode::Move, PanelPoint(Vec2::splat(50.0)))
             .is_none()
+    );
+}
+
+#[test]
+fn marquee_clips_and_intersects_rotated_quads_in_uuid_order() {
+    use nara_editor_core::viewport::pick_box_2d;
+    let a = PickCandidate2D::new(entity(2), unit_bounds(), Affine2::from_angle(FRAC_PI_4)).unwrap();
+    let b = PickCandidate2D::new(entity(1), unit_bounds(), Affine2::IDENTITY).unwrap();
+    let hits = |x, y| pick_box_2d(camera(10.), PanelPoint(x), PanelPoint(y), &[a, b, a]);
+    assert_eq!(
+        hits(Vec2::new(401., 301.), Vec2::new(399., 299.)),
+        [entity(1), entity(2)]
+    );
+    assert_eq!(
+        hits(Vec2::new(410., 310.), Vec2::new(412., 312.)),
+        [entity(1)]
+    );
+    assert!(hits(Vec2::NAN, Vec2::ZERO).is_empty());
+    assert!(hits(-Vec2::ONE, -Vec2::splat(3.)).is_empty());
+}
+#[test]
+fn shared_snapping_preserves_unsnapped_rotation_and_positive_scale() {
+    use nara_editor_core::viewport_common::{AngleSnap, ScaleSnap};
+    let grid = GridSnap::new(2.).unwrap();
+    let p = Vec2::new(-5., 7.);
+    assert_eq!(
+        grid.snap_point_2d(WorldPoint(p)).unwrap().0,
+        grid.snap_point_3d(p.extend(3.)).unwrap().truncate()
+    );
+    let snap = GizmoSnap {
+        grid: Some(grid),
+        angle: AngleSnap::from_degrees(90.),
+        scale: ScaleSnap::new(0.25),
+    };
+    let g = Gizmo2D::new(WorldPoint(Vec2::ZERO), 0.).unwrap();
+    let c = Vec2::new(400., 300.);
+    let at = |angle: f32| PanelPoint(c + Vec2::from_angle(-angle) * 44.);
+    let mut drag = g.begin_drag(&camera(1.), ToolMode::Rotate, at(0.)).unwrap();
+    assert_eq!(drag.update(at(0.6), snap), Some(GizmoDelta2D::Rotation(0.)));
+    assert_eq!(
+        drag.update(at(1.), snap),
+        Some(GizmoDelta2D::Rotation(FRAC_PI_2))
+    );
+    let mut drag = g.begin_drag(&camera(1.), ToolMode::Scale, at(0.)).unwrap();
+    assert_eq!(
+        drag.update(PanelPoint(c + Vec2::X * 54.), snap),
+        Some(GizmoDelta2D::Scale(Vec2::new(1.25, 1.)))
     );
 }

@@ -131,7 +131,7 @@ fn picks_follow_the_renderer_and_reparenting_preserves_surviving_entities() {
         Some(parent_transform.affine())
     );
     assert_eq!(
-        scene.parent_affine(front_id),
+        scene.world_affine(parent_id),
         Some(parent_transform.affine())
     );
     assert_eq!(scene.selection_quad(hidden_id), None);
@@ -168,7 +168,7 @@ fn picks_follow_the_renderer_and_reparenting_preserves_surviving_entities() {
     document.entities[0].parent = None;
     scene.set_document(&document, None).unwrap();
     assert_eq!(scene.entities[&front_id], front_entity);
-    assert_eq!(scene.parent_affine(front_id), Some(Affine2::IDENTITY));
+    assert_eq!(scene.world_affine(parent_id), None);
     assert_eq!(scene.world_affine(front_id), Some(Affine2::IDENTITY));
     assert_eq!(scene.world_affine(hidden_id), None);
     scene.collect_picks(&mut picks);

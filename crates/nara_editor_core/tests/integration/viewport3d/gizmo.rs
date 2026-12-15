@@ -5,8 +5,8 @@ use nara_dev_protocol::gizmo::{
     GizmoHandle3d::*, GizmoHandleState3d, GizmoMode3d, GizmoShape3d, GizmoSpace,
 };
 use nara_editor_core::viewport3d::{
-    AngleSnap3d, Gizmo3d, GizmoDelta3d, GizmoDrag3d, GizmoSnap3d, GridSnap3d, PanelPoint,
-    PanelSize, ScaleSnap3d, ViewportCamera3D, ViewportProjection3D,
+    AngleSnap, Gizmo3d, GizmoDelta3d, GizmoDrag3d, GizmoSnap, GridSnap, PanelPoint, PanelSize,
+    ScaleSnap, ViewportCamera3D, ViewportProjection3D,
 };
 
 fn camera(position: Vec3, projection: ViewportProjection3D) -> ViewportCamera3D {
@@ -327,8 +327,8 @@ fn real_gizmo_drag_can_start_on_a_shaft_crossing_the_near_plane() {
 
 #[test]
 fn all_axis_drags_use_ray_closest_points_and_snap_relative_to_press() {
-    let snap = GizmoSnap3d {
-        grid: GridSnap3d::new(0.5),
+    let snap = GizmoSnap {
+        grid: GridSnap::new(0.5),
         ..Default::default()
     };
     for projection in projections() {
@@ -344,7 +344,7 @@ fn all_axis_drags_use_ray_closest_points_and_snap_relative_to_press() {
             let mut drag = GizmoDrag3d::begin(world, &camera, handle, press).unwrap();
             let next = panel(camera, axis * (radius + 0.85));
             assert_vec(
-                translation(drag.update(next, GizmoSnap3d::default()).unwrap()),
+                translation(drag.update(next, GizmoSnap::default()).unwrap()),
                 axis * 0.85,
             );
             assert_vec(translation(drag.update(next, snap).unwrap()), axis);
@@ -374,8 +374,8 @@ fn all_axis_drags_use_ray_closest_points_and_snap_relative_to_press() {
 
 #[test]
 fn all_rings_rotate_with_signed_angles_and_allow_snapping_to_change_mid_drag() {
-    let snap = GizmoSnap3d {
-        angle: AngleSnap3d::from_degrees(15.0),
+    let snap = GizmoSnap {
+        angle: AngleSnap::from_degrees(15.0),
         ..Default::default()
     };
     for projection in projections() {
@@ -396,7 +396,7 @@ fn all_rings_rotate_with_signed_angles_and_allow_snapping_to_change_mid_drag() {
                 (angle(drag.update(next, snap).unwrap(), axis) + 15.0_f64.to_radians()).abs()
                     < 2e-5
             );
-            let unsnapped = drag.update(next, GizmoSnap3d::default()).unwrap();
+            let unsnapped = drag.update(next, GizmoSnap::default()).unwrap();
             assert!((angle(unsnapped, axis) + 21.0_f64.to_radians()).abs() < 2e-5);
         }
     }
@@ -407,7 +407,7 @@ fn view_rotation_unwraps_a_full_turn_and_recovers_after_crossing_the_pivot() {
     let camera = camera(Vec3::Z * 10.0, projections()[0]);
     let gizmo = gizmo(GizmoMode3d::Rotate);
     let start = panel(camera, Vec3::X);
-    let snap = GizmoSnap3d::default();
+    let snap = GizmoSnap::default();
     let mut drag = GizmoDrag3d::begin(gizmo, &camera, RotateView, start).unwrap();
     for (point, radians) in [
         (Vec3::Y, FRAC_PI_2),
@@ -435,7 +435,7 @@ fn grazing_rays_and_invalid_samples_preserve_the_previous_delta() {
     let camera = camera(Vec3::new(5.0, 0.0, 10.0), projections()[0]);
     let translate = gizmo(GizmoMode3d::Translate);
     let bad = panel(camera, camera.position() - Vec3::Z * 9.0);
-    let snap = GizmoSnap3d::default();
+    let snap = GizmoSnap::default();
     for (handle, start, next) in [
         (TranslateZ, Vec3::Z, 2.0 * Vec3::Z),
         (TranslateYZ, Vec3::Y, Vec3::Y + Vec3::Z),
@@ -466,18 +466,18 @@ fn grazing_rays_and_invalid_samples_preserve_the_previous_delta() {
 #[test]
 fn grid_snaps_world_points_and_snap_constructors_reject_invalid_steps() {
     for invalid in [-1.0, 0.0, f32::NAN, f32::INFINITY] {
-        assert_eq!(GridSnap3d::new(invalid), None);
-        assert_eq!(AngleSnap3d::from_radians(invalid), None);
-        assert_eq!(AngleSnap3d::from_degrees(invalid), None);
-        assert_eq!(ScaleSnap3d::new(invalid), None);
+        assert_eq!(GridSnap::new(invalid), None);
+        assert_eq!(AngleSnap::from_radians(invalid), None);
+        assert_eq!(AngleSnap::from_degrees(invalid), None);
+        assert_eq!(ScaleSnap::new(invalid), None);
     }
-    let grid = GridSnap3d::new(2.0).unwrap();
+    let grid = GridSnap::new(2.0).unwrap();
     assert_eq!(
-        grid.snap_point(Vec3::new(-5.0, 7.0, 0.8)),
+        grid.snap_point_3d(Vec3::new(-5.0, 7.0, 0.8)),
         Some(Vec3::new(-6.0, 8.0, 0.0))
     );
-    assert_eq!(grid.snap_point(Vec3::splat(f32::NAN)), None);
-    assert_eq!(AngleSnap3d::from_radians(0.5).unwrap().step_radians(), 0.5);
+    assert_eq!(grid.snap_point_3d(Vec3::splat(f32::NAN)), None);
+    assert_eq!(AngleSnap::from_radians(0.5).unwrap().step_radians(), 0.5);
 }
 
 #[test]

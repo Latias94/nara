@@ -16,6 +16,7 @@ pub mod spatial_ai;
 pub mod value_draft;
 pub mod viewport;
 pub mod viewport3d;
+pub mod viewport_common;
 
 pub use document::{
     DocumentRevision, EditorCommand, EditorDocument, EditorError, EditorGesture, EditorSession,

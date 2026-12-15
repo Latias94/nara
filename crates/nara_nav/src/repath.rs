@@ -1,0 +1,146 @@
+use std::collections::HashMap;
+
+use nara_ecs::Entity;
+
+use crate::NavAreaMask;
+
+const SEARCHES_PER_TICK: usize = 32;
+
+/// One entry per active destination owner. A changed goal never resets its queue age.
+/// Older deferrals lead, then first searches, then least recently served. With N continuously
+/// eligible agents, even a repeat request is served within ceil(N / 32) ticks.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Priority {
+    Deferred(u64, usize),
+    Initial,
+    Serviced(u64, usize),
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct RepathBudget {
+    pub(crate) tick: Option<u64>,
+    pub(crate) attempts: usize,
+    pub(crate) history: HashMap<Entity, Priority>,
+}
+
+impl RepathBudget {
+    pub(crate) fn begin_tick(&mut self, tick: u64) {
+        if self.tick != Some(tick) {
+            self.tick = Some(tick);
+            self.attempts = 0;
+        }
+    }
+
+    pub(crate) fn priority(&self, entity: Entity) -> Priority {
+        self.history
+            .get(&entity)
+            .copied()
+            .unwrap_or(Priority::Initial)
+    }
+
+    pub(crate) fn request(&mut self, entity: Entity) -> RepathRequest<'_> {
+        RepathRequest {
+            budget: self,
+            entity,
+        }
+    }
+}
+
+pub(crate) struct RepathRequest<'a> {
+    budget: &'a mut RepathBudget,
+    entity: Entity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RepathReason {
+    ExplicitGoal,
+    PolicyChange,
+    SurfaceUpdate,
+    InvalidPath,
+    BudgetDeferred,
+    WaitingForSurface,
+}
+
+/// A request's user policy follows it across standalone and streamed surfaces.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RepathPolicy {
+    pub area_mask: NavAreaMask,
+    pub max_snap_distance: f32,
+    pub auto_repath: bool,
+}
+
+impl RepathPolicy {
+    #[cfg(feature = "rollback")]
+    pub(crate) fn write_digest(
+        self,
+        digest: &mut nara_input::replay::CanonicalDigest,
+    ) -> crate::rollback::DigestResult {
+        digest.push_u64(self.area_mask.0);
+        digest.push_f32(self.max_snap_distance)?;
+        digest.push_bool(self.auto_repath);
+        Ok(())
+    }
+}
+
+/// Surface changes are backend-local (e.g. only watched tiles or relevant carves).
+/// Explicit requests, policy edits and work already admitted survive disabled auto repair.
+pub(crate) struct Invalidation {
+    pub previous: Option<RepathPolicy>,
+    pub surface_changed: bool,
+    pub invalid: bool,
+    pub waiting: bool,
+}
+
+impl RepathRequest<'_> {
+    pub(crate) fn reason(
+        &self,
+        policy: RepathPolicy,
+        change: Invalidation,
+    ) -> Option<RepathReason> {
+        use RepathReason::*;
+        if matches!(self.budget.priority(self.entity), Priority::Deferred(..)) {
+            return Some(BudgetDeferred);
+        }
+        let Some(previous) = change.previous else {
+            return Some(ExplicitGoal);
+        };
+        // Treat signed zero as one distance and avoid retrying an unchanged NaN payload.
+        let snap_changed = previous.max_snap_distance != policy.max_snap_distance
+            && previous.max_snap_distance.to_bits() != policy.max_snap_distance.to_bits();
+        if previous.area_mask != policy.area_mask || snap_changed {
+            Some(PolicyChange)
+        } else if change.waiting {
+            Some(WaitingForSurface)
+        } else if !policy.auto_repath {
+            None
+        } else if change.invalid {
+            Some(InvalidPath)
+        } else if change.surface_changed || !previous.auto_repath {
+            Some(SurfaceUpdate)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> bool {
+        let tick = self.budget.tick.expect("fixed tick initialized");
+        // Keep the within-tick order when a full batch rejoins the queue together.
+        let order = self.budget.attempts;
+        self.budget.attempts += 1;
+        if order >= SEARCHES_PER_TICK {
+            let priority = self
+                .budget
+                .history
+                .entry(self.entity)
+                .or_insert(Priority::Initial);
+            if !matches!(priority, Priority::Deferred(..)) {
+                *priority = Priority::Deferred(tick, order);
+            }
+            return false;
+        }
+        self.budget
+            .history
+            .insert(self.entity, Priority::Serviced(tick, order));
+        true
+    }
+}

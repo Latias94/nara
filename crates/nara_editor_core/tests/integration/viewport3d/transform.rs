@@ -4,7 +4,7 @@ use nara_core::{Affine3A, AssetId, EntityUuid, Mat3, Mat4, Quat, Vec3};
 use nara_dev_protocol::gizmo::{GizmoMode3d, GizmoSpace};
 use nara_editor_core::{
     EditorDocument, EditorError, EditorRegistry, EditorSession,
-    viewport3d::{Gizmo3d, GizmoDelta3d, GizmoSelection3d, GizmoTransformError3d},
+    viewport3d::{Gizmo3d, GizmoDelta3d, GizmoSelection3d, GizmoTransformError},
 };
 use nara_scene::{
     authoring::{PrefabInstance, SceneDocument, SceneEntity, builtin_component_schemas},
@@ -384,7 +384,7 @@ fn missing_or_singular_parents_and_invalid_deltas_leave_the_document_unchanged()
     for parent_world in [None, Some(Affine3A::from_scale(Vec3::Z))] {
         assert!(matches!(
             GizmoSelection3d::begin(&mut session, gizmo, |_| parent_world),
-            Err(GizmoTransformError3d::InvalidParent(parent)) if parent == id(1)
+            Err(GizmoTransformError::InvalidParent(parent)) if parent == id(1)
         ));
         assert!(!session.gesture_active());
     }
@@ -394,15 +394,15 @@ fn missing_or_singular_parents_and_invalid_deltas_leave_the_document_unchanged()
         .unwrap();
     assert!(matches!(
         GizmoSelection3d::begin(&mut session, gizmo, |_| Some(Affine3A::IDENTITY)),
-        Err(GizmoTransformError3d::Editor(EditorError::GestureActive))
+        Err(GizmoTransformError::Editor(EditorError::GestureActive))
     ));
     assert!(matches!(
         gesture.apply(&mut session, GizmoDelta3d::Scale(Vec3::ONE)),
-        Err(GizmoTransformError3d::InvalidDelta)
+        Err(GizmoTransformError::InvalidDelta)
     ));
     assert!(matches!(
         gesture.apply(&mut session, GizmoDelta3d::Translation(Vec3::X * f32::MAX)),
-        Err(GizmoTransformError3d::InvalidTransform(entity)) if entity == id(2)
+        Err(GizmoTransformError::InvalidTransform(entity)) if entity == id(2)
     ));
     assert_eq!(session.document().scene(), &before);
     assert!(
@@ -434,7 +434,7 @@ fn scale_edits_reject_overflow_and_preserve_nonzero_authored_axes() {
     ] {
         assert!(matches!(
             gesture.apply(&mut session, GizmoDelta3d::Scale(factors)),
-            Err(GizmoTransformError3d::InvalidTransform(entity)) if entity == id(1)
+            Err(GizmoTransformError::InvalidTransform(entity)) if entity == id(1)
         ));
         assert_eq!(authored(&session, 1), Some(original));
     }
@@ -512,7 +512,7 @@ fn inherited_child_without_transform_is_rejected_before_opening_a_gesture() {
     });
     assert!(matches!(
         result,
-        Err(GizmoTransformError3d::Editor(
+        Err(GizmoTransformError::Editor(
             EditorError::InheritedPrefabChild
         ))
     ));

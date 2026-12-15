@@ -291,17 +291,6 @@ impl PreviewScene {
             .map(GlobalTransform2d::affine)
     }
 
-    pub(crate) fn parent_affine(&self, entity: EntityUuid) -> Option<Affine2> {
-        let entity = *self.entities.get(&entity)?;
-        let world = self.runtime.world();
-        match world.get::<ChildOf>(entity) {
-            Some(link) => world
-                .get::<GlobalTransform2d>(link.parent())
-                .map(GlobalTransform2d::affine),
-            None => Some(Affine2::IDENTITY),
-        }
-    }
-
     pub(crate) fn append_colliders(&self, frame: &mut OverlayFrame, stroke: OverlayStroke) {
         let world = self.runtime.world();
         for &entity in self.entities.values() {

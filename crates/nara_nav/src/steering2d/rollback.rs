@@ -63,9 +63,7 @@ impl NavAgent2d {
             digest.push_bool(
                 query.is_some_and(|query| Arc::ptr_eq(&plan.generation, query.generation())),
             );
-            digest.push_u64(plan.area_mask.0);
-            digest.push_f32(plan.snap)?;
-            digest.push_bool(plan.auto_repath);
+            plan.policy.write_digest(digest)?;
             digest.push_bool(plan.waiting_for_surface);
             Ok(())
         })

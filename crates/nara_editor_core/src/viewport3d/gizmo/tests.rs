@@ -1,4 +1,5 @@
 use super::{GizmoHandle3d::*, *};
+use crate::viewport_common::{GridSnap, ScaleSnap};
 use crate::viewport3d::PanelSize;
 
 fn camera(position: Vec3, projection: ViewportProjection3D) -> ViewportCamera3D {
@@ -96,7 +97,7 @@ fn captured_plane_drag_accepts_rays_between_the_drag_and_visibility_thresholds()
     let next = panel(camera, Vec3::NEG_Z * 48.0);
     let (_, ray) = camera.panel_ray_f64(next).unwrap();
     assert!((MIN_DRAG_SINE..PLANE_HIDE_COS).contains(&ray[1].abs()));
-    assert!(drag.update(next, GizmoSnap3d::default()).is_some());
+    assert!(drag.update(next, GizmoSnap::default()).is_some());
 }
 
 #[test]
@@ -187,8 +188,8 @@ fn overlapping_screen_hits_prefer_closer_depth_before_breaking_exact_ties() {
 
 #[test]
 fn planes_snap_in_their_captured_local_or_view_basis() {
-    let snap = GizmoSnap3d {
-        grid: GridSnap3d::new(0.5),
+    let snap = GizmoSnap {
+        grid: GridSnap::new(0.5),
         ..Default::default()
     };
     for projection in projections() {
@@ -218,7 +219,7 @@ fn planes_snap_in_their_captured_local_or_view_basis() {
             let movement = u * 0.8 - v * 0.3;
             let next = panel(camera, start + movement);
             assert_vec(
-                translation(drag.update(next, GizmoSnap3d::default()).unwrap()),
+                translation(drag.update(next, GizmoSnap::default()).unwrap()),
                 movement,
             );
             assert_vec(translation(drag.update(next, snap).unwrap()), u - v * 0.5);
@@ -228,8 +229,8 @@ fn planes_snap_in_their_captured_local_or_view_basis() {
 
 #[test]
 fn all_scale_handles_snap_around_one_and_hold_positive_factors() {
-    let snap = GizmoSnap3d {
-        scale: ScaleSnap3d::new(0.25),
+    let snap = GizmoSnap {
+        scale: ScaleSnap::new(0.25),
         ..Default::default()
     };
     for projection in projections() {
@@ -270,7 +271,7 @@ fn all_scale_handles_snap_around_one_and_hold_positive_factors() {
 
 #[test]
 fn scale_snapping_rejects_overflow_and_invalid_ratios() {
-    let snap = ScaleSnap3d::new(0.25);
+    let snap = ScaleSnap::new(0.25);
     for ratio in [
         f64::from(f32::MAX) * 2.0,
         f64::INFINITY,

@@ -220,7 +220,7 @@ fn large_static_spatial_diff_upload_is_retained_after_warmup() {
     let (view, _, input) = scene(&world);
     let (mut renderer, state) = renderer(&gpu, 1);
     let segment = (Vec3::new(-0.2, 0.0, 0.5), Vec3::new(0.2, 0.0, 0.5), RED);
-    let count = MAX_POOLED_UPLOAD / (size_of::<Vertex>() * 6) + 1;
+    let count = crate::MAX_POOLED_UPLOAD / (size_of::<Vertex>() * 6) + 1;
     state.update_spatial_diffs([(view.id, vec![segment; count])]);
     let (output, warm) = renderer.render_to_image(&world, &input).unwrap();
     drop(output);
@@ -345,10 +345,8 @@ fn scene_debug_overlays_draw_against_off_and_x4_depth_and_reuse_gpu_storage() {
 
         for index in 1..=8 {
             let (output, report) = renderer.render_to_image(&world, &input).unwrap();
-            assert_eq!(
-                report.work.created_buffer_calls, 0,
-                "{samples} samples frame {index}"
-            );
+            assert_eq!(report.work.created_buffer_calls, u64::from(index == 1));
+            assert_eq!(report.work.issued_buffer_write_calls, u64::from(index == 1));
             assert_eq!(
                 report.work.created_texture_calls, 0,
                 "{samples} samples frame {index}"
@@ -493,6 +491,16 @@ fn depthless_view_draws_the_dimmed_batch_once() {
     let [red, green, blue, alpha] = pixels[(32 * extent.width + 56) as usize];
     assert!((187..=188).contains(&red));
     assert_eq!((green, blue, alpha), (0, 0, 255));
+    drop(output);
+    drop(renderer.render_to_image(&world, &input).unwrap());
+    let (stable, report) = renderer.render_to_image(&world, &input).unwrap();
+    assert_eq!(report.draw_calls(input.packet().target()), 1);
+    assert_eq!(report.work.issued_buffer_write_calls, 0);
+    drop(stable);
+    state.update(OverlayFrame3d::default());
+    let (_, empty) = renderer.render_to_image(&world, &input).unwrap();
+    assert_eq!(empty.draw_calls(input.packet().target()), 0);
+    assert_eq!(empty.work.issued_buffer_write_calls, 0);
     renderer.check_errors().unwrap();
 }
 
@@ -598,6 +606,7 @@ fn overlay_clears_pipelines_after_device_loss_and_recovers_on_a_fresh_renderer()
         Err(WgpuRenderError::DeviceLost)
     ));
     assert!(pass.borrow().pipelines.is_none());
+    assert!(pass.borrow().geometry.is_none());
     assert!(output.native_texture().is_none());
     drop((output, initial, initial_gpu));
 

@@ -138,3 +138,25 @@ fn edge_cross(start: WorldPoint, end: WorldPoint, point: WorldPoint) -> f64 {
     let start = start.0.as_dvec2();
     (end.0.as_dvec2() - start).perp_dot(point.0.as_dvec2() - start)
 }
+
+/// Selects intersecting quads in either drag direction, clipped to the pane.
+/// Hits include boundary contact and are returned once each in UUID order.
+pub fn pick_box_2d<'a>(
+    camera: ViewportCamera2D,
+    min: PanelPoint,
+    max: PanelPoint,
+    candidates: impl IntoIterator<Item = &'a PickCandidate2D>,
+) -> Vec<EntityUuid> {
+    use crate::viewport_common::marquee::{pick_box, polygon_intersects_rect};
+    pick_box(
+        camera.panel_size(),
+        min,
+        max,
+        candidates,
+        |candidate, rect| {
+            let mut points = candidate.corners.map(|point| camera.project(point));
+            polygon_intersects_rect(&mut points, rect)
+        },
+        |candidate| candidate.entity,
+    )
+}

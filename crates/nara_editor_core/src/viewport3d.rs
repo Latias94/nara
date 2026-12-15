@@ -15,14 +15,13 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 use nara_core::{Aabb3d, Mat4, Ray3d, Vec2, Vec3};
 
 pub use crate::viewport::{PanelPoint, PanelSize};
+pub use crate::viewport_common::{AngleSnap, GizmoSnap, GizmoTransformError, GridSnap, ScaleSnap};
 #[cfg(any(unix, windows))]
 pub use drop::commit_project_asset_drop_3d;
 pub use drop::{AssetDropError3D, PlacementPreview3D, PlacementSurface3D, commit_asset_drop_3d};
-pub use gizmo::{
-    AngleSnap3d, Gizmo3d, GizmoDelta3d, GizmoDrag3d, GizmoSnap3d, GridSnap3d, ScaleSnap3d,
-};
+pub use gizmo::{Gizmo3d, GizmoDelta3d, GizmoDrag3d};
 pub use picking::{PickCandidate3D, PickHit3D, pick_box_3d, pick_ray_3d};
-pub use transform::{GizmoSelection3d, GizmoTransformError3d};
+pub use transform::GizmoSelection3d;
 
 /// A reverse-Z projection for a pane. Perspective has an infinite far plane.
 #[derive(Debug, Clone, Copy, PartialEq)]
