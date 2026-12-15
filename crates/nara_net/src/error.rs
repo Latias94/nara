@@ -81,6 +81,9 @@ pub enum NetError {
     Digest(#[from] nara_input::replay::CanonicalDigestError),
     #[cfg(feature = "rollback")]
     #[error(transparent)]
+    FixedDigest(nara_app::FixedDigestError),
+    #[cfg(feature = "rollback")]
+    #[error(transparent)]
     DesyncDetected(#[from] crate::rollback::DesyncReport),
     #[error("Postcard codec error: {0}")]
     Codec(#[from] postcard::Error),
@@ -106,6 +109,16 @@ pub enum NetError {
         "register host fixed message {message} with App::add_rollback_message before queuing it in a rollback session"
     )]
     UnregisteredHostFixedMessage { message: &'static str },
+}
+
+#[cfg(feature = "rollback")]
+impl From<nara_app::FixedDigestError> for NetError {
+    fn from(error: nara_app::FixedDigestError) -> Self {
+        match error {
+            nara_app::FixedDigestError::NonFinite => Self::NonFinite,
+            error => Self::FixedDigest(error),
+        }
+    }
 }
 
 #[cfg(feature = "rollback")]

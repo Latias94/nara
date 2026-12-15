@@ -529,6 +529,49 @@ fn custom_required_resource_registers_its_checkpoint_before_startup_validation()
     assert_eq!(runner.canonical_digest().unwrap(), expected);
 }
 
+#[derive(Clone, Component)]
+struct FixedEncodingFailure(bool);
+
+impl nara_app::FixedCheckpoint for FixedEncodingFailure {
+    const KEY: &'static str = "test.encoding-failure";
+
+    fn encode(&self, _: &nara_ecs::World, _: nara_ecs::Entity, out: &mut nara_app::FixedBytes<'_>) {
+        if self.0 {
+            out.fail(nara_app::FixedDigestError::NonFinite);
+        } else {
+            out.encoded_bytes(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "test codec error",
+            )));
+        }
+    }
+}
+
+#[test]
+fn fixed_digest_propagates_nonfinite_and_codec_errors() {
+    for nonfinite in [true, false] {
+        let mut app = app_with_input();
+        app.register_fixed_checkpoint::<FixedEncodingFailure>()
+            .unwrap();
+        app.world_mut()
+            .unwrap()
+            .spawn(FixedEncodingFailure(nonfinite));
+        let runner = RollbackWorldRunner::new(app).unwrap();
+        let error = runner.canonical_digest().unwrap_err();
+        if nonfinite {
+            assert!(matches!(error, NetError::NonFinite));
+        } else {
+            let NetError::FixedDigest(nara_app::FixedDigestError::Encoding(source)) = error else {
+                panic!("expected the original codec error: {error:?}");
+            };
+            assert_eq!(
+                source.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        }
+    }
+}
+
 #[test]
 fn rejected_digest_does_not_commit_playback_stop() {
     let mut app = app_with_input();

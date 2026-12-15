@@ -10,9 +10,7 @@ use fret_data::{
     BlueprintError,
     frame::{SurfaceFrame, SurfaceFrameInput},
 };
-use fret_render::{DrawList, UiSurface};
-#[cfg(feature = "wgpu")]
-use fret_render::{FontResolver, FontSource};
+use fret_render::{DrawList, FontResolver, FontSource, UiSurface};
 
 #[cfg(feature = "wgpu")]
 use super::atlas::{ViewportAtlasRestore, map_atlas_nodes};
@@ -45,12 +43,12 @@ impl UiDocument {
             GenericFamily::SansSerif,
             families.into_iter().map(|(id, _)| id),
         );
-        let extra = self.inner.registered_fonts.iter().cloned().chain(
-            resources
-                .fonts
-                .values()
-                .map(|font| (font.id(), Blob::new(font.shared_bytes()))),
-        );
+        // Mounted resource fonts precede explicit registrations, which the live path appends.
+        let extra = resources
+            .fonts
+            .values()
+            .map(|font| (font.id(), Blob::new(font.shared_bytes())))
+            .chain(self.inner.registered_fonts.iter().cloned());
         let mut seen = std::collections::BTreeSet::new();
         for (id, font) in extra {
             if id == *FIRA_ID || !seen.insert(id) {
@@ -322,7 +320,6 @@ impl UiDocument {
     }
 
     /// Resolves a glyph font ID from this document's draw list.
-    #[cfg(feature = "wgpu")]
     pub fn font(&self, id: u32) -> Option<FontSource<'_>> {
         self.inner.text.resolve_font(id)
     }

@@ -37,7 +37,8 @@ mod failure_metadata;
 mod fixed_checkpoint;
 mod fixed_hooks;
 pub use fixed_hooks::{
-    AssetDigestKey, CheckpointRegistrationError, FixedBytes, FixedCheckpoint, FixedRestore,
+    AssetDigestKey, CheckpointRegistrationError, FixedBytes, FixedCheckpoint,
+    FixedComponentRestore, FixedDigestError, FixedRestore, FixedRestorePhase,
 };
 mod plugin;
 pub mod profiling;

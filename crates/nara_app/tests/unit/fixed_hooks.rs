@@ -95,3 +95,50 @@ fn asset_cache_distinguishes_kinds_ids_revisions_and_digest_lifetimes() {
     }
     assert_eq!(count, 8);
 }
+
+#[derive(Clone, Component, Default)]
+struct Required(u8);
+
+#[derive(Clone, Component)]
+#[require(Required)]
+struct Requiring(u8);
+
+impl FixedCheckpoint for Required {
+    const KEY: &'static str = "test.A";
+
+    fn encode(&self, _: &World, _: Entity, out: &mut FixedBytes<'_>) {
+        out.tag(self.0);
+    }
+}
+
+impl FixedCheckpoint for Requiring {
+    const KEY: &'static str = "test.Z";
+
+    fn encode(&self, _: &World, _: Entity, out: &mut FixedBytes<'_>) {
+        out.tag(self.0);
+    }
+}
+
+#[test]
+fn restore_prunes_required_components_after_all_descriptors_write() {
+    let mut app = App::new();
+    app.register_fixed_checkpoint::<Requiring>()
+        .unwrap()
+        .register_fixed_checkpoint::<Required>()
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let owner = world.spawn(Requiring(33)).id();
+    assert!(world.get::<Required>(owner).is_some());
+    world.entity_mut(owner).remove::<Required>();
+    let snapshot = app.capture_fixed_timeline().unwrap();
+    app.world_mut()
+        .unwrap()
+        .entity_mut(owner)
+        .remove::<Requiring>();
+
+    for _ in 0..2 {
+        app.restore_fixed_timeline(&snapshot).unwrap();
+        assert_eq!(app.world().get::<Requiring>(owner).unwrap().0, 33);
+        assert!(app.world().get::<Required>(owner).is_none());
+    }
+}

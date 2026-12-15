@@ -36,46 +36,42 @@ impl Tweens {
 
     pub fn add_2d(&mut self, mut tween: Tween2d) {
         tween.core.clock = tween.clock;
-        self.slots.push(ConcurrentSlot {
-            name: None,
-            core: tween.core,
-        });
+        self.insert_slot(None, tween.core);
     }
 
     pub fn add_3d(&mut self, mut tween: Tween3d) {
         tween.core.clock = tween.clock;
-        self.slots.push(ConcurrentSlot {
-            name: None,
-            core: tween.core,
-        });
+        self.insert_slot(None, tween.core);
     }
 
     /// Inserts or replaces only the slot matching `name`, leaving other concurrent tweens intact.
     pub fn set_named_2d(&mut self, name: impl Into<String>, mut tween: Tween2d) {
         tween.core.clock = tween.clock;
-        self.set_named(name.into(), tween.core)
+        self.insert_slot(Some(name.into()), tween.core);
     }
 
     /// Inserts or replaces only the slot matching `name`, leaving other concurrent tweens intact.
     pub fn set_named_3d(&mut self, name: impl Into<String>, mut tween: Tween3d) {
         tween.core.clock = tween.clock;
-        self.set_named(name.into(), tween.core)
+        self.insert_slot(Some(name.into()), tween.core);
     }
 
-    fn set_named(&mut self, name: String, core: TweenCore) {
-        if let Some(slot) = self
-            .slots
-            .iter_mut()
-            .find(|slot| slot.name.as_deref() == Some(name.as_str()))
+    fn insert_slot(&mut self, name: Option<String>, mut core: TweenCore) {
+        // A pending cancellation belongs to the clock of the old run. Checkpoint that
+        // event in the shared queue even when the incoming slot uses another clock.
+        if let Some(name) = name.as_deref()
+            && let Some(slot) = self
+                .slots
+                .iter_mut()
+                .find(|slot| slot.name.as_deref() == Some(name))
         {
             slot.core.life.cancel(slot.core.clock);
             self.cancellations.append(&mut slot.core.life.cancellations);
+            self.cancellations.append(&mut core.life.cancellations);
             slot.core = core;
         } else {
-            self.slots.push(ConcurrentSlot {
-                name: Some(name),
-                core,
-            });
+            self.cancellations.append(&mut core.life.cancellations);
+            self.slots.push(ConcurrentSlot { name, core });
         }
     }
 

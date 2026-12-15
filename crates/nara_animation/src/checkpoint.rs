@@ -1,5 +1,5 @@
 use crate::{AnimationTargetEntities, KeyframeValue, PropertyAnimationClip};
-use nara_app::FixedBytes;
+use nara_app::{FixedBytes, FixedRestorePhase};
 use nara_asset::{AssetServer, Assets, Handle};
 use nara_ecs::{Entity, World};
 
@@ -31,7 +31,7 @@ pub(crate) fn clip(world: &World, handle: Handle<PropertyAnimationClip>, out: &m
             out.cached_asset_bytes(key(world, handle), |out| {
                 #[cfg(test)]
                 CLIP_ENCODINGS.set(CLIP_ENCODINGS.get() + 1);
-                out.bytes(&clip.encode_cooked().expect("validated property clip"));
+                out.encoded_bytes(clip.encode_cooked());
             });
         },
     );
@@ -59,22 +59,26 @@ pub(crate) fn encode_targets(world: &World, owner: Entity, out: &mut FixedBytes<
 pub(crate) fn save_components<T: nara_ecs::Component + Clone>(
     world: &World,
     owners: &[Entity],
-) -> nara_app::FixedRestore {
+) -> impl Fn(&mut World, FixedRestorePhase) + Send + Sync + use<T> {
     let rows: Vec<_> = owners
         .iter()
         .map(|&e| (e, world.get::<T>(e).cloned()))
         .collect();
-    Box::new(move |world| {
+    move |world, phase| {
         for (e, value) in &rows {
             if let Ok(mut row) = world.get_entity_mut(*e) {
-                if let Some(value) = value {
-                    row.insert(value.clone());
-                } else {
-                    row.remove::<T>();
+                match (phase, value) {
+                    (FixedRestorePhase::Write, Some(value)) => {
+                        row.insert(value.clone());
+                    }
+                    (FixedRestorePhase::Prune, None) => {
+                        row.remove::<T>();
+                    }
+                    _ => {}
                 }
             }
         }
-    })
+    }
 }
 
 pub(crate) fn value(out: &mut FixedBytes<'_>, v: &KeyframeValue) {

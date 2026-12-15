@@ -868,12 +868,9 @@ fn multi_skin_retarget_retries_repaired_hierarchies_and_preserves_local_rest_pre
     );
 }
 
-fn playing_clip(clock: SimClock) -> (App, Entity, Entity) {
-    let mut app = App::new();
-    app.add_plugins((Spatial3dPlugin, AnimationRetargetPlugin))
-        .unwrap();
+fn rotation_clip() -> PropertyAnimationClip {
     let duration = STEP * 4;
-    let clip = PropertyAnimationClip::new(
+    PropertyAnimationClip::new(
         duration,
         PropertyPlaybackMode::Loop,
         vec![
@@ -898,9 +895,15 @@ fn playing_clip(clock: SimClock) -> (App, Entity, Entity) {
         ],
         vec![],
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn playing_clip(clock: SimClock) -> (App, Entity, Entity) {
+    let mut app = App::new();
+    app.add_plugins((Spatial3dPlugin, AnimationRetargetPlugin))
+        .unwrap();
     let clip = SkeletalAnimationClip::new(
-        clip,
+        rotation_clip(),
         single_joint("root", Transform3d::IDENTITY),
         &[(None, 0)].into(),
     )
@@ -921,6 +924,213 @@ fn playing_clip(clock: SimClock) -> (App, Entity, Entity) {
     ));
 
     (app, target, bone)
+}
+
+fn fixed_digest_input(app: &App) -> Result<Vec<u8>, nara_app::FixedDigestError> {
+    let mut entities = Vec::new();
+    app.fixed_checkpoint_entities(&mut entities);
+    entities.sort_unstable();
+    entities.dedup();
+    let mut out = nara_app::FixedBytes::new(&|entity| Some(entity.to_bits()));
+    app.encode_fixed_checkpoints(&entities, &mut out);
+    out.try_finish()
+}
+
+#[test]
+fn implicit_fixed_retarget_checkpoints_follow_source_players_and_target_tweens() {
+    use nara_animation::{AnimationPlayer, Tween3d};
+
+    for use_player in [true, false] {
+        let mut app = App::new();
+        app.add_plugins((Spatial3dPlugin, AnimationRetargetPlugin))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        let rest = Transform3d::IDENTITY;
+        let (source, source_bone) = spawn_skin(world, "source", rest);
+        let (owner, target_bone) = spawn_skin(world, "target", rest);
+        let pose = Quat::from_rotation_y(0.75);
+        world.get_mut::<Transform3d>(source_bone).unwrap().rotation = pose;
+        if use_player {
+            let mut player = AnimationPlayer::new(allocate_anonymous_handle().unwrap());
+            player.clock = SimClock::Fixed;
+            world.entity_mut(source).insert(player);
+        } else {
+            world
+                .entity_mut(target_bone)
+                .insert(Tween3d::new(STEP, Easing::Linear).with_clock(SimClock::Fixed));
+        }
+        let driver = AnimationRetarget3d::new(source);
+        let map = AnimationRetargetMap {
+            rules: vec![BoneRetargetRule::named("source", "target")],
+            ..Default::default()
+        };
+        world.entity_mut(owner).insert((driver, map.clone()));
+
+        let mut scope = Vec::new();
+        app.fixed_checkpoint_entities(&mut scope);
+        assert!(
+            [owner, source, source_bone, target_bone]
+                .iter()
+                .all(|entity| scope.contains(entity))
+        );
+        let expected = fixed_digest_input(&app).unwrap();
+        let snapshot = app.capture_fixed_timeline().unwrap();
+        app.step_fixed_simulation(STEP).unwrap();
+        assert_rotation(
+            app.world()
+                .get::<Transform3d>(target_bone)
+                .unwrap()
+                .rotation,
+            pose,
+        );
+
+        let world = app.world_mut().unwrap();
+        world
+            .entity_mut(owner)
+            .remove::<(AnimationRetarget3d, AnimationRetargetMap)>();
+        world.get_mut::<Transform3d>(target_bone).unwrap().rotation = Quat::IDENTITY;
+        assert_ne!(fixed_digest_input(&app).unwrap(), expected);
+        app.restore_fixed_timeline(&snapshot).unwrap();
+        assert_eq!(app.world().get::<AnimationRetarget3d>(owner), Some(&driver));
+        assert_eq!(app.world().get::<AnimationRetargetMap>(owner), Some(&map));
+        assert!(app.world().get::<AnimationRetargetClock>(owner).is_none());
+        assert_eq!(fixed_digest_input(&app).unwrap(), expected);
+        app.step_fixed_simulation(STEP).unwrap();
+        assert_rotation(
+            app.world()
+                .get::<Transform3d>(target_bone)
+                .unwrap()
+                .rotation,
+            pose,
+        );
+    }
+}
+
+#[test]
+fn rollback_removes_a_late_fixed_writer_and_recovers_a_replaced_virtual_driver() {
+    let (mut app, owner, bone) = playing_clip(SimClock::Fixed);
+    let world = app.world_mut().unwrap();
+    let driver = *world.get::<AnimationRetarget3d>(owner).unwrap();
+    let map = world.get::<AnimationRetargetMap>(owner).unwrap().clone();
+    let (host, _) = spawn_skin(world, "host", Transform3d::IDENTITY);
+    let host_map = AnimationRetargetMap {
+        rules: vec![BoneRetargetRule::named("root", "host")],
+        ..Default::default()
+    };
+    world.entity_mut(host).insert((
+        driver,
+        host_map.clone(),
+        AnimationRetargetClock(SimClock::Virtual),
+    ));
+    let extra = world.spawn_empty().id();
+    let stashed_map = world.spawn(host_map.clone()).id();
+    app.step_fixed_simulation(STEP).unwrap();
+    let snapshot = app.capture_fixed_timeline().unwrap();
+    let digest = fixed_digest_input(&app).unwrap();
+    let rotation = |app: &App| app.world().get::<Transform3d>(bone).unwrap().rotation;
+    assert_rotation(rotation(&app), Quat::from_rotation_y(0.25));
+
+    let late_driver = AnimationRetarget3d {
+        target: Some(owner.into()),
+        ..driver
+    };
+    for entity in [extra, host, stashed_map] {
+        app.world_mut().unwrap().entity_mut(entity).insert((
+            late_driver,
+            map.clone(),
+            AnimationRetargetClock(SimClock::Fixed),
+        ));
+    }
+    app.step_fixed_simulation(STEP).unwrap();
+    assert_rotation(rotation(&app), Quat::from_rotation_y(0.25));
+
+    app.restore_fixed_timeline(&snapshot).unwrap();
+    for entity in [extra, stashed_map] {
+        assert!(app.world().get::<AnimationRetarget3d>(entity).is_none());
+        assert!(app.world().get::<AnimationRetargetClock>(entity).is_none());
+    }
+    assert!(app.world().get::<AnimationRetargetMap>(extra).is_none());
+    assert_eq!(
+        app.world().get::<AnimationRetargetMap>(stashed_map),
+        Some(&host_map)
+    );
+    assert_eq!(app.world().get::<AnimationRetarget3d>(host), Some(&driver));
+    assert_eq!(
+        app.world().get::<AnimationRetargetClock>(host),
+        Some(&AnimationRetargetClock(SimClock::Virtual))
+    );
+    assert_eq!(
+        app.world().get::<AnimationRetargetMap>(host),
+        Some(&host_map)
+    );
+    assert_eq!(fixed_digest_input(&app).unwrap(), digest);
+    app.step_fixed_simulation(STEP).unwrap();
+    assert_rotation(rotation(&app), Quat::from_rotation_y(0.5));
+}
+
+#[test]
+fn skeletal_clip_digest_covers_resolved_bindings_skeleton_and_bind_pose() {
+    let (mut app, owner, _) = playing_clip(SimClock::Fixed);
+    let rest = Transform3d::IDENTITY;
+    let joints = vec![joint("root", None, rest), joint("child", Some(0), rest)];
+    let npan = rotation_clip();
+    let palette = skeleton(joints.clone());
+    let bind = |palette, joint| {
+        SkeletalAnimationClip::new(npan.clone(), palette, &[(None, joint)].into()).unwrap()
+    };
+    let baseline = bind(palette.clone(), 0);
+    let rebound = bind(palette, 1);
+    assert_ne!(
+        baseline.sample_joint(0, STEP),
+        rebound.sample_joint(0, STEP)
+    );
+
+    let mut renamed = joints.clone();
+    renamed[1].name = "another-child".into();
+    let mut rebased = joints;
+    rebased[1].local_transform = Transform3d::from_xyz(0.0, 2.0, 0.0).affine();
+    let mut inverse_bind = rebased.clone();
+    inverse_bind[1].inverse_bind = Transform3d::from_xyz(0.0, -2.0, 0.0).affine();
+    let mut digest = |asset| {
+        let handle = allocate_anonymous_handle().unwrap();
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<Assets<SkeletalAnimationClip>>()
+            .insert(handle, asset);
+        world
+            .entity_mut(owner)
+            .insert(AnimationRetarget3d::play_clip(handle));
+        fixed_digest_input(&app).unwrap()
+    };
+    let expected = digest(baseline.clone());
+    assert_eq!(
+        digest(baseline),
+        expected,
+        "anonymous handle slots must stay out of the digest"
+    );
+    assert_ne!(digest(rebound), expected);
+    assert_ne!(digest(bind(skeleton(renamed), 0)), expected);
+    let changed_rest = digest(bind(skeleton(rebased), 0));
+    assert_ne!(changed_rest, expected);
+    assert_ne!(digest(bind(skeleton(inverse_bind), 0)), changed_rest);
+}
+
+#[test]
+fn fixed_retarget_digest_reports_nonfinite_twist_weight() {
+    let (mut app, owner, _) = playing_clip(SimClock::Fixed);
+    let mut map = app
+        .world_mut()
+        .unwrap()
+        .get_mut::<AnimationRetargetMap>(owner)
+        .unwrap();
+    map.rules[0].twist = Some(RetargetTwist {
+        axis: Vec3::Y,
+        weight: f32::NAN,
+    });
+    assert!(matches!(
+        fixed_digest_input(&app),
+        Err(nara_app::FixedDigestError::NonFinite)
+    ));
 }
 
 #[test]

@@ -417,12 +417,13 @@ impl Writer {
         self.0.extend(value.to_le_bytes());
     }
 
-    fn tag<T: PartialEq>(&mut self, tags: &[T], tag: T) {
-        self.byte(
-            tags.iter()
-                .position(|item| *item == tag)
-                .expect("NAGR enum tag") as u8,
-        );
+    fn tag<T: PartialEq>(&mut self, tags: &[T], tag: T) -> Result<()> {
+        let index = tags
+            .iter()
+            .position(|item| *item == tag)
+            .ok_or(InvalidCooked("invalid enum tag"))?;
+        self.byte(index as u8);
+        Ok(())
     }
 
     fn text(&mut self, value: &str) {
@@ -459,7 +460,7 @@ impl Writer {
                 write_clip(self, &clip.clip);
                 self.byte(u8::from(clip.mode.is_some()));
                 if let Some(mode) = clip.mode {
-                    self.tag(&MODES, mode);
+                    self.tag(&MODES, mode)?;
                 }
                 self.float(clip.speed);
                 self.byte(u8::from(clip.mirror));
@@ -472,7 +473,7 @@ impl Writer {
             } => {
                 self.byte(1);
                 self.index(*parameter);
-                self.tag(&SYNC, *time_sync);
+                self.tag(&SYNC, *time_sync)?;
                 self.index(children.len());
                 for (&position, &child) in positions.iter().zip(children) {
                     self.float(position);
@@ -489,7 +490,7 @@ impl Writer {
                 self.byte(2);
                 self.index(*x);
                 self.index(*y);
-                self.tag(&SYNC, *time_sync);
+                self.tag(&SYNC, *time_sync)?;
                 self.index(children.len());
                 for (point, &child) in space.points.iter().zip(children) {
                     self.float(point.x);
@@ -522,7 +523,7 @@ impl Writer {
                 self.byte(3);
                 self.index(*base);
                 self.index(*layer);
-                self.tag(&LAYERS, *mode);
+                self.tag(&LAYERS, *mode)?;
                 match *weight {
                     Weight::Constant(value) => {
                         self.byte(0);
@@ -605,7 +606,7 @@ impl Writer {
             self.index(rule.conditions.len());
             for condition in &rule.conditions {
                 self.index(condition.parameter);
-                self.tag(&COMPARISONS, condition.comparison);
+                self.tag(&COMPARISONS, condition.comparison)?;
                 self.parameter(condition.value);
             }
         }
@@ -626,7 +627,8 @@ pub(super) fn encode_runtime(
 ) {
     // Direct clips precede the length-framed graph. Cache both in their original order.
     out.cached_asset_bytes(crate::checkpoint::key(world, handle), |out| {
-        write_runtime(graph, world, out)
+        let encoded = write_runtime(graph, world, out);
+        out.encoded_bytes(encoded);
     });
 }
 
@@ -635,7 +637,7 @@ fn write_runtime(
     graph: &super::AnimationGraph,
     world: &nara_ecs::World,
     out: &mut nara_app::FixedBytes<'_>,
-) {
+) -> Result<Vec<u8>> {
     let mut writer = Writer(Vec::new());
     writer.index(graph.0.parameters.len());
     for p in &graph.0.parameters {
@@ -644,18 +646,16 @@ fn write_runtime(
     }
     writer.index(graph.0.nodes.len());
     for entry in &graph.0.nodes {
-        writer
-            .write_node(&entry.kind, |writer, link| match link {
-                super::loader::ClipLink::Direct(handle) => {
-                    writer.byte(0);
-                    crate::checkpoint::clip(world, *handle, out);
-                }
-                super::loader::ClipLink::Dependency(index) => {
-                    writer.byte(1);
-                    writer.0.extend(graph.1[*index].to_bytes());
-                }
-            })
-            .expect("validated graph node");
+        writer.write_node(&entry.kind, |writer, link| match link {
+            super::loader::ClipLink::Direct(handle) => {
+                writer.byte(0);
+                crate::checkpoint::clip(world, *handle, out);
+            }
+            super::loader::ClipLink::Dependency(index) => {
+                writer.byte(1);
+                writer.0.extend(graph.1[*index].to_bytes());
+            }
+        })?;
     }
-    out.bytes(&writer.0);
+    Ok(writer.0)
 }

@@ -201,7 +201,7 @@ mod two_d {
                 }
             });
         }
-        digest.push_bytes(&out.try_finish().ok_or(NetError::NonFinite)?);
+        digest.push_bytes(&out.try_finish()?);
         let mut bodies = physics.committed_bodies();
         bodies.retain(|body| scope.ordinal(body.entity).is_some());
         let order = |entity| physics.body_order_key(entity);
@@ -415,7 +415,7 @@ mod three_d {
                 }
             });
         }
-        digest.push_bytes(&out.try_finish().ok_or(NetError::NonFinite)?);
+        digest.push_bytes(&out.try_finish()?);
         let mut bodies = physics.committed_bodies();
         bodies.retain(|body| scope.ordinal(body.entity).is_some());
         check_unique_keys(bodies.iter().map(|body| entity_order(world, body.entity)))?;

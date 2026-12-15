@@ -1,5 +1,5 @@
 use super::*;
-use nara_app::{FixedBytes, FixedCheckpoint, FixedRestore};
+use nara_app::{FixedBytes, FixedCheckpoint, FixedComponentRestore, FixedRestorePhase};
 fn repeat(out: &mut FixedBytes<'_>, repeat: TweenRepeat) {
     match repeat {
         TweenRepeat::Once => out.tag(0),
@@ -144,20 +144,30 @@ impl FixedCheckpoint for Tweens {
         }
         out.flag(false);
     }
-    fn capture_related(w: &World, _: &[Entity]) -> FixedRestore {
+    fn capture_related_restore(w: &World, _: &[Entity]) -> FixedComponentRestore {
         let next = w.resource::<crate::AnimationIds>().tween[SimClock::Fixed as usize];
         let discarded = w.resource::<DiscardedTweens>().clone();
-        Box::new(move |world| {
-            world.resource_mut::<crate::AnimationIds>().tween[SimClock::Fixed as usize] = next;
-            let mut live = world.resource_mut::<DiscardedTweens>();
-            live.0.retain(|(_, (_, clock))| *clock != SimClock::Fixed);
-            live.0.extend(
-                discarded
-                    .0
-                    .iter()
-                    .filter(|(_, (_, clock))| *clock == SimClock::Fixed)
-                    .copied(),
-            );
+        Box::new(move |world, phase, _| {
+            match phase {
+                FixedRestorePhase::Write => {
+                    world.resource_mut::<crate::AnimationIds>().tween[SimClock::Fixed as usize] =
+                        next;
+                }
+                FixedRestorePhase::Prune => {}
+                FixedRestorePhase::Finalize => {
+                    // Removing abandoned tweens can enqueue cancellations through ECS hooks.
+                    let mut live = world.resource_mut::<DiscardedTweens>();
+                    live.0.retain(|(_, (_, clock))| *clock != SimClock::Fixed);
+                    live.0.extend(
+                        discarded
+                            .0
+                            .iter()
+                            .filter(|(_, (_, clock))| *clock == SimClock::Fixed)
+                            .copied(),
+                    );
+                }
+            }
+            Ok(())
         })
     }
     fn encode_shared(w: &World, out: &mut FixedBytes<'_>) {

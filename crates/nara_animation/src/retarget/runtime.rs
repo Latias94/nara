@@ -76,105 +76,11 @@ impl AnimationRetarget3d {
 
 /// Optionally selects a clock on the driver, including caller-timed clips and custom live inputs.
 /// Live rigs follow the source entity's player or its owning model's player. If neither exists,
-/// fixed retargeting requires the detected players and `Tween3d`s on mapped joints to all use
-/// the fixed clock. All other inputs default to the virtual clock.
+/// fixed retargeting requires the detected players and `Tween3d`s on mapped source joints and
+/// the tweens on mapped target joints to all use the fixed clock. Other inputs default to the
+/// virtual clock when no clock is inferred.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Component)]
 pub struct AnimationRetargetClock(pub SimClock);
-
-// Playing clips use an explicit fixed clock. The clock owns the adjacent driver so a
-// virtual or real driver on another entity is never rewound by the fixed timeline.
-impl nara_app::FixedCheckpoint for AnimationRetargetClock {
-    const KEY: &'static str = "nara.retarget-clock.v1";
-
-    fn fixed(&self) -> bool {
-        self.0 == SimClock::Fixed
-    }
-
-    fn capture_related(world: &World, owners: &[Entity]) -> nara_app::FixedRestore {
-        let drivers = crate::checkpoint::save_components::<AnimationRetarget3d>(world, owners);
-        let maps = crate::checkpoint::save_components::<AnimationRetargetMap>(world, owners);
-        Box::new(move |world| {
-            drivers(world);
-            maps(world);
-        })
-    }
-
-    fn related(&self, world: &World, owner: Entity, entities: &mut Vec<Entity>) {
-        let Some(driver) = world.get::<AnimationRetarget3d>(owner) else {
-            return;
-        };
-        let mut include = |entity| {
-            entities.push(entity);
-            let mut rigs = ModelRigs::default();
-            rigs.prepare(world, entity);
-            if let Some(rig) = Rig::resolve(world, &rigs, entity) {
-                entities.extend_from_slice(rig.skin.joints());
-            }
-        };
-        if let Some(target) = driver.target {
-            if let Some(entity) = target.resolve(world, owner) {
-                include(entity);
-            }
-        } else {
-            include(owner);
-        }
-        if let AnimationRetargetSource::Live(source) = driver.source
-            && let Some(entity) = source.resolve(world, owner)
-        {
-            include(entity);
-        }
-    }
-
-    fn encode(&self, world: &World, owner: Entity, out: &mut nara_app::FixedBytes<'_>) {
-        use nara_reflect::Schema;
-        out.option(world.get::<AnimationRetarget3d>(owner), |out, driver| {
-            out.option(driver.target, |out, target| {
-                out.option(target.resolve(world, owner), |out, entity| {
-                    out.entity(entity)
-                });
-            });
-            let map = match driver.map_asset {
-                Some(handle) => world.resource::<Assets<AnimationRetargetMap>>().get(handle),
-                None => world.get::<AnimationRetargetMap>(owner),
-            };
-            out.option(map, |out, map| {
-                out.bytes(&map.encode_postcard().expect("retarget map"))
-            });
-            let (clip, time) = match driver.source {
-                AnimationRetargetSource::Live(source) => {
-                    out.tag(0);
-                    out.option(source.resolve(world, owner), |out, entity| {
-                        out.entity(entity)
-                    });
-                    return;
-                }
-                AnimationRetargetSource::Clip { clip, time } => {
-                    out.tag(1);
-                    (clip, time)
-                }
-                AnimationRetargetSource::PlayingClip { clip, elapsed } => {
-                    out.tag(2);
-                    (clip, elapsed)
-                }
-            };
-            out.duration(time);
-            crate::checkpoint::asset(world, clip, out);
-            out.option(
-                world.resource::<Assets<SkeletalAnimationClip>>().get(clip),
-                |out, asset| {
-                    out.cached_asset_bytes(crate::checkpoint::key(world, clip), |out| {
-                        out.bytes(
-                            &asset
-                                .clip()
-                                .encode_cooked()
-                                .expect("validated skeletal clip"),
-                        );
-                    });
-                },
-            );
-        });
-    }
-}
 
 /// Reported once per driver and input version when the map cannot bind to the two skeletons.
 #[derive(Debug, Message)]
@@ -207,6 +113,7 @@ impl Plugin for AnimationRetargetPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.register_fixed_checkpoint::<AnimationRetargetClock>()?
+            .register_fixed_checkpoint::<AnimationRetarget3d>()?
             .init_resource::<Assets<AnimationRetargetMap>>()?
             .init_resource::<Assets<SkeletalAnimationClip>>()?
             .init_resource::<FrameJobs>()?
@@ -348,7 +255,7 @@ fn apply_jobs(world: &mut World, drivers: &mut Drivers, frame: &mut FrameJobs, c
         let Ok(binding) = &runtime.binding else {
             continue;
         };
-        if input.clock(world, owner, binding) == clock {
+        if effective_clock(world, owner, Some((&input, binding))) == clock {
             if input.stage(world, binding, &mut runtime.job).is_none() {
                 continue;
             }
@@ -389,7 +296,7 @@ fn apply_jobs(world: &mut World, drivers: &mut Drivers, frame: &mut FrameJobs, c
     }
 }
 
-struct JobInput<'a> {
+pub(super) struct JobInput<'a> {
     map: &'a AnimationRetargetMap,
     map_revision: MapRevision,
     source: SourcePose<'a>,
@@ -403,23 +310,7 @@ impl<'a> JobInput<'a> {
         driver: &AnimationRetarget3d,
         rigs: &'a mut ModelRigs,
     ) -> Option<Self> {
-        let (map, map_revision) = match driver.map_asset {
-            Some(handle) => {
-                let assets = world.resource::<Assets<AnimationRetargetMap>>();
-                (
-                    assets.get(handle)?,
-                    MapRevision::Shared(assets.slot_revision(handle)),
-                )
-            }
-            None => {
-                let map = world
-                    .get_entity(owner)
-                    .ok()?
-                    .get_ref::<AnimationRetargetMap>()?;
-                let revision = MapRevision::Inline(map.last_changed());
-                (map.into_inner(), revision)
-            }
-        };
+        let (map, map_revision) = driver.resolve_map(world, owner)?;
         let target_entity = match driver.target {
             Some(target) => target.resolve(world, owner)?,
             None => owner,
@@ -494,10 +385,7 @@ impl<'a> JobInput<'a> {
             .or_insert_with(bind)
     }
 
-    fn clock(&self, world: &World, owner: Entity, binding: &BoundAnimationRetargetMap) -> SimClock {
-        if let Some(clock) = world.get::<AnimationRetargetClock>(owner) {
-            return clock.0;
-        }
+    fn inferred_clock(&self, world: &World, binding: &BoundAnimationRetargetMap) -> SimClock {
         let SourcePose::Live(entity, rig) = &self.source else {
             return SimClock::Virtual;
         };
@@ -507,15 +395,17 @@ impl<'a> JobInput<'a> {
             return clock;
         }
         let mut clocks = binding.bones().iter().flat_map(|bone| {
-            let joint = rig.skin.joints()[bone.source_joint()];
+            let source = rig.skin.joints()[bone.source_joint()];
+            let target = self.target.skin.joints()[bone.target_joint()];
             [
                 world
-                    .get::<AnimationGraphPlayer>(joint)
+                    .get::<AnimationGraphPlayer>(source)
                     .map(|player| player.clock),
                 world
-                    .get::<AnimationPlayer>(joint)
+                    .get::<AnimationPlayer>(source)
                     .map(|player| player.clock),
-                world.get::<Tween3d>(joint).map(|tween| tween.clock),
+                world.get::<Tween3d>(source).map(|tween| tween.clock),
+                world.get::<Tween3d>(target).map(|tween| tween.clock),
             ]
             .into_iter()
             .flatten()
@@ -549,6 +439,69 @@ impl<'a> JobInput<'a> {
             job.writes.push((entity, local));
         }
         Some(())
+    }
+}
+
+impl AnimationRetarget3d {
+    fn resolve_map(
+        self,
+        world: &World,
+        owner: Entity,
+    ) -> Option<(&AnimationRetargetMap, MapRevision)> {
+        if let Some(handle) = self.map_asset {
+            let assets = world.get_resource::<Assets<AnimationRetargetMap>>()?;
+            return Some((
+                assets.get(handle)?,
+                MapRevision::Shared(assets.slot_revision(handle)),
+            ));
+        }
+        let map = world
+            .get_entity(owner)
+            .ok()?
+            .get_ref::<AnimationRetargetMap>()?;
+        let revision = MapRevision::Inline(map.last_changed());
+        Some((map.into_inner(), revision))
+    }
+
+    pub(super) fn map(self, world: &World, owner: Entity) -> Option<&AnimationRetargetMap> {
+        self.resolve_map(world, owner).map(|(map, _)| map)
+    }
+}
+
+/// A scheduled job can reuse its current binding. The checkpoint resolves the same inputs
+/// from the world so it also works before the first scheduled tick.
+pub(super) fn effective_clock(
+    world: &World,
+    owner: Entity,
+    bound: Option<(&JobInput<'_>, &BoundAnimationRetargetMap)>,
+) -> SimClock {
+    if let Some(clock) = world.get::<AnimationRetargetClock>(owner) {
+        return clock.0;
+    }
+    if let Some((input, binding)) = bound {
+        return input.inferred_clock(world, binding);
+    }
+    let clock = || {
+        let driver = world.get::<AnimationRetarget3d>(owner)?;
+        if !matches!(driver.source, AnimationRetargetSource::Live(_)) {
+            return None;
+        }
+        let mut rigs = ModelRigs::default();
+        let input = JobInput::resolve(world, owner, driver, &mut rigs)?;
+        let binding = input
+            .map
+            .bind(input.source.skeleton(), input.target.skin.skeleton())
+            .ok()?;
+        Some(input.inferred_clock(world, &binding))
+    };
+    clock().unwrap_or(SimClock::Virtual)
+}
+
+pub(super) fn invalidate_bindings(world: &mut World, entities: impl Iterator<Item = Entity>) {
+    if let Some(mut frame) = world.get_resource_mut::<FrameJobs>() {
+        for entity in entities {
+            frame.bindings.remove(&entity);
+        }
     }
 }
 

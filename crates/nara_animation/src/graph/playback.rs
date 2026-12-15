@@ -1001,15 +1001,18 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
             }
         }
     }
-    fn capture_related(w: &World, owners: &[Entity]) -> nara_app::FixedRestore {
+    fn capture_related_restore(w: &World, owners: &[Entity]) -> nara_app::FixedComponentRestore {
         let targets =
             crate::checkpoint::save_components::<crate::AnimationTargetEntities>(w, owners);
         let roots = crate::checkpoint::save_components::<RootMotion3d>(w, owners);
         let id = w.resource::<AnimationIds>().graph[SimClock::Fixed as usize];
-        Box::new(move |world| {
-            targets(world);
-            roots(world);
-            world.resource_mut::<AnimationIds>().graph[SimClock::Fixed as usize] = id;
+        Box::new(move |world, phase, _| {
+            targets(world, phase);
+            roots(world, phase);
+            if phase == nara_app::FixedRestorePhase::Write {
+                world.resource_mut::<AnimationIds>().graph[SimClock::Fixed as usize] = id;
+            }
+            Ok(())
         })
     }
     fn encode_shared(w: &World, out: &mut nara_app::FixedBytes<'_>) {

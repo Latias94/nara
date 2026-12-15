@@ -355,7 +355,7 @@ fn child_edge_budget_rejects_a_blend_space_before_reading_its_topology() {
     writer.byte(2);
     writer.index(0);
     writer.index(1);
-    writer.tag(&SYNC, BlendTimeSync::Independent);
+    writer.tag(&SYNC, BlendTimeSync::Independent).unwrap();
     // The first blend consumed one of the two edges. This blend should fail at its count.
     writer.index(2);
     assert!(matches!(

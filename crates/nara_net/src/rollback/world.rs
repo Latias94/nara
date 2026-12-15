@@ -516,7 +516,7 @@ impl RollbackWorldRunner {
         let mut fixed = nara_app::FixedBytes::new(&ordinal);
         self.app
             .encode_fixed_checkpoints(scope.entities(), &mut fixed);
-        let fixed = fixed.try_finish().ok_or(NetError::NonFinite)?;
+        let fixed = fixed.try_finish()?;
         if !fixed.is_empty() {
             digest.push_str("fixed-plugins");
             digest.push_bytes(&fixed);

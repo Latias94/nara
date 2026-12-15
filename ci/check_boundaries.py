@@ -2,7 +2,7 @@
 
 from argparse import ArgumentParser
 from collections import defaultdict
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import ast
 import json
 import os
@@ -586,8 +586,9 @@ def check_locked_versions():
 _RUST_TOKEN = re.compile(
     r'//[^\n]*|/\*|(?:b|c)?r(?P<hashes>\#*)".*?"(?P=hashes)'
     r"|b?'(?:\\.|[^'\\])'"
-    r'|(?:b|c)?"(?:\\.|[^"\\])*"|\w+|\S', re.DOTALL
+    r'|(?:b|c)?"(?:\\.|[^"\\])*"|r\#\w+|\w+|\S', re.DOTALL
 )
+_RUST_DELIMITERS = {"(": ")", "[": "]", "{": "}"}
 
 
 def rust_tokens(source):
@@ -624,22 +625,133 @@ def rust_string_value(token):
     return re.sub(r"\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|\n\s*|.)", unescape, token[1:-1])
 
 
-def rust_file_references(source):
-    previous = []
-    in_attribute = False
-    for token, offset in rust_tokens(source):
-        if token == "[" and previous[-1:] == ["#"]:
-            in_attribute = True
-        elif token == "]":
-            in_attribute = False
-        attribute = in_attribute and previous[-2:] == ["path", "="]
-        include = (len(previous) >= 3 and previous[-3] in {"include", "include_bytes", "include_str"}
-                   and previous[-2] == "!" and previous[-1] in {"(", "[", "{"})
-        if attribute or include:
-            reference = rust_string_value(token)
-            if reference is not None:
-                yield offset, reference
-        previous = previous[-2:] + [token]
+def rust_group_end(tokens, start):
+    closing = [_RUST_DELIMITERS[tokens[start]]]
+    for index in range(start + 1, len(tokens)):
+        token = tokens[index]
+        if token == closing[-1]:
+            closing.pop()
+            if not closing:
+                return index
+        elif token in _RUST_DELIMITERS:
+            closing.append(_RUST_DELIMITERS[token])
+    return len(tokens)
+
+
+def rust_include_path(tokens, start, package):
+    """Decode the source path, keeping generated OUT_DIR inputs outside the archive check."""
+    if start >= len(tokens):
+        return None
+    literal = rust_string_value(tokens[start])
+    if literal is not None:
+        return literal, None
+    if (start + 6 >= len(tokens) or tokens[start:start + 2] != ["concat", "!"]
+            or tokens[start + 2] not in _RUST_DELIMITERS):
+        return None
+    env = start + 3
+    if tokens[env:env + 2] != ["env", "!"] or tokens[env + 2] not in _RUST_DELIMITERS:
+        return None
+    variable = rust_string_value(tokens[env + 3])
+    if variable == "OUT_DIR":
+        return None
+    env_end = rust_group_end(tokens, env + 2)
+    end = rust_group_end(tokens, start + 2)
+    if variable != "CARGO_MANIFEST_DIR" or env_end + 1 >= end or tokens[env_end + 1] != ",":
+        return None
+    suffix = []
+    for index in range(env_end + 2, end, 2):
+        part = rust_string_value(tokens[index])
+        if part is None or (index + 1 < end and tokens[index + 1] != ","):
+            return None
+        suffix.append(part)
+    reference = "".join(suffix)
+    return f'env!("CARGO_MANIFEST_DIR") + {reference!r}', Path(str(package) + reference.replace("\\", "/"))
+
+
+def rust_literal_path(directory, reference):
+    path = reference.replace("\\", "/")
+    if Path(path).is_absolute() or PureWindowsPath(path).drive or path.startswith("/"):
+        return None
+    return directory / path
+
+
+def rust_file_references(source, path, package, crate_root=False):
+    indexed = list(rust_tokens(source))
+    tokens = [token for token, _ in indexed]
+    directory = path.parent
+    inline_base = directory if crate_root or path.name in {"lib.rs", "main.rs", "mod.rs"} else path.with_suffix("")
+    for index, (token, _) in enumerate(indexed[:-3]):
+        if (token in {"include", "include_bytes", "include_str"} and tokens[index + 1] == "!"
+                and tokens[index + 2] in _RUST_DELIMITERS):
+            included = rust_include_path(tokens, index + 3, package)
+            if included is not None:
+                reference, manifest_path = included
+                target = manifest_path if manifest_path is not None else rust_literal_path(directory, reference)
+                yield indexed[index + 3][1], reference, target
+
+    # A brace may open a module or an ordinary Rust block. Only modules change the base
+    # for nested #[path] declarations. include! keeps using the physical source directory.
+    braces = []
+    module_directories = ()
+    paths = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if tokens[index:index + 2] == ["#", "["]:
+            end = rust_group_end(tokens, index + 1)
+            for value in range(index + 4, end):
+                if tokens[value - 2:value] == ["path", "="]:
+                    reference = rust_string_value(tokens[value])
+                    if reference is not None:
+                        paths.append((indexed[value][1], reference, tokens[index + 2] == "cfg_attr"))
+            index = end + 1
+            continue
+        if token == "pub":
+            index += 1
+            if tokens[index:index + 1] == ["("]:
+                index = rust_group_end(tokens, index) + 1
+            continue
+        if token == "mod" and index + 2 < len(tokens):
+            name, delimiter = tokens[index + 1:index + 3]
+            if re.fullmatch(r"(?:r\#)?\w+", name) and delimiter in {";", "{"}:
+                bases = module_directories or (directory,)
+                targets = []
+                for base in bases:
+                    for offset, reference, _ in paths:
+                        target = rust_literal_path(base, reference)
+                        yield offset, reference, target
+                        if target is not None:
+                            targets.append(target)
+                if delimiter == "{":
+                    if all(conditional for _, _, conditional in paths):
+                        for base in module_directories or (inline_base,):
+                            targets.append(base / name.removeprefix("r#"))
+                    braces.append(module_directories)
+                    module_directories = tuple(dict.fromkeys(targets))
+                index += 3
+                paths.clear()
+                continue
+        if token == "{":
+            braces.append(module_directories)
+        elif token == "}" and braces:
+            module_directories = braces.pop()
+        paths.clear()
+        index += 1
+
+
+def cargo_crate_roots(package):
+    manifest = package / "Cargo.toml"
+    if not manifest.is_file():
+        return set()
+    data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    targets = [data.get("lib", {})]
+    for kind in ("bin", "example", "test", "bench"):
+        targets.extend(data.get(kind, []))
+    roots = {package / target["path"] for target in targets if "path" in target}
+    build = data.get("package", {}).get("build", "build.rs")
+    if isinstance(build, str):
+        roots.add(package / build)
+    return roots
 
 
 def check_packaging_escapes(root=Path(".")):
@@ -647,7 +759,7 @@ def check_packaging_escapes(root=Path(".")):
     root = root.resolve()
     workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
     packages = {root}
-    excluded = {root / path for path in workspace.get("exclude", [])}
+    excluded = {(root / path).resolve() for path in workspace.get("exclude", [])}
     for pattern in workspace.get("members", []):
         if pattern == ".":
             continue
@@ -655,6 +767,7 @@ def check_packaging_escapes(root=Path(".")):
     boundaries = packages | excluded
     errors = []
     for package in sorted(packages):
+        crate_roots = cargo_crate_roots(package)
         for directory, children, files in os.walk(package):
             directory = Path(directory)
             children[:] = [name for name in children
@@ -667,10 +780,15 @@ def check_packaging_escapes(root=Path(".")):
                 source = path.read_text(encoding="utf-8")
                 if "include" not in source and "path" not in source:
                     continue
-                for offset, reference in rust_file_references(source):
-                    target = (directory / reference.replace("\\", "/")).resolve()
-                    owner = next((p for p in (target, *target.parents) if p in boundaries), None)
-                    if owner != package or Path(reference).is_absolute():
+                crate_root = path in crate_roots or directory.relative_to(package).as_posix() in {
+                    "src/bin", "tests", "benches", "examples",
+                }
+                for offset, reference, target in rust_file_references(source, path, package, crate_root):
+                    owner = None
+                    if target is not None:
+                        target = target.resolve()
+                        owner = next((p for p in (target, *target.parents) if p in boundaries), None)
+                    if owner != package:
                         line = source.count("\n", 0, offset) + 1
                         errors.append(f"{path.relative_to(root)}:{line} escapes package "
                                       f"{package.relative_to(root)} via {reference}")
