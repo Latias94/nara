@@ -2,12 +2,16 @@ use std::{collections::HashMap, time::Duration};
 
 use nara_app::RuntimeInstance;
 use nara_asset::AssetPlugin;
-use nara_core::{Mat4, Vec3};
+use nara_core::{Mat4, Vec2, Vec3};
 use nara_ecs::Messages;
-use nara_input::{InputEdge, InputPlugin, InputWindowId};
+use nara_input::{
+    ButtonTransitionPhase, InputEdge, InputPlugin, InputPointerId, InputSeatId, InputWindowId,
+    MouseButton,
+};
 use nara_render_core::{
-    Color, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderTarget, ViewLoadOp,
-    ViewMapping3d, ViewportRect, WorldInputMapping2d, build_render_frame_packet_with_world_canvas,
+    Color, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderTarget, RenderViewId,
+    ViewLoadOp, ViewMapping3d, ViewportRect, WorldInputMapping2d,
+    build_render_frame_packet_with_world_canvas,
     runtime_integration::publish_presented_world_frame,
 };
 use nara_scene::spatial::{Spatial3dPlugin, Transform3d};

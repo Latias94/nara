@@ -14,7 +14,7 @@ use crate::{
     sprite_render::SpriteRenderPlugin,
     tilemap::{TileCell, TileCoord, TileIndex, Tilemap},
 };
-use nara_picking::RayPick2d;
+use nara_picking::RayPickQuery2d;
 
 use super::*;
 
@@ -138,7 +138,7 @@ fn native_parallax_separates_reused_packets_and_maps_letterboxed_rtt_pixels() {
     let starts_at = Vec2::new(3.0, 1.0);
     let ends_at = Vec2::new(5.0, 1.0);
     let pick = |world: &World, packet: &RenderFramePacket, stamp, point| {
-        RayPick2d::pick_presented_pointer(
+        RayPickQuery2d::pick_presented_pointer(
             world,
             packet.target().logical_id(),
             stamp,
@@ -458,7 +458,7 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
             (rtt, &rtt.views()[0], 2.5, 4.5),
         ] {
             let pick = |x, stamp| {
-                RayPick2d::pick_presented_pointer(
+                RayPickQuery2d::pick_presented_pointer(
                     world,
                     packet.target().logical_id(),
                     stamp,
@@ -477,7 +477,7 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
             }
         }
         assert!(
-            RayPick2d::pick_presented_pointer(
+            RayPickQuery2d::pick_presented_pointer(
                 world,
                 rtt.target().logical_id(),
                 rtt.presentation_stamp(),
@@ -491,7 +491,7 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
             targets.remove(harness.packet_target.image());
             targets.insert(harness.packet_target);
             assert!(
-                RayPick2d::pick_presented_pointer(
+                RayPickQuery2d::pick_presented_pointer(
                     world,
                     rtt.target().logical_id(),
                     rtt.presentation_stamp(),
@@ -544,7 +544,7 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
     for (view, point) in split.views().iter().zip(points) {
         let world = app.world();
         assert_eq!(
-            RayPick2d::pick_presented_pointer(
+            RayPickQuery2d::pick_presented_pointer(
                 world,
                 split.target().logical_id(),
                 split.presentation_stamp(),
@@ -664,6 +664,10 @@ fn assert_plugin_picks(
         .unwrap()
         .resource_mut::<Messages<nara_picking::PointerPickEvent2d>>()
         .drain()
+        .filter_map(|event| match event {
+            nara_picking::PointerPickEvent2d::Down { pick, .. } => Some(pick.hit),
+            _ => None,
+        })
         .collect();
     assert_eq!(hits.len(), 2);
     for (hit, view) in hits.iter().zip(split.views()) {

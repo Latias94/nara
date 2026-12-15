@@ -4,37 +4,43 @@ use nara_app::{
     App, CoreStage::First, FrameIngress, FrameIntent, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId,
 };
-use nara_core::{Ray3d, Vec2};
+use nara_core::Ray3d;
 use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, Message, Query, Res, ResMut, Resource, SystemParam,
+    Component, Entity, IntoScheduleConfigs, MessageWriter, Query, Res, ResMut, Resource,
+    SystemParam, bevy_ecs::entity::Entities,
 };
-use nara_input::{
-    ButtonTransitionPhase, INPUT_PLUGIN_ID, InputEdgeKind, InputFrame, InputPointerId, InputSeatId,
-    InputSet, InputWindowEvent, MouseButton, TouchPhase,
-};
+use nara_input::{INPUT_PLUGIN_ID, InputEdgeKind, InputFrame, InputSet, InputWindowEvent};
 #[cfg(feature = "physics-3d")]
 use nara_physics3d::{PhysicsQueryFilter3d, PhysicsWorld3d};
-use nara_render_core::{PresentedMeshDraw, PresentedMeshes3d};
 use nara_render_core::{
-    PresentedRay3d, RenderPresentationStamp, RenderViewId, WorldPointer,
+    PresentedMeshDraw, PresentedMeshes3d, PresentedRay3d, RenderPresentationStamp, WorldPointer,
     runtime_integration::{PresentedDepthPanels, WorldPointerHits3d},
 };
 use nara_render_data::RenderLayers;
 #[cfg(feature = "physics-3d")]
 use nara_scene::spatial::InheritedVisibility;
-use nara_scene::{WorldOriginOffset3d, WorldOriginRebase, WorldOriginRebaseSet};
+use nara_scene::{
+    WorldOriginOffset3d, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
+};
 use nara_window::{Window, WindowId};
 
-use crate::focus::WindowFocus;
+use crate::{
+    focus::WindowFocus,
+    pointer::{PickHit, PointerPick, PointerPickEvent, PointerRoutes, geometry_retired},
+};
 
 mod mesh;
-mod pointer;
 
 pub use mesh::Pickable3d;
 pub use nara_render_core::WorldRayHit3d as RayPickHit3d;
 
 use mesh::MeshPicker;
-use pointer::{PointerRoutes, dispatch_scene_picks, rebase_pointer_routes};
+
+impl PickHit for RayPickHit3d {
+    fn entity(&self) -> Entity {
+        self.entity
+    }
+}
 
 /// Opts a camera into scene picking. It acts only while this camera's view is presented.
 /// Depth-tested world panels independently query visible solid colliders and opaque bind-pose
@@ -239,69 +245,14 @@ impl RayPickQuery3d<'_, '_> {
     }
 }
 
-/// The native pointer or contact associated with a scene pick.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum PickPointer3d {
-    Pointer(InputPointerId),
-    Touch(u64),
-}
+/// A pointer and its 3D hit through a specific displayed camera view.
+pub type PointerPick3d = PointerPick<RayPickHit3d>;
 
-/// A pointer and its hit through a specific displayed camera view.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PointerPick3d {
-    pub window: WindowId,
-    pub camera: Entity,
-    pub view: RenderViewId,
-    pub seat: InputSeatId,
-    pub pointer: PickPointer3d,
-    pub logical_position: Vec2,
-    pub hit: RayPickHit3d,
-}
+/// Ordered 3D scene pointer events (`Over`, `Out`, `Down`, `Drag`, `Up`, `Click`, `Cancel`)
+/// after UI and cross-dimension topmost-view arbitration.
+pub type PointerPickEvent3d = PointerPickEvent<RayPickHit3d>;
 
-/// Ordered scene pointer edges after UI arbitration. These events do not consume gameplay input.
-/// A release or drag outside the press target retains the last hit on that target. Focus loss
-/// and pointer capture loss cancel the press and emit `Out` for the old hover without synthesizing a click.
-#[derive(Clone, Copy, Debug, PartialEq, Message)]
-pub enum PointerPickEvent3d {
-    Over(PointerPick3d),
-    Out(PointerPick3d),
-    Down {
-        pick: PointerPick3d,
-        button: MouseButton,
-    },
-    Up {
-        pick: PointerPick3d,
-        button: MouseButton,
-    },
-    Cancel {
-        pick: PointerPick3d,
-        button: MouseButton,
-    },
-    Click {
-        pick: PointerPick3d,
-        button: MouseButton,
-    },
-    Drag {
-        pick: PointerPick3d,
-        button: MouseButton,
-        delta: Vec2,
-    },
-}
-
-impl PointerPickEvent3d {
-    #[must_use]
-    pub const fn pick(&self) -> &PointerPick3d {
-        match self {
-            Self::Over(pick)
-            | Self::Out(pick)
-            | Self::Down { pick, .. }
-            | Self::Up { pick, .. }
-            | Self::Cancel { pick, .. }
-            | Self::Click { pick, .. }
-            | Self::Drag { pick, .. } => pick,
-        }
-    }
-}
+pub const RAY_PICK_3D_PLUGIN_ID: PluginId = PluginId::new("nara.picking-3d");
 
 /// Connects camera picking to native and exact-step input.
 #[derive(Clone, Copy, Debug, Default)]
@@ -310,7 +261,7 @@ pub struct RayPick3dPlugin;
 impl Plugin for RayPick3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
-            PluginDeclaration::new(PluginId::new("nara.picking-3d"), PluginCategory::Input)
+            PluginDeclaration::new(RAY_PICK_3D_PLUGIN_ID, PluginCategory::Input)
                 .requires_plugins(&[INPUT_PLUGIN_ID]);
         &DECLARATION
     }
@@ -319,7 +270,7 @@ impl Plugin for RayPick3dPlugin {
         app.init_resource::<PresentedMeshes3d>()?
             .init_resource::<WorldPointerHits3d>()?
             .init_resource::<PickWindows3d>()?
-            .init_resource::<PointerRoutes>()?
+            .init_resource::<PointerRoutes<RayPickHit3d>>()?
             .add_message::<PointerPickEvent3d>()?
             .add_systems(
                 WorldOriginRebase,
@@ -345,6 +296,57 @@ impl Plugin for RayPick3dPlugin {
             )?;
         Ok(())
     }
+}
+
+fn rebase_pointer_routes(
+    event: Res<WorldOriginRebaseEvent>,
+    mut routes: ResMut<PointerRoutes<RayPickHit3d>>,
+) {
+    routes.for_each_pick_mut(|pick| pick.hit.point -= event.delta);
+}
+
+fn dispatch_scene_picks(
+    input: Res<InputFrame>,
+    pointer: WorldPointer<'_, '_>,
+    cameras: Query<&RayPick3d>,
+    entities: &Entities,
+    hits: Res<WorldPointerHits3d>,
+    mut routes: ResMut<PointerRoutes<RayPickHit3d>>,
+    mut events: MessageWriter<PointerPickEvent3d>,
+) {
+    if input.is_resolved() {
+        return;
+    }
+    routes.prune(
+        entities,
+        |window, pick| {
+            cameras.contains(pick.camera) && pointer.is_3d_view_presented(window, pick.view)
+        },
+        &mut events,
+    );
+    routes.dispatch_edges(
+        &input,
+        &mut (),
+        |_, _, _| {},
+        |_, index, edge, window, source, logical_position| {
+            let (ray, hit) = hits.get(index)?;
+            Some(PointerPick3d {
+                window,
+                camera: ray.camera,
+                view: ray.view,
+                seat: edge.seat,
+                pointer: source,
+                logical_position,
+                hit: hit?,
+            })
+        },
+        |camera| {
+            cameras
+                .get(camera)
+                .map_or(4.0, |camera| camera.drag_threshold)
+        },
+        &mut events,
+    );
 }
 
 #[derive(Default, Resource)]
@@ -441,7 +443,7 @@ fn query_world_pointer(
         {
             result
         } else {
-            let Some(ray) = pointer.ray_3d(window, position) else {
+            let Some(ray) = pointer.topmost_ray_3d(window, position) else {
                 continue;
             };
             let (scene_hit, occluder_distance) = scene.intersections(ray);
@@ -451,16 +453,6 @@ fn query_world_pointer(
         };
         hits.set_with_occluder(index, ray, scene_hit, occluder_distance);
     }
-}
-
-fn geometry_retired(event: InputWindowEvent) -> bool {
-    matches!(
-        event,
-        InputWindowEvent::Resized { .. }
-            | InputWindowEvent::ScaleFactorChanged { .. }
-            | InputWindowEvent::CloseRequested
-            | InputWindowEvent::SurfaceRetired
-    )
 }
 
 #[cfg(test)]

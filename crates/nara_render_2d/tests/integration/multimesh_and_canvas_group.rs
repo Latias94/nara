@@ -8,7 +8,7 @@ use nara_app::App;
 use nara_asset::{AssetPlugin, Handle, add_asset};
 use nara_core::{Color, Vec2};
 use nara_ecs::{Entity, World, bevy_ecs::entity_disabling::Disabled};
-use nara_picking::RayPick2d;
+use nara_picking::RayPickQuery2d;
 use nara_render_2d::{
     Camera2d, Camera2dPlugin, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d, MultiMesh2d,
     MultiMesh2dInstance, MultiMesh2dInstances, Pickable2d, RenderLayers,
@@ -123,7 +123,7 @@ fn pick(
         .report
         .presented_packet(RenderFrameTarget::Image(packet))
         .unwrap();
-    RayPick2d::pick_presented_pointer(
+    RayPickQuery2d::pick_presented_pointer(
         runner.runtime().world(),
         RenderTarget::Image(packet.image()),
         presented.presentation_stamp(),

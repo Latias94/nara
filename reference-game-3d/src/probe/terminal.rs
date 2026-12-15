@@ -11,7 +11,7 @@ use nara::{
         InputEdge, InputEdgeKind, InputFrame, InputPointerId, InputSeatId, InputWindowEvent,
         InputWindowId,
     },
-    picking::PickPointer3d,
+    picking::PickPointer,
     prelude::*,
     render_core::ExtractedViews,
     render_wgpu::desktop::DesktopPresentation,
@@ -246,7 +246,7 @@ impl Input<'_, '_> {
                     && *button == click.button
                     && pick.window == click.window
                     && pick.seat == InputSeatId::PRIMARY
-                    && pick.pointer == PickPointer3d::Pointer(InputPointerId::PRIMARY)
+                    && pick.pointer == PickPointer::Pointer(InputPointerId::PRIMARY)
                     && pick.logical_position == click.logical
                 {
                     Some(pick.hit.entity)

@@ -373,7 +373,7 @@ pub(super) fn route_world_ui(
                     .map(|(ray, _)| (ray, queries.occluder_distance(index))),
                 None => projection
                     .pointer
-                    .ray_3d(window, position)
+                    .topmost_ray_3d(window, position)
                     .map(|ray| (ray, None)),
             })
             .filter(|(ray, _)| {

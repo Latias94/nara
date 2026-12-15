@@ -1,6 +1,6 @@
 use std::f32::consts::FRAC_PI_2;
 
-use nara_picking::RayPick2d;
+use nara_picking::RayPickQuery2d;
 use nara_picking::pick_2d;
 use nara_render_2d::{
     Pickable2d, Trail2d, Trail2dState,
@@ -69,12 +69,14 @@ fn nested_parallax_picks_follow_each_view_and_the_latest_scene() {
                 .world_to_viewport(Vec2::X * 3.0 + 0.75 * center)
                 .unwrap();
             assert_eq!(
-                RayPick2d::pick_pointer(app.world(), &view, point)
+                RayPickQuery2d::pick_pointer(app.world(), &view, point)
                     .unwrap()
                     .entity,
                 sprite
             );
-            assert!(RayPick2d::pick_pointer(app.world(), &view, point + Vec2::X * 10.0).is_none());
+            assert!(
+                RayPickQuery2d::pick_pointer(app.world(), &view, point + Vec2::X * 10.0).is_none()
+            );
             (view, point)
         })
         .collect::<Vec<_>>();
@@ -87,7 +89,7 @@ fn nested_parallax_picks_follow_each_view_and_the_latest_scene() {
         .x += 5.0;
     app.update_with_delta(Duration::ZERO).unwrap();
     for (view, point) in hits {
-        assert!(RayPick2d::pick_pointer(app.world(), &view, point).is_none());
+        assert!(RayPickQuery2d::pick_pointer(app.world(), &view, point).is_none());
     }
 }
 
@@ -363,12 +365,12 @@ fn picking_uses_anchored_transformed_quads_layers_and_painter_order() {
             default
         };
         let screen = view.world_to_viewport(point).unwrap();
-        let hit = RayPick2d::pick_pointer(world, view, screen).unwrap();
+        let hit = RayPickQuery2d::pick_pointer(world, view, screen).unwrap();
         assert_eq!(hit.entity, expected);
         assert!(hit.camera == camera0 || hit.camera == camera1);
         assert_eq!(hit.view, view.id);
         assert!(hit.world_position.abs_diff_eq(point, 1e-5));
-        assert!(RayPick2d::pick_pointer(world, view, Vec2::new(120.0, 60.0)).is_none());
+        assert!(RayPickQuery2d::pick_pointer(world, view, Vec2::new(120.0, 60.0)).is_none());
     }
     assert_eq!(pick_2d(world, point, RenderLayers::NONE), None);
     runtime.finish().unwrap();

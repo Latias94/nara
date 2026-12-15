@@ -190,21 +190,25 @@ fn ray_pick_2d_replays_focus_from_the_start_of_the_frame() {
                 .focused,
             !focused
         );
-        let hits = runtime
+        let downs: Vec<_> = runtime
             .with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
                     world
                         .resource_mut::<Messages<PointerPickEvent2d>>()
                         .drain()
+                        .filter_map(|event| match event {
+                            PointerPickEvent2d::Down { pick, .. } => Some(pick.hit),
+                            _ => None,
+                        })
                         .collect::<Vec<_>>()
                 })
             })
             .unwrap()
             .output;
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].entity, sprite);
+        assert_eq!(downs.len(), 1);
+        assert_eq!(downs[0].entity, sprite);
         assert_eq!(
-            hits[0].screen_position,
+            downs[0].screen_position,
             if focused { before } else { after }
         );
         runtime.finish().unwrap();
@@ -303,21 +307,41 @@ fn ray_pick_2d_plugin_routes_presses_respects_ui_layers_dpi_and_stale_windows() 
     publish_presented_world_frame(world, &packet, Some(WorldInputMapping2d::identity()));
     app.step_fixed(Duration::from_millis(17)).unwrap();
 
-    // 1. Left half center (logical 45, 50 => physical 90, 100 => world (-10, 0)) hits `top`.
-    let hits = send(
+    let downs = |events: Vec<PointerPickEvent2d>| -> Vec<RayPickHit2d> {
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                PointerPickEvent2d::Down { pick, .. } => Some(pick.hit),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Left half center (logical 45, 50 => physical 90, 100 => world (-10, 0)) hits `top`
+    // and emits the full Over -> Down -> Up -> Click lifecycle.
+    let events = send(
         &mut app,
         false,
         [press(Vec2::new(45.0, 50.0)), release(Vec2::new(45.0, 50.0))],
     );
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].entity, top);
-    assert_eq!(hits[0].camera, base_camera);
-    assert_eq!(hits[0].view, base_view);
-    assert_eq!(hits[0].screen_position, Vec2::new(90.0, 100.0));
-    assert!((hits[0].world_position - Vec2::new(-10.0, 0.0)).length() < 1e-3);
+    assert!(matches!(
+        events.as_slice(),
+        [
+            PointerPickEvent2d::Over(_),
+            PointerPickEvent2d::Down { .. },
+            PointerPickEvent2d::Up { .. },
+            PointerPickEvent2d::Click { .. },
+        ]
+    ));
+    let hit = events[1].pick().hit;
+    assert_eq!(hit.entity, top);
+    assert_eq!(hit.camera, base_camera);
+    assert_eq!(hit.view, base_view);
+    assert_eq!(hit.screen_position, Vec2::new(90.0, 100.0));
+    assert!((hit.world_position - Vec2::new(-10.0, 0.0)).length() < 1e-3);
 
-    // 2. Outer left (logical 15, 50 => physical 30, 100 => world (-70, 0)) hits `bottom`.
-    let hits = send(
+    // 2. Outer left (logical 15, 50 => physical 30, 100 => world (-70, 0)) hits `bottom` via touch.
+    let hits = downs(send(
         &mut app,
         true,
         [InputEdgeKind::Touch {
@@ -326,39 +350,61 @@ fn ray_pick_2d_plugin_routes_presses_respects_ui_layers_dpi_and_stale_windows() 
             position: Vec2::new(15.0, 50.0),
             force: None,
         }],
-    );
+    ));
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].entity, bottom);
 
     // 3. Right half (logical 75, 50 => physical 150, 100) is covered by `overlay_view` (layer 1).
-    let hits = send(
+    let hits = downs(send(
         &mut app,
         false,
         [press(Vec2::new(75.0, 50.0)), release(Vec2::new(75.0, 50.0))],
-    );
+    ));
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].entity, overlay_sprite);
     assert_eq!(hits[0].camera, overlay_camera);
     assert_eq!(hits[0].view, overlay_view);
 
-    // 4. UI-consumed edge at (10, 10) emits nothing, whereas an unconsumed press at the
-    // neighboring point (12, 10) hits `bottom` (proving consumption, not duplicate press).
-    let hits = send(
+    // 4. UI-consumed edge at (10, 10) emits no Down/Click, whereas an unconsumed press at the
+    // neighboring point (12, 10) hits `bottom`.
+    let hits = downs(send(
         &mut app,
         false,
         [press(Vec2::new(10.0, 10.0)), release(Vec2::new(10.0, 10.0))],
-    );
+    ));
     assert!(hits.is_empty());
-    let hits = send(
+    let hits = downs(send(
         &mut app,
         false,
         [press(Vec2::new(12.0, 10.0)), release(Vec2::new(12.0, 10.0))],
-    );
+    ));
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].entity, bottom);
 
-    // 5. Window focus loss blocks picking; resize marks frame stale until next present.
-    let hits = send(
+    // 4b. Dragging beyond the drag threshold emits Drag + Up without Click, and focus loss cancels.
+    let drag_events = send(
+        &mut app,
+        false,
+        [
+            press(Vec2::new(45.0, 50.0)),
+            InputEdgeKind::PointerMoved {
+                pointer: InputPointerId::PRIMARY,
+                position: Vec2::new(52.0, 50.0),
+            },
+            release(Vec2::new(52.0, 50.0)),
+        ],
+    );
+    assert!(drag_events.iter().any(
+        |event| matches!(event, PointerPickEvent2d::Drag { pick, .. } if pick.hit.entity == top)
+    ));
+    assert!(
+        !drag_events
+            .iter()
+            .any(|event| matches!(event, PointerPickEvent2d::Click { .. }))
+    );
+
+    // 5. Window focus loss cancels hover/press and blocks picking; resize marks frame stale.
+    let events = send(
         &mut app,
         true,
         [
@@ -367,10 +413,10 @@ fn ray_pick_2d_plugin_routes_presses_respects_ui_layers_dpi_and_stale_windows() 
             release(Vec2::new(45.0, 50.0)),
         ],
     );
-    assert!(hits.is_empty());
+    assert!(downs(events).is_empty());
     let point = Vec2::new(45.0, 50.0);
-    assert!(send(&mut app, true, [press(point), release(point)]).is_empty());
-    let hits = send(
+    assert!(downs(send(&mut app, true, [press(point), release(point)])).is_empty());
+    let hits = downs(send(
         &mut app,
         false,
         [
@@ -381,6 +427,6 @@ fn ray_pick_2d_plugin_routes_presses_respects_ui_layers_dpi_and_stale_windows() 
             press(Vec2::new(45.0, 50.0)),
             release(Vec2::new(45.0, 50.0)),
         ],
-    );
+    ));
     assert!(hits.is_empty());
 }

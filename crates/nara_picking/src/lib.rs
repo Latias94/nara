@@ -2,20 +2,26 @@
 
 #[cfg(any(feature = "2d", feature = "3d"))]
 mod focus;
+#[cfg(any(feature = "2d", feature = "3d"))]
+mod pointer;
 
 #[cfg(feature = "2d")]
 pub mod picking2d;
 #[cfg(feature = "3d")]
 pub mod picking3d;
+
+#[cfg(any(feature = "2d", feature = "3d"))]
+pub use pointer::{PickHit, PickPointer, PointerPick, PointerPickEvent};
+
 #[cfg(feature = "2d")]
 pub use picking2d::{
-    Pickable2d, PointerPickEvent2d, RAY_PICK_2D_PLUGIN_ID, RayPick2d, RayPick2dPlugin,
-    RayPickHit2d, pick_2d, pick_mesh_2d, pick_mesh_pointer_2d,
+    Pickable2d, PointerPick2d, PointerPickEvent2d, RAY_PICK_2D_PLUGIN_ID, RayPick2d,
+    RayPick2dPlugin, RayPickHit2d, RayPickQuery2d, pick_2d, pick_mesh_2d, pick_mesh_pointer_2d,
 };
 #[cfg(feature = "3d")]
 pub use picking3d::{
-    PickPointer3d, Pickable3d, PointerPick3d, PointerPickEvent3d, RayPick3d, RayPick3dPlugin,
-    RayPickHit3d, RayPickQuery3d,
+    Pickable3d, PointerPick3d, PointerPickEvent3d, RAY_PICK_3D_PLUGIN_ID, RayPick3d,
+    RayPick3dPlugin, RayPickHit3d, RayPickQuery3d,
 };
 
 /// Installs the enabled dimensions' picking plugins. Install `nara_input::InputPlugin` in the
@@ -39,16 +45,16 @@ impl nara_app::PluginGroup for PickingPlugin {
 /// World and pointer queries, hit types, and plugins for the enabled picking dimensions.
 pub mod prelude {
     #[cfg(any(feature = "2d", feature = "3d"))]
-    pub use crate::PickingPlugin;
-    #[cfg(feature = "3d")]
-    pub use crate::{
-        PickPointer3d, Pickable3d, PointerPick3d, PointerPickEvent3d, RayPick3d, RayPick3dPlugin,
-        RayPickHit3d, RayPickQuery3d,
-    };
+    pub use crate::{PickPointer, PickingPlugin, PointerPick, PointerPickEvent};
     #[cfg(feature = "2d")]
     pub use crate::{
-        Pickable2d, PointerPickEvent2d, RAY_PICK_2D_PLUGIN_ID, RayPick2d, RayPick2dPlugin,
-        RayPickHit2d, pick_2d, pick_mesh_2d, pick_mesh_pointer_2d,
+        Pickable2d, PointerPick2d, PointerPickEvent2d, RAY_PICK_2D_PLUGIN_ID, RayPick2d,
+        RayPick2dPlugin, RayPickHit2d, RayPickQuery2d, pick_2d, pick_mesh_2d, pick_mesh_pointer_2d,
+    };
+    #[cfg(feature = "3d")]
+    pub use crate::{
+        Pickable3d, PointerPick3d, PointerPickEvent3d, RAY_PICK_3D_PLUGIN_ID, RayPick3d,
+        RayPick3dPlugin, RayPickHit3d, RayPickQuery3d,
     };
 }
 
@@ -66,5 +72,197 @@ mod tests {
         assert!(app.has_plugin(RayPick2dPlugin::declaration().id));
         #[cfg(feature = "3d")]
         assert!(app.has_plugin(RayPick3dPlugin::declaration().id));
+    }
+
+    #[cfg(all(feature = "2d", feature = "3d"))]
+    #[test]
+    fn overlapping_2d_and_3d_views_arbitrate_exclusively_to_the_topmost_view() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use nara_app::RuntimeInstance;
+        use nara_asset::{
+            AssetPlugin,
+            model::{MeshAsset, MeshAttributes},
+        };
+        use nara_core::{Mat3, Mat4, Vec2, Vec3};
+        use nara_ecs::Messages;
+        use nara_input::{
+            ButtonTransitionPhase, InputEdge, InputEdgeKind, InputPointerId, InputSeatId,
+            InputWindowId, MouseButton,
+        };
+        use nara_render_2d::sprite::Sprite;
+        use nara_render_core::{
+            Color, ExtractedView, ExtractedViews, RenderTarget, RenderViewId, ViewLoadOp,
+            ViewMapping2d, ViewMapping3d, ViewportRect, WorldInputMapping2d,
+            build_render_frame_packet_with_world_canvas,
+            runtime_integration::publish_presented_world_frame,
+        };
+        use nara_render_data::Mesh3d;
+        use nara_scene::spatial::{Spatial3dPlugin, SpatialPlugin, Transform2d, Transform3d};
+        use nara_window::{Window, WindowResolution};
+
+        let unit_quad = Arc::new(
+            MeshAsset::new(
+                vec![
+                    Vec3::new(-1.0, -1.0, 0.0),
+                    Vec3::new(1.0, -1.0, 0.0),
+                    Vec3::new(1.0, 1.0, 0.0),
+                    Vec3::new(-1.0, 1.0, 0.0),
+                ],
+                vec![0, 1, 2, 0, 2, 3],
+                MeshAttributes::default(),
+            )
+            .unwrap(),
+        );
+
+        for top_is_3d in [false, true] {
+            let runtime = RuntimeInstance::start(App::new()).unwrap();
+            let generation = runtime.generation();
+            runtime.finish().unwrap();
+
+            let mut app = App::new();
+            app.add_plugins((
+                AssetPlugin,
+                SpatialPlugin,
+                Spatial3dPlugin,
+                InputPlugin,
+                PickingPlugin,
+            ))
+            .unwrap();
+            let world = app.world_mut().unwrap();
+            let window = Window {
+                resolution: WindowResolution::new(100, 100),
+                focused: true,
+                ..Default::default()
+            };
+            world.spawn(window.clone());
+            let cam_2d = world.spawn_empty().id();
+            let cam_3d = world.spawn(RayPick3d::default()).id();
+            let sprite = world
+                .spawn((
+                    Sprite::from_color(Vec2::splat(100.0), Color::WHITE),
+                    Transform2d::IDENTITY,
+                    Pickable2d,
+                ))
+                .id();
+            let mesh = world
+                .spawn((
+                    Mesh3d::from_mesh(Arc::clone(&unit_quad)),
+                    Transform3d::from_translation(Vec3::Z * 0.5),
+                    Pickable3d::Triangles,
+                ))
+                .id();
+
+            let vp = ViewportRect::new(0, 0, 100, 100).unwrap();
+            let mapping_2d = ViewMapping2d::orthographic(Mat3::IDENTITY, 100.0, vp).unwrap();
+            let mapping_3d = ViewMapping3d::new(Mat4::IDENTITY).unwrap();
+
+            let mut views = ExtractedViews::default();
+            let view_2d = ExtractedView {
+                id: RenderViewId::try_acquire().unwrap(),
+                camera_entity: cam_2d,
+                target: RenderTarget::PrimaryWindow,
+                viewport: vp,
+                mapping: mapping_2d.into(),
+                order: if top_is_3d { 0 } else { 1 },
+                load: if top_is_3d {
+                    ViewLoadOp::Clear(Color::BLACK)
+                } else {
+                    ViewLoadOp::Load
+                },
+            };
+            let view_3d = ExtractedView {
+                id: RenderViewId::try_acquire().unwrap(),
+                camera_entity: cam_3d,
+                target: RenderTarget::PrimaryWindow,
+                viewport: vp,
+                mapping: mapping_3d.into(),
+                order: if top_is_3d { 1 } else { 0 },
+                load: if top_is_3d {
+                    ViewLoadOp::Load
+                } else {
+                    ViewLoadOp::Clear(Color::BLACK)
+                },
+            };
+            if top_is_3d {
+                views.push(view_2d);
+                views.push(view_3d);
+            } else {
+                views.push(view_3d);
+                views.push(view_2d);
+            }
+            let packet = build_render_frame_packet_with_world_canvas(
+                generation,
+                1,
+                Some(window.id),
+                [&window],
+                &views,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            publish_presented_world_frame(world, &packet, Some(WorldInputMapping2d::identity()));
+            app.step_fixed(Duration::from_millis(17)).unwrap();
+
+            let center = Vec2::new(50.0, 50.0);
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<Messages<InputEdge>>()
+                .write_batch([
+                    InputEdge::new(
+                        InputWindowId::PRIMARY,
+                        InputSeatId::PRIMARY,
+                        InputEdgeKind::PointerButton {
+                            pointer: InputPointerId::PRIMARY,
+                            button: MouseButton::Left,
+                            phase: ButtonTransitionPhase::Pressed,
+                            position: Some(center),
+                        },
+                    ),
+                    InputEdge::new(
+                        InputWindowId::PRIMARY,
+                        InputSeatId::PRIMARY,
+                        InputEdgeKind::PointerButton {
+                            pointer: InputPointerId::PRIMARY,
+                            button: MouseButton::Left,
+                            phase: ButtonTransitionPhase::Released,
+                            position: Some(center),
+                        },
+                    ),
+                ]);
+            app.update_with_delta(Duration::from_millis(17)).unwrap();
+
+            let clicks_2d: Vec<_> = app
+                .world_mut()
+                .unwrap()
+                .resource_mut::<Messages<PointerPickEvent2d>>()
+                .drain()
+                .filter(|e| matches!(e, PointerPickEvent2d::Click { .. }))
+                .collect();
+            let clicks_3d: Vec<_> = app
+                .world_mut()
+                .unwrap()
+                .resource_mut::<Messages<PointerPickEvent3d>>()
+                .drain()
+                .filter(|e| matches!(e, PointerPickEvent3d::Click { .. }))
+                .collect();
+
+            if top_is_3d {
+                assert!(
+                    clicks_2d.is_empty(),
+                    "lower 2D view must not fire underneath a topmost 3D view"
+                );
+                assert_eq!(clicks_3d.len(), 1);
+                assert_eq!(clicks_3d[0].pick().hit.entity, mesh);
+            } else {
+                assert!(
+                    clicks_3d.is_empty(),
+                    "lower 3D view must not fire underneath a topmost 2D view"
+                );
+                assert_eq!(clicks_2d.len(), 1);
+                assert_eq!(clicks_2d[0].pick().hit.entity, sprite);
+            }
+        }
     }
 }

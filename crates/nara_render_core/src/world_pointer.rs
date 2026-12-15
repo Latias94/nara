@@ -165,6 +165,34 @@ impl WorldPointer<'_, '_> {
         })
     }
 
+    /// Projects a logical window point through the topmost presented view if and only if
+    /// that view is 2D. Overlapping 3D views above a 2D view block 2D hit-testing.
+    #[must_use]
+    pub fn topmost_point_2d(
+        &self,
+        window: WindowId,
+        logical_position: Vec2,
+    ) -> Option<PresentedPoint2d> {
+        let frame = self.presented_in(window)?;
+        let screen_position = frame.raster_point(logical_position)?;
+        let view = self.arbitrate(window, logical_position, None)?.1.next()?;
+        let mapping = view.mapping_2d()?;
+        let world_position = view
+            .viewport_to_world(screen_position)
+            .filter(|point| point.is_finite())?;
+        Some(PresentedPoint2d {
+            window,
+            frame_index: frame.presentation.frame_index,
+            presentation: frame.presentation,
+            target: RenderTarget::Window(window),
+            camera: view.camera_entity,
+            view: view.id,
+            screen_position,
+            world_position,
+            mapping,
+        })
+    }
+
     /// Projects a logical window point through the last drawn 3D view covering that point.
     #[must_use]
     pub fn ray_3d(&self, window: WindowId, logical_position: Vec2) -> Option<PresentedRay3d> {
@@ -174,6 +202,21 @@ impl WorldPointer<'_, '_> {
             .arbitrate(window, logical_position, None)?
             .1
             .find(|view| view.mapping_3d().is_some())?;
+        frame.ray(view, point)
+    }
+
+    /// Projects a logical window point through the topmost presented view if and only if
+    /// that view is 3D. Overlapping 2D views above a 3D view block 3D hit-testing.
+    #[must_use]
+    pub fn topmost_ray_3d(
+        &self,
+        window: WindowId,
+        logical_position: Vec2,
+    ) -> Option<PresentedRay3d> {
+        let frame = self.presented_in(window)?;
+        let point = frame.raster_point(logical_position)?;
+        let view = self.arbitrate(window, logical_position, None)?.1.next()?;
+        view.mapping_3d()?;
         frame.ray(view, point)
     }
 
@@ -205,6 +248,16 @@ impl WorldPointer<'_, '_> {
                     && view.mapping_3d().is_some()
             }))
         .then_some(frame.world_origin_offset)
+    }
+
+    /// Whether the displayed target still contains the given 2D view.
+    #[must_use]
+    pub fn is_2d_view_presented(&self, window: WindowId, view: RenderViewId) -> bool {
+        self.presented_in(window).is_some_and(|frame| {
+            frame
+                .pickable_views()
+                .any(|candidate| candidate.id == view && candidate.mapping_2d().is_some())
+        })
     }
 
     /// Whether the displayed target still contains the given 3D view.

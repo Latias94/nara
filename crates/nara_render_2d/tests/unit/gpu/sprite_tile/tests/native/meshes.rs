@@ -188,8 +188,8 @@ fn presented_pointer_presses_follow_interleaved_mesh_and_sprite_draws() {
         InputWindowId, MouseButton,
     };
     use nara_picking::PointerPickEvent2d;
-    use nara_picking::RayPick2d;
     use nara_picking::RayPick2dPlugin;
+    use nara_picking::RayPickQuery2d;
     use nara_render_core::{
         RenderFrameBuilder, RenderPlugin, WorldInputMapping2d, image::ImagePreparePlugin,
         runtime_integration::publish_presented_world_frame,
@@ -314,7 +314,7 @@ fn presented_pointer_presses_follow_interleaved_mesh_and_sprite_draws() {
     *world.get_mut::<Transform2d>(mesh).unwrap() = Transform2d::from_xy(100.0, 100.0);
     for (position, entity) in checks {
         assert_eq!(
-            RayPick2d::pick_presented_pointer(
+            RayPickQuery2d::pick_presented_pointer(
                 world,
                 target,
                 presented.presentation_stamp(),
@@ -349,7 +349,10 @@ fn presented_pointer_presses_follow_interleaved_mesh_and_sprite_draws() {
         .unwrap()
         .resource_mut::<Messages<PointerPickEvent2d>>()
         .drain()
-        .map(|hit| hit.entity)
+        .filter_map(|event| match event {
+            PointerPickEvent2d::Down { pick, .. } => Some(pick.hit.entity),
+            _ => None,
+        })
         .collect();
     assert_eq!(hits, checks.map(|(_, entity)| entity));
 }

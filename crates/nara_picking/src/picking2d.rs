@@ -1,10 +1,7 @@
 //! Geometry-based picking for sprites and meshes using their painter order.
 
 use nara_core::Vec2;
-use nara_ecs::{
-    Entity, With, World,
-    bevy_ecs::{self, message::Message},
-};
+use nara_ecs::{Component, Entity, With, World};
 use nara_render_core::{ExtractedView, RenderViewId};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
@@ -16,18 +13,42 @@ use nara_render_2d::{
 pub use nara_render_core::PresentedSpriteHit2d as RayPickHit2d;
 use nara_render_core::PresentedSpritePicks2d;
 
+use crate::pointer::{PickHit, PointerPick, PointerPickEvent};
+
 mod mesh;
 pub use mesh::{pick_mesh_2d, pick_mesh_pointer_2d};
 pub use nara_render_data::Pickable2d;
 
-/// An orthographic pick through a single point on the 2D world plane.
-#[derive(Debug, Clone, Copy, PartialEq)]
+impl PickHit for RayPickHit2d {
+    fn entity(&self) -> Entity {
+        self.entity
+    }
+}
+
+/// Optional per-camera 2D picking settings (symmetric with [`crate::RayPick3d`]).
+/// 2D cameras pick by default even without this component, using `drag_threshold = 4.0`.
+#[derive(Clone, Copy, Debug, PartialEq, Component)]
 pub struct RayPick2d {
+    /// Logical pixels of travel before a press becomes a drag instead of a click.
+    pub drag_threshold: f32,
+}
+
+impl Default for RayPick2d {
+    fn default() -> Self {
+        Self {
+            drag_threshold: 4.0,
+        }
+    }
+}
+
+/// An orthographic pick query through a single point on the 2D world plane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RayPickQuery2d {
     pub world_position: Vec2,
     pub layers: RenderLayers,
 }
 
-impl RayPick2d {
+impl RayPickQuery2d {
     #[must_use]
     pub fn cast(self, world: &World) -> Option<Entity> {
         pick_2d(world, self.world_position, self.layers)
@@ -66,7 +87,7 @@ impl RayPick2d {
         world: &World,
         view: &ExtractedView,
         screen_position: Vec2,
-    ) -> Option<PointerPickEvent2d> {
+    ) -> Option<RayPickHit2d> {
         let mapping = view.mapping_2d()?;
         in_viewport(view, screen_position)?;
         let world_position = view.viewport_to_world(screen_position)?;
@@ -76,7 +97,7 @@ impl RayPick2d {
         let entity = pick_with_translation(world, world_position, layers, |entity| {
             parallax::world_placement(world, entity, mapping)
         })?;
-        Some(PointerPickEvent2d {
+        Some(RayPickHit2d {
             entity,
             camera: view.camera_entity,
             view: view.id,
@@ -106,28 +127,12 @@ fn in_viewport(view: &ExtractedView, screen_position: Vec2) -> Option<()> {
     nara_render_core::view::viewport_contains_pixel(view.viewport, screen_position).then_some(())
 }
 
-/// Result of a successful pointer pick. [`RayPick2dPlugin`] publishes it automatically for
-/// unconsumed pointer presses and touch starts; callers can also publish it manually.
-#[derive(Debug, Clone, Copy, PartialEq, Message)]
-pub struct PointerPickEvent2d {
-    pub entity: Entity,
-    pub camera: Entity,
-    pub view: RenderViewId,
-    pub screen_position: Vec2,
-    pub world_position: Vec2,
-}
+/// A pointer and its 2D hit through a specific displayed camera view.
+pub type PointerPick2d = PointerPick<RayPickHit2d>;
 
-impl From<RayPickHit2d> for PointerPickEvent2d {
-    fn from(hit: RayPickHit2d) -> Self {
-        Self {
-            entity: hit.entity,
-            camera: hit.camera,
-            view: hit.view,
-            screen_position: hit.screen_position,
-            world_position: hit.world_position,
-        }
-    }
-}
+/// Ordered 2D scene pointer events (`Over`, `Out`, `Down`, `Drag`, `Up`, `Click`, `Cancel`)
+/// after UI and cross-dimension topmost-view arbitration.
+pub type PointerPickEvent2d = PointerPickEvent<RayPickHit2d>;
 
 mod plugin {
     use std::collections::BTreeMap;
@@ -143,10 +148,7 @@ mod plugin {
             entity::Entities, entity_disabling::Disabled, message::MessageWriter, query::Allow,
         },
     };
-    use nara_input::{
-        ButtonTransitionPhase, INPUT_PLUGIN_ID, InputEdgeKind, InputFrame, InputSet,
-        InputWindowEvent, TouchPhase,
-    };
+    use nara_input::{INPUT_PLUGIN_ID, InputFrame, InputSet, InputWindowEvent};
     use nara_render_core::{PresentedPoint2d, RenderPresentationStamp, WorldPointer};
     use nara_render_data::RenderLayers;
     use nara_scene::spatial::{ChildOf, Children, GlobalTransform2d, InheritedVisibility};
@@ -158,17 +160,20 @@ mod plugin {
         sprite::Sprite,
     };
 
-    use super::PresentedSpritePicks2d;
     use super::{
-        Pickable2d, PointerPickEvent2d, hit_order,
+        Pickable2d, PointerPick2d, PointerPickEvent2d, PresentedSpritePicks2d, RayPick2d,
+        RayPickHit2d, hit_order,
         mesh::{self, MeshPickItem},
     };
-    use crate::focus::WindowFocus;
+    use crate::{
+        focus::WindowFocus,
+        pointer::{PointerRoutes, geometry_retired},
+    };
 
     pub const RAY_PICK_2D_PLUGIN_ID: PluginId = PluginId::new("nara.picking-2d");
 
-    /// Routes unconsumed pointer presses and touch starts through presented 2D views and emits
-    /// [`PointerPickEvent2d`] in [`InputSet::PickWorld`] after UI arbitration.
+    /// Routes unconsumed pointer edges through presented 2D views and emits [`PointerPickEvent2d`]
+    /// in [`InputSet::PickWorld`] after UI and cross-dimension topmost-view arbitration.
     #[derive(Clone, Copy, Debug, Default)]
     pub struct RayPick2dPlugin;
 
@@ -182,6 +187,7 @@ mod plugin {
 
         fn build(&self, app: &mut App) -> Result<(), PluginError> {
             app.init_resource::<PickWindows2d>()?
+                .init_resource::<PointerRoutes<RayPickHit2d>>()?
                 .init_resource::<PresentedSpritePicks2d>()?
                 .add_message::<PointerPickEvent2d>()?
                 .add_systems(
@@ -238,6 +244,7 @@ mod plugin {
     #[derive(SystemParam)]
     struct PickSources<'w, 's> {
         camera_layers: Option<Res<'w, CameraLayers2d>>,
+        cameras: Query<'w, 's, &'static RayPick2d>,
         render_layers: Query<'w, 's, &'static RenderLayers>,
         sprites: PickableSpriteQuery<'w, 's>,
         meshes: Query<'w, 's, MeshPickItem<'static>, With<Pickable2d>>,
@@ -255,6 +262,7 @@ mod plugin {
         pointer: WorldPointer<'_, '_>,
         sources: PickSources,
         mut state: ResMut<PickWindows2d>,
+        mut routes: ResMut<PointerRoutes<RayPickHit2d>>,
         mut events: MessageWriter<PointerPickEvent2d>,
     ) {
         if input.is_resolved() {
@@ -263,9 +271,15 @@ mod plugin {
         state
             .stale
             .retain(|window, stamp| pointer.presentation_stamp(*window) == Some(*stamp));
-        for (index, edge) in input.edges().iter().enumerate() {
-            let window = WindowId::new(edge.window.get());
-            if let InputEdgeKind::Window(event) = edge.kind {
+        routes.prune(
+            sources.entities,
+            |window, pick| pointer.is_2d_view_presented(window, pick.view),
+            &mut events,
+        );
+        routes.dispatch_edges(
+            &input,
+            &mut *state,
+            |state, window, event| {
                 if geometry_retired(event)
                     && let Some(stamp) = pointer.presentation_stamp(window)
                 {
@@ -274,40 +288,37 @@ mod plugin {
                 if let InputWindowEvent::Focused(value) = event {
                     state.focus.set(window, value);
                 }
-                continue;
-            }
-            if input.is_consumed(index) || state.stale.contains_key(&window) {
-                continue;
-            }
-            let logical_position = match edge.kind {
-                InputEdgeKind::PointerButton {
-                    phase: ButtonTransitionPhase::Pressed,
-                    position: Some(position),
-                    ..
+            },
+            |state, _index, edge, window, source, logical_position| {
+                if state.stale.contains_key(&window) || !state.focus.is_focused(window) {
+                    return None;
                 }
-                | InputEdgeKind::Touch {
-                    phase: TouchPhase::Started,
-                    position,
-                    ..
-                } => position,
-                _ => continue,
-            };
-            if !state.focus.is_focused(window) {
-                continue;
-            }
-            let Some(projected) = pointer.point_2d(window, logical_position) else {
-                continue;
-            };
-            if let Some(entity) = sources.pick(projected) {
-                events.write(PointerPickEvent2d {
-                    entity,
+                let projected = pointer.topmost_point_2d(window, logical_position)?;
+                let entity = sources.pick(projected)?;
+                Some(PointerPick2d {
+                    window,
                     camera: projected.camera,
                     view: projected.view,
-                    screen_position: projected.screen_position,
-                    world_position: projected.world_position,
-                });
-            }
-        }
+                    seat: edge.seat,
+                    pointer: source,
+                    logical_position,
+                    hit: RayPickHit2d {
+                        entity,
+                        camera: projected.camera,
+                        view: projected.view,
+                        screen_position: projected.screen_position,
+                        world_position: projected.world_position,
+                    },
+                })
+            },
+            |camera| {
+                sources
+                    .cameras
+                    .get(camera)
+                    .map_or(4.0, |camera| camera.drag_threshold)
+            },
+            &mut events,
+        );
     }
 
     impl PickSources<'_, '_> {
@@ -403,16 +414,6 @@ mod plugin {
         }
         path.reverse();
         (entity.index_u32(), path)
-    }
-
-    fn geometry_retired(event: InputWindowEvent) -> bool {
-        matches!(
-            event,
-            InputWindowEvent::Resized { .. }
-                | InputWindowEvent::ScaleFactorChanged { .. }
-                | InputWindowEvent::CloseRequested
-                | InputWindowEvent::SurfaceRetired
-        )
     }
 }
 

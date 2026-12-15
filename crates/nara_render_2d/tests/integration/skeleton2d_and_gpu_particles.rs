@@ -4,7 +4,7 @@ use nara_app::{App, RuntimeTimeSettings};
 use nara_asset::{AssetPlugin, Handle, add_asset};
 use nara_core::{Affine2, Color, RenderLayerMask, Vec2};
 use nara_ecs::{Component, Entity, World, bevy_ecs::entity_disabling::Disabled};
-use nara_picking::{RayPick2d, pick_mesh_2d};
+use nara_picking::{RayPickQuery2d, pick_mesh_2d};
 use nara_render_2d::{
     Bone2d, Camera2d, Camera2dPlugin, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d,
     GpuParticlePlayback, GpuParticleSpawnShape2d, MeshSkin2d, Pickable2d, RenderLayers, Skeleton2d,
@@ -149,7 +149,7 @@ fn assert_mesh_pick(
         .report
         .presented_packet(RenderFrameTarget::Image(target))
         .unwrap();
-    let hit = RayPick2d::pick_presented_pointer(
+    let hit = RayPickQuery2d::pick_presented_pointer(
         world,
         RenderTarget::Image(target.image()),
         presented.presentation_stamp(),
