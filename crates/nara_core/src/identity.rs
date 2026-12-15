@@ -26,15 +26,18 @@ pub fn try_uuid_v7() -> std::io::Result<Uuid> {
 
 macro_rules! uuid_identity {
     ($name:ident, $description:literal) => {
+        uuid_identity!($name, $description, UuidIdError, UuidIdError::Invalid);
+    };
+    ($name:ident, $description:literal, $error:ident, $invalid:expr) => {
         #[doc = $description]
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[repr(transparent)]
         pub struct $name(Uuid);
 
         impl $name {
-            pub const fn try_from_uuid(uuid: Uuid) -> Result<Self, UuidIdError> {
+            pub const fn try_from_uuid(uuid: Uuid) -> Result<Self, $error> {
                 if uuid.is_nil() {
-                    Err(UuidIdError::Nil)
+                    Err($error::Nil)
                 } else {
                     Ok(Self(uuid))
                 }
@@ -47,10 +50,10 @@ macro_rules! uuid_identity {
         }
 
         impl FromStr for $name {
-            type Err = UuidIdError;
+            type Err = $error;
 
             fn from_str(value: &str) -> Result<Self, Self::Err> {
-                Self::try_from_uuid(Uuid::parse_str(value).map_err(UuidIdError::Invalid)?)
+                Self::try_from_uuid(Uuid::parse_str(value).map_err($invalid)?)
             }
         }
 

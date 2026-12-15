@@ -215,19 +215,17 @@ impl App {
     }
 
     pub(super) fn prepare_schedule(&mut self, label: InternedScheduleLabel) {
-        let lifecycle = is_built_in_schedule(label) || self.is_state_schedule(label);
-        let execution = self
-            .schedule_execution
-            .entry(label)
-            .or_insert_with(|| execution::ScheduleExecution::new(self.reporter.clone()));
-        if lifecycle {
-            execution.protect_lifecycle();
-        }
+        let execution = self.schedule_execution.entry(label).or_insert_with(|| {
+            execution::ScheduleExecution::new(
+                self.reporter.clone(),
+                states::is_state_schedule(&self.state_drivers, label),
+            )
+        });
         if let Some(mut schedules) = self.world.get_resource_mut::<Schedules>()
             && let Some(schedule) = schedules.get_mut(label)
         {
             execution.prepare(schedule);
-            if lifecycle {
+            if execution.is_lifecycle() {
                 self.execution_profile
                     .configure_executor(schedule, execution.clone());
                 if let Some(&apply) = self.final_deferred.get(&label) {
@@ -403,7 +401,6 @@ impl App {
             .collect();
         for label in labels {
             self.prepare_schedule(label);
-            let managed = is_built_in_schedule(label) || self.is_state_schedule(label);
             let profile = self.execution_profile;
             let execution = self.schedule_execution[&label].clone();
             let apply_deferred = if label == CoreStage::FixedUpdate.intern()
@@ -414,7 +411,7 @@ impl App {
                 self.final_deferred.get(&label).copied()
             };
             if let Ok(initialized) = self.world.try_schedule_scope(label, |world, schedule| {
-                if managed {
+                if execution.is_lifecycle() {
                     profile.configure_executor(schedule, execution);
                     if let Some(apply) = apply_deferred {
                         schedule.set_apply_final_deferred(apply);

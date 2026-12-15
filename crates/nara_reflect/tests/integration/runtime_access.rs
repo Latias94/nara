@@ -1,7 +1,7 @@
 use nara_core::Vec2;
 use nara_ecs::{Component, World};
 use nara_reflect::{
-    ComponentFieldPath, ComponentTypeId, ComponentValue, RuntimeAccessError,
+    ComponentFieldPath, ComponentTypeId, ComponentValue, FieldScope, RuntimeAccessError,
     RuntimeAccessOperation, RuntimeAccessRegistrationError, RuntimeCapabilities,
     RuntimeComponentPermissions, Schema,
 };
@@ -30,10 +30,11 @@ fn field_allowlists_match_complete_paths() {
     let speed_max = "speed_max".parse().unwrap();
     let mut capabilities = RuntimeCapabilities::default();
     capabilities
-        .register::<Tuning>(RuntimeComponentPermissions {
-            read: RuntimeComponentPermissions::read_fields([speed.clone()]).read,
-            ..RuntimeComponentPermissions::write_fields([speed])
-        })
+        .register::<Tuning>(
+            RuntimeComponentPermissions::default()
+                .with_read(FieldScope::AllowList([speed.clone()].into()))
+                .with_write(FieldScope::AllowList([speed].into())),
+        )
         .unwrap();
 
     assert_eq!(

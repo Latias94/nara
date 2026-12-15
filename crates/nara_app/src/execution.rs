@@ -83,14 +83,25 @@ impl ExecutionProfile {
 pub(crate) struct ScheduleExecution {
     reporter: RuntimeFaultReporter,
     enabled: Arc<AtomicBool>,
+    is_lifecycle: bool,
 }
 
 impl ScheduleExecution {
-    pub(crate) fn new(reporter: RuntimeFaultReporter) -> Self {
+    pub(crate) fn new(reporter: RuntimeFaultReporter, is_lifecycle: bool) -> Self {
         Self {
             reporter,
-            enabled: Arc::new(AtomicBool::new(true)),
+            enabled: Arc::new(AtomicBool::new(!is_lifecycle)),
+            is_lifecycle,
         }
+    }
+
+    pub(crate) fn is_lifecycle(&self) -> bool {
+        self.is_lifecycle
+    }
+
+    pub(crate) fn mark_lifecycle(&mut self) {
+        self.is_lifecycle = true;
+        self.protect_lifecycle();
     }
 
     pub(crate) fn protect_lifecycle(&self) {
@@ -307,7 +318,7 @@ where
     ) -> nara_ecs::bevy_ecs::observer::Observer {
         nara_ecs::bevy_ecs::observer::Observer::new(GuardedSystem {
             inner: Box::new(O::into_system(self)),
-            execution: ScheduleExecution::new(reporter),
+            execution: ScheduleExecution::new(reporter, false),
             kind: RuntimeFaultKind::Observer,
         })
     }
@@ -348,7 +359,7 @@ mod tests {
         let before = access(&schedule);
         assert_eq!(before.len(), 2);
         assert!(!before[0].is_compatible(&before[1]));
-        ScheduleExecution::new(RuntimeFaultReporter::new()).prepare(&mut schedule);
+        ScheduleExecution::new(RuntimeFaultReporter::new(), false).prepare(&mut schedule);
         assert_eq!(before, access(&schedule));
     }
 }

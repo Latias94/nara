@@ -114,6 +114,11 @@ impl Transform2d {
     }
 
     #[must_use]
+    pub const fn from_xyz(x: f32, y: f32, z: f32) -> Self {
+        Self::from_xy(x, y).with_z(z)
+    }
+
+    #[must_use]
     pub const fn from_rotation(rotation: f32) -> Self {
         Self {
             rotation,
@@ -174,9 +179,19 @@ impl Transform2d {
     }
 
     #[must_use]
+    pub fn left(&self) -> Vec2 {
+        -self.right()
+    }
+
+    #[must_use]
     pub fn up(&self) -> Vec2 {
         let (sin, cos) = self.rotation.sin_cos();
         Vec2::new(-sin, cos)
+    }
+
+    #[must_use]
+    pub fn down(&self) -> Vec2 {
+        -self.up()
     }
 
     pub fn rotate(&mut self, radians: f32) {
@@ -294,6 +309,27 @@ impl GlobalTransform2d {
 impl Default for GlobalTransform2d {
     fn default() -> Self {
         Self::IDENTITY
+    }
+}
+
+impl From<Transform2d> for GlobalTransform2d {
+    fn from(transform: Transform2d) -> Self {
+        Self::from_transform(transform)
+    }
+}
+
+#[cfg(test)]
+mod transform_2d_tests {
+    use super::*;
+
+    #[test]
+    fn global_conversion_keeps_local_position_depth_and_rotated_axes() {
+        let local = Transform2d::from_xyz(1.0, 2.0, 3.0).with_rotation(0.8);
+        let global = GlobalTransform2d::from(local);
+        assert_eq!(global.translation(), Vec2::new(1.0, 2.0));
+        assert_eq!(global.z(), 3.0);
+        assert!(local.left().abs_diff_eq(-global.right(), 1e-6));
+        assert!(local.down().abs_diff_eq(-global.up(), 1e-6));
     }
 }
 

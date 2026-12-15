@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use nara_app::{
-    App, CoreStage, ExecutionProfile, FrameIntent, NextState, OnEnter, OnExit, PluginError,
-    RuntimeTimeSettings, State, StateTransition,
+    App, CoreStage, ExecutionProfile, FixedTime, FrameIntent, NextState, OnEnter, OnExit,
+    PluginError, RuntimeTimeSettings, State, StateTransition,
 };
 use nara_ecs::{
     Res, ResMut, Resource, ScheduleLabel, World,
@@ -39,6 +39,24 @@ impl SystemExecutor for UnexpectedExecutor {
     }
 
     fn set_apply_final_deferred(&mut self, _: bool) {}
+}
+
+#[test]
+fn initialized_fixed_state_waits_for_a_fixed_tick() {
+    let mut app = App::new();
+    app.init_fixed_state::<Flow>()
+        .unwrap()
+        .init_fixed_state::<Flow>()
+        .unwrap();
+    assert_eq!(*app.world().resource::<State<Flow>>().get(), Flow::Title);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<NextState<Flow>>()
+        .set(Flow::Playing);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(*app.world().resource::<State<Flow>>().get(), Flow::Title);
+    app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert_eq!(*app.world().resource::<State<Flow>>().get(), Flow::Playing);
 }
 
 #[test]

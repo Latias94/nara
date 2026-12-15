@@ -9,6 +9,7 @@ use nara_reflect::Schema;
 use super::{
     SaveBackend, SaveCapabilities, SaveCommitReceipt, SaveCommitRequest, SaveError, SaveLocation,
     SaveMutation, SaveOperationId, SaveRecoverySource, SaveRevision, SaveSlotKey,
+    record::MigrationEvidence,
     wire::{self, SaveFile, SaveSchema},
 };
 
@@ -88,7 +89,14 @@ impl LoadedSaveSlot {
         &self,
         recover: bool,
     ) -> Result<LoadedSave<Option<T>>, SaveError> {
-        let schema = SaveSchema::of::<T>()?;
+        self.decode_with_schema(recover, SaveSchema::of::<T>()?)
+    }
+
+    pub(super) fn decode_with_schema<T: Schema>(
+        &self,
+        recover: bool,
+        schema: SaveSchema,
+    ) -> Result<LoadedSave<Option<T>>, SaveError> {
         let selected = self.select_copy(recover, |file| {
             file.decode(schema, || self.location.clone())
         })?;
@@ -104,8 +112,18 @@ impl LoadedSaveSlot {
         operation_id: SaveOperationId,
         migrate: impl FnOnce(Old) -> Result<T, SaveError>,
     ) -> Result<Option<SaveCommitRequest>, SaveError> {
+        self.migration_request_with_schema(key, operation_id, migrate, SaveSchema::of::<T>()?)
+    }
+
+    pub(super) fn migration_request_with_schema<T: Schema, Old: Schema>(
+        self,
+        key: SaveSlotKey,
+        operation_id: SaveOperationId,
+        migrate: impl FnOnce(Old) -> Result<T, SaveError>,
+        schema: SaveSchema,
+    ) -> Result<Option<SaveCommitRequest>, SaveError> {
         let Some((MigrationCandidate::Old(old), source)) =
-            self.select_typed_migration::<T, Old>()?
+            self.select_typed_migration::<T, Old>(schema)?
         else {
             return Ok(None);
         };
@@ -121,9 +139,12 @@ impl LoadedSaveSlot {
             self.revision,
             operation_id,
             &value,
-            bytes,
-            source,
-            primary,
+            schema,
+            MigrationEvidence {
+                verified_source: bytes,
+                source,
+                primary_digest: primary,
+            },
         )
         .map(Some)
     }
@@ -158,9 +179,9 @@ impl LoadedSaveSlot {
 
     fn select_migration<'a, T: Schema, Old>(
         &'a self,
+        schema: SaveSchema,
         decode_old: impl Fn(SaveFile<'a>) -> Result<Old, SaveError>,
     ) -> Result<SelectedCopy<MigrationCandidate<T, Old>>, SaveError> {
-        let schema = SaveSchema::of::<T>()?;
         self.select_copy(true, |file| {
             if file.schema.version < schema.version {
                 decode_old(file).map(MigrationCandidate::Old)
@@ -173,8 +194,9 @@ impl LoadedSaveSlot {
 
     fn select_typed_migration<T: Schema, Old: Schema>(
         &self,
+        schema: SaveSchema,
     ) -> Result<SelectedCopy<MigrationCandidate<T, Old>>, SaveError> {
-        self.select_migration(|file| {
+        self.select_migration(schema, |file| {
             file.decode(SaveSchema::of::<Old>()?, || self.location.clone())
         })
     }
@@ -323,7 +345,7 @@ impl<B: SaveBackend> SaveStore<B> {
         let Some(slot) = self.backend.load_slot(key).await? else {
             return Ok(self.missing());
         };
-        slot.finish_migration(slot.select_migration(Ok)?, |file| {
+        slot.finish_migration(slot.select_migration(SaveSchema::of::<T>()?, Ok)?, |file| {
             migrate(file.schema.version, file.payload())
         })
     }
@@ -338,7 +360,10 @@ impl<B: SaveBackend> SaveStore<B> {
         let Some(slot) = self.backend.load_slot(key).await? else {
             return Ok(self.missing());
         };
-        slot.finish_migration(slot.select_typed_migration()?, migrate)
+        slot.finish_migration(
+            slot.select_typed_migration(SaveSchema::of::<T>()?)?,
+            migrate,
+        )
     }
 
     /// Converts an older snapshot and publishes it with the verified source bytes as its backup.

@@ -60,8 +60,14 @@ pub enum LocalizationCatalogError {
 }
 
 /// An immutable catalog. Clones share the validated entries.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct LocalizationCatalog(Arc<Catalog>);
+
+impl PartialEq for LocalizationCatalog {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Catalog {

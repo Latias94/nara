@@ -1,3 +1,5 @@
+use std::borrow::Borrow;
+
 use glam::{Affine3A, DVec3, Vec3};
 
 /// A 3D ray with a finite origin and a unit direction.
@@ -65,6 +67,31 @@ impl Aabb3d {
         }
     }
 
+    /// Returns `None` for negative half extents or bounds outside finite coordinates.
+    #[must_use]
+    pub fn from_center_half_extents(center: Vec3, half_extents: Vec3) -> Option<Self> {
+        if half_extents.cmpge(Vec3::ZERO).all() {
+            Self::new(center - half_extents, center + half_extents)
+        } else {
+            None
+        }
+    }
+
+    /// Encloses all points, returning `None` for an empty input or a nonfinite point.
+    #[must_use]
+    pub fn from_points(points: impl IntoIterator<Item = impl Borrow<Vec3>>) -> Option<Self> {
+        let mut points = points.into_iter();
+        let first = *points.next()?.borrow();
+        let initial = Self::new(first, first)?;
+        points.try_fold(initial, |bounds, point| {
+            let point = *point.borrow();
+            point.is_finite().then(|| Self {
+                min: bounds.min.min(point),
+                max: bounds.max.max(point),
+            })
+        })
+    }
+
     #[must_use]
     pub const fn min(self) -> Vec3 {
         self.min
@@ -83,6 +110,55 @@ impl Aabb3d {
     #[must_use]
     pub fn half_extents(self) -> Vec3 {
         ((self.max.as_dvec3() - self.min.as_dvec3()) * 0.5).as_vec3()
+    }
+
+    #[must_use]
+    pub fn size(self) -> Vec3 {
+        self.max - self.min
+    }
+
+    #[must_use]
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+
+    /// Tests for overlap, including touching faces, edges, or vertices.
+    #[must_use]
+    pub fn intersects(self, other: Self) -> bool {
+        self.min.cmple(other.max).all() && other.min.cmple(self.max).all()
+    }
+
+    /// Returns the first nonnegative hit distance, or zero for a ray starting inside.
+    /// A hit outside the finite `f32` distance range returns `None`.
+    #[must_use]
+    pub fn intersect_ray(self, ray: Ray3d) -> Option<f32> {
+        let origin = ray.origin().as_dvec3();
+        let direction = ray.direction().as_dvec3();
+        let lower = self.min.as_dvec3() - origin;
+        let upper = self.max.as_dvec3() - origin;
+        let mut near = 0.0_f64;
+        let mut far = f64::INFINITY;
+        for axis in 0..3 {
+            let (lower, upper, speed) = (lower[axis], upper[axis], direction[axis]);
+            if speed == 0.0 {
+                if lower > 0.0 || upper < 0.0 {
+                    return None;
+                }
+            } else {
+                let start = lower / speed;
+                let end = upper / speed;
+                near = near.max(start.min(end));
+                far = far.min(start.max(end));
+                if near > far {
+                    return None;
+                }
+            }
+        }
+        let distance = near as f32;
+        distance.is_finite().then_some(distance)
     }
 
     /// Tests whether a point is on or inside all six bounds.
@@ -177,5 +253,84 @@ impl BoundingSphere {
     #[must_use]
     pub const fn radius(self) -> f32 {
         self.radius
+    }
+
+    /// Tests whether the point is inside or on the sphere.
+    #[must_use]
+    pub fn contains(self, point: Vec3) -> bool {
+        let distance_squared = self.center.as_dvec3().distance_squared(point.as_dvec3());
+        distance_squared <= f64::from(self.radius).powi(2)
+    }
+
+    /// Tests for overlap, including tangency.
+    #[must_use]
+    pub fn intersects(self, other: Self) -> bool {
+        let radii = f64::from(self.radius) + f64::from(other.radius);
+        self.center
+            .as_dvec3()
+            .distance_squared(other.center.as_dvec3())
+            <= radii.powi(2)
+    }
+
+    /// Encloses the box, returning `None` if the radius cannot fit in a finite `f32`.
+    #[must_use]
+    pub fn from_aabb(bounds: Aabb3d) -> Option<Self> {
+        let center = bounds.center();
+        let wide = center.as_dvec3();
+        let distance = (wide - bounds.min().as_dvec3())
+            .max(bounds.max().as_dvec3() - wide)
+            .length();
+        let radius = distance as f32;
+        let radius = if f64::from(radius) < distance {
+            radius.next_up()
+        } else {
+            radius
+        };
+        Self::new(center, radius)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn box_construction_and_union_preserve_finite_closed_bounds() {
+        let bounds = Aabb3d::from_center_half_extents(Vec3::ONE, Vec3::ONE).unwrap();
+        assert_eq!(bounds.min(), Vec3::ZERO);
+        assert_eq!(bounds.size(), Vec3::splat(2.0));
+        let points = [Vec3::splat(3.0), Vec3::splat(2.0)];
+        let other = Aabb3d::from_points(points.as_slice()).unwrap();
+        assert!(bounds.intersects(other));
+        assert_eq!(bounds.union(other).max(), Vec3::splat(3.0));
+        assert!(Aabb3d::from_center_half_extents(Vec3::splat(f32::MAX), -Vec3::ONE).is_none());
+        assert!(Aabb3d::from_points([Vec3::ONE, Vec3::NAN]).is_none());
+        assert!(Aabb3d::from_points(Vec::<Vec3>::new()).is_none());
+    }
+
+    #[test]
+    fn ray_intersection_handles_parallel_axes_and_inside_origins() {
+        let bounds = Aabb3d::new(-Vec3::ONE, Vec3::ONE).unwrap();
+        let hit = Ray3d::new(Vec3::new(3.0, 1.0, 0.0), Vec3::NEG_X).unwrap();
+        let inside = Ray3d::new(Vec3::ZERO, Vec3::Y).unwrap();
+        let parallel_miss = Ray3d::new(Vec3::new(3.0, 2.0, 0.0), Vec3::NEG_X).unwrap();
+        let behind = Ray3d::new(Vec3::new(3.0, 0.0, 0.0), Vec3::X).unwrap();
+        assert_eq!(bounds.intersect_ray(hit), Some(2.0));
+        assert_eq!(bounds.intersect_ray(inside), Some(0.0));
+        assert_eq!(bounds.intersect_ray(parallel_miss), None);
+        assert_eq!(bounds.intersect_ray(behind), None);
+    }
+
+    #[test]
+    fn enclosing_sphere_covers_corners_and_tests_tangency() {
+        let bounds = Aabb3d::new(-Vec3::ONE, Vec3::ONE).unwrap();
+        let sphere = BoundingSphere::from_aabb(bounds).unwrap();
+        assert!(sphere.contains(bounds.min()));
+        assert!(sphere.contains(bounds.max()));
+        assert!(sphere.contains(Vec3::new(1.0, -1.0, 1.0)));
+        assert!(!sphere.contains(Vec3::splat(2.0)));
+        let unit = BoundingSphere::new(Vec3::ZERO, 1.0).unwrap();
+        assert!(unit.intersects(BoundingSphere::new(Vec3::new(2.0, 0.0, 0.0), 1.0).unwrap()));
+        assert!(!unit.intersects(BoundingSphere::new(Vec3::new(2.01, 0.0, 0.0), 1.0).unwrap()));
     }
 }

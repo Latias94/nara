@@ -70,11 +70,7 @@ impl RegisterSchema for App {
     ) -> Result<&mut Self, SchemaRegistrationError> {
         let catalog =
             component_registry(self.world()).ok_or(SchemaRegistrationError::MissingRegistry)?;
-        if let Some(existing) = catalog
-            .components()
-            .iter()
-            .find(|schema| schema.id().as_str() == T::COMPONENT_ID)
-        {
+        if let Some(existing) = catalog.get(T::COMPONENT_ID) {
             let mut expected = T::type_schema()?;
             expected.canonicalize();
             if *existing == expected {

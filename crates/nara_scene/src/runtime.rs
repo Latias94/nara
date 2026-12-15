@@ -340,7 +340,6 @@ pub enum SceneAssetError {
 /// Native component codecs used by `SceneManager`.
 #[derive(Resource)]
 pub struct SceneRegistry {
-    native: Arc<CookedRegistry>,
     loader: SceneAssetLoader,
 }
 
@@ -350,7 +349,10 @@ impl SceneRegistry {
         &self,
         component: &nara_reflect::ComponentTypeId,
     ) -> Option<SchemaPropertyOps> {
-        self.native.schema_properties(component)
+        self.loader
+            .native_registry()
+            .ok()?
+            .schema_properties(component)
     }
 
     /// Decodes a candidate with this registry, checks its typed references against `source`,
@@ -392,7 +394,8 @@ impl SceneRegistry {
         preload_source: Option<&RuntimeAssetSource>,
         unknown: UnknownComponentPolicy,
     ) -> Result<PreparedScene<'a>, SceneError> {
-        let prepared = scene.prepare_with_policy(&self.native, unknown)?;
+        let native = self.loader.native_registry()?;
+        let prepared = scene.prepare_with_policy(&native, unknown)?;
         // A remount leaves previously loaded handles bound to their original types.
         if let Some(preload_source) = preload_source
             && Some(preload_source) != source
@@ -440,40 +443,52 @@ impl RegisterSceneComponent for App {
             .world()
             .get_resource::<SceneRegistry>()
             .ok_or(SceneError::MissingPlugin)?;
-        if registry.native.contains::<T>() {
-            return Ok(self);
-        }
-        let mut native = (*registry.native).clone();
-        native.register::<T>()?;
-        let native = Arc::new(native);
         let shared = Arc::clone(&registry.loader.codecs);
-        let mut codecs = shared
+        let mut guard = shared
             .write()
             .map_err(|_| SceneAssetError::SchemaUnavailable)?;
-        let matching_schema =
-            nara_reflect::component_registry(self.world()).is_some_and(|catalog| {
-                catalog
-                    .components()
-                    .iter()
-                    .find(|schema| schema.id().as_str() == T::COMPONENT_ID)
-                    .is_some_and(|registered| {
-                        T::type_schema()
-                            .is_ok_and(|schema| registered.schema_hash() == schema.schema_hash())
-                    })
+        let codecs = &mut *guard;
+        let native = codecs
+            .native
+            .as_mut()
+            .ok_or(SceneAssetError::SchemaUnavailable)?;
+        if native.contains::<T>() {
+            return Ok(self);
+        }
+        let registration = native.prepare_registration::<T>()?;
+        let matching_schema = nara_reflect::component_registry(self.world())
+            .and_then(|catalog| catalog.get(T::COMPONENT_ID))
+            .is_some_and(|registered| {
+                T::cached_type_schema()
+                    .is_ok_and(|schema| registered.schema_hash() == schema.schema_hash())
             });
-        if !matching_schema {
+        if matching_schema {
+            self.world_mut()?;
+        } else {
             self.register_schema::<T>()?;
         }
         #[cfg(feature = "cook")]
         {
-            codecs.authoring = Arc::new(
-                nara_reflect::component_registry(self.world())
-                    .ok_or(nara_reflect::SchemaRegistrationError::MissingRegistry)?
-                    .clone(),
-            );
+            let registered = nara_reflect::component_registry(self.world())
+                .ok_or(nara_reflect::SchemaRegistrationError::MissingRegistry)?;
+            let published = codecs.authoring.components().len();
+            if registered.components().len() == published + 1
+                && codecs.authoring.get(T::COMPONENT_ID).is_none()
+            {
+                Arc::make_mut(&mut codecs.authoring)
+                    .extend_from_catalog(registered, [T::COMPONENT_ID]);
+            } else if registered.components().len() > published {
+                // Include schemas registered independently since the last publication.
+                Arc::make_mut(&mut codecs.authoring).extend_from_catalog(
+                    registered,
+                    registered
+                        .components()
+                        .iter()
+                        .map(|schema| schema.id().as_str()),
+                );
+            }
         }
-        codecs.native = Some(Arc::clone(&native));
-        self.world_mut()?.resource_mut::<SceneRegistry>().native = native;
+        Arc::make_mut(native).insert_registration(registration);
         Ok(self)
     }
 }
@@ -505,7 +520,6 @@ impl Plugin for ScenePlugin {
                 plugin: SCENE_PLUGIN_ID,
                 message: error.to_string(),
             })?;
-        let native = Arc::new(native);
         let dependency_kinds = app
             .world_mut()?
             .get_resource_or_init::<SharedDependencyKinds>()
@@ -513,7 +527,7 @@ impl Plugin for ScenePlugin {
         let loader = SceneAssetLoader {
             dependency_kinds,
             codecs: Arc::new(RwLock::new(SceneCodecs {
-                native: Some(Arc::clone(&native)),
+                native: Some(Arc::new(native)),
                 #[cfg(feature = "cook")]
                 authoring: Arc::default(),
             })),
@@ -538,7 +552,7 @@ impl Plugin for ScenePlugin {
         app.register_asset_loader(loader.clone())?
             .register_asset_loader(PrefabAssetLoader::new(loader.clone()))?
             .register_asset_loader(nara_asset::tilemap::TileSetLoader)?
-            .insert_resource(SceneRegistry { native, loader })?
+            .insert_resource(SceneRegistry { loader })?
             .init_resource::<manager::SceneMemberIndex>()?
             .init_resource::<SceneManager>()?;
         let transitions = app
@@ -556,5 +570,69 @@ impl Plugin for ScenePlugin {
                     .after(AssetLoadSet::Publish),
             )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nara_asset::AssetPlugin;
+    use nara_reflect::{ComponentRegistryError, ComponentRegistryPlugin, SchemaRegistrationError};
+
+    use super::*;
+
+    #[derive(Component, Schema)]
+    #[schema(id = "test.SceneFirst", version = 1)]
+    struct First;
+
+    #[derive(Component, Schema)]
+    #[schema(id = "test.SceneSecond", version = 1)]
+    struct Second;
+
+    #[derive(Component, Schema)]
+    #[schema(id = "test.SceneConflict", version = 1)]
+    struct AuthoringOnly;
+
+    #[derive(Component, Schema)]
+    #[schema(id = "test.SceneConflict", version = 2)]
+    struct Conflicting;
+
+    #[test]
+    fn scene_registration_reuses_unique_registries_and_preserves_active_snapshots() {
+        let mut app = App::new();
+        app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
+            .unwrap();
+        let loader = app.world().resource::<SceneRegistry>().loader.clone();
+        let native_ptr = Arc::as_ptr(&loader.native_registry().unwrap());
+        app.register_scene_component::<First>().unwrap();
+        app.register_scene_component::<First>().unwrap();
+        let snapshot = loader.native_registry().unwrap();
+        assert_eq!(Arc::as_ptr(&snapshot), native_ptr);
+        assert!(snapshot.contains::<First>());
+
+        app.register_schema::<AuthoringOnly>().unwrap();
+        #[cfg(feature = "cook")]
+        let authoring_ptr = Arc::as_ptr(&loader.codecs.read().unwrap().authoring);
+        app.register_scene_component::<Second>().unwrap();
+        assert!(!snapshot.contains::<Second>());
+        let native = loader.native_registry().unwrap();
+        assert!(native.contains::<First>());
+        assert!(native.contains::<Second>());
+        #[cfg(feature = "cook")]
+        {
+            let codecs = loader.codecs.read().unwrap();
+            assert_eq!(Arc::as_ptr(&codecs.authoring), authoring_ptr);
+            assert!(codecs.authoring.get(AuthoringOnly::COMPONENT_ID).is_some());
+            assert!(codecs.authoring.get(Second::COMPONENT_ID).is_some());
+        }
+
+        assert!(matches!(
+            app.register_scene_component::<Conflicting>(),
+            Err(SceneError::Registration(SchemaRegistrationError::Catalog(
+                ComponentRegistryError::DuplicateComponentId(id),
+            ))) if id.as_str() == AuthoringOnly::COMPONENT_ID
+        ));
+        let after = loader.native_registry().unwrap();
+        assert!(Arc::ptr_eq(&native, &after));
+        assert!(!after.contains::<Conflicting>());
     }
 }

@@ -3,7 +3,7 @@
 //! A load establishes a baseline. Pass that revision and a fresh operation ID on commit.
 //! After an indeterminate commit, inspect that ID before deciding how to proceed.
 
-use std::{fmt, future::Future, pin::Pin};
+use std::{borrow::Borrow, fmt, future::Future, pin::Pin, str::FromStr};
 #[cfg(any(unix, windows))]
 use std::{io, path::PathBuf};
 
@@ -96,6 +96,40 @@ impl SaveSlotKey {
     }
 }
 
+impl fmt::Display for SaveSlotKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.as_str(), formatter)
+    }
+}
+
+impl FromStr for SaveSlotKey {
+    type Err = SaveError;
+
+    fn from_str(slot: &str) -> Result<Self, Self::Err> {
+        Self::new(slot)
+    }
+}
+
+impl TryFrom<&str> for SaveSlotKey {
+    type Error = SaveError;
+
+    fn try_from(slot: &str) -> Result<Self, Self::Error> {
+        Self::new(slot)
+    }
+}
+
+impl AsRef<str> for SaveSlotKey {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Borrow<str> for SaveSlotKey {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SaveRevision {
     pub incarnation: u64,
@@ -166,7 +200,7 @@ pub struct SaveCommitRequest {
     pub mutation: SaveMutation,
     /// The verified source snapshot to keep as the backup after a typed schema migration.
     migration_evidence: Option<record::MigrationEvidence>,
-    validate_previous: Option<fn(&wire::SaveFile<'_>) -> bool>,
+    validate_previous: Option<record::PreviousSchema>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

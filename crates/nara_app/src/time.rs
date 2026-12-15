@@ -70,6 +70,11 @@ impl RealTime {
         self.delta.as_secs_f32()
     }
 
+    #[must_use]
+    pub fn delta_secs_f64(&self) -> f64 {
+        self.delta.as_secs_f64()
+    }
+
     pub fn elapsed_seconds(&self) -> f64 {
         self.elapsed.as_secs_f64()
     }
@@ -143,6 +148,10 @@ pub enum TimeSettingsError {
     ZeroMaxDelta,
     #[error("fixed timestep must be non-zero")]
     ZeroFixedTimestep,
+    #[error(
+        "fixed frequency must be positive and yield a representable nonzero timestep, got {hz} Hz"
+    )]
+    InvalidFixedFrequency { hz: f64 },
     #[error("maximum fixed steps per frame must be non-zero")]
     ZeroMaxFixedStepsPerFrame,
     #[error("maximum fixed debt steps must be non-zero")]
@@ -276,6 +285,18 @@ impl RuntimeTimeSettings {
         self.paused = paused;
     }
 
+    pub const fn pause(&mut self) {
+        self.set_paused(true);
+    }
+
+    pub const fn unpause(&mut self) {
+        self.set_paused(false);
+    }
+
+    pub const fn toggle_pause(&mut self) {
+        self.set_paused(!self.paused());
+    }
+
     pub fn set_time_scale(&mut self, time_scale: f32) -> Result<(), TimeSettingsError> {
         if !time_scale.is_finite() || time_scale < 0.0 {
             return Err(TimeSettingsError::InvalidTimeScale { value: time_scale });
@@ -384,6 +405,18 @@ impl FixedTime {
         let mut fixed = Self::default();
         fixed.set_timestep(timestep)?;
         Ok(fixed)
+    }
+
+    /// Constructs a fixed clock from its frequency in hertz.
+    pub fn from_hz(hz: f64) -> Result<Self, TimeSettingsError> {
+        if !hz.is_finite() || hz <= 0.0 {
+            return Err(TimeSettingsError::InvalidFixedFrequency { hz });
+        }
+        let timestep = Duration::try_from_secs_f64(hz.recip())
+            .ok()
+            .filter(|step| !step.is_zero())
+            .ok_or(TimeSettingsError::InvalidFixedFrequency { hz })?;
+        Self::new(timestep)
     }
 
     pub fn with_max_steps_per_frame(mut self, steps: u32) -> Result<Self, TimeSettingsError> {
@@ -608,6 +641,41 @@ pub(crate) fn get_mut<T: Resource<Mutability = Mutable>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_frequency_requires_a_representable_positive_interval() {
+        assert_eq!(
+            FixedTime::from_hz(60.0).unwrap().timestep(),
+            FixedTime::DEFAULT_TIMESTEP
+        );
+        assert_eq!(
+            FixedTime::from_hz(1e9).unwrap().timestep(),
+            Duration::from_nanos(1)
+        );
+        for frequency in [0.0, -60.0, f64::NAN, f64::INFINITY, 1e12, 1e-25] {
+            assert!(matches!(
+                FixedTime::from_hz(frequency),
+                Err(TimeSettingsError::InvalidFixedFrequency { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn pause_controls_and_real_delta_keep_their_clock_semantics() {
+        let mut settings = RuntimeTimeSettings::default();
+        settings.pause();
+        assert!(settings.paused());
+        settings.toggle_pause();
+        assert!(!settings.paused());
+        settings.toggle_pause();
+        assert!(settings.paused());
+        settings.unpause();
+        assert!(!settings.paused());
+        let real = RealTime::default()
+            .advance(Duration::from_nanos(1_000_000_001))
+            .unwrap();
+        assert_eq!(real.delta_secs_f64(), 1.000_000_001);
+    }
 
     #[test]
     fn fixed_seconds_report_last_tick_and_accumulated_time() {

@@ -57,6 +57,30 @@ pub struct RuntimeComponentPermissions {
 
 impl RuntimeComponentPermissions {
     #[must_use]
+    pub fn with_read(mut self, scope: FieldScope) -> Self {
+        self.read = scope;
+        self
+    }
+
+    #[must_use]
+    pub fn with_write(mut self, scope: FieldScope) -> Self {
+        self.write = scope;
+        self
+    }
+
+    #[must_use]
+    pub fn with_insert(mut self) -> Self {
+        self.insert = true;
+        self
+    }
+
+    #[must_use]
+    pub fn with_remove(mut self) -> Self {
+        self.remove = true;
+        self
+    }
+
+    #[must_use]
     pub const fn read_only() -> Self {
         Self {
             read: FieldScope::All,

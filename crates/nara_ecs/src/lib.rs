@@ -13,16 +13,19 @@
 // The explicit type list is separate so facade derives can shadow the upstream macros while
 // retaining the traits with the same names.
 mod authoring {
-    pub use crate::{SystemResult, conditions::*, query_including_disabled};
+    pub use crate::{
+        SystemResult, cached_query::CachedQuery, conditions::*, query_including_disabled,
+    };
     pub use bevy_ecs::{
         bundle::Bundle,
         change_detection::{DetectChanges, DetectChangesMut, Mut, Ref},
         component::Component,
-        entity::Entity,
+        entity::{Entity, EntityHashMap, EntityHashSet},
         entity_disabling::Disabled,
-        error::Result as EcsResult,
+        error::{BevyError, Result as EcsResult},
         event::{EntityEvent, Event},
         hierarchy::{ChildOf, Children},
+        lifecycle::RemovedComponents,
         message::{Message, MessageReader, MessageWriter, Messages},
         observer::On,
         query::{Added, Allow, AnyOf, Changed, Has, Or, QueryState, With, Without},
@@ -31,15 +34,14 @@ mod authoring {
             IntoScheduleConfigs, IntoSystemSet, Schedule, ScheduleLabel, SystemCondition, SystemSet,
         },
         system::{
-            Command, Commands, EntityCommand, EntityCommands, In, IntoSystem, Local, NonSend,
-            NonSendMut, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
+            Command, Commands, EntityCommand, EntityCommands, In, InMut, InRef, IntoSystem, Local,
+            NonSend, NonSendMut, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
         },
         world::{EntityMut, EntityRef, EntityWorldMut, FromWorld, World},
     };
 }
 
 mod cached_query;
-pub use cached_query::CachedQuery;
 
 pub use prelude::*;
 
@@ -109,15 +111,16 @@ pub mod error {
 /// Common run conditions for scheduling systems.
 pub mod conditions {
     pub use bevy_ecs::schedule::common_conditions::{
-        not, resource_added, resource_changed, resource_exists, resource_removed,
+        any_match_filter, any_with_component, not, on_message, resource_added, resource_changed,
+        resource_equals, resource_exists, resource_exists_and_changed, resource_removed,
     };
 }
 
 /// Common system authoring types, traits and the facade-aware parameter derive.
 pub mod system {
     pub use crate::{
-        Command, Commands, EcsResult, EntityCommand, EntityCommands, In, IntoSystem, Local,
-        NonSend, NonSendMut, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
+        Command, Commands, EcsResult, EntityCommand, EntityCommands, In, InMut, InRef, IntoSystem,
+        Local, NonSend, NonSendMut, ParamSet, Populated, Query, Res, ResMut, Single, SystemParam,
         SystemResult,
     };
 }

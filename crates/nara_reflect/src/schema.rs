@@ -19,6 +19,7 @@ mod patch;
 mod path;
 mod shape;
 mod validation;
+pub use validation::ComponentRecordSchema;
 
 #[cfg(feature = "serde")]
 use attributes::deserialize_attributes;
@@ -351,6 +352,32 @@ impl ComponentSchemaCatalog {
     #[must_use]
     pub fn components(&self) -> &[ComponentSchema] {
         &self.components
+    }
+
+    #[must_use]
+    pub fn get(&self, id: &str) -> Option<&ComponentSchema> {
+        let index = self
+            .components
+            .binary_search_by(|schema| schema.id().as_str().cmp(id))
+            .ok()?;
+        self.components.get(index)
+    }
+
+    /// Copies selected schemas from a validated catalog, keeping any entries already present.
+    pub fn extend_from_catalog<'a>(
+        &mut self,
+        source: &Self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) {
+        for id in ids {
+            if let Err(index) = self
+                .components
+                .binary_search_by(|schema| schema.id().as_str().cmp(id))
+                && let Some(schema) = source.get(id)
+            {
+                self.components.insert(index, schema.clone());
+            }
+        }
     }
 }
 

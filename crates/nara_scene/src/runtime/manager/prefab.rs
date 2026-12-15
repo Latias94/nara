@@ -157,12 +157,9 @@ fn instantiate_prefab_asset(
         Some(id) => id,
         None => world.resource_mut::<SceneManager>().next_prefab_uuid(),
     };
+    let registry = world.resource::<SceneRegistry>().loader.native_registry()?;
     let (mut prepared, prefab_targets) = prefab
-        .prepare_with_policy(
-            &world.resource::<SceneRegistry>().native,
-            root_uuid,
-            options.unknown_components,
-        )?
+        .prepare_with_policy(&registry, root_uuid, options.unknown_components)?
         .into_parts();
     offset_roots(&mut prepared, options.transform_2d, options.transform_3d);
     world

@@ -450,7 +450,10 @@ impl RuntimeInstance {
             return Err(RuntimeScheduleError::ControlPending);
         }
         let schedule = schedule.intern();
-        if crate::is_built_in_schedule(schedule) || self.app.is_state_schedule(schedule) {
+        if self.app.schedule_execution.get(&schedule).map_or_else(
+            || self.app.is_state_schedule(schedule),
+            crate::execution::ScheduleExecution::is_lifecycle,
+        ) {
             return Err(RuntimeScheduleError::BuiltIn { schedule });
         }
         if self.app.get_schedule(schedule).is_none() {

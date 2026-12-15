@@ -1,4 +1,7 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use nara_core::{AssetId, Color, EntityUuid, Vec2, Vec3, Vec4};
 use nara_ecs::Component;
@@ -11,6 +14,39 @@ use nara_reflect::{
 
 #[derive(Debug, Default, PartialEq)]
 struct RuntimeOnly(u32);
+
+#[test]
+fn derived_component_codecs_share_the_same_schema() {
+    static BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Component, Schema, Debug, PartialEq)]
+    #[schema(id = "game.CachedSchema", version = 1, default)]
+    struct Cached {
+        counter: u32,
+    }
+
+    impl Default for Cached {
+        fn default() -> Self {
+            BUILDS.fetch_add(1, Ordering::Relaxed);
+            Self { counter: 0 }
+        }
+    }
+
+    let path = FieldPath::from_fields(["counter"]);
+    let mut original = Cached { counter: 1 };
+    for value in 2_u32..5 {
+        original.set_field(&path, value.into()).unwrap();
+        let encoded = original.encode_component().unwrap();
+        assert_eq!(
+            Cached::decode_component((&encoded).into()).unwrap(),
+            original
+        );
+    }
+    assert_eq!(BUILDS.load(Ordering::Relaxed), 1);
+    let first = Cached::cached_type_schema().unwrap();
+    let second = Cached::cached_type_schema().unwrap();
+    assert!(std::ptr::eq(first.as_ref(), second.as_ref()));
+}
 
 type Maybe<T> = Option<T>;
 

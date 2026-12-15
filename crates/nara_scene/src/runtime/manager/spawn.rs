@@ -71,6 +71,18 @@ impl SceneInstantiateOptions {
         self.transform_3d = Some(transform);
         self
     }
+
+    #[must_use]
+    pub const fn with_unknown_components(mut self, policy: super::UnknownComponentPolicy) -> Self {
+        self.unknown_components = policy;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_skip_unregistered_dependencies(mut self, skip: bool) -> Self {
+        self.skip_unregistered_dependencies = skip;
+        self
+    }
 }
 
 /// Immediately loads and instantiates a scene additively (like a prefab) without unloading the

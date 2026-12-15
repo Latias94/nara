@@ -4,6 +4,8 @@ use std::{error::Error, fmt, str::FromStr};
 
 use uuid::Uuid;
 
+use crate::identity::uuid_identity;
+
 mod asset_reference;
 mod identity;
 mod product_identity;
@@ -17,41 +19,14 @@ pub use identity::{
 pub use product_identity::{AssetProductIdentityError, AssetProductRef, ImportedProductId};
 pub use reference_demand::AssetReferenceDemand;
 
-/// Authored namespace for named and project-location sources.
-///
-/// This value does not identify a runtime, an opened document incarnation, or a stable asset.
-/// Parsing never generates identity. Creation owners supply and persist their own fresh UUID.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SourceUniverseId(Uuid);
-
-impl SourceUniverseId {
-    pub const fn try_from_uuid(value: Uuid) -> Result<Self, SourceUniverseIdError> {
-        if value.is_nil() {
-            Err(SourceUniverseIdError::Nil)
-        } else {
-            Ok(Self(value))
-        }
-    }
-
-    #[must_use]
-    pub const fn as_uuid(self) -> Uuid {
-        self.0
-    }
-}
-
-impl FromStr for SourceUniverseId {
-    type Err = SourceUniverseIdError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::try_from_uuid(Uuid::parse_str(value).map_err(|_| SourceUniverseIdError::Invalid)?)
-    }
-}
-
-impl fmt::Display for SourceUniverseId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
+uuid_identity!(
+    SourceUniverseId,
+    "Authored namespace for named and project-location sources.\n\n\
+     The ID is distinct from a runtime, an opened document incarnation, or a stable asset.\n\
+     Parsing never generates identity. Creation owners supply and persist their own fresh UUID.",
+    SourceUniverseIdError,
+    |_| SourceUniverseIdError::Invalid
+);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceUniverseIdError {
@@ -69,21 +44,6 @@ impl fmt::Display for SourceUniverseIdError {
 }
 
 impl Error for SourceUniverseIdError {}
-
-#[cfg(feature = "serde")]
-impl serde::Serialize for SourceUniverseId {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-#[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for SourceUniverseId {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = <String as serde::Deserialize>::deserialize(deserializer)?;
-        value.parse().map_err(serde::de::Error::custom)
-    }
-}
 
 #[cfg(test)]
 mod tests {

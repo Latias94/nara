@@ -27,15 +27,71 @@ use nara_ecs::{
 use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog, Schema};
 use nara_scene::{
     PrefabAsset, RegisterSceneComponent, SceneAsset, SceneError, SceneEvent, SceneInstanceId,
-    SceneLoadProgress, SceneLoadState, SceneManager, SceneMember, ScenePlugin, SceneSpawnOptions,
-    SceneTransition, SceneTransitionClock, SceneTransitionEvent, SceneTransitionKind,
-    SceneTransitionPhase, SceneTransitionRequest,
+    SceneInstantiateOptions, SceneLoadProgress, SceneLoadState, SceneManager, SceneMember,
+    ScenePlugin, SceneSpawnOptions, SceneTransition, SceneTransitionClock, SceneTransitionEvent,
+    SceneTransitionKind, SceneTransitionPhase, SceneTransitionRequest,
     authoring::{SceneDocument, SceneEntity, SpriteSource},
     components::SceneAssetLinks,
     cook::{cook_prefab, cook_scene},
+    cooked::UnknownComponentPolicy,
     register_scene_dependency_kinds, register_scene_dependency_validator,
     switch_scene_asset_sync_with_options, switch_scene_sync,
 };
+
+#[test]
+fn scene_builders_and_load_progress_share_transition_conventions() {
+    let delay = Duration::from_millis(200);
+    let options = SceneInstantiateOptions::default()
+        .with_unknown_components(UnknownComponentPolicy::Skip)
+        .with_skip_unregistered_dependencies(true);
+    let request = SceneTransitionRequest::new(asset(A), SceneTransitionKind::fade(delay))
+        .with_options(options)
+        .with_hold_min_duration(delay * 2)
+        .with_clock(SceneTransitionClock::Virtual);
+    assert_eq!(
+        request.kind,
+        SceneTransitionKind::Fade {
+            out_duration: delay,
+            hold_min_duration: Duration::ZERO,
+            in_duration: delay,
+        }
+    );
+    assert_eq!(request.clock, SceneTransitionClock::Virtual);
+    assert_eq!(request.hold_min_duration, Some(delay * 2));
+    assert_eq!(
+        request.options.unknown_components,
+        UnknownComponentPolicy::Skip
+    );
+    assert!(request.options.skip_unregistered_dependencies);
+    let spawn = SceneSpawnOptions::default()
+        .with_unknown_components(UnknownComponentPolicy::Skip)
+        .with_skip_unregistered_dependencies(true);
+    assert_eq!(spawn.unknown_components, UnknownComponentPolicy::Skip);
+    assert!(spawn.skip_unregistered_dependencies);
+
+    let progress = SceneLoadProgress::LoadingDependencies {
+        loaded: 1,
+        total: 3,
+    };
+    assert!(!progress.is_ready());
+    assert!(!progress.is_failed());
+    assert_eq!(progress.fraction(), 0.5);
+    assert_eq!(
+        SceneLoadState::LoadingDependencies {
+            loaded: 1,
+            total: 3
+        }
+        .fraction(),
+        0.5
+    );
+    assert_eq!(SceneLoadProgress::Stale.fraction(), 0.0);
+    assert!(SceneLoadProgress::Failed(String::new()).is_failed());
+    assert!(SceneLoadState::Failed(String::new()).is_failed());
+    assert!(SceneLoadProgress::Ready.is_ready());
+    assert!(SceneLoadState::Ready.is_ready());
+    assert_eq!(SceneLoadProgress::Ready.fraction(), 1.0);
+    assert_eq!(SceneLoadState::Ready.fraction(), 1.0);
+}
 
 const A: u128 = 1;
 const B: u128 = 2;

@@ -103,6 +103,59 @@ pub(super) fn shape_error(
     }
 }
 
+/// Metadata for decoding a record from cells supplied in member declaration order.
+#[doc(hidden)]
+pub struct ComponentRecordSchema {
+    members: Vec<ComponentShapeMember>,
+    validation: Result<(), ComponentShapeError>,
+}
+
+impl ComponentRecordSchema {
+    pub fn new(members: Vec<ComponentShapeMember>) -> Self {
+        let shape = ComponentValueShape::Record { members };
+        let validation = shape.validate();
+        let ComponentValueShape::Record { members } = shape else {
+            unreachable!()
+        };
+        Self {
+            members,
+            validation,
+        }
+    }
+
+    pub fn members(&self) -> &[ComponentShapeMember] {
+        &self.members
+    }
+
+    pub(crate) fn materialize<'a>(
+        &self,
+        cell: &impl Fn(usize) -> Option<ComponentValueRef<'a>>,
+    ) -> ComponentValue {
+        ComponentValue::map(
+            self.members
+                .iter()
+                .enumerate()
+                .filter_map(|(index, member)| {
+                    cell(index).map(|value| (&member.name, value.to_owned()))
+                }),
+        )
+    }
+
+    pub fn validate_cells<'a>(
+        &self,
+        cell: &impl Fn(usize) -> Option<ComponentValueRef<'a>>,
+    ) -> Result<(), ComponentShapeError> {
+        self.validation.as_ref().map_err(Clone::clone)?;
+        validate_record_members(&self.members, |index, _| cell(index), 0, &[])?;
+        if let Some(geometry) = record_geometry(&self.members) {
+            geometry
+                .validate_value((&self.materialize(cell)).into())
+                .map_err(|kind| shape_error(&[], kind))?;
+        }
+        Ok(())
+    }
+}
+
 impl ComponentValueShape {
     pub fn validate(&self) -> Result<(), ComponentShapeError> {
         self.validate_shape_node(0, &mut ShapeBudget::default(), &mut Vec::new())
@@ -379,20 +432,12 @@ impl ComponentValueShape {
                     .iter()
                     .map(|member| member.name.as_str())
                     .collect::<BTreeSet<_>>();
-                for member in members {
-                    let value = values
-                        .get(&member.name)
-                        .or_else(|| member.default_value.as_ref().map(Into::into))
-                        .ok_or_else(|| {
-                            shape_error(
-                                path,
-                                ComponentShapeErrorKind::MissingMember(member.name.clone()),
-                            )
-                        })?;
-                    path.push(ComponentFieldPathSegment::field(&member.name));
-                    validate_member_value(member, value, absolute_depth + 1, path)?;
-                    path.pop();
-                }
+                validate_record_members(
+                    members,
+                    |_, member| values.get(&member.name),
+                    absolute_depth,
+                    path,
+                )?;
                 for name in values.keys() {
                     if !declared.contains(name) {
                         return Err(shape_error(
@@ -510,6 +555,39 @@ impl ComponentValueShape {
             )),
         }
     }
+}
+
+fn validate_record_members<'a>(
+    members: &[ComponentShapeMember],
+    cell: impl Fn(usize, &ComponentShapeMember) -> Option<ComponentValueRef<'a>>,
+    absolute_depth: usize,
+    path: &[ComponentFieldPathSegment],
+) -> Result<(), ComponentShapeError> {
+    let mut relative = Vec::new();
+    for (index, member) in members.iter().enumerate() {
+        let value = cell(index, member)
+            .or_else(|| member.default_value.as_ref().map(Into::into))
+            .ok_or_else(|| {
+                shape_error(
+                    path,
+                    ComponentShapeErrorKind::MissingMember(member.name.clone()),
+                )
+            })?;
+        validate_member_value(member, value, absolute_depth + 1, &mut relative).map_err(
+            |error| ComponentShapeError {
+                path: path
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(ComponentFieldPathSegment::field(
+                        &member.name,
+                    )))
+                    .chain(error.path.into_segments())
+                    .collect(),
+                kind: error.kind,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn validate_member_value(

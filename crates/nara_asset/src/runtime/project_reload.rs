@@ -231,14 +231,14 @@ pub(super) fn record_project_import_observations(
     let slot = world
         .resource::<AssetStates>()
         .published_slot_revision(handle)
-        .cloned();
+        .copied();
     if let Some(mut imports) = world.get_resource_mut::<PublishedProjectImports>() {
         match project {
             Some(project) if failed => {
                 let entry = imports
                     .entries
                     .entry(handle)
-                    .or_insert_with(|| (slot.clone(), Arc::clone(&project.inputs)));
+                    .or_insert_with(|| (slot, Arc::clone(&project.inputs)));
                 if entry.0 != slot {
                     *entry = (slot, project.inputs);
                 } else {
@@ -596,7 +596,7 @@ impl ProjectReload {
                     || ProjectReloadProduct {
                         reference,
                         handle,
-                        slot: slot.clone(),
+                        slot: *slot,
                         version: state.version(),
                         was_loaded: state.load_state() == &LoadState::Loaded,
                         loader: loader.clone(),

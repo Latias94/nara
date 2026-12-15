@@ -185,6 +185,7 @@ pub(super) fn expand_root_component(
     let authoring_initial = args
         .authoring_initial
         .map(|_| quote!(.with_authoring_initial_value(default_value)));
+    let schema_cache = schema_cache(&support);
     Ok(quote! {
         #implementation
 
@@ -218,17 +219,23 @@ pub(super) fn expand_root_component(
                 #authoring_initial)
             }
 
+            #schema_cache
+
             fn decode_component(
                 input: #support::ComponentValueRef<'_>,
             ) -> ::core::result::Result<Self, #support::ComponentCodecError> {
-                #support::validate_component_value(&<Self as #support::Schema>::type_schema()?, input)?;
+                #support::validate_component_value(
+                    <Self as #support::Schema>::cached_type_schema()?.as_ref(), input,
+                )?;
                 let value = <#codec as #support::SchemaValue>::decode(input, "value")?;
                 ::core::result::Result::Ok(#wrap)
             }
 
             fn encode_component(&self) -> ::core::result::Result<#support::ComponentValue, #support::ComponentCodecError> {
                 let value = #support::encode_persistent_field(#receiver)?;
-                #support::validate_component_value(&<Self as #support::Schema>::type_schema()?, &value)?;
+                #support::validate_component_value(
+                    <Self as #support::Schema>::cached_type_schema()?.as_ref(), &value,
+                )?;
                 ::core::result::Result::Ok(value)
             }
 
@@ -241,7 +248,7 @@ pub(super) fn expand_root_component(
             fn set_field(&mut self, path: &#support::ComponentFieldPath, value: #support::ComponentValue)
                 -> ::core::result::Result<(), #support::ComponentCodecError>
             {
-                let schema = <Self as #support::Schema>::type_schema()?;
+                let schema = <Self as #support::Schema>::cached_type_schema()?;
                 #support::update_schema_field(#receiver_mut, path, value, &schema.fields()[0])
             }
 
@@ -405,6 +412,7 @@ fn value_impl(
         quote!(let _ = _path; #(#updates)*)
     };
     let postcard = postcard_impl(name, &cases, tagged, &types, support);
+    let decode_record = (!tagged).then(|| cases[0].decode_record(support));
     Ok(quote! {
         #(#checks)*
         impl #support::SchemaValue for #name {
@@ -439,6 +447,8 @@ fn value_impl(
                 shape.validate_value(value)?;
                 #decode
             }
+
+            #decode_record
         }
         #postcard
     })
@@ -797,6 +807,34 @@ impl Case {
         let body = quote!({ #members ::core::result::Result::Ok(#result) });
         self.variant_name()
             .map_or(body.clone(), |name| quote!(#name => #body))
+    }
+
+    fn decode_record(&self, support: &TokenStream2) -> TokenStream2 {
+        let result = self.constructor(
+            quote!(Self),
+            |field| {
+                let ty = &field.ty;
+                let index = self
+                    .fields
+                    .iter()
+                    .position(|candidate| candidate.ident == field.ident)
+                    .expect("declared field");
+                quote!(#support::decode_record_cell::<#ty>(cell(#index), &members[#index])?)
+            },
+            false,
+        );
+        let members = (!self.fields.is_empty()).then(|| quote!(let members = schema.members();));
+        quote! {
+            fn decode_record<'a>(
+                schema: &#support::ComponentRecordSchema,
+                cell: impl ::core::ops::Fn(usize) -> ::core::option::Option<#support::ComponentValueRef<'a>>,
+                _field: &str,
+            ) -> ::core::result::Result<Self, #support::ComponentCodecError> {
+                schema.validate_cells(&cell)?;
+                #members
+                ::core::result::Result::Ok(#result)
+            }
+        }
     }
 }
 

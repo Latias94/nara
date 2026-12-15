@@ -377,6 +377,7 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
         }
     });
     let field_access = field_accessors(&persistent_fields, args.validator.is_some(), &support);
+    let schema_cache = schema_cache(&support);
     let postcard = postcard_methods(
         &persistent_fields,
         &skipped_decoders,
@@ -413,10 +414,12 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
                 #validator)
             }
 
+            #schema_cache
+
             fn decode_component(
                 value: #support::ComponentValueRef<'_>,
             ) -> ::core::result::Result<Self, #support::ComponentCodecError> {
-                let schema = <Self as #support::Schema>::type_schema()?;
+                let schema = <Self as #support::Schema>::cached_type_schema()?;
                 #support::validate_component_value(&schema, value)?;
                 ::core::result::Result::Ok(#component_decoder)
             }
@@ -425,7 +428,9 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
                 &self,
             ) -> ::core::result::Result<#support::ComponentValue, #support::ComponentCodecError> {
                 let value = #component_encoder;
-                #support::validate_component_value(&<Self as #support::Schema>::type_schema()?, &value)?;
+                #support::validate_component_value(
+                    <Self as #support::Schema>::cached_type_schema()?.as_ref(), &value,
+                )?;
                 ::core::result::Result::Ok(value)
             }
 
@@ -433,6 +438,24 @@ fn expand_schema(input: DeriveInput) -> Result<TokenStream2> {
             #postcard
         }
     })
+}
+
+fn schema_cache(support: &TokenStream2) -> TokenStream2 {
+    quote! {
+        fn cached_type_schema() -> ::core::result::Result<
+            ::std::borrow::Cow<'static, #support::TypeSchema>,
+            #support::ComponentCodecError,
+        > {
+            static SCHEMA: ::std::sync::OnceLock<
+                ::core::result::Result<#support::TypeSchema, #support::ComponentCodecError>,
+            > = ::std::sync::OnceLock::new();
+            SCHEMA
+                .get_or_init(<Self as #support::Schema>::type_schema)
+                .as_ref()
+                .map(::std::borrow::Cow::Borrowed)
+                .map_err(::core::clone::Clone::clone)
+        }
+    }
 }
 
 fn field_accessors(
@@ -452,7 +475,7 @@ fn field_accessors(
         let ident = &field.ident;
         let id = &field.id;
         quote!(#id => #support::update_schema_field(
-            &mut self.#ident, &relative, value, &<Self as #support::Schema>::type_schema()?.fields()[#index],
+            &mut self.#ident, &relative, value, &<Self as #support::Schema>::cached_type_schema()?.fields()[#index],
         ))
     });
     let preparers = fields.iter().enumerate().map(|(index, field)| {
@@ -472,7 +495,7 @@ fn field_accessors(
             fn set_field(&mut self, path: &#support::ComponentFieldPath, value: #support::ComponentValue)
                 -> ::core::result::Result<(), #support::ComponentCodecError>
             {
-                let schema = <Self as #support::Schema>::type_schema()?;
+                let schema = <Self as #support::Schema>::cached_type_schema()?;
                 let mut staged = ::core::option::Option::None;
                 if let ::core::option::Option::Some(write) =
                     <Self as #support::Schema>::prepare_field_write(self, path, value, &schema, &mut staged)?

@@ -237,7 +237,7 @@ impl<T: Asset + Clone> AssetSnapshots<T> {
         let entry = self
             .0
             .entry(handle)
-            .or_insert_with(|| (revision.clone(), Arc::new(value.clone())));
+            .or_insert_with(|| (revision, Arc::new(value.clone())));
         if entry.0 != revision {
             *entry = (revision, Arc::new(value.clone()));
         }

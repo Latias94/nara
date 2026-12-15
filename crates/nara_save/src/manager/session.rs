@@ -5,7 +5,7 @@ use nara_reflect::Schema;
 use super::{PrepareMigration, SaveManagerConfig, SaveMerge, SaveRequestState, SaveSlotStatus};
 use crate::{
     SaveBackend, SaveCommitReceipt, SaveCommitRequest, SaveError, SaveMutation, SaveOperationId,
-    SaveRevision, SaveSlotKey, SaveStore,
+    SaveRevision, SaveSlotKey, SaveStore, wire::SaveSchema,
 };
 
 #[derive(Clone)]
@@ -81,6 +81,7 @@ pub(super) struct Session<T, B> {
     pub(super) store: SaveStore<B>,
     pub(super) view: SaveView<T>,
     pub(super) key: SaveSlotKey,
+    schema: Option<SaveSchema>,
     merge: Arc<dyn SaveMerge<T>>,
     migration: Option<Arc<PrepareMigration>>,
     baseline: Baseline,
@@ -100,6 +101,7 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
             store,
             view: SaveView::default(),
             key: config.slot.clone(),
+            schema: None,
             merge: config.merge.clone(),
             migration: config.migration.clone(),
             baseline: Baseline::Reload,
@@ -166,6 +168,15 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
 
     pub(super) fn has_pending_write(&self) -> bool {
         self.queued.is_some() || self.unresolved.is_some()
+    }
+
+    fn schema(&mut self) -> Result<SaveSchema, SaveError> {
+        if let Some(schema) = self.schema {
+            return Ok(schema);
+        }
+        let schema = SaveSchema::of::<T>()?;
+        self.schema = Some(schema);
+        Ok(schema)
     }
 
     pub(super) async fn advance(
@@ -358,9 +369,13 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
             };
             let operation = operation_id(self.store.backend())?;
             let request = match &snapshot {
-                Some(value) => {
-                    SaveCommitRequest::put(self.key.clone(), revision, operation, &**value)?
-                }
+                Some(value) => SaveCommitRequest::put_with_schema(
+                    self.key.clone(),
+                    revision,
+                    operation,
+                    &**value,
+                    self.schema()?,
+                )?,
                 None => SaveCommitRequest::new(
                     self.key.clone(),
                     revision,
@@ -486,7 +501,10 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
         }
         let mut snapshot = None;
         if let Some(raw) = raw {
-            match raw.decode::<T>() {
+            match self
+                .schema()
+                .and_then(|schema| raw.decode_with_schema::<T>(true, schema))
+            {
                 Ok(loaded) => {
                     snapshot = loaded.value.map(Arc::new);
                     self.verified_primary = !loaded.recovered && primary.is_some();
@@ -496,6 +514,7 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
                     if !deleting
                         && matches!(&error, SaveError::SchemaVersionMismatch { expected, found } if found < expected)
                         && let Some(migration) = &self.migration
+                        && let Some(schema) = self.schema
                         && self.store.backend().capabilities().writable
                     {
                         self.baseline = Baseline::Reload;
@@ -504,6 +523,7 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
                             raw,
                             self.key.clone(),
                             operation_id(self.store.backend())?,
+                            schema,
                         ) {
                             Ok(Some(request)) => Ok(Reload::Migration(request)),
                             Ok(None) => Err(error),

@@ -1,19 +1,23 @@
-use std::sync::Arc;
+use std::{
+    num::NonZeroU64,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
-#[derive(Clone)]
+static NEXT_REVISION_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn allocate_revision_id() -> NonZeroU64 {
+    let id = NEXT_REVISION_ID
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .expect("asset revision identity space exhausted");
+    NonZeroU64::new(id).expect("asset revision identities start at one")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RevisionIdentity {
-    store: Arc<()>,
-    generation: Option<Arc<()>>,
+    store: NonZeroU64,
+    generation: Option<NonZeroU64>,
     revision: u64,
 }
-
-impl PartialEq for RevisionIdentity {
-    fn eq(&self, other: &Self) -> bool {
-        self.revision == other.revision && self.same_generation(other)
-    }
-}
-
-impl Eq for RevisionIdentity {}
 
 impl RevisionIdentity {
     pub(crate) fn is_resident(&self) -> bool {
@@ -25,20 +29,14 @@ impl RevisionIdentity {
     }
 
     pub(crate) fn same_generation(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.store, &other.store)
-            && match (&self.generation, &other.generation) {
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                (None, None) => true,
-                (Some(_), None) | (None, Some(_)) => false,
-            }
+        self.store == other.store && self.generation == other.generation
     }
 
-    pub(crate) fn capture(store: &Arc<()>, entry: Option<&RevisionCounter>) -> Self {
-        let (generation, revision) = entry.map_or((None, 0), |entry| {
-            (Some(Arc::clone(&entry.generation)), entry.revision)
-        });
+    pub(crate) fn capture(store: NonZeroU64, entry: Option<&RevisionCounter>) -> Self {
+        let (generation, revision) =
+            entry.map_or((None, 0), |entry| (Some(entry.generation), entry.revision));
         Self {
-            store: Arc::clone(store),
+            store,
             generation,
             revision,
         }
@@ -47,14 +45,14 @@ impl RevisionIdentity {
 
 #[derive(Debug)]
 pub(crate) struct RevisionCounter {
-    generation: Arc<()>,
+    generation: NonZeroU64,
     revision: u64,
 }
 
 impl Default for RevisionCounter {
     fn default() -> Self {
         Self {
-            generation: Arc::new(()),
+            generation: allocate_revision_id(),
             revision: 0,
         }
     }
@@ -65,7 +63,7 @@ impl RevisionCounter {
         if let Some(revision) = self.revision.checked_add(1) {
             self.revision = revision;
         } else {
-            self.generation = Arc::new(());
+            self.generation = allocate_revision_id();
             self.revision = 0;
         }
     }

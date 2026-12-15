@@ -1,10 +1,6 @@
 //! Raw asset bytes at source-relative paths.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt, io,
-    ops::Bound,
-};
+use std::{collections::BTreeMap, fmt, io, ops::Bound};
 
 #[cfg(any(unix, windows))]
 mod native;
@@ -198,10 +194,15 @@ impl AssetSource for MemoryAssetSource {
     }
 
     fn list_dir(&self, dir: &VfsPath) -> io::Result<Vec<VfsPath>> {
-        let children: BTreeSet<_> = self
-            .files_below(dir)
-            .map(|path| path.split_once('/').map_or(path, |(name, _)| name))
-            .collect();
+        let mut children = Vec::new();
+        let mut previous = None;
+        for path in self.files_below(dir) {
+            let name = path.split_once('/').map_or(path, |(name, _)| name);
+            if previous != Some(name) {
+                children.push(dir.child(name));
+                previous = Some(name);
+            }
+        }
         if children.is_empty() && dir != &VfsPath::ROOT {
             return Err(
                 if self.files.contains_key(dir.as_str()) || self.has_file_ancestor(dir) {
@@ -212,6 +213,47 @@ impl AssetSource for MemoryAssetSource {
                 .into(),
             );
         }
-        Ok(children.into_iter().map(|name| dir.child(name)).collect())
+        children.sort_unstable();
+        Ok(children)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_listing_deduplicates_and_sorts_immediate_children() {
+        let mut source = MemoryAssetSource::new();
+        for path in [
+            "root/a/z",
+            "root/a/x",
+            "root/a!/file",
+            "root/b",
+            "root-two/c",
+        ] {
+            source.insert(&VfsPath::new(path).unwrap(), []).unwrap();
+        }
+        let root = VfsPath::new("root").unwrap();
+        let children = source.list_dir(&root).unwrap();
+        let paths = children.iter().map(VfsPath::as_str).collect::<Vec<_>>();
+        assert_eq!(paths, ["root/a", "root/a!", "root/b"]);
+        let children = source.list_dir(&VfsPath::ROOT).unwrap();
+        let paths = children.iter().map(VfsPath::as_str).collect::<Vec<_>>();
+        assert_eq!(paths, ["root", "root-two"]);
+        assert_eq!(
+            source
+                .list_dir(&VfsPath::new("root/b/absent").unwrap())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotADirectory
+        );
+        assert_eq!(
+            source
+                .list_dir(&VfsPath::new("root/missing").unwrap())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
     }
 }

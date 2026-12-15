@@ -323,7 +323,7 @@ impl Registration {
         if !self.is_generation(handle, &revision) {
             self.clear_slot();
         }
-        self.observed = Some((handle, revision.clone()));
+        self.observed = Some((handle, revision));
         match self.decode_views(table_id, candidate) {
             Ok(views) => {
                 self.error = None;
@@ -331,7 +331,7 @@ impl Registration {
                     messages.write(DataTableReloaded {
                         handle,
                         table_id: table_id.to_owned(),
-                        revision: revision.clone(),
+                        revision,
                     });
                 }
                 self.resident = Some(ResidentTable {
@@ -494,7 +494,7 @@ mod tests {
         let registry = app.world().resource::<DataTableRegistry>();
         assert_eq!(registry.handle("inventory"), Some(handle));
         assert!(registry.last_reload_error("inventory").is_none());
-        let accepted = registry.revision("inventory").unwrap().clone();
+        let accepted = *registry.revision("inventory").unwrap();
 
         publish(&mut app, handle, table("inventory", too_large));
         let registry = app.world().resource::<DataTableRegistry>();
