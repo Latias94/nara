@@ -80,14 +80,19 @@ impl DecalScene {
         self.items.sort_unstable_by_key(|decal| decal.order);
     }
 
-    pub(super) fn has_for_view(&self, layers: RenderLayers, frustum: &Frustum) -> bool {
-        self.items
-            .iter()
-            .any(|decal| decal.in_view(layers, frustum))
+    pub(super) fn has_for_view(
+        &self,
+        visibility: &nara_render_3d::ViewVisibility,
+        frustum: &Frustum,
+    ) -> bool {
+        self.items.iter().any(|decal| {
+            visibility.sees_sphere(decal.entity, decal.layers, Some((frustum, decal.bounds)))
+        })
     }
 }
 
 struct Decal {
+    entity: Entity,
     data: DecalData,
     bounds: BoundingSphere,
     order: (i32, u64),
@@ -132,6 +137,7 @@ impl Decal {
         let bounds = BoundingSphere::new(center.truncate(), radius)?;
         let [r, g, b, a] = color;
         Some(Self {
+            entity,
             data: DecalData {
                 local_from_center: [
                     local_from_center.x_axis,
@@ -210,7 +216,7 @@ impl GpuDecals {
     ) -> Result<(), WgpuRenderError> {
         let EffectView3d {
             view,
-            layers,
+            visibility,
             jitter,
             fog,
             frame,
@@ -225,7 +231,7 @@ impl GpuDecals {
         } = targets;
         let layout = self.prepare(
             scene,
-            (view, layers, jitter),
+            (view, visibility, jitter),
             fog,
             excluded.is_some(),
             &context.device.limits(),
@@ -299,7 +305,11 @@ impl GpuDecals {
     fn prepare(
         &mut self,
         scene: &DecalScene,
-        (view, layers, jitter): (&ExtractedView, RenderLayers, ViewJitter3d),
+        (view, visibility, jitter): (
+            &ExtractedView,
+            &nara_render_3d::ViewVisibility,
+            ViewJitter3d,
+        ),
         fog: ViewFog,
         has_excluded_depth: bool,
         limits: &wgpu::Limits,
@@ -329,7 +339,9 @@ impl GpuDecals {
             .items
             .iter()
             .enumerate()
-            .filter(|(_, decal)| decal.in_view(layers, &frustum))
+            .filter(|(_, decal)| {
+                visibility.sees_sphere(decal.entity, decal.layers, Some((&frustum, decal.bounds)))
+            })
             .filter_map(|(index, decal)| {
                 let span = grid.sphere(decal.bounds.center(), decal.bounds.radius())?;
                 Some((index, span))

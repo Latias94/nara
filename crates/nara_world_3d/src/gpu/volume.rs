@@ -529,11 +529,14 @@ impl VolumePass {
             .unwrap_or_else(|| {
                 let group = |layout: &wgpu::BindGroupLayout,
                              entries: &[wgpu::BindGroupEntry<'_>]| {
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some(self.label),
-                        layout,
-                        entries,
-                    })
+                    nara_render_core::gpu::GpuContext::create_bind_group(
+                        device,
+                        &wgpu::BindGroupDescriptor {
+                            label: Some(self.label),
+                            layout,
+                            entries,
+                        },
+                    )
                 };
                 let mut raymarch = vec![
                     uniform_entry::<T>(&self.uniform, 0),

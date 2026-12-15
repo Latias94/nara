@@ -84,7 +84,7 @@ impl SegmentTransport for NoTransfers {
     }
 }
 
-fn staging_backend(gpu_staging_bytes: usize) -> SegmentedAssetBackend {
+pub(super) fn staging_backend(gpu_staging_bytes: usize) -> SegmentedAssetBackend {
     let empty_pack = encode_npak(&[]).unwrap();
     SegmentedAssetBackend::new(
         AssetBuildManifest::new(
@@ -609,6 +609,17 @@ fn abandoned_upload_yields_the_only_pending_slot_to_a_new_image() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn uploading_window_defers_without_discarding_sibling_frames() {
+    check_sibling(no_bc_gpu(), false);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn custom_busy_pass_preserves_siblings_with_and_without_bc() {
+    check_sibling(shared_gpu(None), true);
+    check_sibling(no_bc_gpu(), true);
+}
+
+fn check_sibling(gpu: GpuContext, inject: bool) {
     use crate::{
         ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderFrameTarget,
         gpu::{RenderPass, RenderTargetView, Renderer},
@@ -618,6 +629,7 @@ fn uploading_window_defers_without_discarding_sibling_frames() {
     use nara_window::{Window, WindowId, WindowResolution};
 
     struct WindowImages {
+        inject: bool,
         large: ImageAsset,
         small: ImageAsset,
     }
@@ -646,7 +658,10 @@ fn uploading_window_defers_without_discarding_sibling_frames() {
                     a: 1.0,
                 }),
             ));
-            context.sampled_image(if first && index != 1 {
+            if self.inject && first && (2..4).contains(&index) {
+                return Err(WgpuRenderError::TargetsBusy);
+            }
+            context.sampled_image(if !self.inject && first && index != 1 {
                 &self.large
             } else {
                 &self.small
@@ -656,7 +671,6 @@ fn uploading_window_defers_without_discarding_sibling_frames() {
         }
     }
 
-    let gpu = no_bc_gpu();
     let mut renderer = Renderer::new(gpu.clone());
     let world = World::new();
     let size = WindowResolution::new(4, 4);
@@ -711,7 +725,14 @@ fn uploading_window_defers_without_discarding_sibling_frames() {
     .unwrap();
     renderer
         .passes_mut()
-        .register_overlay(PassId("upload isolation"), WindowImages { large, small })
+        .register_overlay(
+            PassId("upload isolation"),
+            WindowImages {
+                inject,
+                large,
+                small,
+            },
+        )
         .unwrap();
     let source = RenderFrameSourceGeneration::try_acquire().unwrap();
     let views = ExtractedViews::default();

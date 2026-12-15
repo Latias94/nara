@@ -91,7 +91,7 @@ fn view_3d_metadata_is_isolated_by_view_and_cleared_between_submissions() {
             reset_geometry: true,
             reset_lighting: true,
             target: RenderTarget::Image(image),
-            submission_sequence: 1,
+            target_sequence: 1,
         },
     };
     let other = ViewFrameContext3d {

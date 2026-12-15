@@ -383,3 +383,50 @@ fn affine_input_mapping_rejects_invalid_inverses() {
         small
     );
 }
+
+#[test]
+fn overlapping_dimensions_share_order_stamp_and_capture() {
+    let viewport = ViewportRect::new(0, 0, 1000, 650).unwrap();
+    let mut f = PointerFixture::new(None, &[viewport, viewport]);
+    let [back, front] = [f.frame.views()[0], f.frame.views()[1]];
+    for depth_on_top in [true, false] {
+        let mut views = ExtractedViews::default();
+        for mut view in [back, front] {
+            if (view.id == front.id) == depth_on_top {
+                view.mapping = ViewMapping3d::new(Mat4::IDENTITY).unwrap().into();
+            }
+            views.push(view);
+        }
+        f.frame = build_render_frame_packet_with_world_canvas(
+            f.frame.source_generation().runtime_generation().unwrap(),
+            5,
+            Some(f.window.id),
+            [&f.window],
+            &views,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        f.present(Some(WorldInputMapping2d::identity()));
+        let pointer = f.pointer.get(&f.world).unwrap();
+        let (stamp, hits) = pointer.arbitrate(f.window.id, Vec2::ONE, None).unwrap();
+        assert_eq!(stamp, f.frame.presentation_stamp());
+        assert_eq!(hits.map(|v| v.id).collect::<Vec<_>>(), [front.id, back.id]);
+        assert_eq!(pointer.view_at(f.window.id, Vec2::ONE), Some(front.id));
+        assert_eq!(
+            pointer
+                .arbitrate(f.window.id, -Vec2::ONE, Some(back.id))
+                .unwrap()
+                .1
+                .next()
+                .unwrap()
+                .id,
+            back.id
+        );
+        assert!(
+            pointer
+                .arbitrate(nara_window::WindowId::new(99), Vec2::ONE, None)
+                .is_none()
+        );
+    }
+}

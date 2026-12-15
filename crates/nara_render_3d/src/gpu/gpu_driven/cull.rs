@@ -348,7 +348,7 @@ impl CullBuffers {
             binding: binding as u32,
             resource: entries[binding].clone(),
         });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let group = nara_render_core::gpu::GpuContext::create_bind_group(device, &wgpu::BindGroupDescriptor {
             label: Some("nara_3d_culling"),
             layout: &pipeline.layout,
             entries: &entries,

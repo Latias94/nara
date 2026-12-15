@@ -51,7 +51,7 @@ fn capture_filters_hidden_and_invalid_decals_and_sorts_blend_order() {
         &World::new(),
         std::iter::once((RenderLayers::DEFAULT, frustum)),
     );
-    assert!(!scene.has_for_view(RenderLayers::DEFAULT, &frustum));
+    assert!(!scene.has_for_view(&RenderLayers::DEFAULT.into(), &frustum));
 }
 
 #[test]
@@ -93,10 +93,10 @@ fn capture_requires_layers_and_frustum_of_the_same_view() {
             .iter()
             .any(|decal| decal.order.1 == far.to_bits())
     );
-    assert!(scene.has_for_view(RenderLayers::DEFAULT, &origin));
-    assert!(scene.has_for_view(layer, &shifted));
-    assert!(!scene.has_for_view(layer, &origin));
-    assert!(!scene.has_for_view(RenderLayers::DEFAULT, &shifted));
+    assert!(scene.has_for_view(&RenderLayers::DEFAULT.into(), &origin));
+    assert!(scene.has_for_view(&layer.into(), &shifted));
+    assert!(!scene.has_for_view(&layer.into(), &origin));
+    assert!(!scene.has_for_view(&RenderLayers::DEFAULT.into(), &shifted));
 }
 
 #[test]
@@ -150,7 +150,7 @@ fn view_upload_applies_the_limit_after_frustum_culling_and_ordering() {
             &scene,
             (
                 &view,
-                RenderLayers::DEFAULT,
+                &RenderLayers::DEFAULT.into(),
                 nara_render_3d::ViewJitter3d::default(),
             ),
             ViewFog::default(),
@@ -171,7 +171,7 @@ fn view_upload_applies_the_limit_after_frustum_culling_and_ordering() {
     );
 
     scene.capture(&world, std::iter::empty());
-    assert!(!scene.has_for_view(RenderLayers::ALL, &frustum_at(0.0)));
+    assert!(!scene.has_for_view(&RenderLayers::ALL.into(), &frustum_at(0.0)));
 }
 
 #[test]
@@ -200,7 +200,7 @@ fn each_view_uploads_its_own_decal_budget() {
     let mut scene = DecalScene::default();
     let frustum = frustum_at(0.0);
     scene.capture(&world, [(layer_a, frustum), (layer_b, frustum)].into_iter());
-    assert!(scene.has_for_view(layer_b, &frustum));
+    assert!(scene.has_for_view(&layer_b.into(), &frustum));
 
     let mut gpu = GpuDecals::default();
     let limits = wgpu::Limits::default();
@@ -209,7 +209,11 @@ fn each_view_uploads_its_own_decal_budget() {
         let layout = gpu
             .prepare(
                 &scene,
-                (&view, layers, nara_render_3d::ViewJitter3d::default()),
+                (
+                    &view,
+                    &layers.into(),
+                    nara_render_3d::ViewJitter3d::default(),
+                ),
                 ViewFog::default(),
                 false,
                 &limits,
@@ -361,7 +365,7 @@ fn view_upload_reconstructs_reverse_z_and_bins_only_overlapping_decals() {
                 &scene,
                 (
                     &view,
-                    RenderLayers::DEFAULT,
+                    &RenderLayers::DEFAULT.into(),
                     nara_render_3d::ViewJitter3d::default(),
                 ),
                 ViewFog::default(),
@@ -468,7 +472,7 @@ fn texture_runs_keep_visible_blend_order_and_share_identical_content() {
             &scene,
             (
                 &view,
-                RenderLayers::DEFAULT,
+                &RenderLayers::DEFAULT.into(),
                 nara_render_3d::ViewJitter3d::default()
             ),
             ViewFog::default(),

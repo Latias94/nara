@@ -138,7 +138,7 @@ impl RenderViewPass for SceneAttachments {
                         reset_geometry: true,
                         reset_lighting: true,
                         target: view.target,
-                        submission_sequence: 1,
+                        target_sequence: 1,
                     },
                 },
             );

@@ -207,14 +207,17 @@ impl BakePass {
         label: &'static str,
         workgroup: [u32; 3],
     ) -> Self {
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(label),
-            layout: None,
-            module: shader,
-            entry_point: Some(label),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let pipeline = nara_render_core::gpu::create_compute_pipeline(
+            device,
+            &wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: None,
+                module: shader,
+                entry_point: Some(label),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+        );
         let layout = pipeline.get_bind_group_layout(0);
         Self {
             pipeline,
@@ -251,13 +254,14 @@ impl BakePass {
         size: wgpu::Extent3d,
         entries: &[wgpu::BindGroupEntry<'_>],
     ) {
-        let bindings = context
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
+        let bindings = nara_render_core::gpu::GpuContext::create_bind_group(
+            context.device,
+            &wgpu::BindGroupDescriptor {
                 label: Some(self.label),
                 layout: &self.layout,
                 entries,
-            });
+            },
+        );
         let mut pass = context
             .encoder
             .begin_compute_pass(&wgpu::ComputePassDescriptor {

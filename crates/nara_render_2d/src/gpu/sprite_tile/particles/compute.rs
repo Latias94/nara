@@ -156,20 +156,23 @@ impl EmitterGpu {
     ) -> wgpu::BindGroup {
         self.draw_binding
             .get_or_init(|| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(LABEL),
-                    layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.particles.buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: self.alive.buffer().as_entire_binding(),
-                        },
-                    ],
-                })
+                nara_render_core::gpu::GpuContext::create_bind_group(
+                    device,
+                    &wgpu::BindGroupDescriptor {
+                        label: Some(LABEL),
+                        layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: self.particles.buffer().as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: self.alive.buffer().as_entire_binding(),
+                            },
+                        ],
+                    },
+                )
             })
             .clone()
     }

@@ -245,6 +245,7 @@ fn persistent_textures_flip_only_on_submission_and_reclaim_inactive_views() {
         wgpu::TextureFormat::Rgba8Unorm,
     );
     let finish = |resources: &mut GpuFrameResources, commit| {
+        resources.stage_target(key.target);
         let owner = gpu.owner().unwrap();
         let ticket = if commit {
             let mut retained = Vec::new();
@@ -507,6 +508,7 @@ fn temporal_camera_resets_on_view_gaps_and_texture_gaps_only_reset_their_slot() 
         gpu.collect(&owner).unwrap();
         resources.begin_frame(gpu.epoch());
         let mut encoder = gpu.device().create_command_encoder(&Default::default());
+        resources.stage_target(target);
         if present {
             let temporal = resources.prepare_temporal(
                 view,
@@ -666,4 +668,137 @@ fn temporal_view_identity_and_layers_commit_only_with_the_submission() {
         }
         assert_eq!(resources.temporal[&view].reset_generation, last_reset);
     }
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    OtherTarget,
+    Retry,
+    Cut,
+    Resize,
+    Skip,
+}
+fn check_target_history(change: Change) {
+    let gpu = shared_gpu(None);
+    let mut resources = GpuFrameResources::new(&gpu);
+    let mut work = WgpuNativeWorkStats::default();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let views = [(); 2].map(|_| RenderViewId::try_acquire().unwrap());
+    let targets =
+        [(); 2].map(|_| RenderTarget::Image(crate::RenderImage2d::allocate_handle().unwrap()));
+    for step in 0..3 {
+        let owner = gpu.owner().unwrap();
+        gpu.collect(&owner).unwrap();
+        resources.begin_frame(gpu.epoch());
+        let alternate = step == 1 && matches!(change, Change::OtherTarget);
+        let target = targets[alternate as usize];
+        let view = views[alternate as usize];
+        let cut = step == 2 && matches!(change, Change::Cut);
+        let resize = step == 2 && matches!(change, Change::Resize);
+        let extent = Extent2d::new(if resize { 16 } else { 8 }, 8).unwrap();
+        let viewport = ViewportRect::from_extent(extent).unwrap();
+        let sample = TemporalSample {
+            source,
+            target,
+            submission_sequence: resources.next_submission_sequence(),
+            camera_entity: Entity::PLACEHOLDER,
+            layers: RenderLayerMask::DEFAULT,
+            camera: ViewTemporalCamera {
+                world_to_clip: Mat4::IDENTITY,
+                relative_world_to_clip: Mat4::IDENTITY,
+                projection: Some(Mat4::IDENTITY),
+                position: Vec3::ZERO,
+                forward: Vec3::NEG_Z,
+                right: Vec3::X,
+                extent,
+                viewport,
+            },
+            cuts: ViewTemporalCuts {
+                geometry: cut.then_some(1),
+                lighting: None,
+            },
+            time_seconds: 1.0,
+            delta_seconds: 0.016,
+            has_clock: true,
+            world_origin_offset: [0.0; 3],
+        };
+        let temporal = resources.prepare_temporal(view, sample);
+        let mut encoder = gpu.device().create_command_encoder(&Default::default());
+        if step == 2 {
+            assert_eq!(temporal.reset_geometry, cut || resize);
+            assert_eq!(
+                temporal.target_sequence,
+                if matches!(change, Change::OtherTarget | Change::Retry) {
+                    2
+                } else {
+                    3
+                }
+            );
+        }
+        if !(step == 1 && matches!(change, Change::Skip)) {
+            let pair = resources
+                .acquire_persistent_texture(
+                    &gpu,
+                    &mut work,
+                    PersistentTextureKey {
+                        view,
+                        target,
+                        slot: "history",
+                    },
+                    PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba8Unorm),
+                    false,
+                )
+                .unwrap();
+            if step == 2 {
+                assert_eq!(
+                    pair.history_valid,
+                    matches!(change, Change::OtherTarget | Change::Retry)
+                );
+            }
+            drop(crate::gpu::begin_color_pass(
+                &mut encoder,
+                pair.current,
+                "write",
+                wgpu::LoadOp::Clear(wgpu::Color::RED),
+            ));
+        }
+        let ticket = if step == 1 && matches!(change, Change::Retry) {
+            None
+        } else {
+            let mut retained = Vec::new();
+            resources.retain_transients(&mut retained);
+            Some(
+                gpu.submit_owned(&owner, [encoder.finish()], retained)
+                    .unwrap()
+                    .0,
+            )
+        };
+        resources.end_frame(&gpu, &owner, ticket.as_ref(), None);
+    }
+    wait_for_history(&gpu, &resources);
+}
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn target_history_a_b_a() {
+    check_target_history(Change::OtherTarget);
+}
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn target_history_single_retry() {
+    check_target_history(Change::Retry);
+}
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn target_history_camera_cut() {
+    check_target_history(Change::Cut);
+}
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn target_history_resize() {
+    check_target_history(Change::Resize);
+}
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn target_history_skipped_slot() {
+    check_target_history(Change::Skip);
 }

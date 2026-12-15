@@ -538,14 +538,17 @@ impl FoliageGpu {
             });
         let cull_shader = shader(device, "nara_foliage3d_cull", FOLIAGE_CULL_3D);
         let compute = ["cs_count", "cs_scan", "cs_main"].map(|entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&compute_pipeline_layout),
-                module: &cull_shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
+            nara_render_core::gpu::create_compute_pipeline(
+                device,
+                &wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&compute_pipeline_layout),
+                    module: &cull_shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                },
+            )
         });
         let render_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_foliage3d_draw"),
@@ -623,18 +626,21 @@ impl FoliageGpu {
         }
         motion.bindings = Some(MotionBindings {
             noise_residency: wind.noise_residency,
-            group: gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("nara_foliage3d_motion"),
-                layout: &self.motion_layout,
-                entries: &[
-                    texture_entry(0, &wind.noise),
-                    sampler_entry(1, &self.wind_sampler),
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: motion.interactors.as_entire_binding(),
-                    },
-                ],
-            }),
+            group: nara_render_core::gpu::GpuContext::create_bind_group(
+                gpu.device(),
+                &wgpu::BindGroupDescriptor {
+                    label: Some("nara_foliage3d_motion"),
+                    layout: &self.motion_layout,
+                    entries: &[
+                        texture_entry(0, &wind.noise),
+                        sampler_entry(1, &self.wind_sampler),
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: motion.interactors.as_entire_binding(),
+                        },
+                    ],
+                },
+            ),
         });
     }
 
@@ -844,47 +850,50 @@ impl FoliageGpu {
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 });
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("nara_foliage3d"),
-                    layout: Some(layout),
-                    vertex: wgpu::VertexState {
-                        module: &self.render_shader,
-                        entry_point: Some("vs_main"),
-                        compilation_options: Default::default(),
-                        buffers: &[],
-                    },
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleStrip,
-                        ..Default::default()
-                    },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: view.depth_format,
-                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                        depth_write_enabled: Some(true),
-                        bias: if shadow {
-                            wgpu::DepthBiasState {
-                                constant: -2,
-                                slope_scale: -1.5,
-                                clamp: 0.0,
-                            }
-                        } else {
-                            Default::default()
+                nara_render_core::gpu::GpuContext::create_render_pipeline(
+                    device,
+                    &wgpu::RenderPipelineDescriptor {
+                        label: Some("nara_foliage3d"),
+                        layout: Some(layout),
+                        vertex: wgpu::VertexState {
+                            module: &self.render_shader,
+                            entry_point: Some("vs_main"),
+                            compilation_options: Default::default(),
+                            buffers: &[],
                         },
-                        stencil: Default::default(),
-                    }),
-                    multisample: wgpu::MultisampleState {
-                        count: view.sample_count,
-                        ..Default::default()
+                        primitive: wgpu::PrimitiveState {
+                            topology: wgpu::PrimitiveTopology::TriangleStrip,
+                            ..Default::default()
+                        },
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format: view.depth_format,
+                            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                            depth_write_enabled: Some(true),
+                            bias: if shadow {
+                                wgpu::DepthBiasState {
+                                    constant: -2,
+                                    slope_scale: -1.5,
+                                    clamp: 0.0,
+                                }
+                            } else {
+                                Default::default()
+                            },
+                            stencil: Default::default(),
+                        }),
+                        multisample: wgpu::MultisampleState {
+                            count: view.sample_count,
+                            ..Default::default()
+                        },
+                        fragment: format.map(|_| wgpu::FragmentState {
+                            module: &self.render_shader,
+                            entry_point: Some("fs_main"),
+                            compilation_options: Default::default(),
+                            targets: std::slice::from_ref(&targets),
+                        }),
+                        multiview_mask: None,
+                        cache: None,
                     },
-                    fragment: format.map(|_| wgpu::FragmentState {
-                        module: &self.render_shader,
-                        entry_point: Some("fs_main"),
-                        compilation_options: Default::default(),
-                        targets: std::slice::from_ref(&targets),
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
+                )
             })
             .clone()
     }
@@ -925,9 +934,12 @@ fn bind_buffers<const N: usize>(
         binding: index as u32,
         resource: buffers[index].as_entire_binding(),
     });
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(label),
-        layout,
-        entries: &entries,
-    })
+    nara_render_core::gpu::GpuContext::create_bind_group(
+        device,
+        &wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &entries,
+        },
+    )
 }

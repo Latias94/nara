@@ -180,20 +180,23 @@ impl SpriteTextureCache {
         }
         let binding = image.bindings.entry(sampler).or_insert_with(|| {
             let sampler = ctx.image_sampler(sampler);
-            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("nara_scene_texture"),
-                layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&image.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                ],
-            })
+            nara_render_core::gpu::GpuContext::create_bind_group(
+                ctx.device,
+                &wgpu::BindGroupDescriptor {
+                    label: Some("nara_scene_texture"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&image.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&sampler),
+                        },
+                    ],
+                },
+            )
         });
         binding.clone()
     }

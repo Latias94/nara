@@ -6,9 +6,7 @@ use nara::{
     app::RuntimeScopeError,
     prelude::*,
     render_core::{RenderFrameTarget, graph::PassId},
-    render_wgpu::{
-        GpuContext, GpuMapBuffer, GpuWorkStatus, RenderFrameOutput, RenderReport, poll_gpu, wgpu,
-    },
+    render_wgpu::{GpuContext, RenderFrameOutput, RenderReport, post_process::FrameReadback},
     render3d::ViewJitters3d,
 };
 
@@ -33,70 +31,20 @@ const MOTION_FRAMES: u32 = 5;
 const MAX_MOTION_POSITION_ERROR: f64 = 0.020;
 const MAX_MOTION_VELOCITY_ERROR: f64 = 0.030;
 
-// OffscreenRunner's one-shot readback allocates a staging buffer per capture. The multi-frame
-// measurements reuse one buffer created before any samples, including across the origin shift.
-struct FrameReadback {
-    staging: GpuMapBuffer,
-    row_bytes: u32,
-    row_stride: u32,
-}
-
-impl FrameReadback {
-    fn new(gpu: &GpuContext, extent: Extent2d) -> Self {
-        let row_bytes = 4 * extent.width;
-        let row_stride = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let staging = gpu.create_map_buffer(&wgpu::BufferDescriptor {
-            label: Some("archipelago verification readback"),
-            size: u64::from(row_stride) * u64::from(extent.height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        Self {
-            staging,
-            row_bytes,
-            row_stride,
-        }
-    }
-
-    fn read(&self, runner: &OffscreenRunner, output: &RenderFrameOutput) -> DemoResult<Vec<u8>> {
-        let [(_, image)] = output.images.as_slice() else {
-            return Err("expected one archipelago image for readback".into());
-        };
-        let texture = image
-            .native_texture()
-            .ok_or("archipelago image lease expired")?;
-        let gpu = runner.renderer().context();
-        let buffer = self.staging.buffer();
-        let mut encoder = gpu.device().create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    bytes_per_row: Some(self.row_stride),
-                    ..Default::default()
-                },
-            },
-            texture.size(),
-        );
-        let submission = gpu.submit([encoder.finish()], std::slice::from_ref(image))?;
-        let mapping = gpu.map_buffer(&submission, &self.staging, wgpu::MapMode::Read)?;
-        let timeout = submission_timeout(gpu.adapter().get_info().device_type, GPU_TIMEOUT);
-        poll_gpu(gpu, None, timeout)?;
-        let status = mapping.status(gpu.epoch());
-        if status != GpuWorkStatus::Complete {
-            return Err(format!("archipelago readback map did not complete: {status:?}").into());
-        }
-        let mapped = buffer.get_mapped_range(..)?;
-        let mut pixels =
-            Vec::with_capacity(self.row_bytes as usize * image.extent().height as usize);
-        for row in mapped.chunks_exact(self.row_stride as usize) {
-            pixels.extend_from_slice(&row[..self.row_bytes as usize]);
-        }
-        drop(mapped);
-        buffer.unmap();
-        Ok(pixels)
-    }
+fn capture(
+    readback: &mut FrameReadback,
+    runner: &OffscreenRunner,
+    output: &RenderFrameOutput,
+) -> DemoResult<Vec<u8>> {
+    let [(_, image)] = output.images.as_slice() else {
+        return Err("expected one archipelago image for readback".into());
+    };
+    let gpu = runner.renderer().context();
+    Ok(readback.read_image(
+        gpu,
+        image,
+        submission_timeout(gpu.adapter().get_info().device_type, GPU_TIMEOUT),
+    )?)
 }
 
 fn edit_scene(
@@ -131,7 +79,7 @@ impl JitterCycle {
     fn capture(
         runner: &mut OffscreenRunner,
         image: RenderImagePacket,
-        readback: &FrameReadback,
+        readback: &mut FrameReadback,
     ) -> DemoResult<Self> {
         runner.step_frames(16, Duration::ZERO)?;
         let target = RenderFrameTarget::Image(image);
@@ -171,7 +119,7 @@ impl JitterCycle {
             }
             previous_phase = Some(phase);
             samples.push(sample);
-            frames.push(readback.read(runner, &output)?);
+            frames.push(capture(readback, runner, &output)?);
         }
         Ok(Self { frames, samples })
     }
@@ -193,12 +141,12 @@ pub fn verify_temporal_shimmer(
     out_dir: Option<&Path>,
 ) -> DemoResult {
     let extent = image.extent();
-    let readback = FrameReadback::new(runner.renderer().context(), extent);
+    let mut readback = FrameReadback::default();
     set_history_weight(runner, scene.camera, 0.0)?;
-    let raw = JitterCycle::capture(runner, image, &readback)?;
+    let raw = JitterCycle::capture(runner, image, &mut readback)?;
     runner.step_frames(u64::from(scene::TAA_SAMPLES - 1), Duration::ZERO)?;
     set_history_weight(runner, scene.camera, scene::TAA.blend_factor)?;
-    let resolved = JitterCycle::capture(runner, image, &readback)?;
+    let resolved = JitterCycle::capture(runner, image, &mut readback)?;
     if raw.samples != resolved.samples {
         return Err("TAA controls did not cover the same ordered jitter cycle".into());
     }
@@ -311,13 +259,13 @@ pub fn verify_origin_rebase(
 ) -> DemoResult {
     verify_rebase_motion(gpu, extent)?;
     println!("\n50 km live rebase | {VERIFY_FRAMES} matched steady frames and GPU trace");
-    let readback = FrameReadback::new(gpu, extent);
+    let mut readback = FrameReadback::default();
     let (mut control, _, _) = distant_scene(gpu, extent, true)?;
     control.step_frames(WARMUP_FRAMES, FixedTime::DEFAULT_TIMESTEP)?;
     let control_frames = (0..VERIFY_FRAMES)
         .map(|_| -> DemoResult<Vec<u8>> {
             let output = control.step(Duration::ZERO)?;
-            readback.read(&control, &output)
+            capture(&mut readback, &control, &output)
         })
         .collect::<DemoResult<Vec<_>>>()?;
     control.finish()?;
@@ -349,7 +297,7 @@ pub fn verify_origin_rebase(
         let output = runner.step(Duration::ZERO)?;
         trace.record(&runner, &output.report, start_us, before.is_some())?;
         check_temporal_graph(&output.report, target)?;
-        let pixels = readback.read(&runner, &output)?;
+        let pixels = capture(&mut readback, &runner, &output)?;
         if before.is_some() {
             verify_rebase_image(
                 "archipelago_rebase_before.png",
@@ -397,7 +345,7 @@ pub fn verify_origin_rebase(
     for region in regions {
         region.verify()?;
     }
-    println!("Rebase readback reused one staging buffer allocated before the measurement");
+    println!("Rebase readback reused one staging buffer across the measurement");
     runner.finish()?;
     trace.finish(out_dir, gpu.adapter().get_info().device_type)
 }

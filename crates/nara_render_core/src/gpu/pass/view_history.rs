@@ -56,7 +56,7 @@ impl<T> ViewHistory<T> {
             && previous.camera == view.camera_entity
             && previous.target == temporal.target
             && previous.stamp.source_generation == frame.source_generation()
-            && previous.sequence.checked_add(1) == Some(temporal.submission_sequence))
+            && previous.sequence.checked_add(1) == Some(temporal.target_sequence))
         .then_some(&previous.data)
     }
 
@@ -73,7 +73,7 @@ impl<T> ViewHistory<T> {
                 target: temporal.target,
                 camera: view.camera_entity,
                 stamp: frame.presentation_stamp(),
-                sequence: temporal.submission_sequence,
+                sequence: temporal.target_sequence,
                 data,
             },
         );

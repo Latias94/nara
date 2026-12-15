@@ -62,7 +62,7 @@ mod world_fields;
 pub use wind::WindField3d;
 #[cfg(feature = "wgpu")]
 pub use world_fields::{
-    WorldAccumulationFieldMetadata, WorldFieldBounds3d, WorldFieldShared,
+    WorldAccumulationFieldMetadata, WorldFieldBounds3d, WorldFieldScope, WorldFieldShared,
     WorldHydrologyFieldMetadata, WorldTerrainHeightFieldMetadata,
 };
 
@@ -106,7 +106,7 @@ pub use gpu::screen_lighting::{ScreenLightingFallbacks, contact_shadow_layout};
 pub use gpu::{
     CameraGeometry3d, Gpu3dPass, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats,
     LightAtlasAdmission, LightAtlasDrop, LightAtlasFallback, LightAtlasSource, PsoPrewarmReport,
-    PsoPrewarmTarget, ScalarAtlasStats, configure_pso_prewarm,
+    PsoPrewarmTarget, ScalarAtlasStats, SelectionMask3dPass, ViewVisibility, configure_pso_prewarm,
 };
 #[cfg(feature = "wgpu")]
 pub use gpu::{clusters, fog as view_fog};

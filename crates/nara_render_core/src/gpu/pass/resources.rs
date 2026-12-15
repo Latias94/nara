@@ -96,8 +96,8 @@ pub struct ViewTemporalContext {
     pub reset_lighting: bool,
     /// Logical destination whose camera and texture history this view uses.
     pub target: RenderTarget,
-    /// Renderer-local sequence that advances only when a submission commits.
-    pub submission_sequence: u64,
+    /// Consecutive commits of this target, independent of queue submission order.
+    pub target_sequence: u64,
 }
 
 impl ViewTemporalContext {
@@ -267,7 +267,7 @@ impl TemporalSample {
                     self.cuts.lighting.is_some() && self.cuts.lighting != prev.cuts.lighting
                 }),
             target: self.target,
-            submission_sequence: self.submission_sequence,
+            target_sequence: self.submission_sequence,
         }
     }
 }
@@ -288,6 +288,9 @@ pub struct GpuFrameResources {
     transients: Vec<Arc<TextureLease>>,
     retained: Vec<Box<dyn Send + Sync>>,
     committed_frames: u64,
+    // (last global commit, number of commits on this destination).
+    target_commits: HashMap<RenderTarget, (u64, u64)>,
+    staged_targets: HashSet<RenderTarget>,
     persistent: HashMap<PersistentTextureKey, PersistentTextures>,
     pending_persistent: HashMap<PersistentTextureKey, PersistentTextures>,
     planned_history: HashMap<PersistentTextureKey, PooledTextureDescriptor>,
@@ -315,6 +318,8 @@ impl GpuFrameResources {
             transients: Vec::new(),
             retained: Vec::new(),
             committed_frames: 0,
+            target_commits: HashMap::new(),
+            staged_targets: HashSet::new(),
             persistent: HashMap::new(),
             pending_persistent: HashMap::new(),
             planned_history: HashMap::new(),
@@ -330,6 +335,7 @@ impl GpuFrameResources {
 
     pub fn begin_frame(&mut self, epoch: GpuEpoch) {
         self.settle_in_flight_history();
+        self.staged_targets.clear();
         self.view_frame_context_3d.clear();
         self.view_exposure.clear();
         self.pending_temporal.clear();
@@ -344,6 +350,10 @@ impl GpuFrameResources {
         }
         self.residency_bind_groups.prune();
         self.uploads.begin_frame(epoch);
+    }
+
+    pub(in crate::gpu) fn stage_target(&mut self, target: RenderTarget) {
+        self.staged_targets.insert(target);
     }
 
     pub(super) fn next_submission_sequence(&self) -> u64 {
@@ -368,6 +378,7 @@ impl GpuFrameResources {
     }
 
     pub(in crate::gpu) fn retire_history(&mut self, target: impl Fn(RenderTarget) -> bool) {
+        self.target_commits.retain(|key, _| !target(*key));
         self.persistent.retain(|key, _| !target(key.target));
         self.temporal
             .retain(|_, state| !target(state.sample.target));
@@ -392,7 +403,9 @@ impl GpuFrameResources {
         self.pending_temporal.clear();
         self.in_flight_history.clear();
         self.view_exposure.clear();
+        self.staged_targets.clear();
         self.view_frame_context_3d.clear();
+        self.target_commits.clear();
         self.committed_frames = 0;
     }
 
@@ -502,6 +515,17 @@ impl GpuFrameResources {
                 .push_back((sequence, submission.clone()));
         }
         self.committed_frames = sequence;
+        self.staged_targets.extend(
+            self.pending_temporal
+                .values()
+                .map(|state| state.sample.target),
+        );
+        self.staged_targets
+            .extend(self.pending_persistent.keys().map(|key| key.target));
+        for target in self.staged_targets.drain() {
+            let clock = self.target_commits.entry(target).or_default();
+            *clock = (sequence, clock.1.saturating_add(1));
+        }
         for (key, mut entry) in self.pending_persistent.drain() {
             if !entry.written {
                 continue;
@@ -511,10 +535,13 @@ impl GpuFrameResources {
             self.persistent.insert(key, entry);
         }
         self.temporal.extend(self.pending_temporal.drain());
-        self.persistent
-            .retain(|_, entry| sequence - entry.last_written <= HISTORY_IDLE_FRAMES);
-        self.temporal
-            .retain(|_, entry| sequence - entry.sample.submission_sequence <= HISTORY_IDLE_FRAMES);
+        self.persistent.retain(|key, entry| {
+            self.target_commits[&key.target].0 - entry.last_written <= HISTORY_IDLE_FRAMES
+        });
+        self.temporal.retain(|_, entry| {
+            self.target_commits[&entry.sample.target].0 - entry.sample.submission_sequence
+                <= HISTORY_IDLE_FRAMES
+        });
     }
 
     /// Plans the union of declared histories before any target records commands.
@@ -753,8 +780,12 @@ impl GpuFrameResources {
 
     pub(super) fn persistent_pair(&self, key: PersistentTextureKey) -> PersistentTexturePair<'_> {
         let entry = &self.pending_persistent[&key];
-        let prev = (entry.last_written != 0 && entry.last_written == self.committed_frames)
-            .then(|| &entry.textures[1 - entry.current]);
+        let prev = (entry.last_written != 0
+            && self
+                .target_commits
+                .get(&key.target)
+                .is_some_and(|clock| clock.0 == entry.last_written))
+        .then(|| &entry.textures[1 - entry.current]);
         let current = &entry.textures[entry.current];
         PersistentTexturePair {
             prev: prev.map(|lease| lease.target().view),
@@ -784,11 +815,16 @@ impl GpuFrameResources {
                 if !sample.has_clock {
                     sample.time_seconds = previous.map_or(0.0, |state| state.sample.time_seconds);
                 }
-                let valid = previous
-                    .filter(|state| state.sample.submission_sequence == self.committed_frames);
+                let (last, count) = self
+                    .target_commits
+                    .get(&sample.target)
+                    .copied()
+                    .unwrap_or_default();
+                let valid = previous.filter(|state| state.sample.submission_sequence == last);
                 let frame_index =
                     valid.map_or(0, |state| state.context.frame_index.saturating_add(1));
-                let context = sample.context(valid.map(|state| &state.sample), frame_index);
+                let mut context = sample.context(valid.map(|state| &state.sample), frame_index);
+                context.target_sequence = count.saturating_add(1);
                 let reset_generation = valid
                     .filter(|_| !context.reset_geometry)
                     .map_or(sample.submission_sequence, |state| state.reset_generation);

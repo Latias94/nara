@@ -240,27 +240,30 @@ impl NativeScene {
                         write_mask: wgpu::ColorWrites::ALL,
                     });
                     Ok((
-                        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                            label: Some("nara_2d_viewport_clear_color"),
-                            layout: None,
-                            vertex: wgpu::VertexState {
-                                module: shader,
-                                entry_point: Some("vs_fullscreen"),
-                                compilation_options: Default::default(),
-                                buffers: &[],
+                        nara_render_core::gpu::GpuContext::create_render_pipeline(
+                            device,
+                            &wgpu::RenderPipelineDescriptor {
+                                label: Some("nara_2d_viewport_clear_color"),
+                                layout: None,
+                                vertex: wgpu::VertexState {
+                                    module: shader,
+                                    entry_point: Some("vs_fullscreen"),
+                                    compilation_options: Default::default(),
+                                    buffers: &[],
+                                },
+                                fragment: Some(wgpu::FragmentState {
+                                    module: shader,
+                                    entry_point: Some("fs_clear_color"),
+                                    compilation_options: Default::default(),
+                                    targets: &[target_state],
+                                }),
+                                primitive: Default::default(),
+                                depth_stencil: None,
+                                multisample: Default::default(),
+                                multiview_mask: None,
+                                cache: None,
                             },
-                            fragment: Some(wgpu::FragmentState {
-                                module: shader,
-                                entry_point: Some("fs_clear_color"),
-                                compilation_options: Default::default(),
-                                targets: &[target_state],
-                            }),
-                            primitive: Default::default(),
-                            depth_stencil: None,
-                            multisample: Default::default(),
-                            multiview_mask: None,
-                            cache: None,
-                        }),
+                        ),
                         (),
                     ))
                 })?;
@@ -276,14 +279,17 @@ impl NativeScene {
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&rgba),
         )?;
-        let binding = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nara_2d_viewport_clear_color"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 2,
-                resource: uniform.as_entire_binding(),
-            }],
-        });
+        let binding = nara_render_core::gpu::GpuContext::create_bind_group(
+            ctx.device,
+            &wgpu::BindGroupDescriptor {
+                label: Some("nara_2d_viewport_clear_color"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform.as_entire_binding(),
+                }],
+            },
+        );
         let load = if preserve_outside {
             wgpu::LoadOp::Load
         } else {

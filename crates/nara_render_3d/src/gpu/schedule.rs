@@ -109,18 +109,16 @@ pub(super) fn plan(
         .any(|features| raster::feature_uses_directional_cookies(features, view, has_csm));
     renderer.plan_lightmaps(batches, directional_cookies);
     let feature_stages = renderer.feature_stages();
-    let mut shared_plan = if graph.has_submission_textures() {
-        SharedPlan::with_submission_textures(feature_stages, view, has_csm, |key| {
-            graph.has_submission_texture(key)
-        })?
-    } else {
-        SharedPlan::new(feature_stages, view, has_csm)?
-    };
+    let mut metadata = crate::ViewMetadata::default();
     for feature in &renderer.pre_visibility {
         if feature.is_active_for_view(view) {
-            feature.publish_view_metadata(view, &mut shared_plan.metadata);
+            feature.publish_view_metadata(view, &mut metadata);
         }
     }
+    let shared_plan =
+        SharedPlan::with_submission_textures(feature_stages, view, has_csm, metadata, |key| {
+            graph.has_submission_texture(key)
+        })?;
     for feature in feature_stages.into_iter().flatten() {
         if feature_active(feature.as_ref(), view, has_csm) {
             feature.declare_history(view, graph);

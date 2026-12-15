@@ -50,6 +50,9 @@ mod record;
 mod reflectance;
 mod reflections;
 mod scene;
+pub use scene::ViewVisibility;
+mod selection;
+pub use selection::SelectionMask3dPass;
 mod schedule;
 mod shadow_pass;
 mod shadows;
@@ -323,9 +326,10 @@ impl Gpu3dPass {
 
     fn has_decals(&self, batches: &ViewBatches, after_opaque: bool) -> bool {
         batches.has_decal_receivers(after_opaque)
-            && self.effects.as_ref().is_some_and(|effects| {
-                effects.has_decals(batches.visibility.layers, &batches.frustum)
-            })
+            && self
+                .effects
+                .as_ref()
+                .is_some_and(|effects| effects.has_decals(&batches.visibility, &batches.frustum))
     }
 
     fn has_transparency(&self, batches: &ViewBatches) -> bool {
@@ -335,7 +339,7 @@ impl Gpu3dPass {
     fn has_transparency_effects(&self, batches: &ViewBatches) -> bool {
         self.effects
             .as_ref()
-            .is_some_and(|effects| effects.has_transparency(batches.visibility.layers))
+            .is_some_and(|effects| effects.has_transparency(&batches.visibility))
     }
 
     fn feature_stages(&self) -> [&[Box<dyn RenderFeature3d>]; 4] {

@@ -1163,11 +1163,8 @@ impl Renderer {
         let mut work = WgpuNativeWorkStats::default();
         let mut targets = Vec::with_capacity(jobs.len());
         let mut images: Vec<(RenderImagePacket, WgpuImageOutput)> = Vec::with_capacity(outputs);
-        let isolate_targets = prepare_overlays
-            && !context
-                .device()
-                .features()
-                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        // A frame can commit a subset of destinations. Direct renders propagate retries.
+        let isolate_targets = prepare_overlays;
         let mut commands = Vec::with_capacity(if isolate_targets { jobs.len() + 2 } else { 1 });
         #[cfg(feature = "gpu-timestamps")]
         if isolate_targets && timing.is_some() {
@@ -1296,6 +1293,7 @@ impl Renderer {
                 if let Some(encoder) = target_encoder {
                     commands.push(encoder.finish());
                 }
+                self.resources.stage_target(frame.packet.temporal_target());
                 targets.push(TargetReport {
                     views: frame.packet.views().len(),
                     packet: frame.packet,

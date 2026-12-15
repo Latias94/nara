@@ -718,10 +718,9 @@ impl RenderFeature3d for TerrainFeature3d {
             .view_layers
             .get(&view.id)
             .is_some_and(|mask| {
-                self.extraction
-                    .surfaces
-                    .iter()
-                    .any(|surface| mask.intersects(surface.component.settings.render_layers))
+                self.extraction.surfaces.iter().any(|surface| {
+                    mask.sees(surface.entity, surface.component.settings.render_layers)
+                })
             })
     }
 
@@ -729,11 +728,10 @@ impl RenderFeature3d for TerrainFeature3d {
         let Some(mask) = self.extraction.view_layers.get(&view.id) else {
             return;
         };
-        for surface in self
-            .extraction
-            .surfaces
-            .iter()
-            .filter(|surface| mask.intersects(surface.component.settings.render_layers))
+        for surface in
+            self.extraction.surfaces.iter().filter(|surface| {
+                mask.sees(surface.entity, surface.component.settings.render_layers)
+            })
         {
             let terrain = &surface.component;
             let field = &terrain.heightfield;
@@ -890,7 +888,7 @@ impl TerrainFeature3d {
     ) -> Result<(), WgpuRenderError> {
         self.clear_draws();
         self.bytes.clear();
-        let Some(&mask) = self.extraction.view_layers.get(&view.view.id) else {
+        let Some(mask) = self.extraction.view_layers.get(&view.view.id) else {
             return Ok(());
         };
         let mut surfaces = self
@@ -899,7 +897,7 @@ impl TerrainFeature3d {
             .iter()
             .enumerate()
             .filter_map(|(index, surface)| {
-                if !mask.intersects(surface.component.settings.render_layers) {
+                if !mask.sees(surface.entity, surface.component.settings.render_layers) {
                     return None;
                 }
                 let local_eye = surface.local_eye(view.raster_origin());
@@ -915,7 +913,7 @@ impl TerrainFeature3d {
         let state = self
             .gpu
             .get_or_insert_with(|| TerrainGpu::new(gpu, self.submission));
-        let (coverage, accumulation) = terrain_accumulation(board, mask)?;
+        let (coverage, accumulation) = terrain_accumulation(board, mask.layers())?;
         let coverage_id = coverage.and_then(|field| field.texture.allocation_id);
         let coverage_view = coverage.map_or_else(
             || state.textures.fallback.clone(),
@@ -1028,7 +1026,7 @@ impl TerrainFeature3d {
         board: &nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let draw_start = self.local_shadow_draws.len();
-        let Some(&mask) = self.extraction.view_layers.get(&view.view.id) else {
+        let Some(mask) = self.extraction.view_layers.get(&view.view.id) else {
             self.local_shadow_tiles.push(draw_start..draw_start);
             return Ok(());
         };
@@ -1038,7 +1036,7 @@ impl TerrainFeature3d {
             .iter()
             .enumerate()
             .filter_map(|(index, surface)| {
-                if !mask.intersects(surface.component.settings.render_layers) {
+                if !mask.sees(surface.entity, surface.component.settings.render_layers) {
                     return None;
                 }
                 let local_eye = surface.local_eye(view.raster_origin());
@@ -1055,7 +1053,7 @@ impl TerrainFeature3d {
         let state = self
             .gpu
             .get_or_insert_with(|| TerrainGpu::new(gpu, self.submission));
-        let (coverage, accumulation) = terrain_accumulation(board, mask)?;
+        let (coverage, accumulation) = terrain_accumulation(board, mask.layers())?;
         let coverage_id = coverage.and_then(|field| field.texture.allocation_id);
         let coverage_view = coverage.map_or_else(
             || state.textures.fallback.clone(),

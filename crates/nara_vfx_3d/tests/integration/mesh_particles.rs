@@ -955,3 +955,60 @@ fn atlas_billboards_animate_with_alpha_coverage_and_missing_world_fields() {
     }
     probe.renderer.check_errors().unwrap();
 }
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn view_visibility_particles_excluded_only_from_second_camera() {
+    let mut probe = Probe::new(MsaaSamples::Off, &[], None);
+    let emitter = probe.emitter(Vec3::ZERO, particles(Color::rgb(1.0, 0.27, 0.064)));
+    let other = probe
+        .app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Camera3d::default(),
+            HdrSettings::linear(),
+            nara_render_3d::CameraEntityExclusions3d([emitter].into()),
+        ))
+        .id();
+    probe
+        .app
+        .update_with_delta(Duration::from_millis(50))
+        .unwrap();
+    let mut views = ExtractedViews::default();
+    for (i, camera_entity) in [probe.camera, other].into_iter().enumerate() {
+        let viewport = ViewportRect::new(i as u32 * WIDTH / 2, 0, WIDTH / 2, HEIGHT).unwrap();
+        views.push(ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity,
+            target: RenderTarget::Image(probe.image.image()),
+            order: i as i32,
+            viewport,
+            mapping: projection()
+                .view_mapping(camera(0.0), viewport)
+                .unwrap()
+                .into(),
+            load: if i == 0 {
+                ViewLoadOp::Clear(Color::BLACK)
+            } else {
+                ViewLoadOp::Load
+            },
+        });
+    }
+    let packet = build_image_render_frame_packet(probe.generation, 1, &views, probe.image)
+        .unwrap()
+        .unwrap();
+    let world = probe.app.world();
+    let (output, _) = probe
+        .renderer
+        .render_to_image(world, &RenderInput::capture(world, packet))
+        .unwrap();
+    let pixels = crate::common::read_image(&probe.gpu, &output);
+    let mut count = [0; 2];
+    for (i, p) in pixels.iter().enumerate() {
+        if p[0] > 60 {
+            count[i % WIDTH as usize / (WIDTH as usize / 2)] += 1;
+        }
+    }
+    assert!(count[0] > 10 && count[1] == 0, "{count:?}");
+}

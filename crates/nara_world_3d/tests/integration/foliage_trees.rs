@@ -1073,6 +1073,45 @@ mod gpu {
 
     #[test]
     #[ignore = "requires a native WGPU adapter"]
+    fn view_visibility_excludes_terrain_and_foliage_on_only_one_camera() {
+        let mut capture = Capture::new(160, 120);
+        let mut world = scene();
+        let field = Arc::new(Heightfield3dAsset::flat(9, 9, Vec2::splat(20.0), 1.0).unwrap());
+        let terrain = world.spawn(Terrain3d::new(field.clone())).id();
+        let grass = world.spawn(FoliageField3d::new(field)).id();
+        let cameras = [(); 2].map(|_| {
+            world
+                .spawn((Camera3d::default(), HdrSettings::linear()))
+                .id()
+        });
+        let images = [capture.image(), capture.image()];
+        let views = [0, 1].map(|i| {
+            view(
+                images[i],
+                cameras[i],
+                ViewportRect::from_extent(capture.extent).unwrap(),
+                Vec3::new(0.0, 7.0, 9.0),
+                Vec3::ZERO,
+                orthographic(11.0),
+            )
+        });
+        for hidden in [terrain, grass] {
+            world
+                .entity_mut(cameras[1])
+                .insert(nara_render_3d::CameraEntityExclusions3d([hidden].into()));
+            let (pixels, _) = capture.draw(&world, &images, &views);
+            assert!(
+                pixels[0]
+                    .iter()
+                    .zip(&pixels[1])
+                    .filter(|(a, b)| a != b)
+                    .count()
+                    > 100
+            );
+        }
+    }
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
     fn grass_keeps_distinct_view_buffers_across_split_views_and_destinations() {
         let mut capture = Capture::new(320, 192);
         let mut world = scene();

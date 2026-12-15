@@ -204,6 +204,9 @@ impl MultiPassEffect {
                 "wrong multi-pass uniform size",
             ));
         }
+        context
+            .active_view_id()
+            .ok_or(WgpuRenderError::InvalidTarget("missing active effect view"))?;
         let viewport = context
             .active_viewport()
             .ok_or(WgpuRenderError::InvalidTarget(
@@ -232,6 +235,21 @@ impl MultiPassEffect {
             context.upload_buffer_with_allocation(label, wgpu::BufferUsages::UNIFORM, uniform)?;
         for (stage, native) in self.stages.iter().zip(&mut gpu.stages) {
             let output = graph.write(stage.output.map_or(0, |slot| 1 + slot))?.target;
+            if let Some(slot) = stage.output {
+                let local = Extent2d {
+                    width: viewport.physical_width,
+                    height: viewport.physical_height,
+                };
+                let expected = self.scratch[slot].descriptor(local);
+                if output.extent.width != expected.size.width
+                    || output.extent.height != expected.size.height
+                    || output.format != expected.format
+                {
+                    return Err(WgpuRenderError::InvalidTarget(
+                        "multi-pass scratch differs from active viewport",
+                    ));
+                }
+            }
             let textures = stage
                 .inputs
                 .iter()
@@ -290,12 +308,7 @@ impl MultiPassEffect {
                 },
             );
             if stage.output.is_none() {
-                pass.set_scissor_rect(
-                    viewport.physical_x,
-                    viewport.physical_y,
-                    viewport.physical_width,
-                    viewport.physical_height,
-                );
+                nara_render_core::gpu::set_viewport(&mut pass, viewport);
             }
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);

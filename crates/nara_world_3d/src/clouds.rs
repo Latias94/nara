@@ -256,11 +256,14 @@ impl CloudGpu {
             .create_view(&Default::default());
         let shader = shader_module(device, NOISE_LABEL, CLOUDS_NOISE_3D);
         let generate = compute_pipeline(device, &shader, None, "generate_noise");
-        let noise_bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(NOISE_LABEL),
-            layout: &generate.get_bind_group_layout(0),
-            entries: &[texture_entry(0, &noise), texture_entry(1, &weather)],
-        });
+        let noise_bindings = nara_render_core::gpu::GpuContext::create_bind_group(
+            device,
+            &wgpu::BindGroupDescriptor {
+                label: Some(NOISE_LABEL),
+                layout: &generate.get_bind_group_layout(0),
+                entries: &[texture_entry(0, &noise), texture_entry(1, &weather)],
+            },
+        );
         let sampler = repeat_linear_sampler(device, NOISE_LABEL);
         let shader = shader_module(device, CLOUD_LABEL, CLOUDS_3D);
         let shadow = compute_pipeline(device, &shader, None, "project_shadow");
@@ -345,18 +348,21 @@ impl CloudGpu {
         let bindings = if let Some(index) = cached {
             self.shadow_bindings.remove(index)
         } else {
-            let group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(crate::CLOUD_LIGHT_MASK.name),
-                layout: &self.shadow.get_bind_group_layout(0),
-                entries: &[
-                    uniform_entry::<CloudUniform>(self.pass.uniform(), 0),
-                    texture_entry(4, &self.noise),
-                    sampler_entry(5, &self.sampler),
-                    texture_entry(10, image),
-                    texture_entry(11, self.weather_override.as_ref().unwrap_or(&self.weather)),
-                    texture_entry(12, &wind.noise),
-                ],
-            });
+            let group = nara_render_core::gpu::GpuContext::create_bind_group(
+                gpu.device(),
+                &wgpu::BindGroupDescriptor {
+                    label: Some(crate::CLOUD_LIGHT_MASK.name),
+                    layout: &self.shadow.get_bind_group_layout(0),
+                    entries: &[
+                        uniform_entry::<CloudUniform>(self.pass.uniform(), 0),
+                        texture_entry(4, &self.noise),
+                        sampler_entry(5, &self.sampler),
+                        texture_entry(10, image),
+                        texture_entry(11, self.weather_override.as_ref().unwrap_or(&self.weather)),
+                        texture_entry(12, &wind.noise),
+                    ],
+                },
+            );
             ShadowBindings {
                 image: image.clone(),
                 residency,

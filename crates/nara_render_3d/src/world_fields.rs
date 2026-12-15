@@ -100,3 +100,22 @@ pub struct WorldHydrologyFieldMetadata {
     /// Render layers of the water/river sources represented by this field.
     pub render_layers: RenderLayers,
 }
+
+/// Stable identity of the contributing sources, independent of camera iteration order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorldFieldScope(u64);
+
+impl WorldFieldScope {
+    pub fn new(sources: impl IntoIterator<Item = nara_ecs::Entity>, layers: RenderLayers) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut ids: Vec<_> = sources.into_iter().collect();
+        ids.sort_unstable();
+        let mut hash = DefaultHasher::new();
+        ids.hash(&mut hash);
+        layers.bits().hash(&mut hash);
+        Self(hash.finish())
+    }
+    pub fn key(self, field: GraphResourceKey) -> GraphResourceKey {
+        field.scoped(std::num::NonZeroU64::new(self.0).unwrap_or(std::num::NonZeroU64::MIN))
+    }
+}

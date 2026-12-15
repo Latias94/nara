@@ -3,6 +3,7 @@ use std::mem::size_of;
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Aabb3d, Affine3A, Vec2, Vec3};
 use nara_render_core::{ExtractedView, ViewMapping3d, gpu::WgpuRenderError};
+#[cfg(test)]
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
@@ -98,7 +99,11 @@ impl ViewInstances {
     pub(super) fn prepare(
         &mut self,
         scene: &VfxScene,
-        (view, layers, jitter): (&ExtractedView, RenderLayers, ViewJitter3d),
+        (view, visibility, jitter): (
+            &ExtractedView,
+            &nara_render_3d::ViewVisibility,
+            ViewJitter3d,
+        ),
         fog: ViewFog,
     ) -> Result<ViewUniform, WgpuRenderError> {
         const INVALID: WgpuRenderError =
@@ -134,7 +139,8 @@ impl ViewInstances {
             .try_reserve(scene.items.len())
             .map_err(|_| WgpuRenderError::Capacity("3D VFX view instances"))?;
         for (index, item) in scene.items.iter().enumerate() {
-            if !layers.intersects(scene.styles[item.style].layers) {
+            let style = &scene.styles[item.style];
+            if !visibility.sees(style.entity, style.layers) {
                 continue;
             }
             if let Some(prepared) = facing.prepare_item(scene, item, index, &frustum) {

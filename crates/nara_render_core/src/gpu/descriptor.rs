@@ -35,31 +35,33 @@ impl<'a> RasterPipeline<'a> {
     }
 
     pub fn create(self, device: &wgpu::Device) -> wgpu::RenderPipeline {
-        super::work::observe_work(device, |work| work.created_pipeline_calls += 1);
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(self.label),
-            layout: self.layout,
-            vertex: wgpu::VertexState {
-                module: self.vertex.0,
-                entry_point: Some(self.vertex.1),
-                compilation_options: Default::default(),
-                buffers: self.buffers,
+        super::GpuContext::create_render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some(self.label),
+                layout: self.layout,
+                vertex: wgpu::VertexState {
+                    module: self.vertex.0,
+                    entry_point: Some(self.vertex.1),
+                    compilation_options: Default::default(),
+                    buffers: self.buffers,
+                },
+                fragment: self.fragment.map(|(module, entry)| wgpu::FragmentState {
+                    module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: self.colors,
+                }),
+                primitive: self.primitive,
+                depth_stencil: self.depth,
+                multisample: wgpu::MultisampleState {
+                    count: self.samples,
+                    ..Default::default()
+                },
+                multiview_mask: None,
+                cache: self.cache,
             },
-            fragment: self.fragment.map(|(module, entry)| wgpu::FragmentState {
-                module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                targets: self.colors,
-            }),
-            primitive: self.primitive,
-            depth_stencil: self.depth,
-            multisample: wgpu::MultisampleState {
-                count: self.samples,
-                ..Default::default()
-            },
-            multiview_mask: None,
-            cache: self.cache,
-        })
+        )
     }
 }
 
@@ -302,4 +304,24 @@ pub fn validate_viewport(
         ));
     }
     Ok(())
+}
+
+impl super::GpuContext {
+    /// Charges custom raster pipeline creation to the current recording on this device.
+    pub fn create_render_pipeline(
+        device: &wgpu::Device,
+        descriptor: &wgpu::RenderPipelineDescriptor<'_>,
+    ) -> wgpu::RenderPipeline {
+        super::work::observe_work(device, |work| work.created_pipeline_calls += 1);
+        device.create_render_pipeline(descriptor)
+    }
+
+    /// Charges a raw descriptor just like the typed layout helpers.
+    pub fn create_bind_group(
+        device: &wgpu::Device,
+        descriptor: &wgpu::BindGroupDescriptor<'_>,
+    ) -> wgpu::BindGroup {
+        super::work::observe_bind_group(device, super::work::next_bind_group(device));
+        device.create_bind_group(descriptor)
+    }
 }

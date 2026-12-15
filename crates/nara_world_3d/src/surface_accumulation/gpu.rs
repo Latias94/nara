@@ -146,14 +146,17 @@ impl Compute {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(entry),
-            layout: Some(&pipeline_layout),
-            module: shader,
-            entry_point: Some(entry),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let pipeline = nara_render_core::gpu::create_compute_pipeline(
+            device,
+            &wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                module: shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+        );
         let params = buffer(
             device,
             entry,
@@ -215,6 +218,7 @@ struct CoverageBinding {
 }
 
 pub(super) struct AccumulationGpu {
+    scope: nara_render_3d::WorldFieldScope,
     pub epoch: GpuEpoch,
     height: Compute,
     accumulation: Compute,
@@ -227,7 +231,7 @@ pub(super) struct AccumulationGpu {
 }
 
 impl AccumulationGpu {
-    pub fn new(gpu: &SubmissionPassContext<'_>) -> Self {
+    pub fn new(gpu: &SubmissionPassContext<'_>, scope: nara_render_3d::WorldFieldScope) -> Self {
         let device = gpu.device();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world surface accumulation"),
@@ -262,6 +266,7 @@ impl AccumulationGpu {
             view_formats: &[],
         });
         Self {
+            scope,
             epoch: gpu.gpu_context().epoch(),
             height,
             accumulation,
@@ -335,7 +340,7 @@ impl AccumulationGpu {
             self.height_groups.clear();
         }
         upload(gpu, &self.height.params, bytemuck::bytes_of(&height.params))?;
-        let output = gpu.write(WorldFieldShared::TERRAIN_HEIGHT)?;
+        let output = gpu.write(self.scope.key(WorldFieldShared::TERRAIN_HEIGHT))?;
         let id = output
             .allocation_id
             .expect("submission fields have allocation IDs");
@@ -355,7 +360,7 @@ impl AccumulationGpu {
         });
         self.height
             .dispatch(gpu, group, height.extent.width, height.extent.height, 1);
-        gpu.publish_write(WorldFieldShared::TERRAIN_HEIGHT, &[0])?;
+        gpu.publish_write(self.scope.key(WorldFieldShared::TERRAIN_HEIGHT), &[0])?;
         Ok((id, view))
     }
 
@@ -367,7 +372,7 @@ impl AccumulationGpu {
         height: Option<(&HeightFrame, (GpuAllocationId, wgpu::TextureView))>,
         snapshots: &mut HashMap<GpuAllocationId, AccumulationFrame>,
     ) -> Result<(), WgpuRenderError> {
-        let previous = gpu.previous(WorldFieldShared::ACCUMULATION)?;
+        let previous = gpu.previous(self.scope.key(WorldFieldShared::ACCUMULATION))?;
         let previous_id = previous.and_then(|field| field.texture.allocation_id);
         let snapshot = previous_id
             .and_then(|id| snapshots.get(&id))
@@ -411,7 +416,7 @@ impl AccumulationGpu {
             upload(gpu, &self.source_buffer, data)?;
         }
         upload(gpu, &self.accumulation.params, bytemuck::bytes_of(&params))?;
-        let output = gpu.write(WorldFieldShared::ACCUMULATION)?;
+        let output = gpu.write(self.scope.key(WorldFieldShared::ACCUMULATION))?;
         let id = output
             .allocation_id
             .expect("submission fields have allocation IDs");
@@ -444,7 +449,7 @@ impl AccumulationGpu {
         self.accumulation
             .dispatch(gpu, group, resolution, resolution, layers);
         gpu.publish_write(
-            WorldFieldShared::ACCUMULATION,
+            self.scope.key(WorldFieldShared::ACCUMULATION),
             &DIRTY_CASCADES[..layers as usize],
         )?;
         snapshots.retain(|&id, _| Some(id) == previous_id);

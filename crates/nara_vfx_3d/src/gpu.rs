@@ -110,16 +110,16 @@ impl RenderEffects3d for Effects {
         self.active = Some(target);
     }
 
-    fn has_decals(&self, layers: RenderLayers, frustum: &Frustum) -> bool {
+    fn has_decals(&self, visibility: &nara_render_3d::ViewVisibility, frustum: &Frustum) -> bool {
         self.active
             .and_then(|target| self.captures.get(&target))
-            .is_some_and(|capture| capture.decals.has_for_view(layers, frustum))
+            .is_some_and(|capture| capture.decals.has_for_view(visibility, frustum))
     }
 
-    fn has_transparency(&self, layers: RenderLayers) -> bool {
+    fn has_transparency(&self, visibility: &nara_render_3d::ViewVisibility) -> bool {
         self.active
             .and_then(|target| self.captures.get(&target))
-            .is_some_and(|capture| capture.transparency.has_layers(layers))
+            .is_some_and(|capture| capture.transparency.has_visible(visibility))
     }
 
     fn record_decals(

@@ -320,14 +320,17 @@ impl ComputeKernel {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(entry),
-            layout: Some(&pipeline_layout),
-            module: shader,
-            entry_point: Some(entry),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let pipeline = nara_render_core::gpu::create_compute_pipeline(
+            device,
+            &wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                module: shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+        );
         Self {
             label: entry,
             layout,
@@ -428,35 +431,38 @@ impl CompositePipelines {
                         CompositeMode::MixedRgb => wgpu::ColorWrites::COLOR,
                         CompositeMode::Alpha => wgpu::ColorWrites::ALPHA,
                     };
-                    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                        label: Some(LABEL),
-                        layout: Some(&layout),
-                        vertex: wgpu::VertexState {
-                            module: &self.shader,
-                            entry_point: Some("vs_main"),
-                            compilation_options: Default::default(),
-                            buffers: &[],
-                        },
-                        primitive: Default::default(),
-                        depth_stencil: None,
-                        multisample: Default::default(),
-                        fragment: Some(wgpu::FragmentState {
-                            module: &self.shader,
-                            entry_point: Some(match mode {
-                                CompositeMode::Lit => "fs_main",
-                                CompositeMode::Mixed | CompositeMode::MixedRgb => "fs_mixed",
-                                CompositeMode::Alpha => "fs_alpha",
+                    let pipeline = nara_render_core::gpu::GpuContext::create_render_pipeline(
+                        device,
+                        &wgpu::RenderPipelineDescriptor {
+                            label: Some(LABEL),
+                            layout: Some(&layout),
+                            vertex: wgpu::VertexState {
+                                module: &self.shader,
+                                entry_point: Some("vs_main"),
+                                compilation_options: Default::default(),
+                                buffers: &[],
+                            },
+                            primitive: Default::default(),
+                            depth_stencil: None,
+                            multisample: Default::default(),
+                            fragment: Some(wgpu::FragmentState {
+                                module: &self.shader,
+                                entry_point: Some(match mode {
+                                    CompositeMode::Lit => "fs_main",
+                                    CompositeMode::Mixed | CompositeMode::MixedRgb => "fs_mixed",
+                                    CompositeMode::Alpha => "fs_alpha",
+                                }),
+                                compilation_options: Default::default(),
+                                targets: &[Some(wgpu::ColorTargetState {
+                                    format,
+                                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                                    write_mask,
+                                })],
                             }),
-                            compilation_options: Default::default(),
-                            targets: &[Some(wgpu::ColorTargetState {
-                                format,
-                                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                                write_mask,
-                            })],
-                        }),
-                        multiview_mask: None,
-                        cache: None,
-                    });
+                            multiview_mask: None,
+                            cache: None,
+                        },
+                    );
                     Ok((pipeline, ()))
                 })?;
         Ok(pipeline)
@@ -563,11 +569,14 @@ fn bind(
     layout: &wgpu::BindGroupLayout,
     entries: &[wgpu::BindGroupEntry<'_>],
 ) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(LABEL),
-        layout,
-        entries,
-    })
+    nara_render_core::gpu::GpuContext::create_bind_group(
+        device,
+        &wgpu::BindGroupDescriptor {
+            label: Some(LABEL),
+            layout,
+            entries,
+        },
+    )
 }
 
 fn texture(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {

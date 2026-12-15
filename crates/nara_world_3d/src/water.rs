@@ -17,8 +17,8 @@ use nara_ecs::{
     bevy_ecs::{query::QueryState, world::WorldId},
 };
 use nara_render_3d::{
-    CameraEntityExclusions3d, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView,
-    WorldFieldShared, WorldHydrologyFieldMetadata,
+    RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView, WorldFieldShared,
+    WorldHydrologyFieldMetadata,
 };
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderImage2d, RenderTarget,
@@ -355,15 +355,14 @@ impl RenderFeature3d for WaterFeature3d {
             let Some(mask) = self.extraction.view_layers.get(&view.id) else {
                 continue;
             };
-            let exclusions = world.get::<CameraEntityExclusions3d>(view.camera_entity);
+
             let frustum = SurfaceFrustum::new(view);
             let mut surfaces = self
                 .surfaces
                 .iter()
                 .enumerate()
                 .filter(|(_, ExtractedWater { surface, is_river })| {
-                    mask.intersects(surface.component.render_layers)
-                        && exclusions.is_none_or(|excluded| !excluded.0.contains(&surface.entity))
+                    mask.sees(surface.entity, surface.component.render_layers)
                         && surface.component.has_surface()
                         && frustum.as_ref().is_none_or(|frustum| {
                             if *is_river {
@@ -455,7 +454,12 @@ impl RenderFeature3d for WaterFeature3d {
         self.draws.clear();
         self.lighting = None;
         self.pending.clear();
-        let Some(&mask) = self.extraction.view_layers.get(&view.view.id) else {
+        let Some(mask) = self
+            .extraction
+            .view_layers
+            .get(&view.view.id)
+            .map(|v| v.layers())
+        else {
             return Ok(());
         };
         let origin = view.raster_origin();

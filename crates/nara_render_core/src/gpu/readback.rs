@@ -154,7 +154,7 @@ fn adler32(data: &[u8]) -> u32 {
 #[cfg(not(target_family = "wasm"))]
 pub(super) use native::readback_image_rgba8_timeout;
 #[cfg(not(target_family = "wasm"))]
-pub use native::{TextureReadback, poll_gpu, readback_rgba8};
+pub use native::{FrameReadback, TextureReadback, poll_gpu, readback_rgba8};
 
 #[cfg(not(target_family = "wasm"))]
 mod native {
@@ -172,51 +172,119 @@ mod native {
     pub struct TextureReadback {
         buffer: wgpu::Buffer,
         epoch: GpuEpoch,
+        format: wgpu::TextureFormat,
+        extent: wgpu::Extent3d,
         row_bytes: usize,
         row_stride: usize,
     }
 
+    /// Reuses one unmapped staging allocation across synchronous captures. Failed or timed
+    /// out maps retire the allocation. Submitted commands retain their source lease.
+    #[derive(Default)]
+    pub struct FrameReadback(Option<TextureReadback>);
+
+    impl FrameReadback {
+        pub fn read_image(
+            &mut self,
+            gpu: &GpuContext,
+            image: &WgpuImageOutput,
+            timeout: Duration,
+        ) -> Result<Vec<u8>, WgpuRenderError> {
+            self.capture(
+                gpu,
+                image.texture_for_submission(gpu)?,
+                timeout,
+                vec![Box::new(image.clone())],
+            )
+        }
+
+        /// Returns tightly packed mip-zero blocks in native channel order, including HDR.
+        pub fn read_texture(
+            &mut self,
+            gpu: &GpuContext,
+            texture: &wgpu::Texture,
+            timeout: Duration,
+        ) -> Result<Vec<u8>, WgpuRenderError> {
+            self.capture(gpu, texture, timeout, Vec::new())
+        }
+
+        fn capture(
+            &mut self,
+            gpu: &GpuContext,
+            texture: &wgpu::Texture,
+            timeout: Duration,
+            retained: Vec<Box<dyn Send + Sync>>,
+        ) -> Result<Vec<u8>, WgpuRenderError> {
+            let mut encoder = gpu.device().create_command_encoder(&Default::default());
+            let staging =
+                TextureReadback::record_reusing(gpu, &mut encoder, texture, self.0.take())?;
+            let submission = {
+                let owner = gpu.owner()?;
+                gpu.submit_owned(&owner, [encoder.finish()], retained)?.1
+            };
+            let pixels = staging.map(gpu, Some(submission), timeout)?;
+            self.0 = Some(staging);
+            Ok(pixels)
+        }
+    }
+
     impl TextureReadback {
         /// Records a copy of mip zero of a single-layer, single-sample 2D texture.
-        /// The source needs `COPY_SRC` and an uncompressed four- or eight-byte color format.
+        /// The source needs `COPY_SRC` and a buffer-copyable single-aspect format.
         pub fn record(
             gpu: &GpuContext,
             encoder: &mut wgpu::CommandEncoder,
             texture: &wgpu::Texture,
         ) -> Result<Self, WgpuRenderError> {
-            let extent = texture.size();
+            Self::record_reusing(gpu, encoder, texture, None)
+        }
+        fn record_reusing(
+            gpu: &GpuContext,
+            encoder: &mut wgpu::CommandEncoder,
+            texture: &wgpu::Texture,
+            previous: Option<Self>,
+        ) -> Result<Self, WgpuRenderError> {
+            let extent = texture.size().physical_size(texture.format());
             let format = texture.format();
             let texel_bytes = format.block_copy_size(None).unwrap_or_default();
             if texture.dimension() != wgpu::TextureDimension::D2
                 || extent.depth_or_array_layers != 1
                 || texture.sample_count() != 1
                 || !texture.usage().contains(wgpu::TextureUsages::COPY_SRC)
-                || format.is_depth_stencil_format()
-                || format.block_dimensions() != (1, 1)
-                || !matches!(texel_bytes, 4 | 8)
+                || texel_bytes == 0
             {
                 return Err(WgpuRenderError::InvalidTarget(
-                    "readback requires a single-sample 2D COPY_SRC texture with one layer and four- or eight-byte color texels",
+                    "readback requires a single-sample 2D COPY_SRC texture with one layer and a copyable aspect",
                 ));
             }
-            let row_bytes = extent
-                .width
+            let (bw, bh) = format.block_dimensions();
+            let row_bytes = (extent.width / bw)
                 .checked_mul(texel_bytes)
                 .ok_or(WgpuRenderError::Capacity("texture readback row"))?;
             let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
             let row_stride = row_bytes
                 .checked_next_multiple_of(alignment)
                 .ok_or(WgpuRenderError::Capacity("texture readback row"))?;
-            let size = u64::from(row_stride) * u64::from(extent.height);
+            let size = u64::from(row_stride) * u64::from(extent.height / bh);
             if size > gpu.device().limits().max_buffer_size || usize::try_from(size).is_err() {
                 return Err(WgpuRenderError::Capacity("texture readback buffer"));
             }
-            let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
-                label: Some("nara texture readback"),
-                size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
+            let buffer = previous
+                .filter(|old| {
+                    old.epoch == gpu.epoch()
+                        && old.format == format
+                        && old.extent == extent
+                        && old.row_stride == row_stride as usize
+                })
+                .map(|old| old.buffer)
+                .unwrap_or_else(|| {
+                    gpu.device().create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("nara texture readback"),
+                        size,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    })
+                });
             encoder.copy_texture_to_buffer(
                 texture.as_image_copy(),
                 wgpu::TexelCopyBufferInfo {
@@ -231,6 +299,8 @@ mod native {
             Ok(Self {
                 buffer,
                 epoch: gpu.epoch(),
+                format,
+                extent,
                 row_bytes: row_bytes as usize,
                 row_stride: row_stride as usize,
             })
@@ -253,6 +323,14 @@ mod native {
         /// Reads tightly packed bytes after waiting for a specific submission (or latest work if `None`).
         pub fn read_after(
             self,
+            gpu: &GpuContext,
+            submission: Option<wgpu::SubmissionIndex>,
+            timeout: Duration,
+        ) -> Result<Vec<u8>, WgpuRenderError> {
+            self.map(gpu, submission, timeout)
+        }
+        fn map(
+            &self,
             gpu: &GpuContext,
             submission: Option<wgpu::SubmissionIndex>,
             timeout: Duration,
@@ -338,14 +416,7 @@ mod native {
         retained: Vec<Box<dyn Send + Sync>>,
     ) -> Result<Vec<u8>, WgpuRenderError> {
         let order = ChannelOrder::from_format(texture.format())?;
-        let mut encoder = gpu.device().create_command_encoder(&Default::default());
-        let readback = TextureReadback::record(gpu, &mut encoder, texture)?;
-        let submission = {
-            let owner = gpu.owner()?;
-            // The submission retains pooled source images even if read_after times out.
-            gpu.submit_owned(&owner, [encoder.finish()], retained)?.1
-        };
-        let mut pixels = readback.read_after(gpu, Some(submission), timeout)?;
+        let mut pixels = FrameReadback::default().capture(gpu, texture, timeout, retained)?;
         order.into_rgba(&mut pixels);
         Ok(pixels)
     }

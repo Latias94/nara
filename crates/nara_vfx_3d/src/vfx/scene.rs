@@ -30,6 +30,7 @@ pub(crate) struct VfxScene {
 }
 
 pub(crate) struct VfxStyle {
+    pub(crate) entity: nara_ecs::Entity,
     pub(crate) image: Option<ImageAsset>,
     pub(crate) mesh: Option<Arc<MeshAsset>>,
     pub(crate) layers: RenderLayers,
@@ -82,10 +83,10 @@ pub(crate) struct RibbonPoint {
 
 impl VfxScene {
     /// Checks the layers of effects that produced at least one captured instance.
-    pub(crate) fn has_layers(&self, layers: RenderLayers) -> bool {
+    pub(crate) fn has_visible(&self, visibility: &nara_render_3d::ViewVisibility) -> bool {
         self.styles
             .iter()
-            .any(|style| layers.intersects(style.layers))
+            .any(|style| visibility.sees(style.entity, style.layers))
     }
 
     /// Builds an immutable snapshot. Planning and recording can capture the same world without
@@ -318,6 +319,7 @@ fn style(
     layers: RenderLayers,
 ) -> VfxStyle {
     VfxStyle {
+        entity: entity.id(),
         image: AssetResolver::resolve(world, texture).value.cloned(),
         mesh,
         layers,

@@ -66,6 +66,7 @@ fn perspective_view_culls_by_layer_and_frustum_then_sorts_visible_instances() {
         styles: [RenderLayers::DEFAULT, RenderLayers::layer(1)]
             .into_iter()
             .map(|layers| VfxStyle {
+                entity: nara_ecs::Entity::PLACEHOLDER,
                 mesh: None,
                 image: None,
                 layers,
@@ -80,7 +81,7 @@ fn perspective_view_culls_by_layer_and_frustum_then_sorts_visible_instances() {
             &scene,
             (
                 &view,
-                RenderLayers::DEFAULT,
+                &RenderLayers::DEFAULT.into(),
                 nara_render_3d::ViewJitter3d::default(),
             ),
             ViewFog::default(),
@@ -97,7 +98,7 @@ fn perspective_view_culls_by_layer_and_frustum_then_sorts_visible_instances() {
             &scene,
             (
                 &view,
-                RenderLayers::layer(1),
+                &RenderLayers::layer(1).into(),
                 nara_render_3d::ViewJitter3d::default(),
             ),
             ViewFog::default(),

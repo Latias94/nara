@@ -12,7 +12,7 @@ use crate::{ViewJitter3d, view_fog::ViewFog};
 #[derive(Clone, Copy)]
 pub struct EffectView3d<'a> {
     pub view: &'a ExtractedView,
-    pub layers: RenderLayers,
+    pub visibility: &'a crate::ViewVisibility,
     pub jitter: ViewJitter3d,
     pub fog: ViewFog,
     pub frame: u64,
@@ -56,8 +56,8 @@ pub trait RenderEffects3d: Send + Sync + 'static {
 
     /// Select a capture for graph planning or recording.
     fn select_target(&mut self, target: RenderTarget);
-    fn has_decals(&self, layers: RenderLayers, frustum: &Frustum) -> bool;
-    fn has_transparency(&self, layers: RenderLayers) -> bool;
+    fn has_decals(&self, visibility: &crate::ViewVisibility, frustum: &Frustum) -> bool;
+    fn has_transparency(&self, visibility: &crate::ViewVisibility) -> bool;
     fn record_decals(
         &mut self,
         context: &mut RenderPassContext<'_>,
