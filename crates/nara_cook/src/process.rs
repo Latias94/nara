@@ -339,3 +339,82 @@ impl SupervisedProcess {
         }
     }
 }
+
+/// Write the request independently of both nonblocking readers. In particular, a tool
+/// may fill stderr before consuming even the first byte of a large request.
+#[cfg(feature = "delivery")]
+pub(crate) fn exchange_tool_frame(
+    directory: &Path,
+    executable: &Path,
+    arguments: &[OsString],
+    input: &[u8],
+    caps: [usize; 2],
+    timeout: Duration,
+    mut stop: impl FnMut() -> bool,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), ToolWaitError> {
+    use std::io::Write;
+    if stop() {
+        return Err(ToolWaitError::Cancelled);
+    }
+    let started = Instant::now();
+    thread::scope(|scope| {
+        let mut writer = None;
+        let mut process = SupervisedProcess::spawn_with_stdin(
+            directory,
+            executable,
+            arguments,
+            &[],
+            |mut pipe| {
+                writer = Some(
+                    thread::Builder::new().spawn_scoped(scope, move || pipe.write_all(input))?,
+                );
+                Ok(())
+            },
+        )?;
+        let mut interruption = None;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let append = |output: &mut Vec<u8>, cap: usize, chunk: &[u8]| {
+            if chunk.len() > cap - output.len() {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            output.extend_from_slice(chunk);
+            Ok(())
+        };
+        let result = process.wait_with(
+            || {
+                if interruption.is_none() {
+                    if stop() {
+                        interruption = Some(ToolWaitError::Cancelled);
+                    } else if started.elapsed() >= timeout {
+                        interruption = Some(ToolWaitError::TimedOut);
+                    }
+                }
+                interruption.is_some()
+            },
+            |run| {
+                let out = run
+                    .stdout
+                    .drain_raw(run.exit, |chunk| append(&mut stdout, caps[0], chunk));
+                let err = run
+                    .stderr
+                    .drain_raw(run.exit, |chunk| append(&mut stderr, caps[1], chunk));
+                out.and(err)
+            },
+        );
+        // Release all child handles before joining a possibly blocked writer, also on I/O failure.
+        drop(process);
+        let written = writer
+            .expect("spawn invoked stdin callback")
+            .join()
+            .map_err(|_| io::Error::other("tool stdin writer failed"))?;
+        if let Some(error) = interruption {
+            return Err(error);
+        }
+        let status = result?;
+        if status.success() {
+            written?;
+        }
+        Ok((status, stdout, stderr))
+    })
+}

@@ -4,6 +4,8 @@
 mod baked_scene_workflow;
 #[cfg(feature = "baozi-importer")]
 mod baozi_inspection;
+#[cfg(feature = "delivery")]
+mod external_tools;
 #[cfg(feature = "workflow")]
 mod fixture_target;
 #[cfg(feature = "workflow")]

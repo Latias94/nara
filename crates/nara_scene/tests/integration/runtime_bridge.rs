@@ -24,6 +24,7 @@ use nara_scene::{
 
 #[path = "runtime_bridge/scaling.rs"]
 mod scaling;
+mod script_host;
 
 const SCENE: &str = "4f99b200-2a5e-4872-8d3d-000000000100";
 const OTHER_SCENE: &str = "4f99b200-2a5e-4872-8d3d-000000000200";

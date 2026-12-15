@@ -116,18 +116,53 @@ impl Cooker {
         } else {
             context.with_source(&source)
         };
-        let (bundle, dependencies, hit) = match &self.cache {
+        let cache = &self.cache;
+        let registry = &self.importers;
+        let import = |options: &mut ImportCacheOptions<'_>| match cache {
             Some(cache) => cache
-                .get_or_import_bundle_bounded(&self.importers, &bytes, &context, options)
+                .get_or_import_bundle_bounded(registry, &bytes, &context, options)
                 .map_err(|error| match error {
                     ImportCacheError::Io(error) => asset.cache_error(error),
                     ImportCacheError::Produce(error) => asset.import_error(error),
-                })?,
-            None => self
-                .importers
+                }),
+            None => registry
                 .import_with_dependencies(&bytes, &context)
                 .map(|(bundle, dependencies)| (bundle, dependencies, false))
-                .map_err(|error| asset.import_error(error))?,
+                .map_err(|error| asset.import_error(error)),
+        };
+        // AssetImporter is 'static. Keep the caller's borrowed cancellation callback
+        // on this thread while an external import (including its cache lookup) runs.
+        let (bundle, dependencies, hit) = if self.tools.ids.contains(importer) {
+            use std::{sync::atomic::Ordering, thread, time::Duration};
+            let cancel = &self.tools.cancel;
+            let max_bytes = options.max_bytes;
+            let max_entries = options.max_entries;
+            thread::scope(|scope| {
+                let worker = thread::Builder::new().spawn_scoped(scope, || {
+                    import(&mut ImportCacheOptions {
+                        max_bytes,
+                        max_entries,
+                        stop: &mut || cancel.load(Ordering::Acquire),
+                    })
+                })?;
+                while !worker.is_finished() {
+                    if (options.stop)() {
+                        cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let result = worker
+                    .join()
+                    .map_err(|_| io::Error::other("external importer worker failed"))?;
+                if cancel.load(Ordering::Acquire) {
+                    Err(DeliveryError::Interrupted)
+                } else {
+                    result
+                }
+            })?
+        } else {
+            import(options)?
         };
         if let Some(inputs) = inputs
             && importer != BAKED_SCENE_IMPORTER

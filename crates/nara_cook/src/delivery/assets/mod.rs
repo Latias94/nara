@@ -38,6 +38,7 @@ mod scene;
 mod source;
 
 pub(super) struct Cooker {
+    tools: crate::external_importer::ToolRun,
     source: DirAssetSource,
     database: ProjectAssetDatabase,
     scope: AssetPathScope,
@@ -83,6 +84,7 @@ impl Cooker {
             .map(ImportCache::best_effort);
         Ok(Self {
             source,
+            tools: session.tools.clone(),
             database: scan.database,
             scope: AssetPathScope::under(root),
             catalog_fingerprint: catalog.fingerprint(),
@@ -107,6 +109,7 @@ impl Cooker {
         pinned_baked_scenes: &[AssetId],
     ) -> Self {
         Self {
+            tools: Default::default(),
             source: index.directory().clone(),
             database: index.scan_report().database.clone(),
             scope: AssetPathScope::under(index.asset_root().clone()),
@@ -347,6 +350,7 @@ impl Cooker {
         self.delivery_scenes
             .iter()
             .filter_map(DeliveryScene::diagnostic)
+            .chain(self.tools.diagnostics())
             .collect()
     }
 
