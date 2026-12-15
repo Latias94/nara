@@ -4,7 +4,10 @@ use std::{
     fmt::{self, Display, Formatter},
 };
 
-use crate::{ComponentFieldPath, ComponentFieldPathSegment, ComponentValue, ComponentValueRef};
+use crate::{
+    ComponentCodecError, ComponentFieldPath, ComponentFieldPathSegment, ComponentValue,
+    ComponentValueRef,
+};
 
 use super::{
     ComponentFieldId, ComponentFieldSchema, ComponentMemberPathSegment, ComponentPropertyKey,
@@ -139,6 +142,29 @@ impl ComponentRecordSchema {
                     cell(index).map(|value| (&member.name, value.to_owned()))
                 }),
         )
+    }
+
+    /// Check the derived layout before reading any cells. Keep the borrowed values on the
+    /// stack so validation and decoding see the same input even for a stateful callback.
+    pub fn read_validated_cells<'a, const N: usize>(
+        &self,
+        field: &str,
+        ids: &[&str; N],
+        cell: impl Fn(usize) -> Option<ComponentValueRef<'a>>,
+    ) -> Result<[Option<ComponentValueRef<'a>>; N], ComponentCodecError> {
+        if self.members.len() != N
+            || self.members.iter().zip(ids).any(|(member, &id)| {
+                member.name != id || member.id.as_ref().map(ComponentFieldId::as_str) != Some(id)
+            })
+        {
+            return Err(ComponentCodecError::invalid_field(
+                field,
+                "record members in declared field ID order",
+            ));
+        }
+        let cells = std::array::from_fn(cell);
+        self.validate_cells(&|index| cells[index])?;
+        Ok(cells)
     }
 
     pub fn validate_cells<'a>(

@@ -9,7 +9,7 @@ use nara_reflect::{
     AssetReferenceDemand, Bytes, ComponentCodecError, ComponentFieldEditorHint,
     ComponentRegistryError, ComponentSchemaCatalog, ComponentValue, ComponentValueKind,
     ComponentValueShape, FieldPath, PackedF32, PackedI32, PackedU16, PackedU32, Schema,
-    validate_component_value,
+    SchemaValue, validate_component_value,
 };
 
 #[derive(Debug, Default, PartialEq)]
@@ -46,6 +46,65 @@ fn derived_component_codecs_share_the_same_schema() {
     let first = Cached::cached_type_schema().unwrap();
     let second = Cached::cached_type_schema().unwrap();
     assert!(std::ptr::eq(first.as_ref(), second.as_ref()));
+}
+
+#[test]
+fn schema_defaults_can_reenter_component_encoding() {
+    static BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Schema)]
+    #[schema(id = "game.Reentrant", version = 1, default)]
+    struct Reentrant {
+        count: u32,
+    }
+
+    impl Default for Reentrant {
+        fn default() -> Self {
+            let value = Self { count: 1 };
+            if BUILDS.fetch_add(1, Ordering::Relaxed) == 0 {
+                value.encode_component().unwrap();
+            }
+            value
+        }
+    }
+
+    let first = Reentrant::cached_type_schema().unwrap();
+    let second = Reentrant::cached_type_schema().unwrap();
+    assert!(std::ptr::eq(first.as_ref(), second.as_ref()));
+    assert_eq!(BUILDS.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn schema_cache_retries_after_a_transient_value_shape_error() {
+    static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+    fn transient_default() -> f32 {
+        if ATTEMPTS.fetch_add(1, Ordering::Relaxed) == 0 {
+            f32::NAN
+        } else {
+            1.0
+        }
+    }
+
+    #[derive(SchemaValue)]
+    struct Settings {
+        #[schema(default = transient_default())]
+        weight: f32,
+    }
+
+    #[derive(Schema)]
+    #[schema(id = "game.RetrySchema", version = 1)]
+    struct RetrySchema {
+        settings: Settings,
+    }
+
+    assert!(matches!(
+        RetrySchema::cached_type_schema(),
+        Err(ComponentCodecError::Value(_))
+    ));
+    RetrySchema::cached_type_schema().unwrap();
+    RetrySchema::cached_type_schema().unwrap();
+    assert_eq!(ATTEMPTS.load(Ordering::Relaxed), 2);
 }
 
 type Maybe<T> = Option<T>;

@@ -5,6 +5,12 @@ use bevy_ecs::{
 };
 
 /// Caches a read-only query for callers that extract from a shared `World` reference.
+///
+/// `Default` initializes lazily with [`QueryState::try_new`] on `&World`, as do accesses
+/// after clearing the cache or switching worlds. All required components, including those
+/// in filters such as `Without<T>` and `Or<(With<A>, With<B>)>`, must already be registered.
+/// Otherwise the query returns no results and retries on the next access. Use
+/// [`Self::new_in`] to register those components up front.
 pub struct CachedQuery<D: ReadOnlyQueryData, F: QueryFilter = ()>(
     Option<(WorldId, QueryState<D, F>)>,
 );
@@ -16,6 +22,11 @@ impl<D: ReadOnlyQueryData, F: QueryFilter> Default for CachedQuery<D, F> {
 }
 
 impl<D: ReadOnlyQueryData, F: QueryFilter> CachedQuery<D, F> {
+    /// Initializes the query and registers its data and filter components in this world.
+    pub fn new_in(world: &mut World) -> Self {
+        Self(Some((world.id(), QueryState::new(world))))
+    }
+
     /// Rebuilds the query when extraction switches worlds.
     pub fn iter<'w, 's>(&'s mut self, world: &'w World) -> impl Iterator<Item = D::Item<'w, 's>> {
         self.state(world)
@@ -50,6 +61,22 @@ impl<D: ReadOnlyQueryData, F: QueryFilter> CachedQuery<D, F> {
 #[cfg(test)]
 mod tests {
     use crate::prelude::*;
+
+    #[test]
+    fn new_in_registers_without_filters_before_the_first_tag_is_spawned() {
+        #[derive(Component)]
+        struct Tag;
+
+        let mut world = World::new();
+        let untagged = world.spawn_empty().id();
+        let mut lazy = CachedQuery::<Entity, Without<Tag>>::default();
+        assert_eq!(lazy.iter(&world).next(), None);
+        let mut query = CachedQuery::<Entity, Without<Tag>>::new_in(&mut world);
+        assert_eq!(query.get(&world, untagged), Some(untagged));
+        assert_eq!(lazy.get(&world, untagged), Some(untagged));
+        let tagged = world.spawn(Tag).id();
+        assert_eq!(query.get(&world, tagged), None);
+    }
 
     #[test]
     fn filtered_queries_follow_new_archetypes_and_world_changes() {

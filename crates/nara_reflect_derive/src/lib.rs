@@ -446,14 +446,16 @@ fn schema_cache(support: &TokenStream2) -> TokenStream2 {
             ::std::borrow::Cow<'static, #support::TypeSchema>,
             #support::ComponentCodecError,
         > {
-            static SCHEMA: ::std::sync::OnceLock<
-                ::core::result::Result<#support::TypeSchema, #support::ComponentCodecError>,
-            > = ::std::sync::OnceLock::new();
-            SCHEMA
-                .get_or_init(<Self as #support::Schema>::type_schema)
-                .as_ref()
-                .map(::std::borrow::Cow::Borrowed)
-                .map_err(::core::clone::Clone::clone)
+            static CACHE: ::std::sync::OnceLock<#support::TypeSchema> = ::std::sync::OnceLock::new();
+            if let ::core::option::Option::Some(cached) = CACHE.get() {
+                return ::core::result::Result::Ok(::std::borrow::Cow::Borrowed(cached));
+            }
+            // User defaults can reenter the codec. Only publish a completed schema.
+            let schema = <Self as #support::Schema>::type_schema()?;
+            let _ = CACHE.set(schema);
+            ::core::result::Result::Ok(::std::borrow::Cow::Borrowed(
+                CACHE.get().expect("cached schema initialized"),
+            ))
         }
     }
 }

@@ -68,7 +68,7 @@ pub(super) type Row = Box<[ComponentValue]>;
 
 #[derive(Debug, PartialEq)]
 pub(super) struct TableData {
-    pub schema: TableSchema,
+    pub schema: Arc<TableSchema>,
     pub rows: Vec<Row>,
     #[cfg(feature = "cooked")]
     pub schema_hash: [u8; 32],
@@ -109,7 +109,7 @@ impl DataTableAsset {
             }
         }
         Ok(Self(Arc::new(TableData {
-            schema,
+            schema: Arc::new(schema),
             rows,
             indexes,
             dependencies: dependencies.into_iter().collect(),
@@ -270,6 +270,10 @@ pub struct TableRowRef<'a> {
 }
 
 impl<'a> TableRowRef<'a> {
+    pub(super) fn matches_schema(self, schema: &TableSchema) -> bool {
+        std::ptr::eq(self.schema, schema) || self.schema == schema
+    }
+
     #[must_use]
     pub fn key(self) -> TableKeyRef<'a> {
         self.schema

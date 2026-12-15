@@ -434,11 +434,14 @@ impl GlobalTransform3d {
 }
 
 fn axis_direction(axis: Vec3, fallback: Vec3) -> Vec3 {
-    axis.try_normalize().unwrap_or_else(|| {
+    let len_sq = axis.length_squared();
+    if len_sq.is_normal() {
+        axis * len_sq.sqrt().recip()
+    } else {
         axis.as_dvec3()
             .try_normalize()
             .map_or(fallback, |direction| direction.as_vec3())
-    })
+    }
 }
 
 impl Default for GlobalTransform3d {
@@ -495,6 +498,12 @@ mod tests {
             assert_eq!(global.down(), -global.up());
             assert_eq!(global.back(), -global.forward());
         }
+    }
+
+    #[test]
+    fn global_axis_with_subnormal_squared_length_is_normalized() {
+        let global = GlobalTransform3d::from(Transform3d::from_scale(Vec3::new(3e-23, 1.0, 1.0)));
+        assert!((global.right().length() - 1.0).abs() < 1e-5);
     }
 
     #[test]

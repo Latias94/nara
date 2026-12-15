@@ -34,7 +34,7 @@ pub trait TableRow: Sized {
     {
         Self::check_expansion(table)?;
         Self::validate_schema(table)?;
-        Ok(Self::from_row)
+        Ok(bind_schema(table, Self::from_row))
     }
 }
 
@@ -65,10 +65,28 @@ impl<T: SchemaValue> TableRow for T {
         check_expanded_rows(table, |index| offsets.contains(&Some(index)))?;
         validate_columns(table, &members, &offsets)?;
         let schema = ComponentRecordSchema::new(members);
-        Ok(move |row: TableRowRef<'_>| {
+        Ok(bind_schema(table, move |row| {
             let cell = |index: usize| row.cell(offsets[index]?).map(Into::into);
             Ok(T::decode_record(&schema, cell, "<table row>")?)
-        })
+        }))
+    }
+}
+
+fn bind_schema<T, F>(
+    table: &DataTableAsset,
+    decode: F,
+) -> impl Fn(TableRowRef<'_>) -> Result<T, DataTableError> + use<T, F>
+where
+    F: Fn(TableRowRef<'_>) -> Result<T, DataTableError>,
+{
+    let schema = table.0.schema.clone();
+    move |row| {
+        if !row.matches_schema(&schema) {
+            return Err(DataTableError::TypedSchema(
+                "row schema differs from the prepared table schema".into(),
+            ));
+        }
+        decode(row)
     }
 }
 

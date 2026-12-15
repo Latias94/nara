@@ -810,6 +810,7 @@ impl Case {
     }
 
     fn decode_record(&self, support: &TokenStream2) -> TokenStream2 {
+        let ids = self.fields.iter().map(|field| &field.id);
         let result = self.constructor(
             quote!(Self),
             |field| {
@@ -819,7 +820,7 @@ impl Case {
                     .iter()
                     .position(|candidate| candidate.ident == field.ident)
                     .expect("declared field");
-                quote!(#support::decode_record_cell::<#ty>(cell(#index), &members[#index])?)
+                quote!(#support::decode_record_cell::<#ty>(cells[#index], &members[#index])?)
             },
             false,
         );
@@ -828,9 +829,9 @@ impl Case {
             fn decode_record<'a>(
                 schema: &#support::ComponentRecordSchema,
                 cell: impl ::core::ops::Fn(usize) -> ::core::option::Option<#support::ComponentValueRef<'a>>,
-                _field: &str,
+                field: &str,
             ) -> ::core::result::Result<Self, #support::ComponentCodecError> {
-                schema.validate_cells(&cell)?;
+                let cells = schema.read_validated_cells(field, &[#(#ids),*], cell)?;
                 #members
                 ::core::result::Result::Ok(#result)
             }

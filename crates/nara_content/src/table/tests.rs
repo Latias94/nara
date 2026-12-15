@@ -161,6 +161,44 @@ fn serde_rows_decode_narrow_integers_and_unit_enums_and_ignore_extra_columns() {
         TypedDataTable::<u32, GameRow>::decode(&large_key),
         Err(DataTableError::InvalidTypedKey(TableKey::Uint(4294967296)))
     ));
+
+    let decode = GameRow::prepare_decoder(&table).unwrap();
+    let renamed = parse(&source.replace("notes", "description"));
+    assert!(matches!(
+        decode(renamed.get_u64(1).unwrap()),
+        Err(DataTableError::TypedSchema(_))
+    ));
+}
+
+#[test]
+fn prepared_row_decoder_checks_the_schema_before_using_column_offsets() {
+    #[derive(SchemaValue)]
+    struct Cost {
+        cost: u32,
+    }
+
+    let parse = |csv: &str| {
+        parse_csv_table(
+            csv,
+            CsvTableSchema::Infer {
+                table_id: "items",
+                primary_key: "id",
+            },
+        )
+        .unwrap()
+        .into_table()
+    };
+    let table = parse("id,cost\n1,45");
+    let decode = Cost::prepare_decoder(&table).unwrap();
+    assert_eq!(decode(table.get_u64(1).unwrap()).unwrap().cost, 45);
+    let same = parse("id,cost\n1,12");
+    assert_eq!(decode(same.get_u64(1).unwrap()).unwrap().cost, 12);
+    for other in [parse("cost,id\n45,1"), parse("id\n1")] {
+        assert!(matches!(
+            decode(other.get_u64(1).unwrap()),
+            Err(DataTableError::TypedSchema(_))
+        ));
+    }
 }
 
 #[test]

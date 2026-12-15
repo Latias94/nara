@@ -18,7 +18,7 @@ use nara_asset::{
     RuntimeAssetSource,
 };
 use nara_core::AssetId;
-use nara_ecs::{Component, IntoScheduleConfigs, Resource, SystemSet};
+use nara_ecs::{Component, DetectChangesMut, IntoScheduleConfigs, Resource, SystemSet};
 use nara_reflect::{COMPONENT_REGISTRY_PLUGIN_ID, RegisterSchema, Schema, SchemaPropertyOps};
 use thiserror::Error;
 
@@ -462,14 +462,13 @@ impl RegisterSceneComponent for App {
                 T::cached_type_schema()
                     .is_ok_and(|schema| registered.schema_hash() == schema.schema_hash())
             });
-        if matching_schema {
-            self.world_mut()?;
-        } else {
+        if !matching_schema {
             self.register_schema::<T>()?;
         }
+        let world = self.world_mut()?;
         #[cfg(feature = "cook")]
         {
-            let registered = nara_reflect::component_registry(self.world())
+            let registered = nara_reflect::component_registry(world)
                 .ok_or(nara_reflect::SchemaRegistrationError::MissingRegistry)?;
             let published = codecs.authoring.components().len();
             if registered.components().len() == published + 1
@@ -489,6 +488,7 @@ impl RegisterSceneComponent for App {
             }
         }
         Arc::make_mut(native).insert_registration(registration);
+        world.resource_mut::<SceneRegistry>().set_changed();
         Ok(self)
     }
 }
@@ -595,6 +595,26 @@ mod tests {
     #[derive(Component, Schema)]
     #[schema(id = "test.SceneConflict", version = 2)]
     struct Conflicting;
+
+    #[test]
+    fn scene_registry_changes_only_when_a_new_codec_is_published() {
+        let mut app = App::new();
+        app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
+            .unwrap();
+        app.register_schema::<AuthoringOnly>().unwrap();
+        app.world_mut().unwrap().clear_trackers();
+        assert!(!app.world().is_resource_changed::<SceneRegistry>());
+        app.register_scene_component::<First>().unwrap();
+        assert!(app.world().is_resource_changed::<SceneRegistry>());
+
+        app.world_mut().unwrap().clear_trackers();
+        app.register_scene_component::<First>().unwrap();
+        assert!(!app.world().is_resource_changed::<SceneRegistry>());
+        assert!(app.register_scene_component::<Conflicting>().is_err());
+        assert!(!app.world().is_resource_changed::<SceneRegistry>());
+        app.register_scene_component::<AuthoringOnly>().unwrap();
+        assert!(app.world().is_resource_changed::<SceneRegistry>());
+    }
 
     #[test]
     fn scene_registration_reuses_unique_registries_and_preserves_active_snapshots() {

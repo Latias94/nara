@@ -70,11 +70,18 @@ impl Aabb3d {
     /// Returns `None` for negative half extents or bounds outside finite coordinates.
     #[must_use]
     pub fn from_center_half_extents(center: Vec3, half_extents: Vec3) -> Option<Self> {
-        if half_extents.cmpge(Vec3::ZERO).all() {
-            Self::new(center - half_extents, center + half_extents)
-        } else {
-            None
+        if !half_extents.cmpge(Vec3::ZERO).all() {
+            return None;
         }
+        let center = center.as_dvec3();
+        let half_extents = half_extents.as_dvec3();
+        let min = center - half_extents;
+        let max = center + half_extents;
+        let limit = DVec3::splat(f64::from(f32::MAX));
+        if min.cmplt(-limit).any() || max.cmpgt(limit).any() {
+            return None;
+        }
+        Self::new(min.as_vec3(), max.as_vec3())
     }
 
     /// Encloses all points, returning `None` for an empty input or a nonfinite point.
@@ -157,8 +164,10 @@ impl Aabb3d {
                 }
             }
         }
-        let distance = near as f32;
-        distance.is_finite().then_some(distance)
+        if near > f64::from(f32::MAX) {
+            return None;
+        }
+        Some(near as f32)
     }
 
     /// Tests whether a point is on or inside all six bounds.
@@ -277,11 +286,11 @@ impl BoundingSphere {
     pub fn from_aabb(bounds: Aabb3d) -> Option<Self> {
         let center = bounds.center();
         let wide = center.as_dvec3();
-        let distance = (wide - bounds.min().as_dvec3())
+        let distance_squared = (wide - bounds.min().as_dvec3())
             .max(bounds.max().as_dvec3() - wide)
-            .length();
-        let radius = distance as f32;
-        let radius = if f64::from(radius) < distance {
+            .length_squared();
+        let radius = distance_squared.sqrt() as f32;
+        let radius = if f64::from(radius).powi(2) < distance_squared {
             radius.next_up()
         } else {
             radius
@@ -309,6 +318,29 @@ mod tests {
     }
 
     #[test]
+    fn box_rejects_bounds_that_round_back_to_finite_limits() {
+        let center = Vec3::new(f32::MAX, 0.0, 0.0);
+        let half = Vec3::new(2.0_f32.powi(102), 0.0, 0.0);
+        assert!(Aabb3d::from_center_half_extents(center, half).is_none());
+        assert!(Aabb3d::from_center_half_extents(-center, half).is_none());
+    }
+
+    #[test]
+    fn ray_rejects_hits_just_beyond_the_finite_distance_limit() {
+        let point = Vec3::new(f32::MAX, 0.0, 0.0);
+        let bounds = Aabb3d::new(point, point).unwrap();
+        let origin = Vec3::new(-2.0_f32.powi(102), 0.0, 0.0);
+        assert_eq!(
+            bounds.intersect_ray(Ray3d::new(origin, Vec3::X).unwrap()),
+            None
+        );
+        assert_eq!(
+            bounds.intersect_ray(Ray3d::new(Vec3::ZERO, Vec3::X).unwrap()),
+            Some(f32::MAX)
+        );
+    }
+
+    #[test]
     fn ray_intersection_handles_parallel_axes_and_inside_origins() {
         let bounds = Aabb3d::new(-Vec3::ONE, Vec3::ONE).unwrap();
         let hit = Ray3d::new(Vec3::new(3.0, 1.0, 0.0), Vec3::NEG_X).unwrap();
@@ -319,6 +351,14 @@ mod tests {
         assert_eq!(bounds.intersect_ray(inside), Some(0.0));
         assert_eq!(bounds.intersect_ray(parallel_miss), None);
         assert_eq!(bounds.intersect_ray(behind), None);
+    }
+
+    #[test]
+    fn enclosing_sphere_covers_corners_even_when_the_square_root_rounds_down() {
+        let half = Vec3::new(1.0, 2.0_f32.powi(-26), 0.0);
+        let bounds = Aabb3d::from_center_half_extents(Vec3::ZERO, half).unwrap();
+        let sphere = BoundingSphere::from_aabb(bounds).unwrap();
+        assert!(sphere.contains(bounds.max()));
     }
 
     #[test]

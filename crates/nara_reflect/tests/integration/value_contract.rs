@@ -9,7 +9,8 @@ use nara_ecs::Component;
 #[cfg(feature = "postcard")]
 use nara_reflect::PostcardReference;
 use nara_reflect::{
-    BitmaskPatch, ComponentFieldPath, ComponentFieldPathError, ComponentSchemaCatalog,
+    BitmaskPatch, ComponentCodecError, ComponentFieldId, ComponentFieldPath,
+    ComponentFieldPathError, ComponentRecordSchema, ComponentSchemaCatalog,
     ComponentShapeErrorKind, ComponentValue, ComponentValueKind, ComponentValueShape, Schema,
     SchemaValue, SetPatch,
 };
@@ -110,6 +111,62 @@ struct TableRowRecord {
     weight: f32,
     tags: BTreeSet<String>,
     flags: GroupFlags,
+}
+
+#[derive(SchemaValue)]
+struct RangedRecord {
+    #[schema(id = "hp", range = 1..=10)]
+    health: u32,
+    #[schema(skip)]
+    runtime: bool,
+}
+
+#[test]
+fn record_decoder_rejects_mismatched_members_before_reading_cells() {
+    let ComponentValueShape::Record { members } = RangedRecord::value_shape().unwrap() else {
+        unreachable!()
+    };
+    let mut wrong_id = members[0].clone();
+    wrong_id.id = Some(ComponentFieldId::new("other"));
+    let mut wrong_name = members[0].clone();
+    wrong_name.name = "other".into();
+    let mut extra = wrong_id.clone();
+    extra.name = "other".into();
+    for layout in [
+        vec![],
+        vec![wrong_id],
+        vec![wrong_name],
+        vec![members[0].clone(), extra],
+    ] {
+        let schema = ComponentRecordSchema::new(layout);
+        let result =
+            RangedRecord::decode_record(&schema, |_| panic!("unexpected cell read"), "row");
+        assert!(matches!(
+            result,
+            Err(ComponentCodecError::InvalidField { .. })
+        ));
+    }
+}
+
+#[test]
+fn record_decoder_decodes_the_same_cell_it_range_checked() {
+    let ComponentValueShape::Record { members } = RangedRecord::value_shape().unwrap() else {
+        unreachable!()
+    };
+    let schema = ComponentRecordSchema::new(members);
+    let valid = ComponentValue::U64(7);
+    let invalid = ComponentValue::U64(11);
+    let reads = std::cell::Cell::new(0);
+    let cell = |index| {
+        assert_eq!(index, 0);
+        reads.set(reads.get() + 1);
+        Some(if reads.get() == 1 { &valid } else { &invalid }.into())
+    };
+    let record = RangedRecord::decode_record(&schema, cell, "row").unwrap();
+    assert_eq!(reads.get(), 1);
+    assert_eq!(record.health, 7);
+    assert!(!record.runtime);
+    assert!(RangedRecord::decode_record(&schema, |_| Some((&invalid).into()), "row").is_err());
 }
 
 #[cfg(feature = "postcard")]
