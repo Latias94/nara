@@ -17,8 +17,8 @@ use nara_ecs::{
     bevy_ecs::{query::QueryState, world::WorldId},
 };
 use nara_render_3d::{
-    RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView, WorldFieldShared,
-    WorldHydrologyFieldMetadata,
+    CameraEntityExclusions3d, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView,
+    WorldFieldShared, WorldHydrologyFieldMetadata,
 };
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderImage2d, RenderTarget,
@@ -314,7 +314,7 @@ impl RenderFeature3d for WaterFeature3d {
             self.surfaces
                 .extend(query.iter_manual(world).filter_map(|(entity, _)| {
                     let ribbon = self.rivers.get(&entity)?;
-                    let anchor = origin.world_f64_to_local(ribbon.anchor.as_dvec3().to_array());
+                    let anchor = origin.world_f64_to_local(ribbon.anchor);
                     Surface::new(
                         entity,
                         ribbon.material(),
@@ -355,6 +355,7 @@ impl RenderFeature3d for WaterFeature3d {
             let Some(mask) = self.extraction.view_layers.get(&view.id) else {
                 continue;
             };
+            let exclusions = world.get::<CameraEntityExclusions3d>(view.camera_entity);
             let frustum = SurfaceFrustum::new(view);
             let mut surfaces = self
                 .surfaces
@@ -362,6 +363,7 @@ impl RenderFeature3d for WaterFeature3d {
                 .enumerate()
                 .filter(|(_, ExtractedWater { surface, is_river })| {
                     mask.intersects(surface.component.render_layers)
+                        && exclusions.is_none_or(|excluded| !excluded.0.contains(&surface.entity))
                         && surface.component.has_surface()
                         && frustum.as_ref().is_none_or(|frustum| {
                             if *is_river {
@@ -491,7 +493,7 @@ impl RenderFeature3d for WaterFeature3d {
         ];
         let width = view.attachment_extent.width as f32;
         let height = view.attachment_extent.height as f32;
-        let seconds = (f64::from(view.temporal.time_seconds) % 2048.0) as f32;
+        let seconds = (view.temporal.time_seconds % 2048.0) as f32;
         let delta = view.temporal.delta_seconds.clamp(0.0, 3_600.0);
         let packet = gpu.frame_packet();
         let Some(visible) = self.visible.get(&view.view.id) else {

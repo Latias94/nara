@@ -3,13 +3,13 @@ use std::{f32::consts::TAU, sync::Arc};
 use nara_asset::model::MeshAsset;
 use nara_core::{Vec2, Vec3};
 
-use super::{MAX_PRIMITIVE_VERTICES, MeshBuilder, PrimitiveMeshError, validate_radius};
+use super::{MAX_PRIMITIVE_VERTICES, MeshBuilder, MeshBuilderError, validate_radius};
 
 /// A centered XY quad facing `+Z`, with full width and height and a top-left UV origin.
-pub fn quad(size: Vec2) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+pub fn quad(size: Vec2) -> Result<Arc<MeshAsset>, MeshBuilderError> {
     let half = size * 0.5;
     if !half.is_finite() || half.min_element() <= 0.0 {
-        return Err(PrimitiveMeshError::InvalidDimension("quad size"));
+        return Err(MeshBuilderError::InvalidDimension("quad size"));
     }
     let mut mesh = MeshBuilder::with_capacity(4, 6)?;
     mesh.quad(Vec3::ZERO, half.extend(0.0), Vec3::Z, Vec3::X);
@@ -25,7 +25,7 @@ pub fn cylinder(
     radius: f32,
     height: f32,
     sectors: u32,
-) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+) -> Result<Arc<MeshAsset>, MeshBuilderError> {
     let half = validate_revolution(radius, height, sectors)?;
     let vertices = bounded_vertices((u64::from(sectors) + 1) * 4 + 2)?;
     let mut mesh = MeshBuilder::with_capacity(vertices, sectors as usize * 12)?;
@@ -48,7 +48,7 @@ pub fn cylinder(
 }
 
 /// A centered Y-up cone with its tip on `+Y` and a separate flat-shaded base.
-pub fn cone(radius: f32, height: f32, sectors: u32) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+pub fn cone(radius: f32, height: f32, sectors: u32) -> Result<Arc<MeshAsset>, MeshBuilderError> {
     let half = validate_revolution(radius, height, sectors)?;
     let vertices = bounded_vertices(u64::from(sectors) * 3 + 3)?;
     let mut mesh = MeshBuilder::with_capacity(vertices, sectors as usize * 6)?;
@@ -90,17 +90,17 @@ pub fn torus(
     tube_radius: f32,
     sectors: u32,
     tube_segments: u32,
-) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+) -> Result<Arc<MeshAsset>, MeshBuilderError> {
     validate_radius(major_radius)?;
     validate_radius(tube_radius)?;
     if major_radius <= tube_radius || !(major_radius + tube_radius).is_finite() {
-        return Err(PrimitiveMeshError::InvalidDimension("torus radii"));
+        return Err(MeshBuilderError::InvalidDimension("torus radii"));
     }
     validate_segments(sectors, "sectors")?;
     validate_segments(tube_segments, "tube segments")?;
     let vertices = (u64::from(sectors) + 1)
         .checked_mul(u64::from(tube_segments) + 1)
-        .ok_or(PrimitiveMeshError::TessellationLimit)?;
+        .ok_or(MeshBuilderError::TessellationLimit)?;
     let mut mesh = MeshBuilder::with_capacity(
         bounded_vertices(vertices)?,
         sectors as usize * tube_segments as usize * 6,
@@ -131,7 +131,7 @@ pub fn torus(
 
 /// A geodesic sphere with `2^subdivisions` segments on each original icosahedron edge.
 /// Each original face maps to a triangular UV chart in a five-column, four-row atlas.
-pub fn icosphere(radius: f32, subdivisions: u32) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+pub fn icosphere(radius: f32, subdivisions: u32) -> Result<Arc<MeshAsset>, MeshBuilderError> {
     const FACES: [[usize; 3]; 20] = [
         [0, 11, 5],
         [0, 5, 1],
@@ -157,11 +157,11 @@ pub fn icosphere(radius: f32, subdivisions: u32) -> Result<Arc<MeshAsset>, Primi
     validate_radius(radius)?;
     let segments = 1_u32
         .checked_shl(subdivisions)
-        .ok_or(PrimitiveMeshError::TessellationLimit)?;
+        .ok_or(MeshBuilderError::TessellationLimit)?;
     let edges = u64::from(segments);
     let vertices = ((edges + 1) * (edges + 2) / 2)
         .checked_mul(FACES.len() as u64)
-        .ok_or(PrimitiveMeshError::TessellationLimit)?;
+        .ok_or(MeshBuilderError::TessellationLimit)?;
     let mut mesh = MeshBuilder::with_capacity(
         bounded_vertices(vertices)?,
         FACES.len() * segments as usize * segments as usize * 3,
@@ -272,26 +272,26 @@ fn axis(segment: u32, count: u32) -> Vec2 {
     Vec2::new(cos, sin)
 }
 
-fn validate_revolution(radius: f32, height: f32, sectors: u32) -> Result<f32, PrimitiveMeshError> {
+fn validate_revolution(radius: f32, height: f32, sectors: u32) -> Result<f32, MeshBuilderError> {
     validate_radius(radius)?;
     validate_segments(sectors, "sectors")?;
     let half = height * 0.5;
     if !half.is_finite() || half <= 0.0 {
-        return Err(PrimitiveMeshError::InvalidDimension("height"));
+        return Err(MeshBuilderError::InvalidDimension("height"));
     }
     Ok(half)
 }
 
-fn validate_segments(count: u32, name: &'static str) -> Result<(), PrimitiveMeshError> {
+fn validate_segments(count: u32, name: &'static str) -> Result<(), MeshBuilderError> {
     if count < 3 {
-        return Err(PrimitiveMeshError::TooFewSegments(name, 3));
+        return Err(MeshBuilderError::TooFewSegments(name, 3));
     }
     Ok(())
 }
 
-fn bounded_vertices(count: u64) -> Result<usize, PrimitiveMeshError> {
+fn bounded_vertices(count: u64) -> Result<usize, MeshBuilderError> {
     if count > MAX_PRIMITIVE_VERTICES {
-        return Err(PrimitiveMeshError::TessellationLimit);
+        return Err(MeshBuilderError::TessellationLimit);
     }
     Ok(count as usize)
 }

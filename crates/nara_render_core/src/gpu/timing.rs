@@ -62,6 +62,47 @@ impl GpuPassTimings {
         &self.scopes
     }
 
+    #[cfg(feature = "render-diagnostics")]
+    pub(super) fn retain_targets(&mut self, keep: impl Fn(RenderTarget) -> bool) {
+        if self.passes.iter().all(|pass| keep(pass.target))
+            && self
+                .scopes
+                .flat()
+                .iter()
+                .all(|scope| scope.target.is_none_or(&keep))
+        {
+            return;
+        }
+        self.passes = self
+            .passes
+            .iter()
+            .copied()
+            .filter(|pass| keep(pass.target))
+            .collect();
+        let mut indices = vec![None; self.scopes.flat().len()];
+        let mut kept = Vec::new();
+        for &scope in self.scopes.flat() {
+            if !scope.target.is_none_or(&keep) {
+                continue;
+            }
+            let parent = match scope.parent {
+                Some(parent) => match indices[usize::from(parent)] {
+                    Some(parent) => Some(parent),
+                    None => continue,
+                },
+                None => None,
+            };
+            let index = kept.len() as u16;
+            indices[usize::from(scope.index)] = Some(index);
+            kept.push(GpuTimingScope {
+                index,
+                parent,
+                ..scope
+            });
+        }
+        self.scopes.scopes = kept.into();
+    }
+
     /// Converts just the compiled graph nodes to trace events.
     pub fn to_trace_spans(&self, recorder: &ChromeTraceRecorder) -> Vec<GpuTraceSpan> {
         self.scopes.trace_spans(recorder, |scope| {

@@ -163,9 +163,9 @@ mod native {
         time::{Duration, Instant},
     };
 
-    use super::super::{GpuContext, GpuEpoch, WgpuImageOutput, WgpuRenderError};
-
-    const GPU_TIMEOUT: Duration = Duration::from_secs(30);
+    use super::super::{
+        DEFAULT_GPU_TIMEOUT, GpuContext, GpuEpoch, WgpuImageOutput, WgpuRenderError,
+    };
 
     /// Owns the staging buffer even after a graph attachment's lifetime ends.
     #[derive(Debug)]
@@ -238,7 +238,7 @@ mod native {
 
         /// Reads tightly packed bytes in the source format after the caller submits the copy.
         pub fn read(self, gpu: &GpuContext) -> Result<Vec<u8>, WgpuRenderError> {
-            self.read_timeout(gpu, GPU_TIMEOUT)
+            self.read_timeout(gpu, DEFAULT_GPU_TIMEOUT)
         }
 
         /// Reads tightly packed bytes with a bound on how long it waits for the copy and map.
@@ -315,7 +315,7 @@ mod native {
         gpu: &GpuContext,
         texture: &wgpu::Texture,
     ) -> Result<Vec<u8>, WgpuRenderError> {
-        readback_rgba8_timeout(gpu, texture, GPU_TIMEOUT, Vec::new())
+        readback_rgba8_timeout(gpu, texture, DEFAULT_GPU_TIMEOUT, Vec::new())
     }
 
     pub(in crate::gpu) fn readback_image_rgba8_timeout(

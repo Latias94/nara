@@ -12,6 +12,7 @@ use nara_render_core::material::shader::{
 };
 #[cfg(feature = "shader-wesl")]
 use nara_render_core::shader::LoweredWesl;
+use nara_render_core::shader::MAX_SHADER_SOURCE_BYTES;
 
 use super::{
     AlphaMode,
@@ -25,7 +26,6 @@ use crate::shader::builtin::SPRITE_QUAD_NORMAL_MATERIAL;
 pub use crate::shader::builtin::SPRITE_QUAD_MATERIAL as __STOCK_QUAD_SHADER_SOURCE;
 #[doc(hidden)]
 pub const __STOCK_VIEW_UNIFORM_BYTES: u32 = 320;
-const MAX_SOURCE_BYTES: usize = 1_048_576;
 const STOCK_ENTRY_POINTS: [(&str, ShaderStage); 3] = [
     ("vs_main", ShaderStage::Vertex),
     ("fs_main", ShaderStage::Fragment),
@@ -162,9 +162,9 @@ impl MaterialShaderArtifact {
         source: &str,
         compile_module: impl Fn(&str) -> Result<(naga::Module, ModuleInfo), ShaderCompileError>,
     ) -> Result<Self, ShaderCompileError> {
-        if source.len() > MAX_SOURCE_BYTES {
+        if source.len() > MAX_SHADER_SOURCE_BYTES {
             return Err(ShaderCompileError::SourceLimit(format!(
-                "material WGSL exceeds {MAX_SOURCE_BYTES} bytes"
+                "material WGSL exceeds {MAX_SHADER_SOURCE_BYTES} bytes"
             )));
         }
         if source.trim().is_empty() {
@@ -292,10 +292,10 @@ fn assemble_shader(
     declaration: &Material2dDeclaration,
     source: &str,
 ) -> Result<String, ShaderCompileError> {
-    let mut counter = SourceByteCount::new(MAX_SOURCE_BYTES);
+    let mut counter = SourceByteCount::new(MAX_SHADER_SOURCE_BYTES);
     write_shader(&mut counter, stock, declaration, source).map_err(|_| {
         ShaderCompileError::SourceLimit(format!(
-            "assembled material WGSL exceeds {MAX_SOURCE_BYTES} bytes"
+            "assembled material WGSL exceeds {MAX_SHADER_SOURCE_BYTES} bytes"
         ))
     })?;
     let mut assembled = String::with_capacity(counter.bytes());

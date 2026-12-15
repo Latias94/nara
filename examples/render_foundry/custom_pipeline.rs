@@ -5,18 +5,13 @@
 use std::{collections::HashMap, sync::Arc};
 
 use nara::{
-    asset::model::MeshAsset,
-    core::{Mat3, Mat4},
     prelude::*,
-    render_core::{
-        ExtractedView, RenderFramePacket, ViewLoadOp, ViewMapping, ViewPipelineId, graph::PassId,
-    },
+    render_core::{ExtractedView, RenderFramePacket, ViewMapping, ViewPipelineId, graph::PassId},
     render_wgpu::{
         GraphResourceKey, PooledTextureDescriptor, RenderPassContext, RenderViewPass, ViewGraph,
         ViewPassResources, ViewStepId, WgpuRenderError, premultiplied_clear_color, wgpu,
     },
-    render3d::{Gpu3dPass, Render3dShared},
-    scene::spatial::{GlobalTransform3d, InheritedVisibility},
+    render3d::Gpu3dPass,
 };
 
 /// Installs the Foundry overlays into their stock 3D stages. Each feature supplies its

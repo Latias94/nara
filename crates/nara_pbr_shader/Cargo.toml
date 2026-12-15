@@ -8,9 +8,12 @@ links = "nara_pbr_shader_shaders"
 
 [dependencies]
 blake3.workspace = true
+bytemuck = { workspace = true, optional = true }
 naga = { workspace = true, features = ["wgsl-out"] }
 nara_asset.workspace = true
+nara_ecs = { workspace = true, optional = true }
 nara_render_core = { workspace = true, features = ["material"] }
+nara_render_data = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
@@ -20,5 +23,6 @@ nara_shader_build = { workspace = true, features = ["wesl"] }
 
 [features]
 default = []
+runtime = ["dep:bytemuck", "dep:nara_ecs", "dep:nara_render_data", "nara_asset/runtime", "nara_render_core/runtime"]
 authoring = ["dep:serde", "dep:serde_json", "nara_asset/authoring", "nara_render_core/authoring"]
 shader-wesl = ["nara_render_core/shader-wesl"]

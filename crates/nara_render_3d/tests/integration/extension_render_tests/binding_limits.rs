@@ -113,6 +113,7 @@ fn webgpu_default_limits_fullest_binding_combinations() {
         .id();
     let environment = EnvironmentMap::try_equirectangular(2, 1, vec![[0.22, 0.0, 0.3]; 2]).unwrap();
     let ao = GtaoSettings {
+        enabled: true,
         radius: 1.6,
         intensity: 1.0,
     };

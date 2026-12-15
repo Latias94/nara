@@ -8,7 +8,7 @@ use nara_asset::model::MeshAsset;
 use nara_core::{Vec2, Vec3};
 use nara_scene::spline::{Spline3d, SplineFrame3d};
 
-use super::{MAX_PRIMITIVE_VERTICES, MeshBuilder, PrimitiveMeshError, validate_radius};
+use super::{MAX_PRIMITIVE_VERTICES, MeshBuilder, MeshBuilderError, validate_radius};
 
 const MAX_CONCAVE_EAR_CHECKS: usize = 1_000_000;
 const MAX_POLYGON_EDGE_CHECKS: usize = 1_000_000;
@@ -23,7 +23,7 @@ pub fn tube_along_spline(
     length_segments: u32,
     radial_segments: u32,
     capped: bool,
-) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+) -> Result<Arc<MeshAsset>, MeshBuilderError> {
     tapered_tube_along_spline(
         spline,
         [radius; 2],
@@ -41,21 +41,21 @@ pub fn tapered_tube_along_spline(
     length_segments: u32,
     radial_segments: u32,
     capped: bool,
-) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+) -> Result<Arc<MeshAsset>, MeshBuilderError> {
     for radius in radii {
         validate_radius(radius)?;
     }
     validate_segments(radial_segments, "tube radial", 3)?;
     let closed = spline.is_closed();
     if closed && radii[0] != radii[1] {
-        return Err(PrimitiveMeshError::InvalidDimension(
+        return Err(MeshBuilderError::InvalidDimension(
             "closed tube endpoint radii",
         ));
     }
     validate_segments(length_segments, "tube length", if closed { 3 } else { 1 })?;
     let length = spline.total_length();
     if !length.is_finite() || length <= 0.0 {
-        return Err(PrimitiveMeshError::InvalidDimension("spline length"));
+        return Err(MeshBuilderError::InvalidDimension("spline length"));
     }
     let capped = capped && !closed;
     let width = u64::from(radial_segments) + 1;
@@ -153,10 +153,10 @@ fn append_tube_cap(
 /// point at the end of the profile closes the V seam. Either profile order works for profiles
 /// that enclose an area when joined to the axis. For a zero signed area, the outer normal points
 /// to the right of the direction of travel in the profile plane.
-pub fn lathe(profile: &[Vec2], segments: u32) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+pub fn lathe(profile: &[Vec2], segments: u32) -> Result<Arc<MeshAsset>, MeshBuilderError> {
     validate_segments(segments, "lathe", 3)?;
     if profile.len() < 2 {
-        return Err(PrimitiveMeshError::InvalidProfile(
+        return Err(MeshBuilderError::InvalidProfile(
             "expected at least two points",
         ));
     }
@@ -219,17 +219,17 @@ pub fn lathe(profile: &[Vec2], segments: u32) -> Result<Arc<MeshAsset>, Primitiv
     mesh.finish()
 }
 
-fn lathe_profile_metrics(profile: &[Vec2]) -> Result<(f64, f32), PrimitiveMeshError> {
+fn lathe_profile_metrics(profile: &[Vec2]) -> Result<(f64, f32), MeshBuilderError> {
     if profile
         .iter()
         .any(|point| !point.is_finite() || point.x < 0.0)
     {
-        return Err(PrimitiveMeshError::InvalidProfile(
+        return Err(MeshBuilderError::InvalidProfile(
             "expected finite points with nonnegative radii",
         ));
     }
     if profile.iter().all(|point| point.x == 0.0) {
-        return Err(PrimitiveMeshError::InvalidProfile(
+        return Err(MeshBuilderError::InvalidProfile(
             "expected at least one positive radius",
         ));
     }
@@ -238,7 +238,7 @@ fn lathe_profile_metrics(profile: &[Vec2]) -> Result<(f64, f32), PrimitiveMeshEr
         let (start, end) = (pair[0].as_dvec2(), pair[1].as_dvec2());
         let edge = end - start;
         if edge.length_squared() == 0.0 {
-            return Err(PrimitiveMeshError::InvalidProfile(
+            return Err(MeshBuilderError::InvalidProfile(
                 "consecutive points coincide",
             ));
         }
@@ -248,11 +248,7 @@ fn lathe_profile_metrics(profile: &[Vec2]) -> Result<(f64, f32), PrimitiveMeshEr
     Ok((length, if signed_area < 0.0 { -1.0 } else { 1.0 }))
 }
 
-fn lathe_profile_normal(
-    previous: Vec2,
-    point: Vec2,
-    next: Vec2,
-) -> Result<Vec2, PrimitiveMeshError> {
+fn lathe_profile_normal(previous: Vec2, point: Vec2, next: Vec2) -> Result<Vec2, MeshBuilderError> {
     let mut incoming = point.as_dvec2() - previous.as_dvec2();
     let mut outgoing = next.as_dvec2() - point.as_dvec2();
     if point.x == 0.0 {
@@ -264,13 +260,13 @@ fn lathe_profile_normal(
         }
     }
     if incoming.perp_dot(outgoing) == 0.0 && incoming.dot(outgoing) < 0.0 {
-        return Err(PrimitiveMeshError::InvalidProfile(
+        return Err(MeshBuilderError::InvalidProfile(
             "adjacent segments reverse direction",
         ));
     }
     let slope = (incoming.normalize_or_zero() + outgoing.normalize_or_zero())
         .try_normalize()
-        .ok_or(PrimitiveMeshError::InvalidProfile(
+        .ok_or(MeshBuilderError::InvalidProfile(
             "adjacent segments reverse direction",
         ))?
         .as_vec2();
@@ -305,17 +301,17 @@ fn section_axis(col: u32, segments: u32) -> (Vec2, f32) {
 /// Extrudes a simple XY polygon to planes at `±depth / 2` on Z. Either winding is supported.
 /// A repeated closing point is allowed. Cap UVs use the polygon bounds, and the flat side
 /// faces wrap U by perimeter length, starting at the first supplied point.
-pub fn extrude(polygon: &[Vec2], depth: f32) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+pub fn extrude(polygon: &[Vec2], depth: f32) -> Result<Arc<MeshAsset>, MeshBuilderError> {
     let half = depth * 0.5;
     if !half.is_finite() || half <= 0.0 {
-        return Err(PrimitiveMeshError::InvalidDimension("extrusion depth"));
+        return Err(MeshBuilderError::InvalidDimension("extrusion depth"));
     }
     let polygon = match polygon.split_last() {
         Some((last, rest)) if rest.first() == Some(last) => rest,
         _ => polygon,
     };
     if polygon.len() < 3 {
-        return Err(PrimitiveMeshError::InvalidPolygon(
+        return Err(MeshBuilderError::InvalidPolygon(
             "expected at least three vertices",
         ));
     }
@@ -353,14 +349,12 @@ pub fn extrude(polygon: &[Vec2], depth: f32) -> Result<Arc<MeshAsset>, Primitive
     mesh.finish_with_validated_triangles(cap_triangles)
 }
 
-fn polygon_bounds(polygon: &[Vec2]) -> Result<(Vec2, Vec2, usize), PrimitiveMeshError> {
+fn polygon_bounds(polygon: &[Vec2]) -> Result<(Vec2, Vec2, usize), MeshBuilderError> {
     let (mut min, mut max) = (polygon[0], polygon[0]);
     let mut corner = 0;
     for (index, &point) in polygon.iter().enumerate() {
         if !point.is_finite() {
-            return Err(PrimitiveMeshError::InvalidPolygon(
-                "vertices must be finite",
-            ));
+            return Err(MeshBuilderError::InvalidPolygon("vertices must be finite"));
         }
         if point.x < min.x || (point.x == min.x && point.y < polygon[corner].y) {
             corner = index;
@@ -369,18 +363,18 @@ fn polygon_bounds(polygon: &[Vec2]) -> Result<(Vec2, Vec2, usize), PrimitiveMesh
         max = max.max(point);
     }
     if min.x == max.x || min.y == max.y {
-        return Err(PrimitiveMeshError::InvalidPolygon("area must be nonzero"));
+        return Err(MeshBuilderError::InvalidPolygon("area must be nonzero"));
     }
     Ok((min, max, corner))
 }
 
-fn validate_outline(polygon: &[Vec2], axis: usize) -> Result<bool, PrimitiveMeshError> {
+fn validate_outline(polygon: &[Vec2], axis: usize) -> Result<bool, MeshBuilderError> {
     let count = polygon.len();
     let mut weakly_convex = true;
     let mut turns_past_positive_x = 0;
     for (slot, (start, end)) in polygon_edges(polygon).enumerate() {
         if start == end {
-            return Err(PrimitiveMeshError::InvalidPolygon(
+            return Err(MeshBuilderError::InvalidPolygon(
                 "consecutive vertices coincide",
             ));
         }
@@ -389,7 +383,7 @@ fn validate_outline(polygon: &[Vec2], axis: usize) -> Result<bool, PrimitiveMesh
         if turn == 0.0
             && (before.as_dvec2() - start.as_dvec2()).dot(end.as_dvec2() - start.as_dvec2()) > 0.0
         {
-            return Err(PrimitiveMeshError::SelfIntersectingPolygon);
+            return Err(MeshBuilderError::SelfIntersectingPolygon);
         }
         weakly_convex &= turn >= 0.0;
         turns_past_positive_x += usize::from(!upper_half(before, start) && upper_half(start, end));
@@ -401,7 +395,7 @@ fn validate_outline(polygon: &[Vec2], axis: usize) -> Result<bool, PrimitiveMesh
         return if turns_past_positive_x == 1 {
             Ok(true)
         } else {
-            Err(PrimitiveMeshError::SelfIntersectingPolygon)
+            Err(MeshBuilderError::SelfIntersectingPolygon)
         };
     }
     validate_polygon_intersections(polygon, axis)?;
@@ -419,7 +413,7 @@ struct PolygonEdge {
     max: Vec2,
 }
 
-fn validate_polygon_intersections(polygon: &[Vec2], axis: usize) -> Result<(), PrimitiveMeshError> {
+fn validate_polygon_intersections(polygon: &[Vec2], axis: usize) -> Result<(), MeshBuilderError> {
     let count = polygon.len();
     let mut edges = Vec::new();
     edges.try_reserve_exact(count)?;
@@ -457,7 +451,7 @@ fn validate_polygon_intersections(polygon: &[Vec2], axis: usize) -> Result<(), P
                 orient2d(other_start, other_end, start),
                 orient2d(other_start, other_end, end),
             ) {
-                return Err(PrimitiveMeshError::SelfIntersectingPolygon);
+                return Err(MeshBuilderError::SelfIntersectingPolygon);
             }
         }
     }
@@ -468,7 +462,7 @@ fn append_extrusion_cap_triangles(
     mesh: &mut MeshBuilder,
     outline: &[Vec2],
     weakly_convex: bool,
-) -> Result<(), PrimitiveMeshError> {
+) -> Result<(), MeshBuilderError> {
     let count = outline.len();
     let mut nonconvex = BTreeSet::new();
     if !weakly_convex {
@@ -535,7 +529,7 @@ fn append_extrusion_cap_triangles(
             ring.rotate_left(1);
             rejected += 1;
             if rejected == ring.len() {
-                return Err(PrimitiveMeshError::InvalidPolygon(
+                return Err(MeshBuilderError::InvalidPolygon(
                     "could not triangulate the outline",
                 ));
             }
@@ -548,7 +542,7 @@ fn is_concave_ear(
     corners: [usize; 3],
     nonconvex: &BTreeSet<usize>,
     remaining: &mut usize,
-) -> Result<bool, PrimitiveMeshError> {
+) -> Result<bool, MeshBuilderError> {
     let [previous, tip, next] = corners.map(|index| outline[index]);
     for &index in nonconvex {
         spend_polygon_check(remaining)?;
@@ -566,10 +560,10 @@ fn is_concave_ear(
     Ok(true)
 }
 
-fn spend_polygon_check(remaining: &mut usize) -> Result<(), PrimitiveMeshError> {
+fn spend_polygon_check(remaining: &mut usize) -> Result<(), MeshBuilderError> {
     *remaining = remaining
         .checked_sub(1)
-        .ok_or(PrimitiveMeshError::TessellationLimit)?;
+        .ok_or(MeshBuilderError::TessellationLimit)?;
     Ok(())
 }
 
@@ -684,20 +678,16 @@ fn straddles(first: f64, second: f64) -> bool {
     first.min(second) <= 0.0 && first.max(second) >= 0.0
 }
 
-fn bounded_vertices(count: Option<u64>) -> Result<usize, PrimitiveMeshError> {
+fn bounded_vertices(count: Option<u64>) -> Result<usize, MeshBuilderError> {
     count
         .filter(|&count| count <= MAX_PRIMITIVE_VERTICES)
         .map(|count| count as usize)
-        .ok_or(PrimitiveMeshError::TessellationLimit)
+        .ok_or(MeshBuilderError::TessellationLimit)
 }
 
-fn validate_segments(
-    count: u32,
-    name: &'static str,
-    minimum: u32,
-) -> Result<(), PrimitiveMeshError> {
+fn validate_segments(count: u32, name: &'static str, minimum: u32) -> Result<(), MeshBuilderError> {
     if count < minimum {
-        return Err(PrimitiveMeshError::TooFewSegments(name, minimum));
+        return Err(MeshBuilderError::TooFewSegments(name, minimum));
     }
     Ok(())
 }

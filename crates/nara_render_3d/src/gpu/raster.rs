@@ -283,7 +283,7 @@ impl DeviceData {
         let resolves = graph.has_write(texture::RESOLVE_COLOR);
         let mut attachments = ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, true)?;
         attachments.preserve_color = later_after_scene_color_opaque;
-        let scene_color = (Some(graph.read(texture::OPAQUE_COLOR)?.target.view), None);
+        let scene_color = (Some(graph.read(texture::OPAQUE_COLOR)?), None);
         self.record_color(
             context,
             record,
@@ -322,15 +322,7 @@ impl DeviceData {
         let mut attachments =
             ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, writes_depth)?;
         attachments.depth_write = false;
-        let snapshot = record
-            .batches
-            .uses_scene_color
-            .then(|| {
-                graph
-                    .read(texture::OPAQUE_COLOR)
-                    .map(|read| read.target.view)
-            })
-            .transpose()?;
+        let snapshot = opaque_scene_color(graph, record.batches.uses_scene_color)?;
         let mut batches = record.batches.transparent();
         let mut ordered = Vec::new();
         let sort_depth = |batch: &DrawBatch| {
@@ -399,7 +391,7 @@ impl DeviceData {
                 let draw = &record.scene.instances.draws[glass[0].draw];
                 let material = record.scene.instances.materials.get(draw.material);
                 let depth_write = material.alpha.blend().is_none();
-                let mips = Some(mips.target.view);
+                let mips = Some(mips);
                 let scene_color = if material.custom.is_some() {
                     (mips, None)
                 } else {
@@ -551,6 +543,15 @@ impl DeviceData {
         context.record_world_instances(batches.iter().map(|batch| batch.instances.len()).sum());
         Ok(())
     }
+}
+
+pub(super) fn opaque_scene_color(
+    graph: ViewPassResources<'_>,
+    required: bool,
+) -> Result<Option<nara_render_core::gpu::GraphTexture<'_>>, WgpuRenderError> {
+    required
+        .then(|| graph.read(texture::OPAQUE_COLOR))
+        .transpose()
 }
 
 pub(super) struct FeatureStageRecord<'a> {

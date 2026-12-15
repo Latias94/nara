@@ -10,7 +10,9 @@ pub use nara_render_data::{InkCreaseSettings3d, PainterlySettings3d};
 pub use stylized::{InkCreasePass3d, PainterlyPass3d};
 
 pub mod prelude {
-    pub use crate::{InkCreasePass3d, InkCreaseSettings3d, PainterlyPass3d, PainterlySettings3d};
+    pub use crate::{
+        InkCreasePass3d, InkCreaseSettings3d, MultiPassEffect, PainterlyPass3d, PainterlySettings3d,
+    };
 }
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_render_3d::{Gpu3dPass, RENDER_3D_CORE_PLUGIN_ID, Render3dShared};
@@ -58,7 +60,6 @@ pub enum CameraPostProcessRegistrationError {
     Registration(#[from] WgpuRenderError),
 }
 
-#[allow(dead_code)]
 mod builtin {
     include!(concat!(env!("OUT_DIR"), "/builtins.rs"));
 }

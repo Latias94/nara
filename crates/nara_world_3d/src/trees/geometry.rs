@@ -10,10 +10,7 @@ use nara_core::{DeterministicRng, Vec2, Vec3, Vec4};
 
 use nara_render_data::geometry::{EllipsoidNormalProxy3d, MeshBuilder3d};
 
-use super::{
-    CANOPY_ALPHA_CUTOFF, TreeGenerationError, TreeParams, TreePreset, TreeSpecies3d, color_vec,
-    phenology::{canopy_colors, is_needle},
-};
+use super::{CANOPY_ALPHA_CUTOFF, TreeGenerationError, TreeParams, TreeSpecies3d, color_vec};
 
 pub const PART_BARK: u32 = 1;
 pub const PART_LEAF: u32 = 2;
@@ -76,23 +73,17 @@ struct Crown {
 }
 
 impl Crown {
-    fn for_preset(preset: TreePreset) -> Self {
-        let (start, end, bend, frond_aspect) = match preset {
-            TreePreset::Oak => (0.31, 0.88, 0.13, 0.82),
-            TreePreset::Pine => (0.24, 0.94, 0.06, 0.48),
-            TreePreset::Ash => (0.43, 0.89, 0.20, 0.69),
-            TreePreset::Aspen => (0.40, 0.93, 0.12, 0.80),
-            TreePreset::Sakura => (0.30, 0.80, -0.34, 0.90),
-            TreePreset::Species(species) => match species {
-                TreeSpecies3d::Oak => return Self::for_preset(TreePreset::Oak),
-                TreeSpecies3d::Pine => return Self::for_preset(TreePreset::Pine),
-                TreeSpecies3d::Ash => return Self::for_preset(TreePreset::Ash),
-                TreeSpecies3d::Birch => return Self::for_preset(TreePreset::Aspen),
-                TreeSpecies3d::Yamazakura => (0.29, 0.83, -0.20, 0.90),
-                TreeSpecies3d::Momiji => (0.27, 0.79, -0.17, 0.94),
-                TreeSpecies3d::Sugi => (0.18, 0.95, 0.09, 0.57),
-                TreeSpecies3d::Willow => (0.43, 0.92, -0.82, 0.52),
-            },
+    fn for_species(species: TreeSpecies3d) -> Self {
+        use TreeSpecies3d::*;
+        let (start, end, bend, frond_aspect) = match species {
+            Oak => (0.31, 0.88, 0.13, 0.82),
+            Pine => (0.24, 0.94, 0.06, 0.48),
+            Ash => (0.43, 0.89, 0.20, 0.69),
+            Aspen | Birch => (0.40, 0.93, 0.12, 0.80),
+            Yamazakura => (0.29, 0.83, -0.20, 0.90),
+            Momiji => (0.27, 0.79, -0.17, 0.94),
+            Sugi => (0.18, 0.95, 0.09, 0.57),
+            Willow => (0.43, 0.92, -0.82, 0.52),
         };
         Self {
             start,
@@ -132,7 +123,7 @@ impl TreeBranch {
 pub(super) fn grow(params: &TreeParams) -> BranchSkeleton {
     let mut growth = Growth {
         params,
-        crown: Crown::for_preset(params.preset),
+        crown: Crown::for_species(params.species),
         skeleton: BranchSkeleton {
             branches: Vec::new(),
             clusters: Vec::new(),
@@ -150,6 +141,7 @@ struct Growth<'a> {
 
 impl Growth<'_> {
     fn grow(&mut self, rng: DeterministicRng) {
+        use TreeSpecies3d::*;
         let p = self.params;
         let mut leader = rng.fork_label("leader");
         let azimuth = leader.next_f32_unit();
@@ -175,7 +167,7 @@ impl Growth<'_> {
         let total = p.branch_count;
         for index in 0..total {
             let mut branch_rng = rng.fork_u64(u64::from(index));
-            let (fraction, mut turn) = if is_needle(p.preset) {
+            let (fraction, mut turn) = if p.species.is_needle() {
                 let whorl = index / 4;
                 let whorls = total.div_ceil(4);
                 (
@@ -190,22 +182,14 @@ impl Growth<'_> {
             };
             turn += azimuth + branch_rng.range_f32(-0.06, 0.06);
             let t = self.crown.start + (self.crown.end - self.crown.start) * fraction;
-            let reach = match p.preset {
-                TreePreset::Oak => 0.30 + fraction * (0.21 - 0.40 * fraction),
-                TreePreset::Pine => 0.32 - 0.28 * fraction,
-                TreePreset::Ash => 0.23 + fraction * (0.21 - 0.30 * fraction),
-                TreePreset::Aspen => 0.19 - 0.11 * fraction,
-                TreePreset::Sakura => 0.44 - 0.23 * fraction,
-                TreePreset::Species(TreeSpecies3d::Yamazakura | TreeSpecies3d::Momiji) => {
-                    0.43 - 0.20 * fraction
-                }
-                TreePreset::Species(TreeSpecies3d::Sugi) => 0.25 - 0.225 * fraction,
-                TreePreset::Species(TreeSpecies3d::Pine) => 0.32 - 0.28 * fraction,
-                TreePreset::Species(TreeSpecies3d::Birch) => 0.19 - 0.11 * fraction,
-                TreePreset::Species(TreeSpecies3d::Ash) => {
-                    0.23 + fraction * (0.21 - 0.30 * fraction)
-                }
-                TreePreset::Species(_) => 0.32 + fraction * (0.25 - 0.45 * fraction),
+            let reach = match p.species {
+                Oak => 0.30 + fraction * (0.21 - 0.40 * fraction),
+                Pine => 0.32 - 0.28 * fraction,
+                Ash => 0.23 + fraction * (0.21 - 0.30 * fraction),
+                Aspen | Birch => 0.19 - 0.11 * fraction,
+                Yamazakura | Momiji => 0.43 - 0.20 * fraction,
+                Sugi => 0.25 - 0.225 * fraction,
+                Willow => 0.32 + fraction * (0.25 - 0.45 * fraction),
             };
             let length = p.height * reach * branch_rng.range_f32(0.83, 1.13);
             let angle = p.branch_angle_deg + branch_rng.range_f32(-9.0, 9.0) * p.gnarliness;
@@ -259,13 +243,8 @@ impl Growth<'_> {
             let direction = branch.velocity(t).normalize();
             let turn = fork.next_f32_unit();
             let lateral = radial(turn);
-            let rise = if self.params.preset == TreePreset::Sakura {
-                0.15
-            } else {
-                0.47
-            };
             let heading =
-                (direction * 0.64 + lateral * 0.73 + Vec3::Y * rise).normalize_or(lateral);
+                (direction * 0.64 + lateral * 0.73 + Vec3::Y * 0.47).normalize_or(lateral);
             let length = branch.span.length() * fork.range_f32(0.32, 0.53);
             let radius = (branch.radius(t) * fork.range_f32(0.44, 0.62)).min(length * 0.18);
             let twig = TreeBranch {
@@ -304,7 +283,7 @@ impl Growth<'_> {
             seed: rng.next_u64(),
         };
         self.skeleton.clusters.push(cluster.clone());
-        if self.params.preset == TreePreset::Species(TreeSpecies3d::Yamazakura) {
+        if self.params.species == TreeSpecies3d::Yamazakura {
             self.skeleton.clusters.push(CanopyCluster {
                 cluster_id: cluster_id(
                     self.params.seed,
@@ -348,7 +327,7 @@ pub(super) fn build(
     }
     let bark = MeshBuilder3d::from_mesh(&tree.bark.finish()?)?.build()?;
     let mut canopy = MeshBuilder3d::new();
-    let aspect = Crown::for_preset(params.preset).frond_aspect;
+    let aspect = Crown::for_species(params.species).frond_aspect;
     let crown = EllipsoidNormalProxy3d {
         center: Vec3::Y * params.height * 0.74,
         radii: Vec3::new(0.38, 0.43, 0.38) * params.height,
@@ -685,30 +664,24 @@ pub(super) fn textures(params: &TreeParams) -> Result<[ImageAsset; 3], ImageAsse
 }
 
 fn bark_texels(params: &TreeParams, seed: u32) -> (Vec<Vec4>, Vec<Vec4>) {
+    use TreeSpecies3d::*;
     let size = TEXTURE_SIZE;
     let base = color_vec(params.bark_color).truncate();
     let mut height = Vec::with_capacity(size * size);
     let mut albedo = Vec::with_capacity(size * size);
-    let preset = match params.preset {
-        TreePreset::Species(TreeSpecies3d::Pine | TreeSpecies3d::Sugi) => TreePreset::Pine,
-        TreePreset::Species(TreeSpecies3d::Birch) => TreePreset::Aspen,
-        TreePreset::Species(TreeSpecies3d::Ash) => TreePreset::Ash,
-        TreePreset::Species(TreeSpecies3d::Yamazakura) => TreePreset::Sakura,
-        preset => preset,
-    };
     for y in 0..size {
         for x in 0..size {
             let uv = (Vec2::new(x as f32, y as f32) + 0.5) / size as f32;
             let warp = periodic_noise(uv, [7, 5], seed) - 0.5;
             let fiber = periodic_noise(uv, [47, 9], seed ^ 0x8f04_7a11);
             let grain = periodic_noise(uv, [96, 107], seed ^ 0x43e2_a9b3);
-            let (relief, shade) = match preset {
-                TreePreset::Oak | TreePreset::Species(_) => {
+            let (relief, shade) = match params.species {
+                Oak | Willow | Momiji => {
                     let furrow = fold(14.0 * uv.x + 1.1 * warp + 0.20 * fiber);
                     let plate = smooth(0.035, 0.53, furrow) * (0.77 + 0.23 * fiber);
                     (0.78 * plate, 0.19 + 0.92 * plate)
                 }
-                TreePreset::Pine => {
+                Pine | Sugi => {
                     let row = uv.y * 18.0 + warp * 0.66;
                     let col = uv.x * 10.0 + row.floor().rem_euclid(2.0) * 0.5 + warp * 0.46;
                     let plate = sin_cos_turns(col.rem_euclid(1.0) * 0.5).0
@@ -716,13 +689,13 @@ fn bark_texels(params: &TreeParams, seed: u32) -> (Vec<Vec4>, Vec<Vec4>) {
                     let scale = smooth(0.015, 0.72, plate) * (0.72 + 0.28 * fiber);
                     (0.64 * scale, 0.29 + 1.03 * scale)
                 }
-                TreePreset::Ash => {
+                Ash => {
                     let ridge = fold(uv.x * 24.0 + 0.62 * warp + 0.13 * fiber);
                     let crossgrain = 0.79 + 0.21 * fold(uv.y * 15.0 + uv.x * 9.0 + warp);
                     let ribs = smooth(0.0, 0.63, ridge) * crossgrain;
                     (0.50 * ribs, 0.37 + 0.85 * ribs)
                 }
-                TreePreset::Aspen => {
+                Aspen | Birch => {
                     let slit = lenticel(uv, [11, 26], seed);
                     let paper = fold(uv.y * 5.0 + warp * 0.25);
                     (
@@ -730,7 +703,7 @@ fn bark_texels(params: &TreeParams, seed: u32) -> (Vec<Vec4>, Vec<Vec4>) {
                         0.91 + 0.20 * paper - 0.85 * slit,
                     )
                 }
-                TreePreset::Sakura => {
+                Yamazakura => {
                     let band = smooth(0.10, 0.83, fold(uv.y * 12.0 + warp * 0.55));
                     let slit = lenticel(uv, [9, 19], seed);
                     (0.43 * band - 0.16 * slit, 0.31 + 0.58 * band + 0.15 * slit)
@@ -799,19 +772,18 @@ fn lenticel(uv: Vec2, [nx, ny]: [i32; 2], seed: u32) -> f32 {
 
 struct CanopyTexture {
     pixels: Vec<Vec4>,
-    preset: TreePreset,
+    species: TreeSpecies3d,
     leaf: Vec3,
     tip: Vec3,
 }
 
 impl CanopyTexture {
     fn new(params: &TreeParams) -> Self {
-        let (leaf, tip) = canopy_colors(params.preset, params.leaf_color, params.leaf_tip_color);
-        let leaf = color_vec(leaf).truncate();
-        let tip = color_vec(tip).truncate();
+        let leaf = color_vec(params.leaf_color).truncate();
+        let tip = color_vec(params.leaf_tip_color).truncate();
         Self {
             pixels: vec![leaf.lerp(tip, 0.38).extend(0.0); TEXTURE_SIZE * TEXTURE_SIZE],
-            preset: params.preset,
+            species: params.species,
             leaf,
             tip,
         }
@@ -819,12 +791,12 @@ impl CanopyTexture {
 
     fn grow(mut self, mut rng: DeterministicRng) -> Vec<Vec4> {
         let root = Vec2::new(128.0, 226.0);
+        let pine = self.species.is_needle();
         for (x, y) in [(68.0, 66.0), (132.0, 25.0), (188.0, 74.0)] {
             let tip = Vec2::new(x + rng.range_f32(-9.0, 9.0), y + rng.range_f32(-7.0, 7.0));
             let start = root.lerp(tip, rng.range_f32(0.01, 0.25));
             let along = (tip - start).normalize();
             let across = Vec2::new(-along.y, along.x);
-            let pine = is_needle(self.preset);
             let stem = self.leaf.lerp(self.tip, 0.15) * 0.67;
             self.stem(start, tip, if pine { 1.8 } else { 1.25 }, stem);
             let pairs = if pine { 12 } else { 5 };
@@ -835,13 +807,7 @@ impl CanopyTexture {
                     let direction = (along * rng.range_f32(0.36, 0.81) + across * side).normalize();
                     let length = rng.range_f32(34.0, 52.0) * (1.13 - 0.42 * t);
                     let shade = rng.range_f32(0.18, 0.69);
-                    if self.preset == TreePreset::Sakura {
-                        let center = base + direction * (length * 0.62);
-                        self.stem(base, center, 1.0, stem);
-                        self.blossom(center, length * 0.41, shade, rng.next_f32_unit());
-                    } else {
-                        self.leaflet(base, direction, length, shade);
-                    }
+                    self.leaflet(base, direction, length, shade);
                 }
             }
         }
@@ -860,23 +826,25 @@ impl CanopyTexture {
     fn leaflet(&mut self, base: Vec2, direction: Vec2, length: f32, shade: f32) {
         let leaf = self.leaf;
         let tip = self.tip;
-        let preset = self.preset;
+        let species = self.species;
         self.paint(base + direction * (length * 0.5), length * 0.60, |p| {
             let d = p - base;
             let along = d.dot(direction);
             let side = direction.perp_dot(d);
             let t = (along / length).clamp(0.0, 1.0);
             let profile = 4.0 * t * (1.0 - t);
-            let half_width = match preset {
-                TreePreset::Oak => {
+            let half_width = match species {
+                TreeSpecies3d::Oak => {
                     length * 0.32 * profile.sqrt() * (0.79 + 0.21 * sin_cos_turns(t * 3.4).1)
                 }
-                preset if is_needle(preset) => (0.9 + 0.028 * length) * (1.0 - t).sqrt(),
-                TreePreset::Species(TreeSpecies3d::Willow) => length * 0.13 * profile.sqrt(),
-                TreePreset::Species(TreeSpecies3d::Momiji) => {
+                TreeSpecies3d::Pine | TreeSpecies3d::Sugi => {
+                    (0.9 + 0.028 * length) * (1.0 - t).sqrt()
+                }
+                TreeSpecies3d::Willow => length * 0.13 * profile.sqrt(),
+                TreeSpecies3d::Momiji => {
                     length * 0.46 * profile.sqrt() * (0.70 + 0.30 * sin_cos_turns(t * 3.5).1)
                 }
-                TreePreset::Ash => length * 0.18 * profile * (0.93 + 0.07 * fold(t * 9.0)),
+                TreeSpecies3d::Ash => length * 0.18 * profile * (0.93 + 0.07 * fold(t * 9.0)),
                 _ => length * 0.38 * profile.sqrt() * (1.05 - 0.54 * t),
             };
             let edge = (half_width - side.abs()).min(along).min(length - along);
@@ -885,31 +853,6 @@ impl CanopyTexture {
             let midtone = shade + t * 0.23 + 0.17 * midrib;
             let side_shade = if side > 0.0 { 1.0 } else { 0.83 };
             (leaf.lerp(tip, midtone) * side_shade).extend(alpha)
-        });
-    }
-
-    fn blossom(&mut self, center: Vec2, radius: f32, shade: f32, turn: f32) {
-        let petal = self.leaf.lerp(self.tip, 0.63 + 0.31 * shade);
-        let heart = self.leaf;
-        let petals = std::array::from_fn::<_, 5, _>(|i| {
-            let (sin, cos) = sin_cos_turns(turn + i as f32 * 0.2);
-            Vec2::new(cos, sin)
-        });
-        self.paint(center, radius * 1.18, |p| {
-            let delta = p - center;
-            let mut edge: f32 = -radius;
-            for axis in petals {
-                let along = delta.dot(axis) - radius * 0.50;
-                let across = axis.perp_dot(delta);
-                let disk = Vec2::new(along, across * 1.19).length();
-                edge = edge.max(radius * 0.54 - disk);
-            }
-            let radial = delta.length() / radius;
-            let stamen = (1.0 - smooth(0.08, 0.16, radial)) * 0.73;
-            let color = heart
-                .lerp(petal, smooth(0.0, 0.80, radial))
-                .lerp(Vec3::new(0.98, 0.66, 0.26), stamen);
-            color.extend((edge + 0.5).clamp(0.0, 1.0))
         });
     }
 

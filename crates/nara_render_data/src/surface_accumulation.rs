@@ -13,6 +13,7 @@ pub struct SurfaceAccumulation3d {
     pub cascade_extents_m: [f32; 3],
     pub resolution: u32,
     /// Exponential response time constants in seconds, ordered snow, wetness, litter, frost.
+    /// A zero accumulation time raises that channel to its target immediately.
     pub accumulation_seconds: Vec4,
     pub melt_dry_seconds: Vec4,
     pub slope_falloff: f32,
@@ -63,16 +64,17 @@ impl SurfaceAccumulation3d {
                 "256 through 1024",
             ));
         }
-        for (field, values) in [
-            ("accumulation_seconds", self.accumulation_seconds),
-            ("melt_dry_seconds", self.melt_dry_seconds),
-        ] {
-            if values.min_element() <= 0.0 || !values.is_finite() {
-                return Err(ComponentCodecError::invalid_field(
-                    field,
-                    "positive finite seconds",
-                ));
-            }
+        if self.accumulation_seconds.min_element() < 0.0 || !self.accumulation_seconds.is_finite() {
+            return Err(ComponentCodecError::invalid_field(
+                "accumulation_seconds",
+                "nonnegative finite seconds",
+            ));
+        }
+        if self.melt_dry_seconds.min_element() <= 0.0 || !self.melt_dry_seconds.is_finite() {
+            return Err(ComponentCodecError::invalid_field(
+                "melt_dry_seconds",
+                "positive finite seconds",
+            ));
         }
         Ok(())
     }

@@ -1,11 +1,17 @@
 use std::cmp::Ordering;
 
+const WGSL_LINE_BREAKS: [char; 7] = [
+    '\n', '\r', '\u{000B}', '\u{000C}', '\u{0085}', '\u{2028}', '\u{2029}',
+];
+
 /// Asserts that WGSL float literals fit within strict `f32::MAX` before rounding.
 /// Accepts decimal and hexadecimal WGSL literals, including abstract floats.
 pub fn assert_wgsl_float_literals_fit_f32(name: &str, mut wgsl: &str) {
     while let Some(&first) = wgsl.as_bytes().first() {
         if wgsl.starts_with("//") {
-            wgsl = wgsl.split_once('\n').map_or("", |(_, rest)| rest);
+            wgsl = wgsl
+                .split_once(WGSL_LINE_BREAKS)
+                .map_or("", |(_, rest)| rest);
         } else if let Some(rest) = wgsl.strip_prefix("/*") {
             wgsl = skip_block_comment(rest);
         } else if first.is_ascii_digit()
@@ -65,24 +71,28 @@ fn number(source: &str) -> (usize, bool) {
         ("", rest, false)
     };
     let marker = if radix == 16 { ['p', 'P'] } else { ['e', 'E'] };
-    let (exponent, rest, has_exponent) = if let Some(after_marker) = rest.strip_prefix(marker) {
-        let unsigned = after_marker
-            .strip_prefix(['+', '-'])
-            .unwrap_or(after_marker);
-        let rest = unsigned.trim_start_matches(|ch: char| ch.is_ascii_digit());
-        let exponent = &after_marker[..after_marker.len() - rest.len()];
-        // Exponents outside i64 already determine the range of a nonzero significand.
-        let value = exponent.parse::<i64>().unwrap_or_else(|_| {
-            if exponent.starts_with('-') {
-                i64::MIN
-            } else {
-                i64::MAX
+    let (exponent, rest, has_exponent) = rest
+        .strip_prefix(marker)
+        .and_then(|after_marker| {
+            let unsigned = after_marker
+                .strip_prefix(['+', '-'])
+                .unwrap_or(after_marker);
+            let rest = unsigned.trim_start_matches(|ch: char| ch.is_ascii_digit());
+            if rest.len() == unsigned.len() {
+                return None;
             }
-        });
-        (value, rest, true)
-    } else {
-        (0, rest, false)
-    };
+            let exponent = &after_marker[..after_marker.len() - rest.len()];
+            // Exponents outside i64 already determine the range of a nonzero significand.
+            let value = exponent.parse::<i64>().unwrap_or_else(|_| {
+                if exponent.starts_with('-') {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                }
+            });
+            Some((value, rest, true))
+        })
+        .unwrap_or((0, rest, false));
     let float_suffix = (radix == 10 || has_exponent) && rest.starts_with(['f', 'h']);
     let length = source.len() - rest.len() + usize::from(float_suffix);
     if !has_point && !has_exponent && !float_suffix {
@@ -150,5 +160,42 @@ mod tests {
             "comments",
             "a123 /* /* nested */ 1e99 */ // 1e99\n.3e39",
         );
+    }
+
+    #[test]
+    fn line_comments_end_at_each_wgsl_line_break() {
+        for (name, line_break) in [
+            ("line feed", '\n'),
+            ("carriage return", '\r'),
+            ("vertical tab", '\u{000B}'),
+            ("form feed", '\u{000C}'),
+            ("next line", '\u{0085}'),
+            ("line separator", '\u{2028}'),
+            ("paragraph separator", '\u{2029}'),
+        ] {
+            assert_wgsl_float_literals_fit_f32(name, &format!("// .4e39{line_break}.3e39"));
+            let result = std::panic::catch_unwind(|| {
+                assert_wgsl_float_literals_fit_f32(name, &format!("// ignored{line_break}.4e39"));
+            });
+            assert!(result.is_err(), "literal after {name} was skipped");
+        }
+    }
+
+    #[test]
+    fn exponents_require_an_ascii_digit_after_the_marker_and_optional_sign() {
+        for (source, significand) in [
+            ("12e", "12"),
+            ("12eidentifier", "12"),
+            ("12E+", "12"),
+            (".4e-\u{0661}", ".4"),
+            ("0x1p", "0x1"),
+            ("0x1.8P-", "0x1.8"),
+            ("0X1P+\u{0661}", "0X1"),
+        ] {
+            assert_eq!(number(source), (significand.len(), true), "{source}");
+        }
+        for (source, literal) in [(".4E+39;", ".4E+39"), ("0x1p+128;", "0x1p+128")] {
+            assert_eq!(number(source), (literal.len(), false), "{source}");
+        }
     }
 }

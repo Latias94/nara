@@ -176,7 +176,7 @@ fn cliff() -> Terrain3d {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn steep_terrain_uses_triplanar_albedo_normal_and_roughness_ao_arrays() {
+fn steep_terrain_uses_triplanar_albedo_normal_and_ao_roughness_height_arrays() {
     let mut world = World::new();
     world.init_resource::<AssetServer>();
     world.init_resource::<Assets<ImageAsset>>();
@@ -191,11 +191,11 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_roughness_ao_arrays() {
         .id();
     let (albedo, albedo_handle) = install_image(&mut world, 1);
     let (normal, normal_handle) = install_image(&mut world, 2);
-    let (roughness_ao, roughness_ao_handle) = install_image(&mut world, 3);
+    let (ao_roughness_height, ao_roughness_height_handle) = install_image(&mut world, 3);
     let mut terrain = cliff();
-    terrain.settings.layers[3].base_color_texture = Some(albedo);
-    terrain.settings.layers[3].normal_texture = Some(normal);
-    terrain.settings.layers[3].roughness_ao_texture = Some(roughness_ao);
+    terrain.settings.layers[3].albedo_texture = Some(albedo.into());
+    terrain.settings.layers[3].normal_texture = Some(normal.into());
+    terrain.settings.layers[3].ao_roughness_height_texture = Some(ao_roughness_height.into());
     let terrain = world
         .spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY))
         .id();
@@ -214,7 +214,7 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_roughness_ao_arrays() {
         (albedo_handle, ImageFormat::Bc7, ImageColorSpace::Srgb, 0x40),
         (normal_handle, ImageFormat::Bc5, ImageColorSpace::Linear, 0),
         (
-            roughness_ao_handle,
+            ao_roughness_height_handle,
             ImageFormat::Bc7,
             ImageColorSpace::Linear,
             0x40,
@@ -288,14 +288,14 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_roughness_ao_arrays() {
     world.get_mut::<Terrain3d>(terrain).unwrap().settings.layers[3].triplanar_slope_threshold =
         0.35;
 
-    set_texel(&mut world, roughness_ao_handle, [255, 38, 255, 255]);
+    set_texel(&mut world, ao_roughness_height_handle, [38, 255, 255, 255]);
     let (occluded, _) = probe.render(&world);
     let ao = probe.pixel(&occluded, 1.0, 1.0);
     assert!(
         upper[0] > ao[0].saturating_add(45),
         "AO must attenuate ambient: {upper:?} to {ao:?}"
     );
-    set_texel(&mut world, roughness_ao_handle, [255; 4]);
+    set_texel(&mut world, ao_roughness_height_handle, [255; 4]);
     world.get_mut::<AmbientLight>(ambient).unwrap().intensity = 0.0;
 
     let light_pose = Transform3d::from_translation(Vec3::Y)
@@ -338,7 +338,7 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_roughness_ao_arrays() {
     world.get_mut::<DirectionalLight>(light).unwrap().intensity = 0.75;
     let (rough, _) = probe.render(&world);
     let rough = probe.pixel(&rough, 1.0, 1.0);
-    set_texel(&mut world, roughness_ao_handle, [89, 255, 255, 255]);
+    set_texel(&mut world, ao_roughness_height_handle, [255, 89, 255, 255]);
     let (smooth, revision_work) = probe.render(&world);
     let smooth_pixel = probe.pixel(&smooth, 1.0, 1.0);
     assert!(
@@ -347,7 +347,7 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_roughness_ao_arrays() {
     );
     assert_eq!(
         revision_work.created_texture_calls, 1,
-        "only the changed roughness-AO array should upload: {revision_work:?}"
+        "only the changed AO/roughness/height array should upload: {revision_work:?}"
     );
     for _ in 0..3 {
         let (steady_pixels, steady) = probe.render(&world);
@@ -407,7 +407,7 @@ fn terrain_array_retries_under_the_segmented_staging_budget() {
     });
     let (albedo, handle) = install_image(&mut world, 4);
     let mut terrain = cliff();
-    terrain.settings.layers[3].base_color_texture = Some(albedo);
+    terrain.settings.layers[3].albedo_texture = Some(albedo.into());
     world.spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY));
     let pose = Transform3d::from_translation(Vec3::NEG_X * 16.0)
         .try_looking_at(Vec3::ZERO, Vec3::Y)
@@ -493,7 +493,7 @@ fn terrain_normal_detail_keeps_its_slope_under_non_uniform_and_mirrored_scale() 
         Terrain3d::new(Heightfield3dAsset::flat(SAMPLES, SAMPLES, Vec2::splat(8.0), 0.0).unwrap());
     terrain.settings.layers[0] = TerrainLayer3d {
         base_color: Color::rgb(0.55, 0.55, 0.55),
-        normal_texture: Some(normal),
+        normal_texture: Some(normal.into()),
         uv_scale: 0.0,
         ..Default::default()
     };

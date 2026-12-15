@@ -1,5 +1,25 @@
 use super::*;
 
+#[test]
+fn releases_nested_owner_and_late_drop_resources_without_collect() {
+    use std::rc::Rc;
+
+    use browser_retirement::{defer, enter, leave};
+
+    for _ in 0..3 {
+        let resource = Rc::new(());
+        enter();
+        enter();
+        defer(resource.clone());
+        leave();
+        assert_eq!(Rc::strong_count(&resource), 2);
+        leave();
+        assert_eq!(Rc::strong_count(&resource), 1);
+        defer(resource.clone());
+        assert_eq!(Rc::strong_count(&resource), 1);
+    }
+}
+
 struct LeaseEnd {
     name: &'static str,
     drops: Arc<Mutex<Vec<&'static str>>>,

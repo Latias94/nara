@@ -13,8 +13,8 @@ use nara_render_3d::{
     RenderFeature3dView, WindField3d,
 };
 use nara_render_core::{
-    Extent2d, ExtractedView, RenderFramePacket, RenderViewId, ViewMapping,
-    gpu::{PooledTextureDescriptor, WgpuRenderError},
+    Extent2d, ExtractedView, RenderFramePacket, RenderViewId,
+    gpu::{PooledTextureDescriptor, ViewHistory, WgpuRenderError},
 };
 use nara_render_data::{DayNightSample, RenderLayers};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, WorldOriginOffset3d};
@@ -22,12 +22,15 @@ use nara_scene::{WindPhase3d, WorldWind3d};
 
 use crate::gpu::{
     ComponentQuery, GpuInitialization, VolumeAtmospheres, VolumeInputs, VolumePass, VolumeView,
-    VolumeWind, bounded_celestial_radiance, compute_pipeline, copy_uniform, repeat_linear_sampler,
-    rgb, sampler_entry, sampler_layout, shader_module, texture_entry, texture_layout,
-    uniform_entry, virtual_elapsed, volume_extent, volume_texture, volume_wind,
+    VolumeWind, bounded_celestial_radiance, camera_position, compute_pipeline, copy_uniform,
+    repeat_linear_sampler, rgb, sampler_entry, sampler_layout, shader_module, texture_entry,
+    texture_layout, uniform_entry, virtual_elapsed, volume_extent, volume_texture, volume_wind,
 };
 mod authored;
-use authored::{AuthoredClouds, HeroUniform, Weather};
+#[cfg(test)]
+#[path = "clouds/tests.rs"]
+mod tests;
+use authored::{AuthoredClouds, CloudIdentity, HeroUniform, MAX_HEROES, Weather};
 
 /// A world-wide cloud layer. The enabled layer with the lowest entity index is used.
 pub use nara_render_data::VolumetricClouds3d;
@@ -50,7 +53,7 @@ struct CloudUniform {
     steps: [u32; 4],
     authored_weather: [f32; 4],
     hero_noise_phase: [f32; 4],
-    heroes: [HeroUniform; 8],
+    heroes: [HeroUniform; MAX_HEROES],
 }
 
 const CLOUD_LABEL: &str = "nara_volumetric_clouds";
@@ -123,7 +126,7 @@ impl CloudUniform {
         }
         let (heroes, count) = authored.uniforms(view.view.id, origin, altitude);
         let authored_weather = authored.weather.as_ref().map_or([0.0; 4], |weather| {
-            shadow[3] = weather.blend;
+            shadow[3] = weather.blend();
             weather.uniform(view)
         });
         Self {
@@ -395,35 +398,40 @@ type DirectionalQuery = (
 
 /// Captures the cloud shadow producer before the graph plans its shared texture receivers.
 #[derive(Default)]
-struct CloudShadowLights {
+struct CloudShadowProjections {
     query: Option<(WorldId, QueryState<DirectionalQuery>)>,
-    directions: HashMap<RenderViewId, Vec3>,
+    views: HashMap<RenderViewId, ProjectedLightMask>,
 }
 
-impl CloudShadowLights {
-    fn capture(&mut self, world: &World, frames: &[&RenderFramePacket], enabled: bool) {
-        self.directions.clear();
-        if !enabled {
+impl CloudShadowProjections {
+    fn capture(
+        &mut self,
+        world: &World,
+        frames: &[&RenderFramePacket],
+        origin: WorldOriginOffset3d,
+        clouds: Option<VolumetricClouds3d>,
+    ) {
+        self.views.clear();
+        let Some(clouds) = clouds.filter(|clouds| clouds.shadow_strength > 0.0) else {
             return;
-        }
+        };
         match &mut self.query {
             Some((id, query)) if *id == world.id() => query.update_archetypes(world),
             slot => *slot = QueryState::try_new(world).map(|query| (world.id(), query)),
         }
-        let Some((_, query)) = &self.query else {
-            return;
-        };
-        for view in frames
-            .iter()
-            .flat_map(|frame| frame.views())
-            .filter(|view| view.mapping_3d().is_some())
-        {
+        for view in frames.iter().flat_map(|frame| frame.views()) {
+            let Some(eye) = camera_position(world, view) else {
+                continue;
+            };
             let mask = world
                 .get::<RenderLayers>(view.camera_entity)
                 .copied()
                 .unwrap_or_default();
-            let direction = query
-                .iter_manual(world)
+            let direction = self
+                .query
+                .as_ref()
+                .into_iter()
+                .flat_map(|(_, query)| query.iter_manual(world))
                 .filter_map(|(entity, light, transform)| {
                     if entity
                         .get::<InheritedVisibility>()
@@ -448,10 +456,27 @@ impl CloudShadowLights {
                     // Match CSM selection. If no light requests CSM, project the dominant light.
                     Some(((!light.shadows_enabled, entity.id().to_bits()), direction))
                 })
-                .min_by_key(|(key, _)| *key);
-            if let Some((_, direction)) = direction {
-                self.directions.insert(view.id, direction);
-            }
+                .min_by_key(|(key, _)| *key)
+                .map_or(Vec3::ZERO, |(_, direction)| direction);
+            let [x, _, z] = origin.local_to_world_f64(eye);
+            let [offset_x, _, offset_z] = origin.accumulated_offset;
+            let texel = f64::from(clouds.shadow_extent) / f64::from(SHADOW_SIZE);
+            let corner = |coordinate: f64, offset| {
+                ((coordinate / texel).round() * texel
+                    - offset
+                    - f64::from(clouds.shadow_extent) * 0.5) as f32
+            };
+            self.views.insert(
+                view.id,
+                ProjectedLightMask {
+                    texture: crate::CLOUD_LIGHT_MASK,
+                    origin_xz: Vec2::new(corner(x, offset_x), corner(z, offset_z)),
+                    inv_extent: clouds.shadow_extent.recip(),
+                    strength: clouds.shadow_strength,
+                    // ProjectedLightMask and stock PBR lights both encode direction of travel.
+                    light_direction: direction,
+                },
+            );
         }
     }
 }
@@ -463,10 +488,20 @@ pub struct VolumetricCloudsFeature3d {
     config: Option<VolumetricClouds3d>,
     authored: AuthoredClouds,
     atmospheres: VolumeAtmospheres,
-    shadow_lights: CloudShadowLights,
+    shadows: CloudShadowProjections,
+    history: ViewHistory<CloudIdentity>,
+    world: Option<WorldId>,
     origin: WorldOriginOffset3d,
     elapsed: f64,
     gpu: Option<CloudGpu>,
+}
+
+impl VolumetricCloudsFeature3d {
+    /// Returns the number of eligible hero clouds omitted from the view's eight GPU slots.
+    #[must_use]
+    pub fn hero_cloud_overflow(&self, view: RenderViewId) -> usize {
+        self.authored.overflow(view)
+    }
 }
 
 impl RenderFeature3d for VolumetricCloudsFeature3d {
@@ -480,6 +515,39 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             ..nara_render_3d::FeatureDescriptor::new(
                 nara_render_3d::RenderFeature3dStage::AfterTransparent,
             )
+        }
+    }
+
+    fn begin_frame_extraction(
+        &mut self,
+        world: &World,
+        frames: &[&RenderFramePacket],
+        complete: bool,
+    ) {
+        if self.world.replace(world.id()) != Some(world.id()) {
+            self.history = ViewHistory::default();
+        }
+        self.history
+            .stage_retirements(|camera| world.get_entity(camera).is_ok(), frames, complete);
+    }
+
+    fn finish_frame_extraction(&mut self, submitted: bool) {
+        if submitted {
+            self.history.finish_retirements(true);
+        } else {
+            self.history.abort();
+        }
+    }
+
+    fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        if submitted
+            && frame
+                .image_registration()
+                .is_some_and(|image| !image.is_live())
+        {
+            self.history.retire_target(frame.temporal_target(), None);
+        } else {
+            self.history.finish(frame, submitted);
         }
     }
 
@@ -529,46 +597,9 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         view: &ExtractedView,
         metadata: &mut nara_render_3d::ViewMetadata,
     ) {
-        let projection = (|| {
-            let clouds = self.config?;
-            if clouds.shadow_strength == 0.0 {
-                return None;
-            }
-            let ViewMapping::ThreeD(mapping) = view.mapping else {
-                return None;
-            };
-            let eye = mapping.clip_to_world_matrix().z_axis;
-            let position = mapping.camera_world_position().or_else(|| {
-                if eye.w != 0.0 {
-                    Some(eye.truncate() / eye.w)
-                } else {
-                    mapping.ray(Vec2::ZERO).map(|ray| ray.origin())
-                }
-            })?;
-            let [x, _, z] = self.origin.local_to_world_f64(position);
-            let [offset_x, _, offset_z] = self.origin.accumulated_offset;
-            let texel = f64::from(clouds.shadow_extent) / f64::from(SHADOW_SIZE);
-            let corner = |coordinate: f64, offset| {
-                ((coordinate / texel).round() * texel
-                    - offset
-                    - f64::from(clouds.shadow_extent) * 0.5) as f32
-            };
-            let origin_xz = Vec2::new(corner(x, offset_x), corner(z, offset_z));
-            Some(ProjectedLightMask {
-                texture: crate::CLOUD_LIGHT_MASK,
-                origin_xz,
-                inv_extent: clouds.shadow_extent.recip(),
-                strength: clouds.shadow_strength,
-                // ProjectedLightMask and stock PBR lights both encode direction of travel.
-                light_direction: self
-                    .shadow_lights
-                    .directions
-                    .get(&view.id)
-                    .copied()
-                    .unwrap_or(Vec3::ZERO),
-            })
-        })();
-        if let Some(projection) = projection {
+        if self.config.is_some()
+            && let Some(&projection) = self.shadows.views.get(&view.id)
+        {
             metadata.insert(projection);
         }
     }
@@ -603,7 +634,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
     }
 
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
-        self.authored.extract(world, frames);
+        self.authored.extract(world);
         self.origin = world
             .get_resource::<WorldOriginOffset3d>()
             .copied()
@@ -619,21 +650,21 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
                 clouds
             })
             .or_else(|| {
-                self.authored.has_heroes().then(|| VolumetricClouds3d {
+                self.authored.has_candidates().then(|| VolumetricClouds3d {
                     coverage: 0.0,
                     density: 0.0,
                     ..Default::default()
                 })
-            })
+            });
+        self.shadows
+            .capture(world, frames, self.origin, self.config);
+        self.authored
+            .select_views(world, frames, self.origin, &self.shadows.views);
+        self.config = self
+            .config
             .filter(|clouds| clouds.density > 0.0 || self.authored.has_heroes());
         self.atmospheres
             .capture(world, frames, self.config.is_some());
-        self.shadow_lights.capture(
-            world,
-            frames,
-            self.config
-                .is_some_and(|clouds| clouds.shadow_strength > 0.0),
-        );
         if self.config.is_some() {
             self.elapsed = virtual_elapsed(world, frames);
         }
@@ -665,6 +696,10 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         let (Some(clouds), Some(depth)) = (self.config, view.opaque_depth) else {
             return Ok(());
         };
+        let frame = gpu.frame_packet();
+        let identity = self.authored.identity(view.view.id, self.origin);
+        let matches_history =
+            self.history.previous(frame, view.view, view.temporal) == Some(&identity);
         let extent = volume_extent(view.view, clouds.resolution_scale);
         let mut uniform = CloudUniform::new(
             clouds,
@@ -690,12 +725,15 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
                 wind_field,
             },
             |valid| {
-                uniform.view = uniform
-                    .view
-                    .with_history(valid && !self.authored.weather_changed);
+                uniform.view = uniform.view.with_history(valid && matches_history);
                 uniform
             },
-        )
+        )?;
+        if state.pass.history_written() {
+            self.history
+                .stage(frame, view.view, view.temporal, identity);
+        }
+        Ok(())
     }
 
     fn draw(
@@ -711,5 +749,6 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
 
     fn clear_caches(&mut self) {
         self.gpu = None;
+        self.history = ViewHistory::default();
     }
 }

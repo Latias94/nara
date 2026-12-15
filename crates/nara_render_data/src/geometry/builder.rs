@@ -1,11 +1,9 @@
-use std::collections::TryReserveError;
-
 use nara_asset::model::{
-    Indices, MeshAsset, MeshAssetError, MeshAttributes, MeshAuxVertex, MeshTopology, SubMeshRange,
+    Indices, MeshAsset, MeshAttributes, MeshAuxVertex, MeshTopology, SubMeshRange,
 };
 use nara_core::{Affine3A, Mat4, Vec2, Vec3, Vec4};
 
-use super::PrimitiveMeshError;
+use super::MeshBuilderError;
 
 mod atlas;
 mod normals;
@@ -46,25 +44,6 @@ struct Face {
 pub struct BuiltMesh3d {
     pub mesh: MeshAsset,
     pub material_groups: Vec<u32>,
-}
-
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum MeshBuilderError {
-    #[error("mesh builder requires nonempty static triangle geometry")]
-    UnsupportedMesh,
-    #[error("invalid mesh builder input: {0}")]
-    InvalidInput(&'static str),
-    #[error("triangle {0} has zero area")]
-    DegenerateTriangle(usize),
-    #[error("mesh builder exceeds the u32 vertex or index limit")]
-    IndexLimit,
-    #[error("mesh builder could not allocate geometry: {0}")]
-    Allocation(#[from] TryReserveError),
-    #[error(transparent)]
-    Asset(#[from] MeshAssetError),
-    #[error(transparent)]
-    Primitive(#[from] PrimitiveMeshError),
 }
 
 impl MeshBuilder3d {
@@ -223,16 +202,43 @@ impl MeshBuilder3d {
         Ok(self)
     }
 
-    /// Sets auxiliary lanes without coupling them to primary or lightmap UVs.
-    /// Rows are validated when the mesh is built.
+    /// Sets linear RGBA colors from the current vertex index and builder-space position.
+    pub fn set_vertex_colors(&mut self, mut color: impl FnMut(usize, Vec3) -> Vec4) -> &mut Self {
+        for (index, vertex) in self.vertices.iter_mut().enumerate() {
+            vertex.color = color(index, vertex.position);
+        }
+        self
+    }
+
+    /// Sets primary UVs from the vertex index and position. Regenerates tangents and splits
+    /// vertices shared by mirrored UV islands as needed.
+    pub fn set_uv0(&mut self, mut uv: impl FnMut(usize, Vec3) -> Vec2) -> &mut Self {
+        for (index, vertex) in self.vertices.iter_mut().enumerate() {
+            vertex.uv = uv(index, vertex.position);
+        }
+        self.generate_tangents()
+    }
+
+    /// Sets secondary UVs from the current vertex index and builder-space position.
+    pub fn set_uv1(&mut self, mut uv: impl FnMut(usize, Vec3) -> Vec2) -> &mut Self {
+        for (index, vertex) in self.vertices.iter_mut().enumerate() {
+            vertex.uv1 = Some(uv(index, vertex.position));
+        }
+        self
+    }
+
+    /// Sets auxiliary lanes from the vertex index, position, shading normal, UV0, and existing row.
+    /// Missing rows start with the vertex normal as their geometric normal. Build validates rows.
     pub fn set_auxiliary(
         &mut self,
-        mut value: impl FnMut(usize, Vec3, MeshAuxVertex) -> MeshAuxVertex,
+        mut value: impl FnMut(usize, Vec3, Vec3, Vec2, MeshAuxVertex) -> MeshAuxVertex,
     ) -> &mut Self {
         for (index, vertex) in self.vertices.iter_mut().enumerate() {
             vertex.aux = Some(value(
                 index,
                 vertex.position,
+                vertex.normal,
+                vertex.uv,
                 vertex.aux.unwrap_or_else(|| default_aux(vertex.normal)),
             ));
         }

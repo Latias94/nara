@@ -46,15 +46,17 @@ pub mod prelude {
     pub use crate::gpu::OffscreenRunner;
     #[cfg(feature = "wgpu")]
     pub use crate::gpu::post_process::{
-        BloomMode, BloomSettings, ColorGradingLut, ColorGradingSettings, CustomPostProcess,
-        CustomPostProcessStack, FullscreenMaterial, FullscreenMaterialAppExt, FullscreenShader,
-        FxaaSettings, HdrSettings, LutDomain, PostProcessStage, ScreenFadeSettings,
-        SelectionOutline, SharpenSettings, ToneMapping, VignetteSettings,
+        CustomPostProcess, CustomPostProcessStack, FullscreenMaterial, FullscreenMaterialAppExt,
+        FullscreenShader, PostProcessStage, SelectionOutline,
     };
     #[cfg(feature = "wgpu")]
-    pub use crate::gpu::{GpuTelemetry, RenderShaderErrors};
+    pub use crate::gpu::{GpuTelemetry, RenderMemoryBudget, RenderShaderErrors};
     #[cfg(feature = "runtime")]
     pub use crate::{ClearColor, RenderPlugin, WorldPointer};
+    pub use nara_render_settings::{
+        BloomMode, BloomSettings, ColorGradingLut, ColorGradingSettings, FxaaSettings, HdrSettings,
+        LutDomain, ScreenFadeSettings, SharpenSettings, ToneMapping, VignetteSettings,
+    };
 }
 
 /// Frame capture and presentation hooks for renderer hosts.

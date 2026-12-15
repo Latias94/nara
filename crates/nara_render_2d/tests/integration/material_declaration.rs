@@ -1,4 +1,4 @@
-use nara_render_2d::material::{
+use nara_render_2d::prelude::{
     AlphaMode, Material2dDeclaration, MaterialBindings, MaterialDeclarationError,
     MaterialParameterKind, MaterialParameterLayout, MaterialParameters, MaterialTextureDeclaration,
     MaterialUniformField,

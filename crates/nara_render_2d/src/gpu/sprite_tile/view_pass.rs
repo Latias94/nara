@@ -708,7 +708,7 @@ impl RenderPresentationHook for SpriteTilePass {
 
     fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
         let target = RenderTarget::Window(window);
-        self.lighting.retire_target(target);
+        self.lighting.retire_windows(Some(window));
         self.pending_picks
             .retain(|(pending, _), _| *pending != target);
         if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {
@@ -717,6 +717,7 @@ impl RenderPresentationHook for SpriteTilePass {
     }
 
     fn on_surface_detached(&mut self, world: &mut World) {
+        self.lighting.retire_windows(None);
         self.clear_capture();
         self.pending_picks.clear();
         if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {

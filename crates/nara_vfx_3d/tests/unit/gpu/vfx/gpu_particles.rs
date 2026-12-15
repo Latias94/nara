@@ -6,10 +6,14 @@ use nara_asset::model::{
 };
 use nara_core::{Color, Vec2};
 use nara_render_core::{
-    Extent2d, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d,
-    RenderImagePacket, RenderTarget, RenderTargetDependency, ViewLoadOp, ViewportRect,
+    Extent2d, ExtractedViews, RenderFrame, RenderFrameBuilder, RenderFrameSourceGeneration,
+    RenderImage2d, RenderImagePacket, RenderTarget, ViewLoadOp, ViewportRect,
     build_image_render_frame_packet,
-    gpu::{GpuContext, RenderInput, Renderer, post_process::HdrSettings},
+    gpu::{
+        GpuContext, RenderFrameOutput, RenderInput, RenderPass, RenderPassContext, Renderer,
+        post_process::HdrSettings,
+    },
+    graph::PassId,
 };
 use nara_scene::{
     FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d,
@@ -166,26 +170,18 @@ fn gpu_particle_shader_and_storage_layouts_agree() {
     );
 }
 
-#[test]
-#[ignore = "requires a native Vulkan adapter"]
-fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
-    let adapter = gpu.adapter().get_info();
-    assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
-    println!(
-        "GPU particle readback on {} ({:?})",
-        adapter.name, adapter.backend
-    );
-    let far = Vec3::new(4_194_304.0, 0.0, 4_194_304.0);
-    for (samples, base) in [
-        (MsaaSamples::Off, Vec3::ZERO),
-        (MsaaSamples::X4, Vec3::ZERO),
-        (MsaaSamples::Off, far),
-    ] {
+struct BounceScene {
+    app: App,
+    wall: Entity,
+    bounce: Entity,
+    through: Entity,
+    views: ExtractedViews,
+    images: [RenderImagePacket; 2],
+    generation: RenderFrameSourceGeneration,
+}
+
+impl BounceScene {
+    fn new(samples: MsaaSamples, base: Vec3) -> Self {
         let mut app = App::new();
         app.add_plugins((SpatialPlugin, Spatial3dPlugin)).unwrap();
         vfx::install(&mut app).unwrap();
@@ -229,12 +225,14 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
             })
             .unwrap(),
         );
-        world.spawn((
-            Mesh3d::from_mesh(wall),
-            StandardMaterial::from_asset(wall_material),
-            Transform3d::from_translation(base),
-            RenderLayers::layer(1),
-        ));
+        let wall = world
+            .spawn((
+                Mesh3d::from_mesh(wall),
+                StandardMaterial::from_asset(wall_material),
+                Transform3d::from_translation(base),
+                RenderLayers::layer(1),
+            ))
+            .id();
         let settings = GpuParticleEmitter3d {
             max_particles: 16_384,
             spawn_rate: 0.0,
@@ -270,11 +268,6 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
                 Transform3d::from_translation(base + Vec3::new(0.5, 0.0, -1.0)),
             ))
             .id();
-        let mut renderer = Renderer::new(gpu.clone());
-        renderer
-            .passes_mut()
-            .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass_with_vfx())
-            .unwrap();
         let extent = Extent2d::new(64, 64).unwrap();
         let viewport = ViewportRect::new(0, 0, 64, 64).unwrap();
         let image =
@@ -298,6 +291,7 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
             load: ViewLoadOp::Clear(Color::BLACK),
         };
         let mut views = ExtractedViews::default();
+        views.push(main_view);
         views.push(ExtractedView {
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: auxiliary_camera,
@@ -305,38 +299,91 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
             order: 1,
             ..main_view
         });
-        views.push(main_view);
         let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+        Self {
+            app,
+            wall,
+            bounce,
+            through,
+            views,
+            images: [image, auxiliary_image],
+            generation,
+        }
+    }
+
+    fn frame(&mut self, index: u64, observer_first: bool) -> RenderFrame {
+        self.app
+            .update_with_delta(Duration::from_millis(80))
+            .unwrap();
+        let mut builder = RenderFrameBuilder::new(self.generation, index, &self.views);
+        let order = if observer_first { [1, 0] } else { [0, 1] };
+        for slot in order {
+            builder.add_image(self.images[slot]);
+        }
+        builder.build().unwrap()
+    }
+}
+
+fn particle_renderer(gpu: &GpuContext) -> Renderer {
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass_with_vfx())
+        .unwrap();
+    renderer
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn gpu_particles_share_bounce_state_in_both_camera_orders() {
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let adapter = gpu.adapter().get_info();
+    assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
+    println!(
+        "GPU particle readback on {} ({:?})",
+        adapter.name, adapter.backend
+    );
+    let far = Vec3::new(4_194_304.0, 0.0, 4_194_304.0);
+    for (samples, base, observer_first) in [
+        (MsaaSamples::Off, Vec3::ZERO, false),
+        (MsaaSamples::X4, Vec3::ZERO, true),
+        (MsaaSamples::Off, far, true),
+    ] {
+        let mut scene = BounceScene::new(samples, base);
+        let mut renderer = particle_renderer(&gpu);
+        let [image, auxiliary_image] = scene.images;
+        let (bounce, through) = (scene.bounce, scene.through);
         for frame in 0..11 {
             if frame == 8 {
-                app.world_mut()
+                scene
+                    .app
+                    .world_mut()
                     .unwrap()
                     .get_mut::<GpuParticleEmitter3d>(bounce)
                     .unwrap()
                     .max_particles *= 2;
             }
             if frame == 9 {
-                app.world_mut()
+                scene
+                    .app
+                    .world_mut()
                     .unwrap()
                     .get_mut::<GpuParticlePlayback>(bounce)
                     .unwrap()
                     .burst(1);
             }
             if frame == 10 {
-                let world = app.world_mut().unwrap();
+                let world = scene.app.world_mut().unwrap();
                 world.despawn(bounce);
                 world.despawn(through);
             }
-            app.update_with_delta(Duration::from_millis(80)).unwrap();
-            let mut builder = RenderFrameBuilder::new(generation, frame, &views);
-            builder.add_image(auxiliary_image);
-            builder.add_image(image);
-            builder.add_dependency(RenderTargetDependency {
-                producer: image.image(),
-                consumer: RenderTarget::Image(auxiliary_image.image()),
-            });
+            let batch = scene.frame(frame, observer_first);
             let output = renderer
-                .render_frame(app.world(), &builder.build().unwrap(), &[])
+                .render_frame(scene.app.world(), &batch, &[])
                 .unwrap();
             let report = output.report;
             // Retire the frame's staging maps before measuring reuse on the next frame.
@@ -376,17 +423,239 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
                     frame == 0,
                     "through {samples:?} base {base:?} frame {frame} px={through_px:?} bounce={bounce_px:?}"
                 );
-                if frame == 7 {
-                    let (_, auxiliary) = output
-                        .images
-                        .iter()
-                        .find(|(packet, _)| *packet == auxiliary_image)
-                        .unwrap();
-                    let pixels = read_image(&gpu, auxiliary);
-                    assert!(pixels[32 * 64 + 16][0] > 200);
-                }
+                let (_, auxiliary) = output
+                    .images
+                    .iter()
+                    .find(|(packet, _)| *packet == auxiliary_image)
+                    .unwrap();
+                let pixels = read_image(&gpu, auxiliary);
+                assert_eq!(
+                    pixels[32 * 64 + 16][0] > 200,
+                    bounce_px[0] > 200,
+                    "{samples:?} observer_first={observer_first} frame {frame}",
+                );
             }
         }
+    }
+}
+
+const REJECT_PARTICLES: PassId = PassId("test.reject_gpu_particles");
+
+struct RejectCamera {
+    camera: Entity,
+    busy: bool,
+}
+
+impl RenderPass for RejectCamera {
+    fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+        if context
+            .active_view()
+            .is_some_and(|view| view.camera_entity == self.camera)
+        {
+            return Err(if self.busy {
+                WgpuRenderError::TargetsBusy
+            } else {
+                WgpuRenderError::InvalidTarget("test rejected particle submission")
+            });
+        }
+        Ok(())
+    }
+}
+
+fn red_particle_at(
+    gpu: &GpuContext,
+    output: &RenderFrameOutput,
+    image: RenderImagePacket,
+    x: usize,
+) -> bool {
+    let (_, output) = output
+        .images
+        .iter()
+        .find(|(packet, _)| *packet == image)
+        .unwrap();
+    read_image(gpu, output)[32 * 64 + x][0] > 200
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn paused_restart_retries_after_a_sibling_target_rejects_the_submission() {
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+    let mut renderer = particle_renderer(&gpu);
+    let initial = scene.frame(0, false);
+    let output = renderer
+        .render_frame(scene.app.world(), &initial, &[])
+        .unwrap();
+    for image in scene.images {
+        assert!(red_particle_at(&gpu, &output, image, 16));
+    }
+    let mut playback = scene
+        .app
+        .world_mut()
+        .unwrap()
+        .get_mut::<GpuParticlePlayback>(scene.bounce)
+        .unwrap();
+    playback.restart();
+    playback.pause();
+    let retry = scene.frame(1, false);
+    renderer
+        .passes_mut()
+        .register_view_overlay(
+            ViewDimension::ThreeD,
+            REJECT_PARTICLES,
+            RejectCamera {
+                camera: scene.views.as_slice()[1].camera_entity,
+                busy: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        renderer.render_frame(scene.app.world(), &retry, &[]),
+        Err(WgpuRenderError::InvalidTarget(
+            "test rejected particle submission"
+        ))
+    ));
+    renderer
+        .passes_mut()
+        .remove_view_overlay(REJECT_PARTICLES)
+        .unwrap();
+    let output = renderer
+        .render_frame(scene.app.world(), &retry, &[])
+        .unwrap();
+    for image in scene.images {
+        assert!(!red_particle_at(&gpu, &output, image, 16));
+    }
+    scene
+        .app
+        .world_mut()
+        .unwrap()
+        .get_mut::<GpuParticlePlayback>(scene.bounce)
+        .unwrap()
+        .play();
+    let resumed = scene.frame(2, false);
+    let output = renderer
+        .render_frame(scene.app.world(), &resumed, &[])
+        .unwrap();
+    for image in scene.images {
+        assert!(red_particle_at(&gpu, &output, image, 16));
+    }
+}
+
+fn vulkan_without_bc() -> GpuContext {
+    use nara_render_core::gpu::GpuDeviceErrors;
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::Mutex,
+        task::{Context, Poll, Waker},
+    };
+
+    #[derive(Default)]
+    struct Errors(Mutex<Option<String>>);
+
+    impl GpuDeviceErrors for Errors {
+        fn observe_error(&self, _: &mut u64) -> Option<String> {
+            self.0.lock().unwrap().take()
+        }
+
+        fn on_device_lost(&self, _: &Arc<dyn Fn() + Send + Sync>) {}
+    }
+
+    fn ready<T>(request: impl Future<Output = T>) -> T {
+        let Poll::Ready(value) = pin!(request).poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("expected a synchronous native device request");
+        };
+        value
+    }
+
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    descriptor.backends = wgpu::Backends::VULKAN;
+    let instance = wgpu::Instance::new(descriptor);
+    let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
+    let errors = Arc::new(Errors::default());
+    let handler = Arc::clone(&errors);
+    device.on_uncaptured_error(Arc::new(move |error| {
+        *handler.0.lock().unwrap() = Some(error.to_string());
+    }));
+    GpuContext::from_shared(instance, adapter, device, queue, errors)
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn gpu_particles_use_committed_collision_depth_while_the_producer_is_busy() {
+    let gpu = vulkan_without_bc();
+    let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+    let mut renderer = particle_renderer(&gpu);
+    let [primary, observer] = scene.images;
+    let mut emitter = scene
+        .app
+        .world_mut()
+        .unwrap()
+        .get_mut::<GpuParticleEmitter3d>(scene.bounce)
+        .unwrap();
+    emitter.initial_velocity.x = 0.5;
+    emitter.collision_friction = 0.0;
+    let initial = scene.frame(0, false);
+    let output = renderer
+        .render_frame(scene.app.world(), &initial, &[])
+        .unwrap();
+    assert!(red_particle_at(&gpu, &output, observer, 16));
+    assert!(!red_particle_at(&gpu, &output, observer, 25));
+    renderer
+        .passes_mut()
+        .register_view_overlay(
+            ViewDimension::ThreeD,
+            REJECT_PARTICLES,
+            RejectCamera {
+                camera: scene.views.as_slice()[0].camera_entity,
+                busy: true,
+            },
+        )
+        .unwrap();
+    // The rejected producer recordings see no wall. The observer still collides with the last
+    // committed wall and owns the simulation step when the producer's encoder is dropped.
+    scene
+        .app
+        .world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(scene.wall)
+        .unwrap()
+        .translation
+        .x = 10.0;
+    for index in 1..=6 {
+        let frame = scene.frame(index, false);
+        let output = renderer
+            .render_frame(scene.app.world(), &frame, &[])
+            .unwrap();
+        assert_eq!(output.images.len(), 1);
+        assert_eq!(output.images[0].0, observer);
+        if index == 6 {
+            assert!(red_particle_at(&gpu, &output, observer, 25));
+        }
+    }
+    renderer
+        .passes_mut()
+        .remove_view_overlay(REJECT_PARTICLES)
+        .unwrap();
+    scene
+        .app
+        .world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(scene.wall)
+        .unwrap()
+        .translation
+        .x = 0.0;
+    let recovered = scene.frame(7, false);
+    let output = renderer
+        .render_frame(scene.app.world(), &recovered, &[])
+        .unwrap();
+    for image in [primary, observer] {
+        assert!(red_particle_at(&gpu, &output, image, 25));
     }
 }
 

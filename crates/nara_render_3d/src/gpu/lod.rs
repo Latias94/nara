@@ -131,15 +131,17 @@ struct ViewSelection {
     filtered_distance: Option<f32>,
     last_resident: Option<usize>,
     drawn: [Option<Variant>; 2],
-    seen: u64,
 }
+
+type ViewSelections = HashMap<(RenderViewId, Entity), ViewSelection>;
 
 #[derive(Default)]
 pub(super) struct LodFrame {
-    selections: HashMap<(RenderTarget, RenderViewId, Entity), ViewSelection>,
+    selections: HashMap<RenderTarget, ViewSelections>,
+    pending: HashMap<RenderTarget, ViewSelections>,
+    retired: Vec<RenderTarget>,
     probe_selections: HashMap<(Entity, Entity), Variant>,
     snapshots: LodSnapshots,
-    extraction: u64,
     bands: Vec<Band>,
     assets: Vec<Option<LodDraw>>,
     requests: Vec<DrawRequest>,
@@ -147,46 +149,66 @@ pub(super) struct LodFrame {
 
 impl LodFrame {
     pub(super) fn begin(&mut self) {
-        self.extraction = self.extraction.wrapping_add(1);
+        self.pending.clear();
         self.probe_selections.clear();
     }
 
     pub(super) fn prune(&mut self, world: &World, views: &LodViews) {
-        self.selections
-            .retain(|&(target, view, entity), selection| {
+        self.retired.clear();
+        self.selections.retain(|_, selections| {
+            selections.retain(|&(_, entity), selection| {
                 world.get::<LodGroup3d>(entity).is_some()
                     && selection
                         .camera
                         .is_none_or(|camera| world.entities().contains(camera))
-                    && (views
-                        .active
-                        .iter()
-                        .any(|current| current.id == view && current.target == target)
-                        || (!views.complete && !views.targets.contains(&target)))
             });
+            !selections.is_empty()
+        });
+        if views.complete {
+            self.retired.extend(
+                self.selections
+                    .keys()
+                    .copied()
+                    .filter(|target| !views.targets.contains(target)),
+            );
+        }
     }
 
     pub(super) fn take_history(&mut self) -> Self {
         Self {
             selections: std::mem::take(&mut self.selections),
-            extraction: self.extraction,
             ..Self::default()
         }
     }
 
-    pub(super) fn clear_history(&mut self) {
-        self.selections.clear();
+    pub(super) fn retire_targets(&mut self, retired: impl Fn(RenderTarget) -> bool) {
+        self.selections.retain(|&target, _| !retired(target));
+        self.pending.retain(|&target, _| !retired(target));
     }
 
-    pub(super) fn retire_target(&mut self, target: RenderTarget) {
-        self.selections
-            .retain(|&(previous, _, _), _| previous != target);
+    pub(super) fn finish_extraction(&mut self, submitted: bool) {
+        if submitted {
+            for target in &self.retired {
+                self.selections.remove(target);
+            }
+        } else {
+            self.pending.clear();
+        }
+        self.retired.clear();
     }
 
-    pub(super) fn finish(&mut self, views: &LodViews) {
-        self.selections.retain(|&(target, _, _), state| {
-            state.seen == self.extraction || (!views.complete && !views.targets.contains(&target))
-        });
+    pub(super) fn finish_target(&mut self, target: RenderTarget, submitted: bool) {
+        let pending = self.pending.remove(&target);
+        if submitted {
+            if let Some(selections) = pending {
+                self.selections.insert(target, selections);
+            } else {
+                self.selections.remove(&target);
+            }
+        }
+    }
+
+    pub(super) fn finish_prepare(&mut self) {
         self.snapshots.prune();
         self.assets.clear();
         self.requests.clear();
@@ -199,8 +221,9 @@ impl LodFrame {
         entity: Entity,
         variant: Variant,
     ) -> bool {
-        self.selections
-            .get(&(target, view, entity))
+        self.pending
+            .get(&target)
+            .and_then(|selections| selections.get(&(view, entity)))
             .is_some_and(|state| state.drawn.contains(&Some(variant)))
     }
 
@@ -257,11 +280,12 @@ impl LodFrame {
             if !visible && (i != 0 || settings.shadow_lod != ShadowLodPolicy::PrimaryView) {
                 continue;
             }
-            let key = (view.target, view.id, entity.id());
+            let key = (view.id, entity.id());
             let previous = self
                 .selections
-                .get(&key)
-                .filter(|state| state.config == config);
+                .get(&view.target)
+                .and_then(|selections| selections.get(&key))
+                .filter(|state| state.config == config && state.camera == view.camera);
             let distance = view.eye.distance(transform.translation());
             // The deadband holds a continuous distance for dithering across reversals.
             let dither = transition_width > 0.0 && distance.is_finite();
@@ -320,7 +344,7 @@ impl LodFrame {
                 Selection::Level(index) => Some(index),
                 _ => previous_resident,
             };
-            self.selections.insert(
+            self.pending.entry(view.target).or_default().insert(
                 key,
                 ViewSelection {
                     config,
@@ -329,7 +353,6 @@ impl LodFrame {
                     filtered_distance,
                     last_resident,
                     drawn,
-                    seen: self.extraction,
                 },
             );
         }

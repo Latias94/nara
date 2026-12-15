@@ -6,9 +6,13 @@ use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
     RenderImagePacket, RenderTarget, ViewLoadOp, ViewportRect, build_image_render_frame_packet,
 };
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, Transform3d};
 
-use crate::{Camera3d, Mesh3d, NotShadowCaster, Projection3d, ShadowConfig3d, geometry};
+use crate::{
+    Camera3d, CameraEntityExclusions3d, Mesh3d, NotShadowCaster, Projection3d, ShadowConfig3d,
+    geometry,
+};
 
 use super::scratch::{BatchKey, append_batches};
 use super::*;
@@ -121,17 +125,18 @@ fn steady_state_does_not_rebatch_for_a_frustum_culled_custom_material() {
 }
 
 #[test]
-fn camera_layers_filter_draws_and_shadow_casters_before_batching() {
+fn camera_visibility_filters_draws_and_shadow_casters_before_batching() {
     let mut world = World::new();
     let mesh = geometry::quad(Vec2::ONE).unwrap();
     let first = world.spawn(Mesh3d::from_mesh(Arc::clone(&mesh))).id();
     let second = world
         .spawn((
-            Mesh3d::from_mesh(mesh),
+            Mesh3d::from_mesh(Arc::clone(&mesh)),
             RenderLayers::layer(2),
             NotShadowCaster,
         ))
         .id();
+    let terrain = world.spawn((Mesh3d::from_mesh(mesh), NotShadowCaster)).id();
     let mut views = ExtractedViews::default();
     let extent = Extent2d::new(16, 16).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();
@@ -156,16 +161,20 @@ fn camera_layers_filter_draws_and_shadow_casters_before_batching() {
         ..Default::default()
     });
     let cases = [
-        (None, vec![first]),
-        (Some(RenderLayers::layer(2)), vec![second]),
-        (Some(RenderLayers::ALL), vec![first, second]),
-        (Some(RenderLayers::NONE), vec![]),
+        (None, None, vec![first, terrain]),
+        (Some(RenderLayers::layer(2)), None, vec![second]),
+        (Some(RenderLayers::ALL), None, vec![first, second, terrain]),
+        (Some(RenderLayers::NONE), None, vec![]),
+        (None, Some(first), vec![terrain]),
     ];
     let mut expected = Vec::new();
-    for (order, (layers, entities)) in cases.into_iter().enumerate() {
+    for (order, (layers, excluded, entities)) in cases.into_iter().enumerate() {
         let mut camera = world.spawn(Camera3d::default());
         if let Some(layers) = layers {
             camera.insert(layers);
+        }
+        if let Some(excluded) = excluded {
+            camera.insert(CameraEntityExclusions3d([excluded].into()));
         }
         let id = RenderViewId::try_acquire().unwrap();
         expected.push((id, entities));
@@ -193,13 +202,16 @@ fn camera_layers_filter_draws_and_shadow_casters_before_batching() {
     draws.prepare(&scene, &frame, None);
     for (id, entities) in expected {
         let view = draws.view(id).unwrap();
-        let drawn: Vec<_> = view
+        let mut drawn: Vec<_> = view
             .opaque()
             .iter()
             .flat_map(|batch| batch.instances.clone())
             .map(|index| scene.instances.draws[draws.instances[index as usize] as usize].entity)
             .collect();
-        assert_eq!(drawn, entities);
+        let mut expected = entities.clone();
+        drawn.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(drawn, expected);
         let cascades = view.cascades(&scene, 128);
         assert_eq!(cascades.is_some(), entities.contains(&first));
         if let Some(cascades) = cascades {

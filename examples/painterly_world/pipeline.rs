@@ -226,12 +226,13 @@ impl Uniform {
                 0.0,
             ]
         });
+        let shimmer_time = view
+            .temporal
+            .time_seconds
+            .rem_euclid(std::f64::consts::TAU / 1.7);
         Self {
             inverse_projection: view.inv_view_proj.to_cols_array_2d(),
-            eye_time: view
-                .camera_position
-                .extend(view.temporal.time_seconds)
-                .to_array(),
+            eye_time: view.camera_position.extend(shimmer_time as f32).to_array(),
             sun_direction: view.sun_direction.extend(0.0).to_array(),
             lanterns,
             options: [

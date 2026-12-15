@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
 };
 
@@ -9,8 +9,9 @@ use nara_ecs::{
     bevy_ecs::{query::QueryState, world::WorldId},
 };
 use nara_render_3d::{
-    FeatureDescriptor, FeatureFlags, RenderFeature3d, RenderFeature3dStage, ViewMetadata,
-    WorldFieldBounds3d, WorldFieldShared, WorldHydrologyFieldMetadata,
+    CameraEntityExclusions3d, FeatureDescriptor, FeatureFlags, RenderFeature3d,
+    RenderFeature3dStage, ViewMetadata, WorldFieldBounds3d, WorldFieldShared,
+    WorldHydrologyFieldMetadata,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, RenderViewId,
@@ -53,13 +54,30 @@ struct FieldVersion {
     allocation: GpuAllocationId,
 }
 
+struct HydrologyView<'a> {
+    id: RenderViewId,
+    layers: RenderLayers,
+    exclusions: Option<&'a CameraEntityExclusions3d>,
+    position: [f64; 3],
+}
+
+impl HydrologyView<'_> {
+    fn sees(&self, entity: Entity, layers: RenderLayers) -> bool {
+        self.layers.intersects(layers)
+            && self
+                .exclusions
+                .is_none_or(|excluded| !excluded.0.contains(&entity))
+    }
+}
+
 /// Publishes the calm water column before view visibility and shading.
+/// Views with differing contributing sources fall back when they cannot share the field.
 #[derive(Default)]
 pub struct HydrologyFeature3d {
     world: Option<WorldId>,
     rivers: Option<QueryState<(Entity, &'static River3d)>>,
     waters: Option<QueryState<Bodies>>,
-    view_layers: HashMap<RenderViewId, RenderLayers>,
+    consumers: HashSet<RenderViewId>,
     field: HydrologyField3d,
     content: Option<FieldContent>,
     confirmed: Option<FieldVersion>,
@@ -96,7 +114,7 @@ impl RenderFeature3d for HydrologyFeature3d {
             self.submitted = None;
             self.world = Some(world.id());
         }
-        self.view_layers.clear();
+        self.consumers.clear();
         let cameras: Vec<_> = frames
             .iter()
             .flat_map(|frame| frame.views().iter().map(|view| (*frame, view)))
@@ -106,20 +124,16 @@ impl RenderFeature3d for HydrologyFeature3d {
                     .get::<RenderLayers>(view.camera_entity)
                     .copied()
                     .unwrap_or_default();
-                self.view_layers.insert(view.id, layers);
                 let origin = frame.world_origin_offset();
-                Some((
+                Some(HydrologyView {
+                    id: view.id,
                     layers,
-                    std::array::from_fn(|i| origin[i] + f64::from(position[i])),
-                ))
+                    exclusions: world.get::<CameraEntityExclusions3d>(view.camera_entity),
+                    position: std::array::from_fn(|i| origin[i] + f64::from(position[i])),
+                })
             })
             .collect();
-        let layers = self
-            .view_layers
-            .values()
-            .copied()
-            .fold(RenderLayers::NONE, RenderLayers::union);
-        if layers.is_empty() {
+        if cameras.iter().all(|view| view.layers.is_empty()) {
             return;
         }
         self.rivers = self.rivers.take().or_else(|| QueryState::try_new(world));
@@ -139,19 +153,36 @@ impl RenderFeature3d for HydrologyFeature3d {
             .rivers
             .iter()
             .flat_map(|query| query.iter_manual(world))
-            .filter(|(_, river)| layers.intersects(river.render_layers))
+            .filter(|(entity, river)| {
+                cameras
+                    .iter()
+                    .any(|view| view.sees(*entity, river.render_layers))
+            })
             .collect();
         rivers.sort_unstable_by_key(|(entity, _)| *entity);
         let mut waters: Vec<_> = self
             .waters
             .iter()
             .flat_map(|query| query.iter_manual(world))
-            .filter(|(_, water, _, visibility)| {
-                visibility.get() && water.has_surface() && layers.intersects(water.render_layers)
+            .filter(|(entity, water, _, visibility)| {
+                visibility.get()
+                    && water.has_surface()
+                    && cameras
+                        .iter()
+                        .any(|view| view.sees(*entity, water.render_layers))
             })
             .collect();
         waters.sort_unstable_by_key(|(entity, ..)| *entity);
 
+        // A submission has one texture. A view can use it only if it sees every source.
+        let mut compatible: Vec<_> = cameras
+            .iter()
+            .filter(|view| {
+                rivers
+                    .iter()
+                    .all(|(entity, river)| view.sees(*entity, river.render_layers))
+            })
+            .collect();
         let mut hash = DefaultHasher::new();
         hash_environment(&mut hash, environment, origin);
         rivers.len().hash(&mut hash);
@@ -177,10 +208,9 @@ impl RenderFeature3d for HydrologyFeature3d {
         }
         let mut bounds = FieldBounds::default();
         let mut contributing_layers = RenderLayers::NONE;
-        let mut ocean_layers = RenderLayers::NONE;
         let mut ocean_height = f64::INFINITY;
         let mut bodies = Vec::with_capacity(waters.len());
-        for (_, water, transform, _) in waters {
+        for (entity, water, transform, _) in waters {
             let affine = transform.affine();
             let determinant = affine.matrix3.determinant();
             let x = affine.matrix3.x_axis;
@@ -194,8 +224,8 @@ impl RenderFeature3d for HydrologyFeature3d {
             {
                 continue;
             }
+            compatible.retain(|view| view.sees(entity, water.render_layers));
             if water.infinite_ocean {
-                ocean_layers = ocean_layers.union(water.render_layers);
                 ocean_height = ocean_height
                     .min(origin.accumulated_offset[1] + f64::from(transform.translation().y));
             } else {
@@ -224,8 +254,12 @@ impl RenderFeature3d for HydrologyFeature3d {
                 .calm(),
             );
         }
-        if !ocean_layers.is_empty() {
-            let [min, max] = ocean_bounds(&cameras, ocean_layers);
+        if compatible.is_empty() {
+            return;
+        }
+        self.consumers.extend(compatible.iter().map(|view| view.id));
+        if ocean_height.is_finite() {
+            let [min, max] = ocean_bounds(compatible.iter().map(|view| view.position));
             bounds.include([min[0], ocean_height, min[1]]);
             bounds.include([max[0], ocean_height, max[1]]);
         }
@@ -238,7 +272,7 @@ impl RenderFeature3d for HydrologyFeature3d {
         }
         self.field
             .rebuild(rivers.iter().map(|(_, river)| *river), bodies, environment);
-        if let Some([start, end]) = self.field.river_bounds() {
+        if let Some([[min_x, min_z], [max_x, max_z]]) = self.field.river_bounds() {
             let y = rivers
                 .iter()
                 .flat_map(|(_, river)| &river.points)
@@ -246,8 +280,8 @@ impl RenderFeature3d for HydrologyFeature3d {
                 .filter(|y| y.is_finite())
                 .min_by(f32::total_cmp)
                 .unwrap_or_default();
-            bounds.include([f64::from(start.x), f64::from(y), f64::from(start.y)]);
-            bounds.include([f64::from(end.x), f64::from(y), f64::from(end.y)]);
+            bounds.include([min_x, f64::from(y), min_z]);
+            bounds.include([max_x, f64::from(y), max_z]);
             contributing_layers = contributing_layers.union(self.field.river_render_layers());
         }
         if let Some(bounds) = bounds.finish() {
@@ -267,10 +301,7 @@ impl RenderFeature3d for HydrologyFeature3d {
 
     fn publish_view_metadata(&self, view: &ExtractedView, metadata: &mut ViewMetadata) {
         if let Some(content) = self.content
-            && self
-                .view_layers
-                .get(&view.id)
-                .is_some_and(|layers| layers.intersects(content.metadata.render_layers))
+            && self.consumers.contains(&view.id)
         {
             metadata.insert(content.metadata);
         }
@@ -498,12 +529,10 @@ fn hash_environment(
     origin.generation.hash(hash);
 }
 
-fn ocean_bounds(cameras: &[(RenderLayers, [f64; 3])], layers: RenderLayers) -> [[f64; 2]; 2] {
+fn ocean_bounds(cameras: impl IntoIterator<Item = [f64; 3]>) -> [[f64; 2]; 2] {
     let mut bounds = FieldBounds::default();
-    for &(camera_layers, position) in cameras {
-        if layers.intersects(camera_layers) {
-            bounds.include(position);
-        }
+    for position in cameras {
+        bounds.include(position);
     }
     if !bounds.height.is_finite() {
         return [[-128.0; 2], [128.0; 2]];

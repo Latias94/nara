@@ -693,20 +693,6 @@ impl RenderPassRegistry {
                 let image = image.image();
                 self.image_outputs
                     .retain(|presented| presented.image != image);
-                let mut index = 0;
-                while let Some(presented) = self.image_outputs.get(index) {
-                    if matches!(&presented.lifetime,
-                        ImagePresentationLifetime::Registered(registration) if !registration.is_live())
-                    {
-                        let retired = self
-                            .image_outputs
-                            .remove(index)
-                            .expect("registered image exists");
-                        self.notify_image_invalidated(world, retired.image, Some(retired.stamp));
-                    } else {
-                        index += 1;
-                    }
-                }
                 let lifetime = if let Some(registration) = registration {
                     ImagePresentationLifetime::Registered(registration.clone())
                 } else if let Some(output) = output {
@@ -719,19 +705,6 @@ impl RenderPassRegistry {
                     stamp: frame.presentation_stamp(),
                     lifetime,
                 });
-                // A lease still held by a producer, sampler, or host can still be displayed.
-                while self.image_outputs.len() > TextureCache::MAX_ACTIVE
-                    && let Some(index) = self.image_outputs.iter().position(|presented| {
-                        matches!(&presented.lifetime,
-                            ImagePresentationLifetime::Leased(lease) if lease.strong_count() == 0)
-                    })
-                {
-                    let abandoned = self
-                        .image_outputs
-                        .remove(index)
-                        .expect("the lease index exists");
-                    self.notify_image_invalidated(world, abandoned.image, Some(abandoned.stamp));
-                }
                 let mut snapshots = super::TargetPresentations::default();
                 for hook in self.hooks() {
                     hook.on_image_submitted(world, frame);
@@ -742,6 +715,42 @@ impl RenderPassRegistry {
         }
     }
 
+    pub(in crate::gpu) fn prune_image_presentations(
+        &mut self,
+        world: &World,
+        mut retire_history: impl FnMut(Handle<RenderImage2d>),
+    ) {
+        let mut index = 0;
+        while let Some(presented) = self.image_outputs.get(index) {
+            if matches!(&presented.lifetime,
+                ImagePresentationLifetime::Registered(registration) if !registration.is_live())
+            {
+                let retired = self
+                    .image_outputs
+                    .remove(index)
+                    .expect("registered image exists");
+                self.notify_image_invalidated(world, retired.image, Some(retired.stamp));
+                retire_history(retired.image);
+            } else {
+                index += 1;
+            }
+        }
+        // A lease still held by a producer, sampler, or host can still be displayed.
+        while self.image_outputs.len() > TextureCache::MAX_ACTIVE
+            && let Some(index) = self.image_outputs.iter().position(|presented| {
+                matches!(&presented.lifetime,
+                    ImagePresentationLifetime::Leased(lease) if lease.strong_count() == 0)
+            })
+        {
+            let abandoned = self
+                .image_outputs
+                .remove(index)
+                .expect("the lease index exists");
+            self.notify_image_invalidated(world, abandoned.image, Some(abandoned.stamp));
+            retire_history(abandoned.image);
+        }
+    }
+
     pub fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
         self.windows.remove(&window);
         for hook in self.hooks() {
@@ -749,9 +758,11 @@ impl RenderPassRegistry {
         }
     }
 
-    /// Withdraws hit geometry for a host-managed image that is no longer displayed or sampled.
-    /// Call this when retiring an unregistered attachment supplied to `render_to_view`.
-    pub fn on_image_invalidated(&mut self, world: &World, image: Handle<RenderImage2d>) {
+    pub(in crate::gpu) fn on_image_invalidated(
+        &mut self,
+        world: &World,
+        image: Handle<RenderImage2d>,
+    ) {
         self.image_outputs
             .retain(|presented| presented.image != image);
         self.notify_image_invalidated(world, image, None);
@@ -768,6 +779,7 @@ impl RenderPassRegistry {
         }
     }
 
+    #[cfg(feature = "winit")]
     pub(in crate::gpu) fn revoke_image_presentations(&mut self, world: &mut World) {
         for presented in std::mem::take(&mut self.image_outputs) {
             self.notify_image_invalidated(world, presented.image, Some(presented.stamp));
@@ -776,7 +788,6 @@ impl RenderPassRegistry {
 
     pub fn on_surface_detached(&mut self, world: &mut World) {
         self.windows.clear();
-        self.revoke_image_presentations(world);
         for hook in self.hooks() {
             hook.on_surface_detached(world);
         }

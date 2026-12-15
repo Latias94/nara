@@ -265,7 +265,7 @@ impl DeviceData {
         self.shadow_commands.clear();
         for &index in &record.scene.instances.order {
             let draw = &record.scene.instances.draws[index];
-            if !record.batches.layers.intersects(draw.layers)
+            if !record.batches.visibility.includes(draw)
                 || !shadows::casts_shadow(record.scene, draw)
             {
                 continue;

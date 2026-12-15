@@ -7,6 +7,7 @@ use nara_render_core::{
 };
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{SpatialPlugin, Transform2d};
+use nara_window::{PrimaryWindowId, Window, WindowId, WindowResolution};
 
 use crate::{
     Camera2d, Camera2dPlugin, material::Material2dBinding, sprite::Sprite,
@@ -14,6 +15,175 @@ use crate::{
 };
 
 use super::*;
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn native_material_reload_keeps_previous_draw_on_primary_explicit_window_and_image_targets() {
+    let window =
+        Window::new("Material reload", WindowResolution::new(8, 4)).with_id(WindowId::new(7));
+    let mut library = Material2dLibrary::default();
+    let id = "test.2d-material-reload-targets";
+    library
+        .declare(
+            Material2dDeclaration::from_parameters::<Tint>(
+                id,
+                1,
+                AlphaMode::Blend(nara_asset::BlendMode::Straight),
+                vec![],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    for window_target in [
+        Some(RenderTarget::PrimaryWindow),
+        Some(RenderTarget::Window(window.id)),
+        None,
+    ] {
+        let mut harness = NativeSceneTest::new();
+        harness
+            .renderer
+            .context()
+            .callbacks()
+            .set_wake_hook(Some(Arc::new(|| {})));
+        let target = window_target.unwrap_or_else(|| harness.logical_target());
+        let mut app = App::new();
+        app.add_plugins((
+            SpatialPlugin,
+            RenderPlugin::default(),
+            Camera2dPlugin,
+            ImagePreparePlugin,
+            SpriteRenderPlugin,
+        ))
+        .unwrap();
+        let world = app.world_mut().unwrap();
+        world.insert_resource(PrimaryWindowId(window.id));
+        world.spawn(window.clone());
+        world
+            .resource_mut::<RenderImageTargets>()
+            .insert(harness.packet_target);
+        world.spawn(
+            Camera2d::default()
+                .with_target(target)
+                .with_viewport_height(4.0)
+                .with_clear_color(Color::BLACK),
+        );
+        let mut images = Assets::default();
+        let mut states = AssetStates::default();
+        let base = nara_asset::allocate_anonymous_handle().unwrap();
+        publish_pixel(
+            &mut images,
+            &mut states,
+            base,
+            ImageColorSpace::Linear,
+            [255; 4],
+        );
+        world.insert_resource(images);
+        world.insert_resource(states);
+        let previous = publish_material(&mut library, id, "sampled * material_parameters.rgba");
+        let tint = Tint {
+            rgba: Vec4::new(1.0, 0.0, 0.0, 1.0),
+        };
+        let entity = world
+            .spawn((
+                Sprite::from_image(base, Vec2::splat(4.0)),
+                previous.bind(&tint, BTreeMap::new()).unwrap(),
+            ))
+            .id();
+
+        let render = |harness: &mut NativeSceneTest, app: &mut App, frame_index| {
+            app.update_with_delta(Duration::ZERO).unwrap();
+            let world = app.world();
+            let views = world.resource::<ExtractedViews>();
+            assert!(
+                world
+                    .resource::<SpriteBatches>()
+                    .as_slice()
+                    .iter()
+                    .any(|batch| batch.material_extension.is_some()),
+                "{target:?} frame {frame_index} has no prepared material"
+            );
+            let mut builder = RenderFrameBuilder::new(harness.source, frame_index, views);
+            builder.primary_window(Some(window.id));
+            if matches!(target, RenderTarget::Image(_)) {
+                builder.add_image(harness.packet_target);
+            } else {
+                builder.add_window(&window, false);
+            }
+            let frame = builder.build().unwrap();
+            let [packet] = frame.packets() else {
+                panic!("expected one target")
+            };
+            assert_eq!(packet.views()[0].target, target);
+            let windows = [(
+                window.id,
+                RenderTargetView {
+                    view: &harness.view,
+                    format: NativeSceneTest::FORMAT,
+                    extent: harness.packet_target.extent(),
+                },
+            )];
+            let output = harness
+                .renderer
+                .render_frame(world, &frame, &windows)
+                .unwrap();
+            assert!(output.report.includes_target(packet.target()));
+            let texture = output.images.first().map_or(&harness.target, |(_, image)| {
+                image.native_texture().unwrap()
+            });
+            assert_eq!(
+                harness.read_pixels(texture)[2][4],
+                RED,
+                "{target:?} frame {frame_index} lost its material"
+            );
+        };
+        render(&mut harness, &mut app, 1);
+
+        let replacement =
+            publish_material(&mut library, id, "sampled * material_parameters.rgba.brga");
+        app.world_mut()
+            .unwrap()
+            .entity_mut(entity)
+            .insert(replacement.bind(&tint, BTreeMap::new()).unwrap());
+        harness
+            .renderer
+            .passes_mut()
+            .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
+            .unwrap()
+            .native
+            .get_mut()
+            .as_mut()
+            .unwrap()
+            .pipelines
+            .next_custom_shader =
+            Some("@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }");
+        render(&mut harness, &mut app, 2);
+        let diagnostics = app
+            .world()
+            .resource::<crate::gpu::MaterialDrawDiagnostics2d>()
+            .clone();
+        let started = Instant::now();
+        let mut frame_index = 3;
+        loop {
+            let failures = diagnostics.take();
+            if let [failure] = failures.as_slice() {
+                assert_eq!(failure.generation, replacement);
+                assert!(matches!(failure.error, WgpuRenderError::Validation(_)));
+                break;
+            }
+            assert!(
+                failures.is_empty(),
+                "unexpected material failures: {failures:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{target:?} shader rejection did not complete"
+            );
+            thread::sleep(Duration::from_millis(2));
+            render(&mut harness, &mut app, frame_index);
+            frame_index += 1;
+        }
+    }
+}
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]

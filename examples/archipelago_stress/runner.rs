@@ -9,10 +9,7 @@ use std::{
 use nara::{
     prelude::*,
     render_core::RenderFrameTarget,
-    render_wgpu::{
-        GpuContext, OffscreenRunner, OffscreenRunnerBuilder, OffscreenRunnerConfig, write_rgba8_png,
-    },
-    world3d::{Water3d, WaterFloater3d, WorldInteractorState3d},
+    render_wgpu::{GpuContext, OffscreenRunnerBuilder, OffscreenRunnerConfig, write_rgba8_png},
 };
 
 use crate::{

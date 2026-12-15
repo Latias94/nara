@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use nara_core::Vec3;
+use nara_core::{Color, Vec3};
 use nara_scene::EnvironmentFrame3d;
 use nara_world_3d::{
     PART_BARK, PART_BLOSSOM, PART_LEAF, ProceduralTree3d, TreeParams, TreeSpecies3d,
@@ -17,6 +17,7 @@ fn skeleton_and_canopy_ids_are_shared_by_all_mesh_resolutions() {
         TreeSpecies3d::Birch,
         TreeSpecies3d::Willow,
         TreeSpecies3d::Ash,
+        TreeSpecies3d::Aspen,
     ] {
         let params = TreeParams::from_species(species, 141);
         let tree = ProceduralTree3d::generate(&params).unwrap();
@@ -109,6 +110,38 @@ fn skeleton_and_canopy_ids_are_shared_by_all_mesh_resolutions() {
 }
 
 #[test]
+fn seasonal_tints_keep_the_authored_leaf_and_tip_pigments() {
+    let mut params = TreeParams::from_species(TreeSpecies3d::Momiji, 11);
+    params.branch_levels = 1;
+    params.branch_count = 3;
+    let year_round = ProceduralTree3d::generate(&params).unwrap();
+    let winter = EnvironmentFrame3d::from_cyclic_phase(3.0);
+    assert_eq!(year_round.phenology().sample(&winter).leaf_density, 1.0);
+
+    params.phenology = Some(params.species.phenology());
+    let seasonal = ProceduralTree3d::generate(&params).unwrap();
+    assert_eq!(seasonal.phenology(), params.phenology.as_ref().unwrap());
+    assert_eq!(seasonal.phenology().sample(&winter).leaf_density, 0.0);
+    assert_eq!(seasonal.canopy(), year_round.canopy());
+    let atlas = seasonal.canopy_albedo.content_hash();
+    assert_eq!(atlas, year_round.canopy_albedo.content_hash());
+    for recolored in [
+        TreeParams {
+            leaf_color: Color::rgb(0.73, 0.29, 0.23),
+            ..params.clone()
+        },
+        TreeParams {
+            leaf_tip_color: Color::rgb(0.62, 0.17, 0.42),
+            ..params
+        },
+    ] {
+        let recolored = ProceduralTree3d::generate(&recolored).unwrap();
+        assert_ne!(atlas, recolored.canopy_albedo.content_hash());
+        assert_eq!(recolored.phenology(), seasonal.phenology());
+    }
+}
+
+#[test]
 fn climate_curves_blend_adjacent_seasons_and_wrap_smoothly() {
     let cherry = TreeSpecies3d::Yamazakura.phenology();
     let maple = TreeSpecies3d::Momiji.phenology();
@@ -133,7 +166,7 @@ fn same_tree_entities_render_four_seasons_without_mesh_uploads() {
     use std::sync::Arc;
 
     use nara_asset::{AssetServer, Assets, model::MeshAsset};
-    use nara_core::{Color, Vec2};
+    use nara_core::Vec2;
     use nara_ecs::{Schedule, World};
     use nara_render_3d::{
         AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster,
@@ -182,7 +215,13 @@ fn same_tree_entities_render_four_seasons_without_mesh_uploads() {
         (TreeSpecies3d::Momiji, 3.45, 84),
     ]
     .map(|(species, x, seed)| {
-        let tree = ProceduralTree3d::new(&TreeParams::from_species(species, seed)).unwrap();
+        let tree = ProceduralTree3d::new(&TreeParams {
+            phenology: Some(species.phenology()),
+            leaf_color: Color::rgb(0.36, 0.36, 0.36),
+            leaf_tip_color: Color::rgb(0.88, 0.88, 0.88),
+            ..TreeParams::from_species(species, seed)
+        })
+        .unwrap();
         tree.spawn(&mut world, Transform3d::from_translation(Vec3::X * x))
             .unwrap()
     });

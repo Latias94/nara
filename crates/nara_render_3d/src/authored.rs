@@ -235,3 +235,7 @@ fn publish<S: Component, T: Component>(world: &mut World, entity: Entity, value:
         entity.insert(value);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/authored.rs"]
+mod tests;

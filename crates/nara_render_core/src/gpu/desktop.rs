@@ -762,7 +762,7 @@ impl DesktopPresentationDriver {
         }
         #[cfg(feature = "render-diagnostics")]
         if let Some(mut diagnostics) = world.get_resource_mut::<super::RenderDiagnostics>() {
-            diagnostics.clear();
+            diagnostics.revoke_target(crate::RenderTarget::Window(window));
         }
         if let Some(renderer) = &mut self.renderer {
             renderer.on_surface_invalidated(world, window);
@@ -783,6 +783,10 @@ impl DesktopPresentationDriver {
         world.insert_resource(super::GpuTelemetry::default());
         world.insert_resource(super::RenderShaderErrors::default());
         clear_presented_world_frame(world);
+        #[cfg(feature = "render-diagnostics")]
+        if let Some(mut diagnostics) = world.get_resource_mut::<super::RenderDiagnostics>() {
+            diagnostics.clear();
+        }
         if let Some(renderer) = &mut self.renderer {
             renderer.on_surface_detached(world);
         }

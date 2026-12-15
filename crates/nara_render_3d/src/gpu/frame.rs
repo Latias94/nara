@@ -26,7 +26,7 @@ use super::{
     local_shadows::{AtlasLayout, LocalShadows, MAX_TILES, TileData},
     material::{ImageBindings, SurfaceData},
     pipeline::{PbrViewLayoutKey, PbrViewPass, Pipelines},
-    reflections::{Probe, ProbeBinding},
+    reflections::ProbeBinding,
     scene::{Background, Scene},
     shadows::{self, CASCADE_COUNT},
 };
@@ -255,7 +255,7 @@ impl FrameData {
         {
             let batches = view_draws.view(view.id)?;
             let camera = batches.camera;
-            let lights = scene.lighting(batches.layers);
+            let lights = scene.lighting(batches.visibility.layers);
             let local_lights = &lights.data[lights.directional_count..];
             let local_shadows = batches.local_shadows(scene, view.id, max_dimension);
             let settings = scene.views.get(&view.id);
@@ -263,7 +263,7 @@ impl FrameData {
                 camera.relative_origin(settings.and_then(|settings| settings.camera_position));
             let key = (
                 origin.to_array().map(f32::to_bits),
-                batches.layers,
+                batches.visibility.layers,
                 local_shadows.map(|_| shared_atlas.unwrap_or(view.id)),
             );
             let lighting = match lighting_cache.entry(key) {
@@ -318,20 +318,24 @@ impl FrameData {
             }
             .to_cols_array_2d();
             data.temporal = [
-                temporal.time_seconds,
+                temporal.time_seconds as f32,
                 temporal.delta_seconds,
                 temporal.frame_index as f32,
                 u32::from(temporal.reset_geometry) as f32,
             ];
             data.camera_world_origin = origin.extend(0.0).to_array();
             data.reflection_view[0] = view_index as u32;
-            let probes = environments.ready_probes(scene, ibl);
+            let view_mask = 1 << view_index;
+            let probes = environments
+                .ready_probes(scene, ibl)
+                .enumerate()
+                .filter(|(_, probe)| probe.views() & view_mask != 0);
             let has_lights = !local_lights.is_empty();
             let has_probes = probes.clone().next().is_some();
             let has_irradiance = scene
                 .irradiance_probes
                 .iter()
-                .any(|probe| probe.views() & (1 << view_index) != 0);
+                .any(|probe| probe.views() & view_mask != 0);
             let cluster_words =
                 if batches.needs_lighting() && (has_lights || has_probes || has_irradiance) {
                     let grid = ClusterGrid::new(camera, view.viewport, jitter);
@@ -343,10 +347,15 @@ impl FrameData {
                                 local_lights.iter().map(LightData::sphere),
                             )
                         }),
-                        has_probes.then(|| grid.assign(0, probes.map(Probe::bounds))),
+                        has_probes.then(|| {
+                            probes.filter_map(|(index, probe)| {
+                                let (center, radius) = probe.bounds();
+                                Some((index as u32, grid.sphere(center, radius)?))
+                            })
+                        }),
                         limits.max_storage_buffer_binding_size,
                     )?;
-                    data.reflection_view[1] = probe_offset;
+                    data.reflection_view[1] = if has_probes { probe_offset + 1 } else { 0 };
                     if has_irradiance {
                         irradiance_grids.push((view_index, grid));
                     }

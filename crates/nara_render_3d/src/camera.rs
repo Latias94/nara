@@ -1,6 +1,6 @@
 //! 3D camera and view extraction contracts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nara_app::{App, CoreStage, PluginError};
 use nara_core::{Color, Mat4, Ray3d, Vec2, ViewMapping3d, ViewportRect};
@@ -102,6 +102,10 @@ impl CameraLightingCut3d {
         self.0
     }
 }
+
+/// Entities excluded from a camera's rendering in addition to its render-layer filter.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Component)]
+pub struct CameraEntityExclusions3d(pub HashSet<Entity>);
 
 /// A 3D scene camera using the entity's completed [`GlobalTransform3d`].
 #[derive(Debug, Clone, Copy, PartialEq, Component)]

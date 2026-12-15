@@ -155,7 +155,7 @@ impl BuiltinShader {
     }
 }
 
-/// Writes validated WGSL, reflected compute workgroup sizes, and `ALL_BUILTINS` into `OUT_DIR`.
+/// Writes validated WGSL, reflected compute workgroup sizes, and a test-only catalog into `OUT_DIR`.
 pub fn write_builtins<'a>(
     resolver: &MultiRootResolver,
     shaders: impl IntoIterator<Item = &'a BuiltinShader>,

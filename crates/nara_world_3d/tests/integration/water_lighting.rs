@@ -1279,8 +1279,8 @@ fn cliff_texture(world: &mut World, slot: u8, space: ImageColorSpace) -> AssetPr
                     ]
                 }
                 _ => [
-                    (155.0 + 100.0 * relief) as u8,
                     (143.0 + 110.0 * relief) as u8,
+                    (155.0 + 100.0 * relief) as u8,
                     0,
                     255,
                 ],
@@ -1344,9 +1344,11 @@ fn textured_cliff_reflects_in_physically_lit_water() {
     terrain.settings.layers[0].base_color = Color::rgb(0.42, 0.29, 0.16);
     terrain.settings.layers[1] = TerrainLayer3d {
         base_color: Color::WHITE,
-        base_color_texture: Some(cliff_texture(&mut world, 1, ImageColorSpace::Srgb)),
-        normal_texture: Some(cliff_texture(&mut world, 2, ImageColorSpace::Linear)),
-        roughness_ao_texture: Some(cliff_texture(&mut world, 3, ImageColorSpace::Linear)),
+        albedo_texture: Some(cliff_texture(&mut world, 1, ImageColorSpace::Srgb).into()),
+        normal_texture: Some(cliff_texture(&mut world, 2, ImageColorSpace::Linear).into()),
+        ao_roughness_height_texture: Some(
+            cliff_texture(&mut world, 3, ImageColorSpace::Linear).into(),
+        ),
         uv_scale: 0.23,
         ..Default::default()
     };

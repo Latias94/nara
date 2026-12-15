@@ -13,6 +13,7 @@ use nara_render_core::{
     },
     graph::PassId,
 };
+use nara_render_data::RenderLayers;
 use nara_scene::spatial::{Frustum, Transform3d, propagate_spatial_3d, register_spatial_3d};
 
 use crate::{
@@ -38,8 +39,14 @@ fn probe_capture_orders_by_priority_size_and_entity_and_skips_singular_boxes() {
     ] {
         let mut probe = ReflectionProbe3d::new(environment.clone(), Vec3::splat(extent));
         probe.priority = priority;
+        let layers = if x == 2.0 {
+            RenderLayers::layer(2)
+        } else {
+            RenderLayers::DEFAULT
+        };
         world.spawn((
             probe,
+            layers,
             Transform3d {
                 translation: Vec3::X * x,
                 scale,
@@ -59,13 +66,21 @@ fn probe_capture_orders_by_priority_size_and_entity_and_skips_singular_boxes() {
         .unwrap();
     let frustum = Frustum::from_clip_matrix(mapping.world_to_clip_matrix()).unwrap();
     let mut probes = Vec::new();
-    ReflectionExtractor::default().capture(&world, std::iter::once(&frustum), &mut probes);
+    ReflectionExtractor::default().capture(
+        &world,
+        [
+            (1, RenderLayers::DEFAULT, frustum),
+            (2, RenderLayers::layer(2), frustum),
+        ]
+        .into_iter(),
+        &mut probes,
+    );
     assert_eq!(
         probes
             .iter()
-            .map(|probe| probe.bounds().0.x)
+            .map(|probe| (probe.bounds().0.x, probe.views()))
             .collect::<Vec<_>>(),
-        [1.0, -1.0, 0.0, -2.0, 2.0],
+        [(1.0, 1), (-1.0, 1), (0.0, 1), (-2.0, 1), (2.0, 2)],
     );
 }
 

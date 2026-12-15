@@ -4,16 +4,13 @@ use crate::{
     DemoResult,
     materials::{Finish, dress},
     seasons::{SeasonClimate, SeasonController},
-    terrain_river::{ValleyHydrologyRig, WATER_RENDER_LAYER},
+    terrain_river::ValleyHydrologyRig,
     world_layout::*,
 };
 use nara::{
-    asset::{
-        AssetSlot,
-        model::{MeshAsset, MeshAttributes},
-    },
+    asset::AssetSlot,
     prelude::*,
-    render_data::geometry::{MeshBuilder3d, tapered_tube_along_spline},
+    render_data::{MeshBuilder3d, geometry::tapered_tube_along_spline},
 };
 use std::{
     f32::consts::{PI, TAU},
@@ -27,6 +24,9 @@ pub struct ValleyEcosystemRig {
 }
 
 fn cherry(world: &mut World) -> DemoResult<()> {
+    let species = TreeSpecies3d::Yamazakura;
+    let mut phenology = species.phenology();
+    phenology.seasons[0].blossom_tint = Vec3::new(1.0, 0.49, 0.61);
     let params = TreeParams {
         height: 11.35,
         trunk_radius: 0.79,
@@ -35,10 +35,13 @@ fn cherry(world: &mut World) -> DemoResult<()> {
         gnarliness: 0.93,
         leaf_cluster_size: 1.23,
         canopy_density: 0.99,
-        ..TreeParams::from_species(TreeSpecies3d::Yamazakura, 1717)
+        leaf_color: Color::rgb(0.36, 0.36, 0.36),
+        leaf_tip_color: Color::rgb(0.88, 0.88, 0.88),
+        phenology: Some(phenology),
+        ..TreeParams::from_species(species, 1717)
     };
     let tree = ProceduralTree3d::new(&params)?;
-    let prepared: PreparedTreeAssets<'_> = tree.prepare(world)?;
+    let prepared = tree.prepare(world)?;
     let Vec2 { x, y: z } = HERO_SAKURA_XZ;
     let hero = prepared.spawn(
         world,
@@ -55,9 +58,6 @@ fn cherry(world: &mut World) -> DemoResult<()> {
             ..Default::default()
         },
     )?;
-    let mut curve = *tree.lods().phenology();
-    curve.seasons[0].blossom_tint = Vec3::new(1.0, 0.49, 0.61);
-    ProceduralTree3d::set_phenology(hero, world, curve)?;
     // Follow the actual generated limbs. Pendulous shoots remain visible after leaf fall.
     let mut shoots = MeshBuilder3d::new();
     for (index, limb) in tree.lods().skeleton.branches.iter().enumerate() {
@@ -86,12 +86,12 @@ fn cherry(world: &mut World) -> DemoResult<()> {
             shoots.add_mesh(&stem, Affine3A::IDENTITY, 0)?;
         }
     }
-    shoots.set_auxiliary(|_, p, mut vertex| {
+    shoots.set_auxiliary(|_, p, _, _, mut vertex| {
         vertex.wind_bend_weight = (p.y / params.height).clamp(0.0, 1.0).powi(2);
-        vertex.part_flags = 1;
+        vertex.part_flags = PART_BARK;
         vertex
     });
-    let (hook, _) = tree.lods().wind_sway_materials()?;
+    let hook = tree.lods().wind_sway_material()?;
     world.spawn((
         ChildOf(hero.root),
         Mesh3d::from(Arc::new(shoots.build()?)),
@@ -134,17 +134,17 @@ fn forest(world: &mut World) -> DemoResult<()> {
                 Quat::from_rotation_y(rng.range_f32(0.0, TAU)),
                 Vec3::new(x, y - 0.22, z),
             );
-            let data = MaterialInstanceData3d(Vec4::new(
+            let custom = Vec4::new(
                 rng.range_f32(0.0, TAU),
                 rng.range_f32(-0.18, 0.18),
                 species as f32,
-                scale,
-            ));
+                0.0,
+            );
             let tint = rng.range_f32(0.78, 1.14);
             stands[2 * species + seed].push(MultiMesh3dInstance {
                 transform,
                 color: Vec4::new(tint, tint, 0.98, 1.0),
-                custom: data.0,
+                custom,
                 ..Default::default()
             });
         }
@@ -152,52 +152,41 @@ fn forest(world: &mut World) -> DemoResult<()> {
     for (i, mut trees) in stands.into_iter().enumerate() {
         let species = [Yamazakura, Momiji, Sugi, Pine][i / 2];
         let seed = 8411 + i as u64 * 137;
-        let mut params = if species == Pine {
-            TreeParams::from_preset(TreePreset::Pine, seed)
-        } else {
-            TreeParams::from_species(species, seed)
-        };
+        let mut params = TreeParams::from_species(species, seed);
         params.branch_levels = 2;
         params.branch_count = if i < 4 { 9 } else { 24 };
         params.leaf_cluster_size *= if i < 4 { 1.28 } else { 1.77 };
-        if species == Pine {
-            // The Pine preset bakes its color into the atlas. Leave the hue to the canopy hook.
-            params.leaf_color = Color::rgb(0.39, 0.39, 0.39);
-            params.leaf_tip_color = Color::rgb(0.94, 0.94, 0.94);
-        }
+        // The custom canopy material supplies seasonal hue, so bake a neutral pigment gradient.
+        let (leaf, tip) = if species == Pine {
+            (0.39, 0.94)
+        } else {
+            (0.36, 0.88)
+        };
+        params.leaf_color = Color::rgb(leaf, leaf, leaf);
+        params.leaf_tip_color = Color::rgb(tip, tip, tip);
         let tree = ProceduralTree3d::new(&params)?;
-        let _prepared = tree.prepare(world)?;
         let lods = tree.lods();
-        let (bark_hook, _) = lods.wind_sway_materials()?;
         for rec in &mut trees {
             rec.custom.w = params.height;
         }
-        let bark = trees
+        let bark_records = trees
             .iter()
             .map(|tree| MultiMesh3dInstance {
                 custom: lods.wind_sway_instance(tree.custom.x, 0.24, 0.04).0,
                 ..*tree
             })
             .collect::<Vec<_>>();
-        let batch = |meshes: &[Arc<MeshAsset>; 3], records| -> DemoResult<MultiMesh3d> {
-            let mut group =
-                MultiMesh3d::from_mesh(meshes[0].clone(), MultiMesh3dInstances::new(records)?);
-            group.lods = [(1, 47.0), (2, 108.0)]
-                .map(|(index, min_distance)| MultiMeshLod3d {
-                    mesh: AssetSlot::inline(meshes[index].clone()),
-                    min_distance,
-                    max_screen_fraction: None,
-                })
-                .to_vec();
-            group.displacement_margin = 0.56;
-            group.validate()?;
-            Ok(group)
-        };
-        world.spawn((batch(lods.bark(), bark)?, lods.bark_material(), bark_hook));
-        let canopy = world
-            .spawn((batch(lods.canopy(), trees)?, lods.canopy_material()))
-            .id();
-        dress(world, canopy, Finish::Canopy);
+        let bark_instances = MultiMesh3dInstances::new(bark_records)?;
+        let canopy_instances = MultiMesh3dInstances::new(trees)?;
+        let grove = tree
+            .prepare(world)?
+            .spawn_grove(world, bark_instances, [47.0, 108.0])?;
+        let mut canopy = world
+            .get_mut::<MultiMesh3d>(grove.canopy)
+            .ok_or("missing grove canopy")?;
+        canopy.instances = canopy_instances;
+        canopy.displacement_margin = 0.56;
+        dress(world, grove.canopy, Finish::Canopy);
     }
     Ok(())
 }
@@ -398,7 +387,6 @@ fn particle_mesh(kind: usize) -> DemoResult<MeshAsset> {
 
 fn particles(world: &mut World, climate: &SeasonClimate) -> DemoResult<[Entity; 5]> {
     let mut ids = [Entity::PLACEHOLDER; 5];
-    let layers = RenderLayers::DEFAULT.with(WATER_RENDER_LAYER);
     for (i, rate) in rates(climate).into_iter().enumerate() {
         let pink = Color::rgb(1.0, 0.46, 0.61);
         let (origin, span, size, life, from, to) = match i {
@@ -493,7 +481,7 @@ fn particles(world: &mut World, climate: &SeasonClimate) -> DemoResult<[Entity; 
             ..Default::default()
         };
         emitter.validate()?;
-        let mut entity = world.spawn((emitter, layers, Transform3d::from_translation(origin)));
+        let mut entity = world.spawn((emitter, Transform3d::from_translation(origin)));
         if mesh {
             entity.insert(GpuParticleMesh3d(AssetSlot::inline(particle_mesh(i)?)));
         } else {

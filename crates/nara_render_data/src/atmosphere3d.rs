@@ -190,8 +190,8 @@ impl HeroCloudVolume3d {
     }
 }
 
-/// Scene-linear, sea-level atmosphere for the camera on the same entity.
-/// The celestial directions are world-space vectors pointing toward each body.
+/// Scene-linear, sea-level atmosphere. Attach it to a camera for a per-view sky or pair it with
+/// [`DayNightCycle3d`] on a standalone scene entity to supply a shared sky.
 #[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
 #[schema(
     id = "nara.AtmosphericSky3d",
@@ -201,11 +201,14 @@ impl HeroCloudVolume3d {
     authoring_initial
 )]
 pub struct AtmosphericSky3d {
+    /// World-space direction toward the sun, opposite to the local `-Z` emission axis of a
+    /// [`DirectionalLight`](nara_scene::components::DirectionalLight).
     pub sun_direction: Vec3,
     /// Solar illuminance scale above the atmosphere.
     pub sun_intensity: f32,
     pub sun_color: Color,
     pub sun_angular_radius: f32,
+    /// World-space direction toward the moon.
     pub moon_direction: Vec3,
     /// Fraction of a synodic month. `0` is new and `0.5` is full.
     pub moon_phase: f32,
@@ -293,6 +296,16 @@ impl AtmosphericSky3d {
         Self::at_time(0.0, SOLSTICE_DAY)
     }
 
+    /// Creates the default sky with its sun direction along the light's local `+Z` axis.
+    /// Pass a world-space pose for a parented directional light.
+    #[must_use]
+    pub fn from_directional_light_transform(transform: &Transform3d) -> Self {
+        Self {
+            sun_direction: transform.back(),
+            ..Self::default()
+        }
+    }
+
     fn at_time(time_of_day_hours: f32, day_of_year: f32) -> Self {
         let mut sky = Self::CLEAR;
         DayNightCycle3d {
@@ -312,8 +325,10 @@ impl AtmosphericSky3d {
     }
 }
 
-/// Solar and lunar controller for a camera. Each camera drives its own sky and fog.
-/// The enabled, visible camera with the lowest entity index drives shared scene lights.
+/// Solar and lunar controller for a camera or a standalone scene entity.
+/// A camera cycle updates its sky and fog. The first visible standalone cycle by entity index
+/// supplies the shared sky and drives scene lighting. In its absence the first enabled, visible
+/// camera cycle drives scene lighting. Celestial directions point toward each body.
 #[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
 #[schema(
     id = "nara.DayNightCycle3d",

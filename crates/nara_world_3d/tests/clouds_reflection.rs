@@ -242,7 +242,7 @@ fn planar_reflection_infinite_finite_and_orthographic_reverse_z() {
         let reflected_ndc = reflected.project(plane_point).unwrap();
         assert!((primary_ndc.x + reflected_ndc.x).abs() < 1e-5);
         assert!((primary_ndc.y - reflected_ndc.y).abs() < 1e-5);
-        assert!(!plan.layers.intersects(surface.render_layers));
+        assert!(plan.layers.intersects(surface.render_layers));
         assert_eq!(plan.exposure_ev, 1.5);
     }
     world.entity_mut(camera).insert(PlanarReflectionGuard);
@@ -416,12 +416,7 @@ fn cloud_weather_map_replaces_and_tracks_the_resident_asset() {
 fn planar_reflection_auto_renders_landmark_and_clips_submerged_object() {
     let mut scene = Scene::new(true);
     let mut world = World::new();
-    let camera = world
-        .spawn((
-            Camera3d::default().with_exposure(0.35),
-            RenderLayers::DEFAULT.with(3),
-        ))
-        .id();
+    let camera = world.spawn(Camera3d::default().with_exposure(0.35)).id();
     let producer = world.spawn_empty().id();
     let main = view(
         camera,
@@ -443,13 +438,26 @@ fn planar_reflection_auto_renders_landmark_and_clips_submerged_object() {
         fresnel_f0: 0.44,
         ssr_strength: 0.0,
         roughness: 0.09,
-        render_layers: RenderLayers::layer(3),
         deep_color: Color::rgb(0.016, 0.17, 0.24),
         shallow_color: Color::rgb(0.035, 0.34, 0.39),
         ..Default::default()
     };
     let reflection = rig.bind_water(&mut water);
     world.spawn((water, reflection, GlobalTransform3d::IDENTITY));
+    world.spawn((
+        Water3d {
+            size: Vec2::ZERO,
+            ..Default::default()
+        },
+        reflection,
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(1.4)).unwrap()),
+        material(Material3dDescriptor {
+            base_color: Color::GREEN,
+            shading_model: ShadingModel3d::Unlit,
+            ..Default::default()
+        }),
+        GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::new(2.2, 1.0, -5.0))),
+    ));
     light(&mut world, Vec3::new(0.5, 0.65, 0.4).normalize(), 3.0);
     world.spawn(AmbientLight {
         color: Color::rgb(0.60, 0.74, 1.0),

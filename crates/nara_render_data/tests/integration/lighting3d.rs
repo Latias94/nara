@@ -6,7 +6,7 @@ use nara_core::{Color, Quat, Vec2, Vec3};
 use nara_reflect::{ComponentValue, Schema};
 use nara_render_data::{
     AreaLight3d, CookieAtlasLayout, CookieAtlasLimits, CookieAtlasRegion, CookiePixels,
-    LightCookie3d, RenderLayers, builtin_render_data_schemas,
+    GtaoSettings, LightCookie3d, RenderLayers, builtin_render_data_schemas,
 };
 use nara_scene::spatial::{GlobalTransform3d, Transform3d};
 
@@ -18,6 +18,29 @@ fn image(extent: ImageExtent, color_space: ImageColorSpace, texel: [u8; 4]) -> I
         texel.repeat(extent.pixel_count() as usize),
     )
     .unwrap()
+}
+
+#[test]
+fn gtao_enabled_defaults_for_omitted_authoring_field_and_round_trips() {
+    let active = GtaoSettings::default();
+    assert!(active.is_active());
+    let disabled = GtaoSettings {
+        enabled: false,
+        ..active
+    };
+    assert!(!disabled.is_active());
+    assert_eq!(
+        GtaoSettings::decode_postcard(&disabled.encode_postcard().unwrap()).unwrap(),
+        disabled
+    );
+    let ComponentValue::Map(mut fields) = disabled.encode_component().unwrap() else {
+        panic!("expected structured GTAO settings");
+    };
+    fields.remove("enabled");
+    assert_eq!(
+        GtaoSettings::decode_component((&ComponentValue::Map(fields)).into()).unwrap(),
+        active
+    );
 }
 
 #[test]

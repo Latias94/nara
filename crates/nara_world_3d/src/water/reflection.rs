@@ -3,10 +3,13 @@ use std::collections::{HashMap, HashSet};
 use nara_app::{App, CoreStage, PluginError};
 use nara_asset::Handle;
 use nara_core::{Color, Mat4, Vec3, Vec4, ViewMapping3d, ViewportRect};
-use nara_ecs::{Component, Entity, IntoScheduleConfigs, Query, QueryState, Res, Resource, World};
+use nara_ecs::{
+    Component, Entity, IntoScheduleConfigs, Query, QueryState, Res, Resource, World,
+    bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
+};
 use nara_render_3d::{
-    AtmosphericSky3d, AutoExposure3d, Camera3d, EnvironmentMap, EnvironmentSettings3d, Fog3d,
-    Skybox,
+    AtmosphericSky3d, AutoExposure3d, Camera3d, CameraCut3d, CameraEntityExclusions3d,
+    CameraLightingCut3d, EnvironmentMap, EnvironmentSettings3d, Fog3d, ProceduralSky, Skybox,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, PostProcessMode, RenderFramePacket, RenderFrameSourceGeneration,
@@ -17,7 +20,8 @@ use nara_render_core::{
 };
 use nara_render_data::{RenderLayers, TemporalJitter3d};
 use nara_scene::{
-    WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet, spatial::InheritedVisibility,
+    WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
+    components::EnvironmentMapSource, spatial::InheritedVisibility,
 };
 use thiserror::Error;
 
@@ -32,10 +36,20 @@ pub struct WaterPlanarReflection(pub Handle<RenderImage2d>);
 #[derive(Clone, Copy, Debug, Default, Component)]
 pub struct PlanarReflectionGuard;
 
-/// Marks an auxiliary camera allocated by [`WaterPlanarReflectionRig3d::create`] so permanent
-/// rig removal automatically despawns it without disturbing manually-owned producer cameras.
 #[derive(Clone, Copy, Debug, Component)]
-struct OwnedPlanarReflectionCamera(Handle<RenderImage2d>);
+#[component(clone_behavior = Ignore)]
+struct OwnedPlanarReflectionCamera {
+    image: Handle<RenderImage2d>,
+    managed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Component)]
+#[component(clone_behavior = Ignore)]
+struct ReflectionConsumer {
+    camera: Entity,
+    view: RenderViewId,
+    target: RenderTarget,
+}
 
 /// A persistent camera and image target for one planar reflection.
 ///
@@ -43,11 +57,12 @@ struct OwnedPlanarReflectionCamera(Handle<RenderImage2d>);
 /// single-submission HDR reflection extraction, or call [`Self::prepare_reflection_view`]
 /// directly when assembling a custom [`nara_render_core::RenderFrameBuilder`] batch.
 #[derive(Clone, Copy, Debug, Component)]
-#[component(clone_behavior = Ignore)]
+#[component(clone_behavior = Ignore, on_insert = manage_reflection_camera)]
 pub struct WaterPlanarReflectionRig3d {
     pub plane_origin: Vec3,
     /// Unit length is recovered when planning. The normal points to the retained half-space.
     pub plane_normal: Vec3,
+    /// Additional layers to omit from the reflection.
     pub reflection_layer_exclude: RenderLayers,
     pub target: RenderImagePacket,
     pub camera_entity: Entity,
@@ -70,7 +85,9 @@ pub struct PlanarReflectionView3d {
 #[derive(Clone, Copy, Debug, Default, Component)]
 pub struct PlanarReflectionEnvironmentOverrides {
     pub atmospheric_sky: bool,
+    /// Manage the producer's [`Skybox`] and [`ProceduralSky`] together.
     pub skybox: bool,
+    /// Manage the producer's [`EnvironmentMap`] and [`EnvironmentMapSource`] together.
     pub environment_map: bool,
     pub environment_settings: bool,
     pub fog: bool,
@@ -195,14 +212,6 @@ pub fn plan_planar_reflection_view(
         .get::<RenderLayers>(main.camera_entity)
         .copied()
         .unwrap_or_default();
-    let mut exclude = rig.reflection_layer_exclude;
-    if let Some(bindings) = QueryState::<(&Water3d, &WaterPlanarReflection)>::try_new(world) {
-        for (water, binding) in bindings.iter_manual(world) {
-            if binding.0 == rig.target.image() {
-                exclude = exclude.union(water.render_layers);
-            }
-        }
-    }
     let exposure_ev = world
         .get::<Camera3d>(main.camera_entity)
         .map_or(0.0, |camera| camera.exposure);
@@ -224,7 +233,7 @@ pub fn plan_planar_reflection_view(
             producer: rig.target.image(),
             consumer: main.target,
         },
-        layers: RenderLayers::from_bits(layers.bits() & !exclude.bits()),
+        layers: RenderLayers::from_bits(layers.bits() & !rig.reflection_layer_exclude.bits()),
         world_from_camera,
         projection,
         exposure_ev: if exposure_ev.is_finite() {
@@ -237,6 +246,7 @@ pub fn plan_planar_reflection_view(
 
 impl WaterPlanarReflectionRig3d {
     /// Allocates a persistent HDR reflection target, auxiliary camera entity, and view ID.
+    /// Inserting the rig as an ECS component transfers camera cleanup to the render plugin.
     pub fn create(
         world: &mut World,
         plane_origin: Vec3,
@@ -257,7 +267,10 @@ impl WaterPlanarReflectionRig3d {
                     ..Default::default()
                 },
                 PlanarReflectionGuard,
-                OwnedPlanarReflectionCamera(image),
+                OwnedPlanarReflectionCamera {
+                    image,
+                    managed: false,
+                },
             ))
             .id();
         Ok(Self {
@@ -270,10 +283,9 @@ impl WaterPlanarReflectionRig3d {
         })
     }
 
-    /// Configures a receiver and excludes all layers on which it draws from the producer view.
-    /// Reserve a dedicated water layer to preserve other draws in the same main view.
+    /// Configures a receiver. Insert the returned binding on the water entity to exclude it
+    /// from the producer view.
     pub fn bind_water(&mut self, water: &mut Water3d) -> WaterPlanarReflection {
-        self.reflection_layer_exclude = self.reflection_layer_exclude.union(water.render_layers);
         water.planar_reflection_flip_x = true;
         WaterPlanarReflection(self.target.image())
     }
@@ -330,9 +342,40 @@ impl WaterPlanarReflectionRig3d {
             .get::<Camera3d>(main.camera_entity)
             .copied()
             .unwrap_or_default();
+        let geometry_cut = main_camera
+            .history_cut
+            .into_iter()
+            .chain(world.get::<CameraCut3d>(main.camera_entity).copied())
+            .max_by_key(|cut| cut.revision());
+        let lighting_cut = world
+            .get::<CameraLightingCut3d>(main.camera_entity)
+            .copied();
+        let consumer = ReflectionConsumer {
+            camera: main.camera_entity,
+            view: main.id,
+            target: main.target,
+        };
+        let mut exclusions = world
+            .get::<CameraEntityExclusions3d>(main.camera_entity)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(bindings) =
+            QueryState::<(Entity, &Water3d, &WaterPlanarReflection)>::try_new(world)
+        {
+            exclusions.0.extend(
+                bindings
+                    .iter_manual(world)
+                    .filter_map(|(entity, _, binding)| {
+                        (binding.0 == self.target.image()).then_some(entity)
+                    }),
+            );
+        }
         let mut producer = world
             .get_entity_mut(self.camera_entity)
             .map_err(|_| PlanarReflectionError::MissingCamera)?;
+        let consumer_changed = producer
+            .get::<ReflectionConsumer>()
+            .is_some_and(|previous| *previous != consumer);
         producer.insert((
             Camera3d {
                 enabled: false,
@@ -340,11 +383,33 @@ impl WaterPlanarReflectionRig3d {
                 exposure: plan.exposure_ev,
                 viewport: None,
                 normalized_viewport: None,
+                history_cut: None,
                 ..main_camera
             },
             plan.layers,
             PlanarReflectionGuard,
+            consumer,
+            exclusions,
         ));
+        if consumer_changed {
+            producer.insert((CameraCut3d::default(), CameraLightingCut3d::default()));
+        } else {
+            // Keep the last forwarded revisions as watermarks across extraction retries.
+            if let Some(cut) = geometry_cut
+                && producer
+                    .get::<CameraCut3d>()
+                    .is_none_or(|previous| previous.revision() < cut.revision())
+            {
+                producer.insert(cut);
+            }
+            if let Some(cut) = lighting_cut
+                && producer
+                    .get::<CameraLightingCut3d>()
+                    .is_none_or(|previous| previous.revision() < cut.revision())
+            {
+                producer.insert(cut);
+            }
+        }
         producer.remove::<(AutoExposure3d, TemporalJitter3d)>();
         let overrides = producer
             .get::<PlanarReflectionEnvironmentOverrides>()
@@ -357,10 +422,26 @@ impl WaterPlanarReflectionRig3d {
         };
         inherit.component::<AtmosphericSky3d>(overrides.atmospheric_sky);
         inherit.component::<Skybox>(overrides.skybox);
+        inherit.component::<ProceduralSky>(overrides.skybox);
         inherit.component::<EnvironmentMap>(overrides.environment_map);
+        inherit.component::<EnvironmentMapSource>(overrides.environment_map);
         inherit.component::<EnvironmentSettings3d>(overrides.environment_settings);
         inherit.component::<Fog3d>(overrides.fog);
         Ok(plan)
+    }
+}
+
+fn manage_reflection_camera(mut world: DeferredWorld<'_>, context: HookContext) {
+    let Some(rig) = world
+        .get::<WaterPlanarReflectionRig3d>(context.entity)
+        .copied()
+    else {
+        return;
+    };
+    if let Some(mut camera) = world.get_mut::<OwnedPlanarReflectionCamera>(rig.camera_entity)
+        && camera.image == rig.target.image()
+    {
+        camera.managed = true;
     }
 }
 
@@ -413,7 +494,9 @@ fn extract_planar_reflections(world: &mut World) {
     // Also discover owned cameras whose rig was dropped before its first successful extract.
     if let Some(query) = QueryState::<(Entity, &OwnedPlanarReflectionCamera)>::try_new(world) {
         for (entity, owned) in query.iter_manual(world) {
-            managed.owned_cameras.entry(owned.0).or_insert(entity);
+            if owned.managed {
+                managed.owned_cameras.entry(owned.image).or_insert(entity);
+            }
         }
     }
 
@@ -712,3 +795,7 @@ fn reflection_is_live(output: &WgpuImageOutput) -> bool {
             )
         })
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/water_reflection.rs"]
+mod tests;

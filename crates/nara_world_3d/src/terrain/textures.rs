@@ -9,14 +9,14 @@ use nara_asset::image::{
     ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageContentHash, ImageExtent, ImageFormat,
     ImageMip,
 };
-use nara_asset::{AssetProductRef, AssetServer, NpakEntryKind};
+use nara_asset::{AssetProductRef, AssetResolver, AssetServer, NpakEntryKind};
 use nara_core::{Color, Diagnostic, DiagnosticSeverity};
 use nara_ecs::{IntoScheduleConfigs, Local, World};
 use nara_render_3d::RenderFeature3dPrepare;
 use nara_render_core::gpu::WgpuRenderError;
 use nara_render_data::{TerrainMaterialSet3d, resolve_image_product};
 
-use super::{Terrain3d, Terrain3dSource, TerrainLayer3d, layer_texture_refs};
+use super::{Terrain3d, Terrain3dSource, TerrainLayer3d, layer_texture_refs, layer_texture_slots};
 use crate::{
     authored::{self, ProductRequest},
     gpu::{sampler_layout, texture_layout},
@@ -27,21 +27,16 @@ pub(crate) fn install_images(app: &mut App) -> Result<(), PluginError> {
         app,
         |world, entity, source: &Terrain3dSource| {
             for (index, layer) in source.settings.layers.iter().enumerate() {
-                let fields = [
-                    "base_color_texture",
-                    "normal_texture",
-                    "roughness_ao_texture",
-                ];
-                for (field, reference) in fields.into_iter().zip(layer_texture_refs(layer)) {
-                    if reference.is_some() {
-                        authored::validate_link::<ImageAsset>(
-                            world,
-                            entity,
-                            &format!("nara.Terrain3dSource.layers[{index}].{field}"),
-                            reference,
-                            NpakEntryKind::Image,
-                        )?;
-                    }
+                for (slot, reference) in TextureSlot::ALL.into_iter().zip(layer_texture_refs(layer))
+                {
+                    let Some(reference) = reference else { continue };
+                    authored::validate_link::<ImageAsset>(
+                        world,
+                        entity,
+                        &format!("nara.Terrain3dSource.layers[{index}].{}", slot.field()),
+                        Some(reference),
+                        NpakEntryKind::Image,
+                    )?;
                 }
             }
             Ok(())
@@ -69,14 +64,16 @@ fn request_images(world: &mut World, mut requests: Local<ImageRequests>) {
         return;
     }
     let ImageRequests { used, missing } = &mut *requests;
+    let mut terrains = world.query::<&Terrain3d>();
+    let server = world.resource::<AssetServer>();
     used.clear();
     used.extend(
-        world
-            .query::<&Terrain3d>()
+        terrains
             .iter(world)
             .flat_map(Terrain3d::material_layers)
-            .flat_map(layer_texture_refs)
-            .flatten(),
+            .flat_map(layer_texture_slots)
+            .flatten()
+            .filter_map(|slot| AssetResolver::product_reference(slot, server)),
     );
     missing.retain(|reference, _| used.contains(reference));
     for &reference in &*used {
@@ -99,23 +96,32 @@ const MAX_LAYERS: usize = TerrainMaterialSet3d::MAX_LAYERS;
 enum TextureSlot {
     Albedo,
     Normal,
-    RoughnessAo,
+    AoRoughnessHeight,
 }
 
 impl TextureSlot {
-    const ALL: [Self; 3] = [Self::Albedo, Self::Normal, Self::RoughnessAo];
+    const ALL: [Self; 3] = [Self::Albedo, Self::Normal, Self::AoRoughnessHeight];
+
+    fn field(self) -> &'static str {
+        match self {
+            Self::Albedo => "albedo_texture",
+            Self::Normal => "normal_texture",
+            Self::AoRoughnessHeight => "ao_roughness_height_texture",
+        }
+    }
 
     fn color_space(self) -> ImageColorSpace {
         match self {
             Self::Albedo => ImageColorSpace::Srgb,
-            Self::Normal | Self::RoughnessAo => ImageColorSpace::Linear,
+            Self::Normal | Self::AoRoughnessHeight => ImageColorSpace::Linear,
         }
     }
 
     fn neutral_texel(self) -> [u8; 4] {
         match self {
             Self::Normal => [128, 128, 255, 255],
-            Self::Albedo | Self::RoughnessAo => [255; 4],
+            Self::Albedo => [255; 4],
+            Self::AoRoughnessHeight => [255, 255, 128, 255],
         }
     }
 }
@@ -138,21 +144,23 @@ impl TerrainTextures {
     pub(super) fn capture(world: &World, palette: &[TerrainLayer3d]) -> Self {
         Self(std::array::from_fn(|index| {
             let slot = TextureSlot::ALL[index];
-            let layers: Vec<_> = palette.iter().map(|layer| {
-                let product = layer_texture_refs(layer)[index]?;
-                let image = resolve_image_product(world, product)?;
-                if image.format() != ImageFormat::Rgba8 {
-                    static WARN: Once = Once::new();
-                    WARN.call_once(|| emit_diagnostic_to_tracing(&Diagnostic {
-                        severity: DiagnosticSeverity::Warning,
-                        code: Some("terrain_layer_format".into()),
-                        message: format!("TerrainLayer3d texture {product:?} uses {:?}. Terrain layers require RGBA8 and use a neutral fallback for unsupported formats.", image.format()),
-                        location: None,
-                    }));
-                    return None;
-                }
-                (image.color_space() == slot.color_space()).then(|| image.clone())
-            }).collect();
+            let layers: Vec<_> = palette
+                .iter()
+                .map(|layer| {
+                    let image = AssetResolver::resolve(world, layer_texture_slots(layer)[index]).value?;
+                    if image.format() != ImageFormat::Rgba8 {
+                        static WARN: Once = Once::new();
+                        WARN.call_once(|| emit_diagnostic_to_tracing(&Diagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            code: Some("terrain_layer_format".into()),
+                            message: format!("TerrainLayer3d.{} uses {:?}. Terrain layers require RGBA8 and use a neutral fallback for unsupported formats.", slot.field(), image.format()),
+                            location: None,
+                        }));
+                        return None;
+                    }
+                    (image.color_space() == slot.color_space()).then(|| image.clone())
+                })
+                .collect();
             TextureArray {
                 key: ArrayKey {
                     slot,
@@ -414,7 +422,7 @@ fn resample_mip(mip: ImageMip<'_>, target: ImageExtent, slot: TextureSlot, bytes
     let area = mip.extent.pixel_count() as f64;
     let decode: [f64; 256] = std::array::from_fn(|code| match slot {
         TextureSlot::Albedo => f64::from(Color::from_srgb_u8(code as u8, 0, 0, 255).r),
-        TextureSlot::Normal | TextureSlot::RoughnessAo => code as f64 / 255.0,
+        TextureSlot::Normal | TextureSlot::AoRoughnessHeight => code as f64 / 255.0,
     });
     let (texels, _) = mip.bytes.as_chunks::<4>();
     for (y, row) in (0..target.height).zip(bytes.chunks_exact_mut(target.width as usize * 4)) {
@@ -435,7 +443,7 @@ fn resample_mip(mip: ImageMip<'_>, target: ImageExtent, slot: TextureSlot, bytes
             let rgb = match slot {
                 TextureSlot::Albedo => [r, g, b].map(linear_to_srgb),
                 TextureSlot::Normal => normalize_normal([r, g, b]),
-                TextureSlot::RoughnessAo => [r, g, b],
+                TextureSlot::AoRoughnessHeight => [r, g, b],
             };
             let [r, g, b] = rgb.map(|value| (value * 255.0).round() as u8);
             pixel.copy_from_slice(&[r, g, b, a.round() as u8]);
@@ -463,6 +471,35 @@ fn normalize_normal(rgb: [f64; 3]) -> [f64; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nara_asset::AssetSlot;
+
+    #[test]
+    fn inline_maps_resolve_without_asset_resources_and_filter_orm_in_rgb_order() {
+        let make_image = |space, bytes: Vec<u8>| {
+            AssetSlot::inline(
+                ImageAsset::new(ImageExtent::new(2, 1), ImageFormat::Rgba8, space, bytes).unwrap(),
+            )
+        };
+        let layer = TerrainLayer3d {
+            albedo_texture: Some(make_image(ImageColorSpace::Srgb, vec![180; 8])),
+            normal_texture: Some(make_image(
+                ImageColorSpace::Linear,
+                [128, 128, 255, 255].repeat(2),
+            )),
+            ao_roughness_height_texture: Some(make_image(
+                ImageColorSpace::Linear,
+                vec![32, 128, 224, 255, 64, 160, 192, 255],
+            )),
+            ..Default::default()
+        };
+        assert_eq!(layer_texture_refs(&layer), [None; 3]);
+        let textures = TerrainTextures::capture(&World::new(), &[layer]);
+        for array in &textures.0 {
+            assert!(array.key.layers[0].is_some());
+        }
+        let packed = textures.0[2].build_layers(1).unwrap();
+        assert_eq!(packed[0].pixels(), &[48, 144, 208, 255]);
+    }
 
     #[test]
     fn checkerboard_mips_average_in_linear_light() {
@@ -504,7 +541,7 @@ mod tests {
                 bytes: &[0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255],
             },
             ImageExtent::new(2, 1),
-            TextureSlot::RoughnessAo,
+            TextureSlot::AoRoughnessHeight,
             &mut pixels,
         );
         assert_eq!(pixels, [0, 0, 0, 0, 170, 170, 170, 170]);

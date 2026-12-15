@@ -1,73 +1,12 @@
+use nara_core::Vec3;
 #[cfg(feature = "render")]
 use nara_core::Vec4;
-use nara_core::{Color, Vec3};
 use nara_scene::EnvironmentFrame3d;
 
-use super::{TreeParams, TreePreset};
-
-/// Architectural and seasonal profiles for seeded trees.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TreeSpecies3d {
-    Oak,
-    Pine,
-    Birch,
-    Willow,
-    Ash,
-    Yamazakura,
-    Momiji,
-    Sugi,
-}
+use super::TreeSpecies3d;
 
 impl TreeSpecies3d {
-    pub(super) fn params(self, seed: u64) -> TreeParams {
-        use TreeSpecies3d::*;
-        let base = TreeParams::from_preset(
-            match self {
-                Oak | Willow | Momiji => TreePreset::Oak,
-                Pine | Sugi => TreePreset::Pine,
-                Birch => TreePreset::Aspen,
-                Ash => TreePreset::Ash,
-                Yamazakura => TreePreset::Sakura,
-            },
-            seed,
-        );
-        let shape = match self {
-            Yamazakura => TreeParams {
-                branch_angle_deg: 68.0,
-                height: 7.2,
-                ..base
-            },
-            Momiji => TreeParams {
-                height: 5.9,
-                trunk_radius: 0.29,
-                branch_angle_deg: 78.0,
-                gnarliness: 0.78,
-                leaf_cluster_size: 0.76,
-                ..base
-            },
-            Sugi => TreeParams {
-                height: 15.2,
-                trunk_radius: 0.39,
-                branch_count: 28,
-                branch_angle_deg: 71.0,
-                leaf_cluster_size: 0.94,
-                ..base
-            },
-            Willow => TreeParams {
-                height: 7.8,
-                branch_count: 9,
-                branch_angle_deg: 75.0,
-                leaf_cluster_size: 1.1,
-                ..base
-            },
-            _ => base,
-        };
-        TreeParams {
-            preset: TreePreset::Species(self),
-            ..shape
-        }
-    }
-
+    /// Suggested seasonal keys for this species.
     pub fn phenology(self) -> PhenologyCurve {
         use TreeSpecies3d::*;
         let (density, colors, snow) = match self {
@@ -101,7 +40,7 @@ impl TreeSpecies3d {
                 ],
                 if self == Sugi { 1.0 } else { 0.77 },
             ),
-            Oak | Birch | Ash | Willow => (
+            Oak | Aspen | Birch | Ash | Willow => (
                 [0.76, 1.0, 0.82, 0.0],
                 [
                     [0.22, 0.52, 0.055],
@@ -166,11 +105,10 @@ impl PhenologyCurve {
             snow_cap_weight: scalar(|s| s.snow_cap_weight),
         }
     }
+}
 
-    pub(super) fn for_preset(preset: TreePreset) -> Self {
-        if let TreePreset::Species(species) = preset {
-            return species.phenology();
-        }
+impl Default for PhenologyCurve {
+    fn default() -> Self {
         Self {
             seasons: [PhenologyState3d {
                 blossom_density: 0.0,
@@ -180,21 +118,6 @@ impl PhenologyCurve {
                 snow_cap_weight: 0.0,
             }; 4],
         }
-    }
-}
-
-pub(super) fn is_needle(preset: TreePreset) -> bool {
-    matches!(
-        preset,
-        TreePreset::Pine | TreePreset::Species(TreeSpecies3d::Sugi | TreeSpecies3d::Pine)
-    )
-}
-
-pub(super) fn canopy_colors(preset: TreePreset, leaf: Color, tip: Color) -> (Color, Color) {
-    if matches!(preset, TreePreset::Species(_)) {
-        (Color::rgb(0.36, 0.36, 0.36), Color::rgb(0.88, 0.88, 0.88))
-    } else {
-        (leaf, tip)
     }
 }
 

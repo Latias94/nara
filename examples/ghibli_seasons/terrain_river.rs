@@ -7,7 +7,6 @@ use crate::{
 };
 use nara::prelude::*;
 
-pub const WATER_RENDER_LAYER: u8 = 3;
 #[derive(Resource)]
 pub struct ValleyHydrologyRig {
     pub(crate) terrain: Entity,
@@ -69,7 +68,7 @@ fn splat(x: f32, z: f32) -> TerrainSplatTexel3d {
     }
 }
 
-fn valley(world: &mut World) -> DemoResult<Terrain3d> {
+fn valley() -> DemoResult<Terrain3d> {
     // 1.5 m cells keep the wheel pool and far ridges on the same continuous clipmap.
     const N: usize = 801;
     let coord = |i: usize| VALLEY_SIZE_M * (i as f32 / (N - 1) as f32 - 0.5);
@@ -78,18 +77,16 @@ fn valley(world: &mut World) -> DemoResult<Terrain3d> {
         .collect();
     let field = Heightfield3dAsset::from_fn(N, N, Vec2::splat(VALLEY_SIZE_M), 1.0, terrain_height)?
         .with_splat_weights(masks)?;
-    // The indexed grid has a 65,536-word budget. Spend more samples across the channel.
+    // Spend more of the indexed grid's texel budget across the channel.
     let (nx, nz) = (253, 129);
     let coord = |i: u32, n: u32| VALLEY_SIZE_M * (i as f32 / (n - 1) as f32 - 0.5);
-    let grid = TerrainMaterialSplat3d::new(
+    let grid = TerrainMaterialSplat3d::try_new(
         nx,
         nz,
         (0..nx * nz).map(|i| splat(coord(i % nx, nx), coord(i / nx, nz))),
-    );
+    )?;
     let set = TerrainMaterialSet3d {
-        layers: (0..8)
-            .map(|i| ground_layer(world, i))
-            .collect::<DemoResult<_>>()?,
+        layers: (0..8).map(ground_layer).collect::<DemoResult<_>>()?,
         height_blend_sharpness: 3.4,
         splat: Some(grid),
     };
@@ -106,7 +103,7 @@ fn valley(world: &mut World) -> DemoResult<Terrain3d> {
 
 fn river() -> River3d {
     River3d {
-        render_layers: RenderLayers::layer(WATER_RENDER_LAYER),
+        render_layers: RenderLayers::DEFAULT,
         hydrology_only: false,
         points: (-32..=32)
             .map(|i| {
@@ -152,7 +149,7 @@ pub fn spawn_terrain_and_river(
     reflection_rig: &mut WaterPlanarReflectionRig3d,
     climate: &SeasonClimate,
 ) -> DemoResult<()> {
-    let land = valley(world)?;
+    let land = valley()?;
     let terrain = world.spawn(land).id();
     let ribbon = river();
     // Seed queries before the first fixed tick. World3dSimulationPlugin subsequently owns
@@ -161,11 +158,9 @@ pub fn spawn_terrain_and_river(
     world
         .resource_mut::<HydrologyField3d>()
         .rebuild([&ribbon], [], climate.to_environment_frame());
-    let layer = RenderLayers::layer(WATER_RENDER_LAYER);
     let mut water = Water3d {
         size: Vec2::new(15.2, 70.8),
         subdivisions: 128,
-        render_layers: layer,
         absorption: Vec3::new(0.51, 0.19, 0.135),
         ssr_strength: 0.12,
         fresnel_f0: 0.046,
@@ -185,7 +180,7 @@ pub fn spawn_terrain_and_river(
     ] {
         world.spawn(River3d {
             points: points.to_vec(),
-            render_layers: layer,
+            render_layers: ribbon.render_layers,
             hydrology_only,
         });
     }
@@ -193,7 +188,6 @@ pub fn spawn_terrain_and_river(
         .spawn((
             water,
             binding,
-            layer,
             Transform3d::from_xyz(river_center_x(5.0), BASIN_WATER_Y, 5.0)
                 .with_rotation(Quat::from_rotation_y(-0.054)),
         ))

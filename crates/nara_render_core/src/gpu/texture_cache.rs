@@ -330,8 +330,10 @@ impl TextureCache {
     pub fn set_idle_budget_bytes(&self, budget_bytes: u64) {
         let mut retired = Vec::new();
         let mut pool = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        pool.idle_budget_bytes = budget_bytes;
-        pool.trim_idle(budget_bytes, &mut retired);
+        if pool.idle_budget_bytes != budget_bytes {
+            pool.idle_budget_bytes = budget_bytes;
+            pool.trim_idle(budget_bytes, &mut retired);
+        }
     }
 
     pub(super) fn reset(&mut self) {
@@ -393,23 +395,22 @@ impl TextureCache {
                 .iter()
                 .rposition(|entry| entry.descriptor == descriptor)
                 .and_then(|index| idle.textures.remove(index));
-            if cached.is_some() {
+            cached.map(|cached| {
                 idle.reused += 1;
-                idle.active += 1;
-            }
-            cached
+                (cached, ActiveReservation::new(&self.0, &mut idle))
+            })
         };
-        let cached = if let Some(cached) = cached {
+        let (cached, reservation) = if let Some(cached) = cached {
             cached
         } else {
             descriptor.validate_on(context)?;
-            {
+            let reservation = {
                 let mut idle = self.0.lock().unwrap_or_else(|error| error.into_inner());
                 check_pool(&idle, epoch)?;
                 idle.epoch = Some(epoch);
-                idle.active += 1;
                 idle.created += 1;
-            }
+                ActiveReservation::new(&self.0, &mut idle)
+            };
             let allocation = wgpu::TextureDescriptor {
                 label: Some("nara_render_target"),
                 size: descriptor.size,
@@ -427,21 +428,47 @@ impl TextureCache {
                 aspect: descriptor.view_aspect,
                 ..Default::default()
             });
-            CachedTexture {
+            let cached = CachedTexture {
                 texture,
                 view,
                 allocation: OnceLock::new(),
                 descriptor,
                 estimated_bytes: estimated_allocation_bytes(&allocation),
-            }
+            };
+            (cached, reservation)
         };
-        Ok(Arc::new(TextureLease {
+        let lease = Arc::new(TextureLease {
             cache: Arc::downgrade(&self.0),
             unavailable: Arc::clone(context.unavailable_signal()),
             retirement: Arc::downgrade(&context.callbacks().ingress),
             discarded: AtomicBool::new(false),
             cached: Some(cached),
-        }))
+        });
+        reservation.commit();
+        Ok(lease)
+    }
+}
+
+/// Rolls back the active count if GPU allocation unwinds before a lease takes ownership.
+struct ActiveReservation<'a>(Option<&'a Mutex<TexturePool>>);
+
+impl<'a> ActiveReservation<'a> {
+    fn new(cache: &'a Mutex<TexturePool>, pool: &mut TexturePool) -> Self {
+        pool.active += 1;
+        Self(Some(cache))
+    }
+
+    fn commit(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ActiveReservation<'_> {
+    fn drop(&mut self) {
+        if let Some(cache) = self.0 {
+            let mut pool = cache.lock().unwrap_or_else(|error| error.into_inner());
+            pool.active = pool.active.saturating_sub(1);
+        }
     }
 }
 
@@ -531,7 +558,7 @@ impl Drop for TextureLease {
         let mut texture = Some(texture);
         if let Some(cache) = self.cache.upgrade() {
             let mut idle = cache.lock().unwrap_or_else(|error| error.into_inner());
-            idle.active -= 1;
+            idle.active = idle.active.saturating_sub(1);
             if self.is_live()
                 && let Some(remaining) = idle
                     .idle_budget_bytes

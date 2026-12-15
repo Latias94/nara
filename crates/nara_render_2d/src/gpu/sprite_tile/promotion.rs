@@ -216,7 +216,7 @@ impl LastGoodMaterials {
 /// Explicit batches use caller-supplied draw order. Retained chunks carry their own entity.
 #[derive(Default)]
 pub(super) struct DrawOwners {
-    source: Option<RenderFrameSourceGeneration>,
+    frame: Option<(RenderFrameSourceGeneration, RenderTarget)>,
     entities: HashMap<usize, Vec<Entity>>,
     explicit: bool,
 }
@@ -224,7 +224,7 @@ pub(super) struct DrawOwners {
 impl DrawOwners {
     pub(super) fn capture(batches: &SpriteBatches, packet: &RenderFramePacket) -> Self {
         let mut owners = Self {
-            source: Some(packet.source_generation()),
+            frame: Some((packet.source_generation(), packet.target().logical_id())),
             ..Self::default()
         };
         let Some(mut remaining) = batches.owners.as_deref() else {
@@ -266,9 +266,10 @@ impl DrawOwners {
         view: &ExtractedView,
         raster: DrawPipelineKey,
     ) -> Option<DrawSlot> {
+        let (source, target) = self.frame?;
         Some(DrawSlot {
-            source: self.source?,
-            target: view.target,
+            source,
+            target,
             view: view.id,
             kind: batch.kind,
             raster,

@@ -15,8 +15,8 @@ use nara_ecs::World;
 #[cfg(feature = "render-diagnostics")]
 use super::RenderDiagnostics;
 use super::{
-    GpuContext, GpuDeviceRequirements, ReadbackError, RenderFrameOutput, Renderer, WgpuImageOutput,
-    WgpuNativeWorkStats, WgpuRenderError, poll_gpu,
+    DEFAULT_GPU_TIMEOUT, GpuContext, GpuDeviceRequirements, ReadbackError, RenderFrameOutput,
+    Renderer, WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError, poll_gpu,
     readback::{readback_image_rgba8_timeout, unpremultiply_srgb_rgba8},
     write_rgba8_png,
 };
@@ -94,8 +94,8 @@ impl Default for OffscreenRunnerConfig {
             warmup_frames: 0,
             assert_zero_steady_allocations: false,
             steady_state_budget: SteadyStateBudget::default(),
-            gpu_timeout: Duration::from_secs(30),
-            readback_timeout: Duration::from_secs(30),
+            gpu_timeout: DEFAULT_GPU_TIMEOUT,
+            readback_timeout: DEFAULT_GPU_TIMEOUT,
             collect_timings: true,
             #[cfg(feature = "render-diagnostics")]
             diagnostics: false,

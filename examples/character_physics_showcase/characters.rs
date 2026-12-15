@@ -1,11 +1,7 @@
 use std::{f32::consts::FRAC_PI_2, sync::Arc};
 
 use nara::{
-    asset::model::{
-        Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, SkeletonAsset,
-        SkeletonJoint, VertexSkin,
-    },
-    core::{Affine3A, Vec4},
+    asset::model::{SkeletonAsset, SkeletonJoint, VertexSkin},
     physics3d::ragdoll::RagdollBodies3d,
     prelude::*,
 };

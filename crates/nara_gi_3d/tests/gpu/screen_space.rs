@@ -16,6 +16,7 @@ fn ssil_bounces_cornell_wall_radiance_and_resets_on_lighting_cut() {
     let mut scene = RenderTest::new(|_| {});
     cornell(&mut scene.world);
     scene.world.entity_mut(scene.camera).insert(GtaoSettings {
+        enabled: true,
         radius: 1.15,
         intensity: 0.45,
     });

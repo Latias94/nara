@@ -1,5 +1,6 @@
 import package::post::camera_inputs::{aux_at, camera, clamp_pixel, depth_at, linear_sampler,
     luma, reactive_at, reactive_footprint, scene, scene_at, scene_sample, scratch};
+import package::post::sanitize::sanitize_post_color;
 
 fn to_ycocg(rgb: vec3f) -> vec3f {
     return vec3f(dot(rgb, vec3f(0.25, 0.5, 0.25)), 0.5 * (rgb.r - rgb.b),
@@ -7,7 +8,9 @@ fn to_ycocg(rgb: vec3f) -> vec3f {
 }
 
 fn from_ycocg(color: vec3f) -> vec3f {
-    return vec3f(color.x + color.y - color.z, color.x + color.z, color.x - color.y - color.z);
+    let rgb = vec3f(color.x + color.y - color.z, color.x + color.z, color.x - color.y - color.z);
+    // The axis-aligned YCoCg clipping box can contain colors outside the RGB range.
+    return sanitize_post_color(vec4f(rgb, 1.0), 0.0).rgb;
 }
 
 fn history_at(pixel: vec2f) -> vec4f {
@@ -43,7 +46,7 @@ fn resolve_taa(local: vec2f) -> vec4f {
     // displaced by the current jitter, while motion vectors exclude raster jitter.
     let raster = local + camera.viewport.xy + camera.extra.xy;
     let pixel = vec2i(raster);
-    let current = scene_sample(raster);
+    let current = sanitize_post_color(scene_sample(raster), 0.0);
     if camera.extra.z == 0.0 || camera.parameters.x == 0.0 {
         return current;
     }
@@ -67,7 +70,7 @@ fn resolve_taa(local: vec2f) -> vec4f {
                 nearest_depth = tap_depth;
                 closest = tap;
             }
-            let color = scene_at(tap);
+            let color = sanitize_post_color(scene_at(tap), 0.0);
             let value = to_ycocg(color.rgb);
             mean += value;
             squares += value * value;
@@ -82,6 +85,9 @@ fn resolve_taa(local: vec2f) -> vec4f {
         return current;
     }
     let motion = aux_at(closest).xy * camera.viewport.zw;
+    if any((bitcast<vec2u>(motion) & vec2u(0x7f800000u)) == vec2u(0x7f800000u)) {
+        return current;
+    }
     let previous = local - motion;
     if any(previous < vec2f(0.0)) || any(previous >= camera.viewport.zw) {
         return current;
@@ -96,14 +102,15 @@ fn resolve_taa(local: vec2f) -> vec4f {
     let delta = to_ycocg(past.rgb) - center;
     let deviation = abs(delta) / max(box_max - center, vec3f(1e-5));
     let scale = max(1.0, max(deviation.x, max(deviation.y, deviation.z)));
-    let history = max(from_ycocg(clamp(center + delta / scale, box_min, box_max)), vec3f(0.0));
+    let history = from_ycocg(clamp(center + delta / scale, box_min, box_max));
 
     // Karis weights reduce isolated HDR highlights without folding display tone mapping into history.
     let blend = camera.parameters.x * (1.0 - reactive) / (1.0 + 0.04 * dot(motion, motion));
     let wc = (1.0 - blend) / (1.0 + max(luma(current.rgb), 0.0));
     let wh = blend / (1.0 + luma(history));
-    return vec4f((current.rgb * wc + history * wh) / (wc + wh),
+    let resolved = vec4f((current.rgb * wc + history * wh) / (wc + wh),
         mix(current.a, clamp(past.a, alpha_bounds.x, alpha_bounds.y), blend));
+    return sanitize_post_color(resolved, 0.0);
 }
 
 fn resolved_at(pixel: vec2i) -> vec4f {
@@ -138,5 +145,5 @@ fn sharpen_taa(pixel: vec2f) -> vec4f {
     let denoise = 1.0 - 0.5 * clamp(abs(luma(ring * 0.25 - center.rgb)) / contrast, 0.0, 1.0);
     let lobe = clamp(max(limit.r, max(limit.g, limit.b)), -0.1875, 0.0)
         * denoise * camera.parameters.z;
-    return vec4f(clamp((center.rgb + ring * lobe) / (1.0 + 4.0 * lobe), vec3f(0.0), vec3f(65504.0)), center.a);
+    return sanitize_post_color(vec4f((center.rgb + ring * lobe) / (1.0 + 4.0 * lobe), center.a), 0.0);
 }

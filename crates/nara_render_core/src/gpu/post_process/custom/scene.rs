@@ -222,7 +222,7 @@ impl From<&ViewFrameContext3d> for ViewUniform {
                 projection.w_axis.w,
             ],
             camera_position: metadata.camera_position.to_array(),
-            time_seconds: metadata.temporal.time_seconds,
+            time_seconds: metadata.temporal.time_seconds as f32,
             sun_direction: metadata.sun_direction.to_array(),
             _padding: 0.0,
             viewport_rect: physical_rect(metadata.viewport),

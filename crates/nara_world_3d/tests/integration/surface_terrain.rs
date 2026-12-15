@@ -603,32 +603,41 @@ fn terrain_multilayer_height_blend_and_eight_allocation_free_frames() {
         .enumerate()
         .map(|(i, color)| TerrainLayer3d {
             base_color: Color::WHITE,
-            base_color_texture: Some(image(
-                &mut scene.world,
-                i as u128 + 1,
-                ImageColorSpace::Srgb,
-                color,
-            )),
-            roughness_ao_texture: Some(image(
-                &mut scene.world,
-                i as u128 + 10,
-                ImageColorSpace::Linear,
-                [230, 255, if i.is_multiple_of(2) { 40 } else { 220 }, 255],
-            )),
+            albedo_texture: Some(
+                image(
+                    &mut scene.world,
+                    i as u128 + 1,
+                    ImageColorSpace::Srgb,
+                    color,
+                )
+                .into(),
+            ),
+            ao_roughness_height_texture: Some(
+                image(
+                    &mut scene.world,
+                    i as u128 + 10,
+                    ImageColorSpace::Linear,
+                    [255, 230, if i.is_multiple_of(2) { 40 } else { 220 }, 255],
+                )
+                .into(),
+            ),
             ..Default::default()
         })
         .collect();
     let set = TerrainMaterialSet3d {
         layers,
         height_blend_sharpness: 10.0,
-        splat: Some(TerrainMaterialSplat3d::new(
-            12,
-            1,
-            (0..12).map(|i| TerrainSplatTexel3d {
-                indices: [i / 2, 0, 0, 0],
-                weights: [255, 0, 0, 0],
-            }),
-        )),
+        splat: Some(
+            TerrainMaterialSplat3d::try_new(
+                12,
+                1,
+                (0..12).map(|i| TerrainSplatTexel3d {
+                    indices: [i / 2, 0, 0, 0],
+                    weights: [255, 0, 0, 0],
+                }),
+            )
+            .unwrap(),
+        ),
     };
     let terrain = terrain().with_material_set(set);
     let entity = scene

@@ -1,8 +1,8 @@
 //! *The Mill of Four Winds* (`《纸灯溪》`) — Nara flagship Stylized PBR × Ghibli 4-season showcase.
 //!
-//! Built exclusively on Nara's first-class Wave 21 engine APIs: continuous `EnvironmentFrame3d`,
+//! Uses continuous `EnvironmentFrame3d`,
 //! per-light `Material3d` hooks (`direct_light_custom` / `indirect_light_custom` / `surface_override`
-//! / `vertex_displace`), `DynamicMaterialParameters3d`, `FullPbr` custom transmission, 8-layer
+//! / `vertex_displace`), typed `MaterialParameters`, `FullPbr` custom transmission, 8-layer
 //! height-blended `TerrainMaterialSet3d`, `SurfaceAccumulation3d`, `River3d` + `HydrologyField3d`,
 //! automatic single-submission HDR `WaterPlanarReflectionRig3d`, GPU-driven indirect LOD
 //! `MultiMesh3d` trees with phenology, `FoliageField3d`, `GpuParticleEmitter3d` 3D mesh particles,
@@ -34,7 +34,7 @@ mod world_layout;
 
 use std::{error::Error, path::PathBuf};
 
-use nara::{prelude::*, render_core::RenderTarget};
+use nara::prelude::*;
 use showcase_cli::{Mode, Options};
 
 use crate::{

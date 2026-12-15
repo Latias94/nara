@@ -15,18 +15,17 @@ use nara_core::{Color, EntityUuid};
 use nara_ecs::{Entity, World};
 use nara_scene::{
     Name,
-    components::{MeshCollider3d, MeshColliderMode},
+    components::{DirectionalLight, MeshCollider3d, MeshColliderMode, PointLight, SpotLight},
     spatial::{ChildOf, MorphWeights3d, Transform3d},
 };
 
 use nara_animation::{MeshSkin3d, ModelInstance3d};
 
-use crate::{
-    Camera3d, DirectionalLight, Mesh3d, PointLight, Projection3d, SpotLight, StandardMaterial,
-};
+use crate::{Mesh3d, Projection3d, StandardMaterial};
 
 use super::{
-    ModelAnimations, ModelMorphWeights, ModelNode3d, ModelScene3d, ModelSceneError,
+    ModelAnimations, ModelCamera3d, ModelCameraInstantiator3d, ModelMorphWeights, ModelNode3d,
+    ModelScene3d, ModelSceneError,
     assets::{linked_handle, share, value},
 };
 
@@ -276,7 +275,7 @@ fn prepare_material(
 }
 
 enum Attachment {
-    Camera(Camera3d),
+    Camera(ModelCamera3d),
     Directional(DirectionalLight),
     Point(PointLight),
     Spot(SpotLight),
@@ -325,11 +324,10 @@ impl LocalAttachment {
         Ok(Self {
             name: camera.name.clone(),
             pose: attachment_pose(node, camera.local_axes)?,
-            attachment: Attachment::Camera(Camera3d {
+            attachment: Attachment::Camera(ModelCamera3d {
                 enabled,
                 projection,
                 aspect_ratio,
-                ..Default::default()
             }),
         })
     }
@@ -371,6 +369,9 @@ impl LocalAttachment {
     }
 
     fn spawn(self, world: &mut World, parent: Entity) {
+        let install_camera = world
+            .get_resource::<ModelCameraInstantiator3d>()
+            .map(|camera| camera.0);
         let mut child = world.spawn((self.pose, ChildOf(parent)));
         if let Some(name) = self.name {
             child.insert(Name::new(name));
@@ -378,6 +379,9 @@ impl LocalAttachment {
         match self.attachment {
             Attachment::Camera(camera) => {
                 child.insert(camera);
+                if let Some(install) = install_camera {
+                    install(&mut child, camera);
+                }
             }
             Attachment::Directional(light) => {
                 child.insert(light);

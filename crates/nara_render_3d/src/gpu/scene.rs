@@ -2,6 +2,7 @@ use std::{
     cell::OnceCell,
     collections::{HashMap, HashSet},
     ops::Deref,
+    sync::Arc,
 };
 
 use bytemuck::{Pod, Zeroable};
@@ -19,8 +20,9 @@ use nara_scene::{
 };
 
 use crate::{
-    Camera3d, CameraShading3d, EnvironmentMap, EnvironmentSettings3d, Fog3d, GtaoSettings,
-    ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, ProceduralSky, ShadowConfig3d, Skybox,
+    Camera3d, CameraEntityExclusions3d, CameraShading3d, EnvironmentMap, EnvironmentSettings3d,
+    Fog3d, GtaoSettings, ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, ProceduralSky,
+    ShadowConfig3d, Skybox,
     environment_map::RadianceMap,
     resolve_image_product,
     sky::{environment_intensity, scale_atmosphere_radiance},
@@ -32,7 +34,7 @@ use super::{
     clusters::ClusterView,
     fog::ViewFog,
     ibl::{AtmosphericEnvironment, IblCache, IblSource},
-    instances::{InstanceTable, pack_outline_color},
+    instances::{Draw, InstanceTable, pack_outline_color},
     lighting::{SceneLights, ViewLights},
     lod::LodViews,
     reflections::{
@@ -72,7 +74,7 @@ pub(super) struct ViewData {
     sky_ground: [f32; 4],
     pub(super) fog: ViewFog,
     pub(super) cluster: ClusterView,
-    // Camera reflection slot index, probe cluster word offset, camera shading mode, outline RGBA8.
+    // Camera reflection slot index, probe cluster word offset + 1, shading mode, outline RGBA8.
     pub(super) reflection_view: [u32; 4],
     environment: [f32; 4],
     scene_color_bounds: [f32; 4],
@@ -162,7 +164,7 @@ pub(super) struct ViewSettings {
     pub(super) camera_position: Option<Vec3>,
     pub(super) gtao: Option<GtaoSettings>,
     pub(super) ssil: Option<nara_render_data::SsilSettings>,
-    pub(super) layers: RenderLayers,
+    pub(super) visibility: ViewVisibility,
     pub(super) cut: Option<u64>,
     pub(super) lighting_cut: Option<u64>,
     pub(super) jitter: Option<crate::TemporalJitter3d>,
@@ -174,6 +176,22 @@ pub(super) struct ViewSettings {
     fog: Option<Fog3d>,
     exposure: f32,
     environment: EnvironmentSettings3d,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct ViewVisibility {
+    pub(super) layers: RenderLayers,
+    excluded_entities: Option<Arc<HashSet<Entity>>>,
+}
+
+impl ViewVisibility {
+    pub(super) fn includes(&self, draw: &Draw) -> bool {
+        self.layers.intersects(draw.layers)
+            && self
+                .excluded_entities
+                .as_ref()
+                .is_none_or(|entities| !entities.contains(&draw.entity))
+    }
 }
 
 pub(super) enum Background {
@@ -303,10 +321,16 @@ impl Scene {
                             .get::<Fog3d>(crate::sky::scene_environment(world)?)
                             .copied()
                     }),
-                    layers: world
-                        .get::<RenderLayers>(view.camera_entity)
-                        .copied()
-                        .unwrap_or_default(),
+                    visibility: ViewVisibility {
+                        layers: world
+                            .get::<RenderLayers>(view.camera_entity)
+                            .copied()
+                            .unwrap_or_default(),
+                        excluded_entities: world
+                            .get::<CameraEntityExclusions3d>(view.camera_entity)
+                            .filter(|entities| !entities.0.is_empty())
+                            .map(|entities| Arc::new(entities.0.clone())),
+                    },
                     cut: camera
                         .and_then(|camera| camera.history_cut)
                         .into_iter()
@@ -395,8 +419,8 @@ impl Scene {
         for view in self.target.views.values() {
             self.target
                 .lights
-                .entry(view.layers)
-                .or_insert_with(|| self.light_scene.for_layers(view.layers));
+                .entry(view.visibility.layers)
+                .or_insert_with(|| self.light_scene.for_layers(view.visibility.layers));
         }
     }
 
@@ -426,12 +450,15 @@ impl Scene {
         let lit_views: [_; MAX_VIEWS_PER_TARGET] = std::array::from_fn(|index| {
             let &id = self.view_order.get(index)?;
             let view = draws.view(id).ok()?;
-            view.needs_lighting().then_some((view.layers, view.frustum))
+            view.needs_lighting()
+                .then_some((view.visibility.layers, view.frustum))
         });
-        let frusta = lit_views.iter().flatten().map(|(_, frustum)| frustum);
-        if frusta.clone().next().is_some() {
+        let views = lit_views.iter().enumerate().filter_map(|(index, view)| {
+            view.map(|(layers, frustum)| (1 << index, layers, frustum))
+        });
+        if views.clone().next().is_some() {
             self.reflection_extractor
-                .capture(world, frusta, &mut self.target.probes);
+                .capture(world, views, &mut self.target.probes);
             self.irradiance_extractor.capture(
                 world,
                 &lit_views,
@@ -470,7 +497,7 @@ impl Scene {
         if settings.shading == CameraShading3d::Lit
             && let Some(mut source) = settings.fog
         {
-            let toward_sun = self.lighting(settings.layers).sun_direction();
+            let toward_sun = self.lighting(settings.visibility.layers).sun_direction();
             source.base_height =
                 (f64::from(source.base_height) - self.world_origin.accumulated_offset[1]) as f32;
             fog = ViewFog::new(source, camera.near_center, toward_sun);
@@ -484,7 +511,7 @@ impl Scene {
 
     pub(super) fn feature_lighting(&self, id: RenderViewId) -> crate::RenderFeature3dLighting {
         let settings = self.views.get(&id);
-        let layers = settings.map_or(RenderLayers::DEFAULT, |view| view.layers);
+        let layers = settings.map_or(RenderLayers::DEFAULT, |view| view.visibility.layers);
         let lights = self.lighting(layers);
         let (sun_direction, sun_radiance) = if lights.directional_count > 0 {
             let sun = &lights.data[0];
@@ -535,7 +562,8 @@ impl Scene {
 
     pub(super) fn view_data(&self, view: &ExtractedView, camera: Camera) -> ViewData {
         let settings = self.views.get(&view.id);
-        let lights = self.lighting(settings.map_or(RenderLayers::DEFAULT, |view| view.layers));
+        let lights =
+            self.lighting(settings.map_or(RenderLayers::DEFAULT, |view| view.visibility.layers));
         let environment =
             settings.map_or_else(EnvironmentSettings3d::default, |view| view.environment);
         let intensity = environment_intensity(environment);
@@ -733,7 +761,10 @@ impl CameraGeometry3d {
         let origin = self.relative_origin(settings.and_then(|settings| settings.camera_position));
         let relative_world_to_clip = self.relative_clip(origin);
         context.prepare_view_temporal(
-            view.id,
+            view,
+            settings
+                .map_or(RenderLayers::DEFAULT, |settings| settings.visibility.layers)
+                .0,
             nara_render_core::gpu::ViewTemporalCamera {
                 world_to_clip,
                 relative_world_to_clip,

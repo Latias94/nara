@@ -235,10 +235,9 @@ impl Gpu3dPass {
             .ok_or(WgpuRenderError::InvalidTarget("missing 3D view plan"))?;
         let [opaque, before, composite, after] = shared_plan.stages;
         let has_decals = batches.has_decal_receivers(opaque.active)
-            && self
-                .effects
-                .as_ref()
-                .is_some_and(|effects| effects.has_decals(batches.layers, &batches.frustum));
+            && self.effects.as_ref().is_some_and(|effects| {
+                effects.has_decals(batches.visibility.layers, &batches.frustum)
+            });
         let before_transparent = before.active || composite.active;
         let after_transparent = after.active;
         let feature_depth = opaque.depth_prepass
@@ -293,7 +292,7 @@ impl Gpu3dPass {
                 context,
                 EffectView3d {
                     view,
-                    layers: batches.layers,
+                    layers: batches.visibility.layers,
                     jitter,
                     fog: self.scene.view_fog(view.id, batches.camera),
                     frame: self.frame,
@@ -882,13 +881,13 @@ impl Gpu3dPass {
             schedule::SCENE_COLOR_OPAQUE => gpu.record_scene_color_opaque(context, record, pass),
             schedule::TRANSPARENT => {
                 let effects = if let Some(effects) = &mut self.effects
-                    && effects.has_transparency(batches.layers)
+                    && effects.has_transparency(batches.visibility.layers)
                 {
                     effects.prepare_transparency(
                         context,
                         EffectView3d {
                             view,
-                            layers: batches.layers,
+                            layers: batches.visibility.layers,
                             jitter,
                             fog: self.scene.view_fog(view.id, batches.camera),
                             frame: self.frame,

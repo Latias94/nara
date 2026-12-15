@@ -5,12 +5,13 @@ use nara_app::{App, CoreStage, PluginError};
 use nara_asset::{
     AssetLoadError, AssetLoadSet, Handle,
     image::AnisotropyClamp,
-    model::{Material3dAsset, ModelAsset, named_animation_product},
+    model::{Material3dAsset, ModelAsset, named_animation_product, register_model_asset_loaders},
 };
 use nara_core::EntityUuid;
 use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, World,
+    Component, Entity, IntoScheduleConfigs, Resource, SystemSet, World,
     bevy_ecs::query::{Or, With, Without},
+    bevy_ecs::world::EntityWorldMut,
 };
 use nara_scene::{SceneUpdateSet, components::MeshColliderMode, spatial::Transform3d};
 
@@ -21,8 +22,6 @@ mod source;
 #[path = "../tests/unit/model_scene/tests.rs"]
 mod tests;
 
-#[cfg(test)]
-pub(crate) use assets::share;
 use assets::{AssetSnapshot, LoadMode};
 use prepare::PreparedModel;
 use source::RejectedModelSource;
@@ -116,7 +115,19 @@ pub struct ModelNode3d(pub EntityUuid);
 
 /// Links each draw of a model node to the node's shared animation weights.
 #[derive(Clone, Copy, Component)]
-pub(crate) struct ModelMorphWeights(pub(crate) Entity);
+pub struct ModelMorphWeights(pub Entity);
+
+/// Camera attachment prepared from a cooked model, independent of its render destination.
+#[derive(Clone, Copy, Debug, Component, PartialEq)]
+pub struct ModelCamera3d {
+    pub enabled: bool,
+    pub projection: crate::Projection3d,
+    pub aspect_ratio: Option<f32>,
+}
+
+/// Installs the host's camera component synchronously when spawning a model camera attachment.
+#[derive(Resource)]
+pub struct ModelCameraInstantiator3d(pub fn(&mut EntityWorldMut<'_>, ModelCamera3d));
 
 use nara_animation::ModelInstance3d;
 
@@ -201,12 +212,19 @@ struct OwnedModelHierarchy {
     owns_root_animation_binding: bool,
 }
 
-pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
+/// Updates cooked model instances after the asset and scene systems publish their inputs.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, SystemSet)]
+pub struct ModelSceneUpdateSet;
+
+/// Installs model instantiation and the cooked loaders used by model instances.
+pub fn install_model_scenes(app: &mut App) -> Result<(), PluginError> {
+    register_model_asset_loaders(app)?;
     PropertyAnimationLoader::register(app)?;
     app.add_systems(
         CoreStage::TaskUpdate,
-        (crate::authored::hydrate, source::hydrate, refresh)
+        (source::hydrate, refresh)
             .chain()
+            .in_set(ModelSceneUpdateSet)
             .after(AssetLoadSet::Publish)
             .after(SceneUpdateSet),
     )?;

@@ -30,10 +30,11 @@ fn sample_camera_reflection(direction: vec3f, roughness: f32) -> vec3f {
 }
 
 fn local_reflection(pixel: vec2f, world: vec3f, ray: vec3f, roughness: f32, fallback: vec3f) -> vec3f {
-    if probe_data.header.reflection_count == 0u {
+    if probe_data.header.reflection_count == 0u || view.reflection_view.y == 0u {
         return fallback;
     }
-    let start = view.reflection_view.y;
+    let start = view.reflection_view.y - 1u;
+    let view_mask = 1u << view.reflection_view.x;
     let cell = start + cluster_index(pixel, world);
     let first = start + cluster_words[cell];
     let end = start + cluster_words[cell + 1u];
@@ -41,6 +42,9 @@ fn local_reflection(pixel: vec2f, world: vec3f, ray: vec3f, roughness: f32, fall
     var radiance = vec3f(0.0);
     for (var index = first; index < end; index += 1u) {
         let probe = reflection_probe(cluster_words[index]);
+        if (probe.array_layer.y & view_mask) == 0u {
+            continue;
+        }
         let origin_offset = world - probe.center_blend.xyz;
         let local = (probe.world_to_box * origin_offset).xyz;
         let weight = reflection_probe_weight(local, probe.center_blend.w);

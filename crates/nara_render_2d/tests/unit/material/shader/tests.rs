@@ -898,12 +898,12 @@ fn bounds_supplied_and_assembled_source_before_assembly_allocation() {
         MaterialShaderArtifact::compile(&declaration, " \r\n\t"),
         Err(ShaderCompileError::EmptySource)
     );
-    let oversized = " ".repeat(MAX_SOURCE_BYTES + 1);
+    let oversized = " ".repeat(MAX_SHADER_SOURCE_BYTES + 1);
     assert!(matches!(
         MaterialShaderArtifact::compile(&declaration, &oversized),
         Err(ShaderCompileError::SourceLimit(_))
     ));
-    let mut counter = SourceByteCount::new(MAX_SOURCE_BYTES);
+    let mut counter = SourceByteCount::new(MAX_SHADER_SOURCE_BYTES);
     write_shader(
         &mut counter,
         SPRITE_QUAD_NORMAL_MATERIAL,
@@ -911,12 +911,12 @@ fn bounds_supplied_and_assembled_source_before_assembly_allocation() {
         PASS_THROUGH,
     )
     .unwrap();
-    let padding = MAX_SOURCE_BYTES - counter.bytes();
+    let padding = MAX_SHADER_SOURCE_BYTES - counter.bytes();
     let mut source = format!("{PASS_THROUGH}{}", " ".repeat(padding));
     let artifact = MaterialShaderArtifact::compile(&declaration, &source).unwrap();
-    assert!(artifact.source().len() < MAX_SOURCE_BYTES);
+    assert!(artifact.source().len() < MAX_SHADER_SOURCE_BYTES);
     source.push(' ');
-    assert!(source.len() < MAX_SOURCE_BYTES);
+    assert!(source.len() < MAX_SHADER_SOURCE_BYTES);
     assert!(matches!(
         MaterialShaderArtifact::compile(&declaration, &source),
         Err(ShaderCompileError::SourceLimit(_))

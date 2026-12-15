@@ -38,8 +38,14 @@ fn ochre_workshop() -> (OffscreenRunner, RenderImagePacket, nara_ecs::Entity) {
                 enabled: false,
                 ..Default::default()
             },
-            PainterlySettings3d::default(),
-            InkCreaseSettings3d::default(),
+            PainterlySettings3d {
+                enabled: false,
+                ..Default::default()
+            },
+            InkCreaseSettings3d {
+                enabled: false,
+                ..Default::default()
+            },
         ))
         .id();
     world.spawn(AmbientLight {
@@ -549,8 +555,8 @@ fn color_grading_lut_blend_scrubs_and_rotates_resident_pairs() {
 fn stylized_camera_settings_validate_ranges_and_fades() {
     let painterly = PainterlySettings3d::default();
     let ink = InkCreaseSettings3d::default();
-    assert!(!painterly.enabled && painterly.validate().is_ok());
-    assert!(!ink.enabled && ink.validate().is_ok());
+    assert!(painterly.enabled && painterly.validate().is_ok());
+    assert!(ink.enabled && ink.validate().is_ok());
     assert!(
         PainterlySettings3d {
             brush_radius: f32::NAN,
@@ -734,7 +740,10 @@ fn reactive_mask_attenuates_taa_ghosting_and_protects_painterly_region() {
                 sample_count: 3,
                 ..Default::default()
             },
-            PainterlySettings3d::default(),
+            PainterlySettings3d {
+                enabled: false,
+                ..Default::default()
+            },
         ))
         .id();
     world.spawn(AmbientLight {

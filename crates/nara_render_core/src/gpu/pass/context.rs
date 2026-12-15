@@ -8,7 +8,8 @@ use nara_asset::{
 };
 
 use crate::{
-    Color, ExtractedView, RenderFramePacket, RenderImage2d, RenderViewId, ViewportRect,
+    Color, ExtractedView, RenderFramePacket, RenderImage2d, RenderLayerMask, RenderViewId,
+    ViewportRect,
     gpu::{
         GpuContext, GpuEpoch, GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GraphPass, GraphTexture,
         RenderTargetView, ResidencyBindGroupCache, ViewFrameContext3d, WgpuImageOutput,
@@ -382,21 +383,24 @@ impl<'a> RenderPassContext<'a> {
     /// Stages camera state that becomes visible to the next frame at submission.
     pub fn prepare_view_temporal(
         &mut self,
-        view: RenderViewId,
+        view: &ExtractedView,
+        layers: RenderLayerMask,
         camera: ViewTemporalCamera,
         cuts: super::ViewTemporalCuts,
     ) -> ViewTemporalContext {
         let clock = self.frame.virtual_time();
         self.resources.prepare_temporal(
-            view,
+            view.id,
             TemporalSample {
                 source: self.frame.source_generation(),
                 target: self.frame.temporal_target(),
                 submission_sequence: self.resources.next_submission_sequence(),
+                camera_entity: view.camera_entity,
+                layers,
                 camera,
                 world_origin_offset: self.frame.world_origin_offset(),
                 cuts,
-                time_seconds: clock.map_or(0.0, |time| time.elapsed_seconds() as f32),
+                time_seconds: clock.map_or(0.0, |time| time.elapsed_seconds()),
                 delta_seconds: clock.map_or(0.0, |time| time.delta_seconds().max(0.0)),
                 has_clock: clock.is_some(),
             },

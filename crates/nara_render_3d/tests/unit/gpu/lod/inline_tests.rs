@@ -134,30 +134,32 @@ fn single_target_submissions_preserve_other_windows_and_retire_absent_views() {
         let packet = packet(window, [view(id, camera, window.id, eye)]);
         views.capture(&world, &[&packet], false);
         prepare(&mut lods, &world, entity, &views);
-        lods.finish(&views);
+        lods.finish_prepare();
         assert!(lods.shows(
             packet.target().logical_id(),
             id,
             entity,
             Variant::Level(level)
         ));
+        lods.finish_target(packet.target().logical_id(), true);
     }
     let left_target = RenderTarget::Window(left.id);
     let right_target = RenderTarget::Window(right.id);
-    assert!(lods.shows(right_target, second, entity, Variant::Level(1)));
+    assert_eq!(
+        lods.selections[&right_target][&(second, entity)].applied,
+        Selection::Level(1)
+    );
     let removed = packet(&right, []);
     views.capture(&world, &[&removed], false);
     lods.prune(&world, &views);
-    assert!(
-        !lods
-            .selections
-            .contains_key(&(right_target, second, entity))
-    );
-    assert!(lods.selections.contains_key(&(left_target, first, entity)));
+    assert!(lods.selections.contains_key(&right_target));
+    lods.finish_target(right_target, true);
+    assert!(!lods.selections.contains_key(&right_target));
+    assert!(lods.selections[&left_target].contains_key(&(first, entity)));
     world.despawn(entity);
     lods.prune(&world, &views);
     lods.begin();
-    lods.finish(&views);
+    lods.finish_prepare();
     assert!(lods.selections.is_empty());
     assert!(lods.snapshots.is_empty());
 }
@@ -181,13 +183,50 @@ fn lod_hysteresis_follows_the_physical_destination_of_a_reused_view() {
     for (packet, level) in [(&first, 0), (&offscreen, 1), (&later, 0)] {
         views.capture(&world, &[packet], false);
         prepare(&mut lods, &world, entity, &views);
-        lods.finish(&views);
+        lods.finish_prepare();
         assert!(lods.shows(
             packet.target().logical_id(),
             id,
             entity,
             Variant::Level(level)
         ));
+        lods.finish_target(packet.target().logical_id(), true);
+    }
+}
+
+#[test]
+fn rejected_plans_and_targets_do_not_advance_hysteresis() {
+    let mut world = World::new();
+    let handle = mesh(&mut world);
+    let entity = group(&mut world, [handle; 2]);
+    let camera = world.spawn_empty().id();
+    let id = RenderViewId::try_acquire().unwrap();
+    let primary = window(WindowId::PRIMARY);
+    let target = RenderTarget::Window(primary.id);
+    let mut views = LodViews::default();
+    let mut lods = LodFrame::default();
+    for (distance, level, submitted) in [
+        (4.0, 0, Some(true)),
+        (7.0, 1, None),
+        (5.5, 0, Some(true)),
+        (7.0, 1, Some(false)),
+        (5.5, 0, Some(true)),
+    ] {
+        let packet = packet(&primary, [view(id, camera, primary.id, distance)]);
+        views.capture(&world, &[&packet], false);
+        prepare(&mut lods, &world, entity, &views);
+        assert!(lods.shows(target, id, entity, Variant::Level(level)));
+        if let Some(submitted) = submitted {
+            lods.finish_target(target, submitted);
+            lods.finish_extraction(true);
+        } else {
+            lods.finish_extraction(false);
+        }
+        assert!(lods.pending.is_empty());
+        assert_eq!(
+            lods.selections[&target][&(id, entity)].applied,
+            Selection::Level(0)
+        );
     }
 }
 
@@ -205,17 +244,19 @@ fn instance_history_keeps_lod_selection_without_retaining_mesh_assets() {
     let mut instances = crate::gpu::instances::InstanceTable::default();
     prepare(&mut instances.lods, &world, entity, &views);
     let mesh = Arc::downgrade(&instances.lods.draw(Variant::Level(0)).unwrap().mesh);
-    instances.lods.finish(&views);
+    instances.lods.finish_prepare();
+    instances
+        .lods
+        .finish_target(packet.target().logical_id(), true);
     assert!(mesh.upgrade().is_some());
     world.resource_mut::<Assets<MeshAsset>>().remove(handle);
 
     let history = instances.take_history();
     drop(instances);
     assert!(mesh.upgrade().is_none());
-    assert!(
-        history
-            .lods
-            .shows(packet.target().logical_id(), id, entity, Variant::Level(0))
+    assert_eq!(
+        history.lods.selections[&packet.target().logical_id()][&(id, entity)].applied,
+        Selection::Level(0)
     );
 }
 
@@ -303,7 +344,7 @@ fn hysteresis_follows_the_resident_level_during_an_unready_transition() {
         let packet = packet(&primary, [view(id, camera, primary.id, distance)]);
         views.capture(&world, &[&packet], false);
         prepare(&mut lods, &world, entity, &views);
-        lods.finish(&views);
+        lods.finish_prepare();
         assert!(
             lods.shows(
                 packet.target().logical_id(),
@@ -313,5 +354,6 @@ fn hysteresis_follows_the_resident_level_during_an_unready_transition() {
             ),
             "distance {distance}"
         );
+        lods.finish_target(packet.target().logical_id(), true);
     }
 }

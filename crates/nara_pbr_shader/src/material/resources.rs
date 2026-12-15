@@ -1,16 +1,17 @@
 use std::{collections::BTreeMap, sync::Arc};
 
+use crate::{Material3dBindingKind, Material3dResourceLayout};
 use nara_asset::{
     AssetSlot, TextureRef,
     image::{ImageAsset, SamplerDescriptor},
 };
 use nara_ecs::World;
-use nara_pbr_shader::{Material3dBindingKind, Material3dResourceLayout};
 
 use super::MaterialBindingError;
 
+/// CPU-side resource for a custom PBR material binding.
 #[derive(Clone, Debug)]
-pub(crate) enum CustomResource {
+pub enum CustomResource {
     Storage {
         bytes: Arc<[u8]>,
         digest: blake3::Hash,
@@ -74,7 +75,8 @@ impl CustomResource {
     }
 }
 
-pub(crate) const fn binding_kind_name(kind: Material3dBindingKind) -> &'static str {
+/// Returns the WGSL spelling used in resource-kind diagnostics.
+pub const fn binding_kind_name(kind: Material3dBindingKind) -> &'static str {
     match kind {
         Material3dBindingKind::Uniform { .. } => "material_parameters",
         Material3dBindingKind::Storage { .. } => "material_storage",

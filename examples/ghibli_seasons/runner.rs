@@ -8,10 +8,9 @@ use std::{
 
 use nara::{
     prelude::*,
-    render_core::RenderTarget,
     render_wgpu::{
-        OffscreenRunner, OffscreenRunnerConfig, RenderFrameOutput, SteadyStateBudget,
-        TextureReadback, WgpuImageOutput, wgpu, write_rgba8_png,
+        OffscreenRunnerConfig, RenderFrameOutput, SteadyStateBudget, TextureReadback,
+        WgpuImageOutput, wgpu, write_rgba8_png,
     },
 };
 

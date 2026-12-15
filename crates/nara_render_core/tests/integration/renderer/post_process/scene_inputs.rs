@@ -132,7 +132,7 @@ impl RenderViewPass for SceneAttachments {
                         prev_origin: Vec3::ZERO,
                         prev_forward: Vec3::NEG_Z,
                         world_origin_offset: [0.0; 3],
-                        time_seconds: 0.125 + offset,
+                        time_seconds: 0.125 + f64::from(offset),
                         delta_seconds: 0.0,
                         frame_index: 0,
                         reset_geometry: true,

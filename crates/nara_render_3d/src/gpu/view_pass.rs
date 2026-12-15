@@ -98,6 +98,10 @@ impl TargetCaptures {
 impl Gpu3dPass {
     fn publish_submitted_target(&mut self, frame: &RenderFramePacket) {
         self.gi.finish(frame, true);
+        self.scene
+            .instances
+            .lods
+            .finish_target(frame.target().logical_id(), true);
         self.view_jitters.lock().finish(frame, true);
         self.motion.history.finish(frame, true);
         for feature in self.features_mut() {
@@ -208,7 +212,9 @@ impl Gpu3dPass {
                 .scene
                 .views
                 .values()
-                .fold(RenderLayers::NONE, |layers, view| layers.union(view.layers));
+                .fold(RenderLayers::NONE, |layers, view| {
+                    layers.union(view.visibility.layers)
+                });
             let mut receivers = frame.views().iter().filter_map(|view| {
                 let batches = self.draws.view(view.id).ok()?;
                 let after_opaque = self.features[RenderFeature3dStage::AfterOpaque as usize]
@@ -216,7 +222,7 @@ impl Gpu3dPass {
                     .any(|feature| feature.is_active_for_view(view));
                 batches
                     .has_decal_receivers(after_opaque)
-                    .then_some((batches.layers, batches.frustum))
+                    .then_some((batches.visibility.layers, batches.frustum))
             });
             let target = frame.target().logical_id();
             effects.extract(world, target, layers, &mut receivers);
@@ -295,7 +301,6 @@ impl RenderViewPass for Gpu3dPass {
         *self.material_requests.get_mut() = MaterialRequests::default();
         self.lod_views.capture(world, frames, complete);
         self.lightmap_views.get_mut().clear();
-        self.scene.instances.lods.prune(world, &self.lod_views);
         let has_views = !self.lod_views.is_empty();
         self.extraction_started = true;
         self.target_captures.clear();
@@ -319,6 +324,7 @@ impl RenderViewPass for Gpu3dPass {
                 gpu.pipelines.clear_material_groups();
             }
         }
+        self.scene.instances.lods.prune(world, &self.lod_views);
         self.scene.instances.last_good.clear();
         if let Some(gpu) = &mut self.gpu {
             gpu.ibl.prune_captures(world);
@@ -387,6 +393,7 @@ impl RenderViewPass for Gpu3dPass {
         self.view_jitters.lock().finish_retirements(submitted);
         self.motion.history.finish_retirements(submitted);
         self.driven.finish_retirements(submitted);
+        self.scene.instances.lods.finish_extraction(submitted);
         for feature in self.submission_features_mut() {
             feature.finish_frame_extraction(submitted);
         }
@@ -402,6 +409,7 @@ impl RenderViewPass for Gpu3dPass {
         self.gi.pending.clear();
         self.view_jitters.lock().abort();
         self.motion.history.abort();
+        self.scene.instances.lods.finish_extraction(false);
         self.mesh_presentation.abort_recording();
         self.target_captures.clear();
         *self.material_requests.get_mut() = MaterialRequests::default();
@@ -425,6 +433,10 @@ impl RenderViewPass for Gpu3dPass {
 
     fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
         self.gi.finish(frame, submitted);
+        self.scene
+            .instances
+            .lods
+            .finish_target(frame.target().logical_id(), submitted);
         self.view_jitters.lock().finish(frame, false);
         self.motion.history.finish(frame, false);
         for feature in self.features_mut() {
@@ -592,10 +604,14 @@ impl RenderPresentationHook for Gpu3dPass {
         }
         if let Some(gpu) = &mut self.gpu {
             gpu.ibl.discard(target, stamp);
-            gpu.custom_bindings.retire_target(target);
+            gpu.custom_bindings
+                .retire_targets(|candidate| candidate == target);
         }
         if self.driven.retire_target(target, stamp) {
-            self.scene.instances.lods.retire_target(target);
+            self.scene
+                .instances
+                .lods
+                .retire_targets(|candidate| candidate == target);
         }
 
         presentation::MeshPresentation::invalidate(_world, target, stamp);
@@ -607,28 +623,34 @@ impl RenderPresentationHook for Gpu3dPass {
         self.view_jitters.lock().retire_target(target, None);
         self.motion.history.retire_target(target, None);
         self.driven.retire_target(target, None);
-        self.scene.instances.lods.retire_target(target);
+        self.scene
+            .instances
+            .lods
+            .retire_targets(|candidate| candidate == target);
         for feature in self.features_mut() {
             feature.retire_targets(&|candidate, _| candidate == target);
         }
 
         if let Some(gpu) = &mut self.gpu {
-            gpu.custom_bindings.retire_target(target);
+            gpu.custom_bindings
+                .retire_targets(|candidate| candidate == target);
         }
         presentation::MeshPresentation::invalidate(_world, target, None);
     }
 
     fn on_surface_detached(&mut self, _world: &mut World) {
-        self.gi.retire(|target, _| target.window_id(None).is_some());
+        let window_target = |target: RenderTarget| target.window_id(None).is_some();
+        self.gi.retire(|target, _| window_target(target));
         self.view_jitters.lock().retire_windows();
         self.motion.history.retire_windows();
-        self.scene.instances.lods.clear_history();
+        self.driven.retire_targets(window_target, None);
+        self.scene.instances.lods.retire_targets(window_target);
         for feature in self.features_mut() {
-            feature.retire_targets(&|target, _| target.window_id(None).is_some());
+            feature.retire_targets(&|target, _| window_target(target));
         }
 
         if let Some(gpu) = &mut self.gpu {
-            gpu.custom_bindings.retire_windows();
+            gpu.custom_bindings.retire_targets(window_target);
         }
         self.mesh_presentation.detach(_world);
     }

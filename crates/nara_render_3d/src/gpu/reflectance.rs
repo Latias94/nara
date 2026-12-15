@@ -83,13 +83,10 @@ impl DeviceData {
         output: SurfaceReplay,
     ) -> Result<(), WgpuRenderError> {
         let batches = record.batches.all_opaque();
-        let scene_color = (!record.batches.scene_color_opaque().is_empty())
-            .then(|| {
-                graph
-                    .read(texture::OPAQUE_COLOR)
-                    .map(|read| read.target.view)
-            })
-            .transpose()?;
+        let scene_color = super::raster::opaque_scene_color(
+            graph,
+            !record.batches.scene_color_opaque().is_empty(),
+        )?;
         self.prepare_commands(
             context,
             record,

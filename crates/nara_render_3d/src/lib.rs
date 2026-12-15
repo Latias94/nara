@@ -34,7 +34,7 @@ pub mod material;
 #[cfg(feature = "wgpu")]
 mod material_shader_loader;
 #[cfg(feature = "wgpu")]
-mod model_scene;
+use nara_render_data::model_scene;
 #[cfg(feature = "wgpu")]
 mod motion;
 #[cfg(feature = "wgpu")]
@@ -74,8 +74,8 @@ pub use auto_exposure::AutoExposure3d;
 pub use binding_budget::assert_webgpu_core_layout;
 #[cfg(feature = "runtime")]
 pub use camera::{
-    Camera3d, CameraCut3d, CameraLightingCut3d, CameraShading3d, CameraShotOverride3d,
-    CameraShotOverrides3d, MsaaSamples, Projection3d,
+    Camera3d, CameraCut3d, CameraEntityExclusions3d, CameraLightingCut3d, CameraShading3d,
+    CameraShotOverride3d, CameraShotOverrides3d, MsaaSamples, Projection3d,
 };
 #[cfg(feature = "wgpu")]
 pub use components::*;
@@ -189,9 +189,10 @@ pub mod prelude {
     };
     #[cfg(feature = "runtime")]
     pub use crate::{
-        Camera3d, CameraCut3d, CameraLightingCut3d, CameraShading3d, DepthOfFieldSettings,
-        Material3dAsset, Material3dDescriptor, MotionBlurSettings, MsaaSamples, OutlineSettings3d,
-        Projection3d, SsrSettings, StandardMaterial, TaaSettings,
+        Camera3d, CameraCut3d, CameraEntityExclusions3d, CameraLightingCut3d, CameraShading3d,
+        CameraShotOverride3d, CameraShotOverrides3d, DepthOfFieldSettings, Material3dAsset,
+        Material3dDescriptor, MotionBlurSettings, MsaaSamples, OutlineSettings3d, Projection3d,
+        SsrSettings, StandardMaterial, TaaSettings,
     };
     #[cfg(feature = "wgpu")]
     pub use nara_render_core::prelude::{

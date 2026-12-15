@@ -121,6 +121,7 @@ impl ProceduralSky {
     authoring_initial
 )]
 pub struct GtaoSettings {
+    pub enabled: bool,
     pub radius: f32,
     pub intensity: f32,
 }
@@ -128,6 +129,7 @@ pub struct GtaoSettings {
 impl Default for GtaoSettings {
     fn default() -> Self {
         Self {
+            enabled: true,
             radius: 1.0,
             intensity: 1.0,
         }
@@ -137,7 +139,8 @@ impl Default for GtaoSettings {
 impl GtaoSettings {
     #[must_use]
     pub const fn is_active(self) -> bool {
-        self.radius.is_finite()
+        self.enabled
+            && self.radius.is_finite()
             && self.radius > 0.0
             && self.intensity.is_finite()
             && self.intensity > 0.0

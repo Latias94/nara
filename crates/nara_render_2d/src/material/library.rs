@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use nara_asset::{AssetPath, TextureRef};
 use nara_ecs::{Component, Resource};
+use nara_render_core::shader::MAX_SHADER_SOURCE_BYTES;
 #[cfg(feature = "shader-wesl")]
 use nara_render_core::shader::{LoweredWesl, WeslSource, lower_wesl};
 
@@ -14,7 +15,6 @@ use crate::material::{
 
 const MAX_DECLARATIONS: usize = 64;
 const MAX_INPUTS: usize = 32;
-const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 
 /// One source actually returned by the caller's scoped reader before Shader assembly.
 #[derive(Clone)]
@@ -461,7 +461,7 @@ impl Material2dLibrary {
             bytes = bytes
                 .checked_add(source.len())
                 .ok_or(MaterialUpdateError::SourceLimit)?;
-            if bytes > MAX_SOURCE_BYTES {
+            if bytes > MAX_SHADER_SOURCE_BYTES {
                 return Err(MaterialUpdateError::SourceLimit);
             }
             if *blake3::hash(source.as_bytes()).as_bytes() != input.digest {
@@ -521,7 +521,7 @@ fn prepare(
         bytes = bytes
             .checked_add(source.len())
             .ok_or(MaterialUpdateError::SourceLimit)?;
-        if bytes > MAX_SOURCE_BYTES {
+        if bytes > MAX_SHADER_SOURCE_BYTES {
             return Err(MaterialUpdateError::SourceLimit);
         }
         let input = MaterialShaderInput::new(path.clone(), source);
@@ -550,7 +550,7 @@ fn compile_inputs(
         .try_fold(inputs.len(), |bytes, input| {
             bytes
                 .checked_add(input.source().len())
-                .filter(|bytes| *bytes <= MAX_SOURCE_BYTES)
+                .filter(|bytes| *bytes <= MAX_SHADER_SOURCE_BYTES)
         })
         .ok_or(MaterialUpdateError::SourceLimit)?;
     let mut assembled = String::with_capacity(bytes);

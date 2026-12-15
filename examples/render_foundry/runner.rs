@@ -6,10 +6,8 @@ use std::{error::Error, fs, path::Path, time::Duration};
 use nara::{
     prelude::*,
     render_core::{RenderFrameTarget, graph::PassId},
-    render_wgpu::{
-        OffscreenRunner, OffscreenRunnerConfig, RenderFrameOutput, RenderReport, write_rgba8_png,
-    },
-    render3d::{Gpu3dPass, SELECTION_OUTLINE_3D_PASS_ID},
+    render_wgpu::{OffscreenRunnerConfig, RenderFrameOutput, RenderReport, write_rgba8_png},
+    render3d::Gpu3dPass,
 };
 
 use crate::{

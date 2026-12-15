@@ -2,14 +2,7 @@
 
 use std::{error::Error, f32::consts::FRAC_PI_2, sync::Arc};
 
-use nara::{
-    asset::{
-        add_asset,
-        model::{AlphaMode, MeshAsset, MeshAssetError, MeshAttributes},
-    },
-    prelude::*,
-    render3d::{LodSettings3d, ShadowLodPolicy, geometry},
-};
+use nara::{asset::model::MeshAssetError, prelude::*};
 
 use crate::materials::{CONTAINMENT_CUTOFF, FoundryMaterials, HARMONIC_CHANNELS};
 

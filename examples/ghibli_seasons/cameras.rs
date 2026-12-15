@@ -1,10 +1,9 @@
 //! Virtual shots, autofocus, and the interactive orbit camera.
 
-use nara::{prelude::*, render_core::RenderTarget, scene::Easing};
+use nara::{prelude::*, scene::Easing};
 
 use crate::{
     seasons::SeasonController,
-    terrain_river::WATER_RENDER_LAYER,
     world_layout::{CameraShotKind, WATERWHEEL_HUB},
 };
 
@@ -51,7 +50,6 @@ pub fn spawn_cameras(world: &mut World, target: RenderTarget, ctrl: &SeasonContr
                 ..Default::default()
             },
             CameraBrain3d::new(0).with_default_blend(0.85, Easing::SineInOut),
-            RenderLayers::DEFAULT.with(WATER_RENDER_LAYER),
             transform,
         ))
         .id();

@@ -12,7 +12,7 @@ use crate::{LightmapAtlas3d, LightmapUvSet};
 
 use super::instances::{DrawLightmap, InstanceTable};
 
-mod packing;
+use nara_render_data::lightmap_packing as packing;
 
 // Match pbr/gi.wesl.
 const HAS_LIGHTMAP: u32 = 1;
@@ -220,7 +220,7 @@ impl LightmapCache {
             )
         });
         let limits = context.device.limits();
-        let (size, placements) = packing::pack(
+        let ([width, height, layers], placements) = packing::pack(
             &requests
                 .iter()
                 .map(|&(_, _, _, size)| size)
@@ -229,6 +229,7 @@ impl LightmapCache {
             limits.max_texture_array_layers,
             MAX_LIGHTMAP_ARRAY_BYTES / BYTES_PER_TEXEL,
         );
+        let size = array_size(width, height, layers);
         self.regions.clear();
         for ((_, source, image, _), placement) in requests.into_iter().zip(placements) {
             if let Some((layer, [x, y])) = placement {

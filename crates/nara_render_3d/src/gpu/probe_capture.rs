@@ -12,6 +12,7 @@ use nara_render_core::{
     },
     graph::PassId,
 };
+use nara_render_data::RenderLayers;
 use nara_scene::{WorldOriginOffset3d, spatial::Frustum};
 
 use crate::{Projection3d, WindField3d, wind::WindNoise};
@@ -51,15 +52,22 @@ impl Gpu3dPass {
         if world.component_id::<crate::ReflectionCapture3d>().is_none() {
             return;
         }
-        let frusta: Vec<_> = frames
+        let views = frames
             .iter()
             .flat_map(|frame| frame.views())
-            .filter_map(|view| Frustum::from_clip_matrix(view.mapping_3d()?.world_to_clip_matrix()))
-            .collect();
+            .filter_map(|view| {
+                let frustum = Frustum::from_clip_matrix(view.mapping_3d()?.world_to_clip_matrix())?;
+                let layers = world
+                    .get::<RenderLayers>(view.camera_entity)
+                    .copied()
+                    .unwrap_or_default();
+                // This pass plans captures across all targets and only needs their combined admission.
+                Some((1, layers, frustum))
+            });
         let mut probes = Vec::new();
         self.scene
             .reflection_extractor
-            .capture(world, frusta.iter(), &mut probes);
+            .capture(world, views, &mut probes);
         let ibl = self.gpu.as_ref().map(|gpu| &gpu.ibl);
         let basis = world
             .get_resource::<WorldOriginOffset3d>()
@@ -81,7 +89,7 @@ impl Gpu3dPass {
         let mut lightmaps = self.lightmap_views.borrow_mut();
         lightmaps.add_cookies(
             self.scene
-                .lighting(batches.layers)
+                .lighting(batches.visibility.layers)
                 .visible_cookies(|center, radius| {
                     lit && BoundingSphere::new(center, radius)
                         .is_none_or(|sphere| batches.frustum.intersects_sphere(sphere))
@@ -172,7 +180,7 @@ impl Gpu3dPass {
         &mut self,
         context: &mut RenderPassContext<'_>,
         graph: ViewPassResources<'_>,
-        time_seconds: f32,
+        time_seconds: f64,
     ) -> Result<(), WgpuRenderError> {
         let gpu = self.gpu.as_mut().expect("3D device data initialized");
         let environments = self.scene.environments(context.device, Some(&gpu.ibl));

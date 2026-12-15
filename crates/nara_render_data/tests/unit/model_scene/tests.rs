@@ -24,14 +24,31 @@ use nara_ecs::{
 };
 use nara_scene::{
     Name,
-    components::{MeshCollider3d, ModelScene3dSource},
+    components::{MeshCollider3d, ModelScene3dSource, PointLight},
     spatial::{MorphWeights3d, Spatial3dPlugin, SpatialPlugin},
 };
 
-use crate::{Camera3d, Mesh3d, PointLight, Render3dCorePlugin, StandardMaterial};
+use crate::{Mesh3d, StandardMaterial};
 use nara_animation::MeshSkin3d;
+use nara_app::{Plugin, PluginCategory, PluginDeclaration};
 
 use super::*;
+
+struct ModelSceneTestPlugin;
+
+impl Plugin for ModelSceneTestPlugin {
+    fn declaration() -> &'static PluginDeclaration {
+        const DECLARATION: PluginDeclaration = PluginDeclaration::new(
+            nara_app::PluginId::new("nara.test.model_scene"),
+            PluginCategory::Core,
+        );
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        install_model_scenes(app)
+    }
+}
 
 const SOURCE: &str = "0193f601-2100-7000-8000-000000000001";
 const ROOT: &str = "0193f601-2100-7000-8000-000000000002";
@@ -198,7 +215,7 @@ fn model_scene_loads_named_clips_and_shares_meshes_while_scoping_joints_to_each_
         AssetPlugin,
         SpatialPlugin,
         Spatial3dPlugin,
-        Render3dCorePlugin,
+        ModelSceneTestPlugin,
         AnimationPlugin,
     ))
     .unwrap();
@@ -300,11 +317,14 @@ fn model_scene_loads_named_clips_and_shares_meshes_while_scoping_joints_to_each_
         }
         let camera = children
             .iter()
-            .find_map(|&child| world.get::<Camera3d>(child))
+            .find_map(|&child| world.get::<ModelCamera3d>(child))
             .unwrap();
         assert!(!camera.enabled);
-        let viewport = nara_render_core::ViewportRect::new(0, 0, 100, 100).unwrap();
-        let mapping = camera.view_mapping(Mat4::IDENTITY, viewport).unwrap();
+        let viewport = nara_core::ViewportRect::new(0, 0, 100, 100).unwrap();
+        let mapping = camera
+            .projection
+            .view_mapping_for_aspect(Mat4::IDENTITY, viewport, camera.aspect_ratio)
+            .unwrap();
         let ndc = mapping.project(Vec3::new(2.0, 1.0, -1.0)).unwrap();
         assert_eq!(ndc.truncate(), nara_core::Vec2::ONE);
         let light = children
@@ -325,7 +345,7 @@ fn invalid_replacement_preserves_the_live_hierarchy_and_unmount_reclaims_owned_c
         AssetPlugin,
         SpatialPlugin,
         Spatial3dPlugin,
-        Render3dCorePlugin,
+        ModelSceneTestPlugin,
     ))
     .unwrap();
     app.set_asset_source(source).unwrap();
@@ -515,45 +535,11 @@ fn model_app(source: RuntimeAssetSource) -> App {
         AssetPlugin,
         SpatialPlugin,
         Spatial3dPlugin,
-        Render3dCorePlugin,
+        ModelSceneTestPlugin,
     ))
     .unwrap();
     app.set_asset_source(source).unwrap();
     app
-}
-
-#[test]
-fn multimesh_requests_products_used_only_by_its_lods() {
-    use crate::{MultiMesh3d, MultiMeshLod3d};
-
-    let source: AssetId = SOURCE.parse().unwrap();
-    let products = ["middle", "far"].map(|name| AssetProductRef::named(source, name).unwrap());
-    let quad = crate::geometry::quad(nara_core::Vec2::ONE).unwrap();
-    let bytes = quad.encode_cooked().unwrap();
-    let inputs = products.map(|product| {
-        NpakInput::for_product(product, NpakEntryKind::Mesh, &bytes, NpakCompression::None)
-    });
-    let archive = NpakArchive::from_bytes(encode_npak(&inputs).unwrap()).unwrap();
-    let mut app = model_app(RuntimeAssetSource::from_npak_archive(Arc::new(archive)));
-    let mut multi = MultiMesh3d::from_mesh(quad, Default::default());
-    multi.lods = products
-        .into_iter()
-        .zip([10.0, 25.0])
-        .map(|(product, min_distance)| MultiMeshLod3d {
-            mesh: product.into(),
-            min_distance,
-            max_screen_fraction: None,
-        })
-        .collect();
-    app.world_mut().unwrap().spawn(multi);
-    update_until(&mut app, |world| {
-        products.into_iter().all(|product| {
-            world
-                .resource::<AssetServer>()
-                .get_product_handle::<MeshAsset>(product)
-                .is_some_and(|handle| world.resource::<Assets<MeshAsset>>().get(handle).is_some())
-        })
-    });
 }
 
 fn update_until(app: &mut App, ready: impl Fn(&World) -> bool) {

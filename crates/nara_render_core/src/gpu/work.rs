@@ -515,11 +515,11 @@ mod native_retirement {
 
     type Retirement = Box<dyn FnOnce() + Send>;
 
-    struct RetirementWorker(mpsc::Sender<Retirement>);
+    struct RetirementWorker(mpsc::SyncSender<Retirement>);
 
     impl RetirementWorker {
         fn start() -> Option<Self> {
-            let (sender, receiver) = mpsc::channel();
+            let (sender, receiver) = mpsc::sync_channel(64);
             std::thread::Builder::new()
                 .name("nara-gpu-retirement".into())
                 .spawn(move || receiver.into_iter().for_each(run))
@@ -536,8 +536,11 @@ mod native_retirement {
         static WORKER: LazyLock<Option<RetirementWorker>> = LazyLock::new(RetirementWorker::start);
         let retire = Box::new(retire);
         if let Some(worker) = WORKER.as_ref() {
-            if let Err(mpsc::SendError(retire)) = worker.0.send(retire) {
-                run(retire);
+            match worker.0.try_send(retire) {
+                Ok(()) => (),
+                Err(
+                    mpsc::TrySendError::Full(retire) | mpsc::TrySendError::Disconnected(retire),
+                ) => run(retire),
             }
         } else {
             run(retire);
@@ -593,23 +596,6 @@ mod browser_retirement {
             drop(resource);
         } else {
             RETIRED.with_borrow_mut(|retired| retired.push(Box::new(resource)));
-        }
-    }
-
-    #[test]
-    fn releases_nested_owner_and_late_drop_resources_without_collect() {
-        use std::rc::Rc;
-        for _ in 0..3 {
-            let resource = Rc::new(());
-            enter();
-            enter();
-            defer(resource.clone());
-            leave();
-            assert_eq!(Rc::strong_count(&resource), 2);
-            leave();
-            assert_eq!(Rc::strong_count(&resource), 1);
-            defer(resource.clone());
-            assert_eq!(Rc::strong_count(&resource), 1);
         }
     }
 }

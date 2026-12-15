@@ -21,6 +21,8 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
         source,
         target: RenderTarget::PrimaryWindow,
         submission_sequence: 1,
+        camera_entity: Entity::PLACEHOLDER,
+        layers: RenderLayerMask::DEFAULT,
         camera: ViewTemporalCamera {
             world_to_clip: Mat4::IDENTITY,
             relative_world_to_clip: proj_a,
@@ -58,6 +60,19 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
     assert!((next.delta_seconds - 1.0).abs() < 1e-6);
     // Duplicate submission of the exact same clock sample produces zero delta_seconds.
     assert_eq!(previous.context(Some(&previous), 1).delta_seconds, 0.0);
+    // At this elapsed time a single-precision clock advances in 62.5 ms increments.
+    let mut late = previous;
+    late.time_seconds = f64::from(1 << 19);
+    for frame in 1..=120 {
+        let sample = TemporalSample {
+            time_seconds: f64::from(1 << 19) + f64::from(frame) / 60.0,
+            ..late
+        };
+        let context = sample.context(Some(&late), frame);
+        assert!(!context.reset_geometry);
+        assert!((context.delta_seconds - 1.0 / 60.0).abs() < 1e-7);
+        late = sample;
+    }
     current.cuts.lighting = Some(1);
     let lighting = current.context(Some(&previous), 1);
     assert!(!lighting.reset_geometry);
@@ -93,6 +108,8 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
     // changes while the camera pose stays fixed (e.g., an FOV jump).
     let manual_prev = TemporalSample {
         submission_sequence: 1,
+        camera_entity: Entity::PLACEHOLDER,
+        layers: RenderLayerMask::DEFAULT,
         camera: ViewTemporalCamera {
             projection: None,
             ..previous.camera
@@ -127,6 +144,8 @@ fn manual_projection_preserves_history_across_a_rebase_with_rounded_absolute_cli
         source: RenderFrameSourceGeneration::try_acquire().unwrap(),
         target: RenderTarget::PrimaryWindow,
         submission_sequence: 1,
+        camera_entity: Entity::PLACEHOLDER,
+        layers: RenderLayerMask::DEFAULT,
         camera: ViewTemporalCamera {
             world_to_clip: relative * Mat4::from_translation(-position - shift),
             relative_world_to_clip: relative,
@@ -414,9 +433,11 @@ fn overlapping_pending_submissions_preserve_ping_pong_history_and_advance_tempor
                 source,
                 target: RenderTarget::PrimaryWindow,
                 submission_sequence: resources.next_submission_sequence(),
+                camera_entity: Entity::PLACEHOLDER,
+                layers: RenderLayerMask::DEFAULT,
                 camera,
                 cuts: ViewTemporalCuts::default(),
-                time_seconds: step as f32 * 0.016,
+                time_seconds: f64::from(step) * 0.016,
                 delta_seconds: 0.016,
                 has_clock: true,
                 world_origin_offset: [0.0; 3],
@@ -493,6 +514,8 @@ fn temporal_camera_resets_on_view_gaps_and_texture_gaps_only_reset_their_slot() 
                     source,
                     target,
                     submission_sequence: resources.next_submission_sequence(),
+                    camera_entity: Entity::PLACEHOLDER,
+                    layers: RenderLayerMask::DEFAULT,
                     camera: ViewTemporalCamera {
                         world_to_clip: Mat4::IDENTITY,
                         relative_world_to_clip: Mat4::IDENTITY,
@@ -570,4 +593,77 @@ fn temporal_camera_resets_on_view_gaps_and_texture_gaps_only_reset_their_slot() 
     }
     drop(owner);
     wait_for_history(&gpu, &resources);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn temporal_view_identity_and_layers_commit_only_with_the_submission() {
+    let gpu = shared_gpu(None);
+    let owner = gpu.owner().unwrap();
+    let mut resources = GpuFrameResources::new(&gpu);
+    let view = RenderViewId::try_acquire().unwrap();
+    let mut world = nara_ecs::World::new();
+    let first_camera = world.spawn_empty().id();
+    let second_camera = world.spawn_empty().id();
+    let extent = Extent2d::new(8, 8).unwrap();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut sample = TemporalSample {
+        source,
+        target: RenderTarget::PrimaryWindow,
+        submission_sequence: 0,
+        camera_entity: first_camera,
+        layers: RenderLayerMask::DEFAULT,
+        camera: ViewTemporalCamera {
+            world_to_clip: Mat4::IDENTITY,
+            relative_world_to_clip: Mat4::IDENTITY,
+            projection: Some(Mat4::IDENTITY),
+            position: Vec3::ZERO,
+            forward: Vec3::NEG_Z,
+            right: Vec3::X,
+            extent,
+            viewport: ViewportRect::from_extent(extent).unwrap(),
+        },
+        world_origin_offset: [0.0; 3],
+        cuts: ViewTemporalCuts::default(),
+        time_seconds: 0.0,
+        delta_seconds: 1.0 / 60.0,
+        has_clock: true,
+    };
+    let first_layers = RenderLayerMask::DEFAULT;
+    let second_layers = RenderLayerMask::layer(4);
+    let mut last_reset = 0;
+    for (camera_entity, layers, commit, reset) in [
+        (first_camera, first_layers, true, true),
+        (first_camera, second_layers, false, true),
+        (first_camera, first_layers, true, false),
+        (first_camera, second_layers, true, true),
+        (first_camera, second_layers, true, false),
+        (second_camera, second_layers, false, true),
+        (second_camera, second_layers, true, true),
+        (second_camera, second_layers, true, false),
+    ] {
+        resources.begin_frame(gpu.epoch());
+        sample.camera_entity = camera_entity;
+        sample.layers = layers;
+        sample.submission_sequence = resources.next_submission_sequence();
+        sample.time_seconds = sample.submission_sequence as f64 / 60.0;
+        let temporal = resources.prepare_temporal(view, sample);
+        assert_eq!(temporal.reset_geometry, reset);
+        assert_eq!(temporal.reset_lighting, reset);
+        let generation = resources.pending_temporal[&view].reset_generation;
+        assert_eq!(
+            generation,
+            if reset {
+                sample.submission_sequence
+            } else {
+                last_reset
+            }
+        );
+        let ticket = commit.then(|| gpu.submit_owned(&owner, [], Vec::new()).unwrap().0);
+        resources.end_frame(&gpu, &owner, ticket.as_ref(), None);
+        if commit {
+            last_reset = generation;
+        }
+        assert_eq!(resources.temporal[&view].reset_generation, last_reset);
+    }
 }

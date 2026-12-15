@@ -4,7 +4,7 @@ use crate::{
 };
 
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError};
-use nara_asset::{AssetAppExt, AssetServer, model::register_model_asset_loaders};
+use nara_asset::{AssetAppExt, AssetLoadSet, AssetServer};
 use nara_ecs::{
     IntoScheduleConfigs, With, bevy_ecs::schedule::common_conditions::any_match_filter,
 };
@@ -13,7 +13,10 @@ use nara_render_core::{
     graph::PassId,
     runtime_integration::RenderExtractSet,
 };
-use nara_scene::spatial::{InheritedVisibility, propagate_spatial_3d};
+use nara_scene::{
+    SceneUpdateSet,
+    spatial::{InheritedVisibility, propagate_spatial_3d},
+};
 
 /// Adds camera extraction and the native 3D view pass to the render host.
 #[derive(Debug, Default)]
@@ -57,9 +60,23 @@ impl Plugin for Render3dCorePlugin {
                 message: error.to_string(),
             }
         })?;
-        register_model_asset_loaders(app)?;
         authored::register_dependency_kinds(app)?;
-        model_scene::install(app)?;
+        model_scene::install_model_scenes(app)?;
+        app.insert_resource(model_scene::ModelCameraInstantiator3d(|entity, camera| {
+            entity.insert(crate::Camera3d {
+                enabled: camera.enabled,
+                projection: camera.projection,
+                aspect_ratio: camera.aspect_ratio,
+                ..Default::default()
+            });
+        }))?;
+        app.add_systems(
+            CoreStage::TaskUpdate,
+            authored::hydrate
+                .after(AssetLoadSet::Publish)
+                .after(SceneUpdateSet)
+                .before(model_scene::ModelSceneUpdateSet),
+        )?;
         crate::camera::install_camera3d_extraction(app)?;
         lod::install(app)?;
         app.register_required_components::<DayNightCycle3d, InheritedVisibility>(

@@ -28,7 +28,7 @@ use crate::{
     gpu::{
         lod::LodViews,
         readback::{capture_pixels, read_image},
-        scene::{Camera, Scene, rebase_projection},
+        scene::{Camera, Scene, ViewVisibility, rebase_projection},
     },
 };
 
@@ -116,7 +116,7 @@ fn cascade_texel_phase_survives_an_oblique_non_texel_rebase() {
         Cascades::new(
             &scene,
             camera,
-            RenderLayers::DEFAULT,
+            &ViewVisibility::default(),
             CASCADE_RESOLUTION,
             &[],
         )

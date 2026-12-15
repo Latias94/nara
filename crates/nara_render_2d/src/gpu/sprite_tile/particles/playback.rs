@@ -13,6 +13,7 @@ const MAX_PENDING_STEPS: u64 = 64;
 pub(super) struct Playback {
     pending: VecDeque<StepRun>,
     simulated: Simulated,
+    pending_reset: bool,
 }
 
 #[derive(Clone)]
@@ -32,6 +33,7 @@ struct Simulated {
 pub(super) struct RecordedSteps {
     steps: u64,
     simulated: Simulated,
+    pub(super) reset: bool,
 }
 
 impl Simulated {
@@ -61,6 +63,12 @@ impl Simulated {
 }
 
 impl Playback {
+    pub(super) fn restart(&mut self) {
+        self.pending.clear();
+        self.simulated = Simulated::default();
+        self.pending_reset = true;
+    }
+
     pub(super) fn enqueue(
         &mut self,
         time: VirtualTime,
@@ -141,21 +149,24 @@ impl Playback {
         }
     }
 
+    /// A paused emitter can still record its pending reset with no simulation steps.
     pub(super) fn plan(
         &self,
-        through_frame: u64,
+        through_frame: Option<u64>,
         uniforms: &mut Vec<SimulationParams>,
     ) -> Option<RecordedSteps> {
         let mut simulated = self.simulated;
         let mut steps = 0;
-        for run in &self.pending {
-            let Some(frame_distance) = through_frame.checked_sub(run.first_frame) else {
+        'runs: for run in &self.pending {
+            let Some(frame_distance) =
+                through_frame.and_then(|frame| frame.checked_sub(run.first_frame))
+            else {
                 break;
             };
             let mut remaining = run.steps.min(frame_distance.saturating_add(1));
             while remaining != 0 && simulated.needs_dispatch(&run.params) {
                 if uniforms.len() == MAX_STEPS_PER_SUBMISSION {
-                    return Some(RecordedSteps { steps, simulated });
+                    break 'runs;
                 }
                 uniforms.push(run.params);
                 simulated.dispatch(&run.params);
@@ -164,11 +175,16 @@ impl Playback {
             }
             steps += remaining;
         }
-        (steps != 0).then_some(RecordedSteps { steps, simulated })
+        (steps != 0 || self.pending_reset).then_some(RecordedSteps {
+            steps,
+            simulated,
+            reset: self.pending_reset,
+        })
     }
 
     pub(super) fn commit(&mut self, recorded: RecordedSteps) {
         self.simulated = recorded.simulated;
+        self.pending_reset = false;
         let mut steps = recorded.steps;
         while steps != 0 {
             let Some(run) = self.pending.front_mut() else {

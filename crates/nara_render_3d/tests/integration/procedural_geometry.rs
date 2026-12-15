@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use nara_asset::model::{MeshAsset, MeshTopology};
 use nara_core::{Vec2, Vec3};
-use nara_render_3d::geometry::{PrimitiveMeshError, extrude, lathe, tube_along_spline};
+use nara_render_3d::geometry::{MeshBuilderError, extrude, lathe, tube_along_spline};
 use nara_scene::spline::{BezierKnot3d, CatmullRomKind, Spline3d};
 
 const EPSILON: f32 = 2e-5;
@@ -239,21 +239,21 @@ fn tube_reports_invalid_dimensions_segments_and_unrepresentable_geometry() {
     for radius in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert!(matches!(
             tube_along_spline(&spline, radius, 1, 3, false),
-            Err(PrimitiveMeshError::InvalidDimension("radius"))
+            Err(MeshBuilderError::InvalidDimension("radius"))
         ));
     }
     for (length, radial, minimum) in [(0, 3, 1), (1, 2, 3)] {
         assert!(
-            matches!(tube_along_spline(&spline, 1.0, length, radial, false), Err(PrimitiveMeshError::TooFewSegments(_, value)) if value == minimum)
+            matches!(tube_along_spline(&spline, 1.0, length, radial, false), Err(MeshBuilderError::TooFewSegments(_, value)) if value == minimum)
         );
     }
     assert!(matches!(
         tube_along_spline(&nonplanar_loop(), 0.2, 2, 8, false),
-        Err(PrimitiveMeshError::TooFewSegments(_, 3))
+        Err(MeshBuilderError::TooFewSegments(_, 3))
     ));
     assert!(matches!(
         tube_along_spline(&spline, 1.0, u32::MAX, u32::MAX, true),
-        Err(PrimitiveMeshError::TessellationLimit)
+        Err(MeshBuilderError::TessellationLimit)
     ));
 
     let translated = Spline3d::try_catmull_rom(
@@ -264,7 +264,7 @@ fn tube_reports_invalid_dimensions_segments_and_unrepresentable_geometry() {
     .unwrap();
     assert!(matches!(
         tube_along_spline(&translated, 0.001, 1, 3, false),
-        Err(PrimitiveMeshError::CollapsedTriangle(_))
+        Err(MeshBuilderError::DegenerateTriangle(_))
     ));
     assert_mesh_frames(&tube_along_spline(&spline, 0.25, 1, 3, true).unwrap());
 }
@@ -425,11 +425,11 @@ fn lathe_rejects_invalid_profiles_and_unbounded_tessellation() {
     let valid = [Vec2::X, Vec2::ONE];
     assert!(matches!(
         lathe(&valid, 2),
-        Err(PrimitiveMeshError::TooFewSegments(_, 3))
+        Err(MeshBuilderError::TooFewSegments(_, 3))
     ));
     assert!(matches!(
         lathe(&valid, u32::MAX),
-        Err(PrimitiveMeshError::TessellationLimit)
+        Err(MeshBuilderError::TessellationLimit)
     ));
     for profile in [
         &[][..],
@@ -443,7 +443,7 @@ fn lathe_rejects_invalid_profiles_and_unbounded_tessellation() {
     ] {
         assert!(matches!(
             lathe(profile, 8),
-            Err(PrimitiveMeshError::InvalidProfile(_))
+            Err(MeshBuilderError::InvalidProfile(_))
         ));
     }
 }
@@ -576,7 +576,7 @@ fn extrusion_bounds_ear_checks_for_a_deeply_concave_comb() {
     );
     assert!(matches!(
         extrude(&outline, 1.0),
-        Err(PrimitiveMeshError::TessellationLimit)
+        Err(MeshBuilderError::TessellationLimit)
     ));
 }
 
@@ -654,14 +654,14 @@ fn extrusion_rejects_self_intersections_contacts_and_retraced_edges() {
     ] {
         assert!(matches!(
             extrude(invalid, 2.0),
-            Err(PrimitiveMeshError::SelfIntersectingPolygon)
+            Err(MeshBuilderError::SelfIntersectingPolygon)
         ));
     }
     // Each local turn of this pentagram is positive even though the outline crosses itself.
     let star = [0, 2, 4, 1, 3].map(|i| Vec2::from_angle(i as f32 * std::f32::consts::TAU / 5.0));
     assert!(matches!(
         extrude(&star, 1.0),
-        Err(PrimitiveMeshError::SelfIntersectingPolygon)
+        Err(MeshBuilderError::SelfIntersectingPolygon)
     ));
 }
 
@@ -678,7 +678,7 @@ fn extrusion_rejects_invalid_dimensions_and_bounds_work_before_triangulation() {
     ] {
         assert!(matches!(
             extrude(&valid, depth),
-            Err(PrimitiveMeshError::InvalidDimension("extrusion depth"))
+            Err(MeshBuilderError::InvalidDimension("extrusion depth"))
         ));
     }
     for outline in [
@@ -690,14 +690,14 @@ fn extrusion_rejects_invalid_dimensions_and_bounds_work_before_triangulation() {
     ] {
         assert!(matches!(
             extrude(outline, 2.0),
-            Err(PrimitiveMeshError::InvalidPolygon(_))
+            Err(MeshBuilderError::InvalidPolygon(_))
         ));
     }
     let mut oversized = vec![Vec2::X; 262_144 / 6 + 1];
     oversized[0] = Vec2::ZERO;
     assert!(matches!(
         extrude(&oversized, 2.0),
-        Err(PrimitiveMeshError::TessellationLimit)
+        Err(MeshBuilderError::TessellationLimit)
     ));
 }
 

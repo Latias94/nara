@@ -63,12 +63,17 @@ impl EmitterGpu {
             dispatch_workgroups_1d(capacity, GPU_PARTICLES_2D_CS_ADVANCE_WORKGROUP_SIZE);
         let buffer =
             async |label, bytes, usage| ComputeBuffer::new_async(&gpu, label, bytes, usage).await;
-        let particles = buffer("nara_gpu_particles_2d_state", slots * 32, U::STORAGE).await?;
+        let particles = buffer(
+            "nara_gpu_particles_2d_state",
+            slots * 32,
+            U::STORAGE | U::COPY_DST,
+        )
+        .await?;
         let alive = buffer("nara_gpu_particles_2d_alive", slots * 4, U::STORAGE).await?;
         let indirect = buffer(
             "nara_gpu_particles_2d_indirect",
             32,
-            U::STORAGE | U::INDIRECT,
+            U::STORAGE | U::INDIRECT | U::COPY_DST,
         )
         .await?;
         let ranks = buffer(
@@ -135,6 +140,13 @@ impl EmitterGpu {
             graph,
             draw_binding: OnceCell::new(),
         }))
+    }
+
+    pub(super) fn record_reset(&self, encoder: &mut wgpu::CommandEncoder) {
+        // Clear live particles, indirect draws and the emission clock in the same encoder.
+        // Advance and compact overwrite the ranks and live indices before any draw uses them.
+        encoder.clear_buffer(self.particles.buffer(), 0, None);
+        encoder.clear_buffer(self.indirect.buffer(), 0, None);
     }
 
     pub(super) fn draw_binding(

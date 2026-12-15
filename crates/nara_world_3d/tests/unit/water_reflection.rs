@@ -1,0 +1,223 @@
+use nara_render_3d::{Projection3d, RenderFeature3d};
+use nara_scene::spatial::GlobalTransform3d;
+
+use super::*;
+
+fn extent() -> Extent2d {
+    Extent2d::new(64, 64).unwrap()
+}
+
+fn primary_view(camera: Entity) -> ExtractedView {
+    let viewport = ViewportRect::from_extent(extent()).unwrap();
+    let pose = Mat4::from_rotation_translation(
+        nara_core::Quat::from_rotation_x(-0.5_f32.atan()),
+        Vec3::new(0.0, 3.0, 6.0),
+    );
+    let mapping = Projection3d::Perspective {
+        fov_y: 0.7,
+        near: 0.1,
+        far: None,
+    }
+    .view_mapping(pose, viewport)
+    .unwrap();
+    ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        camera,
+        RenderTarget::PrimaryWindow,
+        viewport,
+        mapping,
+        0,
+        None,
+    )
+}
+
+#[test]
+fn reflection_excludes_bound_entities_and_preserves_the_default_layer() {
+    let mut world = World::new();
+    let primary = world
+        .spawn((Camera3d::default(), RenderLayers::DEFAULT.with(5)))
+        .id();
+    let main = primary_view(primary);
+    let mut rig =
+        WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
+    let mut water = Water3d::default();
+    let binding = rig.bind_water(&mut water);
+    assert!(water.planar_reflection_flip_x);
+    assert_eq!(rig.reflection_layer_exclude, RenderLayers::NONE);
+    let receiver = world
+        .spawn((
+            water,
+            binding,
+            GlobalTransform3d::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    let sibling = world
+        .spawn((
+            Water3d::default(),
+            GlobalTransform3d::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    let camera = rig.camera_entity;
+    rig.reflection_layer_exclude = RenderLayers::layer(5);
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let plan = rig
+        .prepare_reflection_view(&mut world, &main, generation, 1)
+        .unwrap();
+    assert_eq!(plan.layers, RenderLayers::DEFAULT);
+    let excluded = &world.get::<CameraEntityExclusions3d>(camera).unwrap().0;
+    assert_eq!(*excluded, HashSet::from([receiver]));
+    assert!(!excluded.contains(&sibling));
+
+    let mapping = main.mapping_3d().unwrap();
+    let frame = crate::gpu::test_frame([(primary, mapping), (camera, mapping)]);
+    let mut water_feature = crate::WaterFeature3d::default();
+    water_feature.extract(&world, &[&frame]);
+    for view in frame.views() {
+        let entities: HashSet<_> = water_feature.visible[&view.id]
+            .surfaces
+            .iter()
+            .map(|&index| water_feature.surfaces[index].surface.entity)
+            .collect();
+        assert!(entities.contains(&sibling));
+        assert_eq!(entities.contains(&receiver), view.camera_entity == primary);
+    }
+
+    world.entity_mut(receiver).remove::<WaterPlanarReflection>();
+    rig.prepare_reflection_view(&mut world, &main, generation, 2)
+        .unwrap();
+    assert!(
+        world
+            .get::<CameraEntityExclusions3d>(camera)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+}
+
+#[test]
+fn extraction_retires_ecs_owned_rigs_and_preserves_manually_held_rigs() {
+    let mut world = World::new();
+    let automatic =
+        WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
+    let manual =
+        WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
+    let owner = world.spawn(automatic).id();
+    extract_planar_reflections(&mut world);
+    assert!(world.get_entity(automatic.camera_entity).is_ok());
+    assert!(world.get_entity(manual.camera_entity).is_ok());
+
+    assert!(world.despawn(owner));
+    extract_planar_reflections(&mut world);
+    assert!(world.get_entity(automatic.camera_entity).is_err());
+    assert!(world.get_entity(manual.camera_entity).is_ok());
+
+    let early =
+        WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
+    let owner = world.spawn(early).id();
+    assert!(world.despawn(owner));
+    extract_planar_reflections(&mut world);
+    assert!(world.get_entity(early.camera_entity).is_err());
+    assert!(world.get_entity(manual.camera_entity).is_ok());
+    let primary = world.spawn(Camera3d::default()).id();
+    manual
+        .prepare_reflection_view(
+            &mut world,
+            &primary_view(primary),
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+        )
+        .unwrap();
+}
+
+#[test]
+fn producer_inherits_procedural_sky_and_authored_environment_map() {
+    let mut world = World::new();
+    let sky = ProceduralSky::default();
+    let source = EnvironmentMapSource {
+        image: nara_asset::AssetProductRef::primary(
+            "0193f990-1111-7000-8000-000000000001".parse().unwrap(),
+        ),
+    };
+    let main = primary_view(world.spawn((Camera3d::default(), sky, source)).id());
+    let rig =
+        WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
+    let camera = rig.camera_entity;
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    rig.prepare_reflection_view(&mut world, &main, generation, 1)
+        .unwrap();
+    assert_eq!(world.get::<ProceduralSky>(camera), Some(&sky));
+    assert_eq!(world.get::<EnvironmentMapSource>(camera), Some(&source));
+
+    let override_sky = ProceduralSky::black();
+    world
+        .entity_mut(camera)
+        .insert((
+            override_sky,
+            PlanarReflectionEnvironmentOverrides {
+                skybox: true,
+                environment_map: true,
+                ..Default::default()
+            },
+        ))
+        .remove::<EnvironmentMapSource>();
+    rig.prepare_reflection_view(&mut world, &main, generation, 2)
+        .unwrap();
+    assert_eq!(world.get::<ProceduralSky>(camera), Some(&override_sky));
+    assert!(world.get::<EnvironmentMapSource>(camera).is_none());
+}
+
+#[test]
+fn producer_cuts_follow_the_primary_and_change_once_on_a_camera_swap() {
+    let mut world = World::new();
+    let primary = world.spawn(Camera3d::default()).id();
+    let main = primary_view(primary);
+    let rig =
+        WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent()).unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let cuts = |world: &World| {
+        (
+            world.get::<CameraCut3d>(rig.camera_entity).copied(),
+            world.get::<CameraLightingCut3d>(rig.camera_entity).copied(),
+        )
+    };
+    rig.prepare_reflection_view(&mut world, &main, generation, 1)
+        .unwrap();
+    assert_eq!(cuts(&world), (None, None));
+
+    let light = CameraLightingCut3d::default();
+    world.entity_mut(primary).insert(light);
+    rig.prepare_reflection_view(&mut world, &main, generation, 2)
+        .unwrap();
+    assert_eq!(cuts(&world), (None, Some(light)));
+
+    let geometry = CameraCut3d::default();
+    world.entity_mut(primary).insert(geometry);
+    rig.prepare_reflection_view(&mut world, &main, generation, 3)
+        .unwrap();
+    assert_eq!(cuts(&world), (Some(geometry), Some(light)));
+
+    let secondary = world.spawn(Camera3d::default()).id();
+    let replacement = ExtractedView {
+        camera_entity: secondary,
+        ..main
+    };
+    rig.prepare_reflection_view(&mut world, &replacement, generation, 4)
+        .unwrap();
+    let switched = cuts(&world);
+    assert!(switched.0.unwrap().revision() > geometry.revision());
+    assert!(switched.1.unwrap().revision() > light.revision());
+    rig.prepare_reflection_view(&mut world, &replacement, generation, 4)
+        .unwrap();
+    assert_eq!(cuts(&world), switched);
+
+    world
+        .get_mut::<Camera3d>(secondary)
+        .unwrap()
+        .reset_history();
+    let cut = world.get::<Camera3d>(secondary).unwrap().history_cut;
+    rig.prepare_reflection_view(&mut world, &replacement, generation, 5)
+        .unwrap();
+    assert_eq!(cuts(&world), (cut, switched.1));
+}

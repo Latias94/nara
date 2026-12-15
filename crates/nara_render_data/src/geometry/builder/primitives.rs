@@ -4,7 +4,7 @@ use nara_asset::model::MeshAsset;
 use nara_core::{Affine3A, Vec2, Vec3};
 
 use super::{MeshBuilder3d, MeshBuilderError};
-use crate::geometry::{self, MeshBuilder, PrimitiveMeshError};
+use crate::geometry::{self, MeshBuilder};
 
 /// An ellipsoid centered on the origin with analytic normals and a wrapped UV seam.
 pub fn ellipsoid(
@@ -13,7 +13,7 @@ pub fn ellipsoid(
     stacks: u32,
 ) -> Result<Arc<MeshAsset>, MeshBuilderError> {
     if !radii.is_finite() || radii.min_element() <= 0.0 {
-        return Err(MeshBuilderError::InvalidInput("ellipsoid radii"));
+        return Err(MeshBuilderError::InvalidDimension("ellipsoid radii"));
     }
     let sphere = geometry::sphere(1.0, sectors, stacks)?;
     let mut builder = MeshBuilder3d::new();
@@ -32,7 +32,7 @@ pub fn double_sided_card(size: Vec2) -> Result<Arc<MeshAsset>, MeshBuilderError>
 
 /// A closed box with flat face, edge chamfer, and corner facets. `bevel` is the cutback along
 /// each axis and must be smaller than every half extent. Zero produces an unbeveled box.
-pub fn beveled_box(size: Vec3, bevel: f32) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+pub fn beveled_box(size: Vec3, bevel: f32) -> Result<Arc<MeshAsset>, MeshBuilderError> {
     if bevel == 0.0 {
         return geometry::cuboid(size);
     }
@@ -44,7 +44,7 @@ pub fn beveled_box(size: Vec3, bevel: f32) -> Result<Arc<MeshAsset>, PrimitiveMe
         || inset.min_element() <= 0.0
         || !(inset.cmplt(half)).all()
     {
-        return Err(PrimitiveMeshError::InvalidDimension("box bevel"));
+        return Err(MeshBuilderError::InvalidDimension("box bevel"));
     }
     let axes = [Vec3::X, Vec3::Y, Vec3::Z];
     let mut mesh = MeshBuilder::with_capacity(96, 132)?;

@@ -3,21 +3,7 @@
 
 use std::{error::Error, f32::consts::TAU, sync::Arc};
 
-use nara::{
-    core::Mat4,
-    ecs::Without,
-    prelude::*,
-    render_core::{Extent2d, RenderTarget},
-    render_wgpu::{
-        BloomSettings, FxaaSettings, PostProcessStage, RenderPassRegistry, post_process::BloomMode,
-    },
-    render3d::geometry,
-    ui::{
-        FontFace, Ui, UiDocument, UiSurfaceMode, UiValue,
-        binding::{UiBindable, UiBindingAppExt},
-        parse_blueprint,
-    },
-};
+use nara::{prelude::*, render_wgpu::RenderPassRegistry};
 
 use crate::pipeline::{
     InkCreasePostProcess, TimeOfDay, ToonMaterial, ToonSettings, ToonShrinePipeline, ToonStyle,

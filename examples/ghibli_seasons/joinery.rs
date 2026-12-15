@@ -7,11 +7,7 @@ use crate::{
     },
     world_layout::*,
 };
-use nara::{
-    asset::model::{AuxVertexStream3d, MeshAsset, MeshAttributes, MeshAuxVertex},
-    prelude::*,
-    render_data::geometry::{self, MeshBuilder3d},
-};
+use nara::{asset::model::MeshAuxVertex, prelude::*, render_data::MeshBuilder3d};
 use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Default)]
@@ -39,35 +35,27 @@ impl Model {
         let edge = (0.095 * size.min_element()).min(if k == Granite { 0.061 } else { 0.025 });
         let mesh = geometry::beveled_box(size, if edge < 0.007 { 0.0 } else { edge })?;
         // Give every face metre-scaled grain. Use the longest axis lying in the face for U.
-        let mut attr = mesh.attributes().clone();
-        let normals = attr.normals.as_ref().unwrap();
-        attr.tex_coords_0 = Some(
-            mesh.positions()
-                .iter()
-                .zip(normals)
-                .map(|(&pos, &n)| {
-                    let dims = size * (Vec3::ONE - n.abs());
-                    let axis = if dims.x >= dims.y && dims.x >= dims.z {
-                        Vec3::X
-                    } else if dims.y >= dims.z {
-                        Vec3::Y
-                    } else {
-                        Vec3::Z
-                    };
-                    let b = n.cross(axis).normalize_or(Vec3::Y);
-                    Vec2::new(pos.dot(b.cross(n)), pos.dot(b))
-                        / if k == Granite { 1.75 } else { 1.28 }
-                        + Vec2::splat(p.dot(Vec3::new(0.57, 0.23, 0.38)).fract())
-                })
-                .collect(),
-        );
-        attr.tangents = None;
-        let wood = MeshAsset::new(
-            mesh.positions().to_vec(),
-            mesh.indices().iter().collect(),
-            attr,
+        let normals = mesh.attributes().normals.as_ref().unwrap();
+        let mut wood = MeshBuilder3d::from_mesh(&mesh)?;
+        wood.set_uv0(|i, pos| {
+            let n = normals[i];
+            let dims = size * (Vec3::ONE - n.abs());
+            let axis = if dims.x >= dims.y && dims.x >= dims.z {
+                Vec3::X
+            } else if dims.y >= dims.z {
+                Vec3::Y
+            } else {
+                Vec3::Z
+            };
+            let b = n.cross(axis).normalize_or(Vec3::Y);
+            Vec2::new(pos.dot(b.cross(n)), pos.dot(b)) / if k == Granite { 1.75 } else { 1.28 }
+                + Vec2::splat(p.dot(Vec3::new(0.57, 0.23, 0.38)).fract())
+        });
+        self.0.entry(k).or_default().merge(
+            wood,
+            Affine3A::from_scale_rotation_translation(Vec3::ONE, q, p),
         )?;
-        self.add(k, &wood, p, q, Vec3::ONE)
+        Ok(())
     }
     pub fn beam(&mut self, k: Finish, a: Vec3, b: Vec3, width: f32, depth: f32) -> DemoResult<()> {
         let delta = b - a;
@@ -128,20 +116,14 @@ impl Model {
         self.add(k, &panel, Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)
     }
     pub fn finish(self, world: &mut World, parent: Option<Entity>) -> DemoResult<()> {
-        for (k, builder) in self.0 {
-            let mesh = builder.build()?;
-            let mut attr = mesh.attributes().clone();
-            let normals = attr.normals.as_ref().unwrap();
+        for (k, mut builder) in self.0 {
             let mut colors = Vec::new();
-            let mut coords = Vec::new();
-            let mut aux = AuxVertexStream3d::default();
-            for (i, (&p, &n)) in mesh.positions().iter().zip(normals).enumerate() {
-                let uv = attr.tex_coords_0.as_ref().unwrap()[i];
-                let freedom = match k {
-                    Sheet => 1.0,
-                    Lantern => 0.08,
-                    _ => 0.0,
-                };
+            let freedom = match k {
+                Sheet => 1.0,
+                Lantern => 0.08,
+                _ => 0.0,
+            };
+            builder.set_auxiliary(|_, p, n, uv, _| {
                 let porch =
                     (p.x - MILL_XZ.x).abs() < 6.3 && (p.z - MILL_XZ.y).abs() < 5.45 && p.y < 7.6;
                 let shed = (p.x - DRYING_SHED_XZ.x).abs() < 4.6
@@ -163,9 +145,8 @@ impl Model {
                     f32::from(parent.is_some()),
                     1.0,
                 ));
-                coords.push(Vec2::new(p.x + p.y * 0.23, p.z) * 0.125);
                 // Keep underside vertices stationary so the tile's lip thickens under snow.
-                aux.push(MeshAuxVertex {
+                MeshAuxVertex {
                     geo_normal: n.to_array(),
                     thickness: 0.52,
                     wind_bend_weight: freedom * uv.y.clamp(0.0, 1.0),
@@ -175,17 +156,12 @@ impl Model {
                         exposure * smoothstep(0.0, 0.52, n.y)
                     },
                     ..Default::default()
-                });
-            }
-            attr.tex_coords_1 = Some(coords);
-            attr.colors = Some(colors);
-            let mesh = MeshAsset::new(
-                mesh.positions().to_vec(),
-                mesh.indices().iter().collect(),
-                attr,
-            )?
-            .with_aux(Some(aux))?;
-            let mut e = world.spawn(Mesh3d::from(Arc::new(mesh)));
+                }
+            });
+            builder
+                .set_uv1(|_, p| Vec2::new(p.x + p.y * 0.23, p.z) * 0.125)
+                .set_vertex_colors(|i, _| colors[i]);
+            let mut e = world.spawn(Mesh3d::from(Arc::new(builder.build()?)));
             if let Some(parent) = parent {
                 e.insert(ChildOf(parent));
             }

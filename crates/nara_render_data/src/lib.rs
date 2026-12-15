@@ -30,6 +30,8 @@ mod lightmap3d;
 mod material;
 pub mod mesh2d;
 mod mesh3d;
+#[cfg(feature = "model-scene")]
+pub mod model_scene;
 mod multi_mesh_2d;
 mod multi_mesh_3d;
 mod particles;
@@ -69,6 +71,7 @@ pub use hydrology3d::{
     HydrologyField3d, HydrologySample3d, HydrologyWaterBody3d, River3d, RiverControlPoint3d,
     WaterPhase3d, WaterSurfaceQuery, freeze_potential,
 };
+pub use lightmap3d::packing as lightmap_packing;
 pub use lightmap3d::{
     IrradianceProbe3d, IrradianceSh3d, Lightmap3d, Lightmap3dSource, LightmapAtlas3d,
     LightmapAtlasError, LightmapPageLayout, LightmapUvRect, LightmapUvSet,
@@ -98,7 +101,9 @@ pub use post_process3d::{
     PainterlySettings3d, SsrSettings, TaaSettings, TemporalJitter3d,
 };
 pub mod prelude {
-    pub use crate::{InkCreaseSettings3d, PainterlySettings3d};
+    pub use crate::{InkCreaseSettings3d, MeshBuilder3d, PainterlySettings3d, Pickable3d};
+    pub use nara_asset::AssetSlot;
+    pub use nara_asset::model::{AuxVertexStream3d, MeshAuxVertex};
 }
 pub use projection3d::Projection3d;
 pub use reflection_capture3d::{
@@ -115,7 +120,7 @@ pub use volumetric_fog3d::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, nara_ecs::SystemSet)]
 pub struct VfxSimulationSet;
 
-pub use components2d::{ParallaxLayer2d, Pickable2d, Trail2d};
+pub use components2d::{ParallaxLayer2d, Pickable2d, Pickable3d, Trail2d};
 pub use components3d::{
     EnvironmentSettings3d, GtaoSettings, LodGroup3d, LodLevel3d, LodSettings3d,
     MaterialInstanceData3d, NotShadowCaster, NotShadowReceiver, Outline3d, ProceduralSky,
@@ -161,6 +166,7 @@ macro_rules! render_components {
             NotShadowReceiver,
             Unlit2d,
             Pickable2d,
+            Pickable3d,
             PointLight2d,
             SpotLight2d,
             Lighting2d,

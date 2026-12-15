@@ -275,7 +275,7 @@ pub struct PainterlySettings3d {
 impl Default for PainterlySettings3d {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             strength: 0.72,
             brush_radius: 3.5,
             anisotropy: 0.75,
@@ -334,7 +334,7 @@ pub struct InkCreaseSettings3d {
 impl Default for InkCreaseSettings3d {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             ink_color: Color::rgb(0.08, 0.06, 0.05),
             opacity: 0.65,
             thickness: 1.0,

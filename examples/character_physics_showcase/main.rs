@@ -17,7 +17,7 @@ mod verify;
 
 use std::{error::Error, time::Duration};
 
-use nara::{ecs::IntoScheduleConfigs, prelude::*};
+use nara::prelude::*;
 
 use crate::stage::{Kit, View};
 

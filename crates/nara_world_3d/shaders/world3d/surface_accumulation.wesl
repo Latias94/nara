@@ -104,11 +104,11 @@ struct AccumulationParams {
     cascades: array<vec4f, 3>, // Minimum XZ and texel pitch.
     previous: array<vec4f, 3>, // Previous minimum XZ and inverse extent.
     height_uv: vec4f,
-    rise: vec4f,
+    rise: vec4f, // Zero means immediate accumulation.
     decay: vec4f,
     targets: vec4f,
     climate: vec4f, // Temperature, precipitation, moisture, elapsed seconds.
-    terrain: vec4f, // Slope falloff, height offset, snowline, height enabled.
+    terrain: vec4f, // Slope falloff, terrain height offset, snowline, fallback height.
     wind: vec4f,
     counts: vec4u, // Previous cascades, sources, update seed, unused.
 }
@@ -192,16 +192,17 @@ fn accumulate(@builtin(global_invocation_id) id: vec3u) {
     let cascade = field.cascades[id.z];
     let xz = cascade.xy + (vec2f(id.xy) + 0.5) * cascade.z;
     let old = previous_coverage(xz, id.z);
-    if field.climate.w == 0.0 {
+    let instant = field.rise == vec4f(0.0);
+    if field.climate.w == 0.0 && !any(instant) {
         textureStore(coverage_out, id.xy, id.z, old);
         return;
     }
     var terrain_sample = vec4f(0.0);
     let uv = (xz - field.height_uv.xy) * field.height_uv.zw;
-    if field.terrain.w > 0.0 && all(uv >= vec2f(0.0)) && all(uv < vec2f(1.0)) {
+    if all(field.height_uv.zw > vec2f(0.0)) && all(uv >= vec2f(0.0)) && all(uv < vec2f(1.0)) {
         terrain_sample = textureLoad(terrain_height, vec2i(uv * vec2f(textureDimensions(terrain_height))), 0);
     }
-    let y = select(0.0, terrain_sample.x + field.terrain.y, terrain_sample.w > 0.0);
+    let y = select(field.terrain.w, terrain_sample.x + field.terrain.y, terrain_sample.w > 0.0);
     let point = vec3f(xz.x, y, xz.y);
     var exposure = 1.0;
     var snow_melt = 0.0;
@@ -239,13 +240,16 @@ fn accumulate(@builtin(global_invocation_id) id: vec3u) {
         cold * mix(0.4, 1.0, field.climate.z),
     );
     let target_value = clamp(field.targets * weather * exposure, vec4f(0.0), vec4f(1.0));
-    let rate = select(field.decay, field.rise, target_value > old);
+    let rise = select(field.rise, field.decay, instant);
+    let rate = select(field.decay, rise, target_value > old);
     let clearing = vec4f(snow_melt, dry, 0.0, snow_melt) + track * vec4f(12.0, 6.0, 9.0, 10.0);
     let total = rate + clearing;
     let equilibrium = target_value * rate / total;
-    let next = equilibrium + (old - equilibrium) * exp(-field.climate.w * total);
+    let integrated = equilibrium + (old - equilibrium) * exp(-field.climate.w * total);
+    let next = select(integrated, old, field.climate.w == 0.0);
     let seed = id.x + dimensions.x * (id.y + dimensions.y * id.z) + field.counts.z * 0x9e3779b9u;
-    let value = clamp(next, vec4f(0.0), vec4f(1.0));
+    // Immediate accumulation keeps the weather target as the lower bound.
+    let value = clamp(select(next, max(next, target_value), instant), vec4f(0.0), vec4f(1.0));
     textureStore(coverage_out, id.xy, id.z, vec4f(
         stochastic_half(value.x, seed), stochastic_half(value.y, seed ^ 0xa341316cu),
         stochastic_half(value.z, seed ^ 0xc8013ea4u), stochastic_half(value.w, seed ^ 0xad90777du),

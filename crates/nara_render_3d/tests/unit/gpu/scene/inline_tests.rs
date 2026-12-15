@@ -23,7 +23,7 @@ fn orthographic_post_projection_measures_depth_from_the_camera_origin() {
         camera_position: Some(origin),
         gtao: None,
         ssil: None,
-        layers: RenderLayers::default(),
+        visibility: ViewVisibility::default(),
         cut: None,
         lighting_cut: None,
         jitter: None,

@@ -6,7 +6,7 @@ use std::{error::Error, fs, path::PathBuf, time::Duration};
 use nara::{
     prelude::*,
     render_core::RenderFrameTarget,
-    render_wgpu::{OffscreenRunner, OffscreenRunnerConfig, write_rgba8_png},
+    render_wgpu::{OffscreenRunnerConfig, write_rgba8_png},
 };
 
 use crate::{

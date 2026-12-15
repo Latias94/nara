@@ -105,9 +105,26 @@ impl RenderDiagnostics {
                 })
                 .cloned()
         });
+        self.retain_presented_timings();
     }
 
-    /// Withdraws observations when the associated surface becomes invalid.
+    /// Withdraws one target's observations and keeps the other presented targets available.
+    pub fn revoke_target(&mut self, target: RenderTarget) {
+        self.frames.retain(|frame| frame.target != target);
+        if self.frames.is_empty() {
+            self.clear();
+        } else {
+            self.retain_presented_timings();
+        }
+    }
+
+    fn retain_presented_timings(&mut self) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.retain_targets(|target| self.frames.iter().any(|frame| frame.target == target));
+        }
+    }
+
+    /// Withdraws all presented observations.
     pub fn clear(&mut self) {
         self.frames.clear();
         self.presented_ticket = None;

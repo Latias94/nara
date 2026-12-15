@@ -1,6 +1,22 @@
 use super::*;
 use wgpu::{TextureAspect, TextureDimension, TextureFormat, TextureUsages, TextureViewDimension};
 
+#[test]
+#[cfg(panic = "unwind")]
+fn interrupted_texture_creation_releases_its_active_slot() {
+    let cache = TextureCache::default();
+    let failure = std::panic::catch_unwind(|| {
+        let _reservation = {
+            let mut pool = cache.0.lock().unwrap();
+            ActiveReservation::new(&cache.0, &mut pool)
+        };
+        assert_eq!(cache.residency().1, 1);
+        panic!("texture view creation failed");
+    });
+    assert!(failure.is_err());
+    assert_eq!(cache.residency().1, 0);
+}
+
 fn target() -> PooledTextureDescriptor {
     PooledTextureDescriptor::target(Extent2d::new(8, 8).unwrap(), TextureFormat::Rgba8Unorm)
 }

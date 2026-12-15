@@ -323,10 +323,9 @@ impl Gpu3dPass {
 
     fn has_decals(&self, batches: &ViewBatches, after_opaque: bool) -> bool {
         batches.has_decal_receivers(after_opaque)
-            && self
-                .effects
-                .as_ref()
-                .is_some_and(|effects| effects.has_decals(batches.layers, &batches.frustum))
+            && self.effects.as_ref().is_some_and(|effects| {
+                effects.has_decals(batches.visibility.layers, &batches.frustum)
+            })
     }
 
     fn has_transparency(&self, batches: &ViewBatches) -> bool {
@@ -336,7 +335,7 @@ impl Gpu3dPass {
     fn has_transparency_effects(&self, batches: &ViewBatches) -> bool {
         self.effects
             .as_ref()
-            .is_some_and(|effects| effects.has_transparency(batches.layers))
+            .is_some_and(|effects| effects.has_transparency(batches.visibility.layers))
     }
 
     fn feature_stages(&self) -> [&[Box<dyn RenderFeature3d>]; 4] {

@@ -44,7 +44,7 @@ struct Terrain {
 @group(0) @binding(2) var<storage, read> splats: array<u32>;
 @group(0) @binding(3) var layer_albedo: texture_2d_array<f32>;
 @group(0) @binding(4) var layer_normal: texture_2d_array<f32>;
-@group(0) @binding(5) var layer_roughness_ao: texture_2d_array<f32>;
+@group(0) @binding(5) var layer_ao_roughness_height: texture_2d_array<f32>;
 @group(0) @binding(6) var layer_sampler: sampler;
 @group(0) @binding(7) var accumulation_field: texture_2d_array<f32>;
 
@@ -318,7 +318,7 @@ fn projection_weights(normal: vec3f, sharpness: f32, threshold: f32, cliff_weigh
 struct LayerSample {
     albedo: vec3f,
     normal_offset: vec3f,
-    roughness_ao_height: vec3f,
+    ao_roughness_height: vec3f,
 }
 
 fn world_projection_basis(local: mat3x3f) -> mat3x3f {
@@ -361,7 +361,7 @@ fn sample_layer(
             sampled.normal_offset += weight * (world_basis * vec3f(detail, axial * (detail_z - 1.0)));
         }
         if (flags & 4u) != 0u {
-            sampled.roughness_ao_height += weight * textureSampleGrad(layer_roughness_ao, layer_sampler, uv, layer, du, dv).rgb;
+            sampled.ao_roughness_height += weight * textureSampleGrad(layer_ao_roughness_height, layer_sampler, uv, layer, du, dv).rgb;
         }
     }
     return sampled;
@@ -406,13 +406,13 @@ fn sample_layer(
         let scale = material.params.y;
         let flags = surface.texture_masks[layer / 4u][layer % 4u];
         var albedo = vec3f(1.0);
-        var roughness_ao_height = vec3f(1.0, 1.0, 0.5);
+        var ao_roughness_height = vec3f(1.0, 1.0, 0.5);
         if flags != 0u {
             let triplanar = projection_weights(local_normal, material.params.z, material.params.w, material.projection.x);
             let sample = sample_layer(i32(layer), flags, geometric_normal, axes, triplanar,
                 position * scale, dx * scale, dy * scale);
             albedo = select(albedo, sample.albedo, (flags & 1u) != 0u);
-            roughness_ao_height = select(roughness_ao_height, sample.roughness_ao_height, (flags & 4u) != 0u);
+            ao_roughness_height = select(ao_roughness_height, sample.ao_roughness_height, (flags & 4u) != 0u);
             normals[i] = sample.normal_offset;
         }
         if (flags & 1u) == 0u {
@@ -422,8 +422,8 @@ fn sample_layer(
             albedo *= detail;
         }
         colors[i] = material.color_roughness.rgb * albedo;
-        properties[i] = vec3f(max(material.color_roughness.w * roughness_ao_height.r, 0.045), roughness_ao_height.g, material.params.x);
-        raised[i] = roughness_ao_height.b + material.receptivity_bias.w;
+        properties[i] = vec3f(max(material.color_roughness.w * ao_roughness_height.g, 0.045), ao_roughness_height.r, material.params.x);
+        raised[i] = ao_roughness_height.b + material.receptivity_bias.w;
     }
     var weights = layers.weights;
     if surface.blend.x > 0.0 {

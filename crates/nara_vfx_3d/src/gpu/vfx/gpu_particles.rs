@@ -14,7 +14,8 @@ use nara_asset::{
 use nara_core::{Mat4, Vec3};
 use nara_ecs::{CachedQuery, Entity, EntityRef, World, bevy_ecs::world::WorldId};
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, RenderTarget, RenderViewId, ViewDimension,
+    ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId,
+    ViewDimension,
     gpu::{
         BindGroupKind, GpuMeshIndexBuffer, RasterPipeline, WgpuRenderError, bind_group_with_kind,
         create_compute_pipeline, depth_state, mesh_asset::Vertex, post_process::BindingCache,
@@ -42,7 +43,9 @@ use nara_render_3d::{
 };
 
 use super::blend_state;
+mod collision;
 mod fields;
+use collision::{CollisionCameras, CollisionDepths, ParticleCamera};
 use fields::{Fields, uv_bounds};
 
 const LABEL: &str = "nara_gpu_particles_3d";
@@ -66,6 +69,7 @@ pub(crate) struct GpuParticles {
     emitters: Vec<Emitter>,
     layers: HashMap<RenderViewId, RenderLayers>,
     simulations: HashMap<Entity, RenderTarget>,
+    collision: CollisionCameras,
     time: VirtualTime,
     capture: u64,
     gpu: Option<DeviceParticles>,
@@ -81,7 +85,6 @@ struct Emitter {
     clock: GpuParticleSpawnClock,
     identity: Arc<()>,
     playing: bool,
-    collision_view: Option<RenderViewId>,
     layers: RenderLayers,
     geometry: ParticleGeometry,
 }
@@ -104,6 +107,32 @@ fn claim_simulation(
     false
 }
 
+impl GpuParticles {
+    fn finish_recording(&mut self, target: Option<RenderTarget>, submitted: bool) {
+        let matches = |candidate| target.is_none_or(|target| candidate == target);
+        if let Some(gpu) = &mut self.gpu {
+            for (&entity, state) in &mut gpu.emitters {
+                let simulated = self.simulations.get(&entity).copied().is_some_and(matches);
+                let reset = state
+                    .pending_reset
+                    .as_ref()
+                    .is_some_and(|(target, _)| matches(*target));
+                if reset
+                    && let Some((_, identity)) = state.pending_reset.take()
+                    && submitted
+                {
+                    state.identity = identity;
+                }
+                if submitted && (simulated || reset) {
+                    state.previous_indirect = None;
+                }
+            }
+            gpu.collision.finish(target, submitted);
+        }
+        self.simulations.retain(|_, candidate| !matches(*candidate));
+    }
+}
+
 impl RenderFeature3d for GpuParticles {
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
         const READS: &[FeatureTextureRead] = &[
@@ -123,41 +152,18 @@ impl RenderFeature3d for GpuParticles {
     }
 
     fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
-        let target = frame.temporal_target();
-        if submitted {
-            if let Some(gpu) = &mut self.gpu {
-                for (entity, simulated_target) in &self.simulations {
-                    if *simulated_target == target
-                        && let Some(state) = gpu.emitters.get_mut(entity)
-                    {
-                        state.previous_indirect = None;
-                    }
-                }
-                for state in gpu.emitters.values_mut() {
-                    if state
-                        .pending_reset
-                        .as_ref()
-                        .is_some_and(|(reset_target, _)| *reset_target == target)
-                        && let Some((_, identity)) = state.pending_reset.take()
-                    {
-                        state.identity = identity;
-                    }
-                }
-            }
-        } else {
-            self.simulations
-                .retain(|_, simulated_target| *simulated_target != target);
-            if let Some(gpu) = &mut self.gpu {
-                for state in gpu.emitters.values_mut() {
-                    if state
-                        .pending_reset
-                        .as_ref()
-                        .is_some_and(|(reset_target, _)| *reset_target == target)
-                    {
-                        state.pending_reset = None;
-                    }
-                }
-            }
+        self.finish_recording(Some(frame.temporal_target()), submitted);
+    }
+
+    fn finish_frame_extraction(&mut self, submitted: bool) {
+        if !submitted {
+            self.finish_recording(None, false);
+        }
+    }
+
+    fn retire_targets(&mut self, retired: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.collision.retire(retired);
         }
     }
 
@@ -226,29 +232,16 @@ impl RenderFeature3d for GpuParticles {
                     clock: clock.clone(),
                     identity: Arc::clone(playback.generation(GpuParticleDimension::ThreeD)),
                     playing: playback.is_playing(),
-                    collision_view: settings.collision_camera.and_then(|camera| {
-                        let layers = layers.copied().unwrap_or_default();
-                        frames
-                            .iter()
-                            .flat_map(|frame| frame.views())
-                            .filter(|view| {
-                                view.camera_entity == camera
-                                    && self
-                                        .layers
-                                        .get(&view.id)
-                                        .is_some_and(|view_layers| view_layers.intersects(layers))
-                            })
-                            .map(|view| view.id)
-                            .min()
-                    }),
                     layers: layers.copied().unwrap_or_default(),
                     geometry,
                 })
             },
         ));
+        self.collision.extract(world, frames, &self.emitters);
         self.meshes.prune();
         self.images.prune();
         if let Some(gpu) = &mut self.gpu {
+            gpu.collision.prune(&self.collision);
             gpu.compact_indices.prune(self.capture);
             gpu.emitters.retain(|&entity, state| {
                 state.views.retain(|_, bindings| {
@@ -304,10 +297,9 @@ impl RenderFeature3d for GpuParticles {
         let range = board
             .get::<nara_render_3d::AtmosphereLut>()
             .map_or([0.0; 4], |lut| lut.range);
-        let origin = view
-            .temporal
-            .world_position_f64(view.raster_origin())
-            .to_array();
+        let camera = ParticleCamera::new(view);
+        self.collision
+            .capture(&mut gpu.collision, context, view, depth, camera);
         let mut draws = 0;
         for emitter in self
             .emitters
@@ -355,9 +347,16 @@ impl RenderFeature3d for GpuParticles {
                     size_of::<u32>() as u64,
                     None,
                 );
-                state.previous_indirect = None;
                 state.pending_reset = Some((view.temporal.target, Arc::clone(&emitter.identity)));
             }
+            // The first reader owns this step, even when the depth producer records later or
+            // drops out. Its staged copy only becomes a collision input after submission.
+            let simulate = emitter.playing
+                && emitter.clock.delta_seconds > 0.0
+                && claim_simulation(&mut self.simulations, emitter.entity, view.temporal.target);
+            let collision = simulate
+                .then(|| self.collision.previous(&gpu.collision, emitter))
+                .flatten();
             let image = match &emitter.geometry {
                 ParticleGeometry::Atlas(Some(image)) => Some(context.sampled_image(image)?),
                 _ => None,
@@ -390,6 +389,7 @@ impl RenderFeature3d for GpuParticles {
                 inputs[2].map_or(&gpu.empty_accumulation, |(texture, _)| texture),
                 wind_texture.map_or(&gpu.empty_field, |wind| &wind.noise),
                 image.as_ref().unwrap_or(&gpu.empty_field),
+                collision.map_or(depth, |sample| &sample.texture.view),
             ];
             let residency = [
                 view.opaque_depth_residency,
@@ -399,6 +399,7 @@ impl RenderFeature3d for GpuParticles {
                 inputs[2].map(|(_, id)| id),
                 wind_texture.map(|wind| wind.noise_residency),
                 None,
+                collision.map(|sample| sample.texture.allocation.id()),
             ];
             let bindings = state.views.entry(view.view.id).or_default();
             let index = bindings
@@ -407,16 +408,18 @@ impl RenderFeature3d for GpuParticles {
                     binding.residency == residency && binding.textures.iter().eq(textures)
                 })
                 .unwrap_or_else(|| {
-                    let uniform = buffer(
-                        context,
-                        size_of::<Params>() as u64,
-                        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    );
+                    let mut uniform = || {
+                        buffer(
+                            context,
+                            size_of::<Params>() as u64,
+                            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        )
+                    };
                     bindings.push(ViewBinding::new(
                         device,
                         [&gpu.compute_layout, &gpu.draw_layout],
                         [&gpu.wind_sampler, &gpu.atlas_sampler],
-                        uniform,
+                        (uniform(), collision.map(|_| uniform())),
                         &state.storage,
                         textures,
                         residency,
@@ -425,28 +428,41 @@ impl RenderFeature3d for GpuParticles {
                 });
             let binding = &mut bindings[index];
             binding.used = self.capture;
-            let mut params = Params::new(view, emitter, self.time, range, origin);
-            if let Some(image) = &image {
-                params.atlas[0] = params.atlas[0].min(image.texture().width());
-                params.atlas[1] = params.atlas[1].min(image.texture().height());
-            }
-            params.world_fields(
-                terrain.map(|(_, field)| field.bounds),
-                water.map(|(_, field)| field.bounds),
-                accum.map(|(_, metadata)| metadata),
-                origin,
+            let params = |camera: ParticleCamera, collide: bool| {
+                let mut params = Params::new(view, emitter, self.time, range, camera);
+                if let Some(image) = &image {
+                    params.atlas[0] = params.atlas[0].min(image.texture().width());
+                    params.atlas[1] = params.atlas[1].min(image.texture().height());
+                }
+                params.world_fields(
+                    terrain.map(|(_, field)| field.bounds),
+                    water.map(|(_, field)| field.bounds),
+                    accum.map(|(_, metadata)| metadata),
+                    camera.origin,
+                );
+                if let Some(wind) = wind {
+                    params.globals = wind.globals(camera.origin);
+                }
+                params.world_control[3] = u32::from(wind_texture.is_some());
+                params.collision[0] = f32::from(collide);
+                params
+            };
+            context.write_buffer(
+                &binding.uniform,
+                0,
+                bytemuck::bytes_of(&params(camera, false)),
             );
-            if let Some(wind) = wind {
-                params.globals = wind.globals(origin);
-            }
-            params.world_control[3] = u32::from(wind_texture.is_some());
-            context.write_buffer(&binding.uniform, 0, bytemuck::bytes_of(&params));
-            if emitter.playing
-                && emitter.clock.delta_seconds > 0.0
-                && emitter.collision_view.is_none_or(|id| id == view.view.id)
-                && claim_simulation(&mut self.simulations, emitter.entity, view.temporal.target)
-            {
-                if let Some(previous) = &state.previous_indirect {
+            if simulate {
+                if let Some((sample, uniform)) = collision.zip(binding.collision_uniform.as_ref()) {
+                    context.write_buffer(
+                        uniform,
+                        0,
+                        bytemuck::bytes_of(&params(sample.pose, true)),
+                    );
+                }
+                if let Some(previous) = &state.previous_indirect
+                    && state.pending_reset.is_none()
+                {
                     context.encoder().copy_buffer_to_buffer(
                         previous,
                         EMITTED_OFFSET,
@@ -553,6 +569,7 @@ impl RenderFeature3d for GpuParticles {
 
     fn clear_caches(&mut self) {
         self.draws.clear();
+        self.simulations.clear();
         self.gpu = None;
         self.meshes = AssetSnapshots::default();
         self.images = AssetSnapshots::default();
@@ -632,6 +649,7 @@ struct DeviceParticles {
     draws: HashMap<DrawKey, wgpu::RenderPipeline>,
     compact_indices: BindingCache<wgpu::Buffer, GpuMeshIndexBuffer>,
     emitters: HashMap<Entity, EmitterGpu>,
+    collision: CollisionDepths,
     empty_froxel_lut: wgpu::TextureView,
     empty_field: wgpu::TextureView,
     empty_accumulation: wgpu::TextureView,
@@ -716,6 +734,7 @@ impl DeviceParticles {
             draws: HashMap::new(),
             compact_indices: BindingCache::default(),
             emitters: HashMap::new(),
+            collision: CollisionDepths::default(),
             empty_froxel_lut: empty_froxel_lut(device),
             empty_field,
             empty_accumulation,
@@ -920,11 +939,12 @@ fn buffer(
 
 struct ViewBinding {
     uniform: wgpu::Buffer,
-    textures: [wgpu::TextureView; 7],
+    collision_uniform: Option<wgpu::Buffer>,
+    textures: [wgpu::TextureView; 8],
     compute: wgpu::BindGroup,
     draw: wgpu::BindGroup,
     used: u64,
-    residency: [Option<GpuAllocationId>; 7],
+    residency: [Option<GpuAllocationId>; 8],
 }
 
 impl ViewBinding {
@@ -932,10 +952,10 @@ impl ViewBinding {
         device: &wgpu::Device,
         [compute, draw]: [&wgpu::BindGroupLayout; 2],
         [wind_sampler, atlas_sampler]: [&wgpu::Sampler; 2],
-        uniform: wgpu::Buffer,
+        (uniform, collision_uniform): (wgpu::Buffer, Option<wgpu::Buffer>),
         storage: &Storage,
-        textures: [&wgpu::TextureView; 7],
-        residency: [Option<GpuAllocationId>; 7],
+        textures: [&wgpu::TextureView; 8],
+        residency: [Option<GpuAllocationId>; 8],
     ) -> Self {
         fn buffer(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry {
@@ -943,19 +963,28 @@ impl ViewBinding {
                 resource: buffer.as_entire_binding(),
             }
         }
-        let [depth, fog, terrain, hydrology, accumulation, wind, image] = textures;
+        let [
+            depth,
+            fog,
+            terrain,
+            hydrology,
+            accumulation,
+            wind,
+            image,
+            collision,
+        ] = textures;
         let compute = bind_group_with_kind(
             device,
             BindGroupKind::Geometry,
             LABEL,
             compute,
             &[
-                buffer(0, &uniform),
+                buffer(0, collision_uniform.as_ref().unwrap_or(&uniform)),
                 buffer(1, &storage.particles),
                 buffer(2, &storage.alive),
                 buffer(3, &storage.indirect),
                 buffer(4, &storage.ranks),
-                texture_binding(5, depth),
+                texture_binding(5, collision),
                 texture_binding(9, terrain),
                 texture_binding(10, hydrology),
                 texture_binding(11, accumulation),
@@ -980,6 +1009,7 @@ impl ViewBinding {
         );
         Self {
             uniform,
+            collision_uniform,
             textures: textures.map(Clone::clone),
             compute,
             draw,
@@ -1040,15 +1070,17 @@ impl Params {
         emitter: &Emitter,
         time: VirtualTime,
         froxel_range: [f32; 4],
-        origin: [f64; 3],
+        ParticleCamera {
+            clip,
+            viewport: vp,
+            origin,
+        }: ParticleCamera,
     ) -> Self {
         let settings = emitter.settings;
-        let clip = view.raster_relative_world_to_clip;
         let inverse = clip.inverse();
         let center = inverse.project_point3(Vec3::Z);
         let right = (inverse.project_point3(Vec3::X + Vec3::Z) - center).normalize_or(Vec3::X);
         let up = (inverse.project_point3(Vec3::Y + Vec3::Z) - center).normalize_or(Vec3::Y);
-        let vp = view.viewport;
         let [a, b] = settings
             .lifetime_range
             .to_array()
@@ -1132,7 +1164,7 @@ impl Params {
             start_color: visible_color(settings.start_color).map(|value| value.min(65_504.0)),
             end_color: visible_color(settings.end_color).map(|value| value.min(65_504.0)),
             collision: [
-                f32::from(emitter.collision_view == Some(view.view.id)),
+                0.0,
                 nonnegative(settings.restitution).min(1.0),
                 nonnegative(settings.collision_friction).min(1.0),
                 nonnegative(settings.soft_depth),

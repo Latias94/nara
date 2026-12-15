@@ -294,7 +294,6 @@ fn native_parallax_separates_reused_packets_and_maps_letterboxed_rtt_pixels() {
     assert_eq!(pick(world, &image, external_stamp, ends_at), Some(sprite));
     harness
         .renderer
-        .passes_mut()
         .on_image_invalidated(world, harness.packet_target.image());
     assert_eq!(pick(world, &image, external_stamp, ends_at), None);
     harness.renderer.check_errors().unwrap();

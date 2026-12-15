@@ -6,6 +6,19 @@ use crate::{
 };
 
 #[test]
+fn surface_texture_budget_covers_4k_and_honors_larger_configurations() {
+    let mut budget = RenderMemoryBudget::default();
+    let hd = 1920 * 1080;
+    let uhd = 3840 * 2160;
+    assert_eq!(budget.for_surfaces(hd), budget.idle_texture_budget_bytes);
+    assert_eq!(budget.for_surfaces(uhd), uhd * 128);
+    budget.idle_texture_budget_bytes = 2 * 1024 * 1024 * 1024;
+    assert_eq!(budget.for_surfaces(uhd), budget.idle_texture_budget_bytes);
+    budget.idle_texture_budget_bytes = 0;
+    assert_eq!(budget.for_surfaces(0), 0);
+}
+
+#[test]
 fn render_input_defaults_hdr_by_view_dimension_and_preserves_camera_overrides() {
     let extent = Extent2d::new(4, 4).unwrap();
     let mut world = World::new();

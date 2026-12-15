@@ -7,7 +7,6 @@ use nara_render_core::{
     Extent2d, ViewMapping3d,
     gpu::{PooledTextureDescriptor, RenderPassContext},
 };
-use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
 use crate::{RenderFeature3dCascades, ShadowConfig3d, render_feature::ShadowProjection};
@@ -15,7 +14,7 @@ use crate::{RenderFeature3dCascades, ShadowConfig3d, render_feature::ShadowProje
 use super::{
     instances::Draw,
     pipeline::DEPTH_FORMAT,
-    scene::{Camera, Scene, ViewData},
+    scene::{Camera, Scene, ViewData, ViewVisibility},
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -42,11 +41,11 @@ impl Cascades {
     pub(super) fn new(
         scene: &Scene,
         camera: Camera,
-        layers: RenderLayers,
+        visibility: &ViewVisibility,
         resolution: u32,
         feature_bounds: &[Aabb3d],
     ) -> Option<Self> {
-        let lighting = scene.lighting(layers);
+        let lighting = scene.lighting(visibility.layers);
         let light = lighting.sun_shadow?;
         let config = scene.shadow_config;
         let [x, y, z, _] = lighting.data[light].direction_outer;
@@ -74,7 +73,7 @@ impl Cascades {
             .draws
             .iter()
             .filter_map(|draw| {
-                let bounds = (layers.intersects(draw.layers) && casts_shadow(scene, draw))
+                let bounds = (visibility.includes(draw) && casts_shadow(scene, draw))
                     .then_some(draw.bounds)??;
                 relative_to_light(bounds)
             })

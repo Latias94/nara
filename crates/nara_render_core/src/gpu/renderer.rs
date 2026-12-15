@@ -17,7 +17,7 @@ pub enum GpuTimingState {
 }
 
 use nara_asset::{Handle, RuntimeAssetSource};
-use nara_ecs::World;
+use nara_ecs::{Resource, World};
 use nara_window::WindowId;
 
 use crate::{
@@ -270,6 +270,28 @@ pub struct RenderFrameOutput {
     pub images: Vec<(RenderImagePacket, WgpuImageOutput)>,
 }
 
+/// Idle GPU attachment memory available for texture reuse across frames.
+/// An active window surface can raise this budget to cover its attachment footprint.
+#[derive(Clone, Copy, Debug, Resource)]
+pub struct RenderMemoryBudget {
+    pub idle_texture_budget_bytes: u64,
+}
+
+impl Default for RenderMemoryBudget {
+    fn default() -> Self {
+        Self {
+            idle_texture_budget_bytes: TextureCache::DEFAULT_IDLE_BUDGET_BYTES,
+        }
+    }
+}
+
+impl RenderMemoryBudget {
+    fn for_surfaces(self, max_pixels: u64) -> u64 {
+        self.idle_texture_budget_bytes
+            .max(max_pixels.saturating_mul(128))
+    }
+}
+
 /// Executes ordered scene views, compositing, and overlays into window or image targets.
 pub struct Renderer {
     context: GpuContext,
@@ -280,6 +302,8 @@ pub struct Renderer {
     counters: Option<GpuCounterPool>,
     error_cursor: u64,
     resources: GpuFrameResources,
+    memory_budget: RenderMemoryBudget,
+    surface_pixels: HashMap<WindowId, u64>,
     canvas: CanvasPipelines,
     post_process: SceneComposite,
     plans: Vec<Arc<FramePlan>>,
@@ -302,6 +326,8 @@ impl Renderer {
             native_work: None,
             error_cursor: 0,
             resources,
+            memory_budget: RenderMemoryBudget::default(),
+            surface_pixels: HashMap::new(),
             canvas: CanvasPipelines::default(),
             post_process: SceneComposite::default(),
             plans: Vec::new(),
@@ -327,7 +353,23 @@ impl Renderer {
         if let Ok(owner) = self.context.owner() {
             let _ = self.context.collect(&owner);
         }
-        self.resources.set_idle_texture_budget_bytes(budget_bytes);
+        self.memory_budget.idle_texture_budget_bytes = budget_bytes;
+        self.apply_memory_budget(self.memory_budget);
+    }
+
+    fn apply_memory_budget(&self, budget: RenderMemoryBudget) {
+        let max_pixels = self.surface_pixels.values().copied().max().unwrap_or(0);
+        self.resources
+            .set_idle_texture_budget_bytes(budget.for_surfaces(max_pixels));
+    }
+
+    fn refresh_memory_budget(&self, world: &World) {
+        self.apply_memory_budget(
+            world
+                .get_resource::<RenderMemoryBudget>()
+                .copied()
+                .unwrap_or(self.memory_budget),
+        );
     }
 
     pub fn passes(&self) -> &RenderPassRegistry {
@@ -524,6 +566,8 @@ impl Renderer {
         self.resources
             .retire_history(|target| target.window_id(None) == Some(window));
         self.passes.on_surface_invalidated(world, window);
+        self.surface_pixels.remove(&window);
+        self.refresh_memory_budget(world);
     }
 
     /// Withdraws window histories and presentation as the host detaches its surfaces.
@@ -531,6 +575,15 @@ impl Renderer {
         self.resources
             .retire_history(|target| target.window_id(None).is_some());
         self.passes.on_surface_detached(world);
+        self.surface_pixels.clear();
+        self.refresh_memory_budget(world);
+    }
+
+    /// Withdraws an image's presentation and temporal history when its target is retired.
+    pub fn on_image_invalidated(&mut self, world: &World, image: Handle<RenderImage2d>) {
+        self.passes.on_image_invalidated(world, image);
+        self.resources
+            .retire_history(|target| target == RenderTarget::Image(image));
     }
 
     /// Draws into an acquired attachment with views prepared from `world`. The caller presents it
@@ -912,6 +965,15 @@ impl Renderer {
         selected_images: Option<&HashSet<Handle<RenderImage2d>>>,
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
         self.check_errors()?;
+        for (input, _) in jobs {
+            if let RenderFrameTarget::Window(window) = input.packet.target() {
+                let pixels = u64::from(window.resolution.physical_width)
+                    * u64::from(window.resolution.physical_height);
+                self.surface_pixels.insert(window.id, pixels);
+            }
+        }
+        self.refresh_memory_budget(world);
+        self.prune_image_presentations(world);
         #[cfg(feature = "gpu-timestamps")]
         if self.counters.is_none()
             && world
@@ -948,9 +1010,17 @@ impl Renderer {
             let image = target.image_output.map(|index| &output.images[index].1);
             self.passes.on_submitted(world, &target.packet, image);
         }
+        self.prune_image_presentations(world);
         native_work.collect(&mut output.report.work);
         self.native_work = Some((output.report.ticket.ticket(), output.report.work));
         Ok(output)
+    }
+
+    fn prune_image_presentations(&mut self, world: &World) {
+        self.passes.prune_image_presentations(world, |image| {
+            self.resources
+                .retire_history(|target| target == RenderTarget::Image(image));
+        });
     }
 
     fn encode_submission(
@@ -1168,8 +1238,6 @@ impl Renderer {
                 self.passes.begin_view_target(world, frame.packet());
                 // A target can discover an image dependency in a pass. Keep its commands
                 // private until the whole target is ready, so siblings can still present.
-                let prior_metadata =
-                    isolate_targets.then(|| self.resources.view_frame_context_3d.clone());
                 let mut target_encoder = isolate_targets
                     .then(|| context.device().create_command_encoder(&Default::default()));
                 let retained_checkpoint = self.resources.retained().len();
@@ -1208,9 +1276,6 @@ impl Renderer {
                     Err(WgpuRenderError::TargetsBusy) if isolate_targets => {
                         drop(target_encoder.take());
                         self.resources.retained().truncate(retained_checkpoint);
-                        if let Some(prior) = prior_metadata {
-                            self.resources.view_frame_context_3d = prior;
-                        }
                         self.resources.discard_target_history(frame.packet());
                         self.passes.finish_unpresented_target(frame.packet(), false);
                         #[cfg(feature = "gpu-timestamps")]

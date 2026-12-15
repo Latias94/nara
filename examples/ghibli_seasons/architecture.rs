@@ -5,7 +5,7 @@ use crate::{
     seasons::{SeasonClimate, SeasonController},
     world_layout::*,
 };
-use nara::{prelude::*, render_data::geometry};
+use nara::prelude::*;
 use std::f32::consts::{PI, TAU};
 #[path = "joinery.rs"]
 mod joinery;

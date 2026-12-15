@@ -12,7 +12,7 @@ use nara_render_core::RenderImage2d;
 use nara_render_data::{MultiMesh3d, MultiMesh3dInstances};
 use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
 
-use crate::{StandardMaterial, material::MaterialParameters, model_scene::share};
+use crate::{StandardMaterial, material::MaterialParameters};
 
 use super::*;
 
@@ -199,7 +199,14 @@ fn material_residency_tracks_asset_revisions_uniforms_and_image_overrides() {
     world
         .resource_mut::<Assets<Material3dAsset>>()
         .insert(material, Material3dAsset::default());
-    let standard = StandardMaterial::from_asset(share(&mut world, material).unwrap());
+    let snapshot = |world: &World| {
+        let asset = world
+            .resource::<Assets<Material3dAsset>>()
+            .get(material)
+            .unwrap();
+        StandardMaterial::from_asset(Arc::new(asset.clone()))
+    };
+    let standard = snapshot(&world);
     let mesh = Mesh3d::from_mesh(Arc::new(triangle(MeshAttributes::default())));
     let first = world.spawn((mesh.clone(), standard.clone())).id();
     let second = world.spawn((mesh, standard)).id();
@@ -215,7 +222,7 @@ fn material_residency_tracks_asset_revisions_uniforms_and_image_overrides() {
         ..Default::default()
     })
     .unwrap();
-    let standard = StandardMaterial::from_asset(share(&mut world, material).unwrap());
+    let standard = snapshot(&world);
     world.entity_mut(second).insert(standard);
     assert_eq!(refresh(&mut table, &world), [1]);
     assert!(table.materials.get(table.draws[0].material).alpha == PsoAlphaMode::Opaque);

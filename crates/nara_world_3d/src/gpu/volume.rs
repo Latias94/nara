@@ -409,6 +409,14 @@ impl VolumePass {
         self.draw = None;
     }
 
+    pub(crate) fn history_written(&self) -> bool {
+        self.draw.is_some()
+            && self
+                .bindings
+                .back()
+                .is_some_and(|bindings| bindings.resolve.is_some())
+    }
+
     pub(crate) fn prune_bindings(&mut self, enabled: bool) {
         self.clear_draw();
         self.bindings.retain(|entry| {

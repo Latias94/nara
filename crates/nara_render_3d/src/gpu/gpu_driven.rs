@@ -461,9 +461,17 @@ impl GpuDriven {
         target: RenderTarget,
         stamp: Option<RenderPresentationStamp>,
     ) -> bool {
+        self.retire_targets(|candidate| candidate == target, stamp)
+    }
+
+    pub(super) fn retire_targets(
+        &mut self,
+        retired: impl Fn(RenderTarget) -> bool,
+        stamp: Option<RenderPresentationStamp>,
+    ) -> bool {
         let before = self.views.len();
         self.views.retain(|&(resident, _), view| {
-            resident != target
+            !retired(resident)
                 || stamp.is_some_and(|stamp| {
                     view.published != Some(stamp)
                         || view.recorded.is_some_and(|(recorded, _)| recorded != stamp)

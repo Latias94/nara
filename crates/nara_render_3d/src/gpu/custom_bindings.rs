@@ -8,7 +8,7 @@ use nara_ecs::Entity;
 use nara_pbr_shader::{Material3dBindingKind, Material3dResourceLayout};
 use nara_render_core::{
     RenderTarget, RenderViewId,
-    gpu::{RenderPassContext, WgpuRenderError},
+    gpu::{GpuAllocationId, GraphTexture, RenderPassContext, WgpuRenderError},
 };
 
 use crate::{
@@ -23,8 +23,7 @@ use super::{
     pipeline::{DrawPipeline, PassPipeline},
 };
 
-pub(super) type SceneColorViews<'a> =
-    (Option<&'a wgpu::TextureView>, Option<&'a wgpu::TextureView>);
+pub(super) type SceneColorViews<'a> = (Option<GraphTexture<'a>>, Option<GraphTexture<'a>>);
 
 impl DeviceData {
     pub(super) fn material_pipeline(
@@ -41,13 +40,19 @@ impl DeviceData {
             && let Some(mips) = mips
         {
             let prepared = self.pipelines.transmission(kind, frame)?;
+            let target = context.frame.temporal_target();
             let group = prepared.layout.as_ref().map(|layout| {
                 self.custom_bindings.cached_group(
                     context,
                     layout,
-                    vec![(2, BoundResource::Texture(mips.clone()))],
+                    vec![(2, BoundResource::Texture(mips.target.view.clone()))],
                     frame,
                     true,
+                    GroupDependencies {
+                        owner: Some(target),
+                        scene_color: mips.allocation_id,
+                        images: Vec::new(),
+                    },
                 )
             });
             return Ok((prepared, group));
@@ -239,6 +244,29 @@ pub(super) struct CustomBindings {
 struct GroupKey {
     layout: wgpu::BindGroupLayout,
     resources: Vec<(u32, BoundResource)>,
+    dependencies: GroupDependencies,
+}
+
+#[derive(Default, PartialEq, Eq, Hash)]
+struct GroupDependencies {
+    owner: Option<RenderTarget>,
+    scene_color: Option<GpuAllocationId>,
+    images: Vec<(Handle<RenderImage2d>, GpuAllocationId)>,
+}
+
+impl GroupDependencies {
+    fn is_live(&self) -> bool {
+        self.scene_color.is_none_or(GpuAllocationId::is_live)
+            && self.images.iter().all(|(_, id)| id.is_live())
+    }
+
+    fn targets(&self) -> impl Iterator<Item = RenderTarget> + '_ {
+        self.owner.into_iter().chain(
+            self.images
+                .iter()
+                .map(|&(image, _)| RenderTarget::Image(image)),
+        )
+    }
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -287,9 +315,9 @@ fn dirty_range(before: &[u8], after: &[u8]) -> Option<std::ops::Range<usize>> {
 
 impl CustomBindings {
     pub(super) fn begin_frame(&mut self, world: &nara_ecs::World, frame: u64) {
-        self.groups.retain(|_, (_, used, transient)| {
+        self.groups.retain(|key, (_, used, transient)| {
             let ttl = if *transient { 3 } else { 120 };
-            frame.saturating_sub(*used) <= ttl
+            frame.saturating_sub(*used) <= ttl && key.dependencies.is_live()
         });
         self.uniforms.retain(|key, slot| {
             let idle = frame.saturating_sub(slot.used);
@@ -297,15 +325,10 @@ impl CustomBindings {
         });
     }
 
-    pub(super) fn retire_target(&mut self, target: RenderTarget) {
-        self.uniforms.retain(|key, _| key.target != target);
-        self.groups.retain(|_, (_, _, transient)| !*transient);
-    }
-
-    pub(super) fn retire_windows(&mut self) {
-        self.uniforms
-            .retain(|key, _| key.target.window_id(None).is_none());
-        self.groups.retain(|_, (_, _, transient)| !*transient);
+    pub(super) fn retire_targets(&mut self, retired: impl Fn(RenderTarget) -> bool) {
+        self.uniforms.retain(|key, _| !retired(key.target));
+        self.groups
+            .retain(|key, _| !key.dependencies.targets().any(&retired));
     }
 
     pub(super) fn prepare_previous(
@@ -363,22 +386,29 @@ impl CustomBindings {
         context: &mut RenderPassContext<'_>,
         layout: &wgpu::BindGroupLayout,
         resources: &PreparedResources,
-        scene_color: Option<&wgpu::TextureView>,
+        scene_color: Option<GraphTexture<'_>>,
         entity: Entity,
         parameters: Option<&Arc<[u8]>>,
         previous_binding: Option<u32>,
         frame: u64,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let mut entries = resources.entries.clone();
-        if let (Some(slot), Some(view)) = (resources.scene_color_slot, scene_color) {
-            entries[slot].1 = BoundResource::Texture(view.clone());
+        let transient = resources.scene_color_slot.is_some() || !resources.frame_images.is_empty();
+        let target = context.frame.temporal_target();
+        let mut dependencies = GroupDependencies {
+            owner: (transient || resources.key.uniform_size.is_some()).then_some(target),
+            ..Default::default()
+        };
+        if let (Some(slot), Some(color)) = (resources.scene_color_slot, scene_color) {
+            entries[slot].1 = BoundResource::Texture(color.target.view.clone());
+            dependencies.scene_color = color.allocation_id;
         }
         for &(slot, image) in &resources.frame_images {
-            if let Some(view) = context
-                .frame_image_output(image)
-                .and_then(|output| output.native_view())
+            if let Some(output) = context.frame_image_output(image)
+                && let Some(view) = output.native_view()
             {
                 entries[slot].1 = BoundResource::Texture(view.clone());
+                dependencies.images.push((image, output.allocation_id()));
             }
         }
         if resources.key.uniform_size.is_some() {
@@ -386,7 +416,6 @@ impl CustomBindings {
                 binding: 0,
                 kind: "material_parameters",
             })?;
-            let target = context.frame.temporal_target();
             let key = UniformKey {
                 entity,
                 target,
@@ -415,8 +444,7 @@ impl CustomBindings {
                 entries.push((binding, BoundResource::Buffer(previous)));
             }
         }
-        let transient = resources.scene_color_slot.is_some() || !resources.frame_images.is_empty();
-        Ok(self.cached_group(context, layout, entries, frame, transient))
+        Ok(self.cached_group(context, layout, entries, frame, transient, dependencies))
     }
 
     fn cached_group(
@@ -426,10 +454,12 @@ impl CustomBindings {
         entries: Vec<(u32, BoundResource)>,
         frame: u64,
         transient: bool,
+        dependencies: GroupDependencies,
     ) -> wgpu::BindGroup {
         let key = GroupKey {
             layout: layout.clone(),
             resources: entries,
+            dependencies,
         };
         match self.groups.entry(key) {
             Entry::Occupied(mut entry) => {

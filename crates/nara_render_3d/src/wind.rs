@@ -7,7 +7,7 @@ use nara_scene::{EnvironmentFrame3d, WorldWind3d};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ExtractedWind3d {
-    time_seconds: f32,
+    time_seconds: f64,
     snapshot: EnvironmentSnapshot3d,
 }
 
@@ -19,7 +19,7 @@ impl ExtractedWind3d {
         }
     }
 
-    pub(crate) fn at_time(self, time_seconds: f32) -> Self {
+    pub(crate) fn at_time(self, time_seconds: f64) -> Self {
         Self {
             time_seconds,
             ..self
@@ -31,7 +31,7 @@ impl ExtractedWind3d {
     }
 
     fn current(self) -> EnvironmentFrame3d {
-        self.snapshot.current(f64::from(self.time_seconds))
+        self.snapshot.current(self.time_seconds)
     }
 
     pub(crate) fn previous_globals(
@@ -41,7 +41,7 @@ impl ExtractedWind3d {
     ) -> GlobalShaderParams {
         let previous = self
             .snapshot
-            .previous(f64::from(self.time_seconds), f64::from(delta_seconds));
+            .previous(self.time_seconds, f64::from(delta_seconds));
         GlobalShaderParams::from_environment(&previous, origin)
     }
 }
@@ -111,7 +111,7 @@ impl WindNoise {
         WindField3d {
             params: wind.current().wind,
             authored: wind.snapshot.authored_wind().is_some(),
-            time_seconds: wind.time_seconds,
+            time_seconds: wind.time_seconds as f32,
             wind,
             noise: self.view.clone(),
             noise_residency: self.residency.id(),

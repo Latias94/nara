@@ -6,8 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+blake3 = { workspace = true, optional = true }
 naga.workspace = true
+thiserror = { workspace = true, optional = true }
 wesl = { workspace = true, optional = true }
 
 [features]
-wesl = ["dep:wesl"]
+wesl = ["dep:blake3", "dep:thiserror", "dep:wesl"]

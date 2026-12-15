@@ -4,6 +4,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use nara_render_core::gpu::premultiplied_clear_color;
 use nara_render_core::{ExtractedView, RenderTarget, RenderViewId, ViewLoadOp};
+use nara_window::WindowId;
 
 use crate::lighting::{
     LightingSnapshot2d, MAX_LIGHT_OCCLUDERS, MAX_LIGHTS_2D, ViewLightingStats2d,
@@ -73,9 +74,21 @@ impl LightPass2d {
     }
 
     pub(super) fn retire_target(&mut self, target: RenderTarget) {
+        self.retire_targets(|pending| pending == target);
+    }
+
+    pub(super) fn retire_windows(&mut self, window: Option<WindowId>) {
+        self.retire_targets(|target| {
+            target
+                .window_id(None)
+                .is_some_and(|id| window.is_none_or(|window| window == id))
+        });
+    }
+
+    fn retire_targets(&mut self, matches: impl Fn(RenderTarget) -> bool) {
         self.overflowing_views
-            .retain(|(pending, _), _| *pending != target);
-        self.views.retain(|(pending, _), _| *pending != target);
+            .retain(|(pending, _), _| !matches(*pending));
+        self.views.retain(|(pending, _), _| !matches(*pending));
     }
 
     /// Discards the diagnostics from a rejected submission.

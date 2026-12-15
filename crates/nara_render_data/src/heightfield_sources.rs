@@ -1,6 +1,6 @@
 //! Stable heightfield product references and authored terrain/foliage settings.
 use crate::RenderLayers;
-use nara_asset::AssetProductRef;
+use nara_asset::{AssetProductRef, AssetSlot, image::ImageAsset};
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, PackedU32, Schema, SchemaValue};
@@ -12,8 +12,9 @@ use nara_scene::spatial::Transform3d;
 /// for data maps and `normal_map: true` for normal-map mip filtering. Cooked container
 /// compression can stay on `Auto`. Missing images and products with a different pixel format
 /// or color space use the layer tint, heightfield normal, or scalar roughness and full ambient
-/// visibility for their respective slots.
-#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
+/// visibility for their respective slots. Rust scenes can also supply runtime handles or inline
+/// images. Serialized scenes use product references.
+#[derive(Clone, Debug, PartialEq, SchemaValue)]
 pub struct TerrainLayer3d {
     pub base_color: Color,
     pub roughness: f32,
@@ -23,13 +24,14 @@ pub struct TerrainLayer3d {
     pub uv_scale: f32,
     /// Optional sRGB RGBA8 image. Its RGB multiplies `base_color`.
     #[schema(default)]
-    pub base_color_texture: Option<AssetProductRef>,
+    pub albedo_texture: Option<AssetSlot<ImageAsset>>,
     /// Optional linear RGBA8 image with tangent-space normals in RGB.
     #[schema(default)]
-    pub normal_texture: Option<AssetProductRef>,
-    /// Optional linear RGBA8 image with roughness multiplier, AO, and blend height in RGB.
+    pub normal_texture: Option<AssetSlot<ImageAsset>>,
+    /// Optional linear RGBA8 image. R is ambient occlusion, G multiplies roughness, and B is
+    /// blend height.
     #[schema(default)]
-    pub roughness_ao_texture: Option<AssetProductRef>,
+    pub ao_roughness_height_texture: Option<AssetSlot<ImageAsset>>,
     /// Exponent shaping the triplanar projection weights.
     #[schema(default = 4.0)]
     pub triplanar_blend_sharpness: f32,
@@ -57,9 +59,9 @@ impl Default for TerrainLayer3d {
             roughness: 0.85,
             metallic: 0.0,
             uv_scale: 1.0,
-            base_color_texture: None,
+            albedo_texture: None,
             normal_texture: None,
-            roughness_ao_texture: None,
+            ao_roughness_height_texture: None,
             triplanar_blend_sharpness: 4.0,
             triplanar_slope_threshold: 0.35,
             triplanar_cliff_weight: 1.0,
@@ -88,36 +90,74 @@ pub struct TerrainMaterialSplat3d {
 }
 
 impl TerrainMaterialSplat3d {
-    pub fn new(
+    /// Maximum texel count within the packed grid's 65,536-word budget.
+    pub const MAX_TEXELS: u32 = 32_768;
+
+    /// Packs exactly `columns * rows` samples. The grid must be nonempty and fit the texel budget.
+    pub fn try_new(
         columns: u32,
         rows: u32,
         samples: impl IntoIterator<Item = TerrainSplatTexel3d>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, ComponentCodecError> {
+        let count = Self::texel_count(columns, rows).ok_or_else(|| {
+            ComponentCodecError::invalid_field("splat", "a grid with 1 through 32,768 texels")
+        })?;
+        let mut samples = samples.into_iter();
+        let mut words = Vec::with_capacity(count * 2);
+        words.extend(samples.by_ref().take(count).flat_map(|sample| {
+            [
+                u32::from_le_bytes(sample.indices),
+                u32::from_le_bytes(sample.weights),
+            ]
+        }));
+        if words.len() != count * 2 || samples.next().is_some() {
+            return Err(ComponentCodecError::invalid_field(
+                "splat",
+                "exactly columns * rows samples",
+            ));
+        }
+        Ok(Self {
             columns,
             rows,
-            texels: PackedU32(
-                samples
-                    .into_iter()
-                    .flat_map(|sample| {
-                        [
-                            u32::from_le_bytes(sample.indices),
-                            u32::from_le_bytes(sample.weights),
-                        ]
-                    })
-                    .collect(),
-            ),
-        }
+            texels: PackedU32(words),
+        })
+    }
+
+    fn texel_count(columns: u32, rows: u32) -> Option<usize> {
+        columns
+            .checked_mul(rows)
+            .filter(|count| (1..=Self::MAX_TEXELS).contains(count))
+            .map(|count| count as usize)
     }
 
     pub fn has_valid_dimensions(&self) -> bool {
-        self.columns > 0
-            && self.rows > 0
-            && self
-                .columns
-                .checked_mul(self.rows)
-                .and_then(|count| count.checked_mul(2))
-                .is_some_and(|words| words <= 65_536 && words as usize == self.texels.0.len())
+        Self::texel_count(self.columns, self.rows)
+            .is_some_and(|count| count * 2 == self.texels.0.len())
+    }
+
+    /// Checks the packed grid against the number of layers that will be sampled.
+    pub fn validate(&self, layer_count: usize) -> Result<(), ComponentCodecError> {
+        if !self.has_valid_dimensions()
+            || self
+                .texels
+                .0
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|[indices, weights]| {
+                    indices
+                        .to_le_bytes()
+                        .into_iter()
+                        .zip(weights.to_le_bytes())
+                        .any(|(index, weight)| weight != 0 && usize::from(index) >= layer_count)
+                })
+        {
+            return Err(ComponentCodecError::invalid_field(
+                "splat",
+                "a complete grid with palette indices in range",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -172,26 +212,8 @@ fn validate_materials(
             "0 through 32",
         ));
     }
-    if let Some(splat) = splat
-        && (!splat.has_valid_dimensions()
-            || splat
-                .texels
-                .0
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .any(|[indices, weights]| {
-                    indices
-                        .to_le_bytes()
-                        .into_iter()
-                        .zip(weights.to_le_bytes())
-                        .any(|(index, weight)| weight != 0 && usize::from(index) >= layers)
-                }))
-    {
-        return Err(ComponentCodecError::invalid_field(
-            "splat",
-            "a complete grid with palette indices in range",
-        ));
+    if let Some(splat) = splat {
+        splat.validate(layers)?;
     }
     Ok(())
 }

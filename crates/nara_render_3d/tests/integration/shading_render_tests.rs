@@ -136,6 +136,7 @@ fn shading_overrides_lighting_fog_and_decals_per_camera() {
         Projection3d::default(),
     );
     let gtao = GtaoSettings {
+        enabled: true,
         radius: 1.25,
         intensity: 1.0,
     };

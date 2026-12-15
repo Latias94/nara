@@ -282,12 +282,15 @@ fn authored_terrain_requests_and_publishes_layer_images() {
         heightfield: Some(heightfield),
         ..Default::default()
     };
-    source.settings.layers[3].base_color_texture = Some(image);
+    source.settings.layers[3].albedo_texture = Some(image.into());
     let terrain = world.spawn(source).id();
     assert!(resolve_image_product(world, image).is_none());
     app.update().unwrap();
     let runtime = app.world().entity(terrain).get_ref::<Terrain3d>().unwrap();
-    assert_eq!(runtime.settings.layers[3].base_color_texture, Some(image));
+    assert_eq!(
+        runtime.settings.layers[3].albedo_texture,
+        Some(image.into())
+    );
     let hydration_tick = runtime.last_changed();
 
     let deadline = std::time::Instant::now() + Duration::from_secs(2);

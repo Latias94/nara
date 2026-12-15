@@ -3,14 +3,12 @@
 use std::{collections::HashMap, f32::consts::TAU};
 
 use nara::{
-    core::Mat4,
     prelude::*,
-    render_core::{Extent2d, ExtractedView, RenderFramePacket, RenderTarget, graph::PassId},
+    render_core::{ExtractedView, RenderFramePacket, graph::PassId},
     render_wgpu::{
         GraphPass, PooledTextureDescriptor, PostProcessPass, RenderPassContext, WgpuRenderError,
         begin_color_pass, wgpu,
     },
-    render3d::{Render3dShared, RenderFeature3d, RenderFeature3dPrepare},
 };
 
 use crate::exhibits::REACTOR_CENTER;

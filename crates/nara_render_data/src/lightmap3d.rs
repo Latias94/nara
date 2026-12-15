@@ -1,3 +1,5 @@
+pub mod packing;
+
 use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
 use nara_core::{Color, EntityUuid, Vec2, Vec3};
 use nara_ecs::Component;
@@ -13,7 +15,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-const MAX_LAYERS: usize = 256;
+const MAX_LIGHTMAP_LAYERS: usize = 256;
 const MAX_HALF: f32 = 65_504.0;
 
 /// Layout of each lightmap set in a v1 atlas. L0 is followed by the three signed
@@ -345,7 +347,7 @@ impl std::fmt::Debug for LightmapAtlas3d {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum LightmapAtlasError {
-    #[error("lightmap atlas requires 1 to {MAX_LAYERS} layers, got {0}")]
+    #[error("lightmap atlas requires 1 to {MAX_LIGHTMAP_LAYERS} layers, got {0}")]
     LayerCount(usize),
     #[error("invalid lightmap extent {0:?}")]
     InvalidExtent(ImageExtent),
@@ -431,7 +433,7 @@ fn validate_page(
 }
 
 fn validate_layer_count(layers: usize) -> Result<(), LightmapAtlasError> {
-    if (1..=MAX_LAYERS).contains(&layers) {
+    if (1..=MAX_LIGHTMAP_LAYERS).contains(&layers) {
         Ok(())
     } else {
         Err(LightmapAtlasError::LayerCount(layers))

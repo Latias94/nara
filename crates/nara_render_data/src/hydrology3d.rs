@@ -72,6 +72,10 @@ impl Default for River3d {
 impl River3d {
     /// Samples a clamped Catmull–Rom spline. The parameter advances one unit per control span.
     pub fn sample(&self, parameter: f32) -> Option<RiverControlPoint3d> {
+        self.sample_relative(parameter, Vec3::ZERO)
+    }
+
+    fn sample_relative(&self, parameter: f32, anchor: Vec3) -> Option<RiverControlPoint3d> {
         if self.points.len() < 2 || !parameter.is_finite() {
             return None;
         }
@@ -83,12 +87,14 @@ impl River3d {
         let b = self.points[i];
         let c = self.points[i + 1];
         let d = self.points[(i + 2).min(last)];
-        let position = b.position
-            + 0.5
-                * t
-                * ((c.position - a.position)
-                    + t * ((2.0 * a.position - 5.0 * b.position + 4.0 * c.position - d.position)
-                        + t * (3.0 * (b.position - c.position) + d.position - a.position)));
+        let base = b.position.as_dvec3();
+        let [before, next, after] = [a, c, d].map(|point| point.position.as_dvec3() - base);
+        let u = f64::from(t);
+        let offset = 0.5
+            * u
+            * ((next - before)
+                + u * (2.0 * before + 4.0 * next - after + u * (after - before - 3.0 * next)));
+        let position = (base - anchor.as_dvec3() + offset).as_vec3();
         let lerp = |x: f32, y: f32| x * (1.0 - t) + y * t;
         let point = RiverControlPoint3d {
             position,
@@ -121,10 +127,26 @@ impl River3d {
         .then_some(point)
     }
 
-    /// Common cross sections used for the rendered ribbon and the CPU channel index.
+    /// Samples the river cross sections in absolute world coordinates.
     pub fn stations(&self) -> Option<Vec<RiverControlPoint3d>> {
+        self.stations_relative(Vec3::ZERO)
+    }
+
+    /// Returns the absolute anchor and cross sections relative to that anchor.
+    /// Use these stations to preserve narrow channels at large world coordinates.
+    pub fn local_stations(&self) -> Option<([f64; 3], Vec<RiverControlPoint3d>)> {
+        let anchor = self.points.first()?.position;
+        Some((
+            anchor.as_dvec3().to_array(),
+            self.stations_relative(anchor)?,
+        ))
+    }
+
+    fn stations_relative(&self, anchor: Vec3) -> Option<Vec<RiverControlPoint3d>> {
         let steps = self.points.len().checked_sub(1)?.checked_mul(16)?;
-        (0..=steps).map(|i| self.sample(i as f32 / 16.0)).collect()
+        (0..=steps)
+            .map(|i| self.sample_relative(i as f32 / 16.0, anchor))
+            .collect()
     }
 }
 
@@ -300,12 +322,12 @@ impl HydrologyWaterBody3d {
 #[derive(Clone, Debug, Default, Resource)]
 pub struct HydrologyField3d {
     segments: Vec<RiverSegment>,
-    ends: Vec<RiverEnds>,
+    anchors: Vec<[f64; 3]>,
     river_layers: crate::RenderLayers,
     bodies: Vec<HydrologyWaterBody3d>,
     cells: Vec<Vec<usize>>,
-    min: Vec2,
-    max: Vec2,
+    min: [f64; 2],
+    max: [f64; 2],
     resolution: usize,
     potential: f32,
 }
@@ -318,36 +340,30 @@ impl HydrologyField3d {
         frame: EnvironmentFrame3d,
     ) {
         self.segments.clear();
-        self.ends.clear();
+        self.anchors.clear();
         self.river_layers = crate::RenderLayers::NONE;
         self.bodies.clear();
         self.bodies.extend(bodies);
         self.potential = freeze_potential(frame);
-        self.min = Vec2::splat(f32::INFINITY);
-        self.max = Vec2::splat(f32::NEG_INFINITY);
+        self.min = [f64::INFINITY; 2];
+        self.max = [f64::NEG_INFINITY; 2];
         for river in rivers {
-            let Some(points) = river.stations() else {
+            let Some((anchor, points)) = river.local_stations() else {
                 continue;
             };
             let first_segment = self.segments.len();
             for pair in points.windows(2) {
-                if let Some(segment) = RiverSegment::new([pair[0], pair[1]], self.ends.len()) {
-                    self.min = self.min.min(segment.min);
-                    self.max = self.max.max(segment.max);
+                if let Some(segment) = RiverSegment::new([pair[0], pair[1]], self.anchors.len()) {
+                    let [min, max] = segment.world_bounds(anchor);
+                    for (axis, (min, max)) in min.into_iter().zip(max).enumerate() {
+                        self.min[axis] = self.min[axis].min(min);
+                        self.max[axis] = self.max[axis].max(max);
+                    }
                     self.segments.push(segment);
                 }
             }
-            if let Some(first) = self.segments.get(first_segment) {
-                let last = self.segments.last().unwrap();
-                let start = horizontal(points[0].position);
-                let end = horizontal(points[points.len() - 1].position);
-                self.ends.push(RiverEnds {
-                    start,
-                    end,
-                    start_dir: (horizontal(points[1].position) - start).normalize_or(first.dir),
-                    end_dir: (end - horizontal(points[points.len() - 2].position))
-                        .normalize_or(last.dir),
-                });
+            if self.segments.len() > first_segment {
+                self.anchors.push(anchor);
                 self.river_layers = self.river_layers.union(river.render_layers);
             }
         }
@@ -356,8 +372,9 @@ impl HydrologyField3d {
             .resize_with(self.resolution * self.resolution, Vec::new);
         self.cells.iter_mut().for_each(Vec::clear);
         for (index, &segment) in self.segments.iter().enumerate() {
-            let [x0, z0] = self.cell(segment.min);
-            let [x1, z1] = self.cell(segment.max);
+            let [min, max] = segment.world_bounds(self.anchors[segment.river]);
+            let [x0, z0] = self.cell(min);
+            let [x1, z1] = self.cell(max);
             for z in z0..=z1 {
                 for x in x0..=x1 {
                     self.cells[z * self.resolution + x].push(index);
@@ -366,7 +383,8 @@ impl HydrologyField3d {
         }
     }
 
-    pub fn river_bounds(&self) -> Option<[Vec2; 2]> {
+    /// Absolute XZ bounds of the indexed river channels.
+    pub fn river_bounds(&self) -> Option<[[f64; 2]; 2]> {
         (self.resolution != 0).then_some([self.min, self.max])
     }
 
@@ -374,33 +392,44 @@ impl HydrologyField3d {
         self.river_layers
     }
 
-    fn cell(&self, xz: Vec2) -> [usize; 2] {
-        let scaled = (xz - self.min) / (self.max - self.min) * self.resolution as f32;
-        scaled
-            .to_array()
-            .map(|value| (value as usize).min(self.resolution - 1))
+    fn cell(&self, point: [f64; 2]) -> [usize; 2] {
+        std::array::from_fn(|axis| {
+            let fraction = (point[axis] - self.min[axis]) / (self.max[axis] - self.min[axis]);
+            ((fraction * self.resolution as f64) as usize).min(self.resolution - 1)
+        })
     }
 
     pub fn sample_river(&self, world: [f64; 3]) -> Option<HydrologySample3d> {
-        let point = Vec2::new(world[0] as f32, world[2] as f32);
-        if self.resolution == 0 || !point.cmpge(self.min).all() || !point.cmple(self.max).all() {
+        let point = [world[0], world[2]];
+        if self.resolution == 0 || !(0..2).all(|i| (self.min[i]..=self.max[i]).contains(&point[i]))
+        {
             return None;
         }
         let [x, z] = self.cell(point);
         let mut nearest: Option<(f32, HydrologySample3d)> = None;
         for &index in &self.cells[z * self.resolution + x] {
             let segment = self.segments[index];
-            let ends = self.ends[segment.river];
-            if (point - ends.start).dot(ends.start_dir) < 0.0
-                || (point - ends.end).dot(ends.end_dir) > 0.0
-            {
+            let [anchor_x, anchor_y, anchor_z] = self.anchors[segment.river];
+            let point = Vec2::new((point[0] - anchor_x) as f32, (point[1] - anchor_z) as f32);
+            let [a, b] = segment.points;
+            let offset = point - horizontal(a.position);
+            let along = offset.dot(segment.dir);
+            let past_end = offset - segment.delta;
+            // Outside a segment's strip, only accept the rounded join with its neighbor.
+            // The first and last stations have no neighbor beyond their flat caps.
+            let inside_start = along >= 0.0
+                || self.segments[..index].last().is_some_and(|previous| {
+                    previous.river == segment.river && offset.dot(previous.dir) >= 0.0
+                });
+            let inside_end = past_end.dot(segment.dir) <= 0.0
+                || self.segments.get(index + 1).is_some_and(|next| {
+                    next.river == segment.river && past_end.dot(next.dir) <= 0.0
+                });
+            if !inside_start || !inside_end {
                 continue;
             }
-            let [a, b] = segment.points;
-            let start = horizontal(a.position);
-            let offset = point - start;
-            let t = (offset.dot(segment.dir) * segment.inv_len).clamp(0.0, 1.0);
-            let distance = point.distance(start + t * segment.delta);
+            let t = (along * segment.inv_len).clamp(0.0, 1.0);
+            let distance = (offset - t * segment.delta).length();
             let lerp = |a: f32, b: f32| (1.0 - t) * a + t * b;
             let width = lerp(a.half_width, b.half_width).max(0.01);
             if distance > width || nearest.is_some_and(|(best, _)| distance >= best) {
@@ -408,7 +437,8 @@ impl HydrologyField3d {
             }
             let across = distance / width;
             let profile = (1.0 - across * across).max(0.0);
-            let surface_y = f64::from(a.position.y)
+            let surface_y = anchor_y
+                + f64::from(a.position.y)
                 + f64::from(t) * (f64::from(b.position.y) - f64::from(a.position.y));
             let mut sample = HydrologySample3d {
                 submerged: world[1] <= surface_y,
@@ -470,14 +500,6 @@ impl WaterSurfaceQuery for HydrologyField3d {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct RiverEnds {
-    start: Vec2,
-    end: Vec2,
-    start_dir: Vec2,
-    end_dir: Vec2,
-}
-
-#[derive(Clone, Copy, Debug)]
 struct RiverSegment {
     points: [RiverControlPoint3d; 2],
     river: usize,
@@ -489,6 +511,10 @@ struct RiverSegment {
 }
 
 impl RiverSegment {
+    fn world_bounds(self, [x, _, z]: [f64; 3]) -> [[f64; 2]; 2] {
+        [self.min, self.max].map(|point| [x + f64::from(point.x), z + f64::from(point.y)])
+    }
+
     fn new(points: [RiverControlPoint3d; 2], river: usize) -> Option<Self> {
         let [a, b] = points;
         let (start, end) = (horizontal(a.position), horizontal(b.position));

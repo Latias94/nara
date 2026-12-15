@@ -9,9 +9,7 @@ use std::{
 use nara::{
     prelude::*,
     render_core::RenderFrameTarget,
-    render_wgpu::{
-        GpuContext, OffscreenRunner, OffscreenRunnerConfig, RenderFrameOutput, write_rgba8_png,
-    },
+    render_wgpu::{GpuContext, OffscreenRunnerConfig, RenderFrameOutput, write_rgba8_png},
 };
 
 use crate::{

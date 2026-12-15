@@ -12,22 +12,13 @@
 use std::{collections::HashMap, sync::Arc};
 
 use nara::{
-    asset::model::MeshAsset,
-    core::{Mat3, Mat4, Vec4},
     prelude::*,
-    render_core::{
-        Extent2d, ExtractedView, RenderFramePacket, RenderTarget, ViewLoadOp, ViewMapping,
-        graph::PassId,
-    },
+    render_core::{ExtractedView, RenderFramePacket, ViewMapping, graph::PassId},
     render_wgpu::{
-        GraphPass, PooledTextureDescriptor, PostProcessPass, RenderPassContext, RenderViewPass,
-        ViewFrameContext3d, ViewGraph, WgpuRenderError, wgpu,
+        GraphPass, GraphResourceKey, PooledTextureDescriptor, PostProcessPass, RenderPassContext,
+        RenderViewPass, ViewGraph, ViewPassResources, ViewStepId, WgpuRenderError, wgpu,
     },
-    render3d::Render3dShared,
-    scene::spatial::{GlobalTransform3d, InheritedVisibility},
 };
-
-use nara::render_wgpu::{GraphResourceKey, ViewPassResources, ViewStepId};
 
 const DEPTH: GraphResourceKey = GraphResourceKey::new("toon", "depth");
 const NORMAL: GraphResourceKey = GraphResourceKey::new("toon", "normal");

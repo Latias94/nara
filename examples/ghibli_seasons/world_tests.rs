@@ -1,11 +1,7 @@
 //! Standalone art checks with fixed lighting, independent of the interactive director and HUD.
 use super::*;
 use crate::{ecosystem, materials, seasons::TimeOfDay, terrain_river};
-use nara::{
-    asset::model::MeshAsset,
-    render_core::RenderTarget,
-    render_wgpu::{OffscreenRunner, OffscreenRunnerConfig},
-};
+use nara::render_wgpu::OffscreenRunnerConfig;
 use std::time::{Duration, Instant};
 
 fn build(world: &mut World) -> DemoResult<()> {
@@ -129,7 +125,6 @@ fn world_portraits() -> DemoResult<()> {
                 clear_color: Some(Color::rgb(0.48, 0.72, 0.94)),
                 ..Default::default()
             },
-            RenderLayers::DEFAULT.with(terrain_river::WATER_RENDER_LAYER),
             Transform3d::IDENTITY,
         ))
         .id();

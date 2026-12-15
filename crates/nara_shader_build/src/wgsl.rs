@@ -113,7 +113,8 @@ fn compiler_summary(error: &dyn Error, location: Option<naga::SourceLocation>) -
     bounded_diagnostic(summary)
 }
 
-pub(super) fn bounded_diagnostic(mut diagnostic: String) -> String {
+/// Truncates a diagnostic at a UTF-8 boundary.
+pub fn bounded_diagnostic(mut diagnostic: String) -> String {
     const TRUNCATED: &str = "\n[diagnostic truncated]";
     if diagnostic.len() > MAX_DIAGNOSTIC_BYTES {
         let mut end = MAX_DIAGNOSTIC_BYTES - TRUNCATED.len();
@@ -127,5 +128,5 @@ pub(super) fn bounded_diagnostic(mut diagnostic: String) -> String {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/shader/wgsl.rs"]
+#[path = "../tests/unit/wgsl.rs"]
 mod tests;

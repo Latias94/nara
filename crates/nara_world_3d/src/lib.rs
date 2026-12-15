@@ -69,7 +69,7 @@ pub use terrain::TerrainFeature3d;
 pub use trees::{
     BranchSkeleton, CanopyCluster, GeneratedTreeLods, PART_BARK, PART_BLOSSOM, PART_LEAF,
     PhenologyCurve, PhenologyState3d, ProceduralTree3d, TreeBranch, TreeGenerationError,
-    TreeParams, TreePreset, TreeSpecies3d,
+    TreeParams, TreeSpecies3d,
 };
 #[cfg(feature = "render")]
 pub use trees::{
@@ -91,15 +91,15 @@ pub mod prelude {
         BranchSkeleton, CanopyCluster, FogGridDimensions, FogVolume3d, FogVolumeBlend3d,
         FogVolumeShape3d, FoliageField3d, FoliageField3dSource, FoliageSettings3d,
         GeneratedTreeLods, Heightfield3dAsset, Heightfield3dLoader, HeightfieldError,
-        HydrologyField3d, HydrologySample3d, InteractorShape3d, OceanSpectrumConfig,
-        PhenologyCurve, PhenologyState3d, ProceduralTree3d, River3d, RiverControlPoint3d,
-        SurfaceAccumulation3d, SurfaceAccumulationOverrides3d, SurfaceAccumulationShelter3d,
-        SurfaceAccumulationWarmSource3d, Terrain3d, Terrain3dSource, TerrainLayer3d,
-        TerrainMaterialSet3d, TerrainMaterialSplat3d, TerrainSettings3d, TerrainSplatTexel3d,
-        TreeBranch, TreeGenerationError, TreeParams, TreePreset, TreeSpecies3d, VolumetricClouds3d,
-        VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d, WaterPhase3d,
-        WaterSurfaceQuery, WaterSurfaceSample, WaterWaveModel, World3dSimulationPlugin,
-        WorldInteractor3d, WorldInteractorState3d,
+        HydrologyField3d, HydrologySample3d, InteractorShape3d, OceanSpectrumConfig, PART_BARK,
+        PART_BLOSSOM, PART_LEAF, PhenologyCurve, PhenologyState3d, ProceduralTree3d, River3d,
+        RiverControlPoint3d, SurfaceAccumulation3d, SurfaceAccumulationOverrides3d,
+        SurfaceAccumulationShelter3d, SurfaceAccumulationWarmSource3d, Terrain3d, Terrain3dSource,
+        TerrainLayer3d, TerrainMaterialSet3d, TerrainMaterialSplat3d, TerrainSettings3d,
+        TerrainSplatTexel3d, TreeBranch, TreeGenerationError, TreeParams, TreeSpecies3d,
+        VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d,
+        WaterPhase3d, WaterSurfaceQuery, WaterSurfaceSample, WaterWaveModel,
+        World3dSimulationPlugin, WorldInteractor3d, WorldInteractorState3d,
     };
     pub use crate::{CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d, HeroCloudVolume3d};
     #[cfg(feature = "render")]

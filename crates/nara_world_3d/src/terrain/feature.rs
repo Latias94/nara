@@ -1,9 +1,14 @@
-use std::{collections::HashMap, num::NonZeroU64, ops::Range};
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroU64,
+    ops::Range,
+};
 
 use crate::shader::builtin::TERRAIN_3D;
 use bytemuck::{Pod, Zeroable};
-use nara_core::{Aabb3d, Mat3, Mat4, Vec3};
-use nara_ecs::{Entity, World};
+use nara_app::diagnostics::emit_diagnostic_to_tracing;
+use nara_core::{Aabb3d, Diagnostic, DiagnosticSeverity, Mat3, Mat4, Vec3};
+use nara_ecs::{Entity, World, bevy_ecs::world::WorldId};
 use nara_render_3d::{
     FeatureHook, FeatureTextureRead, RenderFeature3d, RenderFeature3dPrepare,
     RenderFeature3dShadowCasterView, RenderFeature3dView, ViewBlackboard,
@@ -106,8 +111,8 @@ impl TerrainUniform {
             .settings
             .material_splat
             .as_ref()
-            .filter(|splat| splat.has_valid_dimensions())
             .map_or([0; 2], |splat| [splat.columns, splat.rows]);
+        let fallback_layer = TerrainLayer3d::default();
         let slope = terrain
             .settings
             .slope_layer
@@ -146,7 +151,7 @@ impl TerrainUniform {
             ],
             rings: ring_transforms(field, local_eye, count),
             layers: std::array::from_fn(|i| {
-                LayerUniform::new(layers.get(i).copied().unwrap_or_default())
+                LayerUniform::new(layers.get(i).unwrap_or(&fallback_layer))
             }),
             texture_masks: std::array::from_fn(|i| texture_masks[i * 4..][..4].try_into().unwrap()),
             material_grid: [
@@ -179,7 +184,7 @@ struct LayerUniform {
 }
 
 impl LayerUniform {
-    fn new(layer: TerrainLayer3d) -> Self {
+    fn new(layer: &TerrainLayer3d) -> Self {
         Self {
             color_roughness: rgb(layer.base_color)
                 .extend(finite(layer.roughness, 0.85).clamp(0.045, 1.0))
@@ -288,7 +293,7 @@ struct TerrainBinding {
 
 fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 8] {
     let storage = wgpu::BufferBindingType::Storage { read_only: true };
-    let [albedo, normal, roughness_ao, sampler] = TerrainTextureCache::layout();
+    let [albedo, normal, ao_roughness_height, sampler] = TerrainTextureCache::layout();
     [
         wgpu::BindGroupLayoutEntry {
             ty: wgpu::BindingType::Buffer {
@@ -302,7 +307,7 @@ fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 8] {
         buffer_layout(2, storage),
         albedo,
         normal,
-        roughness_ao,
+        ao_roughness_height,
         sampler,
         texture_layout(
             7,
@@ -444,7 +449,7 @@ impl TerrainGpu {
     fn bind(&mut self, device: &wgpu::Device, resources: TerrainBindingKey) -> wgpu::BindGroup {
         let last_used = self.frame;
         let group = self.bindings.entry(resources).or_insert_with_key(|key| {
-            let [albedo, normal, roughness_ao] = &key.textures;
+            let [albedo, normal, ao_roughness_height] = &key.textures;
             let group = bind_group(
                 device,
                 TERRAIN_LABEL,
@@ -461,7 +466,7 @@ impl TerrainGpu {
                     },
                     texture_entry(3, albedo),
                     texture_entry(4, normal),
-                    texture_entry(5, roughness_ao),
+                    texture_entry(5, ao_roughness_height),
                     sampler_entry(6, &self.textures.sampler),
                     texture_entry(7, &key.coverage),
                 ],
@@ -541,6 +546,8 @@ struct PendingDraw {
 #[derive(Default)]
 pub struct TerrainFeature3d {
     extraction: SurfaceExtraction<Terrain3d>,
+    splat_warning_world: Option<WorldId>,
+    warned_splats: HashSet<Entity>,
     textures: Vec<TerrainTextures>,
     overrides: Vec<SurfaceAccumulationOverrides3d>,
     heightfield_buffers: SharedHeightfieldBuffers,
@@ -579,6 +586,43 @@ impl TerrainFeature3d {
         self.local_shadow_tiles.clear();
         self.local_shadow_draws.clear();
         self.local_shadow_keys.clear();
+    }
+
+    fn validate_extracted_splats(&mut self, world: &World) {
+        if self.splat_warning_world != Some(world.id()) {
+            self.splat_warning_world = Some(world.id());
+            self.warned_splats.clear();
+        }
+        self.warned_splats
+            .retain(|&entity| world.get::<Terrain3d>(entity).is_some());
+        for surface in &mut self.extraction.surfaces {
+            let terrain = &mut surface.component;
+            let layer_count = terrain.material_layers().len();
+            let validation = terrain
+                .settings
+                .material_splat
+                .as_ref()
+                .map_or(Ok(()), |splat| splat.validate(layer_count));
+            match validation {
+                Ok(()) => {
+                    self.warned_splats.remove(&surface.entity);
+                }
+                Err(error) => {
+                    terrain.settings.material_splat = None;
+                    if self.warned_splats.insert(surface.entity) {
+                        emit_diagnostic_to_tracing(&Diagnostic {
+                            severity: DiagnosticSeverity::Warning,
+                            code: Some("terrain_material_splat".into()),
+                            message: format!(
+                                "Ignoring TerrainMaterialSplat3d on {:?} and using heightfield weights. {error}",
+                                surface.entity
+                            ),
+                            location: None,
+                        });
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -638,6 +682,7 @@ impl RenderFeature3d for TerrainFeature3d {
             .first()
             .and_then(|frame| frame.presentation_stamp().submission_id);
         self.extraction.capture(world, frames);
+        self.validate_extracted_splats(world);
         self.textures.clear();
         self.textures.extend(
             self.extraction.surfaces.iter().map(|surface| {
@@ -659,9 +704,10 @@ impl RenderFeature3d for TerrainFeature3d {
                 gpu.bindings.clear();
             }
             gpu.material_splats.retain(|entity, _| {
-                world
-                    .get::<Terrain3d>(*entity)
-                    .is_some_and(|terrain| terrain.settings.material_splat.is_some())
+                !self.warned_splats.contains(entity)
+                    && world
+                        .get::<Terrain3d>(*entity)
+                        .is_some_and(|terrain| terrain.settings.material_splat.is_some())
             });
         }
         self.heightfield_buffers.prune();
@@ -942,12 +988,7 @@ impl TerrainFeature3d {
             };
             let center_indices = grid.center_indices;
             let (heights, mut splats) = self.heightfield_buffers.get(gpu, &terrain.heightfield)?;
-            if let Some(source) = terrain
-                .settings
-                .material_splat
-                .as_ref()
-                .filter(|splat| splat.has_valid_dimensions())
-            {
+            if let Some(source) = &terrain.settings.material_splat {
                 splats = state.material_splat(gpu, surface.entity, source)?;
             }
             let bindings = state.bind(
@@ -1084,12 +1125,7 @@ impl TerrainFeature3d {
             };
             let center_indices = grid.center_indices;
             let (heights, mut splats) = self.heightfield_buffers.get(gpu, &terrain.heightfield)?;
-            if let Some(source) = terrain
-                .settings
-                .material_splat
-                .as_ref()
-                .filter(|splat| splat.has_valid_dimensions())
-            {
+            if let Some(source) = &terrain.settings.material_splat {
                 splats = state.material_splat(gpu, surface.entity, source)?;
             }
             let binding_key = TerrainBindingKey {

@@ -80,7 +80,7 @@ impl MaterialRequests {
         if shadows {
             for &index in &scene.instances.order {
                 let draw = &scene.instances.draws[index];
-                if view.layers.intersects(draw.layers) && shadows::casts_shadow(scene, draw) {
+                if view.visibility.includes(draw) && shadows::casts_shadow(scene, draw) {
                     self.add(scene, index, DrawPass::Shadow, (wireframe, false));
                 }
             }

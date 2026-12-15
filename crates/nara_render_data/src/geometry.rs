@@ -14,19 +14,20 @@ mod procedural;
 mod surfaces;
 
 pub use builder::{
-    BuiltMesh3d, EllipsoidNormalProxy3d, MeshBuilder3d, MeshBuilderError, NormalWeighting3d,
-    beveled_box, double_sided_card, ellipsoid,
+    BuiltMesh3d, EllipsoidNormalProxy3d, MeshBuilder3d, NormalWeighting3d, beveled_box,
+    double_sided_card, ellipsoid,
 };
+pub use nara_asset::model::{AuxVertexStream3d, MeshAuxVertex};
 pub use procedural::{extrude, lathe, tapered_tube_along_spline, tube_along_spline};
 pub use surfaces::{cone, cylinder, icosphere, quad, torus};
 
 const MAX_PRIMITIVE_VERTICES: u64 = 262_144;
 
 /// A box centered on the origin, with full dimensions along X, Y, and Z.
-pub fn cuboid(size: Vec3) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+pub fn cuboid(size: Vec3) -> Result<Arc<MeshAsset>, MeshBuilderError> {
     let half = size * 0.5;
     if !half.is_finite() || half.min_element() <= 0.0 {
-        return Err(PrimitiveMeshError::InvalidDimension("box size"));
+        return Err(MeshBuilderError::InvalidDimension("box size"));
     }
     let mut mesh = MeshBuilder::with_capacity(24, 36)?;
     for (normal, tangent) in [
@@ -43,10 +44,10 @@ pub fn cuboid(size: Vec3) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
 }
 
 /// A plane centered on the origin in XZ, facing `+Y`, with full X and Z lengths.
-pub fn plane(size: Vec2) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+pub fn plane(size: Vec2) -> Result<Arc<MeshAsset>, MeshBuilderError> {
     let half = size * 0.5;
     if !half.is_finite() || half.min_element() <= 0.0 {
-        return Err(PrimitiveMeshError::InvalidDimension("plane size"));
+        return Err(MeshBuilderError::InvalidDimension("plane size"));
     }
     let mut mesh = MeshBuilder::with_capacity(4, 6)?;
     mesh.quad(Vec3::ZERO, Vec3::new(half.x, 0.0, half.y), Vec3::Y, Vec3::X);
@@ -54,14 +55,10 @@ pub fn plane(size: Vec2) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
 }
 
 /// A Y-up UV sphere centered on the origin. Requires at least 3 sectors and 2 stacks.
-pub fn sphere(
-    radius: f32,
-    sectors: u32,
-    stacks: u32,
-) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+pub fn sphere(radius: f32, sectors: u32, stacks: u32) -> Result<Arc<MeshAsset>, MeshBuilderError> {
     validate_radius(radius)?;
     if stacks < 2 {
-        return Err(PrimitiveMeshError::TooFewSegments("sphere stacks", 2));
+        return Err(MeshBuilderError::TooFewSegments("sphere stacks", 2));
     }
     rounded_surface(radius, sectors, stacks, |row| {
         let t = row as f32 / stacks as f32;
@@ -80,21 +77,21 @@ pub fn capsule(
     cylinder_height: f32,
     sectors: u32,
     hemisphere_stacks: u32,
-) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+) -> Result<Arc<MeshAsset>, MeshBuilderError> {
     validate_radius(radius)?;
     let half_height = cylinder_height * 0.5;
     if cylinder_height < 0.0 || !(radius + half_height).is_finite() {
-        return Err(PrimitiveMeshError::InvalidDimension("capsule height"));
+        return Err(MeshBuilderError::InvalidDimension("capsule height"));
     }
     if hemisphere_stacks == 0 {
-        return Err(PrimitiveMeshError::TooFewSegments(
+        return Err(MeshBuilderError::TooFewSegments(
             "capsule stacks per cap",
             1,
         ));
     }
     let stacks = hemisphere_stacks
         .checked_mul(2)
-        .ok_or(PrimitiveMeshError::TessellationLimit)?;
+        .ok_or(MeshBuilderError::TessellationLimit)?;
     if cylinder_height == 0.0 {
         return sphere(radius, sectors, stacks);
     }
@@ -116,30 +113,36 @@ pub fn capsule(
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum PrimitiveMeshError {
+pub enum MeshBuilderError {
+    #[error("mesh builder requires nonempty static triangle geometry")]
+    UnsupportedMesh,
+    #[error("invalid mesh builder input: {0}")]
+    InvalidInput(&'static str),
+    #[error("mesh builder exceeds the u32 vertex or index limit")]
+    IndexLimit,
     #[error("invalid primitive dimension: {0}")]
     InvalidDimension(&'static str),
     #[error("primitive {0} requires at least {1} segments")]
     TooFewSegments(&'static str, u32),
     #[error("primitive tessellation exceeds the {MAX_PRIMITIVE_VERTICES}-vertex or work limit")]
     TessellationLimit,
-    #[error("primitive triangle {0} collapses at the requested dimensions")]
-    CollapsedTriangle(usize),
+    #[error("triangle {0} has zero area")]
+    DegenerateTriangle(usize),
     #[error("invalid lathe profile: {0}")]
     InvalidProfile(&'static str),
     #[error("invalid extrusion polygon: {0}")]
     InvalidPolygon(&'static str),
     #[error("extrusion polygon intersects itself")]
     SelfIntersectingPolygon,
-    #[error("could not allocate primitive mesh data: {0}")]
+    #[error("could not allocate mesh data: {0}")]
     Allocation(#[from] TryReserveError),
     #[error(transparent)]
     Asset(#[from] MeshAssetError),
 }
 
-fn validate_radius(radius: f32) -> Result<(), PrimitiveMeshError> {
+fn validate_radius(radius: f32) -> Result<(), MeshBuilderError> {
     if !radius.is_finite() || radius <= 0.0 {
-        return Err(PrimitiveMeshError::InvalidDimension("radius"));
+        return Err(MeshBuilderError::InvalidDimension("radius"));
     }
     Ok(())
 }
@@ -156,14 +159,14 @@ fn rounded_surface(
     sectors: u32,
     strips: u32,
     ring: impl Fn(u32) -> Ring,
-) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+) -> Result<Arc<MeshAsset>, MeshBuilderError> {
     if sectors < 3 {
-        return Err(PrimitiveMeshError::TooFewSegments("sectors", 3));
+        return Err(MeshBuilderError::TooFewSegments("sectors", 3));
     }
     let vertex_count = (u64::from(sectors) + 1)
         .checked_mul(u64::from(strips) + 1)
         .filter(|&count| count <= MAX_PRIMITIVE_VERTICES)
-        .ok_or(PrimitiveMeshError::TessellationLimit)?;
+        .ok_or(MeshBuilderError::TessellationLimit)?;
     let index_count = sectors as usize * (strips as usize - 1) * 6;
     let mut mesh = MeshBuilder::with_capacity(vertex_count as usize, index_count)?;
 
@@ -267,7 +270,7 @@ impl MeshBuilder {
             .extend([first, first + 1, first + 2, first + 1, first + 3, first + 2]);
     }
 
-    fn finish(self) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+    fn finish(self) -> Result<Arc<MeshAsset>, MeshBuilderError> {
         self.finish_with_validated_triangles(0)
     }
 
@@ -275,7 +278,7 @@ impl MeshBuilder {
     fn finish_with_validated_triangles(
         self,
         validated_prefix: usize,
-    ) -> Result<Arc<MeshAsset>, PrimitiveMeshError> {
+    ) -> Result<Arc<MeshAsset>, MeshBuilderError> {
         for (index, triangle) in self
             .indices
             .as_chunks::<3>()
@@ -288,7 +291,7 @@ impl MeshBuilder {
             let b = self.positions[triangle[1] as usize].as_dvec3();
             let c = self.positions[triangle[2] as usize].as_dvec3();
             if (b - a).cross(c - a).length_squared() == 0.0 {
-                return Err(PrimitiveMeshError::CollapsedTriangle(index));
+                return Err(MeshBuilderError::DegenerateTriangle(index));
             }
         }
         let attributes = MeshAttributes {

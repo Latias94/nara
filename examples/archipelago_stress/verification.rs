@@ -4,14 +4,12 @@ use std::{path::Path, time::Duration};
 
 use nara::{
     app::RuntimeScopeError,
-    ecs::IntoScheduleConfigs,
     prelude::*,
     render_core::{RenderFrameTarget, graph::PassId},
     render_wgpu::{
-        GpuContext, GpuMapBuffer, GpuWorkStatus, OffscreenRunner, RenderFrameOutput, RenderReport,
-        poll_gpu, wgpu,
+        GpuContext, GpuMapBuffer, GpuWorkStatus, RenderFrameOutput, RenderReport, poll_gpu, wgpu,
     },
-    render3d::{Render3dShared, ViewJitters3d},
+    render3d::ViewJitters3d,
 };
 
 use crate::{

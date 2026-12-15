@@ -1,11 +1,13 @@
+//! Rectangle packing for the shared lightmap and cookie atlas.
+
 use nara_asset::image::ImageExtent;
 
-type Placement = Option<(u32, [u32; 2])>;
+pub type Placement = Option<(u32, [u32; 2])>;
 
 #[derive(Clone, Copy)]
-pub(super) struct Footprint {
-    pub(super) extent: ImageExtent,
-    pub(super) layers: u32,
+pub struct Footprint {
+    pub extent: ImageExtent,
+    pub layers: u32,
 }
 
 impl Footprint {
@@ -17,7 +19,7 @@ impl Footprint {
 }
 
 // Cookie mip tails occupy the bottom or right edge of the rectangle, as in cookie_mip_rect.
-pub(super) fn cookie_footprint(extent: ImageExtent) -> ImageExtent {
+pub fn cookie_footprint(extent: ImageExtent) -> ImageExtent {
     let Some(next) = extent.mip_extent(1) else {
         return extent;
     };
@@ -30,13 +32,13 @@ pub(super) fn cookie_footprint(extent: ImageExtent) -> ImageExtent {
 
 /// Chooses a rectangle shape within the array budget. Higher-priority items win admission,
 /// and among layouts admitting the same items the smallest backing allocation wins.
-pub(super) fn pack(
+pub fn pack(
     requests: &[Footprint],
     dimension: u32,
     layers: u32,
     texels: u64,
-) -> (wgpu::Extent3d, Vec<Placement>) {
-    let mut best_size = super::array_size(1, 1, 0);
+) -> ([u32; 3], Vec<Placement>) {
+    let mut best_size = [1, 1, 0];
     let fits_alone = |size: &&Footprint| {
         size.extent.width.max(size.extent.height) <= dimension
             && size.layers <= layers
@@ -56,7 +58,7 @@ pub(super) fn pack(
                     area.saturating_add(size.texels()),
                 )
             });
-    let square = area.min(texels).isqrt().max(1) as u32;
+    let square = area.min(texels).isqrt().clamp(1, u64::from(dimension)) as u32;
     let candidates = |start: u32, axis: fn(ImageExtent) -> u32| {
         let first = axis(first.extent);
         let mut extents = vec![
@@ -108,7 +110,7 @@ pub(super) fn pack(
             let cost = layer_area * u64::from(packer.used);
             if ordering.is_gt() || ordering.is_eq() && cost < best_area {
                 best = placements;
-                best_size = super::array_size(width, height, packer.used);
+                best_size = [width, height, packer.used];
                 best_area = cost;
             }
         }
@@ -193,7 +195,7 @@ impl Packer {
         let right = w - width;
         let below = h - height;
         // Preserve the longer free dimension when splitting the unused rectangle.
-        let split_vertically = right * h > below * w;
+        let split_vertically = u64::from(right) * u64::from(h) > u64::from(below) * u64::from(w);
         if right != 0 {
             self.free.push(Rect {
                 layer,
@@ -219,80 +221,5 @@ impl Packer {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mixed_lightmaps_and_cookie_share_the_large_page_without_padding_each_layer() {
-        let small = ImageExtent::new(512, 512);
-        let requests = [
-            ImageExtent::new(4096, 4096),
-            small,
-            small,
-            cookie_footprint(small),
-        ];
-        let (size, regions) = pack(
-            &requests.map(|extent| Footprint { extent, layers: 1 }),
-            8192,
-            256,
-            256 * 1024 * 1024 / 8,
-        );
-        assert!(regions.iter().all(Option::is_some));
-        assert_eq!(size.depth_or_array_layers, 1);
-        assert!(super::super::array_bytes(size) <= 160 * 1024 * 1024);
-        for (index, place) in regions.iter().enumerate() {
-            let (layer, [x, y]) = place.unwrap();
-            let ImageExtent { width, height } = requests[index];
-            for (other, previous) in regions.iter().take(index).enumerate() {
-                let (layer2, [x2, y2]) = previous.unwrap();
-                let b = requests[other];
-                assert!(
-                    layer != layer2
-                        || x + width <= x2
-                        || x2 + b.width <= x
-                        || y + height <= y2
-                        || y2 + b.height <= y
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn pack_preserves_admission_order_at_capacity() {
-        let requests = [
-            ImageExtent::new(8, 8),
-            ImageExtent::new(4, 4),
-            ImageExtent::new(4, 4),
-        ];
-        let (_, placements) = pack(
-            &requests.map(|extent| Footprint { extent, layers: 1 }),
-            8,
-            2,
-            64,
-        );
-        assert_eq!(placements, [Some((0, [0, 0])), None, None]);
-    }
-
-    #[test]
-    fn signed_and_shadowmask_pages_fit_as_one_set_or_leave_room_for_other_requests() {
-        let extent = ImageExtent::new(8, 8);
-        let set = Footprint { extent, layers: 5 };
-        let page = Footprint { extent, layers: 1 };
-        let (_, dropped) = pack(&[set, page], 8, 5, 64 * 4);
-        assert_eq!(dropped, [None, Some((0, [0, 0]))]);
-        let (size, placed) = pack(&[set, set], 16, 5, 64 * 10);
-        assert_eq!(size.depth_or_array_layers, 5);
-        assert!(placed.iter().all(Option::is_some) && placed[0] != placed[1]);
-    }
-
-    #[test]
-    fn two_five_page_sets_fit_in_250_mib() {
-        let requests = [2048, 1152].map(|side| Footprint {
-            extent: ImageExtent::new(side, side),
-            layers: 5,
-        });
-        let (size, placed) = pack(&requests, 8192, 256, 256 * 1024 * 1024 / 8);
-        assert_eq!(placed, [Some((0, [0, 0])), Some((0, [0, 2048]))]);
-        assert_eq!(super::super::array_bytes(size), 250 * 1024 * 1024);
-    }
-}
+#[path = "../../tests/unit/lightmap_packing.rs"]
+mod tests;

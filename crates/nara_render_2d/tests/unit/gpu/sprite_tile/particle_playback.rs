@@ -18,16 +18,16 @@ fn replay_keeps_debt_after_rejection_and_never_consumes_newer_frames() {
         playback.enqueue(time(frame), &settings, Affine2::IDENTITY, 0);
     }
     let mut uniforms = Vec::new();
-    assert!(playback.plan(3, &mut uniforms).is_none());
-    assert!(playback.plan(4, &mut uniforms).is_some());
+    assert!(playback.plan(Some(3), &mut uniforms).is_none());
+    assert!(playback.plan(Some(4), &mut uniforms).is_some());
     assert_eq!(uniforms.len(), 1);
     uniforms.clear();
-    let committed = playback.plan(7, &mut uniforms).unwrap();
+    let committed = playback.plan(Some(7), &mut uniforms).unwrap();
     assert_eq!(uniforms.len(), 2);
     playback.commit(committed);
     uniforms.clear();
-    assert!(playback.plan(7, &mut uniforms).is_none());
-    assert!(playback.plan(8, &mut uniforms).is_some());
+    assert!(playback.plan(Some(7), &mut uniforms).is_none());
+    assert!(playback.plan(Some(8), &mut uniforms).is_some());
     assert_eq!(uniforms.len(), 1);
 }
 
@@ -39,15 +39,15 @@ fn a_long_gap_keeps_excess_steps_for_the_next_submission() {
         playback.enqueue(time(frame), &settings, Affine2::IDENTITY, 0);
     }
     let mut uniforms = Vec::new();
-    let first = playback.plan(45, &mut uniforms).unwrap();
+    let first = playback.plan(Some(45), &mut uniforms).unwrap();
     assert_eq!(uniforms.len(), 32);
     playback.commit(first);
     uniforms.clear();
-    let second = playback.plan(45, &mut uniforms).unwrap();
+    let second = playback.plan(Some(45), &mut uniforms).unwrap();
     assert_eq!(uniforms.len(), 13);
     playback.commit(second);
     uniforms.clear();
-    assert!(playback.plan(45, &mut uniforms).is_none());
+    assert!(playback.plan(Some(45), &mut uniforms).is_none());
 }
 
 #[test]
@@ -67,16 +67,16 @@ fn drained_one_shot_uses_the_birth_lifetime_and_waits_for_new_emission() {
         playback.enqueue(time(frame), &settings, Affine2::IDENTITY, 0);
     }
     let mut uniforms = Vec::new();
-    let drained = playback.plan(4, &mut uniforms).unwrap();
+    let drained = playback.plan(Some(4), &mut uniforms).unwrap();
     assert_eq!(uniforms.len(), 3);
     playback.commit(drained);
     uniforms.clear();
     settings.initial_burst = 40;
     playback.enqueue(time(5), &settings, Affine2::IDENTITY, 0);
-    assert!(playback.plan(5, &mut uniforms).is_none());
+    assert!(playback.plan(Some(5), &mut uniforms).is_none());
     settings.one_shot = false;
     playback.enqueue(time(6), &settings, Affine2::IDENTITY, 0);
-    assert!(playback.plan(6, &mut uniforms).is_some());
+    assert!(playback.plan(Some(6), &mut uniforms).is_some());
     assert_eq!(uniforms.len(), 1);
 }
 
@@ -128,10 +128,85 @@ fn bounded_backlog_preserves_the_initial_one_shot_burst() {
     );
 
     let mut uniforms = Vec::new();
-    let recorded = playback.plan(10_000, &mut uniforms).unwrap();
+    let recorded = playback.plan(Some(10_000), &mut uniforms).unwrap();
     assert!(uniforms.len() <= MAX_STEPS_PER_SUBMISSION);
     assert_eq!(uniforms.iter().filter(|params| params.bursts()).count(), 1);
     assert!(uniforms[0].bursts());
     playback.commit(recorded);
     assert!(playback.simulated.started);
+}
+
+#[test]
+fn discarded_target_releases_a_paused_reset_for_the_next_target() {
+    use std::{cell::RefCell, rc::Rc};
+
+    use nara_render_core::{
+        Extent2d, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d,
+        RenderImagePacket,
+    };
+
+    use super::super::SimulationFrame;
+    use crate::gpu::sprite_tile::pick_key;
+
+    let views = ExtractedViews::default();
+    let mut builder = RenderFrameBuilder::new(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+    );
+    for _ in 0..2 {
+        let image = RenderImage2d::allocate_handle().unwrap();
+        builder.add_image(RenderImagePacket::new(image, Extent2d::new(1, 1).unwrap()).unwrap());
+    }
+    let frame = builder.build().unwrap();
+    let [first, sibling] = frame.packets() else {
+        panic!("expected two targets");
+    };
+
+    let mut simulation = SimulationFrame::default();
+    let settings = GpuParticleEmitter2d {
+        initial_burst: 3,
+        one_shot: true,
+        ..Default::default()
+    };
+    let mut live = Playback::default();
+    live.enqueue(time(1), &settings, Affine2::IDENTITY, 0);
+    live.commit(live.plan(Some(1), &mut simulation.uniforms).unwrap());
+    simulation.uniforms.clear();
+    live.enqueue(time(2), &settings, Affine2::IDENTITY, 7);
+    live.restart();
+    let playback = Rc::new(RefCell::new(live));
+    let reset = playback
+        .borrow()
+        .plan(None, &mut simulation.uniforms)
+        .unwrap();
+    assert!(reset.reset);
+    assert!(simulation.uniforms.is_empty());
+    simulation.target = Some(pick_key(first));
+    simulation.advanced.push((Rc::clone(&playback), reset));
+
+    simulation.discard_target(sibling);
+    assert_eq!(simulation.target, Some(pick_key(first)));
+    simulation.discard_target(first);
+    assert!(simulation.target.is_none());
+    assert!(simulation.advanced.is_empty());
+
+    let retry = playback
+        .borrow()
+        .plan(None, &mut simulation.uniforms)
+        .unwrap();
+    assert!(retry.reset);
+    simulation.target = Some(pick_key(sibling));
+    simulation.advanced.push((Rc::clone(&playback), retry));
+    simulation.finish(true);
+    let mut playback = playback.borrow_mut();
+    assert!(playback.plan(Some(2), &mut simulation.uniforms).is_none());
+    playback.enqueue(time(3), &settings, Affine2::IDENTITY, 0);
+    let resumed = playback.plan(Some(3), &mut simulation.uniforms).unwrap();
+    assert!(!resumed.reset);
+    let [params] = simulation.uniforms.as_slice() else {
+        panic!("expected one step")
+    };
+    assert!(params.bursts());
+    assert_eq!(params.immediate_burst(), 0);
 }

@@ -51,12 +51,12 @@ impl BatchScratch {
     pub(super) fn append_view(
         &mut self,
         scene: &Scene,
-        (target, view, camera, frustum, layers, culling): (
+        (target, view, camera, frustum, visibility, culling): (
             RenderTarget,
             RenderViewId,
             Camera,
             Frustum,
-            RenderLayers,
+            &ViewVisibility,
             Option<&mut CullAdmission<'_>>,
         ),
         shading: CameraShading3d,
@@ -72,7 +72,7 @@ impl BatchScratch {
             (admission.limits.arguments, admission.limits.instances)
         });
         for (index, draw) in scene.instances.draws.iter().enumerate() {
-            if !layers.intersects(draw.layers) {
+            if !visibility.includes(draw) {
                 continue;
             }
             shadow_casters |= !shadow_casters && casts_shadow(scene, draw);

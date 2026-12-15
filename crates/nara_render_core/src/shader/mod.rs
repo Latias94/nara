@@ -18,15 +18,9 @@ mod native_pipeline_job;
 mod post_process;
 #[cfg(feature = "runtime")]
 mod reload;
-#[cfg(any(feature = "material", feature = "shader-wesl"))]
-pub use nara_shader_build::uniformity;
 #[cfg(feature = "shader-wesl")]
 mod wesl;
-#[cfg(any(feature = "material", feature = "shader-wesl"))]
-pub mod wgsl;
-
-#[cfg(any(feature = "material", feature = "shader-wesl"))]
-const MAX_SHADER_SOURCE_BYTES: usize = 1024 * 1024;
+pub use nara_shader_build::{MAX_SHADER_SOURCE_BYTES, uniformity, wgsl};
 
 #[cfg(all(
     feature = "authoring",
@@ -42,10 +36,6 @@ pub use self::import::{
 pub use self::native_pipeline_job::NativePipelineJob;
 #[cfg(all(feature = "material", feature = "runtime"))]
 pub use self::post_process::PostProcessShaderLoader;
-#[cfg(feature = "wgpu")]
-pub(crate) use self::post_process::{
-    POST_VIEW_BINDING, POST_VIEW_SIZE, PostProcessSceneInputs, PostProcessSceneTexture,
-};
 #[cfg(feature = "material")]
 pub use self::post_process::{
     PostProcessShaderAsset, PostProcessShaderError, validate_post_process_wgsl,
@@ -61,6 +51,10 @@ pub use self::wesl::{
 pub use self::wesl::{compile_post_process_wesl, compile_post_process_wesl_modules};
 #[cfg(feature = "shader-wesl")]
 pub use self::wgsl::{parse_wgsl, validate_wgsl};
+#[cfg(feature = "wgpu")]
+pub(crate) use nara_shader_build::post_process::{
+    POST_VIEW_BINDING, POST_VIEW_SIZE, PostProcessSceneInputs, PostProcessSceneTexture,
+};
 
 #[cfg(test)]
 #[path = "../../tests/unit/shader/mod.rs"]

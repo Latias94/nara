@@ -6,22 +6,7 @@ use std::{
 };
 
 use nara::{
-    asset::{
-        add_asset,
-        model::{MeshAsset, MeshAssetError, MeshAttributes},
-    },
-    core::{Affine3A, Vec4},
-    ecs::{DetectChangesMut, IntoScheduleConfigs, Without},
-    prelude::*,
-    render_wgpu::{BloomSettings, post_process::BloomMode},
-    render3d::geometry,
-    world3d::{
-        FoliageField3d, Heightfield3dAsset, HeightfieldError, InteractorShape3d,
-        OceanSpectrumConfig, ProceduralTree3d, Terrain3d, TerrainCollider3d, TerrainLayer3d,
-        TreeGenerationError, TreeParams, TreePreset, TreeSpawnOptions, VolumetricClouds3d,
-        VolumetricGodrays3d, Water3d, WaterFloater3d, WaterWaveModel, WorldInteractor3d,
-        WorldInteractorState3d, interactors::extract_world_interactors,
-    },
+    asset::model::MeshAssetError, prelude::*, world3d::interactors::extract_world_interactors,
 };
 
 use crate::DemoResult;
@@ -622,78 +607,81 @@ fn spawn_terrain(world: &mut World, field: &Arc<Heightfield3dAsset>) -> Entity {
         .id()
 }
 
-const GROVES: [(TreePreset, u64, Vec2, Vec2); 5] = [
+const GROVES: [(TreeSpecies3d, u64, Vec2, Vec2); 5] = [
     (
-        TreePreset::Oak,
+        TreeSpecies3d::Oak,
         812,
         Vec2::new(36.0, 61.0),
         Vec2::new(23.0, 12.0),
     ),
     (
-        TreePreset::Pine,
+        TreeSpecies3d::Pine,
         447,
         Vec2::new(-23.0, 56.0),
         Vec2::new(24.0, 13.0),
     ),
     (
-        TreePreset::Ash,
+        TreeSpecies3d::Ash,
         136,
         Vec2::new(-42.0, 42.0),
         Vec2::new(20.0, 10.0),
     ),
     (
-        TreePreset::Aspen,
+        TreeSpecies3d::Aspen,
         254,
         Vec2::new(-32.0, -51.0),
         Vec2::new(26.0, 13.0),
     ),
     (
-        TreePreset::Sakura,
+        TreeSpecies3d::Yamazakura,
         593,
         Vec2::new(-61.0, -10.0),
         Vec2::new(18.0, 12.0),
     ),
 ];
 
-fn generate_tree(preset: TreePreset, seed: u64) -> Result<ProceduralTree3d, TreeGenerationError> {
-    let mut params = TreeParams::from_preset(preset, seed);
+fn generate_tree(
+    species: TreeSpecies3d,
+    seed: u64,
+) -> Result<ProceduralTree3d, TreeGenerationError> {
+    let mut params = TreeParams::from_species(species, seed);
     params.canopy_density = 1.0;
-    match preset {
-        TreePreset::Oak => {
+    match species {
+        TreeSpecies3d::Oak => {
             params.height = 8.1;
             params.leaf_tip_color = Color::rgb(0.29, 0.50, 0.072);
         }
-        TreePreset::Pine => {
+        TreeSpecies3d::Pine => {
             params.height = 10.2;
             params.leaf_cluster_size = 1.69;
         }
-        TreePreset::Ash => {
+        TreeSpecies3d::Ash => {
             params.height = 9.0;
             params.leaf_cluster_size = 1.48;
         }
-        TreePreset::Aspen => {
+        TreeSpecies3d::Aspen => {
             params.height = 9.5;
             params.leaf_cluster_size = 1.17;
         }
-        TreePreset::Sakura => {
+        TreeSpecies3d::Yamazakura => {
             params.height = 6.9;
             params.leaf_cluster_size = 1.26;
         }
-        TreePreset::Species(_) => {}
+        _ => {}
     }
     ProceduralTree3d::new(&params)
 }
 
 pub fn export_tree() -> DemoResult<Vec<u8>> {
-    let (preset, seed, ..) = GROVES[4];
-    Ok(generate_tree(preset, seed)?.export_glb()?)
+    let (species, seed, ..) = GROVES[4];
+    Ok(generate_tree(species, seed)?.export_glb()?)
 }
 
 fn spawn_trees(world: &mut World, field: &Heightfield3dAsset) -> DemoResult {
     const TREES_PER_GROVE: usize = 10;
     let mut occupied: Vec<Vec2> = Vec::with_capacity(GROVES.len() * TREES_PER_GROVE);
-    for (preset, seed, center, radius) in GROVES {
-        let tree = generate_tree(preset, seed)?;
+    for (species, seed, center, radius) in GROVES {
+        let tree = generate_tree(species, seed)?;
         let assets = tree.prepare(world)?;
         let mut rng = DeterministicRng::from_seed(seed);
         let start_count = occupied.len();
@@ -738,11 +726,11 @@ fn spawn_trees(world: &mut World, field: &Heightfield3dAsset) -> DemoResult {
             )?;
             world
                 .entity_mut(instance.root)
-                .insert(Name::new(format!("{preset:?}")));
+                .insert(Name::new(format!("{species:?}")));
         }
         if occupied.len() - start_count != TREES_PER_GROVE {
             return Err(format!(
-                "could not ground {TREES_PER_GROVE} trees in the {preset:?} grove"
+                "could not ground {TREES_PER_GROVE} trees in the {species:?} grove"
             )
             .into());
         }

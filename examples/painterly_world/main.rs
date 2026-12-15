@@ -22,7 +22,7 @@ mod showcase_verify;
 
 use std::error::Error;
 
-use nara::{prelude::*, render_core::RenderTarget};
+use nara::prelude::*;
 use showcase_cli::{Mode, Options};
 
 use crate::{

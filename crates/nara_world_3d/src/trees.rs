@@ -4,7 +4,7 @@ mod geometry;
 mod phenology;
 
 pub use geometry::{BranchSkeleton, CanopyCluster, PART_BARK, PART_BLOSSOM, PART_LEAF, TreeBranch};
-pub use phenology::{PhenologyCurve, PhenologyState3d, TreeSpecies3d};
+pub use phenology::{PhenologyCurve, PhenologyState3d};
 
 use std::sync::Arc;
 #[cfg(feature = "render")]
@@ -31,25 +31,39 @@ use nara_render_3d::{
 };
 use nara_render_data::{LodGroup3d, LodLevel3d, MaterialInstanceData3d};
 #[cfg(feature = "render")]
+use nara_render_data::{MultiMesh3d, MultiMesh3dInstances, MultiMeshLod3d};
+#[cfg(feature = "render")]
 use nara_scene::spatial::Transform3d;
 #[cfg(feature = "render")]
 use phenology::TreePhenologyParameters;
 
 const CANOPY_ALPHA_CUTOFF: f32 = 0.42;
+#[cfg(feature = "render")]
+const WIND_BOUNDS_PADDING: f32 = 1.75;
 
+/// Shape and foliage profiles with optional seasonal curves for seeded trees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TreePreset {
+pub enum TreeSpecies3d {
     Oak,
     Pine,
+    Birch,
+    Willow,
     Ash,
     Aspen,
-    Sakura,
-    Species(TreeSpecies3d),
+    Yamazakura,
+    Momiji,
+    Sugi,
+}
+
+impl TreeSpecies3d {
+    fn is_needle(self) -> bool {
+        matches!(self, Self::Pine | Self::Sugi)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TreeParams {
-    pub preset: TreePreset,
+    pub species: TreeSpecies3d,
     pub seed: u64,
     /// Leader height in meters, in `0.5..=128.0`.
     pub height: f32,
@@ -72,12 +86,17 @@ pub struct TreeParams {
     pub bark_color: Color,
     pub leaf_color: Color,
     pub leaf_tip_color: Color,
+    /// Optional seasonal coverage and tint. Seasonal leaf tint multiplies the colors baked
+    /// into the canopy atlas. With `None`, leaves retain their baked colors in every season.
+    pub phenology: Option<PhenologyCurve>,
 }
 
 impl TreeParams {
-    pub fn from_preset(preset: TreePreset, seed: u64) -> Self {
+    /// Creates the species' geometry and color defaults. Set `phenology` to enable seasonal keys.
+    pub fn from_species(species: TreeSpecies3d, seed: u64) -> Self {
+        use TreeSpecies3d::*;
         let oak = Self {
-            preset,
+            species,
             seed,
             height: 8.5,
             trunk_radius: 0.48,
@@ -91,24 +110,39 @@ impl TreeParams {
             bark_color: Color::rgb(0.26, 0.112, 0.045),
             leaf_color: Color::rgb(0.048, 0.22, 0.029),
             leaf_tip_color: Color::rgb(0.22, 0.47, 0.059),
+            phenology: None,
         };
-        match preset {
-            TreePreset::Oak => oak,
-            TreePreset::Pine => Self {
-                height: 12.0,
-                trunk_radius: 0.32,
-                branch_levels: 2,
-                branch_count: 24,
-                branch_angle_deg: 78.0,
-                gnarliness: 0.15,
-                canopy_density: 0.93,
-                leaf_cluster_size: 0.72,
-                bark_color: Color::rgb(0.20, 0.075, 0.033),
-                leaf_color: Color::rgb(0.022, 0.098, 0.041),
-                leaf_tip_color: Color::rgb(0.083, 0.28, 0.12),
-                ..oak
-            },
-            TreePreset::Ash => Self {
+        match species {
+            Oak => oak,
+            Pine | Sugi => {
+                let pine = Self {
+                    height: 12.0,
+                    trunk_radius: 0.32,
+                    branch_levels: 2,
+                    branch_count: 24,
+                    branch_angle_deg: 78.0,
+                    gnarliness: 0.15,
+                    canopy_density: 0.93,
+                    leaf_cluster_size: 0.72,
+                    bark_color: Color::rgb(0.20, 0.075, 0.033),
+                    leaf_color: Color::rgb(0.022, 0.098, 0.041),
+                    leaf_tip_color: Color::rgb(0.083, 0.28, 0.12),
+                    ..oak
+                };
+                if species == Sugi {
+                    Self {
+                        height: 15.2,
+                        trunk_radius: 0.39,
+                        branch_count: 28,
+                        branch_angle_deg: 71.0,
+                        leaf_cluster_size: 0.94,
+                        ..pine
+                    }
+                } else {
+                    pine
+                }
+            }
+            Ash => Self {
                 height: 11.5,
                 trunk_radius: 0.37,
                 branch_count: 10,
@@ -121,7 +155,7 @@ impl TreeParams {
                 leaf_tip_color: Color::rgb(0.25, 0.50, 0.077),
                 ..oak
             },
-            TreePreset::Aspen => Self {
+            Aspen | Birch => Self {
                 height: 12.5,
                 trunk_radius: 0.21,
                 branch_levels: 2,
@@ -135,11 +169,11 @@ impl TreeParams {
                 leaf_tip_color: Color::rgb(0.44, 0.59, 0.095),
                 ..oak
             },
-            TreePreset::Sakura => Self {
-                height: 6.6,
+            Yamazakura => Self {
+                height: 7.2,
                 trunk_radius: 0.38,
                 branch_count: 10,
-                branch_angle_deg: 73.0,
+                branch_angle_deg: 68.0,
                 gnarliness: 0.72,
                 canopy_density: 0.94,
                 leaf_cluster_size: 0.80,
@@ -148,12 +182,22 @@ impl TreeParams {
                 leaf_tip_color: Color::rgb(0.98, 0.59, 0.72),
                 ..oak
             },
-            TreePreset::Species(species) => species.params(seed),
+            Momiji => Self {
+                height: 5.9,
+                trunk_radius: 0.29,
+                branch_angle_deg: 78.0,
+                gnarliness: 0.78,
+                leaf_cluster_size: 0.76,
+                ..oak
+            },
+            Willow => Self {
+                height: 7.8,
+                branch_count: 9,
+                branch_angle_deg: 75.0,
+                leaf_cluster_size: 1.1,
+                ..oak
+            },
         }
-    }
-
-    pub fn from_species(species: TreeSpecies3d, seed: u64) -> Self {
-        species.params(seed)
     }
 
     fn validate(&self) -> Result<(), TreeGenerationError> {
@@ -205,7 +249,7 @@ impl TreeParams {
         .map(f32::to_bits);
         let source = tree_product_source(&format!(
             "meshes/v1/{:?}/{:016x}/{}/{}/{shape:x?}",
-            self.preset, self.seed, self.branch_levels, self.branch_count,
+            self.species, self.seed, self.branch_levels, self.branch_count,
         ));
         ["bark", "canopy"].map(|part| {
             std::array::from_fn(|level| {
@@ -219,13 +263,13 @@ impl TreeParams {
         let rgb_bits = |color: Color| [color.r, color.g, color.b].map(f32::to_bits);
         let bark = tree_product_source(&format!(
             "bark/v1/{:?}/{:016x}/{:x?}",
-            self.preset,
+            self.species,
             self.seed,
             rgb_bits(self.bark_color),
         ));
         let canopy = tree_product_source(&format!(
             "canopy/v1/{:?}/{:016x}/{:x?}/{:x?}",
-            self.preset,
+            self.species,
             self.seed,
             rgb_bits(self.leaf_color),
             rgb_bits(self.leaf_tip_color),
@@ -292,6 +336,7 @@ pub struct GeneratedTreeLods {
 }
 
 impl GeneratedTreeLods {
+    /// Returns the curve used by the stock tree material, including the default year-round curve.
     pub fn phenology(&self) -> &PhenologyCurve {
         &self.phenology
     }
@@ -406,9 +451,9 @@ impl GeneratedTreeLods {
         Ok(())
     }
 
-    /// Creates the shared bark and canopy hooks with this tree's climate keys.
+    /// Returns the shared wind and seasonal material hook for both bark and canopy.
     #[cfg(feature = "render")]
-    pub fn wind_sway_materials(&self) -> Result<(Material3d, Material3d), MaterialBuildError> {
+    pub fn wind_sway_material(&self) -> Result<Material3d, MaterialBuildError> {
         let material = if let Some(material) = self.seasonal_material.get() {
             material
         } else {
@@ -417,7 +462,7 @@ impl GeneratedTreeLods {
             let material = Material3d::from_cooked_parameters(&shader, &parameters)?;
             self.seasonal_material.get_or_init(|| material)
         };
-        Ok((material.clone(), material.clone()))
+        Ok(material.clone())
     }
 
     /// Uses phase in radians and sway/flutter amplitudes in world meters. Apply the same data
@@ -485,7 +530,7 @@ pub struct ProceduralTree3d {
     lods: GeneratedTreeLods,
 }
 
-/// The shared tree transform and its separately rendered bark and canopy.
+/// The shared tree or grove transform and its separately rendered bark and canopy.
 #[cfg(feature = "render")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProceduralTreeInstance3d {
@@ -510,14 +555,13 @@ pub struct TreeSpawnOptions {
     pub trunk_collider: bool,
 }
 
-/// Tree assets registered in one world. Reuse this to spawn a grove without re-registering assets.
+/// Tree assets registered in one world. Reuse this to spawn individual trees or an instanced grove.
 #[cfg(feature = "render")]
 pub struct PreparedTreeAssets<'a> {
     world: WorldId,
     lods: &'a GeneratedTreeLods,
     default_lods: (LodGroup3d, LodGroup3d),
-    bark_hook: Material3d,
-    canopy_hook: Material3d,
+    wind_hook: Material3d,
 }
 
 #[cfg(feature = "render")]
@@ -534,6 +578,8 @@ pub enum TreeSpawnError {
     MaterialBinding(#[from] MaterialBindingError),
     #[error("tree assets are registered in a different world")]
     WrongWorld,
+    #[error("grove LOD distances must be finite, positive and strictly increasing")]
+    InvalidGroveLodDistances,
     #[cfg(not(feature = "physics"))]
     #[error("trunk colliders require the nara_world_3d physics feature")]
     MissingPhysicsFeature,
@@ -598,7 +644,7 @@ impl ProceduralTree3d {
         }
         let lods = &self.lods;
         let default_lods = lods.to_lod_groups([0.13, 0.041, 0.0])?;
-        let (bark_hook, canopy_hook) = lods.wind_sway_materials()?;
+        let wind_hook = lods.wind_sway_material()?;
         world.init_resource::<Assets<MeshAsset>>();
         world.init_resource::<Assets<ImageAsset>>();
         world.resource_scope(|world, mut server: Mut<AssetServer>| {
@@ -614,8 +660,7 @@ impl ProceduralTree3d {
             world: world.id(),
             lods,
             default_lods,
-            bark_hook,
-            canopy_hook,
+            wind_hook,
         })
     }
 
@@ -667,7 +712,7 @@ impl ProceduralTree3d {
             include_str!("trees/seasonal.3d.wesl"),
             Some(&TreePhenologyParameters::parameter_layout().expect("tree uniform layout")),
             Material3dOptions {
-                vertex_bounds_padding: 1.75,
+                vertex_bounds_padding: WIND_BOUNDS_PADDING,
                 ..Default::default()
             },
         )?;
@@ -708,7 +753,7 @@ impl ProceduralTree3d {
         })?;
         Ok(GeneratedTreeLods {
             skeleton,
-            phenology: PhenologyCurve::for_preset(params.preset),
+            phenology: params.phenology.unwrap_or_default(),
             #[cfg(feature = "render")]
             seasonal_material: OnceLock::new(),
             bark: [bark0, bark1, bark2].map(Arc::new),
@@ -771,7 +816,7 @@ impl PreparedTreeAssets<'_> {
                 Mesh3d::from(Arc::clone(&lods.bark[0])),
                 lods.bark_material(),
                 bark_lods,
-                self.bark_hook.clone(),
+                self.wind_hook.clone(),
                 wind,
             ))
             .id();
@@ -781,8 +826,59 @@ impl PreparedTreeAssets<'_> {
                 Mesh3d::from(Arc::clone(&lods.canopy[0])),
                 lods.canopy_material(),
                 canopy_lods,
-                self.canopy_hook.clone(),
+                self.wind_hook.clone(),
                 wind,
+            ))
+            .id();
+        Ok(ProceduralTreeInstance3d { root, bark, canopy })
+    }
+
+    /// Spawns one instanced bark batch and one canopy batch under a shared local transform.
+    /// The two distances start the middle and far LOD bands, in world meters. To animate a
+    /// record, set its `custom` data with [`GeneratedTreeLods::wind_sway_instance`].
+    pub fn spawn_grove(
+        &self,
+        world: &mut World,
+        instances: MultiMesh3dInstances,
+        lod_distances: [f32; 2],
+    ) -> Result<ProceduralTreeInstance3d, TreeSpawnError> {
+        if world.id() != self.world {
+            return Err(TreeSpawnError::WrongWorld);
+        }
+        let [middle, far] = lod_distances;
+        if !(middle > 0.0 && far > middle && far.is_finite()) {
+            return Err(TreeSpawnError::InvalidGroveLodDistances);
+        }
+        let batch = |meshes: &[Arc<MeshAsset>; 3], instances| {
+            let [near, middle, far] = meshes;
+            let mut batch = MultiMesh3d::from_mesh(Arc::clone(near), instances);
+            batch.lods = [middle, far]
+                .into_iter()
+                .zip(lod_distances)
+                .map(|(mesh, min_distance)| MultiMeshLod3d {
+                    mesh: Arc::clone(mesh).into(),
+                    min_distance,
+                    max_screen_fraction: None,
+                })
+                .collect();
+            batch.displacement_margin = WIND_BOUNDS_PADDING;
+            batch
+        };
+        let root = world.spawn(Transform3d::IDENTITY).id();
+        let bark = world
+            .spawn((
+                ChildOf(root),
+                batch(self.lods.bark(), instances.clone()),
+                self.lods.bark_material(),
+                self.wind_hook.clone(),
+            ))
+            .id();
+        let canopy = world
+            .spawn((
+                ChildOf(root),
+                batch(self.lods.canopy(), instances),
+                self.lods.canopy_material(),
+                self.wind_hook.clone(),
             ))
             .id();
         Ok(ProceduralTreeInstance3d { root, bark, canopy })
@@ -927,10 +1023,10 @@ mod wind_render_tests {
             height: 6.4,
             branch_levels: 2,
             branch_count: 10,
-            ..TreeParams::from_preset(TreePreset::Oak, 42)
+            ..TreeParams::from_species(TreeSpecies3d::Oak, 42)
         })
         .unwrap();
-        let (bark, canopy) = tree.wind_sway_materials().unwrap();
+        let wind_hook = tree.wind_sway_material().unwrap();
         let mut renderer = Renderer::new(gpu.clone());
         renderer
             .passes_mut()
@@ -993,7 +1089,7 @@ mod wind_render_tests {
                     .spawn((
                         Mesh3d::from_mesh(tree.bark()[0].clone()),
                         tree.bark_material(),
-                        bark.clone(),
+                        wind_hook.clone(),
                         sway,
                         pose,
                     ))
@@ -1002,7 +1098,7 @@ mod wind_render_tests {
                     .spawn((
                         Mesh3d::from_mesh(tree.canopy()[0].clone()),
                         canopy_material,
-                        canopy.clone(),
+                        wind_hook.clone(),
                         sway,
                         pose,
                     ))
@@ -1147,19 +1243,15 @@ mod wind_render_tests {
 #[test]
 fn missing_canopy_keeps_phenology_update_atomic() {
     let mut world = World::new();
-    let tree = ProceduralTree3d::new(&TreeParams::from_preset(TreePreset::Oak, 12)).unwrap();
-    let (bark_material, _) = tree.lods.wind_sway_materials().unwrap();
+    let tree = ProceduralTree3d::new(&TreeParams::from_species(TreeSpecies3d::Oak, 12)).unwrap();
+    let bark_material = tree.lods.wind_sway_material().unwrap();
     let generation = bark_material.material_gen();
     let root = world.spawn_empty().id();
     let bark = world.spawn(bark_material).id();
     let canopy = world.spawn_empty().id();
     let instance = ProceduralTreeInstance3d { root, bark, canopy };
     let update = |world: &mut World| {
-        ProceduralTree3d::set_phenology(
-            instance,
-            world,
-            PhenologyCurve::for_preset(TreePreset::Pine),
-        )
+        ProceduralTree3d::set_phenology(instance, world, TreeSpecies3d::Pine.phenology())
     };
     assert!(
         matches!(update(&mut world), Err(TreeSpawnError::MissingDrawMaterial(entity)) if entity == canopy)

@@ -74,7 +74,7 @@ pub(super) fn declare(
             .chain(locals.into_iter().flat_map(|locals| &locals.matrices));
         frusta.extend(matrices.copied().filter_map(|projection| {
             Frustum::from_clip_matrix(projection.relative)
-                .map(|frustum| (view.layers, frustum, projection.origin))
+                .map(|frustum| (&view.visibility, frustum, projection.origin))
         }));
     }
     for draw in &scene.instances.draws {
@@ -86,8 +86,8 @@ pub(super) fn declare(
         let custom = custom_targets(material);
         if (targets.clone().next().is_some() || custom_targets(material).next().is_some())
             && shadows::casts_shadow(scene, draw)
-            && frusta.iter().any(|(layers, frustum, origin)| {
-                layers.intersects(draw.layers)
+            && frusta.iter().any(|(visibility, frustum, origin)| {
+                visibility.includes(draw)
                     && draw
                         .bounds
                         .and_then(|bounds| bounds.transformed(Affine3A::from_translation(-*origin)))

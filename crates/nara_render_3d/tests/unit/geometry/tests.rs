@@ -53,7 +53,7 @@ fn rounded_primitives_reject_unusable_inputs_and_duplicate_the_uv_seam() {
     assert!(capsule(1.0, 1.0, 8, u32::MAX).is_err());
     assert!(matches!(
         sphere(f32::from_bits(1), 8, 8),
-        Err(PrimitiveMeshError::CollapsedTriangle(_))
+        Err(MeshBuilderError::DegenerateTriangle(_))
     ));
 
     let sphere = sphere(1.0, 8, 8).unwrap();
@@ -144,10 +144,7 @@ fn added_primitives_validate_dimensions_and_tessellation_before_allocating() {
         icosphere(1.0, 31),
         icosphere(1.0, u32::MAX),
     ] {
-        assert!(matches!(
-            invalid,
-            Err(PrimitiveMeshError::TessellationLimit)
-        ));
+        assert!(matches!(invalid, Err(MeshBuilderError::TessellationLimit)));
     }
 }
 

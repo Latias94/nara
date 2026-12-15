@@ -12,6 +12,13 @@ use super::*;
 fn settings_require_positive_finite_parameters() {
     let defaults = GtaoSettings::default();
     assert!(defaults.is_active());
+    assert!(
+        !GtaoSettings {
+            enabled: false,
+            ..defaults
+        }
+        .is_active()
+    );
     for disabled in [0.0, -1.0, f32::INFINITY, f32::NAN] {
         assert!(
             !GtaoSettings {
@@ -63,6 +70,7 @@ fn reconstruction_uses_the_captured_projection_and_offset_viewport() {
             load: ViewLoadOp::Load,
         };
         let settings = GtaoSettings {
+            enabled: true,
             radius: 1.8,
             intensity: 1.2,
         };

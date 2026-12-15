@@ -1,12 +1,6 @@
 //! Seasonal atmosphere, responsive lighting, and the main view's post-process stack.
 
-use nara::{
-    asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
-    core::LinearRgb,
-    prelude::*,
-    render_core::RenderTarget,
-    render_wgpu::desktop::DesktopPresentation,
-};
+use nara::{prelude::*, render_wgpu::desktop::DesktopPresentation};
 
 use crate::{
     DemoResult,
@@ -190,6 +184,7 @@ pub fn install_camera_effects(world: &mut World, camera: Entity) {
             ..Default::default()
         },
         GtaoSettings {
+            enabled: true,
             radius: 1.65,
             intensity: 0.68,
         },

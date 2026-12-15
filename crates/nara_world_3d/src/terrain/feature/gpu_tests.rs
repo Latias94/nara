@@ -25,6 +25,56 @@ use crate::Heightfield3dAsset;
 use super::{Terrain3d, TerrainFeature3d, TerrainUniform};
 
 #[test]
+fn rejected_runtime_splat_falls_back_until_the_grid_is_repaired() {
+    use nara_core::Affine3A;
+    use nara_render_data::{TerrainMaterialSplat3d, TerrainSplatTexel3d};
+
+    let mut terrain = Terrain3d::new(Heightfield3dAsset::flat(3, 3, Vec2::ONE, 1.0).unwrap());
+    terrain.settings.material_splat = Some(
+        TerrainMaterialSplat3d::try_new(
+            1,
+            1,
+            [TerrainSplatTexel3d {
+                indices: [15, 0, 0, 0],
+                weights: [255, 0, 0, 0],
+            }],
+        )
+        .unwrap(),
+    );
+    let mut world = World::new();
+    let entity = world.spawn(terrain).id();
+    let mut feature = TerrainFeature3d::default();
+    let capture = |feature: &mut TerrainFeature3d, world: &World| {
+        feature.extraction.surfaces = vec![
+            crate::gpu::Surface::new(
+                entity,
+                world.get::<Terrain3d>(entity).unwrap().clone(),
+                Affine3A::IDENTITY,
+            )
+            .unwrap(),
+        ];
+        feature.validate_extracted_splats(world);
+        feature.extraction.surfaces[0]
+            .component
+            .settings
+            .material_splat
+            .is_some()
+    };
+    assert!(!capture(&mut feature, &world));
+    assert!(!capture(&mut feature, &world));
+    assert_eq!(feature.warned_splats.len(), 1);
+
+    world
+        .get_mut::<Terrain3d>(entity)
+        .unwrap()
+        .settings
+        .layers
+        .resize(16, Default::default());
+    assert!(capture(&mut feature, &world));
+    assert!(feature.warned_splats.is_empty());
+}
+
+#[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn terrain_top_four_and_height_weights_match_scalar_reference() {
     use std::time::Duration;

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use nara_asset::AssetProductRef;
+use nara_asset::{AssetProductRef, AssetSlot, image::ImageAsset};
 use nara_ecs::Component;
 use nara_render_data::{Terrain3dSource, TerrainLayer3d, TerrainMaterialSet3d, TerrainSettings3d};
 use nara_scene::spatial::Transform3d;
@@ -18,10 +18,14 @@ pub(crate) use textures::install_images;
 pub use feature::TerrainFeature3d;
 
 pub(crate) fn layer_texture_refs(layer: &TerrainLayer3d) -> [Option<AssetProductRef>; 3] {
+    layer_texture_slots(layer).map(|slot| slot.and_then(AssetSlot::product_ref))
+}
+
+fn layer_texture_slots(layer: &TerrainLayer3d) -> [Option<&AssetSlot<ImageAsset>>; 3] {
     [
-        layer.base_color_texture,
-        layer.normal_texture,
-        layer.roughness_ao_texture,
+        layer.albedo_texture.as_ref(),
+        layer.normal_texture.as_ref(),
+        layer.ao_roughness_height_texture.as_ref(),
     ]
 }
 

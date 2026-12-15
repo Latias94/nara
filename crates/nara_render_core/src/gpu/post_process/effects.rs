@@ -177,6 +177,28 @@ impl GradingLut {
 }
 
 impl ColorGrading {
+    const MAX_CACHED_LUTS: usize = 32;
+
+    fn trim_luts(&mut self, max: usize) {
+        while self.luts.len() > max {
+            let Some((&oldest, _)) = self
+                .luts
+                .iter()
+                .filter(|(_, (_, (used_frame, _)))| *used_frame != self.effect.frame)
+                .min_by_key(|(_, (_, used))| *used)
+            else {
+                // Every remaining LUT is needed by the submission currently being encoded.
+                break;
+            };
+            let (evicted, _) = self.luts.remove(&oldest).unwrap();
+            if let Some(native) = &mut self.effect.native {
+                native
+                    .bindings
+                    .retain(|key| !key.extra.contains(&evicted.view));
+            }
+        }
+    }
+
     fn lut_view(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -201,22 +223,11 @@ impl ColorGrading {
             }
             Some(image) => LutKey::Resident(side, image.content_hash()),
         };
+        let domain = lut.map_or(0.0, |lut| 1.0 + f32::from(lut.domain == LutDomain::Srgb));
         let frame = self.effect.frame;
-        while self.luts.len() >= 32 && !self.luts.contains_key(&key) {
-            let Some((&oldest, _)) = self
-                .luts
-                .iter()
-                .filter(|(_, (_, (used_frame, _)))| *used_frame != frame)
-                .min_by_key(|(_, (_, used))| *used)
-            else {
-                break;
-            };
-            let (evicted, _) = self.luts.remove(&oldest).unwrap();
-            if let Some(native) = &mut self.effect.native {
-                native
-                    .bindings
-                    .retain(|key| !key.extra.contains(&evicted.view));
-            }
+        let has_image = image.is_some();
+        if !self.luts.contains_key(&key) {
+            self.trim_luts(Self::MAX_CACHED_LUTS - 1);
         }
         self.lut_use += 1;
         let (resident, used) = self
@@ -224,10 +235,9 @@ impl ColorGrading {
             .entry(key)
             .or_insert_with(|| (GradingLut::new(context, side), (0, 0)));
         *used = (frame, self.lut_use);
-        if let Some(image) = image {
+        if let Some(image) = self.images[index].as_ref().filter(|_| has_image) {
             resident.upload(context, image);
         }
-        let domain = lut.map_or(0.0, |lut| 1.0 + f32::from(lut.domain == LutDomain::Srgb));
         (resident.view.clone(), domain)
     }
 }
@@ -252,6 +262,7 @@ impl PostProcessPass for ColorGrading {
 
     fn begin_frame(&mut self) {
         self.effect.frame = self.effect.frame.saturating_add(1);
+        self.trim_luts(Self::MAX_CACHED_LUTS);
         if let Some(native) = &mut self.effect.native {
             native
                 .bindings

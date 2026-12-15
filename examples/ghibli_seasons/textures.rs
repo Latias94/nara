@@ -1,6 +1,6 @@
 //! Tileable pigment, relief and channel packing. All painter coordinates repeat at one tile.
 use crate::{DemoResult, world_layout::smoothstep};
-use nara::{asset::AssetProductRef, prelude::*};
+use nara::{asset::AssetSlot, prelude::*};
 use std::f32::consts::TAU;
 
 fn hash(x: u32, y: u32, seed: u32) -> f32 {
@@ -139,7 +139,7 @@ fn dab(i: usize, x: u32, y: u32, n: u32) -> (Vec3, f32, f32, f32) {
     (color * tone, relief, rough, ao)
 }
 
-pub(super) fn synthesize(world: &mut World, i: usize) -> DemoResult<[AssetProductRef; 3]> {
+pub(super) fn synthesize(i: usize) -> DemoResult<[AssetSlot<ImageAsset>; 3]> {
     let n = if i < 6 { 256 } else { 128 };
     let texels: Vec<_> = (0..n * n).map(|k| dab(i, k % n, k / n, n)).collect();
     let [mut base, mut normals, mut data] =
@@ -161,41 +161,38 @@ pub(super) fn synthesize(world: &mut World, i: usize) -> DemoResult<[AssetProduc
                 .to_array()
                 .map(byte),
         );
-        // Terrain uses roughness/AO/height, while the standard surface expects ORM.
-        data.extend(if i >= 6 {
-            [byte(r), byte(ao), byte(h), 255]
+        let blue = if i >= 6 {
+            byte(h)
+        } else if i == 4 {
+            224
         } else {
-            [byte(ao), byte(r), if i == 4 { 224 } else { 0 }, 255]
-        });
+            0
+        };
+        data.extend([byte(ao), byte(r), blue, 255]);
     }
-    let mut register = |channel, space, pixels| -> DemoResult<AssetProductRef> {
-        let slot = i * 3 + channel;
-        let reference =
-            AssetProductRef::primary(format!("0193b721-d001-7000-8312-{slot:012x}").parse()?);
-        let handle = world
-            .resource_mut::<AssetServer>()
-            .reserve_product::<ImageAsset>(reference)?;
-        world.resource_mut::<Assets<ImageAsset>>().insert(
-            handle,
-            ImageAsset::new(ImageExtent::new(n, n), ImageFormat::Rgba8, space, pixels)?,
-        );
-        Ok(reference)
+    let inline = |space, pixels| -> DemoResult<AssetSlot<ImageAsset>> {
+        Ok(AssetSlot::inline(ImageAsset::new(
+            ImageExtent::new(n, n),
+            ImageFormat::Rgba8,
+            space,
+            pixels,
+        )?))
     };
     Ok([
-        register(0usize, ImageColorSpace::Srgb, base)?,
-        register(1, ImageColorSpace::Linear, normals)?,
-        register(2, ImageColorSpace::Linear, data)?,
+        inline(ImageColorSpace::Srgb, base)?,
+        inline(ImageColorSpace::Linear, normals)?,
+        inline(ImageColorSpace::Linear, data)?,
     ])
 }
 
-pub(crate) fn ground_layer(world: &mut World, index: usize) -> DemoResult<TerrainLayer3d> {
-    let [base, normal, data] = synthesize(world, 6 + index)?;
+pub(crate) fn ground_layer(index: usize) -> DemoResult<TerrainLayer3d> {
+    let [albedo, normal, ao_roughness_height] = synthesize(6 + index)?;
     Ok(TerrainLayer3d {
         base_color: Color::WHITE,
         roughness: 1.0,
-        base_color_texture: Some(base),
+        albedo_texture: Some(albedo),
         normal_texture: Some(normal),
-        roughness_ao_texture: Some(data),
+        ao_roughness_height_texture: Some(ao_roughness_height),
         uv_scale: [0.29, 0.46, 0.69, 0.53, 0.17, 0.22, 0.62, 0.31][index],
         litter_receptivity: [0.58, 0.49, 0.14, 0.24, 0.18, 0.9, 1.0, 0.07][index],
         snow_receptivity: [1.0, 0.89, 0.3, 0.68, 0.55, 1.0, 0.95, 1.0][index],

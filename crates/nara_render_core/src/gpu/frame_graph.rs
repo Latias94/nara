@@ -307,62 +307,62 @@ fn declare_views(
         let viewport = view.viewport;
         let replaces_raster = !matches!(view.load, ViewLoadOp::Load)
             && Some(viewport) == crate::ViewportRect::from_extent(extent);
+        if isolated && !replaces_raster && matches!(view.load, ViewLoadOp::Clear(_)) {
+            color = graph.next_version(color);
+            last = Some(graph.add_pass(
+                PassId("nara.view.clear"),
+                FrameNode::Clear(Some(index)),
+                &[],
+                &[color],
+                last.as_slice(),
+            ));
+        }
+        let raster = if isolated && !full_clear {
+            graph.transient(
+                "post.camera",
+                PooledTextureDescriptor::target(extent, scene_format),
+            )
+        } else {
+            color
+        };
+        let seed = isolated && !full_clear && !matches!(view.load, ViewLoadOp::Clear(_));
+        if seed {
+            last = Some(graph.add_pass(
+                PassId("nara.view.layer_clear"),
+                FrameNode::ClearTransparent,
+                &[],
+                &[raster],
+                last.as_slice(),
+            ));
+        }
+        // Plan against an independent layer. Load still means source-over when the layer
+        // rejoins the display raster, including when camera viewports overlap.
+        let view_graph = declare_one_view(
+            &mut graph,
+            &mut shared_transients,
+            &mut view_keys,
+            &mut pipeline_view_counts,
+            ViewDescription {
+                world,
+                packet,
+                device,
+                extent,
+                scene_format,
+                passes,
+                index,
+                view,
+                shared_consumers: &shared_consumers[index],
+                target_consumers,
+                effects,
+                history: &mut history,
+                submission,
+                submission_textures: &mut submission_textures,
+                isolated,
+                color: raster,
+                last,
+            },
+        )?;
         if isolated {
-            if !replaces_raster && matches!(view.load, ViewLoadOp::Clear(_)) {
-                color = graph.next_version(color);
-                last = Some(graph.add_pass(
-                    PassId("nara.view.clear"),
-                    FrameNode::Clear(Some(index)),
-                    &[],
-                    &[color],
-                    last.as_slice(),
-                ));
-            }
-            let raster = if full_clear {
-                scene
-            } else {
-                graph.transient(
-                    "post.camera",
-                    PooledTextureDescriptor::target(extent, scene_format),
-                )
-            };
-            let seed = !full_clear && !matches!(view.load, ViewLoadOp::Clear(_));
-            if seed {
-                last = Some(graph.add_pass(
-                    PassId("nara.view.layer_clear"),
-                    FrameNode::ClearTransparent,
-                    &[],
-                    &[raster],
-                    last.as_slice(),
-                ));
-            }
-            // Plan against an independent layer. Load still means source-over when the layer
-            // rejoins the display raster, including when camera viewports overlap.
-            let view_graph = declare_one_view(
-                &mut graph,
-                &mut shared_transients,
-                &mut view_keys,
-                &mut pipeline_view_counts,
-                ViewDescription {
-                    world,
-                    packet,
-                    device,
-                    extent,
-                    scene_format,
-                    passes,
-                    index,
-                    view,
-                    shared_consumers: &shared_consumers[index],
-                    target_consumers,
-                    effects,
-                    history: &mut history,
-                    submission,
-                    submission_textures: &mut submission_textures,
-                    isolated,
-                    color: raster,
-                    last,
-                },
-            )?;
             let mut chain = PostChain {
                 graph: &mut graph,
                 extent,
@@ -424,31 +424,7 @@ fn declare_views(
                 (merged, Some(merge))
             };
         } else {
-            (color, last) = declare_one_view(
-                &mut graph,
-                &mut shared_transients,
-                &mut view_keys,
-                &mut pipeline_view_counts,
-                ViewDescription {
-                    world,
-                    packet,
-                    device,
-                    extent,
-                    scene_format,
-                    passes,
-                    index,
-                    view,
-                    shared_consumers: &shared_consumers[index],
-                    target_consumers,
-                    effects,
-                    history: &mut history,
-                    submission,
-                    submission_textures: &mut submission_textures,
-                    isolated,
-                    color,
-                    last,
-                },
-            )?;
+            (color, last) = view_graph;
         }
     }
     Ok(DeclaredViews {

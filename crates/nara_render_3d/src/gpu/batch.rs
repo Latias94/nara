@@ -7,7 +7,6 @@ use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderTarget, RenderViewId, gpu::WgpuRenderError,
 };
 
-use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
 use crate::{CameraShading3d, Material3d, RenderFeature3d};
@@ -17,7 +16,7 @@ use super::{
     instances::Draw,
     local_shadows::LocalShadows,
     pipeline::FrameMaterial,
-    scene::{Camera, Scene},
+    scene::{Camera, Scene, ViewVisibility},
     schedule::StageNeeds,
     shadows::Cascades,
 };
@@ -130,7 +129,6 @@ impl ViewDraws {
             };
             let slot = self.views.len();
             let shading = settings.map_or(CameraShading3d::Lit, |view| view.shading);
-            let layers = settings.map_or(RenderLayers::DEFAULT, |view| view.layers);
             if self.batches.len() == slot {
                 self.batches
                     .try_reserve(1)
@@ -139,7 +137,7 @@ impl ViewDraws {
                     camera,
                     frustum,
                     shading,
-                    layers,
+                    visibility: ViewVisibility::default(),
                     batches: Vec::new(),
                     outlines: Vec::new(),
                     scene_color_opaque: 0,
@@ -165,7 +163,9 @@ impl ViewDraws {
             batches.camera = camera;
             batches.frustum = frustum;
             batches.shading = shading;
-            batches.layers = layers;
+            batches.visibility = settings
+                .map(|view| view.visibility.clone())
+                .unwrap_or_default();
             batches.cascades.take();
             batches.feature_casters = false;
             batches.feature_lighting = false;
@@ -178,7 +178,7 @@ impl ViewDraws {
                     view.id,
                     camera,
                     frustum,
-                    layers,
+                    &batches.visibility,
                     culling.as_mut(),
                 ),
                 shading,
@@ -403,12 +403,12 @@ impl ViewDraws {
             let mut plans = scene.view_order.iter().filter_map(|&id| {
                 let view = self.view(id).ok()?;
                 let plan = view.local_shadows(scene, id, max_dimension)?;
-                Some((id, view.layers, &plan.light_tiles))
+                Some((id, &view.visibility, &plan.light_tiles))
             });
-            let (first, layers, lights) = plans.next()?;
+            let (first, visibility, lights) = plans.next()?;
             plans
-                .all(|(_, other_layers, other_lights)| {
-                    layers == other_layers && lights == other_lights
+                .all(|(_, other_visibility, other_lights)| {
+                    visibility == other_visibility && lights == other_lights
                 })
                 .then_some(first)
         })
@@ -419,7 +419,7 @@ pub(super) struct ViewBatches {
     pub(super) camera: Camera,
     pub(super) frustum: Frustum,
     pub(super) shading: CameraShading3d,
-    pub(super) layers: RenderLayers,
+    pub(super) visibility: ViewVisibility,
     pub(super) has_decal_exclusions: bool,
     pub(super) uses_scene_color: bool,
     pub(super) stock_transmission: bool,
@@ -553,7 +553,7 @@ impl ViewBatches {
                 Cascades::new(
                     scene,
                     self.camera,
-                    self.layers,
+                    &self.visibility,
                     resolution,
                     &self.feature_caster_bounds,
                 )
@@ -573,7 +573,7 @@ impl ViewBatches {
         self.local_shadows
             .get_or_init(|| {
                 LocalShadows::new(
-                    scene.lighting(self.layers),
+                    scene.lighting(self.visibility.layers),
                     self.camera.relative_origin(
                         scene
                             .views

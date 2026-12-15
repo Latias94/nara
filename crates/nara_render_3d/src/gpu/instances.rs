@@ -314,7 +314,7 @@ impl InstanceTable {
             let lods = if result.is_ok() {
                 std::mem::take(&mut self.lods)
             } else {
-                LodFrame::default()
+                self.lods.take_history()
             };
             *self = Self {
                 stamp: Some(stamp),
@@ -369,36 +369,40 @@ impl InstanceTable {
         }
         let mut lods = std::mem::take(&mut self.lods);
         lods.begin();
-        for (entity, group, transform, visibility) in lod_groups.iter(world) {
-            if !visibility.get() {
-                continue;
-            }
-            let layers = entity.get::<RenderLayers>().copied().unwrap_or_default();
-            let authored = entity
-                .get::<Mesh3d>()
-                .and_then(|mesh| self.mesh_snapshots.resolve(world, &mesh.0));
-            lods.prepare_group(world, views, entity, group, transform, layers);
-            for &request in lods.requests() {
-                let selected = lods.draw(request.variant);
-                if let Some(mesh) = selected.map(|draw| &draw.mesh).or(authored.as_ref()) {
-                    self.extract_draw(
-                        world,
-                        DrawSource {
-                            entity,
-                            mesh,
-                            transform: transform.affine(),
-                            layers,
-                            request,
-                            lod_group: true,
-                            override_material: selected.and_then(|draw| draw.material.as_ref()),
-                            multi: None,
-                        },
-                    )?;
+        let lod_result: Result<(), &'static str> = (|| {
+            for (entity, group, transform, visibility) in lod_groups.iter(world) {
+                if !visibility.get() {
+                    continue;
+                }
+                let layers = entity.get::<RenderLayers>().copied().unwrap_or_default();
+                let authored = entity
+                    .get::<Mesh3d>()
+                    .and_then(|mesh| self.mesh_snapshots.resolve(world, &mesh.0));
+                lods.prepare_group(world, views, entity, group, transform, layers);
+                for &request in lods.requests() {
+                    let selected = lods.draw(request.variant);
+                    if let Some(mesh) = selected.map(|draw| &draw.mesh).or(authored.as_ref()) {
+                        self.extract_draw(
+                            world,
+                            DrawSource {
+                                entity,
+                                mesh,
+                                transform: transform.affine(),
+                                layers,
+                                request,
+                                lod_group: true,
+                                override_material: selected.and_then(|draw| draw.material.as_ref()),
+                                multi: None,
+                            },
+                        )?;
+                    }
                 }
             }
-        }
-        lods.finish(views);
+            Ok(())
+        })();
+        lods.finish_prepare();
         self.lods = lods;
+        lod_result?;
 
         let mut multi = std::mem::take(&mut self.multi);
         let result = multi.extract(world, self);

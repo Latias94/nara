@@ -1,12 +1,6 @@
 use std::{f32::consts::FRAC_PI_2, sync::Arc};
 
-use nara::{
-    asset::model::{Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes},
-    core::Vec4,
-    prelude::*,
-    render_wgpu::post_process::HdrSettings,
-    render3d::{EnvironmentSettings3d, NotShadowCaster, geometry},
-};
+use nara::prelude::*;
 
 use crate::DemoResult;
 
@@ -268,6 +262,7 @@ pub(crate) fn build(world: &mut World, kit: &Kit, target: RenderTarget) -> DemoR
                 ..Default::default()
             },
             GtaoSettings {
+                enabled: true,
                 radius: 0.75,
                 intensity: 0.85,
             },

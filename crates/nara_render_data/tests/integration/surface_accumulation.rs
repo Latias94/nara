@@ -72,13 +72,21 @@ fn surface_accumulation_components_round_trip_and_require_volume_transforms() {
             ..accumulation
         }
         .validate()
+        .is_ok()
+    );
+    assert!(
+        SurfaceAccumulation3d {
+            accumulation_seconds: Vec4::new(0.0, -1.0, 0.0, 0.0),
+            ..accumulation
+        }
+        .validate()
         .is_err()
     );
 }
 
 #[test]
 fn indexed_terrain_material_set_round_trips_with_source_and_checks_palette_bounds() {
-    let splat = TerrainMaterialSplat3d::new(
+    let splat = TerrainMaterialSplat3d::try_new(
         2,
         1,
         [
@@ -91,7 +99,8 @@ fn indexed_terrain_material_set_round_trips_with_source_and_checks_palette_bound
                 weights: [1, 0, 30, 5],
             },
         ],
-    );
+    )
+    .unwrap();
     assert_eq!(splat.texels.0[..2], [0x0f09_0400, 0x6433_0a18]);
     let mut set = TerrainMaterialSet3d {
         layers: vec![TerrainLayer3d::default(); 16],
@@ -116,4 +125,30 @@ fn indexed_terrain_material_set_round_trips_with_source_and_checks_palette_bound
     set.layers.pop();
     set.splat.as_mut().unwrap().rows = 3;
     assert!(set.validate().is_err());
+}
+
+#[test]
+fn terrain_splat_constructor_requires_exactly_one_bounded_grid() {
+    use std::cell::Cell;
+
+    let sample = TerrainSplatTexel3d {
+        indices: [0, 255, 255, 255],
+        weights: [255, 0, 0, 0],
+    };
+    let limit = TerrainMaterialSplat3d::MAX_TEXELS;
+    let splat =
+        TerrainMaterialSplat3d::try_new(128, 256, std::iter::repeat_n(sample, limit as usize))
+            .unwrap();
+    assert_eq!(splat.texels.0.len(), limit as usize * 2);
+    assert!(splat.validate(1).is_ok());
+
+    for (columns, rows) in [(0, 1), (1, 0), (limit + 1, 1), (u32::MAX, 2)] {
+        let samples = std::iter::from_fn(|| panic!("dimensions must be checked first"));
+        assert!(TerrainMaterialSplat3d::try_new(columns, rows, samples).is_err());
+    }
+    assert!(TerrainMaterialSplat3d::try_new(2, 1, [sample]).is_err());
+    let reads = Cell::new(0);
+    let samples = std::iter::repeat(sample).inspect(|_| reads.set(reads.get() + 1));
+    assert!(TerrainMaterialSplat3d::try_new(2, 1, samples).is_err());
+    assert_eq!(reads.get(), 3);
 }

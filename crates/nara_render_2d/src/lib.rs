@@ -51,8 +51,10 @@ pub mod prelude {
     };
     #[cfg(feature = "runtime")]
     pub use crate::camera::{Camera2d, Camera2dPlugin, ParallaxLayer2d};
+    #[cfg(any(feature = "sprites", feature = "tiles"))]
+    pub use crate::material::SpriteMaterial;
     #[cfg(feature = "material")]
-    pub use crate::material::SamplerDescriptor;
+    pub use crate::material::{SpriteMaterialAsset, prelude::*};
     #[cfg(all(feature = "sprites", feature = "image-runtime"))]
     pub use crate::mesh2d::Mesh2dSourceHydrationPlugin;
     #[cfg(feature = "sprite-source-hydration")]
@@ -88,7 +90,7 @@ pub mod prelude {
             ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterState2d, ParticlePlugin,
             ParticleRange2d, ParticleSizeRamp2d, ParticleSizeStop2d,
         },
-        sprite::{NineSlice, Sprite, SpriteMaterial, SpriteScaleMode},
+        sprite::{NineSlice, Sprite, SpriteScaleMode},
     };
     #[cfg(feature = "image")]
     pub use nara_render_core::image::ImageAsset;

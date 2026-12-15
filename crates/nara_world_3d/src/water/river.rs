@@ -29,7 +29,7 @@ pub(super) const GRID_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::V
 
 pub(super) struct RiverRibbon {
     pub authored: River3d,
-    pub anchor: Vec3,
+    pub anchor: [f64; 3],
     pub bounds: Aabb3d,
     vertices: Vec<Vertex>,
     indices: Vec<u32>,
@@ -45,8 +45,7 @@ pub(super) struct RiverBuffers {
 
 impl RiverRibbon {
     pub fn new(river: &River3d) -> Option<Self> {
-        let points = river.stations()?;
-        let anchor = points.first()?.position;
+        let (anchor, points) = river.local_stations()?;
         if points.len() > u32::MAX as usize / (CROSS_SECTIONS as usize * 6) {
             return None;
         }
@@ -71,8 +70,7 @@ impl RiverRibbon {
             distance += point.position.distance(previous.position);
             for j in 0..=CROSS_SECTIONS {
                 let cross = 2.0 * j as f32 / CROSS_SECTIONS as f32 - 1.0;
-                let position =
-                    point.position - anchor + side * (point.half_width.max(0.01) * cross);
+                let position = point.position + side * (point.half_width.max(0.01) * cross);
                 min = min.min(position);
                 max = max.max(position);
                 vertices.push(Vertex {
@@ -160,3 +158,7 @@ impl RiverRibbon {
         Ok(buffers)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/water_river.rs"]
+mod tests;

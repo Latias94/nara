@@ -10,7 +10,7 @@ use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
 use crate::gpu::{finite, texture_layout};
 
-use super::{AccumulationFrame, HeightFrame};
+use super::{AccumulationFrame, FALLBACK_HEIGHT, HeightFrame};
 
 const SHADER: &str = include_str!("../../shaders/world3d/surface_accumulation.wesl");
 const DIRTY_CASCADES: [u32; 3] = [0, 1, 2];
@@ -224,7 +224,6 @@ pub(super) struct AccumulationGpu {
     height_buffer: Option<(Arc<[f32]>, wgpu::Buffer)>,
     height_groups: HashMap<GpuAllocationId, wgpu::BindGroup>,
     coverage_groups: HashMap<CoverageBinding, wgpu::BindGroup>,
-    snapshots: HashMap<GpuAllocationId, AccumulationFrame>,
 }
 
 impl AccumulationGpu {
@@ -280,7 +279,6 @@ impl AccumulationGpu {
             height_buffer: None,
             height_groups: HashMap::new(),
             coverage_groups: HashMap::new(),
-            snapshots: HashMap::new(),
         }
     }
 
@@ -290,6 +288,7 @@ impl AccumulationGpu {
         height: Option<&HeightFrame>,
         frame: Option<AccumulationFrame>,
         sources: &[Source],
+        snapshots: &mut HashMap<GpuAllocationId, AccumulationFrame>,
     ) -> Result<(), WgpuRenderError> {
         self.height_groups.retain(|id, _| id.is_live());
         self.coverage_groups.retain(|key, _| {
@@ -301,7 +300,7 @@ impl AccumulationGpu {
             .map(|height| self.record_height(gpu, height))
             .transpose()?;
         if let Some(frame) = frame {
-            self.record_coverage(gpu, frame, sources, height.zip(height_view))?;
+            self.record_coverage(gpu, frame, sources, height.zip(height_view), snapshots)?;
         }
         Ok(())
     }
@@ -366,13 +365,17 @@ impl AccumulationGpu {
         frame: AccumulationFrame,
         sources: &[Source],
         height: Option<(&HeightFrame, (GpuAllocationId, wgpu::TextureView))>,
+        snapshots: &mut HashMap<GpuAllocationId, AccumulationFrame>,
     ) -> Result<(), WgpuRenderError> {
         let previous = gpu.previous(WorldFieldShared::ACCUMULATION)?;
         let previous_id = previous.and_then(|field| field.texture.allocation_id);
         let snapshot = previous_id
-            .and_then(|id| self.snapshots.get(&id))
+            .and_then(|id| snapshots.get(&id))
             .copied()
-            .filter(|snapshot| snapshot.entity == frame.entity);
+            .filter(|snapshot| {
+                snapshot.entity == frame.entity
+                    && snapshot.metadata.render_layers == frame.metadata.render_layers
+            });
         let height_frame = height.as_ref().map(|(frame, _)| *frame);
         let generation = previous.map_or(0, |field| field.generation) as u32;
         let params = AccumulationParams::new(
@@ -444,10 +447,8 @@ impl AccumulationGpu {
             WorldFieldShared::ACCUMULATION,
             &DIRTY_CASCADES[..layers as usize],
         )?;
-        // The committed allocation selects the matching coordinate snapshot on the next record.
-        // A rejected staging write can never replace the snapshot of the committed allocation.
-        self.snapshots.retain(|&id, _| Some(id) == previous_id);
-        self.snapshots.insert(id, frame);
+        snapshots.retain(|&id, _| Some(id) == previous_id);
+        snapshots.insert(id, frame);
         Ok(())
     }
 }
@@ -484,10 +485,13 @@ impl AccumulationParams {
                     .bounds
                     .camera_relative_uv_params(frame.basis)
             }),
-            rise: settings
-                .accumulation_seconds
-                .to_array()
-                .map(|seconds| seconds.max(0.001).recip()),
+            rise: settings.accumulation_seconds.to_array().map(|seconds| {
+                if seconds == 0.0 {
+                    0.0
+                } else {
+                    seconds.max(0.001).recip()
+                }
+            }),
             decay: settings
                 .melt_dry_seconds
                 .to_array()
@@ -508,7 +512,7 @@ impl AccumulationParams {
                         .camera_relative_height_offset(frame.basis)
                 }),
                 (f64::from(finite(settings.altitude_snowline_m, 0.0)) - frame.basis[1]) as f32,
-                f32::from(height.is_some()),
+                (FALLBACK_HEIGHT - frame.basis[1]) as f32,
             ],
             wind: [
                 env.wind.direction.x,
@@ -540,4 +544,42 @@ fn webgpu_core_surface_accumulation_layout() {
     {
         eprintln!("{entry} {counts:?}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn zero_rise_and_absolute_fallback_height_are_encoded_in_shader_parameters() {
+    use nara_core::Vec4;
+    use nara_ecs::Entity;
+    use nara_render_data::{RenderLayers, SurfaceAccumulation3d};
+
+    let settings = SurfaceAccumulation3d {
+        accumulation_seconds: Vec4::new(0.0, 5.0, 0.0, 10.0),
+        ..Default::default()
+    };
+    assert!(settings.validate().is_ok());
+    let invalid = SurfaceAccumulation3d {
+        accumulation_seconds: Vec4::splat(-1.0),
+        ..settings
+    };
+    assert!(invalid.validate().is_err());
+    let invalid = SurfaceAccumulation3d {
+        melt_dry_seconds: Vec4::ZERO,
+        ..settings
+    };
+    assert!(invalid.validate().is_err());
+
+    let basis = [0.0, 80.0, 0.0];
+    let frame = AccumulationFrame {
+        entity: Entity::PLACEHOLDER,
+        settings,
+        metadata: super::cascade_bounds(settings, basis, RenderLayers::DEFAULT),
+        basis,
+        environment: Default::default(),
+        clock: Default::default(),
+    };
+    let params = AccumulationParams::new(frame, None, None, 0, 0);
+    assert_eq!(params.rise, [0.0, 0.2, 0.0, 0.1]);
+    assert_eq!(params.climate[3], 0.0);
+    assert_eq!(params.terrain[3], -80.0);
 }

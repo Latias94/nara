@@ -5,7 +5,8 @@ use std::{
 };
 
 use glam::{DVec2, DVec3};
-use nara_core::{Mat4, Vec3, Vec4};
+use nara_core::{Mat4, RenderLayerMask, Vec3, Vec4};
+use nara_ecs::Entity;
 
 use nara_asset::RuntimeAssetSource;
 
@@ -84,7 +85,8 @@ pub struct ViewTemporalContext {
     pub prev_forward: Vec3,
     /// Absolute world coordinate of the current local frame origin.
     pub world_origin_offset: [f64; 3],
-    pub time_seconds: f32,
+    /// Elapsed simulation seconds retained at full clock precision.
+    pub time_seconds: f64,
     pub delta_seconds: f32,
     /// Advances with consecutive view samples, including camera cuts.
     pub frame_index: u32,
@@ -151,10 +153,12 @@ pub(super) struct TemporalSample {
     pub(super) source: RenderFrameSourceGeneration,
     pub(super) target: RenderTarget,
     pub(super) submission_sequence: u64,
+    pub(super) camera_entity: Entity,
+    pub(super) layers: RenderLayerMask,
     pub(super) camera: ViewTemporalCamera,
     pub(super) world_origin_offset: [f64; 3],
     pub(super) cuts: ViewTemporalCuts,
-    pub(super) time_seconds: f32,
+    pub(super) time_seconds: f64,
     pub(super) delta_seconds: f32,
     pub(super) has_clock: bool,
 }
@@ -244,7 +248,7 @@ impl TemporalSample {
         let time_seconds = self.time_seconds;
         let delta_seconds = match previous {
             Some(prev) if self.has_clock && prev.has_clock => {
-                (time_seconds - prev.time_seconds).max(0.0)
+                (time_seconds - prev.time_seconds).max(0.0) as f32
             }
             _ => self.delta_seconds.max(0.0),
         };
@@ -277,7 +281,7 @@ pub struct GpuFrameResources {
     pub(super) mesh_vertices: Vec<Vertex>,
     pub(in crate::gpu) residency_bind_groups: ResidencyBindGroupCache,
     pub(super) frame: u64,
-    pub(in crate::gpu) view_frame_context_3d: HashMap<RenderViewId, ViewFrameContext3d>,
+    pub(super) view_frame_context_3d: HashMap<RenderViewId, ViewFrameContext3d>,
     pub(in crate::gpu) textures: TextureCache,
     persistent_textures: TextureCache,
     pub(in crate::gpu) submission_fields: SubmissionFields,
@@ -418,6 +422,7 @@ impl GpuFrameResources {
         for view in frame.views() {
             self.pending_temporal.remove(&view.id);
             self.view_exposure.remove(&view.id);
+            self.view_frame_context_3d.remove(&view.id);
         }
     }
 
@@ -770,7 +775,10 @@ impl GpuFrameResources {
             .entry(view)
             .or_insert_with(|| {
                 let previous = self.temporal.get(&view).filter(|state| {
-                    state.sample.source == sample.source && state.sample.target == sample.target
+                    state.sample.source == sample.source
+                        && state.sample.target == sample.target
+                        && state.sample.camera_entity == sample.camera_entity
+                        && state.sample.layers == sample.layers
                 });
                 // A missing clock sample inherits the last committed time for manual render packets.
                 if !sample.has_clock {

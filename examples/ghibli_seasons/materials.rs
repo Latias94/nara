@@ -4,12 +4,7 @@ use crate::{
     seasons::{SeasonClimate, SeasonController},
 };
 use nara::{
-    asset::{
-        AssetProductRef,
-        image::{AddressMode, SamplerDescriptor},
-        model::{TextureBinding3d, TextureUvSet},
-    },
-    pbr_shader::{Material3dOptions, MaterialLayoutTier},
+    asset::{AssetSlot, model::TextureUvSet},
     prelude::*,
     render_core::shader::WeslSource,
 };
@@ -137,9 +132,9 @@ pub(crate) fn dress(world: &mut World, entity: Entity, kind: Finish) {
     }
 }
 
-fn binding(image: AssetProductRef) -> TextureBinding3d {
+fn binding(texture: AssetSlot<ImageAsset>) -> TextureBinding3d {
     TextureBinding3d {
-        texture: image.into(),
+        texture: TextureRef::Image(texture),
         uv_set: TextureUvSet::Uv0,
         uv_transform: Default::default(),
         sampler: SamplerDescriptor {
@@ -155,15 +150,14 @@ pub fn build_material_palette(world: &mut World, climate: &SeasonClimate) -> Dem
     let solid = program(false, climate)?;
     let paper = program(true, climate)?;
     world.init_resource::<AssetServer>();
-    world.init_resource::<Assets<ImageAsset>>();
     let mut finishes = Vec::new();
     for index in 0..6 {
-        let [base, normal, orm] = textures::synthesize(world, index)?;
+        let [base, normal, orm] = textures::synthesize(index)?;
         finishes.push(
             StandardMaterial::default()
                 .base_color_texture(binding(base))
                 .normal_map(binding(normal))
-                .metallic_roughness_texture(binding(orm))
+                .metallic_roughness_texture(binding(orm.clone()))
                 .occlusion_texture(binding(orm))
                 .metallic(1.0)
                 .roughness(1.0)

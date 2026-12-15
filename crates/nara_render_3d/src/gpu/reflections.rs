@@ -8,7 +8,7 @@ use nara_render_core::{
     MAX_VIEWS_PER_TARGET, RenderFramePacket, RenderViewId,
     gpu::{RenderPassContext, WgpuRenderError},
 };
-use nara_render_data::{ReflectionCapture3d, ReflectionCaptureMode};
+use nara_render_data::{ReflectionCapture3d, ReflectionCaptureMode, RenderLayers};
 use nara_scene::{
     WorldOriginOffset3d,
     components::ReflectionProbe3dSource,
@@ -134,6 +134,7 @@ pub(super) struct ReflectionProbeData {
     // WGSL mat3x3 stores each column in a vec4-sized stride.
     world_to_box: [[f32; 4]; 3],
     center_blend: [f32; 4],
+    // Cube array layer and the bitmask of views that can sample this probe.
     array_layer: [u32; 4],
 }
 
@@ -501,68 +502,43 @@ pub(super) struct ReflectionExtractor {
 }
 
 impl ReflectionExtractor {
-    pub(super) fn capture<'a>(
+    pub(super) fn capture(
         &mut self,
         world: &World,
-        frusta: impl Iterator<Item = &'a Frustum> + Clone,
+        views: impl Iterator<Item = (u32, RenderLayers, Frustum)> + Clone,
         probes: &mut Vec<Probe>,
     ) {
         let mut candidates = Vec::new();
         for (entity, transform, probe) in self.runtime.iter(world) {
-            if visible(&entity)
-                && let Some(value) = Probe::new(
-                    transform.matrix(),
-                    probe.half_extents,
-                    probe.edge_blend,
-                    || {
-                        CaptureRequest::new(
-                            world,
-                            entity.id(),
-                            transform.translation(),
-                            entity.get::<ReflectionCapture3d>(),
-                        )
-                        .map(ProbeImage::Capture)
-                        .or_else(|| {
-                            let map = probe.environment.as_ref()?;
-                            map.radiance()
-                                .cloned()
-                                .map(ProbeImage::Hdr)
-                                .or_else(|| map.image(world).cloned().map(ProbeImage::Ldr))
-                        })
-                    },
-                )
-                && frusta
-                    .clone()
-                    .any(|frustum| frustum.intersects_sphere(value.bounds))
-            {
+            if let Some(value) = Probe::new(
+                world,
+                (entity, transform),
+                (probe.half_extents, probe.edge_blend),
+                views.clone(),
+                || {
+                    let map = probe.environment.as_ref()?;
+                    map.radiance()
+                        .cloned()
+                        .map(ProbeImage::Hdr)
+                        .or_else(|| map.image(world).cloned().map(ProbeImage::Ldr))
+                },
+            ) {
                 candidates.push((probe.priority, entity.id(), value));
             }
         }
         for (entity, transform, probe) in self.cooked.iter(world) {
             if !entity.contains::<ReflectionProbe3d>()
-                && visible(&entity)
                 && let Some(value) = Probe::new(
-                    transform.matrix(),
-                    probe.half_extents,
-                    probe.edge_blend,
+                    world,
+                    (entity, transform),
+                    (probe.half_extents, probe.edge_blend),
+                    views.clone(),
                     || {
-                        CaptureRequest::new(
-                            world,
-                            entity.id(),
-                            transform.translation(),
-                            entity.get::<ReflectionCapture3d>(),
-                        )
-                        .map(ProbeImage::Capture)
-                        .or_else(|| {
-                            resolve_image_product(world, probe.image)
-                                .cloned()
-                                .map(ProbeImage::Ldr)
-                        })
+                        resolve_image_product(world, probe.image)
+                            .cloned()
+                            .map(ProbeImage::Ldr)
                     },
                 )
-                && frusta
-                    .clone()
-                    .any(|frustum| frustum.intersects_sphere(value.bounds))
             {
                 candidates.push((probe.priority, entity.id(), value));
             }
@@ -579,28 +555,48 @@ impl ReflectionExtractor {
 
 impl Probe {
     fn new(
-        transform: Mat4,
-        extents: Vec3,
-        blend: f32,
-        image: impl FnOnce() -> Option<ProbeImage>,
+        world: &World,
+        (entity, transform): (EntityRef<'_>, &GlobalTransform3d),
+        (extents, blend): (Vec3, f32),
+        views: impl Iterator<Item = (u32, RenderLayers, Frustum)>,
+        static_image: impl FnOnce() -> Option<ProbeImage>,
     ) -> Option<Self> {
-        if !blend.is_finite() {
+        if !blend.is_finite() || !visible(&entity) {
             return None;
         }
         let ProbeBox {
             world_to_box,
             bounds,
-        } = ProbeBox::new(transform, extents)?;
+        } = ProbeBox::new(transform.matrix(), extents)?;
+        let layers = entity.get::<RenderLayers>().copied().unwrap_or_default();
+        let view_mask = views.fold(0, |mask, (bit, view_layers, frustum)| {
+            if layers.intersects(view_layers) && frustum.intersects_sphere(bounds) {
+                mask | bit
+            } else {
+                mask
+            }
+        });
+        if view_mask == 0 {
+            return None;
+        }
+        let image = CaptureRequest::new(
+            world,
+            entity.id(),
+            transform.translation(),
+            entity.get::<ReflectionCapture3d>(),
+        )
+        .map(ProbeImage::Capture)
+        .or_else(static_image)?;
         Some(Self {
             data: ReflectionProbeData {
                 world_to_box: world_to_box
                     .to_cols_array_2d()
                     .map(|[x, y, z]| [x, y, z, 0.0]),
                 center_blend: bounds.center().extend(blend.clamp(0.0, 1.0)).to_array(),
-                array_layer: [0; 4],
+                array_layer: [0, view_mask, 0, 0],
             },
             bounds,
-            image: image()?,
+            image,
         })
     }
 
@@ -629,6 +625,10 @@ impl Probe {
 
     pub(super) const fn bounds(&self) -> (Vec3, f32) {
         (self.bounds.center(), self.bounds.radius())
+    }
+
+    pub(super) const fn views(&self) -> u32 {
+        self.data.array_layer[1]
     }
 
     pub(super) fn data(&self, array_layer: u32) -> ReflectionProbeData {

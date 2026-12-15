@@ -1,8 +1,8 @@
 use std::{collections::HashMap, sync::Arc};
 
+use crate::CompiledMaterial3d;
 use nara_asset::{AssetSlotRevision, Assets, Handle};
 use nara_ecs::World;
-use nara_pbr_shader::CompiledMaterial3d;
 use nara_render_core::shader::ShaderAssetFailure;
 
 use super::{
@@ -81,11 +81,11 @@ impl Material3d {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn shared_shader(&self) -> &Arc<CompiledMaterial3d> {
+    pub fn shared_shader(&self) -> &Arc<CompiledMaterial3d> {
         &self.shader
     }
 
-    pub(crate) fn validate_live_parameters(&self) -> Result<(), MaterialBindingError> {
+    pub fn validate_live_parameters(&self) -> Result<(), MaterialBindingError> {
         if self.live_shader.is_some()
             && let Ok(uniform) = self.uniform()
             && !self.shader.parameter_layout().is_some_and(|reflected| {
@@ -97,7 +97,7 @@ impl Material3d {
         Ok(())
     }
 
-    pub(crate) fn matches_resident_shader(&self, authored: &Self, world: &World) -> bool {
+    pub fn matches_resident_shader(&self, authored: &Self, world: &World) -> bool {
         match (&self.live_shader, authored.shader_asset()) {
             (None, None) => true,
             (Some(active), Some(handle)) if active.handle == handle => {
@@ -112,8 +112,9 @@ impl Material3d {
     }
 }
 
+/// Resolves live shader revisions into stable material snapshots during frame extraction.
 #[derive(Default)]
-pub(crate) struct LiveMaterialSnapshots {
+pub struct LiveMaterialSnapshots {
     assets: HashMap<ShaderHandle, ObservedShader>,
     materials: HashMap<u64, (bool, Material3d)>,
 }
@@ -128,7 +129,7 @@ struct ObservedShader {
 }
 
 impl LiveMaterialSnapshots {
-    pub(crate) fn begin(&mut self) {
+    pub fn begin(&mut self) {
         for asset in self.assets.values_mut() {
             asset.seen = false;
         }
@@ -137,7 +138,7 @@ impl LiveMaterialSnapshots {
         }
     }
 
-    pub(crate) fn resolve<'a>(
+    pub fn resolve<'a>(
         &'a mut self,
         world: &World,
         material: Option<&'a Material3d>,
@@ -202,7 +203,7 @@ impl LiveMaterialSnapshots {
         Some(resolved)
     }
 
-    pub(crate) fn reload_failed(&self, material: &Material3d) -> bool {
+    pub fn reload_failed(&self, material: &Material3d) -> bool {
         material
             .shader_asset()
             .and_then(|handle| self.assets.get(&handle))
@@ -210,14 +211,14 @@ impl LiveMaterialSnapshots {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn shader_reloaded(&self, material: &Material3d) -> bool {
+    pub fn shader_reloaded(&self, material: &Material3d) -> bool {
         material
             .shader_asset()
             .and_then(|handle| self.assets.get(&handle))
             .is_some_and(|asset| asset.reloaded)
     }
 
-    pub(crate) fn finish(&mut self) {
+    pub fn finish(&mut self) {
         self.assets.retain(|_, asset| asset.seen);
         self.materials.retain(|_, (seen, _)| *seen);
     }

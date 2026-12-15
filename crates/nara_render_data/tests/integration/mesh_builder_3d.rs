@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use nara_asset::model::{MeshAsset, MeshAttributes, MeshAuxVertex};
-use nara_core::{Affine3A, Vec2, Vec3};
+use nara_core::{Affine3A, Vec2, Vec3, Vec4};
 use nara_render_data::geometry::{
     self, EllipsoidNormalProxy3d, MeshBuilder3d, MeshBuilderError, NormalWeighting3d,
 };
@@ -78,6 +78,40 @@ fn check_normals_and_tangents(mesh: &MeshAsset) {
         assert!(area.is_finite() && area.length_squared() > 0.0);
         let [a, b, c] = triangle.map(|index| normals[index as usize]);
         assert!(area.dot(a + b + c) > 0.0);
+    }
+}
+
+#[test]
+fn vertex_edits_preserve_secondary_uvs_and_auxiliary_rows() {
+    let base = geometry::quad(Vec2::ONE).unwrap();
+    let mut builder = MeshBuilder3d::from_mesh(&base).unwrap();
+    builder
+        .set_vertex_colors(|index, _| Vec4::new(0.5, 0.0, 0.0, index as f32 / 4.0))
+        .set_uv0(|_, position| Vec2::new(position.y, position.x) + Vec2::splat(0.5))
+        .set_uv1(|_, position| position.truncate() * 0.5 + Vec2::splat(0.5))
+        .set_auxiliary(|index, _, normal, uv0, row| {
+            assert_eq!(normal, Vec3::Z);
+            assert_eq!(row.geo_normal, normal.to_array());
+            MeshAuxVertex {
+                cluster_id: index as u32,
+                wind_tip_weight: uv0.x,
+                ..row
+            }
+        });
+    let mesh = builder.build().unwrap();
+    let attributes = mesh.attributes();
+    for (index, &position) in mesh.positions().iter().enumerate() {
+        let uv0 = attributes.tex_coords_0.as_ref().unwrap()[index];
+        let uv1 = attributes.tex_coords_1.as_ref().unwrap()[index];
+        let color = attributes.colors.as_ref().unwrap()[index];
+        let tangent = attributes.tangents.as_ref().unwrap()[index];
+        let aux = mesh.aux().unwrap()[index];
+        assert_eq!(uv0, Vec2::new(position.y, position.x) + Vec2::splat(0.5));
+        assert_eq!(uv1, position.truncate() * 0.5 + Vec2::splat(0.5));
+        assert_eq!(color, Vec4::new(0.5, 0.0, 0.0, index as f32 / 4.0));
+        assert_eq!(tangent, Vec3::Y.extend(-1.0));
+        assert_eq!(aux.cluster_id, index as u32);
+        assert_eq!(aux.wind_tip_weight, uv0.x);
     }
 }
 
@@ -163,7 +197,7 @@ fn transfer_preserves_geometric_normals_and_makes_blend_independent_of_edits() {
     }
 
     let mut builder = MeshBuilder3d::from_mesh(&base).unwrap();
-    builder.set_auxiliary(|_, _, aux| MeshAuxVertex {
+    builder.set_auxiliary(|_, _, _, _, aux| MeshAuxVertex {
         cluster_id: u32::MAX,
         wind_tip_weight: 0.75,
         ..aux

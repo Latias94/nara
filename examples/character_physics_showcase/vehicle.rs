@@ -3,11 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use nara::{
-    asset::model::{MeshAsset, MeshAttributes},
-    prelude::*,
-    render3d::NotShadowCaster,
-};
+use nara::prelude::*;
 
 use crate::{
     DemoResult,

@@ -3,14 +3,15 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     future::Future,
     rc::{Rc, Weak as OwnerRef},
-    sync::{Arc, Weak as ResetRef},
+    sync::{self, Arc},
 };
 
 use bytemuck::{Pod, Zeroable};
 use nara_app::{App, CoreStage, PluginError, VirtualTime};
 use nara_core::{Affine2, Color, Vec2};
 use nara_ecs::{
-    Entity, IntoScheduleConfigs, Local, NonSendMut, Query, Res, World, bevy_ecs::world::WorldId,
+    Entity, IntoScheduleConfigs, Local, NonSendMut, Query, Res, World,
+    bevy_ecs::{lifecycle::RemovedComponents, world::WorldId},
 };
 use nara_render_core::{
     RenderFramePacket, RenderPresentationStamp, RenderTarget, ViewMapping2d,
@@ -95,37 +96,42 @@ pub(super) struct DeviceParticles {
 }
 
 struct EmitterSlot<T> {
-    reset: ResetRef<()>,
+    generation: sync::Weak<()>,
     capacity: u32,
     local_space: bool,
     value: T,
 }
 
-impl<T> EmitterSlot<T> {
-    fn matches(&self, value: &GpuParticleEmitter2d, state: &GpuParticlePlayback) -> bool {
-        self.reset.as_ptr() == Arc::as_ptr(state.generation(GpuParticleDimension::TwoD))
-            && self.capacity == value.capacity()
-            && self.local_space == value.local_space
-    }
-
+impl<T: Default> EmitterSlot<T> {
     fn get_or_insert<'slots>(
         slots: &'slots mut EmitterSlots<T>,
         entity: Entity,
         settings: &GpuParticleEmitter2d,
         state: &GpuParticlePlayback,
-        create: impl FnOnce() -> T,
+        restart: impl FnOnce(&mut T),
     ) -> &'slots mut T {
+        let generation = state.generation(GpuParticleDimension::TwoD);
+        let capacity = settings.capacity();
+        let local_space = settings.local_space;
         let slot = match slots.entry(entity) {
-            Entry::Occupied(entry) if entry.get().matches(settings, state) => entry.into_mut(),
+            Entry::Occupied(entry)
+                if entry.get().capacity == capacity && entry.get().local_space == local_space =>
+            {
+                entry.into_mut()
+            }
             entry => entry
                 .insert_entry(Self {
-                    reset: Arc::downgrade(state.generation(GpuParticleDimension::TwoD)),
-                    capacity: settings.capacity(),
-                    local_space: settings.local_space,
-                    value: create(),
+                    generation: Arc::downgrade(generation),
+                    capacity,
+                    local_space,
+                    value: T::default(),
                 })
                 .into_mut(),
         };
+        if !std::ptr::eq(slot.generation.as_ptr(), Arc::as_ptr(generation)) {
+            slot.generation = Arc::downgrade(generation);
+            restart(&mut slot.value);
+        }
         &mut slot.value
     }
 }
@@ -169,6 +175,10 @@ fn prepare_emitters(
     mut emitters: Emitters,
     assets: SubtreeAssets,
     mut bursts: Local<HashMap<Entity, u32>>,
+    (mut removed_emitters, mut removed_playbacks): (
+        RemovedComponents<GpuParticleEmitter2d>,
+        RemovedComponents<GpuParticlePlayback>,
+    ),
 ) {
     let ParticleExtraction {
         devices,
@@ -194,20 +204,29 @@ fn prepare_emitters(
     }
     let devices = devices.get_mut();
     devices.retain(|owner| owner.strong_count() != 0);
-    startup.retain(|_, slot| slot.reset.strong_count() != 0);
+    // Removing an emitter or its playback releases storage even when the entity is reused.
+    for entity in removed_emitters.read().chain(removed_playbacks.read()) {
+        startup.remove(&entity);
+        for owner in devices.iter().filter_map(OwnerRef::upgrade) {
+            owner.borrow_mut().residents.remove(&entity);
+        }
+    }
+    startup.retain(|_, slot| slot.generation.strong_count() != 0);
     if devices.is_empty() {
         for (entity, settings, state, global, ..) in emitters.iter() {
             let affine = global.affine();
             if settings.capacity() == 0 || state.mode() == GpuParticlePlaybackMode::Stopped {
                 startup.remove(&entity);
             } else if let Some(time) = step.filter(|_| state.is_playing() && affine.is_finite()) {
-                EmitterSlot::get_or_insert(startup, entity, settings, state, Playback::default)
-                    .enqueue(
-                        time,
-                        settings,
-                        affine,
-                        bursts.get(&entity).copied().unwrap_or(0),
-                    );
+                EmitterSlot::get_or_insert(startup, entity, settings, state, |playback| {
+                    *playback = Playback::default();
+                })
+                .enqueue(
+                    time,
+                    settings,
+                    affine,
+                    bursts.get(&entity).copied().unwrap_or(0),
+                );
             }
         }
     } else {
@@ -231,8 +250,6 @@ impl DeviceParticles {
     ) {
         self.emitters.clear();
         self.error = None;
-        self.residents
-            .retain(|_, slot| slot.reset.strong_count() != 0);
         if self.gpu.is_lost() {
             self.residents.clear();
             self.shaders = None;
@@ -240,7 +257,7 @@ impl DeviceParticles {
         }
         for (&entity, staged) in startup {
             self.residents.entry(entity).or_insert_with(|| EmitterSlot {
-                reset: staged.reset.clone(),
+                generation: staged.generation.clone(),
                 capacity: staged.capacity,
                 local_space: staged.local_space,
                 value: Resident {
@@ -280,7 +297,7 @@ impl DeviceParticles {
                 entity,
                 settings,
                 state,
-                Resident::default,
+                |resident| resident.playback.borrow_mut().restart(),
             );
             let affine = global.affine();
             if !affine.is_finite() {
@@ -382,13 +399,22 @@ impl SimulationFrame {
             return Ok(());
         }
         let gpu = ctx.gpu_context();
-        for emitter in emitters.iter().filter(|emitter| emitter.playing) {
+        for emitter in emitters {
             let resident = &emitter.gpu;
             self.uniforms.clear();
-            let recorded = emitter
+            let Some(recorded) = emitter
                 .playback
                 .borrow()
-                .plan(time.frame, &mut self.uniforms);
+                .plan(emitter.playing.then_some(time.frame), &mut self.uniforms)
+            else {
+                continue;
+            };
+            // Claim the target before any fallible encoding so a discarded encoder rolls back
+            // earlier emitters too.
+            self.target = Some(super::pick_key(ctx.frame));
+            if recorded.reset {
+                resident.record_reset(ctx.encoder);
+            }
             match self.uniforms.as_slice() {
                 [] => {}
                 [params] => {
@@ -414,12 +440,7 @@ impl SimulationFrame {
                     }
                 }
             }
-            if let Some(recorded) = recorded {
-                self.advanced.push((Rc::clone(&emitter.playback), recorded));
-            }
-        }
-        if !self.advanced.is_empty() {
-            self.target = Some(super::pick_key(ctx.frame));
+            self.advanced.push((Rc::clone(&emitter.playback), recorded));
         }
         Ok(())
     }

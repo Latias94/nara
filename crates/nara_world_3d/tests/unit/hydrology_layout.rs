@@ -52,9 +52,75 @@ fn ocean_field_covers_matrix_only_cameras_independently_of_view_order() {
             }
         }
     }
-    let distant = [(layers, [-4000.0, 0.0, 0.0]), (layers, [8000.0, 0.0, 0.0])];
+    let distant = [[-4000.0, 0.0, 0.0], [8000.0, 0.0, 0.0]];
+    assert_eq!(ocean_bounds(distant), [[976.0, -128.0], [3024.0, 128.0]]);
+}
+
+#[test]
+fn shared_field_degrades_views_missing_any_contributing_source() {
+    use nara_core::{Mat4, ViewMapping3d};
+
+    let mut world = World::new();
+    let river_layers = RenderLayers::layer(3);
+    let water_layers = RenderLayers::layer(5);
+    let both = river_layers.union(water_layers);
+    world.spawn(River3d {
+        render_layers: river_layers,
+        ..Default::default()
+    });
+    let water = world
+        .spawn((
+            Water3d {
+                render_layers: water_layers,
+                ..Default::default()
+            },
+            GlobalTransform3d::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    let mapping = ViewMapping3d::new(Mat4::IDENTITY).unwrap();
+    let [river_camera, water_camera, combined_camera] =
+        [river_layers, water_layers, both].map(|layers| (world.spawn(layers).id(), mapping));
+    let excluded_camera = (
+        world
+            .spawn((both, CameraEntityExclusions3d(HashSet::from([water]))))
+            .id(),
+        mapping,
+    );
+    let mut feature = HydrologyFeature3d::default();
+
+    let frame =
+        crate::gpu::test_frame([river_camera, water_camera, combined_camera, excluded_camera]);
+    feature.extract(&world, &[&frame]);
+    for view in frame.views() {
+        let mut metadata = ViewMetadata::default();
+        feature.publish_view_metadata(view, &mut metadata);
+        assert_eq!(
+            metadata
+                .get::<WorldHydrologyFieldMetadata>()
+                .map(|field| field.render_layers),
+            (view.camera_entity == combined_camera.0).then_some(both),
+        );
+    }
+
+    let disjoint = crate::gpu::test_frame([river_camera, water_camera]);
+    feature.extract(&world, &[&disjoint]);
+    assert!(feature.content.is_none());
+    for view in disjoint.views() {
+        let mut metadata = ViewMetadata::default();
+        feature.publish_view_metadata(view, &mut metadata);
+        assert!(metadata.get::<WorldHydrologyFieldMetadata>().is_none());
+    }
+
+    let river_only = crate::gpu::test_frame([river_camera]);
+    feature.extract(&world, &[&river_only]);
+    let mut metadata = ViewMetadata::default();
+    feature.publish_view_metadata(&river_only.views()[0], &mut metadata);
     assert_eq!(
-        ocean_bounds(&distant, layers),
-        [[976.0, -128.0], [3024.0, 128.0]]
+        metadata
+            .get::<WorldHydrologyFieldMetadata>()
+            .unwrap()
+            .render_layers,
+        river_layers
     );
 }

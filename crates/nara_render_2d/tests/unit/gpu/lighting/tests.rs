@@ -181,6 +181,40 @@ fn overflow_warns_once_per_view_until_recovery_or_absence() {
 }
 
 #[test]
+fn window_retirement_preserves_image_lighting_and_single_window_retirement_preserves_siblings() {
+    let mut pass = LightPass2d::default();
+    let view = RenderViewId::try_acquire().unwrap();
+    let first = (RenderTarget::Window(WindowId::PRIMARY), view);
+    let sibling = (RenderTarget::Window(WindowId::new(2)), view);
+    let image = (
+        RenderTarget::Image(nara_render_core::RenderImage2d::allocate_handle().unwrap()),
+        view,
+    );
+    for key in [first, sibling, image] {
+        pass.views.insert(key, Vec::new());
+        pass.overflowing_views.insert(
+            key,
+            LightingOverflow {
+                frame: 1,
+                lights: true,
+                occluders: false,
+            },
+        );
+    }
+    pass.retire_windows(Some(WindowId::PRIMARY));
+    assert!(!pass.views.contains_key(&first));
+    assert!(!pass.overflowing_views.contains_key(&first));
+    assert!(pass.views.contains_key(&sibling));
+    assert!(pass.overflowing_views.contains_key(&sibling));
+    pass.retire_windows(None);
+    assert_eq!(pass.views.keys().copied().collect::<Vec<_>>(), [image]);
+    assert_eq!(
+        pass.overflowing_views.keys().copied().collect::<Vec<_>>(),
+        [image]
+    );
+}
+
+#[test]
 fn lighting_kernels_validate_without_extensions() {
     for source in [
         LIGHTING_2D,

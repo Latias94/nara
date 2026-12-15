@@ -4,7 +4,7 @@ use nara_asset::{
     model::{AlphaMode, MeshAsset},
 };
 use nara_core::Color;
-use nara_world_3d::{ProceduralTree3d, TreeGenerationError, TreeParams, TreePreset};
+use nara_world_3d::{ProceduralTree3d, TreeGenerationError, TreeParams, TreeSpecies3d};
 
 #[cfg(feature = "render")]
 #[test]
@@ -17,7 +17,7 @@ fn prepared_grove_shares_products_and_keeps_per_tree_settings() {
     use nara_scene::spatial::Transform3d;
     use nara_world_3d::{TreeSpawnError, TreeSpawnOptions};
 
-    let params = TreeParams::from_preset(TreePreset::Aspen, 13);
+    let params = TreeParams::from_species(TreeSpecies3d::Aspen, 13);
     let tree = ProceduralTree3d::new(&params).unwrap();
     let mut world = World::new();
     assert!(matches!(
@@ -101,16 +101,86 @@ fn prepared_grove_shares_products_and_keeps_per_tree_settings() {
 }
 
 #[test]
-fn every_preset_generates_deterministic_bark_and_canopy_at_three_resolutions() {
+#[cfg(feature = "render")]
+fn instanced_grove_shares_records_and_registers_no_additional_products() {
+    use nara_core::{Affine3A, Vec3, Vec4};
+    use nara_ecs::{ChildOf, World};
+    use nara_render_3d::Material3d;
+    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    use nara_world_3d::TreeSpawnError;
+
+    let tree = ProceduralTree3d::new(&TreeParams::from_species(TreeSpecies3d::Pine, 6)).unwrap();
+    let mut world = World::new();
+    world.init_resource::<AssetServer>();
+    let prepared = tree.prepare(&mut world).unwrap();
+    let instances = MultiMesh3dInstances::new(vec![MultiMesh3dInstance {
+        transform: Affine3A::from_translation(Vec3::X * 3.0),
+        color: Vec4::splat(0.8),
+        custom: tree.lods().wind_sway_instance(1.0, 0.25, 0.04).0,
+        ..Default::default()
+    }])
+    .unwrap();
+    let count = world.entities().len();
+    for distances in [[0.0, 40.0], [40.0, 40.0], [20.0, f32::INFINITY]] {
+        assert!(matches!(
+            prepared.spawn_grove(&mut world, instances.clone(), distances),
+            Err(TreeSpawnError::InvalidGroveLodDistances)
+        ));
+    }
+    assert_eq!(world.entities().len(), count);
+    assert!(matches!(
+        prepared.spawn_grove(&mut World::new(), instances.clone(), [30.0, 60.0]),
+        Err(TreeSpawnError::WrongWorld)
+    ));
+
+    let grove = prepared
+        .spawn_grove(&mut world, instances.clone(), [30.0, 60.0])
+        .unwrap();
+    let hook = tree.lods().wind_sway_material().unwrap().material_gen();
+    for (entity, meshes) in [
+        (grove.bark, tree.lods().bark()),
+        (grove.canopy, tree.lods().canopy()),
+    ] {
+        assert_eq!(world.get::<ChildOf>(entity).unwrap().parent(), grove.root);
+        let batch = world.get::<MultiMesh3d>(entity).unwrap();
+        assert!(std::ptr::eq(
+            batch.visible_instances(),
+            instances.as_slice()
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            batch.mesh.inline_asset().unwrap(),
+            &meshes[0]
+        ));
+        assert_eq!(batch.lods.len(), 2);
+        for ((level, mesh), distance) in batch.lods.iter().zip(&meshes[1..]).zip([30.0, 60.0]) {
+            assert_eq!(level.min_distance, distance);
+            assert!(std::sync::Arc::ptr_eq(
+                level.mesh.inline_asset().unwrap(),
+                mesh
+            ));
+        }
+        assert!(batch.displacement_margin > 0.0);
+        assert!(batch.validate().is_ok());
+        assert_eq!(
+            world.get::<Material3d>(entity).unwrap().material_gen(),
+            hook
+        );
+    }
+    assert_eq!(world.resource::<Assets<MeshAsset>>().len(), 6);
+    assert_eq!(world.resource::<Assets<ImageAsset>>().len(), 3);
+}
+
+#[test]
+fn species_generate_deterministic_bark_and_canopy_at_three_resolutions() {
     let mut texture_hashes = std::collections::HashSet::new();
     for preset in [
-        TreePreset::Oak,
-        TreePreset::Pine,
-        TreePreset::Ash,
-        TreePreset::Aspen,
-        TreePreset::Sakura,
+        TreeSpecies3d::Oak,
+        TreeSpecies3d::Pine,
+        TreeSpecies3d::Ash,
+        TreeSpecies3d::Aspen,
+        TreeSpecies3d::Yamazakura,
     ] {
-        let params = TreeParams::from_preset(preset, 42);
+        let params = TreeParams::from_species(preset, 42);
         let first = ProceduralTree3d::generate(&params).unwrap();
         let second = ProceduralTree3d::generate(&params).unwrap();
         assert_eq!(first.bark(), second.bark(), "{preset:?} bark");
@@ -270,7 +340,7 @@ fn tall_thin_oak_keeps_only_non_degenerate_triangles() {
         branch_count: 32,
         branch_levels: 3,
         gnarliness: 1.0,
-        ..TreeParams::from_preset(TreePreset::Oak, 0)
+        ..TreeParams::from_species(TreeSpecies3d::Oak, 0)
     })
     .unwrap();
     for lods in [tree.bark(), tree.canopy()] {
@@ -284,7 +354,7 @@ fn tall_thin_oak_keeps_only_non_degenerate_triangles() {
 
 #[test]
 fn rejects_invalid_tree_parameters_and_preserves_lod_order_at_minimal_detail() {
-    let oak = TreeParams::from_preset(TreePreset::Oak, 42);
+    let oak = TreeParams::from_species(TreeSpecies3d::Oak, 42);
     for invalid in [
         TreeParams {
             height: f32::NAN,
@@ -353,7 +423,8 @@ fn tree_glb_round_trips_textured_pbr_materials_through_baozi() {
         model::{Material3dAsset, ModelAsset},
     };
 
-    let tree = ProceduralTree3d::generate(&TreeParams::from_preset(TreePreset::Aspen, 37)).unwrap();
+    let tree =
+        ProceduralTree3d::generate(&TreeParams::from_species(TreeSpecies3d::Aspen, 37)).unwrap();
     let bytes = tree.export_glb().unwrap();
     #[cfg(feature = "render")]
     for image in [&tree.bark_albedo, &tree.canopy_albedo, &tree.bark_normal] {
@@ -469,7 +540,7 @@ fn tree_glb_round_trips_textured_pbr_materials_through_baozi() {
 
 #[test]
 fn lod_groups_resolve_their_generated_meshes_through_the_asset_server() {
-    let oak = TreeParams::from_preset(TreePreset::Oak, 42);
+    let oak = TreeParams::from_species(TreeSpecies3d::Oak, 42);
     let tree = ProceduralTree3d::generate(&oak).unwrap();
     let mut server = AssetServer::default();
     let mut meshes = Assets::default();
@@ -535,7 +606,8 @@ fn lod_groups_resolve_their_generated_meshes_through_the_asset_server() {
 
 #[test]
 fn lod_groups_reject_invalid_coverage_and_accept_a_finite_far_cutoff() {
-    let tree = ProceduralTree3d::generate(&TreeParams::from_preset(TreePreset::Oak, 42)).unwrap();
+    let tree =
+        ProceduralTree3d::generate(&TreeParams::from_species(TreeSpecies3d::Oak, 42)).unwrap();
     for coverage in [
         [0.5, 0.5, 0.0],
         [0.2, 0.5, 0.0],
@@ -570,16 +642,16 @@ fn lod_groups_reject_invalid_coverage_and_accept_a_finite_far_cutoff() {
 #[test]
 fn tree_wind_material_reuses_the_shipping_vertex_hook() {
     use nara_render_3d::Material3dShaderAsset;
-    let tree = ProceduralTree3d::generate(&TreeParams::from_preset(TreePreset::Pine, 8)).unwrap();
+    let tree =
+        ProceduralTree3d::generate(&TreeParams::from_species(TreeSpecies3d::Pine, 8)).unwrap();
     let source = ProceduralTree3d::wind_sway_shader().unwrap();
     let cooked = Material3dShaderAsset::from_cooked(&source.encode_cooked().unwrap()).unwrap();
     assert!(cooked.compiled().hooks().vertex_displace);
     assert_eq!(source.compiled().digest(), cooked.compiled().digest());
-    let (bark, canopy) = tree.wind_sway_materials().unwrap();
-    assert_eq!(bark.material_gen(), canopy.material_gen());
+    let material = tree.wind_sway_material().unwrap();
     assert_eq!(
-        bark.material_gen(),
-        tree.wind_sway_materials().unwrap().0.material_gen()
+        material.material_gen(),
+        tree.wind_sway_material().unwrap().material_gen()
     );
 }
 
@@ -614,7 +686,7 @@ mod gpu {
     use nara_scene::spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d};
     use nara_world_3d::{
         FoliageField3d, FoliageField3dSource, GeneratedTreeLods, Heightfield3dAsset,
-        InteractorShape3d, ProceduralTree3d, Terrain3d, Terrain3dSource, TreeParams, TreePreset,
+        InteractorShape3d, ProceduralTree3d, Terrain3d, Terrain3dSource, TreeParams, TreeSpecies3d,
         World3dPlugin, WorldInteractor3d, WorldInteractorState3d, install_world_3d_features,
     };
 
@@ -1405,7 +1477,7 @@ mod gpu {
     #[ignore = "requires a native WGPU adapter"]
     fn procedural_oak_renders_distinct_bark_and_canopy() {
         let tree =
-            ProceduralTree3d::generate(&TreeParams::from_preset(TreePreset::Oak, 42)).unwrap();
+            ProceduralTree3d::generate(&TreeParams::from_species(TreeSpecies3d::Oak, 42)).unwrap();
         let mut capture = Capture::new(384, 256);
         let mut world = scene();
         register_tree_assets(&mut world, &tree);
@@ -2055,11 +2127,11 @@ mod gpu {
             height: 6.4,
             branch_levels: 2,
             branch_count: 10,
-            ..TreeParams::from_preset(TreePreset::Oak, 42)
+            ..TreeParams::from_species(TreeSpecies3d::Oak, 42)
         })
         .unwrap();
         register_tree_assets(&mut world, &tree);
-        let (bark_sway, canopy_sway) = tree.wind_sway_materials().unwrap();
+        let wind_hook = tree.wind_sway_material().unwrap();
         let data =
             [0.0, std::f32::consts::PI].map(|phase| tree.wind_sway_instance(phase, 1.4, 0.20));
         let trees = std::array::from_fn::<_, 2, _>(|i| {
@@ -2070,7 +2142,7 @@ mod gpu {
                     .spawn((
                         Mesh3d::from_mesh(Arc::clone(&tree.bark()[0])),
                         tree.bark_material(),
-                        bark_sway.clone(),
+                        wind_hook.clone(),
                         data[i],
                         pose,
                     ))
@@ -2079,7 +2151,7 @@ mod gpu {
                     .spawn((
                         Mesh3d::from_mesh(Arc::clone(&tree.canopy()[0])),
                         tree.canopy_material(),
-                        canopy_sway.clone(),
+                        wind_hook.clone(),
                         data[i],
                         pose,
                     ))
@@ -2177,7 +2249,7 @@ mod gpu {
         .unwrap();
         let control = Material3d::from_cooked_with_values(
             &nara_pbr_shader::Material3dShaderAsset::from_compiled(control_compiled),
-            canopy_sway.parameter_values().unwrap().clone(),
+            wind_hook.parameter_values().unwrap().clone(),
         )
         .unwrap();
         for ((pair, custom), x) in trees.into_iter().zip(data).zip([-4.2_f32, 4.2]) {

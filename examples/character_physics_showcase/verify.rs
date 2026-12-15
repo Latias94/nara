@@ -2,15 +2,11 @@ use std::{collections::HashSet, fs, path::Path, sync::mpsc, time::Duration};
 
 use nara::{
     audio::AudioOutput,
-    core::Mat4,
-    ecs::IntoScheduleConfigs,
     nav::{TiledNavMeshStats, TiledNavRaycastOutcome},
     physics3d::ragdoll::Ragdoll3dSet,
     prelude::*,
     render_core::RenderFrameTarget,
-    render_wgpu::{
-        OffscreenRunner, OffscreenRunnerConfig, RenderFrameOutput, poll_gpu, wgpu, write_rgba8_png,
-    },
+    render_wgpu::{OffscreenRunnerConfig, RenderFrameOutput, poll_gpu, wgpu, write_rgba8_png},
 };
 
 use crate::{

@@ -6,20 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use nara::{
-    app::RuntimeTimeSettings,
-    asset::model::{MeshAsset, MeshAttributes},
-    core::Mat3,
-    ecs::Without,
-    prelude::*,
-    render_wgpu::{
-        PostProcessStage, RenderPassRegistry,
-        post_process::{BloomMode, BloomSettings},
-    },
-    render3d::geometry,
-    scene::{spatial::ChildOf, spline::CatmullRomKind},
-    world3d::TerrainCollider3d,
-};
+use nara::{asset::AssetSlot, prelude::*, render_wgpu::RenderPassRegistry};
 
 use crate::{
     DemoResult,
@@ -117,7 +104,7 @@ pub fn setup_world(
         ..Default::default()
     });
     spawn_atmosphere(world, target, preset, motion);
-    spawn_landscape(world, &field);
+    spawn_landscape(world, &field)?;
     let lanterns = build_cafe(world, &shapes, &palette, &field)?;
     build_bridge(world, &shapes, &palette, &field);
     build_roadside(world, &shapes, &palette, &field)?;
@@ -380,9 +367,23 @@ fn ground(field: &Heightfield3dAsset, x: f32, z: f32) -> Vec3 {
     )
 }
 
-fn spawn_landscape(world: &mut World, field: &Arc<Heightfield3dAsset>) {
-    let mut terrain = Terrain3d::new(field.clone());
-    terrain.settings.layers = [
+fn spawn_landscape(world: &mut World, field: &Arc<Heightfield3dAsset>) -> DemoResult<()> {
+    const SPLAT_SAMPLES: u32 = 181;
+    let coord = |i| (i as f32 / (SPLAT_SAMPLES - 1) as f32 - 0.5) * FIELD_SIZE;
+    let splat = TerrainMaterialSplat3d::try_new(
+        SPLAT_SAMPLES,
+        SPLAT_SAMPLES,
+        (0..SPLAT_SAMPLES * SPLAT_SAMPLES).map(|i| TerrainSplatTexel3d {
+            indices: [0, 1, 2, 3],
+            weights: landforms(Vec2::new(
+                coord(i % SPLAT_SAMPLES),
+                coord(i / SPLAT_SAMPLES),
+            ))
+            .1,
+        }),
+    )?;
+    let relief = ground_relief()?;
+    let layers = [
         (0xc9ac7d, 2.1),
         (0x4f982c, 1.1),
         (0x659839, 1.5),
@@ -390,10 +391,15 @@ fn spawn_landscape(world: &mut World, field: &Arc<Heightfield3dAsset>) {
     ]
     .map(|(hex, uv_scale)| TerrainLayer3d {
         base_color: srgb(hex),
+        ao_roughness_height_texture: Some(relief.clone()),
         uv_scale,
         ..Default::default()
-    })
-    .to_vec();
+    });
+    let mut terrain = Terrain3d::new(field.clone()).with_material_set(TerrainMaterialSet3d {
+        layers: layers.into(),
+        height_blend_sharpness: 1.0,
+        splat: Some(splat),
+    });
     terrain.settings.slope_layer = Some(3);
     terrain.settings.slope_start = 0.07;
     terrain.settings.slope_end = 0.26;
@@ -450,6 +456,30 @@ fn spawn_landscape(world: &mut World, field: &Arc<Heightfield3dAsset>) {
             ..Default::default()
         },
     ));
+    Ok(())
+}
+
+fn ground_relief() -> DemoResult<AssetSlot<ImageAsset>> {
+    const SIZE: u32 = 32;
+    let pixels = (0..SIZE * SIZE)
+        .flat_map(|i| {
+            let u = TAU * (i % SIZE) as f32 / SIZE as f32;
+            let v = TAU * (i / SIZE) as f32 / SIZE as f32;
+            let grain = 0.5 + 0.5 * (u * 5.0 + v * 3.0).sin() * (u * 2.0 - v * 3.0).cos();
+            [
+                (237.0 + 18.0 * grain).round() as u8,
+                (225.0 + 26.0 * grain).round() as u8,
+                (90.0 + 54.0 * grain).round() as u8,
+                255,
+            ]
+        })
+        .collect::<Vec<_>>();
+    Ok(AssetSlot::inline(ImageAsset::new(
+        ImageExtent::new(SIZE, SIZE),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        pixels,
+    )?))
 }
 
 fn plant_groves(world: &mut World, field: &Heightfield3dAsset) -> DemoResult<()> {
@@ -493,19 +523,19 @@ fn plant_groves(world: &mut World, field: &Heightfield3dAsset) -> DemoResult<()>
             (x, z)
         })
         .collect();
-    for (preset, seed, sites) in [
-        (TreePreset::Sakura, 6611, blossom.as_slice()),
-        (TreePreset::Oak, 797, oak.as_slice()),
-        (TreePreset::Pine, 9112, pines.as_slice()),
+    for (species, seed, sites) in [
+        (TreeSpecies3d::Yamazakura, 6611, blossom.as_slice()),
+        (TreeSpecies3d::Oak, 797, oak.as_slice()),
+        (TreeSpecies3d::Pine, 9112, pines.as_slice()),
     ] {
-        let mut params = TreeParams::from_preset(preset, seed);
-        match preset {
-            TreePreset::Sakura => {
+        let mut params = TreeParams::from_species(species, seed);
+        match species {
+            TreeSpecies3d::Yamazakura => {
                 params.leaf_color = srgb(0xe47994);
                 params.leaf_tip_color = srgb(0xffced4);
                 params.leaf_cluster_size = 1.04;
             }
-            TreePreset::Pine => {
+            TreeSpecies3d::Pine => {
                 params.branch_levels = 3;
                 params.canopy_density = 1.0;
                 params.leaf_cluster_size = 1.54;
@@ -514,19 +544,33 @@ fn plant_groves(world: &mut World, field: &Heightfield3dAsset) -> DemoResult<()>
         }
         let tree = ProceduralTree3d::new(&params)?;
         let lods = tree.lods();
-        for &(x, z) in sites {
-            let size = rng.range_f32(0.70, 1.25);
-            let transform = Transform3d {
-                translation: ground(field, x, z) - Vec3::Y * 0.10,
-                rotation: Quat::from_rotation_y(rng.range_f32(0.0, TAU)),
-                scale: Vec3::splat(size),
-            };
-            let wind =
-                lods.wind_sway_instance(rng.range_f32(0.0, TAU), rng.range_f32(0.12, 0.27), 0.065);
-            let instance = tree.spawn(world, transform)?;
-            world.entity_mut(instance.bark).insert(wind);
-            world.entity_mut(instance.canopy).insert(wind);
-        }
+        let instances = sites
+            .iter()
+            .map(|&(x, z)| {
+                let scale = Vec3::splat(rng.range_f32(0.70, 1.25));
+                let rotation = Quat::from_rotation_y(rng.range_f32(0.0, TAU));
+                let translation = ground(field, x, z) - Vec3::Y * 0.10;
+                let wind = lods.wind_sway_instance(
+                    rng.range_f32(0.0, TAU),
+                    rng.range_f32(0.12, 0.27),
+                    0.065,
+                );
+                MultiMesh3dInstance {
+                    transform: Affine3A::from_scale_rotation_translation(
+                        scale,
+                        rotation,
+                        translation,
+                    ),
+                    custom: wind.0,
+                    ..Default::default()
+                }
+            })
+            .collect::<Vec<_>>();
+        tree.prepare(world)?.spawn_grove(
+            world,
+            MultiMesh3dInstances::new(instances)?,
+            [34.0, 68.0],
+        )?;
     }
     Ok(())
 }

@@ -119,7 +119,9 @@ pub use post_process::{
 pub use readback::{ReadbackError, encode_rgba8_png};
 #[cfg(not(target_family = "wasm"))]
 pub use readback::{TextureReadback, poll_gpu, readback_rgba8, write_rgba8_png};
-pub use renderer::{GpuTimingState, RenderFrameOutput, RenderInput, RenderReport, Renderer};
+pub use renderer::{
+    GpuTimingState, RenderFrameOutput, RenderInput, RenderMemoryBudget, RenderReport, Renderer,
+};
 pub use scene_color_mips::SceneColorMips;
 pub use submission::{SubmissionGraph, SubmissionPassContext, SubmissionPassPlan};
 #[cfg(all(
@@ -146,7 +148,12 @@ pub use work::{
     GpuWorkStatus, SubmissionTicket, WgpuNativeWorkStats, create_compute_pipeline,
 };
 
+use std::time::Duration;
+
 use crate::{Color, Extent2d};
+
+/// Default deadline for native GPU work and readbacks.
+pub const DEFAULT_GPU_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One texture view supplied as a render attachment.
 #[derive(Clone, Copy, Debug)]

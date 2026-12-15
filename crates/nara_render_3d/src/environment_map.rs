@@ -6,7 +6,7 @@ use nara_asset::{
 };
 use nara_ecs::{Component, World};
 
-const MAX_DIMENSION: u32 = 8_192;
+const MAX_ENV_MAP_DIMENSION: u32 = 8_192;
 const MAX_TEXELS: u64 = 16_777_216;
 const MAX_RADIANCE: f32 = 65_504.0;
 
@@ -47,7 +47,7 @@ impl EnvironmentMap {
     pub(crate) fn image<'a>(&'a self, world: &'a World) -> Option<&'a ImageAsset> {
         let image = AssetResolver::resolve(world, self.image_slot()).value?;
         let ImageExtent { width, height } = image.extent();
-        (width <= MAX_DIMENSION && height.checked_mul(2) == Some(width)).then_some(image)
+        (width <= MAX_ENV_MAP_DIMENSION && height.checked_mul(2) == Some(width)).then_some(image)
     }
 
     pub(crate) fn radiance(&self) -> Option<&RadianceMap> {
@@ -119,7 +119,7 @@ impl RadianceMap {
         let ImageExtent { width, height } = extent;
         if width == 0
             || height == 0
-            || width.max(height) > MAX_DIMENSION
+            || width.max(height) > MAX_ENV_MAP_DIMENSION
             || extent.pixel_count() * LAYERS as u64 > MAX_TEXELS
         {
             return Err(EnvironmentMapError::InvalidExtent { width, height });

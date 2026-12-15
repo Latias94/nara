@@ -2,22 +2,7 @@
 
 use std::{error::Error, f32::consts::TAU, sync::Arc};
 
-use nara::{
-    asset::model::{AlphaMode, Material3dAsset, Material3dDescriptor},
-    ecs::{IntoScheduleConfigs, Or, With, Without},
-    prelude::*,
-    render_core::{RenderImage2d, RenderImagePacket, RenderTarget},
-    render_wgpu::{
-        BloomSettings, FxaaSettings, PostProcessStage, RenderPassRegistry, VignetteSettings,
-        post_process::BloomMode,
-    },
-    render3d::{Gpu3dPass, geometry},
-    ui::{
-        Ui, UiDocument, UiSurfaceMode, UiValue, WorldUiMount,
-        binding::{UiBindable, UiBindingAppExt},
-        parse_blueprint,
-    },
-};
+use nara::{prelude::*, render_wgpu::RenderPassRegistry, render3d::Gpu3dPass};
 
 use crate::{
     custom_pipeline::{TOON_PIPELINE, ToonCustomPipeline, install_stock_features},
@@ -358,6 +343,7 @@ pub fn setup_foundry(
         },
         cool_env.clone(),
         GtaoSettings {
+            enabled: true,
             radius: 0.85,
             intensity: 1.0,
         },

@@ -191,6 +191,7 @@ fn webgpu_core_stress_with_gi_froxels_cloud_shadow_wind_and_transmission() {
         SscsSettings::default(),
         volume(),
         GtaoSettings {
+            enabled: true,
             radius: 1.1,
             intensity: 0.6,
         },

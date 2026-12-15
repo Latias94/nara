@@ -2,17 +2,7 @@
 
 use std::{error::Error, sync::Arc};
 
-use nara::{
-    asset::{
-        add_asset,
-        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
-        model::{Material3dAsset, Material3dDescriptor},
-    },
-    core::{Affine3A, Vec4},
-    prelude::*,
-    render3d::geometry,
-    world3d::{FogGridDimensions, FogVolumeShape3d},
-};
+use nara::prelude::*;
 
 use crate::exhibits::crystal_mesh;
 

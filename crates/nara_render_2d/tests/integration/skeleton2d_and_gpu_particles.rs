@@ -794,11 +794,10 @@ fn gpu_particle_burst_advects_over_ten_thousand_particles_without_steady_allocat
             .unwrap()
             .restart()
     });
-    runner.warm_up_again(1);
     let restarted = runner.step(dt).unwrap();
-    assert_eq!(restarted.report.work.created_buffer_calls, 5);
+    assert_no_allocations(&restarted);
     assert_eq!(runner.readback_primary(&restarted).unwrap(), initial);
-    assert_eq!(particle_allocations(&runner).len(), 5);
+    assert_eq!(particle_allocations(&runner), allocations);
     drop(restarted);
     edit(&mut runner, |world| {
         world.entity_mut(entity).remove::<GpuParticleEmitter2d>();
@@ -1024,13 +1023,16 @@ fn single_particle() -> GpuParticleEmitter2d {
 
 const REJECT_PARTICLES: PassId = PassId("audit.reject_particle_submission");
 
-struct RejectParticleSubmission;
+struct RejectParticleSubmission(Handle<RenderImage2d>);
 
 impl RenderPass for RejectParticleSubmission {
-    fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
-        Err(WgpuRenderError::InvalidTarget(
-            "reject after recording particles",
-        ))
+    fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+        if context.frame.logical_target() == RenderTarget::Image(self.0) {
+            return Err(WgpuRenderError::InvalidTarget(
+                "reject after recording particles",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1078,7 +1080,7 @@ fn gpu_particles_replay_unsubmitted_steps_including_cold_start_and_rejected_enco
     runner
         .renderer_mut()
         .passes_mut()
-        .register_overlay(REJECT_PARTICLES, RejectParticleSubmission)
+        .register_overlay(REJECT_PARTICLES, RejectParticleSubmission(target.image()))
         .unwrap();
     assert!(matches!(
         runner.step(dt),
@@ -1121,6 +1123,83 @@ fn gpu_particles_replay_unsubmitted_steps_including_cold_start_and_rejected_enco
     );
     capture(&runner, &resumed_while_paused, "gpu_particles_replayed.png");
     drop(resumed_while_paused);
+    runner.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan GPU"]
+fn gpu_particle_restart_while_paused_survives_a_rejected_sibling() {
+    let (mut app, target) = fixture();
+    let sibling =
+        RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), target.extent())
+            .unwrap()
+            .with_post_process_mode(PostProcessMode::Disabled);
+    let world = app.world_mut().unwrap();
+    for image in [target, sibling] {
+        world.resource_mut::<RenderImageTargets>().insert(image);
+        world.spawn(camera(image, Color::BLACK));
+    }
+    let emitter = world.spawn(single_particle()).id();
+    let mut runner = runner(app, target);
+    drop(runner.step_frames(3, Duration::ZERO).unwrap());
+    let birth = runner.step(STEP).unwrap();
+    assert_eq!(
+        at(&runner.readback_primary(&birth).unwrap(), Vec2::ZERO),
+        [255; 4]
+    );
+    let allocations = particle_allocations(&runner);
+    drop(birth);
+
+    edit(&mut runner, |world| {
+        world.get_mut::<Transform2d>(emitter).unwrap().translation.x = 2.0;
+        let mut playback = world.get_mut::<GpuParticlePlayback>(emitter).unwrap();
+        playback.restart();
+        playback.pause();
+    });
+    runner
+        .renderer_mut()
+        .passes_mut()
+        .register_overlay(REJECT_PARTICLES, RejectParticleSubmission(sibling.image()))
+        .unwrap();
+    assert!(matches!(
+        runner.step(STEP),
+        Err(OffscreenRunnerError::Gpu(WgpuRenderError::InvalidTarget(
+            "reject after recording particles"
+        )))
+    ));
+    runner
+        .renderer_mut()
+        .passes_mut()
+        .remove_overlay(REJECT_PARTICLES)
+        .unwrap();
+
+    // The rejected frame can retire its transient render attachments. The particle storage
+    // itself must keep the same allocations, including on this first retry.
+    runner.warm_up_again(1);
+    let retry = runner.render_current().unwrap();
+    assert_eq!(retry.report.work.created_buffer_calls, 0);
+    for image in [target, sibling] {
+        let pixels = runner.readback_target(&retry, image.image()).unwrap();
+        assert_eq!(at(&pixels, Vec2::ZERO), BLACK);
+        assert_eq!(at(&pixels, Vec2::new(2.0, 0.0)), BLACK);
+    }
+    assert_eq!(particle_allocations(&runner), allocations);
+    drop(retry);
+
+    edit(&mut runner, |world| {
+        world
+            .get_mut::<GpuParticlePlayback>(emitter)
+            .unwrap()
+            .play();
+    });
+    let resumed = runner.step(STEP).unwrap();
+    for image in [target, sibling] {
+        let pixels = runner.readback_target(&resumed, image.image()).unwrap();
+        assert_eq!(at(&pixels, Vec2::ZERO), BLACK);
+        assert_eq!(at(&pixels, Vec2::new(2.0, 0.0)), [255; 4]);
+    }
+    assert_eq!(particle_allocations(&runner), allocations);
+    drop(resumed);
     runner.finish().unwrap();
 }
 

@@ -166,10 +166,7 @@ impl DeviceData {
         };
         let attachments =
             ColorAttachments::new(graph, record.samples == MsaaSamples::X4, load, false)?;
-        let scene_color = graph
-            .read(super::texture::OPAQUE_COLOR)
-            .ok()
-            .map(|resource| resource.target.view);
+        let scene_color = graph.read(super::texture::OPAQUE_COLOR).ok();
         self.prepare_commands(
             context,
             record,
