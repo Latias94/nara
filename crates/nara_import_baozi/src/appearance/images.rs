@@ -17,18 +17,14 @@ use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind,
     image::{
         CookedImageError, ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent,
-        ImageFormat, ImageMipFilter,
+        ImageFormat, ImageMipFilter, MAX_IMPORT_DIMENSION as MAX_DIMENSION,
+        MAX_IMPORT_PIXELS as MAX_PIXELS, MAX_PNG_BYTES as MAX_ENCODED_BYTES,
     },
     model::{AlphaMode, Material3dDescriptor},
 };
 
 use super::ConversionError;
 use crate::settings::{MASK_IMAGE_PROFILE_PREFIX, is_slot_label};
-
-// Match the Nara source PNG and cooked RGBA8 limits for both source codecs.
-const MAX_ENCODED_BYTES: usize = 16 * 1024 * 1024;
-const MAX_DIMENSION: u32 = 16_384;
-const MAX_PIXELS: u64 = 16_777_216;
 
 pub(super) struct Images<'scene> {
     variants: BTreeMap<String, ImageVariants<'scene>>,

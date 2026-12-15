@@ -203,6 +203,29 @@ pub trait SaveBackend {
         key: &'a SaveSlotKey,
         operation_id: SaveOperationId,
     ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>>;
+
+    /// Executes [`Self::load_slot`] synchronously on the caller's thread when supported,
+    /// avoiding re-entering the I/O task pool from blocking callers.
+    #[cfg(any(unix, windows))]
+    fn load_slot_blocking(&self, key: &SaveSlotKey) -> Result<Option<LoadedSaveSlot>, SaveError> {
+        nara_app::tasks::block_on(self.load_slot(key))
+    }
+
+    /// Executes [`Self::commit`] synchronously on the caller's thread when supported.
+    #[cfg(any(unix, windows))]
+    fn commit_blocking(&self, request: SaveCommitRequest) -> Result<SaveCommitReceipt, SaveError> {
+        nara_app::tasks::block_on(self.commit(request))
+    }
+
+    /// Executes [`Self::inspect_operation`] synchronously on the caller's thread when supported.
+    #[cfg(any(unix, windows))]
+    fn inspect_operation_blocking(
+        &self,
+        key: &SaveSlotKey,
+        operation_id: SaveOperationId,
+    ) -> Result<Option<SaveCommitReceipt>, SaveError> {
+        nara_app::tasks::block_on(self.inspect_operation(key, operation_id))
+    }
 }
 
 /// A logical storage key or a filesystem path used in save diagnostics.

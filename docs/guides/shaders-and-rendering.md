@@ -68,14 +68,16 @@ fn beacon(world: &mut World, source: &str) -> Result<Entity, Box<dyn std::error:
 
 ## Post-processing
 
-Insert the component for each effect on its camera. `HdrSettings` selects tone mapping. A 3D
-camera without it uses AgX. Use `BloomSettings::hdr()` for HDR highlights or
-`BloomSettings::soft_2d()` for bright sprites with ordinary linear colors. Set
-`VignetteSettings.roundness` to shape the vignette, `ScreenFadeSettings.alpha` to blend the fade,
-and `SharpenSettings::mild()` or `SharpenSettings::strong()` to sharpen the image. `FxaaSettings` and
-`ColorGradingSettings` add antialiasing and color grading. Use `OutlineSettings3d` for outline
-color and width and `Outline3d::with_color` for individual objects. Each effect runs only when
-`enabled` is true and its settings produce an effect.
+Insert the component for each effect on its camera. `HdrSettings` selects tone mapping (3D cameras
+default to AgX). Use `TaaSettings` for temporal antialiasing, `SsrSettings` for screen-space
+reflections, `DepthOfFieldSettings` (optionally driven by `CameraLens3d` / `LensTrack3d`),
+`MotionBlurSettings`, `BloomSettings::hdr()` / `BloomSettings::soft_2d()`,
+`VignetteSettings`, `ScreenFadeSettings`, and `SharpenSettings::mild()` / `strong()`.
+`FxaaSettings` and dual-LUT `ColorGradingSettings` add antialiasing and seasonal/mood color
+grading. For stylized rendering, attach `PainterlySettings3d` (multi-pass anisotropic Kuwahara),
+`InkCreaseSettings3d` (sky-excluded depth/normal creases), or `OutlineSettings3d` with
+`Outline3d::with_color`. Every camera effect defaults to `enabled: true` when attached and runs
+when enabled with active settings.
 
 Save this custom effect as `scan.post.wesl`. Declare just the scene inputs it needs. Binding 3
 is reverse-Z depth with zero for background. Binding 4 holds view-space normals with coverage
@@ -115,7 +117,6 @@ linear. To create the asset from plain WGSL, use `PostProcessShaderAsset::from_w
 
 ```rust
 use nara::prelude::*;
-use nara::render_wgpu::{CustomPostProcess, PostProcessStage};
 
 fn install_scan(world: &mut World, camera: Entity, shader: Handle<PostProcessShaderAsset>) {
     world.entity_mut(camera).insert(CustomPostProcess::new(shader, PostProcessStage::AfterView));
@@ -132,8 +133,7 @@ hot-reloadable shader.
 
 ```rust
 use nara::prelude::*;
-use nara::render_core::Extent2d;
-use nara::render_wgpu::{FullscreenMaterial, FullscreenMaterialAppExt, FullscreenShader, PostProcessStage, wgpu};
+use nara::render_wgpu::wgpu;
 
 #[derive(Component)]
 struct Tint([f32; 4]);
@@ -159,8 +159,7 @@ impl FullscreenMaterial for Tint {
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 let mut app = App::new();
-app.add_plugins(DefaultPlugins::headless())?;
-app.add_plugins(RenderPlugin::default())?;
+app.add_plugins(DefaultPlugins::offscreen())?;
 app.register_fullscreen_material::<Tint>()?;
 # if std::env::var("WGPU_BACKEND").as_deref() != Ok("vulkan") { return Ok(()); }
 let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None)?;

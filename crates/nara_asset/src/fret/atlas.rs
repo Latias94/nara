@@ -151,6 +151,10 @@ impl FretAtlasAsset {
         let sprites = reader.u32()? as usize;
         check_limit(pages, MAX_PAGES, "atlas page count")?;
         check_limit(sprites, MAX_SPRITES, "atlas sprite count")?;
+        const PAGE_ROW_BYTES: usize = LINK_BYTES + 2 * size_of::<u32>();
+        if pages > reader.remaining() / PAGE_ROW_BYTES {
+            return Err(FretAssetError::Invalid("truncated atlas pages"));
+        }
         let mut page_rows = Vec::new();
         page_rows.try_reserve_exact(pages)?;
         for _ in 0..pages {

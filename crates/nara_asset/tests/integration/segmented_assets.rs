@@ -239,6 +239,61 @@ fn canonical_manifest_and_sync_archive_overlay_have_deterministic_parity() {
 }
 
 #[test]
+fn manifest_rejects_multi_segment_dependency_cycles() {
+    use nara_asset::cooked::{AssetSegmentDescriptor, AssetSegmentProduct};
+
+    let boot = pack(key(1), BOOT_BYTES);
+    let seg1 = pack(key(2), LATER_BYTES);
+    let seg2 = pack(key(3), LATER_BYTES);
+    let result = AssetBuildManifest::new(
+        AssetSegmentDescriptor {
+            digest: blake3::hash(&boot),
+            byte_len: boot.len() as u64,
+            product_count: 1,
+            dependencies: Vec::new(),
+        },
+        vec![
+            AssetSegmentDescriptor {
+                digest: blake3::hash(&seg1),
+                byte_len: seg1.len() as u64,
+                product_count: 1,
+                dependencies: vec![SegmentId(2)],
+            },
+            AssetSegmentDescriptor {
+                digest: blake3::hash(&seg2),
+                byte_len: seg2.len() as u64,
+                product_count: 1,
+                dependencies: vec![SegmentId(1)],
+            },
+        ],
+        std::collections::BTreeMap::from([
+            (
+                key(1),
+                AssetSegmentProduct {
+                    segment: SegmentId::BOOT,
+                    kind: NpakEntryKind::Raw,
+                },
+            ),
+            (
+                key(2),
+                AssetSegmentProduct {
+                    segment: SegmentId(1),
+                    kind: NpakEntryKind::Raw,
+                },
+            ),
+            (
+                key(3),
+                AssetSegmentProduct {
+                    segment: SegmentId(2),
+                    kind: NpakEntryKind::Raw,
+                },
+            ),
+        ]),
+    );
+    assert!(matches!(result, Err(AssetBuildManifestError::Invalid(_))));
+}
+
+#[test]
 fn chunk_copy_can_read_and_cancel_its_own_flight() {
     let boot = pack(key(1), BOOT_BYTES);
     let later = pack(key(2), LATER_BYTES);

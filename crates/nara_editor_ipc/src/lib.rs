@@ -79,6 +79,13 @@ impl ControlTransport {
         let owner_nonce = discovery::hex(&entropy[..16]);
         let (listener, transport) = Listener::bind(&directory, &owner_nonce)
             .map_err(|error| io_error("bind control listener", error))?;
+        let client_half_token_hex = discovery::hex(&entropy[16..32]);
+        let server_half_token_hex = discovery::hex(&entropy[32..]);
+        for byte in &mut entropy {
+            // SAFETY: `byte` is an exclusively borrowed local stack element.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         let info = Discovery {
             endpoint: EditorIpcEndpointRecord {
                 protocol_version: EDITOR_IPC_PROTOCOL_VERSION,
@@ -87,8 +94,8 @@ impl ControlTransport {
                 boot_epoch,
                 transport,
             },
-            client_half_token_hex: discovery::hex(&entropy[16..32]),
-            server_half_token_hex: discovery::hex(&entropy[32..]),
+            client_half_token_hex,
+            server_half_token_hex,
         };
         let publication = Publication::publish(runtime_dir, directory, info)?;
         Ok(Self {

@@ -26,8 +26,10 @@ nara = { path = "../nara", default-features = false, features = ["full-3d"] }
 
 `3d` includes physics, rendering, input, and `scene-cooked`. `DefaultPlugins::new` installs
 `ScenePlugin` for loading packaged scenes. Add `desktop-winit` for a minimal native windowed game.
-`full-3d` adds the window host, world features, navigation, audio, UI, and save support.
-On Linux it uses ALSA through `audio-device`. Enable `audio-pipewire` for native PipeWire.
+`full-3d` adds the window host, world features, GI (`gi-3d`), navigation, audio, UI, and save support.
+On Linux it uses ALSA through `audio-device`; enable `audio-pipewire` for native PipeWire, and call
+`DefaultPlugins::new("First 3D Game").with_process_owned_gamepad(true)` to opt into standalone evdev
+gamepads.
 `dev-3d` enables source asset import, WESL compilation, navigation baking, and GPU diagnostics
 for development. Use the shipping profile when distributing cooked assets.
 
@@ -74,9 +76,20 @@ image-based lighting, use a procedural sky or pass linear RGB pixels to
 `EnvironmentMap::try_equirectangular`, for example from a custom HDR KTX2 decoder.
 
 Use `dev-3d` to prototype with `load_image`, `compile_material_3d_wesl`, and `UiDocument::new`.
-The starter's `source` feature enables project-asset preview. Shipping builds use `AssetServer`
-to resolve cooked assets and `mount_ui_asset` or `UiOverlay::from_asset` for cooked HUDs. Run
-`cargo check --no-default-features --features desktop` from the starter directory before exporting.
+To ship code-first Fret HUDs under `full-3d`, compile `.fret` files into `.fretb` bytecode with
+`nara ui compile hud.fret --out hud.fretb` (or `nara::ui::compile_fretb` under `ui-source`) and
+mount them via `UiDocument::from_fretb` (with optional `UiLivePreviewMode::Live` transactional
+bindings). The starter's `source` feature enables project-asset preview. Shipping builds use
+`AssetServer` to resolve cooked assets and `mount_ui_asset` or `UiOverlay::from_asset` for cooked
+HUDs. Run `cargo check --no-default-features --features desktop` from the starter directory before
+exporting.
+
+For natural worlds, GI, and stylized optics under `full-3d` / `dev-3d`, see `MeshBuilder3d`,
+`EnvironmentFrame3d` / `EnvironmentHistory3d`, `Terrain3dSource` + `TerrainMaterialSet3d`,
+`River3d` + `HydrologyField3d` + `WaterPlanarReflectionRig3d`, `SurfaceAccumulation3d`,
+`HeroCloudVolume3d` + `CloudWeatherMap3d`, `DdgiVolume3d` + `GiDirtyRegion3d` + `GiEmissiveProxy3d`,
+`CameraLens3d` + `LensTrack3d`, and `examples/ghibli_seasons/`. For multiplayer replication and
+deterministic rollback, enable `net`, `net-ecs`, or `net-rollback` (`RollbackSession`).
 
 Place a `.glb` under your project's `assets` directory. Register it in `model.glb.meta` with a
 stable UUID. Use its UUID in a `ModelScene3dSource` component. `[delivery]` roots in `nara.toml` can also use
@@ -119,9 +132,10 @@ To bake a 3D navigation surface, place a `.nav3d.ron` recipe in the asset direct
 
 ## Persistent saves
 
-Register a typed slot during setup. Read `SaveManager<Progress>::snapshot()` to resume and call
-`checkpoint` to store a new snapshot. On WebGPU, call `nara::save::install_web_save_backend` before
-starting the app.
+Register a typed slot during setup. Look up the registered slot in `Res<SaveManager<Progress>>` or
+`ResMut<SaveManager<Progress>>` via `get("progress")` / `get_mut("progress")`, read its latest
+verified `snapshot()` to resume, and call `checkpoint(value)` to store a new snapshot. On WebGPU,
+call `nara::save::install_web_save_backend` before starting the app.
 
 ```rust
 use nara::prelude::*;
@@ -133,6 +147,13 @@ struct Progress { level: u32 }
 fn register_saves(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     app.register_save_slot(SaveManagerConfig::<Progress>::for_app("beacon", "progress")?)?;
     Ok(())
+}
+
+fn save_progress(mut saves: ResMut<SaveManager<Progress>>) {
+    if let Some(slot) = saves.get_mut("progress") {
+        let next_level = slot.snapshot().map_or(1, |saved| saved.level + 1);
+        let _ = slot.checkpoint(Progress { level: next_level });
+    }
 }
 ```
 

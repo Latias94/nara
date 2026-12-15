@@ -77,6 +77,10 @@ impl PrivateDirectory {
         remove_relative(&self.file, &CString::new(name)?)
     }
 
+    pub(super) fn sync_entries(&self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+
     pub(super) fn socket_path(&self, nonce: &str) -> PathBuf {
         self.path.join(socket_name(nonce))
     }

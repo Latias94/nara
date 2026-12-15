@@ -168,7 +168,7 @@ impl Discovery {
             ));
         }
         if workspace_hash != self.endpoint.workspace_hash
-            || owner_nonce != self.endpoint.owner_nonce
+            || !matches_half(&self.endpoint.owner_nonce, owner_nonce)
             || boot_epoch != self.endpoint.boot_epoch
         {
             return Err(auth_failed());
@@ -194,15 +194,27 @@ fn valid_half(value: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+impl Drop for Discovery {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.client_half_token_hex);
+        zeroize_string(&mut self.server_half_token_hex);
+        zeroize_string(&mut self.endpoint.owner_nonce);
+    }
+}
+
+fn zeroize_string(secret: &mut String) {
+    // SAFETY: Overwriting every byte with ASCII NUL preserves UTF-8 validity before dropping.
+    let bytes = unsafe { secret.as_bytes_mut() };
+    for byte in bytes {
+        // SAFETY: `byte` is a valid, exclusively borrowed element in `secret`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 fn matches_half(expected: &str, supplied: &str) -> bool {
-    expected.len() == supplied.len()
-        && expected
-            .bytes()
-            .zip(supplied.bytes())
-            .fold(0, |difference, (expected, supplied)| {
-                std::hint::black_box(difference | (expected ^ supplied))
-            })
-            == 0
+    let hashes_equal = blake3::hash(expected.as_bytes()) == blake3::hash(supplied.as_bytes());
+    hashes_equal && expected.len() == supplied.len()
 }
 
 fn auth_failed() -> EditorIpcError {
@@ -297,7 +309,8 @@ impl Publication {
             }
             directory
                 .replace(&temporary_name, &name)
-                .map_err(publish_error)
+                .map_err(publish_error)?;
+            directory.sync_entries().map_err(publish_error)
         })();
         if let Err(error) = result {
             let _ = directory.remove(&temporary_name);

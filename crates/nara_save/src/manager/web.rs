@@ -48,8 +48,21 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
     }
 
     /// Uses an explicitly selected browser backend, for example a custom role.
-    pub fn with_backend(config: SaveManagerConfig<T>, backend: ResilientWebSaveBackend) -> Self {
-        Self::start(config, "game".into(), Some(backend))
+    /// Rejects persistent backends opened for a different namespace with [`SaveError::WrongNamespace`].
+    pub fn with_backend(
+        config: SaveManagerConfig<T>,
+        backend: ResilientWebSaveBackend,
+    ) -> Result<Self, SaveError> {
+        if let Some(actual) = backend.namespace()
+            && actual != config.namespace()
+        {
+            return Err(SaveError::WrongNamespace {
+                expected: config.namespace().to_owned(),
+                actual: actual.to_owned(),
+            });
+        }
+        let role: Arc<str> = backend.role().unwrap_or("game").into();
+        Ok(Self::start(config, role, Some(backend)))
     }
 
     fn start(

@@ -229,6 +229,10 @@ impl<'a> Reader<'a> {
         Ok(AssetProductRef::from_bytes(self.array()?)?)
     }
 
+    pub(super) fn remaining(&self) -> usize {
+        self.0.len()
+    }
+
     pub(super) fn finish(self) -> Result<(), FretAssetError> {
         if !self.0.is_empty() {
             return Err(FretAssetError::Invalid("trailing payload"));

@@ -47,6 +47,7 @@ pub struct DefaultPlugins {
     window: Option<nara_window::Window>,
     #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
     window_requested: bool,
+    render_offscreen: bool,
     #[cfg(feature = "physics-2d")]
     physics_2d_ppm: Option<f32>,
     gamepad: gamepad_slot::Slot,
@@ -70,19 +71,37 @@ impl DefaultPlugins {
             window: Some(nara_window::Window::new(title, Default::default())),
             #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
             window_requested: true,
+            render_offscreen: false,
             #[cfg(feature = "physics-2d")]
             physics_2d_ppm: None,
             gamepad: gamepad_slot::Slot::default_window(),
         }
     }
 
-    /// Drives the game without opening a window or a physical audio device.
+    /// Drives the game without opening a window, installing GPU render plugins, or opening a
+    /// physical audio device. Use [`Self::offscreen`] when driving [`OffscreenRunner`].
     pub const fn headless() -> Self {
         Self {
             #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
             window: None,
             #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
             window_requested: false,
+            render_offscreen: false,
+            #[cfg(feature = "physics-2d")]
+            physics_2d_ppm: None,
+            gamepad: gamepad_slot::Slot::none(),
+        }
+    }
+
+    /// Installs the rendering and 2D/3D presentation plugins without opening a window or a
+    /// physical audio device, ready for offscreen rendering and screenshot verification.
+    pub const fn offscreen() -> Self {
+        Self {
+            #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
+            window: None,
+            #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
+            window_requested: false,
+            render_offscreen: true,
             #[cfg(feature = "physics-2d")]
             physics_2d_ppm: None,
             gamepad: gamepad_slot::Slot::none(),
@@ -260,6 +279,15 @@ impl PluginGroup for DefaultPlugins {
         let _ = self.gamepad;
         #[cfg(feature = "audio")]
         let plugins = plugins.add_default::<nara_audio::AudioPlugin>();
+        if self.render_offscreen {
+            #[cfg(feature = "render-wgpu")]
+            let plugins = plugins.add_default::<nara_render_core::RenderPlugin>();
+            #[cfg(feature = "presentation-2d")]
+            let plugins = plugins
+                .add_default::<nara_render_core::image::ImagePreparePlugin>()
+                .add_default::<nara_render_2d::sprite_render::SpriteRenderPlugin>();
+            return plugins;
+        }
         plugins
     }
 }

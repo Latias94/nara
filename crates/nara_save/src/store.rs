@@ -578,7 +578,8 @@ impl<B: SaveBackend> SaveStore<B> {
         operation_id: SaveOperationId,
         value: &T,
     ) -> Result<SaveCommitReceipt, SaveError> {
-        nara_app::tasks::block_on(self.commit_async(key, expected_revision, operation_id, value))
+        let request = SaveCommitRequest::put(key.clone(), expected_revision, operation_id, value)?;
+        self.backend.commit_blocking(request)
     }
 
     /// Reads and validates the primary snapshot.
@@ -612,7 +613,7 @@ impl<B: SaveBackend> SaveStore<B> {
         let key = SaveSlotKey::new(slot)?;
         let baseline = self.slot_baseline(&key)?;
         let mut baseline = baseline.lock().map_err(|_| SaveError::Aborted)?;
-        let loaded = match nara_app::tasks::block_on(self.backend.load_slot(&key))? {
+        let loaded = match self.backend.load_slot_blocking(&key)? {
             Some(raw) => raw.decode_snapshot(recover)?,
             None => self.missing(),
         };
@@ -639,7 +640,7 @@ impl<B: SaveBackend> SaveStore<B> {
         if observe_if_unknown
             && baseline.revision.is_none()
             && baseline.unresolved.is_none()
-            && let Some(raw) = nara_app::tasks::block_on(self.backend.load_slot(&key))?
+            && let Some(raw) = self.backend.load_slot_blocking(&key)?
         {
             baseline.revision = Some(raw.revision);
         }
@@ -647,7 +648,7 @@ impl<B: SaveBackend> SaveStore<B> {
             self.recover_blocking(&mut baseline)?;
         }
         let request = request(key, baseline.revision)?;
-        match nara_app::tasks::block_on(self.backend.commit(request.clone())) {
+        match self.backend.commit_blocking(request.clone()) {
             Err(SaveError::Indeterminate { .. } | SaveError::OperationAlreadyCommitted(_)) => {
                 baseline.unresolved = Some(request);
                 self.recover_blocking(&mut baseline)
@@ -665,12 +666,84 @@ impl<B: SaveBackend> SaveStore<B> {
         baseline: &mut BlockingBaseline,
     ) -> Result<SaveCommitReceipt, SaveError> {
         let request = baseline.unresolved.as_ref().expect("pending save request");
-        let result = nara_app::tasks::block_on(self.recover_request(request));
+        let result = self.recover_request_blocking(request);
         match &result {
-            Ok(receipt) => *baseline = BlockingBaseline::confirmed(receipt.revision),
+            Ok(receipt) => {
+                let latest = match baseline.revision {
+                    Some(observed)
+                        if observed.incarnation == receipt.revision.incarnation
+                            && observed.revision > receipt.revision.revision =>
+                    {
+                        observed
+                    }
+                    Some(observed) if observed.incarnation != receipt.revision.incarnation => {
+                        observed
+                    }
+                    _ => receipt.revision,
+                };
+                *baseline = BlockingBaseline::confirmed(latest);
+            }
             Err(SaveError::Conflict { .. }) => baseline.unresolved = None,
             Err(_) => {}
         }
         result
+    }
+
+    pub(crate) fn recover_request_blocking(
+        &self,
+        request: &SaveCommitRequest,
+    ) -> Result<SaveCommitReceipt, SaveError> {
+        let recover = || {
+            self.observe_operation_blocking(
+                &request.key,
+                request.expected_revision,
+                request.operation_id,
+            )
+        };
+        match recover()? {
+            OperationRecovery::AbsentWithUnchangedBaseline => {
+                match self.backend.commit_blocking(request.clone()) {
+                    Err(SaveError::Conflict { .. } | SaveError::OperationAlreadyCommitted(_)) => {
+                        recover()?.into_result(request.operation_id)
+                    }
+                    result => result,
+                }
+            }
+            recovery => recovery.into_result(request.operation_id),
+        }
+    }
+
+    fn observe_operation_blocking(
+        &self,
+        key: &SaveSlotKey,
+        expected_revision: Option<SaveRevision>,
+        operation_id: SaveOperationId,
+    ) -> Result<OperationRecovery, SaveError> {
+        let inspect = || -> Result<Option<OperationRecovery>, SaveError> {
+            match self.backend.inspect_operation_blocking(key, operation_id) {
+                Ok(Some(receipt)) => Ok(Some(OperationRecovery::Confirmed(receipt))),
+                Ok(None) => Ok(None),
+                Err(SaveError::ReceiptPresentButUnconfirmed { .. }) => {
+                    Ok(Some(OperationRecovery::ReceiptPresentButUnconfirmed))
+                }
+                Err(error) => Err(error),
+            }
+        };
+        if let Some(recovery) = inspect()? {
+            return Ok(recovery);
+        }
+        let current_revision = self
+            .backend
+            .load_slot_blocking(key)?
+            .map(|slot| slot.revision);
+        let unchanged = match expected_revision {
+            Some(expected) => current_revision == Some(expected),
+            None => current_revision.is_none_or(|current| current.revision == 0),
+        };
+        if unchanged {
+            Ok(OperationRecovery::AbsentWithUnchangedBaseline)
+        } else {
+            Ok(inspect()?.unwrap_or(OperationRecovery::Conflict(current_revision)))
+        }
     }
 }

@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use nara_core::vfs::write_atomic;
+use nara_core::vfs::write_atomic_ephemeral;
 
 use super::{
     LoadedSaveSlot, PreparedSaveCommit, SaveBackend, SaveCapabilities, SaveCommitReceipt,
@@ -277,7 +277,7 @@ impl FileSaveBackend {
         self.sync_ancestors(parent)?;
         verify_opened(parent, directory, true)?;
         check_file_entry(path)?;
-        write_atomic(path, &record.encode()).map_err(|error| path_error(path, error))?;
+        write_atomic_ephemeral(path, &record.encode()).map_err(|error| path_error(path, error))?;
         let indeterminate = |_| SaveError::Indeterminate {
             operation_id: receipt.operation_id,
         };
@@ -308,14 +308,9 @@ impl SaveBackend for FileSaveBackend {
     ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
         Box::pin(async move {
             let backend = self.clone();
-            let path = self.path(key, SLOT_SUFFIX);
+            let key = key.clone();
             nara_app::tasks::io_pool()
-                .spawn(async move {
-                    let record = backend.read_existing(&path)?;
-                    Ok(record.map(|record| {
-                        record.into_loaded(backend.capabilities(), SaveLocation::File(path))
-                    }))
-                })
+                .spawn(async move { backend.load_slot_sync(&key) })
                 .await
         })
     }
@@ -327,7 +322,7 @@ impl SaveBackend for FileSaveBackend {
         Box::pin(async move {
             let backend = self.clone();
             nara_app::tasks::io_pool()
-                .spawn(async move { backend.commit_blocking(request) })
+                .spawn(async move { backend.commit_sync(request) })
                 .await
         })
     }
@@ -340,42 +335,41 @@ impl SaveBackend for FileSaveBackend {
         Box::pin(async move {
             let backend = self.clone();
             let key = key.clone();
-            let path = self.path(&key, SLOT_SUFFIX);
             nara_app::tasks::io_pool()
-                .spawn(async move {
-                    let directory = match backend.prepare_directory(false) {
-                        Err(SaveError::NotFound(_)) => return Ok(None),
-                        result => result?,
-                    };
-                    let _lock = backend.lock(&key)?;
-                    let receipt = backend
-                        .read_record(&path)?
-                        .and_then(|record| record.inspect_operation(operation_id));
-                    verify_opened(parent_directory(&path), &directory, true)?;
-                    if receipt.is_some_and(|receipt| receipt.durability == SaveDurability::Strict) {
-                        #[cfg(unix)]
-                        {
-                            let parent = parent_directory(&path);
-                            backend
-                                .sync_ancestors(parent)
-                                .and_then(|()| backend.sync_directory(parent, &directory))
-                                .map_err(|_| SaveError::ReceiptPresentButUnconfirmed {
-                                    operation_id,
-                                })?;
-                        }
-                        #[cfg(windows)]
-                        return Err(SaveError::ReceiptPresentButUnconfirmed { operation_id });
-                    }
-                    drop(directory);
-                    Ok(receipt)
-                })
+                .spawn(async move { backend.inspect_operation_sync(&key, operation_id) })
                 .await
         })
+    }
+
+    fn load_slot_blocking(&self, key: &SaveSlotKey) -> Result<Option<LoadedSaveSlot>, SaveError> {
+        self.load_slot_sync(key)
+    }
+
+    fn commit_blocking(&self, request: SaveCommitRequest) -> Result<SaveCommitReceipt, SaveError> {
+        self.commit_sync(request)
+    }
+
+    fn inspect_operation_blocking(
+        &self,
+        key: &SaveSlotKey,
+        operation_id: SaveOperationId,
+    ) -> Result<Option<SaveCommitReceipt>, SaveError> {
+        self.inspect_operation_sync(key, operation_id)
     }
 }
 
 impl FileSaveBackend {
-    pub(super) fn commit_blocking(
+    pub(super) fn load_slot_sync(
+        &self,
+        key: &SaveSlotKey,
+    ) -> Result<Option<LoadedSaveSlot>, SaveError> {
+        let path = self.path(key, SLOT_SUFFIX);
+        let record = self.read_existing(&path)?;
+        Ok(record
+            .map(|record| record.into_loaded(self.capabilities(), SaveLocation::File(path))))
+    }
+
+    pub(super) fn commit_sync(
         &self,
         request: SaveCommitRequest,
     ) -> Result<SaveCommitReceipt, SaveError> {
@@ -385,6 +379,36 @@ impl FileSaveBackend {
         let path = self.path(request.key(), SLOT_SUFFIX);
         let record = self.read_record(&path)?;
         self.publish(&directory, &path, record, request)
+    }
+
+    pub(super) fn inspect_operation_sync(
+        &self,
+        key: &SaveSlotKey,
+        operation_id: SaveOperationId,
+    ) -> Result<Option<SaveCommitReceipt>, SaveError> {
+        let path = self.path(key, SLOT_SUFFIX);
+        let directory = match self.prepare_directory(false) {
+            Err(SaveError::NotFound(_)) => return Ok(None),
+            result => result?,
+        };
+        let _lock = self.lock(key)?;
+        let receipt = self
+            .read_record(&path)?
+            .and_then(|record| record.inspect_operation(operation_id));
+        verify_opened(parent_directory(&path), &directory, true)?;
+        if receipt.is_some_and(|receipt| receipt.durability == SaveDurability::Strict) {
+            #[cfg(unix)]
+            {
+                let parent = parent_directory(&path);
+                self.sync_ancestors(parent)
+                    .and_then(|()| self.sync_directory(parent, &directory))
+                    .map_err(|_| SaveError::ReceiptPresentButUnconfirmed { operation_id })?;
+            }
+            #[cfg(windows)]
+            return Err(SaveError::ReceiptPresentButUnconfirmed { operation_id });
+        }
+        drop(directory);
+        Ok(receipt)
     }
 
     fn read_record(&self, path: &Path) -> Result<Option<SaveSlotRecord>, SaveError> {
@@ -479,7 +503,15 @@ fn absolute_env_path(name: &str) -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn storage_root(directory: &Path) -> PathBuf {
-    directory
+    // If `directory` already exists at construction time, a concurrent creator may have just
+    // created it without syncing its parent directory yet, so step up to its parent to guarantee
+    // the directory entry making `directory` reachable is flushed before Strict receipts.
+    let start = if directory.is_dir() {
+        parent_directory(directory)
+    } else {
+        directory
+    };
+    start
         .ancestors()
         .find(|path| path.is_dir())
         .filter(|path| !path.as_os_str().is_empty())
@@ -501,12 +533,15 @@ fn open_or_create_directory(
             )?;
             verify_opened(parent, &parent_dir, true)?;
             match fs::create_dir(path) {
-                Ok(()) =>
-                {
+                Ok(()) => {
                     #[cfg(all(test, unix))]
                     if let Some(pause) = pause {
                         pause.pause_at(path);
                     }
+                    #[cfg(unix)]
+                    parent_dir
+                        .sync_all()
+                        .map_err(|error| path_error(parent, error))?;
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(path_error(path, error)),

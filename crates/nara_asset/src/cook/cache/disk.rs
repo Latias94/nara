@@ -90,7 +90,7 @@ impl<'a> Staging<'a> {
             .publish_staging(&self.file, &self.name, name, replace)?;
         self.published = true;
         let _ = self.file.unlock();
-        Ok(())
+        self.directory.sync_entries()
     }
 
     pub(super) fn publish_if_absent(&mut self, name: &str) -> io::Result<bool> {

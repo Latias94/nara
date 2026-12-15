@@ -142,9 +142,11 @@ fret-render = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev 
 fret-syntax = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "ea50feda538ae84d25c1aa9584bd2469c0c521f0" }
 fret-wgpu = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "ea50feda538ae84d25c1aa9584bd2469c0c521f0" }
 glam = { version = "0.34", features = ["serde"] }
+bitflags = "2"
 getrandom = { version = "0.4.3", features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 js-sys = "0.3"
+kira = { version = "0.12.6", default-features = false }
 libc = "0.2"
 notify = "=9.0.0"
 naga = { version = "=30.0.2", features = ["wgsl-in"] }
@@ -153,6 +155,7 @@ raw-window-handle = "0.6"
 ron = "0.12.3"
 rstar = "=0.14.0"
 rustix = { version = "1.1", default-features = false }
+ruzstd = "0.9"
 send_wrapper = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
@@ -166,7 +169,7 @@ tracing = "0.1"
 uuid = "1.29.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = "0.3"
+web-sys = "0.3.107"
 wesl = "=0.6.0"
 winit = { version = "=0.30.13", path = "vendor/winit" }
 pollster = "1.0"
@@ -228,7 +231,7 @@ tempfile.workspace = true
 default = ["runtime-core", "runtime-input", "runtime-window"]
 headless = ["runtime-core"]
 net = ["dep:nara_net", "dep:nara_core", "dep:nara_reflect"]
-net-ecs = ["net", "dep:nara_ecs", "nara_net/ecs"]
+net-ecs = ["net", "runtime-core", "nara_net/ecs"]
 net-rollback = ["net-ecs", "runtime-input", "nara_net/rollback"]
 2d = ["physics-2d", "render-2d", "camera-rig-2d", "picking-2d", "scene-cooked", "content"]
 3d = ["physics-3d", "render-3d", "camera-rig-3d", "picking-3d", "ragdoll", "scene-cooked", "content"]
@@ -296,7 +299,7 @@ asset-image-import = ["runtime-core", "nara_asset/image-import", "nara_render_co
 asset-watch = ["asset-image-import", "nara_asset/hot-reload"]
 material-authoring = ["dep:nara_render_2d", "nara_render_2d/material-authoring", "dep:nara_render_core", "nara_render_core/material"]
 shader-wesl = ["dep:nara_render_core", "nara_render_core/shader-wesl", "nara_render_2d?/shader-wesl", "nara_render_3d?/shader-wesl"]
-shader-authoring = ["shader-wesl", "nara_render_core/authoring", "nara_render_core/material", "nara_pbr_shader?/authoring"]
+shader-authoring = ["shader-wesl", "nara_render_core/authoring", "nara_render_core/material", "nara_render_2d?/material-authoring", "nara_pbr_shader?/authoring"]
 desktop-winit = ["runtime-input", "runtime-window", "nara_window/winit", "nara_render_core?/winit"]
 supervised-play = ["desktop-winit", "nara_window/supervised-play", "nara_scene/serde", "nara_scene/postcard"]
 audio = ["runtime-core", "dep:nara_audio"]

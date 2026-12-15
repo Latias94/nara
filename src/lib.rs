@@ -43,6 +43,8 @@ pub use nara_audio as audio;
 pub use nara_camera_rig as camera_rig;
 #[cfg(feature = "content")]
 pub use nara_content as content;
+#[cfg(feature = "gi-3d")]
+pub use nara_gi_3d as gi3d;
 #[cfg(feature = "runtime-input")]
 pub use nara_input as input;
 #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
@@ -223,6 +225,8 @@ pub mod prelude {
     };
     #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
     pub use nara_nav::prelude::*;
+    #[cfg(feature = "net-rollback")]
+    pub use nara_net::prelude::*;
     #[cfg(feature = "physics-2d")]
     pub use nara_physics2d::{builtin_physics2d_schemas, prelude::*};
     #[cfg(feature = "physics-3d")]

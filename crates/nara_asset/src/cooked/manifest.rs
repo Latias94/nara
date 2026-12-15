@@ -246,6 +246,37 @@ impl AssetBuildManifest {
         if size > MAX_ASSET_BUILD_MANIFEST_BYTES {
             return Err(invalid("manifest length"));
         }
+        // Reject multi-segment dependency cycles via iterative 3-color DFS (0=unvisited, 1=visiting, 2=done).
+        let mut color = vec![0u8; packs];
+        let mut stack = Vec::new();
+        for start in 1..packs {
+            if color[start] != 0 {
+                continue;
+            }
+            color[start] = 1;
+            stack.push((start, 0usize));
+            while let Some((node, next_index)) = stack.last_mut() {
+                let deps = &self.segments[*node - 1].dependencies;
+                if *next_index < deps.len() {
+                    let dep = deps[*next_index].0 as usize;
+                    *next_index += 1;
+                    if dep == 0 {
+                        continue;
+                    }
+                    match color[dep] {
+                        1 => return Err(invalid("segment dependency cycle")),
+                        0 => {
+                            color[dep] = 1;
+                            stack.push((dep, 0));
+                        }
+                        _ => {}
+                    }
+                } else {
+                    color[*node] = 2;
+                    stack.pop();
+                }
+            }
+        }
         Ok(())
     }
 }

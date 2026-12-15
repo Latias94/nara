@@ -21,7 +21,7 @@ free of editor and authoring dependencies.
 
 Rust is the first-party game-authoring language on `bevy_ecs` 0.20, with modular compile-time
 plugin and runtime schema seams designed to grow cleanly without bloating core builds. Its runtime
-is exercised by the Night Relay 2D reference game, the Relay Vault 3D reference game, and four
+is exercised by the Night Relay 2D reference game, the Relay Vault 3D reference game, and six
 zero-asset 3D rendering and open-world showcases. APIs and project formats are still evolving ahead
 of `v0.1.0`.
 
@@ -96,18 +96,30 @@ cargo run --locked --example platformer_demo --no-default-features --features 2d
   temporal reprojection) and support `RenderLayers`. The 2D renderer includes sprites, tilemaps,
   tiled 2D lighting with JFA SDF soft shadows, particles, and trails. The 3D renderer includes
   metallic-roughness PBR, clustered forward local lighting, dynamic 24h atmospheric sky + HDR IBL,
-  compute histogram `AutoExposure3d`, cascaded and local atlas shadows, GTAO, 4× MSAA, GPU-driven
-  Hi-Z culling, skinning, custom `Material3d` hooks (with `vertex_displace`), GPU compute
-  particles, multiscale bloom, ACES/AgX tone mapping, trails, textured decals, and level-of-detail
-  groups. `nara_world_3d` adds camera-centered clipmap terrain, GPU-instanced wind/trampling grass,
-  procedural PBR trees with `.glb` export, 3-cascade JONSWAP IFFT infinite ocean + buoyancy,
-  curved planetary volumetric clouds with cloud shadows, and CSM volumetric godrays.
+  compute histogram `AutoExposure3d`, cascaded and local atlas shadows, fused GTAO/SSIL, optional
+  `nara_gi_3d` (`SscsSettings`, toroidal `DdgiVolume3d`, `GiDirtyRegion3d`, `GiEmissiveProxy3d`),
+  4× MSAA, GPU-driven Hi-Z culling, skinning, `MeshBuilder3d` procedural geometry, custom
+  `Material3d` hooks (including `vertex_displace`, `direct_light_custom`/`indirect_light_custom`,
+  and `FullPbr` custom transmission), GPU compute mesh/atlas/billboard particles, `TaaSettings`,
+  `SsrSettings`, `DepthOfFieldSettings` (`CameraLens3d`/`LensTrack3d`), `MotionBlurSettings`,
+  `PainterlySettings3d`, `InkCreaseSettings3d`, multiscale bloom, dual-LUT `ColorGradingSettings`,
+  ACES/AgX tone mapping, trails, textured decals, and level-of-detail groups. `nara_world_3d` adds
+  continuous `EnvironmentFrame3d`/`EnvironmentHistory3d`, 16-layer clipmap terrain
+  (`Terrain3dSource`/`TerrainMaterialSet3d`), `River3d`/`HydrologyField3d` with bank-first winter
+  freeze and HDR `WaterPlanarReflectionRig3d`, `SurfaceAccumulation3d` (snow/wetness/litter/frost),
+  GPU-instanced wind/trampling grass, seasonal procedural PBR trees with `.glb` export, 3-cascade
+  JONSWAP IFFT infinite ocean + buoyancy, `HeroCloudVolume3d`/`CloudWeatherMap3d` planetary clouds
+  with Cloud IBL and shadows, and CSM volumetric godrays.
+- `nara_net` provides GPU/window-free multiplayer replication and deterministic `RollbackSession`
+  netcode (`net`, `net-ecs`, `net-rollback`) with 2D/3D physics and navigation checkpoints.
 - UUID sidecars identify assets. Baozi imports glTF, GLB, OBJ, PLY, and STL, with atomic hot reload
-  and BC4, BC5, and BC7 mip baking. Adapters without BC support use CPU decoding. The `nara` CLI provides
-  `new`, `dev`, `check`, `schema`, `inspect`, `cook`, `export`, `verify`, and `mcp serve`.
-- `nara_ui` mounts hostless Fret documents as screen HUDs, offscreen images, and interactive ECS
-  `WorldUi3d` panels. They share the game's input routing and WGPU device. The native Open-GPUI
-  editor provides a WGPU scene view, dockable panels, schema editing, and supervised Play.
+  and BC4, BC5, and BC7 mip baking. Adapters without BC support use CPU decoding. The `nara` CLI
+  provides `new`, `dev`, `check`, `schema`, `inspect`, `cook`, `bake-lighting`, `export`, `verify`,
+  `shot`, `replay`, `ui compile`, and `mcp serve`.
+- `nara_ui` mounts hostless Fret `.fretb` documents (`UiDocument::from_fretb`, `UiOverlay`,
+  `UiLivePreviewMode::Live`) as screen HUDs, offscreen images, and interactive ECS `WorldUi3d`
+  panels sharing the game's input routing and WGPU device. The native Open-GPUI editor provides a
+  WGPU scene view, dockable panels, schema editing, and supervised Play.
 
 ## Platform Support Matrix
 
@@ -148,12 +160,20 @@ gamepads, and IndexedDB saves.
 | --- | --- |
 | `audio-device` | Device audio through CPAL on desktop and Web Audio in browsers |
 | `audio-pipewire` | Device audio with native PipeWire and fallback to ALSA on Linux |
-| `presentation-ui` | Built-in WGPU HUD presentation |
-| `shader-wesl` | Development and code-first compilation of modular WESL shaders |
-| `nav-2d` | Cooked 2D navigation with `NavMesh2dAsset`, `NavMesh2dQuery`, and `NavAgent2d` |
-| `nav-3d` | Cooked 3D navigation with `NavMesh3dAsset`, `NavMesh3dQuery`, and `NavAgent3d` |
-| `nav-bake-2d` | Spade baking for 2D contours, grids, rectangles, and circles with `bake_nav_mesh_2d` |
-| `nav-bake-3d` | Recast baking for 3D colliders and meshes, including tiles |
+| `audio-occlusion-3d` | 3D physics-driven audio occlusion (`AudioOcclusion3dPlugin`) |
+| `gi-3d` | WebGPU-Core `nara_gi_3d`: contact shadows (`SscsSettings`) and toroidal `DdgiVolume3d` |
+| `world-3d` / `world-3d-sim` | Terrain, rivers/hydrology, ocean, surface accumulation, clouds, foliage, and procedural trees (full render vs headless sim) |
+| `ragdoll` | 3D physics ragdoll bridge (`Ragdoll3dPlugin`) |
+| `net` / `net-ecs` / `net-rollback` | GPU/window-free wire codec, ECS snapshot/delta replication, and deterministic `RollbackSession` netcode |
+| `save` / `web-save` | Portable `NSAV` v1 persistence (`SaveManager`, `SaveStore`, and browser IndexedDB backend) |
+| `presentation-ui` | Built-in WGPU Fret `.fretb` HUD & `WorldUi3d` presentation |
+| `ui-source` / `ui-authoring` | Source `.fret` parsing, `compile_fretb`, and Cook authoring importers |
+| `shader-wesl` / `shader-authoring` | Development WESL compilation and 2D/3D/post-process WESL source importers |
+| `material-authoring` | Standalone 2D `.2d.wesl`/`.2d.wgsl` material authoring importer |
+| `nav-2d` / `nav-3d` | Cooked 2D/3D navigation (`NavMesh*Asset`, `NavMesh*Query`, `NavAgent*`) |
+| `nav-bake-2d` / `nav-bake-3d` | Spade 2D baking and Recast 3D / tiled navigation baking |
+| `debug-draw` / `debug-hud` / `gpu-timestamps` | Immediate-mode debug geometry, `F3`/`F12` metrics HUD (`DebugHudConfig`), and GPU timing scopes |
+| `parallel-executor` / `profiling` | Multi-threaded ECS schedule execution and tracing/span profiling hooks |
 
 For native gamepads in a standalone Linux game, use
 `DefaultPlugins::new("My Game").with_process_owned_gamepad(true)`. The evdev worker shuts down
@@ -166,10 +186,10 @@ discovered as `nara.shader-lib` shared library modules imported through `package
 `nara::` helpers such as `nara::post`) and are compiled through entry shaders rather than delivered
 standalone. Plain `.2d.wgsl`, `.3d.wgsl`, and `.post.wgsl` entries accept `settings: ()`, while
 `.wesl` entries also accept conditional flags with `settings: (features: {"FEATURE": true})`.
-Development source mounts can register `render2d::material::register_wesl_importers` and watch entry
-and module edits. The `shader-authoring` feature also exposes
-`render_core::shader::register_post_process_wesl_importer` for projects that only need the `.post.wesl`
-/ `.post.wgsl` importer. The archive stores WGSL. See the
+Development source mounts with `shader-authoring` (or `material-authoring` + `shader-wesl`) can
+register `render2d::material::register_wesl_importers` and watch entry and module edits.
+`shader-authoring` also exposes `render_core::shader::register_post_process_wesl_importer` for
+`.post.wesl` / `.post.wgsl` shaders. The archive stores WGSL. See the
 [shaders and rendering guide](docs/guides/shaders-and-rendering.md) and
 [shader architecture](docs/architecture/adr/ADR-003-shared-gpu-rendering-and-color.md#shader-modules).
 

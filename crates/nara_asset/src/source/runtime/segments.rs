@@ -231,6 +231,55 @@ impl SegmentSink {
 
     /// Copies a live transfer chunk synchronously. The adapter can release it immediately.
     pub fn copy_chunk(&self, len: usize, copy: impl FnOnce(&mut [u8])) -> Result<(), SegmentError> {
+        struct CopyGuard<'a> {
+            sink: &'a SegmentSink,
+            inner: &'a Inner,
+            staging: Option<Box<Staging>>,
+        }
+
+        impl CopyGuard<'_> {
+            fn restore(mut self) -> bool {
+                let Some(staging) = self.staging.take() else {
+                    return false;
+                };
+                let mut storage = self
+                    .inner
+                    .storage
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                storage
+                    .inflight
+                    .get_mut(&self.sink.segment)
+                    .filter(|flight| Arc::ptr_eq(&flight.generation, &self.sink.generation))
+                    .map(|flight| flight.state = FlightState::Receiving(staging))
+                    .is_some()
+            }
+        }
+
+        impl Drop for CopyGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(staging) = self.staging.take() {
+                    let restored = {
+                        let mut storage = self
+                            .inner
+                            .storage
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        storage
+                            .inflight
+                            .get_mut(&self.sink.segment)
+                            .filter(|flight| Arc::ptr_eq(&flight.generation, &self.sink.generation))
+                            .map(|flight| flight.state = FlightState::Receiving(staging))
+                            .is_some()
+                    };
+                    if restored {
+                        self.sink
+                            .complete(Err(SegmentError::Transport("chunk copy panicked".into())));
+                    }
+                }
+            }
+        }
+
         let inner = self.inner.upgrade().ok_or(SegmentError::Cancelled)?;
         let checked = {
             let mut storage = inner.storage.lock().unwrap_or_else(PoisonError::into_inner);
@@ -239,10 +288,18 @@ impl SegmentSink {
                 .get_mut(&self.segment)
                 .filter(|flight| Arc::ptr_eq(&flight.generation, &self.generation))
                 .ok_or(SegmentError::Cancelled)?;
-            let FlightState::Receiving(staging) = &flight.state else {
-                return Err(SegmentError::Cancelled);
+            let end = {
+                let FlightState::Receiving(staging) = &mut flight.state else {
+                    return Err(SegmentError::Cancelled);
+                };
+                Self::chunk_end(staging, len).and_then(|end| {
+                    staging.bytes.try_reserve(len).map_err(|_| {
+                        SegmentError::Transport("failed to allocate segment chunk buffer".into())
+                    })?;
+                    Ok(end)
+                })
             };
-            Self::chunk_end(staging, len).map(|end| {
+            end.map(|end| {
                 let FlightState::Receiving(staging) =
                     std::mem::replace(&mut flight.state, FlightState::Copying)
                 else {
@@ -251,35 +308,27 @@ impl SegmentSink {
                 (staging, end)
             })
         };
-        let (mut staging, end) = match checked {
+        let (staging, end) = match checked {
             Ok(checked) => checked,
             Err(error) => {
                 self.complete(Err(error.clone()));
                 return Err(error);
             }
         };
+        let mut guard = CopyGuard {
+            sink: self,
+            inner: &inner,
+            staging: Some(staging),
+        };
+        let staging = guard
+            .staging
+            .as_mut()
+            .expect("copy guard owns staging buffer");
         let start = staging.bytes.len();
         staging.bytes.resize(end, 0);
-        let copied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            copy(&mut staging.bytes[start..end]);
-        }));
-        if copied.is_ok() {
-            staging.digest.update(&staging.bytes[start..end]);
-        }
-        let restored = {
-            let mut storage = inner.storage.lock().unwrap_or_else(PoisonError::into_inner);
-            storage
-                .inflight
-                .get_mut(&self.segment)
-                .filter(|flight| Arc::ptr_eq(&flight.generation, &self.generation))
-                .map(|flight| flight.state = FlightState::Receiving(staging))
-                .is_some()
-        };
-        if let Err(panic) = copied {
-            self.complete(Err(SegmentError::Transport("chunk copy panicked".into())));
-            std::panic::resume_unwind(panic);
-        }
-        if !restored {
+        copy(&mut staging.bytes[start..end]);
+        staging.digest.update(&staging.bytes[start..end]);
+        if !guard.restore() {
             return Err(SegmentError::Cancelled);
         }
         Ok(())

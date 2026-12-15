@@ -123,33 +123,47 @@ pub fn decode_convex_hulls(mut bytes: &[u8]) -> Result<Vec<ConvexHull3d>, Convex
         .ok_or(ConvexHullError::InvalidEncoding)?;
     let [count] = take(&mut bytes)?;
     let count = usize::from(count);
+    const MIN_HULL_BYTES: usize = 1 + 4 * 12 + (4 - 2) * 6;
     if count > MAX_HULLS {
         return Err(ConvexHullError::TooManyHulls);
     }
-    let mut hulls = Vec::with_capacity(count);
+    if count > bytes.len() / MIN_HULL_BYTES {
+        return Err(ConvexHullError::InvalidEncoding);
+    }
+    let mut hulls = Vec::new();
+    hulls
+        .try_reserve_exact(count)
+        .map_err(|_| ConvexHullError::InvalidEncoding)?;
     for _ in 0..count {
         let [count] = take(&mut bytes)?;
         let count = usize::from(count);
         if !(4..=MAX_VERTICES).contains(&count) {
             return Err(ConvexHullError::InvalidHull);
         }
-        let vertices = (0..count)
-            .map(|_| {
-                Ok(Vec3::new(
-                    f32::from_le_bytes(take(&mut bytes)?),
-                    f32::from_le_bytes(take(&mut bytes)?),
-                    f32::from_le_bytes(take(&mut bytes)?),
-                ))
-            })
-            .collect::<Result<_, ConvexHullError>>()?;
+        if count * 12 + (count - 2) * 6 > bytes.len() {
+            return Err(ConvexHullError::InvalidEncoding);
+        }
+        let mut vertices = Vec::new();
+        vertices
+            .try_reserve_exact(count)
+            .map_err(|_| ConvexHullError::InvalidEncoding)?;
+        for _ in 0..count {
+            vertices.push(Vec3::new(
+                f32::from_le_bytes(take(&mut bytes)?),
+                f32::from_le_bytes(take(&mut bytes)?),
+                f32::from_le_bytes(take(&mut bytes)?),
+            ));
+        }
         let (indices, remaining) = bytes
             .split_at_checked((count - 2) * 6)
             .ok_or(ConvexHullError::InvalidEncoding)?;
         bytes = remaining;
-        hulls.push(ConvexHull3d::new(
-            vertices,
-            indices.iter().copied().map(u32::from).collect(),
-        )?);
+        let mut decoded_indices = Vec::new();
+        decoded_indices
+            .try_reserve_exact(indices.len())
+            .map_err(|_| ConvexHullError::InvalidEncoding)?;
+        decoded_indices.extend(indices.iter().copied().map(u32::from));
+        hulls.push(ConvexHull3d::new(vertices, decoded_indices)?);
     }
     if !bytes.is_empty() {
         return Err(ConvexHullError::InvalidEncoding);

@@ -275,3 +275,55 @@ fn a_full_bridge_payload_fits_with_its_framing() {
         Some(frame)
     );
 }
+
+#[test]
+fn idle_peers_cannot_evict_a_progressed_handshake() {
+    let mut host = DevChannelHost::bind().unwrap();
+    let mut bootstrap = Vec::new();
+    host.write_bootstrap(&mut bootstrap).unwrap();
+    let token = read_token(bootstrap.as_slice()).unwrap();
+
+    let mut legit = TcpStream::connect(host.address()).unwrap();
+    legit.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    legit.write_all(MAGIC).unwrap();
+    thread::sleep(Duration::from_millis(20));
+
+    let _flood: Vec<_> = (0..12)
+        .map(|_| TcpStream::connect(host.address()).unwrap())
+        .collect();
+    thread::sleep(Duration::from_millis(20));
+
+    legit.write_all(&token[..PROOF_BYTES]).unwrap();
+    let mut reply = [0; MAGIC.len() + PROOF_BYTES];
+    legit.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply[..MAGIC.len()], MAGIC);
+    assert_eq!(&reply[MAGIC.len()..], &token[PROOF_BYTES..]);
+}
+
+#[test]
+fn read_cancelable_retries_timeout_and_stops_when_closed() {
+    struct TimeoutThenClose<'a> {
+        closed: &'a AtomicBool,
+        calls: usize,
+    }
+    impl Read for TimeoutThenClose<'_> {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls >= 3 {
+                self.closed.store(true, Ordering::Relaxed);
+            }
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    }
+
+    let closed = AtomicBool::new(false);
+    let mut source = TimeoutThenClose {
+        closed: &closed,
+        calls: 0,
+    };
+    assert_eq!(
+        DevChannelFrame::read_cancelable(&mut source, &closed).unwrap(),
+        None
+    );
+    assert_eq!(source.calls, 3);
+}

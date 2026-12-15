@@ -586,6 +586,8 @@ impl DocumentLock {
         staging
             .persist(&self.target)
             .map_err(|error| disk_io(path, error.error))?;
+        nara_core::vfs::sync_parent_directory(&self.target)
+            .map_err(|error| disk_io(path, error))?;
         Ok(())
     }
 }
@@ -598,6 +600,7 @@ fn persist_new(
     staging
         .persist_noclobber(target)
         .map_err(|error| disk_io(path, error.error))?;
+    nara_core::vfs::sync_parent_directory(target).map_err(|error| disk_io(path, error))?;
     Ok(())
 }
 

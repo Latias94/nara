@@ -38,10 +38,18 @@ workspace root manifest. Cargo only applies patches declared at the consuming wo
 winit = { path = "../nara/vendor/winit" }
 ```
 
-Use `dev-2d` to prototype with `load_image` and `UiDocument::new`. In the generated starter,
-`source` enables project-asset preview. For shipping, Cook the assets, resolve them through
-`AssetServer`, and mount HUDs with `mount_ui_asset` or `UiOverlay::from_asset`. From the starter
-directory, run `cargo check --no-default-features --features desktop` before exporting.
+Use `dev-2d` to prototype with `load_image` and `UiDocument::new`. When migrating a code-first
+HUD from `dev-2d` to `full-2d`, compile `.fret` sources to `.fretb` bytecode with
+`nara ui compile hud.fret --out hud.fretb` (or `nara::ui::compile_fretb` under `ui-source`) and
+load them with `UiDocument::from_fretb` (which auto-binds declared externs and actions, with
+`from_fretb_with_bindings` available as an explicit allowlist). In the generated starter, `source`
+enables project-asset preview. For shipping cooked projects, resolve assets through `AssetServer`
+and mount HUDs with `mount_ui_asset` or `UiOverlay::from_asset`. From the starter directory, run
+`cargo check --no-default-features --features desktop` before exporting.
+
+On Linux, standalone games opt into native evdev gamepads with
+`DefaultPlugins::new("My Game").with_process_owned_gamepad(true)` (pass `false` to disable
+rumble); Windows, macOS, and browser Wasm enable gamepads automatically.
 
 ## Edit the scene and prefab
 
@@ -137,9 +145,10 @@ world.spawn((PointLight2d::default(), Transform2d::from_xy(64.0, 32.0)));
 
 ## Persistent saves
 
-Register a typed slot during setup. Read `SaveManager<Progress>::snapshot()` to resume and call
-`checkpoint` to store a new snapshot. On WebGPU, call `nara::save::install_web_save_backend` before
-starting the app.
+Register a typed slot during setup. Look up the registered slot in `Res<SaveManager<Progress>>` or
+`ResMut<SaveManager<Progress>>` via `get("progress")` / `get_mut("progress")`, read its latest
+verified `snapshot()` to resume, and call `checkpoint(value)` to store a new snapshot. On WebGPU,
+call `nara::save::install_web_save_backend` before starting the app.
 
 ```rust
 use nara::prelude::*;
@@ -151,6 +160,13 @@ struct Progress { level: u32 }
 fn register_saves(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     app.register_save_slot(SaveManagerConfig::<Progress>::for_app("my-game", "progress")?)?;
     Ok(())
+}
+
+fn save_progress(mut saves: ResMut<SaveManager<Progress>>) {
+    if let Some(slot) = saves.get_mut("progress") {
+        let next_level = slot.snapshot().map_or(1, |saved| saved.level + 1);
+        let _ = slot.checkpoint(Progress { level: next_level });
+    }
 }
 ```
 

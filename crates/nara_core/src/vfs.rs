@@ -9,7 +9,7 @@ use std::{
 #[cfg(any(unix, windows))]
 mod native;
 #[cfg(any(unix, windows))]
-pub use native::{DirAssetSource, write_atomic};
+pub use native::{DirAssetSource, sync_parent_directory, write_atomic, write_atomic_ephemeral};
 
 /// A source-relative UTF-8 path with `/` separators and portable filenames.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -30,7 +30,7 @@ impl<T: Schema + Clone, B: SaveBackend> DesktopSaveSlot<T, B> {
     pub fn with_store(config: SaveManagerConfig<T>, store: SaveStore<B>) -> Self {
         let mut slot = Self {
             namespace: Arc::clone(&config.namespace),
-            session: Session::new(&config, store),
+            session: Session::new_blocking(&config, store),
             retry_in: Duration::ZERO,
         };
         let _ = slot.advance();

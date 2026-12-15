@@ -57,15 +57,33 @@ fn advance(
     pending: &mut VecDeque<PendingProof>,
     token: &[u8; TOKEN_BYTES],
 ) -> Option<TcpStream> {
+    let client_proof: &[u8; PROOF_BYTES] = token[..PROOF_BYTES]
+        .try_into()
+        .expect("token prefix matches proof length");
+    let host_proof: &[u8; PROOF_BYTES] = token[PROOF_BYTES..]
+        .try_into()
+        .expect("token suffix matches proof length");
     match peer.read() {
-        Ok(true) if matches_proof(&peer.bytes, &token[..PROOF_BYTES]) => {
+        Ok(true) if matches_proof(&peer.bytes, client_proof) => {
             peer.stream.set_nonblocking(false).ok()?;
-            send_proof(&mut peer.stream, &token[PROOF_BYTES..]).ok()?;
+            send_proof(&mut peer.stream, host_proof).ok()?;
             Some(peer.stream)
         }
         Ok(false) => {
             if pending.len() == PENDING_CAPACITY {
-                pending.pop_front();
+                let evict_index = pending
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, existing)| {
+                        existing.received < peer.received
+                            || (existing.received == 0 && peer.received == 0)
+                    })
+                    .min_by_key(|(_, existing)| existing.received)
+                    .map(|(index, _)| index);
+                let Some(index) = evict_index else {
+                    return None;
+                };
+                pending.remove(index);
             }
             pending.push_back(peer);
             None
@@ -98,7 +116,13 @@ impl PendingProof {
             }
             match self.stream.read(&mut self.bytes[self.received..]) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                Ok(count) => self.received += count,
+                Ok(count) => {
+                    self.received += count;
+                    let checked = self.received.min(MAGIC.len());
+                    if self.bytes[..checked] != MAGIC[..checked] {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error),
@@ -112,7 +136,13 @@ pub(super) fn authenticate_host(
     stream: &mut TcpStream,
     token: &[u8; TOKEN_BYTES],
 ) -> io::Result<()> {
-    send_proof(stream, &token[..PROOF_BYTES])?;
+    let client_proof: &[u8; PROOF_BYTES] = token[..PROOF_BYTES]
+        .try_into()
+        .expect("token prefix matches proof length");
+    let host_proof: &[u8; PROOF_BYTES] = token[PROOF_BYTES..]
+        .try_into()
+        .expect("token suffix matches proof length");
+    send_proof(stream, client_proof)?;
     let mut reply = [0; HANDSHAKE_BYTES];
     let mut remaining = reply.as_mut_slice();
     let deadline = Instant::now() + AUTH_TIMEOUT;
@@ -125,11 +155,15 @@ pub(super) fn authenticate_host(
         match stream.read(remaining) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(count) => remaining = &mut remaining[count..],
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
             Err(error) => return Err(error),
         }
     }
-    if !matches_proof(&reply, &token[PROOF_BYTES..]) {
+    if !matches_proof(&reply, host_proof) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "invalid development channel host proof",
@@ -138,22 +172,35 @@ pub(super) fn authenticate_host(
     Ok(())
 }
 
-fn send_proof(stream: &mut TcpStream, proof: &[u8]) -> io::Result<()> {
+fn send_proof(stream: &mut TcpStream, proof: &[u8; PROOF_BYTES]) -> io::Result<()> {
     let mut bytes = [0; HANDSHAKE_BYTES];
     bytes[..MAGIC.len()].copy_from_slice(MAGIC);
     bytes[MAGIC.len()..].copy_from_slice(proof);
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    stream.write_all(&bytes)
+    let result = stream.write_all(&bytes);
+    zeroize_bytes(&mut bytes);
+    result
 }
 
-fn matches_proof(handshake: &[u8; HANDSHAKE_BYTES], expected: &[u8]) -> bool {
-    let difference = handshake[MAGIC.len()..].iter().zip(expected).fold(
-        0,
-        |difference, (presented, expected)| {
-            std::hint::black_box(difference | (presented ^ expected))
-        },
-    );
-    difference == 0 && &handshake[..MAGIC.len()] == MAGIC
+fn matches_proof(handshake: &[u8; HANDSHAKE_BYTES], expected: &[u8; PROOF_BYTES]) -> bool {
+    let mut presented_padded = [0u8; blake3::OUT_LEN];
+    presented_padded[..HANDSHAKE_BYTES].copy_from_slice(handshake);
+    let mut expected_padded = [0u8; blake3::OUT_LEN];
+    expected_padded[..MAGIC.len()].copy_from_slice(MAGIC);
+    expected_padded[MAGIC.len()..HANDSHAKE_BYTES].copy_from_slice(expected);
+    let matches = blake3::Hash::from_bytes(presented_padded)
+        == blake3::Hash::from_bytes(expected_padded);
+    zeroize_bytes(&mut presented_padded);
+    zeroize_bytes(&mut expected_padded);
+    matches
+}
+
+pub(super) fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: `byte` is a valid, aligned, exclusively borrowed byte in the slice.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
 pub(super) fn read_token(mut input: impl Read) -> io::Result<[u8; TOKEN_BYTES]> {

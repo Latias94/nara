@@ -144,10 +144,13 @@ fn read_path(input: &mut PayloadReader) -> io::Result<AssetSourcePath> {
 
 fn read_extensions(input: &mut PayloadReader) -> io::Result<Vec<String>> {
     let count = u16::from_le_bytes(read_array(input)?) as usize;
-    if !(1..=MAX_STEM_EXTENSIONS).contains(&count) {
+    if !(1..=MAX_STEM_EXTENSIONS).contains(&count) || count as u64 * 2 > input.remaining() {
         return Err(invalid("invalid import stem extension count"));
     }
-    let mut extensions = Vec::with_capacity(count);
+    let mut extensions = Vec::new();
+    extensions
+        .try_reserve_exact(count)
+        .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "import extension allocation"))?;
     for _ in 0..count {
         let len = u16::from_le_bytes(read_array(input)?) as usize;
         if len > MAX_STEM_EXTENSION_BYTES {

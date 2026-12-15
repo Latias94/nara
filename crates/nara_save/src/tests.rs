@@ -1149,3 +1149,84 @@ fn stale_backup_migration_cannot_replace_a_restored_primary() {
     );
     assert_eq!(fs::read(&path).unwrap(), restored);
 }
+
+#[test]
+fn blocking_file_save_does_not_deadlock_when_called_from_io_pool_workers() {
+    use std::sync::{Arc, Barrier};
+
+    let temp = tempfile::tempdir().unwrap();
+    let pool = nara_app::tasks::io_pool();
+    let workers = pool.thread_num().max(1);
+    let barrier = Arc::new(Barrier::new(workers));
+    let mut tasks = Vec::with_capacity(workers);
+    for index in 0..workers {
+        let dir = temp.path().to_path_buf();
+        let barrier = Arc::clone(&barrier);
+        tasks.push(pool.spawn(async move {
+            barrier.wait();
+            let store = Store::in_dir(&dir);
+            let slot = format!("worker-{index}");
+            let value = Progress {
+                checkpoint: index as u16 + 1,
+            };
+            store.save(&slot, &value).unwrap();
+            let loaded: Progress = store.load(&slot).unwrap();
+            assert_eq!(loaded, value);
+        }));
+    }
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let waiter = thread::spawn(move || {
+        for task in tasks {
+            block_on(task);
+        }
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("blocking file save deadlocked inside io_pool");
+    waiter.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn in_dir_constructed_after_concurrent_create_still_syncs_parent_directory() {
+    use std::sync::{Arc, atomic::AtomicUsize};
+
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap().join("app");
+    let directory = parent.join("saves");
+    let pause = FilePause::new(directory.clone(), 1);
+    let mut creator = FileSaveBackend::in_dir(&directory);
+    creator.create_pause = Some(pause.clone());
+    let first = SaveCommitRequest::put(
+        SaveSlotKey::new("first").unwrap(),
+        None,
+        SaveOperationId(11),
+        &Progress { checkpoint: 1 },
+    )
+    .unwrap();
+    let second = SaveCommitRequest::put(
+        SaveSlotKey::new("second").unwrap(),
+        None,
+        SaveOperationId(12),
+        &Progress { checkpoint: 2 },
+    )
+    .unwrap();
+    let (first_res, failed_res, retry_res) = thread::scope(|scope| {
+        let first = scope.spawn(|| creator.commit_blocking(first));
+        pause.wait_until_paused();
+        // Construct the second backend AFTER `directory` is already visible on disk.
+        let mut late = FileSaveBackend::in_dir(&directory);
+        late.sync_fault = Some(super::file::SyncFault {
+            path: parent.clone(),
+            remaining: Arc::new(AtomicUsize::new(1)),
+        });
+        let failed = late.commit_blocking(second.clone());
+        let retry = late.commit_blocking(second);
+        pause.resume();
+        (first.join().unwrap(), failed, retry)
+    });
+    assert!(matches!(failed_res, Err(SaveError::Io { path, .. }) if path == parent));
+    assert_eq!(retry_res.unwrap().durability, SaveDurability::Strict);
+    assert_eq!(first_res.unwrap().durability, SaveDurability::Strict);
+}

@@ -125,7 +125,7 @@ fn read_chunk(input: &mut impl Read, buffer: &mut [u8]) -> Result<usize, EditorI
 fn retryable(error: &io::Error) -> bool {
     matches!(
         error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
     )
 }
 
@@ -237,6 +237,7 @@ pub(super) fn receive<T: DeserializeOwned>(
         stream
             .set_read_timeout(remaining(deadline)?)
             .map_err(|error| io_error("set control read timeout", error))?;
+        check_deadline(Instant::now(), deadline)?;
         if let Some(value) = reader.advance(stream, limit)? {
             return Ok(value);
         }
@@ -257,4 +258,64 @@ pub(super) fn check_deadline(now: Instant, deadline: Instant) -> Result<(), Edit
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FlakyTimeoutIo {
+        data: Vec<u8>,
+        cursor: usize,
+        fail_next: bool,
+    }
+
+    impl Read for FlakyTimeoutIo {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.fail_next {
+                self.fail_next = false;
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let count = buf.len().min(self.data.len() - self.cursor);
+            buf[..count].copy_from_slice(&self.data[self.cursor..self.cursor + count]);
+            self.cursor += count;
+            Ok(count)
+        }
+    }
+
+    impl Write for FlakyTimeoutIo {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail_next {
+                self.fail_next = false;
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.data.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn frame_reader_and_writer_treat_windows_timed_out_as_retryable() {
+        let mut writer = FrameWriter::encode(&"ok", 1024).unwrap();
+        let mut io = FlakyTimeoutIo {
+            data: Vec::new(),
+            cursor: 0,
+            fail_next: true,
+        };
+        assert!(!writer.advance(&mut io).unwrap());
+        assert!(writer.advance(&mut io).unwrap());
+
+        io.fail_next = true;
+        let mut reader = FrameReader::default();
+        assert_eq!(reader.advance::<String>(&mut io, 1024).unwrap(), None);
+        assert_eq!(reader.advance::<String>(&mut io, 1024).unwrap(), None);
+        assert_eq!(
+            reader.advance::<String>(&mut io, 1024).unwrap().as_deref(),
+            Some("ok")
+        );
+    }
 }

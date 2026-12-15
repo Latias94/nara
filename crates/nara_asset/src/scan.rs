@@ -629,7 +629,8 @@ fn publish_sidecar(parent: &SourceDirectory, name: &str, bytes: &[u8]) -> io::Re
     let mut staged = parent.stage_file(false)?;
     staged.file().write_all(bytes)?;
     staged.file().sync_all()?;
-    staged.publish(name, false)
+    staged.publish(name, false)?;
+    parent.sync_entries()
 }
 
 fn open_concurrent_sidecar(

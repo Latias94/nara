@@ -97,10 +97,31 @@ impl AssetSource for DirAssetSource {
 
 /// Creates or replaces a file in a trusted directory using a same-directory rename.
 ///
-/// The parent must already exist. The new file is synced before publication and receives
-/// the temporary file's metadata. Crash durability of the directory entry requires a
-/// separate directory sync. Sharing violations and other rename failures are returned.
+/// The parent must already exist. The new file is synced before publication, receives the
+/// temporary file's metadata, and the parent directory entry is synced on Unix for crash
+/// durability. Use [`write_atomic_ephemeral`] for disposable caches that opt out of parent
+/// directory sync. Sharing violations and other rename failures are returned.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_inner(path, bytes, true)
+}
+
+/// Like [`write_atomic`], but skips the parent-directory `fsync` after publication for
+/// disposable caches where losing the directory entry on power loss is acceptable.
+pub fn write_atomic_ephemeral(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_inner(path, bytes, false)
+}
+
+/// Flushes the parent directory entry of `path` to durable storage on Unix (no-op on Windows).
+pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = fs::canonicalize(parent)?;
+    sync_directory(&parent)
+}
+
+fn write_atomic_inner(path: &Path, bytes: &[u8], sync_parent: bool) -> io::Result<()> {
     let spelling = path.as_os_str().as_encoded_bytes();
     let name = path
         .file_name()
@@ -131,7 +152,21 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    temporary.persist(&target)
+    temporary.persist(&target)?;
+    if sync_parent {
+        sync_directory(&parent)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    fs::File::open(directory)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_directory: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 struct TempFileGuard {

@@ -80,6 +80,8 @@ pub async fn install_web_save_backend(
 #[derive(Debug, Resource)]
 pub struct ResilientWebSaveBackend {
     selected: Arc<LockedBackend<IndexedDbSaveBackend>>,
+    namespace: Option<Arc<str>>,
+    role: Option<Arc<str>>,
     changes: Option<Arc<SendWrapper<ChangeChannel>>>,
     generation: Arc<AtomicU64>,
     seen_generation: AtomicU64,
@@ -89,6 +91,8 @@ impl Clone for ResilientWebSaveBackend {
     fn clone(&self) -> Self {
         Self {
             selected: self.selected.clone(),
+            namespace: self.namespace.clone(),
+            role: self.role.clone(),
             changes: self.changes.clone(),
             generation: self.generation.clone(),
             seen_generation: AtomicU64::new(self.seen_generation.load(Ordering::Relaxed)),
@@ -118,6 +122,8 @@ impl ResilientWebSaveBackend {
                 .map(|channel| Arc::new(SendWrapper::new(channel)));
         Ok(Self {
             selected: Arc::new(LockedBackend::IndexedDb(backend)),
+            namespace: Some(Arc::from(namespace)),
+            role: Some(Arc::from(role)),
             changes,
             generation,
             seen_generation: AtomicU64::default(),
@@ -130,10 +136,22 @@ impl ResilientWebSaveBackend {
     pub fn memory_fallback(reason: SaveError) -> Self {
         Self {
             selected: Arc::new(LockedBackend::memory_fallback(reason)),
+            namespace: None,
+            role: None,
             changes: None,
             generation: Arc::new(AtomicU64::default()),
             seen_generation: AtomicU64::default(),
         }
+    }
+
+    /// The project or application namespace this IndexedDB backend is bound to, if persistent.
+    pub fn namespace(&self) -> Option<&str> {
+        self.namespace.as_deref()
+    }
+
+    /// The IndexedDB role this backend was opened with, if persistent.
+    pub fn role(&self) -> Option<&str> {
+        self.role.as_deref()
     }
 
     /// Installs this backend and its status as resources before the app runs.

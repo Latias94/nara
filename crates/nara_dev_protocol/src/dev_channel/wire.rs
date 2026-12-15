@@ -1,4 +1,7 @@
-use std::io::{self, Read, Write};
+use std::{
+    io::{self, Read, Write},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 pub const MAX_DEV_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_DEV_FRAME_BYTES: usize = MAX_DEV_PAYLOAD_BYTES + FRAME_FIELDS_BYTES + MAX_TOPIC_BYTES;
@@ -8,6 +11,7 @@ pub const TOPIC_BRIDGE: &str = "nara.bridge";
 
 const MAX_TOPIC_BYTES: usize = 128;
 const FRAME_FIELDS_BYTES: usize = 12;
+const IO_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
@@ -95,17 +99,38 @@ impl DevChannelFrame {
         stream.write_all(&self.payload)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn read(stream: &mut impl Read) -> io::Result<Option<Self>> {
+        let never_closed = AtomicBool::new(false);
+        Self::read_cancelable(stream, &never_closed)
+    }
+
+    pub(super) fn read_cancelable(
+        stream: &mut impl Read,
+        closed: &AtomicBool,
+    ) -> io::Result<Option<Self>> {
         let mut length = [0; 4];
         loop {
+            if closed.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
             match stream.read(&mut length[..1]) {
                 Ok(0) => return Ok(None),
                 Ok(_) => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
                 Err(error) => return Err(error),
             }
         }
-        stream.read_exact(&mut length[1..])?;
+        read_exact_cancelable(stream, &mut length[1..], closed)?;
         let length = u32::from_le_bytes(length) as usize;
         if !(FRAME_FIELDS_BYTES + 1..=MAX_DEV_FRAME_BYTES).contains(&length) {
             return Err(invalid("invalid development channel frame length"));
@@ -114,9 +139,9 @@ impl DevChannelFrame {
         let mut sequence = [0; 8];
         let mut topic_len = [0; 2];
         let mut flags = [0; 2];
-        stream.read_exact(&mut sequence)?;
-        stream.read_exact(&mut topic_len)?;
-        stream.read_exact(&mut flags)?;
+        read_exact_cancelable(stream, &mut sequence, closed)?;
+        read_exact_cancelable(stream, &mut topic_len, closed)?;
+        read_exact_cancelable(stream, &mut flags, closed)?;
         let sequence = u64::from_le_bytes(sequence);
         let topic_len = u16::from_le_bytes(topic_len) as usize;
         let flags = u16::from_le_bytes(flags);
@@ -138,14 +163,24 @@ impl DevChannelFrame {
             DevFrameEncoding::Json
         };
         let mut topic = vec![0; topic_len];
-        stream.read_exact(&mut topic)?;
+        read_exact_cancelable(stream, &mut topic, closed)?;
         if !valid_topic(&topic) {
             return Err(invalid("invalid development channel topic"));
         }
         let topic =
             String::from_utf8(topic).map_err(|_| invalid("invalid development channel topic"))?;
-        let mut payload = vec![0; length - FRAME_FIELDS_BYTES - topic_len];
-        stream.read_exact(&mut payload)?;
+        let payload_len = length - FRAME_FIELDS_BYTES - topic_len;
+        let mut payload = Vec::new();
+        let mut read = 0;
+        while read < payload_len {
+            let chunk_end = payload_len.min(read + IO_CHUNK_BYTES);
+            payload
+                .try_reserve(chunk_end - payload.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "frame allocation failed"))?;
+            payload.resize(chunk_end, 0);
+            read_exact_cancelable(stream, &mut payload[read..chunk_end], closed)?;
+            read = chunk_end;
+        }
         Ok(Some(Self {
             sequence,
             topic,
@@ -154,6 +189,31 @@ impl DevChannelFrame {
             payload,
         }))
     }
+}
+
+fn read_exact_cancelable(
+    stream: &mut impl Read,
+    mut buf: &mut [u8],
+    closed: &AtomicBool,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        if closed.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        match stream.read(buf) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => buf = &mut buf[count..],
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn valid_topic(topic: &[u8]) -> bool {

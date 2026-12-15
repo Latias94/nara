@@ -782,3 +782,79 @@ fn receipt_recovery_rechecks_if_the_commit_lands_during_load() {
     assert_eq!(receipt.operation_id, operation);
     assert_eq!(receipt.revision.revision, 1);
 }
+
+#[test]
+fn unresolved_recovery_preserves_higher_revision_observed_by_subsequent_load() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[derive(Clone)]
+    struct DelayedInspect {
+        backend: MemorySaveBackend,
+        fail_next_inspect: Arc<AtomicBool>,
+    }
+
+    impl SaveBackend for DelayedInspect {
+        fn capabilities(&self) -> SaveCapabilities {
+            self.backend.capabilities()
+        }
+
+        fn load_slot<'a>(
+            &'a self,
+            key: &'a SaveSlotKey,
+        ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
+            self.backend.load_slot(key)
+        }
+
+        fn commit(
+            &self,
+            request: SaveCommitRequest,
+        ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
+            self.backend.commit(request)
+        }
+
+        fn inspect_operation<'a>(
+            &'a self,
+            key: &'a SaveSlotKey,
+            operation: SaveOperationId,
+        ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+            if self.fail_next_inspect.swap(false, Ordering::Relaxed) {
+                return Box::pin(async { Err(SaveError::Aborted) });
+            }
+            self.backend.inspect_operation(key, operation)
+        }
+    }
+
+    let inner = MemorySaveBackend::default();
+    let wrapped = DelayedInspect {
+        backend: inner.clone(),
+        fail_next_inspect: Arc::new(AtomicBool::new(false)),
+    };
+    let store = SaveStore::with_backend(wrapped.clone());
+    let external = Store::with_backend(inner.clone());
+    let first = store.save("slot", &Progress { checkpoint: 1 }).unwrap();
+    assert_eq!(first.revision.revision, 1);
+
+    // Rev 2 publishes, but both initial confirmation and immediate recovery fail.
+    inner
+        .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
+        .unwrap();
+    wrapped.fail_next_inspect.store(true, Ordering::Relaxed);
+    let err = store.save("slot", &Progress { checkpoint: 2 }).unwrap_err();
+    assert!(matches!(err, SaveError::Aborted));
+
+    // Another writer observes rev 2 and publishes rev 3.
+    let loaded_ext: Progress = external.load("slot").unwrap();
+    assert_eq!(loaded_ext.checkpoint, 2);
+    let rev3 = external.save("slot", &Progress { checkpoint: 3 }).unwrap();
+    assert_eq!(rev3.revision.revision, 3);
+
+    // Local store loads rev 3, then saves rev 4 without reverting its CAS baseline to rev 2.
+    let loaded: Progress = store.load("slot").unwrap();
+    assert_eq!(loaded.checkpoint, 3);
+    let rev4 = store.save("slot", &Progress { checkpoint: 4 }).unwrap();
+    assert_eq!(rev4.revision.revision, 4);
+    assert_eq!(store.load::<Progress>("slot").unwrap().checkpoint, 4);
+}

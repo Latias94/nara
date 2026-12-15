@@ -258,20 +258,36 @@ impl Heightfield3dAsset {
             });
         }
         let (heights, weights) = payload.split_at(count * size_of::<f32>());
-        let heights = heights
+        let heights_iter = heights
             .as_chunks::<4>()
             .0
             .iter()
             .copied()
             .map(f32::from_le_bytes);
-        validate_heights(heights.clone(), height_scale)?;
+        validate_heights(heights_iter.clone(), height_scale)?;
+        let mut decoded_heights = Vec::new();
+        decoded_heights
+            .try_reserve_exact(count)
+            .map_err(|_| HeightfieldError::Allocation)?;
+        decoded_heights.extend(heights_iter);
+        let decoded_weights = if splat {
+            let weight_rows = weights.as_chunks::<4>().0;
+            let mut decoded = Vec::new();
+            decoded
+                .try_reserve_exact(weight_rows.len())
+                .map_err(|_| HeightfieldError::Allocation)?;
+            decoded.extend_from_slice(weight_rows);
+            Some(Arc::from(decoded))
+        } else {
+            None
+        };
         Self::from_validated(
             rows,
             columns,
             size,
             height_scale,
-            heights.collect(),
-            splat.then(|| Arc::from(weights.as_chunks::<4>().0)),
+            Arc::from(decoded_heights),
+            decoded_weights,
         )
     }
 

@@ -23,7 +23,7 @@ uuid = { workspace = true, features = ["v5"] }
 zstd = { version = "0.14", default-features = false, optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
-ruzstd = { version = "0.9", optional = true }
+ruzstd = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }
@@ -48,7 +48,7 @@ windows-sys = { workspace = true, optional = true, features = [
 [dev-dependencies]
 postcard = { workspace = true, features = ["use-std"] }
 ron.workspace = true
-ruzstd = "0.9"
+ruzstd.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(any(unix, windows))'.dev-dependencies]

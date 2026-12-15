@@ -131,6 +131,10 @@ impl PrivateDirectory {
     pub(super) fn remove(&self, name: &str) -> io::Result<()> {
         fs::remove_file(self.path.join(name))
     }
+
+    pub(super) fn sync_entries(&self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn open_handle(

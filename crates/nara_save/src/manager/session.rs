@@ -70,6 +70,8 @@ pub(super) struct Session<T, B> {
     queued: Option<Pending<T>>,
     unresolved: Option<Attempt<T>>,
     read_only_reason: Option<String>,
+    #[cfg(any(unix, windows))]
+    direct_blocking: bool,
 }
 
 impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
@@ -86,6 +88,16 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
             queued: None,
             unresolved: None,
             read_only_reason: None,
+            #[cfg(any(unix, windows))]
+            direct_blocking: false,
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(super) fn new_blocking(config: &SaveManagerConfig<T>, store: SaveStore<B>) -> Self {
+        Self {
+            direct_blocking: true,
+            ..Self::new(config, store)
         }
     }
 
@@ -169,7 +181,19 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
         let mut next_reload = None;
         loop {
             if let Some(attempt) = &self.unresolved {
-                match self.store.recover_request(&attempt.request).await {
+                let recovered = {
+                    #[cfg(any(unix, windows))]
+                    if self.direct_blocking {
+                        self.store.recover_request_blocking(&attempt.request)
+                    } else {
+                        self.store.recover_request(&attempt.request).await
+                    }
+                    #[cfg(not(any(unix, windows)))]
+                    {
+                        self.store.recover_request(&attempt.request).await
+                    }
+                };
+                match recovered {
                     Ok(receipt) => {
                         self.confirm(receipt, attempt.snapshot.clone(), attempt.fingerprint);
                         // A receipt proves that our request committed, even if another writer
@@ -326,6 +350,13 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
     }
 
     async fn commit(&self, request: &SaveCommitRequest) -> Result<SaveCommitReceipt, SaveError> {
+        #[cfg(any(unix, windows))]
+        if self.direct_blocking {
+            return match self.store.backend().commit_blocking(request.clone()) {
+                Err(SaveError::Aborted) => self.store.backend().commit_blocking(request.clone()),
+                result => result,
+            };
+        }
         match self.store.backend().commit(request.clone()).await {
             Err(SaveError::Aborted) => self.store.backend().commit(request.clone()).await,
             result => result,
@@ -344,14 +375,21 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
         &mut self,
         operation_id: &mut impl FnMut(&B) -> Result<SaveOperationId, SaveError>,
     ) -> Result<Reload, SaveError> {
-        let raw = self
-            .store
-            .backend()
-            .load_slot(&self.key)
-            .await
-            .inspect_err(|_| {
-                self.baseline = Baseline::Reload;
-            })?;
+        let loaded = {
+            #[cfg(any(unix, windows))]
+            if self.direct_blocking {
+                self.store.backend().load_slot_blocking(&self.key)
+            } else {
+                self.store.backend().load_slot(&self.key).await
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                self.store.backend().load_slot(&self.key).await
+            }
+        };
+        let raw = loaded.inspect_err(|_| {
+            self.baseline = Baseline::Reload;
+        })?;
         let revision = raw.as_ref().map(|slot| slot.revision);
         let primary = raw
             .as_ref()

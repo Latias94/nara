@@ -17,7 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use handshake::{TOKEN_BYTES, TOKEN_LINE_BYTES, accept_peer, authenticate_host, read_token};
+use handshake::{
+    TOKEN_BYTES, TOKEN_LINE_BYTES, accept_peer, authenticate_host, read_token, zeroize_bytes,
+};
 use lanes::{Lane, Lanes, ORDER_CAPACITY};
 
 pub use wire::{
@@ -63,11 +65,13 @@ impl DevChannelHost {
         let (notify, accepted) = mpsc::sync_channel(1);
         let cancel_accept = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel_accept);
+        let mut accept_token = token;
         let accept_worker = thread::Builder::new()
             .name("nara-dev-accept".into())
             .spawn(move || {
-                let result = accept_peer(listener, &token, &cancelled)
+                let result = accept_peer(listener, &accept_token, &cancelled)
                     .and_then(DevChannelClient::from_stream);
+                zeroize_bytes(&mut accept_token);
                 let _ = notify.send(result);
             })?;
         Ok(Self {
@@ -88,14 +92,16 @@ impl DevChannelHost {
     /// Pass the owned pipe writer so it closes when this call returns.
     pub fn write_bootstrap(&mut self, mut output: impl Write) -> io::Result<()> {
         const HEX: &[u8; 16] = b"0123456789abcdef";
-        let token = self.token.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        let mut token = self.token.take().ok_or(io::ErrorKind::BrokenPipe)?;
         let mut line = [b'\n'; TOKEN_LINE_BYTES];
         for (byte, pair) in token.iter().zip(line.as_chunks_mut::<2>().0.iter_mut()) {
             pair[0] = HEX[(byte >> 4) as usize];
             pair[1] = HEX[(byte & 15) as usize];
         }
-        output.write_all(&line)?;
-        output.flush()
+        let result = output.write_all(&line).and_then(|()| output.flush());
+        zeroize_bytes(&mut token);
+        zeroize_bytes(&mut line);
+        result
     }
 
     /// Returns `WouldBlock` until the peer has authenticated or if its outbound queue is full.
@@ -133,6 +139,9 @@ impl DevChannelHost {
 
 impl Drop for DevChannelHost {
     fn drop(&mut self) {
+        if let Some(mut token) = self.token.take() {
+            zeroize_bytes(&mut token);
+        }
         self.cancel_accept.store(true, Ordering::Relaxed);
         if let Some(worker) = self.accept_worker.take() {
             worker.thread().unpark();
@@ -175,10 +184,14 @@ impl DevChannelClient {
     /// Reads one bounded token line and mutually authenticates a loopback connection.
     pub fn connect(address: SocketAddr, bootstrap: impl Read) -> io::Result<Self> {
         check_loopback(address)?;
-        let token = read_token(bootstrap)?;
-        let mut stream = TcpStream::connect_timeout(&address, WRITE_TIMEOUT)?;
-        authenticate_host(&mut stream, &token)?;
-        Self::from_stream(stream)
+        let mut token = read_token(bootstrap)?;
+        let result = (|| {
+            let mut stream = TcpStream::connect_timeout(&address, WRITE_TIMEOUT)?;
+            authenticate_host(&mut stream, &token)?;
+            Self::from_stream(stream)
+        })();
+        zeroize_bytes(&mut token);
+        result
     }
 
     pub fn sender(&self) -> &DevChannelSender {
@@ -254,7 +267,7 @@ impl DevChannelClient {
 
     fn from_stream(stream: TcpStream) -> io::Result<Self> {
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(None)?;
+        stream.set_read_timeout(Some(POLL_INTERVAL))?;
         stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
         let mut input = stream.try_clone()?;
         let mut output = stream.try_clone()?;
@@ -442,7 +455,7 @@ fn read_incoming(
     link: &Link,
 ) -> io::Result<()> {
     let mut previous = 0;
-    while let Some(mut frame) = DevChannelFrame::read(stream)? {
+    while let Some(mut frame) = DevChannelFrame::read_cancelable(stream, &link.closed)? {
         if frame.kind != DevFrameKind::Ack {
             if frame.sequence <= previous {
                 return Err(wire::invalid(
