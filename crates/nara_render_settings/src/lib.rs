@@ -13,7 +13,11 @@ pub use shadow::{ShadowBias3d, ShadowConfig3d};
 pub use temporal::{ViewTemporalCamera, ViewTemporalCuts};
 mod quality;
 mod renderer;
+mod residency;
+mod scissor;
 pub use renderer::*;
+pub use residency::{GpuAllocation, GpuAllocationId, ResidencyCache, SubmissionSequence};
+pub use scissor::projected_scissor;
 pub mod scene_effects;
 pub use quality::{ParseRenderQualityError, RenderQualityTier};
 

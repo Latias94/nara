@@ -1,4 +1,5 @@
 use super::*;
+use nara_core::{Aabb3d, Mat4, Vec3, ViewportRect};
 
 #[test]
 fn scissor_clips_or_falls_back_at_near_plane() {

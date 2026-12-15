@@ -145,7 +145,7 @@ pub use components3d::{
 pub use layers::RenderLayers;
 pub use lighting2d::{
     InvalidOccluderPolygon, LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d,
-    PointLight2d, SpotLight2d, Unlit2d,
+    OccluderPolygon2d, PointLight2d, SpotLight2d, Unlit2d,
 };
 pub use lighting3d::{
     AreaLight3d, AreaLightRect3d, CookieAtlasLayout, CookieAtlasLimits, CookieAtlasRegion,
@@ -167,6 +167,7 @@ pub use world_ui::{WorldUi3d, WorldUiBillboard, WorldUiResolution, WorldUiSource
 pub use world3d::{
     InteractorShape3d, OceanSpectrumConfig, VolumetricClouds3d, VolumetricGodrays3d, Water3d,
     WaterFloater3d, WaterSurfaceSample, WaterWaveModel, WorldInteractor3d,
+    resolve_water_subdivisions,
 };
 
 macro_rules! render_components {
@@ -267,15 +268,70 @@ pub fn render_visibility_schemas()
 }
 
 /// Registers the components in [`render_visibility_schemas`] for reflection and native scenes.
+/// Returns a `MissingRegistry` registration error when neither registry is installed.
 #[cfg(feature = "runtime")]
 pub fn register_render_visibility_schemas(
     app: &mut nara_app::App,
 ) -> Result<(), Box<nara_scene::SceneError>> {
     use nara_scene::register_builtin_scene_component;
+    if !has_visibility_registry(app) {
+        return Err(Box::new(nara_scene::SceneError::from(
+            nara_reflect::SchemaRegistrationError::MissingRegistry,
+        )));
+    }
     register_builtin_scene_component::<NotDecalReceiver>(app)?;
     register_builtin_scene_component::<LightShadow2d>(app)?;
     register_builtin_scene_component::<LightOccluderShape2d>(app)?;
     Ok(())
+}
+
+#[cfg(feature = "runtime")]
+fn has_visibility_registry(app: &nara_app::App) -> bool {
+    nara_reflect::component_registry(app.world()).is_some()
+        || app.world().contains_resource::<nara_scene::SceneRegistry>()
+}
+
+#[cfg(feature = "runtime")]
+pub const RENDER_VISIBILITY_PLUGIN_ID: nara_app::PluginId =
+    nara_app::PluginId::new("nara.render.visibility");
+
+/// Opts into shadow and decal schemas. Install reflection or scene loading before startup.
+#[cfg(feature = "runtime")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderVisibilityPlugin;
+
+#[cfg(feature = "runtime")]
+impl nara_app::Plugin for RenderVisibilityPlugin {
+    fn declaration() -> &'static nara_app::PluginDeclaration {
+        const DECLARATION: nara_app::PluginDeclaration = nara_app::PluginDeclaration::new(
+            RENDER_VISIBILITY_PLUGIN_ID,
+            nara_app::PluginCategory::Core,
+        );
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+        if has_visibility_registry(app) {
+            Self::register(app)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&self, app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+        Self::register(app)
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl RenderVisibilityPlugin {
+    fn register(app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+        register_render_visibility_schemas(app).map_err(|error| {
+            nara_app::PluginError::SetupFailed {
+                plugin: RENDER_VISIBILITY_PLUGIN_ID,
+                message: error.to_string(),
+            }
+        })
+    }
 }
 
 /// Returns the shared built-in schema catalog for rendering and authored gameplay data.

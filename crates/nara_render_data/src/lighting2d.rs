@@ -1,6 +1,9 @@
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
-use nara_reflect::Schema;
+use nara_reflect::{
+    ComponentCodecError, ComponentValue, ComponentValueRef, ComponentValueShape, Schema,
+    SchemaValue,
+};
 use nara_scene::spatial::{GlobalTransform2d, Transform2d};
 
 /// Keeps an entity's draw colors independent of 2D illumination.
@@ -283,7 +286,7 @@ pub enum LightOccluderShape2d {
     #[schema(discriminant = 0)]
     Rect,
     #[schema(discriminant = 1)]
-    Polygon(Vec<Vec2>),
+    Polygon(OccluderPolygon2d),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -296,10 +299,7 @@ impl LightOccluderShape2d {
         if vertices.len() >= 4 && vertices.first() == vertices.last() {
             vertices.pop();
         }
-        if !Self::valid_polygon(&vertices) {
-            return Err(InvalidOccluderPolygon);
-        }
-        Ok(Self::Polygon(vertices))
+        Ok(Self::Polygon(vertices.try_into()?))
     }
 
     pub const MAX_VERTICES: usize = 64;
@@ -336,5 +336,56 @@ impl LightOccluderShape2d {
             }
         }
         area != 0.0
+    }
+}
+
+/// Validated open vertex list with the same wire representation as `Vec<Vec2>`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OccluderPolygon2d(Vec<Vec2>);
+
+impl OccluderPolygon2d {
+    #[must_use]
+    pub fn as_slice(&self) -> &[Vec2] {
+        &self.0
+    }
+}
+
+impl TryFrom<Vec<Vec2>> for OccluderPolygon2d {
+    type Error = InvalidOccluderPolygon;
+
+    fn try_from(vertices: Vec<Vec2>) -> Result<Self, Self::Error> {
+        LightOccluderShape2d::valid_polygon(&vertices)
+            .then_some(Self(vertices))
+            .ok_or(InvalidOccluderPolygon)
+    }
+}
+
+impl SchemaValue for OccluderPolygon2d {
+    const HAS_ASSET_REFERENCES: bool = false;
+
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Vec::<Vec2>::value_shape()
+    }
+
+    fn encode(&self) -> Result<ComponentValue, ComponentCodecError> {
+        self.0.encode()
+    }
+
+    fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
+        Vec::<Vec2>::decode(value, field)?.try_into().map_err(|_| {
+            ComponentCodecError::invalid_field(field, InvalidOccluderPolygon.to_string())
+        })
+    }
+}
+
+nara_reflect::__schema_postcard_methods! {
+    impl nara_reflect::PostcardField for OccluderPolygon2d {
+        fn write<S: nara_reflect::__macro_support::postcard_serde::Serializer>(&self, serializer: S, depth: usize, budget: &mut nara_reflect::PostcardElementBudget) -> Result<S::Ok, S::Error> {
+            nara_reflect::PostcardField::write(&self.0, serializer, depth, budget)
+        }
+        fn read<'de, D: nara_reflect::__macro_support::postcard_serde::Deserializer<'de>>(deserializer: D, depth: usize, budget: &mut nara_reflect::PostcardElementBudget) -> Result<Self, D::Error> {
+            let vertices = <Vec<Vec2> as nara_reflect::PostcardField>::read(deserializer, depth, budget)?;
+            vertices.try_into().map_err(nara_reflect::__macro_support::postcard_serde::de::Error::custom)
+        }
     }
 }

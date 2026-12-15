@@ -150,3 +150,80 @@ fn cascade_and_reflection_filters_also_control_caster_bounds() {
     feature.extract(&world, &[&frame]);
     assert!(!feature.is_active_for_view(&frame.views()[0]));
 }
+
+#[test]
+fn quality_tiers_preserve_density_on_the_gpu_lattice() {
+    use nara_render_data::RenderQualityTier;
+    let heightfield = Heightfield3dAsset::flat(2, 2, Vec2::ONE, 0.).unwrap();
+    for (distance, spacing) in [
+        (100., 0.2),
+        (100., 0.05),
+        (85., 0.30),
+        (100_000., 0.01),
+        (1., 0.001),
+    ] {
+        let baseline = FoliageField3d::new(Arc::new(heightfield.clone()))
+            .with_view_distance(distance)
+            .with_spacing(spacing);
+        let mut previous = (0., f32::MAX);
+        for tier in RenderQualityTier::ALL {
+            let settings = baseline.clone().with_quality_tier(tier).settings;
+            let radius = effective_distance(&settings, false, None).unwrap();
+            let actual = effective_spacing(&settings, radius);
+            assert_eq!(settings.spacing, actual);
+            assert!(
+                radius >= previous.0 && actual <= previous.1,
+                "{tier} {radius} {actual} after {previous:?}"
+            );
+            assert!(radius / 511. <= actual);
+            if tier == RenderQualityTier::High {
+                assert_eq!(radius, distance);
+                assert_eq!(actual, effective_spacing(&baseline.settings, distance));
+            }
+            previous = (radius, actual);
+        }
+    }
+}
+
+#[test]
+fn blade_budgets_saturate_and_zero_skips_extraction() {
+    let mut world = nara_ecs::World::new();
+    let camera = world.spawn_empty().id();
+    let frame = crate::gpu::test_frame([(
+        camera,
+        nara_core::ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+    )]);
+    let baseline = FoliageField3d::new(Arc::new(
+        Heightfield3dAsset::flat(2, 2, Vec2::ONE, 0.).unwrap(),
+    ));
+    let entity = world
+        .spawn((
+            baseline.clone(),
+            nara_scene::spatial::GlobalTransform3d::IDENTITY,
+            nara_scene::spatial::InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    let mut feature = FoliageFeature3d::default();
+    for budget in [0, 1, 2, 524_288, u32::MAX] {
+        for tier in nara_render_data::RenderQualityTier::ALL {
+            let field = baseline
+                .clone()
+                .with_max_blades(budget)
+                .with_quality_tier(tier);
+            let expected =
+                (f64::from(budget) * f64::from(tier.foliage_density_scale())).round() as u32;
+            assert_eq!(
+                field.settings.max_blades,
+                if budget == 0 {
+                    0
+                } else {
+                    expected.clamp(1, 524_288)
+                }
+            );
+            world.entity_mut(entity).insert(field);
+            feature.extract(&world, &[&frame]);
+            assert_eq!(feature.fields.len(), usize::from(budget != 0));
+            assert_eq!(feature.is_active_for_view(&frame.views()[0]), budget != 0);
+        }
+    }
+}

@@ -31,6 +31,7 @@ impl nara_app::PluginGroup for Render3dPlugins {
     fn build(self) -> nara_app::PluginGroupBuilder {
         nara_app::PluginGroupBuilder::new()
             .add(nara_asset::AssetPlugin)
+            .add(nara_render_core::image::ImagePlugin)
             .add(nara_scene::spatial::Spatial3dPlugin)
             .add_default::<nara_render_core::RenderPlugin>()
             .add(Render3dCorePlugin)

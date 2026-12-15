@@ -10,11 +10,12 @@ pub struct ShadowConfig3d {
     pub cascade_lod_bias: bool,
     /// Scales the camera distance used for MultiMesh shadow LOD thresholds.
     pub lod_distance_scale: f32,
-    /// Width and height of each directional cascade, in texels.
+    /// Side of each directional cascade in texels. Zero disables cascades.
     pub cascade_resolution: u32,
     /// Atlas tile budget per view. Spot lights use one tile and point lights use six.
     pub local_shadow_budget: u32,
-    /// Width and height of one local shadow tile, in texels.
+    /// Requested local shadow tile side in texels. Zero disables local shadows.
+    /// The renderer may reduce this side to fit all budgeted faces on the device.
     pub local_shadow_resolution: u32,
     /// Fraction of the cascade interval used to blend into the next cascade.
     pub cascade_overlap: f32,
@@ -44,6 +45,9 @@ impl Default for ShadowConfig3d {
 }
 
 impl ShadowConfig3d {
+    /// Minimum usable cascade side, including filtering and texel snapping margins.
+    pub const MIN_CASCADE_RESOLUTION: u32 = 8;
+
     #[must_use]
     pub fn for_quality_tier(tier: RenderQualityTier) -> Self {
         Self::default().with_quality_tier(tier)
@@ -55,9 +59,14 @@ impl ShadowConfig3d {
         let scale = |size: u32| {
             (f64::from(size) * f64::from(tier.shadow_resolution_scale())).round() as u32
         };
-        self.cascade_resolution = scale(self.cascade_resolution);
+        if self.cascade_resolution != 0 {
+            self.cascade_resolution =
+                scale(self.cascade_resolution).max(Self::MIN_CASCADE_RESOLUTION);
+        }
         self.local_shadow_resolution = scale(self.local_shadow_resolution);
-        self.shadow_distance *= tier.shadow_distance_scale();
+        let distance = nonnegative(self.shadow_distance, Self::default().shadow_distance);
+        self.shadow_distance = (f64::from(distance) * f64::from(tier.shadow_distance_scale()))
+            .min(f64::from(f32::MAX)) as f32;
         self
     }
 
@@ -136,5 +145,52 @@ fn nonnegative(value: f32, fallback: f32) -> f32 {
         value.max(0.0)
     } else {
         fallback
+    }
+}
+
+#[test]
+fn tier_scaling_preserves_disabled_and_usable_cascades() {
+    for (side, expected) in [
+        (0, [0; 4]),
+        (7, [8, 8, 8, 14]),
+        (8, [8, 8, 8, 16]),
+        (12, [8, 9, 12, 24]),
+        (13, [8, 10, 13, 26]),
+    ] {
+        let config = ShadowConfig3d::default()
+            .with_cascade_resolution(side)
+            .with_local_shadow_resolution(0);
+        assert_eq!(
+            RenderQualityTier::ALL.map(|tier| {
+                let scaled = config.with_quality_tier(tier);
+                assert_eq!(scaled.local_shadow_resolution, 0);
+                scaled.cascade_resolution
+            }),
+            expected
+        );
+    }
+}
+
+#[test]
+fn shadow_distance_saturates_before_narrowing() {
+    for tier in RenderQualityTier::ALL {
+        for distance in [
+            f32::MAX,
+            3e38,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.,
+        ] {
+            let config = ShadowConfig3d::default()
+                .with_shadow_distance(distance)
+                .with_quality_tier(tier);
+            let baseline = if distance.is_finite() { distance } else { 128. };
+            assert_eq!(
+                config.shadow_distance,
+                (baseline * tier.shadow_distance_scale()).min(f32::MAX)
+            );
+            assert_eq!(config, config.resolved());
+        }
     }
 }

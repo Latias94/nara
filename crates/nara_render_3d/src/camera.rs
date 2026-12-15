@@ -159,11 +159,8 @@ impl Default for Camera3d {
 impl Camera3d {
     /// Finishes the builder with a render-layer component for spawning the entity.
     #[must_use]
-    pub fn with_layers(
-        self,
-        layers: impl Into<crate::RenderLayers>,
-    ) -> (Self, crate::RenderLayers) {
-        (self, layers.into())
+    pub fn into_layered_bundle(self, layers: crate::RenderLayers) -> (Self, crate::RenderLayers) {
+        (self, layers)
     }
 
     #[must_use]
@@ -174,6 +171,7 @@ impl Camera3d {
 
     #[must_use]
     pub const fn with_viewport(mut self, viewport: ViewportRect) -> Self {
+        self.normalized_viewport = None;
         self.viewport = Some(viewport);
         self
     }
@@ -191,6 +189,8 @@ impl Camera3d {
     }
 
     /// Projects into the resolved raster viewport, preserving reverse-Z depth and fixed aspect.
+    /// Points beyond the far plane extrapolate. Behind-camera points, points before the
+    /// orthographic near plane, empty viewports and non-finite results return `None`.
     #[must_use]
     pub fn world_to_viewport(
         &self,
@@ -209,7 +209,16 @@ impl Camera3d {
 
     #[must_use]
     pub const fn with_normalized_viewport(mut self, viewport: NormalizedViewport) -> Self {
+        self.viewport = None;
         self.normalized_viewport = Some(viewport);
+        self
+    }
+
+    /// Restores the full available raster, clearing both viewport overrides.
+    #[must_use]
+    pub const fn without_viewport(mut self) -> Self {
+        self.viewport = None;
+        self.normalized_viewport = None;
         self
     }
 

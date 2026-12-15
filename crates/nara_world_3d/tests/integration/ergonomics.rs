@@ -82,3 +82,72 @@ fn quality_scales_sampling_budgets_without_changing_the_weather() {
         assert!(!settings.cast_shadows);
     }
 }
+
+#[test]
+fn foliage_scaling_keeps_extreme_distances_finite() {
+    let field = FoliageField3d::new(
+        Heightfield3dAsset::flat(2, 2, Vec2::ONE, 0.)
+            .unwrap()
+            .into(),
+    );
+    for value in [f32::MAX, 3e38, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for tier in RenderQualityTier::ALL {
+            let mut baseline = field
+                .clone()
+                .with_view_distance(value)
+                .with_lod_distance(value)
+                .with_spacing(value);
+            baseline.settings.shadow_distance = Some(value);
+            let scaled = baseline.with_quality_tier(tier).settings;
+            assert!((0.1..=100_000.).contains(&scaled.view_distance));
+            assert!((0.0..=scaled.view_distance).contains(&scaled.lod_distance));
+            assert!((0.1..=scaled.view_distance).contains(&scaled.shadow_distance.unwrap()));
+            assert!(scaled.spacing.is_finite() && scaled.spacing >= 0.01);
+            if value.is_finite() {
+                assert_eq!(scaled.view_distance, 100_000.);
+            }
+        }
+    }
+}
+
+#[test]
+fn terrain_differences_preserve_fractional_slopes_above_large_altitudes() {
+    let flat = Terrain3d::new(Heightfield3dAsset::flat(3, 4, Vec2::new(7., 5.), 3e38).unwrap());
+    assert_eq!(flat.sample_normal(1.3, -1.7), Some(Vec3::Y));
+    let base = 8_388_608.;
+    let terrain = Terrain3d::new(
+        Heightfield3dAsset::new(
+            2,
+            3,
+            Vec2::new(2., 1.),
+            1.,
+            [base, base + 1., base + 2., base + 2., base + 3., base + 4.].into(),
+        )
+        .unwrap(),
+    );
+    for (x, z) in [(-0.75, -0.25), (0.75, 0.25), (0., 0.), (1., 0.5)] {
+        let (height, normal) = terrain.sample_height_and_normal(x, z).unwrap();
+        assert_eq!(Some(height), terrain.sample_height(x, z));
+        assert!(
+            normal.abs_diff_eq(Vec3::new(-1., 1., -2.).normalize(), 1e-6),
+            "{normal:?}"
+        );
+    }
+}
+
+#[test]
+fn subnormal_terrain_extents_keep_a_nonzero_grid_step() {
+    let terrain = Terrain3d::new(
+        Heightfield3dAsset::new(
+            2,
+            3,
+            Vec2::new(f32::from_bits(1), 1.),
+            1.,
+            [0., 1., 2., 0., 1., 2.].into(),
+        )
+        .unwrap(),
+    );
+    let (height, normal) = terrain.sample_height_and_normal(0., 0.).unwrap();
+    assert_eq!(height, 1.);
+    assert!(normal.is_normalized() && normal.y > 0. && normal.x == -1.);
+}

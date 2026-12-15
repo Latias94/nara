@@ -729,22 +729,6 @@ impl Renderer {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn compile_frame_plan(
-        &mut self,
-        world: &World,
-        frame: &RenderInput,
-        format: wgpu::TextureFormat,
-    ) -> Result<TargetPlan, WgpuRenderError> {
-        self.compile_target_plan(
-            world,
-            frame,
-            format,
-            None,
-            FrameRequirements::inspect(world, frame, &self.context, &self.passes),
-        )
-    }
-
     fn compile_target_plan(
         &mut self,
         world: &World,

@@ -22,13 +22,13 @@ fn layered_bundles_keep_painter_order_and_entity_filters_separate() {
     );
     assert_eq!(camera.clear_color, None);
     assert_eq!(camera.viewport, Some(viewport));
-    let view = world.spawn(camera.with_layers(layers)).id();
+    let view = world.spawn(camera.into_layered_bundle(layers)).id();
     let sprite = world
         .spawn(
             Sprite::default()
                 .with_size(Vec2::splat(4.))
                 .with_layer(9)
-                .with_layers(layers),
+                .into_layered_bundle(layers),
         )
         .id();
     let coord = TileCoord::new(2, -1);
@@ -36,7 +36,7 @@ fn layered_bundles_keep_painter_order_and_entity_filters_separate() {
         .spawn(
             Tilemap::new(Vec2::ONE)
                 .with_cell(coord, TileCell::new(TileIndex(5)))
-                .with_layers(layers),
+                .into_layered_bundle(layers),
         )
         .id();
     let batch = world
@@ -45,7 +45,7 @@ fn layered_bundles_keep_painter_order_and_entity_filters_separate() {
                 .with_layer(8)
                 .with_visible_count(0)
                 .with_lit(false)
-                .with_layers(layers),
+                .into_layered_bundle(layers),
         )
         .id();
     for id in [view, sprite, map, batch] {
@@ -64,4 +64,29 @@ fn layered_bundles_keep_painter_order_and_entity_filters_separate() {
     let batch = world.get::<MultiMesh2d>(batch).unwrap();
     assert_eq!(batch.layer, 8);
     assert!(!batch.lit);
+}
+
+#[test]
+fn viewport_builders_replace_and_clear_both_overrides() {
+    let pixels = ViewportRect::new(8, 8, 16, 32).unwrap();
+    let normalized = nara_render_core::NormalizedViewport::quadrant(1).unwrap();
+    let first = Camera2d::default()
+        .with_viewport(pixels)
+        .with_normalized_viewport(normalized);
+    assert_eq!(
+        (first.viewport, first.normalized_viewport),
+        (None, Some(normalized))
+    );
+    let second = first.with_viewport(pixels);
+    assert_eq!(
+        (second.viewport, second.normalized_viewport),
+        (Some(pixels), None)
+    );
+    for camera in [first, second] {
+        let cleared = camera.without_viewport();
+        assert_eq!(
+            (cleared.viewport, cleared.normalized_viewport),
+            (None, None)
+        );
+    }
 }

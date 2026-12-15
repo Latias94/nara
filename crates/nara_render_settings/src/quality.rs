@@ -4,13 +4,29 @@ use std::{fmt, str::FromStr};
 
 /// Preset for applications to scale their render settings explicitly, relative to High.
 /// Parsing a preset does not change a camera or install any effects.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Resource)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Resource,
+    nara_reflect::SchemaValue,
+)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RenderQualityTier {
+    #[schema(discriminant = 0)]
     Low,
+    #[schema(discriminant = 1)]
     Medium,
     #[default]
+    #[schema(discriminant = 2)]
     High,
+    #[schema(discriminant = 3)]
     Ultra,
 }
 
@@ -157,5 +173,29 @@ fn tiers_are_resources_and_preserve_submission_choices() {
         assert!(!scaled.shadow_indirect);
         assert_eq!(scaled.min_screen_pixels, tier.min_screen_pixels());
         assert_eq!(scaled.shadow_min_texels, tier.shadow_min_texels());
+    }
+}
+
+#[test]
+fn tiers_round_trip_as_dynamic_values() {
+    use nara_reflect::SchemaValue;
+    for tier in RenderQualityTier::ALL {
+        let value = tier.encode().unwrap();
+        assert_eq!(
+            RenderQualityTier::decode((&value).into(), "tier").unwrap(),
+            tier
+        );
+    }
+}
+
+nara_reflect::__schema_postcard_methods! {
+    #[test]
+    fn tiers_have_stable_postcard_tags() {
+        use nara_reflect::SchemaValue;
+        for (tag, tier) in RenderQualityTier::ALL.into_iter().enumerate() {
+            let bytes = tier.encode_value_postcard().unwrap();
+            assert_eq!(bytes, [tag as u8]);
+            assert_eq!(RenderQualityTier::decode_value_postcard(&bytes).unwrap(), tier);
+        }
     }
 }

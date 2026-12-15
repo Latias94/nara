@@ -604,15 +604,24 @@ impl ExtractedView {
     }
 }
 
-/// Projects through a resolved camera mapping into physical pixels and reverse-Z depth.
+/// Projects into physical pixels and reverse-Z depth. Offscreen and beyond-far points
+/// extrapolate. Perspective requires positive clip W, orthographic requires depth at or
+/// beyond the near plane (with a small tolerance for roundoff).
 #[must_use]
 pub fn world_to_viewport_3d(
     mapping: ViewMapping3d,
     viewport: ViewportRect,
     point: Vec3,
 ) -> Option<Vec3> {
+    if viewport.extent().is_empty() {
+        return None;
+    }
     let clip = mapping.project(point)?;
-    Some(viewport_clip_to_physical(viewport, clip.truncate()).extend(clip.z))
+    if clip.z > 1.0 + 1e-5 && mapping.world_to_clip_matrix().row(3).truncate() == Vec3::ZERO {
+        return None;
+    }
+    let pixel = viewport_clip_to_physical(viewport, clip.truncate()).extend(clip.z);
+    pixel.is_finite().then_some(pixel)
 }
 
 /// Converts target physical pixels to clip space without clamping points outside the viewport.

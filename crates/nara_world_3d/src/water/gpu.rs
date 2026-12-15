@@ -112,11 +112,10 @@ pub(super) struct GridKey {
 impl GridKey {
     pub(super) fn new(water: Water3d) -> Self {
         Self {
-            resolution: if water.infinite_ocean {
-                crate::clipmap::ring_resolution(water.subdivisions)
-            } else {
-                water.subdivisions.clamp(2, 256)
-            },
+            resolution: nara_render_data::resolve_water_subdivisions(
+                water.subdivisions,
+                water.infinite_ocean,
+            ),
             clipmap: water.infinite_ocean,
         }
     }
@@ -839,6 +838,28 @@ mod tests {
     use std::convert::Infallible;
 
     use super::*;
+
+    #[test]
+    fn authored_water_and_gpu_grids_resolve_identically() {
+        for (input, finite, ocean) in [
+            (0, 2, 16),
+            (17, 17, 20),
+            (32, 32, 32),
+            (127, 127, 128),
+            (u32::MAX, 256, 128),
+        ] {
+            for (infinite, expected) in [(false, finite), (true, ocean)] {
+                let water = Water3d::default()
+                    .with_infinite_ocean(infinite)
+                    .with_subdivisions(input);
+                assert_eq!(GridKey::new(water).resolution, expected);
+                for tier in nara_render_data::RenderQualityTier::ALL {
+                    let scaled = water.with_quality_tier(tier);
+                    assert_eq!(GridKey::new(scaled).resolution, scaled.subdivisions);
+                }
+            }
+        }
+    }
 
     fn finite_grid(subdivisions: u32) -> GridKey {
         GridKey::new(Water3d {

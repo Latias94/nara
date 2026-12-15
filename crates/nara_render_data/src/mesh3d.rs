@@ -49,6 +49,8 @@ pub trait Mesh3dExt: Sized + Into<Mesh3dSpawn> {
         }
     }
 
+    /// Returns a chainable spawn builder. Call [`Mesh3dSpawn::spawn`] to insert the mesh,
+    /// a separate `RenderLayers` component and any shadow exclusion markers on one entity.
     fn with_layers(self, layers: impl Into<RenderLayers>) -> Mesh3dSpawn {
         Mesh3dSpawn {
             layers: Some(layers.into()),

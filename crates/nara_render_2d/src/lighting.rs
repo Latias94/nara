@@ -169,14 +169,8 @@ fn capture_occluder(
     transform: &GlobalTransform2d,
 ) -> Option<ExtractedLightOccluder2d> {
     if let Some(LightOccluderShape2d::Polygon(vertices)) = shape {
-        let vertices = if vertices.len() >= 4 && vertices.first() == vertices.last() {
-            &vertices[..vertices.len() - 1]
-        } else {
-            vertices.as_slice()
-        };
-        if !LightOccluderShape2d::valid_polygon(vertices)
-            || transform.affine().matrix2.determinant() == 0.0
-        {
+        let vertices = vertices.as_slice();
+        if transform.affine().matrix2.determinant() == 0.0 {
             return None;
         }
         let points: Arc<[Vec2]> = vertices

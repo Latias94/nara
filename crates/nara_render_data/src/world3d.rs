@@ -981,6 +981,16 @@ fn random_open(value: u32) -> f32 {
     ((ocean_hash(value) >> 9) as f32 + 0.5) / 8_388_608.0
 }
 
+/// Resolves the mesh side used for a finite surface or a clipmap with even-aligned holes.
+#[must_use]
+pub fn resolve_water_subdivisions(subdivisions: u32, infinite_ocean: bool) -> u32 {
+    if infinite_ocean {
+        subdivisions.clamp(16, 128).next_multiple_of(4)
+    } else {
+        subdivisions.clamp(2, 256)
+    }
+}
+
 impl Water3d {
     render_setters!(
         with_size(size: Vec2),
@@ -1000,9 +1010,9 @@ impl Water3d {
     /// and must be sized separately using the same reflection resolution scale.
     #[must_use]
     pub fn with_quality_tier(mut self, tier: crate::RenderQualityTier) -> Self {
-        self.subdivisions =
-            ((self.subdivisions as f32 * tier.reflection_resolution_scale()).round() as u32)
-                .clamp(2, 256);
+        let scaled = (f64::from(self.subdivisions) * f64::from(tier.reflection_resolution_scale()))
+            .round() as u32;
+        self.subdivisions = resolve_water_subdivisions(scaled, self.infinite_ocean);
         self
     }
 

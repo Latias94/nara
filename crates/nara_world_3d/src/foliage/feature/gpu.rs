@@ -14,6 +14,7 @@ use nara_render_core::{
 use crate::{
     Heightfield3dAsset,
     clipmap::{MAX_RINGS, ring_transforms},
+    foliage::{MAX_BLADES, effective_spacing},
     gpu::{
         Surface, ViewUniform, buffer_layout, finite, immutable_buffer, padded_mat3, rgb,
         sampler_entry, sampler_layout, texture_entry, texture_layout,
@@ -34,7 +35,6 @@ const _: () = assert!(
 const GROUP_SCAN_SIZE: u64 = 16;
 const RESIZE_DELAY: u64 = 60;
 const BLADE_SIZE: u64 = 48;
-const MAX_BLADES: u32 = 524_288;
 const INDIRECT_INITIAL: [u32; 4] = [7, 0, 0, 0];
 
 #[repr(C)]
@@ -83,9 +83,7 @@ impl FoliageUniform {
         let terrain = clipmap.map_or(splats, |clipmap| &clipmap.heightfield);
         // Keep the same cell lattice across the main, reflection and shadow passes.
         // At most 1024 cells per axis, including the partial cells at both ends.
-        let spacing = finite(field.settings.spacing, 0.30)
-            .max(0.01)
-            .max(super::view_distance(&field.settings).max(distance) / 511.0);
+        let spacing = effective_spacing(&field.settings, distance);
         let camera = view.raster_origin();
         let world_camera = view.temporal.world_position_f64(camera);
         let transform = surface.world_from_local;
@@ -250,7 +248,7 @@ impl FoliageUniform {
                 field
                     .settings
                     .max_blades
-                    .clamp(1, MAX_BLADES)
+                    .min(MAX_BLADES)
                     .min(device_capacity) as f32,
             ],
             wind: [

@@ -418,3 +418,33 @@ fn image_frame(
     .unwrap()
     .unwrap()
 }
+
+#[test]
+fn singular_inverse_frustum_is_empty() {
+    let mut draw = DebugDraw3d::default();
+    draw.frustum_from_inverse(Mat4::from_scale(Vec3::new(1., 1., 0.)), Color::WHITE);
+    assert!(draw.lines().is_empty());
+}
+
+#[test]
+fn arrows_keep_extreme_finite_shafts_and_proportional_heads() {
+    for length in [1e20_f32, 1e-30] {
+        let mut flat = DebugDraw2d::default();
+        flat.arrow(Vec2::ZERO, Vec2::X * length, length * 0.5, Color::WHITE);
+        assert_eq!(flat.lines().len(), 3);
+        assert_eq!(flat.lines()[0].points, [Vec2::ZERO, Vec2::X * length]);
+        assert_eq!(
+            flat.lines()[1].points[0],
+            Vec2::new(length * 0.5, length * 0.25)
+        );
+        let mut space = DebugDraw3d::default();
+        space.arrow(Vec3::ZERO, Vec3::Y * length, length * 0.5, Color::WHITE);
+        assert_eq!(space.lines().len(), 5);
+        assert_eq!(space.lines()[0].points, [Vec3::ZERO, Vec3::Y * length]);
+        for head in &space.lines()[1..] {
+            let tip = head.points[1] / length;
+            assert_eq!(tip.y, 0.5);
+            assert_eq!(tip.x.hypot(tip.z), 0.25);
+        }
+    }
+}

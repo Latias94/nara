@@ -277,8 +277,9 @@ impl MultiMesh3d {
         with_displacement_margin(displacement_margin: f32),
     );
 
+    /// Sets the batch mask. An ECS `RenderLayers` component on the entity overrides this mask.
     #[must_use]
-    pub fn with_layers(mut self, layers: impl Into<RenderLayerMask>) -> Self {
+    pub fn with_layer_mask(mut self, layers: impl Into<RenderLayerMask>) -> Self {
         self.layers = layers.into();
         self
     }

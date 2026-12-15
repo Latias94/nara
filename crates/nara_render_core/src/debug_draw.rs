@@ -230,14 +230,19 @@ impl DebugDraw2d {
     }
 
     pub fn arrow(&mut self, start: Vec2, end: Vec2, head_size: f32, color: Color) {
-        let Some(direction) = (end - start).try_normalize() else {
+        let delta = end.as_dvec2() - start.as_dvec2();
+        let Some(direction) = delta.try_normalize() else {
             return;
         };
         self.line(start, end, color);
         if head_size > 0.0 && head_size.is_finite() {
-            let back = direction * head_size.min(start.distance(end));
+            let back = direction * f64::from(head_size).min(delta.length());
             let side = back.perp() * 0.5;
-            self.polyline([end - back + side, end, end - back - side], color);
+            let base = end.as_dvec2() - back;
+            self.polyline(
+                [(base + side).as_vec2(), end, (base - side).as_vec2()],
+                color,
+            );
         }
     }
 
@@ -313,16 +318,17 @@ impl DebugDraw3d {
     }
 
     pub fn arrow(&mut self, start: Vec3, end: Vec3, head_length: f32, color: Color) {
-        let Some(direction) = (end - start).try_normalize() else {
+        let delta = end.as_dvec3() - start.as_dvec3();
+        let Some(direction) = delta.try_normalize() else {
             return;
         };
         self.line(start, end, color);
         if head_length > 0.0 && head_length.is_finite() {
-            let length = head_length.min(start.distance(end));
-            let base = end - direction * length;
+            let length = f64::from(head_length).min(delta.length());
+            let base = end.as_dvec3() - direction * length;
             let (right, up) = direction.any_orthonormal_pair();
             for side in [right, up, -right, -up] {
-                self.line(end, base + side * (length * 0.5), color);
+                self.line(end, (base + side * (length * 0.5)).as_vec3(), color);
             }
         }
     }
@@ -425,6 +431,10 @@ impl DebugDraw3d {
 
     /// Draws an inverse reverse-Z view-projection, extending infinite rays by 128 world units.
     pub fn frustum_from_inverse(&mut self, inv_view_proj: Mat4, color: Color) {
+        let det = inv_view_proj.as_dmat4().determinant();
+        if !det.is_finite() || det == 0.0 {
+            return;
+        }
         self.draw_frustum(inv_view_proj, 128.0, color);
     }
 

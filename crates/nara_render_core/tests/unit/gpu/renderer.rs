@@ -5,6 +5,23 @@ use crate::{
     gpu::post_process::{BloomMode, HdrSettings, ToneMapping},
 };
 
+impl Renderer {
+    fn compile_frame_plan(
+        &mut self,
+        world: &World,
+        frame: &RenderInput,
+        format: wgpu::TextureFormat,
+    ) -> Result<TargetPlan, WgpuRenderError> {
+        self.compile_target_plan(
+            world,
+            frame,
+            format,
+            None,
+            FrameRequirements::inspect(world, frame, &self.context, &self.passes),
+        )
+    }
+}
+
 #[test]
 fn surface_texture_budget_covers_4k_and_honors_larger_configurations() {
     let mut budget = RenderMemoryBudget::default();

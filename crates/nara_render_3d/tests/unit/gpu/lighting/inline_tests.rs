@@ -276,3 +276,53 @@ fn offscreen_lights_cannot_displace_visible_shadow_tiles() {
             .all(|&(index, _)| lights.data[index].position_range[0] == 0.)
     );
 }
+
+#[test]
+fn local_atlas_keeps_point_faces_across_quality_tiers_and_device_limits() {
+    let frustum =
+        nara_scene::spatial::Frustum::from_clip_matrix(nara_core::Mat4::IDENTITY).unwrap();
+    for count in [1, 4, 10] {
+        let mut world = World::new();
+        for _ in 0..count {
+            world.spawn(PointLight {
+                shadows_enabled: true,
+                ..Default::default()
+            });
+        }
+        let mut lights = SceneLights::default();
+        lights.capture(&world, ShadowConfig3d::default());
+        let lights = lights.for_layers(RenderLayers::DEFAULT);
+        let plan = |config, limit| LocalShadows::new(&lights, Vec3::ZERO, &frustum, config, limit);
+        for limit in [4096, 8192] {
+            assert!(
+                plan(
+                    ShadowConfig3d::default().with_local_shadow_resolution(0),
+                    limit
+                )
+                .is_none()
+            );
+            let mut last = 0;
+            for tier in crate::RenderQualityTier::ALL {
+                let config = ShadowConfig3d::default()
+                    .with_local_shadow_resolution(limit / 3)
+                    .with_quality_tier(tier);
+                let atlas = plan(config, limit).unwrap();
+                let tiles = count * POINT_FACE_COUNT;
+                assert_eq!(atlas.matrices.len(), tiles as usize);
+                assert_eq!(atlas.light_tiles.len(), count as usize);
+                let side = atlas.layout.tile(0).physical_width;
+                assert!(side >= last && side <= config.local_shadow_resolution);
+                last = side;
+                for i in 0..tiles {
+                    let tile = atlas.layout.tile(i);
+                    assert!(tile.physical_x + side <= limit && tile.physical_y + side <= limit);
+                }
+            }
+        }
+        assert!(plan(ShadowConfig3d::default(), 23).is_none());
+        assert_eq!(
+            plan(ShadowConfig3d::default(), 24).unwrap().matrices.len(),
+            6
+        );
+    }
+}

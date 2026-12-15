@@ -75,30 +75,41 @@ impl Terrain3d {
     /// Non-finite coordinates and points outside the heightfield return `None`.
     #[must_use]
     pub fn sample_height_and_normal(&self, x: f32, z: f32) -> Option<(f32, Vec3)> {
-        fn slope(
-            position: f32,
-            size: f32,
-            count: usize,
-            sample: impl Fn(f32) -> Option<f32>,
-        ) -> Option<f64> {
-            let step = size / (count - 1) as f32;
-            let lo = (position - step).max(-size * 0.5);
-            let hi = (position + step).min(size * 0.5);
-            if hi == lo {
-                return Some(0.0);
-            }
-            Some(
-                (f64::from(sample(hi)?) - f64::from(sample(lo)?)) / (f64::from(hi) - f64::from(lo)),
-            )
+        // Work in sample coordinates. A whole cell is representable even when a world-space
+        // step underflows f32. Match the asset's diagonal and inclusive f32 footprint edges.
+        fn grid(pos: f32, extent: f32, last: f64) -> f64 {
+            ((f64::from(pos) / f64::from(extent) + 0.5) * last).clamp(0., last)
         }
-        let height = self.sample_height(x, z)?;
-        let size = self.heightfield.size();
-        let dx = slope(x, size.x, self.heightfield.columns(), |sample_x| {
-            self.sample_height(sample_x, z)
-        })?;
-        let dz = slope(z, size.y, self.heightfield.rows(), |sample_z| {
-            self.sample_height(x, sample_z)
-        })?;
+        let field = &self.heightfield;
+        let height = field.sample_height(x, z)?;
+        let size = field.size();
+        let cols = field.columns();
+        let max_x = (cols - 1) as f64;
+        let max_z = (field.rows() - 1) as f64;
+        let x = grid(x, size.x, max_x);
+        let z = grid(z, size.y, max_z);
+        let sample = |x: f64, z: f64| {
+            let col = (x as usize).min(cols - 2);
+            let row = (z as usize).min(field.rows() - 2);
+            let (u, v) = (x - col as f64, z - row as f64);
+            let i = row * cols + col;
+            let (indices, u, v) = if u + v <= 1. {
+                ([i, i + 1, i + cols], u, v)
+            } else {
+                ([i + cols + 1, i + cols, i + 1], 1. - u, 1. - v)
+            };
+            let [base, east, south] = indices.map(|index| f64::from(field.heights()[index]));
+            // Interpolate differences so even large, constant elevations stay exactly flat.
+            (base + (east - base) * u + (south - base) * v) * f64::from(field.height_scale())
+        };
+        fn slope(pos: f64, last: f64, extent: f32, sample: impl Fn(f64) -> f64) -> Option<f64> {
+            let lo = (pos - 1.).max(0.);
+            let hi = (pos + 1.).min(last);
+            let run = (hi - lo) * f64::from(extent) / last;
+            (run > 0.).then(|| (sample(hi) - sample(lo)) / run)
+        }
+        let dx = slope(x, max_x, size.x, |sx| sample(sx, z))?;
+        let dz = slope(z, max_z, size.y, |sz| sample(x, sz))?;
         let length = dx.hypot(dz).hypot(1.0);
         let normal = Vec3::new(
             (-dx / length) as f32,

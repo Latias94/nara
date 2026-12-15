@@ -5,6 +5,10 @@ use nara_reflect::{ComponentCodecError, Schema};
 use crate::HdrSettings;
 
 /// Enables temporal antialiasing on a 3D camera with resolved depth and motion vectors.
+///
+/// Builders store values unchanged. The renderer clamps history weight to `0..=0.99`,
+/// variance gamma to `0..=4` and sharpening to `0..=1`. Non-finite values become zero.
+/// Zero history weight and zero sharpening together skip the pass.
 #[derive(Clone, Copy, Debug, Component, PartialEq, Schema)]
 #[schema(
     id = "nara.TaaSettings",
@@ -41,6 +45,10 @@ impl Default for TaaSettings {
 }
 
 /// Enables depth-aware motion blur on a 3D camera.
+///
+/// Builders store values unchanged. The renderer clamps shutter scale to `0..=4`, blur
+/// and velocity threshold to `0..=64` pixels, and samples to `2..=32`. Non-finite values
+/// become zero. Zero shutter or a blur radius below half a pixel skips the pass.
 #[derive(Clone, Copy, Debug, Component, PartialEq, Schema)]
 #[schema(
     id = "nara.MotionBlurSettings",
@@ -80,6 +88,11 @@ impl Default for MotionBlurSettings {
 }
 
 /// Enables signed thin-lens depth of field on a 3D camera, using one world unit as a meter.
+///
+/// Builders store values unchanged. The renderer clamps focal length to `1..=1000` mm,
+/// focus distance to at least 1 mm beyond that length and at most `1e8` meters, f-stop
+/// to `0.5..=128` and blur to `0..=48` pixels. Non-finite values use the lower bound.
+/// A blur radius below half a pixel skips the pass.
 #[derive(Clone, Copy, Debug, Component, PartialEq, Schema)]
 #[schema(
     id = "nara.DepthOfFieldSettings",
@@ -118,6 +131,11 @@ impl Default for DepthOfFieldSettings {
 }
 
 /// Enables screen-space reflections on visible opaque and masked PBR surfaces.
+///
+/// Builders store values unchanged. [`Self::is_active`] requires enabled reflections and
+/// finite positive intensity, distance and cutoff. The renderer caps these at 8, `1e5`
+/// and 1 respectively. Steps clamp to `1..=128`. Thickness clamps to `0.0001` through
+/// `max(0.0001, max_distance)` and non-finite thickness uses the lower bound.
 #[derive(Clone, Copy, Debug, Component, PartialEq, Schema)]
 #[schema(
     id = "nara.SsrSettings",
@@ -258,6 +276,9 @@ impl TemporalJitter3d {
 }
 
 /// Stylizes stable linear HDR color with a depth- and normal-aware brush filter.
+///
+/// Builders store values unchanged. Call [`Self::validate`] after chaining. Schema
+/// decoding rejects invalid settings and the renderer skips invalid components.
 #[derive(Clone, Copy, Debug, Component, PartialEq, Schema)]
 #[schema(id = "nara.PainterlySettings3d", version = 1, group = "Camera", default, authoring_initial, validate = Self::validate)]
 #[require(HdrSettings)]
@@ -309,6 +330,7 @@ impl PainterlySettings3d {
     );
 
     /// Sets the start and end distances for attenuation in world units.
+    /// Validation requires finite distances with `0 <= start < end`.
     #[must_use]
     pub const fn with_distance_fade(mut self, start: f32, end: f32) -> Self {
         self.distance_fade_start = start;
@@ -334,6 +356,9 @@ impl PainterlySettings3d {
 }
 
 /// Composites ink along visible silhouettes and view-space normal creases.
+///
+/// Builders store values unchanged. Call [`Self::validate`] after chaining. Schema
+/// decoding rejects invalid settings and the renderer skips invalid components.
 #[derive(Clone, Copy, Debug, Component, PartialEq, Schema)]
 #[schema(id = "nara.InkCreaseSettings3d", version = 1, group = "Camera", default, authoring_initial, validate = Self::validate)]
 #[require(HdrSettings)]
@@ -388,6 +413,7 @@ impl InkCreaseSettings3d {
     );
 
     /// Sets the start and end distances for attenuation in world units.
+    /// Validation requires finite distances with `0 <= start < end`.
     #[must_use]
     pub const fn with_distance_fade(mut self, start: f32, end: f32) -> Self {
         self.distance_fade_start = start;

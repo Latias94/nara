@@ -12,6 +12,12 @@ fn standalone_group_installs_the_core_and_keeps_explicit_settings() {
         .with_cascade_overlap(0.25);
     app.insert_resource(shadows).unwrap();
     app.add_plugins(Render3dPlugins).unwrap();
+    assert!(
+        app.world()
+            .resource::<nara_asset::AssetServer>()
+            .loader_registry()
+            .contains::<ImageAsset>()
+    );
     assert!(app.has_plugin(RENDER_3D_CORE_PLUGIN_ID));
     assert!(app.has_plugin(nara_render_core::RENDER_PLUGIN_ID));
     assert_eq!(*app.world().resource::<ShadowConfig3d>(), shadows);
@@ -51,7 +57,7 @@ fn camera_projection_matches_offset_viewports_and_authored_aspect() {
     .with_shading(CameraShading3d::Normals)
     .with_clear_color(Color::RED)
     .without_clear_color()
-    .with_layers(RenderLayers::layer(2));
+    .into_layered_bundle(RenderLayers::layer(2));
     assert_eq!(camera.msaa, MsaaSamples::X4);
     assert_eq!(camera.shading, CameraShading3d::Normals);
     assert_eq!(camera.clear_color, None);
@@ -124,4 +130,68 @@ fn material_builders_preserve_binding_validation() {
         .with_texture(4, pixel)
         .unwrap();
     bound.validate_resources().unwrap();
+}
+
+#[test]
+fn viewport_builders_replace_and_clear_both_overrides() {
+    let pixels = ViewportRect::new(8, 8, 16, 32).unwrap();
+    let normalized = nara_render_core::NormalizedViewport::quadrant(1).unwrap();
+    let first = Camera3d::default()
+        .with_viewport(pixels)
+        .with_normalized_viewport(normalized);
+    assert_eq!(
+        (first.viewport, first.normalized_viewport),
+        (None, Some(normalized))
+    );
+    let second = first.with_viewport(pixels);
+    assert_eq!(
+        (second.viewport, second.normalized_viewport),
+        (Some(pixels), None)
+    );
+    for camera in [first, second] {
+        let cleared = camera.without_viewport();
+        assert_eq!(
+            (cleared.viewport, cleared.normalized_viewport),
+            (None, None)
+        );
+    }
+}
+
+#[test]
+fn projection_rejects_invalid_pixels_but_extrapolates_beyond_finite_far() {
+    let viewport = ViewportRect::new(0, 0, 800, 600).unwrap();
+    for projection in [
+        Projection3d::Orthographic {
+            viewport_height: 2.,
+            near: 0.,
+            far: 10.,
+        },
+        Projection3d::Perspective {
+            fov_y: 1.,
+            near: 0.1,
+            far: Some(10.),
+        },
+    ] {
+        let camera = Camera3d::default().with_projection(projection);
+        let project = |point| camera.world_to_viewport(point, Mat4::IDENTITY, viewport);
+        assert_eq!(project(Vec3::Z), None);
+        assert_eq!(project(Vec3::new(1e37, 0., -1.)), None);
+        assert!(project(Vec3::NEG_Z * 20.).unwrap().z < 0.);
+        let mapping = camera.view_mapping(Mat4::IDENTITY, viewport).unwrap();
+        for empty in [
+            ViewportRect {
+                physical_width: 0,
+                ..viewport
+            },
+            ViewportRect {
+                physical_height: 0,
+                ..viewport
+            },
+        ] {
+            assert_eq!(
+                nara_render_core::view::world_to_viewport_3d(mapping, empty, Vec3::NEG_Z),
+                None
+            );
+        }
+    }
 }

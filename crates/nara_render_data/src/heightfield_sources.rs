@@ -324,7 +324,7 @@ pub struct FoliageField3dSource {
 
 #[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
 pub struct FoliageSettings3d {
-    /// Maximum visible blades per view, clamped to `1..=524_288`.
+    /// Maximum visible blades per view, capped at `524_288`. Zero disables this field.
     pub max_blades: u32,
     pub view_distance: f32,
     #[schema(default = true)]

@@ -361,7 +361,7 @@ pub trait MaterialParameterField: sealed::Sealed + Sized {
     ) -> Result<Self, MaterialDeclarationError>;
 }
 
-macro_rules! scalar_codec {
+macro_rules! parameter_codec {
     ($ty:ty, $variant:ident) => {
         impl sealed::Sealed for $ty {}
 
@@ -374,7 +374,7 @@ macro_rules! scalar_codec {
             }
 
             fn to_parameter_value(&self) -> MaterialParameterValue {
-                MaterialParameterValue::$variant(*self)
+                MaterialParameterValue::$variant((*self).into())
             }
 
             fn from_parameter_value(
@@ -383,7 +383,7 @@ macro_rules! scalar_codec {
             ) -> Result<Self, MaterialDeclarationError> {
                 validate_kind(id, Self::KIND, value)?;
                 match value {
-                    MaterialParameterValue::$variant(value) => Ok(*value),
+                    MaterialParameterValue::$variant(value) => Ok((*value).into()),
                     _ => Err(kind_mismatch(id, Self::KIND, value.kind())),
                 }
             }
@@ -391,42 +391,12 @@ macro_rules! scalar_codec {
     };
 }
 
-macro_rules! vector_codec {
-    ($ty:ty, $variant:ident) => {
-        impl sealed::Sealed for $ty {}
-
-        impl MaterialParameterField for $ty {
-            type Uniform = Self;
-            const KIND: MaterialParameterKind = MaterialParameterKind::$variant;
-
-            fn uniform(&self) -> Self::Uniform {
-                *self
-            }
-
-            fn to_parameter_value(&self) -> MaterialParameterValue {
-                MaterialParameterValue::$variant(self.to_array())
-            }
-
-            fn from_parameter_value(
-                id: &str,
-                value: &MaterialParameterValue,
-            ) -> Result<Self, MaterialDeclarationError> {
-                validate_kind(id, Self::KIND, value)?;
-                match value {
-                    MaterialParameterValue::$variant(value) => Ok(Self::from_array(*value)),
-                    _ => Err(kind_mismatch(id, Self::KIND, value.kind())),
-                }
-            }
-        }
-    };
-}
-
-scalar_codec!(f32, F32);
-scalar_codec!(i32, I32);
-scalar_codec!(u32, U32);
-vector_codec!(Vec2, Vec2);
-vector_codec!(Vec3, Vec3);
-vector_codec!(Vec4, Vec4);
+parameter_codec!(f32, F32);
+parameter_codec!(i32, I32);
+parameter_codec!(u32, U32);
+parameter_codec!(Vec2, Vec2);
+parameter_codec!(Vec3, Vec3);
+parameter_codec!(Vec4, Vec4);
 
 impl sealed::Sealed for bool {}
 

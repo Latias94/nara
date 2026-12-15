@@ -361,11 +361,8 @@ impl MultiMesh2d {
 
     /// Finishes the builder with a render-layer component for spawning the entity.
     #[must_use]
-    pub fn with_layers(
-        self,
-        layers: impl Into<crate::RenderLayers>,
-    ) -> (Self, crate::RenderLayers) {
-        (self, layers.into())
+    pub fn into_layered_bundle(self, layers: crate::RenderLayers) -> (Self, crate::RenderLayers) {
+        (self, layers)
     }
 
     #[must_use]
