@@ -1,7 +1,7 @@
 use std::{any::type_name, num::NonZeroU32, sync::Arc, time::Duration};
 
 use nara_ecs::{
-    Component, DetectChangesMut, Res, ResMut, Resource, World,
+    Component, DetectChangesMut, Entity, Res, ResMut, Resource, World,
     bevy_ecs::{
         message::{Message, Messages},
         world::WorldId,
@@ -11,8 +11,8 @@ use thiserror::Error;
 
 use crate::{
     App, AppExitRequests, AppFrameOutcome, AppRunError, FixedClockSnapshot, FixedMessageCleanup,
-    FixedMessageCommit, FixedRestore, FixedTime, FixedTimeError, NextState, PluginError, RealTime,
-    RuntimeFault, State, States, time,
+    FixedMessageCommit, FixedRestore, FixedRestorePhase, FixedTime, FixedTimeError, NextState,
+    PluginError, RealTime, RuntimeFault, State, States, fixed_hooks::FixedComponentSnapshot, time,
 };
 use nara_ecs::IntoScheduleConfigs;
 
@@ -26,6 +26,11 @@ pub enum FixedCheckpointError {
     WrongWorld,
     #[error("the rollback message buffer for {message} is missing")]
     MissingMessageBuffer { message: &'static str },
+    #[error("fixed checkpoint could not restore component {component} on entity {entity:?}")]
+    ComponentRestoreMismatch {
+        entity: Entity,
+        component: &'static str,
+    },
 }
 
 /// Attach to a simulation resource with `#[require(...)]` when a rollback driver must provide
@@ -130,6 +135,7 @@ pub struct FixedTimelineSnapshot {
     world: WorldId,
     clock: FixedClockSnapshot,
     resources: Vec<FixedRestore>,
+    components: Vec<FixedComponentSnapshot>,
 }
 
 /// Present only during simulation-only drives. Host effects must stay outside these ticks.
@@ -233,12 +239,12 @@ impl App {
                 .iter()
                 .filter_map(|driver| driver.checkpoint)
                 .chain(self.rollback_messages.iter().map(|log| log.capture))
-                .chain(
-                    self.fixed_checkpoints
-                        .values()
-                        .map(|descriptor| descriptor.capture),
-                )
                 .map(|capture| capture(&self.world))
+                .collect(),
+            components: self
+                .fixed_checkpoints
+                .values()
+                .map(|descriptor| (descriptor.capture)(&self.world))
                 .collect(),
         })
     }
@@ -257,12 +263,29 @@ impl App {
             return Err(FixedCheckpointError::WrongWorld);
         }
         self.check_rollback_message_buffers()?;
+        self.capture_fixed_clock()?;
+        // Identify live fixed ownership before writing clock or player state.
+        let extras: Vec<_> = snapshot
+            .components
+            .iter()
+            .map(|part| part.extra_owners(&self.world))
+            .collect();
         self.restore_fixed_clock(snapshot.clock)?;
         for clear in &self.clear_fixed_messages {
             clear(&mut self.world);
         }
         for restore in &snapshot.resources {
             restore(&mut self.world);
+        }
+        // Inserting a saved component can recreate one of its required components.
+        for phase in [
+            FixedRestorePhase::Write,
+            FixedRestorePhase::Prune,
+            FixedRestorePhase::Finalize,
+        ] {
+            for (part, extra) in snapshot.components.iter().zip(&extras) {
+                (part.restore)(&mut self.world, phase, extra)?;
+            }
         }
         Ok(())
     }

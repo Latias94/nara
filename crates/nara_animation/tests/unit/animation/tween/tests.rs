@@ -236,6 +236,70 @@ fn cancellations_wait_for_the_clock_that_owns_the_run() {
 }
 
 #[test]
+fn fixed_cancellation_in_a_real_slot_survives_restoring_removed_tweens() {
+    use nara_app::{FixedEventLog, FixedMessage};
+
+    let mut app = test_app();
+    let step = Duration::from_millis(100);
+    let allocated = app
+        .world_mut()
+        .unwrap()
+        .spawn(Tween2d::new(step * 10, Easing::Linear))
+        .id();
+    app.step_fixed_simulation(step).unwrap();
+    let mut tween = app.world().get::<Tween2d>(allocated).unwrap().clone();
+    let id = tween.id().unwrap();
+    tween.cancel();
+    let tweens = Tweens::new()
+        .with_2d(tween.with_clock(SimClock::Real))
+        .with_2d(Tween2d::new(step * 10, Easing::Linear));
+    let owner = app.world_mut().unwrap().spawn(tweens).id();
+    let snapshot = app.capture_fixed_timeline().unwrap();
+    let events = |app: &App| {
+        let world = app.world();
+        world
+            .resource::<FixedEventLog<FixedMessage<TweenEvent>>>()
+            .at(world.resource::<FixedTime>().tick())
+            .to_vec()
+    };
+
+    app.step_fixed_simulation(step).unwrap();
+    let direct = events(&app);
+    assert_eq!(
+        direct,
+        [FixedMessage(TweenEvent::Cancelled {
+            id,
+            entity: owner,
+            clock: SimClock::Fixed
+        })]
+    );
+
+    // Removing this allocated run during rollback must not publish its cancellation.
+    let abandoned = app
+        .world_mut()
+        .unwrap()
+        .spawn(Tween2d::new(step * 10, Easing::Linear))
+        .id();
+    app.step_fixed_simulation(step).unwrap();
+    assert!(
+        app.world()
+            .get::<Tween2d>(abandoned)
+            .unwrap()
+            .id()
+            .is_some()
+    );
+    app.world_mut()
+        .unwrap()
+        .entity_mut(owner)
+        .remove::<Tweens>();
+    app.restore_fixed_timeline(&snapshot).unwrap();
+    assert!(app.world().get::<Tween2d>(abandoned).is_none());
+    assert_eq!(app.world().get::<Tweens>(owner).unwrap().len(), 1);
+    app.step_fixed_simulation(step).unwrap();
+    assert_eq!(events(&app), direct);
+}
+
+#[test]
 fn tween_sequence_chains_steps_and_ping_pong_repeats() {
     let mut app = test_app();
     let entity = app

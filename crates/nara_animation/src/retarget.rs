@@ -1,5 +1,6 @@
 //! Rest-pose retargeting between skeletons in palette order.
 
+mod checkpoint;
 mod clip;
 mod rig;
 mod runtime;

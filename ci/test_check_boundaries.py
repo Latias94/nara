@@ -56,6 +56,77 @@ class PackagingEscapeTests(unittest.TestCase):
                     check_boundaries.check_packaging_escapes(self.root)
                 path.unlink()
 
+    def test_manifest_relative_and_generated_includes_are_allowed(self):
+        (self.root / "crates/a/src/lib.rs").write_text(
+            'include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/texture.png"));\n'
+            'include_str!(concat!(env!("CARGO_MANIFEST_DIR",), "/", r"fixtures/text.txt",));\n'
+            'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/", "src/generated.rs"));\n'
+            'include!(concat!(env!("OUT_DIR"), "/generated.rs"));\n'
+            'include_str!(concat!(env!("OUT_DIR"), "/", "generated.txt"));\n',
+            encoding="utf-8",
+        )
+        check_boundaries.check_packaging_escapes(self.root)
+
+    def test_manifest_relative_includes_cannot_leave_the_package(self):
+        for macro, suffix in [
+            ("include_bytes", '"/../b/texture.png"'),
+            ("include_str", '"/", "../../src/text.txt"'),
+            ("include", r'r"\..\b\src\lib.rs"'),
+        ]:
+            with self.subTest(macro=macro):
+                (self.root / "crates/a/src/lib.rs").write_text(
+                    f'{macro}!(concat!(env!("CARGO_MANIFEST_DIR"), {suffix}));', encoding="utf-8",
+                )
+                with self.assertRaisesRegex(SystemExit, "escapes package.*CARGO_MANIFEST_DIR"):
+                    check_boundaries.check_packaging_escapes(self.root)
+
+    def test_inline_module_paths_use_each_file_kinds_directory_stack(self):
+        directory = self.root / "crates/a/src"
+        (directory / "nested").mkdir()
+        for name, relative in [
+            ("lib.rs", "../../../fixtures/local.rs"),
+            ("main.rs", "../../../fixtures/local.rs"),
+            ("nested/mod.rs", "../../../../fixtures/local.rs"),
+            ("regular.rs", "../../../../fixtures/local.rs"),
+        ]:
+            with self.subTest(file=name):
+                file = directory / name
+                file.write_text(
+                    f'mod outer {{ pub(crate) mod inner {{ #[path = "{relative}"] mod local; }} }}',
+                    encoding="utf-8",
+                )
+                check_boundaries.check_packaging_escapes(self.root)
+                file.write_text(file.read_text(encoding="utf-8").replace("fixtures/local.rs", "../b/src/lib.rs"),
+                                encoding="utf-8")
+                with self.assertRaisesRegex(SystemExit, rf"{re.escape(file.name)}:1 escapes package"):
+                    check_boundaries.check_packaging_escapes(self.root)
+                file.unlink()
+
+    def test_inline_path_override_and_following_sibling_use_their_own_directories(self):
+        path = self.root / "crates/a/src/regular.rs"
+        path.write_text(
+            '#[path = "custom"] mod outer {\n'
+            '    mod inner { #[path = "../../../fixtures/local.rs"] mod local; }\n'
+            '}\n'
+            '#[path = "../fixtures/sibling.rs"] mod sibling;\n',
+            encoding="utf-8",
+        )
+        check_boundaries.check_packaging_escapes(self.root)
+        path.write_text(
+            path.read_text(encoding="utf-8").replace("../fixtures/sibling.rs", "../../b/src/lib.rs"),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(SystemExit, r"regular.rs:4 escapes package"):
+            check_boundaries.check_packaging_escapes(self.root)
+
+    def test_relative_include_in_inline_module_uses_physical_source_directory(self):
+        path = self.root / "crates/a/src/regular.rs"
+        path.write_text('mod inline { include!("../fixtures/local.rs"); }', encoding="utf-8")
+        check_boundaries.check_packaging_escapes(self.root)
+        path.write_text('mod inline { include!("../../b/src/lib.rs"); }', encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, r"regular.rs:1 escapes package"):
+            check_boundaries.check_packaging_escapes(self.root)
+
 
 class FretLockfileTests(unittest.TestCase):
     def assert_rejects_source(self, path, source):

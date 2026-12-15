@@ -65,7 +65,4 @@ pub fn center(document: &UiDocument, node: NodeId) -> [f32; 2] {
     ]
 }
 
-pub const CALLSIGN_FONT: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../reference-game/assets/fonts/NotoSansSC-Callsign.otf"
-));
+pub const CALLSIGN_FONT: &[u8] = include_bytes!("../fixtures/NotoSansSC-Callsign.otf");

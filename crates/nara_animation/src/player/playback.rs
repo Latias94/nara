@@ -416,8 +416,13 @@ impl nara_app::FixedCheckpoint for super::AnimationPlayer {
             }
         }
     }
-    fn capture_related(w: &World, owners: &[Entity]) -> nara_app::FixedRestore {
-        crate::checkpoint::save_components::<crate::AnimationTargetEntities>(w, owners)
+    fn capture_related_restore(w: &World, owners: &[Entity]) -> nara_app::FixedComponentRestore {
+        let targets =
+            crate::checkpoint::save_components::<crate::AnimationTargetEntities>(w, owners);
+        Box::new(move |world, phase, _| {
+            targets(world, phase);
+            Ok(())
+        })
     }
     fn encode(&self, w: &World, e: Entity, out: &mut nara_app::FixedBytes<'_>) {
         crate::checkpoint::encode_targets(w, e, out);

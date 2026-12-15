@@ -30,7 +30,7 @@ const HUD_FILE: &str = "hud.fret";
 const STATUS_FILE: &str = "panels/status.fret";
 const HUD_ID: &str = "0193a100-1111-7000-8000-000000000031";
 const STATUS_ID: &str = "0193a100-1111-7000-8000-000000000032";
-const FONT: &[u8] = include_bytes!("../../assets/FiraSans-Regular.ttf");
+const CALLSIGN_FONT: &[u8] = include_bytes!("../fixtures/NotoSansSC-Callsign.otf");
 
 fn hud(title: &str) -> String {
     format!(
@@ -162,6 +162,19 @@ fn assert_composition(document: &mut UiDocument, ime: &ImeQuery) {
         Some(Utf16Range::new(6, 6))
     );
     assert_eq!(document.ime_query().as_ref(), Some(ime));
+
+    let fallback = ttf_parser::Face::parse(CALLSIGN_FONT, 0).unwrap();
+    let expected = ['中', '继'].map(|ch| fallback.glyph_index(ch).unwrap().0);
+    let drawn: Vec<_> = document
+        .draw_list()
+        .glyphs()
+        .iter()
+        .filter_map(|glyph| {
+            let font = document.font(glyph.key.font_id)?;
+            (font.data == CALLSIGN_FONT).then_some(glyph.key.glyph_id)
+        })
+        .collect();
+    assert_eq!(drawn, expected);
 }
 
 fn wait_for_reload(
@@ -221,7 +234,7 @@ fn project_watch_patches_entry_and_companion_without_losing_cjk_composition()
     let (path, ime, mut painted) = {
         let mut ui = app.world_mut()?.non_send_mut::<Ui>();
         let mut document = ui.document_mut(surface).unwrap();
-        document.register_font_face(&FontFace::from_bytes(FONT.to_vec(), 0)?);
+        document.register_font_face(&FontFace::from_bytes(CALLSIGN_FONT.to_vec(), 0)?);
         let data = document.data_mut();
         let path = data.path("callsign");
         assert!(data.set(path, UiValue::Str("Beacon".into())));

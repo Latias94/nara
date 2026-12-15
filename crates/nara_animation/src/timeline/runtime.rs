@@ -943,7 +943,7 @@ impl nara_app::FixedCheckpoint for TimelinePlayer {
             w.resource::<Assets<TimelineAsset>>().get(self.timeline),
             |o, a| {
                 o.cached_asset_bytes(crate::checkpoint::key(w, self.timeline), |o| {
-                    o.bytes(&a.encode_cooked().expect("validated timeline"));
+                    o.encoded_bytes(a.encode_cooked());
                 })
             },
         );
@@ -979,7 +979,9 @@ impl nara_app::FixedCheckpoint for TimelinePlayer {
             .activations
             .encode(w, e, out);
     }
-    fn capture_related(w: &World, owners: &[Entity]) -> nara_app::FixedRestore {
+    fn capture_related_restore(w: &World, owners: &[Entity]) -> nara_app::FixedComponentRestore {
+        use nara_app::FixedRestorePhase;
+
         let bindings = crate::checkpoint::save_components::<TimelineBindings>(w, owners);
         let runtime = w.resource::<TimelineRuntime>();
         let mut fixed: BTreeSet<_> = owners.iter().copied().collect();
@@ -1003,8 +1005,16 @@ impl nara_app::FixedCheckpoint for TimelinePlayer {
             .filter(|(e, _)| fixed.contains(e))
             .map(|(&e, p)| (e, p.timeline, p.activations.clone()))
             .collect();
-        Box::new(move |world| {
-            bindings(world);
+        Box::new(move |world, phase, extra| {
+            bindings(world, phase);
+            if phase == FixedRestorePhase::Finalize {
+                world.resource_mut::<DiscardedPlayers>().0.retain(|entity| {
+                    extra.binary_search(entity).is_err() || discarded.binary_search(entity).is_ok()
+                });
+            }
+            if phase != FixedRestorePhase::Write {
+                return Ok(());
+            }
             world.resource_scope(|world, mut runtime: Mut<TimelineRuntime>| {
                 // Pose drivers are transient sampled clips. Only rebuild fixed players.
                 let mut replaced = fixed.clone();
@@ -1038,6 +1048,7 @@ impl nara_app::FixedCheckpoint for TimelinePlayer {
                 pending.0.retain(|e| !replaced.contains(e));
                 pending.0.extend(discarded.iter().copied());
             });
+            Ok(())
         })
     }
 }

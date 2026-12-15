@@ -15,7 +15,7 @@ pub(in crate::rollback) fn register<T: Component + Field>(runner: &mut RollbackW
                 out.entity(e);
                 v.write(&mut out);
             }
-            let bytes = out.try_finish().ok_or(crate::NetError::NonFinite)?;
+            let bytes = out.try_finish()?;
             if !bytes.is_empty() {
                 digest.push_str(key);
                 digest.push_bytes(&bytes);

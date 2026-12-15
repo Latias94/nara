@@ -427,10 +427,7 @@ export component Hud() {
             source,
             &[(
                 "hud.atlas.json/panel",
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../reference-game/assets/power-cell.png"
-                )),
+                include_bytes!("../fixtures/power-cell.png"),
             )],
         )?,
         "Hud",
@@ -537,10 +534,7 @@ export component Hud() {
             source,
             &[(
                 "hud.atlas.json/panel",
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../reference-game/assets/power-cell.png"
-                )),
+                include_bytes!("../fixtures/power-cell.png"),
             )],
         )?,
         "Hud",

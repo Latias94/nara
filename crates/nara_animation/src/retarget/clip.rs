@@ -77,6 +77,39 @@ impl SkeletalAnimationClip {
         &self.clip
     }
 
+    pub(super) fn encode_fixed(&self, out: &mut nara_app::FixedBytes<'_>) {
+        out.encoded_bytes(self.clip.encode_cooked());
+        out.len_prefix(self.skeleton.joints().len());
+        for (joint, bind) in self.skeleton.joints().iter().zip(&self.rest) {
+            out.text(&joint.name);
+            out.option(joint.parent, |out, parent| out.u64(parent.into()));
+            out.floats(joint.local_transform.to_cols_array());
+            out.floats(joint.inverse_bind.to_cols_array());
+            out.floats(bind.translation.to_array());
+            out.floats(bind.rotation.to_array());
+            out.floats(bind.scale.to_array());
+        }
+        out.len_prefix(self.tracks.len());
+        for (&joint, tracks) in &self.tracks {
+            out.len_prefix(joint);
+            out.len_prefix(tracks.len());
+            for &(index, field) in tracks {
+                out.len_prefix(index);
+                let axis = match field {
+                    JointField::Translation(axis) => {
+                        out.tag(0);
+                        axis
+                    }
+                    JointField::Rotation(axis) => {
+                        out.tag(1);
+                        axis
+                    }
+                };
+                out.option(axis, |out, axis| out.len_prefix(axis));
+            }
+        }
+    }
+
     /// Samples one joint at a clip-relative time in `0..=clip.duration()`.
     #[must_use]
     pub fn sample_joint(&self, joint: usize, time: Duration) -> Option<Transform3d> {

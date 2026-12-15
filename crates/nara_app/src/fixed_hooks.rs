@@ -1,19 +1,41 @@
 //! Plugin-owned checkpoints for fixed systems whose concrete types cannot be linked by a driver.
-use crate::App;
+use crate::{App, FixedCheckpointError};
 use nara_ecs::{Component, Entity, World, bevy_ecs::component::Mutable};
 use std::{
-    any::TypeId,
-    collections::{HashMap, btree_map::Entry},
+    any::{TypeId, type_name},
+    collections::{BTreeMap, HashMap, btree_map::Entry},
     time::Duration,
 };
 
 pub type FixedRestore = Box<dyn Fn(&mut World) + Send + Sync>;
 
+/// Restore all registered component groups in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixedRestorePhase {
+    Write,
+    Prune,
+    Finalize,
+}
+
+/// The entity slice contains owners that were fixed just before restoration and absent from
+/// the checkpoint's fixed scope. This stays stable even when restoring clock inputs.
+pub type FixedComponentRestore = Box<
+    dyn Fn(&mut World, FixedRestorePhase, &[Entity]) -> Result<(), FixedCheckpointError>
+        + Send
+        + Sync,
+>;
+
 /// Registers native clones, a simulation scope and a canonical encoding together.
 /// The snapshot must not own irreversible presentation resources.
 pub trait FixedCheckpoint: Component<Mutability = Mutable> + Clone {
     const KEY: &'static str;
-    fn fixed(&self) -> bool;
+    fn fixed(&self) -> bool {
+        true
+    }
+    /// Selects fixed ownership when it depends on other components or resources.
+    fn fixed_in_world(&self, _world: &World, _owner: Entity) -> bool {
+        self.fixed()
+    }
     fn related(&self, _world: &World, _owner: Entity, _entities: &mut Vec<Entity>) {}
     fn encode(&self, world: &World, owner: Entity, out: &mut FixedBytes<'_>);
     /// Merge only simulation-owned state for components shared with presentation clocks.
@@ -30,6 +52,21 @@ pub trait FixedCheckpoint: Component<Mutability = Mutable> + Clone {
     }
     fn capture_related(_world: &World, _owners: &[Entity]) -> FixedRestore {
         Box::new(|_| {})
+    }
+    /// Captures related state that needs to participate in the component restore phases.
+    fn capture_related_restore(world: &World, owners: &[Entity]) -> FixedComponentRestore {
+        let related = Self::capture_related(world, owners);
+        Box::new(move |world, phase, _| {
+            if phase == FixedRestorePhase::Write {
+                related(world);
+            }
+            Ok(())
+        })
+    }
+    /// Captures components that must be restored as a group. The default restores the
+    /// registered component alongside its related state.
+    fn capture_components(world: &World, owners: &[Entity]) -> FixedComponentRestore {
+        capture_components::<Self>(world, owners)
     }
     fn encode_shared(_world: &World, _out: &mut FixedBytes<'_>) {}
 }
@@ -57,27 +94,49 @@ impl AssetDigestKey {
 pub struct FixedBytes<'a> {
     bytes: Vec<u8>,
     assets: HashMap<AssetDigestKey, Vec<u8>>,
-    finite: bool,
+    error: Option<FixedDigestError>,
     ordinal: &'a dyn Fn(Entity) -> Option<u64>,
 }
+
+#[derive(Debug, thiserror::Error)]
+pub enum FixedDigestError {
+    #[error("fixed checkpoint values must be finite")]
+    NonFinite,
+    #[error("could not encode fixed checkpoint data: {0}")]
+    Encoding(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
 impl<'a> FixedBytes<'a> {
     pub fn new(ordinal: &'a dyn Fn(Entity) -> Option<u64>) -> Self {
         Self {
             bytes: Vec::new(),
             assets: HashMap::new(),
-            finite: true,
+            error: None,
             ordinal,
         }
     }
-    pub fn try_finish(self) -> Option<Vec<u8>> {
-        self.finite.then_some(self.bytes)
+    pub fn try_finish(self) -> Result<Vec<u8>, FixedDigestError> {
+        self.error.map_or(Ok(self.bytes), Err)
     }
+    /// Returns the raw accumulated bytes. Use `try_finish` to validate digest input.
     pub fn finish(self) -> Vec<u8> {
         self.bytes
     }
     pub fn bytes(&mut self, b: &[u8]) {
         self.len_prefix(b.len());
         self.bytes.extend_from_slice(b);
+    }
+    pub fn encoded_bytes(
+        &mut self,
+        encoded: Result<Vec<u8>, impl std::error::Error + Send + Sync + 'static>,
+    ) {
+        match encoded {
+            Ok(bytes) => self.bytes(&bytes),
+            Err(error) => self.fail(FixedDigestError::Encoding(Box::new(error))),
+        }
+    }
+    pub fn fail(&mut self, error: FixedDigestError) {
+        self.error.get_or_insert(error);
     }
     /// Reuse the exact framed output within this digest, including nested asset references.
     /// The encoder must depend only on the asset and the immutable world for this digest.
@@ -88,7 +147,9 @@ impl<'a> FixedBytes<'a> {
         }
         let start = self.bytes.len();
         encode(self);
-        self.assets.insert(key, self.bytes[start..].to_vec());
+        if self.error.is_none() {
+            self.assets.insert(key, self.bytes[start..].to_vec());
+        }
     }
 
     /// Encode a sortable entry using this digest's ordinal map and asset cache.
@@ -113,7 +174,9 @@ impl<'a> FixedBytes<'a> {
         self.u64(v as u64);
     }
     pub fn f32(&mut self, v: f32) {
-        self.finite &= v.is_finite();
+        if !v.is_finite() {
+            self.fail(FixedDigestError::NonFinite);
+        }
         self.bytes.extend_from_slice(&(v + 0.0).to_le_bytes());
     }
     pub fn floats(&mut self, values: impl IntoIterator<Item = f32>) {
@@ -122,7 +185,9 @@ impl<'a> FixedBytes<'a> {
         }
     }
     pub fn f64(&mut self, v: f64) {
-        self.finite &= v.is_finite();
+        if !v.is_finite() {
+            self.fail(FixedDigestError::NonFinite);
+        }
         self.bytes.extend_from_slice(&(v + 0.0).to_le_bytes());
     }
     pub fn duration(&mut self, d: Duration) {
@@ -156,10 +221,23 @@ pub enum CheckpointRegistrationError {
 pub(crate) struct FixedCheckpointDescriptor {
     type_id: TypeId,
     key: &'static str,
-    pub(super) capture: fn(&World) -> FixedRestore,
+    pub(super) capture: fn(&World) -> FixedComponentSnapshot,
     entities: fn(&World, &mut Vec<Entity>),
     encode: fn(&World, &[Entity], &mut FixedBytes<'_>),
 }
+
+pub(super) struct FixedComponentSnapshot {
+    pub(super) restore: FixedComponentRestore,
+    owners: Vec<Entity>,
+    collect_extra: fn(&World, &[Entity]) -> Vec<Entity>,
+}
+
+impl FixedComponentSnapshot {
+    pub(super) fn extra_owners(&self, world: &World) -> Vec<Entity> {
+        (self.collect_extra)(world, &self.owners)
+    }
+}
+
 fn owners<T: FixedCheckpoint>(world: &World) -> impl Iterator<Item = (Entity, &T)> {
     let id = world.component_id::<T>();
     world
@@ -169,32 +247,85 @@ fn owners<T: FixedCheckpoint>(world: &World) -> impl Iterator<Item = (Entity, &T
         .flat_map(|a| a.entities())
         .filter_map(|row| {
             let value = world.get::<T>(row.id())?;
-            value.fixed().then_some((row.id(), value))
+            value
+                .fixed_in_world(world, row.id())
+                .then_some((row.id(), value))
         })
 }
-fn capture<T: FixedCheckpoint>(world: &World) -> FixedRestore {
-    let rows: std::collections::BTreeMap<_, _> =
-        owners::<T>(world).map(|(e, v)| (e, v.clone())).collect();
-    let related = T::capture_related(world, &rows.keys().copied().collect::<Vec<_>>());
-    Box::new(move |world| {
-        let extra: Vec<_> = owners::<T>(world)
-            .filter_map(|(e, _)| (!rows.contains_key(&e)).then_some(e))
-            .collect();
-        for e in extra {
-            if !world.get_mut::<T>(e).is_some_and(|mut value| value.prune()) {
-                world.entity_mut(e).remove::<T>();
+
+fn capture<T: FixedCheckpoint>(world: &World) -> FixedComponentSnapshot {
+    let mut saved: Vec<_> = owners::<T>(world).map(|(entity, _)| entity).collect();
+    saved.sort_unstable();
+    FixedComponentSnapshot {
+        restore: T::capture_components(world, &saved),
+        owners: saved,
+        collect_extra: |world, saved| {
+            let mut extra: Vec<_> = owners::<T>(world)
+                .filter_map(|(entity, _)| saved.binary_search(&entity).is_err().then_some(entity))
+                .collect();
+            extra.sort_unstable();
+            extra
+        },
+    }
+}
+
+fn capture_components<T: FixedCheckpoint>(
+    world: &World,
+    owners: &[Entity],
+) -> FixedComponentRestore {
+    let rows: BTreeMap<_, _> = owners
+        .iter()
+        .filter_map(|&entity| Some((entity, world.get::<T>(entity)?.clone())))
+        .collect();
+    let related = T::capture_related_restore(world, owners);
+    Box::new(move |world, phase, extra_owners| {
+        match phase {
+            FixedRestorePhase::Write => {
+                for (&entity, saved) in &rows {
+                    if let Some(mut current) = world.get_mut::<T>(entity) {
+                        current.restore(saved);
+                    } else if let Ok(mut row) = world.get_entity_mut(entity)
+                        && let Some(restored) = saved.restore_missing()
+                    {
+                        row.insert(restored);
+                    }
+                }
+            }
+            FixedRestorePhase::Prune => {
+                // Collect after the write phase to include Bevy's implicit insertions.
+                let mut extra: Vec<_> = self::owners::<T>(world)
+                    .filter_map(|(entity, _)| (!rows.contains_key(&entity)).then_some(entity))
+                    .collect();
+                extra.sort_unstable();
+                for entity in extra {
+                    if let Some(mut value) = world.get_mut::<T>(entity)
+                        && !value.prune()
+                    {
+                        world.entity_mut(entity).remove::<T>();
+                    }
+                }
+            }
+            FixedRestorePhase::Finalize => {
+                related(world, phase, extra_owners)?;
+                let unexpected = self::owners::<T>(world)
+                    .map(|(entity, _)| entity)
+                    .find(|entity| !rows.contains_key(entity));
+                let missing = rows.iter().find_map(|(&entity, saved)| {
+                    (world.entities().contains_spawned(entity)
+                        && world.get::<T>(entity).is_none()
+                        && saved.restore_missing().is_some())
+                    .then_some(entity)
+                });
+                if let Some(entity) = unexpected.or(missing) {
+                    return Err(FixedCheckpointError::ComponentRestoreMismatch {
+                        entity,
+                        component: type_name::<T>(),
+                    });
+                }
+                return Ok(());
             }
         }
-        for (&e, value) in &rows {
-            if let Some(mut current) = world.get_mut::<T>(e) {
-                current.restore(value);
-            } else if let Ok(mut row) = world.get_entity_mut(e)
-                && let Some(restored) = value.restore_missing()
-            {
-                row.insert(restored);
-            }
-        }
-        related(world);
+        related(world, phase, extra_owners)
     })
 }
 impl App {
@@ -230,7 +361,7 @@ impl App {
             },
             encode: |world, entities, out| {
                 for &e in entities {
-                    if let Some(v) = world.get::<T>(e).filter(|v| v.fixed()) {
+                    if let Some(v) = world.get::<T>(e).filter(|v| v.fixed_in_world(world, e)) {
                         out.flag(true);
                         out.entity(e);
                         v.encode(world, e, out);
