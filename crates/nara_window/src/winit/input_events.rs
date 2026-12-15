@@ -33,6 +33,7 @@ struct CapturedMouse {
     token: PointerCaptureToken,
     device: DeviceId,
     buttons: BTreeSet<MouseButton>,
+    left_window: bool,
 }
 
 struct CapturedTouch {
@@ -53,6 +54,18 @@ impl CapturedTouch {
 }
 
 impl WindowInput {
+    pub(super) fn note_cursor_entered(&mut self) {
+        if let Some(mouse) = self.mouse.as_mut() {
+            mouse.left_window = false;
+        }
+    }
+
+    pub(super) fn note_cursor_left(&mut self) {
+        if let Some(mouse) = self.mouse.as_mut() {
+            mouse.left_window = true;
+        }
+    }
+
     fn release_mouse(&mut self, token: PointerCaptureToken) -> bool {
         if !self.lifecycle.release_capture(token) {
             return false;
@@ -157,6 +170,7 @@ impl WinitApp {
                 token,
                 device,
                 buttons: BTreeSet::new(),
+                left_window: false,
             });
             #[cfg(target_arch = "wasm32")]
             input.browser_capture.set(Some(token));
@@ -189,8 +203,18 @@ impl WinitApp {
         if !mouse.buttons.remove(&button) {
             return Ok(());
         }
-        if mouse.buttons.is_empty() {
+        let left_window = mouse.left_window;
+        let ended_capture = mouse.buttons.is_empty();
+        if ended_capture {
             input.release_mouse(token);
+        }
+        if ended_capture && left_window {
+            self.submit_input(
+                id,
+                InputEdgeKind::PointerLeft {
+                    pointer: InputPointerId::PRIMARY,
+                },
+            )?;
         }
         self.submit_mouse_button(id, button, ElementState::Released)
     }

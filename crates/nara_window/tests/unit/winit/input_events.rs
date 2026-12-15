@@ -788,3 +788,93 @@ fn native_resize_preserves_configured_safe_area() {
     assert_eq!(window.resolution.physical_height, 640);
     assert_eq!(window.resolution.safe_area_insets, insets);
 }
+
+#[test]
+fn releasing_capture_after_cursor_left_emits_pointer_left_before_release() {
+    let mut config = App::new();
+    config
+        .add_plugins((WindowPlugin::default(), InputPlugin))
+        .unwrap();
+    let mut app = WinitApp::new(
+        RuntimeInstance::start(config).unwrap(),
+        Box::new(NoPresentationDriver),
+        WinitControlFlow::Wait,
+        DEFAULT_NATIVE_RETIREMENT_BUDGET,
+    );
+    app.set_native_resumed(true);
+    let window = WindowId::PRIMARY;
+    let device = DeviceId::dummy();
+    app.handle_mapped_window_event(
+        window,
+        WinitWindowEvent::MouseInput {
+            device_id: device,
+            state: ElementState::Pressed,
+            button: winit::event::MouseButton::Left,
+        },
+    )
+    .unwrap();
+    app.handle_mapped_window_event(window, WinitWindowEvent::CursorLeft { device_id: device })
+        .unwrap();
+    assert!(app.window_input_state(window).lifecycle.capture().is_some());
+    app.handle_mapped_window_event(
+        window,
+        WinitWindowEvent::MouseInput {
+            device_id: device,
+            state: ElementState::Released,
+            button: winit::event::MouseButton::Left,
+        },
+    )
+    .unwrap();
+    let edges = messages::<InputEdge>(&app);
+    assert_eq!(edges.len(), 3);
+    assert!(matches!(
+        edges[0].kind,
+        InputEdgeKind::PointerButton {
+            phase: ButtonTransitionPhase::Pressed,
+            ..
+        }
+    ));
+    assert!(matches!(edges[1].kind, InputEdgeKind::PointerLeft { .. }));
+    assert!(matches!(
+        edges[2].kind,
+        InputEdgeKind::PointerButton {
+            phase: ButtonTransitionPhase::Released,
+            ..
+        }
+    ));
+
+    // Re-entering the window before release clears the outside flag and does not emit PointerLeft.
+    app.run_frame_transition(Duration::ZERO);
+    app.handle_mapped_window_event(
+        window,
+        WinitWindowEvent::MouseInput {
+            device_id: device,
+            state: ElementState::Pressed,
+            button: winit::event::MouseButton::Left,
+        },
+    )
+    .unwrap();
+    app.handle_mapped_window_event(window, WinitWindowEvent::CursorLeft { device_id: device })
+        .unwrap();
+    app.handle_mapped_window_event(
+        window,
+        WinitWindowEvent::CursorEntered { device_id: device },
+    )
+    .unwrap();
+    app.handle_mapped_window_event(
+        window,
+        WinitWindowEvent::MouseInput {
+            device_id: device,
+            state: ElementState::Released,
+            button: winit::event::MouseButton::Left,
+        },
+    )
+    .unwrap();
+    let second_edges = messages::<InputEdge>(&app);
+    assert_eq!(second_edges.len(), 2);
+    assert!(
+        !second_edges
+            .iter()
+            .any(|edge| matches!(edge.kind, InputEdgeKind::PointerLeft { .. }))
+    );
+}

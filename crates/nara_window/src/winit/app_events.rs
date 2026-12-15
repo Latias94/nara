@@ -343,19 +343,21 @@ impl WinitApp {
                     },
                 )?;
             }
-            WinitWindowEvent::CursorLeft { .. }
-                if self
-                    .window_input_state(window_id)
-                    .lifecycle
-                    .capture()
-                    .is_none() =>
-            {
-                self.submit_input(
-                    window_id,
-                    InputEdgeKind::PointerLeft {
-                        pointer: InputPointerId::PRIMARY,
-                    },
-                )?;
+            WinitWindowEvent::CursorEntered { .. } => {
+                self.window_input_state(window_id).note_cursor_entered();
+            }
+            WinitWindowEvent::CursorLeft { .. } => {
+                let input = self.window_input_state(window_id);
+                if input.lifecycle.capture().is_none() {
+                    self.submit_input(
+                        window_id,
+                        InputEdgeKind::PointerLeft {
+                            pointer: InputPointerId::PRIMARY,
+                        },
+                    )?;
+                } else {
+                    input.note_cursor_left();
+                }
             }
             _ => {}
         }
