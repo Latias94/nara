@@ -360,13 +360,72 @@ impl DeviceData {
                 preserve_color: true,
                 ..intermediate
             };
+            let mut footprints = Vec::new();
+            let clip = context.view_frame_context_3d(record.view.id).map_or_else(
+                || record.batches.camera.mapping.world_to_clip_matrix(),
+                |v| v.view_proj,
+            );
+            let max_level = mips
+                .texture
+                .ok_or(WgpuRenderError::DeviceLost)?
+                .mip_level_count()
+                - 1;
             while let Some(index) = batches.iter().position(|batch| {
                 record.scene.instances.draws[batch.draw]
                     .route
                     .stock_transmission
             }) {
                 let (before, remaining) = batches.split_at(index);
-                let (glass, after) = remaining.split_at(1);
+                let table = &record.scene.instances;
+                let first = table.materials.get(table.draws[remaining[0].draw].material);
+                let depth_write = first.alpha.blend().is_none();
+                // Unknown custom sampling and interleaved VFX require their original layer boundaries.
+                let isolated =
+                    first.custom.is_some() || vfx.as_ref().is_some_and(|v| v.instance_count() != 0);
+                let (count, last_level) = transmission_layer(
+                    &mut footprints,
+                    remaining
+                        .iter()
+                        .take(if isolated { 1 } else { remaining.len() })
+                        .map_while(|batch| {
+                            let draw = &table.draws[batch.draw];
+                            let material = table.materials.get(draw.material);
+                            if !draw.route.stock_transmission
+                                || material.alpha.blend().is_none() != depth_write
+                                || material.custom.is_some() != first.custom.is_some()
+                            {
+                                return None;
+                            }
+                            let viewport = record.view.viewport;
+                            let indices = &record.draw_indices
+                                [batch.instances.start as usize..batch.instances.end as usize];
+                            let rect = if indices
+                                .iter()
+                                .any(|&i| table.draws[i as usize].bounds.is_none())
+                            {
+                                viewport
+                            } else {
+                                nara_render_core::gpu::projected_scissor(
+                                    clip,
+                                    viewport,
+                                    indices
+                                        .iter()
+                                        .filter_map(|&i| table.draws[i as usize].bounds),
+                                )
+                                .unwrap_or(viewport)
+                            };
+                            let level = if material.custom.is_some() {
+                                max_level
+                            } else {
+                                (table.materials.surfaces[draw.material]
+                                    .transmission_lod_fraction()
+                                    * max_level as f32)
+                                    .ceil() as u32
+                            };
+                            Some((rect, level))
+                        }),
+                );
+                let (glass, after) = remaining.split_at(count);
                 if !before.is_empty() || vfx.is_some() || multisampled {
                     self.record_color(
                         context,
@@ -382,17 +441,15 @@ impl DeviceData {
                         None,
                     )?;
                 }
-                self.pipelines.scene_color_mips.record_from(
+                self.pipelines.scene_color_mips.record_through(
                     context,
                     source,
                     mips,
                     record.view.viewport,
+                    last_level,
                 )?;
-                let draw = &record.scene.instances.draws[glass[0].draw];
-                let material = record.scene.instances.materials.get(draw.material);
-                let depth_write = material.alpha.blend().is_none();
                 let mips = Some(mips);
-                let scene_color = if material.custom.is_some() {
+                let scene_color = if first.custom.is_some() {
                     (mips, None)
                 } else {
                     (snapshot, mips)
@@ -788,4 +845,40 @@ impl<'a> ColorAttachments<'a> {
             )),
         )
     }
+}
+
+fn transmission_layer(
+    rects: &mut Vec<nara_render_core::ViewportRect>,
+    batches: impl Iterator<Item = (nara_render_core::ViewportRect, u32)>,
+) -> (usize, u32) {
+    rects.clear();
+    let mut last_level = 0;
+    for (rect, level) in batches {
+        if rects.iter().any(|a| {
+            a.physical_x < rect.physical_x + rect.physical_width
+                && rect.physical_x < a.physical_x + a.physical_width
+                && a.physical_y < rect.physical_y + rect.physical_height
+                && rect.physical_y < a.physical_y + a.physical_height
+        }) {
+            break;
+        }
+        rects.push(rect);
+        last_level = last_level.max(level);
+    }
+    (rects.len(), last_level)
+}
+#[test]
+fn transmission_layers_preserve_overlap_order_and_max_mip() {
+    let mut scratch = Vec::new();
+    let rect = |x| nara_render_core::ViewportRect::new(x, 0, 10, 20).unwrap();
+    let windows = (0..20).map(|i| (rect(10 * i), i % 4));
+    assert_eq!(transmission_layer(&mut scratch, windows.clone()), (20, 3));
+    assert_eq!(
+        transmission_layer(&mut scratch, windows.chain([(rect(4), 8), (rect(250), 4)])),
+        (20, 3)
+    );
+    assert_eq!(
+        transmission_layer(&mut scratch, [(rect(4), 8), (rect(250), 4)].into_iter()),
+        (2, 8)
+    );
 }

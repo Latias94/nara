@@ -420,8 +420,7 @@ impl InstanceTable {
         self.live_materials.finish();
         self.skin_joint_ranges
             .retain(|mesh, _| self.deformed_meshes.contains(mesh));
-        self.morph
-            .retain_meshes(|mesh| self.deformed_meshes.contains(mesh));
+        self.morph.finish(&mut self.data, &mut self.dirty)?;
         Ok(())
     }
 

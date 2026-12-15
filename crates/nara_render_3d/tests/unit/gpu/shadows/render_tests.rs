@@ -399,6 +399,28 @@ fn diagonal_shadow_receiver_stays_lit_with_a_graded_caster_edge() {
             ))
             .id();
         let multi_shadowed = render(&mut world, kind, true);
+        // Keep the camera draw fixed. Only the shadow pass should use this tiny quad,
+        // whose index count differs from the base cuboid.
+        world.insert_resource(crate::GpuDrivenConfig::new(crate::GpuDrivenMode::CpuDirect));
+        world
+            .get_mut::<MultiMesh3d>(multi)
+            .unwrap()
+            .lods
+            .push(crate::MultiMeshLod3d {
+                mesh: nara_asset::AssetSlot::inline(geometry::quad(Vec2::splat(0.05)).unwrap()),
+                min_distance: 0.1,
+                max_screen_fraction: None,
+            });
+        let coarse = render(&mut world, kind, true);
+        world.insert_resource(ShadowConfig3d {
+            cascade_lod_bias: false,
+            lod_distance_scale: 0.,
+            ..Default::default()
+        });
+        let restored = render(&mut world, kind, true);
+        world.remove_resource::<ShadowConfig3d>();
+        world.remove_resource::<crate::GpuDrivenConfig>();
+        let mut relit = 0;
         world.get_mut::<MultiMesh3d>(multi).unwrap().cast_shadows = false;
         let multi_unshadowed = render(&mut world, kind, true);
         world.despawn(multi);
@@ -426,12 +448,21 @@ fn diagonal_shadow_receiver_stays_lit_with_a_graded_caster_edge() {
                     "{kind:?}: excluded caster or receiver still attenuated pixel {index}"
                 );
             }
+            assert!(
+                restored[index][0].abs_diff(multi_shadowed[index][0]) <= 2,
+                "{kind:?}: disabled LOD changed shadow at {index}"
+            );
             if 3 * actual <= reference {
+                relit += usize::from(u16::from(coarse[index][0]).abs_diff(reference) <= 2);
                 umbra += 1;
             } else if actual + 8 <= reference {
                 transition += 1;
             }
         }
+        assert!(
+            relit > umbra / 2,
+            "{kind:?}: LOD only relit {relit}/{umbra} pixels"
+        );
         assert!(
             umbra >= 16 && transition >= 8,
             "{kind:?}: {umbra} umbra and {transition} graded pixels"

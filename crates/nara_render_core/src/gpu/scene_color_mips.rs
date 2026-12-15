@@ -51,6 +51,18 @@ impl SceneColorMips {
         destination: GraphTexture<'_>,
         viewport: ViewportRect,
     ) -> Result<(), WgpuRenderError> {
+        self.record_through(context, source, destination, viewport, u32::MAX)
+    }
+
+    /// Copies level zero and filters through the highest sampled level (inclusive).
+    pub fn record_through(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        source: GraphTexture<'_>,
+        destination: GraphTexture<'_>,
+        viewport: ViewportRect,
+        last_level: u32,
+    ) -> Result<(), WgpuRenderError> {
         let source = source.texture.ok_or(WgpuRenderError::InvalidTarget(
             "scene color mip source needs a native texture",
         ))?;
@@ -70,7 +82,7 @@ impl SceneColorMips {
             texture.as_image_copy(),
             texture.size(),
         );
-        if texture.mip_level_count() == 1 {
+        if texture.mip_level_count() == 1 || last_level == 0 {
             return Ok(());
         }
         let pipeline = self.pipelines.entry(format).or_insert_with(|| {
@@ -99,7 +111,8 @@ impl SceneColorMips {
                     .unwrap_or(GpuAllocationId::UNTRACKED),
             )
         });
-        for (view, group) in &chain.levels {
+        let levels = &chain.levels[..chain.levels.len().min(last_level as usize)];
+        for (view, group) in levels {
             let mut pass = begin_color_pass(
                 context.encoder,
                 view,
@@ -110,7 +123,7 @@ impl SceneColorMips {
             pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
         }
-        context.record_draw_calls(chain.levels.len());
+        context.record_draw_calls(levels.len());
         Ok(())
     }
 }

@@ -24,7 +24,7 @@ struct Simulation {
 
 struct DrawIndirectArgs {
     vertex_count: u32,
-    instance_count: atomic<u32>,
+    instance_count: u32,
     first_vertex: u32,
     first_instance: u32,
     started: u32,
@@ -90,7 +90,7 @@ fn cs_plan() {
     args.births = min(wanted, free);
     args.next_birth += args.births;
     args.vertex_count = 6u;
-    atomicStore(&args.instance_count, 0u);
+    args.instance_count = sim.counts.x - free + args.births;
 }
 
 fn spawn(birth: u32) -> Particle {
@@ -128,10 +128,9 @@ fn cs_compact(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) g
         if dead_before >= args.births { return; }
         particles[id.x] = spawn(args.next_birth - args.births + dead_before);
     }
-    // Retain slot order for overlapping blended particles. Only the count needs an atomic.
+    // Retain slot order for overlapping blended particles. The planner already computed the count.
     let dropped_before = dead_before - min(dead_before, args.births);
     alive[id.x - dropped_before] = id.x;
-    atomicAdd(&args.instance_count, 1u);
 }
 
 struct ParticleView {

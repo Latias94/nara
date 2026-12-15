@@ -7,6 +7,10 @@ use nara_ecs::{Component, Resource};
 pub struct ShadowConfig3d {
     /// Maximum directional shadow distance from the camera's near plane, in world units.
     pub shadow_distance: f32,
+    /// Prefer progressively coarser MultiMesh LODs on outer directional cascades.
+    pub cascade_lod_bias: bool,
+    /// Scales the camera distance used for MultiMesh shadow LOD thresholds.
+    pub lod_distance_scale: f32,
     /// Width and height of each directional cascade, in texels.
     pub cascade_resolution: u32,
     /// Atlas tile budget per view. Spot lights use one tile and point lights use six.
@@ -27,6 +31,8 @@ impl Default for ShadowConfig3d {
     fn default() -> Self {
         Self {
             shadow_distance: 128.0,
+            cascade_lod_bias: true,
+            lod_distance_scale: 1.0,
             cascade_resolution: 1024,
             local_shadow_budget: 64,
             local_shadow_resolution: 512,
@@ -42,6 +48,7 @@ impl ShadowConfig3d {
     pub(crate) fn resolved(mut self) -> Self {
         let defaults = Self::default();
         self.shadow_distance = nonnegative(self.shadow_distance, defaults.shadow_distance);
+        self.lod_distance_scale = nonnegative(self.lod_distance_scale, defaults.lod_distance_scale);
         self.cascade_overlap = nonnegative(self.cascade_overlap, defaults.cascade_overlap).min(1.0);
         self.depth_bias = nonnegative(self.depth_bias, defaults.depth_bias);
         self.normal_bias = nonnegative(self.normal_bias, defaults.normal_bias);

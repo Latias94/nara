@@ -8,9 +8,10 @@ use crate::gpu::{
 pub(super) fn plan_gtao(
     graph: &mut ViewGraph<'_>,
     depth: GraphTextureHandle,
+    raw_extent: nara_render_core::Extent2d,
 ) -> GraphTextureHandle {
     let descriptor = gtao::descriptor(graph.extent());
-    let raw = graph.transient(texture::GTAO_RAW, descriptor);
+    let raw = graph.transient(texture::GTAO_RAW, gtao::descriptor(raw_extent));
     let filtered = graph.transient(texture::GTAO, descriptor);
     graph.add_pass(PassId("3d.gtao"), GTAO, &[depth], &[raw]);
     graph.add_pass(

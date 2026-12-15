@@ -343,7 +343,7 @@ fn joint_and_morph_value_edits_update_payloads_without_dirtying_draw_data() {
     world.get_mut::<MorphWeights3d>(source).unwrap().weights[0] = 0.75;
     assert!(refresh(&mut table, &world).is_empty());
     assert_eq!(
-        table.morph.words[table.data[slot].morph[1] as usize],
+        table.morph.words[table.morph.weight_index(table.data[slot].morph[1])],
         0.75f32.to_bits()
     );
     assert!(table.draws[slot].bounds.unwrap().max().y > initial_bounds.max().y + 0.4);

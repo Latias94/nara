@@ -229,4 +229,6 @@ pub(crate) fn compare_world_sort_y(left: f32, right: f32) -> Ordering {
 }
 
 mod hierarchy;
+#[cfg(all(feature = "wgpu", feature = "sprite-render"))]
+pub(crate) use hierarchy::SiblingIndices;
 pub use hierarchy::painter_hierarchy_root;

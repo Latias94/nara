@@ -40,6 +40,8 @@ mod pipeline_cache;
 pub mod post_process;
 mod readback;
 mod renderer;
+mod scissor;
+pub use scissor::projected_scissor;
 mod scene_color_mips;
 #[path = "gpu/graph/submission.rs"]
 mod submission;
@@ -53,7 +55,7 @@ mod submission;
 mod surface;
 pub(crate) mod telemetry;
 mod texture_cache;
-#[cfg(feature = "gpu-timestamps")]
+#[cfg(feature = "timestamp-support")]
 mod timing;
 mod work;
 
@@ -92,7 +94,7 @@ pub use frame_graph::{
 };
 pub use hiz::{DepthPyramid, HizPipelines};
 pub use msaa::{MsaaPipelines, multisampled_color_descriptor};
-#[cfg(all(not(target_family = "wasm"), feature = "gpu-timestamps"))]
+#[cfg(all(not(target_family = "wasm"), feature = "timestamp-support"))]
 pub use offscreen::OffscreenPassSummary;
 #[cfg(not(target_family = "wasm"))]
 pub use offscreen::{
@@ -136,7 +138,7 @@ pub use surface::{
 };
 pub use telemetry::{GpuDrivenMode, GpuDrivenStats, GpuTelemetry, RenderShaderErrors};
 pub use texture_cache::{PooledTextureDescriptor, TextureCache, TextureCacheStats, TextureLease};
-#[cfg(feature = "gpu-timestamps")]
+#[cfg(feature = "timestamp-support")]
 pub use timing::{
     GPU_COUNTER_COUNT, GpuCounterRange, GpuCounterReservationError, GpuCounterSample,
     GpuFrameTiming, GpuPassTiming, GpuPassTimings, GpuProfilerConfig, GpuScopeKind,

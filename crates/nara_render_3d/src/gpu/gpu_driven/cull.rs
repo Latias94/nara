@@ -406,9 +406,9 @@ impl CullPipeline {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_3d_culling"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(PBR_CULL)),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(lod_source())),
         });
-        let main = compute_pipeline(device, &shader, &layout, "cull_main");
+        let main = compute_pipeline(device, &shader, &layout, "cull_lod");
         let recover = compute_pipeline(device, &shader, &layout, "cull_recover");
         let compact = compute_pipeline(device, &shader, &layout, "compact_main");
         let compact_recovered = compute_pipeline(device, &shader, &layout, "compact_recovered");

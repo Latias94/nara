@@ -419,6 +419,7 @@ impl RenderViewPass for Gpu3dPass {
         }
         self.driven.abort_frame();
         if let Some(gpu) = &mut self.gpu {
+            gpu.geometry.discard_recording();
             gpu.ibl.abort_frame();
             gpu.images.abort_frame();
             gpu.probe_buffer.clear_target();
@@ -447,6 +448,7 @@ impl RenderViewPass for Gpu3dPass {
             if submitted {
                 gpu.ibl.submitted(frame);
             } else {
+                gpu.geometry.discard_recording();
                 gpu.ibl.discard(
                     frame.target().logical_id(),
                     Some(frame.presentation_stamp()),

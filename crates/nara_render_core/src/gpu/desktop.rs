@@ -142,6 +142,8 @@ pub struct DesktopPresentationDriver {
     surfaces: BTreeMap<WindowId, SurfaceSlot>,
     image_retries: HashMap<Handle<RenderImage2d>, ImageRetry>,
     renderer: Option<Renderer>,
+    #[cfg(not(target_family = "wasm"))]
+    stats: Option<PresentationStats>,
     device: DeviceLifecycle,
     recovery_passes: Option<RenderPassRegistry>,
     #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -541,6 +543,10 @@ impl DesktopPresentationDriver {
                     }
                 }
                 renderer.check_errors().map_err(desktop_error)?;
+                #[cfg(not(target_family = "wasm"))]
+                if let Some(stats) = &mut self.stats {
+                    stats.record(renderer, presented.len());
+                }
                 for (id, extent, present_mode, stamp) in presented {
                     let (_, input) = packets[&id];
                     let Some(packet) = output.report.presented_packet(input.target()) else {
@@ -717,6 +723,22 @@ impl DesktopPresentationDriver {
     ) -> Result<bool, AppRunError> {
         if !self.device.install(context.epoch()) {
             return Ok(false);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if super::device::render_stats_enabled() {
+            let info = context.adapter().get_info();
+            eprintln!(
+                "[nara] GPU: {} ({:?}, {:?})",
+                info.name, info.backend, info.device_type
+            );
+            world.init_resource::<super::GpuProfilerConfig>();
+            world
+                .resource_mut::<super::GpuProfilerConfig>()
+                .pass_profiling = true;
+            self.stats = Some(PresentationStats {
+                start: Instant::now(),
+                presents: 0,
+            });
         }
         let mut renderer = Renderer::new(context);
         if let Some(passes) = self.recovery_passes.take() {
@@ -1118,3 +1140,42 @@ fn publish_ime(world: &mut World, handles: &BackendWindowHandles, stamp: WindowP
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/gpu/desktop.rs"]
 mod tests;
+
+#[cfg(not(target_family = "wasm"))]
+struct PresentationStats {
+    start: Instant,
+    presents: usize,
+}
+#[cfg(not(target_family = "wasm"))]
+impl PresentationStats {
+    fn record(&mut self, renderer: &Renderer, presents: usize) {
+        self.presents += presents;
+        let elapsed = self.start.elapsed();
+        if elapsed < Duration::from_secs(1) {
+            return;
+        }
+        let rate = self.presents as f64 / elapsed.as_secs_f64();
+        self.start = Instant::now();
+        self.presents = 0;
+        let Some(timing) = renderer.latest_gpu_pass_timings() else {
+            eprintln!("[nara] {rate:.1} presents/s | GPU timing unavailable");
+            return;
+        };
+        let mut passes: Vec<_> = timing
+            .passes
+            .iter()
+            .filter_map(|p| Some((p.duration?, p.id.0)))
+            .collect();
+        passes.sort_unstable_by_key(|p| std::cmp::Reverse(p.0));
+        let top = passes
+            .iter()
+            .take(4)
+            .map(|(d, id)| format!("{id} {:.2} ms", d.as_secs_f64() * 1000.))
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!(
+            "[nara] {rate:.1} presents/s | GPU {:.2} ms | {top}",
+            timing.frame.duration.as_secs_f64() * 1000.
+        );
+    }
+}

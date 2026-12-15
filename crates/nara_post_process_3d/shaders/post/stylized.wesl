@@ -42,6 +42,8 @@ fn reactive_at(pixel: vec2i) -> f32 {
 }
 
 fn jittered_reactivity(pixel: vec2i) -> f32 {
+    if settings.extra.y == 0.0 { return 0.0; }
+    if all(settings.jitter_and_fade.xy == vec2f(0.0)) { return reactive_at(pixel); }
     let index = vec2f(pixel) + settings.jitter_and_fade.xy;
     let lo = vec2i(floor(index));
     let hi = vec2i(ceil(index));
@@ -262,6 +264,10 @@ fn fs_ink_crease(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let geometry = geometry_pixel(p);
     if textureLoad(depth, geometry, 0) == 0.0 {
         return scene;
+    }
+    if all(abs(settings.jitter_and_fade.xy) < vec2f(1e-4)) {
+        let alpha = ink_coverage_at(geometry) * settings.ink.a;
+        return vec4f(mix(scene.rgb, settings.ink.rgb * scene.a, alpha), scene.a);
     }
     let raster = vec2f(p) + settings.jitter_and_fade.xy;
     let base = vec2i(floor(raster));

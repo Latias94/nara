@@ -376,6 +376,8 @@ struct DeviceData {
     custom_bindings: CustomBindings,
     commands: Vec<DrawCommand>,
     shadow_commands: Vec<ShadowCommand>,
+    shadow_layers:
+        std::collections::HashMap<(nara_render_core::gpu::GpuAllocationId, u32), wgpu::TextureView>,
     shadow_fallback: Option<ShadowFallback>,
     empty_froxel_lut: wgpu::TextureView,
     screen_fallbacks: Option<screen_lighting::ScreenLightingFallbacks>,
@@ -410,6 +412,7 @@ impl DeviceData {
             custom_bindings: CustomBindings::default(),
             commands: Vec::new(),
             shadow_commands: Vec::new(),
+            shadow_layers: Default::default(),
             shadow_fallback: None,
             empty_froxel_lut: fog::empty_froxel_lut(device),
             screen_fallbacks: None,
@@ -431,6 +434,7 @@ impl DeviceData {
         self.vertex_scratch = Vec::new();
         self.commands = Vec::new();
         self.shadow_commands = Vec::new();
+        self.shadow_layers.clear();
         self.color_bindings = None;
     }
 }

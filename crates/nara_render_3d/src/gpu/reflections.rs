@@ -55,6 +55,9 @@ impl Environments {
         let mut keys = HashSet::new();
         let mut sources = Vec::new();
         for &id in &scene.view_order {
+            if let Some(IblSource::Atmospheric(sky)) = scene.camera_environment(id) {
+                sky.select(ibl);
+            }
             if let Some(source) = scene.camera_environment(id)
                 && keys.insert(source.key())
             {

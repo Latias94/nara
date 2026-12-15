@@ -653,7 +653,6 @@ impl ImageBindings {
                     .1
             };
             entry.used = frame;
-            context.retain_for_submission(entry.reservation.clone());
             Some(entry)
         } else {
             None
@@ -669,6 +668,9 @@ impl ImageBindings {
             && binding.used == frame
         {
             return Ok(binding.group.clone());
+        }
+        if let Some(entry) = &packed {
+            context.retain_for_submission(entry.reservation.clone());
         }
         // Touch the shared images used directly by the draw, including on a bind group hit.
         for (index, slot) in images.slots[..slot_count].iter().enumerate() {
@@ -943,5 +945,13 @@ impl ScalarPacker {
             residency: Arc::new(GpuAllocation::default()),
             reservation,
         })
+    }
+}
+
+impl SurfaceData {
+    /// Match fragment.wesl's perceptual roughness floor. The stock metallic-roughness
+    /// texture multiplies the authored value by a normalized channel.
+    pub(super) fn transmission_lod_fraction(&self) -> f32 {
+        self.surface[1].clamp(0.045, 1.) * ((self.transmission[1] - 1.) * 2.).clamp(0., 1.)
     }
 }

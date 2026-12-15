@@ -1451,7 +1451,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
 
     #[test]
     #[ignore = "requires a native WGPU adapter"]
-    fn discarded_target_retries_its_atmospheric_bake_after_a_sibling_submits() {
+    fn discarded_target_reuses_only_matching_sibling_sky_content() {
         let (pass, probe) = record_sky();
         let mut render = Offscreen::with_gpu(device_without_bc(), SIDE, pass);
         let mut world = World::new();
@@ -1488,7 +1488,9 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
             ibl_update_interval_frames: 1,
             ..AtmosphericSky3d::sunset()
         };
-        for (sky, expect_sibling_bake) in [(sky, true), (dusk, false)] {
+        for (sky, expect_sibling_bake, expect_retry_bake) in
+            [(sky, true, false), (dusk, false, true)]
+        {
             world.entity_mut(camera).insert(sky);
             probe.lock().unwrap().busy_camera = Some(camera);
             render.frame += 1;
@@ -1515,7 +1517,8 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
             drop(output);
 
             let (_, retry) = render.render(&world, &[view]).unwrap();
-            assert!(retry.pass_ids(target).contains(&BAKE));
+            // The sibling submitted noon successfully. A retry needs a new bake only at dusk.
+            assert_eq!(retry.pass_ids(target).contains(&BAKE), expect_retry_bake);
             let (_, steady) = render.render(&world, &[view]).unwrap();
             assert!(!steady.pass_ids(target).contains(&BAKE));
         }

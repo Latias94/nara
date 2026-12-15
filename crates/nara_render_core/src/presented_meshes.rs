@@ -77,7 +77,7 @@ pub type ViewDraws = HashMap<RenderViewId, Vec<PresentedMeshDraw>>;
 pub struct TargetMeshes {
     stamp: RenderPresentationStamp,
     world_origin_offset: [f64; 3],
-    views: ViewDraws,
+    views: HashMap<RenderViewId, Arc<[PresentedMeshDraw]>>,
     is_live: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
@@ -92,7 +92,10 @@ impl TargetMeshes {
         Self {
             stamp,
             world_origin_offset,
-            views,
+            views: views
+                .into_iter()
+                .map(|(id, draws)| (id, draws.into()))
+                .collect(),
             is_live: Box::new(is_live),
         }
     }
@@ -113,13 +116,19 @@ impl PresentedMeshes3d {
         ray: PresentedRay3d,
         query: impl FnOnce(&[PresentedMeshDraw], [f64; 3]) -> T,
     ) -> Option<T> {
+        let (draws, origin) = self.snapshot(ray)?;
+        Some(query(&draws, origin))
+    }
+
+    /// Pins just the requested view. Queries can outlive the read lock and a subsequent publish.
+    pub fn snapshot(&self, ray: PresentedRay3d) -> Option<(Arc<[PresentedMeshDraw]>, [f64; 3])> {
         let targets = self.0.read().ok()?;
         let target = targets.get(&ray.target)?;
         if target.stamp != ray.presentation || !target.is_live() {
             return None;
         }
-        Some(query(
-            target.views.get(&ray.view)?,
+        Some((
+            target.views.get(&ray.view)?.clone(),
             target.world_origin_offset,
         ))
     }

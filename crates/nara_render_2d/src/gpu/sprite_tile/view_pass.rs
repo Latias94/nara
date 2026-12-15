@@ -24,7 +24,7 @@ use crate::{
     },
 };
 
-use super::super::lighting::{LightingLayers, SOURCE_FORMAT, ShadowGrid, ShadowViews};
+use super::super::lighting::{LightingLayers, SOURCE_FORMAT, ShadowGrid};
 use super::{
     Draw, DrawOwners, DrawPosition, DrawSource, GeometryQueue, MaterialDrawDiagnostics2d,
     NativeScene, ParticleDevice, SpriteTilePass, ViewLighting,
@@ -52,8 +52,7 @@ pub(super) mod texture {
         GraphResourceKey::new("nara.2d", "2d.canvas_group");
     pub(in crate::gpu::sprite_tile) const STENCIL: GraphResourceKey =
         GraphResourceKey::new("nara.2d", "2d.clip_stencil");
-    pub(in crate::gpu::sprite_tile) const SHADOWS: [GraphResourceKey; 3] = [
-        GraphResourceKey::new("nara.2d", "2d.shadow_distance"),
+    pub(in crate::gpu::sprite_tile) const SHADOWS: [GraphResourceKey; 2] = [
         GraphResourceKey::new("nara.2d", "2d.shadow_seed_a"),
         GraphResourceKey::new("nara.2d", "2d.shadow_seed_b"),
     ];
@@ -89,6 +88,7 @@ impl RenderViewPass for SpriteTilePass {
     fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
         if !submitted {
             self.particle_simulation.discard_target(frame);
+            self.lighting.discard_target(pick_key(frame).0);
         }
     }
 
@@ -316,7 +316,7 @@ impl RenderViewPass for SpriteTilePass {
         {
             for (key, descriptor) in texture::SHADOWS
                 .into_iter()
-                .zip(ShadowGrid::descriptors(extent))
+                .zip(ShadowGrid::descriptors(extent).into_iter().skip(1))
             {
                 let (resource, first) = graph.shared_transient(key.name, key, descriptor)?;
                 shadows.push(if first {
@@ -363,24 +363,28 @@ impl RenderViewPass for SpriteTilePass {
             let mut writes = vec![color];
             // With normal maps the first sprite step builds the lighting field, and the
             // pre-lit color replay and final composite both consume the same distance texture.
-            let shadow_read = if lighting.has_normal_maps {
-                sprite_writes.extend_from_slice(&shadows);
-                &shadows[..shadows.len().min(1)]
+            if lighting.has_normal_maps {
+                sprite_writes.extend(shadows);
             } else {
-                writes.extend_from_slice(&shadows);
-                &[]
-            };
+                writes.extend(shadows);
+            }
             graph.add_pass(PassId("nara.2d.sprites"), SPRITE_LAYER, &[], &sprite_writes);
             let mut reads = vec![layer];
             if lighting.is_mixed() {
                 let unlit = graph.transient(texture::UNLIT, descriptor);
-                graph.add_pass(PassId("nara.2d.unlit"), UNLIT_LAYER, shadow_read, &[unlit]);
+                // Order normal-mapped replay after field preparation without keeping JFA seeds live.
+                let after_lit = lighting.has_normal_maps.then_some(layer);
+                graph.add_pass(
+                    PassId("nara.2d.unlit"),
+                    UNLIT_LAYER,
+                    after_lit.as_slice(),
+                    &[unlit],
+                );
                 reads.push(unlit);
             }
             if load {
                 reads.push(base_color);
             }
-            reads.extend_from_slice(shadow_read);
             graph.add_pass(PassId("nara.2d.lighting"), LIGHTING, &reads, &writes);
         } else {
             let prior = load.then_some(base_color);
@@ -730,17 +734,14 @@ fn shadow_views(
     lighting: &ViewLighting,
     view: &ExtractedView,
     pass: ViewPassResources<'_>,
-) -> Result<Option<ShadowViews>, WgpuRenderError> {
+) -> Result<Option<[wgpu::TextureView; 2]>, WgpuRenderError> {
     if lighting.shadow_grid(view).is_none() {
         return Ok(None);
     }
-    Ok(Some(ShadowViews {
-        distance: pass.write(texture::SHADOWS[0])?.target.view.clone(),
-        seeds: [
-            pass.write(texture::SHADOWS[1])?.target.view.clone(),
-            pass.write(texture::SHADOWS[2])?.target.view.clone(),
-        ],
-    }))
+    Ok(Some([
+        pass.write(texture::SHADOWS[0])?.target.view.clone(),
+        pass.write(texture::SHADOWS[1])?.target.view.clone(),
+    ]))
 }
 
 fn capture_draw_picks(

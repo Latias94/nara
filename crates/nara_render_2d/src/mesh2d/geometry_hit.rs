@@ -29,8 +29,7 @@ pub fn mesh_contains_point(
     if skin.is_some_and(|(_, palette)| palette.len() < mesh.required_joint_count()) {
         return false;
     }
-    let point_at = |index: u32| {
-        let index = index as usize;
+    let deform = |index: usize| {
         let position = mesh.vertices()[index].position;
         skin.map_or(position, |(weights, palette)| {
             let skin = weights[index];
@@ -50,6 +49,28 @@ pub fn mesh_contains_point(
         })
         .as_dvec2()
     };
+    let mut deformed = Vec::new();
+    if skin.is_some() {
+        deformed.reserve(mesh.vertices().len());
+        let mut min = Vec2::splat(f32::INFINITY).as_dvec2();
+        let mut max = -min;
+        for index in 0..mesh.vertices().len() {
+            let vertex = deform(index);
+            min = min.min(vertex);
+            max = max.max(vertex);
+            deformed.push(vertex);
+        }
+        if !(local.cmpge(min) & local.cmple(max)).all() {
+            return false;
+        }
+    }
+    let point_at = |index: u32| {
+        if skin.is_some() {
+            deformed[index as usize]
+        } else {
+            mesh.vertices()[index as usize].position.as_dvec2()
+        }
+    };
     mesh.indices().as_chunks::<3>().0.iter().any(|triangle| {
         let [a, b, c] = triangle.map(point_at);
         let ab = b - a;
@@ -63,4 +84,37 @@ pub fn mesh_contains_point(
         let v = ab.perp_dot(ap) / area;
         u >= 0.0 && v >= 0.0 && u + v <= 1.0
     })
+}
+
+#[test]
+fn skinned_hits_follow_deformed_bounds_and_triangle_edges() {
+    use super::{Mesh2dVertex, SkinWeight2d};
+    let vertices = [Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::ONE]
+        .map(|position| Mesh2dVertex {
+            position,
+            uv: position,
+            color: [1.; 4],
+        })
+        .to_vec();
+    let weights = vec![
+        SkinWeight2d {
+            joints: [0; 4],
+            weights: [1., 0., 0., 0.]
+        };
+        4
+    ];
+    let mesh = Mesh2dAsset::new_skinned(vertices, vec![0, 1, 2, 1, 3, 2], weights).unwrap();
+    let shift = Affine2::from_translation(Vec2::X * 4.);
+    for p in [
+        Vec2::ZERO,
+        Vec2::new(4., 0.),
+        Vec2::new(4.5, 0.5),
+        Vec2::new(5., 1.),
+        Vec2::new(5.1, 1.),
+    ] {
+        assert_eq!(
+            mesh_contains_point(&mesh, Affine2::IDENTITY, p, Some(&[shift])),
+            mesh_contains_point(&mesh, shift, p, None)
+        );
+    }
 }

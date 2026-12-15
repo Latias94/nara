@@ -37,6 +37,7 @@ fn effects_order_around_bloom_and_composite_and_ping_pong_color() {
     .into_iter()
     .enumerate()
     .map(|(index, (id, stage))| PlannedEffect {
+        seed: true,
         invocation: 0,
         index,
         id: PassId(id),
@@ -154,4 +155,36 @@ fn conflicting_effect_adoption_keeps_both_registries() {
     let (_, adopted, stage, _, _) = registered.post_processes().next().unwrap();
     assert_eq!((adopted, stage), (id, AfterToneMapping));
     assert_eq!(pending.post_processes().count(), 0);
+}
+
+#[test]
+fn scoped_effect_seeds_only_partial_or_preserving_views() {
+    let extent = Extent2d::new(64, 32).unwrap();
+    for (width, overwrites, seeds) in [(64, true, 0), (32, true, 2), (64, false, 2)] {
+        let viewport = crate::ViewportRect::new(0, 0, width, 32).unwrap();
+        let mut graph = RenderGraph::new();
+        let mut color = graph.import("scene");
+        for (index, id) in ["test.a", "test.b"].into_iter().enumerate() {
+            let effect = PlannedEffect {
+                seed: needs_scope_seed(viewport, extent, overwrites),
+                index,
+                invocation: 0,
+                id: PassId(id),
+                stage: BeforeToneMapping,
+                output: PooledTextureDescriptor::target(extent, SceneComposite::FORMAT),
+                view_reads: vec![],
+                scratch: vec![],
+            };
+            color = append_effect(&mut graph, color, &[], &effect, Some(0)).0;
+        }
+        let compiled = graph.compile().unwrap();
+        assert_eq!(
+            compiled
+                .passes()
+                .iter()
+                .filter(|p| p.id == PassId("nara.post.scope_seed"))
+                .count(),
+            seeds
+        );
+    }
 }

@@ -25,7 +25,7 @@ use crate::{
     RenderFrameSourceGeneration, RenderFrameTarget, RenderImage2d, RenderImagePacket,
     RenderImageTargets,
 };
-#[cfg(feature = "gpu-timestamps")]
+#[cfg(feature = "timestamp-support")]
 use crate::{RenderTarget, graph::PassId};
 
 /// An image-only frame built from one extraction snapshot, including its target dependencies.
@@ -508,7 +508,7 @@ impl OffscreenRunner {
         }
         if steady && self.config.collect_timings {
             self.samples.cpu.push(elapsed);
-            #[cfg(feature = "gpu-timestamps")]
+            #[cfg(feature = "timestamp-support")]
             self.samples
                 .record_gpu(&self.renderer, output.report.ticket.ticket());
         }
@@ -698,7 +698,7 @@ impl fmt::Display for OffscreenDurationSummary {
     }
 }
 
-#[cfg(feature = "gpu-timestamps")]
+#[cfg(feature = "timestamp-support")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct OffscreenPassSummary {
     pub target: RenderTarget,
@@ -710,10 +710,10 @@ pub struct OffscreenPassSummary {
 pub struct OffscreenTimingSummary {
     /// CPU time includes submission and, for `step`, runtime update. GPU waits are excluded.
     pub cpu: Option<OffscreenDurationSummary>,
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     pub gpu: Option<OffscreenDurationSummary>,
     /// Timings grouped by target and pass ID in order of first appearance in the compiled graph.
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     pub passes: Vec<OffscreenPassSummary>,
 }
 
@@ -731,7 +731,7 @@ impl fmt::Display for OffscreenTimingSummary {
 
         f.write_str("CPU frame: ")?;
         write_duration(f, self.cpu)?;
-        #[cfg(feature = "gpu-timestamps")]
+        #[cfg(feature = "timestamp-support")]
         {
             f.write_str(" | GPU total: ")?;
             write_duration(f, self.gpu)?;
@@ -750,14 +750,14 @@ impl fmt::Display for OffscreenTimingSummary {
 #[derive(Default)]
 struct TimingSamples {
     cpu: Vec<Duration>,
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     gpu: Vec<Duration>,
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     passes: Vec<(RenderTarget, PassId, Vec<Duration>)>,
 }
 
 impl TimingSamples {
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     fn record_gpu(&mut self, renderer: &Renderer, ticket: super::SubmissionTicket) {
         let Some((timing, passes)) = renderer.gpu_timings_for_submission(ticket) else {
             return;
@@ -783,9 +783,9 @@ impl TimingSamples {
     fn summarize(&self) -> OffscreenTimingSummary {
         OffscreenTimingSummary {
             cpu: OffscreenDurationSummary::from_samples(&self.cpu),
-            #[cfg(feature = "gpu-timestamps")]
+            #[cfg(feature = "timestamp-support")]
             gpu: OffscreenDurationSummary::from_samples(&self.gpu),
-            #[cfg(feature = "gpu-timestamps")]
+            #[cfg(feature = "timestamp-support")]
             passes: self
                 .passes
                 .iter()

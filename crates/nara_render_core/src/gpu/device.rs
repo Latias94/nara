@@ -242,16 +242,34 @@ impl GpuContext {
             .request_adapter(&wgpu::RequestAdapterOptions {
                 compatible_surface,
                 force_fallback_adapter,
+                #[cfg(not(target_family = "wasm"))]
+                power_preference: power_preference(force_fallback_adapter),
+                #[cfg(target_family = "wasm")]
+                power_preference: wgpu::PowerPreference::HighPerformance,
                 ..Default::default()
             })
             .await
             .map_err(|error| WgpuRenderError::Device(error.to_string()))?;
+        let info = adapter.get_info();
+        nara_app::diagnostics::emit_diagnostic_to_tracing(&nara_core::Diagnostic {
+            code: Some("nara.render.adapter".into()),
+            location: None,
+            severity: nara_core::DiagnosticSeverity::Info,
+            message: format!(
+                "GPU name={} backend={:?} device_type={:?} driver={} driver_info={}",
+                info.name, info.backend, info.device_type, info.driver, info.driver_info
+            ),
+        });
         let supported_features = adapter.features();
         let optional_features = wgpu::Features::TEXTURE_COMPRESSION_BC;
-        #[cfg(feature = "gpu-timestamps")]
-        let optional_features = optional_features
-            | wgpu::Features::TIMESTAMP_QUERY
-            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        #[cfg(feature = "timestamp-support")]
+        let optional_features = if cfg!(feature = "gpu-timestamps") || render_stats_enabled() {
+            optional_features
+                | wgpu::Features::TIMESTAMP_QUERY
+                | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+        } else {
+            optional_features
+        };
         let supported_limits = adapter.limits();
         #[cfg(not(target_family = "wasm"))]
         {
@@ -706,3 +724,17 @@ pub fn validate_custom_pipeline<T>(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "../../tests/unit/gpu/device.rs"]
 mod tests;
+
+#[cfg(feature = "timestamp-support")]
+pub(super) fn render_stats_enabled() -> bool {
+    cfg!(all(feature = "winit", not(target_family = "wasm")))
+        && std::env::var_os("NARA_RENDER_STATS").is_some_and(|v| v == "1")
+}
+#[cfg(not(target_family = "wasm"))]
+fn power_preference(force_fallback_adapter: bool) -> wgpu::PowerPreference {
+    if force_fallback_adapter {
+        wgpu::PowerPreference::None
+    } else {
+        wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance)
+    }
+}

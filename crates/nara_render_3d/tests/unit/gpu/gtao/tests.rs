@@ -70,6 +70,7 @@ fn reconstruction_uses_the_captured_projection_and_offset_viewport() {
             load: ViewLoadOp::Load,
         };
         let settings = GtaoSettings {
+            half_resolution: false,
             enabled: true,
             radius: 1.8,
             intensity: 1.2,
@@ -122,6 +123,7 @@ fn shader_uniform_layout_matches_the_ring_upload() {
         std::mem::offset_of!(GtaoView, viewport),
         std::mem::offset_of!(GtaoView, orthographic_view_intensity),
         std::mem::offset_of!(GtaoView, radius),
+        std::mem::offset_of!(GtaoView, half_resolution),
         std::mem::offset_of!(GtaoView, world_to_view_normal),
         std::mem::offset_of!(GtaoView, relative_to_prev),
         std::mem::offset_of!(GtaoView, prev_clip_to_relative),
@@ -139,5 +141,27 @@ fn shader_uniform_layout_matches_the_ring_upload() {
         attachment.usage.contains(
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT
         )
+    );
+}
+
+#[test]
+fn half_resolution_grid_is_view_local() {
+    let target = Extent2d::new(640, 480).unwrap();
+    let half = Some(GtaoSettings {
+        half_resolution: true,
+        ..Default::default()
+    });
+    let full = ViewportRect::from_extent(target).unwrap();
+    assert_eq!(
+        raw_extent(full, target, Some(GtaoSettings::default())),
+        target
+    );
+    assert_eq!(
+        raw_extent(full, target, half),
+        Extent2d::new(320, 240).unwrap()
+    );
+    assert_eq!(
+        raw_extent(ViewportRect::new(7, 9, 103, 109).unwrap(), target, half),
+        Extent2d::new(52, 55).unwrap()
     );
 }

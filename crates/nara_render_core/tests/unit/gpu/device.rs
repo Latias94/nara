@@ -93,3 +93,30 @@ fn rejected_submit_surfaces_under_a_caller_scope_and_leaves_no_ticket_hole() {
     drop(owner);
     wait_for_submission(&gpu, &next, std::time::Duration::from_secs(2));
 }
+
+#[test]
+fn adapter_preference_respects_wgpu_power_pref_and_fallback() {
+    use wgpu::PowerPreference as P;
+    // Environment changes in the parent would race other adapter requests.
+    const CHILD: &str = "NARA_TEST_POWER_PREFERENCE";
+    if std::env::var_os(CHILD).is_some() {
+        let expected = match std::env::var("WGPU_POWER_PREF").as_deref() {
+            Ok("low") => P::LowPower,
+            Ok("none") => P::None,
+            _ => P::HighPerformance,
+        };
+        assert_eq!(power_preference(false), expected);
+        assert_eq!(power_preference(true), P::None);
+        return;
+    }
+    for preference in [None, Some("low"), Some("none"), Some("high")] {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.arg("adapter_preference_respects_wgpu_power_pref_and_fallback")
+            .env(CHILD, "1")
+            .env_remove("WGPU_POWER_PREF");
+        if let Some(value) = preference {
+            cmd.env("WGPU_POWER_PREF", value);
+        }
+        assert!(cmd.status().unwrap().success());
+    }
+}

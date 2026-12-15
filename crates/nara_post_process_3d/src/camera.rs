@@ -99,6 +99,8 @@ macro_rules! camera_pass {
         }
 
         impl PostProcessPass for $name {
+            fn overwrites_viewport(&self) -> bool { true }
+
             fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
                 let needs_velocity = self.view_demands().contains(&MOTION_VECTORS_DEMAND);
                 ViewEffect::<$settings, $count>::view_scope(world, frame, needs_velocity, $active)
@@ -281,15 +283,19 @@ impl MotionBlurPass {
     ) -> Result<(), WgpuRenderError> {
         let shutter = bounded(settings.shutter_scale, 0.0, 4.0);
         let radius = bounded(settings.max_blur_px, 0.0, 64.0);
-        if view.temporal.reset_geometry || shutter == 0.0 || radius < 0.5 {
-            // The graph already seeded the view output from the input color.
+        let reset = view.temporal.reset_geometry || shutter == 0.0 || radius < 0.5;
+        if reset
+            && Some(view.viewport)
+                != nara_render_core::ViewportRect::from_extent(view.attachment_extent)
+        {
+            // Partial views already preserve the previous scene through the graph seed.
             return Ok(());
         }
         let tile_size = (radius.ceil() as u32).max(MIN_TILE_SIZE);
         let uniform = CameraUniform::new(
             view,
             [
-                shutter,
+                if reset { 0.0 } else { shutter },
                 radius,
                 settings.sample_count.clamp(2, 32) as f32,
                 bounded(settings.velocity_threshold, 0.0, 64.0),
@@ -301,6 +307,16 @@ impl MotionBlurPass {
         let velocity = graph.read(2)?.target.view;
         let tiles = graph.write(1)?.target.view;
         let mut kernel = self.0.kernel.upload(context, &uniform)?;
+        if reset {
+            // The full-view path still writes every pixel on a camera cut, without a tile pass.
+            kernel.draw(
+                context,
+                false,
+                (graph.write(0)?.target.view, uniform.scissor()),
+                [scene, depth, velocity, scene, scene],
+            );
+            return Ok(());
+        }
         kernel.draw(
             context,
             true,

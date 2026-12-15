@@ -26,7 +26,7 @@ use crate::{
     RenderTargetDependency, ViewLoadOp, frame::order_target_dependencies, graph::CompiledPass,
 };
 
-#[cfg(feature = "gpu-timestamps")]
+#[cfg(feature = "timestamp-support")]
 use super::timing::{
     self, CounterRecording, GpuCounterPool, GpuScopeKind, GpuScopeTimings, ScopeContext,
     TimestampRecording,
@@ -131,9 +131,9 @@ struct TargetPlan {
 struct SubmissionRecording<'a> {
     encoder: &'a mut wgpu::CommandEncoder,
     work: &'a mut WgpuNativeWorkStats,
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     timing: Option<&'a mut TimestampRecording>,
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     counters: Option<&'a mut CounterRecording>,
     #[cfg(feature = "debug-draw")]
     debug_shadows: bool,
@@ -141,11 +141,11 @@ struct SubmissionRecording<'a> {
 
 impl SubmissionRecording<'_> {
     fn record_frame<R>(&mut self, grouped: bool, record: impl FnOnce(&mut Self) -> R) -> R {
-        #[cfg(feature = "gpu-timestamps")]
+        #[cfg(feature = "timestamp-support")]
         if grouped {
             return timing::record_scope(self, GpuScopeKind::Frame, record);
         }
-        #[cfg(not(feature = "gpu-timestamps"))]
+        #[cfg(not(feature = "timestamp-support"))]
         let _ = grouped;
         record(self)
     }
@@ -155,11 +155,11 @@ impl SubmissionRecording<'_> {
         id: crate::graph::PassId,
         record: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        #[cfg(feature = "gpu-timestamps")]
+        #[cfg(feature = "timestamp-support")]
         {
             timing::record_scope(self, GpuScopeKind::Pass(id), record)
         }
-        #[cfg(not(feature = "gpu-timestamps"))]
+        #[cfg(not(feature = "timestamp-support"))]
         {
             let _ = id;
             record(self)
@@ -167,7 +167,7 @@ impl SubmissionRecording<'_> {
     }
 }
 
-#[cfg(feature = "gpu-timestamps")]
+#[cfg(feature = "timestamp-support")]
 impl ScopeContext for SubmissionRecording<'_> {
     fn scope_parts(&mut self) -> (&mut wgpu::CommandEncoder, Option<&mut TimestampRecording>) {
         (self.encoder, self.timing.as_deref_mut())
@@ -296,9 +296,9 @@ impl RenderMemoryBudget {
 pub struct Renderer {
     context: GpuContext,
     native_work: Option<(super::SubmissionTicket, WgpuNativeWorkStats)>,
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     timing: Option<super::GpuTimestampProfiler>,
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     counters: Option<GpuCounterPool>,
     error_cursor: u64,
     resources: GpuFrameResources,
@@ -312,15 +312,15 @@ pub struct Renderer {
 
 impl Renderer {
     /// Number of shader counter words shared by passes in one submission.
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     pub const GPU_COUNTER_COUNT: usize = timing::GPU_COUNTER_COUNT;
 
     pub fn new(context: GpuContext) -> Self {
         let resources = GpuFrameResources::new(&context);
         Self {
-            #[cfg(feature = "gpu-timestamps")]
+            #[cfg(feature = "timestamp-support")]
             timing: super::GpuTimestampProfiler::new(&context),
-            #[cfg(feature = "gpu-timestamps")]
+            #[cfg(feature = "timestamp-support")]
             counters: None,
             context,
             native_work: None,
@@ -408,7 +408,7 @@ impl Renderer {
                 self.context.collect(&owner)?;
             }
             self.context.check_signal(&mut self.error_cursor)?;
-            #[cfg(feature = "gpu-timestamps")]
+            #[cfg(feature = "timestamp-support")]
             {
                 let epoch = self.context.epoch();
                 if let Some(timing) = &mut self.timing {
@@ -426,19 +426,19 @@ impl Renderer {
         result
     }
 
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     pub fn latest_gpu_timing(&self) -> Option<super::GpuFrameTiming> {
         self.timing.as_ref()?.latest()
     }
 
     /// Returns completed graph pass timings when render diagnostics requested a sample.
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     pub fn latest_gpu_pass_timings(&self) -> Option<&super::GpuPassTimings> {
         self.timing.as_ref()?.latest_passes()
     }
 
     /// The full scope tree of the latest completed sample, when requested.
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     pub fn latest_gpu_scope_timings(&self) -> Option<&GpuScopeTimings> {
         Some(self.latest_gpu_pass_timings()?.scopes())
     }
@@ -449,7 +449,7 @@ impl Renderer {
         world.init_resource::<GpuTelemetry>();
         world.resource_scope(|world, mut telemetry: nara_ecs::Mut<GpuTelemetry>| {
             telemetry.native_work = self.native_work;
-            #[cfg(feature = "gpu-timestamps")]
+            #[cfg(feature = "timestamp-support")]
             {
                 telemetry.frame_timing = self.latest_gpu_timing();
                 telemetry.pass_timings = self.latest_gpu_pass_timings().cloned();
@@ -462,13 +462,13 @@ impl Renderer {
 
     /// Returns a completed counter sample after polling. The slot retains its values until
     /// its next successful readback. An unused bank produces no sample for that submission.
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     pub fn gpu_counters_for_submission(&self, ticket: super::SubmissionTicket) -> Option<&[u32]> {
         self.counters.as_ref()?.for_submission(ticket)
     }
 
     /// Returns the retained frame and optional graph timings after polling the renderer.
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     pub fn gpu_timings_for_submission(
         &self,
         ticket: super::SubmissionTicket,
@@ -477,7 +477,7 @@ impl Renderer {
     }
 
     /// Drains retained timing samples for export after polling the renderer.
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     pub fn drain_gpu_timings(
         &mut self,
     ) -> impl Iterator<
@@ -494,7 +494,7 @@ impl Renderer {
 
     /// Converts the latest completed pass timings to this recorder's timeline. Enable render
     /// diagnostics when submitting frames to request per-pass timestamp queries.
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     pub fn latest_gpu_trace_spans(
         &self,
         recorder: &nara_app::profiling::ChromeTraceRecorder,
@@ -516,7 +516,7 @@ impl Renderer {
         snapshot.gpu_idle_texture_bytes = idle_bytes;
         snapshot.gpu_active_textures = active as u64;
         snapshot.gpu_frame_ms = None;
-        #[cfg(feature = "gpu-timestamps")]
+        #[cfg(feature = "timestamp-support")]
         {
             let Some(profiler) = &self.timing else {
                 return GpuTimingState::Unsupported;
@@ -530,7 +530,7 @@ impl Renderer {
                 GpuTimingState::Pending
             }
         }
-        #[cfg(not(feature = "gpu-timestamps"))]
+        #[cfg(not(feature = "timestamp-support"))]
         GpuTimingState::NotCompiled
     }
 
@@ -543,7 +543,7 @@ impl Renderer {
         self.canvas = CanvasPipelines::default();
         self.post_process = SceneComposite::default();
         self.passes.clear_caches();
-        #[cfg(feature = "gpu-timestamps")]
+        #[cfg(feature = "timestamp-support")]
         {
             self.timing = None;
             self.counters = None;
@@ -555,7 +555,7 @@ impl Renderer {
         self.passes.clear_caches();
         let passes = std::mem::take(&mut self.passes);
         let resources = (self.resources, self.canvas, self.post_process);
-        #[cfg(feature = "gpu-timestamps")]
+        #[cfg(feature = "timestamp-support")]
         let resources = (resources, self.timing, self.counters);
         self.context.retire_on_worker(resources);
         passes
@@ -845,7 +845,7 @@ impl Renderer {
             recording.work,
             &mut self.resources,
         );
-        #[cfg(feature = "gpu-timestamps")]
+        #[cfg(feature = "timestamp-support")]
         context.set_recorders(
             recording.timing.as_deref_mut(),
             recording.counters.as_deref_mut(),
@@ -974,7 +974,7 @@ impl Renderer {
         }
         self.refresh_memory_budget(world);
         self.prune_image_presentations(world);
-        #[cfg(feature = "gpu-timestamps")]
+        #[cfg(feature = "timestamp-support")]
         if self.counters.is_none()
             && world
                 .get_resource::<super::GpuProfilerConfig>()
@@ -1127,9 +1127,9 @@ impl Renderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("nara_frame"),
                 });
-        #[cfg(feature = "gpu-timestamps")]
+        #[cfg(feature = "timestamp-support")]
         let profiling = world.get_resource::<super::GpuProfilerConfig>();
-        #[cfg(feature = "gpu-timestamps")]
+        #[cfg(feature = "timestamp-support")]
         let mut timing = jobs.first().and_then(|(frame, _)| {
             let pass_profiling = profiling.is_some_and(|config| config.pass_profiling);
             #[cfg(feature = "render-diagnostics")]
@@ -1146,7 +1146,7 @@ impl Renderer {
                 )
                 .map(|recording| (recording, frame.packet()))
         });
-        #[cfg(feature = "gpu-timestamps")]
+        #[cfg(feature = "timestamp-support")]
         let mut counters = self
             .counters
             .as_mut()
@@ -1166,7 +1166,7 @@ impl Renderer {
         // A frame can commit a subset of destinations. Direct renders propagate retries.
         let isolate_targets = prepare_overlays;
         let mut commands = Vec::with_capacity(if isolate_targets { jobs.len() + 2 } else { 1 });
-        #[cfg(feature = "gpu-timestamps")]
+        #[cfg(feature = "timestamp-support")]
         if isolate_targets && timing.is_some() {
             commands.push(encoder.finish());
             encoder = self
@@ -1177,9 +1177,9 @@ impl Renderer {
         let mut recording = SubmissionRecording {
             encoder: &mut encoder,
             work: &mut work,
-            #[cfg(feature = "gpu-timestamps")]
+            #[cfg(feature = "timestamp-support")]
             timing: timing.as_mut().map(|(recording, _)| recording),
-            #[cfg(feature = "gpu-timestamps")]
+            #[cfg(feature = "timestamp-support")]
             counters: counters.as_mut(),
             #[cfg(feature = "debug-draw")]
             debug_shadows: world
@@ -1238,12 +1238,12 @@ impl Renderer {
                 let mut target_encoder = isolate_targets
                     .then(|| context.device().create_command_encoder(&Default::default()));
                 let retained_checkpoint = self.resources.retained().len();
-                #[cfg(feature = "gpu-timestamps")]
+                #[cfg(feature = "timestamp-support")]
                 let prior_scopes = recording
                     .timing
                     .as_deref()
                     .map(TimestampRecording::checkpoint);
-                #[cfg(feature = "gpu-timestamps")]
+                #[cfg(feature = "timestamp-support")]
                 let prior_counter_use = recording
                     .counters
                     .as_deref()
@@ -1251,9 +1251,9 @@ impl Renderer {
                 let mut target_recording = SubmissionRecording {
                     encoder: target_encoder.as_mut().unwrap_or(recording.encoder),
                     work: recording.work,
-                    #[cfg(feature = "gpu-timestamps")]
+                    #[cfg(feature = "timestamp-support")]
                     timing: recording.timing.as_deref_mut(),
-                    #[cfg(feature = "gpu-timestamps")]
+                    #[cfg(feature = "timestamp-support")]
                     counters: recording.counters.as_deref_mut(),
                     #[cfg(feature = "debug-draw")]
                     debug_shadows: recording.debug_shadows,
@@ -1275,7 +1275,7 @@ impl Renderer {
                         self.resources.retained().truncate(retained_checkpoint);
                         self.resources.discard_target_history(frame.packet());
                         self.passes.finish_unpresented_target(frame.packet(), false);
-                        #[cfg(feature = "gpu-timestamps")]
+                        #[cfg(feature = "timestamp-support")]
                         {
                             if let Some((timing, checkpoint)) =
                                 recording.timing.as_deref_mut().zip(prior_scopes)
@@ -1306,16 +1306,16 @@ impl Renderer {
             }
             Ok(())
         });
-        #[cfg(feature = "gpu-timestamps")]
+        #[cfg(feature = "timestamp-support")]
         if let Some((recording, _)) = &mut timing {
             recording.end_frame(&mut encoder);
         }
         let encoded = encoded.map(|()| {
-            #[cfg(feature = "gpu-timestamps")]
+            #[cfg(feature = "timestamp-support")]
             if let (Some((recording, _)), Some(profiler)) = (timing.as_ref(), &self.timing) {
                 profiler.resolve_recording(recording, &mut encoder);
             }
-            #[cfg(feature = "gpu-timestamps")]
+            #[cfg(feature = "timestamp-support")]
             if let (Some(recording), Some(pool)) = (&counters, &self.counters) {
                 pool.resolve(recording, &mut encoder);
             }
@@ -1344,7 +1344,7 @@ impl Renderer {
             }
             self.resources.retain_transients(&mut retained);
             submission_plan.retain(&self.resources, &mut retained);
-            #[cfg(feature = "gpu-timestamps")]
+            #[cfg(feature = "timestamp-support")]
             let submitted_at = timing
                 .as_ref()
                 .map(|_| nara_app::profiling::TraceInstant::now());
@@ -1362,7 +1362,7 @@ impl Renderer {
                         .mark_produced(&ticket, target.packet.presentation_stamp());
                 }
             }
-            #[cfg(feature = "gpu-timestamps")]
+            #[cfg(feature = "timestamp-support")]
             if let (Some((recording, packet)), Some(profiler), Some(submitted_at)) =
                 (timing, &mut self.timing, submitted_at)
             {
@@ -1374,7 +1374,7 @@ impl Renderer {
                     &ticket,
                 );
             }
-            #[cfg(feature = "gpu-timestamps")]
+            #[cfg(feature = "timestamp-support")]
             if let (Some(recording), Some(pool)) = (counters, &mut self.counters) {
                 pool.submit(recording, context, owner, &ticket);
             }
@@ -1461,7 +1461,7 @@ fn record_graph_nodes<'a>(
                             nodes: &'a [CompiledPass<FrameNode>]| {
         for node in nodes {
             context.record_profiled(
-                #[cfg(feature = "gpu-timestamps")]
+                #[cfg(feature = "timestamp-support")]
                 GpuScopeKind::Pass(node.id),
                 |context| record(context, node),
             )?;
@@ -1469,10 +1469,10 @@ fn record_graph_nodes<'a>(
         Ok::<(), WgpuRenderError>(())
     };
     context.record_profiled(
-        #[cfg(feature = "gpu-timestamps")]
+        #[cfg(feature = "timestamp-support")]
         GpuScopeKind::Target(context.frame.target().logical_id()),
         |context| {
-            #[cfg(feature = "gpu-timestamps")]
+            #[cfg(feature = "timestamp-support")]
             {
                 // The compiled graph can return to a view later in the same target.
                 // Group contiguous nodes so the trace follows actual encoder order.
@@ -1488,13 +1488,13 @@ fn record_graph_nodes<'a>(
                 }
                 Ok(())
             }
-            #[cfg(not(feature = "gpu-timestamps"))]
+            #[cfg(not(feature = "timestamp-support"))]
             record_nodes(context, nodes)
         },
     )
 }
 
-#[cfg(feature = "gpu-timestamps")]
+#[cfg(feature = "timestamp-support")]
 fn scope_view(node: FrameNode) -> Option<usize> {
     match node {
         FrameNode::Clear(view) | FrameNode::Effect { view, .. } => view,

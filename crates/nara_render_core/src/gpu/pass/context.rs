@@ -23,7 +23,7 @@ use super::{
     GpuFrameResources, PersistentTextureKey, PersistentTexturePair, ViewTemporalCamera,
     ViewTemporalContext, create_sampled_texture, resources::TemporalSample,
 };
-#[cfg(feature = "gpu-timestamps")]
+#[cfg(feature = "timestamp-support")]
 use crate::gpu::timing::{self, CounterRecording, GpuScopeKind, ScopeContext, TimestampRecording};
 
 /// Shared attachments and GPU services for encoding one pass.
@@ -38,9 +38,9 @@ pub struct RenderPassContext<'a> {
     pub frame: &'a RenderFramePacket,
     work: &'a mut WgpuNativeWorkStats,
     resources: &'a mut GpuFrameResources,
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     timing: Option<&'a mut TimestampRecording>,
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     counters: Option<&'a mut CounterRecording>,
     pub(in crate::gpu) world_instances: usize,
     pub(in crate::gpu) draw_calls: usize,
@@ -72,9 +72,9 @@ impl<'a> RenderPassContext<'a> {
             frame,
             work,
             resources,
-            #[cfg(feature = "gpu-timestamps")]
+            #[cfg(feature = "timestamp-support")]
             timing: None,
-            #[cfg(feature = "gpu-timestamps")]
+            #[cfg(feature = "timestamp-support")]
             counters: None,
             world_instances: 0,
             draw_calls: 0,
@@ -98,7 +98,7 @@ impl<'a> RenderPassContext<'a> {
         self.resources.retained().push(Box::new(resource));
     }
 
-    #[cfg(feature = "gpu-timestamps")]
+    #[cfg(feature = "timestamp-support")]
     pub(in crate::gpu) fn set_recorders(
         &mut self,
         timing: Option<&'a mut TimestampRecording>,
@@ -115,11 +115,11 @@ impl<'a> RenderPassContext<'a> {
         label: &'static str,
         record: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        #[cfg(feature = "gpu-timestamps")]
+        #[cfg(feature = "timestamp-support")]
         {
             timing::record_scope(self, GpuScopeKind::Subpass(label), record)
         }
-        #[cfg(not(feature = "gpu-timestamps"))]
+        #[cfg(not(feature = "timestamp-support"))]
         {
             let _ = label;
             record(self)
@@ -128,14 +128,14 @@ impl<'a> RenderPassContext<'a> {
 
     pub(in crate::gpu) fn record_profiled<R>(
         &mut self,
-        #[cfg(feature = "gpu-timestamps")] kind: GpuScopeKind,
+        #[cfg(feature = "timestamp-support")] kind: GpuScopeKind,
         record: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        #[cfg(feature = "gpu-timestamps")]
+        #[cfg(feature = "timestamp-support")]
         {
             timing::record_scope(self, kind, record)
         }
-        #[cfg(not(feature = "gpu-timestamps"))]
+        #[cfg(not(feature = "timestamp-support"))]
         {
             record(self)
         }
@@ -145,11 +145,11 @@ impl<'a> RenderPassContext<'a> {
     /// clears it on the encoder. Passes in the submission coordinate their counter indices.
     /// Returns `None` while counters are disabled or all three readbacks are in flight.
     pub fn gpu_counter_buffer(&mut self) -> Option<&wgpu::Buffer> {
-        #[cfg(feature = "gpu-timestamps")]
+        #[cfg(feature = "timestamp-support")]
         {
             Some(self.counters.as_deref_mut()?.buffer(self.encoder))
         }
-        #[cfg(not(feature = "gpu-timestamps"))]
+        #[cfg(not(feature = "timestamp-support"))]
         {
             None
         }
@@ -555,6 +555,10 @@ impl<'a> RenderPassContext<'a> {
         self.work.record_upload(bytes.len());
     }
 
+    pub fn record_static_morph_upload(&mut self, bytes: usize) {
+        self.work.static_morph_uploaded_bytes += bytes as u64;
+    }
+
     /// Records persistent 3D instance uploads in the submission's work report.
     pub fn record_draw_data_upload(&mut self, bytes: usize, dirty_slots: usize) {
         self.work.draw_data_uploaded_bytes += bytes as u64;
@@ -598,7 +602,7 @@ impl<'a> RenderPassContext<'a> {
     }
 }
 
-#[cfg(feature = "gpu-timestamps")]
+#[cfg(feature = "timestamp-support")]
 impl ScopeContext for RenderPassContext<'_> {
     fn scope_parts(&mut self) -> (&mut wgpu::CommandEncoder, Option<&mut TimestampRecording>) {
         (self.encoder, self.timing.as_deref_mut())

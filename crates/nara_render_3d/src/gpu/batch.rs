@@ -580,6 +580,7 @@ impl ViewBatches {
                             .get(&id)
                             .and_then(|settings| settings.camera_position),
                     ),
+                    &self.frustum,
                     scene.shadow_config,
                     max_dimension,
                 )

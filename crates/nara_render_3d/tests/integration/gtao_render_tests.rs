@@ -101,8 +101,14 @@ fn gtao_darkens_concave_corners_with_reverse_z_and_msaa() {
     drop(warmup);
     wait_for_submission(&gpu, report.submission);
     let neighbors = -3..=3;
-    for msaa in [MsaaSamples::Off, MsaaSamples::X4] {
+    for (msaa, half_resolution) in [
+        (MsaaSamples::Off, false),
+        (MsaaSamples::X4, false),
+        (MsaaSamples::Off, true),
+        (MsaaSamples::X4, true),
+    ] {
         world.entity_mut(active.camera_entity).insert(GtaoSettings {
+            half_resolution,
             enabled: false,
             radius: 1.25,
             intensity: 1.0,
@@ -121,6 +127,7 @@ fn gtao_darkens_concave_corners_with_reverse_z_and_msaa() {
         let (base, base_report) = render(&mut renderer, &world, next_frame());
         let base = read_image(&gpu, &base);
         world.entity_mut(active.camera_entity).insert(GtaoSettings {
+            half_resolution,
             enabled: true,
             radius: 1.25,
             intensity: 1.0,

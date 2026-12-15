@@ -95,6 +95,7 @@ struct Decal {
     entity: Entity,
     data: DecalData,
     bounds: BoundingSphere,
+    aabb: nara_core::Aabb3d,
     order: (i32, u64),
     layers: RenderLayers,
     image: Option<ImageAsset>,
@@ -135,6 +136,8 @@ impl Decal {
             .map(|corner| corner.length())
             .fold(0.0, f64::max) as f32;
         let bounds = BoundingSphere::new(center.truncate(), radius)?;
+        let half = (x.abs() + y.abs() + z.abs()).as_vec3();
+        let aabb = nara_core::Aabb3d::new(center.truncate() - half, center.truncate() + half)?;
         let [r, g, b, a] = color;
         Some(Self {
             entity,
@@ -153,6 +156,7 @@ impl Decal {
                 _padding: 0,
             },
             bounds,
+            aabb,
             order: (decal.order, entity.to_bits()),
             layers,
             image: None,
@@ -198,6 +202,7 @@ pub(super) struct GpuDecals {
     clusters: ClusterLists,
     bytes: Vec<u8>,
     runs: Vec<DecalRun>,
+    boxes: Vec<nara_core::Aabb3d>,
 }
 
 impl GpuDecals {
@@ -292,10 +297,18 @@ impl GpuDecals {
             let mut pass = begin_pass(context.encoder, color, resolve, preserve_color);
             set_viewport(&mut pass, view.viewport);
             pass.set_pipeline(&pipeline);
-            for group in &groups {
+            for (group, run) in groups.iter().zip(&self.runs) {
+                let rect = run.scissor;
+                pass.set_scissor_rect(
+                    rect.physical_x,
+                    rect.physical_y,
+                    rect.physical_width,
+                    rect.physical_height,
+                );
                 pass.set_bind_group(0, group, &[]);
                 pass.draw(0..3, 0..1);
             }
+            set_viewport(&mut pass, view.viewport);
         }
         context.record_world_instances(self.data.len());
         context.record_draw_calls(groups.len());
@@ -380,10 +393,13 @@ impl GpuDecals {
         let capacity = scene.items.len().min(Decal3d::MAX_PER_FRAME);
         data.try_reserve(capacity).map_err(|_| CAPACITY)?;
         self.runs.try_reserve(capacity).map_err(|_| CAPACITY)?;
+        let boxes = &mut self.boxes;
+        boxes.try_reserve(capacity).map_err(|_| CAPACITY)?;
         // Draw the runs bottom to top. Group only adjacent textures in the visible list so each
         // cluster retains its composition order, including repeated textures in later runs.
         while let Some(&(texture_source, _)) = visible.peek() {
             let texture = scene.items[texture_source].image_hash();
+            boxes.clear();
             let entries = std::iter::from_fn(|| {
                 let &(index, _) = visible.peek()?;
                 let decal = &scene.items[index];
@@ -391,6 +407,7 @@ impl GpuDecals {
                     return None;
                 }
                 let (_, span) = visible.next()?;
+                boxes.push(decal.aabb);
                 let index = data.len() as u32;
                 data.push(DecalData {
                     textured: u32::from(texture.is_some()),
@@ -401,11 +418,22 @@ impl GpuDecals {
             let words = self
                 .clusters
                 .pack(entries, limits.max_storage_buffer_binding_size)?;
+            let Some(scissor) = nara_render_core::gpu::projected_scissor(
+                jitter.raster_clip(camera.mapping.world_to_clip_matrix()),
+                viewport,
+                boxes.iter().copied(),
+            ) else {
+                continue;
+            };
             let clusters = append_storage(&mut self.bytes, bytemuck::cast_slice(words), limits)?;
             self.runs.push(DecalRun {
+                scissor,
                 texture_source,
                 clusters,
             });
+        }
+        if self.runs.is_empty() {
+            return Ok(None);
         }
         let decals = append_storage(&mut self.bytes, bytemuck::cast_slice(data), limits)?;
         Ok(Some(UploadLayout {
@@ -421,6 +449,7 @@ struct UploadLayout {
 }
 
 struct DecalRun {
+    scissor: nara_render_core::ViewportRect,
     texture_source: usize,
     clusters: Range<usize>,
 }

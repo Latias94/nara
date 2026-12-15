@@ -601,3 +601,88 @@ fn wait_redraw_propagates_from_an_image_through_consumers_only() {
     );
     assert!(!changed.contains(&RenderTarget::Window(sibling)));
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn render_stats_enables_desktop_pass_timing() {
+    use crate::{
+        RenderFrameSourceGeneration, build_image_render_frame_packet,
+        gpu::{GpuProfilerConfig, RenderInput},
+    };
+    if !crate::gpu::device::render_stats_enabled() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--nocapture",
+                "render_stats_enables_desktop_pass_timing",
+            ])
+            .env("NARA_RENDER_STATS", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            result.status.success()
+                && stderr.contains("[nara] GPU:")
+                && stderr.contains("presents/s"),
+            "{stderr}"
+        );
+        return;
+    }
+    let mut driver = DesktopPresentationDriver::default();
+    let mut world = World::new();
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    assert!(driver.ensure_renderer(&mut world, instance, None).unwrap());
+    assert!(world.resource::<GpuProfilerConfig>().pass_profiling);
+    let renderer = driver.renderer.as_mut().unwrap();
+    let extent = Extent2d::new(8, 8).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: Entity::PLACEHOLDER,
+        target: RenderTarget::Image(image.image()),
+        order: 0,
+        viewport,
+        mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport)
+            .unwrap()
+            .into(),
+        load: ViewLoadOp::Clear(nara_core::Color::WHITE),
+    });
+    let packet = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    let (_, report) = renderer
+        .render_to_image(&world, &RenderInput::capture(&world, packet))
+        .unwrap();
+    crate::prepare_tests::gpu::wait_for_submission(
+        renderer.context(),
+        &report.ticket,
+        Duration::from_secs(5),
+    );
+    renderer.poll_gpu().unwrap();
+    if renderer
+        .context()
+        .adapter()
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY)
+    {
+        assert!(
+            !renderer
+                .latest_gpu_pass_timings()
+                .unwrap()
+                .passes
+                .is_empty()
+        );
+    }
+    let stats = driver.stats.as_mut().unwrap();
+    stats.start -= Duration::from_secs(1);
+    stats.record(renderer, 1);
+    assert_eq!(stats.presents, 0);
+}

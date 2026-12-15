@@ -13,7 +13,7 @@ use nara_scene::spatial::GlobalTransform2d;
 use crate::{
     camera::{CameraLayers2d, parallax::ParallaxScratch},
     mesh2d::extract::{ExtractedMesh2d, ExtractedMeshes2d},
-    sprite::{PainterOrder, Sprite, painter_hierarchy_root, sanitize_normal_scale},
+    sprite::{PainterOrder, SiblingIndices, Sprite, sanitize_normal_scale},
     sprite_render::{
         NormalMapState, PreparedTexture2d,
         batching::{QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches},
@@ -495,6 +495,7 @@ impl GeometryQueue {
 
 #[derive(Default)]
 pub(super) struct HierarchyOrders {
+    siblings: SiblingIndices,
     indices: HashMap<Entity, usize>,
     paths: Vec<(u32, Vec<usize>)>,
 }
@@ -502,6 +503,7 @@ pub(super) struct HierarchyOrders {
 impl HierarchyOrders {
     pub(super) fn clear(&mut self) {
         self.indices.clear();
+        self.siblings.clear();
     }
 
     pub(super) fn capture(&mut self, world: &World, entity: Entity) {
@@ -511,7 +513,7 @@ impl HierarchyOrders {
                 self.paths.push((0, Vec::new()));
             }
             let (root, path) = &mut self.paths[index];
-            *root = painter_hierarchy_root(world, entity, path);
+            *root = self.siblings.root(world, entity, path);
             entry.insert(index);
         }
     }

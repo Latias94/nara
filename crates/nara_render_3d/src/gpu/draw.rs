@@ -69,6 +69,12 @@ impl DeviceData {
             }
             CommandMesh::Standalone(mesh)
         };
+        let mut lods = [None, None];
+        if draw.multi.is_some() && (indirect || matches!(pass, DrawPass::Shadow)) {
+            for (slot, lod) in lods.iter_mut().zip(scene.instances.multi_lods(draw.entity)) {
+                *slot = Some((context.mesh_buffers(&lod.mesh.0)?, lod.mesh.clone()));
+            }
+        }
         Ok(DrawCommand {
             index,
             mesh,
@@ -77,7 +83,7 @@ impl DeviceData {
             custom_group,
             view: prepared.view,
             wireframe_edges,
-            lods: [None, None],
+            lods,
         })
     }
 
@@ -99,7 +105,7 @@ impl DeviceData {
             .filter(|batch| !recovery || batch.indirect.is_some())
         {
             let indirect = batch.indirect.is_some() && record.indirect.is_some();
-            let mut command = self.command(
+            let command = self.command(
                 context,
                 record.mesh_draw_context(),
                 batch.draw,
@@ -107,19 +113,6 @@ impl DeviceData {
                 scene_color,
                 indirect,
             )?;
-            if indirect {
-                let draw = &record.scene.instances.draws[batch.draw];
-                for (slot, lod) in command
-                    .lods
-                    .iter_mut()
-                    .zip(record.scene.instances.multi_lods(draw.entity))
-                {
-                    *slot = Some((
-                        context.mesh_buffers(&lod.mesh.0)?,
-                        index_ranges(&lod.mesh.0).count() as u32,
-                    ));
-                }
-            }
             self.commands.push(command);
         }
         Ok(())
@@ -162,7 +155,7 @@ pub(super) struct DrawCommand {
     custom_group: Option<wgpu::BindGroup>,
     pub(super) view: PbrViewLayoutKey,
     wireframe_edges: bool,
-    lods: [Option<(GpuMesh, u32)>; 2],
+    lods: [Option<(GpuMesh, nara_render_core::gpu::mesh_asset::MeshKey)>; 2],
 }
 
 impl DrawCommand {
@@ -203,6 +196,30 @@ impl DrawCommand {
         draws
     }
 
+    pub(super) fn draw_lod(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        scene: &Scene,
+        instances: Range<u32>,
+        level: usize,
+    ) -> usize {
+        let level = level.min(self.lods.iter().flatten().count());
+        if level == 0 {
+            return self.draw(pass, scene, instances);
+        }
+        let (mesh, key) = self.lods[level - 1]
+            .as_ref()
+            .expect("contiguous resolved LODs");
+        self.bind_pipeline(pass);
+        bind_indirect_mesh(pass, mesh);
+        let mut draws = 0;
+        for range in index_ranges(&key.0) {
+            pass.draw_indexed(range, 0, instances.clone());
+            draws += 1;
+        }
+        draws
+    }
+
     pub(super) fn draw_batch(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -226,11 +243,16 @@ impl DrawCommand {
             index_ranges(&record.scene.instances.draws[self.index].mesh.0).count() as u32;
         let mut draws = indirect.draw(pass, first, submeshes, instances, recovery);
         if let Some(commands) = indirect.lod_commands.get(&batch.draw) {
-            for (&command, (mesh, count)) in
-                commands.iter().flatten().zip(self.lods.iter().flatten())
+            for (&command, (mesh, key)) in commands.iter().flatten().zip(self.lods.iter().flatten())
             {
                 bind_indirect_mesh(pass, mesh);
-                draws += indirect.draw(pass, command, *count, instances, recovery);
+                draws += indirect.draw(
+                    pass,
+                    command,
+                    index_ranges(&key.0).count() as u32,
+                    instances,
+                    recovery,
+                );
             }
         }
         if matches!(&self.mesh, CommandMesh::Standalone(mesh) if mesh.aux_buffer.is_some()) {

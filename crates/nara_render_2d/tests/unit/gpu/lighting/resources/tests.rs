@@ -58,3 +58,26 @@ fn storage_and_uniform_layouts_match_rust_packing() {
         );
     }
 }
+
+#[test]
+fn field_identity_ignores_lighting_but_tracks_geometry_bounds_and_resolution() {
+    let data = || ViewData {
+        uniform: LightingUniform::zeroed(),
+        lights: vec![],
+        contours: vec![vec![Vec2::ZERO, Vec2::X, Vec2::Y]],
+        tile_bytes: 4,
+    };
+    let base = data();
+    let mut other = data();
+    other.uniform.ambient = [0.5; 3];
+    other.lights.push(GpuLight::zeroed());
+    assert!(base.same_field(&other));
+    other.contours[0][1].x += 1.;
+    assert!(!base.same_field(&other));
+    let mut moved = data();
+    moved.uniform.field[0] = 1.;
+    assert!(!base.same_field(&moved));
+    let mut resized = data();
+    resized.uniform.field_extent = [16, 16];
+    assert!(!base.same_field(&resized));
+}

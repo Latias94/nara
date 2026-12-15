@@ -355,7 +355,9 @@ impl DeviceData {
         let morph = append_storage(bytes, nonempty(&scene.instances.morph.words, &0), &limits)?;
         let (buffer, residency) = context.upload_buffer_with_allocation(
             "nara_3d_probe_frame",
-            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
+            wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::UNIFORM
+                | wgpu::BufferUsages::STORAGE,
             bytes,
         )?;
         let geometry = self.geometry.get(
@@ -364,7 +366,8 @@ impl DeviceData {
             draws,
             (&buffer, residency),
             [joints, instances, surfaces, morph],
-        );
+            &scene.instances.morph,
+        )?;
         let mut data = FrameData {
             buffer,
             buffer_residency: residency,
