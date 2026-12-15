@@ -69,51 +69,7 @@ pub(super) struct CullAdmission<'a> {
     pub(super) frame: u64,
 }
 
-pub(super) fn too_small_projected(
-    bounds: Aabb3d,
-    clip: nara_core::Mat4,
-    viewport: [f32; 2],
-    min_pixels: f32,
-) -> bool {
-    if min_pixels <= 0.0 {
-        return false;
-    }
-    let row3 = clip.row(3);
-    if row3.truncate().length_squared() <= 1e-12 {
-        let w = row3.w.abs();
-        if !w.is_finite() || w <= 1e-5 {
-            return false;
-        }
-        let half = bounds.half_extents();
-        let px_x = clip.row(0).truncate().abs().dot(half) * viewport[0] / w;
-        let px_y = clip.row(1).truncate().abs().dot(half) * viewport[1] / w;
-        return px_x.max(px_y) < min_pixels;
-    }
-    let min = bounds.min();
-    let max = bounds.max();
-    let mut ndc_min = nara_core::Vec2::splat(f32::INFINITY);
-    let mut ndc_max = nara_core::Vec2::splat(f32::NEG_INFINITY);
-    for corner_index in 0..8u32 {
-        let corner = nara_core::Vec3::new(
-            if corner_index & 1 != 0 { max.x } else { min.x },
-            if corner_index & 2 != 0 { max.y } else { min.y },
-            if corner_index & 4 != 0 { max.z } else { min.z },
-        );
-        let clip_pos = clip * corner.extend(1.0);
-        if !clip_pos.w.is_finite() || clip_pos.w <= 1e-5 {
-            return false;
-        }
-        let ndc = nara_core::Vec2::new(clip_pos.x, clip_pos.y) / clip_pos.w;
-        if !ndc.is_finite() {
-            return false;
-        }
-        ndc_min = ndc_min.min(ndc);
-        ndc_max = ndc_max.max(ndc);
-    }
-    let span_x = (ndc_max.x - ndc_min.x) * 0.5 * viewport[0];
-    let span_y = (ndc_max.y - ndc_min.y) * 0.5 * viewport[1];
-    span_x.max(span_y) < min_pixels
-}
+pub(super) use nara_render_data::meshlet::too_small_projected;
 
 fn visibility_clip(
     clip: nara_core::Mat4,
@@ -139,6 +95,7 @@ pub(super) struct ViewDraws {
     views: HashMap<RenderViewId, usize>,
     batches: Vec<ViewBatches>,
     scratch: BatchScratch,
+    cpu_visibility: nara_render_data::VisibilityScratch3d,
     pub(super) instances: Vec<u32>,
     capacity_error: Option<&'static str>,
     shared_atlas: OnceCell<Option<RenderViewId>>,
@@ -178,11 +135,9 @@ impl ViewDraws {
             };
             let settings = scene.views.get(&view.id);
             let jitter = settings.and_then(|view| view.jitter);
-            let Some(frustum) = Frustum::from_clip_matrix(visibility_clip(
-                camera.mapping.world_to_clip_matrix(),
-                view.viewport,
-                jitter,
-            )) else {
+            let clip =
+                visibility_clip(camera.mapping.world_to_clip_matrix(), view.viewport, jitter);
+            let Some(frustum) = Frustum::from_clip_matrix(clip) else {
                 continue;
             };
             let slot = self.views.len();
@@ -220,22 +175,73 @@ impl ViewDraws {
                 .map(|view| view.visibility.clone())
                 .unwrap_or_default();
             batches.shadows = ShadowPlan::default();
-            (batches.shadow_casters, batches.has_decal_exclusions) = self.scratch.append_view(
-                scene,
-                (
-                    frame.target().logical_id(),
-                    view.id,
-                    camera,
-                    frustum,
-                    view.viewport,
-                    min_screen_pixels,
-                    &batches.visibility,
-                    culling.as_mut(),
-                ),
-                shading,
-                &mut self.instances,
-                &mut batches.batches,
-            )?;
+            let inputs = (
+                frame.target().logical_id(),
+                view.id,
+                camera,
+                frustum,
+                view.viewport,
+                min_screen_pixels,
+                &batches.visibility,
+                culling.as_mut(),
+            );
+            // Select a monomorphized filter once per view. The stock draw loop has
+            // no additional per-instance branch or component lookup.
+            (batches.shadow_casters, batches.has_decal_exclusions) =
+                if scene.cpu_visibility.is_empty() {
+                    self.scratch.append_view(
+                        scene,
+                        inputs,
+                        shading,
+                        |_, _| true,
+                        &mut self.instances,
+                        &mut batches.batches,
+                    )?
+                } else {
+                    let cpu = scene
+                        .cpu_visibility
+                        .prepare(
+                            nara_render_data::MeshletView {
+                                clip,
+                                eye: camera
+                                    .relative_origin(settings.and_then(|s| s.camera_position)),
+                                frustum,
+                                viewport: [
+                                    view.viewport.physical_width as f32,
+                                    view.viewport.physical_height as f32,
+                                ],
+                                min_pixels: min_screen_pixels,
+                            },
+                            &mut self.cpu_visibility,
+                            |id, layers| batches.visibility.sees(id, layers),
+                        )
+                        .expect("nonempty visibility scene");
+                    self.scratch.append_view(
+                        scene,
+                        inputs,
+                        shading,
+                        |draw, material| {
+                            let Some(bounds) = &draw.bounds else {
+                                return true;
+                            };
+                            if !cpu.is_visible(draw.entity, bounds) {
+                                return false;
+                            }
+                            // Only rigid, single-mesh draws can use bind-pose cluster bounds.
+                            material.custom.is_some()
+                                || draw.lod_group
+                                || draw.multi.is_some()
+                                || cpu.mesh_visible(
+                                    draw.entity,
+                                    &draw.mesh.0,
+                                    draw.transform,
+                                    !draw.double_sided && shading != CameraShading3d::Wireframe,
+                                )
+                        },
+                        &mut self.instances,
+                        &mut batches.batches,
+                    )?
+                };
             batches.outlines.clear();
             if scene.has_outlines
                 && index >= scene.first_outline_view

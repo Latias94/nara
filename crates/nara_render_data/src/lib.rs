@@ -46,6 +46,7 @@ mod lightmap3d;
 mod material;
 pub mod mesh2d;
 mod mesh3d;
+pub mod meshlet;
 #[cfg(feature = "model-scene")]
 pub mod model_scene;
 mod multi_mesh_2d;
@@ -55,8 +56,11 @@ mod post_process3d;
 mod projection3d;
 mod reflection_capture3d;
 mod skeleton2d;
+pub mod software_occluder;
 mod sprite;
 mod surface_accumulation;
+pub mod visibility;
+pub mod visibility_scene;
 mod volumetric_fog3d;
 pub mod world3d;
 mod world_ui;
@@ -98,6 +102,10 @@ pub use mesh3d::{
     Mesh3dExt, Mesh3dSpawn, MorphTargetNames3d, MorphWeightByNameError, SkinnedMesh,
     SkinnedMeshError, Skybox, set_weight_by_name,
 };
+pub use meshlet::{
+    MeshletBounds, MeshletCullResult, MeshletCullingSeam, MeshletData3d, MeshletError,
+    MeshletTable, MeshletView, build_meshlets, cull_meshlets, try_build_meshlets,
+};
 pub use multi_mesh_2d::{
     Aabb2d, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances, MultiMesh2dInstancesError,
 };
@@ -116,6 +124,14 @@ pub use post_process3d::{
     DepthOfFieldSettings, InkCreaseSettings3d, MotionBlurSettings, MotionVectors3d,
     PainterlySettings3d, SsrSettings, TaaSettings, TemporalJitter3d,
 };
+pub use software_occluder::{SoftwareDepthBuffer, SoftwareOccluder3d, SoftwareOccluderConfig};
+#[cfg(feature = "runtime")]
+pub use visibility::register_visibility_schemas;
+pub use visibility::{
+    PortalLink3d, PortalRoom3d, PortalRoomId, PortalScissorRect, PortalVisibilityConfig,
+    PortalVisibilityGraph, PortalVisibilityResult,
+};
+pub use visibility_scene::{VisibilityScene3d, VisibilityScratch3d, VisibilityView3d};
 pub mod prelude {
     pub use crate::{InkCreaseSettings3d, MeshBuilder3d, PainterlySettings3d, Pickable3d};
     pub use nara_asset::AssetSlot;

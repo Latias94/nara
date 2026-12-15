@@ -10,7 +10,7 @@ use nara_render_data::mesh2d::{MAX_MESH2D_VERTICES, Mesh2dAsset, Mesh2dError};
 const WHITE: [f32; 4] = [1.0; 4];
 
 thread_local! {
-    static DECODE_ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+    pub(super) static DECODE_ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 struct CountingAllocator;

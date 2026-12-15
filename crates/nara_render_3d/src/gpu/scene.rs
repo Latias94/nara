@@ -108,6 +108,7 @@ impl ViewData {
 
 #[derive(Default)]
 pub(super) struct Scene {
+    pub(super) cpu_visibility: nara_render_data::VisibilityScene3d,
     pub(super) instances: InstanceTable,
     pub(super) target: CapturedScene,
     outline_markers: CachedQuery<(Entity, &'static Outline3d)>,
@@ -406,6 +407,7 @@ impl Scene {
         if self.views.is_empty() {
             return;
         }
+        self.cpu_visibility.capture(world);
         let mut target_views = LodViews::default();
         let views = if submission_views.is_empty() {
             target_views.capture(world, &[frame], false);
