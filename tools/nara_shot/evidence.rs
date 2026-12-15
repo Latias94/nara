@@ -92,6 +92,10 @@ impl ViewWriter<'_> {
         renderer.check_errors()?;
 
         pixels::convert(&mut rgba, self.options.conversion);
+        if self.options.strict {
+            pixels::validate_pixels(&rgba, self.options.width, self.options.height)
+                .map_err(CaptureError::Strict)?;
+        }
         let comparison = (index == 0)
             .then_some(self.reference.zip(self.options.compare.as_deref()))
             .flatten()
@@ -164,7 +168,7 @@ impl ViewWriter<'_> {
                             .map(|(values, raw)| probes::depth_summary(values, raw))
                     })
                     .flatten();
-                let (out, image_blake3) = self.publish(path, bytes, format)?;
+                let (out, image_blake3) = self.publish(path, bytes, format, false)?;
                 CaptureAovEvidence::Ready {
                     out,
                     image_blake3,
@@ -191,7 +195,12 @@ impl ViewWriter<'_> {
         let som_index = ids.as_deref().map_or_else(Vec::new, |pixels| {
             som::index(pixels, self.options.width, self.som_mapping)
         });
-        let (out, image_blake3) = self.publish(&paths.out, &rgba, ExtendedColorType::Rgba8)?;
+        let (out, image_blake3) = self.publish(
+            &paths.out,
+            &rgba,
+            ExtendedColorType::Rgba8,
+            self.options.strict,
+        )?;
         Ok(CaptureViewEvidence {
             index: view_index as u32,
             selector: self.options.cameras.get(index).map(CameraTarget::argument),
@@ -246,11 +255,23 @@ impl ViewWriter<'_> {
         path: &Path,
         bytes: &[u8],
         format: ExtendedColorType,
+        strict: bool,
     ) -> Result<(String, String), CaptureError> {
         let out = validate_png_output(path, self.protected)
             .map_err(|error| CaptureError::Output(error.into()))?;
-        let hash = pixels::write_png(&out, bytes, self.options.width, self.options.height, format)
-            .map_err(CaptureError::Output)?;
+        let hash = pixels::write_png(
+            &out,
+            bytes,
+            self.options.width,
+            self.options.height,
+            format,
+            strict,
+        )
+        .map_err(|error| match error {
+            pixels::PixelError::Io(_) => CaptureError::Output(error),
+            _ if strict => CaptureError::Strict(error),
+            _ => CaptureError::Output(error),
+        })?;
         Ok((out.to_string_lossy().into_owned(), hash))
     }
 }

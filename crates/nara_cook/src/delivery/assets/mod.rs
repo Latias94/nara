@@ -1,7 +1,7 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 use nara_asset::{
@@ -9,7 +9,7 @@ use nara_asset::{
     cook::ImportCache,
 };
 use nara_core::{AssetId, vfs::DirAssetSource};
-use nara_manifest::{ProjectDelivery, ProjectPaths};
+use nara_manifest::ProjectDelivery;
 use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId};
 
 use super::{
@@ -44,7 +44,7 @@ pub(super) struct Cooker {
     catalog: ComponentSchemaCatalog,
     catalog_fingerprint: nara_reflect::CatalogFingerprint,
     cache: Option<ImportCache>,
-    importers: ImporterRegistry,
+    importers: std::sync::Arc<ImporterRegistry>,
     platform: String,
     cache_hits: usize,
     cache_misses: usize,
@@ -64,21 +64,15 @@ pub(super) struct DeliveryRoots {
 
 impl Cooker {
     pub(super) fn open(
-        project: &Path,
-        paths: &ProjectPaths,
+        session: &crate::project::AuthoringSession,
         target: ExportTarget,
         policy: CookPolicy,
         project_schemas: ComponentSchemaCatalog,
-        importers: ImporterRegistry,
     ) -> Result<Self, DeliveryError> {
-        let root = AssetSourcePath::new(paths.assets.as_str())
-            .map_err(|_| super::ProjectCheckError::AssetDirectory(paths.assets.clone()))?;
-        let source = DirAssetSource::new(project)?;
-        let scan = ProjectAssetDatabase::scan_read_only_with_options(
-            &source,
-            std::slice::from_ref(&root),
-            &paths.into(),
-        )?;
+        let root = session.asset_root().clone();
+        let source = session.directory().clone();
+        let scan = session.scan()?;
+        let importers = session.importers.clone();
         // A selected bake can give a more specific diagnostic than the inventory scan.
         let scan_errors = scan.errors;
         let catalog = ComponentSchemaCatalog::from_components(scene_schemas(&project_schemas)?)?;
@@ -111,15 +105,15 @@ impl Cooker {
         index: &Inspection,
         catalog: &ComponentSchemaCatalog,
         pinned_baked_scenes: &[AssetId],
-    ) -> Result<Self, DeliveryError> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             source: index.directory().clone(),
             database: index.scan_report().database.clone(),
             scope: AssetPathScope::under(index.asset_root().clone()),
             catalog: catalog.clone(),
             catalog_fingerprint: catalog.fingerprint(),
             cache: None,
-            importers: super::default_importers()?,
+            importers: index.importers.clone(),
             platform: host_platform(),
             cache_hits: 0,
             cache_misses: 0,
@@ -129,7 +123,7 @@ impl Cooker {
             pinned_baked_scenes: pinned_baked_scenes.iter().copied().collect(),
             document_hashes: index.document_hashes().clone(),
             inspection_unknowns: Some(RefCell::default()),
-        })
+        }
     }
 
     pub(super) fn inspect_closure(
@@ -137,11 +131,13 @@ impl Cooker {
         profile: Option<&ProjectDelivery>,
         additional: &[IndexedAsset<'_>],
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> Vec<DeliveryScene> {
+        stop: &mut impl FnMut() -> bool,
+    ) -> Result<Vec<DeliveryScene>, DeliveryError> {
         let mut scenes = Vec::new();
         let mut assets = Vec::new();
         let mut freshness = Vec::new();
         for (field, entry) in profile.into_iter().flat_map(delivery_entries) {
+            super::check_stop(stop)?;
             match resolve_delivery_asset(&self.database, &self.scope, field.as_str(), entry) {
                 Ok(id) => {
                     if field == DeliveryField::Scenes {
@@ -160,17 +156,19 @@ impl Cooker {
             }
         }
         for asset in additional {
+            super::check_stop(stop)?;
             assets.push(asset.id());
             if asset.meta().importer() == nara_asset::BAKED_SCENE_IMPORTER {
                 freshness.push(asset.id());
             }
         }
         for id in freshness {
+            super::check_stop(stop)?;
             if let Err(error) = self.record_delivery_scene(id, Vec::new()) {
                 diagnostics.push(Diagnostic::from(&error));
             }
         }
-        self.inspect_products(&scenes, &assets, diagnostics);
+        self.inspect_products(&scenes, &assets, diagnostics, stop)?;
         diagnostics.extend(self.scene_diagnostics());
         if let Some(unknowns) = self.inspection_unknowns.as_ref() {
             for (&id, components) in unknowns.borrow().iter() {
@@ -193,7 +191,7 @@ impl Cooker {
                 diagnostics.push(diagnostic);
             }
         }
-        self.delivery_scenes
+        Ok(self.delivery_scenes)
     }
 
     pub(super) fn resolve_roots(

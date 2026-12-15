@@ -284,6 +284,7 @@ pub(super) struct Tracer {
     include_direct: bool,
     order: Vec<usize>,
     bvh: Option<Node>,
+    pub(super) threads: usize,
 }
 
 impl Tracer {
@@ -294,6 +295,7 @@ impl Tracer {
         samples: u32,
         bounces: u32,
         include_direct: bool,
+        threads: usize,
     ) -> Self {
         let mut order: Vec<_> = (0..triangles.len()).collect();
         let bvh = Node::build(&triangles, &mut order, 0);
@@ -306,6 +308,7 @@ impl Tracer {
             include_direct,
             order,
             bvh,
+            threads,
         }
     }
 
@@ -449,7 +452,7 @@ impl Tracer {
         seed: u64,
         environment: &Environment,
         layout: &LightmapPageLayout,
-        stop: &impl Fn() -> bool,
+        stop: &dyn Fn() -> bool,
     ) -> Result<TexelLighting, BakeError> {
         let triangle = &self.triangles[index];
         let [a, b, c] = triangle.positions.map(Vec3::as_dvec3);
@@ -537,36 +540,40 @@ impl Tracer {
         layers: RenderLayers,
         stripped_layers: RenderLayers,
         environment: &Environment,
-        stop: &impl Fn() -> bool,
+        stop: &dyn Fn() -> bool,
     ) -> Result<(), BakeError> {
-        let mut index = 0;
+        const CELLS: usize = 8;
         let span = grid.max - grid.min;
-        for z in 0..grid.resolution.z {
-            for y in 0..grid.resolution.y {
-                for x in 0..grid.resolution.x {
-                    let fraction = Vec3::from_array([x, y, z].map(|n| n as f32));
-                    let width = (grid.resolution - nara_core::UVec3::ONE).as_vec3();
+        let res = grid.resolution;
+        let width = (res - nara_core::UVec3::ONE).as_vec3();
+        super::tiles::run(
+            grid.irradiance.0.as_chunks_mut::<6>().0.chunks_mut(CELLS),
+            self.threads,
+            stop,
+            |tile, cells, cancelled| {
+                for (offset, cell) in cells.iter_mut().enumerate() {
+                    let index = tile * CELLS + offset;
+                    let x = index as u32 % res.x;
+                    let yz = index as u32 / res.x;
+                    let fraction = Vec3::from_array([x, yz % res.y, yz / res.y].map(|n| n as f32));
                     let fraction = Vec3::select(
                         width.cmpgt(Vec3::ZERO),
                         fraction / width.max(Vec3::ONE),
                         Vec3::splat(0.5),
                     );
-                    let point = grid.min + span * fraction;
                     let cube = self.ambient_cube(
-                        point,
+                        grid.min + span * fraction,
                         seed.wrapping_mul(65_537).wrapping_add(index as u64),
                         layers,
                         stripped_layers,
                         environment,
-                        stop,
+                        cancelled,
                     )?;
-                    grid.irradiance.0[index * 6..(index + 1) * 6]
-                        .copy_from_slice(&cube.map(AmbientCubeGrid3d::pack_irradiance));
-                    index += 1;
+                    *cell = cube.map(AmbientCubeGrid3d::pack_irradiance);
                 }
-            }
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     }
 
     fn ambient_cube(
@@ -576,7 +583,7 @@ impl Tracer {
         layers: RenderLayers,
         stripped_layers: RenderLayers,
         environment: &Environment,
-        stop: &impl Fn() -> bool,
+        stop: &dyn Fn() -> bool,
     ) -> Result<[Vec3; 6], BakeError> {
         let mut cube = [Vec3::ZERO; 6];
         for sample in 0..self.samples {
@@ -639,7 +646,7 @@ impl Tracer {
         layers: RenderLayers,
         stripped_layers: RenderLayers,
         environment: &Environment,
-        stop: &impl Fn() -> bool,
+        stop: &dyn Fn() -> bool,
     ) -> Result<IrradianceSh3d, BakeError> {
         let mut bands = [Vec3::ZERO; 9];
         let (ambient, direct) = self.probe_direct(position, layers, stripped_layers);

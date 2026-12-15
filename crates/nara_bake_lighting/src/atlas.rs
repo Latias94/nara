@@ -37,23 +37,22 @@ pub(super) fn check_budget(size: u32, pages: usize) -> Result<(), BakeError> {
 }
 
 pub(super) fn bake(
-    tracer: &Tracer,
+    tracer: Option<&Tracer>,
     faces: &[UvTriangle],
     environments: &HashMap<RenderLayers, Environment>,
     size: u32,
-    dry_run: bool,
     layout: LightmapPageLayout,
     stop: &impl Fn() -> bool,
 ) -> Result<AtlasBake, BakeError> {
     let width = size as usize;
     let texels = rasterize(faces, width, stop)?;
     let covered = texels.iter().filter(|texel| texel.is_some()).count();
-    if dry_run {
+    let Some(tracer) = tracer else {
         return Ok(AtlasBake {
             covered,
             atlas: None,
         });
-    }
+    };
     let coefficient_count = if layout.directional { 4 } else { 1 };
     let mut pages = (0..layout.pages_per_set() as usize)
         .map(|page| {
@@ -67,29 +66,48 @@ pub(super) fn bake(
             ]
         })
         .collect::<Vec<_>>();
-    for (index, texel) in texels.iter().enumerate() {
-        if let Some(texel) = texel {
-            let triangle = faces[texel.face].triangle;
-            let environment = &environments[&tracer.triangles[triangle].layers];
-            let lighting = tracer.irradiance(
-                triangle,
-                texel.bary,
-                index as u64,
-                environment,
-                &layout,
-                stop,
-            )?;
-            for (page, coefficient) in pages[..coefficient_count]
-                .iter_mut()
-                .zip(lighting.coefficients)
-            {
-                page[index] = coefficient.extend(1.0).to_array();
-            }
-            if let Some(mask) = pages.get_mut(coefficient_count) {
-                mask[index] = lighting.shadowmask;
-            }
+    // Tiles borrow disjoint, row-major ranges in each page. Their placement is the
+    // canonical merge order, independent of worker scheduling.
+    let tile_len = width * 4;
+    let mut tiles = (0..texels.len().div_ceil(tile_len))
+        .map(|_| Vec::with_capacity(pages.len()))
+        .collect::<Vec<_>>();
+    for page in &mut pages {
+        for (tile, range) in tiles.iter_mut().zip(page.chunks_mut(tile_len)) {
+            tile.push(range);
         }
     }
+    super::tiles::run(
+        tiles.into_iter(),
+        tracer.threads,
+        stop,
+        |tile, mut output, cancelled| {
+            let start = tile * tile_len;
+            for (local, texel) in texels[start..].iter().take(tile_len).enumerate() {
+                let Some(texel) = texel else { continue };
+                let triangle = faces[texel.face].triangle;
+                let environment = &environments[&tracer.triangles[triangle].layers];
+                let lighting = tracer.irradiance(
+                    triangle,
+                    texel.bary,
+                    (start + local) as u64,
+                    environment,
+                    &layout,
+                    cancelled,
+                )?;
+                for (page, coefficient) in output[..coefficient_count]
+                    .iter_mut()
+                    .zip(lighting.coefficients)
+                {
+                    page[local] = coefficient.extend(1.0).to_array();
+                }
+                if let Some(mask) = output.get_mut(coefficient_count) {
+                    mask[local] = lighting.shadowmask;
+                }
+            }
+            Ok(())
+        },
+    )?;
     for page in &mut pages {
         let pixels = denoise(tracer, faces, width, &texels, page, stop)?;
         *page = dilate(faces, width, &texels, pixels, stop)?;

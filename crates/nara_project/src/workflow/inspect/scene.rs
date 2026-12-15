@@ -85,7 +85,8 @@ pub(in crate::workflow) fn inspect_scene_with_context(
     diagnostics.extend(delivery_scene.as_ref().and_then(DeliveryScene::diagnostic));
     let profile = nara_manifest::ProjectDelivery {
         pinned_baked_scenes: context
-            .manifest
+            .session
+            .manifest()
             .delivery
             .as_ref()
             .map_or_else(Vec::new, |profile| profile.pinned_baked_scenes.clone()),

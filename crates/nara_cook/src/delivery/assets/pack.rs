@@ -98,17 +98,25 @@ impl DependencyWalk {
 }
 
 impl PackBudget {
+    fn reserve_entry(
+        &mut self,
+        source: Source<'_>,
+        reference: AssetProductRef,
+    ) -> Result<(), DeliveryError> {
+        self.entries = self.entries.checked_sub(1).ok_or_else(|| {
+            source.error(format!(
+                "cooked pack entry budget exceeded at product {reference}"
+            ))
+        })?;
+        Ok(())
+    }
+
     fn reserve(
         &mut self,
         source: Source<'_>,
         product: &ImportedProduct,
     ) -> Result<(), DeliveryError> {
-        self.entries = self.entries.checked_sub(1).ok_or_else(|| {
-            source.error(format!(
-                "cooked pack entry budget exceeded at product {}",
-                product.reference
-            ))
-        })?;
+        self.reserve_entry(source, product.reference)?;
         self.bytes = self.bytes.checked_sub(product.bytes.len()).ok_or_else(|| {
             source.error(format!(
                 "cooked pack payload byte budget exceeded at product {}",
@@ -167,17 +175,22 @@ impl Cooker {
         scenes: &[AssetId],
         assets: &[AssetId],
         diagnostics: &mut Vec<Diagnostic>,
-    ) {
+        stop: &mut impl FnMut() -> bool,
+    ) -> Result<(), DeliveryError> {
         if let Err(error) = self.walk_products(
             scenes,
             assets,
             None,
-            &mut || false,
+            stop,
             PackBudget::default(),
             Some(diagnostics),
         ) {
+            if matches!(error, DeliveryError::Interrupted) {
+                return Err(error);
+            }
             diagnostics.push(Diagnostic::from(&error));
         }
+        Ok(())
     }
 
     /// Resolves the same immediate and deferred product closure for read-only inspection and Cook.
@@ -204,6 +217,8 @@ impl Cooker {
         }
         let mut imported = BTreeSet::new();
         let mut pack = BTreeMap::new();
+        // The inspection sink needs only product presence after scheduling edges.
+        let mut inspected = BTreeSet::new();
         let mut links = ProductLinks::default();
         for &id in scenes {
             links.require_primary(AssetProductRef::primary(id), id, NpakEntryKind::Scene);
@@ -226,6 +241,14 @@ impl Cooker {
                         }
                         error => error,
                     })?;
+                    if diagnostics.is_some() && self.inspect_leaf(source)? {
+                        budget.reserve_entry(source, AssetProductRef::primary(id))?;
+                        inspected.insert(AssetProductRef::primary(id));
+                        if !reference.is_primary() {
+                            return Err(self.missing_product(reference, owner));
+                        }
+                        return Ok(());
+                    }
                     if source.meta.importer() == BAKED_SCENE_IMPORTER {
                         let chain = walk.chain(reference);
                         self.record_delivery_scene(id, chain)?;
@@ -251,23 +274,48 @@ impl Cooker {
                         if product_ref != reference {
                             walk.schedule(product_ref, Some(reference));
                         }
+                        if diagnostics.is_some()
+                            && matches!(
+                                product.kind,
+                                NpakEntryKind::Image
+                                    | NpakEntryKind::Audio
+                                    | NpakEntryKind::Font
+                                    | NpakEntryKind::Mesh
+                                    | NpakEntryKind::Skeleton
+                                    | NpakEntryKind::Raw
+                                    | NpakEntryKind::Custom(_)
+                            )
+                        {
+                            for dependency in product.dependencies {
+                                walk.schedule(dependency, Some(product_ref));
+                            }
+                            inspected.insert(product_ref);
+                            continue;
+                        }
                         let payload = self
                             .pack_product(source, product, &mut links)
                             .map_err(|error| walk.locate(error, product_ref))?;
                         for dependency in payload.all_dependencies() {
                             walk.schedule(dependency, Some(product_ref));
                         }
-                        pack.insert(product_ref, payload);
+                        if diagnostics.is_some() {
+                            inspected.insert(product_ref);
+                        } else {
+                            pack.insert(product_ref, payload);
+                        }
                     }
                     self.cache_hits += usize::from(hit);
                     self.cache_misses += usize::from(!hit);
                 }
-                if !pack.contains_key(&reference) {
+                if !pack.contains_key(&reference) && !inspected.contains(&reference) {
                     return Err(self.missing_product(reference, owner));
                 }
                 Ok(())
             })();
             if let Err(error) = result {
+                if matches!(error, DeliveryError::Interrupted) {
+                    return Err(error);
+                }
                 let error = walk.locate(error, reference);
                 if let Some(diagnostics) = diagnostics.as_deref_mut() {
                     if !matches!(error, DeliveryError::StaleBakedScene { .. }) {
@@ -373,9 +421,9 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::delivery::{ExportTarget, assets::importers};
+    use crate::delivery::ExportTarget;
     use crate::process::ProjectTrust;
-    use nara_manifest::ProjectPaths;
+    use crate::project::AuthoringSession;
     use nara_reflect::ComponentSchemaCatalog;
 
     fn check_budget(bytes: usize, entries: usize, expected: &str) {
@@ -394,13 +442,16 @@ mod tests {
             )
             .unwrap();
         }
+        fs::write(
+            project.path().join("nara.toml"),
+            "[project]\nname='Test'\nversion='1.0.0'\n",
+        )
+        .unwrap();
         let mut cooker = Cooker::open(
-            project.path(),
-            &ProjectPaths::default(),
+            &AuthoringSession::open(project.path()).unwrap(),
             ExportTarget::Host,
             ProjectTrust::Untrusted.into(),
             ComponentSchemaCatalog::default(),
-            importers::registry().unwrap(),
         )
         .unwrap();
         assert_eq!(

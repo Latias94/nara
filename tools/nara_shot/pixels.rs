@@ -16,7 +16,13 @@ pub enum PixelError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Png(#[from] image::ImageError),
-    #[error("reference image is {actual:?}, expected {expected:?}")]
+    #[error("strict PNG capture is blank (uniform color or fully transparent)")]
+    Blank,
+    #[error("strict PNG capture has invalid RGBA dimensions or byte length ({0} x {1})")]
+    InvalidRgba(u32, u32),
+    #[error("strict PNG integrity check failed (incomplete PNG or pixel mismatch)")]
+    Integrity,
+    #[error("image is {actual:?}, expected {expected:?}")]
     Dimensions {
         expected: (u32, u32),
         actual: (u32, u32),
@@ -44,15 +50,48 @@ fn decode_reference(bytes: &[u8], width: u32, height: u32) -> Result<RgbaImage, 
     Ok(DynamicImage::from_decoder(decoder)?.into_rgba8())
 }
 
+/// Validate the converted view before publishing any of its attachments.
+pub fn validate_pixels(pixels: &[u8], width: u32, height: u32) -> Result<(), PixelError> {
+    if !(1..=4096).contains(&width)
+        || !(1..=4096).contains(&height)
+        || pixels.len() != (width * height * 4) as usize
+    {
+        return Err(PixelError::InvalidRgba(width, height));
+    }
+    let pixels = pixels.as_chunks::<4>().0;
+    if pixels.iter().all(|pixel| pixel == &pixels[0]) || pixels.iter().all(|pixel| pixel[3] == 0) {
+        return Err(PixelError::Blank);
+    }
+    Ok(())
+}
+
+fn validate_encoded_png(
+    png: &[u8],
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(), PixelError> {
+    if !png.ends_with(b"\0\0\0\0IEND\xaeB`\x82")
+        || decode_reference(png, width, height)?.as_raw() != pixels
+    {
+        return Err(PixelError::Integrity);
+    }
+    Ok(())
+}
+
 pub fn write_png(
     path: &Path,
     pixels: &[u8],
     width: u32,
     height: u32,
     color_type: image::ExtendedColorType,
+    strict: bool,
 ) -> Result<String, PixelError> {
     let mut png = Vec::new();
     PngEncoder::new(&mut png).write_image(pixels, width, height, color_type)?;
+    if strict {
+        validate_encoded_png(&png, pixels, width, height)?;
+    }
     write_atomic(path, &png)?;
     Ok(blake3::hash(&png).to_hex().to_string())
 }
@@ -156,6 +195,39 @@ pub fn compare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_rejects_uniform_transparent_and_malformed_views() {
+        for pixels in [[0; 8], [255; 8], [1, 2, 3, 0, 4, 5, 6, 0]] {
+            assert!(matches!(
+                validate_pixels(&pixels, 2, 1),
+                Err(PixelError::Blank)
+            ));
+        }
+        assert!(matches!(
+            validate_pixels(&[], 0, 1),
+            Err(PixelError::InvalidRgba(..))
+        ));
+        assert!(matches!(
+            validate_pixels(&[0; 7], 2, 1),
+            Err(PixelError::InvalidRgba(..))
+        ));
+    }
+
+    #[test]
+    fn strict_accepts_valid_png_and_rejects_corruption() {
+        let pixels = [1, 2, 3, 255, 4, 5, 6, 255];
+        validate_pixels(&pixels, 2, 1).unwrap();
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&pixels, 2, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        validate_encoded_png(&png, &pixels, 2, 1).unwrap();
+        assert!(validate_encoded_png(&png, &pixels, 1, 2).is_err());
+        assert!(validate_encoded_png(&png, &[0; 8], 2, 1).is_err());
+        png.pop();
+        assert!(validate_encoded_png(&png, &pixels, 2, 1).is_err());
+    }
 
     #[test]
     fn unpremultiplication_operates_in_linear_space() {

@@ -48,7 +48,7 @@ impl<'a> SpatialScene<'a> {
         context: &'a InspectionContext,
         selector: Option<&str>,
     ) -> Result<Option<Self>, InspectError> {
-        let manifest = &context.manifest;
+        let manifest = context.session.manifest();
         let index = &context.index;
         let entry;
         let selector = match selector {

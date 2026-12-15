@@ -105,8 +105,8 @@ pub fn capture_project(
     let result = (|| {
         options
             .settings
-            .validate()
-            .map_err(|error| vec![failure("invalid_arguments", error)])?;
+            .validate_request(Some(options.timeout), Some(&options.out), false)
+            .map_err(|error| vec![failure("invalid_arguments", error.to_string())])?;
         let out = absolute(&options.out, "output_failed")?;
         let compare = options
             .settings

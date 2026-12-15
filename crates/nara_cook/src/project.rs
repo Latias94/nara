@@ -160,6 +160,90 @@ pub fn delivery_entries(
     .flat_map(|(field, entries)| entries.iter().map(move |entry| (field, entry)))
 }
 
+/// Validated configuration shared by read-only inspection, development mounts and delivery.
+/// Reopen after editing the manifest. Each scan observes current sources and `.naraignore`.
+pub struct AuthoringSession {
+    directory: DirAssetSource,
+    manifest: ProjectManifest,
+    asset_root: AssetSourcePath,
+    scan_options: nara_asset::AssetScanOptions,
+    pub(crate) importers: std::sync::Arc<nara_asset::ImporterRegistry>,
+}
+
+impl AuthoringSession {
+    pub fn open(project: &Path) -> Result<Self, ProjectCheckError> {
+        Self::from_manifest(project, read_manifest_config(project)?)
+    }
+
+    pub fn from_manifest(
+        project: &Path,
+        manifest: ProjectManifest,
+    ) -> Result<Self, ProjectCheckError> {
+        #[cfg(feature = "delivery")]
+        let importers = crate::delivery::default_importers()?;
+        #[cfg(not(feature = "delivery"))]
+        let importers = crate::check::inspection_importers()?;
+        Self::with_importers(project, manifest, importers)
+    }
+
+    pub fn with_importers(
+        project: &Path,
+        manifest: ProjectManifest,
+        importers: nara_asset::ImporterRegistry,
+    ) -> Result<Self, ProjectCheckError> {
+        let asset_root = AssetSourcePath::new(manifest.paths.assets.as_str())
+            .map_err(|_| ProjectCheckError::AssetDirectory(manifest.paths.assets.clone()))?;
+        let directory = DirAssetSource::new(project).map_err(|source| AssetScanError::Io {
+            operation: "open project directory",
+            path: project.to_owned(),
+            source,
+        })?;
+        let scan_options = (&manifest.paths).into();
+        Ok(Self {
+            directory,
+            manifest,
+            asset_root,
+            scan_options,
+            importers: importers.into(),
+        })
+    }
+
+    pub fn project(&self) -> &Path {
+        self.directory.root()
+    }
+    pub fn manifest(&self) -> &ProjectManifest {
+        &self.manifest
+    }
+    pub fn paths(&self) -> &ProjectPaths {
+        &self.manifest.paths
+    }
+    pub fn asset_root(&self) -> &AssetSourcePath {
+        &self.asset_root
+    }
+    pub fn scan_options(&self) -> &nara_asset::AssetScanOptions {
+        &self.scan_options
+    }
+    pub fn importers(&self) -> &nara_asset::ImporterRegistry {
+        &self.importers
+    }
+    pub(crate) fn directory(&self) -> &DirAssetSource {
+        &self.directory
+    }
+    pub(crate) fn scan(&self) -> Result<nara_asset::AssetScanReport, AssetScanError> {
+        ProjectAssetDatabase::scan_read_only_with_options(
+            &self.directory,
+            std::slice::from_ref(&self.asset_root),
+            &self.scan_options,
+        )
+    }
+    pub fn inspect(&self) -> Result<crate::source::Inspection, crate::source::InspectError> {
+        let scan = self
+            .scan()
+            .map_err(|error| crate::diagnostics::Diagnostic::from(&error))?;
+        Ok(crate::source::Inspection::from_scan(self, scan))
+    }
+}
+
 pub fn read_manifest_config(project_dir: &Path) -> Result<ProjectManifest, ProjectCheckError> {
     read_manifest(project_dir, "nara.toml")
 }

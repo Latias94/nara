@@ -3,12 +3,12 @@
 use std::{borrow::Cow, collections::BTreeMap, fmt::Display, io, path::Path};
 
 use nara_asset::{
-    AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetScanError, AssetScanReport,
-    AssetSourcePath, BAKED_SCENE_IMPORTER, PREFAB_IMPORTER, ProjectAssetDatabase, SCENE_IMPORTER,
+    AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetScanReport, AssetSourcePath,
+    BAKED_SCENE_IMPORTER, PREFAB_IMPORTER, ProjectAssetDatabase, SCENE_IMPORTER,
     source::ProjectAssetSource,
 };
 #[cfg(feature = "baozi-importer")]
-use nara_asset::{ImportContext, ImportDependencyIo, MODEL_IMPORTER};
+use nara_asset::{AssetScanError, ImportContext, ImportDependencyIo, MODEL_IMPORTER};
 use nara_core::{AssetId, vfs::DirAssetSource};
 #[cfg(feature = "baozi-importer")]
 use nara_import_baozi::{BaoziImportSettings, ModelImportReport, ModelImportWarning};
@@ -21,8 +21,7 @@ use crate::{
     baked_scene::{DeliveryScene, SceneFiles, SceneFreshness},
     diagnostics::Diagnostic,
     project::{
-        AssetSelection, ProjectCheckError, read_manifest_config, resolve_delivery_asset,
-        select_asset,
+        AssetSelection, AuthoringSession, ProjectCheckError, resolve_delivery_asset, select_asset,
     },
     schema::{SCHEMA_CACHE_PATH, builtin_scene_catalog, read_schema_cache, scene_schema_refs},
 };
@@ -64,7 +63,13 @@ impl From<Diagnostic> for InspectError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("delivery inspection cancelled")]
+pub struct Cancelled;
+
 pub struct Inspection {
+    #[cfg(feature = "delivery")]
+    pub(crate) importers: std::sync::Arc<nara_asset::ImporterRegistry>,
     directory: DirAssetSource,
     scan: AssetScanReport,
     asset_root: AssetSourcePath,
@@ -100,15 +105,13 @@ impl DeliveryDependencyReport {
 }
 
 impl Inspection {
-    pub(crate) fn from_scan(
-        directory: DirAssetSource,
-        scan: AssetScanReport,
-        asset_root: AssetSourcePath,
-    ) -> Self {
+    pub(crate) fn from_scan(session: &AuthoringSession, scan: AssetScanReport) -> Self {
         Self {
-            directory,
+            directory: session.directory().clone(),
+            asset_root: session.asset_root().clone(),
+            #[cfg(feature = "delivery")]
+            importers: session.importers.clone(),
             scan,
-            asset_root,
             document_hashes: BTreeMap::new(),
         }
     }
@@ -132,31 +135,15 @@ impl Inspection {
     }
 
     pub fn open(project_dir: &Path) -> Result<Self, InspectError> {
-        let manifest =
-            read_manifest_config(project_dir).map_err(|error| Diagnostic::from(&error))?;
-        Self::scan(project_dir, &manifest)
+        AuthoringSession::open(project_dir)
+            .map_err(|error| Diagnostic::from(&error))?
+            .inspect()
     }
 
     pub fn scan(project_dir: &Path, manifest: &ProjectManifest) -> Result<Self, InspectError> {
-        let asset_root = AssetSourcePath::new(manifest.paths.assets.as_str()).map_err(|_| {
-            Diagnostic::from(&ProjectCheckError::AssetDirectory(
-                manifest.paths.assets.clone(),
-            ))
-        })?;
-        let directory = DirAssetSource::new(project_dir).map_err(|source| {
-            Diagnostic::from(&AssetScanError::Io {
-                operation: "open project directory",
-                path: project_dir.to_owned(),
-                source,
-            })
-        })?;
-        let scan = ProjectAssetDatabase::scan_read_only_with_options(
-            &directory,
-            std::slice::from_ref(&asset_root),
-            &(&manifest.paths).into(),
-        )
-        .map_err(|error| Diagnostic::from(&error))?;
-        Ok(Self::from_scan(directory, scan, asset_root))
+        AuthoringSession::from_manifest(project_dir, manifest.clone())
+            .map_err(|error| Diagnostic::from(&error))?
+            .inspect()
     }
 
     /// Pins scene and prefab contents to the inventory's byte counts for a Verify run.
@@ -327,8 +314,7 @@ impl Inspection {
 
             static TARGET: OnceLock<String> = OnceLock::new();
             crate::baked_scene::BakeValidation {
-                importers: crate::delivery::stock_importers()
-                    .map_err(|error| Diagnostic::from(&error))?,
+                importers: &self.importers,
                 target: TARGET.get_or_init(nara_asset::cook::host_import_target),
                 inspecting: true,
             }
@@ -350,6 +336,21 @@ impl Inspection {
         additional: &[IndexedAsset<'_>],
         catalog: Option<&ComponentSchemaCatalog>,
     ) -> DeliveryDependencyReport {
+        self.delivery_dependencies_cancellable(profile, additional, catalog, None)
+            .expect("no cancellation signal")
+    }
+
+    pub fn delivery_dependencies_cancellable(
+        &self,
+        profile: Option<&nara_manifest::ProjectDelivery>,
+        additional: &[IndexedAsset<'_>],
+        catalog: Option<&ComponentSchemaCatalog>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<DeliveryDependencyReport, Cancelled> {
+        let stop = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+        if stop() {
+            return Err(Cancelled);
+        }
         let mut report = DeliveryDependencyReport::default();
         #[cfg(feature = "delivery")]
         if let Some(catalog) = catalog {
@@ -359,11 +360,13 @@ impl Inspection {
                 additional,
                 catalog,
                 &mut report.diagnostics,
+                &mut { stop },
             ) {
+                Err(crate::delivery::DeliveryError::Interrupted) => return Err(Cancelled),
                 Ok(scenes) => report.scenes = scenes,
                 Err(error) => report.diagnostics.push(Diagnostic::from(&error)),
             }
-            return report;
+            return Ok(report);
         }
 
         let pinned = profile.map_or(&[][..], |profile| profile.pinned_baked_scenes.as_slice());
@@ -372,6 +375,9 @@ impl Inspection {
             .into_iter()
             .flat_map(crate::project::delivery_entries)
         {
+            if stop() {
+                return Err(Cancelled);
+            }
             match self.resolve_delivery(field.as_str(), entry) {
                 Ok(asset) if field.checks_scene_freshness(asset.meta().importer()) => {
                     assets.push(asset)
@@ -380,14 +386,19 @@ impl Inspection {
                 Err(error) => report.diagnostics.extend_from_slice(error.diagnostics()),
             }
         }
-        assets.extend(
-            additional
-                .iter()
-                .copied()
-                .filter(|asset| asset.meta().importer() == BAKED_SCENE_IMPORTER),
-        );
+        for &asset in additional {
+            if stop() {
+                return Err(Cancelled);
+            }
+            if asset.meta().importer() == BAKED_SCENE_IMPORTER {
+                assets.push(asset);
+            }
+        }
         let mut seen = std::collections::BTreeSet::new();
         for asset in assets.into_iter().filter(|asset| seen.insert(asset.id())) {
+            if stop() {
+                return Err(Cancelled);
+            }
             match self.delivery_scene(asset, pinned, catalog) {
                 Ok(scene) => {
                     report.diagnostics.extend(scene.diagnostic());
@@ -396,7 +407,7 @@ impl Inspection {
                 Err(error) => report.diagnostics.extend_from_slice(error.diagnostics()),
             }
         }
-        report
+        Ok(report)
     }
 
     pub fn diagnostics(&self) -> Vec<Diagnostic> {

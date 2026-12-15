@@ -14,14 +14,12 @@ mod tests;
 use std::collections::BTreeSet;
 use std::{borrow::Cow, collections::BTreeMap, path::Path};
 
-#[cfg(feature = "replay")]
-use nara_asset::ImporterRegistry;
 use nara_asset::{AssetProductRef, MODEL_IMPORTER, NpakEntryKind};
 use nara_cook::baked_scene::DeliveryScene;
 #[cfg(feature = "replay")]
 use nara_cook::baked_scene::SceneFreshness;
 #[cfg(feature = "replay")]
-use nara_cook::check::{check_inventory, inspection_importers};
+use nara_cook::check::check_inventory;
 use nara_cook::schema::SCHEMA_CACHE_PATH;
 pub use nara_cook::source::InspectError;
 use nara_cook::source::{
@@ -207,13 +205,11 @@ pub struct ModelAnimationInspection {
 
 /// A read-only snapshot of the project settings and asset inventory used by inspection.
 pub(super) struct InspectionContext {
-    pub(super) manifest: ProjectManifest,
+    session: super::AuthoringSession,
     index: Inspection,
     schema_cache: SchemaCacheInspection,
     schema_diagnostics: Vec<Diagnostic>,
     catalog: Result<Cow<'static, ComponentSchemaCatalog>, InspectError>,
-    #[cfg(feature = "replay")]
-    importers: ImporterRegistry,
 }
 
 impl InspectionContext {
@@ -226,7 +222,9 @@ impl InspectionContext {
         project: &Path,
         manifest: ProjectManifest,
     ) -> Result<Self, InspectError> {
-        let index = Inspection::scan(project, &manifest)?;
+        let session = super::AuthoringSession::from_manifest(project, manifest)
+            .map_err(|error| Diagnostic::from(&error))?;
+        let index = session.inspect()?;
         let mut schema_diagnostics = Vec::new();
         let cached = cached_schema(project, &mut schema_diagnostics);
         let schema_cache = SchemaCacheInspection {
@@ -238,13 +236,11 @@ impl InspectionContext {
         };
         let catalog = inspection_catalog_with_cache(cached.as_ref());
         Ok(Self {
-            manifest,
+            session,
             index,
             schema_cache,
             schema_diagnostics,
             catalog,
-            #[cfg(feature = "replay")]
-            importers: inspection_importers().map_err(|error| Diagnostic::from(&error))?,
         })
     }
 
@@ -258,7 +254,12 @@ impl InspectionContext {
         &self,
         project: &Path,
     ) -> Result<Vec<Diagnostic>, super::ProjectCheckError> {
-        check_inventory(project, &self.manifest, &self.index, &self.importers)
+        check_inventory(
+            project,
+            self.session.manifest(),
+            &self.index,
+            self.session.importers(),
+        )
     }
 
     pub(super) fn inventory(
@@ -266,7 +267,7 @@ impl InspectionContext {
         project: &Path,
         selected: Option<&str>,
     ) -> Result<ProjectInspection, InspectError> {
-        let manifest = &self.manifest;
+        let manifest = self.session.manifest();
         let index = &self.index;
         let cargo = CargoPackage::read(project).map_err(|error| Diagnostic::from(&error))?;
         let mut diagnostics = index.diagnostics();
@@ -308,7 +309,8 @@ impl InspectionContext {
 
     fn delivery_scene(&self, asset: IndexedAsset<'_>) -> Result<DeliveryScene, InspectError> {
         let pinned = self
-            .manifest
+            .session
+            .manifest()
             .delivery
             .as_ref()
             .map_or(&[][..], |profile| profile.pinned_baked_scenes.as_slice());
@@ -319,7 +321,7 @@ impl InspectionContext {
     pub(super) fn delivery_dependencies(&self, selected: Option<&str>) -> DeliveryDependencyReport {
         let asset = selected.and_then(|target| self.index.resolve_scoped(target).ok());
         self.index.delivery_dependencies(
-            self.manifest.delivery.as_ref(),
+            self.session.manifest().delivery.as_ref(),
             asset.as_slice(),
             self.catalog.as_deref().ok(),
         )
@@ -328,7 +330,8 @@ impl InspectionContext {
     #[cfg(feature = "replay")]
     pub(super) fn entry_scene_selectors(&self) -> Option<Vec<String>> {
         let profile = self
-            .manifest
+            .session
+            .manifest()
             .delivery
             .as_ref()
             .filter(|profile| !profile.scenes.is_empty())?;

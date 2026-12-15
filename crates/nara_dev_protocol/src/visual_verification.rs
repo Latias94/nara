@@ -167,6 +167,7 @@ pub struct CaptureSettings {
     pub probes: BTreeSet<VisualProbe>,
     pub default_light: bool,
     pub require_gi: bool,
+    pub strict: bool,
     pub conversion: ColorConversion,
     pub backend: Backend,
     pub compare: Option<PathBuf>,
@@ -188,6 +189,7 @@ impl Default for CaptureSettings {
             probes: BTreeSet::new(),
             default_light: false,
             require_gi: false,
+            strict: false,
             conversion: ColorConversion::Straight,
             backend: Backend::Auto,
             compare: None,
@@ -213,6 +215,30 @@ impl std::fmt::Display for InvalidCaptureDuration {
 }
 
 impl std::error::Error for InvalidCaptureDuration {}
+
+/// Invalid request fields, including values supplied directly by an IPC client.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CaptureValidationError {
+    Bounds(&'static str),
+    Timeout,
+    Output,
+    Budget,
+    Camera(String),
+    Comparison(&'static str),
+}
+
+impl std::fmt::Display for CaptureValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bounds(message) | Self::Comparison(message) => f.write_str(message),
+            Self::Timeout => f.write_str("timeout_secs must be in 1..=3600"),
+            Self::Output => f.write_str("capture output must have a .png extension"),
+            Self::Budget => f.write_str("--budget cannot be combined with PNG output, comparisons, AOVs, GI requirements or visual probes"),
+            Self::Camera(message) => f.write_str(message),
+        }
+    }
+}
+impl std::error::Error for CaptureValidationError {}
 
 impl CaptureSettings {
     pub const MAX_CAMERAS: usize = 16;
@@ -244,6 +270,8 @@ impl CaptureSettings {
 
     /// Validates every generated output against the same protected paths as the primary PNG.
     pub fn output_plan(&self, out: &Path, protected: &[&Path]) -> io::Result<CaptureOutputPlan> {
+        self.validate_request(None, Some(out), false)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let primary = validate_png_output(out, protected)?;
         let mut views = Vec::with_capacity(self.view_count());
         for index in 0..self.view_count() {
@@ -274,6 +302,10 @@ impl CaptureSettings {
         arguments: &mut impl Iterator<Item = OsString>,
     ) -> Result<(), String> {
         match flag {
+            "--strict" => {
+                self.strict = true;
+                return Ok(());
+            }
             "--default-light" => {
                 self.default_light = true;
                 return Ok(());
@@ -314,12 +346,12 @@ impl CaptureSettings {
             .ok_or_else(|| format!("{flag} requires a UTF-8 value"))?;
         let invalid = || format!("invalid value {value:?} for {flag}");
         match flag {
-            "--width" => self.width = number_in(flag, value, 1, 4096)?,
-            "--height" => self.height = number_in(flag, value, 1, 4096)?,
-            "--steps" => self.steps = number_in(flag, value, 0, 10_000)?,
-            "--frames" => self.frames = number_in(flag, value, 1, 120)?,
+            "--width" => self.width = value.parse().map_err(|_| invalid())?,
+            "--height" => self.height = value.parse().map_err(|_| invalid())?,
+            "--steps" => self.steps = value.parse().map_err(|_| invalid())?,
+            "--frames" => self.frames = value.parse().map_err(|_| invalid())?,
             "--fixed-dt-ms" => self
-                .set_fixed_dt_ms(number_in(flag, value, 0.1, 1000.0)?)
+                .set_fixed_dt_ms(value.parse().map_err(|_| invalid())?)
                 .map_err(|error| error.to_string())?,
             "--camera" => {
                 if self.cameras.len() >= Self::MAX_CAMERAS {
@@ -383,10 +415,10 @@ impl CaptureSettings {
                 self.budget.max_channel_diff = Some(value.parse().map_err(|_| invalid())?)
             }
             "--max-mean-abs-error" => {
-                self.budget.max_mean_abs_error = Some(number_in(flag, value, 0.0, 255.0)?)
+                self.budget.max_mean_abs_error = Some(value.parse().map_err(|_| invalid())?)
             }
             "--max-outlier-ratio" => {
-                self.budget.max_outlier_ratio = Some(number_in(flag, value, 0.0, 1.0)?)
+                self.budget.max_outlier_ratio = Some(value.parse().map_err(|_| invalid())?)
             }
             _ => return Err(invalid()),
         }
@@ -394,8 +426,84 @@ impl CaptureSettings {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_request(None, None, false)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Validate the settings and any enclosing request fields before opening files or starting a helper.
+    /// The supervisor owns the timeout. Filesystem alias checks remain in `output_plan`.
+    pub fn validate_request(
+        &self,
+        timeout: Option<Duration>,
+        out: Option<&Path>,
+        budget: bool,
+    ) -> Result<(), CaptureValidationError> {
+        use CaptureValidationError as Error;
+        for (valid, message) in [
+            (
+                (1..=4096).contains(&self.width),
+                "--width requires a number in 1..=4096",
+            ),
+            (
+                (1..=4096).contains(&self.height),
+                "--height requires a number in 1..=4096",
+            ),
+            (
+                self.steps <= 10_000,
+                "--steps requires a number in 0..=10000",
+            ),
+            (
+                (1..=120).contains(&self.frames),
+                "--frames requires a number in 1..=120",
+            ),
+            (
+                self.fixed_dt
+                    .is_none_or(|(ms, _)| (0.1..=1000.0).contains(&ms)),
+                "--fixed-dt-ms requires a number in 0.1..=1000",
+            ),
+            (
+                self.budget
+                    .max_mean_abs_error
+                    .is_none_or(|v| (0.0..=255.0).contains(&v)),
+                "--max-mean-abs-error requires a number in 0..=255",
+            ),
+            (
+                self.budget
+                    .max_outlier_ratio
+                    .is_none_or(|v| (0.0..=1.0).contains(&v)),
+                "--max-outlier-ratio requires a number in 0..=1",
+            ),
+            (
+                self.view_count() <= Self::MAX_CAMERAS,
+                "at most 16 cameras can be captured",
+            ),
+        ] {
+            if !valid {
+                return Err(Error::Bounds(message));
+            }
+        }
+        if timeout
+            .is_some_and(|v| !(Duration::from_secs(1)..=Duration::from_secs(3600)).contains(&v))
+        {
+            return Err(Error::Timeout);
+        }
+        if budget
+            && (out.is_some()
+                || self.require_gi
+                || self.compare.is_some()
+                || !self.aovs.is_empty()
+                || !self.probes.is_empty())
+        {
+            return Err(Error::Budget);
+        }
+        if out.is_some_and(|path| !output::is_png_path(path)) {
+            return Err(Error::Output);
+        }
+
         if self.camera.is_some() && !self.cameras.is_empty() {
-            return Err("use --camera or a single --camera-2d / --camera-3d override".into());
+            return Err(Error::Camera(
+                "use --camera or a single --camera-2d / --camera-3d override".into(),
+            ));
         }
         for camera in self
             .camera
@@ -406,14 +514,18 @@ impl CaptureSettings {
             }))
         {
             if let CameraOverride::TwoD { zoom, .. } = camera {
-                viewport_height(self.height, zoom)?;
+                viewport_height(self.height, zoom).map_err(Error::Camera)?;
             }
         }
         if self.compare.is_some() && !self.budget.has_limit() {
-            return Err("--compare requires an explicit --max-channel-diff, --max-mean-abs-error, or --max-outlier-ratio".into());
+            return Err(Error::Comparison(
+                "--compare requires an explicit --max-channel-diff, --max-mean-abs-error, or --max-outlier-ratio",
+            ));
         }
         if self.compare.is_none() && (self.budget.has_limit() || self.explicit_channel_tolerance) {
-            return Err("comparison tolerances require --compare <ref.png>".into());
+            return Err(Error::Comparison(
+                "comparison tolerances require --compare <ref.png>",
+            ));
         }
         Ok(())
     }
@@ -459,6 +571,9 @@ impl CaptureSettings {
         }
         if let Some(path) = compare {
             arguments.extend(["--compare".into(), path.as_os_str().to_owned()]);
+        }
+        if self.strict {
+            arguments.push("--strict".into());
         }
         if self.default_light {
             arguments.push("--default-light".into());
@@ -523,26 +638,6 @@ pub fn viewport_height(height: u32, zoom: f32) -> Result<f32, String> {
     }
 }
 
-fn number_in<T: std::str::FromStr + PartialOrd + std::fmt::Display>(
-    flag: &str,
-    input: &str,
-    min: T,
-    max: T,
-) -> Result<T, String> {
-    let bounds = min..=max;
-    input
-        .parse()
-        .ok()
-        .filter(|number| bounds.contains(number))
-        .ok_or_else(|| {
-            format!(
-                "{flag} requires a number in {}..={}",
-                bounds.start(),
-                bounds.end()
-            )
-        })
-}
-
 fn coordinates<const COUNT: usize>(input: &str) -> Option<[f32; COUNT]> {
     let mut result = [0.0; COUNT];
     let mut fields = input.split(',');
@@ -584,7 +679,11 @@ fn camera_3d(value: &str) -> Result<CameraOverride, String> {
     if eye == target {
         return Err("--camera-3d eye and target must be different".into());
     }
-    let fov_deg = number_in::<f32>("--camera-3d fov_deg", fov, 1.0, 170.0)?;
+    let fov_deg = fov
+        .parse::<f32>()
+        .ok()
+        .filter(|v| (1.0..=170.0).contains(v))
+        .ok_or("--camera-3d fov_deg requires a number in 1..=170")?;
     Ok(CameraOverride::ThreeD {
         eye,
         target,
@@ -1058,6 +1157,31 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn typed_capture_bounds_cover_programmatic_requests() {
+        let mut settings = CaptureSettings::default();
+        assert_eq!(
+            settings.validate_request(Some(Duration::ZERO), None, false),
+            Err(CaptureValidationError::Timeout)
+        );
+        assert_eq!(
+            settings.validate_request(None, Some(Path::new("bad.jpg")), false),
+            Err(CaptureValidationError::Output)
+        );
+        settings.frames = 121;
+        assert!(settings.validate().is_err());
+        settings.frames = 120;
+        settings.compare = Some("ref.png".into());
+        settings.budget.max_mean_abs_error = Some(f64::NAN);
+        assert!(settings.validate().is_err());
+        settings.budget.max_mean_abs_error = Some(0.5);
+        assert!(settings.validate().is_ok());
+        assert_eq!(
+            settings.validate_request(None, None, true),
+            Err(CaptureValidationError::Budget)
+        );
+    }
 
     #[test]
     fn fixed_step_rejects_invalid_and_unrepresentable_durations() {

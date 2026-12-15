@@ -9,7 +9,6 @@ use nara_asset::{
     RuntimeAssetSource,
 };
 use nara_core::AssetId;
-use nara_manifest::{ProjectManifest, ProjectPaths};
 use nara_reflect::{ComponentCodecError, ComponentSchemaCatalog};
 use nara_scene::{
     authoring::{SceneDocument, SceneDocumentError},
@@ -17,10 +16,10 @@ use nara_scene::{
 };
 use thiserror::Error;
 
-use crate::source::{InspectError, Inspection};
+use crate::source::InspectError;
 
-use super::{project_preview_importers, project_scene_schemas};
-use crate::project::{ProjectCheckError, read_manifest_config, read_project_paths};
+use super::{preview_importers, project_scene_schemas};
+use crate::project::{AuthoringSession, ProjectCheckError, read_project_paths};
 
 #[derive(Debug, Error)]
 pub enum PreviewMountError {
@@ -55,8 +54,7 @@ pub fn mount_project_source(
     project: &Path,
     schemas: &ComponentSchemaCatalog,
 ) -> Result<RuntimeAssetSource, PreviewMountError> {
-    let paths = read_project_paths(project)?;
-    mount_source(project, &paths, schemas)
+    mount_source(&AuthoringSession::open(project)?, schemas)
 }
 
 /// Mounts the authored project and resolves its configured entry scene.
@@ -64,36 +62,33 @@ pub fn mount_project_entry_scene(
     project: &Path,
     schemas: &ComponentSchemaCatalog,
 ) -> Result<(RuntimeAssetSource, AssetId), PreviewMountError> {
-    let manifest = read_manifest_config(project)?;
-    let entry = resolve_entry_scene(project, &manifest)?;
-    Ok((mount_source(project, &manifest.paths, schemas)?, entry))
+    let session = AuthoringSession::open(project)?;
+    let entry = resolve_entry_scene(&session)?;
+    Ok((mount_source(&session, schemas)?, entry))
 }
 
 fn mount_source(
-    project: &Path,
-    paths: &ProjectPaths,
+    session: &AuthoringSession,
     schemas: &ComponentSchemaCatalog,
 ) -> Result<RuntimeAssetSource, PreviewMountError> {
     Ok(
         RuntimeAssetSource::from_project_dir_with_cache_and_scan_options(
-            project,
-            &paths.assets,
-            project_preview_importers(schemas)?,
-            paths.into(),
+            session.project(),
+            &session.paths().assets,
+            preview_importers(session.importers().clone(), schemas)?,
+            session.scan_options().clone(),
         )?,
     )
 }
 
-fn resolve_entry_scene(
-    project: &Path,
-    manifest: &ProjectManifest,
-) -> Result<AssetId, PreviewMountError> {
-    let entry = manifest
+fn resolve_entry_scene(session: &AuthoringSession) -> Result<AssetId, PreviewMountError> {
+    let entry = session
+        .manifest()
         .delivery
         .as_ref()
         .and_then(|delivery| delivery.entry_scene())
         .ok_or(PreviewMountError::MissingEntryScene)?;
-    let inspection = Inspection::scan(project, manifest)?;
+    let inspection = session.inspect()?;
     Ok(inspection.resolve_scene(&entry.to_string())?.authored_asset)
 }
 
@@ -104,13 +99,12 @@ pub fn mount_scene_snapshot(
     snapshot: &Path,
     schemas: &ComponentSchemaCatalog,
 ) -> Result<(RuntimeAssetSource, AssetId), PreviewMountError> {
-    let manifest = read_manifest_config(project)?;
-    let entry = resolve_entry_scene(project, &manifest)?;
-    let paths = &manifest.paths;
+    let session = AuthoringSession::open(project)?;
+    let entry = resolve_entry_scene(&session)?;
     let authored = RuntimeAssetSource::from_project_dir_with_scan_options(
         project,
-        &paths.assets,
-        paths.into(),
+        &session.paths().assets,
+        session.scan_options().clone(),
     )?;
     let backend = authored.backend();
     let catalog = project_scene_schemas(schemas)?;
@@ -134,7 +128,7 @@ pub fn mount_scene_snapshot(
             )?)
         },
     )?;
-    let source = mount_source(project, paths, schemas)?;
+    let source = mount_source(&session, schemas)?;
     Ok((
         source.with_product_overrides(
             [(

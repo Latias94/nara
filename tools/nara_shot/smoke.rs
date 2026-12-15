@@ -164,7 +164,14 @@ fn captures_pixels_from_cooked_nms2_with_no_skipped_content() {
     let report = capture_archive(
         &archive,
         &out,
-        &["--width", "64", "--height", "64", "--require-gi"],
+        &[
+            "--width",
+            "64",
+            "--height",
+            "64",
+            "--require-gi",
+            "--strict",
+        ],
     )
     .unwrap();
     assert!(report.ok, "{:?}", report.diagnostics);

@@ -159,6 +159,24 @@ fn publishes_immutable_packs_before_exposing_a_deterministic_manifest() {
     assert!(!root.join("game.npak").exists());
     let manifest = &first_publish.manifest;
     assert_eq!(manifest.schema_version(), 1);
+    let mut seen = BTreeMap::new();
+    crate::delivery::inspect_manifest_metadata(
+        root,
+        manifest,
+        None,
+        |segment, descriptor, entry| {
+            assert_eq!(manifest.descriptor(segment), Some(descriptor));
+            seen.insert(
+                entry.reference(),
+                AssetSegmentProduct {
+                    segment,
+                    kind: entry.kind,
+                },
+            );
+        },
+    )
+    .unwrap();
+    assert_eq!(&seen, manifest.index());
     for (id, descriptor) in std::iter::once(manifest.boot())
         .chain(manifest.segments())
         .enumerate()

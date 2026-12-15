@@ -9,7 +9,7 @@ Usage: nara-shot --archive <path.npak> --out <image.png> [options]
        nara-shot --budget --json [--strict] [--archive <path.npak>] [--scene <path|uuid>] [options]
   --budget                          Sample offscreen runtime budgets after warmup.
                                     Uses .nara/game.npak and 20 samples by default. --frames overrides.
-  --strict                          Fail the budget capture if components or dependencies are skipped.
+  --strict                          Reject blank or corrupt PNGs. In budget mode reject skipped components or dependencies.
   --scene <uuid|archive-path>       Select a scene. Omit for a single-scene archive.
   --width <px> --height <px>        Target dimensions (default 1280 x 720).
   --steps <n> --frames <n>          Fixed steps and render frames (default 1 each).
@@ -84,7 +84,7 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
             return Err(format!("repeated option {flag}"));
         }
         match flag.as_str() {
-            "--json" | "--strict" => continue,
+            "--json" => continue,
             "--budget" => budget = true,
             "--archive" | "--out" | "--scene" => {
                 let value = arguments
@@ -111,27 +111,13 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
     if budget && !seen.contains("--frames") {
         settings.frames = 20;
     }
-    settings.validate()?;
-    let strict = seen.contains("--strict");
-    if strict && !budget {
-        return Err("--strict requires --budget".into());
-    }
+    settings
+        .validate_request(None, out.as_deref(), budget)
+        .map_err(|e| e.to_string())?;
     if budget {
+        let strict = settings.strict;
         if !seen.contains("--json") {
             return Err("--budget requires --json".into());
-        }
-        if settings.require_gi {
-            return Err("--require-gi requires a PNG capture".into());
-        }
-        if out.is_some()
-            || settings.compare.is_some()
-            || !settings.aovs.is_empty()
-            || !settings.probes.is_empty()
-        {
-            return Err(
-                "--budget cannot be combined with PNG output, comparisons, AOVs, or visual probes"
-                    .into(),
-            );
         }
         return Ok(Command::Budget(
             Box::new(Options {
@@ -164,6 +150,18 @@ mod tests {
                 .map(Into::into)
                 .collect(),
         )
+    }
+
+    #[test]
+    fn strict_is_supported_for_png_and_budget() {
+        assert!(
+            matches!(capture(&["--strict"]), Ok(Command::Capture(options, _)) if options.strict)
+        );
+        assert!(matches!(
+            parse(["--budget", "--json", "--strict"].map(Into::into).into()),
+            Ok(Command::Budget(_, true))
+        ));
+        assert!(capture(&["--strict", "--strict"]).is_err());
     }
 
     #[test]

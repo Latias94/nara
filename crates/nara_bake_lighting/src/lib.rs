@@ -40,6 +40,7 @@ mod light;
 mod model;
 mod output;
 mod texture;
+mod tiles;
 mod trace;
 
 pub use environment::UnbakedEnvironment;
@@ -197,6 +198,17 @@ pub fn bake_project_lighting(
     options: &BakeLightingOptions,
     stop: impl Fn() -> bool,
 ) -> BakeLightingReport {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    bake_project_lighting_with_threads(project, options, threads, stop)
+}
+
+/// As [`bake_project_lighting`], with a worker limit clamped to 1..=32.
+pub fn bake_project_lighting_with_threads(
+    project: &Path,
+    options: &BakeLightingOptions,
+    threads: usize,
+    stop: impl Fn() -> bool,
+) -> BakeLightingReport {
     let started = Instant::now();
     let mode = match options.mode {
         BakeLightingMode::Indirect if options.include_direct => BakeLightingMode::Static,
@@ -232,7 +244,7 @@ pub fn bake_project_lighting(
             ),
         ));
     }
-    match bake(project, options, &stop, &mut report) {
+    match bake(project, options, threads, &stop, &mut report) {
         Ok(()) => {}
         Err(BakeError::Interrupted) => {
             report.interrupted = true;
@@ -257,6 +269,7 @@ pub fn bake_project_lighting(
 fn bake(
     project: &Path,
     options: &BakeLightingOptions,
+    threads: usize,
     stop: &impl Fn() -> bool,
     report: &mut BakeLightingReport,
 ) -> Result<(), BakeError> {
@@ -353,6 +366,7 @@ fn bake(
                 &mut products,
                 report,
                 options.pin_baked,
+                threads,
                 stop,
             )?;
             let pinned = options.pin_baked
@@ -521,6 +535,7 @@ fn bake_scene(
     products: &mut input::Products<'_>,
     report: &BakeLightingReport,
     pinned: bool,
+    threads: usize,
     stop: &impl Fn() -> bool,
 ) -> Result<SceneBake, BakeError> {
     products.begin_scene();
@@ -598,24 +613,26 @@ fn bake_scene(
         .into_iter()
         .partition(|probe| environments[&probe.layers].replaces_diffuse_ibl());
     summary.probe_count = probes.len();
-    let tracer = trace::Tracer::new(
-        triangles,
-        lights,
-        ambient,
-        report.samples,
-        report.bounces,
-        report.include_direct,
-    );
+    let tracer = (!report.dry_run).then(|| {
+        trace::Tracer::new(
+            triangles,
+            lights,
+            ambient,
+            report.samples,
+            report.bounces,
+            report.include_direct,
+            threads,
+        )
+    });
     let mut bound = BTreeSet::new();
     let mut retained_lights = BTreeSet::new();
     let mut baked_layers = RenderLayers::NONE;
     for ((key, faces), layout) in pages.into_iter().zip(page_layouts) {
         let baked = atlas::bake(
-            &tracer,
+            tracer.as_ref(),
             &faces,
             &environments,
             report.effective_atlas_size,
-            report.dry_run,
             layout,
             stop,
         )?;
@@ -663,9 +680,9 @@ fn bake_scene(
             strip.push((row, component));
         }
     }
-    if report.dry_run {
+    let Some(tracer) = tracer else {
         return Ok(summary);
-    }
+    };
     let stripped_layers = if report.include_direct {
         baked_layers
     } else {
@@ -701,25 +718,27 @@ fn bake_scene(
         }
         document.entities[row].set(&component)?;
     }
-    for input::Probe {
-        row,
-        position,
-        layers,
-        mut component,
-    } in probes
-    {
-        if stop() {
-            return Err(BakeError::Interrupted);
-        }
-        component.sh = tracer.probe(
-            position,
-            row as u64,
-            layers,
-            stripped_layers,
-            &environments[&layers],
-            stop,
-        )?;
-        document.entities[row].set(&component)?;
+    let mut probes = probes;
+    tiles::run(
+        probes.chunks_mut(4),
+        tracer.threads,
+        stop,
+        |_, tile, cancelled| {
+            for probe in tile {
+                probe.component.sh = tracer.probe(
+                    probe.position,
+                    probe.row as u64,
+                    probe.layers,
+                    stripped_layers,
+                    &environments[&probe.layers],
+                    cancelled,
+                )?;
+            }
+            Ok(())
+        },
+    )?;
+    for probe in probes {
+        document.entities[probe.row].set(&probe.component)?;
     }
     let mut stripped = BTreeSet::new();
     for (row, component) in strip {

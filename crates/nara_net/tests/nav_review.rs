@@ -130,6 +130,27 @@ mod two_d {
         .unwrap()
     }
 
+    #[test]
+    fn static_mesh_digest_survives_checkpoints_and_tracks_replacement() {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, InputPlugin, Nav2dPlugin))
+            .unwrap();
+        app.insert_resource(NavMesh2dQuery::new(Arc::new(mesh(100.))).unwrap())
+            .unwrap();
+        let mut runner = RollbackWorldRunner::new(app).unwrap();
+        let original = runner.canonical_digest().unwrap();
+        let saved = runner.capture_checkpoint().unwrap();
+        assert_eq!(runner.canonical_digest().unwrap(), original);
+        runner
+            .app_mut()
+            .world_mut()
+            .unwrap()
+            .insert_resource(NavMesh2dQuery::new(Arc::new(mesh(200.))).unwrap());
+        assert_ne!(runner.canonical_digest().unwrap(), original);
+        runner.restore_checkpoint(&saved).unwrap();
+        assert_eq!(runner.canonical_digest().unwrap(), original);
+    }
+
     fn run(late: bool, acceleration: f32) -> (u32, u32, [u8; 32]) {
         let mut app = App::new();
         app.add_plugins((AssetPlugin, InputPlugin, Nav2dPlugin))

@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::{
     diagnostics::{Diagnostic, DiagnosticSeverity},
-    project::{CargoPackage, ProjectCheckError, read_manifest_config, resolve_delivery_asset},
+    project::{AuthoringSession, CargoPackage, ProjectCheckError, resolve_delivery_asset},
     source::{IndexedAsset, Inspection},
 };
 use nara_asset::source::ProjectAssetSource;
@@ -32,26 +32,19 @@ pub fn check_project_with_options(
     project_dir: &Path,
     options: CheckOptions,
 ) -> Result<Vec<Diagnostic>, ProjectCheckError> {
-    let manifest = read_manifest_config(project_dir)?;
+    let session = AuthoringSession::open(project_dir)?;
+    let manifest = session.manifest();
     CargoPackage::read(project_dir)?;
-    let root = AssetSourcePath::new(manifest.paths.assets.as_str())
-        .map_err(|_| ProjectCheckError::AssetDirectory(manifest.paths.assets.clone()))?;
-    let roots = std::slice::from_ref(&root);
-    let scan_options = (&manifest.paths).into();
-    let source = DirAssetSource::new(project_dir).map_err(|source| AssetScanError::Io {
-        operation: "open project directory",
-        path: project_dir.to_owned(),
-        source,
-    })?;
-    let before = ProjectAssetDatabase::scan_read_only_with_options(&source, roots, &scan_options)?;
+    let root = session.asset_root();
+    let before = session.scan()?;
     let mut diagnostics = Vec::new();
     let scan = if options.fix_sidecars {
-        #[cfg(feature = "delivery")]
-        let importers = crate::delivery::default_importers()?;
-        #[cfg(not(feature = "delivery"))]
-        let importers = nara_asset::ImporterRegistry::default();
-        let scan =
-            ProjectAssetDatabase::discover_sidecars(project_dir, roots, &scan_options, &importers)?;
+        let scan = ProjectAssetDatabase::discover_sidecars(
+            project_dir,
+            std::slice::from_ref(root),
+            session.scan_options(),
+            session.importers(),
+        )?;
         diagnostics.extend(scan.database.records().filter_map(|record| {
             let path = record.path();
             if before.database.record_for_path(path).is_some() {
@@ -75,13 +68,13 @@ pub fn check_project_with_options(
     };
     diagnostics.extend(check_assets(
         project_dir,
-        &manifest,
-        &root,
+        manifest,
+        root,
         &scan,
-        &inspection_importers()?,
+        session.importers(),
     )?);
     if let Some(profile) = &manifest.delivery {
-        let index = Inspection::from_scan(source, scan, root);
+        let index = Inspection::from_scan(&session, scan);
         let catalog = crate::source::inspection_catalog(project_dir, &mut diagnostics);
         if let Err(error) = &catalog {
             diagnostics.extend_from_slice(error.diagnostics());

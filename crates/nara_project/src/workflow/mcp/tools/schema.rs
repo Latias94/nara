@@ -295,6 +295,7 @@ fn shot(scene: Value) -> Value {
             "aovs": { "type": "array", "items": { "enum": ["3d.depth", "3d.normal", "entity_id"] } },
             "probes": { "type": "array", "items": { "enum": ["zfight", "missing_mat", "luma_hist"] } },
             "default_light": { "type": "boolean" },
+            "strict": { "type": "boolean", "default": false, "description": "Reject blank or corrupt color PNGs" },
             "require_gi": { "type": "boolean", "default": false, "description": "Fail the capture when any requested 3D GI effect or explicit lightmap binding degrades" },
             "color_conversion": { "enum": ["srgb-straight", "srgb-opaque"] },
             "backend": { "enum": ["auto", "dx12", "vulkan", "metal", "gl"] },

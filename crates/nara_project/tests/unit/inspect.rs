@@ -900,3 +900,66 @@ fn project_and_asset_root_paths_conflict_in_cook_inspect_shot_and_bake() {
     assert_eq!(valid.asset_id.to_string(), SCENE);
     assert_eq!(valid.path, selector);
 }
+
+#[test]
+fn authoring_session_pins_settings_and_rescans_only_visible_sources() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    fs::create_dir(root.join("content")).unwrap();
+    fs::write(
+        root.join("nara.toml"),
+        "[project]\nname='Fixture'\nversion='1.0.0'\n\
+         [paths]\nassets='content'\nignore=['content/skip.bin']\n",
+    )
+    .unwrap();
+    let session = crate::AuthoringSession::open(root).unwrap();
+    assert_eq!(session.asset_root().as_str(), "content");
+    assert_eq!(session.scan_options().ignore_patterns, ["content/skip.bin"]);
+    assert!(
+        session
+            .importers()
+            .get(nara_asset::IMAGE_IMPORTER)
+            .is_some()
+    );
+    fs::write(root.join("nara.toml"), "invalid").unwrap();
+    fs::write(root.join("content/skip.bin"), [1]).unwrap();
+    fs::write(root.join("content/live.bin"), [2]).unwrap();
+    fs::write(
+        root.join("content/live.bin.meta"),
+        format!(r#"AssetMeta(id: "{SCENE}", importer: "nara.raw", settings: ())"#),
+    )
+    .unwrap();
+    let index = session.inspect().unwrap();
+    assert!(index.diagnostics().is_empty());
+    assert_eq!(index.scan_report().database.records().count(), 1);
+    assert_eq!(
+        index
+            .scan_report()
+            .database
+            .records()
+            .next()
+            .unwrap()
+            .path()
+            .as_str(),
+        "content/live.bin"
+    );
+}
+
+#[test]
+fn authoring_session_reports_missing_and_invalid_manifests() {
+    use crate::workflow::ProjectCheckError;
+    let fixture = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        crate::AuthoringSession::open(fixture.path()),
+        Err(ProjectCheckError::Read { .. })
+    ));
+    fs::write(
+        fixture.path().join("nara.toml"),
+        "[project]\nname='Fixture'\nversion='1.0.0'\n[paths]\nassets='../outside'\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        crate::AuthoringSession::open(fixture.path()),
+        Err(ProjectCheckError::Parse { .. })
+    ));
+}
