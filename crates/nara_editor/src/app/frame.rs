@@ -108,11 +108,16 @@ impl EditorApp {
                 self.viewport.camera_summary(),
             );
 
-            let status = if let Some(err) = &self.viewport.last_error {
+            let mut status = if let Some(err) = &self.viewport.last_error {
                 format!("Viewport error: {err}")
             } else {
                 ws.delivery_summary()
             };
+            let proposals = ws.documents.queued_proposals().len();
+            if proposals != 0 {
+                use std::fmt::Write as _;
+                let _ = write!(status, " · {proposals} AI proposal(s) to review");
+            }
             set_str(store, "nara.status.text", status);
             let sel_len = ws.session().selection().entities().len();
             set_str(
@@ -131,36 +136,9 @@ impl EditorApp {
             );
         }
 
-        // Close confirmation modal bindings
-        let close_open = self.pending_close.is_some();
-        set_bool(store, "nara.close.open", close_open);
-        if close_open {
-            let has_drafts = self.inspector_panel.has_drafts();
-            let has_dirty = self
-                .workspace
-                .as_ref()
-                .is_some_and(Workspace::has_dirty_documents);
-            set_bool(store, "nara.close.has_drafts", has_drafts);
-            set_bool(store, "nara.close.has_dirty", has_dirty);
-            set_str(
-                store,
-                "nara.close.title",
-                if has_drafts {
-                    "Review Inspector drafts before closing?"
-                } else {
-                    "Save unsaved scene changes before closing?"
-                },
-            );
-            set_str(
-                store,
-                "nara.close.detail",
-                if has_drafts {
-                    "You have uncommitted Inspector text edits. Review or discard them before exiting Nara Editor."
-                } else {
-                    "Save writes all modified scenes and prefabs to disk. Discard closes Nara Editor without saving."
-                },
-            );
-        }
+        self.sync_close(store);
+        self.sync_file_dialog(store);
+        self.sync_proposal_review(store);
 
         // Prefab Apply confirmation modal bindings
         let prefab_open = self.inspector_panel.pending_prefab_apply.is_some();

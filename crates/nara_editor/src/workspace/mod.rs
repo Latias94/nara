@@ -1,6 +1,7 @@
 pub mod hot_reload;
 pub mod jobs;
 mod live;
+mod save;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,8 +14,8 @@ use anyhow::{Context as _, Result};
 use nara_core::{AssetId, DiagnosticSeverity, DocumentId, EntityUuid, Vec2, vfs::VfsPath};
 use nara_editor_core::{
     AssetBrowserModel, AssetKind, CloseRequirements, ConsoleModel, DocumentStamp,
-    DocumentWorkspace, EditorCommand, EditorDocument, EditorProject, EditorRegistry, EditorSession,
-    HierarchyModel, PrefabFieldOverride,
+    DocumentWorkspace, EditorCommand, EditorProject, EditorRegistry, EditorSession, HierarchyModel,
+    PrefabFieldOverride,
     outliner::{OutlinerLens, OutlinerSnapshot},
     play::{PlayControl, PlayState},
 };
@@ -24,14 +25,15 @@ use nara_reflect::{
 };
 use nara_scene::{
     authoring::{
-        SceneAssetRecord, SceneComponent, SceneDocument, SceneEntity, SpriteSource,
-        builtin_component_schemas,
+        SceneAssetRecord, SceneComponent, SceneEntity, SpriteSource, builtin_component_schemas,
     },
     spatial::{Transform2d, Visibility},
 };
 
 use self::{
-    hot_reload::{HotReload, HotReloadMessage, PreparedReload, ReloadGuard, ReloadRequest},
+    hot_reload::{
+        HotReload, HotReloadMessage, PreparedReload, ReloadGuard, ReloadRequest, ReloadTab,
+    },
     jobs::{Job, Message, WakeCallback},
 };
 use crate::viewport::PreviewAssets;
@@ -197,17 +199,13 @@ impl Workspace {
                 .to_owned();
             (session, asset_id, title)
         } else {
-            let id = DocumentId::try_from_uuid(uuid::Uuid::new_v4())?;
-            let document = EditorDocument::new(SceneDocument::new(id))?;
-            let session = EditorSession::new(document, registry);
-            (session, None, "Untitled".to_owned())
+            (save::new_untitled(registry)?, None, "Untitled".to_owned())
         };
 
         let initially_empty = project.asset_database().records().next().is_none();
         let hot_reload = HotReload::start(
             project.directory().to_path_buf(),
             project.asset_directory().to_path_buf(),
-            initially_empty,
             wake.clone(),
         )?;
         console.line(
@@ -246,7 +244,12 @@ impl Workspace {
             deferred_schema: None,
             hot_reload: Some(hot_reload),
             wake,
-            pending_reload_flags: 0,
+            pending_reload_flags: hot_reload::PREVIEW
+                | if initially_empty {
+                    hot_reload::EXTERNAL
+                } else {
+                    0
+                },
             retry_reload_after: None,
         })
     }
@@ -308,6 +311,15 @@ impl Workspace {
     }
 
     pub fn delivery_summary(&self) -> String {
+        if self.has_dirty_untitled() {
+            return "Unsaved Untitled · File > Save Untitled As".to_owned();
+        }
+        if self.session().external_reload_conflict().is_some() {
+            return format!(
+                "{} changed on disk · Local edits kept",
+                self.active_tab().title
+            );
+        }
         let doc = self.session().document();
         let asset_count = self.project.asset_database().records().count();
         let entity_count = self.session().preview_scene().entities.len();
@@ -592,71 +604,6 @@ impl Workspace {
         true
     }
 
-    pub fn prepare_close(&self, drafts: usize) -> Result<CloseRequirements> {
-        Ok(self.documents.prepare_close(drafts)?)
-    }
-
-    pub fn save_all(&mut self, drafts: usize) -> Result<()> {
-        anyhow::ensure!(
-            drafts == 0,
-            "Review, commit or discard {drafts} Inspector draft(s) before saving and closing"
-        );
-        let requirements = self.prepare_close(drafts)?;
-        if let Some(id) = requirements.untitled_documents.first() {
-            anyhow::bail!("Untitled document {id} has no path. Use Save As before closing.");
-        }
-        let selected = self.selected_asset_id();
-        let mut paths = Vec::new();
-        for id in requirements.prefab_save_order {
-            let tab = self
-                .tabs
-                .iter()
-                .find(|tab| tab.id == id)
-                .context("Missing document tab")?;
-            let asset = tab
-                .opened_asset
-                .with_context(|| format!("{} ({id}) has no asset identity", tab.title))?;
-            let previous = self.project.asset_hint(asset);
-            let path = self
-                .project
-                .document_save_path(asset, id)
-                .with_context(|| format!("Cannot save {} ({id})", tab.title))?;
-            if self.project.asset_hint(asset) != previous {
-                self.update_asset_browser(selected);
-            }
-            paths.push((id, path));
-        }
-        for (id, path) in paths {
-            self.documents
-                .save_with_hints(id, &path, |asset| self.project.asset_hint(asset))
-                .with_context(|| format!("Cannot save {} ({id})", path.display()))?;
-        }
-        anyhow::ensure!(
-            self.prepare_close(drafts)?.is_clean(),
-            "Documents remain unsaved after Save All"
-        );
-        self.success("All documents saved");
-        Ok(())
-    }
-
-    pub fn save(&mut self) -> bool {
-        match self.save_all(0) {
-            Ok(()) => true,
-            Err(error) => {
-                self.warn(format!("{error:#}"));
-                false
-            }
-        }
-    }
-
-    pub fn has_dirty_documents(&self) -> bool {
-        self.tabs.iter().any(|tab| {
-            !self.documents.session(tab.id).is_ok_and(|s| {
-                !s.is_dirty() && s.document().path().is_some() && !s.gesture_active()
-            })
-        })
-    }
-
     pub fn success(&mut self, message: &str) {
         self.console.push(nara_core::Diagnostic {
             severity: DiagnosticSeverity::Info,
@@ -672,37 +619,15 @@ impl Workspace {
     }
 
     pub fn refresh_assets(&mut self) {
-        if let Some(hot_reload) = &self.hot_reload {
-            hot_reload.request_discovery();
-            return;
-        }
-        let selected = self.selected_asset_id();
-        if let Err(error) = self.project.refresh_assets() {
-            self.warn(error.to_string());
-            return;
-        }
-        self.update_asset_browser(selected);
-        let schemas = self.session().registry().catalog().components();
-        match self
-            .project
-            .load_prefabs(self.session().document().scene(), schemas)
-        {
-            Ok(prefabs) => {
-                if let Err(error) =
-                    self.documents
-                        .reload_sources(self.active_tab().id, None, prefabs)
-                {
-                    self.warn(error.to_string());
-                }
-            }
-            Err(error) => self.warn(error.to_string()),
+        self.pending_reload_flags |= hot_reload::DISCOVER;
+        self.retry_reload_after = None;
+        if self.hot_reload.is_none() {
+            self.restart_loader();
         }
     }
 
-    pub fn request_preview_assets(&self) {
-        if let Some(hot_reload) = &self.hot_reload {
-            hot_reload.request_preview();
-        }
+    pub fn request_preview_assets(&mut self) {
+        self.pending_reload_flags |= hot_reload::PREVIEW;
     }
 
     pub fn refresh_schema(&mut self) {
@@ -978,6 +903,7 @@ impl Workspace {
                 }
             }
         }
+        let mut worker_exited = false;
         for message in messages {
             match message {
                 HotReloadMessage::ChangesDetected(flags) => {
@@ -989,9 +915,7 @@ impl Workspace {
                     changed = true;
                 }
                 HotReloadMessage::WorkerExited => {
-                    self.restart_loader();
-                    changed = true;
-                    break;
+                    worker_exited = true;
                 }
                 HotReloadMessage::Prepared(flags, result) => {
                     let result = result.map(|boxed| *boxed);
@@ -1001,6 +925,10 @@ impl Workspace {
                     changed |= self.apply_prepared_reload(flags, result, inspector_has_drafts);
                 }
             }
+        }
+        if worker_exited {
+            self.restart_loader();
+            changed = true;
         }
         let blocked = self.session().gesture_active() || inspector_has_drafts;
         if self.pending_reload_flags != 0
@@ -1013,21 +941,9 @@ impl Workspace {
                 .as_ref()
                 .filter(|hr| !hr.is_in_flight())
                 .map(HotReload::preview_assets_arc)
-            && let Ok(session) = self.session().snapshot_for_background()
+            && let Ok(request) = self.reload_request(self.pending_reload_flags, assets)
         {
             let flags = std::mem::take(&mut self.pending_reload_flags);
-            let request = ReloadRequest {
-                guard: self.reload_guard(),
-                project: self.project.clone(),
-                session,
-                assets,
-                flags,
-                sources: self
-                    .documents
-                    .open_sources()
-                    .map(|(id, scene)| (id, scene.clone()))
-                    .collect(),
-            };
             if let Some(hot_reload) = &mut self.hot_reload
                 && !hot_reload.submit_prepare(request)
             {
@@ -1040,34 +956,76 @@ impl Workspace {
     }
 
     fn restart_loader(&mut self) {
-        if let Some(mut old) = self.hot_reload.take() {
-            self.pending_reload_flags |= old.finish_in_flight() | hot_reload::EXTERNAL;
-            let assets = old.preview_assets_arc();
-            drop(old);
+        self.pending_reload_flags |= hot_reload::EXTERNAL;
+        self.retry_reload_after = None;
+        let assets = self.hot_reload.take().map(|mut old| {
+            self.pending_reload_flags |= old.finish_in_flight();
             self.warn("Asset worker exited unexpectedly. Restarting hot reload.");
-            match HotReload::start(
-                self.project.directory().to_owned(),
-                self.project.asset_directory().to_owned(),
-                false,
-                self.wake.clone(),
-            ) {
-                Ok(mut worker) => {
+            old.preview_assets_arc()
+        });
+        match HotReload::start(
+            self.project.directory().to_owned(),
+            self.project.asset_directory().to_owned(),
+            self.wake.clone(),
+        ) {
+            Ok(mut worker) => {
+                if let Some(assets) = assets {
                     worker.set_assets((*assets).clone());
-                    self.hot_reload = Some(worker);
                 }
-                Err(error) => self.warn(format!("Could not restart hot reload: {error}")),
+                self.hot_reload = Some(worker);
             }
+            Err(error) => self.warn(format!("Could not restart hot reload: {error}")),
         }
     }
 
+    fn reload_request(
+        &self,
+        flags: u8,
+        assets: std::sync::Arc<PreviewAssets>,
+    ) -> Result<ReloadRequest> {
+        let guard = self.reload_guard();
+        let external = flags & (hot_reload::EXTERNAL | hot_reload::DISCOVER) != 0;
+        let sessions = guard
+            .tabs
+            .iter()
+            .map(|tab| tab.stamp.id)
+            .filter(|id| external || *id == guard.active)
+            .map(|id| Ok((id, self.documents.session(id)?.snapshot_for_background()?)))
+            .collect::<Result<_>>()?;
+        Ok(ReloadRequest {
+            guard,
+            project: self.project.clone(),
+            sessions,
+            assets,
+            flags,
+            sources: self
+                .documents
+                .open_sources()
+                .map(|(asset, scene)| (asset, scene.id))
+                .collect(),
+        })
+    }
+
     fn reload_guard(&self) -> ReloadGuard {
-        let tab = self.active_tab();
         ReloadGuard {
-            scene: self.session().stamp(),
+            active: self.active_tab().id,
             index: self.asset_scan_revision,
-            active_asset: tab.opened_asset,
-            dirty: self.session().is_dirty(),
-            path: self.session().document().path().map(PathBuf::from),
+            tabs: self
+                .tabs
+                .iter()
+                .map(|tab| {
+                    let session = self
+                        .documents
+                        .session(tab.id)
+                        .expect("tab must have an open document");
+                    ReloadTab {
+                        stamp: session.stamp(),
+                        asset: tab.opened_asset,
+                        dirty: session.is_dirty(),
+                        path: session.document().path().map(PathBuf::from),
+                    }
+                })
+                .collect(),
         }
     }
 
@@ -1107,11 +1065,10 @@ impl Workspace {
         let index_changed = prepared.project.asset_database() != self.project.asset_database();
         let assets_changed = !self.preview_assets().same_content(&prepared.assets);
         let scene_changed = if flags & (hot_reload::EXTERNAL | hot_reload::DISCOVER) != 0 {
-            match self.documents.reload_sources(
-                prepared.guard.scene.id,
-                prepared.disk,
-                prepared.prefabs,
-            ) {
+            match self
+                .documents
+                .reload_open_sources(prepared.disks, prepared.prefabs)
+            {
                 Ok(changed) => changed,
                 Err(error) => return self.retry_reload(flags, error.to_string()),
             }
@@ -1172,3 +1129,5 @@ pub(crate) fn fixture() -> (tempfile::TempDir, Workspace) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::stage_post_play_review;

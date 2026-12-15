@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread::{self, JoinHandle},
@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use nara_asset::watch::{AssetWatcher, RELOAD_RETRY_DELAYS, is_transient_reload_error};
-use nara_core::{AssetId, vfs::DirAssetSource};
+use nara_core::{AssetId, DocumentId, vfs::DirAssetSource};
 use nara_editor_core::{DocumentStamp, EditorDocument, EditorProject, EditorSession, ProjectError};
 use nara_scene::authoring::SceneDocument;
 
@@ -25,9 +25,15 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReloadGuard {
-    pub scene: DocumentStamp,
+    pub active: DocumentId,
     pub index: u64,
-    pub active_asset: Option<AssetId>,
+    pub tabs: Vec<ReloadTab>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReloadTab {
+    pub stamp: DocumentStamp,
+    pub asset: Option<AssetId>,
     pub dirty: bool,
     pub path: Option<PathBuf>,
 }
@@ -35,16 +41,16 @@ pub struct ReloadGuard {
 pub struct ReloadRequest {
     pub guard: ReloadGuard,
     pub project: EditorProject,
-    pub session: EditorSession,
+    pub sessions: BTreeMap<DocumentId, EditorSession>,
     pub assets: Arc<PreviewAssets>,
     pub flags: u8,
-    pub sources: BTreeMap<AssetId, SceneDocument>,
+    pub sources: BTreeMap<AssetId, DocumentId>,
 }
 
 pub struct PreparedReload {
     pub guard: ReloadGuard,
     pub project: EditorProject,
-    pub disk: Option<EditorDocument>,
+    pub disks: BTreeMap<DocumentId, EditorDocument>,
     pub prefabs: BTreeMap<AssetId, SceneDocument>,
     pub assets: PreviewAssets,
 }
@@ -67,7 +73,6 @@ fn fire_wake(slot: &WakeSlot) {
 
 pub struct HotReload {
     assets: Arc<PreviewAssets>,
-    requests: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
     wake: WakeSlot,
     pub messages: Receiver<HotReloadMessage>,
@@ -82,18 +87,13 @@ impl HotReload {
     pub fn start(
         project_root: PathBuf,
         asset_directory: PathBuf,
-        initially_empty: bool,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> std::io::Result<Self> {
-        let requests = Arc::new(AtomicU8::new(
-            PREVIEW | if initially_empty { EXTERNAL } else { 0 },
-        ));
         let stop = Arc::new(AtomicBool::new(false));
         let wake_slot: WakeSlot = Arc::new(Mutex::new(wake));
         let (msg_tx, msg_rx) = mpsc::channel();
         let (prepare_tx, prepare_rx) = mpsc::channel::<ReloadRequest>();
 
-        let w_requests = Arc::clone(&requests);
         let w_stop = Arc::clone(&stop);
         let w_tx = msg_tx.clone();
         let w_wake = Arc::clone(&wake_slot);
@@ -127,10 +127,11 @@ impl HotReload {
                                 false
                             }
                         };
-                    let flags =
-                        w_requests.swap(0, Ordering::Relaxed) | if external { EXTERNAL } else { 0 };
-                    if flags != 0 {
-                        if w_tx.send(HotReloadMessage::ChangesDetected(flags)).is_err() {
+                    if external {
+                        if w_tx
+                            .send(HotReloadMessage::ChangesDetected(EXTERNAL))
+                            .is_err()
+                        {
                             break;
                         }
                         fire_wake(&w_wake);
@@ -159,7 +160,7 @@ impl HotReload {
                         break;
                     }
                     let flags = request.flags;
-                    let result = prepare_with_retries(request, &l_stop);
+                    let result = prepare_with_retries(&request, &l_stop);
                     if l_stop.load(Ordering::Relaxed) {
                         break;
                     }
@@ -181,7 +182,6 @@ impl HotReload {
 
         Ok(Self {
             assets: Arc::new(PreviewAssets::default()),
-            requests,
             stop,
             wake: wake_slot,
             messages: msg_rx,
@@ -203,14 +203,6 @@ impl HotReload {
 
     pub fn preview_assets_arc(&self) -> Arc<PreviewAssets> {
         Arc::clone(&self.assets)
-    }
-
-    pub fn request_preview(&self) {
-        self.requests.fetch_or(PREVIEW, Ordering::Relaxed);
-    }
-
-    pub fn request_discovery(&self) {
-        self.requests.fetch_or(DISCOVER, Ordering::Relaxed);
     }
 
     pub fn is_in_flight(&self) -> bool {
@@ -274,17 +266,10 @@ impl Drop for HotReload {
     }
 }
 
-fn prepare_with_retries(request: ReloadRequest, stop: &AtomicBool) -> Result<PreparedReload> {
+fn prepare_with_retries(request: &ReloadRequest, stop: &AtomicBool) -> Result<PreparedReload> {
     let mut delays = RELOAD_RETRY_DELAYS.into_iter();
     loop {
-        let attempt = prepare_once(
-            request.guard.clone(),
-            request.project.clone(),
-            request.session.snapshot_for_background()?,
-            Arc::clone(&request.assets),
-            request.flags,
-            &request.sources,
-        );
+        let attempt = prepare_once(request);
         match attempt {
             Ok(prepared) => return Ok(prepared),
             Err(error) if is_transient_reload_error(error.as_ref()) => {
@@ -301,53 +286,64 @@ fn prepare_with_retries(request: ReloadRequest, stop: &AtomicBool) -> Result<Pre
     }
 }
 
-fn prepare_once(
-    guard: ReloadGuard,
-    mut project: EditorProject,
-    mut session: EditorSession,
-    previous_assets: Arc<PreviewAssets>,
-    flags: u8,
-    sources: &BTreeMap<AssetId, SceneDocument>,
-) -> Result<PreparedReload> {
-    let mut disk = None;
+fn prepare_once(request: &ReloadRequest) -> Result<PreparedReload> {
+    let mut project = request.project.clone();
+    let active = &request.sessions[&request.guard.active];
+    let mut disks = BTreeMap::new();
     let mut prefabs = BTreeMap::new();
-    if flags & (EXTERNAL | DISCOVER) != 0 {
-        if flags & DISCOVER != 0 {
+    let preview = if request.flags & (EXTERNAL | DISCOVER) != 0 {
+        if request.flags & DISCOVER != 0 {
             project.refresh_assets().map_err(project_reload_error)?;
         } else {
             project.rescan_assets().map_err(project_reload_error)?;
         }
-        let schemas = session.registry().catalog().components();
-        disk = guard
-            .active_asset
-            .map(|id| {
-                project
-                    .reload_document(id, schemas)
+        let schemas = active.registry().catalog().components();
+        for tab in &request.guard.tabs {
+            if let Some(asset) = tab.asset {
+                let disk = project
+                    .reload_document(asset, schemas)
                     .map_err(project_reload_error)
-                    .with_context(|| format!("Could not reload scene asset {id}"))
-            })
-            .transpose()?;
-        let source = disk
-            .as_ref()
-            .filter(|_| !guard.dirty)
-            .map_or(session.document().scene(), |disk| disk.scene());
+                    .with_context(|| format!("Could not reload document asset {asset}"))?;
+                disks.insert(tab.stamp.id, disk);
+            }
+        }
+        let working = |id| {
+            let session = &request.sessions[&id];
+            disks
+                .get(&id)
+                .filter(|_| !session.is_dirty())
+                .map_or(session.document().scene(), EditorDocument::scene)
+        };
+        let open = request
+            .sources
+            .iter()
+            .map(|(&asset, &id)| (asset, working(id)))
+            .collect();
         prefabs = project
-            .reload_prefabs(source, schemas)
+            .reload_workspace_prefabs(
+                request.sessions.keys().copied().map(working),
+                schemas,
+                &open,
+            )
             .map_err(project_reload_error)?;
-        prefabs.extend(sources.clone());
-        session.reload_sources(disk.clone(), prefabs.clone())?;
-    }
+        let document = EditorDocument::new(working(request.guard.active).clone())?;
+        let mut session = EditorSession::new(document, active.registry().clone());
+        session.set_prefabs(prefabs.clone())?;
+        Some(session)
+    } else {
+        None
+    };
     let source = DirAssetSource::new(project.directory())?;
     let assets = PreviewAssets::load(
-        session.preview_scene(),
+        preview.as_ref().unwrap_or(active).preview_scene(),
         &source,
         project.asset_database(),
-        &previous_assets,
+        &request.assets,
     )?;
     Ok(PreparedReload {
-        guard,
+        guard: request.guard.clone(),
         project,
-        disk,
+        disks,
         prefabs,
         assets,
     })
@@ -380,4 +376,117 @@ fn worker_exit_clears_in_flight_and_restarts_with_original_intent() {
             .iter()
             .any(|line| line.message.contains("worker exited"))
     );
+}
+
+#[cfg(test)]
+#[test]
+fn worker_exit_preserves_later_messages_and_ui_refresh_requests() {
+    let (_copy, mut ws) = super::fixture();
+    let (sender, receiver) = mpsc::channel();
+    ws.hot_reload.as_mut().unwrap().messages = receiver;
+    sender.send(HotReloadMessage::WorkerExited).unwrap();
+    sender
+        .send(HotReloadMessage::ChangesDetected(DISCOVER))
+        .unwrap();
+
+    assert!(ws.poll_hot_reload(true));
+    assert_eq!(ws.pending_reload_flags & DISCOVER, DISCOVER);
+
+    ws.pending_reload_flags = 0;
+    ws.refresh_assets();
+    let (sender, receiver) = mpsc::channel();
+    ws.hot_reload.as_mut().unwrap().messages = receiver;
+    sender.send(HotReloadMessage::WorkerExited).unwrap();
+    assert!(ws.poll_hot_reload(true));
+    assert!(ws.poll_hot_reload(false) || ws.hot_reload.as_ref().unwrap().is_in_flight());
+    assert_eq!(
+        ws.hot_reload.as_ref().unwrap().in_flight.unwrap() & DISCOVER,
+        DISCOVER
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn background_prefab_adopts_disk_and_reprojects_consumers_or_flags_local_conflict() {
+    use nara_core::{EntityUuid, vfs::VfsPath};
+    use nara_editor_core::{EditorCommand, EditorSession};
+    use nara_reflect::{ComponentTypeId, ComponentValue};
+    use nara_scene::spatial::Transform2d;
+
+    let (_copy, mut ws) = super::fixture();
+    let consumer = ws.active_tab().id;
+    let instance = ws
+        .session()
+        .document()
+        .scene()
+        .entities
+        .iter()
+        .find(|row| row.prefab.is_some())
+        .unwrap()
+        .id;
+    assert!(ws.open_asset(&VfsPath::new("power-cell.prefab.ron").unwrap()));
+    let prefab = ws.active_tab().id;
+    let root = ws.session().document().scene().entities[0].id;
+    let path = ws.session().document().path().unwrap().to_owned();
+    let prefab_stamp = ws.session().stamp();
+    let rotation = |session: &EditorSession, id: EntityUuid| {
+        session
+            .preview_scene()
+            .entities
+            .iter()
+            .find(|row| row.id == id)
+            .unwrap()
+            .typed::<Transform2d>()
+            .unwrap()
+            .unwrap()
+            .rotation
+    };
+    let change_disk = |value| {
+        let mut disk = SceneDocument::read(&path).unwrap();
+        let row = &mut disk.entities[0];
+        let mut transform = row.typed::<Transform2d>().unwrap().unwrap();
+        transform.rotation = value;
+        row.set(&transform).unwrap();
+        disk.write(&path).unwrap();
+    };
+    let reload = |ws: &mut super::Workspace, flags| {
+        let request = ws
+            .reload_request(flags, ws.hot_reload.as_ref().unwrap().preview_assets_arc())
+            .unwrap();
+        let prepared = prepare_once(&request).unwrap();
+        assert!(ws.apply_prepared_reload(flags, Ok(prepared), false));
+    };
+
+    assert!(ws.switch_tab(consumer));
+    let consumer_stamp = ws.session().stamp();
+    change_disk(1.5);
+    reload(&mut ws, EXTERNAL);
+    assert_eq!(rotation(ws.session(), instance), 1.5);
+    assert_ne!(ws.session().stamp(), consumer_stamp);
+    assert!(ws.switch_tab(prefab));
+    assert_eq!(rotation(ws.session(), root), 1.5);
+    assert_ne!(ws.session().stamp(), prefab_stamp);
+    assert!(!ws.session().is_dirty());
+    assert_eq!(ws.session().external_reload_conflict(), None);
+
+    assert!(ws.apply(EditorCommand::SetField {
+        entities: vec![root],
+        component: ComponentTypeId::new("nara.Transform2d"),
+        path: "rotation".parse().unwrap(),
+        value: ComponentValue::f64(2.0).unwrap(),
+    }));
+    assert!(ws.switch_tab(consumer));
+    change_disk(3.0);
+    reload(&mut ws, DISCOVER);
+    assert_eq!(rotation(ws.session(), instance), 2.0);
+    assert!(ws.switch_tab(prefab));
+    assert_eq!(rotation(ws.session(), root), 2.0);
+    assert!(ws.session().is_dirty());
+    assert_eq!(
+        ws.session().external_reload_conflict(),
+        Some(path.as_path())
+    );
+    assert!(ws.undo());
+    assert_eq!(rotation(ws.session(), root), 1.5);
+    assert!(!ws.session().is_dirty());
 }

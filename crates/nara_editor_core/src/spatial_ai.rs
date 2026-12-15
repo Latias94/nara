@@ -7,6 +7,7 @@ use crate::DocumentRevision;
 mod proposal;
 mod query;
 
+pub use nara_dev_protocol::editor_ipc::{ProposalDecisionWire, ProposalOpWire, ProposalStateWire};
 pub(crate) use proposal::check_references;
 pub use proposal::{
     ProposalDecisionResult, ProposalDiff, ProposalError, ProposalStatus, ProposalStore,

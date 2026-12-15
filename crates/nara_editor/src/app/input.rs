@@ -167,12 +167,23 @@ impl EditorApp {
                             }
                         }
                         "nara.close.resolve" => {
-                            if let (Some(choice), Some(plan)) = (
-                                payload.as_ref().and_then(UiValue::as_str),
-                                self.pending_close.take(),
-                            ) {
-                                self.resolve_close(choice, plan, &mut commands);
-                                mutated = true;
+                            if let Some(choice) = payload.as_ref().and_then(UiValue::as_str) {
+                                mutated |= self.resolve_close(choice, &mut commands);
+                            }
+                        }
+                        "nara.file.resolve" => {
+                            if let Some(choice) = payload.as_ref().and_then(UiValue::as_str) {
+                                mutated |= self.resolve_file_dialog(choice, &mut ui.store);
+                            }
+                        }
+                        "nara.proposal.navigate" => {
+                            if let Some(choice) = payload.as_ref().and_then(UiValue::as_str) {
+                                mutated |= self.navigate_proposals(choice);
+                            }
+                        }
+                        "nara.proposal.accept" | "nara.proposal.reject" => {
+                            if let Some(id) = payload.as_ref().and_then(UiValue::as_str) {
+                                mutated |= self.decide_proposal(id, name == "nara.proposal.accept");
                             }
                         }
                         "nara.prefab.confirm_apply" => {

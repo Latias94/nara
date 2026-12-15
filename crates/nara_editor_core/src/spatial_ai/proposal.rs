@@ -220,6 +220,14 @@ pub(crate) struct PreparedReview {
 }
 
 impl ProposalStore {
+    pub(crate) fn queued_ids(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.active.keys().map(String::as_str)
+    }
+
+    pub(crate) fn submission(&self, id: &str) -> Option<&SubmitProposalWire> {
+        self.active.get(id).map(|entry| &entry.proposal)
+    }
+
     pub fn new(query: impl SpatialQueryProvider + 'static) -> Self {
         Self {
             active: BTreeMap::new(),

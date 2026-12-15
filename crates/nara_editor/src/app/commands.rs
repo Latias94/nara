@@ -15,8 +15,19 @@ impl EditorApp {
             }
             Command::Save => {
                 if let Some(ws) = &mut self.workspace {
-                    changed = ws.save();
+                    ws.save();
+                    changed = true;
                 }
+            }
+            Command::OpenProject | Command::SaveUntitled | Command::DiscardUntitled => {
+                use super::files::FileAction;
+                let file_action = match action.command {
+                    Command::OpenProject => FileAction::OpenProject,
+                    Command::SaveUntitled => FileAction::SaveUntitled,
+                    _ => FileAction::DiscardUntitled,
+                };
+                self.show_file_dialog(file_action);
+                changed = true;
             }
             Command::Undo => {
                 if let Some(ws) = &mut self.workspace {
@@ -108,6 +119,7 @@ impl EditorApp {
                     changed = ws.keep_live_all();
                 }
             }
+            Command::ReviewProposals => changed = self.show_proposal_review(),
             Command::FloatInspector => {
                 commands.push(if self.inspector_floating {
                     HostCommand::DockPane(INSPECTOR)

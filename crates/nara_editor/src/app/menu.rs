@@ -19,7 +19,10 @@ macro_rules! actions {
     };
 }
 actions! {
+    CMD_OPEN_PROJECT: OpenProject = 24, "File", "Open Project…", "", [], "";
     CMD_SAVE: Save = 1, "File", "Save All", "Save", ["Primary+S"], "editor_save";
+    CMD_SAVE_UNTITLED: SaveUntitled = 25, "File", "Save Untitled As…", "", [], "";
+    CMD_DISCARD_UNTITLED: DiscardUntitled = 26, "File", "Discard Untitled…", "", [], "";
     CMD_SAVE_LAYOUT: SaveLayout = 21, "File", "Save Editor Layout", "", [], "";
     CMD_QUIT: Quit = 22, "File", "Quit Nara Editor", "", [], "";
     CMD_UNDO: Undo = 2, "Edit", "Undo", "Undo", ["Primary+Z"], "editor_undo";
@@ -46,6 +49,7 @@ actions! {
     CMD_STEP: Step = 15, "Project", "Step", "", [], "";
     CMD_STOP: Stop = 16, "Project", "Stop", "", [], "";
     CMD_KEEP_LIVE: KeepLive = 17, "Project", "Keep Live Changes", "", ["K"], "editor_keep_live_all";
+    CMD_REVIEW_PROPOSALS: ReviewProposals = 27, "Project", "Review AI Proposals…", "", [], "";
 }
 
 pub(super) fn action(id: u64) -> Option<&'static ActionDescriptor> {
@@ -57,6 +61,7 @@ impl ActionDescriptor {
         if matches!(
             self.id,
             CMD_QUIT
+                | CMD_OPEN_PROJECT
                 | CMD_PALETTE
                 | CMD_FLOAT_INSPECTOR
                 | CMD_FLOAT_CONSOLE
@@ -72,6 +77,7 @@ impl ActionDescriptor {
         let idle = !session.gesture_active();
         match self.id {
             CMD_SAVE => idle && ws.has_dirty_documents(),
+            CMD_SAVE_UNTITLED | CMD_DISCARD_UNTITLED => idle && ws.untitled_tab().is_some(),
             CMD_UNDO => session.can_undo(),
             CMD_REDO => session.can_redo(),
             CMD_DELETE_SELECTION | CMD_FRAME => idle && !session.selection().entities().is_empty(),
@@ -87,6 +93,7 @@ impl ActionDescriptor {
             CMD_STEP => ws.status == JobStatus::Paused && !ws.control_pending(),
             CMD_STOP => !matches!(ws.status, JobStatus::Idle | JobStatus::Stopping),
             CMD_KEEP_LIVE => idle && !ws.live_deltas.is_empty(),
+            CMD_REVIEW_PROPOSALS => idle && ws.documents.queued_proposals().len() > 0,
             _ => idle,
         }
     }
@@ -109,6 +116,22 @@ pub(crate) fn editor_source(source: &str) -> String {
         }
     }
     source.replace("    // Editor command shortcuts", &bindings)
+}
+
+pub(super) fn register_shortcut_commands(ui: &mut HostedSurface) {
+    for (id, name) in [
+        (CMD_SAVE, "nara.scene.save"),
+        (CMD_UNDO, "nara.scene.undo"),
+        (CMD_REDO, "nara.scene.redo"),
+        (CMD_PALETTE, "nara.palette.open"),
+        (CMD_KEEP_LIVE, "nara.live.keep_all"),
+    ] {
+        let label = action(id).expect("editor shortcut command").label;
+        let action = ui.store.action_interner_mut().intern(name);
+        ui.tree
+            .commands_mut()
+            .register(fret_core::CommandDescriptor::new(action, label));
+    }
 }
 
 pub(super) fn viewport_shortcut(surface: SurfaceId, key: &KeyCode) -> Option<u64> {

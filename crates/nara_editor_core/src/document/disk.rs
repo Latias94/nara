@@ -21,6 +21,12 @@ pub(super) enum DiskReload {
     Adopt(EditorDocument),
 }
 
+struct PreparedDiskReload {
+    reload: DiskReload,
+    conflict: Option<PathBuf>,
+    lock: Option<DocumentLock>,
+}
+
 impl DiskReload {
     pub(super) fn scene(&self) -> Option<&SceneDocument> {
         match self {
@@ -384,34 +390,11 @@ impl EditorSession {
         accept_disk: bool,
     ) -> Result<bool, EditorError> {
         self.require_idle_for_edit()?;
-        let path = disk
-            .as_ref()
-            .and_then(EditorDocument::path)
-            .map(Path::to_owned);
-        let locked = path.as_deref().map(DocumentLock::acquire).transpose();
-        let result = match (&locked, disk) {
-            (Err(EditorError::ExternalModification(path)), _) => Err(conflict(path)),
-            (Err(_), _) => return locked.map(|_| false),
-            (Ok(lock), Some(disk)) => (|| {
-                if let Some((path, lock)) = path.as_deref().zip(lock.as_ref()) {
-                    lock.check_prepared(&disk, path)?;
-                }
-                self.plan_disk_reload(disk, accept_disk)
-            })(),
-            (Ok(_), None) => Ok(DiskReload::Unchanged),
-        };
-        let (reload, conflict) = match result {
-            Ok(reload) => (
-                reload,
-                path.is_none()
-                    .then(|| self.document.reload_conflict.clone())
-                    .flatten(),
-            ),
-            Err(EditorError::ExternalModification(path)) if self.is_dirty() && !accept_disk => {
-                (DiskReload::Unchanged, Some(path))
-            }
-            Err(error) => return Err(error),
-        };
+        let PreparedDiskReload {
+            reload,
+            conflict,
+            lock: _lock,
+        } = self.prepare_disk_source(disk, accept_disk)?;
         let changed_scene = reload
             .scene()
             .filter(|scene| **scene != self.document.scene);
@@ -443,15 +426,81 @@ impl EditorSession {
         Ok(reload.publish(&mut self.document) || changed || conflict_changed)
     }
 
+    /// Stages a replacement session only when its authored cut, baseline, or conflict changed.
+    /// The caller validates all projections against the same prefab sources before publishing.
+    pub(super) fn stage_disk_source(
+        &self,
+        disk: EditorDocument,
+    ) -> Result<(Option<Self>, Option<DocumentLock>), EditorError> {
+        let PreparedDiskReload {
+            reload,
+            conflict,
+            lock,
+        } = self.prepare_disk_source(Some(disk), false)?;
+        if matches!(reload, DiskReload::Unchanged) && self.document.reload_conflict == conflict {
+            return Ok((None, lock));
+        }
+        let mut staged = self.stage_edit();
+        if let Some(scene) = reload.scene() {
+            if *scene != self.document.scene {
+                staged.history = self.disk_history(scene)?;
+                staged.document.scene.clone_from(scene);
+            }
+            staged.saved_revision = Some(staged.history.revision());
+        }
+        staged.document.reload_conflict = conflict;
+        reload.publish(&mut staged.document);
+        staged.advance_revision();
+        Ok((Some(staged), lock))
+    }
+
+    fn prepare_disk_source(
+        &self,
+        disk: Option<EditorDocument>,
+        accept_disk: bool,
+    ) -> Result<PreparedDiskReload, EditorError> {
+        let path = disk
+            .as_ref()
+            .and_then(EditorDocument::path)
+            .map(Path::to_owned);
+        let locked = path.as_deref().map(DocumentLock::acquire).transpose();
+        let result = match (&locked, disk) {
+            (Err(EditorError::ExternalModification(path)), _) => Err(conflict(path)),
+            (Err(_), _) => return Err(locked.err().expect("lock error")),
+            (Ok(lock), Some(disk)) => (|| {
+                if let Some((path, lock)) = path.as_deref().zip(lock.as_ref()) {
+                    lock.check_prepared(&disk, path)?;
+                }
+                self.plan_disk_reload(disk, accept_disk)
+            })(),
+            (Ok(_), None) => Ok(DiskReload::Unchanged),
+        };
+        let (reload, conflict) = match result {
+            Ok(reload) => (
+                reload,
+                path.is_none()
+                    .then(|| self.document.reload_conflict.clone())
+                    .flatten(),
+            ),
+            Err(EditorError::ExternalModification(path)) if self.is_dirty() && !accept_disk => {
+                (DiskReload::Unchanged, Some(path))
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(PreparedDiskReload {
+            reload,
+            conflict,
+            lock: locked.ok().flatten(),
+        })
+    }
+
     pub fn save(&mut self) -> Result<(), EditorError> {
         let path = self.document.path.clone().ok_or(EditorError::NoPath)?;
         self.save_as(path)
     }
 
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), EditorError> {
-        if self.document.workspace_managed {
-            return Err(EditorError::WorkspaceManagedDocument);
-        }
+        self.require_unmanaged()?;
         self.save_as_admitted(path.as_ref())
     }
 
@@ -502,28 +551,25 @@ impl EditorSession {
     /// Saves to a new path, failing when another file already owns that name.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn save_new(&mut self, path: &Path) -> Result<(), EditorError> {
-        if self.document.workspace_managed {
-            return Err(EditorError::WorkspaceManagedDocument);
-        }
-        self.save_new_admitted(path)
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    fn save_new_admitted(&mut self, path: &Path) -> Result<(), EditorError> {
-        self.require_idle_for_edit()?;
-        let staging = self.stage_new_admitted(path)?;
+        self.poll_gizmo_lease();
+        let staging = self.stage_new(path)?;
         self.publish_new(path, staging)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn stage_new(&self, path: &Path) -> Result<StagedDocument, EditorError> {
-        if self.document.workspace_managed {
-            return Err(EditorError::WorkspaceManagedDocument);
-        }
+        self.require_unmanaged()?;
         self.stage_new_admitted(path)
     }
 
-    fn stage_new_admitted(&self, path: &Path) -> Result<StagedDocument, EditorError> {
+    pub(crate) fn require_unmanaged(&self) -> Result<(), EditorError> {
+        if self.document.workspace_managed {
+            return Err(EditorError::WorkspaceManagedDocument);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stage_new_admitted(&self, path: &Path) -> Result<StagedDocument, EditorError> {
         self.require_idle()?;
         stage_document(
             &self.document.scene,

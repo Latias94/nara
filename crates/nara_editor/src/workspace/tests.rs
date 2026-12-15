@@ -57,7 +57,7 @@ fn stale_reload_restores_all_request_flags() {
     let prepared = PreparedReload {
         guard: ws.reload_guard(),
         project: ws.project.clone(),
-        disk: None,
+        disks: BTreeMap::new(),
         prefabs: BTreeMap::new(),
         assets: PreviewAssets::default(),
     };
@@ -73,6 +73,30 @@ fn post_play_capture_targets_launch_document_after_tab_switch() {
     let (_copy, mut ws) = fixture();
     let entity = ws.create(Vec2::ZERO, None, None).unwrap();
     let owner = ws.active_tab().id;
+    stage_post_play_review(&mut ws, entity);
+    assert_eq!(ws.live_deltas.len(), 1);
+    assert!(ws.open_asset(&VfsPath::new("sector-2.scene.ron").unwrap()));
+    assert!(ws.keep_live_all());
+    assert!(!ws.session().is_dirty());
+    assert!(ws.switch_tab(owner));
+    let rotation = |ws: &Workspace| {
+        ws.session()
+            .preview_scene()
+            .entities
+            .iter()
+            .find(|row| row.id == entity)
+            .unwrap()
+            .typed::<Transform2d>()
+            .unwrap()
+            .unwrap()
+            .rotation
+    };
+    assert_eq!(rotation(&ws), 1.25);
+    assert!(ws.undo());
+    assert_eq!(rotation(&ws), 0.0);
+}
+
+pub(crate) fn stage_post_play_review(ws: &mut Workspace, entity: EntityUuid) {
     let baseline = PlayBaselineSnapshot::for_instance_with_schemas(
         ws.session().preview_scene().clone(),
         ws.session().registry().catalog().clone(),
@@ -94,26 +118,7 @@ fn post_play_capture_targets_launch_document_after_tab_switch() {
         value: ComponentValue::f64(1.25).unwrap(),
     };
     ws.review_live(PostPlayReview::new(baseline, None, false, [sample]).unwrap());
-    assert_eq!(ws.live_deltas.len(), 1);
-    assert!(ws.open_asset(&VfsPath::new("sector-2.scene.ron").unwrap()));
-    assert!(ws.keep_live_all());
-    assert!(!ws.session().is_dirty());
-    assert!(ws.switch_tab(owner));
-    let rotation = |ws: &Workspace| {
-        ws.session()
-            .preview_scene()
-            .entities
-            .iter()
-            .find(|row| row.id == entity)
-            .unwrap()
-            .typed::<Transform2d>()
-            .unwrap()
-            .unwrap()
-            .rotation
-    };
-    assert_eq!(rotation(&ws), 1.25);
-    assert!(ws.undo());
-    assert_eq!(rotation(&ws), 0.0);
+    ws.post_play_review_open = true;
 }
 
 #[test]

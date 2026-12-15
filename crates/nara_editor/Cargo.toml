@@ -34,3 +34,6 @@ tempfile.workspace = true
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 wgpu.workspace = true
+
+[dev-dependencies]
+nara_project = { workspace = true, features = ["replay"] }
