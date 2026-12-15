@@ -609,7 +609,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
         .unwrap();
     assert_eq!(
         first.compiled,
-        140 + 48 * usize::from(pass.driven.supports_indirect())
+        140 + 52 * usize::from(pass.driven.supports_indirect())
     );
     assert_eq!((first.cache_hits, first.skipped, first.failed), (0, 0, 0));
     let second = pass
@@ -771,7 +771,7 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
             .unwrap();
         assert_eq!(
             report.compiled,
-            108 + 48 * usize::from(pass.driven.supports_indirect())
+            108 + 52 * usize::from(pass.driven.supports_indirect())
         );
         assert_eq!((report.skipped, report.failed), (0, 0));
         Renderer::new(gpu.clone()).check_errors().unwrap();
@@ -801,7 +801,7 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
         .unwrap();
     assert_eq!(
         report.compiled,
-        108 + 48 * usize::from(pass.driven.supports_indirect())
+        108 + 52 * usize::from(pass.driven.supports_indirect())
     );
     assert!(pass.pipeline_cache.is_none());
     assert_eq!(pass.gpu.as_ref().unwrap().epoch, next.epoch());

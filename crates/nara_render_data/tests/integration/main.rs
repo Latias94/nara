@@ -1,4 +1,5 @@
 mod environment_3d;
+mod ergonomics;
 mod gi3d;
 mod lighting3d;
 mod mesh2d;

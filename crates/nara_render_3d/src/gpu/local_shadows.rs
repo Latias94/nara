@@ -12,6 +12,7 @@ use crate::{ShadowConfig3d, render_feature::ShadowProjection};
 
 use super::{lighting::ViewLights, pipeline::DEPTH_FORMAT, shadows::projection_margin};
 
+const MIN_SIDE: u32 = 8;
 const MAX_TILES_PER_AXIS: u32 = 8;
 pub(super) const MAX_TILES: u32 = MAX_TILES_PER_AXIS * MAX_TILES_PER_AXIS;
 const NEAR_FRACTION: f32 = 0.001;
@@ -43,11 +44,12 @@ impl LocalShadows {
         config: ShadowConfig3d,
         max_dimension: u32,
     ) -> Option<Self> {
-        let tile_side = config.local_shadow_resolution.max(8).min(max_dimension);
-        let budget = config
-            .local_shadow_budget
-            .min(AtlasLayout::capacity(tile_side, max_dimension));
-        if budget == 0 || lights.local_shadow_candidates.is_empty() {
+        let capacity = AtlasLayout::capacity(MIN_SIDE, max_dimension);
+        let budget = config.local_shadow_budget.min(capacity);
+        if config.local_shadow_resolution == 0
+            || budget == 0
+            || lights.local_shadow_candidates.is_empty()
+        {
             return None;
         }
         let mut candidates: Vec<_> = lights
@@ -68,12 +70,15 @@ impl LocalShadows {
                 )
             })
             .collect();
-        if candidates
+        // Preserve coverage before increasing texel density. Each point light needs six tiles.
+        let demand = candidates
             .iter()
-            .map(|entry| u64::from(entry.2.tile_count()))
-            .sum::<u64>()
-            > u64::from(budget)
-        {
+            .map(|entry| entry.2.tile_count())
+            .fold(0, u32::saturating_add);
+        let required = demand.min(budget);
+        let max_side = max_dimension.checked_div(AtlasLayout::columns(required))?;
+        let tile_side = config.local_shadow_resolution.clamp(MIN_SIDE, max_side);
+        if demand > budget {
             candidates.sort_unstable_by(|a, b| b.3.total_cmp(&a.3).then_with(|| a.1.cmp(&b.1)));
         }
         let mut selected = Vec::new();
@@ -127,18 +132,22 @@ pub(super) struct AtlasLayout {
 
 impl AtlasLayout {
     fn capacity(tile_side: u32, max_dimension: u32) -> u32 {
-        if tile_side < 8 {
+        if tile_side < MIN_SIDE {
             return 0;
         }
         (max_dimension / tile_side).min(MAX_TILES_PER_AXIS).pow(2)
+    }
+
+    fn columns(tile_count: u32) -> u32 {
+        let root = tile_count.isqrt();
+        root + u32::from(root * root < tile_count)
     }
 
     fn new(tile_count: u32, tile_side: u32) -> Option<Self> {
         if tile_count == 0 {
             return None;
         }
-        let root = tile_count.isqrt();
-        let columns = root + u32::from(root * root < tile_count);
+        let columns = Self::columns(tile_count);
         let rows = tile_count.div_ceil(columns);
         Some(Self {
             extent: Extent2d {

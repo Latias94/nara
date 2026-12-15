@@ -28,7 +28,7 @@ use crate::{
 use gpu::{FoliageGpu, FoliageUniform};
 use interactions::FootprintTrail;
 
-use super::FoliageField3d;
+use super::{FoliageField3d, view_distance};
 
 type FieldQuery = (
     Entity,
@@ -165,7 +165,10 @@ impl RenderFeature3d for FoliageFeature3d {
         if let Some((_, query)) = &self.query {
             self.fields.extend(query.iter_manual(world).filter_map(
                 |(entity, field, transform, visibility)| {
-                    if !field.settings.enabled || !visibility.get() {
+                    if !field.settings.enabled
+                        || field.settings.max_blades == 0
+                        || !visibility.get()
+                    {
                         return None;
                     }
                     let terrain = self.terrains.as_ref().and_then(|(_, query)| {
@@ -539,10 +542,6 @@ impl FoliageFeature3d {
             state.draw(pass, view, shadow, self.draws.clone());
         }
     }
-}
-
-fn view_distance(settings: &FoliageSettings3d) -> f32 {
-    finite(settings.view_distance, 85.0).clamp(0.1, 100_000.0)
 }
 
 fn effective_distance(

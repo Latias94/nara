@@ -64,9 +64,37 @@ impl Default for Camera2d {
 }
 
 impl Camera2d {
+    /// Finishes the builder with a render-layer component for spawning the entity.
+    #[must_use]
+    pub fn into_layered_bundle(self, layers: crate::RenderLayers) -> (Self, crate::RenderLayers) {
+        (self, layers)
+    }
+
+    #[must_use]
+    pub const fn without_clear_color(mut self) -> Self {
+        self.clear_color = None;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_viewport(mut self, viewport: ViewportRect) -> Self {
+        self.normalized_viewport = None;
+        self.viewport = Some(viewport);
+        self
+    }
+
     #[must_use]
     pub const fn with_normalized_viewport(mut self, viewport: NormalizedViewport) -> Self {
+        self.viewport = None;
         self.normalized_viewport = Some(viewport);
+        self
+    }
+
+    /// Restores the full available raster, clearing both viewport overrides.
+    #[must_use]
+    pub const fn without_viewport(mut self) -> Self {
+        self.viewport = None;
+        self.normalized_viewport = None;
         self
     }
 
@@ -150,7 +178,7 @@ impl Camera2d {
 }
 
 /// An orthographic view pose and lens, in world space.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraShot2d {
     pub pose: Affine2,
     pub viewport_height: f32,

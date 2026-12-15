@@ -645,58 +645,7 @@ impl OffscreenRunner {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct OffscreenDurationSummary {
-    pub samples: usize,
-    pub min: Duration,
-    pub mean_ms: f64,
-    pub median: Duration,
-    pub p95: Duration,
-    pub p99: Duration,
-    pub max: Duration,
-}
-
-impl OffscreenDurationSummary {
-    /// Uses the middle sample(s) for the median and nearest rank for p95 and p99.
-    pub fn from_samples(samples: &[Duration]) -> Option<Self> {
-        let mut sorted = samples.to_vec();
-        sorted.sort_unstable();
-        let count = sorted.len();
-        let min = *sorted.first()?;
-        let left = sorted[(count - 1) / 2];
-        let right = sorted[count / 2];
-        Some(Self {
-            samples: count,
-            min,
-            mean_ms: sorted
-                .iter()
-                .map(|sample| sample.as_secs_f64() * 1e3)
-                .sum::<f64>()
-                / count as f64,
-            median: left + (right - left) / 2,
-            p95: sorted[count - count / 20 - 1],
-            p99: sorted[count - count / 100 - 1],
-            max: sorted[count - 1],
-        })
-    }
-}
-
-impl fmt::Display for OffscreenDurationSummary {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ms = |duration: Duration| duration.as_secs_f64() * 1e3;
-        write!(
-            f,
-            "min={:.3} ms, mean={:.3} ms, p50={:.3} ms, p95={:.3} ms, p99={:.3} ms, max={:.3} ms (n={})",
-            ms(self.min),
-            self.mean_ms,
-            ms(self.median),
-            ms(self.p95),
-            ms(self.p99),
-            ms(self.max),
-            self.samples
-        )
-    }
-}
+pub use nara_render_settings::OffscreenDurationSummary;
 
 #[cfg(feature = "timestamp-support")]
 #[derive(Debug, Clone, PartialEq)]

@@ -165,12 +165,7 @@ impl GpuDrivenConfig {
 
     #[must_use]
     pub const fn for_quality_tier(tier: crate::RenderQualityTier) -> Self {
-        Self {
-            mode: GpuDrivenMode::Auto,
-            min_screen_pixels: tier.min_screen_pixels(),
-            shadow_min_texels: tier.shadow_min_texels(),
-            shadow_indirect: true,
-        }
+        tier.apply_to_gpu_driven(Self::new(GpuDrivenMode::Auto))
     }
 
     #[must_use]
@@ -323,5 +318,53 @@ mod tests {
         assert_eq!(sanitized.resolved_min_screen_pixels(), 0.0);
         assert_eq!(sanitized.resolved_shadow_min_texels(), 0.0);
         assert!(!sanitized.shadow_indirect);
+    }
+}
+
+/// A step within a view pipeline. Independent pipelines can reuse step names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ViewStepId(&'static str);
+
+impl ViewStepId {
+    pub const fn new(name: &'static str) -> Self {
+        Self(name)
+    }
+}
+
+/// A name for a texture binding within a graph pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GraphResourceKey {
+    pub domain: &'static str,
+    pub name: &'static str,
+    index: usize,
+    scope: Option<std::num::NonZeroU64>,
+}
+
+impl GraphResourceKey {
+    pub const SCENE_COLOR: Self = Self::new("nara.view", "scene_color");
+
+    pub const fn new(domain: &'static str, name: &'static str) -> Self {
+        Self {
+            domain,
+            name,
+            index: 0,
+            scope: None,
+        }
+    }
+
+    /// Partitions a submission texture by the stable identity of its source set.
+    pub const fn scoped(self, identity: std::num::NonZeroU64) -> Self {
+        Self {
+            scope: Some(identity),
+            ..self
+        }
+    }
+    pub const fn is_scoped(self) -> bool {
+        self.scope.is_some()
+    }
+
+    /// Names an element of a repeated resource such as a canvas layer or a probe face.
+    pub const fn indexed(self, index: usize) -> Self {
+        Self { index, ..self }
     }
 }

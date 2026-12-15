@@ -256,6 +256,25 @@ impl Material3d {
         self.set_uniform_bytes(bytemuck::bytes_of(value))
     }
 
+    /// Applies the same layout checks as [`Self::set_uniform`].
+    pub fn with_uniform<T: bytemuck::Pod>(
+        mut self,
+        value: &T,
+    ) -> Result<Self, MaterialBindingError> {
+        self.set_uniform(value)?;
+        Ok(self)
+    }
+
+    /// Binds a single custom texture at a declared group 3 binding.
+    pub fn with_texture(
+        mut self,
+        binding: u32,
+        texture: impl Into<TextureRef>,
+    ) -> Result<Self, MaterialBindingError> {
+        self.set_custom_texture(binding, texture)?;
+        Ok(self)
+    }
+
     fn update_uniform(&mut self, uniform: UniformParameters) {
         if self.uniform_data() != Some(uniform.data()) {
             self.uniform = Some(uniform);

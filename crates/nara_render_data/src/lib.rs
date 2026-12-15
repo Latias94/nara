@@ -4,6 +4,17 @@
 //! device crates. GPU renderers and headless tooling (`nara_project`, `nara_editor_core`) share
 //! exact Rust component identities from this crate.
 
+macro_rules! render_setters {
+    ($($method:ident($field:ident: $ty:ty)),+ $(,)?) => {$(
+        #[doc = concat!("Sets [`Self::", stringify!($field), "`].")]
+        #[must_use]
+        pub const fn $method(mut self, $field: $ty) -> Self {
+            self.$field = $field;
+            self
+        }
+    )+};
+}
+
 pub mod animation;
 pub mod atmosphere3d;
 mod auto_exposure3d;
@@ -16,9 +27,14 @@ mod gpu_particle_playback;
 mod gpu_particles2d;
 pub mod gpu_particles3d;
 
-#[cfg(feature = "runtime")]
 /// Suppresses decal projection onto the visible opaque or alpha-masked fragments of a mesh.
-#[derive(Clone, Copy, Debug, Default, nara_ecs::Component)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, nara_ecs::Component, nara_reflect::Schema)]
+#[schema(
+    id = "nara.NotDecalReceiver",
+    version = 1,
+    group = "Rendering",
+    authoring_initial
+)]
 pub struct NotDecalReceiver;
 
 mod heightfield_sources;
@@ -79,8 +95,8 @@ pub use lightmap3d::{
 #[cfg(feature = "runtime")]
 pub use mesh3d::resolve_image_product;
 pub use mesh3d::{
-    MorphTargetNames3d, MorphWeightByNameError, SkinnedMesh, SkinnedMeshError, Skybox,
-    set_weight_by_name,
+    Mesh3dExt, Mesh3dSpawn, MorphTargetNames3d, MorphWeightByNameError, SkinnedMesh,
+    SkinnedMeshError, Skybox, set_weight_by_name,
 };
 pub use multi_mesh_2d::{
     Aabb2d, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances, MultiMesh2dInstancesError,
@@ -92,8 +108,8 @@ pub use multi_mesh_3d::{
 pub use nara_asset::{AlphaMode, BlendMode, RenderImage2d, TextureRef};
 pub use nara_render_settings::{
     BloomMode, BloomSettings, ColorGradingLut, ColorGradingLutError, ColorGradingSettings,
-    FxaaSettings, HdrSettings, LutDomain, OutlineSettings3d, ScreenFadeSettings, SharpenSettings,
-    ToneMapping, VignetteSettings,
+    FxaaSettings, HdrSettings, LutDomain, OutlineSettings3d, RenderQualityTier, ScreenFadeSettings,
+    ShadowBias3d, ShadowConfig3d, SharpenSettings, ToneMapping, VignetteSettings,
 };
 pub use nara_scene::render_assets::{Mesh3d, StandardMaterial};
 pub use post_process3d::{
@@ -127,7 +143,10 @@ pub use components3d::{
     ShadowLodPolicy,
 };
 pub use layers::RenderLayers;
-pub use lighting2d::{LightOccluder2d, Lighting2d, PointLight2d, SpotLight2d, Unlit2d};
+pub use lighting2d::{
+    InvalidOccluderPolygon, LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d,
+    OccluderPolygon2d, PointLight2d, SpotLight2d, Unlit2d,
+};
 pub use lighting3d::{
     AreaLight3d, AreaLightRect3d, CookieAtlasLayout, CookieAtlasLimits, CookieAtlasRegion,
     CookiePixels, LightCookie3d,
@@ -148,6 +167,7 @@ pub use world_ui::{WorldUi3d, WorldUiBillboard, WorldUiResolution, WorldUiSource
 pub use world3d::{
     InteractorShape3d, OceanSpectrumConfig, VolumetricClouds3d, VolumetricGodrays3d, Water3d,
     WaterFloater3d, WaterSurfaceSample, WaterWaveModel, WorldInteractor3d,
+    resolve_water_subdivisions,
 };
 
 macro_rules! render_components {
@@ -233,6 +253,85 @@ macro_rules! render_components {
             IrradianceProbe3d,
         )
     };
+}
+
+/// Optional shadow and decal schemas for tools. Pair with `register_render_visibility_schemas`
+/// on the runtime side. These extend the fixed built-in catalog only on request.
+pub fn render_visibility_schemas()
+-> Result<Vec<nara_reflect::ComponentSchema>, nara_reflect::ComponentCodecError> {
+    use nara_reflect::Schema as _;
+    Ok(vec![
+        NotDecalReceiver::type_schema()?,
+        LightShadow2d::type_schema()?,
+        LightOccluderShape2d::type_schema()?,
+    ])
+}
+
+/// Registers the components in [`render_visibility_schemas`] for reflection and native scenes.
+/// Returns a `MissingRegistry` registration error when neither registry is installed.
+#[cfg(feature = "runtime")]
+pub fn register_render_visibility_schemas(
+    app: &mut nara_app::App,
+) -> Result<(), Box<nara_scene::SceneError>> {
+    use nara_scene::register_builtin_scene_component;
+    if !has_visibility_registry(app) {
+        return Err(Box::new(nara_scene::SceneError::from(
+            nara_reflect::SchemaRegistrationError::MissingRegistry,
+        )));
+    }
+    register_builtin_scene_component::<NotDecalReceiver>(app)?;
+    register_builtin_scene_component::<LightShadow2d>(app)?;
+    register_builtin_scene_component::<LightOccluderShape2d>(app)?;
+    Ok(())
+}
+
+#[cfg(feature = "runtime")]
+fn has_visibility_registry(app: &nara_app::App) -> bool {
+    nara_reflect::component_registry(app.world()).is_some()
+        || app.world().contains_resource::<nara_scene::SceneRegistry>()
+}
+
+#[cfg(feature = "runtime")]
+pub const RENDER_VISIBILITY_PLUGIN_ID: nara_app::PluginId =
+    nara_app::PluginId::new("nara.render.visibility");
+
+/// Opts into shadow and decal schemas. Install reflection or scene loading before startup.
+#[cfg(feature = "runtime")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderVisibilityPlugin;
+
+#[cfg(feature = "runtime")]
+impl nara_app::Plugin for RenderVisibilityPlugin {
+    fn declaration() -> &'static nara_app::PluginDeclaration {
+        const DECLARATION: nara_app::PluginDeclaration = nara_app::PluginDeclaration::new(
+            RENDER_VISIBILITY_PLUGIN_ID,
+            nara_app::PluginCategory::Core,
+        );
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+        if has_visibility_registry(app) {
+            Self::register(app)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&self, app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+        Self::register(app)
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl RenderVisibilityPlugin {
+    fn register(app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+        register_render_visibility_schemas(app).map_err(|error| {
+            nara_app::PluginError::SetupFailed {
+                plugin: RENDER_VISIBILITY_PLUGIN_ID,
+                message: error.to_string(),
+            }
+        })
+    }
 }
 
 /// Returns the shared built-in schema catalog for rendering and authored gameplay data.

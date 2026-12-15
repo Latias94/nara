@@ -301,7 +301,7 @@ fn fit_cascade(
         .iter()
         .map(|corner| corner.distance(center))
         .fold(0.0, f32::max);
-    if !radius.is_finite() || radius <= 0.0 || resolution <= 6 {
+    if !radius.is_finite() || radius <= 0.0 || resolution < ShadowConfig3d::MIN_CASCADE_RESOLUTION {
         return None;
     }
     // Quantize the footprint and snap its center to shadow texels to reduce camera-motion shimmer.

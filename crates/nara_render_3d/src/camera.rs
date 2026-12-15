@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use nara_app::{App, CoreStage, PluginError};
-use nara_core::{Color, Mat4, Ray3d, Vec2, ViewMapping3d, ViewportRect};
+use nara_core::{Color, Mat4, Ray3d, Vec2, Vec3, ViewMapping3d, ViewportRect};
 use nara_ecs::{
     Component, Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource, SystemParam, SystemSet,
     bevy_ecs::error::BevyError,
@@ -157,6 +157,51 @@ impl Default for Camera3d {
 }
 
 impl Camera3d {
+    /// Finishes the builder with a render-layer component for spawning the entity.
+    #[must_use]
+    pub fn into_layered_bundle(self, layers: crate::RenderLayers) -> (Self, crate::RenderLayers) {
+        (self, layers)
+    }
+
+    #[must_use]
+    pub const fn without_clear_color(mut self) -> Self {
+        self.clear_color = None;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_viewport(mut self, viewport: ViewportRect) -> Self {
+        self.normalized_viewport = None;
+        self.viewport = Some(viewport);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_msaa(mut self, msaa: MsaaSamples) -> Self {
+        self.msaa = msaa;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_shading(mut self, shading: CameraShading3d) -> Self {
+        self.shading = shading;
+        self
+    }
+
+    /// Projects into the resolved raster viewport, preserving reverse-Z depth and fixed aspect.
+    /// Points beyond the far plane extrapolate. Behind-camera points, points before the
+    /// orthographic near plane, empty viewports and non-finite results return `None`.
+    #[must_use]
+    pub fn world_to_viewport(
+        &self,
+        world_point: Vec3,
+        camera_transform: Mat4,
+        viewport: ViewportRect,
+    ) -> Option<Vec3> {
+        let mapping = self.view_mapping(camera_transform, viewport)?;
+        nara_render_core::view::world_to_viewport_3d(mapping, viewport, world_point)
+    }
+
     /// Invalidates temporal history when this camera next submits a frame.
     pub fn reset_history(&mut self) {
         self.history_cut = Some(CameraCut3d::default());
@@ -164,7 +209,16 @@ impl Camera3d {
 
     #[must_use]
     pub const fn with_normalized_viewport(mut self, viewport: NormalizedViewport) -> Self {
+        self.viewport = None;
         self.normalized_viewport = Some(viewport);
+        self
+    }
+
+    /// Restores the full available raster, clearing both viewport overrides.
+    #[must_use]
+    pub const fn without_viewport(mut self) -> Self {
+        self.viewport = None;
+        self.normalized_viewport = None;
         self
     }
 

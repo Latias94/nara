@@ -926,53 +926,7 @@ struct SharedTransient {
     scope: Option<usize>,
 }
 
-/// A step within a view pipeline. Independent pipelines can reuse step names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ViewStepId(&'static str);
-
-impl ViewStepId {
-    pub const fn new(name: &'static str) -> Self {
-        Self(name)
-    }
-}
-
-/// A name for a texture binding within a graph pass.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct GraphResourceKey {
-    pub domain: &'static str,
-    pub name: &'static str,
-    index: usize,
-    scope: Option<std::num::NonZeroU64>,
-}
-
-impl GraphResourceKey {
-    pub const SCENE_COLOR: Self = Self::new("nara.view", "scene_color");
-
-    pub const fn new(domain: &'static str, name: &'static str) -> Self {
-        Self {
-            domain,
-            name,
-            index: 0,
-            scope: None,
-        }
-    }
-
-    /// Partitions a submission texture by the stable identity of its source set.
-    pub const fn scoped(self, identity: std::num::NonZeroU64) -> Self {
-        Self {
-            scope: Some(identity),
-            ..self
-        }
-    }
-    pub(super) fn is_scoped(self) -> bool {
-        self.scope.is_some()
-    }
-
-    /// Names an element of a repeated resource such as a canvas layer or a probe face.
-    pub const fn indexed(self, index: usize) -> Self {
-        Self { index, ..self }
-    }
-}
+pub use nara_render_settings::{GraphResourceKey, ViewStepId};
 
 /// The binding name and exact SSA version of a texture in a view's graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

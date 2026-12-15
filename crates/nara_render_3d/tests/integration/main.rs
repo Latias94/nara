@@ -9,6 +9,7 @@ mod authored_wind;
 mod common;
 #[cfg(not(target_arch = "wasm32"))]
 mod dynamic_reflection_probe;
+mod ergonomics;
 #[cfg(not(target_family = "wasm"))]
 mod extension_render_tests;
 #[cfg(not(target_family = "wasm"))]

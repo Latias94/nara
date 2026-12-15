@@ -1,3 +1,4 @@
+mod ergonomics;
 mod foliage_trees;
 #[cfg(feature = "physics")]
 mod headless_simulation;

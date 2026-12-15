@@ -94,6 +94,29 @@ impl Default for VolumetricClouds3d {
 }
 
 impl VolumetricClouds3d {
+    render_setters!(
+        with_enabled(enabled: bool),
+        with_coverage(coverage: f32),
+        with_density(density: f32),
+        with_temporal_blend(temporal_blend: f32),
+        with_shadow_strength(shadow_strength: f32),
+        with_ray_steps(ray_steps: u32),
+        with_light_steps(light_steps: u32),
+        with_resolution_scale(resolution_scale: f32),
+    );
+
+    /// Scales the current High-quality baseline once, within the renderer's sampling limits.
+    #[must_use]
+    pub fn with_quality_tier(mut self, tier: crate::RenderQualityTier) -> Self {
+        let scale = tier.cloud_step_scale();
+        self.ray_steps = ((self.ray_steps as f32 * scale).round() as u32).clamp(8, 64);
+        self.light_steps = ((self.light_steps as f32 * scale).round() as u32).clamp(2, 12);
+        self.resolution_scale = (finite(self.resolution_scale, Self::default().resolution_scale)
+            * tier.cloud_resolution_scale())
+        .clamp(0.25, 1.0);
+        self
+    }
+
     /// Replaces nonfinite settings and clamps the layer, scattering, and sampling budget.
     #[must_use]
     pub fn sanitized(self) -> Self {
@@ -180,6 +203,28 @@ impl Default for VolumetricGodrays3d {
 }
 
 impl VolumetricGodrays3d {
+    render_setters!(
+        with_enabled(enabled: bool),
+        with_intensity(intensity: f32),
+        with_density(density: f32),
+        with_temporal_blend(temporal_blend: f32),
+        with_max_distance(max_distance: f32),
+        with_ray_steps(ray_steps: u32),
+        with_tint(tint: Color),
+        with_resolution_scale(resolution_scale: f32),
+    );
+
+    /// Scales the current High-quality baseline once, within the renderer's sampling limits.
+    #[must_use]
+    pub fn with_quality_tier(mut self, tier: crate::RenderQualityTier) -> Self {
+        let scale = tier.cloud_step_scale();
+        self.ray_steps = ((self.ray_steps as f32 * scale).round() as u32).clamp(8, 48);
+        self.resolution_scale = (finite(self.resolution_scale, Self::default().resolution_scale)
+            * tier.cloud_resolution_scale())
+        .clamp(0.25, 1.0);
+        self
+    }
+
     /// Replaces nonfinite settings and clamps scattering, range, and the sampling budget.
     #[must_use]
     pub fn sanitized(self) -> Self {
@@ -936,7 +981,41 @@ fn random_open(value: u32) -> f32 {
     ((ocean_hash(value) >> 9) as f32 + 0.5) / 8_388_608.0
 }
 
+/// Resolves the mesh side used for a finite surface or a clipmap with even-aligned holes.
+#[must_use]
+pub fn resolve_water_subdivisions(subdivisions: u32, infinite_ocean: bool) -> u32 {
+    if infinite_ocean {
+        subdivisions.clamp(16, 128).next_multiple_of(4)
+    } else {
+        subdivisions.clamp(2, 256)
+    }
+}
+
 impl Water3d {
+    render_setters!(
+        with_size(size: Vec2),
+        with_subdivisions(subdivisions: u32),
+        with_infinite_ocean(infinite_ocean: bool),
+        with_wave_model(wave_model: WaterWaveModel),
+        with_wave_amplitude(wave_amplitude: f32),
+        with_wave_frequency(wave_frequency: f32),
+        with_wave_speed(wave_speed: f32),
+        with_refraction_strength(refraction_strength: f32),
+        with_ssr_strength(ssr_strength: f32),
+        with_roughness(roughness: f32),
+        with_render_layers(render_layers: RenderLayers),
+    );
+
+    /// Scales the water grid's linear resolution. The reflection target belongs to the camera
+    /// and must be sized separately using the same reflection resolution scale.
+    #[must_use]
+    pub fn with_quality_tier(mut self, tier: crate::RenderQualityTier) -> Self {
+        let scaled = (f64::from(self.subdivisions) * f64::from(tier.reflection_resolution_scale()))
+            .round() as u32;
+        self.subdivisions = resolve_water_subdivisions(scaled, self.infinite_ocean);
+        self
+    }
+
     /// Resolves the time and wind shared by rendering and buoyancy on this surface.
     pub fn environment_inputs(
         &self,

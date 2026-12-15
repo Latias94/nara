@@ -5,9 +5,19 @@ use nara_asset::{
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFlags, ImageFormat},
 };
 
+mod metrics;
+mod shadow;
+mod temporal;
+pub use metrics::{OffscreenDurationSummary, WgpuNativeWorkStats};
+pub use shadow::{ShadowBias3d, ShadowConfig3d};
+pub use temporal::{ViewTemporalCamera, ViewTemporalCuts};
 mod quality;
 mod renderer;
+mod residency;
+mod scissor;
 pub use renderer::*;
+pub use residency::{GpuAllocation, GpuAllocationId, ResidencyCache, SubmissionSequence};
+pub use scissor::projected_scissor;
 pub mod scene_effects;
 pub use quality::{ParseRenderQualityError, RenderQualityTier};
 

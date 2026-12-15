@@ -1,4 +1,5 @@
 use super::*;
+use crate::Extent2d;
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]

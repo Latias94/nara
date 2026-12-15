@@ -5,12 +5,12 @@ use std::{
 };
 
 use glam::{DVec2, DVec3};
-use nara_core::{Mat4, RenderLayerMask, Vec3, Vec4};
+use nara_core::{Mat4, RenderLayerMask, Vec3};
 use nara_ecs::Entity;
 
 use nara_asset::RuntimeAssetSource;
 
-use crate::{Extent2d, RenderFrameSourceGeneration, RenderTarget, RenderViewId, ViewportRect};
+use crate::{RenderFrameSourceGeneration, RenderTarget, RenderViewId};
 
 use crate::gpu::{
     FrameRingBuffer, GpuContext, GpuEpoch, GpuImageCache, GpuMeshCache, GpuSubmission,
@@ -128,25 +128,7 @@ fn absolute_clip(relative: Mat4, origin: Vec3) -> Mat4 {
     clip
 }
 
-/// Current camera geometry used to detect discontinuities in accumulated history.
-#[derive(Clone, Copy)]
-pub struct ViewTemporalCamera {
-    pub world_to_clip: Mat4,
-    pub relative_world_to_clip: Mat4,
-    pub projection: Option<Mat4>,
-    pub position: Vec3,
-    pub forward: Vec3,
-    pub right: Vec3,
-    pub extent: Extent2d,
-    pub viewport: ViewportRect,
-}
-
-/// Revisions for explicit camera and lighting discontinuities.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ViewTemporalCuts {
-    pub geometry: Option<u64>,
-    pub lighting: Option<u64>,
-}
+pub use nara_render_settings::{ViewTemporalCamera, ViewTemporalCuts};
 
 #[derive(Clone, Copy)]
 pub(super) struct TemporalSample {
@@ -170,59 +152,13 @@ struct TemporalState {
     dejittered: bool,
 }
 
-fn manual_clip_translation_error(camera: &ViewTemporalCamera) -> Vec4 {
-    let clip = camera.world_to_clip;
-    let position = camera.position.abs();
-    // Bound rounding in the supplied absolute matrix and its translation to camera space.
-    (clip.x_axis.abs() * position.x
-        + clip.y_axis.abs() * position.y
-        + clip.z_axis.abs() * position.z
-        + clip.w_axis.abs())
-        * (4.0 * f32::EPSILON)
-}
-
-fn projection_changed(
-    prev: &ViewTemporalCamera,
-    current: &ViewTemporalCamera,
-    origin_delta: DVec3,
-) -> bool {
-    match (prev.projection, current.projection) {
-        (Some(a), Some(b)) => !a.abs_diff_eq(b, 1e-5),
-        (None, None) => {
-            // For manual ViewMapping3d::new callers without an explicit projection matrix,
-            // a changed clip matrix at an unchanged camera pose proves a projection jump (e.g. FOV).
-            let previous_position = (prev.position.as_dvec3() - origin_delta).as_vec3();
-            let same_pose = previous_position.abs_diff_eq(current.position, 1e-5)
-                && prev.forward.abs_diff_eq(current.forward, 1e-5)
-                && prev.right.abs_diff_eq(current.right, 1e-5);
-            if !same_pose {
-                return false;
-            }
-            let a = prev.relative_world_to_clip;
-            let b = current.relative_world_to_clip;
-            if origin_delta == DVec3::ZERO {
-                return !a.abs_diff_eq(b, 1e-4);
-            }
-            // Rebasing changes only the translation column. A manual mapping reconstructed
-            // from an absolute f32 matrix can also have rounding in that column.
-            let tolerance = Vec4::splat(1e-4)
-                + manual_clip_translation_error(prev)
-                + manual_clip_translation_error(current);
-            !a.x_axis.abs_diff_eq(b.x_axis, 1e-4)
-                || !a.y_axis.abs_diff_eq(b.y_axis, 1e-4)
-                || !a.z_axis.abs_diff_eq(b.z_axis, 1e-4)
-                || (a.w_axis - b.w_axis).abs().cmpgt(tolerance).any()
-        }
-        _ => true,
-    }
-}
-
 impl TemporalSample {
     fn context(&self, previous: Option<&Self>, frame_index: u32) -> ViewTemporalContext {
         let projection_jump = previous.is_some_and(|prev| {
             let delta = DVec3::from_array(self.world_origin_offset)
                 - DVec3::from_array(prev.world_origin_offset);
-            projection_changed(&prev.camera, &self.camera, delta)
+            prev.camera
+                .projection_changed(&self.camera, delta.to_array())
         });
         let previous = previous.copied().map(|mut prev| {
             if prev.world_origin_offset != self.world_origin_offset {

@@ -12,11 +12,13 @@ pub use stylized::{InkCreasePass3d, PainterlyPass3d};
 pub mod prelude {
     pub use crate::{
         DepthOfFieldPass, InkCreasePass3d, InkCreaseSettings3d, MotionBlurPass, MultiPassEffect,
+        MultiPassInput, MultiPassScratchSpec, MultiPassStage, POST_PROCESS_3D_PLUGIN_ID,
         PainterlyPass3d, PainterlySettings3d, PostProcess3dPlugin, SsrPass, TaaPass,
         register_camera_post_process,
     };
     pub use nara_render_data::{
-        DepthOfFieldSettings, MotionBlurSettings, SsrSettings, TaaSettings,
+        DepthOfFieldSettings, MotionBlurSettings, MotionVectors3d, SsrSettings, TaaSettings,
+        TemporalJitter3d,
     };
 }
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};

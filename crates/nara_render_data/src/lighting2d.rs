@@ -1,6 +1,9 @@
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
-use nara_reflect::Schema;
+use nara_reflect::{
+    ComponentCodecError, ComponentValue, ComponentValueRef, ComponentValueShape, Schema,
+    SchemaValue,
+};
 use nara_scene::spatial::{GlobalTransform2d, Transform2d};
 
 /// Keeps an entity's draw colors independent of 2D illumination.
@@ -229,6 +232,160 @@ impl Default for Lighting2d {
     fn default() -> Self {
         Self {
             ambient: Color::WHITE,
+        }
+    }
+}
+
+/// Shadow settings shared by the point and spot lights on an entity.
+#[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.LightShadow2d",
+    version = 1,
+    group = "Lighting",
+    default,
+    authoring_initial
+)]
+pub struct LightShadow2d {
+    pub casts_shadows: bool,
+    /// Radius of the emitter in world units. Zero produces hard shadows.
+    pub source_radius: f32,
+}
+
+impl Default for LightShadow2d {
+    fn default() -> Self {
+        Self {
+            casts_shadows: true,
+            source_radius: 0.0,
+        }
+    }
+}
+
+impl LightShadow2d {
+    #[must_use]
+    pub const fn with_cast_shadows(mut self, enabled: bool) -> Self {
+        self.casts_shadows = enabled;
+        self
+    }
+
+    render_setters!(with_source_radius(source_radius: f32));
+}
+
+/// Geometry for a [`LightOccluder2d`]. Rectangles use the authored half extents.
+/// Polygon vertices are local to the entity, and the final edge closes the polygon.
+#[derive(Debug, Default, Clone, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.LightOccluderShape2d",
+    version = 1,
+    group = "Lighting",
+    default,
+    authoring_initial
+)]
+#[require(LightOccluder2d)]
+pub enum LightOccluderShape2d {
+    #[default]
+    #[schema(discriminant = 0)]
+    Rect,
+    #[schema(discriminant = 1)]
+    Polygon(OccluderPolygon2d),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a 2D occluder polygon must be simple, finite, and have 3 to 64 vertices")]
+pub struct InvalidOccluderPolygon;
+
+impl LightOccluderShape2d {
+    /// Accepts a simple concave or convex polygon in either winding order.
+    pub fn polygon(mut vertices: Vec<Vec2>) -> Result<Self, InvalidOccluderPolygon> {
+        if vertices.len() >= 4 && vertices.first() == vertices.last() {
+            vertices.pop();
+        }
+        Ok(Self::Polygon(vertices.try_into()?))
+    }
+
+    pub const MAX_VERTICES: usize = 64;
+
+    /// Tests the open vertex list stored by `Polygon`, including after scene edits.
+    #[must_use]
+    pub fn valid_polygon(points: &[Vec2]) -> bool {
+        if !(3..=Self::MAX_VERTICES).contains(&points.len())
+            || points.iter().any(|point| !point.is_finite())
+        {
+            return false;
+        }
+        let origin = points[0].as_dvec2();
+        let point = |index: usize| points[index % points.len()].as_dvec2() - origin;
+        let mut area = 0.0;
+        for i in 0..points.len() {
+            let (a, b) = (point(i), point(i + 1));
+            if a == b {
+                return false;
+            }
+            area += a.perp_dot(b);
+            for j in i + 2..points.len() {
+                if i == 0 && j + 1 == points.len() {
+                    continue;
+                }
+                let (c, d) = (point(j), point(j + 1));
+                if a.min(b).cmple(c.max(d)).all()
+                    && c.min(d).cmple(a.max(b)).all()
+                    && (b - a).perp_dot(c - a) * (b - a).perp_dot(d - a) <= 0.0
+                    && (d - c).perp_dot(a - c) * (d - c).perp_dot(b - c) <= 0.0
+                {
+                    return false;
+                }
+            }
+        }
+        area != 0.0
+    }
+}
+
+/// Validated open vertex list with the same wire representation as `Vec<Vec2>`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OccluderPolygon2d(Vec<Vec2>);
+
+impl OccluderPolygon2d {
+    #[must_use]
+    pub fn as_slice(&self) -> &[Vec2] {
+        &self.0
+    }
+}
+
+impl TryFrom<Vec<Vec2>> for OccluderPolygon2d {
+    type Error = InvalidOccluderPolygon;
+
+    fn try_from(vertices: Vec<Vec2>) -> Result<Self, Self::Error> {
+        LightOccluderShape2d::valid_polygon(&vertices)
+            .then_some(Self(vertices))
+            .ok_or(InvalidOccluderPolygon)
+    }
+}
+
+impl SchemaValue for OccluderPolygon2d {
+    const HAS_ASSET_REFERENCES: bool = false;
+
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Vec::<Vec2>::value_shape()
+    }
+
+    fn encode(&self) -> Result<ComponentValue, ComponentCodecError> {
+        self.0.encode()
+    }
+
+    fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
+        Vec::<Vec2>::decode(value, field)?.try_into().map_err(|_| {
+            ComponentCodecError::invalid_field(field, InvalidOccluderPolygon.to_string())
+        })
+    }
+}
+
+nara_reflect::__schema_postcard_methods! {
+    impl nara_reflect::PostcardField for OccluderPolygon2d {
+        fn write<S: nara_reflect::__macro_support::postcard_serde::Serializer>(&self, serializer: S, depth: usize, budget: &mut nara_reflect::PostcardElementBudget) -> Result<S::Ok, S::Error> {
+            nara_reflect::PostcardField::write(&self.0, serializer, depth, budget)
+        }
+        fn read<'de, D: nara_reflect::__macro_support::postcard_serde::Deserializer<'de>>(deserializer: D, depth: usize, budget: &mut nara_reflect::PostcardElementBudget) -> Result<Self, D::Error> {
+            let vertices = <Vec<Vec2> as nara_reflect::PostcardField>::read(deserializer, depth, budget)?;
+            vertices.try_into().map_err(nara_reflect::__macro_support::postcard_serde::de::Error::custom)
         }
     }
 }
