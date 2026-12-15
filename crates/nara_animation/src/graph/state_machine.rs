@@ -3,8 +3,8 @@ use std::{collections::BTreeMap, time::Duration};
 use nara_asset::Handle;
 
 use super::{
-    AnimCondition, AnimationGraphError, AnimationNode, AnimationState, StateMachineNode,
-    StateTransition, TransitionSource, definition::MAX_NAME_BYTES,
+    AnimCondition, AnimationGraphError, AnimationNode, AnimationState, StateAlias,
+    StateMachineNode, StateTransition, TransitionSource, definition::MAX_NAME_BYTES,
 };
 use crate::PropertyAnimationClip;
 
@@ -15,6 +15,7 @@ pub struct StateMachineBuilder<C = Handle<PropertyAnimationClip>> {
     states: Vec<AnimationState<C>>,
     indices: BTreeMap<String, usize>,
     transitions: Vec<StateTransition>,
+    aliases: Vec<StateAlias>,
 }
 
 impl<C> Default for StateMachineBuilder<C> {
@@ -29,6 +30,7 @@ impl<C> StateMachineBuilder<C> {
             states: Vec::new(),
             indices: BTreeMap::new(),
             transitions: Vec::new(),
+            aliases: Vec::new(),
         }
     }
 
@@ -38,6 +40,9 @@ impl<C> StateMachineBuilder<C> {
     ) -> Result<&mut Self, AnimationGraphError> {
         if state.name.is_empty() || state.name.len() > MAX_NAME_BYTES {
             return Err(AnimationGraphError::InvalidStateName(state.name));
+        }
+        if self.aliases.iter().any(|alias| alias.name == state.name) {
+            return Err(AnimationGraphError::DuplicateState(state.name));
         }
         match self.indices.entry(state.name.clone()) {
             std::collections::btree_map::Entry::Occupied(_) => {
@@ -49,6 +54,78 @@ impl<C> StateMachineBuilder<C> {
         }
         self.states.push(state);
         Ok(self)
+    }
+
+    /// Names a group of registered states that share outgoing transitions.
+    pub fn alias(
+        &mut self,
+        name: impl Into<String>,
+        states: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<&mut Self, AnimationGraphError> {
+        let name = name.into();
+        if name.is_empty() || name.len() > MAX_NAME_BYTES {
+            return Err(AnimationGraphError::InvalidStateName(name));
+        }
+        if self.indices.contains_key(&name) || self.aliases.iter().any(|alias| alias.name == name) {
+            return Err(AnimationGraphError::DuplicateState(name));
+        }
+        let states = states
+            .into_iter()
+            .map(|state| self.index(state.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let distinct = states
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        if states.is_empty() || distinct.len() != states.len() {
+            return Err(AnimationGraphError::InvalidGraph(
+                "state alias members must be nonempty and distinct",
+            ));
+        }
+        self.aliases.push(StateAlias { name, states });
+        Ok(self)
+    }
+
+    pub fn transition_from_alias(
+        &mut self,
+        alias: &str,
+        to: &str,
+        conditions: impl IntoIterator<Item = AnimCondition>,
+        exit_time: Option<f32>,
+        crossfade: Duration,
+    ) -> Result<&mut Self, AnimationGraphError> {
+        let alias = self
+            .aliases
+            .iter()
+            .position(|entry| entry.name == alias)
+            .ok_or_else(|| AnimationGraphError::UnknownState(alias.into()))?;
+        self.transitions.push(StateTransition {
+            from: TransitionSource::Alias(alias),
+            to: self.index(to)?,
+            conditions: conditions.into_iter().collect(),
+            exit_time,
+            crossfade,
+        });
+        Ok(self)
+    }
+
+    /// Adds an immediate rule gated by a trigger parameter.
+    pub fn when_trigger(
+        &mut self,
+        from: Option<&str>,
+        to: &str,
+        parameter: impl Into<String>,
+        crossfade: Duration,
+    ) -> Result<&mut Self, AnimationGraphError> {
+        self.add_transition(
+            from,
+            to,
+            [AnimCondition::Trigger {
+                parameter: parameter.into(),
+            }],
+            None,
+            crossfade,
+        )
     }
 
     /// Adds a transition between registered states. `from = None` matches any other state.
@@ -81,7 +158,7 @@ impl<C> StateMachineBuilder<C> {
         Ok(AnimationNode::StateMachine(StateMachineNode {
             initial: self.index(initial)?,
             states: self.states,
-            aliases: Vec::new(),
+            aliases: self.aliases,
             transitions: self.transitions,
         }))
     }

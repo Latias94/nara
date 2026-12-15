@@ -68,6 +68,8 @@ pub struct NavMesh2dQuery {
     outgoing: Arc<HashMap<u32, Vec<DirectedLink>>>,
     link_bound: f64,
     generation: Arc<()>,
+    filter: NavQueryFilter,
+    filter_revision: Arc<()>,
     binding: Option<NavBinding<NavMesh2dAsset>>,
     #[cfg(feature = "rollback")]
     rollback_digest: std::sync::OnceLock<[u8; 32]>,
@@ -112,6 +114,23 @@ impl NavMesh2dQuery {
     #[must_use]
     pub fn mesh(&self) -> Option<&NavMesh2dAsset> {
         self.mesh.as_deref()
+    }
+
+    /// Default area mask and cost overrides inherited by autonomous agents.
+    #[must_use]
+    pub fn filter(&self) -> &NavQueryFilter {
+        &self.filter
+    }
+
+    pub fn set_filter(&mut self, filter: NavQueryFilter) {
+        if self.filter != filter {
+            self.filter = filter;
+            self.filter_revision = Arc::new(());
+        }
+    }
+
+    pub(crate) fn filter_revision(&self) -> &Arc<()> {
+        &self.filter_revision
     }
 
     /// Follow a slot, including one that has not loaded yet. Keep the installed surface
@@ -161,6 +180,8 @@ impl NavMesh2dQuery {
         let (changed, candidate) = binding.poll(server, assets, Self::new);
         if let Some(mut candidate) = candidate {
             candidate.binding = self.binding.take();
+            candidate.filter = std::mem::take(&mut self.filter);
+            candidate.filter_revision = Arc::clone(&self.filter_revision);
             *self = candidate;
         }
         changed
@@ -340,6 +361,55 @@ impl NavMesh2dQuery {
     #[must_use]
     pub fn is_path_current(&self, path: &NavPath2d) -> bool {
         Arc::ptr_eq(&self.generation, &path.generation)
+    }
+
+    pub(crate) fn remaining_is_open(
+        &self,
+        path: &NavPath2d,
+        next: usize,
+        position: DVec2,
+        filter: &NavQueryFilter,
+    ) -> bool {
+        let Some(mesh) = self.mesh().filter(|_| self.is_path_current(path)) else {
+            return false;
+        };
+        if next >= path.points.len() {
+            return true;
+        }
+        if next == 0
+            && surface::published_projection(mesh, path.points[0].as_dvec2(), filter).is_none()
+        {
+            return false;
+        }
+        let mut position = if next == 0 {
+            path.points[0].as_dvec2()
+        } else {
+            position
+        };
+        for (index, &waypoint) in path.points.iter().enumerate().skip(next.max(1)) {
+            let waypoint = waypoint.as_dvec2();
+            let open = match path
+                .links
+                .binary_search_by_key(&(index - 1), |link| link.start_index)
+            {
+                Ok(link) => {
+                    let link = &mesh.resolved_links()[self.links[&path.links[link].id]];
+                    filter.area_mask.contains(link.declaration.area)
+                        && [&link.start, &link.end].into_iter().all(|anchor| {
+                            anchor
+                                .faces
+                                .iter()
+                                .any(|&face| walkable(mesh, face, filter))
+                        })
+                }
+                Err(_) => surface::segment_is_open(mesh, position, waypoint, filter),
+            };
+            if !open {
+                return false;
+            }
+            position = waypoint;
+        }
+        true
     }
 
     pub(crate) fn generation(&self) -> &Arc<()> {

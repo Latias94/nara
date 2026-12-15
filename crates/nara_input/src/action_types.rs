@@ -1,6 +1,9 @@
 use std::{
+    borrow::Borrow,
     error::Error,
     fmt::{self, Display, Formatter},
+    str::FromStr,
+    sync::Arc,
 };
 
 use nara_core::Vec2;
@@ -10,7 +13,7 @@ use crate::{ActionValueKind, AxisValue, KeyCode, MAX_ACTION_IDENTIFIER_BYTES, Mo
 macro_rules! action_name {
     ($name:ident) => {
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(Box<str>);
+        pub struct $name(Arc<str>);
 
         impl $name {
             pub fn new(id: impl Into<String>) -> Result<Self, ActionIdError> {
@@ -27,12 +30,40 @@ macro_rules! action_name {
                         limit: MAX_ACTION_IDENTIFIER_BYTES,
                     });
                 }
-                Ok(Self(id.into_boxed_str()))
+                Ok(Self(id.into()))
             }
 
             #[must_use]
             pub fn as_str(&self) -> &str {
                 &self.0
+            }
+        }
+
+        impl Borrow<str> for $name {
+            fn borrow(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl TryFrom<&str> for $name {
+            type Error = ActionIdError;
+
+            fn try_from(name: &str) -> Result<Self, Self::Error> {
+                Self::new(name)
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = ActionIdError;
+
+            fn from_str(name: &str) -> Result<Self, Self::Err> {
+                Self::try_from(name)
             }
         }
 
@@ -62,14 +93,6 @@ macro_rules! action_name {
 action_name!(ActionId);
 action_name!(ActionContext);
 action_name!(BindingId);
-
-impl TryFrom<&str> for ActionId {
-    type Error = ActionIdError;
-
-    fn try_from(name: &str) -> Result<Self, Self::Error> {
-        Self::new(name)
-    }
-}
 
 impl From<&ActionId> for ActionId {
     fn from(action: &ActionId) -> Self {
@@ -236,6 +259,30 @@ impl ActionValue {
     #[must_use]
     pub const fn released() -> Self {
         Self::Button(false)
+    }
+
+    #[must_use]
+    pub const fn as_bool(self) -> Option<bool> {
+        match self {
+            Self::Button(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_axis(self) -> Option<AxisValue> {
+        match self {
+            Self::Axis(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_axis_2d(self) -> Option<Vec2> {
+        match self {
+            Self::Axis2d(value) => Some(value),
+            _ => None,
+        }
     }
 
     #[must_use]

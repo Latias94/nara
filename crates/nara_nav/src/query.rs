@@ -31,6 +31,7 @@ pub use surface::{NavRaycastHit3d, NavRaycastOutcome3d};
 pub struct NavPath3d {
     points: Vec<Vec3>,
     source_points: Arc<[DVec3]>,
+    suffix_lengths: Arc<[f64]>,
     source_to_local: DVec3,
     links: Vec<NavPathLink3d>,
     triangles: Vec<u32>,
@@ -51,6 +52,18 @@ impl NavPath3d {
     #[must_use]
     pub fn points(&self) -> &[Vec3] {
         &self.points
+    }
+
+    pub(crate) fn waypoint(&self, index: usize) -> Option<DVec3> {
+        self.source_points
+            .get(index)
+            .map(|&point| point + self.source_to_local)
+    }
+
+    pub(crate) fn route_distance(&self, next: usize, position: DVec3) -> f64 {
+        self.source_points.get(next).map_or(0.0, |&point| {
+            (position - self.source_to_local).distance(point) + self.suffix_lengths[next]
+        })
     }
 
     /// The off-mesh segments, in travel order. Each uses two consecutive waypoints.
@@ -74,6 +87,7 @@ impl NavPath3d {
     ) -> Self {
         Self {
             points: local_waypoints(&source_points, source_to_local),
+            suffix_lengths: suffix_lengths(&source_points),
             source_points: source_points.into(),
             source_to_local,
             links: Vec::new(),
@@ -511,6 +525,7 @@ impl SurfaceQuery {
         NavPath3dResult {
             path: NavPath3d {
                 points: local_waypoints(&points, self.asset.source_to_local()),
+                suffix_lengths: suffix_lengths(&points),
                 source_points: points.into(),
                 source_to_local: self.asset.source_to_local(),
                 links,
@@ -522,6 +537,14 @@ impl SurfaceQuery {
             is_partial: corridor.is_partial,
         }
     }
+}
+
+fn suffix_lengths(points: &[DVec3]) -> Arc<[f64]> {
+    let mut lengths = vec![0.0; points.len()];
+    for (index, pair) in points.windows(2).enumerate().rev() {
+        lengths[index] = pair[0].distance(pair[1]) + lengths[index + 1];
+    }
+    lengths.into()
 }
 
 fn local_waypoints(points: &[DVec3], source_to_local: DVec3) -> Vec<Vec3> {

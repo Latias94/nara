@@ -10,7 +10,7 @@ use rstar::{AABB, RTree};
 use crate::{
     MotionMode, NavAreaMask, NavMesh3dQuery, NavTileObstacle, RepathBudget, TiledNavMesh3d,
     nonnegative,
-    orca::{self, Body, Intent, ShapeBody},
+    orca::{Body, Intent, OrcaScratch, ShapeBody},
     origin::ObstacleOrigins,
     query::Carve,
     tiled::{
@@ -66,6 +66,7 @@ pub(crate) struct SteeringScratch {
     current: HashMap<Entity, Vec3>,
     poses: PoseCache,
     entities: Vec<Entity>,
+    orca: OrcaScratch,
 }
 
 impl NavSteeringState3d {
@@ -94,6 +95,7 @@ pub(crate) fn update(
         current,
         poses: cache,
         entities,
+        orca,
     } = &mut *scratch;
     budget.begin_tick(time.tick());
     current.clear();
@@ -196,7 +198,8 @@ pub(crate) fn update(
                 {
                     let position = Vec3::from(pose.affine.translation);
                     current.insert(entity, position);
-                    if let Some((applied, _)) = agent.motion_remainder
+                    if agent.motion_mode != MotionMode::Manual
+                        && let Some((applied, _)) = agent.motion_remainder
                         && (agent.motion_mode != MotionMode::Transform
                             || applied != position
                             || !previous.contains_key(&entity))
@@ -228,7 +231,8 @@ pub(crate) fn update(
             let position = Vec3::from(world.affine.translation);
             current.insert(entity, position);
             let move_transform = agent.motion_mode == MotionMode::Transform;
-            if let Some((applied, _)) = agent.motion_remainder
+            if agent.motion_mode != MotionMode::Manual
+                && let Some((applied, _)) = agent.motion_remainder
                 && (!move_transform || applied != position || !previous.contains_key(&entity))
             {
                 agent.motion_remainder = None;
@@ -309,7 +313,7 @@ pub(crate) fn update(
         };
         filter.area_mask = NavAreaMask(default_mask & agent.area_mask.0);
         let speed = nonnegative(agent.speed);
-        let (destination, corridor) = destination(&frame, speed, dt, &crowd, shapes.as_ref());
+        let (destination, corridor) = destination(&frame, speed, dt, &crowd, shapes.as_ref(), orca);
         let (destination, corridor, clamped) = if let Some(step) = corridor {
             if let Some(tiled) = tiled {
                 let constrained = agent.path.as_ref().and_then(|path| {
@@ -422,6 +426,7 @@ fn destination(
     dt: f64,
     crowd: &RTree<Body>,
     shapes: Option<&RTree<ShapeBody>>,
+    orca: &mut OrcaScratch,
 ) -> (DVec3, Option<f64>) {
     let start = frame.position;
     let steering = frame.steering;
@@ -431,7 +436,7 @@ fn destination(
     let preferred = steering.preferred.xz();
     let waypoint_speed = (steering.target - start).xz().length() / dt;
     let velocity = frame.body.map_or(preferred, |body| {
-        orca::solve_with_shapes(body, preferred, speed, waypoint_speed, dt, crowd, shapes)
+        orca.solve(body, preferred, (speed, waypoint_speed), dt, crowd, shapes)
     });
     let step = velocity * dt;
     let end = start.xz() + step;
@@ -464,7 +469,7 @@ fn measured_velocity(
 }
 
 fn zero_velocity(agent: &mut nara_ecs::Mut<'_, NavAgent3d>) {
-    if agent.motion_remainder.is_some() {
+    if agent.motion_mode != MotionMode::Manual && agent.motion_remainder.is_some() {
         agent.motion_remainder = None;
     }
     if agent.velocity != Vec3::ZERO || agent.desired_velocity != Vec3::ZERO {

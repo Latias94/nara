@@ -120,28 +120,54 @@ impl SocketPoses {
     }
 
     pub(super) fn world_path(&self, world: &World, entity: Entity) -> Option<Vec<Transform3d>> {
-        let hierarchy = hierarchy_path(world, entity)?;
-        let (mut path, suffix) = hierarchy
+        self.fold_world_path(
+            world,
+            entity,
+            &mut Vec::new(),
+            Vec::new(),
+            |mut path, local| {
+                path.push(local);
+                path
+            },
+        )
+    }
+
+    pub(super) fn fold_world_path<T>(
+        &self,
+        world: &World,
+        entity: Entity,
+        hierarchy: &mut Vec<Entity>,
+        init: T,
+        mut fold: impl FnMut(T, Transform3d) -> T,
+    ) -> Option<T> {
+        if !hierarchy_into(world, entity, hierarchy) {
+            return None;
+        }
+        let (prefix, suffix) = hierarchy
             .iter()
             .enumerate()
             .find_map(|(index, entity)| {
                 self.paths
                     .get(entity)
-                    .map(|path| (path.clone(), &hierarchy[..index]))
+                    .map(|path| (path.as_slice(), &hierarchy[..index]))
             })
-            .unwrap_or_else(|| (Vec::new(), hierarchy.as_slice()));
-        path.extend(
-            suffix
-                .iter()
-                .rev()
-                .filter_map(|&node| world.get::<Transform3d>(node).copied()),
-        );
-        if path.is_empty()
+            .unwrap_or((&[], hierarchy.as_slice()));
+        let mut locals = prefix
+            .iter()
+            .copied()
+            .chain(
+                suffix
+                    .iter()
+                    .rev()
+                    .filter_map(|&node| world.get::<Transform3d>(node).copied()),
+            )
+            .peekable();
+        if locals.peek().is_none()
             && let Some(global) = world.get::<GlobalTransform3d>(entity)
         {
-            path.push(global.to_transform()?);
+            return Some(fold(init, global.to_transform()?));
         }
-        Some(path)
+        Some(locals.fold(init, fold))
     }
 
     pub(super) fn precise_point(

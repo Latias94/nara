@@ -11,8 +11,8 @@ use nara_scene::{EntityIdentity, EntityOrderKey, spatial::Transform2d};
 use rstar::RTree;
 
 use crate::{
-    MotionMode, NavMesh2dQuery, NavQueryFilter, RepathBudget, nonnegative,
-    orca::{self, Body, Intent},
+    MotionMode, NavAreaMask, NavMesh2dQuery, RepathBudget, nonnegative,
+    orca::{Body, Intent, OrcaScratch},
 };
 
 use super::{NavAgent2d, NavObstacle2d, Travel};
@@ -124,6 +124,7 @@ pub(crate) struct Scratch {
     current: HashMap<Entity, Vec2>,
     poses: PoseCache,
     entities: Vec<Entity>,
+    orca: OrcaScratch,
 }
 
 pub(crate) fn update(
@@ -144,6 +145,7 @@ pub(crate) fn update(
         current,
         poses: cache,
         entities,
+        orca,
     } = &mut *scratch;
     budget.begin_tick(time.tick());
     current.clear();
@@ -156,7 +158,8 @@ pub(crate) fn update(
     });
     let mut crowd = Vec::new();
     let mut moving = Vec::new();
-    let mut filter = NavQueryFilter::default();
+    let mut filter = nav.filter().clone();
+    let default_mask = filter.area_mask.0;
     let order = |entity| {
         (
             EntityOrderKey::new(entity, identities.get(entity).ok()),
@@ -236,7 +239,7 @@ pub(crate) fn update(
             {
                 agent.motion_remainder = None;
             }
-            filter.area_mask = agent.area_mask;
+            filter.area_mask = NavAreaMask(default_mask & agent.area_mask.0);
             let can_move = agent.motion_mode != MotionMode::Manual
                 && (agent.destination().is_some() || agent.has_path())
                 && (!move_transform
@@ -305,17 +308,18 @@ pub(crate) fn update(
         let from = agent.precise_position(pose.affine.translation);
         let speed = nonnegative(agent.speed);
         let velocity = body.map_or(travel.preferred, |body| {
-            orca::solve(
+            orca.solve(
                 body,
                 travel.preferred,
-                speed,
-                travel.distance / dt,
+                (speed, travel.distance / dt),
                 dt,
                 &crowd,
+                #[cfg(feature = "3d")]
+                None,
             )
         });
         let goal = from + velocity * dt;
-        filter.area_mask = agent.area_mask;
+        filter.area_mask = NavAreaMask(default_mask & agent.area_mask.0);
         let (to, clamped) = if travel.approach || travel.crossing {
             (goal, false)
         } else {

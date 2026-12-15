@@ -51,6 +51,12 @@ pub(crate) fn step_physics(
         let teleport = input.teleport;
         match physics.synchronize(input, settings.default_mode) {
             Ok(consumed) => {
+                if physics
+                    .body_handle(entity)
+                    .is_some_and(|handle| !physics.native.bodies[handle].is_fixed())
+                {
+                    physics.writeback.push(entity);
+                }
                 if teleport {
                     commands.entity(entity).remove::<Teleport2d>();
                 }
@@ -137,13 +143,57 @@ pub(crate) fn write_back_dynamic_state(
     mut physics: ResMut<PhysicsWorld2d>,
     mut state: Query<(&mut Transform2d, Option<&mut Velocity2d>), With<RigidBody2d>>,
 ) {
-    let physics = &mut *physics;
-    physics.moving_bodies.clear();
-    for (&entity, entry) in &mut physics.bodies {
-        let body = &physics.native.bodies[entry.handle];
+    let PhysicsWorld2d {
+        native,
+        bodies,
+        awake,
+        writeback,
+        velocity_kinematics,
+        moving_bodies,
+        committed_tick,
+        ..
+    } = &mut *physics;
+    *committed_tick = time.tick();
+    for entity in moving_bodies.drain(..) {
+        if let Some(entry) = bodies.get_mut(&entity)
+            && !native.bodies[entry.handle].is_fixed()
+        {
+            entry.pose.previous = entry.pose.current;
+        }
+    }
+    // Also publish bodies from the previous island set once when they fall asleep.
+    writeback.append(awake);
+    awake.extend(native.islands.active_bodies().filter_map(|handle| {
+        let body = native.bodies.get(handle)?;
+        (body.is_dynamic() && !body.is_sleeping()).then(|| Entity::from_bits(body.user_data as u64))
+    }));
+    writeback.extend(awake.iter().copied());
+    writeback.extend(velocity_kinematics.iter().copied());
+    writeback.sort_unstable_by_key(|&entity| {
+        (
+            registration_order(
+                bodies
+                    .get(&entity)
+                    .map_or((EntityOrderKey::Runtime(entity), None), |entry| entry.order),
+            ),
+            entity,
+        )
+    });
+    writeback.dedup();
+    #[cfg(test)]
+    let (mut written, candidates) = (0, writeback.len());
+    for entity in writeback.drain(..) {
+        let Some(entry) = bodies.get_mut(&entity) else {
+            continue;
+        };
+        let body = &native.bodies[entry.handle];
         if !body.is_fixed()
             && let Ok((mut transform, velocity)) = state.get_mut(entity)
         {
+            #[cfg(test)]
+            {
+                written += 1;
+            }
             let local = PhysicsPose2d::from_transform(&transform);
             let pose = if body.body_type() != RigidBodyType::KinematicPositionBased {
                 let pose = PhysicsPose2d::from_native(body.position());
@@ -163,8 +213,80 @@ pub(crate) fn write_back_dynamic_state(
                 local
             };
             if entry.pose.commit(pose, time.tick()) {
-                physics.moving_bodies.push(entity);
+                moving_bodies.push(entity);
             }
         }
+    }
+    #[cfg(test)]
+    {
+        physics.written_back_last_tick = written;
+        physics.writeback_candidates_last_tick = candidates;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use nara_app::App;
+
+    use super::*;
+    use crate::Physics2dPlugin;
+
+    #[test]
+    fn two_thousand_static_bodies_and_sleeping_bodies_skip_sparse_writeback() {
+        let mut app = App::new();
+        app.add_plugin(Physics2dPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<PhysicsWorld2d>()
+            .set_gravity(Vec2::ZERO)
+            .unwrap();
+        let ball = Collider2d::Circle { radius: 0.5 };
+        world.spawn_batch((0..2_000).map(|index| {
+            (
+                RigidBody2d::Static,
+                ball,
+                Transform2d::from_xy(index as f32 * 4.0, 0.0),
+            )
+        }));
+        let sleeper = world
+            .spawn((
+                RigidBody2d::Dynamic,
+                ball,
+                Transform2d::from_xy(0.0, 8.0),
+                Velocity2d::default(),
+            ))
+            .id();
+        let step = Duration::from_millis(50);
+        app.step_fixed(step).unwrap();
+        let physics = app.world().resource::<PhysicsWorld2d>();
+        assert_eq!(physics.synced_last_tick, 2_001);
+        assert_eq!(physics.writeback_candidates_last_tick, 1);
+        assert_eq!(physics.written_back_last_tick, 1);
+        for _ in 0..30 {
+            app.step_fixed(step).unwrap();
+        }
+        for _ in 0..8 {
+            app.step_fixed(step).unwrap();
+            let physics = app.world().resource::<PhysicsWorld2d>();
+            assert!(physics.native.bodies[physics.body_handle(sleeper).unwrap()].is_sleeping());
+            assert_eq!(physics.synced_last_tick, 0);
+            assert_eq!(physics.writeback_candidates_last_tick, 0);
+            assert_eq!(physics.written_back_last_tick, 0);
+        }
+
+        let world = app.world_mut().unwrap();
+        let physics = world.resource::<PhysicsWorld2d>();
+        let last_tick = physics.committed_tick;
+        let saved = physics.capture_checkpoint();
+        world
+            .resource_mut::<PhysicsWorld2d>()
+            .restore_checkpoint(&saved);
+        world.entity_mut(sleeper).insert(RigidBody2d::Static);
+        app.step_fixed(step).unwrap();
+        let physics = app.world().resource::<PhysicsWorld2d>();
+        assert_eq!(physics.bodies[&sleeper].pose.tick, last_tick);
+        assert_eq!(physics.writeback_candidates_last_tick, 0);
     }
 }

@@ -9,9 +9,15 @@ impl Evaluation<'_, '_> {
             match &self.data.nodes[slot].kind {
                 Node::Layer { base, .. } => slot = *base,
                 Node::Machine(machine) => {
-                    let current = match &self.scratch.nodes[slot] {
-                        NodeState::Machine(state) => state.current,
-                        _ => machine.initial,
+                    // Sampling still owns the request and commits it with the pose.
+                    let current = if let Some(&(_, target, _)) = self.scratch.navigation.get(&slot)
+                    {
+                        target
+                    } else {
+                        match &self.scratch.nodes[slot] {
+                            NodeState::Machine(state) => state.current,
+                            _ => machine.initial,
+                        }
                     };
                     slot = machine.states[current].node;
                 }

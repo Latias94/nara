@@ -3,8 +3,8 @@ use nara_ecs::{Entity, World, error::BevyError};
 use nara_scene::spatial::{GlobalTransform3d, Transform3d};
 
 use super::{
-    PoseState, hierarchy_path, joint, math, parent_affine, propagate_pose, reach, set_rotation,
-    socket,
+    PoseConstraintStatus, PoseState, hierarchy_path, joint, math, parent_affine, propagate_pose,
+    reach, set_rotation, socket,
 };
 
 use crate::{IkPole3d, TwoBoneIk3d};
@@ -25,13 +25,30 @@ impl std::ops::Deref for ResolvedTwoBone {
 }
 
 impl ResolvedTwoBone {
-    pub(super) fn resolve(world: &World, owner: Entity, settings: TwoBoneIk3d) -> Option<Self> {
-        Some(Self {
-            root: settings.root.resolve(world, owner)?,
-            mid: settings.mid.resolve(world, owner)?,
-            tip: settings.tip.resolve(world, owner)?,
+    pub(super) fn resolve(
+        world: &World,
+        owner: Entity,
+        settings: TwoBoneIk3d,
+    ) -> Result<Self, PoseConstraintStatus> {
+        Ok(Self {
+            root: settings
+                .root
+                .resolve(world, owner)
+                .ok_or(PoseConstraintStatus::MissingJoint)?,
+            mid: settings
+                .mid
+                .resolve(world, owner)
+                .ok_or(PoseConstraintStatus::MissingJoint)?,
+            tip: settings
+                .tip
+                .resolve(world, owner)
+                .ok_or(PoseConstraintStatus::MissingJoint)?,
             target_entity: match settings.target_entity {
-                Some(target) => Some(target.resolve(world, owner)?),
+                Some(target) => Some(
+                    target
+                        .resolve(world, owner)
+                        .ok_or(PoseConstraintStatus::UnresolvedTarget)?,
+                ),
                 None => None,
             },
             settings,

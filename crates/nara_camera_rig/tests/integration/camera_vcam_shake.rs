@@ -76,6 +76,52 @@ fn brain(app: &App, entity: Entity) -> &CameraBrain3d {
     app.world().get::<CameraBrain3d>(entity).unwrap()
 }
 
+#[test]
+fn explicit_3d_transition_exposes_timing_and_can_cut_mid_blend() {
+    use nara_camera_rig::CameraTransition;
+
+    let mut app = app();
+    let camera = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            camera(),
+            CameraBrain3d::default().with_default_blend(2.0, Easing::Linear),
+        ))
+        .id();
+    let lens = perspective(0.8, 0.25, 20.0);
+    spawn_shot(&mut app, 0, 2.0, 0.0, lens);
+    advance(&mut app, 0);
+    let blended = spawn_shot(&mut app, 1, 10.0, 0.0, lens);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<VirtualCamera3d>(blended)
+        .unwrap()
+        .transition = CameraTransition::Blend {
+        duration: 0.5,
+        easing: Easing::Linear,
+    };
+    advance(&mut app, 0);
+    advance(&mut app, 125);
+    let blend = brain(&app, camera).transition().unwrap();
+    assert_eq!(blend.duration, 0.5);
+    assert_eq!(blend.elapsed, 0.125);
+    assert_eq!(Vec3::from(blend.from.pose.translation), Vec3::X * 2.0);
+    let cut = spawn_shot(&mut app, 2, 20.0, 0.0, lens);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<VirtualCamera3d>(cut)
+        .unwrap()
+        .transition = CameraTransition::Cut;
+    advance(&mut app, 0);
+    assert_eq!(brain(&app, camera).active(), Some(cut));
+    assert!(brain(&app, camera).transition().is_none());
+    assert_eq!(
+        Vec3::from(brain(&app, camera).current_shot().unwrap().pose.translation),
+        Vec3::X * 20.0
+    );
+}
+
 fn perspective(fov_y: f32, near: f32, far: f32) -> Projection3d {
     Projection3d::Perspective {
         fov_y,
@@ -635,7 +681,7 @@ fn replacing_or_manually_advancing_a_disabled_brain_invalidates_its_blend_timing
     let mut app = app();
     let world = app.world_mut().unwrap();
     world.register_disabling_component::<SuspendedCamera>();
-    let [replaced, edited] = std::array::from_fn(|_| {
+    let [replaced, edited, tiny] = std::array::from_fn(|_| {
         world
             .spawn((
                 camera(),
@@ -666,6 +712,12 @@ fn replacing_or_manually_advancing_a_disabled_brain_invalidates_its_blend_timing
         .entity_mut(replaced)
         .insert((replacement, SuspendedCamera));
     world.get_mut::<Camera3d>(edited).unwrap().enabled = false;
+    world.get_mut::<Camera3d>(tiny).unwrap().enabled = false;
+    let mut tiny_brain = world.get_mut::<CameraBrain3d>(tiny).unwrap();
+    tiny_brain
+        .blend_state_mut()
+        .advance(1e-9, shot, CameraShot3d::mix);
+    assert_eq!(tiny_brain.blend_progress(), 0.25);
     let mut manual = world.get_mut::<CameraBrain3d>(edited).unwrap();
     manual
         .blend_state_mut()
@@ -679,7 +731,7 @@ fn replacing_or_manually_advancing_a_disabled_brain_invalidates_its_blend_timing
         .unwrap()
         .spawn((FloatingOrigin3d, Transform3d::from_xyz(4096.0, 0.0, 0.0)));
     app.step_fixed(Duration::from_millis(16)).unwrap();
-    for camera in [replaced, edited] {
+    for camera in [replaced, edited, tiny] {
         let rebased = brain(&app, camera);
         assert_eq!(rebased.active(), Some(target));
         assert_eq!(rebased.blend_progress(), 1.0);

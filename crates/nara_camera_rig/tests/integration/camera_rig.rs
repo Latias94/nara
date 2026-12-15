@@ -15,6 +15,15 @@ use nara_render_core::{
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, SpatialPlugin, Transform2d};
 use nara_window::{Window, WindowPlugin, WindowResolution};
 
+#[test]
+fn public_blend_supports_2d_shots() {
+    use nara_camera_rig::prelude::{CameraBlendState, CameraShot2d};
+    let shot = CameraShot2d::new(Default::default(), &image_camera(20.0));
+    let mut state = CameraBlendState::<CameraShot2d>::default();
+    let result = state.advance(0.1, shot, |_, to, _| to);
+    assert_eq!(result.viewport_height, 20.0);
+}
+
 fn app(window: bool) -> App {
     let mut app = App::new();
     app.add_plugins((
@@ -69,6 +78,57 @@ fn resize(app: &mut App, window: Entity, width: u32, height: u32) {
         .unwrap()
         .resolution = WindowResolution::new(width, height);
     advance(app, 0);
+}
+
+#[test]
+fn explicit_2d_cut_overrides_the_brain_blend_and_respects_channels() {
+    use nara_camera_rig::{CameraBrain2d, CameraTransition, VirtualCamera2d};
+    use nara_scene::Easing;
+
+    let mut app = app(false);
+    let world = app.world_mut().unwrap();
+    let output = world
+        .spawn((
+            image_camera(100.0),
+            CameraBrain2d::new(7).with_default_blend(2.0, Easing::Linear),
+        ))
+        .id();
+    let start = world
+        .spawn(VirtualCamera2d {
+            channel: 7,
+            ..Default::default()
+        })
+        .id();
+    world.spawn(VirtualCamera2d {
+        channel: 9,
+        priority: 100,
+        ..Default::default()
+    });
+    advance(&mut app, 0);
+    assert_eq!(
+        app.world().get::<CameraBrain2d>(output).unwrap().active(),
+        Some(start)
+    );
+    let position = Vec2::new(18.0, -12.0);
+    let shot = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            VirtualCamera2d {
+                channel: 7,
+                priority: 1,
+                blend_duration: 3.0,
+                ..Default::default()
+            }
+            .with_transition(CameraTransition::Cut),
+            Transform2d::from_translation(position),
+        ))
+        .id();
+    advance(&mut app, 0);
+    let brain = app.world().get::<CameraBrain2d>(output).unwrap();
+    assert_eq!(brain.active(), Some(shot));
+    assert!(brain.transition().is_none());
+    assert!(center(&app, output).abs_diff_eq(position, 1e-5));
 }
 
 #[test]

@@ -63,7 +63,7 @@ impl Default for NavQueryFilter {
 }
 
 impl NavQueryFilter {
-    #[cfg(all(feature = "3d", feature = "rollback"))]
+    #[cfg(feature = "rollback")]
     pub(crate) fn write_digest(
         &self,
         digest: &mut nara_input::replay::CanonicalDigest,

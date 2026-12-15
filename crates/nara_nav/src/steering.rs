@@ -7,7 +7,7 @@ use nara_scene::spatial::Transform3d;
 
 use crate::repath::RepathPolicy;
 use crate::tiled::query::{CorridorCursor, SearchWatch};
-use crate::{MotionMode, NavAreaMask, NavObstacleShape3d, NavPath3d};
+use crate::{MotionMode, NavAreaMask, NavObstacleShape3d, NavPath3d, NavPathStatus};
 
 mod planner;
 pub(crate) mod pose;
@@ -76,7 +76,7 @@ impl NavObstacle3d {
 pub struct NavAgent3d {
     /// Travel speed in scene units per second. Nonpositive or nonfinite values stop steering.
     pub speed: f32,
-    /// Speed change in scene units per second squared. ORCA can redirect the preferred motion.
+    /// Speed change in scene units per second squared. Zero allows an immediate speed change.
     pub acceleration: f32,
     /// Maximum yaw change in radians per second. A nonpositive value leaves rotation to the game.
     pub turn_speed: f32,
@@ -111,6 +111,7 @@ pub struct NavAgent3d {
     external_step: Option<(Vec3, CorridorCursor)>,
     partial: bool,
     unreachable: bool,
+    invalidated: bool,
     traversing_link: bool,
     velocity: Vec3,
     desired_velocity: Vec3,
@@ -171,6 +172,7 @@ impl Default for NavAgent3d {
             external_step: None,
             partial: false,
             unreachable: false,
+            invalidated: false,
             traversing_link: false,
             velocity: Vec3::ZERO,
             desired_velocity: Vec3::ZERO,
@@ -181,7 +183,11 @@ impl Default for NavAgent3d {
 
 impl NavAgent3d {
     pub(crate) fn translate_origin(&mut self, delta: Vec3) {
-        self.motion_remainder = None;
+        if let Some((applied, remainder)) = &mut self.motion_remainder {
+            let precise = applied.as_dvec3() + *remainder + delta.as_dvec3();
+            *applied += delta;
+            *remainder = precise - applied.as_dvec3();
+        }
         if let Some(target) = &mut self.target {
             *target += delta.as_dvec3();
         }
@@ -259,6 +265,37 @@ impl NavAgent3d {
         self.partial
     }
 
+    #[must_use]
+    pub fn path_status(&self) -> NavPathStatus {
+        use NavPathStatus::*;
+        if self.target.is_some() {
+            match &self.plan {
+                None => return Pending,
+                Some(PlanStamp::Standalone(plan)) if plan.waiting_for_surface => {
+                    return WaitingForSurface;
+                }
+                Some(PlanStamp::Tiled(plan)) if plan.needs_search => return Pending,
+                Some(PlanStamp::Tiled(plan)) if plan.waiting_for_surface => {
+                    return WaitingForSurface;
+                }
+                _ => {}
+            }
+        }
+        if self.invalidated {
+            Invalidated
+        } else if self.partial {
+            Partial
+        } else if self.has_path() {
+            Following
+        } else if self.path.is_some() {
+            Arrived
+        } else if self.target.is_some() {
+            Unreachable
+        } else {
+            Idle
+        }
+    }
+
     /// Whether the last tiled plan found the target unreachable on the published mesh.
     #[must_use]
     pub fn is_unreachable(&self) -> bool {
@@ -273,7 +310,7 @@ impl NavAgent3d {
     /// Distance along the remaining waypoints from a world-space position.
     #[must_use]
     pub fn remaining_distance(&self, position: Vec3) -> f32 {
-        self.route_distance(position.as_dvec3()) as f32
+        self.route_distance(self.precise_position(position)) as f32
     }
 
     /// Last fixed step's solved world-space velocity.
@@ -295,6 +332,7 @@ impl NavAgent3d {
         self.next = 0;
         self.partial = false;
         self.unreachable = false;
+        self.invalidated = false;
         self.traversing_link = false;
         self.motion_remainder = None;
     }
@@ -303,18 +341,18 @@ impl NavAgent3d {
         position.as_dvec3()
             + self
                 .motion_remainder
+                .filter(|(applied, _)| *applied == position)
                 .map_or(DVec3::ZERO, |(_, remainder)| remainder)
     }
 
+    fn next_waypoint(&self) -> Option<DVec3> {
+        self.path.as_ref()?.waypoint(self.next)
+    }
+
     fn route_distance(&self, position: DVec3) -> f64 {
-        self.remaining()
-            .iter()
-            .copied()
-            .fold((0.0, position), |(distance, previous), point| {
-                let point = point.as_dvec3();
-                (distance + previous.distance(point), point)
-            })
-            .0
+        self.path
+            .as_ref()
+            .map_or(0.0, |path| path.route_distance(self.next, position))
     }
 
     /// Waypoints still to be reached, including the current target waypoint.
@@ -342,36 +380,38 @@ impl NavAgent3d {
         self.follow(position, distance, Some(vertical_tolerance))
     }
 
-    fn follow(
-        &mut self,
-        mut position: Vec3,
-        distance: f32,
-        vertical_tolerance: Option<f32>,
-    ) -> Vec3 {
+    fn follow(&mut self, position: Vec3, distance: f32, vertical_tolerance: Option<f32>) -> Vec3 {
         if !position.is_finite() || !distance.is_finite() || distance <= 0.0 {
             return position;
         }
         let mut distance = f64::from(distance);
-        while let Some(&target) = self.remaining().first() {
+        let mut position = self.precise_position(position);
+        while let Some(target) = self.next_waypoint() {
             let waypoint = if vertical_tolerance.is_some() {
                 target.with_y(position.y)
             } else {
                 target
             };
-            let offset = waypoint.as_dvec3() - position.as_dvec3();
+            let offset = waypoint - position;
             let remaining = offset.length();
             if distance < remaining {
-                return (position.as_dvec3() + offset * (distance / remaining)).as_vec3();
+                position += offset * (distance / remaining);
+                break;
             }
             position = waypoint;
-            if vertical_tolerance.is_some_and(|tolerance| (target.y - position.y).abs() > tolerance)
+            if vertical_tolerance
+                .is_some_and(|tolerance| (target.y - position.y).abs() > f64::from(tolerance))
             {
                 break;
             }
             self.next += 1;
             distance -= remaining;
         }
-        position
+        let applied = position.as_vec3();
+        self.motion_remainder = self
+            .has_path()
+            .then_some((applied, position - applied.as_dvec3()));
+        applied
     }
 }
 
@@ -473,6 +513,26 @@ mod tests {
         let mut world = nara_ecs::World::new();
         let obstacle = world.spawn(NavObstacle3d::default());
         assert_eq!(obstacle.get::<Transform3d>(), Some(&Transform3d::default()));
+    }
+
+    #[test]
+    fn remaining_route_length_survives_a_rebase_that_rounds_local_waypoints() {
+        let mesh =
+            NavMesh3dAsset::new(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 1, 2]]).unwrap();
+        let query = NavMesh3dQuery::new(Arc::new(mesh)).unwrap();
+        let goal = Vec3::new(0.75, 0.0, 0.125);
+        let route = query.find_path(Vec3::ZERO, goal, 0.0).unwrap();
+        let mut agent = NavAgent3d::default();
+        agent.follow_path(route);
+        let distance = agent.remaining_distance(Vec3::ZERO);
+        assert_eq!(distance, goal.length());
+        let delta = Vec3::splat(100_000_000.0);
+        agent.translate_origin(delta);
+        assert_eq!(agent.remaining(), &[delta, delta]);
+        assert_eq!(
+            agent.remaining_distance(delta).to_bits(),
+            distance.to_bits()
+        );
     }
 
     #[test]

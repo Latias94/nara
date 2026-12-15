@@ -42,7 +42,7 @@ pub use definition::{
 #[cfg(feature = "runtime")]
 pub use loader::{AnimationGraph, AnimationGraphAssetLoader, AnimationGraphLoaderError};
 #[cfg(feature = "runtime")]
-pub use playback::AnimationGraphPlayer;
+pub use playback::{AnimationGraphPlayer, AnimationMachine};
 #[cfg(feature = "runtime")]
 pub use root_motion::{AnimationRootMotionSet, RootMotion3d, RootMotionDelta, RootMotionMode};
 #[cfg(feature = "authoring")]
@@ -110,6 +110,8 @@ pub enum AnimationGraphError {
     DuplicateState(String),
     #[error("unknown animation state '{0}'")]
     UnknownState(String),
+    #[error("unknown animation state machine '{0}'")]
+    UnknownMachine(String),
     #[error("unknown animation parameter or mismatched type for '{0}'")]
     Parameter(String),
     #[error("invalid value for animation parameter '{0}'")]

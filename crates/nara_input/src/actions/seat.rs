@@ -1,5 +1,5 @@
 use super::*;
-use crate::RadialDeadZone;
+use crate::{MAX_ACTION_IDENTIFIER_BYTES, RadialDeadZone};
 
 impl ActionState {
     #[must_use]
@@ -95,6 +95,14 @@ impl ActionState {
         ActionSeat { state: self, seat }
     }
 
+    /// Visible action values for the primary seat, in action identifier order.
+    pub fn context_actions<'a>(
+        &'a self,
+        context: &'a ActionContext,
+    ) -> impl Iterator<Item = (&'a ActionId, ActionValue)> + 'a {
+        self.for_seat(InputSeatId::PRIMARY).context_actions(context)
+    }
+
     #[must_use]
     pub fn edges(&self) -> &[ActionEdge] {
         &self.edges.frame
@@ -102,6 +110,9 @@ impl ActionState {
 
     pub(crate) fn clear_edges(&mut self) {
         self.edges.frame.clear();
+        for keys in self.edges.by_phase.values_mut() {
+            keys.clear();
+        }
     }
 }
 
@@ -112,7 +123,7 @@ pub struct ActionSeat<'a> {
     seat: InputSeatId,
 }
 
-impl ActionSeat<'_> {
+impl<'a> ActionSeat<'a> {
     #[must_use]
     pub fn button(&self, action: &str) -> bool {
         self.pressed(action)
@@ -196,6 +207,21 @@ impl ActionSeat<'_> {
         self.active_value(context.as_str(), action)
     }
 
+    /// Visible action values in the selected seat and context, in action identifier order.
+    pub fn context_actions(
+        self,
+        context: &'a ActionContext,
+    ) -> impl Iterator<Item = (&'a ActionId, ActionValue)> + 'a {
+        use std::ops::Bound::{Included, Unbounded};
+
+        let start = (self.seat, context.as_str(), "");
+        self.state
+            .held
+            .range::<dyn ActionAddress, _>((Included(&start as &dyn ActionAddress), Unbounded))
+            .take_while(move |(key, _)| key.seat == self.seat && &key.context == context)
+            .filter_map(|(key, held)| held.visible.then_some((&key.action, held.value)))
+    }
+
     fn active_value(&self, context: &str, action: &str) -> Option<ActionValue> {
         self.held(context, action)
             .filter(|held| held.visible)
@@ -210,11 +236,12 @@ impl ActionSeat<'_> {
     }
 
     fn has_edge(&self, context: &str, action: &str, phase: ActionPhase) -> bool {
-        self.edges().any(|edge| {
-            edge.phase == phase
-                && edge.action.as_str() == action
-                && edge.context.as_str() == context
-        })
+        let address = (self.seat, context, action);
+        self.state
+            .edges
+            .by_phase
+            .get(&phase)
+            .is_some_and(|keys| keys.contains(&address as &dyn ActionAddress))
     }
 
     fn is_pressed(&self, context: &str, action: &str) -> bool {
@@ -234,18 +261,20 @@ impl ActionSeat<'_> {
         {
             return value;
         }
-        let mut axes = Vec2::ZERO;
-        for (name, held) in self.context_actions(context) {
-            let ActionValue::Axis(value) = held.value else {
-                continue;
-            };
-            match name.strip_prefix(action) {
-                Some(".x") => axes.x = value.get(),
-                Some(".y") => axes.y = value.get(),
-                _ => {}
-            }
+        if action.len() > MAX_ACTION_IDENTIFIER_BYTES - 2 {
+            return Vec2::ZERO;
         }
-        axes
+        let mut name = [0; MAX_ACTION_IDENTIFIER_BYTES];
+        let name = &mut name[..action.len() + 2];
+        name[..action.len()].copy_from_slice(action.as_bytes());
+        let mut axis = |suffix: &[u8; 2]| {
+            name[action.len()..].copy_from_slice(suffix);
+            self.scalar(
+                context,
+                str::from_utf8(name).expect("a name with an ASCII suffix"),
+            )
+        };
+        Vec2::new(axis(b".x"), axis(b".y"))
     }
 
     fn progress(&self, context: &str, action: &str) -> f32 {
@@ -253,21 +282,59 @@ impl ActionSeat<'_> {
     }
 
     fn held(&self, context: &str, action: &str) -> Option<&HeldAction> {
-        self.state.held.iter().find_map(|(key, held)| {
-            (key.seat == self.seat
-                && key.context.as_str() == context
-                && key.action.as_str() == action)
-                .then_some(held)
-        })
+        self.state
+            .held
+            .get(&(self.seat, context, action) as &dyn ActionAddress)
     }
+}
 
-    fn context_actions<'a>(
-        &'a self,
-        context: &'a str,
-    ) -> impl Iterator<Item = (&'a str, &'a HeldAction)> + 'a {
-        self.state.held.iter().filter_map(move |(key, held)| {
-            (key.seat == self.seat && key.context.as_str() == context)
-                .then_some((key.action.as_str(), held))
-        })
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_index_tracks_context_seat_and_phase_across_restore() {
+        let mut state = ActionState::default();
+        let other = InputSeatId::new(2);
+        let menu = ActionContext::new("menu").unwrap();
+        let action = ActionId::new("jump").unwrap();
+        for (seat, context, phase) in [
+            (other, menu.clone(), ActionPhase::Started),
+            (
+                InputSeatId::PRIMARY,
+                ActionContext::gameplay(),
+                ActionPhase::Released,
+            ),
+            (other, menu.clone(), ActionPhase::Started),
+        ] {
+            state.edges.push(ActionEdge {
+                seat,
+                context,
+                action: action.clone(),
+                phase,
+                value: if phase == ActionPhase::Started {
+                    ActionValue::pressed()
+                } else {
+                    ActionValue::released()
+                },
+                binding: None,
+            });
+        }
+        let saved = state.recorded();
+        assert_eq!(saved.edges.len(), 3);
+        for _ in 0..2 {
+            assert_eq!(state.edges(), saved.edges);
+            assert!(state.for_seat(other).just_pressed_in(&menu, "jump"));
+            assert!(!state.for_seat(other).just_pressed("jump"));
+            assert!(!state.just_pressed_in(&menu, "jump"));
+            assert!(!state.just_pressed("jump"));
+            assert!(state.just_released("jump"));
+            state.clear_edges();
+            assert!(!state.for_seat(other).just_pressed_in(&menu, "jump"));
+            assert!(!state.just_released("jump"));
+            state.load_recorded(&saved);
+        }
+        state.load_recorded(&RecordedActions::default());
+        assert!(!state.just_released("jump"));
     }
 }

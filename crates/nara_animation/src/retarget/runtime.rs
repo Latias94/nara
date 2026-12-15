@@ -52,6 +52,17 @@ pub struct AnimationRetarget3d {
 
 impl AnimationRetarget3d {
     #[must_use]
+    pub fn with_target(mut self, target: impl Into<PoseEntity3d>) -> Self {
+        self.target = Some(target.into());
+        self
+    }
+
+    #[must_use]
+    pub const fn with_map(mut self, map: Handle<AnimationRetargetMap>) -> Self {
+        self.map_asset = Some(map);
+        self
+    }
+    #[must_use]
     pub fn new(source: impl Into<PoseEntity3d>) -> Self {
         Self {
             source: AnimationRetargetSource::Live(source.into()),

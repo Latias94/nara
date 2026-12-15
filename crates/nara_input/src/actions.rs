@@ -1,5 +1,8 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    borrow::Borrow,
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    hash::{Hash, Hasher},
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -52,7 +55,35 @@ pub struct ActionState {
 #[derive(Debug, Default)]
 struct ActionEdges {
     frame: Vec<ActionEdge>,
+    by_phase: HashMap<ActionPhase, HashSet<ActionKey>>,
     pending: Option<PendingFixedInput>,
+    steady: Option<Arc<RecordedActions>>,
+}
+
+impl ActionEdges {
+    fn push(&mut self, edge: ActionEdge) {
+        self.by_phase
+            .entry(edge.phase)
+            .or_default()
+            .insert(ActionKey {
+                seat: edge.seat,
+                context: edge.context.clone(),
+                action: edge.action.clone(),
+            });
+        self.frame.push(edge);
+    }
+
+    fn record(
+        &mut self,
+        key: &ActionKey,
+        before: ActionValue,
+        value: ActionValue,
+        binding: Option<InputBinding>,
+    ) {
+        if let Some(edge) = action_edge(key, before, value, binding) {
+            self.push(edge);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -286,7 +317,10 @@ impl ActionState {
                 })
                 .progress = *progress;
         }
-        self.edges.frame.clone_from(&actions.edges);
+        self.clear_edges();
+        for edge in &actions.edges {
+            self.edges.push(edge.clone());
+        }
         #[cfg(feature = "replay")]
         if let Some(pending) = &mut self.edges.pending {
             *pending = PendingFixedInput::default();
@@ -311,11 +345,14 @@ impl ActionState {
         }
     }
 
-    pub(crate) fn take_fixed_input(&mut self) -> Option<RecordedActions> {
+    pub(crate) fn take_fixed_input(&mut self) -> Option<Arc<RecordedActions>> {
         let pending = self.edges.pending.get_or_insert_default();
         if pending.overflowed {
             *self = Self::default();
             return None;
+        }
+        if pending.events.is_empty() && pending.buffer_discards.is_empty() {
+            return self.steady_fixed_input();
         }
         let mut edges = Vec::new();
         let events = std::mem::take(&mut pending.events);
@@ -325,12 +362,8 @@ impl ActionState {
         let mut actions = BTreeMap::new();
         let mut continuous = Vec::new();
         for (key, held) in &self.held {
-            let scripted = held.contributions.is_empty();
-            let mut totals = held.continuous_totals();
-            if scripted {
-                totals.add(held.value, held.progress);
-            }
-            if totals.is_visible() || scripted && held.visible {
+            let (totals, scripted_visible) = held.fixed_totals();
+            if totals.is_visible() || scripted_visible {
                 continuous.push((
                     key.seat,
                     key.action.clone(),
@@ -338,10 +371,7 @@ impl ActionState {
                     totals.value(held.value.kind()),
                 ));
             }
-            actions.insert(
-                key.clone(),
-                (held.value.kind(), totals, scripted && held.visible),
-            );
+            actions.insert(key.clone(), (held.value.kind(), totals, scripted_visible));
         }
         // Restore the continuous sums from before the first event for each action.
         // Keep hold progress from the end of the tick.
@@ -440,7 +470,64 @@ impl ActionState {
             *self = Self::default();
             return None;
         }
-        Some(snapshot)
+        Some(Arc::new(snapshot))
+    }
+
+    fn steady_fixed_input(&mut self) -> Option<Arc<RecordedActions>> {
+        let held = || {
+            self.held.iter().filter_map(|(key, held)| {
+                let (totals, scripted_visible) = held.fixed_totals();
+                (totals.is_visible() || scripted_visible).then(|| {
+                    (
+                        key.seat,
+                        &key.action,
+                        &key.context,
+                        totals.value(held.value.kind()),
+                    )
+                })
+            })
+        };
+        let progress = || {
+            self.held.iter().filter_map(|(key, held)| {
+                let (totals, _) = held.fixed_totals();
+                (totals.progress > 0.0).then_some((
+                    key.seat,
+                    &key.action,
+                    &key.context,
+                    totals.progress,
+                ))
+            })
+        };
+        if let Some(cached) = &self.edges.steady
+            && held().eq(cached
+                .held
+                .iter()
+                .map(|(seat, action, context, value)| (*seat, action, context, *value)))
+            && progress().eq(cached
+                .progress
+                .iter()
+                .map(|(seat, action, context, value)| (*seat, action, context, *value)))
+        {
+            return Some(Arc::clone(cached));
+        }
+        let snapshot = RecordedActions {
+            held: held()
+                .map(|(seat, action, context, value)| {
+                    (seat, action.clone(), context.clone(), value)
+                })
+                .collect(),
+            progress: progress()
+                .map(|(seat, action, context, value)| {
+                    (seat, action.clone(), context.clone(), value)
+                })
+                .collect(),
+            ..RecordedActions::default()
+        };
+        if !snapshot.within_limits() {
+            *self = Self::default();
+            return None;
+        }
+        Some(Arc::clone(self.edges.steady.insert(Arc::new(snapshot))))
     }
 }
 
@@ -449,6 +536,62 @@ struct ActionKey {
     seat: InputSeatId,
     context: ActionContext,
     action: ActionId,
+}
+
+// BTreeMap can compare a borrowed address in the same seat/context/action order as owned keys.
+trait ActionAddress {
+    fn parts(&self) -> (InputSeatId, &str, &str);
+}
+
+impl ActionAddress for ActionKey {
+    fn parts(&self) -> (InputSeatId, &str, &str) {
+        (self.seat, self.context.as_str(), self.action.as_str())
+    }
+}
+
+impl ActionAddress for (InputSeatId, &str, &str) {
+    fn parts(&self) -> (InputSeatId, &str, &str) {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn ActionAddress + 'a> for ActionKey {
+    fn borrow(&self) -> &(dyn ActionAddress + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn ActionAddress + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+// Use the same borrowed representation for hashing owned keys and seat lookups.
+impl Hash for ActionKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl Hash for dyn ActionAddress + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl Eq for dyn ActionAddress + '_ {}
+
+impl PartialOrd for dyn ActionAddress + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn ActionAddress + '_ {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.parts().cmp(&other.parts())
+    }
 }
 
 type RelativeSources<'a> = Vec<(&'a ActionBinding, Vec2)>;
@@ -518,7 +661,7 @@ impl HeldAction {
             totals.add(contribution.value, contribution.progress);
         }
         let next = totals.value(kind);
-        record(&mut edges.frame, key, self.value, next, binding);
+        edges.record(key, self.value, next, binding);
         self.value = next;
         self.visible = totals.is_visible();
         self.progress = totals.progress;
@@ -538,6 +681,16 @@ impl HeldAction {
             }
         }
         totals
+    }
+
+    fn fixed_totals(&self) -> (ActionTotals, bool) {
+        if self.contributions.is_empty() {
+            let mut totals = ActionTotals::default();
+            totals.add(self.value, self.progress);
+            (totals, self.visible)
+        } else {
+            (self.continuous, false)
+        }
     }
 }
 

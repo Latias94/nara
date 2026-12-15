@@ -3,6 +3,7 @@ use std::{
     error::Error,
     fmt,
     ops::Deref,
+    sync::{Arc, Weak},
     time::Duration,
 };
 
@@ -28,6 +29,7 @@ pub struct FixedActionState {
     state: ActionState,
     continuous: Option<Vec<RecordedHeldAction>>,
     buffer_discards: Vec<InputSeatId>,
+    live_snapshot: Weak<RecordedActions>,
 }
 
 impl Deref for FixedActionState {
@@ -47,6 +49,7 @@ impl FixedActionState {
     }
 
     pub fn restore(&mut self, snapshot: &RecordedActions) {
+        self.live_snapshot = Weak::new();
         self.state.load_recorded(snapshot);
         self.continuous.clone_from(&snapshot.continuous);
         self.buffer_discards.clone_from(&snapshot.buffer_discards);
@@ -60,7 +63,11 @@ impl FixedActionState {
         let actions = live
             .take_fixed_input()
             .ok_or(PendingInputLimitExceeded(tick))?;
-        self.restore(&actions);
+        let source = Arc::downgrade(&actions);
+        if !self.live_snapshot.ptr_eq(&source) {
+            self.restore(&actions);
+            self.live_snapshot = source;
+        }
         Ok(())
     }
 }
@@ -511,6 +518,7 @@ impl ActionState {
     ) -> Result<RecordedActions, PendingInputLimitExceeded> {
         self.advance_fixed(maps, elapsed);
         self.take_fixed_input()
+            .map(Arc::unwrap_or_clone)
             .ok_or(PendingInputLimitExceeded(tick))
     }
 }
@@ -583,5 +591,93 @@ pub(crate) fn commit_buffer_clear(world: &mut nara_ecs::World) {
         && replay.buffer_clear_pending()
     {
         replay.commit_buffer_clear();
+    }
+}
+
+#[cfg(test)]
+mod steady_tests {
+    use super::*;
+    use crate::{
+        ActionMapBuilder, AxisDirection, KeyCode, MouseAxis, MouseButton, VirtualActionPulse,
+    };
+
+    #[test]
+    fn gameplay_builder_builds_from_owned_and_chained_receivers() -> Result<(), Box<dyn Error>> {
+        let map = ActionMapBuilder::gameplay()
+            .wasd("move")?
+            .bind_key("jump", KeyCode::Space)?
+            .bind_mouse("fire", MouseButton::Left)?
+            .bind_mouse_motion("aim", MouseAxis::X)?
+            .bind_mouse_wheel("zoom", MouseAxis::Y)?
+            .bind_key_axis("throttle", KeyCode::ArrowUp, AxisDirection::Positive)?
+            .build()?;
+        let mut maps = ActionMaps::default();
+        assert!(maps.set_primary(map)?.is_some());
+        let bindings = maps.primary().unwrap().definition().bindings();
+        for action in ["move", "jump", "fire", "aim", "zoom", "throttle"] {
+            assert!(
+                bindings
+                    .iter()
+                    .any(|binding| binding.action.as_str() == action)
+            );
+        }
+        assert!(maps.primary_mut().is_some());
+        let owned = ActionMapBuilder::gameplay();
+        assert!(owned.build()?.definition().bindings().is_empty());
+        assert_eq!(ActionValue::pressed().as_bool(), Some(true));
+        assert_eq!(
+            ActionValue::Axis(crate::AxisValue::POSITIVE).as_axis(),
+            Some(crate::AxisValue::POSITIVE)
+        );
+        assert_eq!(
+            ActionValue::axis2d(nara_core::Vec2::X).as_axis_2d(),
+            Some(nara_core::Vec2::X)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn steady_fixed_input_reuses_ordered_values_and_invalidates_after_restore_or_pulse() {
+        let seat = InputSeatId::PRIMARY;
+        let gameplay = ActionContext::gameplay();
+        let menu = ActionContext::try_from("menu").unwrap();
+        let confirm = ActionId::try_from("confirm").unwrap();
+        let wait = ActionId::try_from("wait").unwrap();
+        let snapshot = RecordedActions::from_parts(
+            [
+                (seat, wait.clone(), gameplay.clone(), ActionValue::pressed()),
+                (seat, confirm.clone(), menu.clone(), ActionValue::pressed()),
+            ],
+            [],
+            [(seat, wait, gameplay.clone(), 0.5)],
+        )
+        .unwrap();
+        let mut live = ActionState::default();
+        live.load_recorded(&snapshot);
+        let steady = live.take_fixed_input().unwrap();
+        assert_eq!(steady.held()[0].2, gameplay);
+        assert_eq!(steady.progress(), snapshot.progress());
+        assert!(Arc::ptr_eq(&steady, &live.take_fixed_input().unwrap()));
+        assert_eq!(
+            live.context_actions(&menu).collect::<Vec<_>>(),
+            [(&confirm, ActionValue::pressed())]
+        );
+        assert!(live.value_in(&menu, "wait").is_none());
+
+        let mut fixed = FixedActionState::default();
+        fixed.capture_live(&mut live, 1).unwrap();
+        assert_eq!(fixed.snapshot(), *steady);
+        fixed.restore(&RecordedActions::default());
+        fixed.capture_live(&mut live, 2).unwrap();
+        assert_eq!(fixed.snapshot(), *steady);
+
+        let pulse: ActionId = "jump".parse().unwrap();
+        assert!(live.pulse(VirtualActionPulse::new(seat, pulse)));
+        fixed.capture_live(&mut live, 3).unwrap();
+        assert!(fixed.just_pressed("jump"));
+        assert_eq!(fixed.snapshot().continuous(), steady.held());
+        fixed.capture_live(&mut live, 4).unwrap();
+        assert_eq!(fixed.snapshot(), *steady);
+        assert!(Arc::ptr_eq(&steady, &live.take_fixed_input().unwrap()));
     }
 }

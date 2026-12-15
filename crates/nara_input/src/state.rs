@@ -56,6 +56,23 @@ impl ActionMaps {
         self.maps.get_mut(&seat)
     }
 
+    #[must_use]
+    pub fn primary(&self) -> Option<&ActionMap> {
+        self.get(InputSeatId::PRIMARY)
+    }
+
+    #[must_use]
+    pub fn primary_mut(&mut self) -> Option<&mut ActionMap> {
+        self.get_mut(InputSeatId::PRIMARY)
+    }
+
+    pub fn set_primary(
+        &mut self,
+        map: ActionMap,
+    ) -> Result<Option<ActionMap>, ActionMapInstallError> {
+        self.insert(InputSeatId::PRIMARY, map)
+    }
+
     pub(crate) fn discarding_buffer_on_pause(&self) -> impl Iterator<Item = InputSeatId> + '_ {
         let gameplay = ActionContext::gameplay();
         self.maps.iter().filter_map(move |(&seat, map)| {

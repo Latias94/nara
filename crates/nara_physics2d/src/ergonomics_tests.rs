@@ -1,6 +1,7 @@
 use super::prelude::*;
 use nara_app::{App, FixedTime};
 use nara_core::Vec2;
+use nara_scene::spatial::Transform2d;
 
 #[test]
 fn collider_capsules_preserve_the_cap_distance_on_the_selected_axis() {
@@ -12,6 +13,77 @@ fn collider_capsules_preserve_the_cap_distance_on_the_selected_axis() {
         assert_eq!(super::scene_vector(bounds.maxs - bounds.mins), size);
     }
     assert!(Collider2d::capsule_x(f32::NAN, 0.5).native_shape().is_err());
+}
+
+#[test]
+fn prepared_queries_match_convenience_methods_and_filter_multiple_entities() {
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    let ball = Collider2d::Circle { radius: 0.5 };
+    let world = app.world_mut().unwrap();
+    let [near, excluded, far] = [2.0, 4.0, 6.0].map(|x| {
+        world
+            .spawn((RigidBody2d::Static, ball, Transform2d::from_xy(x, 0.0)))
+            .id()
+    });
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let physics = app.world().resource::<PhysicsWorld2d>();
+    let filter = PhysicsQueryFilter2d::default().with_excluded_entities([
+        Some(near),
+        Some(excluded),
+        None,
+        None,
+    ]);
+    let expected = physics
+        .cast_ray(Vec2::ZERO, Vec2::X, 5.5, filter)
+        .unwrap()
+        .unwrap();
+    assert_eq!(expected.entity, far);
+    assert_eq!(
+        physics
+            .cast_ray_with_predicate(
+                Vec2::ZERO,
+                Vec2::X,
+                5.5,
+                PhysicsQueryFilter2d::default(),
+                |entity| entity == far
+            )
+            .unwrap(),
+        Some(expected)
+    );
+    assert!(
+        physics
+            .intersects_ray(Vec2::ZERO, Vec2::X, 5.5, filter)
+            .unwrap()
+    );
+    assert!(
+        !physics
+            .intersects_ray_with_predicate(Vec2::ZERO, Vec2::X, 5.5, filter, |entity| entity
+                == near)
+            .unwrap()
+    );
+    let shape = PreparedShape2d::new(ball).unwrap();
+    let start = PhysicsPose2d::new(Vec2::ZERO, 0.0);
+    let end = PhysicsPose2d::new(Vec2::X * 6.0, 0.0);
+    let displacement = Vec2::X * 6.0;
+    assert_eq!(
+        physics
+            .cast_prepared(&shape, start, displacement, filter)
+            .unwrap(),
+        physics
+            .cast_shape(ball, start, displacement, filter)
+            .unwrap()
+    );
+    assert!(physics.intersects_shape(ball, end, filter).unwrap());
+    let mut hits = vec![excluded, near];
+    physics
+        .overlap_prepared_into(&shape, end, filter, &mut hits)
+        .unwrap();
+    assert_eq!(hits, [far]);
+    physics
+        .overlap_prepared_into(&shape, start, filter, &mut hits)
+        .unwrap();
+    assert!(hits.is_empty());
 }
 
 #[test]

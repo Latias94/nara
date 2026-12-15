@@ -20,10 +20,13 @@ impl NavMesh2dQuery {
     }
 
     pub(crate) fn checkpoint_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.generation, &other.generation) && self.binding == other.binding
+        Arc::ptr_eq(&self.generation, &other.generation)
+            && Arc::ptr_eq(&self.filter_revision, &other.filter_revision)
+            && self.binding == other.binding
     }
 
-    pub(crate) fn write_digest(&self, digest: &mut CanonicalDigest) {
+    pub(crate) fn write_digest(&self, digest: &mut CanonicalDigest) -> DigestResult {
+        self.filter.write_digest(digest)?;
         digest.push_bool(self.mesh.is_some());
         if let Some(mesh) = self.mesh() {
             let hash = self.rollback_digest.get_or_init(|| {
@@ -33,6 +36,7 @@ impl NavMesh2dQuery {
             });
             digest.push_bytes(hash);
         }
+        Ok(())
     }
 }
 

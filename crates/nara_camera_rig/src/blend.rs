@@ -1,20 +1,50 @@
-use nara_ecs::Entity;
+use std::cmp::Reverse;
+
+use nara_ecs::{Entity, Resource};
 use nara_scene::Easing;
+
+/// Determines how a virtual camera takes over from the current shot.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum CameraTransition {
+    /// Uses the authored blend settings or the brain's default.
+    #[default]
+    Inherit,
+    Cut,
+    Blend {
+        duration: f32,
+        easing: Easing,
+    },
+}
+
+impl CameraTransition {
+    pub(crate) fn resolve(self, authored: (f32, Easing), default: (f32, Easing)) -> (f32, Easing) {
+        match self {
+            Self::Inherit if authored.0.is_finite() && authored.0 > 0.0 => authored,
+            Self::Inherit => default,
+            Self::Cut => (0.0, default.1),
+            Self::Blend { duration, easing } => (duration, easing),
+        }
+    }
+}
+
 /// A transition starts from an owned snapshot, independent of the outgoing entity's lifetime.
 #[derive(Debug)]
 pub struct CameraBlendState<T> {
     active: Option<Entity>,
     current: Option<T>,
-    blend: Option<Blend<T>>,
+    blend: Option<CameraBlendTransition<T>>,
     timeline: Option<(Entity, Option<f32>)>,
+    #[cfg(feature = "3d")]
+    directed: bool,
 }
 
-#[derive(Debug)]
-struct Blend<T> {
-    from: T,
-    duration: f64,
-    elapsed: f64,
-    easing: Easing,
+/// Snapshot of an in-flight blend. Times are measured in seconds.
+#[derive(Clone, Copy, Debug)]
+pub struct CameraBlendTransition<T> {
+    pub from: T,
+    pub duration: f64,
+    pub elapsed: f64,
+    pub easing: Easing,
 }
 
 impl<T> Default for CameraBlendState<T> {
@@ -24,6 +54,8 @@ impl<T> Default for CameraBlendState<T> {
             current: None,
             blend: None,
             timeline: None,
+            #[cfg(feature = "3d")]
+            directed: false,
         }
     }
 }
@@ -33,9 +65,21 @@ impl<T: Copy> CameraBlendState<T> {
         self.active
     }
 
-    #[cfg(feature = "3d")]
     pub const fn current(&self) -> Option<T> {
         self.current
+    }
+
+    #[must_use]
+    pub const fn transition(&self) -> Option<CameraBlendTransition<T>> {
+        self.blend
+    }
+
+    /// Moves the displayed shot and the frozen blend origin into a new coordinate basis.
+    pub fn rebase(&mut self, mut translate: impl FnMut(T) -> T) {
+        self.current = self.current.map(&mut translate);
+        if let Some(blend) = &mut self.blend {
+            blend.from = translate(blend.from);
+        }
     }
 
     pub fn progress(&self) -> f32 {
@@ -75,11 +119,15 @@ impl<T: Copy> CameraBlendState<T> {
             return false;
         }
         self.active = target;
+        #[cfg(feature = "3d")]
+        {
+            self.directed = false;
+        }
         self.blend = self
             .current
             .or(cut.then_some(fallback))
             .filter(|_| duration.is_finite() && duration > 0.0)
-            .map(|from| Blend {
+            .map(|from| CameraBlendTransition {
                 from,
                 duration: f64::from(duration),
                 elapsed: 0.0,
@@ -89,6 +137,34 @@ impl<T: Copy> CameraBlendState<T> {
     }
 
     pub fn advance(&mut self, delta: f64, to: T, mix: impl FnOnce(T, T, f32) -> T) -> T {
+        #[cfg(feature = "3d")]
+        let before = self.blend.map(|blend| blend.elapsed);
+        let current = self.sample(delta, to, mix);
+        #[cfg(feature = "3d")]
+        if before != self.blend.map(|blend| blend.elapsed) {
+            self.directed = false;
+        }
+        current
+    }
+
+    #[cfg(feature = "3d")]
+    pub(crate) fn mark_directed(&mut self) {
+        self.directed = true;
+    }
+
+    #[cfg(feature = "3d")]
+    pub(crate) fn is_directed_blend(&self) -> bool {
+        self.directed && self.blend.is_some()
+    }
+
+    #[cfg(feature = "3d")]
+    pub(crate) fn end_manual_transition(&mut self) {
+        if !self.directed {
+            self.blend = None;
+        }
+    }
+
+    pub(crate) fn sample(&mut self, delta: f64, to: T, mix: impl FnOnce(T, T, f32) -> T) -> T {
         let current = if let Some(blend) = &mut self.blend {
             blend.elapsed += delta;
             if blend.elapsed >= blend.duration {
@@ -111,5 +187,27 @@ impl<T: Copy> CameraBlendState<T> {
         };
         self.current = Some(current);
         current
+    }
+}
+
+/// Eligible shots ordered by channel, then by priority and the entity tie-breaker.
+#[derive(Default, Resource)]
+pub(crate) struct ShotIndex(Vec<(u32, Reverse<i32>, u64, Entity)>);
+
+impl ShotIndex {
+    pub(crate) fn rebuild(&mut self, shots: impl Iterator<Item = (u32, i32, Entity)>) {
+        self.0.clear();
+        self.0.extend(shots.map(|(channel, priority, entity)| {
+            (channel, Reverse(priority), entity.to_bits(), entity)
+        }));
+        self.0.sort_unstable();
+    }
+
+    pub(crate) fn channel(&self, channel: u32) -> impl Iterator<Item = Entity> + '_ {
+        let start = self.0.partition_point(|shot| shot.0 < channel);
+        self.0[start..]
+            .iter()
+            .take_while(move |shot| shot.0 == channel)
+            .map(|shot| shot.3)
     }
 }

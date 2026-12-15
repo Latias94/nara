@@ -13,7 +13,10 @@ impl NavAgent2d {
                 .plan
                 .as_ref()
                 .zip(other.plan.as_ref())
-                .is_none_or(|(a, b)| Arc::ptr_eq(&a.generation, &b.generation))
+                .is_none_or(|(a, b)| {
+                    Arc::ptr_eq(&a.generation, &b.generation)
+                        && Arc::ptr_eq(&a.filter_revision, &b.filter_revision)
+                })
             && self
                 .path
                 .as_ref()
@@ -41,7 +44,12 @@ impl NavAgent2d {
         digest.push_u64(self.area_mask.0);
         digest.push_u8(self.avoidance_priority);
         write_mode(digest, self.motion_mode);
-        for value in [self.auto_repath, self.enabled, self.partial] {
+        for value in [
+            self.auto_repath,
+            self.enabled,
+            self.partial,
+            self.invalidated,
+        ] {
             digest.push_bool(value);
         }
         digest.push_u64(self.next as u64);
@@ -63,6 +71,12 @@ impl NavAgent2d {
             digest.push_bool(
                 query.is_some_and(|query| Arc::ptr_eq(&plan.generation, query.generation())),
             );
+            digest.push_bool(
+                query.is_some_and(|query| {
+                    Arc::ptr_eq(&plan.filter_revision, query.filter_revision())
+                }),
+            );
+            digest.push_u64(plan.effective_mask.0);
             plan.policy.write_digest(digest)?;
             digest.push_bool(plan.waiting_for_surface);
             Ok(())

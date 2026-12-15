@@ -6,8 +6,9 @@ use nara_ecs::{Component, SystemSet};
 use nara_scene::spatial::Transform2d;
 
 use crate::{
-    MotionMode, NavAreaMask, NavMesh2dQuery, NavPath2d, NavQueryFilter, nonnegative,
+    MotionMode, NavAreaMask, NavMesh2dQuery, NavPath2d, NavPathStatus, NavQueryFilter, nonnegative,
     repath::{Invalidation, RepathPolicy, RepathRequest},
+    velocity_step,
 };
 
 #[cfg(feature = "rollback")]
@@ -58,6 +59,7 @@ impl NavObstacle2d {
 #[require(Transform2d)]
 pub struct NavAgent2d {
     pub speed: f32,
+    /// Speed change in scene units per second squared. Zero allows an immediate speed change.
     pub acceleration: f32,
     /// Distance to the final waypoint at which the agent reports arrival.
     pub arrival_distance: f32,
@@ -77,6 +79,7 @@ pub struct NavAgent2d {
     target: Option<Vec2>,
     plan: Option<Plan>,
     partial: bool,
+    invalidated: bool,
     velocity: Vec2,
     desired_velocity: Vec2,
     motion_remainder: Option<(Vec2, DVec2)>,
@@ -86,6 +89,8 @@ pub struct NavAgent2d {
 #[cfg_attr(feature = "rollback", derive(PartialEq))]
 struct Plan {
     generation: Arc<()>,
+    filter_revision: Arc<()>,
+    effective_mask: NavAreaMask,
     policy: RepathPolicy,
     waiting_for_surface: bool,
 }
@@ -119,6 +124,7 @@ impl Default for NavAgent2d {
             target: None,
             plan: None,
             partial: false,
+            invalidated: false,
             velocity: Vec2::ZERO,
             desired_velocity: Vec2::ZERO,
             motion_remainder: None,
@@ -188,6 +194,31 @@ impl NavAgent2d {
     #[must_use]
     pub fn is_partial(&self) -> bool {
         self.partial
+    }
+
+    #[must_use]
+    pub fn path_status(&self) -> NavPathStatus {
+        use NavPathStatus::*;
+        if self.target.is_some() {
+            match &self.plan {
+                None => return Pending,
+                Some(plan) if plan.waiting_for_surface => return WaitingForSurface,
+                _ => {}
+            }
+        }
+        if self.invalidated {
+            Invalidated
+        } else if self.partial {
+            Partial
+        } else if self.has_path() {
+            Following
+        } else if self.path.is_some() {
+            Arrived
+        } else if self.target.is_some() {
+            Unreachable
+        } else {
+            Idle
+        }
     }
 
     #[must_use]
@@ -284,6 +315,7 @@ impl NavAgent2d {
         self.path = None;
         self.next = 0;
         self.partial = false;
+        self.invalidated = false;
         self.motion_remainder = None;
     }
 
@@ -314,6 +346,14 @@ impl NavAgent2d {
         }
     }
 
+    fn policy(&self) -> RepathPolicy {
+        RepathPolicy {
+            area_mask: self.area_mask,
+            max_snap_distance: self.max_snap_distance,
+            auto_repath: self.auto_repath,
+        }
+    }
+
     fn refresh_plan(
         &mut self,
         nav: &NavMesh2dQuery,
@@ -324,25 +364,39 @@ impl NavAgent2d {
     ) {
         let snap = nonnegative(self.max_snap_distance) as f32;
         let plan = self.plan.as_ref();
-        let revised = plan.is_some_and(|p| !Arc::ptr_eq(&p.generation, nav.generation()));
-        let policy = RepathPolicy {
-            area_mask: self.area_mask,
-            max_snap_distance: self.max_snap_distance,
-            auto_repath: self.auto_repath,
-        };
+        let surface_changed = plan.is_some_and(|p| !Arc::ptr_eq(&p.generation, nav.generation()));
+        let filter_changed =
+            plan.is_some_and(|p| !Arc::ptr_eq(&p.filter_revision, nav.filter_revision()));
+        let revised = surface_changed || filter_changed;
+        let invalid = self.path.as_ref().is_some_and(|path| {
+            surface_changed
+                || plan.is_some_and(|p| {
+                    p.effective_mask.0 & !filter.area_mask.0 != 0
+                        && !nav.remaining_is_open(
+                            path,
+                            self.next,
+                            self.precise_position(position),
+                            filter,
+                        )
+                })
+        });
+        let policy = self.policy();
         let replan = budget
             .reason(
                 policy,
                 Invalidation {
                     previous: plan.map(|p| p.policy),
                     surface_changed: revised,
-                    invalid: revised && self.path.is_some(),
+                    invalid,
                     waiting: plan.is_some_and(|p| p.waiting_for_surface),
                 },
             )
             .is_some();
         if replan || revised {
-            self.reset_route();
+            if replan || invalid {
+                self.reset_route();
+                self.invalidated = !replan;
+            }
             if replan && !budget.take() {
                 self.plan = None;
                 return;
@@ -358,6 +412,8 @@ impl NavAgent2d {
             }
             self.plan = Some(Plan {
                 generation: Arc::clone(nav.generation()),
+                filter_revision: Arc::clone(nav.filter_revision()),
+                effective_mask: filter.area_mask,
                 policy,
                 waiting_for_surface,
             });
@@ -385,6 +441,26 @@ impl NavAgent2d {
                     && path.points()[0].as_dvec2().distance(position)
                         > nonnegative(self.max_snap_distance)
             {
+                self.plan = None;
+                self.invalidated = true;
+                return None;
+            }
+            // An explicit path has no search to refresh its filter stamp. Validate the
+            // remaining segments once per filter, including the first use of the path.
+            if self.plan.as_ref().is_none_or(|plan| {
+                plan.effective_mask != filter.area_mask
+                    || !Arc::ptr_eq(&plan.filter_revision, nav.filter_revision())
+            }) {
+                self.invalidated = !nav.remaining_is_open(path, self.next, position, filter);
+                self.plan = Some(Plan {
+                    generation: Arc::clone(nav.generation()),
+                    filter_revision: Arc::clone(nav.filter_revision()),
+                    effective_mask: filter.area_mask,
+                    policy: self.policy(),
+                    waiting_for_surface: false,
+                });
+            }
+            if self.invalidated {
                 return None;
             }
         }
@@ -400,14 +476,12 @@ impl NavAgent2d {
         let desired = speed.min(distance / dt);
         let acceleration = nonnegative(self.acceleration);
         let current = self.velocity.as_dvec2().dot(direction).max(0.0);
-        let preferred = if acceleration > 0.0 {
-            let change = acceleration * dt;
-            (current + (desired - current).clamp(-change, change))
-                .min(speed)
-                .min(distance / dt)
-        } else {
-            desired
-        };
+        let preferred = velocity_step(
+            current,
+            desired,
+            acceleration * dt,
+            speed.min(distance / dt),
+        );
         Some(Travel {
             preferred: direction * preferred,
             desired: direction * desired,

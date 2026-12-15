@@ -105,7 +105,10 @@ pub use one_way::{OneWayCollider2d, OneWayPassThrough2d};
 pub use platformer::{
     PlatformerAutostep, PlatformerCharacter, PlatformerConfig, PlatformerMovement,
 };
-pub use query::{PhysicsQueryFilter2d, PointProjection2d, RayHit2d, ShapeHit2d, TopDownCharacter};
+pub use query::{
+    PhysicsQueryFilter2d, PointProjection2d, PreparedShape2d, RayHit2d, ShapeHit2d,
+    TopDownCharacter,
+};
 pub use shape::ColliderShape2d;
 pub use simulation::{
     ColliderGeometry2d, ColliderSpec as CommittedCollider2d, CompoundColliderGeometry2d,
@@ -129,10 +132,10 @@ pub mod prelude {
         PhysicsArea2d, PhysicsAreaEvent2d, PhysicsAreaOverrideMode, PhysicsError2d,
         PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial2d, PhysicsPose2d,
         PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter,
-        PlatformerConfig, PlatformerMovement, PointGravity2d, PointProjection2d, RayHit2d,
-        RigidBody2d, RigidBodyMode, Sensor2d, SensorEvent2d, ShapeHit2d, TILEMAP_ONE_WAY_GROUP,
-        TILEMAP_SOLID_GROUP, Teleport2d, TileCollision2d, TilemapColliderGrid2d,
-        TilemapColliders2d, TopDownCharacter, Velocity2d,
+        PlatformerConfig, PlatformerMovement, PointGravity2d, PointProjection2d, PreparedShape2d,
+        RayHit2d, RigidBody2d, RigidBodyMode, Sensor2d, SensorEvent2d, ShapeHit2d,
+        TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, Teleport2d, TileCollision2d,
+        TilemapColliderGrid2d, TilemapColliders2d, TopDownCharacter, Velocity2d,
     };
     #[cfg(feature = "debug-draw")]
     pub use crate::{PhysicsDebugDraw2dConfig, PhysicsDebugDraw2dPlugin};

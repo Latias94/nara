@@ -59,6 +59,30 @@ pub struct CharacterState3d {
 }
 
 impl CharacterState3d {
+    #[must_use]
+    pub fn is_grounded(&self) -> bool {
+        matches!(self.movement, Some(Ok(movement)) if movement.grounded)
+    }
+
+    #[must_use]
+    pub fn wall_normal(&self) -> Option<Vec3> {
+        self.movement?.ok()?.wall_normal
+    }
+
+    #[must_use]
+    pub fn ground_entity(&self) -> Option<Entity> {
+        self.movement?.ok()?.ground_entity
+    }
+
+    #[must_use]
+    pub fn hit_ceiling(&self) -> bool {
+        matches!(self.movement, Some(Ok(movement)) if movement.hit_ceiling)
+    }
+
+    #[must_use]
+    pub fn error(&self) -> Option<PhysicsError3d> {
+        self.movement?.err()
+    }
     /// World-space velocity accumulated by the motor's built-in gravity.
     #[must_use]
     pub const fn gravity_velocity(&self) -> Vec3 {

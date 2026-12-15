@@ -82,8 +82,8 @@ pub mod prelude {
         TiledNavMeshBakeSettings,
     };
     pub use crate::{
-        MotionMode, NavAreaId, NavAreaMask, NavMeshError, NavQueryError, NavQueryFilter,
-        NavReachability, OffMeshLinkId,
+        MotionMode, NavAreaId, NavAreaMask, NavMeshError, NavPathStatus, NavQueryError,
+        NavQueryFilter, NavReachability, OffMeshLinkId,
     };
     #[cfg(feature = "2d")]
     pub use crate::{
@@ -300,6 +300,32 @@ pub enum MotionMode {
     Velocity,
     /// Fixed-step steering applies the solved motion to the entity's transform.
     Transform,
+}
+
+/// Lifecycle of an agent's current destination or supplied route.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NavPathStatus {
+    #[default]
+    Idle,
+    /// A search has been requested or deferred by the fixed-step search budget.
+    Pending,
+    /// The current position cannot yet be projected onto the active surface.
+    WaitingForSurface,
+    Following,
+    /// The route leads to a fallback point. This status persists at its endpoint.
+    Partial,
+    Arrived,
+    Unreachable,
+    /// A previously planned route can no longer be traversed.
+    Invalidated,
+}
+
+pub(crate) fn velocity_step(current: f64, requested: f64, change: f64, limit: f64) -> f64 {
+    if change == 0.0 {
+        requested
+    } else {
+        (current + (requested - current).clamp(-change, change)).min(limit)
+    }
 }
 
 pub(crate) fn nonnegative(value: f32) -> f64 {

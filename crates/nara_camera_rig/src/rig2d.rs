@@ -27,6 +27,7 @@ use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility, SpatialSet};
 use nara_window::PrimaryWindowId;
 
 use crate::{
+    blend::ShotIndex,
     exact_step,
     input::{CameraInput, CameraInputTarget, RoutedInput},
 };
@@ -62,6 +63,7 @@ impl Plugin for CameraRig2dPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         crate::input::install(app)?;
         tracking::register_rig_requirements(app)?;
+        app.init_resource::<ShotIndex>()?;
         app.register_required_components::<CameraInputTarget, CameraControls2d>(
             CAMERA_RIG_2D_PLUGIN_ID,
         )?;
@@ -180,6 +182,7 @@ fn prepare_overrides(
     mut rigs: CameraRigExtraction,
     shots: VirtualCameras2d,
     mut cameras: Cameras,
+    index: Res<ShotIndex>,
 ) {
     rigs.advance_shakes(&time);
     for view in views.iter() {
@@ -192,7 +195,7 @@ fn prepare_overrides(
             continue;
         };
         let mut shot = brain.map_or(fallback, |mut brain| {
-            brain.advance(&shots, fallback, time.delta.as_secs_f64())
+            brain.advance(&shots, &index, fallback, time.delta.as_secs_f64())
         });
         if let Some((_, state)) = controls {
             shot.pose.translation += state.pan;

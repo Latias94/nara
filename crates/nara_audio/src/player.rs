@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
 use bevy_ecs::{
     lifecycle::HookContext,
@@ -82,6 +82,18 @@ impl AudioPlayer {
             despawn_on_finish: true,
             ..Self::new(clip)
         }
+    }
+
+    /// Creates an autoplaying, looping player on the background music bus.
+    #[must_use]
+    pub fn music(clip: Handle<AudioClip>) -> Self {
+        Self::new(clip).with_bus(AudioBusId::BGM).with_looping(true)
+    }
+
+    #[must_use]
+    pub fn with_despawn_on_finish(mut self, enabled: bool) -> Self {
+        self.despawn_on_finish = enabled;
+        self
     }
 
     /// Sets the linear gain in `0.0..=2.0`. Playback validates the gain when applied.
@@ -201,6 +213,17 @@ pub struct AudioPlayback {
     failed_while_paused: bool,
 }
 
+impl fmt::Debug for AudioPlayback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AudioPlayback")
+            .field("clip", &self.clip)
+            .field("state", &self.state())
+            .field("position", &self.position())
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AudioPlayback {
     #[must_use]
     pub fn state(&self) -> PlaybackState {
@@ -213,6 +236,21 @@ impl AudioPlayback {
             }
         }
         self.state
+    }
+
+    #[must_use]
+    pub fn is_playing(&self) -> bool {
+        self.state() == PlaybackState::Playing
+    }
+
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.state() == PlaybackState::Paused
+    }
+
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.state() == PlaybackState::Finished
     }
 
     /// Returns the last published position of the active voice.
@@ -874,6 +912,51 @@ mod tests {
         })
     }
 
+    #[test]
+    fn clip_bank_plays_on_its_configured_bus_and_reports_lifecycle() {
+        use crate::{AudioClipBank, OneShotOptions, SpatialAudio2d};
+
+        let clip = allocate_anonymous_handle().unwrap();
+        let mut clips = Assets::default();
+        clips.insert(clip, impulse());
+        let bus = AudioBusId::from("footsteps");
+        let mut bank = AudioClipBank::new([clip])
+            .with_bus("footsteps")
+            .with_pitch_range(1.25, 1.25)
+            .with_volume_range(0.5, 0.5);
+        assert_eq!(AudioClipBank::default().bus, AudioBusId::SFX);
+        assert_eq!(
+            bank.select().unwrap(),
+            Some((
+                clip,
+                OneShotOptions::default()
+                    .with_bus(bus.clone())
+                    .with_pitch(1.25)
+                    .with_volume(0.5)
+            ))
+        );
+        let mut mixer = AudioMixer::mock().unwrap();
+        mixer.add_bus(bus.clone()).unwrap();
+        let shot = bank.play_one_shot(&mut mixer, &clips).unwrap().unwrap();
+        assert!(shot.is_playing());
+        mixer.pause_bus(&bus).unwrap();
+        assert!(shot.is_paused());
+        assert!(!shot.is_finished());
+        mixer.resume_bus(&bus).unwrap();
+        mixer.advance_mock(Duration::from_millis(10));
+        assert!(shot.is_finished(), "{shot:?}");
+
+        let music = AudioPlayer::music(clip).with_despawn_on_finish(true);
+        assert_eq!(music.bus, AudioBusId::BGM);
+        assert!(music.looping && music.despawn_on_finish);
+        assert_eq!(
+            SpatialAudio2d::default()
+                .with_max_distance(20.0)
+                .max_distance,
+            20.0
+        );
+    }
+
     fn room_mixer() -> AudioMixer {
         let mut mixer = AudioMixer::mock().unwrap();
         mixer
@@ -1103,12 +1186,14 @@ mod tests {
         clips.insert(clip, impulse());
         playback.update(&player, settings, &clips, None, &mut mixer);
         assert_eq!(playback.state(), PlaybackState::Playing);
+        assert!(playback.is_playing());
         assert_eq!(scans.get(), 1);
         mixer.advance_mock(Duration::from_millis(2));
 
         let end = playback.update(&player, settings, &clips, None, &mut mixer);
         assert!(matches!(end, Some(PlaybackEnd::Natural)));
         assert_eq!(playback.state(), PlaybackState::Finished);
+        assert!(playback.is_finished());
         playback.update(&player, settings, &clips, None, &mut mixer);
         assert_eq!(scans.get(), 1);
     }

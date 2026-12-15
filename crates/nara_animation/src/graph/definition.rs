@@ -160,6 +160,27 @@ pub struct Blend1DNode<C = Handle<PropertyAnimationClip>> {
     pub time_sync: BlendTimeSync,
 }
 
+impl<C> Blend1DNode<C> {
+    #[must_use]
+    pub fn new(parameter: impl Into<String>) -> Self {
+        Self {
+            parameter: parameter.into(),
+            samples: Vec::new(),
+            time_sync: BlendTimeSync::Independent,
+        }
+    }
+
+    /// Inserts a sample by coordinate. Graph compilation validates distinct, finite coordinates.
+    #[must_use]
+    pub fn sample(mut self, coordinate: f32, node: impl Into<AnimationNode<C>>) -> Self {
+        let index = self
+            .samples
+            .partition_point(|(value, _)| value.total_cmp(&coordinate).is_lt());
+        self.samples.insert(index, (coordinate, node.into()));
+        self
+    }
+}
+
 #[derive(Clone, Debug)]
 #[cfg_attr(
     feature = "authoring",

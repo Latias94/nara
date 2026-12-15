@@ -29,6 +29,26 @@ macro_rules! collision_groups {
                     filters: CollisionLayerMask(filters),
                 }
             }
+
+            #[must_use]
+            pub const fn from_memberships(memberships: CollisionLayerMask) -> Self {
+                Self {
+                    memberships,
+                    ..Self::ALL
+                }
+            }
+
+            #[must_use]
+            pub const fn with_filters(mut self, filters: CollisionLayerMask) -> Self {
+                self.filters = filters;
+                self
+            }
+
+            #[must_use]
+            pub const fn interacts_with(self, other: Self) -> bool {
+                self.memberships.intersects(other.filters)
+                    && other.memberships.intersects(self.filters)
+            }
         }
 
         impl Default for $name {
@@ -49,3 +69,22 @@ collision_groups!(
     "nara.CollisionGroups3d",
     "Collision Groups 3D"
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_groups_require_both_filters_to_accept_the_other_membership() {
+        let actor = CollisionLayerMask(1);
+        let terrain = CollisionLayerMask(2);
+        let actor_2d = CollisionGroups2d::from_memberships(actor).with_filters(terrain);
+        let terrain_2d = CollisionGroups2d::from_memberships(terrain);
+        assert!(actor_2d.interacts_with(terrain_2d));
+        assert!(!actor_2d.interacts_with(terrain_2d.with_filters(terrain)));
+        let actor_3d = CollisionGroups3d::from_memberships(actor).with_filters(terrain);
+        let terrain_3d = CollisionGroups3d::from_memberships(terrain);
+        assert!(terrain_3d.interacts_with(actor_3d));
+        assert!(!terrain_3d.with_filters(terrain).interacts_with(actor_3d));
+    }
+}

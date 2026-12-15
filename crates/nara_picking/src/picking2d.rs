@@ -142,6 +142,7 @@ mod plugin {
         PluginDeclaration, PluginError, PluginId,
     };
     use nara_asset::Assets;
+    use nara_core::Vec2;
     use nara_ecs::{
         Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource, SystemParam, With,
         bevy_ecs::{
@@ -167,7 +168,7 @@ mod plugin {
     };
     use crate::{
         focus::WindowFocus,
-        pointer::{PointerRoutes, geometry_retired},
+        pointer::{PointerKey, PointerRoutes, geometry_retired},
     };
 
     pub const RAY_PICK_2D_PLUGIN_ID: PluginId = PluginId::new("nara.picking-2d");
@@ -289,27 +290,8 @@ mod plugin {
                     state.focus.set(window, value);
                 }
             },
-            |state, _index, edge, window, source, logical_position| {
-                if state.stale.contains_key(&window) || !state.focus.is_focused(window) {
-                    return None;
-                }
-                let projected = pointer.topmost_point_2d(window, logical_position)?;
-                let entity = sources.pick(projected)?;
-                Some(PointerPick2d {
-                    window,
-                    camera: projected.camera,
-                    view: projected.view,
-                    seat: edge.seat,
-                    pointer: source,
-                    logical_position,
-                    hit: RayPickHit2d {
-                        entity,
-                        camera: projected.camera,
-                        view: projected.view,
-                        screen_position: projected.screen_position,
-                        world_position: projected.world_position,
-                    },
-                })
+            |state, _index, key, logical_position| {
+                resolve_pointer(&pointer, &sources, state, key, logical_position)
             },
             |camera| {
                 sources
@@ -319,6 +301,40 @@ mod plugin {
             },
             &mut events,
         );
+        routes.refresh_hover(
+            |key, logical_position| {
+                resolve_pointer(&pointer, &sources, &state, key, logical_position)
+            },
+            &mut events,
+        );
+    }
+
+    fn resolve_pointer(
+        pointer: &WorldPointer<'_, '_>,
+        sources: &PickSources<'_, '_>,
+        state: &PickWindows2d,
+        (window, seat, source): PointerKey,
+        logical_position: Vec2,
+    ) -> Option<PointerPick2d> {
+        if state.stale.contains_key(&window) || !state.focus.is_focused(window) {
+            return None;
+        }
+        let projected = pointer.topmost_point_2d(window, logical_position)?;
+        Some(PointerPick2d {
+            window,
+            camera: projected.camera,
+            view: projected.view,
+            seat,
+            pointer: source,
+            logical_position,
+            hit: RayPickHit2d {
+                entity: sources.pick(projected)?,
+                camera: projected.camera,
+                view: projected.view,
+                screen_position: projected.screen_position,
+                world_position: projected.world_position,
+            },
+        })
     }
 
     impl PickSources<'_, '_> {

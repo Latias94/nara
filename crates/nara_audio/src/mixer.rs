@@ -83,6 +83,12 @@ impl Borrow<str> for AudioBusId {
     }
 }
 
+impl From<&'static str> for AudioBusId {
+    fn from(name: &'static str) -> Self {
+        Self::new(name)
+    }
+}
+
 impl Default for AudioBusId {
     fn default() -> Self {
         Self::SFX

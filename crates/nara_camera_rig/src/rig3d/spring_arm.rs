@@ -8,8 +8,12 @@ use nara_ecs::{
 };
 use nara_ecs::{Component, Entity};
 #[cfg(feature = "physics-3d")]
-use nara_physics3d::{Collider3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d};
+use nara_physics3d::{
+    Collider3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, PreparedShape3d,
+};
 use nara_scene::spatial::Transform3d;
+#[cfg(feature = "physics-3d")]
+use std::collections::HashMap;
 
 use super::{damping_weight, view_rotation};
 
@@ -151,6 +155,7 @@ pub(super) struct SpringArmPhysics<'w, 's> {
     children: Query<'w, 's, &'static Children, Allow<Disabled>>,
     excluded: Local<'s, EntityHashSet>,
     pending: Local<'s, Vec<Entity>>,
+    spheres: Local<'s, HashMap<u32, PreparedShape3d>>,
 }
 
 #[cfg(feature = "physics-3d")]
@@ -173,12 +178,22 @@ impl SpringArmPhysics<'_, '_> {
         if !sweep.radius.is_finite() || sweep.radius <= 0.0 || !sweep.padding.is_finite() {
             return None;
         }
-        let sphere = Collider3d::Sphere {
-            radius: sweep.radius,
-        };
+        // Authored radii are typically stable. Bound retention for animated radii.
+        let radius = sweep.radius.to_bits();
+        if !self.spheres.contains_key(&radius) {
+            let sphere = PreparedShape3d::new(&Collider3d::Sphere {
+                radius: sweep.radius,
+            })
+            .ok()?;
+            if self.spheres.len() == 64 {
+                self.spheres.clear();
+            }
+            self.spheres.insert(radius, sphere);
+        }
+        let sphere = &self.spheres[&radius];
         let pose = PhysicsPose3d::new(pivot, Quat::IDENTITY);
         let hit = if collision.filter.exclude.is_some() {
-            physics.cast_shape(&sphere, pose, offset, collision.filter)
+            physics.cast_prepared(sphere, pose, offset, collision.filter)
         } else {
             self.excluded.clear();
             self.pending.push(collision.exclude_root.unwrap_or(target));
@@ -189,7 +204,7 @@ impl SpringArmPhysics<'_, '_> {
                     self.pending.extend(children.iter().copied());
                 }
             }
-            physics.cast_shape_with_predicate(&sphere, pose, offset, collision.filter, |entity| {
+            physics.cast_prepared_with_predicate(sphere, pose, offset, collision.filter, |entity| {
                 !self.excluded.contains(&entity)
             })
         }

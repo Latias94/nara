@@ -32,6 +32,53 @@ fn physics(app: &App) -> &PhysicsWorld3d {
 }
 
 #[test]
+fn prepared_shapes_match_sphere_queries_and_reuse_overlap_storage() {
+    let mut app = app();
+    let target = app
+        .world_mut()
+        .unwrap()
+        .spawn((BALL, Transform3d::from_xyz(4.0, 0.0, 0.0)))
+        .id();
+    tick(&mut app);
+    let physics = physics(&app);
+    let shape = crate::PreparedShape3d::new(&BALL).unwrap();
+    let filter = crate::PhysicsQueryFilter3d::default();
+    let start = crate::PhysicsPose3d::new(Vec3::ZERO, nara_core::Quat::IDENTITY);
+    let center = Vec3::X * 4.0;
+    let pose = crate::PhysicsPose3d::new(center, nara_core::Quat::IDENTITY);
+    let cast = physics
+        .sphere_cast(Vec3::ZERO, 0.5, center, filter)
+        .unwrap();
+    assert_eq!(cast.unwrap().entity, target);
+    assert_eq!(
+        physics
+            .cast_prepared(&shape, start, center, filter)
+            .unwrap(),
+        cast
+    );
+    assert!(physics.check_sphere(center, 0.5, filter).unwrap());
+    assert_eq!(
+        physics.colliders_at_point(center, filter).unwrap(),
+        [target]
+    );
+    let mut hits = Vec::with_capacity(4);
+    physics
+        .overlap_prepared_into(&shape, pose, filter, &mut hits)
+        .unwrap();
+    assert_eq!(hits, [target]);
+    assert_eq!(physics.overlap_sphere(center, 0.5, filter).unwrap(), hits);
+    assert_eq!(
+        physics.overlap_box(pose, Vec3::splat(0.5), filter).unwrap(),
+        hits
+    );
+    physics
+        .overlap_prepared_into(&shape, start, filter, &mut hits)
+        .unwrap();
+    assert!(hits.is_empty());
+    assert_eq!(hits.capacity(), 4);
+}
+
+#[test]
 fn area_exit_restores_native_parameters_without_dirty_body_sync() {
     let mut app = app();
     let world = app.world_mut().unwrap();

@@ -704,7 +704,16 @@ fn distant_one_way_geometry_preserves_top_down_solid_obstacle_resolution() {
 }
 
 #[test]
+fn excluded_platform_crossings_do_not_consume_drop_through() {
+    manual_drop_through(true);
+}
+
+#[test]
 fn manual_sweeps_complete_drop_through_for_both_controllers() {
+    manual_drop_through(false);
+}
+
+fn manual_drop_through(exclude_floor: bool) {
     for top_down in [false, true] {
         let mut app = app(Vec2::ZERO);
         let floor = thin_platform(&mut app);
@@ -729,6 +738,7 @@ fn manual_sweeps_complete_drop_through_for_both_controllers() {
                 .clone();
             let filter = PhysicsQueryFilter2d {
                 exclude: Some(body),
+                exclude_entities: [exclude_floor.then_some(floor), None, None, None],
                 ..Default::default()
             };
             let world = app.world_mut().unwrap();
@@ -763,6 +773,10 @@ fn manual_sweeps_complete_drop_through_for_both_controllers() {
         };
         sweep(&mut app, Vec2::NEG_Y * 1.5);
         near(position(&app, body).y, -0.85, 0.0001);
+        if exclude_floor {
+            assert_eq!(ignored(&app, body), &[floor]);
+            continue;
+        }
         assert!(ignored(&app, body).is_empty());
         sweep(&mut app, Vec2::Y * 1.5);
         sweep(&mut app, Vec2::NEG_Y * 1.5);

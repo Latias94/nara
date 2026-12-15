@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    hash::Hash,
+};
 
 use nara_core::Vec2;
 use nara_ecs::{Messages, ResMut, Resource};
@@ -39,14 +42,20 @@ impl<T: Copy> ButtonTransition<T> {
 #[derive(Debug, Resource)]
 pub struct ButtonInput<T> {
     held: BTreeSet<(ButtonOwner, T)>,
+    pressed: BTreeMap<T, usize>,
     transitions: Vec<ButtonTransition<T>>,
+    just_pressed: HashSet<T>,
+    just_released: HashSet<T>,
 }
 
 impl<T> Default for ButtonInput<T> {
     fn default() -> Self {
         Self {
             held: BTreeSet::new(),
+            pressed: BTreeMap::new(),
             transitions: Vec::new(),
+            just_pressed: HashSet::new(),
+            just_released: HashSet::new(),
         }
     }
 }
@@ -54,7 +63,7 @@ impl<T> Default for ButtonInput<T> {
 impl<T: Copy + Ord> ButtonInput<T> {
     #[must_use]
     pub fn pressed(&self, button: T) -> bool {
-        self.held.iter().any(|(_, held)| *held == button)
+        self.pressed.contains_key(&button)
     }
 
     #[must_use]
@@ -65,14 +74,13 @@ impl<T: Copy + Ord> ButtonInput<T> {
     }
 
     #[must_use]
-    pub fn just_pressed(&self, button: T) -> bool {
-        self.just_pressed_buttons().any(|pressed| pressed == button)
+    pub fn any_pressed(&self, buttons: impl IntoIterator<Item = T>) -> bool {
+        buttons.into_iter().any(|button| self.pressed(button))
     }
 
     #[must_use]
-    pub fn just_released(&self, button: T) -> bool {
-        self.just_released_buttons()
-            .any(|released| released == button)
+    pub fn all_pressed(&self, buttons: impl IntoIterator<Item = T>) -> bool {
+        buttons.into_iter().all(|button| self.pressed(button))
     }
 
     pub fn just_pressed_buttons(&self) -> impl Iterator<Item = T> + '_ {
@@ -84,11 +92,7 @@ impl<T: Copy + Ord> ButtonInput<T> {
     }
 
     pub fn pressed_buttons(&self) -> impl Iterator<Item = T> + '_ {
-        self.held
-            .iter()
-            .map(|(_, button)| *button)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
+        self.pressed.keys().copied()
     }
 
     #[must_use]
@@ -101,6 +105,38 @@ impl<T: Copy + Ord> ButtonInput<T> {
             .iter()
             .filter_map(move |edge| (edge.phase == phase).then_some(edge.button))
     }
+}
+
+impl<T: Copy + Ord + Hash> ButtonInput<T> {
+    #[must_use]
+    pub fn just_pressed(&self, button: T) -> bool {
+        self.just_pressed.contains(&button)
+    }
+
+    #[must_use]
+    pub fn just_released(&self, button: T) -> bool {
+        self.just_released.contains(&button)
+    }
+
+    #[must_use]
+    pub fn any_just_pressed(&self, buttons: impl IntoIterator<Item = T>) -> bool {
+        buttons.into_iter().any(|button| self.just_pressed(button))
+    }
+
+    #[must_use]
+    pub fn any_just_released(&self, buttons: impl IntoIterator<Item = T>) -> bool {
+        buttons.into_iter().any(|button| self.just_released(button))
+    }
+
+    /// Clears this button's press observations for the frame and returns whether any were present.
+    pub fn clear_just_pressed(&mut self, button: T) -> bool {
+        if !self.just_pressed.remove(&button) {
+            return false;
+        }
+        self.transitions
+            .retain(|edge| edge.button != button || edge.phase != ButtonTransitionPhase::Pressed);
+        true
+    }
 
     fn apply(&mut self, owner: ButtonOwner, button: T, phase: ButtonTransitionPhase) -> bool {
         let changed = match phase {
@@ -108,6 +144,16 @@ impl<T: Copy + Ord> ButtonInput<T> {
             ButtonTransitionPhase::Released => self.held.remove(&(owner, button)),
         };
         if changed {
+            match phase {
+                ButtonTransitionPhase::Pressed => {
+                    self.just_pressed.insert(button);
+                    *self.pressed.entry(button).or_default() += 1;
+                }
+                ButtonTransitionPhase::Released => {
+                    self.just_released.insert(button);
+                    Self::remove_press(&mut self.pressed, button);
+                }
+            }
             self.transitions.push(transition(owner, button, phase));
         }
         changed
@@ -119,15 +165,34 @@ impl<T: Copy + Ord> ButtonInput<T> {
         mut emit: impl FnMut(ButtonOwner, T),
     ) {
         for (owner, button) in self.held.extract_if(.., |(owner, _)| matches(*owner)) {
+            Self::remove_press(&mut self.pressed, button);
+            self.just_released.insert(button);
             self.transitions
                 .push(transition(owner, button, ButtonTransitionPhase::Released));
             emit(owner, button);
         }
     }
 
+    fn clear_held(&mut self, matches: impl Fn(ButtonOwner) -> bool) {
+        for (_, button) in self.held.extract_if(.., |(owner, _)| matches(*owner)) {
+            Self::remove_press(&mut self.pressed, button);
+        }
+    }
+
+    fn remove_press(pressed: &mut BTreeMap<T, usize>, button: T) {
+        if let std::collections::btree_map::Entry::Occupied(mut entry) = pressed.entry(button) {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+
     pub(crate) fn clear_transitions(&mut self) {
         if !self.transitions.is_empty() {
             self.transitions.clear();
+            self.just_pressed.clear();
+            self.just_released.clear();
         }
     }
 }
@@ -403,7 +468,7 @@ pub(crate) fn project_input(
             physical.samples.cancel(endpoint.0, &mut emit);
         }
         if matches!(loss, PhysicalLoss::Capture(_)) {
-            mouse.held.retain(|(owner, _)| !affected(*owner));
+            mouse.clear_held(affected);
         } else {
             mouse.release(affected, |((_, seat), id), button| {
                 if let Some(pointer) = id {
@@ -527,5 +592,65 @@ mod tests {
         }
         app.update().unwrap();
         assert_eq!(observed.lock().unwrap().0, Vec2::ZERO);
+    }
+}
+
+#[cfg(test)]
+mod button_tests {
+    use super::*;
+    use ButtonTransitionPhase::{Pressed, Released};
+
+    #[test]
+    fn transition_index_preserves_repeated_edges_and_bulk_release_order() {
+        let owner = ((InputWindowId::PRIMARY, InputSeatId::PRIMARY), None);
+        let mut input = ButtonInput::default();
+        for phase in [Pressed, Released, Pressed] {
+            assert!(input.apply(owner, KeyCode::Space, phase));
+        }
+        assert!(input.apply(owner, KeyCode::KeyA, Pressed));
+        input.release(|_| true, |_, _| {});
+        assert_eq!(
+            input.just_pressed_buttons().collect::<Vec<_>>(),
+            [KeyCode::Space, KeyCode::Space, KeyCode::KeyA]
+        );
+        assert!(input.clear_just_pressed(KeyCode::Space));
+        assert!(!input.clear_just_pressed(KeyCode::Space));
+        assert_eq!(
+            input.just_pressed_buttons().collect::<Vec<_>>(),
+            [KeyCode::KeyA]
+        );
+        let releases = input.just_released_buttons().collect::<Vec<_>>();
+        assert_eq!(releases.len(), 3);
+        assert!(input.just_released(KeyCode::Space) && input.just_released(KeyCode::KeyA));
+        input.clear_transitions();
+        assert!(input.transitions().is_empty());
+        assert!(!input.any_just_pressed([KeyCode::Space, KeyCode::KeyA]));
+        assert!(!input.any_just_released(releases));
+    }
+
+    #[test]
+    fn pressed_index_tracks_independent_owners_and_clears_only_requested_edges() {
+        let a = ((InputWindowId::PRIMARY, InputSeatId::PRIMARY), None);
+        let b = ((InputWindowId::new(2), InputSeatId::PRIMARY), None);
+        let mut input = ButtonInput::default();
+        assert!(input.apply(a, KeyCode::Space, Pressed));
+        assert!(input.apply(b, KeyCode::Space, Pressed));
+        assert!(input.apply(b, KeyCode::KeyA, Pressed));
+        assert!(!input.apply(b, KeyCode::Space, Pressed));
+        assert_eq!(
+            input.pressed_buttons().collect::<Vec<_>>(),
+            [KeyCode::Space, KeyCode::KeyA]
+        );
+        assert!(input.all_pressed([KeyCode::KeyA, KeyCode::Space]));
+        assert!(input.any_pressed([KeyCode::Space, KeyCode::KeyB]));
+        assert!(input.any_just_pressed([KeyCode::Space]));
+        assert!(input.clear_just_pressed(KeyCode::Space));
+        assert!(!input.any_just_pressed([KeyCode::Space]));
+        assert!(input.just_pressed(KeyCode::KeyA));
+        assert!(input.apply(a, KeyCode::Space, Released));
+        assert!(input.pressed(KeyCode::Space));
+        assert!(input.any_just_released([KeyCode::Space]));
+        input.clear_held(|owner| owner == b);
+        assert_eq!(input.pressed_buttons().count(), 0);
     }
 }

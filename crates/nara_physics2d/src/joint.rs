@@ -1,3 +1,4 @@
+use nara_core::Vec2;
 use nara_ecs::{Component, Entity};
 use rapier2d::prelude::{GenericJoint, JointAxesMask, JointAxis, SpringJoint};
 
@@ -33,6 +34,36 @@ impl Joint2d {
             kind,
             contacts_enabled: false,
         }
+    }
+
+    #[must_use]
+    pub const fn fixed(first: Entity, second: Entity) -> Self {
+        Self::new(first, second, JointKind2d::Fixed)
+    }
+
+    #[must_use]
+    pub const fn revolute(first: Entity, second: Entity) -> Self {
+        Self::new(first, second, JointKind2d::Revolute { limits: None })
+    }
+
+    #[must_use]
+    pub const fn with_frames(mut self, first: PhysicsPose2d, second: PhysicsPose2d) -> Self {
+        self.first_frame = first;
+        self.second_frame = second;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_anchors(mut self, first: Vec2, second: Vec2) -> Self {
+        self.first_frame.translation = first;
+        self.second_frame.translation = second;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_contacts_enabled(mut self, enabled: bool) -> Self {
+        self.contacts_enabled = enabled;
+        self
     }
 
     pub(super) fn native(self) -> Result<GenericJoint, PhysicsError2d> {

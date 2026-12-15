@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use nara_core::Vec2;
 use nara_ecs::{Entity, Message, MessageWriter, Resource, bevy_ecs::entity::Entities};
 use nara_input::{
-    ButtonTransitionPhase, InputEdge, InputEdgeKind, InputFrame, InputPointerId, InputSeatId,
+    ButtonTransitionPhase, InputEdgeKind, InputFrame, InputPointerId, InputSeatId,
     InputWindowEvent, MouseButton, TouchPhase,
 };
 use nara_render_core::RenderViewId;
@@ -36,9 +36,9 @@ pub struct PointerPick<H> {
 }
 
 /// Ordered scene pointer edges after UI arbitration. These events do not consume gameplay input.
-/// A release or drag outside the press target retains the last hit on that target. Focus loss
-/// and pointer capture loss cancel the press and emit `Out` for the old hover without synthesizing
-/// a click.
+/// Drags retain the last hit on the press target. `distance` is the displacement from the
+/// press position in logical pixels. On release `Drop` goes to the current receiver and
+/// `DragEnd` goes to the source. Focus or capture loss terminates the gesture with `Cancel`.
 #[derive(Clone, Copy, Debug, PartialEq, Message)]
 pub enum PointerPickEvent<H: Send + Sync + 'static> {
     Over(PointerPick<H>),
@@ -59,10 +59,38 @@ pub enum PointerPickEvent<H: Send + Sync + 'static> {
         pick: PointerPick<H>,
         button: MouseButton,
     },
+    DragStart {
+        pick: PointerPick<H>,
+        button: MouseButton,
+        distance: Vec2,
+    },
     Drag {
         pick: PointerPick<H>,
         button: MouseButton,
         delta: Vec2,
+    },
+    DragEnd {
+        pick: PointerPick<H>,
+        button: MouseButton,
+        distance: Vec2,
+    },
+    DragEnter {
+        source: PointerPick<H>,
+        target: PointerPick<H>,
+        button: MouseButton,
+        distance: Vec2,
+    },
+    DragLeave {
+        source: PointerPick<H>,
+        target: PointerPick<H>,
+        button: MouseButton,
+        distance: Vec2,
+    },
+    Drop {
+        source: PointerPick<H>,
+        target: PointerPick<H>,
+        button: MouseButton,
+        distance: Vec2,
     },
 }
 
@@ -76,7 +104,12 @@ impl<H: Send + Sync + 'static> PointerPickEvent<H> {
             | Self::Up { pick, .. }
             | Self::Cancel { pick, .. }
             | Self::Click { pick, .. }
-            | Self::Drag { pick, .. } => pick,
+            | Self::DragStart { pick, .. }
+            | Self::Drag { pick, .. }
+            | Self::DragEnd { pick, .. } => pick,
+            Self::DragEnter { target, .. }
+            | Self::DragLeave { target, .. }
+            | Self::Drop { target, .. } => target,
         }
     }
 }
@@ -91,7 +124,7 @@ pub(crate) fn geometry_retired(event: InputWindowEvent) -> bool {
     )
 }
 
-type PointerKey = (WindowId, InputSeatId, PickPointer);
+pub(crate) type PointerKey = (WindowId, InputSeatId, PickPointer);
 
 #[derive(Resource)]
 pub(crate) struct PointerRoutes<H: PickHit>(BTreeMap<PointerKey, PointerTrack<H>>);
@@ -103,6 +136,9 @@ impl<H: PickHit> Default for PointerRoutes<H> {
 }
 
 struct PointerTrack<H> {
+    position: Option<Vec2>,
+    blocked: bool,
+    updated: bool,
     hover: Option<PointerPick<H>>,
     presses: BTreeMap<MouseButton, Press<H>>,
 }
@@ -110,6 +146,9 @@ struct PointerTrack<H> {
 impl<H> Default for PointerTrack<H> {
     fn default() -> Self {
         Self {
+            position: None,
+            blocked: false,
+            updated: false,
             hover: None,
             presses: BTreeMap::new(),
         }
@@ -118,9 +157,11 @@ impl<H> Default for PointerTrack<H> {
 
 struct Press<H> {
     last_hit: PointerPick<H>,
+    receiver: Option<PointerPick<H>>,
     start: Vec2,
     previous: Vec2,
     slop: f32,
+    moved_beyond_slop: bool,
     dragging: bool,
 }
 
@@ -136,12 +177,14 @@ impl<H: PickHit> PointerRoutes<H> {
     #[cfg(feature = "3d")]
     pub(crate) fn for_each_pick_mut(&mut self, mut visit: impl FnMut(&mut PointerPick<H>)) {
         for track in self.0.values_mut() {
-            for pick in track
-                .hover
-                .iter_mut()
-                .chain(track.presses.values_mut().map(|press| &mut press.last_hit))
-            {
+            if let Some(pick) = &mut track.hover {
                 visit(pick);
+            }
+            for press in track.presses.values_mut() {
+                visit(&mut press.last_hit);
+                if let Some(pick) = &mut press.receiver {
+                    visit(pick);
+                }
             }
         }
     }
@@ -154,7 +197,15 @@ impl<H: PickHit> PointerRoutes<H> {
     ) {
         self.0.retain(|(window, _, _), track| {
             track.presses.retain(|&button, press| {
+                if let Some(receiver) = press.receiver {
+                    if !entities.contains_spawned(receiver.hit.entity()) {
+                        press.receiver = None;
+                    } else if !is_present(*window, receiver) {
+                        press.set_receiver(button, press.at(press.previous), None, events);
+                    }
+                }
                 if !entities.contains_spawned(press.last_hit.hit.entity()) {
+                    press.set_receiver(button, press.at(press.previous), None, events);
                     return false;
                 }
                 if is_present(*window, press.last_hit) {
@@ -172,19 +223,36 @@ impl<H: PickHit> PointerRoutes<H> {
         });
     }
 
+    pub(crate) fn refresh_hover(
+        &mut self,
+        mut resolve_hit: impl FnMut(PointerKey, Vec2) -> Option<PointerPick<H>>,
+        events: &mut MessageWriter<PointerPickEvent<H>>,
+    ) {
+        for (&key, track) in &mut self.0 {
+            // An input edge already performed arbitration for this pointer this frame.
+            if !std::mem::take(&mut track.updated)
+                && !track.blocked
+                && let Some(position) = track.position
+            {
+                let hit = resolve_hit(key, position);
+                track.set_hover(hit, events);
+                for (&button, press) in &mut track.presses {
+                    if let Some(receiver) = press.receiver
+                        && hit.is_none_or(|pick| !same_target(receiver, pick))
+                    {
+                        press.set_receiver(button, press.at(position), None, events);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn dispatch_edges<C>(
         &mut self,
         input: &InputFrame,
         context: &mut C,
         mut on_window_event: impl FnMut(&mut C, WindowId, InputWindowEvent),
-        mut resolve_hit: impl FnMut(
-            &mut C,
-            usize,
-            &InputEdge,
-            WindowId,
-            PickPointer,
-            Vec2,
-        ) -> Option<PointerPick<H>>,
+        mut resolve_hit: impl FnMut(&mut C, usize, PointerKey, Vec2) -> Option<PointerPick<H>>,
         mut drag_threshold: impl FnMut(Entity) -> f32,
         events: &mut MessageWriter<PointerPickEvent<H>>,
     ) {
@@ -193,12 +261,15 @@ impl<H: PickHit> PointerRoutes<H> {
             if let InputEdgeKind::Window(event) = edge.kind {
                 on_window_event(context, window, event);
                 if geometry_retired(event) || event == InputWindowEvent::Focused(false) {
-                    self.0.retain(|(tracked_window, _, _), track| {
+                    self.0.retain(|(tracked_window, _, source), track| {
                         if *tracked_window != window {
                             return true;
                         }
                         track.cancel(None, events);
-                        false
+                        // A scale change retires the logical position along with the view.
+                        matches!(source, PickPointer::Pointer(_))
+                            && matches!(event, InputWindowEvent::Resized { .. })
+                            && track.position.is_some()
                     });
                 }
                 continue;
@@ -214,13 +285,16 @@ impl<H: PickHit> PointerRoutes<H> {
                 continue;
             }
             let consumed = input.is_consumed(index);
-            let hit = position.filter(|_| !consumed).and_then(|logical_position| {
-                resolve_hit(context, index, edge, window, source, logical_position)
-            });
-            if hit.is_none() && !self.0.contains_key(&key) {
+            let hit = position
+                .filter(|_| !consumed)
+                .and_then(|logical_position| resolve_hit(context, index, key, logical_position));
+            if position.is_none() && !self.0.contains_key(&key) {
                 continue;
             }
             let track = self.0.entry(key).or_default();
+            track.position = position.or(track.position);
+            track.blocked = consumed;
+            track.updated = true;
             track.set_hover(hit, events);
             match intent {
                 Intent::Move => {
@@ -241,9 +315,11 @@ impl<H: PickHit> PointerRoutes<H> {
                         };
                         entry.insert(Press {
                             last_hit: pick,
+                            receiver: None,
                             start: pick.logical_position,
                             previous: pick.logical_position,
                             slop,
+                            moved_beyond_slop: false,
                             dragging: false,
                         });
                         events.write(PointerPickEvent::Down { pick, button });
@@ -253,6 +329,7 @@ impl<H: PickHit> PointerRoutes<H> {
                     track.release(button, position, hit, events);
                     if matches!(source, PickPointer::Touch(_)) {
                         track.set_hover(None, events);
+                        track.position = None;
                     }
                 }
                 Intent::Cancel => {}
@@ -266,7 +343,7 @@ impl<H: PickHit> PointerRoutes<H> {
 
 impl<H: PickHit> PointerTrack<H> {
     fn live(&self) -> bool {
-        self.hover.is_some() || !self.presses.is_empty()
+        self.position.is_some() || !self.presses.is_empty()
     }
 
     fn set_hover(
@@ -289,7 +366,7 @@ impl<H: PickHit> PointerTrack<H> {
     }
 
     fn cancel(&mut self, position: Option<Vec2>, events: &mut MessageWriter<PointerPickEvent<H>>) {
-        for (button, press) in std::mem::take(&mut self.presses) {
+        for (button, mut press) in std::mem::take(&mut self.presses) {
             press.cancel(button, position, events);
         }
         self.set_hover(None, events);
@@ -308,13 +385,23 @@ impl<H: PickHit> PointerTrack<H> {
             if let Some(hit) = hit.filter(|&hit| same_target(hit, press.last_hit)) {
                 press.last_hit = hit;
             }
-            press.dragging |= press.start.distance(position) > press.slop;
+            let distance = position - press.start;
+            press.moved_beyond_slop |= distance.length() > press.slop;
+            let pick = press.at(position);
+            if !press.dragging && press.moved_beyond_slop && !consumed && delta != Vec2::ZERO {
+                press.dragging = true;
+                events.write(PointerPickEvent::DragStart {
+                    pick,
+                    button,
+                    distance,
+                });
+            }
+            if press.dragging {
+                press.set_receiver(button, pick, hit, events);
+            }
             if press.dragging && !consumed && delta != Vec2::ZERO {
                 events.write(PointerPickEvent::Drag {
-                    pick: PointerPick {
-                        logical_position: position,
-                        ..press.last_hit
-                    },
+                    pick,
                     button,
                     delta,
                 });
@@ -329,43 +416,91 @@ impl<H: PickHit> PointerTrack<H> {
         hit: Option<PointerPick<H>>,
         events: &mut MessageWriter<PointerPickEvent<H>>,
     ) {
-        let Some(press) = self.presses.remove(&button) else {
+        let Some(mut press) = self.presses.remove(&button) else {
             return;
         };
         let same = hit.filter(|&hit| same_target(hit, press.last_hit));
-        let pick = same.unwrap_or(PointerPick {
-            logical_position: position.unwrap_or(press.previous),
-            ..press.last_hit
-        });
+        let pick = same.unwrap_or_else(|| press.at(position.unwrap_or(press.previous)));
         events.write(PointerPickEvent::Up { pick, button });
-        if same.is_some()
-            && !press.dragging
-            && press.start.distance(pick.logical_position) <= press.slop
-        {
+        let distance = pick.logical_position - press.start;
+        if press.dragging {
+            press.set_receiver(button, pick, hit, events);
+            if let Some(target) = press.receiver {
+                events.write(PointerPickEvent::Drop {
+                    source: pick,
+                    target,
+                    button,
+                    distance,
+                });
+                press.set_receiver(button, pick, None, events);
+            }
+            events.write(PointerPickEvent::DragEnd {
+                pick,
+                button,
+                distance,
+            });
+        } else if same.is_some() && !press.moved_beyond_slop && distance.length() <= press.slop {
             events.write(PointerPickEvent::Click { pick, button });
         }
     }
 }
 
 impl<H: PickHit> Press<H> {
+    fn at(&self, logical_position: Vec2) -> PointerPick<H> {
+        PointerPick {
+            logical_position,
+            ..self.last_hit
+        }
+    }
+
+    fn set_receiver(
+        &mut self,
+        button: MouseButton,
+        source: PointerPick<H>,
+        hit: Option<PointerPick<H>>,
+        events: &mut MessageWriter<PointerPickEvent<H>>,
+    ) {
+        let hit = hit.filter(|hit| hit.hit.entity() != source.hit.entity());
+        let old = std::mem::replace(&mut self.receiver, hit);
+        if let Some((old, hit)) = old.zip(hit)
+            && same_target(old, hit)
+        {
+            return;
+        }
+        let distance = source.logical_position - self.start;
+        if let Some(mut target) = old {
+            target.logical_position = source.logical_position;
+            events.write(PointerPickEvent::DragLeave {
+                source,
+                target,
+                button,
+                distance,
+            });
+        }
+        if let Some(target) = hit {
+            events.write(PointerPickEvent::DragEnter {
+                source,
+                target,
+                button,
+                distance,
+            });
+        }
+    }
+
     fn cancel(
-        &self,
+        &mut self,
         button: MouseButton,
         position: Option<Vec2>,
         events: &mut MessageWriter<PointerPickEvent<H>>,
     ) {
-        events.write(PointerPickEvent::Cancel {
-            pick: PointerPick {
-                logical_position: position.unwrap_or(self.previous),
-                ..self.last_hit
-            },
-            button,
-        });
+        let pick = self.at(position.unwrap_or(self.previous));
+        self.set_receiver(button, pick, None, events);
+        events.write(PointerPickEvent::Cancel { pick, button });
     }
 }
 
 fn same_target<H: PickHit>(lhs: PointerPick<H>, rhs: PointerPick<H>) -> bool {
-    lhs.view == rhs.view && lhs.hit.entity() == rhs.hit.entity()
+    lhs.camera == rhs.camera && lhs.view == rhs.view && lhs.hit.entity() == rhs.hit.entity()
 }
 
 fn pointer_intent(kind: &InputEdgeKind) -> Option<(PickPointer, Intent, Option<Vec2>)> {

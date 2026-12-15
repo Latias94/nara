@@ -46,6 +46,48 @@ pub struct AudioClipSource {
 }
 
 impl AudioClipSource {
+    #[must_use]
+    pub fn new(clip: AssetId) -> Self {
+        Self {
+            clip,
+            bus: AudioBusId::SFX.as_str().to_owned(),
+            volume: 1.0,
+            looping: false,
+            autoplay: true,
+            spatial: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_bus(mut self, bus: impl Into<AudioBusId>) -> Self {
+        self.bus = bus.into().as_str().to_owned();
+        self
+    }
+
+    #[must_use]
+    pub fn with_volume(mut self, volume: f32) -> Self {
+        self.volume = volume;
+        self
+    }
+
+    #[must_use]
+    pub fn with_looping(mut self, looping: bool) -> Self {
+        self.looping = looping;
+        self
+    }
+
+    #[must_use]
+    pub fn with_autoplay(mut self, autoplay: bool) -> Self {
+        self.autoplay = autoplay;
+        self
+    }
+
+    #[must_use]
+    pub fn with_spatial(mut self, spatial: bool) -> Self {
+        self.spatial = spatial;
+        self
+    }
+
     /// Visits the immediate static clip product and its required asset kind.
     pub fn visit_asset_links(
         &self,
@@ -76,10 +118,7 @@ fn remove_generated_spatial(entity: &mut EntityWorldMut) {
         entity.remove::<SpatialAudio2d>();
     }
 }
-const DEFAULT_SPATIAL: SpatialAudio2d = SpatialAudio2d {
-    min_distance: 1.0,
-    max_distance: 10.0,
-};
+const DEFAULT_SPATIAL: SpatialAudio2d = SpatialAudio2d::DEFAULT;
 
 type ClipSourceQuery = (
     Entity,

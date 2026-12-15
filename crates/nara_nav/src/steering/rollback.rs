@@ -59,6 +59,7 @@ impl NavAgent3d {
             self.auto_repath,
             self.partial,
             self.unreachable,
+            self.invalidated,
             self.traversing_link,
         ] {
             digest.push_bool(value);

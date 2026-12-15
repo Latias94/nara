@@ -229,14 +229,16 @@ fn projected_mesh_click_and_captured_drag_have_ordered_world_hits() {
             [
                 PointerPickEvent3d::Down { .. },
                 PointerPickEvent3d::Out(_),
+                PointerPickEvent3d::DragStart { .. },
                 PointerPickEvent3d::Drag { .. },
                 PointerPickEvent3d::Up { .. },
+                PointerPickEvent3d::DragEnd { .. },
             ]
         ),
         "{events:?}"
     );
-    assert_eq!(events[2].pick().hit.entity, fixture.mesh);
-    assert_eq!(events[2].pick().logical_position, outside);
+    assert_eq!(events[3].pick().hit.entity, fixture.mesh);
+    assert_eq!(events[3].pick().logical_position, outside);
 }
 
 #[test]
@@ -259,8 +261,9 @@ fn despawning_a_pressed_target_cancels_outside_drag_and_release() {
             assert!(released.is_empty(), "{released:?}");
         } else {
             assert!(
-                matches!(released.as_slice(), [PointerPickEvent3d::Up { pick, .. }]
-                if pick.hit.entity == fixture.mesh && pick.logical_position == outside)
+                matches!(released.as_slice(), [PointerPickEvent3d::Up { pick, .. }, PointerPickEvent3d::DragEnd { pick: end, distance, .. }]
+                if pick.hit.entity == fixture.mesh && pick.logical_position == outside
+                    && end == pick && *distance == outside - CENTER)
             );
         }
     }
@@ -423,8 +426,10 @@ fn captured_drag_and_hover_exit_report_current_coordinates_after_a_fixed_rebase(
             events.as_slice(),
             [
                 PointerPickEvent3d::Out(_),
+                PointerPickEvent3d::DragStart { .. },
                 PointerPickEvent3d::Drag { .. },
                 PointerPickEvent3d::Up { .. },
+                PointerPickEvent3d::DragEnd { .. },
             ]
         ),
         "{events:?}"
@@ -434,6 +439,191 @@ fn captured_drag_and_hover_exit_report_current_coordinates_after_a_fixed_rebase(
         assert_eq!(event.pick().hit.point, Vec3::Z * 0.75);
         assert_eq!(event.pick().hit.distance, 0.25);
     }
+}
+
+fn drag_fixture() -> (Fixture, Entity, Vec2) {
+    let mut fixture = Fixture::new();
+    let receiver = fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Mesh3d::from_mesh(test_cuboid(Vec3::splat(0.5))),
+            Pickable3d::Triangles,
+            Transform3d::from_xyz(0.65, 0.0, 0.5),
+        ))
+        .id();
+    fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
+    let drop_at = Vec2::new(41.0, 25.0);
+    (fixture, receiver, drop_at)
+}
+
+fn dragging_over_receiver() -> (Fixture, Entity, Vec2) {
+    let (mut fixture, receiver, drop_at) = drag_fixture();
+    let events = fixture.send(
+        false,
+        [
+            button(ButtonTransitionPhase::Pressed, CENTER),
+            pointer_move(drop_at),
+        ],
+    );
+    assert!(events.iter().any(|event| matches!(event, PointerPickEvent3d::DragEnter { target, .. } if target.hit.entity == receiver)));
+    (fixture, receiver, drop_at)
+}
+
+#[test]
+fn despawned_drag_source_notifies_the_surviving_receiver_once() {
+    use PointerPickEvent3d as Event;
+    let (mut fixture, receiver, drop_at) = dragging_over_receiver();
+    fixture.app.world_mut().unwrap().despawn(fixture.mesh);
+    let events = fixture.send(false, []);
+    assert!(
+        matches!(events.as_slice(), [Event::DragLeave { source, target, distance, .. }]
+        if source.hit.entity == fixture.mesh && target.hit.entity == receiver
+        && source.logical_position == drop_at && *distance == drop_at - CENTER),
+        "{events:?}"
+    );
+    assert!(
+        fixture
+            .send(false, [button(ButtonTransitionPhase::Released, drop_at)])
+            .is_empty()
+    );
+}
+
+#[test]
+fn stationary_drag_leaves_hidden_receivers_and_forgets_dead_ones() {
+    use PointerPickEvent3d as Event;
+    for despawn in [false, true] {
+        let (mut fixture, receiver, drop_at) = dragging_over_receiver();
+        let world = fixture.app.world_mut().unwrap();
+        if despawn {
+            world.despawn(receiver);
+        } else {
+            world
+                .entity_mut(receiver)
+                .insert(nara_scene::spatial::Visibility::Hidden);
+        }
+        let mut events = fixture.send(false, []);
+        events.extend(fixture.send(true, []));
+        if despawn {
+            assert!(matches!(events.as_slice(), [Event::Out(_)]), "{events:?}");
+        } else {
+            assert!(
+                matches!(events.as_slice(), [Event::Out(_), Event::DragLeave { target, .. }]
+                if target.hit.entity == receiver && target.logical_position == drop_at),
+                "{events:?}"
+            );
+        }
+        let released = fixture.send(false, [button(ButtonTransitionPhase::Released, drop_at)]);
+        assert!(
+            matches!(
+                released.as_slice(),
+                [Event::Up { .. }, Event::DragEnd { .. }]
+            ),
+            "{released:?}"
+        );
+    }
+}
+
+#[test]
+fn scale_change_waits_for_fresh_logical_pointer_coordinates() {
+    use PointerPickEvent3d as Event;
+    let mut fixture = Fixture::new();
+    assert!(matches!(
+        fixture.send(false, [pointer_move(CENTER)]).as_slice(),
+        [Event::Over(_)]
+    ));
+    let change = InputEdgeKind::Window(InputWindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    assert!(matches!(
+        fixture.send(false, [change]).as_slice(),
+        [Event::Out(_)]
+    ));
+    // Allow hits again, as after presentation of a fresh frame.
+    fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<PickWindows3d>()
+        .stale
+        .clear();
+    assert!(fixture.send(false, []).is_empty());
+    assert!(matches!(
+        fixture.send(false, [pointer_move(CENTER)]).as_slice(),
+        [Event::Over(_)]
+    ));
+}
+
+#[test]
+fn drag_and_drop_routes_source_and_receiver_in_input_order() {
+    use ButtonTransitionPhase::{Pressed, Released};
+    use PointerPickEvent3d as Event;
+
+    let (mut fixture, receiver, drop_at) = drag_fixture();
+    let gap = Vec2::new(33.0, 25.0);
+    let events = fixture.send(
+        false,
+        [
+            button(Pressed, CENTER),
+            pointer_move(drop_at),
+            pointer_move(gap),
+            pointer_move(drop_at),
+            button(Released, drop_at),
+        ],
+    );
+    assert!(
+        matches!(events.as_slice(), [
+        Event::Over(_), Event::Down { .. }, Event::Out(_), Event::Over(_),
+        Event::DragStart { .. }, Event::DragEnter { .. }, Event::Drag { .. },
+        Event::Out(_), Event::DragLeave { .. }, Event::Drag { .. },
+        Event::Over(_), Event::DragEnter { .. }, Event::Drag { .. }, Event::Up { .. },
+        Event::Drop { source, target, button: MouseButton::Left, distance },
+        Event::DragLeave { .. }, Event::DragEnd { pick, distance: end_distance, .. },
+    ] if source.hit.entity == fixture.mesh && target.hit.entity == receiver
+        && source.logical_position == drop_at && target.logical_position == drop_at
+        && *distance == drop_at - CENTER && end_distance == distance && pick == source),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn stationary_3d_hover_tracks_visibility_and_respects_consumed_pointer_input() {
+    use PointerPickEvent3d as Event;
+    use nara_scene::spatial::Visibility;
+
+    let mut fixture = Fixture::new();
+    assert!(fixture.send(false, [pointer_move(SCREEN)]).is_empty());
+    assert!(fixture.send(true, []).is_empty());
+    let events = fixture.send(false, [button(ButtonTransitionPhase::Pressed, CENTER)]);
+    assert!(matches!(
+        events.as_slice(),
+        [Event::Over(_), Event::Down { .. }]
+    ));
+
+    for (visibility, visible) in [(Visibility::Hidden, false), (Visibility::Visible, true)] {
+        fixture
+            .app
+            .world_mut()
+            .unwrap()
+            .entity_mut(fixture.mesh)
+            .insert(visibility);
+        let mut events = fixture.send(false, []);
+        events.extend(fixture.send(true, []));
+        if visible {
+            assert!(
+                matches!(events.as_slice(), [Event::Over(pick)] if pick.hit.entity == fixture.mesh)
+            );
+        } else {
+            assert!(
+                matches!(events.as_slice(), [Event::Out(pick)] if pick.hit.entity == fixture.mesh)
+            );
+        }
+        assert!(fixture.send(false, []).is_empty());
+    }
+    let events = fixture.send(false, [button(ButtonTransitionPhase::Released, CENTER)]);
+    assert!(matches!(
+        events.as_slice(),
+        [Event::Up { .. }, Event::Click { .. }]
+    ));
 }
 
 #[test]
