@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Asset handles, streaming stores, cooked bundles, and hot-reload classification for Nara."
 
 [dependencies]
 blake3.workspace = true

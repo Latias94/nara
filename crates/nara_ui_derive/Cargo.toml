@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Procedural derive macros for Nara UI bindings and widgets."
 
 [lib]
 proc-macro = true

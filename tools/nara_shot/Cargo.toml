@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Offscreen scene capture and visual verification for Nara."
+repository.workspace = true
 
 [target.'cfg(any(unix, windows))'.dependencies]
 blake3.workspace = true

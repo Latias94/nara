@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "CPU lightmap and spherical harmonic irradiance baking for Nara."
+repository.workspace = true
 
 [features]
 baozi-importer = ["nara_cook/baozi-importer"]

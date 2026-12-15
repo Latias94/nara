@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Fixed-step 3D physics and spatial queries for Nara games."
+repository.workspace = true
 
 [dependencies]
 bevy_ecs.workspace = true

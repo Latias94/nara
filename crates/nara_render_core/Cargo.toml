@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 links = "nara_render_core_shaders"
+repository.workspace = true
+description = "Shared wgpu device, render graph, texture cache, and offscreen runner for Nara."
 
 [dependencies]
 bcdec_rs = { version = "=0.2.1", optional = true }

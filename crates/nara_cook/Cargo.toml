@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Headless project schema, asset cooking, preview, and delivery for Nara."
+repository.workspace = true
 
 [features]
 default = ["2d", "3d", "baozi-importer", "web-export"]

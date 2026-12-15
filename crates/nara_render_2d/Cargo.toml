@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "2D sprite, tilemap, lighting, shadow, and canvas-group wgpu renderer for Nara."
 
 [dependencies]
 blake3.workspace = true

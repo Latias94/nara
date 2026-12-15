@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Retained UI runtime, Fret document bridge, layout, and world-space UI for Nara."
 
 [[example]]
 name = "rebuild_fretb"

@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 links = "nara_pbr_shader_shaders"
+repository.workspace = true
+description = "Compiled WESL physically based shading modules and binding contracts for Nara."
 
 [dependencies]
 blake3.workspace = true

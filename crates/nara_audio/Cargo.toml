@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Spatial and non-spatial audio playback, buses, and mixer runtime for Nara."
 
 [dependencies]
 bevy_ecs.workspace = true

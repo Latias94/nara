@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Procedural derive macros for custom Nara 2D and 3D shader materials."
 
 [lib]
 proc-macro = true

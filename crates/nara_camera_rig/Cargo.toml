@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Orbit, follow, spline, and damped 2D/3D camera rigs for Nara."
 
 [dependencies]
 nara_animation = { workspace = true, optional = true, features = ["runtime"] }

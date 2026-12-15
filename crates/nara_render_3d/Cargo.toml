@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 links = "nara_render_3d_shaders"
+repository.workspace = true
+description = "3D PBR, shadows, IBL, GPU-driven culling, and wgpu rendering pipeline for Nara."
 
 [dependencies]
 bitflags = { workspace = true, optional = true }

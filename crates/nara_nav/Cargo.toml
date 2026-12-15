@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Cooked 2D and 3D navigation meshes and steering for Nara."
+repository.workspace = true
 
 [dependencies]
 glam.workspace = true

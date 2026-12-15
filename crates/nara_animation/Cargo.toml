@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Keyframe animation clips, blend graphs, skeletal IK, and spring bones for Nara."
 
 [dependencies]
 nara_app = { workspace = true, optional = true }

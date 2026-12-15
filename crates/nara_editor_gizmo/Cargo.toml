@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Interactive 2D and 3D viewport transform gizmos and selection overlays for Nara."
 
 [dependencies]
 bytemuck.workspace = true

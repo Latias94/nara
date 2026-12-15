@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Build-time WESL and WGSL shader compilation and reflection helpers for Nara."
 
 [dependencies]
 blake3 = { workspace = true, optional = true }

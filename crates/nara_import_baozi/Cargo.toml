@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Headless Baozi asset and character package importer for Nara projects."
 
 [target.'cfg(any(unix, windows))'.dependencies]
 baozi = { version = "0.2", default-features = false, features = ["format-gltf", "format-obj", "format-ply", "format-stl", "postprocess"] }

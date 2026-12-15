@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Unified 2D and 3D pointer picking, raycasting, and BVH mesh hit testing for Nara."
 
 [dependencies]
 nara_app = { workspace = true, optional = true }

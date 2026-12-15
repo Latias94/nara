@@ -3,6 +3,9 @@ name = "nara_vfx_3d"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "3D GPU/CPU particles, billboards, ribbons, and projected decals for Nara."
 
 [dependencies]
 bytemuck = { workspace = true, optional = true }

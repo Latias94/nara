@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Project manifest, paths, and schema label configuration for Nara."
+repository.workspace = true
 
 [dependencies]
 nara_core.workspace = true
