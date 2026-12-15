@@ -221,7 +221,7 @@ pub fn verify_project(
         let inspection =
             InspectionContext::from_manifest(project, manifest.clone()).and_then(|mut context| {
                 context.pin_scene_documents();
-                let inventory = context.inventory(project)?;
+                let inventory = context.inventory(project, options.scene.as_deref())?;
                 Ok((context, inventory))
             });
         match inspection {
@@ -231,7 +231,10 @@ pub fn verify_project(
                     .clone_from(&inventory.delivery_scenes);
                 if run_static {
                     match context.check(project) {
-                        Ok(diagnostics) => report.diagnostics.extend(diagnostics),
+                        Ok(mut diagnostics) => {
+                            nara_cook::source::DeliveryDependencyReport::retain_inventory_diagnostics(&inventory.delivery_scenes, &mut diagnostics);
+                            report.diagnostics.extend(diagnostics);
+                        }
                         Err(error) => report.diagnostics.push(Diagnostic::from(&error)),
                     }
                 }
@@ -239,13 +242,6 @@ pub fn verify_project(
                 report
                     .diagnostics
                     .extend(inventory.diagnostics.iter().cloned());
-                if let Some(scene) = &options.scene {
-                    context.include_selected_bake(
-                        scene,
-                        &mut report.delivery_scenes,
-                        &mut report.diagnostics,
-                    );
-                }
                 if !check_failed {
                     let scenes = scene_selectors(&context, &inventory, options.scene.as_deref());
                     if run_static {
@@ -280,14 +276,9 @@ pub fn verify_project(
     {
         match InspectionContext::from_manifest(project, manifest.clone()) {
             Ok(context) => {
-                report.delivery_scenes = context.delivery_scenes(&mut report.diagnostics);
-                if let Some(scene) = &options.scene {
-                    context.include_selected_bake(
-                        scene,
-                        &mut report.delivery_scenes,
-                        &mut report.diagnostics,
-                    );
-                }
+                let closure = context.delivery_dependencies(options.scene.as_deref());
+                report.delivery_scenes = closure.scenes;
+                report.diagnostics.extend(closure.diagnostics);
             }
             Err(error) => report.diagnostics.extend_from_slice(error.diagnostics()),
         }
@@ -400,6 +391,12 @@ fn static_suite(
     for scene in scenes {
         if stop() {
             return;
+        }
+        if let Some(pinned) = context.pinned_scene_without_source(scene, &report.delivery_scenes) {
+            report
+                .diagnostics
+                .push(super::inspect::authored_scene_unavailable(pinned));
+            continue;
         }
         match verify_static_spatial_with_context(context, Some(scene)) {
             Ok(result) => {

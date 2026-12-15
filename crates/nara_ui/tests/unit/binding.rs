@@ -393,6 +393,156 @@ fn live_bindings_coalesce_across_frame_schedules_and_settle_interleaved_fields()
 }
 
 #[test]
+fn live_retirement_rejects_late_commits_and_keeps_older_active_gestures() {
+    let mut app = App::new();
+    let ui = mount(&mut app);
+    for path in ["season", "day"] {
+        declare_path(&mut app, ui, path, PathOrigin::Host);
+    }
+    app.insert_resource(Scrubber {
+        season: 11,
+        day: 40,
+        writes: Vec::new(),
+    })
+    .unwrap()
+    .bind_ui_resource_with_mode::<Scrubber>(ui, "", UiLivePreviewMode::Live)
+    .unwrap();
+    let send = |app: &mut App, field, tx, phase, value| {
+        send_edit(
+            app,
+            ui,
+            field,
+            tx,
+            phase,
+            EditMode::Absolute(UiValue::I64(value)),
+        )
+    };
+    let gesture = TransactionId::allocate();
+    send(&mut app, "season", gesture, EditPhase::Begin, 11);
+    send(&mut app, "season", gesture, EditPhase::Live, 12);
+    // One gesture can also publish a commit for a different field.
+    send(&mut app, "day", gesture, EditPhase::Commit, 41);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    for value in 100..400 {
+        send(
+            &mut app,
+            "day",
+            TransactionId::allocate(),
+            EditPhase::Commit,
+            value,
+        );
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let world = app.world();
+    let mut outcomes = world
+        .resource::<Messages<UiTransactionOutcome>>()
+        .get_cursor_current();
+    let mut results = world
+        .resource::<Messages<UiBindingResult>>()
+        .get_cursor_current();
+    send(&mut app, "day", gesture, EditPhase::Commit, 0);
+    send(&mut app, "season", gesture, EditPhase::Commit, 13);
+    send(&mut app, "season", gesture, EditPhase::Commit, 0);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    let model = world.resource::<Scrubber>();
+    assert_eq!((model.season, model.day), (13, 399));
+    let terminals = outcomes
+        .read(world.resource::<Messages<UiTransactionOutcome>>())
+        .collect::<Vec<_>>();
+    assert_eq!(terminals.len(), 1);
+    assert_eq!(terminals[0].transaction, gesture);
+    assert_eq!(terminals[0].path_name.as_deref(), Some("season"));
+    assert_eq!(terminals[0].outcome, Ok(true));
+    assert_eq!(
+        results
+            .read(world.resource::<Messages<UiBindingResult>>())
+            .map(|result| result.outcome.clone())
+            .collect::<Vec<_>>(),
+        [
+            Err(UiCommitError::MissingSource),
+            Ok(true),
+            Err(UiCommitError::MissingSource)
+        ]
+    );
+}
+
+#[test]
+fn plugin_shutdown_rolls_back_previews_before_close_participants_read_the_world() {
+    use nara_app::{
+        RuntimeCloseContext, RuntimeCloseParticipant, RuntimeCloseParticipantError,
+        RuntimeCloseParticipantId, RuntimeCloseProgress,
+    };
+
+    struct Persist;
+
+    impl RuntimeCloseParticipant for Persist {
+        fn begin_close(
+            &mut self,
+            context: &mut RuntimeCloseContext<'_>,
+        ) -> Result<RuntimeCloseProgress, RuntimeCloseParticipantError> {
+            let model = context.world().resource::<Scrubber>();
+            assert_eq!((model.season, model.day), (11, 41));
+            Ok(RuntimeCloseProgress::Complete)
+        }
+
+        fn poll_close(
+            &mut self,
+            _: &mut RuntimeCloseContext<'_>,
+        ) -> Result<RuntimeCloseProgress, RuntimeCloseParticipantError> {
+            unreachable!("persistence completed during begin_close")
+        }
+    }
+
+    let mut app = App::new();
+    app.add_plugins((nara_asset::AssetPlugin, InputPlugin, crate::UiPlugin))
+        .unwrap();
+    app.register_close_participant(RuntimeCloseParticipantId::new("test.ui-persist"), Persist)
+        .unwrap();
+    let ui = mount(&mut app);
+    for path in ["season", "day"] {
+        declare_path(&mut app, ui, path, PathOrigin::Host);
+    }
+    app.insert_resource(Scrubber {
+        season: 11,
+        day: 40,
+        writes: Vec::new(),
+    })
+    .unwrap()
+    .bind_ui_resource_with_mode::<Scrubber>(ui, "", UiLivePreviewMode::Live)
+    .unwrap();
+    let tx = TransactionId::allocate();
+    send_edit(
+        &mut app,
+        ui,
+        "season",
+        tx,
+        EditPhase::Begin,
+        EditMode::Absolute(UiValue::I64(11)),
+    );
+    send_edit(
+        &mut app,
+        ui,
+        "season",
+        tx,
+        EditPhase::Live,
+        EditMode::Absolute(UiValue::I64(12)),
+    );
+    send_edit(
+        &mut app,
+        ui,
+        "day",
+        TransactionId::allocate(),
+        EditPhase::Commit,
+        EditMode::Absolute(UiValue::I64(41)),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().resource::<Scrubber>().season, 12);
+    assert!(app.finish().unwrap().is_empty());
+}
+
+#[test]
 fn live_component_cancel_uses_the_original_component_after_rebind() {
     let mut app = App::new();
     let ui = mount(&mut app);

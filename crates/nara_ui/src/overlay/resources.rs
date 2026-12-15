@@ -25,7 +25,7 @@ use super::{BackdropFallback, SurfaceGpu, validation};
 use crate::{
     UiDocument,
     document::{AtlasRegions, material_path},
-    mounted_asset::{UiBundlePatch, UiResources},
+    mounted_asset::{UiResources, ValidatedUiBundlePatch},
     surface::Surface,
 };
 
@@ -221,16 +221,12 @@ impl SurfaceGpu {
                         .pending_patch
                         .take()
                         .expect("staged the pending patch");
-                    let result = self
-                        .validate_candidate(
-                            context,
-                            admission,
-                            &surface.document,
-                            staged.as_mut(),
-                            Some(&patch),
-                        )
-                        .and_then(|()| {
-                            self.publish_resources(&mut surface.document, staged, Some(patch))
+                    let result = patch
+                        .validate(&surface.document, validation, |candidate| {
+                            self.validate_candidate(context, admission, candidate, staged.as_mut())
+                        })
+                        .and_then(|validated| {
+                            self.publish_resources(&mut surface.document, staged, Some(validated))
                         });
                     surface.reload_error = result.err().map(|error| error.to_string());
                 }
@@ -261,7 +257,8 @@ impl SurfaceGpu {
             .stage(&self.renderer, context, key, current)
             .and_then(|mut staged| {
                 if replacing {
-                    self.validate_candidate(context, admission, document, staged.as_mut(), None)?;
+                    let mut candidate = document.detached().map_err(validation)?;
+                    self.validate_candidate(context, admission, &mut candidate, staged.as_mut())?;
                 }
                 self.publish_resources(document, staged, None)
             });
@@ -295,21 +292,14 @@ impl SurfaceGpu {
         &mut self,
         context: &RenderPassContext<'_>,
         admission: RenderAdmission,
-        document: &UiDocument,
+        candidate: &mut UiDocument,
         staged: Option<&mut StagedResources>,
-        patch: Option<&UiBundlePatch>,
     ) -> Result<(), WgpuRenderError> {
-        let mut candidate = match patch {
-            Some(patch) => document
-                .bundle_candidate(patch.program.clone(), &patch.resources)
-                .map_err(validation)?,
-            None => document.detached().map_err(validation)?,
-        };
         if let Some(textures) = staged
             .as_deref()
             .and_then(|staged| staged.textures.as_ref())
         {
-            self.resources.project_textures(&mut candidate, textures);
+            self.resources.project_textures(candidate, textures);
         } else {
             for (name, &id) in &self.resources.texture_bindings {
                 publish_texture(candidate.data_mut(), name, TextureResolution::Ready(id));
@@ -335,7 +325,7 @@ impl SurfaceGpu {
             if let Some(textures) = &staged.textures {
                 textures.stage(&mut transaction, 0)?;
             }
-            return validate_prepared(&mut transaction, context.queue, admission, &mut candidate);
+            return validate_prepared(&mut transaction, context.queue, admission, candidate);
         }
         #[cfg(target_family = "wasm")]
         if let Some(staged) = staged
@@ -348,7 +338,7 @@ impl SurfaceGpu {
                 &mut renderer.texture_transaction(),
                 context.queue,
                 admission,
-                &mut candidate,
+                candidate,
             );
         }
         let mut transaction = self.renderer.texture_transaction();
@@ -356,18 +346,18 @@ impl SurfaceGpu {
         if let Some(textures) = staged.and_then(|staged| staged.textures.as_ref()) {
             textures.stage(&mut transaction, self.resources.texture_count)?;
         }
-        validate_prepared(&mut transaction, context.queue, admission, &mut candidate)
+        validate_prepared(&mut transaction, context.queue, admission, candidate)
     }
 
     fn publish_resources(
         &mut self,
         document: &mut UiDocument,
         staged: Option<StagedResources>,
-        patch: Option<UiBundlePatch>,
+        patch: Option<ValidatedUiBundlePatch>,
     ) -> Result<(), WgpuRenderError> {
         let patch_document = |document: &mut UiDocument| {
             if let Some(patch) = patch {
-                patch.apply(document).map_err(validation)?;
+                patch.commit(document).map_err(validation)?;
             }
             Ok(())
         };

@@ -62,6 +62,16 @@ fn snapshot_copy_can_stop_after_one_chunk() {
 }
 
 #[test]
+fn snapshot_copy_fingerprints_the_exact_bytes_staged_for_capture() {
+    let mut source = archive(&vec![42; SNAPSHOT_CHUNK_BYTES * 2]);
+    let len = validate_snapshot_source(&source, MAX_SNAPSHOT_BYTES).unwrap();
+    let mut destination = Vec::new();
+    let digest = copy_snapshot(&mut source, &mut destination, len, &mut || false).unwrap();
+    assert_eq!(destination.len() as u64, len);
+    assert_eq!(digest, blake3::hash(&destination));
+}
+
+#[test]
 fn pack_protection_checks_secondary_views_and_aovs() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();

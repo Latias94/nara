@@ -39,7 +39,9 @@ impl ReplicationRegistry {
                     }))
                 },
                 remove: |entity| {
-                    entity.remove::<T>();
+                    if entity.contains::<T>() {
+                        entity.remove::<T>();
+                    }
                 },
             },
         );
@@ -161,6 +163,17 @@ impl EcsClientReplicator {
                 edit(&mut entity);
             }
         }
+        // Required components can be inserted by writes even when they were never in the
+        // previous replica. Prune against the actual world after all writes have run.
+        for (&id, row) in &prepared.state {
+            let (entity, _) = self.entities.get(id).expect("applied replica entity");
+            let mut entity = world.entity_mut(entity);
+            for (component, ops) in self.client.registry.ecs_entries() {
+                if !row.components.contains_key(&component) {
+                    (ops.remove)(&mut entity);
+                }
+            }
+        }
         self.world = Some(world.id());
         Ok(self.client.commit(prepared))
     }
@@ -210,17 +223,6 @@ impl EcsClientReplicator {
                 let entry = self.client.registry.entry(id)?;
                 let ops = entry.ecs.as_ref().ok_or(NetError::UnknownComponent(id))?;
                 edits.push((ops.stage)(bytes)?);
-            }
-        }
-        if let Some(before) = before {
-            for &id in before
-                .components
-                .keys()
-                .filter(|id| !after.components.contains_key(id))
-            {
-                let entry = self.client.registry.entry(id)?;
-                let ops = entry.ecs.as_ref().ok_or(NetError::UnknownComponent(id))?;
-                edits.push(Box::new(ops.remove));
             }
         }
         Ok(edits)

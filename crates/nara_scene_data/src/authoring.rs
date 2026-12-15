@@ -5,10 +5,10 @@ pub mod prefab;
 pub mod spatial_snapshot;
 mod wire;
 
-use crate::AnimationTargetBindings;
 pub use crate::components::{
     ColliderSource, SpriteSource, TilemapSource, builtin_component_schemas,
 };
+use crate::{AnimationTargetBindings, MAX_SOURCE_DOCUMENT_BYTES};
 pub use compact::CompactValueError;
 pub use spatial_snapshot::{
     AUTHORING_SPATIAL_SNAPSHOT_VERSION, AuthoringSpatialSnapshot, SpatialSnapshotEntity,
@@ -36,8 +36,6 @@ use ron::value::RawValue;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-const DOCUMENT_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
-
 /// Hashes up to 64 MiB of raw scene or prefab bytes without decoding the RON.
 #[cfg(any(unix, windows))]
 pub fn read_document_digest(path: &Path) -> Result<[u8; 32], SceneDocumentError> {
@@ -51,7 +49,8 @@ fn read_document_bytes(path: &Path) -> Result<Vec<u8>, SceneDocumentError> {
         let file = fs::File::open(path)?;
         check_document_file(file.metadata()?)?;
         let mut bytes = Vec::new();
-        file.take(DOCUMENT_BYTE_LIMIT + 1).read_to_end(&mut bytes)?;
+        file.take(MAX_SOURCE_DOCUMENT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
         check_document_size(bytes.len() as u64)?;
         Ok(bytes)
     };
@@ -81,7 +80,7 @@ fn read_document_text(path: &Path) -> Result<String, SceneDocumentError> {
 
 #[cfg(any(unix, windows))]
 fn check_document_size(size: u64) -> io::Result<()> {
-    if size > DOCUMENT_BYTE_LIMIT {
+    if size > MAX_SOURCE_DOCUMENT_BYTES as u64 {
         return Err(io::Error::new(
             io::ErrorKind::FileTooLarge,
             "scene document exceeds 64 MiB",
@@ -130,7 +129,7 @@ impl SceneDocument {
         source: &str,
         schemas: &[ComponentSchema],
     ) -> Result<Self, SceneDocumentError> {
-        if source.len() as u64 > DOCUMENT_BYTE_LIMIT {
+        if source.len() > MAX_SOURCE_DOCUMENT_BYTES {
             return Err(SceneDocumentError::DocumentTooLarge);
         }
         let schemas = compact::Schemas::new(schemas)?;
@@ -760,12 +759,17 @@ pub enum SceneDocumentError {
 
 #[cfg(test)]
 #[test]
-fn parse_rejects_oversized_scene_documents_before_decoding() {
-    let source = " ".repeat(DOCUMENT_BYTE_LIMIT as usize + 1);
-    assert!(matches!(
-        SceneDocument::parse(&source),
-        Err(SceneDocumentError::DocumentTooLarge)
+fn source_document_limit_is_inclusive() {
+    let document = SceneDocument::new("f2ccaa32-1010-7000-8000-000000000001".parse().unwrap());
+    let mut source = document.to_ron().unwrap();
+    source.extend(std::iter::repeat_n(
+        ' ',
+        MAX_SOURCE_DOCUMENT_BYTES - 1 - source.len(),
     ));
+    assert_eq!(SceneDocument::parse(&source).unwrap(), document);
+    source.push(' ');
+    assert_eq!(SceneDocument::parse(&source).unwrap(), document);
+    source.push(' ');
     assert!(matches!(
         SceneDocument::parse_with(&source, &[]),
         Err(SceneDocumentError::DocumentTooLarge)

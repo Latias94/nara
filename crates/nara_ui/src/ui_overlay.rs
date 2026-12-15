@@ -2,14 +2,17 @@ use std::{
     fmt,
     sync::{Mutex, PoisonError},
     task::{Context, Poll, Waker},
+    time::Duration,
 };
 
 use nara_app::{
     App, CoreStage, FrameCleanup, FrameCleanupSet, FrameIntent, FrameIntentSet, PluginError,
+    RealTime,
 };
 use nara_asset::{
-    AssetLease, AssetProductRef, AssetResolver, AssetServer, AssetSlot, AssetSlotRevision,
-    AssetStates, Assets, Handle, RuntimeAssetRequest, SegmentCancellation,
+    AssetError, AssetLease, AssetLoadError, AssetProductRef, AssetResolver, AssetServer, AssetSlot,
+    AssetSlotRevision, AssetStates, Assets, Handle, LoadState, RuntimeAssetRequest,
+    SegmentCancellation, SegmentError,
 };
 use nara_core::AssetId;
 use nara_ecs::{
@@ -22,7 +25,35 @@ use nara_ecs::{
 use nara_input::InputSet;
 use nara_render_core::RenderTarget;
 
-use crate::{Ui, UiDocument, UiDocumentAsset, UiId, UiSurfaceMode, binding, mounted_asset};
+use crate::{
+    Ui, UiAssetError, UiDocument, UiDocumentAsset, UiId, UiSurfaceMode, binding, mounted_asset,
+};
+
+/// Mount state for an entity-owned UI document.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum UiOverlayStatus {
+    Pending,
+    Mounted,
+    Failed(UiOverlayError),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum UiOverlayError {
+    #[error("could not request the UI document: {0}")]
+    Request(#[source] AssetError),
+    #[error("could not load the UI document: {message}")]
+    Load { message: String },
+    #[error("could not mount the UI document: {0}")]
+    Mount(#[source] UiAssetError),
+    #[error("could not prefetch UI product {reference}: {source}")]
+    Prefetch {
+        reference: AssetProductRef,
+        #[source]
+        source: AssetLoadError,
+    },
+}
 
 #[derive(Debug)]
 enum PendingDocument {
@@ -31,7 +62,7 @@ enum PendingDocument {
         slot: AssetSlot<UiDocumentAsset>,
         template: String,
         failed: Option<(Handle<UiDocumentAsset>, AssetSlotRevision)>,
-        prefetch: Option<OverlayPrefetch>,
+        prefetch: Option<Box<OverlayPrefetch>>,
     },
 }
 
@@ -39,6 +70,9 @@ struct OverlayPrefetch {
     reference: AssetProductRef,
     generation: u64,
     job: Mutex<Option<RuntimeAssetRequest<'static>>>,
+    cancellation: SegmentCancellation,
+    retry_at: Option<Duration>,
+    retry_step: u32,
     _lease: AssetLease,
 }
 
@@ -52,28 +86,62 @@ impl fmt::Debug for OverlayPrefetch {
 
 impl OverlayPrefetch {
     fn new(server: &AssetServer, reference: AssetProductRef) -> Self {
+        let cancellation = SegmentCancellation::default();
         Self {
             reference,
             generation: server.runtime_source_generation(),
             job: Mutex::new(Some(Box::pin(
-                server.prefetch_product(reference, SegmentCancellation::default()),
+                server.prefetch_product(reference, cancellation.clone()),
             ))),
+            cancellation,
+            retry_at: None,
+            retry_step: 0,
             _lease: server.acquire_lease(reference),
         }
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, server: &AssetServer, now: Duration) -> Option<Result<(), AssetLoadError>> {
         let job = self.job.get_mut().unwrap_or_else(PoisonError::into_inner);
-        if let Some(future) = job.as_mut()
-            && let Poll::Ready(result) = future
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-        {
-            // Keep the product leased until typed loading finishes. A failed request may
-            // still become resident through another consumer or a replacement mount.
-            let _ = result;
-            *job = None;
+        if self.retry_at.is_some_and(|retry_at| now >= retry_at) {
+            self.retry_at = None;
+            *job = Some(Box::pin(
+                server.prefetch_product(self.reference, self.cancellation.clone()),
+            ));
         }
+        let Poll::Ready(result) = job
+            .as_mut()?
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            return None;
+        };
+        // Keep the product leased until typed loading finishes.
+        *job = None;
+        if result.as_ref().is_err_and(|error| {
+            matches!(
+                error,
+                AssetLoadError::Segment(
+                    SegmentError::Transport(_)
+                        | SegmentError::HttpResponse
+                        | SegmentError::Budget { .. }
+                        | SegmentError::Allocation
+                        | SegmentError::Cancelled
+                ) | AssetLoadError::Io(_)
+                    | AssetLoadError::ReadProduct { .. }
+                    | AssetLoadError::NotResident { .. }
+            )
+        }) {
+            let delay = Duration::from_millis(100) * (1 << self.retry_step);
+            self.retry_at = Some(now.saturating_add(delay));
+            self.retry_step = (self.retry_step + 1).min(5);
+        }
+        Some(result)
+    }
+}
+
+impl Drop for OverlayPrefetch {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
     }
 }
 
@@ -84,6 +152,7 @@ impl OverlayPrefetch {
 pub struct UiOverlay {
     id: UiId,
     pending: Option<PendingDocument>,
+    status: UiOverlayStatus,
     pub target: RenderTarget,
     pub visible: bool,
     /// Higher orders paint later and receive input first. Equal orders use mount order.
@@ -124,6 +193,7 @@ impl UiOverlay {
         Self {
             id: UiId::allocate(),
             pending: Some(source),
+            status: UiOverlayStatus::Pending,
             target: RenderTarget::PrimaryWindow,
             visible: true,
             order: 0,
@@ -137,12 +207,16 @@ impl UiOverlay {
         server: &mut AssetServer,
         assets: &Assets<UiDocumentAsset>,
         states: &AssetStates,
+        now: Duration,
     ) -> bool {
         let Some(pending) = self.pending.take() else {
             return false;
         };
         match pending {
-            PendingDocument::Ready(document) => ui.mount_at(self.id, document, mode),
+            PendingDocument::Ready(document) => {
+                ui.mount_at(self.id, document, mode);
+                self.status = UiOverlayStatus::Mounted;
+            }
             PendingDocument::Asset {
                 slot,
                 template,
@@ -154,11 +228,11 @@ impl UiOverlay {
                     .is_some_and(|job| job.generation != server.runtime_source_generation())
                 {
                     prefetch = None;
+                    self.status = UiOverlayStatus::Pending;
                 }
-                if let Ok(Some(handle)) =
-                    AssetResolver::request_from(&slot, server, Some(states), Some(assets), false)
+                match AssetResolver::request_from(&slot, server, Some(states), Some(assets), false)
                 {
-                    if assets.get(handle).is_some() {
+                    Ok(Some(handle)) if assets.get(handle).is_some() => {
                         prefetch = None;
                         let attempt = (handle, assets.slot_revision(handle));
                         if failed.as_ref() != Some(&attempt) {
@@ -167,23 +241,64 @@ impl UiOverlay {
                                     ui.mount_at(self.id, document, mode);
                                     ui.surfaces.borrow_mut().get_mut(&self.id).unwrap().asset =
                                         Some(asset);
+                                    self.status = UiOverlayStatus::Mounted;
                                     return true;
                                 }
-                                Err(_) => failed = Some(attempt),
+                                Err(error) => {
+                                    failed = Some(attempt);
+                                    self.fail(&template, UiOverlayError::Mount(error));
+                                }
                             }
                         }
-                    } else if let Some(reference) = states
-                        .state(handle.id())
-                        .and_then(|state| state.deferred_product())
-                    {
-                        if prefetch
-                            .as_ref()
-                            .is_none_or(|job| job.reference != reference)
-                        {
-                            prefetch = Some(OverlayPrefetch::new(server, reference));
+                    }
+                    Ok(Some(handle)) => {
+                        match states.state(handle.id()).map(|state| state.load_state()) {
+                            Some(LoadState::NotResident { reference }) => {
+                                if prefetch
+                                    .as_ref()
+                                    .is_none_or(|job| job.reference != *reference)
+                                {
+                                    prefetch =
+                                        Some(Box::new(OverlayPrefetch::new(server, *reference)));
+                                    self.status = UiOverlayStatus::Pending;
+                                }
+                                if let Some(result) =
+                                    prefetch.as_mut().and_then(|job| job.poll(server, now))
+                                {
+                                    match result {
+                                        Ok(()) => self.status = UiOverlayStatus::Pending,
+                                        Err(source) => self.fail(
+                                            &template,
+                                            UiOverlayError::Prefetch {
+                                                reference: *reference,
+                                                source,
+                                            },
+                                        ),
+                                    }
+                                }
+                            }
+                            Some(LoadState::Failed { message }) => {
+                                prefetch = None;
+                                if !matches!(self.mount_error(), Some(UiOverlayError::Load { message: previous }) if previous == message)
+                                {
+                                    self.fail(
+                                        &template,
+                                        UiOverlayError::Load {
+                                            message: message.clone(),
+                                        },
+                                    );
+                                }
+                            }
+                            _ if prefetch.is_none() => self.status = UiOverlayStatus::Pending,
+                            _ => {}
                         }
-                        if let Some(job) = &mut prefetch {
-                            job.poll();
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        prefetch = None;
+                        if !matches!(self.mount_error(), Some(UiOverlayError::Request(previous)) if previous == &error)
+                        {
+                            self.fail(&template, UiOverlayError::Request(error));
                         }
                     }
                 }
@@ -197,6 +312,26 @@ impl UiOverlay {
             }
         }
         true
+    }
+
+    fn fail(&mut self, template: &str, error: UiOverlayError) {
+        tracing::error!(ui = ?self.id, template, %error, "UI overlay mount failed");
+        self.status = UiOverlayStatus::Failed(error);
+    }
+
+    #[must_use]
+    pub const fn status(&self) -> &UiOverlayStatus {
+        &self.status
+    }
+
+    /// The current mount or prefetch error. A transient prefetch failure remains
+    /// visible while the overlay retries with backoff.
+    #[must_use]
+    pub const fn mount_error(&self) -> Option<&UiOverlayError> {
+        match &self.status {
+            UiOverlayStatus::Failed(error) => Some(error),
+            _ => None,
+        }
     }
 
     /// The document's identity, available before the entity is mounted for binding registration.
@@ -254,6 +389,7 @@ fn sync_overlays(
     mut server: ResMut<AssetServer>,
     assets: Res<Assets<UiDocumentAsset>>,
     states: Res<AssetStates>,
+    real: Res<RealTime>,
 ) {
     let mut mounts = std::mem::take(&mut ui.overlay_mounts);
     mounts.retain(|&entity, id| {
@@ -271,7 +407,7 @@ fn sync_overlays(
             target: overlay.target,
         };
         if overlay.pending.is_some()
-            && overlay.mount_pending(&mut ui, mode, &mut server, &assets, &states)
+            && overlay.mount_pending(&mut ui, mode, &mut server, &assets, &states, real.elapsed())
         {
             mounts.insert(entity, id);
         }

@@ -30,6 +30,11 @@ pub(super) enum Command {
     Help,
     SubcommandHelp(&'static str),
     Version,
+    UiCompile {
+        input: PathBuf,
+        output: PathBuf,
+        check: bool,
+    },
     New {
         destination: PathBuf,
         package: String,
@@ -141,9 +146,10 @@ pub(super) fn requests_json(arguments: &[OsString]) -> bool {
             .iter()
             .take_while(|option| *option != "--")
             .any(|option| {
+                let flag = inline_flag(option).map_or(option.as_os_str(), OsStr::new);
                 option == "--json"
                     || command == "inspect"
-                        && (option == "--spatial-query" || option == "--spatial-digest")
+                        && (flag == "--spatial-query" || flag == "--spatial-digest")
             })
 }
 
@@ -164,64 +170,182 @@ pub(super) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Com
     match command {
         "-h" | "--help" | "help" if arguments.is_empty() => return Ok(Command::Help),
         "-V" | "--version" if arguments.is_empty() => return Ok(Command::Version),
+        "help" => return parse_help(&arguments),
         _ => {}
     }
     if command == "replay" {
-        return replay::parse_replay(arguments);
+        return replay::parse_replay(Arguments::new(arguments));
     }
     let help =
         super::help::subcommand(command).ok_or_else(|| format!("unknown command {command:?}"))?;
     if wants_help(&arguments) {
         return Ok(Command::SubcommandHelp(help));
     }
-    let mut arguments = arguments.into_iter().peekable();
-    #[cfg(feature = "delivery")]
-    if command == "bake-lighting" {
-        return bake_lighting::parse(arguments);
-    }
-    if command == "new" {
-        let destination = value_path(&mut arguments, "destination")?;
-        return parse_new(destination, arguments);
-    }
-    if command == "mcp" {
-        return mcp::parse_mcp(arguments);
-    }
-    let path = project_arg(&mut arguments);
+    let arguments = Arguments::new(arguments);
     match command {
-        "check" => parse_check(path, arguments),
-        "inspect" => parse_inspect(path, arguments),
-        "schema" => parse_schema(path, arguments),
-        "play" | "dev" => parse_play(path, arguments, command == "dev"),
-        "verify" => verify::parse_verify(path, arguments),
+        "new" => parse_new(arguments),
+        "ui" => parse_ui(arguments),
+        "mcp" => mcp::parse_mcp(arguments),
+        "check" => parse_check(arguments),
+        "inspect" => parse_inspect(arguments),
+        "schema" => parse_schema(arguments),
+        "play" | "dev" => parse_play(arguments, command == "dev"),
+        "verify" => verify::parse_verify(arguments),
         #[cfg(feature = "delivery")]
-        "shot" => shot::parse_shot(path, arguments),
+        "shot" => shot::parse_shot(arguments),
         #[cfg(feature = "delivery")]
-        "cook" => parse_cook(path, arguments),
+        "cook" => parse_cook(arguments),
         #[cfg(feature = "delivery")]
-        "export" => parse_export(path, arguments),
+        "export" => parse_export(arguments),
+        #[cfg(feature = "delivery")]
+        "bake-lighting" => bake_lighting::parse(arguments),
         _ => Err(format!("unknown command {command:?}")),
     }
 }
 
-fn project_arg(arguments: &mut std::iter::Peekable<impl Iterator<Item = OsString>>) -> PathBuf {
-    if arguments
-        .peek()
-        .is_some_and(|value| !value.as_encoded_bytes().starts_with(b"-"))
-    {
-        arguments
-            .next()
-            .map_or_else(|| PathBuf::from("."), PathBuf::from)
-    } else {
-        PathBuf::from(".")
+fn parse_help(arguments: &[OsString]) -> Result<Command, String> {
+    let help = match arguments {
+        [command] => command.to_str().and_then(super::help::subcommand),
+        [command, subcommand] => match (command.to_str(), subcommand.to_str()) {
+            (Some("mcp"), Some("serve")) => super::help::subcommand("mcp"),
+            (Some("replay"), Some("compare" | "run")) => super::help::subcommand("replay"),
+            (Some("ui"), Some("compile")) => super::help::subcommand("ui"),
+            _ => None,
+        },
+        _ => None,
+    };
+    help.map(Command::SubcommandHelp)
+        .ok_or_else(|| format!("unknown help topic {arguments:?}"))
+}
+
+struct Arguments {
+    tokens: std::vec::IntoIter<OsString>,
+    inline_value: Option<(String, OsString)>,
+    project: Option<PathBuf>,
+}
+
+impl Arguments {
+    fn new(tokens: Vec<OsString>) -> Self {
+        Self {
+            tokens: tokens.into_iter(),
+            inline_value: None,
+            project: None,
+        }
+    }
+
+    fn next_option(&mut self) -> Result<Option<OsString>, String> {
+        if let Some((flag, _)) = &self.inline_value {
+            return Err(format!("{flag:?} does not take a value"));
+        }
+        Ok(self.tokens.next().map(|token| {
+            if let Some(flag) = inline_flag(&token) {
+                self.inline_value = Some((flag.to_owned(), inline_value(&token, flag)));
+                flag.into()
+            } else {
+                token
+            }
+        }))
+    }
+
+    fn next_project_option(&mut self) -> Result<Option<OsString>, String> {
+        while let Some(option) = self.next_option()? {
+            let project = if option == "--project" {
+                value_path(self, "--project")?
+            } else if is_positional(&option) {
+                option.into()
+            } else {
+                return Ok(Some(option));
+            };
+            if self.project.replace(project).is_some() {
+                return Err(
+                    "specify the project once, either positionally or with --project".into(),
+                );
+            }
+        }
+        Ok(None)
+    }
+
+    fn project(&mut self) -> PathBuf {
+        self.project.take().unwrap_or_else(|| PathBuf::from("."))
     }
 }
 
-fn parse_schema(
-    project: PathBuf,
-    arguments: impl Iterator<Item = OsString>,
-) -> Result<Command, String> {
+impl Iterator for Arguments {
+    type Item = OsString;
+
+    // Values and trailing game arguments use the original token spelling.
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inline_value
+            .take()
+            .map(|(_, value)| value)
+            .or_else(|| self.tokens.next())
+    }
+}
+
+fn inline_flag(token: &OsStr) -> Option<&str> {
+    let bytes = token.as_encoded_bytes();
+    if !bytes.starts_with(b"--") {
+        return None;
+    }
+    let equals = bytes
+        .iter()
+        .position(|&byte| byte == b'=')
+        .filter(|&index| index > 2)?;
+    std::str::from_utf8(&bytes[..equals]).ok()
+}
+
+#[cfg(unix)]
+fn inline_value(token: &OsStr, flag: &str) -> OsString {
+    use std::os::unix::ffi::OsStrExt;
+
+    OsStr::from_bytes(&token.as_bytes()[flag.len() + 1..]).to_owned()
+}
+
+#[cfg(windows)]
+fn inline_value(token: &OsStr, flag: &str) -> OsString {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let value = token
+        .encode_wide()
+        .skip(flag.encode_utf16().count() + 1)
+        .collect::<Vec<_>>();
+    OsString::from_wide(&value)
+}
+
+fn is_positional(token: &OsStr) -> bool {
+    !token.is_empty() && !token.as_encoded_bytes().starts_with(b"-")
+}
+
+fn parse_ui(mut arguments: Arguments) -> Result<Command, String> {
+    if !arguments.next().is_some_and(|action| action == "compile") {
+        return Err("ui requires the compile subcommand".into());
+    }
+    let (mut input, mut output, mut check) = (None, None, false);
+    while let Some(option) = arguments.next_option()? {
+        match option.to_str() {
+            Some("--out") if output.is_none() => {
+                output = Some(value_path(&mut arguments, "--out")?);
+            }
+            Some("--check") if !check => check = true,
+            _ if input.is_none() && is_positional(&option) => input = Some(PathBuf::from(option)),
+            _ => return Err(unknown_option(&option)),
+        }
+    }
+    let input = input.ok_or("ui compile requires an input .fret file")?;
+    let output = output.ok_or("ui compile requires --out <out.fretb>")?;
+    if input == output {
+        return Err("ui compile requires different input and output paths".into());
+    }
+    Ok(Command::UiCompile {
+        input,
+        output,
+        check,
+    })
+}
+
+fn parse_schema(mut arguments: Arguments) -> Result<Command, String> {
     let (mut refresh, mut json) = (false, false);
-    for option in arguments {
+    while let Some(option) = arguments.next_project_option()? {
         match option.to_str() {
             Some("--trusted") if !refresh => refresh = true,
             Some("--json") if !json => json = true,
@@ -229,19 +353,16 @@ fn parse_schema(
         }
     }
     Ok(Command::Schema {
-        project,
+        project: arguments.project(),
         refresh,
         json,
     })
 }
 
-fn parse_check(
-    project: PathBuf,
-    arguments: impl Iterator<Item = OsString>,
-) -> Result<Command, String> {
+fn parse_check(mut arguments: Arguments) -> Result<Command, String> {
     let mut options = CheckOptions::default();
     let mut json = false;
-    for option in arguments {
+    while let Some(option) = arguments.next_project_option()? {
         match option.to_str() {
             Some("--fix-sidecars") if !options.fix_sidecars => options.fix_sidecars = true,
             Some("--json") if !json => json = true,
@@ -249,23 +370,20 @@ fn parse_check(
         }
     }
     Ok(Command::Check {
-        project,
+        project: arguments.project(),
         options,
         json,
     })
 }
 
-fn parse_inspect(
-    project: PathBuf,
-    mut arguments: impl Iterator<Item = OsString>,
-) -> Result<Command, String> {
+fn parse_inspect(mut arguments: Arguments) -> Result<Command, String> {
     let mut scene = None;
     let mut asset = None;
     let mut schema = None;
     let mut digest = false;
     let mut query = None;
     let mut json = false;
-    while let Some(option) = arguments.next() {
+    while let Some(option) = arguments.next_project_option()? {
         match option.to_str() {
             Some("--json") if !json => json = true,
             Some("--scene") if scene.is_none() => {
@@ -294,20 +412,17 @@ fn parse_inspect(
         _ => return Err("inspect accepts one asset, schema, spatial digest, or spatial query report. --scene can select a spatial report's scene".into()),
     };
     Ok(Command::Inspect {
-        project,
+        project: arguments.project(),
         target,
         json,
     })
 }
 
 #[cfg(feature = "delivery")]
-fn parse_cook(
-    project: PathBuf,
-    arguments: impl Iterator<Item = OsString>,
-) -> Result<Command, String> {
+fn parse_cook(mut arguments: Arguments) -> Result<Command, String> {
     let mut trusted = false;
     let mut json = false;
-    for option in arguments {
+    while let Some(option) = arguments.next_project_option()? {
         match option.to_str() {
             Some("--trusted") if !trusted => trusted = true,
             Some("--json") if !json => json = true,
@@ -315,17 +430,14 @@ fn parse_cook(
         }
     }
     Ok(Command::Cook {
-        project,
+        project: arguments.project(),
         trusted,
         json,
     })
 }
 
 #[cfg(feature = "delivery")]
-fn parse_export(
-    project: PathBuf,
-    mut arguments: impl Iterator<Item = OsString>,
-) -> Result<Command, String> {
+fn parse_export(mut arguments: Arguments) -> Result<Command, String> {
     use nara_cook::cargo::LockfilePolicy;
 
     let mut trusted = false;
@@ -334,7 +446,7 @@ fn parse_export(
     let mut force = false;
     let mut lockfile = LockfilePolicy::Locked;
     let mut json = false;
-    while let Some(option) = arguments.next() {
+    while let Some(option) = arguments.next_project_option()? {
         match option.to_str() {
             Some("--trusted") if !trusted => trusted = true,
             Some("--force") if !force => force = true,
@@ -343,11 +455,7 @@ fn parse_export(
             }
             Some("--json") if !json => json = true,
             Some("--out") if output.is_none() => {
-                let path = path_arg(&mut arguments, "--out")?;
-                if path.as_os_str().as_encoded_bytes().starts_with(b"--") {
-                    return Err("missing directory for --out".into());
-                }
-                output = Some(path);
+                output = Some(value_path(&mut arguments, "--out")?);
             }
             Some("--target") if target.is_none() => {
                 target = Some(match text_arg(&mut arguments, "--target")?.as_str() {
@@ -365,7 +473,7 @@ fn parse_export(
         return Err("export requires --trusted to build the game".into());
     }
     Ok(Command::Export {
-        project,
+        project: arguments.project(),
         output: output.ok_or("export requires --out <directory>")?,
         options: ExportOptions {
             target: target.unwrap_or_default(),
@@ -376,15 +484,13 @@ fn parse_export(
     })
 }
 
-fn parse_new(
-    destination: PathBuf,
-    mut arguments: impl Iterator<Item = OsString>,
-) -> Result<Command, String> {
+fn parse_new(mut arguments: Arguments) -> Result<Command, String> {
+    let mut destination = None;
     let mut package = None;
     let mut checkout = None;
     let mut template = None;
     let mut json = false;
-    while let Some(option) = arguments.next() {
+    while let Some(option) = arguments.next_option()? {
         match option.to_str() {
             Some("--json") if !json => json = true,
             Some("--package") if package.is_none() => {
@@ -402,9 +508,13 @@ fn parse_new(
                     }
                 });
             }
+            _ if destination.is_none() && is_positional(&option) => {
+                destination = Some(PathBuf::from(option));
+            }
             _ => return Err(unknown_option(&option)),
         }
     }
+    let destination = destination.ok_or("missing destination")?;
     let package = package.map_or_else(|| infer_package(&destination), Ok)?;
     Ok(Command::New {
         destination,
@@ -440,18 +550,14 @@ fn infer_package(destination: &std::path::Path) -> Result<String, String> {
     }
 }
 
-fn parse_play(
-    project: PathBuf,
-    mut arguments: impl Iterator<Item = OsString>,
-    source: bool,
-) -> Result<Command, String> {
+fn parse_play(mut arguments: Arguments, source: bool) -> Result<Command, String> {
     let mut trusted = false;
     let mut options = PlayOptions {
         source,
         ..PlayOptions::default()
     };
     let mut game_args = Vec::new();
-    while let Some(option) = arguments.next() {
+    while let Some(option) = arguments.next_project_option()? {
         match option.to_str() {
             Some("--trusted") if !trusted => trusted = true,
             Some("--release") if !options.release => options.release = true,
@@ -462,7 +568,7 @@ fn parse_play(
                 push_features(&mut options.features, &mut arguments)?;
             }
             Some("--") => {
-                game_args = arguments.collect();
+                game_args = arguments.by_ref().collect();
                 break;
             }
             _ => return Err(unknown_option(&option)),
@@ -475,7 +581,7 @@ fn parse_play(
         ));
     }
     Ok(Command::Play {
-        project,
+        project: arguments.project(),
         options,
         game_args,
     })

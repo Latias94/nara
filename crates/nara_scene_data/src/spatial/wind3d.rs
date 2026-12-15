@@ -318,7 +318,7 @@ fn unit(value: f32) -> f32 {
 }
 
 /// Published environment state. The simulation owner calls `advance` or `advance_with` once
-/// per fixed tick; extraction and rendering only read the snapshots.
+/// per fixed tick to integrate wind. Extraction and rendering read the snapshots.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Resource)]
 pub struct EnvironmentHistory3d {
     current: EnvironmentFrame3d,
@@ -345,11 +345,21 @@ impl EnvironmentHistory3d {
         &self.previous
     }
 
+    /// Publishes an immediate change in both snapshots while retaining the integrated wind clock.
+    /// Use [`Self::advance`] to continue the clock at the new wind rates on the next tick.
+    pub fn snap_preserving_wind_phase(&mut self, frame: EnvironmentFrame3d) {
+        let mut frame = frame.sanitized();
+        frame.wind_phase = self.current.wind_phase;
+        self.current = frame;
+        self.previous = frame;
+    }
+
+    /// Advances the wind clock using the current environment's rates.
     pub fn advance(&mut self, dt_seconds: f64) {
         self.advance_with(self.current, dt_seconds);
     }
 
-    /// Publishes new inputs while carrying the existing phase across the tick boundary.
+    /// Publishes new inputs and integrates the existing phase using the new wind rates.
     /// `next.wind_phase` is ignored; use [`Self::new`] to seed or reset the history.
     pub fn advance_with(&mut self, next: EnvironmentFrame3d, dt_seconds: f64) {
         if !dt_seconds.is_finite() || dt_seconds <= 0.0 {

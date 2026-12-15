@@ -506,10 +506,10 @@ mod cooked {
 
     #[cfg(feature = "cook")]
     #[test]
-    fn importer_emits_deduplicated_exact_dependencies_and_ntbl() {
+    fn importer_emits_deduplicated_weak_dependency_edges_and_ntbl() {
         use nara_asset::{
-            AssetMeta, DATA_TABLE_EXTENSIONS, DATA_TABLE_IMPORTER, ImportContext, ImporterRegistry,
-            NpakEntryKind,
+            AssetDependencyKind, AssetMeta, DATA_TABLE_EXTENSIONS, DATA_TABLE_IMPORTER,
+            ImportContext, ImporterRegistry, NpakEntryKind,
         };
         use nara_content::table::register_data_table_importer;
 
@@ -517,7 +517,7 @@ mod cooked {
         register_data_table_importer(&mut registry).unwrap();
         let importer = registry.get(DATA_TABLE_IMPORTER).unwrap();
         assert_eq!(importer.extensions(), DATA_TABLE_EXTENSIONS);
-        assert_eq!(importer.version(), "nara.data-table.ntbl.v1.untagged-ron");
+        assert_eq!(importer.version(), "nara.data-table.ntbl.v1.weak-refs");
         let meta = AssetMeta::from_ron(r#"AssetMeta(id:"20000000-0000-0000-0000-000000000024", importer:"nara.data-table", settings:())"#).unwrap();
         let third = SECOND_ROW.replace("\"id\": 2", "\"id\": 3");
         let source = document(WIDE_COLUMNS, &format!("{FIRST_ROW},{SECOND_ROW},{third}"));
@@ -532,13 +532,25 @@ mod cooked {
             .decode::<AssetProductRef>("icon")
             .unwrap();
         assert_eq!(
-            bundle.primary().dependencies,
+            decoded.asset_dependencies(),
             [
                 product,
                 AssetProductRef::primary("20000000-0000-0000-0000-000000000010".parse().unwrap())
             ]
         );
-        assert_eq!(bundle.primary().dependencies, decoded.asset_dependencies());
+        assert!(bundle.primary().dependencies.is_empty());
+        let edges = importer.product_dependency_edges(bundle.primary()).unwrap();
+        assert!(
+            edges
+                .iter()
+                .map(|edge| edge.target)
+                .eq(decoded.asset_dependencies().iter().copied())
+        );
+        assert!(
+            edges
+                .iter()
+                .all(|edge| edge.kind == AssetDependencyKind::Weak)
+        );
     }
 }
 

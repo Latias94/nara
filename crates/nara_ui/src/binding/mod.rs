@@ -19,7 +19,7 @@ pub use ecs::{UiBindingAppExt, UiBindingSet};
 pub use field::UiField;
 pub use fret_core::TransactionId;
 pub use fret_data::UiValue;
-pub use live::{UiEditPhase, UiLivePreviewMode, UiTransactionOutcome};
+pub use live::{UiEditPhase, UiLivePreviewMode, UiTransactionOutcome, cancel_all_live_edits};
 pub use nara_ui_derive::UiBindable;
 
 /// Opts gameplay fields into projection and committed UI edits.

@@ -146,6 +146,80 @@ fn shortcuts_toggle_separate_overlays_and_inspect_presented_game_geometry() {
 }
 
 #[test]
+fn hud_shortcuts_use_exact_modifiers_and_support_disable_and_rebind() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, InputPlugin, UiPlugin, UiDebugHudPlugin))
+        .unwrap();
+    let press = |key| InputEdgeKind::Key {
+        key,
+        phase: ButtonTransitionPhase::Pressed,
+    };
+    let release = |key| InputEdgeKind::Key {
+        key,
+        phase: ButtonTransitionPhase::Released,
+    };
+    let panels = |app: &App| {
+        let hud = app.world().non_send::<DebugHud>();
+        (
+            hud.metrics.mounted.is_some(),
+            hud.inspector.mounted.is_some(),
+        )
+    };
+    for modifier in [
+        KeyCode::ShiftLeft,
+        KeyCode::ControlRight,
+        KeyCode::AltLeft,
+        KeyCode::MetaRight,
+    ] {
+        send(
+            &mut app,
+            [
+                press(modifier),
+                press(KeyCode::F3),
+                press(KeyCode::F12),
+                release(modifier),
+                release(KeyCode::F3),
+                release(KeyCode::F12),
+            ],
+        );
+        assert_eq!(panels(&app), (false, false), "modifier {modifier:?}");
+    }
+    send(&mut app, [press(KeyCode::F3), release(KeyCode::F3)]);
+    assert_eq!(panels(&app), (true, false));
+    send(&mut app, [press(KeyCode::F3), release(KeyCode::F3)]);
+
+    *app.world_mut().unwrap().resource_mut::<DebugHudConfig>() = DebugHudConfig {
+        metrics: Some(DebugHudShortcut {
+            key: KeyCode::F8,
+            modifiers: DebugHudModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        }),
+        inspector: None,
+    };
+    send(
+        &mut app,
+        [
+            press(KeyCode::F3),
+            press(KeyCode::F12),
+            press(KeyCode::F8),
+            release(KeyCode::F8),
+        ],
+    );
+    assert_eq!(panels(&app), (false, false));
+    send(
+        &mut app,
+        [
+            press(KeyCode::ControlRight),
+            press(KeyCode::F8),
+            release(KeyCode::ControlRight),
+        ],
+    );
+    assert_eq!(panels(&app), (true, false));
+}
+
+#[test]
 fn detaching_inspection_releases_the_trace_and_preserves_host_observers() {
     struct HostObserver;
 

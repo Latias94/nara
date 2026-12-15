@@ -1,9 +1,12 @@
 use std::collections::HashSet;
 
 use nara_ecs::{ChildOf, Disabled, Entity, World};
-use nara_scene_data::spatial::{
-    FloatingOrigin3d, FloatingOriginSettings3d, GlobalTransform2d, GlobalTransform3d, Transform2d,
-    Transform3d, WorldOriginOffset3d,
+use nara_scene_data::{
+    SpatialDiscontinuity,
+    spatial::{
+        FloatingOrigin3d, FloatingOriginSettings3d, GlobalTransform2d, GlobalTransform3d,
+        Transform2d, Transform3d, WorldOriginOffset3d,
+    },
 };
 
 use crate::NetError;
@@ -22,6 +25,7 @@ pub(super) fn register(runner: &mut RollbackWorldRunner) {
     runner.register_scoped_capture::<GlobalTransform2d>(PartialEq::eq);
     runner.register_scoped_capture::<Transform3d>(PartialEq::eq);
     runner.register_scoped_capture::<GlobalTransform3d>(PartialEq::eq);
+    runner.register_scoped_capture::<SpatialDiscontinuity>(PartialEq::eq);
     runner.register_scoped_capture::<ChildOf>(|left, right| left.parent() == right.parent());
     runner.register_scoped_capture::<Disabled>(|_, _| true);
 }

@@ -11,6 +11,7 @@ mod virtual_camera;
 
 pub use fly::{FlyCamera3d, FlyCameraCommand3d};
 pub use lens::{CameraLens3d, LensTrack3d, LensTracks, sync_lens_to_camera};
+use lens::{sync_lens_dof, sync_lens_projection};
 pub use orbit::OrbitCameraState3d;
 pub use settings::{CameraShake3d, OrbitCamera3d, SpringArm3d, SpringArmSweep3d};
 pub use shake::CameraShake3dState;
@@ -140,6 +141,7 @@ impl Plugin for CameraRig3dPlugin {
                         .run_if(exact_step)
                         .run_if(has_rigs_or_leases),
                     (
+                        sync_lens_projection,
                         queue_fixed_timeline_cuts.after(TimelineUpdateSet::Commit),
                         resample_active_brains,
                         publish_brain_poses,
@@ -174,7 +176,7 @@ impl Plugin for CameraRig3dPlugin {
                     .chain()
                     .run_if(camera_frame_unprepared),
                 shake::maintain_shake_state,
-                sync_lens_to_camera,
+                sync_lens_dof,
                 prepare_overrides,
             )
                 .chain()
@@ -190,7 +192,7 @@ impl Plugin for CameraRig3dPlugin {
 
 macro_rules! visit_schemas {
     ($visit:ident $(, $args:expr)*) => {
-        $visit!(OrbitCamera3d, SpringArm3d, CameraShake3d, CameraBrain3d, VirtualCamera3d, CameraLens3d; $($args),*)
+        $visit!(FlyCamera3d, OrbitCamera3d, SpringArm3d, CameraShake3d, CameraBrain3d, VirtualCamera3d, CameraLens3d; $($args),*)
     };
 }
 use visit_schemas;

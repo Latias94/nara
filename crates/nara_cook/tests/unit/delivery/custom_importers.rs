@@ -536,7 +536,7 @@ fn cook_validates_custom_product_payloads_and_deformation_links_before_publicati
         fs::write(&source, input).unwrap();
         let error = cook().unwrap_err();
         assert!(
-            matches!(&error, DeliveryError::Asset { id: failed, message, .. }
+            matches!(error.root_error(), DeliveryError::Asset { id: failed, message, .. }
             if *failed == id && message.contains(diagnosis)),
             "{error}"
         );

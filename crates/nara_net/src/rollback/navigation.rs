@@ -80,13 +80,10 @@ fn register_2d(runner: &mut RollbackWorldRunner) -> Result<(), NetError> {
     runner.register_component_capture::<NavObstacle2d>(PartialEq::eq);
     runner.add_capture(|world, scope| {
         let saved = NavCheckpoint2d::capture(world, |entity| scope.ordinal(entity).is_some());
-        SavedWorld {
-            entities: Vec::new(),
-            restore: Box::new(move |world, _| {
-                saved.restore(world);
-                Ok(())
-            }),
-        }
+        SavedWorld::custom(Vec::new(), move |world| {
+            saved.restore(world);
+            Ok(())
+        })
     });
     runner.add_digest("navigation", "2d", |app, scope, digest| {
         let world = app.world();
@@ -119,13 +116,10 @@ fn register_3d(runner: &mut RollbackWorldRunner) -> Result<(), NetError> {
     runner.register_component_capture::<NavObstacle3d>(PartialEq::eq);
     runner.add_capture(|world, scope| {
         let saved = NavCheckpoint3d::capture(world, |entity| scope.ordinal(entity).is_some());
-        SavedWorld {
-            entities: Vec::new(),
-            restore: Box::new(move |world, _| {
-                saved.restore(world);
-                Ok(())
-            }),
-        }
+        SavedWorld::custom(Vec::new(), move |world| {
+            saved.restore(world);
+            Ok(())
+        })
     });
     runner.add_digest("navigation", "3d", |app, scope, digest| {
         let world = app.world();

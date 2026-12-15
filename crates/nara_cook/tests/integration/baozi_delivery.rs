@@ -34,7 +34,7 @@ use nara_scene::{
 
 #[path = "../fixtures/baozi_extended/mod.rs"]
 mod extended;
-#[path = "../fixtures/baozi/mod.rs"]
+#[path = "../../examples/support/baozi.rs"]
 mod fixture;
 #[path = "baozi_delivery/reimport.rs"]
 mod reimport;

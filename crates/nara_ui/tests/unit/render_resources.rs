@@ -4,6 +4,7 @@ use nara_asset::fret::FretShaderAsset;
 use nara_render_core::Extent2d;
 
 use super::*;
+use crate::mounted_asset::UiBundlePatch;
 use crate::overlay::tests::{readback, ui_gpu};
 
 const ATLAS: &str = "panel.atlas.json/icon";
@@ -199,7 +200,9 @@ fn texture_transaction_keeps_the_warm_pass_and_metadata_on_failure() {
         program: crate::test_bundle(include_bytes!("../fixtures/material_reloaded.fretb")),
         resources: Arc::clone(&staged.snapshot),
     };
-    let rejected_patch = replacement(&rejected);
+    let rejected_patch = replacement(&rejected)
+        .validate(&doc, validation, |_| Ok(()))
+        .unwrap();
     assert!(matches!(
         gpu.publish_resources(&mut doc, Some(rejected), Some(rejected_patch)),
         Err(WgpuRenderError::Validation(_))
@@ -232,7 +235,9 @@ fn texture_transaction_keeps_the_warm_pass_and_metadata_on_failure() {
     assert_eq!(pixels[material_pixel..material_pixel + 4], [0, 0, 255, 255]);
 
     let accepted = stage(&gpu, REPLACEMENT_SHADER, vec![image_view(green)], 0.25);
-    let accepted_patch = replacement(&accepted);
+    let accepted_patch = replacement(&accepted)
+        .validate(&doc, validation, |_| Ok(()))
+        .unwrap();
     gpu.publish_resources(&mut doc, Some(accepted), Some(accepted_patch))
         .unwrap();
     assert_eq!(gpu.renderer.external_texture_count(), 1);

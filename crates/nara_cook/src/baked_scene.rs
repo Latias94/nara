@@ -5,10 +5,12 @@ mod fingerprint;
 use std::fmt;
 
 use nara_asset::{
-    AssetRecord, AssetSourcePath, BAKED_SCENE_IMPORTER, ProjectAssetDatabase, SCENE_IMPORTER,
-    cooked::MAX_NPAK_ENTRY_BYTES, source::ProjectAssetSource,
+    AssetProductRef, AssetRecord, AssetSourcePath, BAKED_SCENE_IMPORTER, ProjectAssetDatabase,
+    SCENE_IMPORTER, cooked::MAX_NPAK_ENTRY_BYTES, source::ProjectAssetSource,
 };
 use nara_core::{AssetId, DocumentId, vfs::DirAssetSource};
+use nara_reflect::ComponentSchemaCatalog;
+use nara_scene::cooked::{CookedScene, CookedSceneError};
 use serde::Serialize;
 
 use crate::{
@@ -72,6 +74,9 @@ pub struct DeliveryScene {
     pub baked_asset_id: Option<AssetId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub baked_digest: Option<String>,
+    /// Path from a delivery root to this transitive scene, including both endpoints.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dependency_chain: Vec<AssetProductRef>,
     #[serde(flatten)]
     pub freshness: SceneFreshness,
 }
@@ -113,7 +118,54 @@ impl DeliveryScene {
         let mut diagnostic = Diagnostic::new(code, severity, "scene", message).at_path(path);
         diagnostic.asset_id = Some(id);
         diagnostic.owner_path = Some(source.clone());
+        #[cfg(feature = "delivery")]
+        let diagnostic = diagnostic.with_dependency_chain(&self.dependency_chain);
         Some(diagnostic)
+    }
+}
+
+enum BinaryAbiCompatibility {
+    Compatible,
+    CatalogUnavailable,
+    Incompatible(FreshnessChange),
+}
+
+enum InputFreshness {
+    Fresh,
+    Changed(FreshnessChange),
+    Unverified(String),
+}
+
+impl From<InputFreshness> for SceneFreshness {
+    fn from(freshness: InputFreshness) -> Self {
+        match freshness {
+            InputFreshness::Fresh => Self::Fresh,
+            InputFreshness::Changed(change) => change.into(),
+            InputFreshness::Unverified(reason) => Self::Unverified { reason },
+        }
+    }
+}
+
+struct FreshnessChange {
+    dependency: String,
+    reason: String,
+}
+
+impl FreshnessChange {
+    fn new(dependency: impl ToString, reason: impl Into<String>) -> Self {
+        Self {
+            dependency: dependency.to_string(),
+            reason: reason.into(),
+        }
+    }
+}
+
+impl From<FreshnessChange> for SceneFreshness {
+    fn from(change: FreshnessChange) -> Self {
+        Self::Stale {
+            first_changed_dependency: change.dependency,
+            reason: change.reason,
+        }
     }
 }
 
@@ -128,7 +180,7 @@ impl fmt::Display for StaleBakedScene<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "Baked scene {} for '{}' is stale. First changed dependency '{}' ({}). Re-cook the authored scene and re-bake, or explicitly pin an intact snapshot in [delivery].pinned_baked_scenes.",
+            "Baked scene {} for '{}' is stale. First changed dependency '{}' ({}). Re-cook the authored scene and re-bake.",
             self.id, self.authored_scene_path, self.first_changed_dependency, self.reason,
         )
     }
@@ -142,7 +194,6 @@ pub(crate) struct SceneFiles<'a> {
 
 #[cfg(feature = "delivery")]
 pub(crate) struct BakeValidation<'a> {
-    pub(crate) catalog: Option<&'a nara_reflect::ComponentSchemaCatalog>,
     pub(crate) importers: &'a nara_asset::ImporterRegistry,
     pub(crate) target: &'a str,
     pub(crate) inspecting: bool,
@@ -161,6 +212,7 @@ impl<'a> SceneFiles<'a> {
         &self,
         asset: IndexedAsset<'_>,
         pinned: bool,
+        catalog: Option<&ComponentSchemaCatalog>,
         #[cfg(feature = "delivery")] live: BakeValidation<'_>,
     ) -> Result<DeliveryScene, InspectError> {
         if asset.meta().importer() != BAKED_SCENE_IMPORTER {
@@ -179,6 +231,7 @@ impl<'a> SceneFiles<'a> {
                 source_digest: Some(digest),
                 baked_asset_id: None,
                 baked_digest: None,
+                dependency_chain: Vec::new(),
                 freshness: SceneFreshness::Fresh,
             });
         }
@@ -197,16 +250,10 @@ impl<'a> SceneFiles<'a> {
                 .meta()
                 .is_some_and(|meta| meta.importer() == SCENE_IMPORTER)
         });
-        let output = self.digest(asset.id());
+        let output = asset.read(&self.source, MAX_NPAK_ENTRY_BYTES as u64);
         let manifest = settings.freshness.then(|| {
             BakedSceneFreshness::read(self.directory.root(), asset.record().path(), asset.id())
         });
-        if !settings.freshness && authored.is_none() {
-            return Err(invalid(format!(
-                "baked scene refers to missing or invalid authored scene {id}"
-            ))
-            .into());
-        }
         let provenance = manifest.as_ref().and_then(|value| value.as_ref().ok());
         let mut report = DeliveryScene {
             entry_uuid: asset.id(),
@@ -219,37 +266,47 @@ impl<'a> SceneFiles<'a> {
                 .into(),
             source_digest: authored.and_then(|_| self.digest(id).ok()),
             baked_asset_id: Some(asset.id()),
-            baked_digest: output.as_ref().ok().cloned(),
+            baked_digest: output
+                .as_ref()
+                .ok()
+                .map(|bytes| blake3::hash(bytes).to_hex().to_string()),
+            dependency_chain: Vec::new(),
             freshness: SceneFreshness::Unverified {
                 reason: "re-bake to record input and output digests".into(),
             },
         };
         report.freshness = match (output, manifest) {
             (Err(error), _) => SceneFreshness::stale(asset.path(), error.to_string()),
-            (Ok(_), None) => return Ok(report),
-            (Ok(digest), Some(Ok(manifest))) if manifest.authored_scene_id == id => {
-                if manifest.baked_output_digest != digest {
-                    SceneFreshness::stale(asset.path(), "baked output bytes changed")
-                } else if pinned || manifest.pinned {
-                    SceneFreshness::Pinned
-                } else {
-                    manifest
-                        .changed_input(self, authored, report.source_digest.as_deref())
-                        .unwrap_or_else(|| {
+            (Ok(bytes), Some(Ok(manifest))) if manifest.authored_scene_id == id => {
+                match check_binary_abi(
+                    asset.path(),
+                    &bytes,
+                    report.baked_digest.as_deref(),
+                    &manifest,
+                    catalog,
+                ) {
+                    BinaryAbiCompatibility::Incompatible(issue) => issue.into(),
+                    BinaryAbiCompatibility::CatalogUnavailable => SceneFreshness::Unverified {
+                        reason: "the component schema catalog is unavailable".into(),
+                    },
+                    BinaryAbiCompatibility::Compatible if pinned || manifest.pinned => {
+                        SceneFreshness::Pinned
+                    }
+                    BinaryAbiCompatibility::Compatible => manifest
+                        .input_freshness(
+                            self,
+                            authored,
+                            report.source_digest.as_deref(),
                             #[cfg(feature = "delivery")]
-                            {
-                                manifest.verify_environment(self, live)
-                            }
-                            #[cfg(not(feature = "delivery"))]
-                            {
-                                SceneFreshness::Unverified {
-                                    reason: "Cook importers and Postcard schemas are unavailable"
-                                        .into(),
-                                }
-                            }
-                        })
+                            live,
+                        )
+                        .into(),
                 }
             }
+            (Ok(_), None) => SceneFreshness::stale(
+                asset.path(),
+                "the sidecar declares no freshness manifest for the baked output",
+            ),
             (Ok(_), Some(manifest)) => {
                 let reason = manifest.err().map_or_else(
                     || "freshness manifest refers to another authored scene".into(),
@@ -283,5 +340,48 @@ impl<'a> SceneFiles<'a> {
 
     fn record(&self, path: &AssetSourcePath) -> Option<&AssetRecord> {
         self.database.record_for_path(path)
+    }
+}
+
+fn check_binary_abi(
+    path: &str,
+    bytes: &[u8],
+    digest: Option<&str>,
+    manifest: &BakedSceneFreshness,
+    catalog: Option<&ComponentSchemaCatalog>,
+) -> BinaryAbiCompatibility {
+    if digest != Some(&manifest.baked_output_digest) {
+        return BinaryAbiCompatibility::Incompatible(FreshnessChange::new(
+            path,
+            "baked output bytes changed",
+        ));
+    }
+    let scene = match CookedScene::parse(bytes) {
+        Ok(scene) => scene,
+        Err(error) => {
+            return BinaryAbiCompatibility::Incompatible(FreshnessChange::new(
+                path,
+                error.to_string(),
+            ));
+        }
+    };
+    let Some(catalog) = catalog else {
+        return BinaryAbiCompatibility::CatalogUnavailable;
+    };
+    if let Some(component) = manifest.changed_component_schema(catalog) {
+        return BinaryAbiCompatibility::Incompatible(FreshnessChange::new(
+            component,
+            "component Postcard schema changed or is missing from the catalog",
+        ));
+    }
+    match scene.validate_component_schemas(catalog) {
+        Ok(()) => BinaryAbiCompatibility::Compatible,
+        Err(error) => {
+            let location = match &error {
+                CookedSceneError::CatalogSchemaMismatch { component } => component.as_str(),
+                _ => path,
+            };
+            BinaryAbiCompatibility::Incompatible(FreshnessChange::new(location, error.to_string()))
+        }
     }
 }

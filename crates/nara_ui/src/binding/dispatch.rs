@@ -189,6 +189,10 @@ pub(super) fn apply_commits(
                 generation,
                 root_path,
                 base,
+                path_name: store
+                    .resolve_path(*path)
+                    .or(event.name.as_deref())
+                    .map(Arc::from),
                 channel,
                 target: UiEditTarget::resolve(store, *path),
                 occupant: document.tree().occupant_id(*source),

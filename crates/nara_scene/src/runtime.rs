@@ -252,7 +252,7 @@ impl SceneAssetLoader {
             bytes: &[u8],
             schemas: &nara_reflect::ComponentSchemaCatalog,
         ) -> Result<SceneDocument, SceneAssetError> {
-            if bytes.len() > 64 * 1024 * 1024 {
+            if bytes.len() > crate::MAX_SOURCE_DOCUMENT_BYTES {
                 return Err(SceneAssetError::SourceTooLarge);
             }
             Ok(SceneDocument::parse_with(

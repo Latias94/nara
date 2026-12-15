@@ -5,7 +5,9 @@ use bevy_ecs::{
     system::Commands,
     world::{DeferredWorld, EntityWorldMut},
 };
-use nara_asset::{AssetProductRef, AssetServer, AssetStates, Assets, Handle, LoadState};
+use nara_asset::{
+    AssetProductRef, AssetServer, AssetStates, Assets, Handle, LoadState, NpakEntryKind,
+};
 use nara_core::AssetId;
 use nara_reflect::Schema;
 
@@ -41,6 +43,20 @@ pub struct AudioClipSource {
     /// Enables 2D attenuation with an initial range of 1 to 10 scene units.
     #[schema(alias = "Spatial", default)]
     pub spatial: bool,
+}
+
+impl AudioClipSource {
+    /// Visits the immediate static clip product and its required asset kind.
+    pub fn visit_asset_links(
+        &self,
+        visit: &mut dyn FnMut(&'static str, AssetProductRef, NpakEntryKind),
+    ) {
+        visit(
+            "clip",
+            AssetProductRef::primary(self.clip),
+            NpakEntryKind::Audio,
+        );
+    }
 }
 
 #[derive(Component)]

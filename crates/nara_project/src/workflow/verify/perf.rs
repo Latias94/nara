@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -6,6 +6,7 @@ use super::{
     BuildEvent, Diagnostic, DiagnosticSeverity, OutputLine, ProjectInspection, ProjectTrust,
     VerifyOptions, VerifyReport, diagnostics_ok,
 };
+use nara_core::AssetId;
 use nara_manifest::BudgetLimits;
 
 use crate::workflow::{
@@ -57,6 +58,11 @@ pub struct PerfReport {
     pub source_bytes: u64,
     pub archive_bytes: Option<u64>,
     pub cooked_products: Option<u64>,
+    /// BLAKE3 of the published archive verified against its current Cook receipt.
+    pub delivery_archive_blake3: Option<String>,
+    /// BLAKE3 of each temporary archive used for the corresponding scene's render metrics.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub capture_archives: BTreeMap<AssetId, String>,
     pub max_scene_entities: Option<u64>,
     pub max_draw_calls: Option<u64>,
     pub max_frame_ns: Option<u64>,
@@ -86,14 +92,15 @@ pub(super) fn run(
         ..PerfReport::default()
     };
     #[cfg(feature = "delivery")]
-    match archive_metrics(project, &mut *stop) {
-        Ok(archive) => {
-            if let Some((bytes, products)) = archive {
-                metrics.archive_bytes = Some(bytes);
-                metrics.cooked_products = Some(products);
-            }
+    match archive_metrics(project, Path::new(&inventory.assets_root), &mut *stop) {
+        Ok(Some((bytes, products, digest))) => {
+            metrics.archive_bytes = Some(bytes);
+            metrics.cooked_products = Some(products);
+            metrics.delivery_archive_blake3 = Some(digest);
         }
-        Err(error) => report.error("nara.verify.archive_read", error),
+        Ok(None) => {}
+        Err(error) if error.is_interrupted() => return,
+        Err(error) => report.error("nara.verify.archive_read", error.to_string()),
     }
     let mut largest_scene = None;
     for scene in scenes {
@@ -156,22 +163,20 @@ pub(super) fn run(
 #[cfg(feature = "delivery")]
 fn archive_metrics(
     project: &Path,
+    asset_root: &Path,
     stop: impl FnMut() -> bool,
-) -> Result<Option<(u64, u64)>, String> {
-    let file = match nara_cook::delivery::open_project_archive_interruptible(project, stop) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.to_string()),
+) -> Result<Option<(u64, u64, String)>, nara_cook::delivery::DeliveryError> {
+    let Some((archive, bytes, digest)) =
+        nara_cook::delivery::verify_delivery_archive_interruptible(project, asset_root, stop)?
+    else {
+        return Ok(None);
     };
-    let bytes = file.metadata().map_err(|error| error.to_string())?.len();
-    let archive =
-        nara_asset::cooked::NpakArchive::from_file(file).map_err(|error| error.to_string())?;
     let products = archive
         .entries()
         .iter()
         .filter(|entry| !nara_scene::cooked::boot::uses_boot_index_id(entry.reference()))
         .count();
-    Ok(Some((bytes, products as u64)))
+    Ok(Some((bytes, products as u64, digest)))
 }
 
 fn check_budgets(metrics: &PerfReport, report: &mut VerifyReport, capture_failed: bool) {
@@ -285,16 +290,104 @@ fn capture_metrics(
             metrics.max_frame_ns = None;
             return;
         }
-        for frame in shot
-            .evidence
-            .into_iter()
-            .flat_map(|evidence| evidence.frame_metrics)
-        {
+        let Some(evidence) = shot.evidence else {
+            continue;
+        };
+        metrics
+            .capture_archives
+            .insert(evidence.scene_id, evidence.archive_blake3);
+        for frame in evidence.frame_metrics {
             metrics.max_draw_calls = metrics
                 .max_draw_calls
                 .max(frame.view_draw_calls.into_iter().max());
             metrics.max_frame_ns = metrics.max_frame_ns.max(Some(frame.render_ns));
         }
+    }
+}
+
+#[cfg(all(test, feature = "delivery"))]
+mod tests {
+    use std::fs;
+
+    use nara_cook::delivery::{cook_project, project_archive};
+
+    use crate::workflow::verify::{VerifySuite, verify_project};
+
+    use super::*;
+
+    #[test]
+    fn archive_budgets_require_a_fresh_cook_receipt() {
+        const SCENE: &str = "0193f300-657f-7000-8000-000000000101";
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        fs::write(root.join("nara.toml"), format!("[project]\nname = 'Perf fixture'\nversion = '1.0.0'\n[delivery]\nscenes = ['{SCENE}']\n")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = 'perf-fixture'\nversion = '1.0.0'\n",
+        )
+        .unwrap();
+        fs::create_dir(root.join("assets")).unwrap();
+        let scene_path = root.join("assets/level.scene.ron");
+        let scene = format!(r#"Scene(version: 1, id: "{SCENE}", entities: [])"#);
+        fs::write(
+            root.join("assets/level.scene.ron.meta"),
+            format!(r#"AssetMeta(id: "{SCENE}", importer: "nara.scene", settings: ())"#),
+        )
+        .unwrap();
+        fs::write(&scene_path, &scene).unwrap();
+        cook_project(root, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+        let archive = project_archive(root);
+        let published = fs::read(&archive).unwrap();
+        let options = VerifyOptions {
+            suite: VerifySuite::Perf,
+            budgets: PerfBudgets {
+                max_archive_bytes: Some(published.len() as u64),
+                max_cooked_products: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let verify = || verify_project(root, &options, || false, |_| {}, |_| {});
+        let fresh = verify();
+        assert!(fresh.ok, "{:?}", fresh.diagnostics);
+        let perf = fresh.perf.unwrap();
+        assert_eq!(perf.archive_bytes, Some(published.len() as u64));
+        assert_eq!(perf.cooked_products, Some(1));
+        assert_eq!(
+            perf.delivery_archive_blake3,
+            Some(blake3::hash(&published).to_hex().to_string())
+        );
+        assert!(perf.capture_archives.is_empty());
+
+        fs::write(&scene_path, format!("{scene}\n// Changed after Cook\n")).unwrap();
+        let stale = verify();
+        assert!(!stale.ok);
+        assert!(
+            stale
+                .diagnostics
+                .iter()
+                .any(|entry| entry.code == "nara.verify.archive_read")
+        );
+        let perf = stale.perf.unwrap();
+        assert!(perf.archive_bytes.is_none());
+        assert!(perf.cooked_products.is_none());
+        assert!(perf.delivery_archive_blake3.is_none());
+        assert_eq!(fs::read(&archive).unwrap(), published);
+
+        fs::write(&scene_path, &scene).unwrap();
+        let manifest = root.join("nara.toml");
+        let original = fs::read_to_string(&manifest).unwrap();
+        fs::write(manifest, format!("{original}boot_assets = ['{SCENE}']\n")).unwrap();
+        let changed_delivery = verify();
+        assert!(!changed_delivery.ok);
+        assert!(
+            changed_delivery
+                .perf
+                .unwrap()
+                .delivery_archive_blake3
+                .is_none()
+        );
+        assert_eq!(fs::read(archive).unwrap(), published);
     }
 }
 

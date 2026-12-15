@@ -38,10 +38,27 @@ pub use rig2d::*;
 #[cfg(feature = "3d")]
 pub use rig3d::*;
 
-/// Camera lens optics and tracking for 3D rigs.
+/// Camera controls, tracking, and virtual shots for the enabled dimensions.
 pub mod prelude {
+    #[cfg(any(feature = "2d", feature = "3d"))]
+    pub use crate::CameraInputTarget;
+    #[cfg(feature = "physics-3d")]
+    pub use crate::SpringArmCollision3d;
+    #[cfg(feature = "2d")]
+    pub use crate::{
+        CameraBounds2d, CameraBrain2d, CameraFraming2d, CameraRig2d, CameraRig2dPlugin,
+        CameraShake2d, CameraShake2dState, CameraTarget2d, CameraTargetGroup2d, CameraTracking2d,
+        VirtualCamera2d,
+    };
     #[cfg(feature = "3d")]
-    pub use crate::{CameraLens3d, LensTrack3d, sync_lens_to_camera};
+    pub use crate::{
+        CameraBrain3d, CameraLens3d, CameraRig3dPlugin, CameraShake3d, CameraShake3dState,
+        CameraShot3d, CameraTarget3d, FlyCamera3d, FlyCameraCommand3d, LensTrack3d, LensTracks,
+        OrbitCamera3d, OrbitCameraState3d, SpringArm3d, SpringArmState3d, SpringArmSweep3d,
+        VirtualCamera3d, sync_lens_to_camera,
+    };
+    #[cfg(feature = "2d")]
+    pub use nara_render_2d::camera::CameraShot2d;
 }
 
 /// Schemas for the enabled dimensions' authored camera components.

@@ -19,12 +19,15 @@ use std::{
 #[cfg(feature = "replay")]
 use nara_asset::ImporterRegistry;
 use nara_asset::{AssetProductRef, MODEL_IMPORTER, NpakEntryKind};
+use nara_cook::baked_scene::{DeliveryScene, SceneFreshness};
 #[cfg(feature = "replay")]
 use nara_cook::check::{check_inventory, inspection_importers};
 use nara_cook::schema::SCHEMA_CACHE_PATH;
 pub use nara_cook::source::InspectError;
-use nara_cook::source::{IndexedAsset, Inspection, cached_schema, inspection_catalog_with_cache};
-use nara_cook::{baked_scene::DeliveryScene, project::delivery_entries};
+use nara_cook::source::{
+    DeliveryDependencyReport, IndexedAsset, Inspection, cached_schema,
+    inspection_catalog_with_cache,
+};
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::ComponentSchemaCatalog;
 use serde::{Serialize, Serializer};
@@ -258,13 +261,19 @@ impl InspectionContext {
         check_inventory(project, &self.manifest, &self.index, &self.importers)
     }
 
-    pub(super) fn inventory(&self, project: &Path) -> Result<ProjectInspection, InspectError> {
+    pub(super) fn inventory(
+        &self,
+        project: &Path,
+        selected: Option<&str>,
+    ) -> Result<ProjectInspection, InspectError> {
         let manifest = &self.manifest;
         let index = &self.index;
         let cargo = CargoPackage::read(project).map_err(|error| Diagnostic::from(&error))?;
         let mut diagnostics = index.diagnostics();
         diagnostics.extend(self.schema_diagnostics.iter().cloned());
-        let delivery_scenes = self.delivery_scenes(&mut diagnostics);
+        let closure = self.delivery_dependencies(selected);
+        DeliveryDependencyReport::retain_inventory_diagnostics(&closure.scenes, &mut diagnostics);
+        diagnostics.extend(closure.diagnostics);
         Ok(ProjectInspection {
             schema_version: INSPECT_SCHEMA_VERSION,
             ok: diagnostics_ok(&diagnostics),
@@ -275,7 +284,7 @@ impl InspectionContext {
             default_binary: cargo.default_binary().into(),
             editor: manifest.editor.clone(),
             delivery: manifest.delivery.clone(),
-            delivery_scenes,
+            delivery_scenes: closure.scenes,
             plugin_ids: manifest.plugins.keys().cloned().collect(),
             schema_cache: self.schema_cache.clone(),
             assets: index
@@ -307,27 +316,13 @@ impl InspectionContext {
             .delivery_scene(asset, pinned, self.catalog.as_deref().ok())
     }
 
-    pub(super) fn delivery_scenes(&self, diagnostics: &mut Vec<Diagnostic>) -> Vec<DeliveryScene> {
-        let Some(profile) = &self.manifest.delivery else {
-            return Vec::new();
-        };
-        let mut seen = BTreeSet::new();
-        let mut scenes = Vec::new();
-        for (field, entry) in delivery_entries(profile) {
-            match self.index.resolve_delivery(field.as_str(), entry) {
-                Ok(asset)
-                    if field.checks_scene_freshness(asset.meta().importer())
-                        && seen.insert(asset.id()) =>
-                {
-                    self.push_delivery_scene(asset, &mut scenes, diagnostics);
-                }
-                Err(error) => {
-                    diagnostics.extend_from_slice(error.diagnostics());
-                }
-                _ => {}
-            }
-        }
-        scenes
+    pub(super) fn delivery_dependencies(&self, selected: Option<&str>) -> DeliveryDependencyReport {
+        let asset = selected.and_then(|target| self.index.resolve_scoped(target).ok());
+        self.index.delivery_dependencies(
+            self.manifest.delivery.as_ref(),
+            asset.as_slice(),
+            self.catalog.as_deref().ok(),
+        )
     }
 
     #[cfg(feature = "replay")]
@@ -350,40 +345,36 @@ impl InspectionContext {
         )
     }
 
-    fn push_delivery_scene(
-        &self,
-        asset: IndexedAsset<'_>,
-        scenes: &mut Vec<DeliveryScene>,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        match self.delivery_scene(asset) {
-            Ok(scene) => {
-                diagnostics.extend(scene.diagnostic());
-                scenes.push(scene);
-            }
-            Err(error) => diagnostics.extend_from_slice(error.diagnostics()),
-        }
-    }
-
     #[cfg(feature = "replay")]
-    pub(super) fn include_selected_bake(
+    pub(super) fn pinned_scene_without_source<'a>(
         &self,
         target: &str,
-        scenes: &mut Vec<DeliveryScene>,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) {
-        if let Ok(asset) = self.index.resolve_scoped(target)
-            && asset.meta().importer() == nara_asset::BAKED_SCENE_IMPORTER
-            && !scenes.iter().any(|scene| scene.entry_uuid == asset.id())
-        {
-            self.push_delivery_scene(asset, scenes, diagnostics);
-        }
+        scenes: &'a [DeliveryScene],
+    ) -> Option<&'a DeliveryScene> {
+        let asset = self.index.resolve_scoped(target).ok()?;
+        scenes.iter().find(|scene| {
+            scene.entry_uuid == asset.id()
+                && scene.freshness == SceneFreshness::Pinned
+                && scene.source_digest.is_none()
+        })
     }
+}
+
+pub(super) fn authored_scene_unavailable(scene: &DeliveryScene) -> Diagnostic {
+    let mut diagnostic = Diagnostic::new(
+        "nara.inspect.authored_scene_unavailable",
+        DiagnosticSeverity::Info,
+        "scene",
+        "Authored analysis was skipped because the source of the pinned baked scene is unavailable.",
+    ).at_path(&scene.authored_scene_path);
+    diagnostic.asset_id = Some(scene.entry_uuid);
+    diagnostic.document_id = scene.authored_document_id;
+    diagnostic
 }
 
 /// Reads project metadata and inventories all admissible assets, with diagnostics for rejected entries.
 pub fn inspect_project(project_dir: &Path) -> Result<ProjectInspection, InspectError> {
-    InspectionContext::open(project_dir)?.inventory(project_dir)
+    InspectionContext::open(project_dir)?.inventory(project_dir, None)
 }
 
 /// Resolves an asset by UUID, project-relative path, or asset-root-relative path.

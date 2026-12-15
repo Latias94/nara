@@ -92,7 +92,10 @@ impl PropertyAnimationClip {
         check_limit("tracks", track_count, MAX_PROPERTY_ANIMATION_TRACKS)?;
         check_limit("markers", marker_count, MAX_MARKERS)?;
         reader.expect_bytes(track_count * MIN_TRACK_BYTES + marker_count * MIN_MARKER_BYTES)?;
-        let mut tracks: Vec<PropertyTrack> = Vec::with_capacity(track_count);
+        let mut tracks: Vec<PropertyTrack> = Vec::new();
+        tracks
+            .try_reserve_exact(track_count)
+            .map_err(|_| InvalidCooked("could not allocate tracks"))?;
         let mut total_keyframes = 0;
         for _ in 0..track_count {
             let track = read_track(&mut reader, &mut total_keyframes)?;
@@ -104,7 +107,10 @@ impl PropertyAnimationClip {
             }
             tracks.push(track);
         }
-        let mut markers: Vec<PropertyMarker> = Vec::with_capacity(marker_count);
+        let mut markers: Vec<PropertyMarker> = Vec::new();
+        markers
+            .try_reserve_exact(marker_count)
+            .map_err(|_| InvalidCooked("could not allocate markers"))?;
         for _ in 0..marker_count {
             let marker = PropertyMarker {
                 time: reader.time()?,
@@ -279,7 +285,10 @@ fn read_track(
     )?;
     let tangent_bytes = tangent_kind.map_or(0, |kind| 2 * kind.minimum_bytes());
     reader.expect_bytes(count * (KEYFRAME_HEADER_BYTES + kind.minimum_bytes() + tangent_bytes))?;
-    let mut keyframes = Vec::with_capacity(count);
+    let mut keyframes = Vec::new();
+    keyframes
+        .try_reserve_exact(count)
+        .map_err(|_| InvalidCooked("could not allocate keyframes"))?;
     for _ in 0..count {
         let time = reader.time()?;
         let easing = read_tag(reader, &EASINGS, "unknown easing")?;

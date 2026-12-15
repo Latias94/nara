@@ -129,3 +129,44 @@ fn history_publishes_one_sanitized_snapshot_and_retains_previous_inputs() {
     assert_eq!(*history.previous(), current);
     assert_eq!(history.current().wind_phase.virtual_seconds(), 0.375);
 }
+
+#[test]
+fn immediate_environment_change_keeps_wind_phase_and_advances_at_new_rates() {
+    let mut history = EnvironmentHistory3d::new(EnvironmentFrame3d {
+        wind: WorldWind3d {
+            direction: Vec2::X,
+            speed: 4.0,
+            gust_frequency: 0.5,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    history.advance(0.5);
+    let phase = history.current().wind_phase;
+    let new_wind = WorldWind3d {
+        direction: Vec2::Y * 2.0,
+        speed: 8.0,
+        gust_frequency: 1.0,
+        ..Default::default()
+    };
+    history.snap_preserving_wind_phase(EnvironmentFrame3d {
+        wind: new_wind,
+        wind_phase: WindPhase3d::at_time(&new_wind, 50.0),
+        moisture: 2.0,
+        ..EnvironmentFrame3d::from_cyclic_phase(2.0)
+    });
+    let snapped = *history.current();
+    assert_eq!(history.previous(), &snapped);
+    assert_eq!(snapped.wind_phase, phase);
+    assert_eq!(snapped.wind.direction, Vec2::Y);
+    assert_eq!(snapped.moisture, 1.0);
+    assert_eq!(snapped.climate_weights, [0.0, 0.0, 1.0, 0.0]);
+
+    history.advance(0.25);
+    let advanced = history.current().wind_phase;
+    assert_eq!(history.previous(), &snapped);
+    assert_eq!(advanced.advection(), DVec2::new(2.0, 2.0));
+    assert_eq!(advanced.gust_phase(), 0.5);
+    assert_eq!(advanced.wave_phase(), 4.0);
+    assert_eq!(advanced.virtual_seconds(), 0.75);
+}

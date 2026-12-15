@@ -115,9 +115,12 @@ fn cooked_asset_and_reserved_handle_mount_independent_overlays() {
         .reserve_product(AssetProductRef::primary(reserved_id))
         .unwrap();
     let by_handle = UiOverlay::from_document(handle, "Hud");
+    let bad_template = UiOverlay::from_document(handle, "Missing");
+    let failed_ui = bad_template.id();
     let by_id = UiOverlay::from_asset(asset_id, "SmallPanelButton").with_order(7);
     let (handle_ui, asset_ui) = (by_handle.id(), by_id.id());
     let entity = world.spawn(by_handle).id();
+    let bad_entity = world.spawn(bad_template).id();
     world.spawn(by_id);
     assert!(world.non_send::<Ui>().document(handle_ui).is_none());
     assert!(world.non_send::<Ui>().document(asset_ui).is_none());
@@ -142,6 +145,11 @@ fn cooked_asset_and_reserved_handle_mount_independent_overlays() {
     assert_eq!(ui.overlay_z_order(asset_ui), 7);
     assert!(ui.surfaces.borrow()[&handle_ui].asset.is_some());
     assert!(ui.surfaces.borrow()[&asset_ui].asset.is_some());
+    assert!(ui.document(failed_ui).is_none());
+    assert!(matches!(
+        app.world().get::<UiOverlay>(bad_entity).unwrap().mount_error(),
+        Some(UiOverlayError::Mount(UiAssetError::UnknownTemplate(name))) if name == "Missing"
+    ));
 
     app.world_mut().unwrap().despawn(entity);
     app.update_with_delta(Duration::ZERO).unwrap();

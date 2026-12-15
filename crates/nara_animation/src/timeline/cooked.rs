@@ -45,7 +45,10 @@ impl TimelineAsset {
         }
         let count = reader.count("tracks", MAX_TIMELINE_TRACKS, 5)?;
         let mut remaining = MAX_TIMELINE_KEYS;
-        let mut tracks = Vec::with_capacity(count);
+        let mut tracks = Vec::new();
+        tracks
+            .try_reserve_exact(count)
+            .map_err(|_| TimelineError::InvalidCooked("could not allocate tracks"))?;
         for _ in 0..count {
             tracks.push(reader.track(&mut remaining)?);
         }
@@ -176,7 +179,9 @@ impl<'a> Reader<'a> {
     ) -> Result<Vec<T>> {
         let count = self.count("keys in one track", MAX_TIMELINE_KEYS_PER_TRACK, min_bytes)?;
         reserve_keys(remaining, count)?;
-        let mut keys = Vec::with_capacity(count);
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(count)
+            .map_err(|_| TimelineError::InvalidCooked("could not allocate keys"))?;
         for _ in 0..count {
             keys.push(read(self)?);
         }

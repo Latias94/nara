@@ -3,6 +3,7 @@ use std::f32::consts::{PI, TAU};
 use nara_core::{Quat, Vec2, Vec3};
 use nara_ecs::Component;
 use nara_input::InputSeatId;
+use nara_reflect::Schema;
 use nara_scene::spatial::Transform3d;
 
 use crate::input::{CameraInput, CameraInputTarget, RoutedInput};
@@ -21,7 +22,14 @@ pub struct FlyCameraCommand3d {
 
 /// A camera with WASD flight, Q/E descent/ascent, right-button raw mouse look, scroll speed
 /// control while looking, Shift boost, and frame-rate-independent exponential motion damping.
-#[derive(Component, Debug)]
+#[derive(Component, Debug, Schema)]
+#[schema(
+    id = "nara.FlyCamera3d",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial
+)]
 #[require(Transform3d)]
 pub struct FlyCamera3d {
     /// `None` disables stock input, for example when an editor drives [`Self::apply`] directly.
@@ -45,10 +53,15 @@ pub struct FlyCamera3d {
     pub look_damping: f32,
     /// Locks and hides the OS cursor while right-mouse looking for infinite raw mouse rotation.
     pub grab_cursor_on_look: bool,
+    #[schema(skip)]
     velocity: Vec3,
+    #[schema(skip)]
     target_angles: Option<(f32, f32)>,
+    #[schema(skip)]
     current_angles: Option<(f32, f32)>,
+    #[schema(skip)]
     last_rotation: Option<Quat>,
+    #[schema(skip)]
     input: RoutedInput,
 }
 

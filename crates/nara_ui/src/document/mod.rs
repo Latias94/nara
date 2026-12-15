@@ -30,6 +30,8 @@ mod snapshot;
 pub(crate) use atlas::AtlasRegions;
 #[cfg(feature = "wgpu")]
 pub(crate) use mounting::material_path;
+#[cfg(test)]
+pub(crate) use snapshot::CANDIDATE_CONSTRUCTIONS;
 
 use input::DocumentInputHandler;
 

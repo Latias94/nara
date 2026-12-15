@@ -13,7 +13,7 @@ use nara_reflect::{
     PostcardReference, Schema,
 };
 use nara_scene_data::authoring::prefab::{
-    TemplateEntityBinding, TemplateMountBindings, expand_template,
+    TemplateEntityBinding, TemplateMountBindings, expand_template, expand_template_for_editor,
 };
 use thiserror::Error;
 
@@ -79,16 +79,47 @@ impl PrefabCook {
         prefab: AssetId,
         source: &SceneDocument,
         schemas: &ComponentSchemaCatalog,
+        load_prefab: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+    ) -> Result<Self, CookSceneError> {
+        Self::prepare_mode(prefab, source, schemas, load_prefab, false)
+    }
+
+    /// Prepares a template exposing its known product links for read-only inspection.
+    pub fn prepare_for_inspection<E: Display>(
+        prefab: AssetId,
+        source: &SceneDocument,
+        schemas: &ComponentSchemaCatalog,
+        load_prefab: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+    ) -> Result<Self, CookSceneError> {
+        Self::prepare_mode(prefab, source, schemas, load_prefab, true)
+    }
+
+    fn prepare_mode<E: Display>(
+        prefab: AssetId,
+        source: &SceneDocument,
+        schemas: &ComponentSchemaCatalog,
         mut load_prefab: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+        inspection: bool,
     ) -> Result<Self, CookSceneError> {
         let schemas = with_builtins(schemas)?;
         let mut prefabs = BTreeSet::new();
-        let (root, expanded, mount_bindings) =
-            expand_template(prefab, source, &schemas, |asset| {
-                let document = load_prefab(asset)?;
-                prefabs.insert(asset);
-                Ok::<_, E>(document)
-            })?;
+        let load = |asset| {
+            let document = load_prefab(asset)?;
+            prefabs.insert(asset);
+            Ok::<_, E>(document)
+        };
+        let (root, mut expanded, mount_bindings) = if inspection {
+            expand_template_for_editor(prefab, source, &schemas, load)?
+        } else {
+            expand_template(prefab, source, &schemas, load)?
+        };
+        if inspection {
+            for entity in &mut expanded.document.entities {
+                entity
+                    .components
+                    .retain(|_, component| component.value().is_some());
+            }
+        }
         Ok(Self {
             root,
             expanded,

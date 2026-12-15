@@ -260,3 +260,110 @@ fn play_keeps_game_arguments_separate_from_cargo_options() {
     assert!(options.release);
     assert_eq!(game_args, ["--release", "two words"]);
 }
+
+#[test]
+fn ui_compile_accepts_inline_output_and_interleaved_flags() {
+    let command = parse(
+        [
+            "ui",
+            "compile",
+            "--out=generated/ui.fretb",
+            "my ui.fret",
+            "--check",
+        ]
+        .map(Into::into),
+    )
+    .unwrap();
+    assert!(matches!(
+        command,
+        Command::UiCompile { input, output, check: true }
+            if input.as_os_str() == "my ui.fret" && output.as_os_str() == "generated/ui.fretb"
+    ));
+    for invalid in [
+        ["ui", "compile", "ui.fret", "--check=true"],
+        ["ui", "compile", "ui.fret", "--out="],
+        ["ui", "compile", "ui.fret", "--out=ui.fret"],
+    ] {
+        assert!(parse(invalid.map(Into::into)).is_err(), "{invalid:?}");
+    }
+}
+
+#[test]
+fn help_accepts_a_command_or_nested_subcommand() {
+    assert!(matches!(
+        parse(["help", "inspect"].map(Into::into)).unwrap(),
+        Command::SubcommandHelp(help) if help.contains("nara inspect")
+    ));
+    assert!(matches!(
+        parse(["help", "ui", "compile"].map(Into::into)).unwrap(),
+        Command::SubcommandHelp(help) if help.contains("nara ui compile")
+    ));
+    assert!(parse(["help", "ui", "unknown"].map(Into::into)).is_err());
+    for arguments in [
+        ["help", "replay"].as_slice(),
+        &["help", "replay", "run"],
+        &["replay", "--help"],
+        &["replay", "run", "--help"],
+        &["replay", "compare", "-h"],
+    ] {
+        assert!(matches!(
+            parse(arguments.iter().copied().map(Into::into)).unwrap(),
+            Command::SubcommandHelp(help) if help.contains("nara replay run")
+        ));
+    }
+}
+
+#[test]
+fn project_flags_are_interleaved_without_consuming_game_arguments() {
+    let parse_args = |args: &[&str]| parse(args.iter().map(|arg| (*arg).into()));
+    assert!(matches!(
+        parse_args(&["inspect", "--scene=level", "game dir", "--json"]).unwrap(),
+        Command::Inspect { project, target: InspectTarget::Scene(scene), json: true }
+            if project.as_os_str() == "game dir" && scene == "level"
+    ));
+    assert!(matches!(
+        parse_args(&["mcp", "serve", "--trusted", "--project=game dir", "--editor-ipc"]).unwrap(),
+        Command::Mcp { project, .. } if project.as_os_str() == "game dir"
+    ));
+    assert!(matches!(
+        parse_args(&["play", "--trusted", "--bin=game", "--project", "game dir", "--", "--project=guest", "--help"]).unwrap(),
+        Command::Play { project, game_args, .. }
+            if project.as_os_str() == "game dir" && game_args == ["--project=guest", "--help"]
+    ));
+    assert!(parse_args(&["check", "game dir", "--project=other"]).is_err());
+    assert!(parse_args(&["play", "--project=game dir", "--", "--trusted"]).is_err());
+}
+
+#[test]
+fn inline_project_values_preserve_native_non_unicode_units() {
+    use std::ffi::OsString;
+
+    #[cfg(unix)]
+    let (argument, expected) = {
+        use std::os::unix::ffi::OsStringExt;
+
+        let value = b"project=\xff";
+        (
+            OsString::from_vec([b"--project=".as_slice(), value].concat()),
+            OsString::from_vec(value.to_vec()),
+        )
+    };
+    #[cfg(windows)]
+    let (argument, expected) = {
+        use std::os::windows::ffi::OsStringExt;
+
+        let value = "project="
+            .encode_utf16()
+            .chain([0xd800])
+            .collect::<Vec<_>>();
+        let token = "--project="
+            .encode_utf16()
+            .chain(value.iter().copied())
+            .collect::<Vec<_>>();
+        (OsString::from_wide(&token), OsString::from_wide(&value))
+    };
+    assert!(matches!(
+        parse(["check".into(), argument]).unwrap(),
+        Command::Check { project, .. } if project.as_os_str() == expected.as_os_str()
+    ));
+}

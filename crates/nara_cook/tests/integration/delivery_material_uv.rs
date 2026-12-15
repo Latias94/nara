@@ -392,14 +392,14 @@ fn delivery_checks_convex_hull_references_and_includes_them_in_boot() {
                 let error = result.unwrap_err();
                 let owner = primary(SCENE);
                 let correct_error = match version {
-                    "missing" => matches!(error, DeliveryError::MissingProduct {
+                    "missing" => matches!(error.root_error(), DeliveryError::MissingProduct {
                         owner: Some(requested_by), reference, ..
-                    } if requested_by == owner && reference == hull),
-                    "wrong_kind" => matches!(error, DeliveryError::WrongProductKind {
+                    } if *requested_by == owner && *reference == hull),
+                    "wrong_kind" => matches!(error.root_error(), DeliveryError::WrongProductKind {
                         owner: requested_by, reference, expected, actual: NpakEntryKind::Raw
-                    } if requested_by == owner && reference == hull && expected == kind),
-                    _ => matches!(error, DeliveryError::Asset { id, ref message, .. }
-                        if id == mesh.source_id() && message.contains(&format!("convex collision product {hull}"))),
+                    } if *requested_by == owner && *reference == hull && *expected == kind),
+                    _ => matches!(error.root_error(), DeliveryError::Asset { id, message, .. }
+                        if *id == mesh.source_id() && message.contains(&format!("convex collision product {hull}"))),
                 };
                 assert!(correct_error, "{version}, via_model={via_model}: {error}");
             }

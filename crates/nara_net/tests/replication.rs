@@ -30,7 +30,7 @@ struct Position {
     y: f32,
 }
 
-#[derive(Clone, Debug, PartialEq, Schema)]
+#[derive(Clone, Debug, Default, PartialEq, Schema)]
 #[cfg_attr(feature = "ecs", derive(nara_ecs::Component))]
 #[schema(id = "test.Health", version = 1)]
 struct Health {
@@ -495,6 +495,91 @@ fn ecs_replication_rejects_bad_packets_without_touching_entities_or_change_ticks
     assert!(world.get::<Label>(ecs_entity).is_none());
 }
 
+#[cfg(feature = "ecs")]
+#[test]
+fn ecs_replication_prunes_required_components_on_spawn_delta_and_replacement() {
+    use nara_ecs::{Component, Entity, World};
+    use nara_net::replication::EcsClientReplicator;
+
+    #[derive(Component, Default)]
+    struct ClientOnly;
+
+    #[derive(Component, Schema)]
+    #[require(Health, ClientOnly)]
+    #[schema(id = "test.NeedsHealth", version = 1)]
+    struct NeedsHealth {
+        value: u32,
+    }
+
+    let mut registry = ReplicationRegistry::default();
+    registry.register_ecs::<Health>().unwrap();
+    registry.register_ecs::<NeedsHealth>().unwrap();
+    let registry = Arc::new(registry);
+    let limits = NetDecodeLimits::default();
+    let mut server = ServerReplicator::new(SESSION, registry.clone(), limits, history(4));
+    let mut client = EcsClientReplicator::new(SESSION, registry.clone(), limits, history(4));
+    server.connect(CLIENT, &client.handshake()).unwrap();
+    client.accept_handshake(&server.handshake()).unwrap();
+    let mut world = World::new();
+    let mut previous: Option<Entity> = None;
+    for (tick, generation, has_a, has_b) in [
+        (1, 1, true, false),
+        (2, 1, false, false),
+        (3, 1, true, false),
+        (4, 1, true, true),
+        (5, 1, true, false),
+        (6, 2, true, false),
+        (7, 2, true, false),
+    ] {
+        let mut components = Vec::new();
+        if has_a {
+            components.push(registry.encode(&NeedsHealth { value: 14 }).unwrap());
+        }
+        if has_b {
+            components.push(registry.encode(&Health { value: 27 }).unwrap());
+        }
+        let row = ReplicationEntity {
+            state: NetEntitySnapshot {
+                entity: NetEntityKey {
+                    id: ENTITY,
+                    generation: NetGeneration(generation),
+                },
+                components,
+            },
+            position: None,
+        };
+        if tick == 7 {
+            world
+                .entity_mut(previous.unwrap())
+                .insert(Health::default());
+        }
+        let packet = server
+            .replicate(CLIENT, NetTick(tick), &[row], &InterestFilter::Always)
+            .unwrap();
+        assert_eq!(matches!(packet.message, NetMessage::Delta(_)), tick > 1);
+        let ack = client.apply(&mut world, &packet).unwrap().ack;
+        server.apply_ack(CLIENT, &ack).unwrap();
+        let (entity, applied_generation) = client.entities().get(ENTITY).unwrap();
+        assert_eq!(applied_generation, NetGeneration(generation));
+        if let Some(previous) = previous {
+            assert_eq!(entity == previous, tick != 6);
+            if tick == 6 {
+                assert!(!world.entities().contains_spawned(previous));
+            }
+        }
+        assert_eq!(
+            world.get::<NeedsHealth>(entity).map(|a| a.value),
+            has_a.then_some(14)
+        );
+        assert_eq!(
+            world.get::<Health>(entity).map(|b| b.value),
+            has_b.then_some(27)
+        );
+        assert!(world.get::<ClientOnly>(entity).is_some());
+        previous = Some(entity);
+    }
+}
+
 #[test]
 fn a_delta_must_leave_a_recoverable_snapshot_after_loss_of_the_only_baseline() {
     let registry = Arc::new(registry());
@@ -518,8 +603,17 @@ fn a_delta_must_leave_a_recoverable_snapshot_after_loss_of_the_only_baseline() {
             &interest,
         )
         .unwrap();
+    let largest_tick_snapshot = NetPacket {
+        session_id: SESSION,
+        message: NetMessage::Snapshot(NetSnapshot {
+            server_tick: NetTick(u64::MAX),
+            entities: vec![baseline.state.clone()],
+        }),
+    };
     let limits = NetDecodeLimits {
-        max_packet_bytes: encode_packet(&snapshot, &generous).unwrap().len(),
+        max_packet_bytes: encode_packet(&largest_tick_snapshot, &generous)
+            .unwrap()
+            .len(),
         ..generous
     };
     let mut server = ServerReplicator::new(SESSION, registry.clone(), limits, history(1));
@@ -572,6 +666,75 @@ fn a_delta_must_leave_a_recoverable_snapshot_after_loss_of_the_only_baseline() {
         .unwrap();
     assert_eq!(applied.ack.message, NetMessage::Ack(NetTick(3)));
     assert_eq!(applied.delta, ReplicationDeltaSummary::default());
+}
+
+#[test]
+fn recovery_reserves_the_full_tick_varint_before_crossing_postcard_boundaries() {
+    let registry = Arc::new(registry());
+    let row = entity(&registry, 1, 0.0, 10, true);
+    let rows = std::slice::from_ref(&row);
+    let generous = NetDecodeLimits::default();
+    let snapshot_size = |tick| {
+        encode_packet(
+            &NetPacket {
+                session_id: SESSION,
+                message: NetMessage::Snapshot(NetSnapshot {
+                    server_tick: NetTick(tick),
+                    entities: vec![row.state.clone()],
+                }),
+            },
+            &generous,
+        )
+        .unwrap()
+        .len()
+    };
+    let recovery_bytes = snapshot_size(u64::MAX);
+    for boundary in [127, 16_383] {
+        let narrow = NetDecodeLimits {
+            max_packet_bytes: snapshot_size(boundary),
+            ..generous
+        };
+        let mut server = ServerReplicator::new(SESSION, registry.clone(), narrow, history(1));
+        server.connect(CLIENT, &server.handshake()).unwrap();
+        assert!(matches!(
+            server.replicate(CLIENT, NetTick(boundary), rows, &InterestFilter::Always),
+            Err(NetError::BudgetExceeded { kind: "packet bytes", actual, limit })
+                if actual == recovery_bytes && limit == narrow.max_packet_bytes
+        ));
+        assert!(
+            server
+                .replicate(CLIENT, NetTick(boundary), &[], &InterestFilter::Always)
+                .is_ok()
+        );
+
+        let limits = NetDecodeLimits {
+            max_packet_bytes: recovery_bytes,
+            ..generous
+        };
+        let mut server = ServerReplicator::new(SESSION, registry.clone(), limits, history(1));
+        let mut client = ClientReplicator::new(SESSION, registry.clone(), limits, history(1));
+        server.connect(CLIENT, &client.handshake()).unwrap();
+        client.accept_handshake(&server.handshake()).unwrap();
+        let baseline = server
+            .replicate(CLIENT, NetTick(boundary - 1), rows, &InterestFilter::Always)
+            .unwrap();
+        server
+            .apply_ack(CLIENT, &client.apply(&baseline).unwrap().ack)
+            .unwrap();
+        let lost = server
+            .replicate(CLIENT, NetTick(boundary), rows, &InterestFilter::Always)
+            .unwrap();
+        assert!(matches!(lost.message, NetMessage::Delta(_)));
+        for tick in [boundary + 1, u64::MAX] {
+            let recovery = server
+                .replicate(CLIENT, NetTick(tick), rows, &InterestFilter::Always)
+                .unwrap();
+            assert!(matches!(recovery.message, NetMessage::Snapshot(_)));
+            let bytes = encode_packet(&recovery, &limits).unwrap();
+            assert_eq!(bytes.len(), snapshot_size(tick));
+            client.receive(&bytes).unwrap();
+        }
+    }
 }
 
 #[test]

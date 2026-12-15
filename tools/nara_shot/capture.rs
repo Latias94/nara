@@ -16,8 +16,8 @@ use crate::{
     readback,
     scene_meshes::{MaterialProbePass, SceneMeshes},
     wire::{
-        CaptureAdapter, CaptureDiagnostic, CaptureEvidence, CaptureFrameMetrics, CaptureReport,
-        CaptureSeverity, CaptureSkippedComponent,
+        CaptureAdapter, CaptureCameraPose, CaptureDiagnostic, CaptureEvidence, CaptureFrameMetrics,
+        CaptureReport, CaptureSeverity, CaptureSkippedComponent,
     },
 };
 use nara::{
@@ -54,6 +54,7 @@ use nara::{
     render2d::{
         Camera2dPlugin,
         animation::SpriteAnimationPlugin,
+        mesh2d::{Mesh2dPlugin, Mesh2dSourceHydrationPlugin},
         particles::ParticlePlugin,
         sprite::{SpritePropertyAnimationPlugin, SpriteSourceHydrationPlugin},
         sprite_render::SpriteRenderPlugin,
@@ -268,9 +269,21 @@ pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError>
     }
     let light_atlas = views
         .iter()
-        .any(|view| view.gi_status.is_some())
+        .any(|view| matches!(view.image.camera.pose, CaptureCameraPose::ThreeD { .. }))
         .then(|| gi::light_atlas(&mut renderer, options, app.world(), &mut diagnostics))
         .flatten();
+    if options.require_gi
+        && nara_project::capture_evidence::has_gi_degradation(&views, light_atlas.as_ref())
+        && diagnostics
+            .iter()
+            .all(|entry| entry.severity != CaptureSeverity::Error)
+    {
+        diagnostics.push(diagnostic(
+            "nara.shot.gi_degraded",
+            CaptureSeverity::Error,
+            "The submitted capture reports degraded global illumination.",
+        ));
+    }
     let primary = views
         .first()
         .ok_or(CaptureError::MissingOutput)?
@@ -618,6 +631,8 @@ fn preview_app(images: &[RenderImagePacket], fixed_dt: Duration) -> Result<App, 
             TweenPlugin,
             SpriteAnimationPlugin,
             ParticlePlugin,
+            Mesh2dPlugin,
+            Mesh2dSourceHydrationPlugin,
             SpriteSourceHydrationPlugin,
             TilemapSourceHydrationPlugin,
             SpritePropertyAnimationPlugin,
@@ -714,7 +729,6 @@ pub(super) fn select_scene(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::CaptureCameraPose;
     use nara::{
         animation::{BoneSocket, BoneSocketTarget},
         app::Plugin,

@@ -2,6 +2,9 @@
 
 pub use nara_manifest::{EditorPlayMode, ProjectManifest, ProjectPaths};
 
+#[cfg(feature = "capture-evidence")]
+pub mod capture_evidence;
+
 #[cfg(all(
     feature = "workflow",
     any(target_os = "linux", target_os = "macos", windows)

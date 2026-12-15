@@ -62,7 +62,13 @@ pub enum NetError {
     #[error("checkpoint entity {0:?} is no longer alive in the simulation world")]
     MissingCheckpointEntity(nara_ecs::Entity),
     #[cfg(feature = "rollback")]
-    #[error("rollback has no checkpoint support for the installed resource {0}")]
+    #[error("checkpoint could not restore component {component} on entity {entity:?}")]
+    ComponentRestoreMismatch {
+        entity: nara_ecs::Entity,
+        component: &'static str,
+    },
+    #[cfg(feature = "rollback")]
+    #[error("rollback has no checkpoint support for the installed resource {0}{help}", help = rollback_resource_help(.0))]
     UnsupportedRollbackResource(&'static str),
     #[cfg(feature = "rollback")]
     #[error(transparent)]
@@ -95,4 +101,22 @@ pub enum NetError {
     #[cfg(feature = "rollback")]
     #[error(transparent)]
     Checkpoint(#[from] nara_app::FixedCheckpointError),
+    #[cfg(feature = "rollback")]
+    #[error(
+        "register host fixed message {message} with App::add_rollback_message before queuing it in a rollback session"
+    )]
+    UnregisteredHostFixedMessage { message: &'static str },
+}
+
+#[cfg(feature = "rollback")]
+fn rollback_resource_help(resource: &str) -> &'static str {
+    match resource {
+        "RagdollBodies3d" => {
+            ". Disable Ragdoll3dPlugin in the rollback app and use animated rigs or deterministic rigid bodies through Physics3dPlugin"
+        }
+        "TiledNavMesh3d asynchronous baking" => {
+            ". Configure TiledNavMesh3dPlugin::with_deterministic_bakes(true) before startup and set TiledNavMeshBakeSettings::deterministic to true if overriding the settings"
+        }
+        _ => "",
+    }
 }

@@ -11,7 +11,8 @@ fn main() {
         println!(r#"{{"schema_version":1,"scene_id":"{scene}","snapshots":[{{"entity_count":11}}]}}"#);
     } else {
         let arg = |flag| Path::new(&args[args.iter().position(|value| value == flag).unwrap() + 1]);
-        assert!(fs::read(arg("--archive")).unwrap().starts_with(b"NPAK"));
+        assert_eq!(fs::read(arg("--archive")).unwrap(), fs::read("expected-capture.npak").unwrap());
+        fs::copy("capture-fixture.png", arg("--out")).unwrap();
         fs::write("perf-probe-ran", b"ok").unwrap();
         let report = fs::read_to_string("capture-report.json").unwrap();
         print!(

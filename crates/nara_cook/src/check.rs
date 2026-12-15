@@ -80,7 +80,48 @@ pub fn check_project_with_options(
         &scan,
         &inspection_importers()?,
     )?);
+    if let Some(profile) = &manifest.delivery {
+        let index = Inspection::from_scan(source, scan, root);
+        let catalog = crate::source::inspection_catalog(project_dir, &mut diagnostics);
+        if let Err(error) = &catalog {
+            diagnostics.extend_from_slice(error.diagnostics());
+        }
+        let closure = index.delivery_dependencies(Some(profile), &[], catalog.as_deref().ok());
+        crate::source::DeliveryDependencyReport::retain_inventory_diagnostics(
+            &closure.scenes,
+            &mut diagnostics,
+        );
+        append_delivery_diagnostics(&mut diagnostics, closure.diagnostics);
+        let mut seen = std::collections::BTreeSet::new();
+        diagnostics.retain(|entry| seen.insert(entry.clone()));
+    }
     Ok(diagnostics)
+}
+
+fn append_delivery_diagnostics(diagnostics: &mut Vec<Diagnostic>, delivery: Vec<Diagnostic>) {
+    #[cfg(feature = "delivery")]
+    let validated: std::collections::BTreeMap<_, _> = diagnostics
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            entry.severity == DiagnosticSeverity::Error && entry.asset_id.is_some()
+        })
+        .map(|(index, entry)| ((entry.asset_id, entry.path.clone()), index))
+        .collect();
+    for entry in delivery {
+        #[cfg(feature = "delivery")]
+        if let Some(&index) = validated.get(&(entry.asset_id, entry.path.clone()))
+            && entry.message.contains(&diagnostics[index].message)
+        {
+            if !entry.dependency_chain.is_empty() {
+                diagnostics[index] = diagnostics[index]
+                    .clone()
+                    .with_dependency_chain(&entry.dependency_chain);
+            }
+            continue;
+        }
+        diagnostics.push(entry);
+    }
 }
 
 /// Importers used when checking a read-only project inventory.

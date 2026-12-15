@@ -120,7 +120,7 @@ fn unchanged_registered_components_resources_and_states_do_not_trigger_replay_ch
 struct StartupMessages(u64);
 
 #[test]
-fn initial_on_enter_message_commits_again_after_rewinding_to_tick_zero() {
+fn initial_on_enter_and_host_messages_commit_again_after_rewinding_to_tick_zero() {
     let mut app = app_with_input();
     app.insert_fixed_state(Phase::Ready)
         .unwrap()
@@ -153,12 +153,13 @@ fn initial_on_enter_message_commits_again_after_rewinding_to_tick_zero() {
         })
         .unwrap();
     let mut session = RollbackSession::new(config(), runner).unwrap();
+    assert_eq!(session.queue_fixed_message(Move(4)).unwrap(), NetTick(1));
     for tick in 1..=2 {
         submit_neutral(&mut session, tick);
         session.advance().unwrap();
         assert_eq!(
             session.app().world().resource::<StartupMessages>().0,
-            if tick == 2 { 7 } else { 0 }
+            if tick == 2 { 11 } else { 0 }
         );
     }
     assert_eq!(
@@ -167,9 +168,9 @@ fn initial_on_enter_message_commits_again_after_rewinding_to_tick_zero() {
             .unwrap(),
         Some(NetTick(1))
     );
-    assert_eq!(session.app().world().resource::<StartupMessages>().0, 7);
+    assert_eq!(session.app().world().resource::<StartupMessages>().0, 11);
     session.advance().unwrap();
-    assert_eq!(session.app().world().resource::<StartupMessages>().0, 7);
+    assert_eq!(session.app().world().resource::<StartupMessages>().0, 11);
 }
 
 fn write_input(app: &mut App, seat: InputSeatId, kind: InputEdgeKind) {

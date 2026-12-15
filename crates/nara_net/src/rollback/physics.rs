@@ -75,14 +75,11 @@ mod two_d {
         runner.track_component::<TilemapColliders2d>();
         runner.add_capture(|world, _| {
             let tiles = TilemapColliderCheckpoint2d::capture(world);
-            SavedWorld {
-                entities: tiles.entities().collect(),
-                restore: Box::new(move |world, _| {
-                    tiles
-                        .restore(world)
-                        .map_err(NetError::MissingCheckpointEntity)
-                }),
-            }
+            SavedWorld::custom(tiles.entities().collect(), move |world| {
+                tiles
+                    .restore(world)
+                    .map_err(NetError::MissingCheckpointEntity)
+            })
         });
         capture_components!(
             runner,
@@ -120,21 +117,18 @@ mod two_d {
             let checkpoint = world
                 .get_resource::<PhysicsWorld2d>()
                 .map(PhysicsWorld2d::capture_checkpoint);
-            SavedWorld {
-                entities: Vec::new(),
-                restore: Box::new(move |world, _| {
-                    if let Some(checkpoint) = &checkpoint {
-                        world.init_resource::<PhysicsWorld2d>();
-                        world
-                            .resource_mut::<PhysicsWorld2d>()
-                            .bypass_change_detection()
-                            .restore_checkpoint(checkpoint);
-                    } else {
-                        world.remove_resource::<PhysicsWorld2d>();
-                    }
-                    Ok(())
-                }),
-            }
+            SavedWorld::custom(Vec::new(), move |world| {
+                if let Some(checkpoint) = &checkpoint {
+                    world.init_resource::<PhysicsWorld2d>();
+                    world
+                        .resource_mut::<PhysicsWorld2d>()
+                        .bypass_change_detection()
+                        .restore_checkpoint(checkpoint);
+                } else {
+                    world.remove_resource::<PhysicsWorld2d>();
+                }
+                Ok(())
+            })
         });
     }
 
@@ -207,10 +201,7 @@ mod two_d {
 #[cfg(feature = "physics-3d")]
 mod three_d {
     use nara_physics3d::{AuthoredCollider, prelude::*};
-    use nara_scene_data::{
-        SpatialDiscontinuity,
-        components::{Collider3dSource, MeshCollider3d, ModelScene3dSource},
-    };
+    use nara_scene_data::components::{Collider3dSource, MeshCollider3d, ModelScene3dSource};
 
     use super::*;
     use crate::rollback::digest::entity_order;
@@ -252,7 +243,6 @@ mod three_d {
             return;
         }
         runner.support_checkpoint_resource::<PhysicsWorld3d>();
-        runner.register_scoped_capture::<SpatialDiscontinuity>(PartialEq::eq);
         runner.register_conditional_component_capture::<ModelScene3dSource>(
             PartialEq::eq,
             ModelScene3dSource::uses_convex_hull_set,
@@ -301,21 +291,18 @@ mod three_d {
             let checkpoint = world
                 .get_resource::<PhysicsWorld3d>()
                 .map(PhysicsWorld3d::capture_checkpoint);
-            SavedWorld {
-                entities: Vec::new(),
-                restore: Box::new(move |world, _| {
-                    if let Some(checkpoint) = &checkpoint {
-                        world.init_resource::<PhysicsWorld3d>();
-                        world
-                            .resource_mut::<PhysicsWorld3d>()
-                            .bypass_change_detection()
-                            .restore_checkpoint(checkpoint);
-                    } else {
-                        world.remove_resource::<PhysicsWorld3d>();
-                    }
-                    Ok(())
-                }),
-            }
+            SavedWorld::custom(Vec::new(), move |world| {
+                if let Some(checkpoint) = &checkpoint {
+                    world.init_resource::<PhysicsWorld3d>();
+                    world
+                        .resource_mut::<PhysicsWorld3d>()
+                        .bypass_change_detection()
+                        .restore_checkpoint(checkpoint);
+                } else {
+                    world.remove_resource::<PhysicsWorld3d>();
+                }
+                Ok(())
+            })
         });
     }
 

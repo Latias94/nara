@@ -90,7 +90,7 @@ pub mod prelude {
     #[cfg(feature = "bake-3d")]
     pub use crate::{
         RerecastTileBaker,
-        bake::{NavBake3dGeometry, NavBake3dSettings},
+        bake::{NavBake3dGeometry, NavBake3dSettings, NavBakeError, NavBakeRegion},
     };
 }
 

@@ -88,9 +88,12 @@ impl Plugin for AudioPlugin {
         register_loaders(app)?;
         register_schemas(app)?;
         #[cfg(feature = "scene-runtime")]
-        if app.has_plugin(nara_scene::SCENE_PLUGIN_ID) {
-            register_clip_source(app)?;
-        }
+        nara_scene::register_scene_dependency_kinds::<crate::AudioClipSource>(
+            app,
+            |source, visit| {
+                source.visit_asset_links(visit);
+            },
+        )?;
         app.add_systems(
             CoreStage::First,
             (sync_gameplay_pause, sync_player_clocks, sync_stream_clocks),
@@ -128,15 +131,6 @@ impl Plugin for AudioPlugin {
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
         register_loaders(app)?;
         register_schemas(app)?;
-        // Build registers the clip source when ScenePlugin was installed first.
-        #[cfg(feature = "scene-runtime")]
-        if app
-            .installed_plugins()
-            .skip_while(|plugin| plugin.id != AUDIO_PLUGIN_ID)
-            .any(|plugin| plugin.id == nara_scene::SCENE_PLUGIN_ID)
-        {
-            register_clip_source(app)?;
-        }
         Ok(())
     }
 }
@@ -144,6 +138,7 @@ impl Plugin for AudioPlugin {
 macro_rules! audio_components {
     ($visit:ident) => {
         $visit!(
+            crate::AudioClipSource,
             AudioStreamPlayer,
             AudioOcclusion,
             AudioOcclusion3d,
@@ -152,7 +147,7 @@ macro_rules! audio_components {
     };
 }
 
-/// Returns the built-in audio authoring catalog for streaming and occlusion.
+/// Returns the built-in audio authoring catalog for clips, streams, and occlusion.
 pub fn builtin_audio_schemas()
 -> Result<Vec<nara_reflect::ComponentSchema>, nara_reflect::ComponentCodecError> {
     use nara_reflect::Schema as _;
@@ -181,25 +176,6 @@ fn register_schemas(app: &mut App) -> Result<(), PluginError> {
     }
     audio_components!(register);
     Ok(())
-}
-
-#[cfg(feature = "scene-runtime")]
-fn register_clip_source(app: &mut App) -> Result<(), PluginError> {
-    use nara_asset::{AssetProductRef, NpakEntryKind};
-    use nara_scene::{RegisterSceneComponent as _, register_scene_dependency_kinds};
-
-    app.register_scene_component::<crate::AudioClipSource>()
-        .map_err(|error| PluginError::SetupFailed {
-            plugin: AUDIO_PLUGIN_ID,
-            message: error.to_string(),
-        })?;
-    register_scene_dependency_kinds(app, |source: &crate::AudioClipSource, visit| {
-        visit(
-            "clip",
-            AssetProductRef::primary(source.clip),
-            NpakEntryKind::Audio,
-        );
-    })
 }
 
 fn register_loaders(app: &mut App) -> Result<(), PluginError> {

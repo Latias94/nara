@@ -1,6 +1,87 @@
 use super::*;
 
 #[test]
+fn builtin_audio_clip_source_cooks_and_spawns_from_the_archive() {
+    use nara_app::App;
+    use nara_asset::{AssetAppExt, AssetPlugin};
+    use nara_audio::{AudioClipSource, AudioPlugin};
+    use nara_reflect::ComponentRegistryPlugin;
+    use nara_scene::authoring::SceneEntity;
+    use nara_scene::cooked::boot::open_scene_archive;
+    use nara_scene::{SceneInstantiateOptions, SceneManager, ScenePlugin, instantiate_scene_sync};
+
+    const SCENE: &str = "0193a100-6666-7000-8000-000000000021";
+    const CLIP: &str = "0193a100-6666-7000-8000-000000000022";
+    const ENTITY: &str = "0193a100-6666-7000-8000-000000000023";
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let assets = root.join("assets");
+    fs::create_dir(&assets).unwrap();
+    fs::write(root.join("nara.toml"), format!(
+        "[project]\nname = 'Audio preview'\nversion = '0.1.0'\n[delivery]\nscenes = ['{SCENE}']\n",
+    )).unwrap();
+    fs::write(
+        assets.join("cue.wav"),
+        include_bytes!("../../../../../examples/assets/pickup.wav"),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("cue.wav.meta"),
+        format!(r#"AssetMeta(id: "{CLIP}", importer: "nara.audio", settings: ())"#,),
+    )
+    .unwrap();
+    let source = AudioClipSource {
+        clip: CLIP.parse().unwrap(),
+        bus: "sfx".into(),
+        volume: 1.0,
+        looping: false,
+        autoplay: false,
+        spatial: false,
+    };
+    let mut document = SceneDocument::new(SCENE.parse().unwrap());
+    let entity_id = ENTITY.parse().unwrap();
+    let mut entity = SceneEntity::new(entity_id, "Cue");
+    entity.set(&source).unwrap();
+    document.entities.push(entity);
+    let schemas = crate::schema::scene_schemas(&ComponentSchemaCatalog::default()).unwrap();
+    document
+        .write_with(assets.join("level.scene.ron"), &schemas)
+        .unwrap();
+    fs::write(
+        assets.join("level.scene.ron.meta"),
+        format!(r#"AssetMeta(id: "{SCENE}", importer: "nara.scene", settings: ())"#,),
+    )
+    .unwrap();
+
+    let report = cook_project(root, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        ComponentRegistryPlugin,
+        ScenePlugin,
+        AudioPlugin::mock(),
+    ))
+    .unwrap();
+    app.set_asset_source(open_scene_archive(report.archive).unwrap())
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let spawned = instantiate_scene_sync(
+        world,
+        SCENE.parse().unwrap(),
+        SceneInstantiateOptions::default(),
+    )
+    .unwrap();
+    assert!(spawned.skipped_components.is_empty());
+    assert!(spawned.skipped_dependencies.is_empty());
+    let entity = world
+        .resource::<SceneManager>()
+        .entities(spawned.instance)
+        .unwrap()[&entity_id];
+    assert_eq!(world.get::<AudioClipSource>(entity), Some(&source));
+}
+
+#[test]
 fn wave6_loc_table_audiomix_and_nimg_v1_cook_and_pack_end_to_end() {
     use nara_app::App;
     use nara_asset::{

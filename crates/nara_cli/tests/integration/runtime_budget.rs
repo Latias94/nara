@@ -1216,6 +1216,10 @@ fn cli_runs_only_trusted_budget_probes_and_requires_a_successful_capture() {
 #[cfg(feature = "delivery")]
 #[test]
 fn cli_runs_perf_capture_and_live_budget_with_the_same_helper() {
+    use nara_cook::{
+        delivery::cook_capture_archive, process::ProjectTrust, project::read_manifest_config,
+    };
+
     const SCENE: &str = "0193f300-657f-7000-8000-000000000101";
     let root =
         fixture("[verify.budget]\nmax_entities = 25\n[delivery]\nscenes = ['chosen.scene.ron']\n");
@@ -1236,8 +1240,22 @@ fn cli_runs_perf_capture_and_live_budget_with_the_same_helper() {
         format!(r#"AssetMeta(id: "{SCENE}", importer: "nara.scene", settings: ())"#),
     )
     .unwrap();
+    let (archive, _) = cook_capture_archive(
+        root,
+        read_manifest_config(root).unwrap(),
+        SCENE.parse().unwrap(),
+        ProjectTrust::Untrusted,
+        || false,
+        |_| {},
+    )
+    .unwrap();
+    let archive = fs::read(archive).unwrap();
+    let archive_hash = blake3::hash(&archive).to_hex().to_string();
+    fs::write(root.join("expected-capture.npak"), archive).unwrap();
+    let image = include_bytes!("../../../../reference-game/assets/power-cell.png");
+    fs::write(root.join("capture-fixture.png"), image).unwrap();
     let mut view = json!({
-        "out":"__capture_out__", "image_blake3":"1".repeat(64),
+        "out":"__capture_out__", "image_blake3":blake3::hash(image).to_hex().to_string(),
         "camera":{"source":"authored","order":0,"viewport":{"x":0,"y":0,"width":320,"height":180},
             "dimension":"2d","center":[0,0],"zoom":1,"viewport_height":180,
             "world_from_camera":[1,0,0,1,0,0],"world_to_clip":[1,0,0,0,1,0,0,0,1]},
@@ -1249,7 +1267,7 @@ fn cli_runs_perf_capture_and_live_budget_with_the_same_helper() {
     capture.as_object_mut().unwrap().extend(
         json!({
             "ok":true, "schema_version":1, "diagnostics":[],
-            "scene_id":SCENE,"scene_path":"chosen.scene.ron","archive_blake3":"0".repeat(64),
+            "scene_id":SCENE,"scene_path":"chosen.scene.ron","archive_blake3":archive_hash,
             "width":320,"height":180,"steps":1,"frames":3,"fixed_dt_ns":16666667,
             "color_conversion":"srgb-straight","default_light_applied":false,
             "adapter":{"name":"Fixture","backend":"vulkan","device_type":"integrated_gpu",
@@ -1301,6 +1319,7 @@ fn cli_runs_perf_capture_and_live_budget_with_the_same_helper() {
     );
     assert_eq!(report["perf"]["max_draw_calls"], 4);
     assert_eq!(report["perf"]["max_frame_ns"], 200);
+    assert_eq!(report["perf"]["capture_archives"][SCENE], archive_hash);
     assert_eq!(report["budget"]["checks"][0]["observed"], 11);
     assert!(root.join("perf-probe-ran").exists());
     assert_eq!(

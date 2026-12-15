@@ -7,7 +7,10 @@ fn cancellation_notification_targets_the_matching_request() {
         {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}\n\
         {\"jsonrpc\":\"2.0\",\"id\":\"next\",\"method\":\"tools/call\"}\n\
         {\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n");
-    read_calls(input, send, &AtomicBool::new(false)).unwrap();
+    read_calls(input, send, &AtomicBool::new(false), |_, _| {
+        panic!("unexpected rejected request")
+    })
+    .unwrap();
     let received: Vec<_> = receive.into_iter().collect();
     assert_eq!(received.len(), 2);
     assert!(received[0].1.load(Ordering::Relaxed));
@@ -22,6 +25,101 @@ fn cancellation_notification_targets_the_matching_request() {
         },
     );
     assert_eq!(result.value["diagnostics"][0]["code"], "nara.mcp.cancelled");
+}
+
+#[test]
+fn cancellation_passes_a_saturated_request_queue() {
+    let (send, receive) = mpsc::sync_channel(1);
+    let input = io::Cursor::new(b"\
+        {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}\n\
+        {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\"}\n\
+        {\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n");
+    let (done, result) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut output = Vec::new();
+        read_calls(input, send, &AtomicBool::new(false), |id, error| {
+            rpc::send_error(&mut output, &id, error)
+        })
+        .unwrap();
+        done.send(output).unwrap();
+    });
+    // Keep the queue full until the reader has consumed the cancellation notification.
+    let output = result.recv_timeout(Duration::from_secs(5)).unwrap();
+    reader.join().unwrap();
+    let reply: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(reply["id"], 2);
+    assert_eq!(reply["error"]["code"], -32001);
+    let (call, cancelled) = receive.recv().unwrap();
+    assert_eq!(call.ok().unwrap().id, Some(json!(1)));
+    assert!(cancelled.load(Ordering::Relaxed));
+}
+
+#[test]
+fn already_cancelled_check_never_writes_a_sidecar() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    std::fs::write(
+        root.join("nara.toml"),
+        "[project]\nname = 'MCP fixture'\nversion = '1.0.0'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = 'mcp-fixture'\nversion = '1.0.0'\n",
+    )
+    .unwrap();
+    std::fs::create_dir(root.join("assets")).unwrap();
+    std::fs::write(root.join("assets/ordinary.bin"), b"fixture").unwrap();
+    let options = McpOptions {
+        trusted: true,
+        ..Default::default()
+    };
+    let mut session = Session {
+        project: root,
+        options: &options,
+        editor_ipc_dir: None,
+        lifecycle: Lifecycle::Ready,
+        cooldowns: BTreeMap::new(),
+    };
+    let input = io::Cursor::new(b"\
+        {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"nara_check\",\"arguments\":{\"fix_sidecars\":true}}}\n\
+        {\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n");
+    let (send, receive) = mpsc::sync_channel(1);
+    let shutdown = AtomicBool::new(false);
+    read_calls(input, send, &shutdown, |_, _| {
+        panic!("unexpected rejected request")
+    })
+    .unwrap();
+    let (call, cancelled) = receive.recv().unwrap();
+    let mut response = Vec::new();
+    session
+        .handle(call.ok().unwrap(), &cancelled, &shutdown, &mut response)
+        .unwrap();
+    let reply: Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(
+        reply["result"]["structuredContent"]["diagnostics"][0]["code"],
+        "nara.mcp.cancelled"
+    );
+    assert!(!root.join("assets/ordinary.bin.meta").exists());
+
+    #[cfg(feature = "delivery")]
+    {
+        let control = ToolControl::new(&shutdown, TOOL_TIMEOUT);
+        session.call_tool(Tool::Check, json!({"fix_sidecars":true}), &control);
+        assert!(root.join("assets/ordinary.bin.meta").is_file());
+    }
+}
+
+#[test]
+fn shutdown_guard_signals_the_reader_on_unwind() {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let result = std::panic::catch_unwind(|| {
+        let _shutdown = ShutdownOnDrop(Arc::clone(&shutdown));
+        panic!("session handler panic");
+    });
+    assert!(result.is_err());
+    assert!(shutdown.load(Ordering::Relaxed));
 }
 
 #[test]

@@ -63,7 +63,8 @@ pub use spatial::{
 };
 
 pub use nara_scene_data::{
-    DespawnAfter, Easing, EntityIdentity, EntityOrderKey, Name, SpatialDiscontinuity, Tags,
+    DespawnAfter, Easing, EntityIdentity, EntityOrderKey, MAX_SOURCE_DOCUMENT_BYTES, Name,
+    SpatialDiscontinuity, Tags,
 };
 #[cfg(feature = "runtime")]
 pub use runtime::tilemap::{ResolveTilemapAssets, TilemapAsset, install_tilemap_resolution};

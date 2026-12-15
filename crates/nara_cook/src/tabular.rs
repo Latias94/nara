@@ -22,7 +22,7 @@ impl TabularFormat {
 
     pub(crate) const fn importer(self) -> &'static str {
         match self {
-            Self::TableCsv => "nara.csv-table",
+            Self::TableCsv => TableSettings::IMPORTER,
             Self::LocaleCsv => "nara.csv-loc",
             Self::LocalePo => "nara.po-loc",
         }
@@ -44,33 +44,11 @@ impl TabularFormat {
 
     pub(crate) fn validate(self, bytes: &[u8], meta: &AssetMeta) -> Result<(), ImportError> {
         match self {
-            Self::TableCsv => parse_table(bytes, meta).map(drop),
+            Self::TableCsv => table::parse_csv_table_asset(bytes, meta).map(drop),
             Self::LocaleCsv => parse_locale(bytes, meta, loc::parse_csv_localization).map(drop),
             Self::LocalePo => parse_locale(bytes, meta, loc::parse_po_localization).map(drop),
         }
     }
-}
-
-pub(crate) fn parse_table(
-    bytes: &[u8],
-    meta: &AssetMeta,
-) -> Result<table::DataTableSource, ImportError> {
-    let settings: TableSettings = meta
-        .settings()
-        .map_err(|error| invalid_settings(TabularFormat::TableCsv, error))?;
-    let schema = match settings.columns {
-        Some(columns) => table::CsvTableSchema::Explicit {
-            table_id: &settings.table_id,
-            primary_key: &settings.primary_key,
-            columns,
-        },
-        None => table::CsvTableSchema::Infer {
-            table_id: &settings.table_id,
-            primary_key: &settings.primary_key,
-        },
-    };
-    let text = std::str::from_utf8(bytes).map_err(ImportError::adapter)?;
-    table::parse_csv_table(text, schema).map_err(ImportError::adapter)
 }
 
 pub(crate) type LocaleParser =

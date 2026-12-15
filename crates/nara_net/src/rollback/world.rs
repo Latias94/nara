@@ -10,7 +10,7 @@ use nara_core::DeterministicRng;
 use nara_ecs::{Component, Entity, Resource, World, bevy_ecs::component::ComponentId};
 use nara_input::{
     ActionBuffer, ActionBufferSnapshot, ActionMaps, ActionState, FixedActionState,
-    FixedInputOverride, RecordedActions, replay::FixedInputReplay,
+    FixedInputOverride, INPUT_PLUGIN_ID, RecordedActions, replay::FixedInputReplay,
 };
 use nara_reflect::Schema;
 use nara_scene_data::spatial::WorldOriginOffset3d;
@@ -34,21 +34,44 @@ impl Default for RollbackRng {
     }
 }
 
-type RestoreWorld =
-    Box<dyn Fn(&mut World, &RestoreEntities<'_>) -> Result<(), NetError> + Send + Sync>;
+type RestoreWorld = Box<
+    dyn Fn(&mut World, &RestoreEntities<'_>, RestorePhase) -> Result<(), NetError> + Send + Sync,
+>;
 type Capture = Box<dyn Fn(&World, &EntityScope) -> SavedWorld>;
 type WriteDigest = Box<dyn Fn(&App, &EntityScope, &mut CanonicalDigest) -> Result<(), NetError>>;
 type ResolveComponent = fn(&World) -> Option<ComponentId>;
 
-pub(super) struct RestoreEntities<'a> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestorePhase {
+    Write,
+    Prune,
+    Verify,
+}
+
+struct RestoreEntities<'a> {
     checkpoint: &'a [Entity],
     extra: &'a [Entity],
     tracked: &'a HashMap<TypeId, ResolveComponent>,
 }
 
 pub(super) struct SavedWorld {
-    pub(super) entities: Vec<Entity>,
-    pub(super) restore: RestoreWorld,
+    entities: Vec<Entity>,
+    restore: RestoreWorld,
+}
+
+impl SavedWorld {
+    pub(super) fn custom(
+        entities: Vec<Entity>,
+        restore: impl Fn(&mut World) -> Result<(), NetError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            entities,
+            restore: Box::new(move |world, _, phase| match phase {
+                RestorePhase::Write => restore(world),
+                RestorePhase::Prune | RestorePhase::Verify => Ok(()),
+            }),
+        }
+    }
 }
 
 /// Checkpoint at a completed fixed boundary in the originating app.
@@ -62,6 +85,18 @@ pub struct RollbackCheckpoint {
     saved: Vec<SavedWorld>,
 }
 
+impl RollbackCheckpoint {
+    fn validate_entities(&self, world: &World) -> Result<(), NetError> {
+        let saved_entities = self.saved.iter().flat_map(|part| &part.entities);
+        for &entity in self.entities.iter().chain(saved_entities) {
+            if !world.entities().contains_spawned(entity) {
+                return Err(NetError::MissingCheckpointEntity(entity));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Drives an app's fixed schedules using only the supplied input. Simulation systems own their
 /// gameplay data in registered components, resources, or fixed states. Keep entities referred
 /// to by retained checkpoints alive. Use registered components to represent the active state of
@@ -70,6 +105,7 @@ pub struct RollbackCheckpoint {
 ///
 /// Restore preserves Bevy change ticks for equal registered values and fixed states. Inserting a
 /// missing value, removing an extra one, or replacing a different value is an ordinary ECS edit.
+/// Component hooks must let the managed values and component presence converge to the checkpoint.
 /// Bevy's world and system change-detection cursors keep advancing during resimulation. Use explicit
 /// checkpointed state for gameplay that depends on historical changes or removals.
 pub struct RollbackWorldRunner {
@@ -99,7 +135,8 @@ impl RollbackWorldRunner {
     ) -> Result<Self, NetError> {
         app.init_resource::<RollbackRng>()?;
         app.initialize_simulation().map_err(Box::new)?;
-        if !app.world().contains_resource::<ActionMaps>()
+        if !app.has_plugin(INPUT_PLUGIN_ID)
+            || !app.world().contains_resource::<ActionMaps>()
             || !app.world().contains_resource::<ActionState>()
             || !app.world().contains_resource::<FixedActionState>()
             || !app.world().contains_resource::<ActionBuffer>()
@@ -251,17 +288,14 @@ impl RollbackWorldRunner {
         self.support_checkpoint_resource::<R>();
         self.add_capture(move |world, _| {
             let saved = world.get_resource::<R>().map(capture);
-            SavedWorld {
-                entities: Vec::new(),
-                restore: Box::new(move |world, _| {
-                    if let Some(value) = &saved {
-                        restore(world, value);
-                    } else {
-                        world.remove_resource::<R>();
-                    }
-                    Ok(())
-                }),
-            }
+            SavedWorld::custom(Vec::new(), move |world| {
+                if let Some(value) = &saved {
+                    restore(world, value);
+                } else {
+                    world.remove_resource::<R>();
+                }
+                Ok(())
+            })
         });
         Ok(self)
     }
@@ -319,12 +353,7 @@ impl RollbackWorldRunner {
 
     pub fn restore_checkpoint(&mut self, checkpoint: &RollbackCheckpoint) -> Result<(), NetError> {
         let world = self.app.world();
-        let saved_entities = checkpoint.saved.iter().flat_map(|part| &part.entities);
-        for &entity in checkpoint.entities.iter().chain(saved_entities) {
-            if !world.entities().contains_spawned(entity) {
-                return Err(NetError::MissingCheckpointEntity(entity));
-            }
-        }
+        checkpoint.validate_entities(world)?;
         let saved: HashSet<_> = checkpoint.entities.iter().copied().collect();
         let mut extra = self.scope_seeds();
         extra.retain(|entity| !saved.contains(entity));
@@ -352,9 +381,18 @@ impl RollbackWorldRunner {
                 .resource_mut::<ActionBuffer>()
                 .restore(&checkpoint.buffer);
         }
-        for part in &checkpoint.saved {
-            (part.restore)(world, &scope)?;
+        // Inserting any saved component can implicitly insert its required components.
+        // Finish all writes before deciding which managed components to remove.
+        for phase in [
+            RestorePhase::Write,
+            RestorePhase::Prune,
+            RestorePhase::Verify,
+        ] {
+            for part in &checkpoint.saved {
+                (part.restore)(world, &scope, phase)?;
+            }
         }
+        checkpoint.validate_entities(world)?;
         spatial::restore_host_origin(world, &saved, live_origin, checkpoint.origin);
         Ok(())
     }
@@ -538,8 +576,8 @@ impl RollbackWorldRunner {
             .insert(TypeId::of::<T>(), World::component_id::<T>);
     }
 
-    /// Runs after component and resource restores so required components cannot repopulate
-    /// spatial state that was absent at the checkpoint.
+    /// Captures spatial state only for entities already in scope. Restores its values after
+    /// subsystem checkpoints, which can reattach retained children or change their flags.
     pub(super) fn register_scoped_capture<T: Component + Clone>(
         &mut self,
         equal: fn(&T, &T) -> bool,
@@ -565,13 +603,10 @@ impl RollbackWorldRunner {
         if self.checkpoint_resources.insert(TypeId::of::<R>()) {
             self.add_capture(|world, _| {
                 let value = world.get_resource::<R>().cloned();
-                SavedWorld {
-                    entities: Vec::new(),
-                    restore: Box::new(move |world, _| {
-                        restore_resource(world, value.as_ref());
-                        Ok(())
-                    }),
-                }
+                SavedWorld::custom(Vec::new(), move |world| {
+                    restore_resource(world, value.as_ref());
+                    Ok(())
+                })
             });
         }
     }
@@ -633,38 +668,58 @@ fn save_components<T: Component + Clone>(
     let saved: HashSet<_> = rows.iter().map(|row| row.0).collect();
     SavedWorld {
         entities: Vec::new(),
-        restore: Box::new(move |world, scope| {
-            for &entity in scope.checkpoint {
-                if world.get::<RollbackLocal>(entity).is_none()
-                    && world.get::<T>(entity).is_some()
-                    && !saved.contains(&entity)
-                {
-                    world.entity_mut(entity).remove::<T>();
+        restore: Box::new(move |world, scope, phase| {
+            if phase != RestorePhase::Prune {
+                for (entity, value) in &rows {
+                    let entity = *entity;
+                    if world.get::<RollbackLocal>(entity).is_some()
+                        || world
+                            .get::<T>(entity)
+                            .is_some_and(|current| equal(current, value))
+                    {
+                        continue;
+                    }
+                    let mut entity_mut = world
+                        .get_entity_mut(entity)
+                        .map_err(|_| NetError::MissingCheckpointEntity(entity))?;
+                    if phase == RestorePhase::Verify {
+                        return Err(component_restore_mismatch::<T>(entity));
+                    }
+                    entity_mut.insert(value.clone());
                 }
             }
-            let tracked = scope.tracked.contains_key(&TypeId::of::<T>());
-            if tracked || tracks.is_some() {
-                for &entity in scope.extra {
+            if phase != RestorePhase::Write {
+                let tracked = scope.tracked.contains_key(&TypeId::of::<T>());
+                let absent = scope
+                    .checkpoint
+                    .iter()
+                    .filter(|entity| !saved.contains(*entity));
+                let extra = scope.extra.iter().filter(|_| tracked || tracks.is_some());
+                for (&entity, from_checkpoint) in absent
+                    .map(|entity| (entity, true))
+                    .chain(extra.map(|entity| (entity, false)))
+                {
                     if world.get::<RollbackLocal>(entity).is_none()
                         && world.get::<T>(entity).is_some_and(|value| {
-                            tracked || tracks.is_some_and(|tracks| tracks(value))
+                            from_checkpoint || tracked || tracks.is_some_and(|tracks| tracks(value))
                         })
                     {
+                        if phase == RestorePhase::Verify {
+                            return Err(component_restore_mismatch::<T>(entity));
+                        }
                         world.entity_mut(entity).remove::<T>();
                     }
                 }
             }
-            for (entity, value) in &rows {
-                if world.get::<RollbackLocal>(*entity).is_none()
-                    && !world
-                        .get::<T>(*entity)
-                        .is_some_and(|current| equal(current, value))
-                {
-                    world.entity_mut(*entity).insert(value.clone());
-                }
-            }
             Ok(())
         }),
+    }
+}
+
+fn component_restore_mismatch<T>(entity: Entity) -> NetError {
+    NetError::ComponentRestoreMismatch {
+        entity,
+        component: type_name::<T>(),
     }
 }
 

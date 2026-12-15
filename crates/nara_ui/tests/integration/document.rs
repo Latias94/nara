@@ -157,6 +157,116 @@ fn binary_patch_keeps_nodes_focus_data_and_queued_actions_on_settlement_failure(
 }
 
 #[test]
+fn embedded_binary_mount_binds_externs_and_emits_declared_actions() {
+    let mut document = UiDocument::from_fretb(CONTROL_RELOAD, "Hud").unwrap();
+    let rows = document.data().find_path("rows").unwrap();
+    let label = document.data().find_path("label").unwrap();
+    assert!(document.data_mut().set(rows, vec![UiValue::I64(1)].into()));
+    assert!(document.data_mut().set(label, UiValue::Str("Ready".into())));
+    document
+        .prepare(ViewportMetrics::new([320.0, 240.0]), 1.0, 0.0)
+        .unwrap();
+    let button = document
+        .tree()
+        .find_by_key(document.root(), "previous")
+        .unwrap();
+    document.set_focus(Some(button));
+    assert!(document.dispatch(press(KeyCode::Enter)).consumed);
+    assert!(matches!(
+        document.drain_actions().as_slice(),
+        [UiAction::Trigger { source, action, .. }]
+            if *source == button && document.data().action_interner().resolve(*action) == Some("hud.pulse")
+    ));
+
+    let mut restricted = UiDocument::from_fretb_with_bindings(
+        CONTROL_RELOAD,
+        "Hud",
+        FretHostBindings {
+            externs: vec!["label".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(restricted.data().find_path("label").is_some());
+    assert!(restricted.data().find_path("rows").is_none());
+    restricted
+        .prepare(ViewportMetrics::new([320.0, 240.0]), 1.0, 0.0)
+        .unwrap();
+    let button = restricted
+        .tree()
+        .find_by_key(restricted.root(), "previous")
+        .unwrap();
+    restricted.set_focus(Some(button));
+    restricted.dispatch(press(KeyCode::Enter));
+    assert_eq!(
+        restricted.publish_actions().unwrap().into_actions().count(),
+        0
+    );
+}
+
+#[test]
+fn runtime_load_rejects_colliding_audio_links_before_decoding_them() {
+    use nara_app::App;
+    use nara_asset::{
+        AssetAppExt, AssetLoadError, AssetPlugin, AssetProductRef, AssetSourcePath, NpakEntryKind,
+        RuntimeAssetMode, RuntimeAssetSource,
+        fret::{FretAssetLink, FretDocumentAsset},
+        load_asset_product_sync,
+        source::{MemoryAssetSource, asset_id_path},
+    };
+    use nara_input::InputPlugin;
+    use nara_ui::{UiDocumentAsset, UiPlugin};
+
+    let id = "0193a100-1111-7000-8000-000000000251".parse().unwrap();
+    let audio = AssetProductRef::primary("0193a100-1111-7000-8000-000000000252".parse().unwrap());
+    let links = ["audio/click.ogg", "assets/audio/click.wav"]
+        .into_iter()
+        .map(|name| {
+            (
+                AssetSourcePath::new(name).unwrap(),
+                FretAssetLink {
+                    product: audio,
+                    kind: NpakEntryKind::Audio,
+                },
+            )
+        })
+        .collect();
+    let cooked = FretDocumentAsset::new(
+        include_bytes!("../fixtures/simple.fretb").as_slice().into(),
+        Default::default(),
+        Default::default(),
+        links,
+    )
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
+    let mut files = MemoryAssetSource::new();
+    files.insert(&asset_id_path(id), cooked).unwrap();
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, InputPlugin, UiPlugin))
+        .unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
+        RuntimeAssetMode::Cooked,
+        files,
+        [(id, NpakEntryKind::FretBundle)],
+    ))
+    .unwrap();
+
+    let error = load_asset_product_sync::<UiDocumentAsset>(
+        app.world_mut().unwrap(),
+        AssetProductRef::primary(id),
+    )
+    .unwrap_err();
+    let AssetLoadError::Decode { source, .. } = error else {
+        panic!("expected a typed bundle decode error: {error}");
+    };
+    assert!(matches!(
+        source.downcast_ref::<UiAssetError>(),
+        Some(UiAssetError::AudioCueCollision { name, .. }) if name == "audio/click"
+    ));
+}
+
+#[test]
 fn explicit_binary_host_bindings_require_declared_keys() {
     for name in ["hud.pusle", "hud.missing"] {
         let error = UiDocument::from_fretb_with_bindings(

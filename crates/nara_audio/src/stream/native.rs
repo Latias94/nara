@@ -1,11 +1,12 @@
 use std::{
     cell::UnsafeCell,
     mem::MaybeUninit,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    thread::{self, Thread},
+    thread::{self, JoinHandle, Thread},
 };
 
 use kira::{
@@ -21,6 +22,105 @@ use super::{
 
 const BATCH_FRAMES: usize = 1_024;
 const QUEUED_BATCHES: usize = 16;
+const MAX_DECODER_THREADS: usize = 64;
+
+static DECODER_THREADS: Mutex<DecoderThreads> = Mutex::new(DecoderThreads {
+    workers: Vec::new(),
+    reaper: None,
+    joining: false,
+});
+
+struct DecoderThreads {
+    workers: Vec<DecoderThread>,
+    reaper: Option<Thread>,
+    joining: bool,
+}
+
+struct DecoderThread {
+    handle: JoinHandle<()>,
+    state: Arc<DecoderState>,
+}
+
+#[derive(Default)]
+struct DecoderState {
+    stopping: AtomicBool,
+    panicked: AtomicBool,
+    exited: AtomicBool,
+}
+
+struct DecoderExit<'a> {
+    state: &'a DecoderState,
+    reaper: Thread,
+}
+
+impl Drop for DecoderExit<'_> {
+    fn drop(&mut self) {
+        self.state.exited.store(true, Ordering::Release);
+        self.reaper.unpark();
+    }
+}
+
+fn spawn_decoder(
+    state: &Arc<DecoderState>,
+    run: impl FnOnce(&DecoderState) + Send + 'static,
+) -> Result<Thread, AudioStreamError> {
+    let mut threads = DECODER_THREADS.lock().unwrap();
+    if threads.workers.len() + usize::from(threads.joining) >= MAX_DECODER_THREADS {
+        return Err(AudioStreamError::DecoderCapacity {
+            limit: MAX_DECODER_THREADS,
+        });
+    }
+    let reaper = if let Some(reaper) = &threads.reaper {
+        reaper.clone()
+    } else {
+        // The single supervisor lives for the process. Decoder handles stay under its ownership.
+        let reaper = thread::Builder::new()
+            .name("nara-audio-stream-reaper".to_owned())
+            .spawn(reap_decoders)
+            .map_err(AudioStreamError::DecoderThread)?
+            .thread()
+            .clone();
+        threads.reaper = Some(reaper.clone());
+        reaper
+    };
+    let worker_state = Arc::clone(state);
+    let handle = thread::Builder::new()
+        .name("nara-audio-stream".to_owned())
+        .spawn(move || {
+            let _exit = DecoderExit {
+                state: &worker_state,
+                reaper,
+            };
+            run(&worker_state);
+        })
+        .map_err(AudioStreamError::DecoderThread)?;
+    let thread = handle.thread().clone();
+    threads.workers.push(DecoderThread {
+        handle,
+        state: Arc::clone(state),
+    });
+    Ok(thread)
+}
+
+fn reap_decoders() {
+    loop {
+        let mut threads = DECODER_THREADS.lock().unwrap();
+        let Some(index) = threads
+            .workers
+            .iter()
+            .position(|worker| worker.state.exited.load(Ordering::Acquire))
+        else {
+            drop(threads);
+            thread::park();
+            continue;
+        };
+        let worker = threads.workers.swap_remove(index);
+        threads.joining = true;
+        drop(threads);
+        let _ = worker.handle.join();
+        DECODER_THREADS.lock().unwrap().joining = false;
+    }
+}
 
 #[derive(Clone, Copy)]
 struct ReadRequest {
@@ -33,7 +133,7 @@ pub(super) struct NativeWindow {
     request: ReadRequest,
     requests: CommandWriter<ReadRequest>,
     batches: Consumer,
-    running: Arc<AtomicBool>,
+    state: Arc<DecoderState>,
     worker: Thread,
     previous: Option<Pcm>,
     current: Option<Pcm>,
@@ -177,13 +277,16 @@ impl SampleWindow for NativeWindow {
         let window = DecodedWindow::new(decoder, range)?;
         let (send, batches) = pcm_queue();
         let (requests, read_requests) = command_writer_and_reader();
-        let running = Arc::new(AtomicBool::new(true));
-        let active = Arc::clone(&running);
+        let state = Arc::new(DecoderState::default());
         let shared = Arc::clone(shared);
-        let worker = thread::Builder::new()
-            .name("nara-audio-stream".to_owned())
-            .spawn(move || prefetch(window, send, read_requests, &active, &shared))
-            .map_err(AudioStreamError::DecoderThread)?;
+        let worker = spawn_decoder(&state, move |state| {
+            if let Err(_panic) = catch_unwind(AssertUnwindSafe(|| {
+                prefetch(window, send, read_requests, &state.stopping, &shared);
+            })) {
+                shared.stage_error(AudioStreamError::DecoderPanicked);
+                state.panicked.store(true, Ordering::Release);
+            }
+        })?;
         Ok(Self {
             request: ReadRequest {
                 range,
@@ -191,8 +294,8 @@ impl SampleWindow for NativeWindow {
             },
             requests,
             batches,
-            running,
-            worker: worker.thread().clone(),
+            state,
+            worker,
             previous: None,
             current: None,
         })
@@ -211,13 +314,17 @@ impl SampleWindow for NativeWindow {
     }
 
     fn sample(&mut self, offset: u64, fraction: f32) -> Result<Option<Frame>, DecodeFailure> {
+        // A terminated worker cannot service any generation. The staged error is already visible.
+        if self.state.panicked.load(Ordering::Acquire) {
+            return Err(DecodeFailure::Staged);
+        }
         cubic_sample(self.request.range, offset, fraction, |index| {
             self.frame(index)
         })
     }
 
     fn stop(&self) {
-        self.running.store(false, Ordering::Release);
+        self.state.stopping.store(true, Ordering::Release);
         self.worker.unpark();
     }
 }
@@ -232,14 +339,14 @@ fn prefetch(
     mut window: DecodedWindow,
     mut send: Producer,
     mut requests: CommandReader<ReadRequest>,
-    running: &AtomicBool,
+    stopping: &AtomicBool,
     shared: &Shared,
 ) {
     let mut generation = 0;
     let mut offset = 0;
     let mut ended = false;
     let mut pending = None;
-    while running.load(Ordering::Acquire) {
+    while !stopping.load(Ordering::Acquire) {
         if let Some(request) = requests.read() {
             shared.discard_error();
             window.reset(request.range);
@@ -372,7 +479,7 @@ mod tests {
             },
             requests,
             batches,
-            running: Arc::new(AtomicBool::new(true)),
+            state: Arc::new(DecoderState::default()),
             worker: thread::current(),
             previous: None,
             current: None,

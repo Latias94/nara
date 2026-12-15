@@ -17,6 +17,47 @@ use super::{
     wire::{self, Column},
 };
 
+pub(super) fn validate_catalog(
+    scene: &CookedRows<'_>,
+    catalog: &ComponentSchemaCatalog,
+) -> Result<(), CookedSceneError> {
+    let component = crate::Name::COMPONENT_ID;
+    let name = crate::Name::type_schema()
+        .map_err(|source| CookedSceneError::Schema { component, source })?;
+    let mut schemas = BTreeMap::from([(wire::type_hash(component), &name)]);
+    for schema in catalog
+        .components()
+        .iter()
+        .filter(|schema| schema.supports_postcard())
+    {
+        let id = schema.id();
+        if id == name.id() {
+            continue;
+        }
+        if schemas
+            .insert(wire::type_hash(id.as_str()), schema)
+            .is_some()
+        {
+            return Err(CookedSceneError::CatalogSchemaMismatch {
+                component: id.clone(),
+            });
+        }
+    }
+    for column in &scene.columns {
+        let schema = schemas
+            .get(&column.type_hash)
+            .ok_or(CookedSceneError::MissingSchema {
+                type_hash: column.type_hash,
+            })?;
+        if column.schema_hash != *schema.postcard_schema_hash().as_bytes() {
+            return Err(CookedSceneError::CatalogSchemaMismatch {
+                component: schema.id().clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Native component decoders for a particular game. Extra registrations may be unused by a scene.
 #[derive(Clone, Default)]
 pub struct CookedRegistry {

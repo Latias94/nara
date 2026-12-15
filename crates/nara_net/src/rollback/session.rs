@@ -1,6 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    any::type_name,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+};
 
-use nara_app::AppFrameOutcome;
+use nara_app::{AppFrameOutcome, FixedEventLog};
+use nara_ecs::{Message, Messages, World};
 use nara_input::{InputSeatId, RecordedActions};
 
 use crate::{NetError, NetTick};
@@ -19,12 +23,15 @@ struct SimulatedTick {
     replay_buffer_clear: bool,
 }
 
+type HostFixedMessage = Box<dyn Fn(&mut World) -> Result<(), NetError> + Send + Sync>;
+
 /// Owns a fixed simulation timeline. Incoming input is confirmed by seat and tick. Batch
 /// confirmations from the same receive pass to restore once, at the earliest misprediction.
 pub struct RollbackSession {
     config: RollbackConfig,
     runner: RollbackWorldRunner,
     inputs: RollbackInputQueue,
+    host_messages: BTreeMap<NetTick, Vec<HostFixedMessage>>,
     local_capture: Option<(NetTick, BTreeMap<InputSeatId, RecordedActions>)>,
     history: VecDeque<SimulatedTick>,
     confirmed_through: NetTick,
@@ -41,6 +48,7 @@ impl RollbackSession {
             config,
             runner,
             inputs: RollbackInputQueue::new(config, tick)?,
+            host_messages: BTreeMap::new(),
             local_capture: None,
             history: VecDeque::new(),
             confirmed_through: tick,
@@ -59,9 +67,43 @@ impl RollbackSession {
         self.runner.app()
     }
 
-    /// Access the app for host work at the fixed boundary.
+    /// Access the app for input collection, presentation, and other host work at a fixed
+    /// boundary. Host writes to Bevy's fixed message buffers are unsupported because a rewind
+    /// restores those buffers from the simulation checkpoint. Use [`Self::queue_fixed_message`]
+    /// to record messages from the host on the session timeline.
     pub fn app_mut(&mut self) -> &mut nara_app::App {
         self.runner.app_mut()
+    }
+
+    /// Queues a host message for the next simulation tick, in the order it was queued. Install
+    /// the message with [`nara_app::App::add_rollback_message`] and read it by tick through
+    /// [`FixedEventLog`]. Supply equivalent messages at the same ticks on all peers.
+    pub fn queue_fixed_message<M: Message + Clone>(
+        &mut self,
+        message: M,
+    ) -> Result<NetTick, NetError> {
+        self.check_ready()?;
+        let tick = next_tick(self.current_tick())?;
+        let world = self.app().world();
+        let unregistered = || NetError::UnregisteredHostFixedMessage {
+            message: type_name::<M>(),
+        };
+        if !world.contains_resource::<FixedEventLog<M>>()
+            || !world.contains_resource::<Messages<M>>()
+        {
+            return Err(unregistered());
+        }
+        self.host_messages
+            .entry(tick)
+            .or_default()
+            .push(Box::new(move |world| {
+                world
+                    .get_resource_mut::<Messages<M>>()
+                    .ok_or_else(unregistered)?
+                    .write(message.clone());
+                Ok(())
+            }));
+        Ok(tick)
     }
 
     pub const fn current_tick(&self) -> NetTick {
@@ -123,6 +165,7 @@ impl RollbackSession {
             self.history.pop_front();
         }
         self.remote_digests.retain(|&tick, _| tick >= oldest);
+        self.host_messages.retain(|&tick, _| tick >= oldest);
         self.mark_confirmed();
         self.compare_digests()?;
         outcome.exit = self
@@ -151,13 +194,7 @@ impl RollbackSession {
         inputs: impl IntoIterator<Item = (InputSeatId, NetTick, RecordedActions)>,
     ) -> Result<Option<NetTick>, NetError> {
         self.check_ready()?;
-        let mut queue = self.inputs.clone();
-        let mut earliest: Option<NetTick> = None;
-        for (seat, tick, actions) in inputs {
-            if let Some(tick) = queue.confirm(seat, tick, actions)? {
-                earliest = Some(earliest.map_or(tick, |earliest| earliest.min(tick)));
-            }
-        }
+        let (mut queue, earliest) = self.inputs.with_confirmed(inputs)?;
         if let Some(tick) = earliest {
             let index = self.index(tick).ok_or(NetError::RollbackWindowExceeded {
                 tick,
@@ -264,10 +301,22 @@ impl RollbackSession {
         let before = self.runner.capture_checkpoint()?;
         let cleared =
             replay_buffer_clear.unwrap_or_else(|| self.runner.replay_buffer_clear_pending());
-        let result = self
-            .runner
-            .step_with_replay_buffer_clear(self.config.fixed_dt, input, replay_buffer_clear)
-            .and_then(|outcome| Ok((self.runner.canonical_digest()?, outcome)));
+        let result = (|| {
+            // The checkpoint precedes host injection, so rewinding to it can publish the
+            // same input once even when the app retains pending simulation messages.
+            if let Some(messages) = self.host_messages.get(&tick) {
+                let world = self.runner.app_mut().world_mut()?;
+                for write in messages {
+                    write(world)?;
+                }
+            }
+            let outcome = self.runner.step_with_replay_buffer_clear(
+                self.config.fixed_dt,
+                input,
+                replay_buffer_clear,
+            )?;
+            Ok((self.runner.canonical_digest()?, outcome))
+        })();
         let (local, outcome) = match result {
             Ok(result) => result,
             Err(error) => {
@@ -295,11 +344,10 @@ impl RollbackSession {
         tick: NetTick,
     ) -> Result<(), NetError> {
         let original = self.runner.capture_checkpoint()?;
-        self.runner
-            .restore_checkpoint(&self.history[index].before)?;
         let current = self.current_tick();
-        queue.invalidate_predictions_from(tick);
         let replayed = (|| {
+            self.runner
+                .restore_checkpoint(&self.history[index].before)?;
             let mut entries = Vec::new();
             let mut confirmed = self.confirmed_through;
             for at in tick.0..=current.0 {

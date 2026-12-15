@@ -35,6 +35,7 @@ nara_window = { workspace = true, optional = true, features = ["runtime"] }
 serde = { workspace = true, optional = true }
 swash = { workspace = true, optional = true }
 thiserror.workspace = true
+tracing = { workspace = true, optional = true }
 ttf-parser = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true, features = ["counters"] }
 
@@ -80,6 +81,7 @@ runtime = [
     "dep:nara_scene",
     "dep:nara_ui_derive",
     "dep:nara_window",
+    "dep:tracing",
 ]
 wgpu = [
     "runtime",

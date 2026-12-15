@@ -11,6 +11,7 @@ use nara_asset::{
     source::{ProjectAssetSource, SourceDirectory, StagedSourceFile},
 };
 use nara_core::{AssetId, vfs::DirAssetSource};
+use nara_manifest::ProjectDelivery;
 use serde::{Deserialize, Serialize};
 
 use super::GAME_ARCHIVE;
@@ -365,6 +366,8 @@ pub fn import_bake_model(
 #[serde(deny_unknown_fields)]
 pub(super) struct CookReceipt {
     asset_root: AssetSourcePath,
+    #[serde(default)]
+    delivery: Option<ProjectDelivery>,
     inputs: CookInputs,
 }
 
@@ -377,9 +380,14 @@ struct ArchiveReceipt {
 }
 
 impl CookReceipt {
-    pub(super) fn new(asset_root: &str, inputs: CookInputs) -> io::Result<Self> {
+    pub(super) fn new(
+        asset_root: &str,
+        delivery: Option<&ProjectDelivery>,
+        inputs: CookInputs,
+    ) -> io::Result<Self> {
         Ok(Self {
             asset_root: AssetSourcePath::new(asset_root).map_err(io::Error::other)?,
+            delivery: delivery.cloned(),
             inputs,
         })
     }
@@ -405,11 +413,23 @@ impl CookReceipt {
         writer.flush()?;
         drop(writer);
         staged.file().sync_all()?;
+        state.sync_entries()?;
         Ok(staged)
     }
 
     pub(super) fn verify_inputs(&self, project: &Path) -> io::Result<()> {
         let manifest = crate::project::read_manifest_config(project).map_err(io::Error::other)?;
+        self.inputs
+            .verify(project, &self.asset_root, &(&manifest.paths).into())
+    }
+
+    pub(super) fn verify_delivery(&self, project: &Path) -> io::Result<()> {
+        let manifest = crate::project::read_manifest_config(project).map_err(io::Error::other)?;
+        if self.delivery.is_none() || self.delivery != manifest.delivery {
+            return Err(invalid(
+                "the delivery profile changed since Cook or is absent from the receipt",
+            ));
+        }
         self.inputs
             .verify(project, &self.asset_root, &(&manifest.paths).into())
     }
@@ -425,12 +445,13 @@ impl CookReceipt {
 }
 
 pub(super) fn open(state: &SourceDirectory) -> io::Result<(File, File)> {
+    let archive = state.open_file(GAME_ARCHIVE)?;
     let file = state.open_file(ARCHIVE_RECEIPT).map_err(|error| {
         invalid(format!(
             "could not open the Cook freshness receipt ({error})"
         ))
     })?;
-    Ok((file, state.open_file(GAME_ARCHIVE)?))
+    Ok((file, archive))
 }
 
 pub(super) fn verify(
@@ -438,7 +459,7 @@ pub(super) fn verify(
     asset_root: &Path,
     file: File,
     mut archive: File,
-) -> io::Result<(File, CookReceipt)> {
+) -> io::Result<(File, CookReceipt, u64, String)> {
     if file.metadata()?.len() > MAX_RECEIPT_BYTES {
         return Err(invalid("Cook freshness receipt is too large"));
     }
@@ -459,7 +480,12 @@ pub(super) fn verify(
         ));
     }
     archive.rewind()?;
-    Ok((archive, receipt.cook))
+    Ok((
+        archive,
+        receipt.cook,
+        receipt.archive.len,
+        receipt.archive.hash,
+    ))
 }
 
 fn relative_asset_root(project: &Path, asset_root: &Path) -> io::Result<AssetSourcePath> {

@@ -18,18 +18,22 @@ fn rejects_inconsistent_entity_ids_and_histograms() {
     settings.probes.insert(VisualProbe::LumaHist);
     let outputs = settings.output_plan(&path, &[]).unwrap();
     let mut views = Vec::new();
+    let image = b"\x89PNG\r\n\x1a\nimage fixture";
+    let aov = b"\x89PNG\r\n\x1a\nAOV fixture";
+    let image_digest = blake3::hash(image).to_hex().to_string();
+    let aov_digest = blake3::hash(aov).to_hex().to_string();
     let matrix = [0; 16];
     for (index, output) in outputs.views.iter().enumerate() {
         views.push(json!({
             "index":index + 1,"selector":settings.cameras[index].argument(),"draw_calls":1,
-            "out":output.out.to_string_lossy(),"image_blake3":"1".repeat(64),
+            "out":output.out.to_string_lossy(),"image_blake3":image_digest,
             "camera":{"source":"authored","order":0,"viewport":{"x":0,"y":0,"width":4,"height":4},
                 "dimension":"3d","eye":[0,0,4],"target":[0,0,0],"forward":[0,0,-1],
                 "world_from_camera":matrix,"world_to_clip":matrix,"clip_from_camera":matrix,
                 "projection":{"kind":"perspective","fov_deg":60,"near":0.1},"aspect_ratio":1,"msaa":"Off"},
             "pixel_summary":{"non_black_pixels":12,"non_transparent_pixels":12},
             "aovs":{"entity_id":{"status":"ready","out":output.aovs[&Aov::EntityId].to_string_lossy(),
-                "image_blake3":"2".repeat(64),"encoding":"entity_id_le_rgba8"}},
+                "image_blake3":aov_digest,"encoding":"entity_id_le_rgba8"}},
             "som":{"raster":"opaque_rigid_3d_meshes","unmapped_meshes":0,"approximate_meshes":0,"truncated":false},
             "som_index":[{"id":1,"entity_uuid":first,"bbox":[0,0,4,4],"centroid":[2.0,2.0],
                 "visible_pixels":12,"coverage_ratio":0.75}],
@@ -102,6 +106,29 @@ fn rejects_inconsistent_entity_ids_and_histograms() {
     unavailable["status"] = json!("unavailable");
     unavailable["reason"] = json!("no attachment");
     assert!(serde_json::from_value::<CaptureAovEvidence>(unavailable).is_err());
+
+    let archive_digest = blake3::Hash::from_bytes([0; 32]);
+    let report = serde_json::from_value::<CaptureReport>(wire).unwrap();
+    for output in &outputs.views {
+        std::fs::write(&output.out, image).unwrap();
+        std::fs::write(&output.aovs[&Aov::EntityId], aov).unwrap();
+    }
+    let artifacts = |digest| verify_artifacts(&report, &outputs, digest, &mut || false);
+    artifacts(archive_digest).unwrap();
+    assert!(artifacts(blake3::hash(b"other archive")).is_err());
+
+    let detail = &outputs.views[1];
+    std::fs::remove_file(&detail.out).unwrap();
+    assert_eq!(
+        artifacts(archive_digest).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    std::fs::write(&detail.out, image).unwrap();
+    std::fs::write(&detail.aovs[&Aov::EntityId], image).unwrap();
+    assert_eq!(
+        artifacts(archive_digest).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
 }
 
 #[test]
@@ -111,6 +138,7 @@ fn requires_submitted_frame_metadata_and_valid_comparison_budget() {
     let reference = temp.path().join("reference.png");
     let scene: AssetId = "0193f300-657f-7000-8000-000000000101".parse().unwrap();
     let mut settings = CaptureSettings::default();
+    settings.require_gi = true;
     settings.compare = Some(reference.clone());
     settings.budget.max_channel_diff = Some(0);
     let outputs = settings.output_plan(&path, &[&reference]).unwrap();

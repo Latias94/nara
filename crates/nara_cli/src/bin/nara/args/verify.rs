@@ -1,18 +1,15 @@
-use std::{collections::BTreeSet, ffi::OsString, path::PathBuf};
+use std::{collections::BTreeSet, ffi::OsString};
 
 use nara_cook::process::ProjectTrust;
 use nara_project::workflow::verify::{BudgetOptions, VerifyOptions, VerifySuite};
 
-use super::{Command, text_arg, unknown_option, value_path};
+use super::{Arguments, Command, text_arg, unknown_option, value_path};
 
-pub(super) fn parse_verify(
-    project: PathBuf,
-    mut arguments: impl Iterator<Item = OsString>,
-) -> Result<Command, String> {
+pub(super) fn parse_verify(mut arguments: Arguments) -> Result<Command, String> {
     let mut options = VerifyOptions::default();
     let mut budget = BudgetOptions::default();
     let mut seen = BTreeSet::new();
-    while let Some(option) = arguments.next() {
+    while let Some(option) = arguments.next_project_option()? {
         let flag = option.to_str().ok_or_else(|| unknown_option(&option))?;
         if !seen.insert(flag.to_owned()) {
             return Err(unknown_option(&option));
@@ -75,7 +72,7 @@ pub(super) fn parse_verify(
     }
     options.validate()?;
     Ok(Command::Verify {
-        project,
+        project: arguments.project(),
         options: Box::new(options),
         json: seen.contains("--json"),
     })

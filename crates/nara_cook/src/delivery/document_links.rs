@@ -64,11 +64,7 @@ pub(crate) fn visit_component_links(
         source.visit_asset_links(&mut immediate);
     }
     if let Some(source) = row.get::<AudioClipSource>() {
-        immediate(
-            "clip",
-            AssetProductRef::primary(source.clip),
-            NpakEntryKind::Audio,
-        );
+        source.visit_asset_links(&mut immediate);
     }
     if let Some(emitter) = row.get::<GpuParticleEmitter3d>() {
         emitter.visit_asset_links(&mut immediate);

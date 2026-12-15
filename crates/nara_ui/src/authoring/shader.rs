@@ -3,7 +3,8 @@ use std::{collections::BTreeMap, sync::LazyLock};
 use fret_render::QUAD_SHADER_PRELUDE;
 use nara_asset::{
     AssetImporter, FRET_SHADER_EXTENSIONS, FRET_SHADER_IMPORTER, ImportContext, ImportError,
-    ImportedBundle, NpakEntryKind, SHADER_LIB_EXTENSIONS, fret::MAX_FRET_SHADER_BYTES,
+    ImportedBundle, NpakEntryKind, SHADER_LIB_EXTENSIONS, SuffixClassification,
+    classify_authoring_filename, fret::MAX_FRET_SHADER_BYTES,
 };
 use nara_render_core::shader::{
     WeslSource, lower_wesl_modules, parse_wgsl, validate_wgsl, wesl_library_fingerprint,
@@ -51,10 +52,17 @@ impl AssetImporter for ShaderImporter {
             .dependency_io()
             .ok_or(ImportError::NoProjectSource)?;
         let path = project.entry_path();
-        let source = if path
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("wesl"))
-        {
+        let Some(SuffixClassification::Importer {
+            suffix,
+            importer: FRET_SHADER_IMPORTER,
+            ..
+        }) = classify_authoring_filename(path)
+        else {
+            return Err(ImportError::adapter(format!(
+                "'{path}' must name a .ui.wgsl or .ui.wesl shader"
+            )));
+        };
+        let source = if suffix == "ui.wesl" {
             let settings = if context.meta().settings::<()>().is_ok() {
                 ShaderSettings::default()
             } else {

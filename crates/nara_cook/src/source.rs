@@ -20,11 +20,11 @@ use nara_core::{AssetId, vfs::DirAssetSource};
 use nara_import_baozi::{BaoziImportSettings, ModelImportReport, ModelImportWarning};
 use nara_manifest::{DeliveryAsset, ProjectManifest};
 use nara_reflect::{ComponentSchema, ComponentSchemaCatalog};
-use nara_scene::authoring::SceneDocument;
+use nara_scene::{MAX_SOURCE_DOCUMENT_BYTES, authoring::SceneDocument};
 use thiserror::Error;
 
 use crate::{
-    baked_scene::{DeliveryScene, SceneFiles},
+    baked_scene::{DeliveryScene, SceneFiles, SceneFreshness},
     diagnostics::Diagnostic,
     project::{
         AssetSelection, ProjectCheckError, read_manifest_config, resolve_delivery_asset,
@@ -34,8 +34,6 @@ use crate::{
 };
 
 pub use crate::heightfield::import_heightfield;
-
-const DOCUMENT_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, Error)]
 #[error("{}", .diagnostics[0].message)]
@@ -79,7 +77,58 @@ pub struct Inspection {
     document_hashes: BTreeMap<AssetId, Result<blake3::Hash, InspectError>>,
 }
 
+/// The effective delivery scene statuses and diagnostics from a read-only product walk.
+#[derive(Default)]
+pub struct DeliveryDependencyReport {
+    pub scenes: Vec<DeliveryScene>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl DeliveryDependencyReport {
+    /// Suppresses the retired sidecar of an intact pinned scene whose authoring file was removed.
+    pub fn retain_inventory_diagnostics(
+        scenes: &[DeliveryScene],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        diagnostics.retain(|diagnostic| {
+            diagnostic.code != "nara.assets.orphan_sidecar"
+                || !scenes.iter().any(|scene| {
+                    scene.freshness == SceneFreshness::Pinned
+                        && scene.source_digest.is_none()
+                        && diagnostic
+                            .path
+                            .as_deref()
+                            .and_then(|path| path.strip_suffix(".meta"))
+                            == Some(scene.authored_scene_path.as_str())
+                })
+        });
+    }
+}
+
 impl Inspection {
+    pub(crate) fn from_scan(
+        directory: DirAssetSource,
+        scan: AssetScanReport,
+        asset_root: AssetSourcePath,
+    ) -> Self {
+        Self {
+            directory,
+            scan,
+            asset_root,
+            document_hashes: BTreeMap::new(),
+        }
+    }
+
+    #[cfg(feature = "delivery")]
+    pub(crate) fn directory(&self) -> &DirAssetSource {
+        &self.directory
+    }
+
+    #[cfg(feature = "delivery")]
+    pub(crate) fn document_hashes(&self) -> &BTreeMap<AssetId, Result<blake3::Hash, InspectError>> {
+        &self.document_hashes
+    }
+
     pub fn asset_root(&self) -> &AssetSourcePath {
         &self.asset_root
     }
@@ -113,12 +162,7 @@ impl Inspection {
             &(&manifest.paths).into(),
         )
         .map_err(|error| Diagnostic::from(&error))?;
-        Ok(Self {
-            directory,
-            scan,
-            asset_root,
-            document_hashes: BTreeMap::new(),
-        })
+        Ok(Self::from_scan(directory, scan, asset_root))
     }
 
     /// Pins scene and prefab contents to the inventory's byte counts for a Verify run.
@@ -289,21 +333,76 @@ impl Inspection {
 
             static TARGET: OnceLock<String> = OnceLock::new();
             crate::baked_scene::BakeValidation {
-                catalog,
                 importers: crate::delivery::stock_importers()
                     .map_err(|error| Diagnostic::from(&error))?,
                 target: TARGET.get_or_init(nara_asset::cook::host_import_target),
                 inspecting: true,
             }
         };
-        #[cfg(not(feature = "delivery"))]
-        let _ = catalog;
         SceneFiles::new(&self.directory, &self.scan.database).delivery_scene(
             asset,
             pinned_baked_scenes.contains(&asset.id()),
+            catalog,
             #[cfg(feature = "delivery")]
             live,
         )
+    }
+
+    /// Follows the same exact product dependencies as Cook, including deferred scene links.
+    /// The stock importers run in memory using the indexed sources and active inspection catalog.
+    pub fn delivery_dependencies(
+        &self,
+        profile: Option<&nara_manifest::ProjectDelivery>,
+        additional: &[IndexedAsset<'_>],
+        catalog: Option<&ComponentSchemaCatalog>,
+    ) -> DeliveryDependencyReport {
+        let mut report = DeliveryDependencyReport::default();
+        #[cfg(feature = "delivery")]
+        if let Some(catalog) = catalog {
+            match crate::delivery::inspect_delivery_closure(
+                self,
+                profile,
+                additional,
+                catalog,
+                &mut report.diagnostics,
+            ) {
+                Ok(scenes) => report.scenes = scenes,
+                Err(error) => report.diagnostics.push(Diagnostic::from(&error)),
+            }
+            return report;
+        }
+
+        let pinned = profile.map_or(&[][..], |profile| profile.pinned_baked_scenes.as_slice());
+        let mut assets = Vec::new();
+        for (field, entry) in profile
+            .into_iter()
+            .flat_map(crate::project::delivery_entries)
+        {
+            match self.resolve_delivery(field.as_str(), entry) {
+                Ok(asset) if field.checks_scene_freshness(asset.meta().importer()) => {
+                    assets.push(asset)
+                }
+                Ok(_) => {}
+                Err(error) => report.diagnostics.extend_from_slice(error.diagnostics()),
+            }
+        }
+        assets.extend(
+            additional
+                .iter()
+                .copied()
+                .filter(|asset| asset.meta().importer() == BAKED_SCENE_IMPORTER),
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for asset in assets.into_iter().filter(|asset| seen.insert(asset.id())) {
+            match self.delivery_scene(asset, pinned, catalog) {
+                Ok(scene) => {
+                    report.diagnostics.extend(scene.diagnostic());
+                    report.scenes.push(scene);
+                }
+                Err(error) => report.diagnostics.extend_from_slice(error.diagnostics()),
+            }
+        }
+        report
     }
 
     pub fn diagnostics(&self) -> Vec<Diagnostic> {
@@ -626,7 +725,7 @@ fn read_document_bytes(
     asset: IndexedAsset<'_>,
 ) -> Result<Vec<u8>, InspectError> {
     asset
-        .read(&index.source(), DOCUMENT_BYTE_LIMIT)
+        .read(&index.source(), MAX_SOURCE_DOCUMENT_BYTES as u64)
         .map_err(|error| {
             asset
                 .locate(Diagnostic::error(

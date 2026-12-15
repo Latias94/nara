@@ -67,7 +67,7 @@ fn delivery_validates_image_kind_presence_and_uvs_for_each_tier2_slot() {
         );
         let error = cook(true, NpakEntryKind::Raw).unwrap_err();
         assert!(
-            matches!(error, DeliveryError::WrongProductKind { owner, reference, expected: NpakEntryKind::Image, actual: NpakEntryKind::Raw } if owner == material && reference == image),
+            matches!(error.root_error(), DeliveryError::WrongProductKind { owner, reference, expected: NpakEntryKind::Image, actual: NpakEntryKind::Raw } if *owner == material && *reference == image),
             "{slot}: {error}"
         );
         let report = cook(true, NpakEntryKind::Image).unwrap();
@@ -96,8 +96,8 @@ fn delivery_validates_image_kind_presence_and_uvs_for_each_tier2_slot() {
         )
         .unwrap_err();
         assert!(
-            matches!(error, DeliveryError::MissingProduct { owner: Some(owner), reference, .. }
-            if owner == material && reference == image),
+            matches!(error.root_error(), DeliveryError::MissingProduct { owner: Some(owner), reference, .. }
+            if *owner == material && *reference == image),
             "{slot}: {error}"
         );
         fs::write(

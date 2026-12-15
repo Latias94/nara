@@ -1,23 +1,25 @@
-use std::ffi::{OsStr, OsString};
+use std::{
+    ffi::{OsStr, OsString},
+    path::PathBuf,
+};
 
 use nara_cook::process::ProjectTrust;
 use nara_project::workflow::replay::{ReplayRunOptions, ReplayTolerancePolicy, ReplayVerification};
 
 use super::super::help;
 use super::{
-    Command, project_arg, push_features, text_arg, unknown_option, value_path, wants_help,
+    Arguments, Command, is_positional, push_features, text_arg, unknown_option, value_path,
+    wants_help,
 };
 
-pub(super) fn parse_replay(arguments: Vec<OsString>) -> Result<Command, String> {
-    let mut arguments = arguments.into_iter();
+pub(super) fn parse_replay(mut arguments: Arguments) -> Result<Command, String> {
     let subcommand = arguments
         .next()
         .ok_or("replay requires a subcommand. Use run or compare")?;
+    let remaining = arguments.tokens.as_slice();
     match subcommand.to_str() {
-        Some("-h" | "--help") if arguments.as_slice().is_empty() => {
-            Ok(Command::SubcommandHelp(help::REPLAY))
-        }
-        Some("run" | "compare") if wants_help(arguments.as_slice()) => {
+        Some("-h" | "--help") if remaining.is_empty() => Ok(Command::SubcommandHelp(help::REPLAY)),
+        Some("run" | "compare") if wants_help(remaining) => {
             Ok(Command::SubcommandHelp(help::REPLAY))
         }
         Some("run") => parse_run(arguments),
@@ -28,35 +30,37 @@ pub(super) fn parse_replay(arguments: Vec<OsString>) -> Result<Command, String> 
     }
 }
 
-fn parse_compare(mut arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
-    let expected = value_path(&mut arguments, "expected replay log")?;
-    let actual = value_path(&mut arguments, "actual replay log")?;
+fn parse_compare(mut arguments: Arguments) -> Result<Command, String> {
+    let (mut expected, mut actual) = (None, None);
     let mut rules = ReplayRules::default();
     let mut json = false;
-    while let Some(option) = arguments.next() {
-        if option == "--json" && !json {
-            json = true;
-        } else {
-            rules.parse(&option, &mut arguments)?;
+    while let Some(option) = arguments.next_option()? {
+        match option.to_str() {
+            Some("--json") if !json => json = true,
+            _ if expected.is_none() && is_positional(&option) => {
+                expected = Some(PathBuf::from(option));
+            }
+            _ if actual.is_none() && is_positional(&option) => {
+                actual = Some(PathBuf::from(option));
+            }
+            _ => rules.parse(&option, &mut arguments)?,
         }
     }
     Ok(Command::ReplayCompare {
-        expected,
-        actual,
+        expected: expected.ok_or("missing expected replay log")?,
+        actual: actual.ok_or("missing actual replay log")?,
         verification: rules.finish()?,
         json,
     })
 }
 
-fn parse_run(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
-    let mut arguments = arguments.peekable();
-    let project = project_arg(&mut arguments);
+fn parse_run(mut arguments: Arguments) -> Result<Command, String> {
     let mut rules = ReplayRules::default();
     let mut json = false;
     let mut trust = ProjectTrust::Untrusted;
     let mut log = None;
     let mut options = ReplayRunOptions::default();
-    while let Some(option) = arguments.next() {
+    while let Some(option) = arguments.next_project_option()? {
         match option.to_str() {
             Some("--trusted") if trust == ProjectTrust::Untrusted => trust = ProjectTrust::Trusted,
             Some("--json") if !json => json = true,
@@ -70,7 +74,7 @@ fn parse_run(arguments: impl Iterator<Item = OsString>) -> Result<Command, Strin
             }
             Some("--features") => push_features(&mut options.features, &mut arguments)?,
             Some("--") => {
-                options.arguments = arguments.collect();
+                options.arguments = arguments.by_ref().collect();
                 break;
             }
             _ => rules.parse(&option, &mut arguments)?,
@@ -88,7 +92,7 @@ fn parse_run(arguments: impl Iterator<Item = OsString>) -> Result<Command, Strin
     }
     options.verification = rules.finish()?;
     Ok(Command::Replay {
-        project,
+        project: arguments.project(),
         log: log.ok_or("replay run requires --log <expected.json>")?,
         options,
         trust,

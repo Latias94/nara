@@ -266,8 +266,10 @@ impl Cooker {
                     if target == reference {
                         return Err(asset.error(format!("product {reference} links to itself")));
                     }
-                    dependencies.push(target);
+                    deferred_dependencies.push(target);
                 }
+                dependencies
+                    .retain(|target| table.asset_dependencies().binary_search(target).is_err());
             }
             NpakEntryKind::AudioMix => {
                 nara_audio::AudioMixAsset::from_cooked(&bytes)

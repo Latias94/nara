@@ -169,11 +169,44 @@ fn stage_path(
     path: &ComponentFieldPath,
     value: ComponentValue,
 ) -> Result<bool, ComponentCodecError> {
-    if encoded.read_path(path)? == value {
+    if same_representation(encoded.path_value(path)?.as_ref(), &value) {
         return Ok(false);
     }
     encoded.replace_path(path, value)?;
     Ok(true)
+}
+
+fn same_representation(left: &ComponentValue, right: &ComponentValue) -> bool {
+    use ComponentValue as Value;
+
+    // Keep write elision consistent with the bit patterns used in schema fingerprints.
+    match (left, right) {
+        (Value::F64(left), Value::F64(right)) => left.get().to_bits() == right.get().to_bits(),
+        (Value::PackedF32(left), Value::PackedF32(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| left.to_bits() == right.to_bits())
+        }
+        (Value::List(left), Value::List(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| same_representation(left, right))
+        }
+        (Value::Map(left), Value::Map(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|((left_key, left), (right_key, right))| {
+                        left_key == right_key && same_representation(left, right)
+                    })
+        }
+        _ => left == right,
+    }
 }
 
 /// A typed, ECS-independent value with an authored shape and value codec.

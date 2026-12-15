@@ -59,6 +59,7 @@ impl AssetLoader for BundleLoader {
         context: &mut AssetLoadContext<'_>,
     ) -> Result<Self::Asset, Self::Error> {
         let document = FretDocumentAsset::from_cooked(bytes)?;
+        validate_audio_cues(&document)?;
         let program = BundleProgram {
             image: load_fret_bundle(&document)?,
             bindings: Arc::new(document.bindings().clone()),
@@ -67,12 +68,12 @@ impl AssetLoader for BundleLoader {
         program.validate_host_bindings()?;
         let mut resources = UiResources::default();
         for (path, bytes) in document.embedded() {
-            if let Some(name) = path.as_str().strip_prefix("@fret_ui/app/") {
+            if let Some(name) = path.as_str().strip_prefix(KIT_ROOT) {
                 if name.starts_with("fonts/") {
                     resources
                         .fonts
                         .insert(name.to_owned(), FontFace::from_bytes(bytes.to_vec(), 0)?);
-                } else if name.starts_with("cues/") {
+                } else if is_kit_cue(name) {
                     resources.sounds.insert(
                         cue_name(name).to_owned(),
                         AudioClip::from_bytes(bytes.to_vec())?,
@@ -144,9 +145,38 @@ impl AssetLoader for BundleLoader {
     }
 }
 
+const KIT_ROOT: &str = "@fret_ui/app/";
+
+fn is_kit_cue(name: &str) -> bool {
+    name.starts_with("cues/")
+}
+
+// Match the Fret runtime's CueId normalization for both embedded and linked sounds.
 fn cue_name(path: &str) -> &str {
     let path = path.strip_prefix("assets/").unwrap_or(path);
     path.rsplit_once('.').map_or(path, |(stem, _)| stem)
+}
+
+pub(crate) fn validate_audio_cues(document: &FretDocumentAsset) -> Result<(), UiAssetError> {
+    let embedded = document.embedded().filter_map(|(path, _)| {
+        let name = path.as_str().strip_prefix(KIT_ROOT)?;
+        is_kit_cue(name).then_some((name, path.as_str()))
+    });
+    let linked = document.resources().filter_map(|(path, link)| {
+        (link.kind == NpakEntryKind::Audio).then_some((path.as_str(), path.as_str()))
+    });
+    let mut cues = BTreeMap::new();
+    for (name, path) in embedded.chain(linked) {
+        let name = cue_name(name);
+        if let Some(first) = cues.insert(name, path) {
+            return Err(UiAssetError::AudioCueCollision {
+                name: name.to_owned(),
+                first: first.to_owned(),
+                second: path.to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -172,6 +202,12 @@ pub enum UiAssetError {
     SelfReference,
     #[error("Fret atlas '{name}' declares a different extent for page {page}")]
     AtlasPageSize { name: String, page: AssetProductRef },
+    #[error("Fret audio cue '{name}' is shared by '{first}' and '{second}'")]
+    AudioCueCollision {
+        name: String,
+        first: String,
+        second: String,
+    },
     #[error(transparent)]
     Asset(#[from] AssetError),
     #[error("{0}")]
@@ -250,8 +286,27 @@ pub(crate) struct UiBundlePatch {
 }
 
 impl UiBundlePatch {
-    pub(crate) fn apply(self, document: &mut UiDocument) -> Result<(), UiAssetError> {
-        document.patch_bundle(self.program, self.resources)
+    pub(crate) fn validate<E>(
+        self,
+        document: &UiDocument,
+        map_error: impl FnOnce(UiAssetError) -> E,
+        admit: impl FnOnce(&mut UiDocument) -> Result<(), E>,
+    ) -> Result<ValidatedUiBundlePatch, E> {
+        // Settle controller outputs and admit GPU resources on the same detached document.
+        let mut candidate = document
+            .bundle_candidate(self.program.clone(), &self.resources)
+            .map_err(map_error)?;
+        admit(&mut candidate)?;
+        Ok(ValidatedUiBundlePatch(self))
+    }
+}
+
+pub(crate) struct ValidatedUiBundlePatch(UiBundlePatch);
+
+impl ValidatedUiBundlePatch {
+    /// Reconcile once against the retained tree after all candidate checks have passed.
+    pub(crate) fn commit(self, document: &mut UiDocument) -> Result<(), UiAssetError> {
+        document.reload_bundle(self.0.program, self.0.resources)
     }
 }
 
@@ -310,7 +365,8 @@ pub(crate) fn patch_bundles(
             continue;
         }
         surface.reload_error = patch
-            .apply(&mut surface.document)
+            .validate(&surface.document, std::convert::identity, |_| Ok(()))
+            .and_then(|validated| validated.commit(&mut surface.document))
             .err()
             .map(|error| error.to_string());
     }
@@ -319,3 +375,43 @@ pub(crate) fn patch_bundles(
 #[cfg(all(test, feature = "wgpu", not(target_family = "wasm")))]
 #[path = "../tests/unit/mounted_asset.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn validated_patch_builds_one_detached_candidate_and_reconciles_the_live_tree() {
+    use crate::document::CANDIDATE_CONSTRUCTIONS;
+
+    let mut document =
+        UiDocument::from_fretb(include_bytes!("../tests/fixtures/panel.fretb"), "Panel").unwrap();
+    let tree = document.tree().id();
+    let root = document.root();
+    let node = document.tree().find_by_key(root, "panel").unwrap();
+    let patch = UiBundlePatch {
+        program: crate::test_bundle(include_bytes!("../tests/fixtures/panel_reloaded.fretb")),
+        resources: Arc::default(),
+    };
+    let constructions = CANDIDATE_CONSTRUCTIONS.get();
+    let validated = patch
+        .validate(&document, std::convert::identity, |candidate| {
+            assert_ne!(candidate.tree().id(), tree);
+            let panel = candidate
+                .tree()
+                .find_by_key(candidate.root(), "panel")
+                .unwrap();
+            assert_eq!(
+                candidate.tree().text_content(panel).unwrap().as_str(),
+                "Updated"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(document.tree().text_content(node).unwrap().as_str(), "A");
+    validated.commit(&mut document).unwrap();
+    assert_eq!(CANDIDATE_CONSTRUCTIONS.get() - constructions, 1);
+    assert_eq!(document.tree().id(), tree);
+    assert_eq!(document.tree().find_by_key(root, "panel"), Some(node));
+    assert_eq!(
+        document.tree().text_content(node).unwrap().as_str(),
+        "Updated"
+    );
+}

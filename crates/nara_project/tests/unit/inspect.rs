@@ -218,6 +218,98 @@ fn verify_checks_non_entry_bakes_without_adding_spatial_runs() {
 }
 
 #[test]
+fn delivery_commands_agree_on_stale_transitive_bake_and_its_dependency_chain() {
+    use crate::{
+        play::ProjectTrust,
+        workflow::verify::{VerifyOptions, verify_project},
+    };
+    use nara_cook::{check::check_project, delivery::cook_project};
+    use nara_scene::{
+        StreamingVolume3d,
+        authoring::{PrefabInstance, SceneDocument, SceneEntity},
+    };
+
+    const ENTRY: &str = "f2ccaa32-1010-7000-8000-000000000011";
+    const BRANCH: &str = "f2ccaa32-1010-7000-8000-000000000012";
+    const PREFAB: &str = "f2ccaa32-1010-7000-8000-000000000013";
+    let fixture = scene_project(ENTRY);
+    let root = fixture.path();
+    let baked = bake_scene_fixture(root);
+    let volume = |id, next| {
+        let mut entity = SceneEntity::new(id, "Streaming volume");
+        entity
+            .set(&StreamingVolume3d {
+                scenes: vec![next],
+                ..Default::default()
+            })
+            .unwrap();
+        entity
+    };
+    let mut entry = SceneDocument::new(ENTRY.parse().unwrap());
+    entry
+        .entities
+        .push(volume(ENTRY.parse().unwrap(), BRANCH.parse().unwrap()));
+    write_scene(
+        &root.join("assets/entry.scene.ron"),
+        ENTRY.parse().unwrap(),
+        &entry,
+    );
+    let mut branch = SceneDocument::new(BRANCH.parse().unwrap());
+    let mut instance = SceneEntity::new(BRANCH.parse().unwrap(), "Prefab instance");
+    instance.prefab = Some(PrefabInstance::new(PREFAB.parse().unwrap()));
+    branch.entities.push(instance);
+    write_scene(
+        &root.join("assets/branch.scene.ron"),
+        BRANCH.parse().unwrap(),
+        &branch,
+    );
+    let mut prefab = SceneDocument::new(PREFAB.parse().unwrap());
+    prefab.entities.push(volume(PREFAB.parse().unwrap(), baked));
+    prefab.write(root.join("assets/region.prefab.ron")).unwrap();
+    fs::write(
+        root.join("assets/region.prefab.ron.meta"),
+        format!(r#"AssetMeta(id: "{PREFAB}", importer: "nara.prefab", settings: ())"#,),
+    )
+    .unwrap();
+
+    let cook = || cook_project(root, ProjectTrust::Untrusted, || false, |_| {});
+    let report = cook().unwrap();
+    let original = fs::read(&report.archive).unwrap();
+    assert_eq!(
+        report
+            .delivery_scenes
+            .iter()
+            .filter(|scene| scene.entry_uuid == baked)
+            .count(),
+        1
+    );
+    let path = root.join("assets/level.scene.ron");
+    let previous = fs::read_to_string(&path).unwrap();
+    fs::write(path, format!("{previous}\n// modified after baking")).unwrap();
+    let cook_error = Diagnostic::from(&cook().unwrap_err());
+    let derived =
+        [ENTRY.parse().unwrap(), BRANCH.parse().unwrap(), baked].map(AssetProductRef::primary);
+    assert_eq!(cook_error.code, "nara.delivery.stale_baked_scene");
+    assert_eq!(cook_error.asset_id, Some(baked));
+    assert_eq!(cook_error.dependency_chain, derived);
+    for diagnostics in [
+        inspect_project(root).unwrap().diagnostics,
+        inspect_scene(root, ENTRY).unwrap().diagnostics,
+        verify_project(root, &VerifyOptions::default(), || false, |_| {}, |_| {}).diagnostics,
+        check_project(root).unwrap(),
+    ] {
+        let failures: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.code == cook_error.code && diagnostic.asset_id == Some(baked)
+            })
+            .collect();
+        assert_eq!(failures, [&cook_error], "{diagnostics:?}");
+    }
+    assert_eq!(fs::read(report.archive).unwrap(), original);
+}
+
+#[test]
 fn inspect_and_verify_report_cook_delivery_resolution_errors() {
     use crate::{
         play::ProjectTrust,
@@ -330,7 +422,8 @@ fn inspect_and_verify_report_unknown_asset_and_boot_asset_roots() {
 }
 
 #[test]
-fn inspect_preserves_pinned_delivery_status_when_the_authored_scene_is_removed() {
+fn inspect_and_verify_preserve_pinned_delivery_when_the_authored_scene_is_removed() {
+    use crate::workflow::verify::{VerifyOptions, verify_project};
     use nara_cook::baked_scene::SceneFreshness;
 
     let fixture = scene_project(SCENE);
@@ -365,6 +458,21 @@ fn inspect_preserves_pinned_delivery_status_when_the_authored_scene_is_removed()
             })
         );
     }
+    let verified = verify_project(root, &VerifyOptions::default(), || false, |_| {}, |_| {});
+    assert!(verified.ok, "{:?}", verified.diagnostics);
+    assert!(verified.static_scenes.unwrap().is_empty());
+    assert!(verified.diagnostics.iter().any(|entry| {
+        entry.code == "nara.inspect.authored_scene_unavailable" && entry.asset_id == Some(baked)
+    }));
+}
+
+#[test]
+fn inspect_audio_clip_source_uses_the_builtin_catalog() {
+    let fixture = scene_project(SCENE);
+    let example = inspect_schema_example(fixture.path(), "nara.AudioClipSource").unwrap();
+    assert!(example.ok, "{:?}", example.diagnostics);
+    assert!(example.example_ron.unwrap().contains("clip"));
+    assert!(!fixture.path().join(".nara").exists());
 }
 
 #[test]
@@ -567,6 +675,9 @@ fn baked_delivery_entry_resolves_to_authored_preview_snapshot_and_verification()
     };
     use nara_asset::cooked::NpakArchive;
     use nara_cook::{
+        baked_scene::{
+            BakeDependencies, BakeLightingMode, BakeRecipe, BakedSceneFreshness, freshness_filename,
+        },
         delivery::{cook_capture_archive, cook_project, open_project_archive},
         preview::{mount_project_entry_scene, mount_scene_snapshot, project_scene_schemas},
         source::{SceneProvenance, baked_scene_id},
@@ -595,10 +706,11 @@ fn baked_delivery_entry_resolves_to_authored_preview_snapshot_and_verification()
         .bytes
     };
     let baked_bytes = encode(&scene);
+    let baked_scene = scene.clone();
     fs::write(root.join("assets/baked.nscn"), &baked_bytes).unwrap();
     fs::write(
         root.join("assets/baked.nscn.meta"),
-        format!(r#"AssetMeta(id: "{baked}", importer: "nara.baked-scene", settings: (authored_scene: "{authored}"))"#),
+        format!(r#"AssetMeta(id: "{baked}", importer: "nara.baked-scene", settings: (authored_scene: "{authored}", freshness: true))"#),
     )
     .unwrap();
     scene.entities[0].name = "Authored".into();
@@ -607,6 +719,31 @@ fn baked_delivery_entry_resolves_to_authored_preview_snapshot_and_verification()
     assert_ne!(authored_bytes, baked_bytes);
 
     let index = Inspection::open(root).unwrap();
+    let source = index.resolve("level.scene.ron").unwrap();
+    let freshness = BakedSceneFreshness::new(
+        (
+            source,
+            blake3::hash(&fs::read(root.join(source.path())).unwrap()),
+        ),
+        &baked_scene,
+        &catalog,
+        BakeDependencies::default(),
+        BakeRecipe {
+            mode: BakeLightingMode::Indirect,
+            directional: false,
+            samples: 1,
+            bounces: 1,
+            atlas_size: 64,
+        },
+        &baked_bytes,
+        false,
+    )
+    .unwrap();
+    fs::write(
+        root.join("assets").join(freshness_filename(baked)),
+        freshness.encode(baked).unwrap(),
+    )
+    .unwrap();
     let selected = index.resolve_scene("baked.nscn").unwrap();
     assert_eq!(selected.delivery_product, AssetProductRef::primary(baked));
     assert_eq!(selected.authored_asset, authored);
@@ -662,11 +799,7 @@ fn baked_delivery_entry_resolves_to_authored_preview_snapshot_and_verification()
         |_| {},
     )
     .unwrap();
-    assert!(
-        diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.code == "nara.delivery.unverified_baked_scene")
-    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(
         NpakArchive::open(&archive).unwrap().read(shot).unwrap(),
         baked_bytes

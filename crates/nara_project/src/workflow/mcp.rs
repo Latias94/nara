@@ -9,6 +9,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufRead, BufReader, Write},
+    panic::resume_unwind,
     path::Path,
     sync::{
         Arc, Weak,
@@ -49,8 +50,8 @@ pub fn serve(project: &Path, options: &McpOptions) -> io::Result<()> {
 }
 
 /// Serves a single MCP session over caller-supplied streams.
-/// On an output error the session returns immediately. The input thread can outlive the
-/// session until its current blocking read completes.
+/// On an output error the session returns immediately and signals shutdown. The input thread
+/// can outlive the session until its current blocking read completes.
 ///
 /// When `editor_ipc_dir` is `Some`, editor tools read the private `nara-editor-control` discovery
 /// directory under that absolute runtime parent instead of `NARA_EDITOR_IPC_DIR`.
@@ -67,30 +68,101 @@ pub fn serve_io(
             "--editor-ipc requires --trusted",
         ));
     }
-    let mut session = Session {
-        project,
-        options,
-        editor_ipc_dir,
-        lifecycle: Lifecycle::New,
-        cooldowns: BTreeMap::new(),
-    };
-    let (send, receive) = mpsc::sync_channel(16);
+    let (send, receive) = mpsc::sync_channel(REQUEST_QUEUE_CAPACITY);
+    let (reply, replies) = mpsc::sync_channel(REPLY_QUEUE_CAPACITY);
+    let reply = Arc::new(reply);
     let shutdown = Arc::new(AtomicBool::new(false));
+    let _shutdown = ShutdownOnDrop(Arc::clone(&shutdown));
     let reader_shutdown = Arc::clone(&shutdown);
+    // The input reader cannot keep the reply stream open after the session executor exits.
+    let rejected = Arc::downgrade(&reply);
     let reader = thread::Builder::new()
         .name("nara-mcp-input".into())
-        .spawn(move || read_calls(input, send, &reader_shutdown))?;
-    let result = receive.iter().try_for_each(|(call, cancelled)| match call {
-        Ok(call) => session.handle(call, &cancelled, &mut output),
-        Err(error) => rpc::send_error(&mut output, &Value::Null, error),
-    });
-    shutdown.store(true, Ordering::Relaxed);
-    // Dropping the receiver releases the reader even if the input queue was full.
-    drop(receive);
-    result?;
+        .spawn(move || {
+            read_calls(input, send, &reader_shutdown, |id, error| {
+                let Some(rejected) = rejected.upgrade() else {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                };
+                rejected
+                    .try_send(Reply::Rejected(id, error))
+                    .map_err(|error| {
+                        reader_shutdown.store(true, Ordering::Relaxed);
+                        match error {
+                            mpsc::TrySendError::Full(_) => {
+                                io::Error::new(io::ErrorKind::WouldBlock, "MCP reply queue is full")
+                            }
+                            mpsc::TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe.into(),
+                        }
+                    })
+            })
+        })?;
+    let project = project.to_path_buf();
+    let options = *options;
+    let editor_ipc_dir = editor_ipc_dir.map(Path::to_path_buf);
+    let executor = thread::Builder::new()
+        .name("nara-mcp-session".into())
+        .spawn(move || -> io::Result<()> {
+            let shutdown = ShutdownOnDrop(shutdown);
+            let mut session = Session {
+                project: &project,
+                options: &options,
+                editor_ipc_dir: editor_ipc_dir.as_deref(),
+                lifecycle: Lifecycle::New,
+                cooldowns: BTreeMap::new(),
+            };
+            while !shutdown.0.load(Ordering::Relaxed) {
+                // On output failure the input reader may still be blocked with the sender open.
+                let (call, cancelled) = match receive.recv_timeout(Duration::from_millis(100)) {
+                    Ok(request) => request,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                if shutdown.0.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut bytes = Vec::new();
+                match call {
+                    Ok(call) => session.handle(call, &cancelled, &shutdown.0, &mut bytes)?,
+                    Err(error) => rpc::send_error(&mut bytes, &Value::Null, error)?,
+                }
+                if !bytes.is_empty() && reply.send(Reply::Encoded(bytes)).is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        })?;
+    for reply in replies {
+        match reply {
+            Reply::Encoded(bytes) => {
+                output.write_all(&bytes)?;
+                output.flush()?;
+            }
+            Reply::Rejected(id, error) => rpc::send_error(&mut output, &id, error)?,
+        }
+    }
+    match executor.join() {
+        Ok(result) => result?,
+        Err(panic) => resume_unwind(panic),
+    }
     reader
         .join()
         .map_err(|_| io::Error::other("MCP input reader panicked"))?
+}
+
+const REQUEST_QUEUE_CAPACITY: usize = 16;
+const REPLY_QUEUE_CAPACITY: usize = 64;
+
+struct ShutdownOnDrop(Arc<AtomicBool>);
+
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+enum Reply {
+    Encoded(Vec<u8>),
+    Rejected(Value, RpcError),
 }
 
 type IncomingCall = (Result<Call, RpcError>, Arc<AtomicBool>);
@@ -99,12 +171,16 @@ fn read_calls(
     mut input: impl BufRead,
     send: mpsc::SyncSender<IncomingCall>,
     shutdown: &AtomicBool,
+    mut reject: impl FnMut(Value, RpcError) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut pending = HashMap::<Value, Weak<AtomicBool>>::new();
     let mut line = Vec::new();
     while !shutdown.load(Ordering::Relaxed)
         && let Some(fits) = rpc::read_line(&mut input, &mut line)?
     {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
         let call = if fits {
             serde_json::from_slice(&line)
                 .map_err(|_| RpcError::new(-32700, "Parse error"))
@@ -112,29 +188,45 @@ fn read_calls(
         } else {
             Err(RpcError::new(-32600, "Request too large"))
         };
-        let cancelled = Arc::new(AtomicBool::new(false));
-        if let Ok(call) = &call {
-            if call.id.is_none() && call.method == "notifications/cancelled" {
-                if let Some(flag) = call
-                    .params
-                    .as_ref()
-                    .and_then(|params| params.get("requestId"))
-                    .and_then(|id| pending.get(id))
-                    .and_then(Weak::upgrade)
-                {
-                    flag.store(true, Ordering::Relaxed);
-                }
-                continue;
-            }
-            if call.method == "tools/call"
-                && let Some(id) = &call.id
+        if let Ok(call) = &call
+            && call.id.is_none()
+            && call.method == "notifications/cancelled"
+        {
+            if let Some(flag) = call
+                .params
+                .as_ref()
+                .and_then(|params| params.get("requestId"))
+                .and_then(|id| pending.get(id))
+                .and_then(Weak::upgrade)
             {
-                pending.retain(|_, flag| flag.strong_count() > 0);
-                pending.insert(id.clone(), Arc::downgrade(&cancelled));
+                flag.store(true, Ordering::Relaxed);
             }
+            continue;
         }
-        if send.send((call, cancelled)).is_err() {
-            break;
+        let tool_id = call
+            .as_ref()
+            .ok()
+            .filter(|call| call.method == "tools/call")
+            .and_then(|call| call.id.clone());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        match send.try_send((call, Arc::clone(&cancelled))) {
+            Ok(()) if let Some(id) = tool_id => {
+                pending.retain(|_, flag| flag.strong_count() > 0);
+                pending.insert(id, Arc::downgrade(&cancelled));
+            }
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Disconnected(_)) => break,
+            Err(mpsc::TrySendError::Full((call, _))) => match call {
+                Ok(call) => {
+                    if let Some(id) = call.id {
+                        reject(
+                            id,
+                            RpcError::new(-32001, "MCP request queue is full. Retry later."),
+                        )?;
+                    }
+                }
+                Err(error) => reject(Value::Null, error)?,
+            },
         }
     }
     Ok(())
@@ -150,6 +242,7 @@ enum ToolInterruption {
 
 struct ToolControl<'a> {
     cancelled: &'a AtomicBool,
+    shutdown: Option<&'a AtomicBool>,
     deadline: Instant,
     timeout: Duration,
     interruption: Cell<Option<ToolInterruption>>,
@@ -159,15 +252,28 @@ impl<'a> ToolControl<'a> {
     fn new(cancelled: &'a AtomicBool, timeout: Duration) -> Self {
         Self {
             cancelled,
+            shutdown: None,
             timeout,
             deadline: Instant::now() + timeout,
             interruption: Cell::new(None),
         }
     }
 
+    #[cfg(feature = "delivery")]
+    fn with_timeout(&self, timeout: Duration) -> Self {
+        Self {
+            shutdown: self.shutdown,
+            ..Self::new(self.cancelled, timeout)
+        }
+    }
+
     fn stop(&self) -> bool {
         if self.interruption.get().is_none() {
-            if self.cancelled.load(Ordering::Relaxed) {
+            if self.cancelled.load(Ordering::Relaxed)
+                || self
+                    .shutdown
+                    .is_some_and(|shutdown| shutdown.load(Ordering::Relaxed))
+            {
                 self.interruption.set(Some(ToolInterruption::Cancelled));
             } else if Instant::now() >= self.deadline {
                 self.interruption.set(Some(ToolInterruption::TimedOut));
@@ -176,11 +282,8 @@ impl<'a> ToolControl<'a> {
         self.interruption.get().is_some()
     }
 
-    fn finish(&self, tool: Tool, mut output: ToolOutput) -> ToolOutput {
-        let Some(reason) = self.interruption.get() else {
-            return output;
-        };
-        let diagnostic = match reason {
+    fn interruption_diagnostic(&self, tool: Tool) -> Option<Diagnostic> {
+        Some(match self.interruption.get()? {
             ToolInterruption::Cancelled => Diagnostic::error(
                 "nara.mcp.cancelled",
                 "mcp",
@@ -195,6 +298,17 @@ impl<'a> ToolControl<'a> {
                 "mcp",
                 format!("{} exceeded its {:?} time limit", tool.name(), self.timeout),
             ),
+        })
+    }
+
+    fn stop_before_tool(&self, tool: Tool) -> Option<ToolOutput> {
+        self.stop();
+        self.interruption_diagnostic(tool).map(ToolOutput::failed)
+    }
+
+    fn finish(&self, tool: Tool, mut output: ToolOutput) -> ToolOutput {
+        let Some(diagnostic) = self.interruption_diagnostic(tool) else {
+            return output;
         };
         output.ok = false;
         output.value["ok"] = json!(false);
@@ -255,6 +369,7 @@ impl Session<'_> {
         &mut self,
         call: Call,
         cancelled: &AtomicBool,
+        shutdown: &AtomicBool,
         output: &mut impl Write,
     ) -> io::Result<()> {
         let Call { id, method, params } = call;
@@ -287,7 +402,8 @@ impl Session<'_> {
             })),
             "tools/call" => match ToolCall::parse(params) {
                 Ok(call) => {
-                    let control = ToolControl::new(cancelled, TOOL_TIMEOUT);
+                    let mut control = ToolControl::new(cancelled, TOOL_TIMEOUT);
+                    control.shutdown = Some(shutdown);
                     let result = self.call_tool(call.tool, call.arguments, &control);
                     return rpc::send_tool(output, &id, call.tool, &result);
                 }
@@ -324,6 +440,9 @@ impl Session<'_> {
     }
 
     fn call_tool(&mut self, tool: Tool, arguments: Value, control: &ToolControl<'_>) -> ToolOutput {
+        if let Some(interrupted) = control.stop_before_tool(tool) {
+            return interrupted;
+        }
         if let Some(denial) = tool.access_denial(self.options) {
             return denial;
         }
@@ -351,7 +470,6 @@ impl Session<'_> {
             arguments,
             control,
         );
-        let result = control.finish(tool, result);
         if result.infrastructure_failure() {
             self.cooldowns.insert(
                 name,

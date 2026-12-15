@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
 
 use fret_core::{EditMode, EditPhase, OccupantId, PathId, UiAction, value::VectorChannel};
 use nara_ecs::{
@@ -21,6 +24,9 @@ pub enum UiLivePreviewMode {
     #[default]
     CommitOnly,
     /// Apply the latest preview for each active transaction once per frame before simulation.
+    /// Send a `Begin` for long-lived edits so their baseline stays valid while other
+    /// gestures settle. Standalone commits use [`TransactionId::allocate`] and can
+    /// arrive out of order within the document's recent transaction history.
     Live,
 }
 
@@ -36,6 +42,8 @@ pub enum UiEditPhase {
 pub struct UiTransactionOutcome {
     pub ui: UiId,
     pub path: PathId,
+    /// Name captured before the edit target could be unmounted or rebound.
+    pub path_name: Option<Arc<str>>,
     pub transaction: TransactionId,
     pub phase: UiEditPhase,
     pub outcome: Result<bool, UiCommitError>,
@@ -51,6 +59,7 @@ pub(super) struct LiveAction {
     pub generation: Option<u64>,
     pub root_path: PathId,
     pub base: PathId,
+    pub path_name: Option<Arc<str>>,
     pub channel: Option<VectorChannel>,
     pub target: Result<UiEditTarget, UiCommitError>,
     pub occupant: Option<OccupantId>,
@@ -73,6 +82,7 @@ impl LiveAction {
 
 struct LiveBaseline {
     tx: TransactionId,
+    path_name: Option<Arc<str>>,
     binding: BoundEdit,
     entity: Option<Entity>,
     generation: Option<u64>,
@@ -131,13 +141,47 @@ enum Retirement {
     Settled,
 }
 
-type RetiredTransactions = HashMap<(EditControl, TransactionId), Retirement>;
+const RECENT_RETIREMENTS: usize = 256;
+
+#[derive(Default)]
+struct RetiredTransactions {
+    watermark: Option<u64>,
+    recent: BTreeMap<u64, HashMap<EditControl, Retirement>>,
+}
+
+impl RetiredTransactions {
+    fn record(&mut self, key: EditControl, tx: TransactionId, state: Retirement) {
+        if self.watermark.is_none_or(|watermark| tx.0 > watermark) {
+            let retirement = self
+                .recent
+                .entry(tx.0)
+                .or_default()
+                .entry(key)
+                .or_insert(state);
+            if state == Retirement::Settled {
+                *retirement = state;
+            }
+        }
+    }
+
+    fn compact(&mut self) {
+        let mut count = self.recent.values().map(HashMap::len).sum::<usize>();
+        while count > RECENT_RETIREMENTS {
+            let Some((tx, controls)) = self.recent.pop_first() else {
+                break;
+            };
+            self.watermark = Some(tx);
+            count -= controls.len();
+        }
+    }
+}
 
 #[derive(Default, Resource)]
 pub(super) struct LiveEdits {
     pending: Vec<LiveAction>,
     active: HashMap<EditControl, LiveBaseline>,
-    // A late edit may arrive after any number of unrelated transactions on a mounted UI.
+    // Each mounted UI keeps a bounded reorder window for terminal edit messages.
+    // Older gestures with a live baseline can still complete after the watermark advances.
     retired: HashMap<UiId, RetiredTransactions>,
 }
 
@@ -150,19 +194,26 @@ impl LiveEdits {
         self.retired
             .entry(key.ui)
             .or_default()
-            .entry((key, tx))
-            .or_insert(Retirement::BeginRejected);
+            .record(key, tx, Retirement::BeginRejected);
     }
 
     fn retirement(&self, key: EditControl, tx: TransactionId) -> Option<Retirement> {
-        self.retired.get(&key.ui)?.get(&(key, tx)).copied()
+        let retired = self.retired.get(&key.ui)?;
+        if retired.watermark.is_some_and(|watermark| tx.0 <= watermark) {
+            return self
+                .active
+                .get(&key)
+                .is_none_or(|baseline| baseline.tx != tx)
+                .then_some(Retirement::Settled);
+        }
+        retired.recent.get(&tx.0)?.get(&key).copied()
     }
 
     fn settle(&mut self, key: EditControl, tx: TransactionId) {
         self.retired
             .entry(key.ui)
             .or_default()
-            .insert((key, tx), Retirement::Settled);
+            .record(key, tx, Retirement::Settled);
     }
 
     fn cancel(
@@ -172,11 +223,13 @@ impl LiveEdits {
         baseline: LiveBaseline,
     ) -> Result<bool, UiCommitError> {
         let tx = baseline.tx;
+        let path_name = baseline.path_name.clone();
         let outcome = baseline.restore(world);
         self.settle(key, tx);
         world.write_message(UiTransactionOutcome {
             ui: key.ui,
             path: key.path,
+            path_name,
             transaction: tx,
             phase: UiEditPhase::Cancel,
             outcome: outcome.clone(),
@@ -210,6 +263,7 @@ impl LiveEdits {
             key,
             LiveBaseline {
                 tx,
+                path_name: action.path_name.clone(),
                 binding: action.binding.clone(),
                 entity: action.entity,
                 generation: action.generation,
@@ -313,6 +367,30 @@ fn read_leaf(
     Ok(leaf.clone())
 }
 
+/// Restores all active live previews and clears edits queued for application.
+///
+/// Returns the first rollback error after attempting every baseline. Each attempted
+/// rollback also publishes a [`UiTransactionOutcome`]. `UiPlugin` calls this before
+/// runtime close participants take their final snapshots.
+pub fn cancel_all_live_edits(world: &mut World) -> Result<(), UiCommitError> {
+    world
+        .try_resource_scope(|world, mut edits: nara_ecs::Mut<LiveEdits>| {
+            let mut result = Ok(());
+            for (key, baseline) in std::mem::take(&mut edits.active) {
+                result = result.and(edits.cancel(world, key, baseline).map(|_| ()));
+            }
+            for action in std::mem::take(&mut edits.pending) {
+                edits.settle(action.key, action.tx);
+            }
+            edits
+                .retired
+                .values_mut()
+                .for_each(RetiredTransactions::compact);
+            result
+        })
+        .unwrap_or(Ok(()))
+}
+
 pub(super) fn flush_live_edits(world: &mut World) {
     world.try_resource_scope(|world, mut edits: nara_ecs::Mut<LiveEdits>| {
         let edits = &mut *edits;
@@ -393,6 +471,7 @@ pub(super) fn flush_live_edits(world: &mut World) {
                 world.write_message(UiTransactionOutcome {
                     ui,
                     path,
+                    path_name: action.path_name,
                     transaction: action.tx,
                     phase,
                     outcome: outcome.clone(),
@@ -402,5 +481,9 @@ pub(super) fn flush_live_edits(world: &mut World) {
                 world.write_message(UiBindingResult { ui, path, outcome });
             }
         }
+        edits
+            .retired
+            .values_mut()
+            .for_each(RetiredTransactions::compact);
     });
 }

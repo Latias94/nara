@@ -15,7 +15,7 @@ use nara_cook::{
 use nara_project::workflow::inspect::inspect_asset;
 
 #[allow(dead_code)]
-#[path = "../../../nara_cook/tests/fixtures/baozi/mod.rs"]
+#[path = "../../../nara_cook/examples/support/baozi.rs"]
 mod fixture;
 
 const GLTF: &str = "assets/gltf/panel.gltf";
@@ -201,7 +201,7 @@ fn cook_reports_missing_and_wrong_kind_override_targets() {
         let error = cook();
         assert!(
             matches!(
-                &error,
+                error.root_error(),
                 DeliveryError::MissingProduct { reference, owner: Some(owner), owner_path: Some(path), .. }
                     if *reference == missing && *owner == expected_owner && path == GLTF
             ),
@@ -220,7 +220,7 @@ fn cook_reports_missing_and_wrong_kind_override_targets() {
         let error = cook();
         assert!(
             matches!(
-                &error,
+                error.root_error(),
                 DeliveryError::WrongProductKind { reference, owner, expected, actual: NpakEntryKind::Raw }
                     if *reference == raw && *owner == expected_owner && *expected == expected_kind
             ),

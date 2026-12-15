@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, sync::Arc};
 
-use nara_asset::AssetProductRef;
+use nara_asset::{AssetDependencyEdge, AssetDependencyKind, AssetProductRef};
 use nara_reflect::{ComponentValue, SchemaValue};
 
 use super::{DataTableError, TableColumnSchema, TableFieldType, schema::TableSchema};
@@ -152,6 +152,15 @@ impl DataTableAsset {
     #[must_use]
     pub fn asset_dependencies(&self) -> &[AssetProductRef] {
         &self.0.dependencies
+    }
+
+    /// Table cells identify on-demand products of any kind.
+    pub fn asset_dependency_edges(
+        &self,
+    ) -> impl ExactSizeIterator<Item = AssetDependencyEdge> + '_ {
+        self.asset_dependencies()
+            .iter()
+            .map(|&product| AssetDependencyEdge::new(product, None, AssetDependencyKind::Weak))
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = TableRowRef<'_>> {

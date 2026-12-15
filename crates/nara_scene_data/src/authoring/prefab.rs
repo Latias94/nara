@@ -261,7 +261,29 @@ pub fn expand_template<E: Display>(
     prefab: AssetId,
     source: &SceneDocument,
     schemas: &ComponentSchemaCatalog,
+    load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+) -> Result<(EntityUuid, ExpandedScene, TemplateMountBindings), PrefabError> {
+    expand_template_with(prefab, source, schemas, load, expansion::Mode::Strict)
+}
+
+/// Expands the known parts of a template while deferring overrides on opaque components.
+#[cfg(feature = "cook")]
+pub fn expand_template_for_editor<E: Display>(
+    prefab: AssetId,
+    source: &SceneDocument,
+    schemas: &ComponentSchemaCatalog,
+    load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+) -> Result<(EntityUuid, ExpandedScene, TemplateMountBindings), PrefabError> {
+    expand_template_with(prefab, source, schemas, load, expansion::Mode::Editor)
+}
+
+#[cfg(feature = "cook")]
+fn expand_template_with<E: Display>(
+    prefab: AssetId,
+    source: &SceneDocument,
+    schemas: &ComponentSchemaCatalog,
     mut load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
+    mode: expansion::Mode,
 ) -> Result<(EntityUuid, ExpandedScene, TemplateMountBindings), PrefabError> {
     let root = expansion::prefab_root(source, prefab)?;
     let mut scene = SceneDocument::new(source.id);
@@ -269,22 +291,16 @@ pub fn expand_template<E: Display>(
     mount.prefab = Some(super::PrefabInstance::new(prefab));
     scene.entities.push(mount);
     let mut bindings = TemplateMountBindings::default();
-    let expanded = expansion::expand(
-        &scene,
-        schemas,
-        expansion::Mode::Strict,
-        Some(&mut bindings),
-        |asset| {
-            if asset == prefab {
-                Ok(source.clone())
-            } else {
-                load(asset).map_err(|error| PrefabError::Load {
-                    asset,
-                    message: error.to_string(),
-                })
-            }
-        },
-    )?;
+    let expanded = expansion::expand(&scene, schemas, mode, Some(&mut bindings), |asset| {
+        if asset == prefab {
+            Ok(source.clone())
+        } else {
+            load(asset).map_err(|error| PrefabError::Load {
+                asset,
+                message: error.to_string(),
+            })
+        }
+    })?;
     Ok((root, expanded, bindings))
 }
 

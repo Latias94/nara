@@ -30,6 +30,161 @@ const SEAT: InputSeatId = InputSeatId::new(3);
 const STEP: Duration = Duration::from_millis(40);
 
 #[test]
+fn lens_from_fov_preserves_the_vertical_angle_within_the_optical_range() {
+    use super::CameraLens3d;
+
+    let fov = 53.0_f32.to_radians();
+    let lens = CameraLens3d::from_fov_y(fov, 36.0);
+    assert_eq!(lens.sensor_height_mm, 36.0);
+    assert!((lens.fov_y() - fov).abs() < 1e-6);
+    assert_eq!(
+        CameraLens3d::from_fov_y(f32::NAN, f32::INFINITY),
+        CameraLens3d::default()
+    );
+    assert_eq!(
+        CameraLens3d::from_fov_y(f32::MIN_POSITIVE, 24.0).focal_length_mm,
+        1000.0
+    );
+}
+
+#[test]
+fn removing_the_lens_restores_fov_before_the_brain_samples_the_camera() {
+    use super::{CameraBrain3d, CameraLens3d};
+    use nara_render_data::Projection3d;
+
+    let mut app = app();
+    let lens = CameraLens3d::default();
+    let camera = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Camera3d {
+                projection: Projection3d::Perspective {
+                    fov_y: 0.9,
+                    near: 0.2,
+                    far: None,
+                },
+                ..Default::default()
+            },
+            CameraBrain3d::default(),
+            lens,
+        ))
+        .id();
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(
+        app.world().get::<Camera3d>(camera).unwrap().projection,
+        Projection3d::Perspective {
+            fov_y: lens.fov_y(),
+            near: 0.2,
+            far: None,
+        }
+    );
+    let world = app.world_mut().unwrap();
+    world.get_mut::<Camera3d>(camera).unwrap().projection = Projection3d::Perspective {
+        fov_y: lens.fov_y(),
+        near: 0.3,
+        far: Some(125.0),
+    };
+    world.entity_mut(camera).remove::<CameraLens3d>();
+    app.update_with_delta(STEP).unwrap();
+    let expected = Projection3d::Perspective {
+        fov_y: 0.9,
+        near: 0.3,
+        far: Some(125.0),
+    };
+    assert_eq!(
+        app.world().get::<Camera3d>(camera).unwrap().projection,
+        expected
+    );
+    let brain = app.world().get::<CameraBrain3d>(camera).unwrap();
+    assert_eq!(brain.current_shot().unwrap().projection, expected);
+}
+
+#[test]
+fn lens_removal_keeps_an_orthographic_edit_and_rebinds_the_next_baseline() {
+    use super::CameraLens3d;
+    use nara_render_data::Projection3d;
+
+    let mut app = app();
+    let lens = CameraLens3d::default();
+    let camera = app
+        .world_mut()
+        .unwrap()
+        .spawn((Camera3d::default(), lens))
+        .id();
+    app.update_with_delta(STEP).unwrap();
+    let orthographic = Projection3d::Orthographic {
+        viewport_height: 8.0,
+        near: 0.5,
+        far: 125.0,
+    };
+    let world = app.world_mut().unwrap();
+    world.get_mut::<Camera3d>(camera).unwrap().projection = orthographic;
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(
+        app.world().get::<Camera3d>(camera).unwrap().projection,
+        orthographic
+    );
+
+    let perspective = Projection3d::Perspective {
+        fov_y: 0.45,
+        near: 0.5,
+        far: Some(125.0),
+    };
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Camera3d>(camera)
+        .unwrap()
+        .projection = perspective;
+    app.update_with_delta(STEP).unwrap();
+    let world = app.world_mut().unwrap();
+    world.get_mut::<Camera3d>(camera).unwrap().enabled = false;
+    world.entity_mut(camera).remove::<CameraLens3d>();
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(
+        app.world().get::<Camera3d>(camera).unwrap().projection,
+        perspective
+    );
+}
+
+#[test]
+fn fly_camera_schema_registers_authored_controls() {
+    use nara_reflect::{ComponentRegistryPlugin, Schema, component_registry};
+
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        ComponentRegistryPlugin,
+        InputPlugin,
+        Spatial3dPlugin,
+        CameraRig3dPlugin,
+    ))
+    .unwrap();
+    let schemas = crate::builtin_camera_rig_schemas().unwrap();
+    let schema = schemas
+        .iter()
+        .find(|schema| schema.id().as_str() == FlyCamera3d::COMPONENT_ID)
+        .unwrap();
+    let catalog = component_registry(app.world()).unwrap();
+    let registered = catalog
+        .components()
+        .iter()
+        .find(|schema| schema.id().as_str() == FlyCamera3d::COMPONENT_ID)
+        .unwrap();
+    assert_eq!(
+        registered.postcard_schema_hash(),
+        schema.postcard_schema_hash()
+    );
+    assert!(schema.field_at_path(&"velocity".parse().unwrap()).is_none());
+
+    let fly = FlyCamera3d::default().with_speed(15.0);
+    let encoded = fly.encode_component().unwrap();
+    let decoded = FlyCamera3d::decode_component((&encoded).into()).unwrap();
+    assert_eq!(decoded.speed, 15.0);
+    assert_eq!(decoded.input_seat, fly.input_seat);
+}
+
+#[test]
 fn lens_optics_mix_focal_length_aperture_and_focus_with_projection() {
     use super::{CameraLens3d, CameraShot3d};
     use nara_core::Affine3A;

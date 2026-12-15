@@ -64,14 +64,20 @@ pub(super) fn view_status(
             severity,
             diagnostics,
         ))
+    } else if requested.contains(&true) {
+        diagnostics.push(diagnostic(
+            "nara.shot.gi_status_unavailable",
+            severity,
+            &format!("View {index} requested GI but has no submitted GI status."),
+        ));
+        Some(CaptureGiStatus {
+            ssil: false,
+            sscs: false,
+            ddgi: false,
+            ambient_cubes: 0,
+            issues: vec!["status_unavailable".into()],
+        })
     } else {
-        if requested.contains(&true) {
-            diagnostics.push(diagnostic(
-                "nara.shot.gi_status_unavailable",
-                severity,
-                &format!("View {index} requested GI but has no submitted GI status."),
-            ));
-        }
         None
     }
 }
@@ -83,7 +89,7 @@ fn encode_status(
     severity: CaptureSeverity,
     diagnostics: &mut Vec<CaptureDiagnostic>,
 ) -> CaptureGiStatus {
-    let issues: Vec<_> = status
+    let mut issues: Vec<_> = status
         .issues
         .iter()
         .map(|&issue| {
@@ -129,6 +135,7 @@ fn encode_status(
             .issues
             .contains(&Gi3dIssue::MissingContactShadowsFeature)
     {
+        issues.push("inactive_sscs".into());
         diagnostics.push(diagnostic(
             "nara.shot.inactive_sscs",
             severity,
@@ -142,6 +149,7 @@ fn encode_status(
             .contains(&Gi3dIssue::MissingDiffuseProbesFeature)
         && !status.issues.contains(&Gi3dIssue::DdgiHistoryBudget)
     {
+        issues.push("inactive_ddgi".into());
         diagnostics.push(diagnostic(
             "nara.shot.inactive_ddgi",
             severity,
@@ -172,27 +180,6 @@ pub(super) fn light_atlas(
             LightAtlasFallback::UnmodulatedLight => dropped.unmodulated_light += 1,
         }
     }
-    let missing_baked = dropped.missing_baked_irradiance;
-    let omitted_baked = dropped.omit_baked_contribution;
-    let severity = gi_severity(options.require_gi);
-    if missing_baked + omitted_baked > 0 {
-        diagnostics.push(diagnostic(
-            "nara.shot.lightmap_budget",
-            severity,
-            &format!("The shared light atlas dropped {missing_baked} IBL-replacing and {omitted_baked} additive lightmap bindings."),
-        ));
-    }
-    if atlas.unresolved_lightmaps > 0 {
-        diagnostics.push(diagnostic(
-            "nara.shot.unresolved_lightmaps",
-            severity,
-            &format!(
-                "{} visible meshes reference an unresolved lightmap atlas.",
-                atlas.unresolved_lightmaps
-            ),
-        ));
-    }
-
     // Admission is shared by all camera and probe views. The renderer counts baked pages and
     // cookies together. Report null if the admitted sources could all be cookies.
     let lightmap = if atlas.admitted_sources == 0
@@ -204,13 +191,31 @@ pub(super) fn light_atlas(
     } else {
         None
     };
-    Some(CaptureLightAtlasEvidence {
+    let evidence = CaptureLightAtlasEvidence {
         lightmap,
         admitted_sources: atlas.admitted_sources,
         resident_bytes: atlas.resident_bytes,
         dropped,
         unresolved_lightmaps: Some(atlas.unresolved_lightmaps),
-    })
+    };
+    let severity = gi_severity(options.require_gi);
+    let missing_baked = evidence.dropped.missing_baked_irradiance;
+    let omitted_baked = evidence.dropped.omit_baked_contribution;
+    if missing_baked > 0 || omitted_baked > 0 {
+        diagnostics.push(diagnostic(
+            "nara.shot.lightmap_budget",
+            severity,
+            &format!("The shared light atlas dropped {missing_baked} IBL-replacing and {omitted_baked} additive lightmap bindings."),
+        ));
+    }
+    if let Some(unresolved) = evidence.unresolved_lightmaps.filter(|&count| count > 0) {
+        diagnostics.push(diagnostic(
+            "nara.shot.unresolved_lightmaps",
+            severity,
+            &format!("{unresolved} visible meshes reference an unresolved lightmap atlas."),
+        ));
+    }
+    Some(evidence)
 }
 
 fn component_count<T: Component>(world: &World) -> usize {

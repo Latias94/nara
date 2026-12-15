@@ -10,12 +10,19 @@ use fret_data::{BlueprintError, ColorScheme, PathPrivacy, SurfaceEnvironment, Ui
 use super::{DocumentMount, UiDocument, mounting::bundle_error};
 use crate::mounted_asset::UiResources;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CANDIDATE_CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl UiDocument {
     pub(crate) fn detached(&self) -> Result<Self, BlueprintError> {
         self.detached_with(&self.inner.resources)
     }
 
     fn detached_with(&self, resources: &Arc<UiResources>) -> Result<Self, BlueprintError> {
+        #[cfg(test)]
+        CANDIDATE_CONSTRUCTIONS.set(CANDIDATE_CONSTRUCTIONS.get() + 1);
         let snapshot = self.inner.data.snapshot();
         let mut state = super::mounting::DocumentState::new();
         state.data.hydrate(&snapshot);

@@ -6,16 +6,15 @@ use std::{
 
 use nara_asset::{AssetRecord, AssetSourcePath, ProjectAssetDatabase, source::SourceDirectory};
 use nara_core::{AssetId, DocumentId};
-use nara_reflect::{ComponentTypeId, SchemaHash};
+use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId, Schema, SchemaHash};
+use nara_scene::Name;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "delivery")]
-use {
-    super::BakeValidation,
-    nara_reflect::{ComponentSchemaCatalog, Schema},
-    nara_scene::{Name, authoring::SceneDocument},
-};
+use {super::BakeValidation, nara_scene::authoring::SceneDocument};
 
-use super::{BAKED_SCENE_IMPORT_VERSION, SceneFiles, SceneFreshness, freshness_filename};
+use super::{
+    BAKED_SCENE_IMPORT_VERSION, FreshnessChange, InputFreshness, SceneFiles, freshness_filename,
+};
 use crate::source::IndexedAsset;
 
 const VERSION: u32 = 1;
@@ -330,15 +329,48 @@ impl BakedSceneFreshness {
         Ok(())
     }
 
-    pub(super) fn changed_input(
+    pub(super) fn input_freshness(
         &self,
         files: &SceneFiles<'_>,
         authored: Option<&AssetRecord>,
         authored_digest: Option<&str>,
-    ) -> Option<SceneFreshness> {
+        #[cfg(feature = "delivery")] live: BakeValidation<'_>,
+    ) -> InputFreshness {
+        if let Some(change) = self.changed_input(files, authored, authored_digest) {
+            return InputFreshness::Changed(change);
+        }
+        #[cfg(feature = "delivery")]
+        return self.verify_importers(files, live);
+        #[cfg(not(feature = "delivery"))]
+        if self
+            .dependencies
+            .iter()
+            .any(|dependency| matches!(&dependency.input, BakeInput::Imported { .. }))
+        {
+            InputFreshness::Unverified("Cook importers are unavailable".into())
+        } else {
+            InputFreshness::Fresh
+        }
+    }
+
+    pub(super) fn changed_component_schema(
+        &self,
+        catalog: &ComponentSchemaCatalog,
+    ) -> Option<&ComponentTypeId> {
+        self.component_schemas.iter().find_map(|(component, hash)| {
+            (component_schema_hash(catalog, component) != Some(*hash)).then_some(component)
+        })
+    }
+
+    fn changed_input(
+        &self,
+        files: &SceneFiles<'_>,
+        authored: Option<&AssetRecord>,
+        authored_digest: Option<&str>,
+    ) -> Option<FreshnessChange> {
         let path = &self.authored_scene_path;
         if authored.is_none_or(|record| record.path() != path) {
-            return Some(SceneFreshness::stale(
+            return Some(FreshnessChange::new(
                 path,
                 "authored scene is missing, moved, or has a different identity",
             ));
@@ -351,7 +383,7 @@ impl BakedSceneFreshness {
             return Some(change);
         }
         if authored_digest != Some(&self.authored_scene_digest) {
-            return Some(SceneFreshness::stale(
+            return Some(FreshnessChange::new(
                 path,
                 "authored scene bytes changed or could not be read",
             ));
@@ -366,18 +398,18 @@ impl BakedSceneFreshness {
             if let Some(expected) = &dependency.digest {
                 match files.digest(dependency.asset_id) {
                     Ok(digest) if digest == *expected => {}
-                    Ok(_) => return Some(SceneFreshness::stale(path, "source bytes changed")),
-                    Err(error) => return Some(SceneFreshness::stale(path, error.to_string())),
+                    Ok(_) => return Some(FreshnessChange::new(path, "source bytes changed")),
+                    Err(error) => return Some(FreshnessChange::new(path, error.to_string())),
                 }
             } else if let Err(error) = files.source.open_verified_asset(dependency.asset_id) {
-                return Some(SceneFreshness::stale(path, error.to_string()));
+                return Some(FreshnessChange::new(path, error.to_string()));
             }
         }
         self.stem_resolutions
             .iter()
             .find(|lookup| !lookup.matches(files.database))
             .map(|lookup| {
-                SceneFreshness::stale(
+                FreshnessChange::new(
                     &lookup.resolved,
                     format!("companion lookup changed for '{}'", lookup.stem),
                 )
@@ -385,11 +417,10 @@ impl BakedSceneFreshness {
     }
 
     #[cfg(feature = "delivery")]
-    pub(super) fn verify_environment(
-        &self,
-        files: &SceneFiles<'_>,
-        live: BakeValidation<'_>,
-    ) -> SceneFreshness {
+    fn verify_importers(&self, files: &SceneFiles<'_>, live: BakeValidation<'_>) -> InputFreshness {
+        let changed = |path: &AssetSourcePath, reason| {
+            InputFreshness::Changed(FreshnessChange::new(path, reason))
+        };
         let mut unverified = None;
         for dependency in &self.dependencies {
             let BakeInput::Imported {
@@ -401,7 +432,7 @@ impl BakedSceneFreshness {
             };
             let path = &dependency.path;
             let Some(meta) = files.record(path).and_then(AssetRecord::meta) else {
-                return SceneFreshness::stale(path, "import sidecar is missing or invalid");
+                return changed(path, "import sidecar is missing or invalid".into());
             };
             let importer = match live.importers.resolve(meta) {
                 Ok(importer) => importer,
@@ -409,10 +440,10 @@ impl BakedSceneFreshness {
                     unverified.get_or_insert_with(|| format!("'{path}' requires {error}"));
                     continue;
                 }
-                Err(error) => return SceneFreshness::stale(path, error.to_string()),
+                Err(error) => return changed(path, error.to_string()),
             };
             if importer.version() != importer_version {
-                return SceneFreshness::stale(
+                return changed(
                     path,
                     format!(
                         "importer '{}' changed version from '{importer_version}' to '{}'",
@@ -422,7 +453,7 @@ impl BakedSceneFreshness {
                 );
             }
             if live.target != import_target && !crate::delivery::portable_bake_importer(importer) {
-                return SceneFreshness::stale(
+                return changed(
                     path,
                     format!(
                         "import target changed from '{import_target}' to '{}'",
@@ -431,25 +462,10 @@ impl BakedSceneFreshness {
                 );
             }
         }
-        if let Some(catalog) = live.catalog {
-            for (component, hash) in &self.component_schemas {
-                if component_schema_hash(catalog, component) != Some(*hash) {
-                    return SceneFreshness::stale(
-                        component,
-                        "component Postcard schema changed or is missing from the catalog",
-                    );
-                }
-            }
-        } else if !self.component_schemas.is_empty() {
-            unverified.get_or_insert_with(|| "the component schema catalog is unavailable".into());
-        }
-        unverified.map_or(SceneFreshness::Fresh, |reason| SceneFreshness::Unverified {
-            reason,
-        })
+        unverified.map_or(InputFreshness::Fresh, InputFreshness::Unverified)
     }
 }
 
-#[cfg(feature = "delivery")]
 fn component_schema_hash(
     catalog: &ComponentSchemaCatalog,
     id: &ComponentTypeId,
@@ -463,7 +479,9 @@ fn component_schema_hash(
     let index = schemas
         .binary_search_by(|schema| schema.id().cmp(id))
         .ok()?;
-    Some(schemas[index].postcard_schema_hash())
+    schemas[index]
+        .supports_postcard()
+        .then(|| schemas[index].postcard_schema_hash())
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -476,15 +494,15 @@ impl SceneFiles<'_> {
         path: &AssetSourcePath,
         id: AssetId,
         expected: &str,
-    ) -> Option<SceneFreshness> {
+    ) -> Option<FreshnessChange> {
         let Some(meta) = self.record(path).and_then(AssetRecord::meta) else {
-            return Some(SceneFreshness::stale(
+            return Some(FreshnessChange::new(
                 path,
                 "dependency or its sidecar is missing or invalid",
             ));
         };
         if meta.id() != id || blake3::hash(meta.as_ron().as_bytes()).to_hex().as_str() != expected {
-            return Some(SceneFreshness::stale(
+            return Some(FreshnessChange::new(
                 path.meta_path(),
                 "import settings or identity changed",
             ));

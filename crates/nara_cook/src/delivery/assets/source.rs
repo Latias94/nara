@@ -155,11 +155,13 @@ impl Cooker {
         if bytes.len() > limit {
             return Err(source.error(format!("source exceeds {limit} bytes")));
         }
-        // A lighting bake reads geometry and image products. Its own generated scene can be
-        // replaced between bakes without invalidating the inputs to those products.
-        if let Some(cook_inputs) = cook_inputs
-            && source.meta.importer() != BAKED_SCENE_IMPORTER
-        {
+        if let Some(expected) = self.document_hashes.get(&source.id) {
+            let expected = expected.as_ref().map_err(|error| source.error(error))?;
+            if blake3::hash(&bytes) != *expected {
+                return Err(source.error("scene or prefab changed during verification"));
+            }
+        }
+        if let Some(cook_inputs) = cook_inputs {
             let sidecar = source.meta.as_ron();
             cook_inputs.record_source(source.record.path(), source.id, sidecar, &bytes);
         }

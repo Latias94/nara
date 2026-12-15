@@ -20,13 +20,9 @@ const HEADER_BYTES: usize = VERSION_END + CHECKSUM_BYTES;
 /// detects corruption. A host requiring authenticated peers supplies authentication separately.
 pub fn encode_packet(packet: &NetPacket, limits: &NetDecodeLimits) -> Result<Vec<u8>, NetError> {
     check_message(packet, limits)?;
-    let bytes = postcard::experimental::serialized_size(packet)?;
-    cap(
-        "packet bytes",
-        HEADER_BYTES.saturating_add(bytes),
-        limits.max_packet_bytes,
-    )?;
-    let mut output = Vec::with_capacity(HEADER_BYTES + bytes);
+    let size = packet_size(packet)?;
+    cap("packet bytes", size, limits.max_packet_bytes)?;
+    let mut output = Vec::with_capacity(size);
     output.extend_from_slice(NET_PROTOCOL_DOMAIN.as_bytes());
     output.extend_from_slice(&NET_PROTOCOL_VERSION.to_le_bytes());
     output.resize(HEADER_BYTES, 0);
@@ -109,12 +105,16 @@ pub(crate) fn check_packet_size(
     packet: &NetPacket,
     limits: &NetDecodeLimits,
 ) -> Result<(), NetError> {
-    let bytes = postcard::experimental::serialized_size(packet)?;
     cap(
         "packet bytes",
-        HEADER_BYTES.saturating_add(bytes),
+        packet_size(packet)?,
         limits.max_packet_bytes,
     )
+}
+
+pub(crate) fn packet_size(packet: &NetPacket) -> Result<usize, NetError> {
+    let bytes = postcard::experimental::serialized_size(packet)?;
+    Ok(HEADER_BYTES.saturating_add(bytes))
 }
 
 struct Reader<'a>(&'a [u8]);

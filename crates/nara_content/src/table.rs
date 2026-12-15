@@ -27,13 +27,13 @@ pub use runtime::{
 pub use schema::{
     DataTableError, MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, TableColumnSchema, TableFieldType,
 };
-#[cfg(feature = "cook")]
-pub use source::register_data_table_importer;
 #[cfg(feature = "authoring")]
 pub use source::{
     DataTableSource, DataTableSourceError, MAX_DATA_TABLE_SOURCE_BYTES, TableCellValue,
-    TableColumnDef,
+    TableColumnDef, parse_csv_table_asset,
 };
+#[cfg(feature = "cook")]
+pub use source::{register_csv_table_importer, register_data_table_importer};
 pub use typed::{
     MAX_TYPED_TABLE_EXPANDED_BYTES, MAX_TYPED_TABLE_EXPANDED_ELEMENTS, TableKeyType, TableRow,
     TypedDataTable,
@@ -57,6 +57,7 @@ pub struct TableSettings {
 
 #[cfg(feature = "authoring")]
 impl TableSettings {
+    pub const IMPORTER: &str = "nara.csv-table";
     /// Example settings for a CSV with an `id` column.
     pub const RON_EXAMPLE: &str = r#"(table_id: "items", primary_key: "id", columns: Some([(name: "id", kind: String, required: true)]))"#;
 }

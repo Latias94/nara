@@ -22,6 +22,8 @@ use nara_reflect::Schema;
 
 #[path = "rollback/boundaries.rs"]
 mod boundaries;
+#[path = "rollback/transactions.rs"]
+mod transactions;
 
 const LOCAL: InputSeatId = InputSeatId::PRIMARY;
 const REMOTE: InputSeatId = InputSeatId::new(1);

@@ -221,10 +221,16 @@ fn host_timed_tile_baking_is_refused_at_startup() {
         TiledNavMesh3dPlugin::default().with_baker(FlatBaker),
     ))
     .unwrap();
+    let error = RollbackWorldRunner::new(app)
+        .err()
+        .expect("reject host-timed tile baking");
     assert!(matches!(
-        RollbackWorldRunner::new(app),
-        Err(NetError::UnsupportedRollbackResource(
-            "TiledNavMesh3d asynchronous baking"
-        ))
+        &error,
+        NetError::UnsupportedRollbackResource("TiledNavMesh3d asynchronous baking")
     ));
+    assert!(
+        error
+            .to_string()
+            .contains("TiledNavMesh3dPlugin::with_deterministic_bakes(true)")
+    );
 }

@@ -1,6 +1,5 @@
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
     time::Duration,
 };
 
@@ -184,10 +183,10 @@ fn text(value: Option<impl ToString>) -> Option<String> {
     value.map(|value| value.to_string())
 }
 
-pub(super) fn shot(project: &Path, args: ShotArgs, cancelled: &AtomicBool) -> ToolOutput {
+pub(super) fn shot(project: &Path, args: ShotArgs, control: &ToolControl<'_>) -> ToolOutput {
     match args.options(project) {
         Ok(options) => {
-            let control = ToolControl::new(cancelled, options.timeout);
+            let control = control.with_timeout(options.timeout);
             let report =
                 capture_project(project, &options, || control.stop(), log_build, log_output);
             control.finish(Tool::Shot, ToolOutput::report(&report, &report.diagnostics))

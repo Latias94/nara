@@ -3,8 +3,9 @@
 //! `runtime` mounts verified `.fretb` and cooked UI assets without `fret-compiler` or
 //! `fret-syntax`. Nara's `full-2d` and `full-3d` use this runtime. `fret-source`
 //! (`nara/ui-source`, included in `dev-2d` and `dev-3d`) enables source preview,
-//! and `fret-authoring` (`nara/ui-authoring`) adds Cook importers. Use `FretHostBindings`
-//! for embedded images or load Cook's binding and resource metadata with `mount_ui_asset`.
+//! and `fret-authoring` (`nara/ui-authoring`) adds Cook importers. Embedded images bind
+//! their declared externs and actions by default. Cooked assets include binding and resource
+//! metadata for `mount_ui_asset`.
 
 #![forbid(unsafe_code)]
 
@@ -43,7 +44,7 @@ mod world_ui;
 #[path = "../tests/support/document.rs"]
 pub(crate) mod test_support;
 
-#[cfg(all(test, feature = "wgpu", not(target_family = "wasm")))]
+#[cfg(all(test, feature = "runtime"))]
 fn test_bundle(bytes: &[u8]) -> document::BundleProgram {
     document::BundleProgram {
         image: fret_data::runtime::FretBundle::from_fretb(bytes, &Default::default()).unwrap(),
@@ -56,7 +57,7 @@ fn test_bundle(bytes: &[u8]) -> document::BundleProgram {
 extern crate self as nara_ui;
 
 #[cfg(feature = "debug-hud")]
-pub use debug_hud::UiDebugHudPlugin;
+pub use debug_hud::{DebugHudConfig, DebugHudModifiers, DebugHudShortcut, UiDebugHudPlugin};
 #[cfg(feature = "font")]
 pub use font::{FontFace, FontFaceError, FontFaceId, MAX_FONT_CONTAINER_BYTES};
 #[cfg(feature = "a11y")]
@@ -65,6 +66,21 @@ pub use fret_a11y as a11y;
 pub use fret_base as base;
 #[cfg(feature = "fret-source")]
 pub use fret_data::parse_blueprint;
+/// Compiles a self-contained `@fret(1)` source document into a verified `.fretb` image.
+///
+/// Enable `fret-source` on the build dependency to compile embedded UI from `build.rs`.
+#[cfg(feature = "fret-source")]
+pub fn compile_fretb(source: &str) -> Result<Vec<u8>, fret_data::BlueprintError> {
+    let source = if source.contains("\r\n") {
+        std::borrow::Cow::Owned(source.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(source)
+    };
+    let module = parse_blueprint(&source)?.compile(fret_base::CONTROL_TAGS)?;
+    module.fretb_bytes().map(<[u8]>::to_vec).ok_or_else(|| {
+        fret_data::BlueprintError::new(Default::default(), "compiler did not emit a Fret image")
+    })
+}
 #[cfg(feature = "debug-hud")]
 pub use fret_devtools as devtools;
 #[cfg(feature = "runtime")]
@@ -81,7 +97,7 @@ pub use {
     surface::{
         Ui, UiActionEvent, UiFrameWork, UiId, UiPresentation, UiSafeAreaMode, UiSurfaceMode,
     },
-    ui_overlay::UiOverlay,
+    ui_overlay::{UiOverlay, UiOverlayError, UiOverlayStatus},
     world_ui::{WorldUi3d, WorldUiBillboard, WorldUiMount, WorldUiResolution, WorldUiSource},
 };
 #[cfg(feature = "fret-assets")]

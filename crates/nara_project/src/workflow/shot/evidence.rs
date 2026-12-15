@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{self, Read as _},
     path::Path,
 };
 
@@ -8,8 +9,10 @@ use nara_dev_protocol::visual_verification::{
     Aov, Backend, Budget, CameraOverride, CameraTarget, CaptureAovEncoding, CaptureAovEvidence,
     CaptureCamera, CaptureCameraPose, CaptureCameraSource, CaptureComparison,
     CaptureComparisonBudgets, CaptureOutputPlan, CaptureProjection, CaptureReport, CaptureSettings,
-    CaptureSeverity, CaptureViewEvidence, CaptureViewOutput, VisualProbe,
+    CaptureSeverity, CaptureViewEvidence, CaptureViewOutput, VisualProbe, open_regular,
 };
+
+use crate::capture_evidence::has_gi_degradation;
 
 pub(super) fn valid(
     report: &CaptureReport,
@@ -31,6 +34,12 @@ pub(super) fn valid(
     let Some(evidence) = &report.evidence else {
         return !report.ok && !visual_mismatch;
     };
+    if report.ok
+        && settings.require_gi
+        && has_gi_degradation(&evidence.views, evidence.light_atlas.as_ref())
+    {
+        return false;
+    }
     if evidence.scene_id != scene
         || (evidence.width, evidence.height) != (settings.width, settings.height)
         || evidence.steps != u64::from(settings.steps)
@@ -113,6 +122,57 @@ pub(super) fn valid(
     }
     // Comparison evidence accounts for visual mismatch errors. Other diagnostics can also fail a capture.
     checks && visual_mismatch != passed
+}
+
+pub(super) fn verify_artifacts(
+    report: &CaptureReport,
+    outputs: &CaptureOutputPlan,
+    archive_hash: blake3::Hash,
+    stop: &mut impl FnMut() -> bool,
+) -> io::Result<()> {
+    let Some(evidence) = &report.evidence else {
+        return Ok(());
+    };
+    if blake3::Hash::from_hex(&evidence.archive_blake3).ok() != Some(archive_hash) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "nara-shot reported a digest different from the capture archive",
+        ));
+    }
+    if report.ok {
+        for (view, output) in evidence.views.iter().zip(&outputs.views) {
+            verify_png(&output.out, &view.image.image_blake3, stop)?;
+            for (aov, path) in &output.aovs {
+                if let Some(CaptureAovEvidence::Ready { image_blake3, .. }) =
+                    view.aovs.get(aov.name())
+                {
+                    verify_png(path, image_blake3, stop)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_png(path: &Path, expected: &str, stop: &mut impl FnMut() -> bool) -> io::Result<()> {
+    let read = (|| {
+        let mut file = open_regular(path)?;
+        let mut signature = [0; 8];
+        file.read_exact(&mut signature)?;
+        if &signature != b"\x89PNG\r\n\x1a\n" {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "expected a PNG"));
+        }
+        super::hash_reader(signature.as_slice().chain(file), stop)
+    })();
+    let actual =
+        read.map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
+    if blake3::Hash::from_hex(expected).ok() != Some(actual) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: digest disagrees with nara-shot", path.display()),
+        ));
+    }
+    Ok(())
 }
 
 fn valid_aovs(view: &CaptureViewEvidence, output: &CaptureViewOutput, pixels: u64) -> bool {

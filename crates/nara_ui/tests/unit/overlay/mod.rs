@@ -414,6 +414,27 @@ fn scaled_backdrop_admission_rejects_reload_and_keeps_warm_textures_drawable() {
     );
     assert_eq!(pixels, warm_pixels);
     assert_eq!(surface.work.instance_upload_bytes, 0);
+    drop(surfaces);
+
+    ui.surfaces.borrow_mut().get_mut(&id).unwrap().pending_patch = Some(UiBundlePatch {
+        program: crate::test_bundle(include_bytes!("../../fixtures/warm_sprite.fretb")),
+        resources: Arc::new(UiResources {
+            images: BTreeMap::from([("color.png".into(), Arc::new(image([0, 255, 0, 255])))]),
+            ..Default::default()
+        }),
+    });
+    let constructions = crate::document::CANDIDATE_CONSTRUCTIONS.get();
+    let pixels = render(&mut renderer, 3);
+    assert_eq!(
+        crate::document::CANDIDATE_CONSTRUCTIONS.get() - constructions,
+        1
+    );
+    let surfaces = ui.surfaces.borrow();
+    let surface = &surfaces[&id];
+    assert!(surface.pending_patch.is_none());
+    assert!(surface.reload_error.is_none(), "{:?}", surface.reload_error);
+    assert_eq!(surface.document.tree().focused(), Some(focus));
+    assert!(pixels.as_chunks::<4>().0.contains(&[0, 255, 0, 255]));
 }
 
 #[cfg(not(target_family = "wasm"))]

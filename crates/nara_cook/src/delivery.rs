@@ -95,10 +95,34 @@ pub fn verify_bake_archive_interruptible(
     Ok(verified.archive)
 }
 
+/// Returns the current delivery archive, its verified size and its receipt's BLAKE3 digest.
+/// A project that has yet to publish a Cook generation returns `None`.
+pub fn verify_delivery_archive_interruptible(
+    project: &Path,
+    asset_root: &Path,
+    mut stop: impl FnMut() -> bool,
+) -> Result<Option<(NpakArchive, u64, String)>, DeliveryError> {
+    let Some(verified) = open_receipted_archive(project, asset_root, &mut stop)? else {
+        return Ok(None);
+    };
+    verified
+        .receipt
+        .verify_delivery(project)
+        .map_err(DeliveryError::RecookRequired)?;
+    check_stop(&mut stop)?;
+    Ok(Some((
+        verified.archive,
+        verified.size_bytes,
+        verified.blake3,
+    )))
+}
+
 /// A byte-verified archive and the import observations from the same Cook generation.
 pub struct BakeArchive {
     archive: NpakArchive,
     receipt: CookReceipt,
+    size_bytes: u64,
+    blake3: String,
 }
 
 impl BakeArchive {
@@ -124,22 +148,35 @@ pub fn open_bake_archive(
     asset_root: &Path,
     mut stop: impl FnMut() -> bool,
 ) -> Result<BakeArchive, DeliveryError> {
-    let (receipt, archive) =
-        segments::read_snapshot(project, &mut stop, freshness::open).map_err(|error| {
-            if error.kind() == io::ErrorKind::Interrupted {
-                DeliveryError::Interrupted
-            } else {
-                DeliveryError::RecookRequired(error)
-            }
-        })?;
-    check_stop(&mut stop)?;
-    let (file, receipt) = freshness::verify(project, asset_root, receipt, archive)
-        .map_err(DeliveryError::RecookRequired)?;
-    check_stop(&mut stop)?;
-    Ok(BakeArchive {
+    open_receipted_archive(project, asset_root, &mut stop)?.ok_or_else(|| {
+        DeliveryError::RecookRequired(io::Error::new(io::ErrorKind::NotFound, "no Cook archive"))
+    })
+}
+
+fn open_receipted_archive(
+    project: &Path,
+    asset_root: &Path,
+    stop: &mut impl FnMut() -> bool,
+) -> Result<Option<BakeArchive>, DeliveryError> {
+    let (receipt, archive) = match segments::read_snapshot(project, &mut *stop, freshness::open) {
+        Ok(files) => files,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+            return Err(DeliveryError::Interrupted);
+        }
+        Err(error) => return Err(DeliveryError::RecookRequired(error)),
+    };
+    check_stop(stop)?;
+    let (file, receipt, size_bytes, blake3) =
+        freshness::verify(project, asset_root, receipt, archive)
+            .map_err(DeliveryError::RecookRequired)?;
+    check_stop(stop)?;
+    Ok(Some(BakeArchive {
         archive: NpakArchive::from_file(file)?,
         receipt,
-    })
+        size_bytes,
+        blake3,
+    }))
 }
 
 #[derive(Clone, Copy)]
@@ -393,6 +430,12 @@ pub enum DeliveryError {
         reason: String,
         delivery_scenes: Vec<DeliveryScene>,
     },
+    #[error("{source}. Delivery dependency chain: {}", dependency_chain(.chain))]
+    Dependency {
+        chain: Vec<AssetProductRef>,
+        #[source]
+        source: Box<DeliveryError>,
+    },
     #[error(
         "missing product {reference}{source_asset}{requested_by}. Check the source and update any stale product reference",
         source_asset = .source_path.as_ref().map(|path| format!(" from '{path}'")).unwrap_or_default(),
@@ -458,6 +501,14 @@ fn product_owner(owner: Option<AssetProductRef>, path: Option<&str>) -> String {
     }
 }
 
+pub(crate) fn dependency_chain(chain: &[AssetProductRef]) -> String {
+    chain
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" -> ")
+}
+
 impl From<PrefabError> for DeliveryError {
     fn from(error: PrefabError) -> Self {
         Self::Prefab(Box::new(error))
@@ -478,6 +529,23 @@ pub(crate) fn stock_importers() -> Result<&'static ImporterRegistry, ImportError
     Ok(STOCK.get_or_init(|| registry))
 }
 
+pub(crate) fn inspect_delivery_closure(
+    index: &crate::source::Inspection,
+    profile: Option<&ProjectDelivery>,
+    additional: &[crate::source::IndexedAsset<'_>],
+    catalog: &ComponentSchemaCatalog,
+    diagnostics: &mut Vec<crate::diagnostics::Diagnostic>,
+) -> Result<Vec<DeliveryScene>, DeliveryError> {
+    let pinned = profile.map_or(&[][..], |profile| profile.pinned_baked_scenes.as_slice());
+    Ok(
+        Cooker::for_inspection(index, catalog, pinned)?.inspect_closure(
+            profile,
+            additional,
+            diagnostics,
+        ),
+    )
+}
+
 pub(crate) fn portable_bake_importer(importer: &dyn nara_asset::AssetImporter) -> bool {
     // These stock geometry, material, and image adapters ignore ImportContext::target().
     matches!(
@@ -490,26 +558,36 @@ pub(crate) fn portable_bake_importer(importer: &dyn nara_asset::AssetImporter) -
 }
 
 impl DeliveryError {
-    fn check_baked_scenes(delivery_scenes: &[DeliveryScene]) -> Result<(), Self> {
-        if let Some(error) = delivery_scenes.iter().find_map(|scene| {
-            let SceneFreshness::Stale {
-                first_changed_dependency,
-                reason,
-            } = &scene.freshness
-            else {
-                return None;
-            };
-            Some(Self::StaleBakedScene {
-                id: scene.entry_uuid,
-                authored_scene_path: scene.authored_scene_path.clone(),
-                first_changed_dependency: first_changed_dependency.clone(),
-                reason: reason.clone(),
-                delivery_scenes: delivery_scenes.to_vec(),
-            })
-        }) {
-            return Err(error);
+    /// Returns the underlying error when a delivery dependency adds its path to the failure.
+    pub fn root_error(&self) -> &Self {
+        match self {
+            Self::Dependency { source, .. } => source.root_error(),
+            error => error,
         }
-        Ok(())
+    }
+
+    fn check_baked_scenes(delivery_scenes: &[DeliveryScene]) -> Result<(), Self> {
+        delivery_scenes
+            .iter()
+            .find_map(|scene| Self::stale_baked_scene(scene, delivery_scenes))
+            .map_or(Ok(()), Err)
+    }
+
+    fn stale_baked_scene(scene: &DeliveryScene, delivery_scenes: &[DeliveryScene]) -> Option<Self> {
+        let SceneFreshness::Stale {
+            first_changed_dependency,
+            reason,
+        } = &scene.freshness
+        else {
+            return None;
+        };
+        Some(Self::StaleBakedScene {
+            id: scene.entry_uuid,
+            authored_scene_path: scene.authored_scene_path.clone(),
+            first_changed_dependency: first_changed_dependency.clone(),
+            reason: reason.clone(),
+            delivery_scenes: delivery_scenes.to_vec(),
+        })
     }
 
     #[must_use]
@@ -637,7 +715,7 @@ fn cook_with_policy(
         &roots.scenes,
         &roots.boot_assets,
         &project,
-        CookReceipt::new(&manifest.paths.assets, inputs)?,
+        CookReceipt::new(&manifest.paths.assets, Some(profile), inputs)?,
         &mut stop,
     )?;
     let mut report = cooker.report(archive, None, bytes, pack.len());
@@ -836,11 +914,9 @@ pub fn export_project_for_target_with_importers(
             }
             let boot = segments::boot_products(&pack, &roots.boot_assets);
             let entry = segments::entry_scene(&roots.scenes);
-            (
-                GAME_ARCHIVE,
-                write_archive(&pack, entry, &boot, &archive)?,
-                None,
-            )
+            let bytes = write_archive(&pack, entry, &boot, &archive)?;
+            nara_asset::source::SourceDirectory::open_root(temporary.path())?.sync_entries()?;
+            (GAME_ARCHIVE, bytes, None)
         }
         #[cfg(feature = "web-export")]
         ExportTarget::Web => {
@@ -865,10 +941,7 @@ pub fn export_project_for_target_with_importers(
         }
     })?;
     let _ = temporary.keep();
-    #[cfg(all(unix, feature = "web-export"))]
-    if target == ExportTarget::Web {
-        nara_asset::source::SourceDirectory::open_root(&parent)?.sync_entries()?;
-    }
+    nara_asset::source::SourceDirectory::open_root(&parent)?.sync_entries()?;
     let mut report = cooker.report(
         output.join(asset_file),
         Some(output.join(executable_name)),

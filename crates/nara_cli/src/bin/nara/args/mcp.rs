@@ -1,17 +1,13 @@
-use std::ffi::OsString;
-
 use nara_project::workflow::mcp::McpOptions;
 
-use super::{Command, project_arg, unknown_option};
+use super::{Arguments, Command, unknown_option};
 
-pub(super) fn parse_mcp(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
-    let mut arguments = arguments.peekable();
+pub(super) fn parse_mcp(mut arguments: Arguments) -> Result<Command, String> {
     if !arguments.next().is_some_and(|action| action == "serve") {
         return Err("mcp requires `serve [project]`".into());
     }
-    let project = project_arg(&mut arguments);
     let mut options = McpOptions::default();
-    for option in arguments {
+    while let Some(option) = arguments.next_project_option()? {
         match option.to_str() {
             Some("--trusted") if !options.trusted => options.trusted = true,
             Some("--editor-ipc") if !options.editor_ipc => options.editor_ipc = true,
@@ -21,5 +17,8 @@ pub(super) fn parse_mcp(arguments: impl Iterator<Item = OsString>) -> Result<Com
     if options.editor_ipc && !options.trusted {
         return Err("--editor-ipc requires --trusted".into());
     }
-    Ok(Command::Mcp { project, options })
+    Ok(Command::Mcp {
+        project: arguments.project(),
+        options,
+    })
 }

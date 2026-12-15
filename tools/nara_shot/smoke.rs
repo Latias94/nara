@@ -17,6 +17,7 @@ use nara::{
     },
     core::{Affine3A, AssetId, Color, Quat, Vec2, Vec3},
     reflect::{ComponentSchemaCatalog, Schema},
+    render2d::mesh2d::{Mesh2d, Mesh2dAsset, Mesh2dSource},
     render3d::{
         LodGroup3d, LodLevel3d, ReflectionCapture3d, ReflectionCaptureMode, RenderLayers,
         TaaSettings, TemporalJitter3d, geometry,
@@ -25,7 +26,8 @@ use nara::{
         SceneError,
         authoring::{SceneDocument, SceneEntity},
         components::{
-            Camera3dSource, Mesh3d, Projection3dSource, ReflectionProbe3dSource, StandardMaterial,
+            Camera2dSource, Camera3dSource, Mesh3d, Projection3dSource, ReflectionProbe3dSource,
+            StandardMaterial,
         },
         cook::cook_flattened_scene,
         spatial::Transform3d,
@@ -88,6 +90,102 @@ fn smoke_output(prefix: &str) -> (PathBuf, Option<tempfile::TempDir>) {
         let dir = builder.tempdir().unwrap();
         (dir.path().to_path_buf(), Some(dir))
     }
+}
+
+fn write_nms2_scene(path: &Path) {
+    let mesh_id = MESH_ID.parse().unwrap();
+    let mesh = Mesh2dAsset::try_rect(Vec2::splat(24.0), [1.0, 0.0, 0.0, 1.0])
+        .unwrap()
+        .encode_cooked()
+        .unwrap();
+    assert!(mesh.starts_with(b"NMS2"));
+    let mut scene = SceneDocument::new(SCENE_ID.parse().unwrap());
+    let mut camera = SceneEntity::new(MAIN_CAMERA.parse().unwrap(), "2D camera");
+    camera
+        .set(&Camera2dSource {
+            viewport_height: 64.0,
+            clear_color: Some(Color::BLACK),
+            ..Default::default()
+        })
+        .unwrap();
+    scene.entities.push(camera);
+    let mut quad = SceneEntity::new(FIRST_QUAD.parse().unwrap(), "Red mesh");
+    quad.set(&Mesh2dSource {
+        mesh: AssetProductRef::primary(mesh_id),
+        texture: None,
+        tint: Color::WHITE,
+        alpha_mode: nara::render_data::AlphaMode::Opaque,
+        z_order: 0.0,
+    })
+    .unwrap();
+    scene.entities.push(quad);
+    write_scene_archive(
+        path,
+        &scene,
+        &[NpakInput::new(
+            mesh_id,
+            NpakEntryKind::Mesh2d,
+            &mesh,
+            NpakCompression::None,
+        )],
+    );
+}
+
+#[test]
+fn preview_hydrates_cooked_nms2_without_skipping_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("scene.npak");
+    write_nms2_scene(&archive);
+    let Command::Capture(options, _) = args::parse(vec![
+        "--archive".into(),
+        archive.as_os_str().to_owned(),
+        "--out".into(),
+        dir.path().join("nms2.png").into_os_string(),
+    ])
+    .unwrap() else {
+        panic!("expected capture options");
+    };
+    let (archive, _) = capture::open_hashed_archive(&archive).unwrap();
+    let scene = capture::select_scene(&archive, None).unwrap();
+    let mut preview = capture::prepare_preview(archive, scene, 1, &options).unwrap();
+    assert!(preview.spawned.skipped_components.is_empty());
+    assert!(preview.spawned.skipped_dependencies.is_empty());
+    let world = preview.app.world_mut().unwrap();
+    assert_eq!(world.query::<&Mesh2d>().iter(world).count(), 1);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn captures_pixels_from_cooked_nms2_with_no_skipped_content() {
+    let (dir, _cleanup) = smoke_output("nara-shot-nms2-");
+    let archive = dir.join("scene.npak");
+    let out = dir.join("nms2.png");
+    write_nms2_scene(&archive);
+    let report = capture_archive(
+        &archive,
+        &out,
+        &["--width", "64", "--height", "64", "--require-gi"],
+    )
+    .unwrap();
+    assert!(report.ok, "{:?}", report.diagnostics);
+    assert!(
+        report.diagnostics.iter().all(|diagnostic| {
+            !matches!(
+                diagnostic.code.as_str(),
+                "nara.shot.skipped_component" | "nara.shot.skipped_dependency"
+            )
+        }),
+        "{:?}",
+        report.diagnostics
+    );
+    let evidence = report.evidence.unwrap();
+    assert!(evidence.skipped_components.is_empty());
+    assert!(evidence.pixel_summary.non_black_pixels > 0);
+    assert!(evidence.views[0].draw_calls > 0);
+    assert!(evidence.views[0].gi_status.is_none());
+    let pixels = image::open(out).unwrap().into_rgba8();
+    let [r, g, b, a] = pixels.get_pixel(32, 32).0;
+    assert!(r > 0 && r > g && r > b && a == 255, "{:?}", [r, g, b, a]);
 }
 
 #[test]

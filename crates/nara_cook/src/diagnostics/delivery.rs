@@ -16,6 +16,9 @@ impl From<&DeliveryError> for Diagnostic {
             Delivery::AssetScan(error) => return Self::from(error),
             Delivery::Prefab(error) => return Self::from(error.as_ref()),
             Delivery::Import(error) => return Self::from(error),
+            Delivery::Dependency { chain, source } => {
+                return Self::from(source.as_ref()).with_dependency_chain(chain);
+            }
             Delivery::MissingDeliveryProfile => ("missing_profile", "manifest"),
             Delivery::UntrustedProject => ("untrusted_project", "export"),
             Delivery::Interrupted => ("interrupted", "cook"),
@@ -123,11 +126,15 @@ impl From<&DeliveryError> for Diagnostic {
                 id,
                 authored_scene_path,
                 first_changed_dependency,
+                delivery_scenes,
                 ..
             } => {
                 diagnostic.asset_id = Some(*id);
                 diagnostic.path = Some(first_changed_dependency.clone());
                 diagnostic.owner_path = Some(authored_scene_path.clone());
+                if let Some(scene) = delivery_scenes.iter().find(|scene| scene.entry_uuid == *id) {
+                    diagnostic = diagnostic.with_dependency_chain(&scene.dependency_chain);
+                }
             }
             Delivery::MissingDeliveryProfile
             | Delivery::BitmaskLabels(_)
@@ -143,6 +150,12 @@ impl From<&DeliveryError> for Diagnostic {
             | Delivery::ExtraFile { path, .. }
             | Delivery::WebStatic { path, .. } => diagnostic.path = Some(path_text(path)),
             _ => {}
+        }
+        if diagnostic.dependency_chain.is_empty()
+            && let (Some(owner), Some(reference)) = (diagnostic.owner_ref, diagnostic.product_ref)
+            && owner != reference
+        {
+            diagnostic.dependency_chain = vec![owner, reference];
         }
         diagnostic
     }

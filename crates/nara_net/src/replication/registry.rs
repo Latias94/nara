@@ -111,6 +111,15 @@ impl ReplicationRegistry {
         self.entries.get_mut(&id).expect("registered component").ecs = Some(ops);
     }
 
+    #[cfg(feature = "ecs")]
+    pub(super) fn ecs_entries(
+        &self,
+    ) -> impl Iterator<Item = (NetComponentId, &super::ecs::ComponentOps)> {
+        self.entries
+            .iter()
+            .filter_map(|(&id, entry)| entry.ecs.as_ref().map(|ops| (id, ops)))
+    }
+
     pub(super) fn canonical_bytes(
         &self,
         payload: &NetComponentPayload,

@@ -12,7 +12,11 @@ use nara_render_data::{
     WorldUiSource,
 };
 use nara_scene::{
-    authoring::{SceneDocument, TilemapSource, prefab::expand_prefabs},
+    MAX_SOURCE_DOCUMENT_BYTES,
+    authoring::{
+        SceneDocument, TilemapSource,
+        prefab::{expand_prefabs, expand_prefabs_for_editor},
+    },
     components::{Mesh3d, ModelScene3dSource, SpriteAnimatorSource, StandardMaterial},
     cook::{PrefabCook, cook_flattened_scene},
     cooked::{CookedRegistry, PreparedScene},
@@ -25,8 +29,6 @@ use super::{
 };
 use crate::{delivery::freshness::CookInputs, preview::document_links};
 
-pub(super) const DOCUMENT_LIMIT: usize = 64 * 1024 * 1024;
-
 impl Cooker {
     pub(super) fn cook_scene(
         &self,
@@ -34,13 +36,24 @@ impl Cooker {
         mut inputs: Option<&mut CookInputs>,
         options: &mut ImportCacheOptions<'_>,
     ) -> Result<(Vec<u8>, bool), DeliveryError> {
-        let source = self.read(asset, DOCUMENT_LIMIT, inputs.as_deref_mut())?;
+        let source = self.read(asset, MAX_SOURCE_DOCUMENT_BYTES, inputs.as_deref_mut())?;
         let scene = self.parse_document(asset, &source)?;
         let mut prefab_inputs = BTreeMap::new();
-        let expanded = expand_prefabs(&scene, &self.catalog, |id| {
-            self.read_prefab(id, &mut prefab_inputs, inputs.as_deref_mut())
-        })
+        let load = |id| self.read_prefab(id, &mut prefab_inputs, inputs.as_deref_mut());
+        let inspection = self.inspection_unknowns.is_some();
+        let mut expanded = if inspection {
+            expand_prefabs_for_editor(&scene, &self.catalog, load)
+        } else {
+            expand_prefabs(&scene, &self.catalog, load)
+        }
         .map_err(|error| asset.prefab_error(error))?;
+        if inspection {
+            for entity in &mut expanded.document.entities {
+                entity
+                    .components
+                    .retain(|_, component| component.value().is_some());
+            }
+        }
         let version = self.document_cache_version("nara.scene.nscn.v1", prefab_inputs);
         self.cached(
             asset,
@@ -62,12 +75,15 @@ impl Cooker {
         mut inputs: Option<&mut CookInputs>,
         options: &mut ImportCacheOptions<'_>,
     ) -> Result<(Vec<u8>, bool), DeliveryError> {
-        let source = self.read(asset, DOCUMENT_LIMIT, inputs.as_deref_mut())?;
+        let source = self.read(asset, MAX_SOURCE_DOCUMENT_BYTES, inputs.as_deref_mut())?;
         let prefab = self.parse_document(asset, &source)?;
         let mut prefab_inputs = BTreeMap::new();
-        let prepared = PrefabCook::prepare(asset.id, &prefab, &self.catalog, |id| {
-            self.read_prefab(id, &mut prefab_inputs, inputs.as_deref_mut())
-        })
+        let load = |id| self.read_prefab(id, &mut prefab_inputs, inputs.as_deref_mut());
+        let prepared = if self.inspection_unknowns.is_some() {
+            PrefabCook::prepare_for_inspection(asset.id, &prefab, &self.catalog, load)
+        } else {
+            PrefabCook::prepare(asset.id, &prefab, &self.catalog, load)
+        }
         .map_err(|error| asset.cook_error(error))?;
         let version = self.document_cache_version("nara.prefab.nprf.v1", prefab_inputs);
         self.cached(
@@ -92,7 +108,7 @@ impl Cooker {
         cook_inputs: Option<&mut CookInputs>,
     ) -> Result<SceneDocument, DeliveryError> {
         let prefab = self.require_importer(id, PREFAB_IMPORTER)?;
-        let source = self.read(prefab, DOCUMENT_LIMIT, cook_inputs)?;
+        let source = self.read(prefab, MAX_SOURCE_DOCUMENT_BYTES, cook_inputs)?;
         let mut fingerprint = blake3::Hasher::new();
         fingerprint.update(blake3::hash(&source).as_bytes());
         fingerprint.update(blake3::hash(prefab.meta.as_ron().as_bytes()).as_bytes());
@@ -118,8 +134,21 @@ impl Cooker {
         asset: Source<'_>,
         bytes: &[u8],
     ) -> Result<SceneDocument, DeliveryError> {
-        SceneDocument::parse_with(asset.utf8(bytes)?, self.catalog.components())
-            .map_err(|error| asset.error(error))
+        let document = SceneDocument::parse_with(asset.utf8(bytes)?, self.catalog.components())
+            .map_err(|error| asset.error(error))?;
+        // Read-only inspection can follow known links while an author's project schema is
+        // unavailable. Actual delivery still requires a codec for every component.
+        if let Some(unknowns) = &self.inspection_unknowns {
+            let mut unknowns = unknowns.borrow_mut();
+            for entity in &document.entities {
+                for (id, component) in &entity.components {
+                    if component.value().is_none() {
+                        unknowns.entry(asset.id).or_default().insert(id.clone());
+                    }
+                }
+            }
+        }
+        Ok(document)
     }
 }
 

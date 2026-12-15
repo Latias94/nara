@@ -2,7 +2,7 @@ pub(super) const REPLAY: &str =
     "Compare deterministic replay logs or run a project against a recorded log.
 
 Usage: nara replay compare <expected.json> <actual.json> [options]
-       nara replay run [project] --trusted --log <expected.json> [options] [-- <game args>]
+       nara replay run [project | --project <dir>] --trusted --log <expected.json> [options] [-- <game args>]
 
 Comparison options include --tier <bit-exact|tolerance>, --tolerance <name=eps>,
 --default-tolerance <eps>, --event-tick-window <ticks>, and --json.
@@ -20,9 +20,16 @@ Usage: nara new <destination> --nara-checkout <path> [--template <2d|3d>] [--pac
 The package name defaults to the destination's directory name. The template defaults to 2d.
 Example: nara new beacon --nara-checkout ../nara --template 3d
 ",
+        "ui" => "Compile a self-contained Fret source document into an embeddable Fret image.
+
+Usage: nara ui compile <in.fret> --out <out.fretb> [--check]
+
+--check verifies the existing image byte for byte and leaves it untouched.
+Example: nara ui compile ui/hud.fret --out=ui/hud.fretb
+",
         "check" => "Validate the project manifest, asset sidecars, and delivery roots.
 
-Usage: nara check [project] [--fix-sidecars] [--json]
+Usage: nara check [project | --project <dir>] [--fix-sidecars] [--json]
 
 The project defaults to the current directory. --fix-sidecars creates missing sidecars,
 reports their UUIDs, and identifies assets that need an explicit importer.
@@ -30,28 +37,28 @@ Example: nara check --json
 ",
         "inspect" => "Read project, asset, scene, spatial, and component data.
 
-Usage: nara inspect [project] [--scene <path|uuid> | --asset <path|uuid> | --schema-example <type>] [--json]
-       nara inspect [project] [--scene <path|uuid>] (--spatial-digest | --spatial-query <json-or-path>)
+Usage: nara inspect [project | --project <dir>] [--scene <path|uuid> | --asset <path|uuid> | --schema-example <type>] [--json]
+       nara inspect [project | --project <dir>] [--scene <path|uuid>] (--spatial-digest | --spatial-query <json-or-path>)
 
 With no selector, returns project metadata and the asset inventory. Spatial reports use JSON.
 Example: nara inspect --scene main.scene.ron --spatial-digest
 ",
         "schema" => "Read the cached component schemas, or build and run nara_schema to refresh them.
 
-Usage: nara schema [project] [--trusted] [--json]
+Usage: nara schema [project | --project <dir>] [--trusted] [--json]
 
 Stdout is the raw schema catalog by default. --json adds the status and diagnostics envelope.
 Example: nara schema --trusted --json
 ",
         "play" => "Build and run the default or selected game binary with the project's Cargo defaults.
 
-Usage: nara play [project] --trusted [--bin <name>] [--features <list>] [--release] [-- <game args>]
+Usage: nara play [project | --project <dir>] --trusted [--bin <name>] [--features <list>] [--release] [-- <game args>]
 
 Example: nara play --trusted --features desktop -- --fullscreen
 ",
         "dev" => "Build and run the project from source assets in its own directory.
 
-Usage: nara dev [project] --trusted [--bin <name>] [--features <list>] [--release] [-- <game args>]
+Usage: nara dev [project | --project <dir>] --trusted [--bin <name>] [--features <list>] [--release] [-- <game args>]
 
 Requires the project's source Cargo feature. Enables desktop and hot-reload when defined.
 This command executes local project code. Press Ctrl+C to stop the game.
@@ -60,8 +67,8 @@ Example: nara dev ../beacon --trusted --features debug-tools
         "replay" => REPLAY,
         "verify" => "Run static scene, gameplay, performance, or runtime budget checks.
 
-Usage: nara verify [project] [--suite <static|gameplay|perf|all|budget>] [--scene <path|uuid>] [--json]
-       nara verify [project] --budget [--budget-report <snapshot-or-trace.json> | --trusted [--helper <path>]] [--strict] [--json]
+Usage: nara verify [project | --project <dir>] [--suite <static|gameplay|perf|all|budget>] [--scene <path|uuid>] [--json]
+       nara verify [project | --project <dir>] --budget [--budget-report <snapshot-or-trace.json> | --trusted [--helper <path>]] [--strict] [--json]
 
 Gameplay uses --log <expected.json> or replay.json in the project directory.
 Perf limits: --max-entities, --max-assets, --max-source-bytes, --max-archive-bytes,
@@ -77,7 +84,7 @@ Example: nara verify --budget --budget-report budget.json --max-entities 250
 ",
         "mcp" => "Serve project tools over newline-delimited MCP JSON-RPC on stdin and stdout.
 
-Usage: nara mcp serve [project] [--trusted] [--editor-ipc]
+Usage: nara mcp serve [project | --project <dir>] [--trusted] [--editor-ipc]
 
 --trusted enables tools that can run project code or publish assets. --editor-ipc also enables
 private editor tools and requires --trusted.
@@ -86,7 +93,7 @@ Example: nara mcp serve
         #[cfg(feature = "delivery")]
         "cook" => "Cook runtime assets into .nara/game.npak and publish the segmented asset manifest.
 
-Usage: nara cook [project] [--trusted] [--json]
+Usage: nara cook [project | --project <dir>] [--trusted] [--json]
 
 --trusted permits Schema refresh. Cook reads asset sidecars. Use check --fix-sidecars to
 create missing ones.
@@ -95,7 +102,7 @@ Example: nara cook --trusted
         #[cfg(feature = "delivery")]
         "export" => "Build a release executable or static WebGPU site in a new output directory.
 
-Usage: nara export [project] --out <directory> --trusted [--target <host|web>] [--force] [--unlocked] [--json]
+Usage: nara export [project | --project <dir>] --out <directory> --trusted [--target <host|web>] [--force] [--unlocked] [--json]
 
 The target defaults to host. Builds use the delivery features with Cargo defaults disabled.
 Export uses Cargo --locked. --unlocked permits Cargo to update the lockfile.
@@ -105,7 +112,7 @@ Example: nara export --target web --out dist-web --trusted --force
         #[cfg(feature = "delivery")]
         "shot" => "Capture a cooked scene through the version-matched GPU helper.
 
-Usage: nara shot [project] --out <image.png> [--scene <path|uuid>] [--archive <file> | --cook [--trusted]]
+Usage: nara shot [project | --project <dir>] --out <image.png> [--scene <path|uuid>] [--archive <file> | --cook [--trusted]]
        [--helper <path>] [--timeout-secs <seconds>] [--json]
 
 Capture options: --width, --height, --steps, --frames, --fixed-dt-ms, --camera-2d, --camera-3d,

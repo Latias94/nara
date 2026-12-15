@@ -23,7 +23,7 @@ use nara_asset::{
     AssetImporter, AssetProductRef, AssetSourcePath, FRET_ATLAS_EXTENSIONS, FRET_ATLAS_IMPORTER,
     FRET_DOCUMENT_EXTENSIONS, FRET_DOCUMENT_IMPORTER, FRET_SHADER_IMPORTER, ImportContext,
     ImportDependencyIo, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
-    SuffixClassification, classify_authoring_suffix,
+    SuffixClassification, classify_authoring_filename, classify_authoring_suffix,
     fret::{
         FretAssetLink, FretAtlasAsset, FretAtlasPage, FretAtlasSprite, FretDocumentAsset,
         FretHostBindings, MAX_FRET_DOCUMENT_BYTES, MAX_FRET_DOCUMENT_FILES, MAX_FRET_PRODUCT_BYTES,
@@ -35,8 +35,13 @@ const PROJECT_ROOT: &str = "project";
 const MANIFEST_PATH: &str = "project/fret.toml";
 
 fn is_document(path: &str) -> bool {
-    path.rsplit_once('.')
-        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("fret"))
+    matches!(
+        classify_authoring_filename(path),
+        Some(SuffixClassification::Importer {
+            importer: FRET_DOCUMENT_IMPORTER,
+            ..
+        })
+    )
 }
 
 fn project_manifest(entry: &str) -> String {
@@ -69,7 +74,7 @@ impl AssetImporter for DocumentImporter {
 
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> =
-            LazyLock::new(|| format!("nara.fret.v2.ea50feda53.{}", crate::kit::fingerprint()));
+            LazyLock::new(|| format!("nara.fret.v3.ea50feda53.{}", crate::kit::fingerprint()));
         VERSION.as_str()
     }
 
@@ -99,6 +104,7 @@ impl AssetImporter for DocumentImporter {
             source: &source,
             manifest: project_manifest(entry.as_str()),
             files: RefCell::new(BTreeMap::from([(entry.clone(), Arc::from(bytes))])),
+            atlas_paths: RefCell::default(),
             read_error: RefCell::new(None),
         };
         let compiled = compile_package_with_contracts(
@@ -124,6 +130,7 @@ impl AssetImporter for DocumentImporter {
             .ok_or_else(|| ImportError::adapter("missing compiled Fret App image"))?;
         let bindings = host_bindings(&package, entry.as_str(), &compiled, fretb)?;
         let files = package.files.into_inner();
+        let atlas_paths = package.atlas_paths.into_inner();
         let mut embedded = BTreeMap::new();
         for (root, paths) in &compiled.asset_paths {
             if root.starts_with("@fret_ui/") {
@@ -142,7 +149,7 @@ impl AssetImporter for DocumentImporter {
             insert_resource(
                 &source,
                 &mut resources,
-                atlas_uri(path).map_or(path, |(atlas, _)| atlas),
+                atlas_paths.get(path).map_or(path, String::as_str),
             )?;
         }
         // Fret v1 reflects @material bindings in its host bus, outside asset_paths.
@@ -155,6 +162,7 @@ impl AssetImporter for DocumentImporter {
         let asset = FretDocumentAsset::new(Arc::from(fretb), bindings, embedded, resources)
             .and_then(|asset| asset.with_internal_row_entries(compiled.internal_row_entries))
             .map_err(ImportError::adapter)?;
+        crate::mounted_asset::validate_audio_cues(&asset).map_err(ImportError::adapter)?;
         let bytes = asset.encode_cooked().map_err(ImportError::adapter)?;
         Ok(ImportedBundle::primary_only(
             context.source_id(),
@@ -222,6 +230,7 @@ struct ProjectPackage<'a> {
     source: &'a ImportDependencyIo,
     manifest: String,
     files: RefCell<BTreeMap<AssetSourcePath, Arc<[u8]>>>,
+    atlas_paths: RefCell<BTreeMap<String, String>>,
     read_error: RefCell<Option<io::Error>>,
 }
 
@@ -286,36 +295,53 @@ impl PackageFs for ProjectPackage<'_> {
     }
 
     fn asset_image_extent(&self, path: &str) -> Option<(u32, u32)> {
-        let (atlas, name) = atlas_uri(path.strip_prefix("project/")?)?;
-        let result = (|| {
-            let json = self.source.read_path(atlas, MAX_FRET_DOCUMENT_BYTES)?;
-            let invalid = |error: &dyn std::fmt::Display| {
-                io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+        let uri = path.strip_prefix("project/")?;
+        let mut candidates = atlas_uris(uri).peekable();
+        while let Some((descriptor, sprite)) = candidates.next() {
+            let json = match self.source.read_path(descriptor, MAX_FRET_DOCUMENT_BYTES) {
+                Ok(json) => json,
+                // A directory can have the descriptor suffix. Try the next path boundary.
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound && candidates.peek().is_some() =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    self.read_error.borrow_mut().replace(error);
+                    return None;
+                }
             };
-            let uri = AssetUri::new(atlas).map_err(|error| invalid(&error))?;
-            let atlas =
-                ResourceMap::from_tex_packer(&uri, &json).map_err(|error| invalid(&error))?;
-            atlas
-                .sprite(name)
-                .map(|sprite| {
-                    let [width, height] = sprite.source_size;
-                    (width, height)
-                })
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("missing atlas sprite '{path}'"),
-                    )
-                })
-        })();
-        match result {
-            Ok(extent) => Some(extent),
-            Err(error) => {
-                self.read_error.borrow_mut().replace(error);
-                None
+            match atlas_sprite_extent(descriptor, sprite, &json) {
+                Ok(extent) => {
+                    self.atlas_paths
+                        .borrow_mut()
+                        .insert(uri.to_owned(), descriptor.to_owned());
+                    return Some(extent);
+                }
+                Err(error) => {
+                    self.read_error.borrow_mut().replace(error);
+                    return None;
+                }
             }
         }
+        None
     }
+}
+
+fn atlas_sprite_extent(descriptor: &str, sprite: &str, json: &[u8]) -> io::Result<(u32, u32)> {
+    let invalid = |error: &dyn std::fmt::Display| {
+        io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+    };
+    let uri = AssetUri::new(descriptor).map_err(|error| invalid(&error))?;
+    let atlas = ResourceMap::from_tex_packer(&uri, json).map_err(|error| invalid(&error))?;
+    let Some(region) = atlas.sprite(sprite) else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("missing atlas sprite '{descriptor}/{sprite}'"),
+        ));
+    };
+    let [width, height] = region.source_size;
+    Ok((width, height))
 }
 
 impl ProjectPackage<'_> {
@@ -329,9 +355,19 @@ impl ProjectPackage<'_> {
     }
 }
 
-fn atlas_uri(path: &str) -> Option<(&str, &str)> {
-    let end = path.to_ascii_lowercase().find(".atlas.json/")? + ".atlas.json".len();
-    Some((&path[..end], &path[end + 1..]))
+fn atlas_uris(path: &str) -> impl Iterator<Item = (&str, &str)> {
+    path.match_indices('/').filter_map(|(boundary, _)| {
+        let (descriptor, sprite) = (&path[..boundary], &path[boundary + 1..]);
+        (!sprite.is_empty()
+            && matches!(
+                classify_authoring_filename(descriptor),
+                Some(SuffixClassification::Importer {
+                    importer: FRET_ATLAS_IMPORTER,
+                    ..
+                })
+            ))
+        .then_some((descriptor, sprite))
+    })
 }
 
 fn insert_materials(

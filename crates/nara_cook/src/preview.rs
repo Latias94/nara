@@ -7,6 +7,7 @@ use nara_asset::{
 use nara_core::AssetId;
 use nara_reflect::ComponentSchemaCatalog;
 use nara_scene::{
+    MAX_SOURCE_DOCUMENT_BYTES,
     authoring::SceneDocument,
     cook::{cook_prefab, cook_scene},
 };
@@ -19,8 +20,6 @@ pub use mount::{
 
 #[path = "delivery/document_links.rs"]
 pub(super) mod document_links;
-
-const DOCUMENT_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Builds the stock Cook importer registry plus tracked scene and prefab adapters.
 ///
@@ -86,7 +85,7 @@ impl AssetImporter for PreviewDocumentImporter {
     }
 
     fn source_limit(&self) -> usize {
-        DOCUMENT_LIMIT
+        MAX_SOURCE_DOCUMENT_BYTES
     }
 
     fn import(
@@ -141,7 +140,7 @@ fn read_prefab(
     schemas: &ComponentSchemaCatalog,
     id: AssetId,
 ) -> Result<SceneDocument, ImportError> {
-    let (bytes, meta) = context.read_dependency_source_with_meta(id, DOCUMENT_LIMIT)?;
+    let (bytes, meta) = context.read_dependency_source_with_meta(id, MAX_SOURCE_DOCUMENT_BYTES)?;
     if meta.importer() != PREFAB_IMPORTER {
         return Err(ImportError::adapter(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

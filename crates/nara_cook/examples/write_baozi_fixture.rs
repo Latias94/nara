@@ -2,7 +2,7 @@
 
 use std::{error::Error, fs, path::PathBuf};
 
-#[path = "../tests/fixtures/baozi/mod.rs"]
+#[path = "support/baozi.rs"]
 pub mod fixture;
 #[path = "support/pbr_fixture_manifest.rs"]
 mod pbr_fixture_manifest;

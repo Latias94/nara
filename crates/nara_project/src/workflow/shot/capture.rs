@@ -19,6 +19,7 @@ use nara_cook::{
 };
 use nara_dev_protocol::visual_verification::{
     CaptureEvidence, CaptureOutputPlan, CaptureReport, CaptureSettings, CaptureSeverity,
+    open_regular,
 };
 use serde::Serialize;
 
@@ -179,36 +180,31 @@ pub fn capture_project(
             .parent()
             .map_or_else(env::temp_dir, Path::to_path_buf);
         check_helper(&cwd, &helper, &mut stop, &mut helper_stderr).map_err(|error| vec![*error])?;
-        let temporary_archive = if let ArchiveSelection::Cook(trust) = &options.archive {
-            let (archive, freshness) =
-                cook_capture_archive(project, manifest, scene, *trust, &mut stop, |event| {
-                    if let BuildEvent::Diagnostic { diagnostic, .. } = &event {
-                        collect_build_diagnostics(diagnostic, &mut diagnostics);
-                    }
-                    build_output(event);
-                })
-                .map_err(|error| vec![Diagnostic::from(&error)])?;
-            diagnostics.extend(freshness);
-            Some(archive)
-        } else if let Some((mut source, len)) = existing_archive {
-            let mut snapshot = tempfile::Builder::new()
-                .prefix("nara-shot-")
-                .suffix(".npak")
-                .tempfile()
-                .map_err(|error| vec![invalid_archive(&archive, error)])?;
-            copy_snapshot(&mut source, snapshot.as_file_mut(), len, &mut stop).map_err(
-                |error| {
-                    vec![if error.kind() == io::ErrorKind::Interrupted {
-                        cancelled()
-                    } else {
-                        invalid_archive(&archive, error)
-                    }]
-                },
-            )?;
-            Some(snapshot.into_temp_path())
-        } else {
-            None
-        };
+        let (temporary_archive, archive_hash) =
+            if let ArchiveSelection::Cook(trust) = &options.archive {
+                let (archive, freshness) =
+                    cook_capture_archive(project, manifest, scene, *trust, &mut stop, |event| {
+                        if let BuildEvent::Diagnostic { diagnostic, .. } = &event {
+                            collect_build_diagnostics(diagnostic, &mut diagnostics);
+                        }
+                        build_output(event);
+                    })
+                    .map_err(|error| vec![Diagnostic::from(&error)])?;
+                diagnostics.extend(freshness);
+                let hash = digest_archive(&archive, &mut stop)?;
+                (Some(archive), hash)
+            } else if let Some((mut source, len)) = existing_archive {
+                let mut snapshot = tempfile::Builder::new()
+                    .prefix("nara-shot-")
+                    .suffix(".npak")
+                    .tempfile()
+                    .map_err(|error| vec![invalid_archive(&archive, error)])?;
+                let hash = copy_snapshot(&mut source, snapshot.as_file_mut(), len, &mut stop)
+                    .map_err(|error| vec![archive_read_error(&archive, error)])?;
+                (Some(snapshot.into_temp_path()), hash)
+            } else {
+                (None, digest_archive(&archive, &mut stop)?)
+            };
         let archive = temporary_archive.as_deref().unwrap_or(&archive);
         let mut arguments: Vec<OsString> = vec![
             "--json".into(),
@@ -262,6 +258,15 @@ pub fn capture_project(
                 "nara-shot report schema or result disagrees with the helper contract",
             )]);
         }
+        evidence::verify_artifacts(&report, &outputs, archive_hash, &mut stop).map_err(
+            |error| {
+                vec![if error.kind() == io::ErrorKind::Interrupted {
+                    cancelled()
+                } else {
+                    failure("invalid_helper_report", error.to_string())
+                }]
+            },
+        )?;
         Ok((report, status))
     })();
     match result {
@@ -314,6 +319,41 @@ fn invalid_archive(path: &Path, error: impl std::fmt::Display) -> Diagnostic {
     failure("invalid_archive", error.to_string()).at_path(path.to_string_lossy())
 }
 
+fn archive_read_error(path: &Path, error: io::Error) -> Diagnostic {
+    if error.kind() == io::ErrorKind::Interrupted {
+        cancelled()
+    } else {
+        invalid_archive(path, error)
+    }
+}
+
+fn digest_archive(
+    path: &Path,
+    stop: &mut impl FnMut() -> bool,
+) -> Result<blake3::Hash, Vec<Diagnostic>> {
+    open_regular(path)
+        .and_then(|file| hash_reader(file, stop))
+        .map_err(|error| vec![archive_read_error(path, error)])
+}
+
+fn hash_reader(
+    mut reader: impl io::Read,
+    stop: &mut impl FnMut() -> bool,
+) -> io::Result<blake3::Hash> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = [0; SNAPSHOT_CHUNK_BYTES];
+    loop {
+        if stop() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(hasher.finalize());
+        }
+        hasher.update(&buffer[..count]);
+    }
+}
+
 fn validate_snapshot_source(
     file: &File,
     budget: u64,
@@ -335,8 +375,9 @@ fn copy_snapshot(
     target: &mut impl io::Write,
     len: u64,
     stop: &mut impl FnMut() -> bool,
-) -> io::Result<()> {
+) -> io::Result<blake3::Hash> {
     source.rewind()?;
+    let mut hasher = blake3::Hasher::new();
     let mut buffer = [0; SNAPSHOT_CHUNK_BYTES];
     let mut remaining = len;
     loop {
@@ -349,6 +390,7 @@ fn copy_snapshot(
         let count = remaining.min(buffer.len() as u64) as usize;
         source.read_exact(&mut buffer[..count])?;
         target.write_all(&buffer[..count])?;
+        hasher.update(&buffer[..count]);
         remaining -= count as u64;
     }
     if source.metadata()?.len() != len {
@@ -357,7 +399,7 @@ fn copy_snapshot(
             "capture archive length changed during snapshot",
         ));
     }
-    Ok(())
+    Ok(hasher.finalize())
 }
 
 fn protect_project_packs(project: &Path, outputs: &CaptureOutputPlan) -> io::Result<()> {
@@ -537,6 +579,65 @@ fn strict_gi_forwards_the_flag_and_preserves_failed_capture_evidence() {
     }).as_object().unwrap().clone());
     let report: CaptureReport = serde_json::from_value(image).unwrap();
     assert!(evidence::valid(&report, &outputs, scene, None, &settings));
+
+    let mut contradictory = report.clone();
+    contradictory.ok = true;
+    contradictory.diagnostics.clear();
+    let capture = contradictory.evidence.as_mut().unwrap();
+    capture.light_atlas.as_mut().unwrap().unresolved_lightmaps = Some(0);
+    assert!(!evidence::valid(
+        &contradictory,
+        &outputs,
+        scene,
+        None,
+        &settings
+    ));
+
+    let capture = contradictory.evidence.as_mut().unwrap();
+    capture.views[0].gi_status.as_mut().unwrap().issues.clear();
+    capture.light_atlas.as_mut().unwrap().unresolved_lightmaps = Some(1);
+    assert!(!evidence::valid(
+        &contradictory,
+        &outputs,
+        scene,
+        None,
+        &settings
+    ));
+
+    let atlas_evidence = contradictory
+        .evidence
+        .as_mut()
+        .unwrap()
+        .light_atlas
+        .as_mut()
+        .unwrap();
+    atlas_evidence.unresolved_lightmaps = Some(0);
+    atlas_evidence.dropped.omit_baked_contribution = 1;
+    assert!(!evidence::valid(
+        &contradictory,
+        &outputs,
+        scene,
+        None,
+        &settings
+    ));
+
+    let atlas_evidence = contradictory
+        .evidence
+        .as_mut()
+        .unwrap()
+        .light_atlas
+        .as_mut()
+        .unwrap();
+    atlas_evidence.dropped.omit_baked_contribution = 0;
+    atlas_evidence.dropped.unmodulated_light = 1;
+    assert!(evidence::valid(
+        &contradictory,
+        &outputs,
+        scene,
+        None,
+        &settings
+    ));
+
     let report = serde_json::to_value(ShotReport::from_helper(report, Vec::new())).unwrap();
     assert_eq!(report["ok"], false);
     assert_eq!(report["views"][0]["gi_status"], gi);

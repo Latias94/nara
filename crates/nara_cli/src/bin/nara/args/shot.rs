@@ -1,20 +1,17 @@
-use std::{collections::BTreeSet, ffi::OsString, path::PathBuf, time::Duration};
+use std::{collections::BTreeSet, time::Duration};
 
 use nara_cook::process::ProjectTrust;
 use nara_dev_protocol::visual_verification::CaptureSettings;
 use nara_project::workflow::shot::{ArchiveSelection, ShotOptions};
 
-use super::{Command, text_arg, unknown_option, value_path};
+use super::{Arguments, Command, text_arg, unknown_option, value_path};
 
-pub(super) fn parse_shot(
-    project: PathBuf,
-    mut arguments: impl Iterator<Item = OsString>,
-) -> Result<Command, String> {
+pub(super) fn parse_shot(mut arguments: Arguments) -> Result<Command, String> {
     let mut seen = BTreeSet::new();
     let (mut scene, mut out, mut archive, mut helper) = (None, None, None, None);
     let mut settings = CaptureSettings::default();
     let mut timeout_secs = 120;
-    while let Some(option) = arguments.next() {
+    while let Some(option) = arguments.next_project_option()? {
         let flag = option.to_str().ok_or_else(|| unknown_option(&option))?;
         if !seen.insert(flag.to_owned()) && !CaptureSettings::is_repeatable(flag) {
             return Err(unknown_option(&option));
@@ -54,7 +51,7 @@ pub(super) fn parse_shot(
         None => ArchiveSelection::Existing,
     };
     Ok(Command::Shot {
-        project,
+        project: arguments.project(),
         options: ShotOptions {
             scene,
             out: out.ok_or("shot requires --out <image.png>")?,

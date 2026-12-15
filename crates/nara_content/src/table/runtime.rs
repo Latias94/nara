@@ -12,9 +12,8 @@ use bevy_ecs::{
 };
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::{
-    ASSET_PLUGIN_ID, AssetAppExt, AssetDependencyEdge, AssetDependencyKind, AssetEvents,
-    AssetLoadContext, AssetLoadSet, AssetLoader, AssetSlotRevision, Assets, Handle, NpakEntryKind,
-    RuntimeAssetMode,
+    ASSET_PLUGIN_ID, AssetAppExt, AssetEvents, AssetLoadContext, AssetLoadSet, AssetLoader,
+    AssetSlotRevision, Assets, Handle, NpakEntryKind, RuntimeAssetMode,
 };
 
 use super::{
@@ -57,12 +56,8 @@ impl AssetLoader for DataTableAssetLoader {
             #[cfg(not(feature = "authoring"))]
             RuntimeAssetMode::Source => return Err(DataTableAssetLoaderError::SourceDisabled),
         };
-        for &dependency in table.asset_dependencies() {
-            context.record_dependency(AssetDependencyEdge::new(
-                dependency,
-                None,
-                AssetDependencyKind::Weak,
-            ));
+        for edge in table.asset_dependency_edges() {
+            context.record_dependency(edge);
         }
         Ok(table)
     }

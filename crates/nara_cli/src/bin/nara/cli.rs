@@ -2,6 +2,7 @@ use std::{
     env,
     error::Error,
     ffi::OsString,
+    fs,
     io::{self, Write as _},
     path::Path,
     process::ExitCode,
@@ -60,6 +61,7 @@ Nara project workflow
 
 Usage:
   nara new <destination> --nara-checkout <path> [--package <name>] [--template <2d|3d>] [--json]
+  nara ui compile <in.fret> --out <out.fretb> [--check]
   nara check [project] [--fix-sidecars] [--json]
   nara inspect [project] [--scene <path|uuid> | --asset <path|uuid> | --schema-example <component_type>] [--json]
   nara inspect [project] [--scene <path|uuid>] (--spatial-digest | --spatial-query <json-or-path>)
@@ -88,7 +90,8 @@ Usage:
     --event-tick-window ticks (default 0)
     Wasm runs with Node.js on PATH and requires the nara_replay guest ABI.
 
-Project commands use the current directory by default. See `nara <command> --help`.
+Project commands use the current directory by default. Pass [project] or --project <dir>.
+Options that take a value also accept --option=value. See `nara help <command>`.
 Exit codes
   0  Success
   1  Domain, check, budget, or replay failure (failure_kind: domain)
@@ -217,6 +220,11 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
         Command::Help => write!(io::stdout().lock(), "{HELP}{DELIVERY_HELP}")?,
         Command::SubcommandHelp(help) => write!(io::stdout().lock(), "{help}")?,
         Command::Version => writeln!(io::stdout().lock(), "nara {}", env!("CARGO_PKG_VERSION"))?,
+        Command::UiCompile {
+            input,
+            output,
+            check,
+        } => compile_ui(&input, &output, check)?,
         Command::New {
             destination,
             package,
@@ -513,6 +521,59 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn compile_ui(input: &Path, output: &Path, check: bool) -> Result<(), Box<dyn Error>> {
+    let source = fs::read_to_string(input).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not read {}: {error}", input.display()),
+        )
+    })?;
+    let image =
+        nara_ui::compile_fretb(&source).map_err(|error| format!("{}: {error}", input.display()))?;
+    if check {
+        match fs::read(output) {
+            Ok(current) if current == image => {
+                writeln!(io::stdout().lock(), "Verified {}.", output.display())?;
+                return Ok(());
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "{} is out of date. Run nara ui compile without --check.",
+                    output.display()
+                )
+                .into());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "{} is missing. Run nara ui compile without --check.",
+                    output.display()
+                )
+                .into());
+            }
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("could not read {}: {error}", output.display()),
+                )
+                .into());
+            }
+        }
+    }
+    if fs::canonicalize(output)
+        .is_ok_and(|path| fs::canonicalize(input).is_ok_and(|input| path == input))
+    {
+        return Err("ui compile requires different input and output paths".into());
+    }
+    nara_core::vfs::write_atomic(output, &image).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not write {}: {error}", output.display()),
+        )
+    })?;
+    writeln!(io::stdout().lock(), "Compiled {}.", output.display())?;
+    Ok(())
+}
+
 fn show_replay(outcome: &ReplayOutcome, json: bool) -> Result<ExitCode, Box<dyn Error>> {
     let failure = FailureKind::from_diagnostics(&outcome.diagnostics);
     if json {
@@ -721,7 +782,10 @@ fn print_inspection(
 }
 
 fn print_diagnostics(diagnostics: &[Diagnostic]) -> io::Result<()> {
-    let mut stderr = io::stderr().lock();
+    write_diagnostics(&mut io::stderr().lock(), diagnostics)
+}
+
+fn write_diagnostics(stderr: &mut impl io::Write, diagnostics: &[Diagnostic]) -> io::Result<()> {
     for diagnostic in diagnostics {
         let level = match diagnostic.severity {
             DiagnosticSeverity::Error => "error",
@@ -751,7 +815,10 @@ fn print_diagnostics(diagnostics: &[Diagnostic]) -> io::Result<()> {
 }
 
 fn print_delivery_scenes(scenes: &[DeliveryScene]) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
+    write_delivery_scenes(&mut io::stdout().lock(), scenes)
+}
+
+fn write_delivery_scenes(stdout: &mut impl io::Write, scenes: &[DeliveryScene]) -> io::Result<()> {
     for scene in scenes {
         writeln!(
             stdout,
@@ -800,8 +867,25 @@ fn deliver(
 #[cfg(feature = "delivery")]
 fn show_delivery(
     result: Result<DeliveryReport, DeliveryError>,
+    diagnostics: Vec<Diagnostic>,
+    json: bool,
+) -> Result<ExitCode, Box<dyn Error>> {
+    show_delivery_to(
+        result,
+        diagnostics,
+        json,
+        &mut io::stdout(),
+        &mut io::stderr(),
+    )
+}
+
+#[cfg(feature = "delivery")]
+fn show_delivery_to(
+    result: Result<DeliveryReport, DeliveryError>,
     mut diagnostics: Vec<Diagnostic>,
     json: bool,
+    stdout: &mut impl io::Write,
+    stderr: &mut impl io::Write,
 ) -> Result<ExitCode, Box<dyn Error>> {
     diagnostics.sort_unstable();
     let report = match result {
@@ -828,18 +912,19 @@ fn show_delivery(
                         Some(kind),
                     )?;
                 } else {
-                    print_diagnostics(&diagnostics)?;
-                    print_delivery_scenes(delivery_scenes)?;
+                    write_diagnostics(stderr, &diagnostics)?;
+                    write_delivery_scenes(stdout, delivery_scenes)?;
                 }
             } else if json {
                 write_report(&OperationStatus::new(&diagnostics), Some(kind))?;
             } else {
-                print_diagnostics(&diagnostics)?;
+                write_diagnostics(stderr, &diagnostics)?;
             }
             return Ok(exit_code(Some(kind)));
         }
     };
-    diagnostics.extend(report.diagnostics);
+    let mut report = report;
+    diagnostics.append(&mut report.diagnostics);
     diagnostics.sort_unstable();
     diagnostics.dedup();
     let failure = FailureKind::from_diagnostics(&diagnostics);
@@ -887,12 +972,11 @@ fn show_delivery(
         )?;
         return Ok(exit_code(failure));
     }
+    write_diagnostics(stderr, &diagnostics)?;
+    write_delivery_scenes(stdout, &report.delivery_scenes)?;
     if failure.is_some() {
         return Ok(exit_code(failure));
     }
-    print_diagnostics(&diagnostics)?;
-    print_delivery_scenes(&report.delivery_scenes)?;
-    let stdout = &mut io::stdout().lock();
     writeln!(
         stdout,
         "Cooked {} assets into {} ({} bytes, {} cache hits, {} cache misses).",
@@ -1004,9 +1088,9 @@ enum ConsoleEvent {
 }
 
 struct WorkflowConsole {
-    sender: SyncSender<ConsoleEvent>,
+    sender: Option<SyncSender<ConsoleEvent>>,
     omitted: Arc<AtomicUsize>,
-    writer: JoinHandle<()>,
+    writer: Option<JoinHandle<()>>,
 }
 
 impl WorkflowConsole {
@@ -1032,9 +1116,9 @@ impl WorkflowConsole {
                 }
             })?;
         Ok(Self {
-            sender,
+            sender: Some(sender),
             omitted,
-            writer,
+            writer: Some(writer),
         })
     }
 
@@ -1052,7 +1136,9 @@ impl WorkflowConsole {
     }
 
     fn send(&self, event: ConsoleEvent) {
-        if matches!(self.sender.try_send(event), Err(TrySendError::Full(_))) {
+        if let Some(sender) = &self.sender
+            && matches!(sender.try_send(event), Err(TrySendError::Full(_)))
+        {
             self.omitted.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1065,17 +1151,29 @@ impl WorkflowConsole {
         self.drain(interrupted, Some(Duration::from_millis(150)));
     }
 
-    fn drain(self, interrupted: &AtomicBool, timeout: Option<Duration>) {
-        drop(self.sender);
+    fn drain(mut self, interrupted: &AtomicBool, timeout: Option<Duration>) {
+        drop(self.sender.take());
+        let Some(writer) = self.writer.take() else {
+            return;
+        };
         let started = std::time::Instant::now();
-        while !self.writer.is_finished()
+        while !writer.is_finished()
             && !interrupted.load(Ordering::Relaxed)
             && timeout.is_none_or(|timeout| started.elapsed() < timeout)
         {
             thread::sleep(Duration::from_millis(10));
         }
-        if self.writer.is_finished() {
-            let _ = self.writer.join();
+        if writer.is_finished() {
+            let _ = writer.join();
+        }
+    }
+}
+
+impl Drop for WorkflowConsole {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
         }
     }
 }
@@ -1129,6 +1227,69 @@ fn game_output(line: OutputLine) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "delivery")]
+    #[test]
+    fn delivery_displays_error_diagnostics_and_scene_status_on_failure() {
+        let id = "0193a100-1111-7000-8000-000000000201".parse().unwrap();
+        let report = DeliveryReport {
+            archive: ".nara/game.npak".into(),
+            pso_manifest: None,
+            pso_manifest_cooked: None,
+            segmented: None,
+            executable: None,
+            web_wasm: None,
+            build: None,
+            bytes: 0,
+            assets: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+            delivery_scenes: vec![DeliveryScene {
+                entry_uuid: id,
+                authored_scene_id: id,
+                authored_document_id: None,
+                authored_scene_path: "level.scene.ron".into(),
+                source_digest: None,
+                baked_asset_id: None,
+                baked_digest: None,
+                dependency_chain: Vec::new(),
+                freshness: nara_cook::baked_scene::SceneFreshness::Fresh,
+            }],
+            diagnostics: vec![Diagnostic::error(
+                "nara.delivery.test",
+                "cook",
+                "asset invalid",
+            )],
+        };
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let code =
+            show_delivery_to(Ok(report), Vec::new(), false, &mut stdout, &mut stderr).unwrap();
+        assert_eq!(code, ExitCode::from(1));
+        assert!(String::from_utf8(stderr).unwrap().contains("asset invalid"));
+        let stdout = String::from_utf8(stdout).unwrap();
+        assert!(stdout.contains("level.scene.ron"));
+        assert!(!stdout.contains("Cooked"));
+    }
+
+    #[test]
+    fn console_closes_and_joins_its_writer_during_unwind() {
+        let completed = Arc::new(AtomicBool::new(false));
+        let result = std::panic::catch_unwind(|| {
+            let (sender, receiver) = sync_channel::<ConsoleEvent>(1);
+            let worker_completed = completed.clone();
+            let _console = WorkflowConsole {
+                sender: Some(sender),
+                omitted: Arc::default(),
+                writer: Some(thread::spawn(move || {
+                    assert!(receiver.recv().is_err());
+                    worker_completed.store(true, Ordering::Relaxed);
+                })),
+            };
+            panic!("unexpected workflow failure");
+        });
+        assert!(result.is_err());
+        assert!(completed.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn fallback_preserves_cargo_levels_positions_and_rendered_children() {

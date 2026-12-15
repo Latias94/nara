@@ -58,7 +58,8 @@ pub struct BudgetReport {
     pub capture: Option<BudgetProvenance>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct BudgetProvenance {
     pub scene_id: Option<AssetId>,
     pub archive_blake3: Option<String>,
@@ -329,7 +330,6 @@ pub(super) fn run(
         }
     }
     let result = evaluate(&mut evidence, limits);
-    report.diagnostics.append(&mut evidence.diagnostics);
     for check in result.checks.iter().filter(|check| !check.ok) {
         let mut diagnostic = match check.observed {
             Some(observed) => Diagnostic::error(
@@ -361,6 +361,7 @@ pub(super) fn run(
             .filter(|_| !matches!(error, BudgetError::Interrupted));
         report.diagnostics.push(error.diagnostic(path));
     }
+    report.diagnostics.append(&mut evidence.diagnostics);
     report.budget = Some(result);
 }
 

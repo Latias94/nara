@@ -1,13 +1,14 @@
-//! F3 frame metrics and F12 inspection of presented Fret game UI.
+//! Configurable frame metrics and inspection of presented Fret game UI.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
 use fret_core::{
     DirtyFlags, InputEvent, NodeId, NodeKind, RoutingTraceSubscription, UiAction, UiTree, UiValue,
+    input::Modifiers,
     observe::{CoreFrameStats, InvalidationCause, UiObserver},
 };
 use fret_data::DataStore;
@@ -19,12 +20,12 @@ use nara_app::{
 use nara_asset::{AssetEventKind, AssetEvents};
 use nara_core::Vec2;
 use nara_ecs::{
-    Entity, IntoScheduleConfigs, NonSend, NonSendMut, Query, Res, ResMut,
+    Entity, IntoScheduleConfigs, NonSend, NonSendMut, Query, Res, ResMut, Resource,
     bevy_ecs::message::MessageReader,
 };
 use nara_input::{
-    ButtonTransitionPhase, InputEdgeKind, InputFrame, InputSet, InputWindowEvent, InputWindowId,
-    KeyCode,
+    ButtonTransitionPhase, InputEdgeKind, InputFrame, InputSeatId, InputSet, InputWindowEvent,
+    InputWindowId, KeyCode,
 };
 use nara_render_core::{
     RenderTarget,
@@ -33,7 +34,8 @@ use nara_render_core::{
 use nara_window::WindowId;
 
 use crate::{
-    FretHostBindings, UI_PLUGIN_ID, Ui, UiActionEvent, UiDocument, UiId, UiInputSeat, UiSurfaceMode,
+    FretHostBindings, UI_PLUGIN_ID, Ui, UiActionEvent, UiDocument, UiId, UiInputSeat,
+    UiSurfaceMode, input_route::ModifierState,
 };
 
 // Rebuild with the nara_ui example `rebuild_fretb -- --write`.
@@ -46,6 +48,67 @@ const UPDATE_INTERVAL: Duration = Duration::from_millis(125);
 #[cfg(test)]
 #[path = "../tests/unit/debug_hud.rs"]
 mod tests;
+
+/// Exact modifier requirements for a developer overlay shortcut.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DebugHudModifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+impl From<Modifiers> for DebugHudModifiers {
+    fn from(
+        Modifiers {
+            shift,
+            ctrl,
+            alt,
+            meta,
+            ..
+        }: Modifiers,
+    ) -> Self {
+        Self {
+            shift,
+            ctrl,
+            alt,
+            meta,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DebugHudShortcut {
+    pub key: KeyCode,
+    pub modifiers: DebugHudModifiers,
+}
+
+impl DebugHudShortcut {
+    /// Creates a shortcut that requires an unmodified key press.
+    #[must_use]
+    pub fn bare(key: KeyCode) -> Self {
+        Self {
+            key,
+            modifiers: DebugHudModifiers::default(),
+        }
+    }
+}
+
+/// Keyboard toggles for [`UiDebugHudPlugin`]. Set either shortcut to `None` to disable it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Resource)]
+pub struct DebugHudConfig {
+    pub metrics: Option<DebugHudShortcut>,
+    pub inspector: Option<DebugHudShortcut>,
+}
+
+impl Default for DebugHudConfig {
+    fn default() -> Self {
+        Self {
+            metrics: Some(DebugHudShortcut::bare(KeyCode::F3)),
+            inspector: Some(DebugHudShortcut::bare(KeyCode::F12)),
+        }
+    }
+}
 
 /// Installs the in-game Fret developer overlays. Both start closed.
 #[derive(Debug, Default, Clone, Copy)]
@@ -101,6 +164,7 @@ impl Plugin for UiDebugHudPlugin {
             .map_err(setup_error)?;
         app.init_resource::<RenderDiagnostics>()?
             .init_resource::<DebugDrawLayers>()?
+            .init_resource::<DebugHudConfig>()?
             .add_systems(
                 CoreStage::First,
                 shortcuts
@@ -119,7 +183,7 @@ impl Plugin for UiDebugHudPlugin {
         app.world_mut()?.insert_non_send(DebugHud {
             metrics: Panel::new(metrics),
             inspector: Panel::new(inspector),
-            held: [false; 2],
+            modifiers: BTreeMap::new(),
             pointer: None,
             observed: None,
             durations: VecDeque::with_capacity(SAMPLE_COUNT),
@@ -174,7 +238,7 @@ impl Panel {
 struct DebugHud {
     metrics: Panel,
     inspector: Panel,
-    held: [bool; 2],
+    modifiers: BTreeMap<(WindowId, InputSeatId), ModifierState>,
     pointer: Option<(WindowId, Vec2)>,
     observed: Option<UiId>,
     durations: VecDeque<Duration>,
@@ -191,6 +255,7 @@ fn shortcuts(
     seat: Res<UiInputSeat>,
     mut diagnostics: ResMut<RenderDiagnostics>,
     assets: Res<AssetEvents>,
+    config: Res<DebugHudConfig>,
 ) {
     if frame.is_resolved() {
         return;
@@ -209,46 +274,53 @@ fn shortcuts(
                     | InputWindowEvent::CloseRequested
                     | InputWindowEvent::SurfaceRetired
             ) {
-                hud.held = [false; 2];
+                hud.modifiers.retain(|(owner, _), _| *owner != window);
                 hud.clear_pointer(window);
             }
-            continue;
-        }
-        if edge.seat != seat.0 {
             continue;
         }
         match edge.kind {
-            InputEdgeKind::PointerMoved { position, .. } => hud.pointer = Some((window, position)),
-            InputEdgeKind::PointerLeft { .. } | InputEdgeKind::PointerCaptureLost { .. } => {
+            InputEdgeKind::PointerMoved { position, .. } if edge.seat == seat.0 => {
+                hud.pointer = Some((window, position));
+            }
+            InputEdgeKind::PointerLeft { .. } | InputEdgeKind::PointerCaptureLost { .. }
+                if edge.seat == seat.0 =>
+            {
                 hud.clear_pointer(window);
             }
-            InputEdgeKind::Key {
-                key: key @ (KeyCode::F3 | KeyCode::F12),
-                phase,
-            } => {
-                let is_metrics = key == KeyCode::F3;
-                let slot = usize::from(!is_metrics);
-                if phase == ButtonTransitionPhase::Released {
-                    hud.held[slot] = false;
-                } else if !frame.is_consumed(index) {
-                    if !std::mem::replace(&mut hud.held[slot], true) {
-                        if is_metrics {
-                            hud.metrics.toggle(&mut ui);
-                            diagnostics.set_enabled(hud.metrics.mounted.is_some());
-                            hud.durations.clear();
-                            hud.next_update = Duration::ZERO;
-                            hud.reload_cursor = assets.sequence();
-                            hud.reload_event = None;
-                            hud.reload_until = Duration::ZERO;
-                        } else {
-                            hud.inspector.toggle(&mut ui);
-                            if hud.inspector.mounted.is_none() {
-                                hud.set_observed_surface(&mut ui, None);
-                            }
-                        }
-                    }
-                    frame.consume(index);
+            InputEdgeKind::Key { key, phase } => {
+                let modifiers = hud.modifiers.entry((window, edge.seat)).or_default();
+                let modifier = modifiers.update(key, phase, false, false);
+                if modifier
+                    || phase != ButtonTransitionPhase::Pressed
+                    || edge.seat != seat.0
+                    || frame.is_consumed(index)
+                {
+                    continue;
                 }
+                // Physical projection already filters repeated presses. Sample modifiers at
+                // this edge so same-frame releases cannot affect which chord was pressed.
+                let shortcut = Some(DebugHudShortcut {
+                    key,
+                    modifiers: modifiers.current().into(),
+                });
+                if config.metrics == shortcut {
+                    hud.metrics.toggle(&mut ui);
+                    diagnostics.set_enabled(hud.metrics.mounted.is_some());
+                    hud.durations.clear();
+                    hud.next_update = Duration::ZERO;
+                    hud.reload_cursor = assets.sequence();
+                    hud.reload_event = None;
+                    hud.reload_until = Duration::ZERO;
+                } else if config.inspector == shortcut {
+                    hud.inspector.toggle(&mut ui);
+                    if hud.inspector.mounted.is_none() {
+                        hud.set_observed_surface(&mut ui, None);
+                    }
+                } else {
+                    continue;
+                }
+                frame.consume(index);
             }
             _ => {}
         }

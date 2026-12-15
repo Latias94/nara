@@ -22,6 +22,57 @@ struct ScriptParams {
 }
 
 #[test]
+fn prepared_writes_preserve_signed_zero_in_scalars_and_nested_packed_fields() {
+    use ComponentValue as Value;
+
+    let tree = |value: f32| {
+        Value::List(vec![Value::map([
+            ("scalar", Value::f64(f64::from(value)).unwrap()),
+            ("packed", Value::PackedF32(vec![1.0, value])),
+        ])])
+    };
+    let mut component = ScriptParams {
+        params: BTreeMap::from([("tree".into(), tree(0.0))]),
+    };
+    let schema = ScriptParams::type_schema().unwrap();
+    let path = "params.tree".parse().unwrap();
+    component
+        .prepare_field_write(&path, tree(-0.0), &schema, &mut None)
+        .unwrap()
+        .expect("aggregate bit changes must produce a write")(&mut component);
+    let Value::List(items) = &component.params["tree"] else {
+        panic!("expected a list");
+    };
+    let Value::Map(fields) = &items[0] else {
+        panic!("expected a map");
+    };
+    let Value::F64(scalar) = fields["scalar"] else {
+        panic!("expected a scalar");
+    };
+    let Value::PackedF32(packed) = &fields["packed"] else {
+        panic!("expected packed floats");
+    };
+    assert_eq!(scalar.get().to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(packed[1].to_bits(), (-0.0_f32).to_bits());
+    assert!(
+        component
+            .prepare_field_write(&path, tree(-0.0), &schema, &mut None)
+            .unwrap()
+            .is_none()
+    );
+
+    let packed_item = "params.tree[0].packed[1]".parse().unwrap();
+    component
+        .prepare_field_write(&packed_item, Value::f64(0.0).unwrap(), &schema, &mut None)
+        .unwrap()
+        .expect("scalar bit changes must produce a write")(&mut component);
+    let Value::F64(restored) = component.get_field(&packed_item).unwrap() else {
+        panic!("expected a scalar");
+    };
+    assert_eq!(restored.get().to_bits(), 0.0_f64.to_bits());
+}
+
+#[test]
 fn derive_exports_attributes_and_declares_dynamic_reference_capabilities() {
     let schema = ScriptParams::type_schema().unwrap();
     let field = &schema.fields()[0];

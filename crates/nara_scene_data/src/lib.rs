@@ -1,5 +1,8 @@
 //! Scene authoring documents, component schemas, and headless spatial propagation.
 
+/// Largest supported source scene or prefab document, in bytes.
+pub const MAX_SOURCE_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
+
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 mod animation_targets;
 #[cfg(feature = "authoring")]

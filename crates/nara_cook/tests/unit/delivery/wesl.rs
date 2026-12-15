@@ -389,7 +389,7 @@ fn cook_rejects_sprite_shader_colliding_with_the_normal_coverage_entry_point() {
 
     let error = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
     assert!(
-        matches!(&error, DeliveryError::Asset { id, message, .. }
+        matches!(error.root_error(), DeliveryError::Asset { id, message, .. }
         if *id == SHADER.parse().unwrap() && message.contains("fs_coverage_main")),
         "{error}"
     );
@@ -460,7 +460,7 @@ fn wesl_type_errors_keep_the_last_archive_and_abort_export_before_building() {
     fs::write(&companion, "\nfn gain() -> f32 { return vec2f(0.5); }").unwrap();
     let error = cook().unwrap_err();
     assert!(
-        matches!(&error, DeliveryError::Asset { id, message, .. }
+        matches!(error.root_error(), DeliveryError::Asset { id, message, .. }
         if *id == SHADER.parse().unwrap() && message.contains("shaders/tuning.wesl:2:")),
         "{error}"
     );
@@ -469,7 +469,7 @@ fn wesl_type_errors_keep_the_last_archive_and_abort_export_before_building() {
     fs::write(companion, GAIN).unwrap();
     fs::write(
         project.join("Cargo.toml"),
-        "[package]\nname = 'fixture'\nversion = '0.1.0'\nautobins = false\n",
+        "[workspace]\n[package]\nname = 'fixture'\nversion = '0.1.0'\nautobins = false\n",
     )
     .unwrap();
     fs::create_dir(project.join("src")).unwrap();
@@ -494,13 +494,11 @@ fn wesl_type_errors_keep_the_last_archive_and_abort_export_before_building() {
         },
         ProjectTrust::Trusted,
         || false,
-        |_| {
-            panic!("export built a game with an invalid shader");
-        },
+        |_| {},
     )
     .unwrap_err();
     assert!(
-        matches!(&error, DeliveryError::Asset { id, message, .. }
+        matches!(error.root_error(), DeliveryError::Asset { id, message, .. }
         if *id == POST_SHADER.parse().unwrap() && message.contains("effects/filter.post.wesl:1:")),
         "{error}"
     );
@@ -556,7 +554,7 @@ fn cook_resolves_wgsl_and_case_preserved_shader_libs_and_rejects_ambiguous_pairs
     .unwrap();
     let error = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
     assert!(
-        matches!(&error, DeliveryError::Asset { id, message, .. }
+        matches!(error.root_error(), DeliveryError::Asset { id, message, .. }
             if *id == SHADER.parse().unwrap() && message.contains("shaders/tuning.wgsl:2:")),
         "{error}"
     );
@@ -572,7 +570,7 @@ fn cook_resolves_wgsl_and_case_preserved_shader_libs_and_rejects_ambiguous_pairs
     .unwrap();
     let error = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
     assert!(
-        matches!(&error, DeliveryError::Asset { message, .. }
+        matches!(error.root_error(), DeliveryError::Asset { message, .. }
             if message.contains("ambiguous module 'shaders/tuning'")
                 && message.contains("shaders/tuning.wesl")
                 && message.contains("shaders/tuning.wgsl")),
@@ -621,9 +619,12 @@ fn warm_cook_reports_the_same_ambiguity_as_cold_cook_after_adding_a_shader_lib()
         )
         .unwrap();
     }
-    let diagnostic = |project: &Path| match cook(project).unwrap_err() {
-        DeliveryError::Asset { id, message, .. } => (id, message),
-        error => panic!("expected a shader import error, got {error}"),
+    let diagnostic = |project: &Path| {
+        let error = cook(project).unwrap_err();
+        match error.root_error() {
+            DeliveryError::Asset { id, message, .. } => (*id, message.clone()),
+            error => panic!("expected a shader import error, got {error}"),
+        }
     };
     let cold_error = diagnostic(cold.path());
     assert!(

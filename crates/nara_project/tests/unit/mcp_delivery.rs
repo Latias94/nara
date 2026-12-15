@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicBool;
+
 use super::*;
 
 fn cook_with_timeout(project: &Path, timeout: Duration) -> ToolOutput {

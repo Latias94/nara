@@ -13,8 +13,8 @@ use serde::Serialize;
 pub(super) use nara_cook::source::{load_prefab, read_scene_document, schema_expansion_error};
 
 use super::{
-    Diagnostic, DiagnosticSeverity, INSPECT_SCHEMA_VERSION, IndexedAsset, InspectError, Inspection,
-    InspectionContext, diagnostics_ok,
+    Diagnostic, INSPECT_SCHEMA_VERSION, IndexedAsset, InspectError, Inspection, InspectionContext,
+    authored_scene_unavailable, diagnostics_ok,
 };
 
 #[derive(Debug, Serialize)]
@@ -83,21 +83,32 @@ pub(in crate::workflow) fn inspect_scene_with_context(
     let mut diagnostics = index.diagnostics();
     diagnostics.extend(context.schema_diagnostics.iter().cloned());
     diagnostics.extend(delivery_scene.as_ref().and_then(DeliveryScene::diagnostic));
+    let profile = nara_manifest::ProjectDelivery {
+        pinned_baked_scenes: context
+            .manifest
+            .delivery
+            .as_ref()
+            .map_or_else(Vec::new, |profile| profile.pinned_baked_scenes.clone()),
+        ..Default::default()
+    };
+    let closure =
+        index.delivery_dependencies(Some(&profile), &[asset], context.catalog.as_deref().ok());
+    nara_cook::source::DeliveryDependencyReport::retain_inventory_diagnostics(
+        &closure.scenes,
+        &mut diagnostics,
+    );
+    diagnostics.extend(
+        closure
+            .diagnostics
+            .into_iter()
+            .filter(|diagnostic| !diagnostic.dependency_chain.is_empty()),
+    );
     if let Some(scene) = &delivery_scene
         && scene.freshness == SceneFreshness::Pinned
         && scene.source_digest.is_none()
         && let Some(document_id) = scene.authored_document_id
     {
-        let mut skipped = Diagnostic::new(
-            "nara.inspect.authored_scene_unavailable",
-            DiagnosticSeverity::Info,
-            "scene",
-            "Authored analysis was skipped because the source of the pinned baked scene is unavailable.",
-        )
-        .at_path(&scene.authored_scene_path);
-        skipped.asset_id = Some(asset.id());
-        skipped.document_id = Some(document_id);
-        diagnostics.push(skipped);
+        diagnostics.push(authored_scene_unavailable(scene));
         return Ok(SceneInspection {
             schema_version: INSPECT_SCHEMA_VERSION,
             ok: diagnostics_ok(&diagnostics),

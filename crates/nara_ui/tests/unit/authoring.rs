@@ -1,4 +1,7 @@
 use super::*;
+use nara_asset::{AssetPathScope, ProjectAssetDatabase, source::ProjectAssetSource};
+use nara_core::vfs::DirAssetSource;
+use std::{fs, path::Path};
 
 #[test]
 fn only_ui_shader_suffixes_are_fret_resources() {
@@ -15,10 +18,6 @@ fn only_ui_shader_suffixes_are_fret_resources() {
 
 #[test]
 fn cook_validates_material_parameters_and_shader_dependencies() {
-    use nara_asset::{AssetPathScope, ProjectAssetDatabase, source::ProjectAssetSource};
-    use nara_core::vfs::DirAssetSource;
-    use std::fs;
-
     let project = tempfile::tempdir().unwrap();
     let assets = project.path().join("assets");
     fs::create_dir(&assets).unwrap();
@@ -105,4 +104,103 @@ fn cook_validates_material_parameters_and_shader_dependencies() {
             );
         }
     }
+}
+
+fn write_asset(root: &Path, name: &str, bytes: &[u8], id: &str, importer: &str) {
+    let path = root.join("assets").join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+    fs::write(
+        root.join("assets").join(format!("{name}.meta")),
+        format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#),
+    )
+    .unwrap();
+}
+
+fn import_document(root: &Path, source: &str) -> Result<ImportedBundle, ImportError> {
+    write_asset(
+        root,
+        "hud.fret",
+        source.as_bytes(),
+        "0193a100-1111-7000-8000-000000000203",
+        FRET_DOCUMENT_IMPORTER,
+    );
+    let directory = DirAssetSource::new(root).unwrap();
+    let asset_root = AssetSourcePath::new("assets").unwrap();
+    let scan = ProjectAssetDatabase::scan_read_only(&directory, std::slice::from_ref(&asset_root))
+        .unwrap();
+    let indexed = ProjectAssetSource::new(&directory, &scan.database);
+    let meta = scan
+        .database
+        .record_for_path(&AssetSourcePath::new("assets/hud.fret").unwrap())
+        .unwrap()
+        .meta()
+        .unwrap();
+    DocumentImporter.import(
+        source.as_bytes(),
+        &ImportContext::new(meta, "development")
+            .with_project_source(&indexed, AssetPathScope::under(asset_root)),
+    )
+}
+
+#[test]
+fn cook_resolves_nested_atlas_directories_and_sprite_keys() {
+    let project = tempfile::tempdir().unwrap();
+    let descriptor = "theme.atlas.json/hud.atlas.json";
+    let id = "0193a100-1111-7000-8000-000000000204";
+    write_asset(
+        project.path(),
+        descriptor,
+        br#"{"frames":{"badges.atlas.json/alert":{"frame":{"x":0,"y":0,"w":8,"h":8}}},"meta":{"image":"hud.png","size":{"w":8,"h":8}}}"#,
+        id,
+        FRET_ATLAS_IMPORTER,
+    );
+    let product = import_document(project.path(), r#"@fret(1)
+export component Hud() {
+    sprite(w: 8px, h: 8px, texture: asset("theme.atlas.json/hud.atlas.json/badges.atlas.json/alert"))
+}"#).unwrap();
+    let document = FretDocumentAsset::from_cooked(&product.primary().bytes).unwrap();
+    let link = document.resource(descriptor).unwrap();
+    assert_eq!(link.kind, NpakEntryKind::FretAtlas);
+    assert_eq!(link.product, AssetProductRef::primary(id.parse().unwrap()));
+}
+
+#[test]
+fn cook_rejects_two_audio_resources_with_the_same_cue_name() {
+    let project = tempfile::tempdir().unwrap();
+    // The Fret compiler checks audio signatures. The importer must detect the
+    // name collision before delivery decodes the linked audio products.
+    for (name, bytes, id) in [
+        (
+            "click.wav",
+            b"RIFF\0\0\0\0WAVE".as_slice(),
+            "0193a100-1111-7000-8000-000000000205",
+        ),
+        (
+            "click.ogg",
+            b"OggS".as_slice(),
+            "0193a100-1111-7000-8000-000000000206",
+        ),
+    ] {
+        write_asset(project.path(), name, bytes, id, nara_asset::AUDIO_IMPORTER);
+    }
+    let error = import_document(
+        project.path(),
+        r#"@fret(1)
+const wave: AssetRef<Cue> = "click.wav"
+const vorbis: AssetRef<Cue> = "click.ogg"
+export component Hud() {
+    row {
+        button(label: "First", cue_asset: wave)
+        button(label: "Second", cue_asset: vorbis)
+    }
+}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("audio cue 'click'"), "{error}");
+    assert!(
+        error.contains("click.ogg") && error.contains("click.wav"),
+        "{error}"
+    );
 }

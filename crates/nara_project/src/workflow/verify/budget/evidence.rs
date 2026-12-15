@@ -18,6 +18,8 @@ use super::{
 };
 
 const SCHEMA_VERSION: u32 = 1;
+const TRACE_CAPTURE_VERSION: u32 = 1;
+const TRACE_CAPTURE_KEY: &str = "naraBudgetCapture";
 const BUDGET_CATEGORY: &str = "budget";
 const SAMPLE_NAME: &str = "nara.runtime_budget";
 const SUMMARY_NAME: &str = "nara.verify.budget";
@@ -33,7 +35,8 @@ const MAX_TRACE_EVENTS: usize = 2 * MAX_SNAPSHOTS + 1;
 /// Supply one snapshot, or `{"schema_version":1,"snapshots":[...]}` for multiple frames.
 /// Versions may be omitted and default to 1. A Chrome Trace from `ChromeTraceRecorder` can
 /// supply these same snapshots in the `args` of `C` events named `nara.runtime_budget` in
-/// category `budget`. If every snapshot omits `cpu_frame_ms`, complete `frame` spans in
+/// category `budget`. Exported traces carry capture provenance and diagnostics in the versioned
+/// `naraBudgetCapture` object. If every snapshot omits `cpu_frame_ms`, complete `frame` spans in
 /// category `nara_app::profiling` supply the frame durations. Each enabled residency and
 /// allocation check needs the corresponding measurements in every snapshot.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -78,6 +81,8 @@ impl BudgetSnapshot {
 struct ReportKeys {
     #[serde(default, rename = "traceEvents", deserialize_with = "present")]
     trace: bool,
+    #[serde(default, rename = "naraBudgetCapture", deserialize_with = "present")]
+    trace_capture: bool,
     #[serde(default, deserialize_with = "present")]
     snapshots: bool,
 }
@@ -127,10 +132,19 @@ struct SnapshotSeries {
     _snapshots: IgnoredAny,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TraceCapture<P, D> {
+    schema_version: u32,
+    provenance: P,
+    diagnostics: D,
+}
+
 pub(super) struct BudgetEvidence {
     pub(super) samples: Samples,
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) capture: Option<BudgetProvenance>,
+    capture_diagnostic_count: usize,
     bytes: Vec<u8>,
     format: EvidenceFormat,
 }
@@ -214,6 +228,11 @@ impl BudgetEvidence {
                     "expected either traceEvents or snapshots, not both".into(),
                 ));
             }
+            if keys.trace_capture {
+                let metadata = read_trace_capture(&bytes).map_err(BudgetError::TraceInvalid)?;
+                capture = metadata.provenance;
+                diagnostics = metadata.diagnostics;
+            }
             parse_trace(&bytes, &mut samples)
                 .map_err(|error| BudgetError::TraceInvalid(error.to_string()))?
         } else {
@@ -256,6 +275,7 @@ impl BudgetEvidence {
         };
         Ok(Self {
             samples,
+            capture_diagnostic_count: diagnostics.len(),
             diagnostics,
             capture,
             bytes,
@@ -268,7 +288,7 @@ impl BudgetEvidence {
             output: BufWriter::new(file),
             remaining: MAX_REPORT_BYTES,
         };
-        let (timestamp, nonempty, suffix) = match self.format {
+        let (timestamp, nonempty) = match self.format {
             EvidenceFormat::Trace {
                 end,
                 timestamp,
@@ -280,25 +300,53 @@ impl BudgetEvidence {
                     )));
                 }
                 writer.write_all(&self.bytes[..end])?;
-                (timestamp, events != 0, &self.bytes[end..])
+                (timestamp, events != 0)
             }
             EvidenceFormat::Snapshots(start) => {
                 writer.write_all(br#"{"traceEvents":["#)?;
                 let timestamp = write_snapshots(&mut writer, &self.bytes, start)?;
-                (
-                    timestamp,
-                    self.samples.count != 0,
-                    &b"],\"displayTimeUnit\":\"ms\"}"[..],
-                )
+                (timestamp, self.samples.count != 0)
             }
         };
         if nonempty {
             writer.write_all(b",")?;
         }
         serde_json::to_writer(&mut writer, &summary(timestamp, report)?)?;
-        writer.write_all(suffix)?;
+        match self.format {
+            EvidenceFormat::Trace { end, .. } => writer.write_all(&self.bytes[end..])?,
+            EvidenceFormat::Snapshots(_) => {
+                writer.write_all(br#"],"displayTimeUnit":"ms""#)?;
+                let diagnostics = &self.diagnostics[..self.capture_diagnostic_count];
+                if report.capture.is_some() || !diagnostics.is_empty() {
+                    write!(writer, ",\"{TRACE_CAPTURE_KEY}\":")?;
+                    serde_json::to_writer(
+                        &mut writer,
+                        &TraceCapture {
+                            schema_version: TRACE_CAPTURE_VERSION,
+                            provenance: report.capture.as_ref(),
+                            diagnostics,
+                        },
+                    )?;
+                }
+                writer.write_all(b"}")?;
+            }
+        }
         writer.flush()
     }
+}
+
+type DecodedTraceCapture = TraceCapture<Option<BudgetProvenance>, Vec<Diagnostic>>;
+
+fn read_trace_capture(bytes: &[u8]) -> Result<DecodedTraceCapture, String> {
+    let mut cursor = JsonCursor(field(bytes, TRACE_CAPTURE_KEY)?);
+    let JsonObject(metadata): JsonObject<DecodedTraceCapture> = cursor.next()?;
+    if metadata.schema_version != TRACE_CAPTURE_VERSION {
+        return Err(format!(
+            "unsupported trace capture schema version {}",
+            metadata.schema_version
+        ));
+    }
+    Ok(metadata)
 }
 
 struct BoundedTrace<W> {
@@ -591,5 +639,96 @@ impl<'a> Entries<'a> {
             .map_err(|error| format!("entry {}: {error}", self.index))?;
         self.index += 1;
         Ok(Some((value, &start[..start.len() - self.cursor.0.len()])))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::Path};
+
+    use nara_manifest::BudgetLimits;
+    use serde_json::json;
+
+    use crate::workflow::verify::{BudgetOptions, VerifyOptions, VerifySuite, verify_project};
+
+    use super::*;
+
+    #[test]
+    fn snapshots_round_trip_through_trace_and_strict_verify() {
+        const SCENE: &str = "0193f300-657f-7000-8000-000000000101";
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let snapshots = root.join("snapshots.json");
+        let trace = root.join("capture.trace.json");
+        let verify = |source: &Path, strict, trace_out| {
+            verify_project(
+                root,
+                &VerifyOptions {
+                    suite: VerifySuite::Budget,
+                    scene: Some(SCENE.into()),
+                    budget: Some(BudgetOptions {
+                        limits: BudgetLimits {
+                            max_entities: Some(8),
+                            max_frame_p95_ms: Some(5.0),
+                            ..Default::default()
+                        },
+                        report_file: Some(source.to_path_buf()),
+                        strict,
+                        trace_out,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                || false,
+                |_| {},
+                |_| {},
+            )
+        };
+        let adapter = json!({"name":"Fixture","backend":"vulkan","device_type":"integrated_gpu",
+            "vendor_id":0,"device_id":0,"driver":"","driver_info":""});
+        for skips in [0, 2] {
+            let capture_warning = json!({"code":"nara.shot.fixture", "severity":"warning",
+                "stage":"shot", "message":"Captured on the fixture adapter"});
+            let source = json!({
+                "schema_version":1, "ok":true, "scene_id":SCENE, "archive_blake3":"a".repeat(64),
+                "adapter":adapter, "skipped_component_count":skips, "skipped_dependency_count":0,
+                "diagnostics":[capture_warning],
+                "snapshots":[{"entity_count":4,"cpu_frame_ms":1.25},
+                    {"entity_count":5,"cpu_frame_ms":2.5}],
+            });
+            fs::write(&snapshots, serde_json::to_vec(&source).unwrap()).unwrap();
+            let direct = verify(&snapshots, true, Some(trace.clone()));
+            let captured: Value = serde_json::from_slice(&fs::read(&trace).unwrap()).unwrap();
+            let metadata = &captured[TRACE_CAPTURE_KEY];
+            assert_eq!(metadata["schema_version"], TRACE_CAPTURE_VERSION);
+            assert_eq!(metadata["diagnostics"], source["diagnostics"]);
+            for field in [
+                "scene_id",
+                "archive_blake3",
+                "adapter",
+                "skipped_component_count",
+                "skipped_dependency_count",
+            ] {
+                assert_eq!(metadata["provenance"][field], source[field]);
+            }
+
+            let replayed = verify(&trace, true, None);
+            assert_eq!(direct.ok, skips == 0, "{:?}", direct.diagnostics);
+            assert_eq!(direct.diagnostics, replayed.diagnostics);
+            assert_eq!(
+                serde_json::to_value(direct.budget.unwrap()).unwrap(),
+                serde_json::to_value(replayed.budget.unwrap()).unwrap()
+            );
+            let relaxed = verify(&trace, false, None);
+            assert!(relaxed.ok, "{:?}", relaxed.diagnostics);
+            assert_eq!(relaxed.diagnostics.len(), 1);
+        }
+    }
+
+    #[test]
+    fn trace_capture_requires_a_supported_metadata_version() {
+        let bytes = br#"{"traceEvents":[],"naraBudgetCapture":{"schema_version":2,"provenance":null,"diagnostics":[]}}"#;
+        assert!(matches!(BudgetEvidence::parse(bytes.to_vec()),
+            Err(BudgetError::TraceInvalid(message)) if message.contains("unsupported trace capture schema version 2")));
     }
 }

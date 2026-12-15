@@ -1,6 +1,11 @@
 use std::collections::BTreeMap;
 
 use nara_asset::AssetProductRef;
+#[cfg(feature = "cook")]
+use nara_asset::{
+    AssetDependencyEdge, AssetImporter, ImportContext, ImportError, ImportedBundle,
+    ImportedProduct, ImporterRegistry, NpakEntryKind,
+};
 use nara_core::{AssetId, Color, Vec2, Vec3, Vec4};
 use nara_reflect::{ComponentValue, SchemaValue};
 use ron::value::RawValue;
@@ -396,30 +401,103 @@ impl DataTableSource {
     }
 }
 
-/// Registers the `.table.ron` adapter and publishes exact product dependencies with each NTBL.
+/// Registers the `.table.ron` adapter. NTBL cell references remain weak during project preview.
 #[cfg(feature = "cook")]
-pub fn register_data_table_importer(
-    importers: &mut nara_asset::ImporterRegistry,
-) -> Result<(), nara_asset::ImportError> {
-    use nara_asset::{
-        DATA_TABLE_EXTENSIONS, DATA_TABLE_IMPORTER, ImportError, ImportedBundle, NpakEntryKind,
-    };
+pub fn register_data_table_importer(importers: &mut ImporterRegistry) -> Result<(), ImportError> {
+    importers.register(TableImporter {
+        id: nara_asset::DATA_TABLE_IMPORTER,
+        version: "nara.data-table.ntbl.v1.weak-refs",
+        extensions: nara_asset::DATA_TABLE_EXTENSIONS,
+        parse: |bytes, _| DataTableSource::from_bytes(bytes).map_err(ImportError::adapter),
+    })
+}
 
-    importers.register_limited_path_independent_adapter_with_extensions(
-        DATA_TABLE_IMPORTER,
-        "nara.data-table.ntbl.v1.untagged-ron",
-        MAX_DATA_TABLE_SOURCE_BYTES,
-        DATA_TABLE_EXTENSIONS,
-        |bytes, context| {
-            let table = DataTableSource::from_bytes(bytes)
-                .map_err(ImportError::adapter)?
-                .into_table();
-            Ok(ImportedBundle::primary_only(
-                context.source_id(),
-                NpakEntryKind::DataTable,
-                table.encode_cooked().map_err(ImportError::adapter)?,
-                table.asset_dependencies().to_vec(),
-            ))
+/// Registers the explicit-sidecar `nara.csv-table` adapter.
+#[cfg(feature = "cook")]
+pub fn register_csv_table_importer(importers: &mut ImporterRegistry) -> Result<(), ImportError> {
+    importers.register(TableImporter {
+        id: super::TableSettings::IMPORTER,
+        version: "nara.csv-table.ntbl.v1.weak-refs",
+        extensions: &[],
+        parse: parse_csv_table_asset,
+    })
+}
+
+/// Reads a CSV table and its source-local schema settings.
+pub fn parse_csv_table_asset(
+    bytes: &[u8],
+    meta: &nara_asset::AssetMeta,
+) -> Result<DataTableSource, nara_asset::ImportError> {
+    use super::{CsvTableSchema, TableSettings, parse_csv_table};
+    use nara_asset::ImportError;
+
+    let settings: TableSettings = meta.settings().map_err(|error| {
+        ImportError::adapter(format!(
+            "invalid {} sidecar settings: {error}. Example: {}",
+            TableSettings::IMPORTER,
+            TableSettings::RON_EXAMPLE
+        ))
+    })?;
+    let schema = match settings.columns {
+        Some(columns) => CsvTableSchema::Explicit {
+            table_id: &settings.table_id,
+            primary_key: &settings.primary_key,
+            columns,
         },
-    )
+        None => CsvTableSchema::Infer {
+            table_id: &settings.table_id,
+            primary_key: &settings.primary_key,
+        },
+    };
+    let text = std::str::from_utf8(bytes).map_err(ImportError::adapter)?;
+    parse_csv_table(text, schema).map_err(ImportError::adapter)
+}
+
+#[cfg(feature = "cook")]
+struct TableImporter {
+    id: &'static str,
+    version: &'static str,
+    extensions: &'static [&'static str],
+    parse: fn(&[u8], &nara_asset::AssetMeta) -> Result<DataTableSource, ImportError>,
+}
+
+#[cfg(feature = "cook")]
+impl AssetImporter for TableImporter {
+    fn id(&self) -> &str {
+        self.id
+    }
+    fn version(&self) -> &str {
+        self.version
+    }
+    fn extensions(&self) -> &[&str] {
+        self.extensions
+    }
+    fn uses_source_path(&self) -> bool {
+        false
+    }
+    fn source_limit(&self) -> usize {
+        MAX_DATA_TABLE_SOURCE_BYTES
+    }
+
+    fn import(
+        &self,
+        bytes: &[u8],
+        context: &ImportContext<'_>,
+    ) -> Result<ImportedBundle, ImportError> {
+        let table = (self.parse)(bytes, context.meta())?.into_table();
+        Ok(ImportedBundle::primary_only(
+            context.source_id(),
+            NpakEntryKind::DataTable,
+            table.encode_cooked().map_err(ImportError::adapter)?,
+            Vec::new(),
+        ))
+    }
+
+    fn product_dependency_edges(
+        &self,
+        product: &ImportedProduct,
+    ) -> Result<Vec<AssetDependencyEdge>, ImportError> {
+        let table = DataTableAsset::from_cooked(&product.bytes).map_err(ImportError::adapter)?;
+        Ok(table.asset_dependency_edges().collect())
+    }
 }

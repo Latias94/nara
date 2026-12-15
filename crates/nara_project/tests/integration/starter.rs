@@ -76,7 +76,13 @@ fn starter_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     let main = fs::read_to_string(project.join("src/main.rs")).unwrap();
     assert!(main.contains("open_web_scene_archive().await?"));
 
-    assert!(workflow::check_project(&project).unwrap().is_empty());
+    let diagnostics = workflow::check_project(&project).unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .all(|entry| entry.code == "nara.delivery.partial_schema_inspection"),
+        "{diagnostics:?}"
+    );
     let manifest = read_manifest_config(&project).unwrap();
     assert_eq!(manifest.project.name, "my-game");
     assert_eq!(manifest.project.version, "0.1.0");
@@ -288,7 +294,13 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
         [workflow::DESKTOP_FEATURE]
     );
     assert_eq!(package.required_features(SCHEMA_BINARY), ["schema"]);
-    assert!(workflow::check_project(&project).unwrap().is_empty());
+    let diagnostics = workflow::check_project(&project).unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .all(|entry| entry.code == "nara.delivery.partial_schema_inspection"),
+        "{diagnostics:?}"
+    );
     let manifest = read_manifest_config(&project).unwrap();
     assert_eq!(manifest.project.name, "my-game");
     assert_eq!(manifest.project.version, "0.1.0");

@@ -1,5 +1,7 @@
 //! Exercises the review's Cornell box delivery workflow with real light bakes.
-use nara_cook::baked_scene::{SceneFreshness, freshness_filename};
+use nara_cook::baked_scene::{
+    BakeDependencies, BakeRecipe, BakedSceneFreshness, SceneFreshness, freshness_filename,
+};
 use nara_cook::schema::SCHEMA_CACHE_PATH;
 use nara_reflect::{
     ComponentFieldId, ComponentFieldPath, ComponentFieldSchema, ComponentSchema,
@@ -435,24 +437,43 @@ fn unrelated_cooked_asset_edits_leave_the_bake_fresh() {
 
 #[test]
 fn cook_rejects_a_baked_scene_after_a_used_custom_postcard_schema_changes() {
+    check_baked_schema_upgrade(None);
+}
+
+#[test]
+fn cook_rejects_both_kinds_of_pin_after_a_used_postcard_schema_changes() {
+    check_baked_schema_upgrade(Some(false));
+    check_baked_schema_upgrade(Some(true));
+}
+
+fn check_baked_schema_upgrade(pin_at_bake: Option<bool>) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     fixture(root);
     let used = ComponentTypeId::new("game.SpawnMarker");
     let unused = ComponentTypeId::new("game.UnusedMarker");
     let schema = |id: &ComponentTypeId, alias: &str, version| {
+        let mut fields = vec![ComponentFieldSchema::required(
+            ComponentFieldId::new("label"),
+            "Label",
+            ComponentFieldPath::from_fields(["label"]),
+            ComponentValueKind::String,
+        )];
+        if version == 2 {
+            fields.push(ComponentFieldSchema::required(
+                ComponentFieldId::new("category"),
+                "Category",
+                ComponentFieldPath::from_fields(["category"]),
+                ComponentValueKind::String,
+            ));
+        }
         ComponentSchema::new(
             id.clone(),
             alias,
             ComponentSchemaVersion::new(version).unwrap(),
         )
         .with_postcard_codec()
-        .with_fields([ComponentFieldSchema::required(
-            ComponentFieldId::new("label"),
-            "Label",
-            ComponentFieldPath::from_fields(["label"]),
-            ComponentValueKind::String,
-        )])
+        .with_fields(fields)
     };
     let used_v1 = schema(&used, "SpawnMarker", 1);
     let write_catalog = |used: ComponentSchema, unused: ComponentSchema| {
@@ -480,7 +501,13 @@ fn cook_rejects_a_baked_scene_after_a_used_custom_postcard_schema_changes() {
     scene.write_with(&path, &schemas).unwrap();
     cook(root);
 
-    let report = json(run(root, options()));
+    let report = json(run(
+        root,
+        BakeLightingOptions {
+            pin_baked: pin_at_bake == Some(true),
+            ..options()
+        },
+    ));
     let row = &report["scenes"][0];
     let baked = row["entry_uuid"].as_str().unwrap();
     let manifest = fingerprint(root, row);
@@ -493,18 +520,56 @@ fn cook_rejects_a_baked_scene_after_a_used_custom_postcard_schema_changes() {
             .windows(2)
             .all(|rows| rows[0][0].as_str() < rows[1][0].as_str())
     );
-    select(root, baked, "");
+    let explicit_pin = if pin_at_bake == Some(false) {
+        format!("pinned_baked_scenes = ['{baked}']\n")
+    } else {
+        String::new()
+    };
+    select(root, baked, &explicit_pin);
     write_catalog(used_v1, schema(&unused, "UnusedMarker", 2));
     assert_eq!(
         try_cook(root).unwrap().delivery_scenes[0].freshness,
-        SceneFreshness::Fresh
+        if pin_at_bake.is_some() {
+            SceneFreshness::Pinned
+        } else {
+            SceneFreshness::Fresh
+        }
     );
 
-    write_catalog(
-        schema(&used, "SpawnMarker", 2),
-        schema(&unused, "UnusedMarker", 2),
-    );
+    let upgraded = schema(&used, "SpawnMarker", 2);
+    write_catalog(upgraded.clone(), schema(&unused, "UnusedMarker", 2));
     assert_stale(root, baked, used.as_str());
+
+    if pin_at_bake.is_some() {
+        // A valid receipt for the upgraded catalog still cannot make an old NSCN column loadable.
+        schemas.retain(|schema| schema.id() != &used);
+        schemas.push(upgraded);
+        let catalog = ComponentSchemaCatalog::from_components(schemas).unwrap();
+        let index = nara_cook::source::Inspection::open(root).unwrap();
+        let authored = index.resolve(SOURCE).unwrap();
+        let baked_id = baked.parse().unwrap();
+        let receipt = BakedSceneFreshness::new(
+            (authored, blake3::hash(&fs::read(path).unwrap())),
+            &scene,
+            &catalog,
+            BakeDependencies::default(),
+            BakeRecipe {
+                mode: BakeLightingMode::Indirect,
+                directional: false,
+                samples: 1,
+                bounces: 1,
+                atlas_size: 64,
+            },
+            &read_output(root, &report),
+            true,
+        )
+        .unwrap();
+        let receipt_path = root
+            .join(row["output"].as_str().unwrap())
+            .with_file_name(freshness_filename(baked_id));
+        fs::write(receipt_path, receipt.encode(baked_id).unwrap()).unwrap();
+        assert_stale(root, baked, used.as_str());
+    }
 }
 
 #[test]
@@ -621,7 +686,7 @@ fn explicit_pins_allow_source_edits_and_still_verify_the_baked_bytes() {
 }
 
 #[test]
-fn legacy_baked_sidecar_reports_unverified() {
+fn baked_sidecar_without_a_freshness_manifest_cannot_be_pinned() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     fixture(root);
@@ -639,16 +704,8 @@ fn legacy_baked_sidecar_reports_unverified() {
         &manifest_path.to_str().unwrap().replace('\\', "/"),
     );
     fs::write(root.join(row["meta"].as_str().unwrap()), format!(r#"AssetMeta(id: "{baked}", importer: "{BAKED_SCENE_IMPORTER}", settings: (authored_scene: "{SCENE}"))"#)).unwrap();
-    add_respawn(root);
-    let cooked = try_cook(root).unwrap();
-    assert!(matches!(
-        cooked.delivery_scenes[0].freshness,
-        SceneFreshness::Unverified { .. }
-    ));
-    assert_eq!(
-        cooked.diagnostics[0].code,
-        "nara.delivery.unverified_baked_scene"
-    );
+    select(root, baked, &format!("pinned_baked_scenes = ['{baked}']\n"));
+    assert_stale(root, baked, &output);
 }
 
 fn fingerprint(root: &Path, row: &Value) -> Value {

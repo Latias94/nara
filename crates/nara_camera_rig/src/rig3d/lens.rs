@@ -1,7 +1,10 @@
+use std::f32::consts::PI;
+
 use nara_core::Affine3A;
 use nara_ecs::{
-    Component, DetectChangesMut, Entity, Local, Query, SystemParam,
-    bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponents},
+    Component, DetectChangesMut, Disabled, Entity, Has, Local, Query, SystemParam, SystemResult,
+    World,
+    bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponents, query::Allow},
 };
 use nara_reflect::Schema;
 use nara_render_3d::Camera3d;
@@ -9,6 +12,9 @@ use nara_render_data::{DepthOfFieldSettings, Projection3d};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use super::CameraBrain3d;
+
+const MIN_FOCAL_LENGTH_MM: f32 = 1.0;
+const MAX_FOCAL_LENGTH_MM: f32 = 1000.0;
 
 /// Physical lens of a render camera or virtual shot. World units are meters.
 #[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
@@ -38,6 +44,23 @@ impl Default for CameraLens3d {
 }
 
 impl CameraLens3d {
+    /// Constructs a lens for a vertical field of view in radians and a sensor height in
+    /// millimeters. The focal length is clamped to the supported lens range. Angles outside
+    /// `(0, π)` use the default focal length.
+    #[must_use]
+    pub fn from_fov_y(fov_y: f32, sensor_height_mm: f32) -> Self {
+        let mut lens = Self {
+            sensor_height_mm,
+            ..Self::default()
+        }
+        .sanitized();
+        if 0.0 < fov_y && fov_y < PI {
+            lens.focal_length_mm = (0.5 * lens.sensor_height_mm / (0.5 * fov_y).tan())
+                .clamp(MIN_FOCAL_LENGTH_MM, MAX_FOCAL_LENGTH_MM);
+        }
+        lens
+    }
+
     pub(super) fn sanitized(self) -> Self {
         let defaults = Self::default();
         let finite = |value: f32, default, min, max| {
@@ -47,7 +70,12 @@ impl CameraLens3d {
                 default
             }
         };
-        let focal_length_mm = finite(self.focal_length_mm, defaults.focal_length_mm, 1.0, 1000.0);
+        let focal_length_mm = finite(
+            self.focal_length_mm,
+            defaults.focal_length_mm,
+            MIN_FOCAL_LENGTH_MM,
+            MAX_FOCAL_LENGTH_MM,
+        );
         Self {
             focal_length_mm,
             sensor_height_mm: finite(self.sensor_height_mm, defaults.sensor_height_mm, 1.0, 100.0),
@@ -118,11 +146,19 @@ pub struct LensTracks<'w, 's> {
 
 type LensCamera<'w> = (
     Entity,
-    &'w mut Camera3d,
+    &'w Camera3d,
     &'w GlobalTransform3d,
     &'w InheritedVisibility,
     Option<&'w CameraBrain3d>,
     Option<&'w mut DepthOfFieldSettings>,
+);
+
+type LensProjection<'w> = (
+    Entity,
+    &'w mut Camera3d,
+    &'w InheritedVisibility,
+    Option<&'w CameraLens3d>,
+    Has<Disabled>,
 );
 
 impl LensTracks<'_, '_> {
@@ -148,7 +184,51 @@ impl LensTracks<'_, '_> {
 
 /// Applies lens optics to an active camera and its installed depth-of-field settings.
 /// A directed camera's projection is published through the camera shot override.
-pub fn sync_lens_to_camera(
+pub fn sync_lens_to_camera(world: &mut World) -> SystemResult {
+    sync_lens_projection(world)?;
+    world.run_system_cached(sync_lens_dof)?;
+    Ok(())
+}
+
+pub(super) fn sync_lens_projection(world: &mut World) -> SystemResult {
+    // Share a single perspective baseline across frame updates, exact steps, and extraction.
+    world.run_system_cached(apply_lens_projection)?;
+    Ok(())
+}
+
+fn apply_lens_projection(
+    mut cameras: Query<LensProjection<'static>, Allow<Disabled>>,
+    mut baselines: Local<EntityHashMap<f32>>,
+    mut removed: RemovedComponents<Camera3d>,
+) {
+    for entity in removed.read() {
+        baselines.remove(&entity);
+    }
+    for (entity, camera, visibility, lens, disabled) in &mut cameras {
+        let Projection3d::Perspective { fov_y, near, far } = camera.projection else {
+            baselines.remove(&entity);
+            continue;
+        };
+        let fov_y = match lens {
+            Some(lens) if camera.enabled && visibility.get() && !disabled => {
+                baselines.entry(entity).or_insert(fov_y);
+                lens.fov_y()
+            }
+            Some(_) => continue,
+            None => {
+                let Some(baseline) = baselines.remove(&entity) else {
+                    continue;
+                };
+                baseline
+            }
+        };
+        camera
+            .map_unchanged(|camera| &mut camera.projection)
+            .set_if_neq(Projection3d::Perspective { fov_y, near, far });
+    }
+}
+
+pub(super) fn sync_lens_dof(
     tracks: LensTracks,
     mut cameras: Query<LensCamera<'static>>,
     mut baselines: Local<EntityHashMap<DepthOfFieldSettings>>,
@@ -161,18 +241,11 @@ pub fn sync_lens_to_camera(
         if !camera.enabled || !visibility.get() {
             continue;
         }
-        let authored = tracks.sample(entity, global.affine());
-        if let Some(lens) = authored {
-            let projection = lens.project(camera.projection);
-            camera
-                .map_unchanged(|camera| &mut camera.projection)
-                .set_if_neq(projection);
-        }
         if let Some(mut dof) = dof {
             let lens = brain
                 .and_then(CameraBrain3d::current_shot)
                 .and_then(|shot| shot.lens)
-                .or(authored);
+                .or_else(|| tracks.sample(entity, global.affine()));
             if let Some(lens) = lens {
                 baselines.entry(entity).or_insert(*dof);
                 let settings = lens.dof(*dof);

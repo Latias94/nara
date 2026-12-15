@@ -7,7 +7,7 @@ use std::{
 use crate::{
     NetClientId, NetDecodeLimits, NetEntityId, NetError, NetGeneration, NetHandshake, NetMessage,
     NetPacket, NetSessionId, NetTick,
-    codec::{check_message, check_packet_size, decode_packet},
+    codec::{check_message, check_packet_size, decode_packet, packet_size},
     protocol::cap,
 };
 
@@ -17,6 +17,8 @@ use super::{
     client::build_state,
     snapshot::{ReplicaState, payload},
 };
+
+const MAX_TICK_BYTES: usize = 10;
 
 pub struct ServerReplicator {
     registry: Arc<ReplicationRegistry>,
@@ -96,7 +98,7 @@ impl ServerReplicator {
 
     /// Supplies the complete list of authority entities at a new tick for this client. Use a
     /// higher generation to reuse a destroyed ID. The interest predicate selects a visible subset.
-    /// The visible state must fit a recovery snapshot before it can be sent as a delta.
+    /// The visible state must fit a recovery snapshot at any tick before it can be sent.
     pub fn replicate(
         &mut self,
         client: NetClientId,
@@ -131,7 +133,13 @@ impl ServerReplicator {
             }),
         };
         check_message(&packet, &self.limits)?;
-        check_packet_size(&packet, &self.limits)?;
+        // A recovery snapshot may be needed at a later tick with a longer Postcard varint.
+        let tick_reserve = MAX_TICK_BYTES - postcard::experimental::serialized_size(&tick)?;
+        cap(
+            "packet bytes",
+            packet_size(&packet)?.saturating_add(tick_reserve),
+            self.limits.max_packet_bytes,
+        )?;
         if let Some((baseline, previous)) = history
             .sent
             .iter()

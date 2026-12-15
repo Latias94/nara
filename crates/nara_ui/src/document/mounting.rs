@@ -154,19 +154,33 @@ impl UiDocument {
     /// Verifies and mounts a named template from a precompiled Fret v1 image.
     ///
     /// Use this in `nara`'s `full-2d` and `full-3d` profiles or with `nara_ui/runtime`.
-    /// Use [`Self::from_fretb_with_bindings`] to connect named host data and actions.
+    /// Declared extern and action names are bound automatically. Use
+    /// [`Self::from_fretb_with_bindings`] to allowlist specific names.
     /// Cook carries those bindings and asset links for [`crate::mount_ui_asset`].
     pub fn from_fretb(bytes: &[u8], template: &str) -> Result<Self, BundleError> {
         let bundle = FretBundle::from_fretb(bytes, &Default::default())?;
         Self::from_bundle(&bundle, template)
     }
 
-    /// Mounts a verified Fret image with an independent tree and data store.
+    /// Mounts a verified Fret image with an independent tree, data store, and declared host names.
     pub fn from_bundle(bundle: &FretBundle, template: &str) -> Result<Self, BundleError> {
+        let bindings = FretHostBindings {
+            externs: bundle
+                .externs()?
+                .into_iter()
+                .map(|external| external.name.to_owned())
+                .collect(),
+            actions: bundle
+                .actions()
+                .into_iter()
+                .filter_map(|action| action.name.map(str::to_owned))
+                .collect(),
+            ..Default::default()
+        };
         Self::with_resources(
             BundleProgram {
                 image: bundle.clone(),
-                bindings: Arc::default(),
+                bindings: Arc::new(bindings),
                 internal_row_entries: Arc::default(),
             },
             template,
@@ -328,17 +342,6 @@ impl UiDocument {
             .reload(&mut inner.tree, &mut inner.data, mount, blueprint)
     }
 
-    /// Reconciles a replacement image against the retained nodes and controller state.
-    pub(crate) fn patch_bundle(
-        &mut self,
-        next: BundleProgram,
-        resources: Arc<UiResources>,
-    ) -> Result<(), UiAssetError> {
-        // Settle controller outputs on a detached copy before reconciling retained live nodes.
-        self.bundle_candidate(next.clone(), &resources)?;
-        self.reload_bundle(next, resources)
-    }
-
     pub(crate) fn bundle_candidate(
         &self,
         program: BundleProgram,
@@ -349,7 +352,7 @@ impl UiDocument {
         Ok(candidate)
     }
 
-    fn reload_bundle(
+    pub(crate) fn reload_bundle(
         &mut self,
         next: BundleProgram,
         resources: Arc<UiResources>,

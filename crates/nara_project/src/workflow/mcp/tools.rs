@@ -182,7 +182,10 @@ impl Tool {
         args: Value,
         control: &ToolControl<'_>,
     ) -> ToolOutput {
-        match self {
+        if let Some(interrupted) = control.stop_before_tool(self) {
+            return interrupted;
+        }
+        let result = match self {
             Self::InspectProject => with_args(args, |args| inspect_inventory(project, args)),
             Self::InspectAsset => with_args(args, |args: AssetArgs| {
                 inspected(inspect_asset(project, &args.asset), |report| {
@@ -213,6 +216,9 @@ impl Tool {
                 if args.fix_sidecars && !trusted {
                     return self.trust_denial();
                 }
+                if control.stop() {
+                    return ToolOutput::from_diagnostics(&[]);
+                }
                 match check_project_with_options(
                     project,
                     CheckOptions {
@@ -235,9 +241,7 @@ impl Tool {
                 verify(project, args, trust, control)
             }),
             #[cfg(feature = "delivery")]
-            Self::Shot => with_args(args, |args| {
-                delivery::shot(project, args, control.cancelled)
-            }),
+            Self::Shot => with_args(args, |args| delivery::shot(project, args, control)),
             #[cfg(feature = "delivery")]
             Self::Cook => with_args(args, |_: EmptyArgs| delivery::cook(project, control)),
             #[cfg(feature = "delivery")]
@@ -262,7 +266,8 @@ impl Tool {
             Self::LiveSnapshot => {
                 with_args(args, |args| editor::live(project, editor_ipc_dir, args))
             }
-        }
+        };
+        control.finish(self, result)
     }
 }
 

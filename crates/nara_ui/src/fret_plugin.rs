@@ -1,4 +1,7 @@
-use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+use nara_app::{
+    App, Plugin, PluginCategory, PluginDeclaration, PluginDomainError, PluginError, PluginId,
+    PluginShutdownContext,
+};
 use nara_asset::{
     AssetAppExt,
     fret::{FretAtlasAssetLoader, FretShaderAssetLoader},
@@ -47,6 +50,18 @@ impl Plugin for UiPlugin {
                 plugin: UI_PLUGIN_ID,
                 message: error.to_string(),
             }
+        })
+    }
+
+    fn shutdown(&self, context: &mut PluginShutdownContext<'_>) -> Result<(), PluginError> {
+        crate::binding::cancel_all_live_edits(context.world_mut()).map_err(|error| {
+            tracing::error!(%error, "could not restore live UI previews during shutdown");
+            PluginDomainError::new(
+                "ui-live-rollback-failed",
+                "A live UI preview could not be restored",
+            )
+            .expect("valid UI shutdown error metadata")
+            .into()
         })
     }
 }

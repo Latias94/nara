@@ -409,7 +409,7 @@ fn cook(
     root: &Path,
     stop: &mut impl FnMut() -> bool,
 ) -> Result<(PublishedPacks, u64), DeliveryError> {
-    let receipt = CookReceipt::new("assets", Default::default())?;
+    let receipt = CookReceipt::new("assets", None, Default::default())?;
     super::cook(pack, scenes, declared, root, receipt, stop)
 }
 
@@ -588,7 +588,7 @@ fn publish_replacement(
     let archive_len = write_archive(&replacement, None, &[], archive.file()).unwrap();
     archive.file().rewind().unwrap();
     let archive_hash = hash(archive.file()).unwrap();
-    let receipt = CookReceipt::new("assets", Default::default())
+    let receipt = CookReceipt::new("assets", None, Default::default())
         .unwrap()
         .stage(state, archive_len, archive_hash)
         .unwrap();

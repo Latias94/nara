@@ -13,7 +13,8 @@ use nara_render_2d::{
     camera::{CameraLayers2d, parallax},
     sprite::{PainterOrder, Sprite, painter_hierarchy_root},
 };
-use nara_render_core::{PresentedSpriteHit2d, PresentedSpritePicks2d};
+pub use nara_render_core::PresentedSpriteHit2d as RayPickHit2d;
+use nara_render_core::PresentedSpritePicks2d;
 
 mod mesh;
 pub use mesh::{pick_mesh_2d, pick_mesh_pointer_2d};
@@ -94,11 +95,10 @@ impl RayPick2d {
         stamp: nara_render_core::RenderPresentationStamp,
         view: RenderViewId,
         screen_position: Vec2,
-    ) -> Option<PointerPickEvent2d> {
+    ) -> Option<RayPickHit2d> {
         world
             .get_resource::<PresentedSpritePicks2d>()?
             .pick_target_pixel(target, stamp, view, screen_position, world.entities())
-            .map(Into::into)
     }
 }
 
@@ -117,8 +117,8 @@ pub struct PointerPickEvent2d {
     pub world_position: Vec2,
 }
 
-impl From<PresentedSpriteHit2d> for PointerPickEvent2d {
-    fn from(hit: PresentedSpriteHit2d) -> Self {
+impl From<RayPickHit2d> for PointerPickEvent2d {
+    fn from(hit: RayPickHit2d) -> Self {
         Self {
             entity: hit.entity,
             camera: hit.camera,

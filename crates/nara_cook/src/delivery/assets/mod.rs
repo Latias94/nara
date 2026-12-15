@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
@@ -9,16 +10,17 @@ use nara_asset::{
 };
 use nara_core::{AssetId, vfs::DirAssetSource};
 use nara_manifest::{ProjectDelivery, ProjectPaths};
-use nara_reflect::ComponentSchemaCatalog;
+use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId};
 
 use super::{
     CookPolicy, DeliveryError, DeliveryReport, ExportTarget, PSO_MANIFEST, PSO_MANIFEST_COOKED,
 };
 use crate::{
     baked_scene::{BakeValidation, DeliveryScene, SceneFiles, SceneFreshness},
+    diagnostics::{Diagnostic, DiagnosticSeverity},
     project::{DeliveryField, delivery_entries, resolve_delivery_asset},
     schema::scene_schemas,
-    source::IndexedAsset,
+    source::{IndexedAsset, InspectError, Inspection},
 };
 
 pub(super) use nara_asset::cook::host_import_target as host_platform;
@@ -50,6 +52,8 @@ pub(super) struct Cooker {
     delivery_scenes: Vec<DeliveryScene>,
     delivery_scene_indices: BTreeMap<AssetId, usize>,
     pinned_baked_scenes: BTreeSet<AssetId>,
+    document_hashes: BTreeMap<AssetId, Result<blake3::Hash, InspectError>>,
+    inspection_unknowns: Option<RefCell<BTreeMap<AssetId, BTreeSet<ComponentTypeId>>>>,
 }
 
 pub(super) struct DeliveryRoots {
@@ -98,7 +102,98 @@ impl Cooker {
             delivery_scenes: Vec::new(),
             delivery_scene_indices: BTreeMap::new(),
             pinned_baked_scenes: BTreeSet::new(),
+            document_hashes: BTreeMap::new(),
+            inspection_unknowns: None,
         })
+    }
+
+    pub(super) fn for_inspection(
+        index: &Inspection,
+        catalog: &ComponentSchemaCatalog,
+        pinned_baked_scenes: &[AssetId],
+    ) -> Result<Self, DeliveryError> {
+        Ok(Self {
+            source: index.directory().clone(),
+            database: index.scan_report().database.clone(),
+            scope: AssetPathScope::under(index.asset_root().clone()),
+            catalog: catalog.clone(),
+            catalog_fingerprint: catalog.fingerprint(),
+            cache: None,
+            importers: super::default_importers()?,
+            platform: host_platform(),
+            cache_hits: 0,
+            cache_misses: 0,
+            scan_errors: Vec::new(),
+            delivery_scenes: Vec::new(),
+            delivery_scene_indices: BTreeMap::new(),
+            pinned_baked_scenes: pinned_baked_scenes.iter().copied().collect(),
+            document_hashes: index.document_hashes().clone(),
+            inspection_unknowns: Some(RefCell::default()),
+        })
+    }
+
+    pub(super) fn inspect_closure(
+        mut self,
+        profile: Option<&ProjectDelivery>,
+        additional: &[IndexedAsset<'_>],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Vec<DeliveryScene> {
+        let mut scenes = Vec::new();
+        let mut assets = Vec::new();
+        let mut freshness = Vec::new();
+        for (field, entry) in profile.into_iter().flat_map(delivery_entries) {
+            match resolve_delivery_asset(&self.database, &self.scope, field.as_str(), entry) {
+                Ok(id) => {
+                    if field == DeliveryField::Scenes {
+                        scenes.push(id);
+                        freshness.push(id);
+                    } else {
+                        assets.push(id);
+                        if self.asset(id).is_ok_and(|asset| {
+                            asset.meta.importer() == nara_asset::BAKED_SCENE_IMPORTER
+                        }) {
+                            freshness.push(id);
+                        }
+                    }
+                }
+                Err(error) => diagnostics.push(Diagnostic::from(&error)),
+            }
+        }
+        for asset in additional {
+            assets.push(asset.id());
+            if asset.meta().importer() == nara_asset::BAKED_SCENE_IMPORTER {
+                freshness.push(asset.id());
+            }
+        }
+        for id in freshness {
+            if let Err(error) = self.record_delivery_scene(id, Vec::new()) {
+                diagnostics.push(Diagnostic::from(&error));
+            }
+        }
+        self.inspect_products(&scenes, &assets, diagnostics);
+        diagnostics.extend(self.scene_diagnostics());
+        if let Some(unknowns) = self.inspection_unknowns.as_ref() {
+            for (&id, components) in unknowns.borrow().iter() {
+                let Ok(asset) = self.asset(id) else { continue };
+                let mut diagnostic = Diagnostic::new(
+                    "nara.delivery.partial_schema_inspection",
+                    DiagnosticSeverity::Warning,
+                    "schema",
+                    format!(
+                        "Could not inspect delivery links for unrecognized components: {}.",
+                        components
+                            .iter()
+                            .map(ComponentTypeId::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                )
+                .at_path(asset.record.path().to_string());
+                diagnostic.asset_id = Some(id);
+                diagnostics.push(diagnostic);
+            }
+        }
+        self.delivery_scenes
     }
 
     pub(super) fn resolve_roots(
@@ -125,7 +220,7 @@ impl Cooker {
         }
         self.pinned_baked_scenes = profile.pinned_baked_scenes.iter().copied().collect();
         for id in freshness {
-            self.record_delivery_scene(id)?;
+            self.record_delivery_scene(id, Vec::new())?;
         }
         DeliveryError::check_baked_scenes(&self.delivery_scenes)?;
         let mut orphans = Vec::new();
@@ -166,28 +261,43 @@ impl Cooker {
         Ok(())
     }
 
-    fn record_delivery_scene(&mut self, id: AssetId) -> Result<(), DeliveryError> {
+    fn record_delivery_scene(
+        &mut self,
+        id: AssetId,
+        mut chain: Vec<nara_asset::AssetProductRef>,
+    ) -> Result<(), DeliveryError> {
         if self.delivery_scene_indices.contains_key(&id) {
             return Ok(());
         }
         let source = self.asset(id)?;
         let asset = IndexedAsset::new(source.record).ok_or(DeliveryError::MissingAsset(id))?;
-        let scene = SceneFiles::new(&self.source, &self.database)
+        let mut scene = SceneFiles::new(&self.source, &self.database)
             .delivery_scene(
                 asset,
                 self.pinned_baked_scenes.contains(&id),
+                Some(&self.catalog),
                 BakeValidation {
-                    catalog: Some(&self.catalog),
                     importers: &self.importers,
                     target: &self.platform,
-                    inspecting: false,
+                    inspecting: self.inspection_unknowns.is_some(),
                 },
             )
             .map_err(|error| source.error(error))?;
+        if chain.len() > 1 {
+            if let Some(last) = chain.last_mut() {
+                *last = nara_asset::AssetProductRef::primary(id);
+            }
+            scene.dependency_chain = chain;
+        }
         self.delivery_scene_indices
             .insert(id, self.delivery_scenes.len());
         self.delivery_scenes.push(scene);
         Ok(())
+    }
+
+    fn check_baked_scene(&self, id: AssetId) -> Result<(), DeliveryError> {
+        let scene = &self.delivery_scenes[self.delivery_scene_indices[&id]];
+        DeliveryError::stale_baked_scene(scene, &self.delivery_scenes).map_or(Ok(()), Err)
     }
 
     fn check_baked_bytes(
@@ -212,7 +322,9 @@ impl Cooker {
                 first_changed_dependency: path.to_string(),
                 reason: "baked output changed during Cook".into(),
             };
-            return DeliveryError::check_baked_scenes(&scenes);
+            return Err(
+                DeliveryError::stale_baked_scene(&scenes[index], &scenes).expect("marked stale")
+            );
         }
         Ok(())
     }

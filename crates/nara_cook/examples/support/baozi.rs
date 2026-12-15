@@ -1,4 +1,4 @@
-//! Real model sources shared by delivery tests and native proofs.
+//! Real model sources shared by the fixture writer and delivery tests.
 
 use std::{f32::consts::FRAC_1_SQRT_2, fs, io, path::Path};
 

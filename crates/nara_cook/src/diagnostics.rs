@@ -103,6 +103,8 @@ pub struct Diagnostic {
     pub owner_ref: Option<AssetProductRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_chain: Vec<AssetProductRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document_id: Option<DocumentId>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,6 +136,7 @@ impl Diagnostic {
             product_ref: None,
             owner_ref: None,
             owner_path: None,
+            dependency_chain: Vec::new(),
             document_id: None,
             entity_id: None,
             component_id: None,
@@ -149,6 +152,22 @@ impl Diagnostic {
 
     pub fn at_path(mut self, path: impl Into<String>) -> Self {
         self.path = Some(path.into());
+        self
+    }
+
+    #[cfg(feature = "delivery")]
+    pub(crate) fn with_dependency_chain(mut self, chain: &[AssetProductRef]) -> Self {
+        if chain.len() > 1 {
+            self.dependency_chain = chain.to_vec();
+            self.product_ref = self.product_ref.or_else(|| chain.last().copied());
+            self.owner_ref = self
+                .owner_ref
+                .or_else(|| chain.get(chain.len() - 2).copied());
+            self.message.push_str(&format!(
+                " Delivery dependency chain: {}.",
+                crate::delivery::dependency_chain(chain)
+            ));
+        }
         self
     }
 

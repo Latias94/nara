@@ -235,7 +235,9 @@ fn packages_only_flattened_dependencies_and_caches_each_input_cut() {
 
     fs::write(root.join("renamed.2d.wgsl"), "invalid WGSL").unwrap();
     let error = cook_project(temp.path(), ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
-    assert!(matches!(error, DeliveryError::Asset { id, .. } if id == SHADER.parse().unwrap()));
+    assert!(
+        matches!(error.root_error(), DeliveryError::Asset { id, .. } if *id == SHADER.parse().unwrap())
+    );
     assert_eq!(edited_bytes, fs::read(&edited.archive).unwrap());
 }
 
@@ -479,13 +481,15 @@ fn delivery_validates_auxiliary_prefab_slots_and_attributes_links_to_the_product
     collision.copy_within(slots + 64..slots + 80, slots + 104);
     fs::write(&source_file, collision).unwrap();
     assert!(
-        matches!(cook(), Err(DeliveryError::Asset { id, message, .. }) if id == source_id && message.contains("repeats segment"))
+        matches!(cook().unwrap_err().root_error(), DeliveryError::Asset { id, message, .. } if *id == source_id && message.contains("repeats segment"))
     );
 
     fs::write(&source_file, cooked.bytes).unwrap();
-    assert!(matches!(cook(), Err(DeliveryError::WrongProductKind {
+    assert!(
+        matches!(cook().unwrap_err().root_error(), DeliveryError::WrongProductKind {
         owner: actual_owner, reference, expected: NpakEntryKind::Image, actual: NpakEntryKind::Material,
-    }) if actual_owner == owner && reference == AssetProductRef::primary(MATERIAL.parse().unwrap())));
+    } if *actual_owner == owner && *reference == AssetProductRef::primary(MATERIAL.parse().unwrap()))
+    );
 
     let mut delegated = SceneDocument::new(document.id);
     let mut mount = SceneEntity::new(document.entities.last().unwrap().id, "Delegated root");
@@ -510,8 +514,8 @@ fn delivery_validates_auxiliary_prefab_slots_and_attributes_links_to_the_product
     bogus_binding[offset..end].copy_from_slice(Name::COMPONENT_ID.as_bytes());
     fs::write(&source_file, bogus_binding).unwrap();
     assert!(
-        matches!(cook(), Err(DeliveryError::Asset { id, message, .. })
-        if id == source_id && message.contains("NPRF mount binding does not select an entity reference"))
+        matches!(cook().unwrap_err().root_error(), DeliveryError::Asset { id, message, .. }
+        if *id == source_id && message.contains("NPRF mount binding does not select an entity reference"))
     );
 
     let tileset = "0193a100-1111-7000-8000-000000000022";
@@ -551,10 +555,11 @@ fn delivery_validates_auxiliary_prefab_slots_and_attributes_links_to_the_product
         )
         .unwrap();
         fs::write(&source_file, cooked.bytes).unwrap();
-        let Err(DeliveryError::Asset { id, message, .. }) = cook() else {
-            panic!("expected content error for {owner}");
+        let error = cook().unwrap_err();
+        let DeliveryError::Asset { id, message, .. } = error.root_error() else {
+            panic!("expected content error for {owner}, got {error}");
         };
-        assert_eq!(id, source_id);
+        assert_eq!(*id, source_id);
         assert!(message.contains(&owner.to_string()), "{message}");
         assert!(message.contains(detail), "{message}");
     };

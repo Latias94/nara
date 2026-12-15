@@ -47,8 +47,9 @@ pub enum AudioStreamFormat {
 ///
 /// Opus uses channel mapping family 0.
 /// Each playback holds a bounded PCM window. Native device playback prefetches on a decoder
-/// thread. Browsers and mock output decode on demand while rendering and retain two adjacent
-/// PCM packets for interpolation and short loops.
+/// thread. Native playback has a process-wide decoder budget that includes retiring workers.
+/// Browsers and mock output decode on demand while rendering and retain two adjacent PCM packets
+/// for interpolation and short loops.
 #[derive(Clone)]
 pub struct AudioStream {
     source: Arc<StreamSource>,
@@ -283,6 +284,10 @@ pub enum AudioStreamError {
     InvalidLoop,
     #[error("could not start the audio stream decoder ({0})")]
     DecoderThread(#[source] io::Error),
+    #[error("native audio stream decoder capacity reached ({limit})")]
+    DecoderCapacity { limit: usize },
+    #[error("audio stream decoder panicked")]
+    DecoderPanicked,
 }
 
 /// Owns playback of a stream. Dropping the handle stops it unless a stop fade is already pending.

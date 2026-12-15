@@ -202,8 +202,10 @@ fn cook_validates_and_caches_referenced_audio_and_font() {
             "nara.raw" => assert!(matches!(error, DeliveryError::WrongProductKind {
                 reference, expected: NpakEntryKind::Audio, actual: NpakEntryKind::Raw, ..
             } if reference.source_id() == clip)),
-            _ => assert!(matches!(error, DeliveryError::Asset { id, path, .. }
-                if id == clip && path == "assets/pickup.wav")),
+            _ => assert!(
+                matches!(error.root_error(), DeliveryError::Asset { id, path, .. }
+                if *id == clip && path == "assets/pickup.wav")
+            ),
         }
         assert_eq!(fs::read(&repeat.archive).unwrap(), bytes);
     }
@@ -215,7 +217,11 @@ fn cook_validates_and_caches_referenced_audio_and_font() {
         (font, "assets/regular.ttf", FONT),
     ] {
         fs::write(project.join(path), b"invalid media").unwrap();
-        assert!(matches!(cook(), Err(DeliveryError::Asset { id: failed, .. }) if failed == id));
+        let error = cook().unwrap_err();
+        assert!(
+            matches!(error.root_error(), DeliveryError::Asset { id: failed, .. } if *failed == id),
+            "{error}"
+        );
         assert_eq!(fs::read(&repeat.archive).unwrap(), bytes);
         fs::write(project.join(path), original).unwrap();
     }

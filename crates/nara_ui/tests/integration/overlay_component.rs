@@ -3,7 +3,7 @@ use nara_asset::AssetPlugin;
 use nara_ecs::{Component, Resource};
 use nara_input::InputPlugin;
 use nara_ui::{
-    Ui, UiDocument, UiOverlay, UiPlugin, UiValue,
+    Ui, UiDocument, UiOverlay, UiOverlayError, UiOverlayStatus, UiPlugin, UiValue,
     binding::{UiBindable, UiBindingAppExt},
 };
 use std::{
@@ -66,10 +66,11 @@ fn update_until(app: &mut App, ready: impl Fn() -> bool) {
 }
 
 #[test]
-fn cold_overlay_prefetch_cancels_and_pending_bindings_project_on_mount() {
+fn cold_overlay_prefetch_cancels_retries_and_projects_pending_bindings() {
     use nara_asset::{
-        AssetAppExt, AssetProductRef, AssetServer, NpakEntryKind, RuntimeAssetSource,
-        SegmentBudgetConfig, SegmentError, SegmentHttpResponse, SegmentedAssetBackend,
+        AssetAppExt, AssetLoadError, AssetProductRef, AssetServer, NpakEntryKind,
+        RuntimeAssetSource, SegmentBudgetConfig, SegmentError, SegmentHttpResponse,
+        SegmentedAssetBackend,
         cooked::{
             AssetBuildManifest, AssetSegmentDescriptor, AssetSegmentProduct, NpakCompression,
             NpakInput, SegmentId, encode_npak,
@@ -171,7 +172,7 @@ fn cold_overlay_prefetch_cancels_and_pending_bindings_project_on_mount() {
         .unwrap();
     let overlay = UiOverlay::from_document(handle, "Hud");
     let id = overlay.id();
-    world.spawn(overlay);
+    let overlay_entity = world.spawn(overlay).id();
     let source = world.spawn(ComponentReadout { score: 23 }).id();
     app.insert_resource(Readout { score: 42 })
         .unwrap()
@@ -184,7 +185,20 @@ fn cold_overlay_prefetch_cancels_and_pending_bindings_project_on_mount() {
         app.update_with_delta(Duration::ZERO).unwrap();
         assert!(app.world().non_send::<Ui>().document(id).is_none());
     }
-    let (request, sink) = transport.0.lock().unwrap()[1].clone();
+    transport.0.lock().unwrap()[1]
+        .1
+        .complete(Err(SegmentError::Transport("temporary failure".into())));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(matches!(
+        app.world().get::<UiOverlay>(overlay_entity).unwrap().mount_error(),
+        Some(UiOverlayError::Prefetch { reference, source: AssetLoadError::Segment(SegmentError::Transport(message)) })
+            if *reference == doc_ref && message == "temporary failure"
+    ));
+    app.update_with_delta(Duration::from_millis(50)).unwrap();
+    assert_eq!(transport.0.lock().unwrap().len(), 2);
+    app.update_with_delta(Duration::from_millis(50)).unwrap();
+    update_until(&mut app, || transport.0.lock().unwrap().len() == 3);
+    let (request, sink) = transport.0.lock().unwrap()[2].clone();
     assert_eq!(request.segment, SegmentId(1));
     sink.response(SegmentHttpResponse::Full).unwrap();
     for chunk in later.chunks(request.max_chunk_bytes) {
@@ -197,6 +211,13 @@ fn cold_overlay_prefetch_cancels_and_pending_bindings_project_on_mount() {
         app.update_with_delta(Duration::ZERO).unwrap();
         std::thread::yield_now();
     }
+    assert!(matches!(
+        app.world()
+            .get::<UiOverlay>(overlay_entity)
+            .unwrap()
+            .status(),
+        UiOverlayStatus::Mounted
+    ));
     let assert_values = |app: &App, resource, component| {
         let doc = app.world().non_send::<Ui>().document(id).unwrap();
         for (name, expected) in [("resource.score", resource), ("component.score", component)] {

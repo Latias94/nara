@@ -17,12 +17,84 @@ use super::{
     Cooker, DeliveryError, PSO_MANIFEST, PSO_MANIFEST_COOKED, links::ProductLinks, source::Source,
 };
 use crate::delivery::{check_stop, freshness::CookInputs};
+use crate::diagnostics::Diagnostic;
 
 pub(in crate::delivery) const COOK_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
 
-struct PackBudget {
+pub(super) struct PackBudget {
     bytes: usize,
     entries: usize,
+}
+
+impl Default for PackBudget {
+    fn default() -> Self {
+        Self {
+            bytes: COOK_PAYLOAD_BYTES,
+            entries: MAX_NPAK_ENTRIES,
+        }
+    }
+}
+
+/// Each product gets one predecessor on first discovery. This gives deterministic root paths
+/// without keeping a copy of every prefix or looping over cycles.
+#[derive(Default)]
+struct DependencyWalk {
+    pending: BTreeSet<AssetProductRef>,
+    parents: BTreeMap<AssetProductRef, Option<AssetProductRef>>,
+}
+
+impl DependencyWalk {
+    fn schedule(&mut self, reference: AssetProductRef, parent: Option<AssetProductRef>) {
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.parents.entry(reference) {
+            entry.insert(parent);
+            self.pending.insert(reference);
+        }
+    }
+
+    fn chain(&self, reference: AssetProductRef) -> Vec<AssetProductRef> {
+        let mut chain = vec![reference];
+        while let Some(Some(parent)) = self.parents.get(chain.last().unwrap()) {
+            chain.push(*parent);
+        }
+        chain.reverse();
+        chain
+    }
+
+    fn locate(&self, error: DeliveryError, reference: AssetProductRef) -> DeliveryError {
+        if matches!(
+            error,
+            DeliveryError::Dependency { .. }
+                | DeliveryError::StaleBakedScene { .. }
+                | DeliveryError::Interrupted
+        ) {
+            return error;
+        }
+        // These errors already describe the failing link. Add its path only when the owner
+        // was reached transitively, even if the target was also selected as a delivery root.
+        let link_owner = match &error {
+            DeliveryError::MissingProduct { owner, .. } => *owner,
+            DeliveryError::WrongProductKind { owner, .. } => Some(*owner),
+            _ => None,
+        };
+        let chain = if let Some(owner) = link_owner.filter(|&owner| owner != reference) {
+            let mut chain = self.chain(owner);
+            if chain.len() == 1 {
+                return error;
+            }
+            chain.push(reference);
+            chain
+        } else {
+            self.chain(reference)
+        };
+        if chain.len() > 1 {
+            DeliveryError::Dependency {
+                chain,
+                source: Box::new(error),
+            }
+        } else {
+            error
+        }
+    }
 }
 
 impl PackBudget {
@@ -64,96 +136,149 @@ impl Cooker {
         inputs: Option<&mut CookInputs>,
         stop: &mut impl FnMut() -> bool,
     ) -> Result<Pack, DeliveryError> {
-        self.build_pack_with_budget(
-            scenes,
-            assets,
-            inputs,
-            stop,
-            PackBudget {
-                bytes: COOK_PAYLOAD_BYTES,
-                entries: MAX_NPAK_ENTRIES,
-            },
-        )
+        self.build_pack_with_budget(scenes, assets, inputs, stop, PackBudget::default())
     }
 
     fn build_pack_with_budget(
         &mut self,
         scenes: &[AssetId],
         assets: &[AssetId],
+        inputs: Option<&mut CookInputs>,
+        stop: &mut impl FnMut() -> bool,
+        budget: PackBudget,
+    ) -> Result<Pack, DeliveryError> {
+        let (pack, links, walk) = self.walk_products(scenes, assets, inputs, stop, budget, None)?;
+        self.check_orphan_sidecars()?;
+        links.finish(self, pack, stop).map_err(|error| {
+            let diagnostic = Diagnostic::from(&error);
+            let reference = diagnostic
+                .product_ref
+                .or_else(|| diagnostic.asset_id.map(AssetProductRef::primary));
+            if let Some(reference) = reference {
+                walk.locate(error, reference)
+            } else {
+                error
+            }
+        })
+    }
+
+    pub(super) fn inspect_products(
+        &mut self,
+        scenes: &[AssetId],
+        assets: &[AssetId],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        if let Err(error) = self.walk_products(
+            scenes,
+            assets,
+            None,
+            &mut || false,
+            PackBudget::default(),
+            Some(diagnostics),
+        ) {
+            diagnostics.push(Diagnostic::from(&error));
+        }
+    }
+
+    /// Resolves the same immediate and deferred product closure for read-only inspection and Cook.
+    /// Inspection has no import cache and keeps walking independent branches after a failure.
+    fn walk_products(
+        &mut self,
+        scenes: &[AssetId],
+        assets: &[AssetId],
         mut inputs: Option<&mut CookInputs>,
         stop: &mut impl FnMut() -> bool,
         mut budget: PackBudget,
-    ) -> Result<Pack, DeliveryError> {
-        let mut pending: BTreeMap<_, _> = scenes
-            .iter()
-            .chain(assets)
-            .copied()
-            .map(|id| (AssetProductRef::primary(id), None))
-            .collect();
+        mut diagnostics: Option<&mut Vec<Diagnostic>>,
+    ) -> Result<
+        (
+            BTreeMap<AssetProductRef, Payload>,
+            ProductLinks,
+            DependencyWalk,
+        ),
+        DeliveryError,
+    > {
+        let mut walk = DependencyWalk::default();
+        for &id in scenes.iter().chain(assets) {
+            walk.schedule(AssetProductRef::primary(id), None);
+        }
         let mut imported = BTreeSet::new();
         let mut pack = BTreeMap::new();
         let mut links = ProductLinks::default();
         for &id in scenes {
             links.require_primary(AssetProductRef::primary(id), id, NpakEntryKind::Scene);
         }
-        while let Some((reference, owner)) = pending.pop_first() {
+        while let Some(reference) = walk.pending.pop_first() {
             check_stop(stop)?;
             let id = reference.source_id();
-            if nara_scene::cooked::boot::uses_boot_index_id(reference) {
-                return Err(NpakError::InvalidHeader(
-                    "ordinary assets may not use the reserved scene boot index UUID",
-                )
-                .into());
-            }
-            if imported.insert(id) {
-                let source = self.asset(id).map_err(|error| match error {
-                    DeliveryError::MissingAsset(_) if owner.is_some() => {
-                        self.missing_product(reference, owner)
-                    }
-                    error => error,
-                })?;
-                let source = if source.meta.importer() == BAKED_SCENE_IMPORTER
-                    && !self.delivery_scene_indices.contains_key(&id)
-                {
-                    self.record_delivery_scene(id)?;
-                    DeliveryError::check_baked_scenes(&self.delivery_scenes)?;
-                    self.asset(id)?
-                } else {
-                    source
-                };
-                let (bundle, hit) = self.cook_asset(
-                    source,
-                    inputs.as_deref_mut(),
-                    &mut ImportCacheOptions {
-                        max_bytes: budget.bytes,
-                        max_entries: budget.entries,
-                        stop,
-                    },
-                )?;
-                check_stop(stop)?;
-                for product in bundle.products() {
-                    budget.reserve(source, product)?;
+            let result = (|| {
+                if nara_scene::cooked::boot::uses_boot_index_id(reference) {
+                    return Err(NpakError::InvalidHeader(
+                        "ordinary assets may not use the reserved scene boot index UUID",
+                    )
+                    .into());
                 }
-                for product in bundle.into_products() {
-                    check_stop(stop)?;
-                    let product_ref = product.reference;
-                    let payload = self.pack_product(source, product, &mut links)?;
-                    for dependency in payload.all_dependencies() {
-                        if !pack.contains_key(&dependency) {
-                            pending.entry(dependency).or_insert(Some(product_ref));
+                let owner = walk.parents[&reference];
+                if imported.insert(id) {
+                    let source = self.asset(id).map_err(|error| match error {
+                        DeliveryError::MissingAsset(_) if owner.is_some() => {
+                            self.missing_product(reference, owner)
                         }
+                        error => error,
+                    })?;
+                    if source.meta.importer() == BAKED_SCENE_IMPORTER {
+                        let chain = walk.chain(reference);
+                        self.record_delivery_scene(id, chain)?;
+                        self.check_baked_scene(id)?;
                     }
-                    pack.insert(product_ref, payload);
+                    let source = self.asset(id)?;
+                    let (bundle, hit) = self.cook_asset(
+                        source,
+                        inputs.as_deref_mut(),
+                        &mut ImportCacheOptions {
+                            max_bytes: budget.bytes,
+                            max_entries: budget.entries,
+                            stop,
+                        },
+                    )?;
+                    check_stop(stop)?;
+                    for product in bundle.products() {
+                        budget.reserve(source, product)?;
+                    }
+                    for product in bundle.into_products() {
+                        check_stop(stop)?;
+                        let product_ref = product.reference;
+                        if product_ref != reference {
+                            walk.schedule(product_ref, Some(reference));
+                        }
+                        let payload = self
+                            .pack_product(source, product, &mut links)
+                            .map_err(|error| walk.locate(error, product_ref))?;
+                        for dependency in payload.all_dependencies() {
+                            walk.schedule(dependency, Some(product_ref));
+                        }
+                        pack.insert(product_ref, payload);
+                    }
+                    self.cache_hits += usize::from(hit);
+                    self.cache_misses += usize::from(!hit);
                 }
-                self.cache_hits += usize::from(hit);
-                self.cache_misses += usize::from(!hit);
-            }
-            if !pack.contains_key(&reference) {
-                return Err(self.missing_product(reference, owner));
+                if !pack.contains_key(&reference) {
+                    return Err(self.missing_product(reference, owner));
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                let error = walk.locate(error, reference);
+                if let Some(diagnostics) = diagnostics.as_deref_mut() {
+                    if !matches!(error, DeliveryError::StaleBakedScene { .. }) {
+                        diagnostics.push(Diagnostic::from(&error));
+                    }
+                } else {
+                    return Err(error);
+                }
             }
         }
-        self.check_orphan_sidecars()?;
-        links.finish(self, pack, stop)
+        Ok((pack, links, walk))
     }
 }
 

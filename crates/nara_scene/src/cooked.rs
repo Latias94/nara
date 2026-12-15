@@ -29,7 +29,9 @@ use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 use nara_asset::AssetProductRef;
 use nara_core::EntityUuid;
 use nara_ecs::{Bundle, ChildOf, Component, Entity, World, bevy_ecs::bundle::NoBundleEffect};
-use nara_reflect::{ComponentCodecError, ComponentRegistryError, ComponentTypeId};
+use nara_reflect::{
+    ComponentCodecError, ComponentRegistryError, ComponentSchemaCatalog, ComponentTypeId,
+};
 use thiserror::Error;
 
 pub use {
@@ -150,6 +152,16 @@ impl<'a> CookedScene<'a> {
     #[must_use]
     pub fn entity_count(&self) -> usize {
         self.rows.entities.len()
+    }
+
+    /// Checks every encoded component's Postcard ABI against an authoring catalog.
+    ///
+    /// Cook and inspection can check project component columns without loading native Rust code.
+    pub fn validate_component_schemas(
+        &self,
+        catalog: &ComponentSchemaCatalog,
+    ) -> Result<(), CookedSceneError> {
+        registry::validate_catalog(&self.rows, catalog)
     }
 
     /// Decodes all component payloads and validates their references before mutating `world`.
@@ -594,10 +606,12 @@ pub enum CookedSceneError {
     HierarchyCycle(EntityUuid),
     #[error("cooked schema-set digest does not match its columns")]
     SchemaDigestMismatch,
-    #[error("no native schema is registered for cooked component hash {type_hash:016x}")]
+    #[error("no schema is registered for cooked component hash {type_hash:016x}")]
     MissingSchema { type_hash: u64 },
     #[error("cooked schema hash differs from the native schema for '{component}'")]
     SchemaMismatch { component: &'static str },
+    #[error("cooked Postcard schema differs from the catalog for '{component}'")]
+    CatalogSchemaMismatch { component: ComponentTypeId },
     #[error(
         "NSCN type hash {type_hash:016x} is already registered for '{registered}', cannot register '{candidate}'"
     )]
