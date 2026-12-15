@@ -3564,7 +3564,6 @@ dependencies = [
  "nara_asset",
  "nara_core",
  "nara_dev_protocol",
- "nara_editor_ipc",
  "nara_manifest",
  "nara_project",
  "nara_reflect",
@@ -3591,13 +3590,6 @@ dependencies = [
  "nara_shader_build",
  "nara_window",
  "wgpu",
-]
-
-[[package]]
-name = "nara_editor_ipc"
-version = "0.1.0"
-dependencies = [
- "nara_dev_protocol",
 ]
 
 [[package]]

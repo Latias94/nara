@@ -20,7 +20,7 @@ use std::{
 use nara_core::DocumentId;
 use nara_dev_protocol::editor_ipc::{
     EditorControlResponse, EditorIpcErrorCode, MAX_LIVE_SNAPSHOT_BYTES, PlayEpochFence,
-    PlaySamplePhaseWire,
+    PlaySamplePhaseWire, transport::EditorIpcError,
 };
 use nara_reflect::{RuntimeComponentCapability, runtime_wire};
 use serde::Serialize;
@@ -29,7 +29,6 @@ use crate::play::{
     LiveBridgeRejection, LiveCapabilities, LiveRequestError, LiveSampleStamp, LiveScene, PlayError,
     PlayModeSession, PlaySampleRequest, SamplePhase,
 };
-use nara_editor_ipc::EditorIpcError;
 
 #[cfg(test)]
 mod tests;

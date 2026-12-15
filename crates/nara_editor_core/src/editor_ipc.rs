@@ -11,8 +11,8 @@ use std::path::Path;
 use nara_dev_protocol::editor_ipc::{
     EDITOR_IPC_PROTOCOL_VERSION, EditorControlRequest, EditorControlResponse,
     EditorIpcEndpointRecord, EditorIpcErrorCode, MAX_PROPOSAL_ID_BYTES,
+    transport::{ControlTransport, EditorIpcError, ReplyPort},
 };
-use nara_editor_ipc::{ControlTransport, EditorIpcError, ReplyPort};
 
 use self::play_proxy::{PlayFence, PlayProxy, PlayRead};
 use crate::{

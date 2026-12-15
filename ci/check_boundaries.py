@@ -92,8 +92,7 @@ def check_core_dependency_boundaries():
         *all_configurations,
     )
     headless_tooling_bans = re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$")
-    for package in ("nara_dev_protocol", "nara_editor_ipc"):
-        check_dependencies(package, headless_tooling_bans, *all_configurations)
+    check_dependencies("nara_dev_protocol", headless_tooling_bans, *all_configurations)
     for profile in SHIPPING_PROFILES:
         extra_opposite = "|nara_post_process_3d|nara_vfx_3d|nara_gi_3d" if profile in ("2d", "full-2d") else ""
         check_dependencies(
@@ -192,7 +191,7 @@ def check_tooling_boundaries():
     all_configurations = ("--all-features", "--target", "all")
     headless = re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$")
     for package in ("nara_bake_lighting", "nara_cook", "nara_project", "nara_cli"):
-        check_dependencies(package, headless, *all_configurations, allowed=("nara_editor_ipc",))
+        check_dependencies(package, headless, *all_configurations)
     check_dependencies(
         "nara_manifest",
         re.compile(r"^(?:wgpu|winit|rapier.*|rerecast|nara_audio)$"),
@@ -882,7 +881,7 @@ def main(argv=None):
     check_dependencies(
         "nara_editor_core",
         re.compile(rf"{EDITOR_PACKAGE_PATTERN}|(?:wgpu|winit|dockspace|fret[-_]host|fret[-_]ui[-_]assets)(?:[-_]|$)"),
-        "--all-features", allowed=("nara_editor_ipc",),
+        "--all-features",
     )
     check_dependencies(
         "nara_editor_gizmo",

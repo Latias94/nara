@@ -11,7 +11,7 @@ use nara_dev_protocol::editor_ipc::{
     EDITOR_IPC_PROTOCOL_VERSION, EditorControlEnvelope, EditorControlRequest as Request,
     EditorControlResponse as Response, EditorIpcErrorCode as Code,
     ProposalDecisionWire as Decision, ProposalOpWire as Op, ProposalStateWire as State,
-    SubmitProposalWire, VerifyBadgesWire,
+    SubmitProposalWire, VerifyBadgesWire, transport::EditorControlClient,
 };
 use nara_editor_core::{
     EditorCommand, EditorDocument, EditorError, EditorRegistry, EditorSession,
@@ -19,7 +19,6 @@ use nara_editor_core::{
     editor_ipc::EditorControlServer,
     spatial_ai::{PlacementQuery, SpatialQueryProvider, SpatialQueryResult},
 };
-use nara_editor_ipc::EditorControlClient;
 use nara_reflect::{
     ComponentCapability, ComponentFieldId, ComponentFieldSchema, ComponentSchema,
     ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId, ComponentValue,

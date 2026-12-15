@@ -1,6 +1,8 @@
 use std::{collections::BTreeMap, sync::mpsc, thread, time::Instant};
 
-use nara_dev_protocol::editor_ipc::{EditorControlEnvelope, EditorControlRequest};
+use nara_dev_protocol::editor_ipc::{
+    EditorControlEnvelope, EditorControlRequest, transport::EditorControlClient,
+};
 use nara_reflect::{
     ComponentFieldPath, ComponentSchemaVersion, ComponentTypeId, RuntimeComponentPermissions,
 };
@@ -8,7 +10,6 @@ use serde::Deserialize;
 
 use super::*;
 use crate::PrefabApplyWorkspace;
-use nara_editor_ipc::EditorControlClient;
 
 use crate::editor_ipc::EditorControlServer;
 use crate::play::{

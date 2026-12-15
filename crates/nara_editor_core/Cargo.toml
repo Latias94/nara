@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 nara_asset.workspace = true
 nara_core = { workspace = true, features = ["serde"] }
-nara_dev_protocol.workspace = true
+nara_dev_protocol = { workspace = true, features = ["editor-ipc-transport"] }
 nara_manifest = { workspace = true, features = ["asset-scan"] }
 nara_reflect.workspace = true
 nara_render_data = { workspace = true, features = ["authoring"] }
@@ -19,7 +19,6 @@ serde.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
-nara_editor_ipc.workspace = true
 nara_project = { workspace = true, features = ["workflow"] }
 
 [target.'cfg(any(unix, windows))'.dependencies]
