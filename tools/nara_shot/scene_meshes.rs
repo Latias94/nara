@@ -354,7 +354,7 @@ impl RenderViewPass for MaterialProbePass {
         world: &World,
         frame: &RenderFramePacket,
         device: &wgpu::Device,
-        has_consumer: &dyn Fn(&'static str) -> bool,
+        has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
         read: &mut dyn FnMut(Handle<RenderImage2d>),
     ) -> Result<(), WgpuRenderError> {
         self.renderer

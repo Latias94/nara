@@ -1,8 +1,5 @@
 //! Stable asset IDs in a flat virtual byte source.
 
-#[cfg(any(unix, windows))]
-pub use nara_core::vfs::{join_native_path, strip_verbatim_prefix};
-
 use std::io;
 
 pub use nara_core::vfs::MemoryAssetSource;

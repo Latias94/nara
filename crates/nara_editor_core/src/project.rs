@@ -156,7 +156,7 @@ impl EditorProject {
         )?;
         let asset_prefix = AssetSourcePath::new(manifest.paths.assets.as_str())
             .map_err(|_| ProjectError::AssetDirectory(manifest.paths.assets.clone()))?;
-        let assets = nara_asset::source::join_native_path(&directory, &manifest.paths.assets);
+        let assets = nara_core::vfs::join_native_path(&directory, &manifest.paths.assets);
         let settings = read_settings(&directory)?;
         let entry_asset: Option<AssetId> =
             settings.scene_id.as_deref().map(str::parse).transpose()?;
@@ -454,7 +454,7 @@ impl EditorProject {
             .as_str()
             .rsplit_once('/')
             .unwrap_or(("", path.as_str()));
-        let parent = nara_asset::source::join_native_path(root.root(), parent).canonicalize()?;
+        let parent = nara_core::vfs::join_native_path(root.root(), parent).canonicalize()?;
         within(&parent, root.root())?;
         let physical = parent.join(name);
         crate::document::check_document_file(&physical)?;
@@ -615,7 +615,7 @@ impl EditorProject {
         };
         if previous.path() != key {
             let old_path =
-                nara_asset::source::join_native_path(&self.directory, previous.path().as_str());
+                nara_core::vfs::join_native_path(&self.directory, previous.path().as_str());
             match old_path.canonicalize() {
                 Ok(actual) if actual != destination => return Ok(()),
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),

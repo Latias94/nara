@@ -14,8 +14,7 @@ use nara_dev_protocol::editor_ipc::{
     SubmitProposalWire, VerifyBadgesWire, transport::EditorControlClient,
 };
 use nara_editor_core::{
-    EditorCommand, EditorDocument, EditorError, EditorRegistry, EditorSession,
-    PrefabApplyWorkspace,
+    DocumentWorkspace, EditorCommand, EditorDocument, EditorError, EditorRegistry, EditorSession,
     editor_ipc::EditorControlServer,
     spatial_ai::{PlacementQuery, SpatialQueryProvider, SpatialQueryResult},
 };
@@ -130,14 +129,11 @@ fn source() -> SceneDocument {
     scene
 }
 
-fn workspace() -> (PrefabApplyWorkspace, DocumentId) {
-    open(PrefabApplyWorkspace::new(), source())
+fn workspace() -> (DocumentWorkspace, DocumentId) {
+    open(DocumentWorkspace::new(), source())
 }
 
-fn open(
-    mut workspace: PrefabApplyWorkspace,
-    scene: SceneDocument,
-) -> (PrefabApplyWorkspace, DocumentId) {
+fn open(mut workspace: DocumentWorkspace, scene: SceneDocument) -> (DocumentWorkspace, DocumentId) {
     let document = workspace
         .open_scene(EditorSession::new(
             EditorDocument::new(scene).unwrap(),
@@ -227,7 +223,7 @@ fn subset(id: &str, entities: &[EntityUuid]) -> Decision {
     }
 }
 
-fn canonical(workspace: &PrefabApplyWorkspace, document: DocumentId) -> String {
+fn canonical(workspace: &DocumentWorkspace, document: DocumentId) -> String {
     let session = workspace.session(document).unwrap();
     session
         .document()
@@ -237,7 +233,7 @@ fn canonical(workspace: &PrefabApplyWorkspace, document: DocumentId) -> String {
 }
 
 fn value(
-    workspace: &PrefabApplyWorkspace,
+    workspace: &DocumentWorkspace,
     document: DocumentId,
     target: EntityUuid,
     field: &str,
@@ -276,7 +272,7 @@ impl Host {
         }
     }
 
-    fn request(&mut self, workspace: &mut PrefabApplyWorkspace, request: Request) -> Response {
+    fn request(&mut self, workspace: &mut DocumentWorkspace, request: Request) -> Response {
         let runtime = self.runtime.path().to_owned();
         let root = self.workspace_root.clone();
         let (send, recv) = mpsc::sync_channel(1);
@@ -307,7 +303,7 @@ impl Host {
 
     fn submit(
         &mut self,
-        workspace: &mut PrefabApplyWorkspace,
+        workspace: &mut DocumentWorkspace,
         proposal: SubmitProposalWire,
     ) -> Response {
         self.request(workspace, Request::SubmitProposal { proposal })
@@ -768,7 +764,7 @@ impl SpatialQueryProvider for OverlapProvider {
 #[test]
 fn spatial_provider_can_block_an_accept_and_schema_errors_are_atomic() {
     let (mut workspace, document) = open(
-        PrefabApplyWorkspace::with_spatial_queries(OverlapProvider),
+        DocumentWorkspace::with_spatial_queries(OverlapProvider),
         source(),
     );
     let snapshot = workspace.authoring_snapshot(document).unwrap();
@@ -949,7 +945,7 @@ fn live_prefab_snapshot_matches_the_disk_constructor_and_stales_on_override() {
         .unwrap();
     assert_eq!(session.authoring_snapshot(), disk);
 
-    let mut workspace = PrefabApplyWorkspace::new();
+    let mut workspace = DocumentWorkspace::new();
     let document = workspace.open_scene(session).unwrap();
     let mut draft = wire(
         &disk,
@@ -1035,7 +1031,7 @@ fn rebinding_unused_asset_aliases_stales_all_alias_operation_forms_and_badges() 
     scene
         .write_with(&path, registry.catalog().components())
         .unwrap();
-    let mut workspace = PrefabApplyWorkspace::new();
+    let mut workspace = DocumentWorkspace::new();
     let document = workspace
         .open_scene(EditorSession::new(
             EditorDocument::open_with(&path, registry.catalog().components()).unwrap(),
@@ -1181,7 +1177,7 @@ fn deleting_prefab_source_children_checks_open_consumer_references_atomically() 
         .insert(component(), properties(Some(target)));
     consumer.entities.push(observer);
     let sibling = mount_prefab("bbb41ac1-0745-4c7c-9f9b-4749cbbeac19", asset, entity(12));
-    let mut workspace = PrefabApplyWorkspace::new();
+    let mut workspace = DocumentWorkspace::new();
     let source = workspace
         .open_prefab(
             asset,
@@ -1265,7 +1261,7 @@ fn promoted_gizmo_gesture_must_clear_the_final_pose_before_commit() {
         })
         .unwrap();
     let (mut workspace, document) = open(
-        PrefabApplyWorkspace::with_spatial_queries(OverlapProvider),
+        DocumentWorkspace::with_spatial_queries(OverlapProvider),
         scene,
     );
     let before = canonical(&workspace, document);
@@ -1433,8 +1429,7 @@ fn collider_resize_checks_placement_at_the_unchanged_world_pose() {
             ..Default::default()
         })
         .unwrap();
-    let (mut workspace, document) =
-        open(PrefabApplyWorkspace::with_spatial_queries(SizeCheck), scene);
+    let (mut workspace, document) = open(DocumentWorkspace::with_spatial_queries(SizeCheck), scene);
     let before = workspace.authoring_snapshot(document).unwrap();
     let resize = Op::SetField {
         entity: entity(1),
@@ -1459,7 +1454,7 @@ fn collider_resize_checks_placement_at_the_unchanged_world_pose() {
 fn dropping_a_promoted_prefab_lease_restores_consumers_and_reassesses_deferred_proposals() {
     let asset: AssetId = "bd3db44f-72d2-4f37-91d3-abab3a5e3544".parse().unwrap();
     let consumer = mount_prefab("4f881ad8-0d82-4b86-b2cd-d33f72b5db67", asset, entity(10));
-    let mut workspace = PrefabApplyWorkspace::new();
+    let mut workspace = DocumentWorkspace::new();
     let mut definition = source();
     definition.entities.pop();
     let prefab = workspace

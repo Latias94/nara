@@ -8,7 +8,7 @@ fn global_and_document_font_ids_survive_ten_remounts_and_snapshots() {
         UiDocument::from_fretb(include_bytes!("../fixtures/panel.fretb"), "Panel").unwrap();
     let local = FontFace::from_bytes(frame::FIRA_SANS.to_vec(), 0).unwrap();
     let global = FontFace::from_bytes(
-        include_bytes!("../../../../reference-game/assets/fonts/NotoSansSC-Callsign.otf").to_vec(),
+        include_bytes!("../../assets/fret-ui-app/fonts/JetBrainsMonoVariable.ttf").to_vec(),
         0,
     )
     .unwrap();

@@ -2,8 +2,8 @@ use std::{collections::BTreeMap, error::Error as _, fs, io::ErrorKind, path::Pat
 
 use nara_core::{AssetId, DocumentId, EntityUuid, vfs::VfsPath};
 use nara_editor_core::{
-    AssetKind, EditorCommand, EditorDocument, EditorError, EditorProject, EditorRegistry,
-    EditorSession, PrefabApplyWorkspace, ProjectError, SelectionMode,
+    AssetKind, DocumentWorkspace, EditorCommand, EditorDocument, EditorError, EditorProject,
+    EditorRegistry, EditorSession, ProjectError, SelectionMode,
 };
 use nara_reflect::{
     ComponentFieldId, ComponentFieldPath, ComponentFieldSchema, ComponentSchema,
@@ -69,7 +69,7 @@ fn dirty_tab_reload_preserves_the_save_baseline_and_external_bytes() {
     let entity = external.entities[0].id;
     external.write(&path).unwrap();
 
-    let mut workspace = PrefabApplyWorkspace::new();
+    let mut workspace = DocumentWorkspace::new();
     let tab = workspace
         .open_scene(EditorSession::new(
             EditorDocument::open(&path).unwrap(),

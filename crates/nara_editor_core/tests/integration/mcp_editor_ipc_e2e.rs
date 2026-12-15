@@ -14,7 +14,7 @@ use nara_dev_protocol::editor_ipc::{
     EditorIpcErrorCode, ProposalDecisionWire, ProposalOpWire, ProposalStateWire, SubmitProposalWire,
 };
 use nara_editor_core::{
-    EditorDocument, EditorRegistry, EditorSession, PrefabApplyWorkspace,
+    DocumentWorkspace, EditorDocument, EditorRegistry, EditorSession,
     editor_ipc::EditorControlServer,
 };
 use nara_project::workflow::mcp::{McpOptions, serve_io};
@@ -200,7 +200,7 @@ fn mcp_editor_tools_interoperate_live_with_editor_control_server() {
         )
         .unwrap(),
     );
-    let mut workspace = PrefabApplyWorkspace::new();
+    let mut workspace = DocumentWorkspace::new();
     let opened = workspace.open_scene(session).unwrap();
     assert_eq!(opened, document_id);
     let snapshot = workspace.authoring_snapshot(document_id).unwrap();

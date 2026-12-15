@@ -10,7 +10,7 @@ use super::{
     *,
 };
 use crate::{
-    EditorCommand, EditorDocument, EditorRegistry, EditorSession, PrefabApplyWorkspace,
+    DocumentWorkspace, EditorCommand, EditorDocument, EditorRegistry, EditorSession,
     play::flatten_snapshot,
 };
 
@@ -281,7 +281,7 @@ fn workspace_capture_restores_prefab_overrides_and_preserves_paired_history() {
     root.prefab = Some(PrefabInstance::new(asset));
     authored.entities.push(root);
 
-    let mut workspace = PrefabApplyWorkspace::new();
+    let mut workspace = DocumentWorkspace::new();
     let source = workspace
         .open_prefab(
             asset,

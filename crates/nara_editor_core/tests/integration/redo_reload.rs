@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use nara_core::{AssetId, DocumentId, EntityUuid, vfs::VfsPath};
 use nara_editor_core::{
-    EditorCommand, EditorDocument, EditorError, EditorRegistry, EditorSession, PrefabApplyWorkspace,
+    DocumentWorkspace, EditorCommand, EditorDocument, EditorError, EditorRegistry, EditorSession,
 };
 use nara_reflect::{
     AssetReferenceDemand, ComponentCapability, ComponentFieldId, ComponentFieldSchema,
@@ -504,7 +504,7 @@ struct PairedLamp {
     asset: AssetId,
     source: DocumentId,
     scene: DocumentId,
-    workspace: PrefabApplyWorkspace,
+    workspace: DocumentWorkspace,
 }
 
 impl PairedLamp {
@@ -534,7 +534,7 @@ impl PairedLamp {
                 registry.clone(),
             )
         };
-        let mut workspace = PrefabApplyWorkspace::new();
+        let mut workspace = DocumentWorkspace::new();
         let source = workspace
             .open_prefab(prefab_asset, open(&prefab, &source_path))
             .unwrap();
@@ -646,7 +646,7 @@ fn paired_redo_after_reload(source_already_satisfied: bool) {
         SceneDocument::read_with(scene_path, schemas).unwrap(),
         expected_scene
     );
-    let mut reopened = PrefabApplyWorkspace::new();
+    let mut reopened = DocumentWorkspace::new();
     reopened
         .open_prefab(
             asset,
@@ -726,7 +726,7 @@ fn paired_redo_recovers_the_original_value_after_two_consecutive_reloads() {
             registry.clone(),
         ))
         .unwrap();
-    let sibling_level = |workspace: &PrefabApplyWorkspace| {
+    let sibling_level = |workspace: &DocumentWorkspace| {
         light_field(workspace.session(sibling).unwrap(), entity(6), "level")
     };
     let mut external = workspace
@@ -778,7 +778,7 @@ fn reload_rejects_paired_redo_after_a_new_root_reparents_the_original_root() {
             ref source_path,
             ..
         } = PairedLamp::pending_redo(&registry);
-        let snapshot = |workspace: &PrefabApplyWorkspace| {
+        let snapshot = |workspace: &DocumentWorkspace| {
             [source, scene].map(|id| {
                 let tab = workspace.session(id).unwrap();
                 (

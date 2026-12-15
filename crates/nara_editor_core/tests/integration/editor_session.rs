@@ -622,7 +622,7 @@ fn inherited_root_and_nested_field_edits_revert_and_undo_as_sparse_overrides() {
 
 #[test]
 fn applying_an_override_validates_every_instance_before_publishing() {
-    use nara_editor_core::PrefabApplyWorkspace;
+    use nara_editor_core::DocumentWorkspace;
 
     let component = ComponentTypeId::new("example.Inventory");
     let field = ComponentFieldPath::from_fields(["slots"]);
@@ -669,7 +669,7 @@ fn applying_an_override_validates_every_instance_before_publishing() {
     let source_doc = source.id;
     let scene_doc = scene.id;
 
-    let mut workspace = PrefabApplyWorkspace::new();
+    let mut workspace = DocumentWorkspace::new();
     workspace
         .open_prefab(
             asset.id,
@@ -796,7 +796,7 @@ fn applying_an_override_validates_every_instance_before_publishing() {
 #[test]
 fn dynamic_locator_maps_do_not_create_or_copy_asset_hints_when_applying_overrides() {
     use nara_asset::{AssetProductRef, AssetRef};
-    use nara_editor_core::PrefabApplyWorkspace;
+    use nara_editor_core::DocumentWorkspace;
     use nara_reflect::encode_asset_reference_value;
 
     let component = ComponentTypeId::new("example.Parameters");
@@ -873,7 +873,7 @@ fn dynamic_locator_maps_do_not_create_or_copy_asset_hints_when_applying_override
     let registry = session.registry().clone();
     let source_doc = source.id;
     let scene_doc = scene.id;
-    let mut workspace = PrefabApplyWorkspace::new();
+    let mut workspace = DocumentWorkspace::new();
     workspace
         .open_prefab(
             prefab.id,
