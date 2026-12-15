@@ -87,6 +87,7 @@ impl ShadowGrid {
 #[derive(Clone)]
 pub(in crate::gpu) struct ShadowViews {
     pub(in crate::gpu) distance: wgpu::TextureView,
+    pub(super) residency: [Option<super::GpuAllocationId>; 2],
     pub(in crate::gpu) seeds: [wgpu::TextureView; 2],
 }
 
@@ -300,7 +301,7 @@ impl GpuView {
         &mut self,
         ctx: &mut RenderPassContext<'_>,
         grid: ShadowGrid,
-        seeds: Option<[wgpu::TextureView; 2]>,
+        seeds: Option<[super::GraphTexture<'_>; 2]>,
     ) -> ShadowViews {
         let [distance, a, b] = ShadowGrid::descriptors(grid.extent);
         let mut allocate = |descriptor: PooledTextureDescriptor| {
@@ -327,11 +328,16 @@ impl GpuView {
         }
         ShadowViews {
             distance: self.distance.as_ref().unwrap().1.clone(),
-            seeds: seeds.unwrap_or_else(|| {
-                self.standalone_seeds
-                    .get_or_insert_with(|| [a, b].map(allocate))
-                    .clone()
+            residency: seeds.map_or([None; 2], |entries| {
+                entries.map(|entry| entry.allocation_id)
             }),
+            seeds: seeds
+                .map(|entries| entries.map(|entry| entry.target.view.clone()))
+                .unwrap_or_else(|| {
+                    self.standalone_seeds
+                        .get_or_insert_with(|| [a, b].map(allocate))
+                        .clone()
+                }),
         }
     }
 }

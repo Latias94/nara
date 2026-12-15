@@ -9,7 +9,7 @@ use nara_render_core::{
 };
 
 use super::{
-    DrawPass, Gpu3dPass, feature_csm_requested, gtao, ibl, local_shadows, raster,
+    DrawPass, Gpu3dPass, gtao, ibl, local_shadows, raster,
     reflectance::{self, SurfaceReplay},
     scene::Background,
     shadows, validate_viewport,
@@ -98,11 +98,8 @@ pub(super) fn plan(
     let seed_prior = matches!(view.load, ViewLoadOp::Load)
         || (matches!(view.load, ViewLoadOp::ClearViewport(_)) && graph.view_index() > 0);
     let publish_csm = graph.has_shared_transient_consumer(Render3dShared::CSM_LABEL);
-    let csm_consumer = publish_csm || feature_csm_requested(renderer.feature_stages(), view);
     let resolution = shadows::resolution(renderer.scene.shadow_config, graph.device());
-    let has_csm = batches
-        .cascades_for(&renderer.scene, resolution, csm_consumer)
-        .is_some();
+    let has_csm = batches.shadows.cascades.is_some();
     let directional_cookies = renderer
         .feature_stages()
         .into_iter()
@@ -284,25 +281,18 @@ pub(super) fn plan(
         graph.add_pass(PassId("3d.csm"), CSM, &reads, &writes);
         csm = Some(map);
     }
-    if batches.needs_lighting() {
-        let max_dimension = graph.device().limits().max_texture_dimension_2d;
-        if let Some(plan) = batches.local_shadows(&renderer.scene, view.id, max_dimension) {
-            let descriptor = local_shadows::descriptor(plan.layout);
-            let (map, first) = if renderer
-                .draws
-                .shared_atlas_owner(&renderer.scene, max_dimension)
-                .is_some()
-            {
-                graph.shared_transient("3d.local_shadow_atlas", texture::ATLAS, descriptor)?
-            } else {
-                (graph.transient(texture::ATLAS, descriptor), true)
-            };
-            if first {
-                let (reads, _) = shared_plan.bindings(ATLAS, &shared);
-                graph.add_pass(PassId("3d.shadow_atlas"), ATLAS, &reads, &[map]);
-            }
-            atlas = Some(map);
+    if let Some(plan) = &batches.shadows.local {
+        let descriptor = local_shadows::descriptor(plan.layout);
+        let (map, first) = if renderer.draws.shared_atlas_owner(&renderer.scene).is_some() {
+            graph.shared_transient("3d.local_shadow_atlas", texture::ATLAS, descriptor)?
+        } else {
+            (graph.transient(texture::ATLAS, descriptor), true)
+        };
+        if first {
+            let (reads, _) = shared_plan.bindings(ATLAS, &shared);
+            graph.add_pass(PassId("3d.shadow_atlas"), ATLAS, &reads, &[map]);
         }
+        atlas = Some(map);
     }
 
     let samples = settings.map_or(MsaaSamples::Off, |settings| settings.samples);
@@ -890,7 +880,6 @@ pub(super) fn plan(
         batches,
         (graph.format(), samples),
         (
-            csm.is_some() || atlas.is_some(),
             graph.has_shared_transient_consumer(Outline3d::MASK_LABEL),
             cloud,
         ),

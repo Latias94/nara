@@ -106,7 +106,7 @@ impl ViewGpu {
             entries.push(buffer_binding(8, &self.influences, 0, None));
             bind_group(device, UPDATE, &pipeline.get_bind_group_layout(0), &entries)
         });
-        dispatch_compute(gpu.encoder(), Some(UPDATE), pipeline, group, workgroups);
+        dispatch_compute(gpu.encoder(), Some(UPDATE), pipeline, &group, workgroups);
     }
 
     pub(super) fn resolve(
@@ -141,56 +141,35 @@ impl ViewGpu {
                 &entries,
             )
         });
-        dispatch_compute(gpu.encoder(), Some(RESOLVE), pipeline, group, workgroups);
+        dispatch_compute(gpu.encoder(), Some(RESOLVE), pipeline, &group, workgroups);
     }
 }
 
 /// Ping-pong histories and transient attachments can cycle through different physical views.
 /// Keep a bounded LRU keyed by the exact handles bound for this dispatch.
-#[derive(Default)]
-struct Groups(Vec<Group>);
-
-struct Group {
-    views: [wgpu::TextureView; 7],
-    residency: [Option<GpuAllocationId>; 7],
-    binding: wgpu::BindGroup,
+type GroupKey = [(wgpu::TextureView, Option<GpuAllocationId>); 7];
+struct Groups(nara_render_core::gpu::ResidencyBindGroupCache<GroupKey>);
+impl Default for Groups {
+    fn default() -> Self {
+        Self(nara_render_core::gpu::ResidencyBindGroupCache::new(8, 3))
+    }
 }
-
 impl Groups {
     fn prune(&mut self) {
-        self.0
-            .retain(|entry| entry.residency.iter().flatten().all(|id| id.is_live()));
+        self.0.begin_frame();
     }
-
     fn get(
         &mut self,
         textures: [TextureBinding<'_>; 7],
         create: impl FnOnce() -> wgpu::BindGroup,
-    ) -> &wgpu::BindGroup {
-        const CAPACITY: usize = 8;
-        let residency = textures.map(|(_, id)| id);
-        let views = textures.map(|(view, _)| view);
-        let entry = if let Some(index) = self
-            .0
-            .iter()
-            .position(|entry| entry.residency == residency && entry.views.iter().eq(views))
-        {
-            self.0.remove(index)
-        } else {
-            if self.0.len() == CAPACITY {
-                self.0.remove(0);
-            }
-            Group {
-                views: views.map(Clone::clone),
-                residency,
-                binding: create(),
-            }
-        };
-        self.0.push(entry);
-        &self.0.last().expect("just inserted").binding
+    ) -> wgpu::BindGroup {
+        self.0.optional(
+            textures.map(|(v, id)| (v.clone(), id)),
+            textures.map(|(_, id)| id),
+            create,
+        )
     }
 }
-
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/ddgi_residency.rs"]
 mod tests;

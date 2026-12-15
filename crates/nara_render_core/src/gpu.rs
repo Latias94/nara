@@ -35,7 +35,7 @@ mod msaa;
 #[cfg(not(target_family = "wasm"))]
 mod offscreen;
 mod output;
-mod pass;
+pub mod pass;
 mod pipeline_cache;
 pub mod post_process;
 mod readback;
@@ -61,6 +61,7 @@ mod work;
 
 pub use allocation::{
     GpuAllocation, GpuAllocationId, GpuByteBudget, GpuByteReservation, ResidencyBindGroupCache,
+    SubmissionSequence,
 };
 pub use cache::{
     GpuImageCache, GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload, RenderPipelineCache,
@@ -94,6 +95,7 @@ pub use frame_graph::{
 };
 pub use hiz::{DepthPyramid, HizPipelines};
 pub use msaa::{MsaaPipelines, multisampled_color_descriptor};
+pub use nara_render_settings::GpuDrivenConfig;
 #[cfg(all(not(target_family = "wasm"), feature = "timestamp-support"))]
 pub use offscreen::OffscreenPassSummary;
 #[cfg(not(target_family = "wasm"))]
@@ -106,9 +108,9 @@ pub use output::WgpuImageOutput;
 pub use pass::{
     GpuFrameResources, PersistentTextureKey, PersistentTexturePair, RenderPass, RenderPassContext,
     RenderPassRegistry, RenderPresentationHook, RenderViewPass, SubmissionFieldTexture,
-    TargetPresentation, TargetPresentations, ViewFrameContext3d, ViewHistory, ViewTemporalCamera,
-    ViewTemporalContext, ViewTemporalCuts, begin_color_pass, sampler_layout_entry,
-    texture_layout_entry,
+    TargetPresentation, TargetPresentations, ViewFrameContext3d, ViewHistory, ViewResourceMap,
+    ViewTarget, ViewTemporalCamera, ViewTemporalContext, ViewTemporalCuts, begin_color_pass,
+    sampler_layout_entry, texture_layout_entry,
 };
 pub use pipeline_cache::PersistentPipelineCache;
 pub use post_process::{

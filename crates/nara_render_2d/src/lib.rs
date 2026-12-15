@@ -22,6 +22,8 @@ pub mod particles;
 pub mod sprite;
 #[cfg(feature = "sprite-render")]
 pub mod sprite_render;
+#[cfg(feature = "sprite-render")]
+pub use sprite_render::ExtractSpritesWithoutViews;
 #[cfg(feature = "tiles")]
 pub mod tilemap;
 #[cfg(feature = "sprite-render")]
@@ -80,7 +82,7 @@ pub mod prelude {
             LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d, LightingDefaults2d,
             PointLight2d, SpotLight2d, Unlit2d,
         },
-        sprite_render::{SpriteRenderPlugin, SpriteRenderStats},
+        sprite_render::{ExtractSpritesWithoutViews, SpriteRenderPlugin, SpriteRenderStats},
     };
     #[cfg(feature = "sprites")]
     pub use crate::{

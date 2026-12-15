@@ -7,7 +7,7 @@ pub(super) mod bloom;
 mod custom;
 pub(super) mod effects;
 pub(super) mod pipeline;
-mod scene_effects;
+use nara_render_settings::scene_effects;
 
 use std::{any::Any, collections::HashMap};
 
@@ -139,7 +139,7 @@ pub trait PostProcessPass: Any {
     }
 
     /// Selects the destination or view IDs to process from the current world and packet.
-    /// The renderer can query the scope during both dependency discovery and effect planning.
+    /// Dependency discovery and graph planning use the same captured scope.
     fn view_scope(&self, _world: &World, _frame: &RenderFramePacket) -> PostProcessViewScope {
         PostProcessViewScope::Target
     }

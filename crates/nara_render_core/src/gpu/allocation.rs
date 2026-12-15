@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc, LazyLock, PoisonError, RwLock,
+        LazyLock, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -65,116 +65,136 @@ impl Drop for GpuAllocation {
     }
 }
 
-/// Logical backing bytes reserved by resident allocations and encoded GPU work.
-pub struct GpuByteBudget {
-    limit: u64,
-    used: Arc<AtomicU64>,
+pub use nara_render_settings::{GpuByteBudget, GpuByteReservation};
+
+/// Renderer-owned submission clock, independent of simulation and packet frame indices.
+#[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SubmissionSequence(u64);
+impl SubmissionSequence {
+    pub fn advance(&mut self) -> u64 {
+        self.0 = self.0.saturating_add(1);
+        self.0
+    }
+    pub fn current(self) -> u64 {
+        self.0
+    }
 }
 
-impl GpuByteBudget {
-    pub fn new(limit: u64) -> Self {
+type ResidentBinding<V> = (Vec<Option<GpuAllocationId>>, V, u64);
+
+/// One entry per exact layout/resource key. Tokens guard residency independently of handles.
+/// Use `begin_frame` once per submission, including while an effect is idle.
+pub struct ResidencyBindGroupCache<
+    K = (wgpu::BindGroupLayout, Vec<GpuAllocationId>),
+    V = wgpu::BindGroup,
+> {
+    entries: HashMap<K, ResidentBinding<V>>,
+    clock: SubmissionSequence,
+    retirements: u64,
+    capacity: usize,
+    ttl: u64,
+}
+impl<K, V> Default for ResidencyBindGroupCache<K, V> {
+    fn default() -> Self {
+        Self::new(64, 3)
+    }
+}
+impl<K, V> ResidencyBindGroupCache<K, V> {
+    pub fn new(capacity: usize, ttl: u64) -> Self {
         Self {
-            limit,
-            used: Arc::default(),
+            entries: HashMap::new(),
+            clock: Default::default(),
+            retirements: 0,
+            capacity,
+            ttl,
         }
     }
-
-    pub const fn limit(&self) -> u64 {
-        self.limit
+    pub fn clear(&mut self) {
+        self.entries.clear();
     }
-
-    pub fn used(&self) -> u64 {
-        self.used.load(Ordering::Relaxed)
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
-
-    pub fn reserve(&self, bytes: u64) -> Option<GpuByteReservation> {
-        self.used
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(bytes).filter(|&next| next <= self.limit)
-            })
-            .ok()?;
-        Some(GpuByteReservation(Arc::new(ReservedBytes {
-            bytes,
-            used: self.used.clone(),
-        })))
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
-}
-
-/// Clones keep one reservation charged until its last owner, including submitted work, releases it.
-#[derive(Clone)]
-pub struct GpuByteReservation(Arc<ReservedBytes>);
-
-impl GpuByteReservation {
-    pub fn bytes(&self) -> u64 {
-        self.0.bytes
+    pub fn binds(&self, id: GpuAllocationId) -> bool {
+        self.entries
+            .values()
+            .any(|(ids, ..)| ids.contains(&Some(id)))
     }
-}
-
-struct ReservedBytes {
-    bytes: u64,
-    used: Arc<AtomicU64>,
-}
-
-impl Drop for ReservedBytes {
-    fn drop(&mut self) {
-        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    pub fn begin_frame(&mut self) {
+        self.clock.advance();
+        self.prune(true);
+    }
+    fn prune(&mut self, age: bool) {
+        let retired = RETIREMENTS.load(Ordering::Acquire);
+        if retired != self.retirements || age {
+            // Release the registry read lock before dropping any user-owned key or value.
+            self.entries.retain(|_, (ids, _, used)| {
+                self.clock.current() - *used <= self.ttl
+                    && (self.retirements == retired || ids.iter().flatten().all(|id| id.is_live()))
+            });
+            self.retirements = retired;
+        }
     }
 }
-
-/// Reuses bind groups while every bound allocation remains resident.
-///
-/// A layout and its sequence of allocation IDs identify the bindings. Include every resource
-/// that can vary, in binding order, and use a dedicated layout for a different subresource,
-/// buffer region, or binding configuration with the same IDs. A request with an untracked
-/// allocation is created without caching.
-#[derive(Default)]
-pub struct ResidencyBindGroupCache {
-    layouts: HashMap<wgpu::BindGroupLayout, HashMap<Vec<GpuAllocationId>, wgpu::BindGroup>>,
-    retirements: u64,
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> ResidencyBindGroupCache<K, V> {
+    /// Exact keys include any varying texture views, binding ranges, samplers and variants.
+    /// An empty token list is suitable for resources owned directly by the pass.
+    pub fn get(&mut self, key: K, ids: &[GpuAllocationId], create: impl FnOnce() -> V) -> V {
+        self.lookup(key, ids.iter().copied().map(Some), create)
+    }
+    pub fn optional<const N: usize>(
+        &mut self,
+        key: K,
+        ids: [Option<GpuAllocationId>; N],
+        create: impl FnOnce() -> V,
+    ) -> V {
+        self.lookup(key, ids.into_iter(), create)
+    }
+    fn lookup(
+        &mut self,
+        key: K,
+        ids: impl Iterator<Item = Option<GpuAllocationId>> + Clone,
+        create: impl FnOnce() -> V,
+    ) -> V {
+        self.prune(false);
+        let now = self.clock.current();
+        if let Some((tokens, value, used)) = self.entries.get_mut(&key)
+            && ids.clone().eq(tokens.iter().copied())
+        {
+            *used = now;
+            return value.clone();
+        }
+        let value = create();
+        if self.capacity > 0 && ids.clone().flatten().all(GpuAllocationId::is_live) {
+            if self.entries.len() >= self.capacity
+                && !self.entries.contains_key(&key)
+                && let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (_, _, used))| *used)
+                    .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+            self.entries
+                .insert(key, (ids.collect(), value.clone(), now));
+        }
+        value
+    }
 }
-
 impl ResidencyBindGroupCache {
     pub fn get_or_create(
         &mut self,
         layout: &wgpu::BindGroupLayout,
-        allocations: &[GpuAllocationId],
+        ids: &[GpuAllocationId],
         create: impl FnOnce() -> wgpu::BindGroup,
     ) -> wgpu::BindGroup {
-        self.prune();
-        if allocations.is_empty() || !allocations.iter().all(|id| id.is_live()) {
+        if ids.is_empty() {
             return create();
         }
-        if let Some(group) = self
-            .layouts
-            .get(layout)
-            .and_then(|groups| groups.get(allocations))
-        {
-            return group.clone();
-        }
-        let group = create();
-        self.layouts
-            .entry(layout.clone())
-            .or_default()
-            .insert(allocations.to_vec(), group.clone());
-        group
-    }
-
-    pub(super) fn prune(&mut self) {
-        let retirements = RETIREMENTS.load(Ordering::Acquire);
-        if self.retirements != retirements {
-            let live = LIVE_ALLOCATIONS
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            self.layouts.retain(|_, groups| {
-                groups.retain(|ids, _| ids.iter().all(|id| live.contains(id)));
-                !groups.is_empty()
-            });
-            self.retirements = retirements;
-        }
-    }
-
-    /// Releases all cached bind groups.
-    pub fn clear(&mut self) {
-        self.layouts.clear();
+        self.get((layout.clone(), ids.to_vec()), ids, create)
     }
 }

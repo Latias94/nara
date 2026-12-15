@@ -5,6 +5,8 @@ mod resources;
 mod traits;
 mod view_frame_context_3d;
 mod view_history;
+mod view_resources;
+pub use view_resources::{ViewResourceMap, ViewTarget};
 
 pub use context::{RenderPassContext, begin_color_pass};
 pub(in crate::gpu) use fields::FieldTextureBinding;

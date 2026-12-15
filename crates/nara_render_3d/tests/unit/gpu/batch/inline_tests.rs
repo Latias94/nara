@@ -200,6 +200,7 @@ fn camera_visibility_filters_draws_and_shadow_casters_before_batching() {
     scene.capture(&world, &frame, false, &crate::gpu::LodViews::default());
     let mut draws = ViewDraws::default();
     draws.prepare(&scene, &frame, None);
+    draws.plan_shadows(&scene, frame.views(), [&[]; 4], 128, |_| false);
     for (id, entities) in expected {
         let view = draws.view(id).unwrap();
         let mut drawn: Vec<_> = view
@@ -212,7 +213,7 @@ fn camera_visibility_filters_draws_and_shadow_casters_before_batching() {
         drawn.sort_unstable();
         expected.sort_unstable();
         assert_eq!(drawn, expected);
-        let cascades = view.cascades(&scene, 128);
+        let cascades = view.shadows.cascades.as_ref();
         assert_eq!(cascades.is_some(), entities.contains(&first));
         if let Some(cascades) = cascades {
             let extracted = views.as_slice().iter().find(|view| view.id == id).unwrap();
@@ -220,5 +221,156 @@ fn camera_visibility_filters_draws_and_shadow_casters_before_batching() {
             cascades.write_view(&mut gpu, view.camera);
             assert_eq!(gpu.shadow_splits, [3.0, 6.0, 9.0, 0.25]);
         }
+    }
+}
+
+fn shadow_packet(world: &mut World, image: RenderImagePacket, eyes: &[f32]) -> RenderFramePacket {
+    let mut views = ExtractedViews::default();
+    let viewport = ViewportRect::from_extent(image.extent()).unwrap();
+    let projection = Projection3d::Orthographic {
+        viewport_height: 6.,
+        near: 0.1,
+        far: 60.,
+    };
+    let target = RenderTarget::Image(image.image());
+    for (order, &z) in eyes.iter().enumerate() {
+        let camera = world
+            .spawn(Camera3d {
+                projection,
+                target,
+                ..Default::default()
+            })
+            .id();
+        views.push(ExtractedView::from_camera(
+            RenderViewId::try_acquire().unwrap(),
+            camera,
+            target,
+            viewport,
+            projection
+                .view_mapping(Mat4::from_translation(Vec3::Z * z), viewport)
+                .unwrap(),
+            order as i32,
+            Some(Color::BLACK),
+        ));
+    }
+    build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap()
+}
+#[test]
+fn local_atlas_sharing_compares_effective_caster_lods() {
+    use crate::{
+        MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMeshLod3d, PointLight,
+    };
+    for (eyes, scale, share) in [
+        ([2., 4.], 1., true),
+        ([2., 15.], 1., false),
+        ([2., 15.], 0., true),
+    ] {
+        let mut world = World::new();
+        let image = RenderImagePacket::new(
+            RenderImage2d::allocate_handle().unwrap(),
+            Extent2d::new(16, 16).unwrap(),
+        )
+        .unwrap();
+        let packet = shadow_packet(&mut world, image, &eyes);
+        let mut multi = MultiMesh3d::from_mesh(
+            geometry::quad(Vec2::ONE).unwrap(),
+            MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap(),
+        );
+        multi.lods.push(MultiMeshLod3d {
+            mesh: nara_asset::AssetSlot::inline(geometry::quad(Vec2::splat(0.2)).unwrap()),
+            min_distance: 8.,
+            max_screen_fraction: None,
+        });
+        world.spawn((multi, crate::StandardMaterial::default()));
+        world.spawn((
+            PointLight {
+                shadows_enabled: true,
+                range: 20.,
+                ..Default::default()
+            },
+            GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::Z)),
+        ));
+        world.insert_resource(ShadowConfig3d {
+            lod_distance_scale: scale,
+            ..Default::default()
+        });
+        let mut scene = Scene::default();
+        scene.capture(&world, &packet, false, &crate::gpu::LodViews::default());
+        let mut draws = ViewDraws::default();
+        draws.prepare(&scene, &packet, None);
+        draws.plan_shadows(&scene, packet.views(), [&[]; 4], 4096, |_| false);
+        assert!(
+            packet
+                .views()
+                .iter()
+                .all(|v| draws.view(v.id).unwrap().shadows.local.is_some())
+        );
+        assert_eq!(
+            draws.shared_atlas_owner(&scene).is_some(),
+            share,
+            "{eyes:?} scale={scale}"
+        );
+    }
+}
+#[test]
+fn feature_only_lighting_declares_transmission_rtt_before_extraction() {
+    struct Receiver;
+    impl RenderFeature3d for Receiver {
+        fn descriptor(&self) -> crate::FeatureDescriptor {
+            crate::FeatureDescriptor {
+                flags: crate::FeatureFlags::SCENE_LIGHTING,
+                ..crate::FeatureDescriptor::new(crate::RenderFeature3dStage::AfterOpaque)
+            }
+        }
+        fn extract(&mut self, _: &World, _: &[&RenderFramePacket]) {
+            panic!("dependency ordering must not run extraction");
+        }
+    }
+    let mut world = World::new();
+    let image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(16, 16).unwrap(),
+    )
+    .unwrap();
+    let packet = shadow_packet(&mut world, image, &[0.]);
+    let transform = |p| GlobalTransform3d::from_transform(Transform3d::from_translation(p));
+    world.spawn((
+        crate::SpotLight {
+            shadows_enabled: true,
+            range: 12.,
+            ..Default::default()
+        },
+        transform(Vec3::X * 5.),
+    ));
+    world.spawn((
+        Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
+        transform(Vec3::new(5., 0., -4.)),
+        crate::StandardMaterial::default()
+            .transmission(0.7)
+            .base_color_texture(nara_asset::TextureRef::render_target(image.image())),
+    ));
+    let mut scene = Scene::default();
+    scene.capture(&world, &packet, false, &crate::gpu::LodViews::default());
+    let features: Vec<Box<dyn RenderFeature3d>> = vec![Box::new(Receiver)];
+    for enabled in [false, true] {
+        let mut draws = ViewDraws::default();
+        draws.prepare(&scene, &packet, None);
+        draws.plan_shadows(
+            &scene,
+            packet.views(),
+            [if enabled { &features } else { &[] }, &[], &[], &[]],
+            4096,
+            |_| false,
+        );
+        let mut reads = Vec::new();
+        super::super::frame_images::declare(&scene, &draws, &mut |t| reads.push(t)).unwrap();
+        assert_eq!(reads, if enabled { vec![image.image()] } else { vec![] });
     }
 }

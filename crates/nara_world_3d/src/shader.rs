@@ -45,6 +45,12 @@ mod tests {
     #[test]
     fn builtin_entry_points_survive_lowering() {
         for (name, source, expected) in [
+            ("HYDROLOGY", builtin::HYDROLOGY, &[(Compute, "cs_main")][..]),
+            (
+                "SURFACE_ACCUMULATION",
+                builtin::SURFACE_ACCUMULATION,
+                &[(Compute, "export_height"), (Compute, "accumulate")][..],
+            ),
             (
                 "FOLIAGE_CULL_3D",
                 builtin::FOLIAGE_CULL_3D,

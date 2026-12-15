@@ -1,4 +1,6 @@
 use nara_render_core::gpu::GpuAllocationId;
+use nara_render_core::gpu::ResidencyBindGroupCache;
+use nara_render_core::gpu::{ViewResourceMap, ViewTarget};
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
@@ -31,7 +33,7 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const COMPUTE: wgpu::ShaderStages = wgpu::ShaderStages::COMPUTE;
 const FRAGMENT: wgpu::ShaderStages = wgpu::ShaderStages::FRAGMENT;
 const FILTERABLE: wgpu::TextureSampleType = wgpu::TextureSampleType::Float { filterable: true };
-type ViewKey = (RenderViewId, RenderTarget);
+type ViewKey = (RenderTarget, RenderViewId);
 
 /// Height fog and local media lit through the stock 3D view's lights and shadows.
 #[derive(Default)]
@@ -39,7 +41,6 @@ pub struct VolumetricFogFeature3d {
     extraction: FogExtraction,
     gpu: Option<FogGpu>,
     world: Option<WorldId>,
-    retired: Vec<ViewKey>,
 }
 
 impl RenderFeature3d for VolumetricFogFeature3d {
@@ -68,75 +69,54 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         frames: &[&RenderFramePacket],
         complete: bool,
     ) {
-        self.retired.clear();
-        if let Some(gpu) = &self.gpu {
-            for (&key, targets) in &gpu.views {
-                if let Some(resources) = &targets.committed
-                    && (resources.world != world.id()
-                        || world.get_entity(resources.camera).is_err()
-                        || (complete
-                            && !frames.iter().any(|frame| {
-                                frame.temporal_target() == key.1
-                                    && frame.views().iter().any(|view| view.id == key.0)
-                            })))
-                {
-                    self.retired.push(key);
-                }
-            }
+        if let Some(gpu) = &mut self.gpu {
+            gpu.views
+                .begin(ViewTarget::Temporal, frames, complete, |v| {
+                    v.light.begin_frame();
+                    v.integrate.begin_frame();
+                    v.apply.begin_frame();
+                    v.world == world.id() && world.get_entity(v.camera).is_ok()
+                });
         }
     }
-
     fn finish_frame_extraction(&mut self, submitted: bool) {
         if let Some(gpu) = &mut self.gpu {
-            if submitted {
-                for key in &self.retired {
-                    // A new world or a replacement view can record the same key this frame.
-                    if let Some(targets) = gpu.views.get_mut(key) {
-                        targets.committed = None;
-                    }
+            gpu.views.finish_retirements(submitted);
+            if !submitted {
+                for view in gpu.views.values_mut() {
+                    view.finish(None);
                 }
-                gpu.views.retain(|_, targets| targets.latest().is_some());
-            } else {
-                gpu.views.retain(|_, targets| targets.finish(None));
             }
         }
-        self.retired.clear();
     }
-
     fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
         if let Some(gpu) = &mut self.gpu {
-            let retired = submitted
-                && frame
-                    .image_registration()
-                    .is_some_and(|image| !image.is_live());
-            let stamp = (submitted && !retired).then(|| frame.presentation_stamp());
-            gpu.views.retain(|&(id, target), targets| {
-                if target == frame.temporal_target() {
-                    !retired && targets.finish(stamp)
-                } else {
-                    // A migrated view retires its previous destination only when it submits.
-                    stamp.is_none() || !frame.views().iter().any(|view| view.id == id)
-                }
+            gpu.views
+                .finish_target(ViewTarget::Temporal, frame, submitted);
+            gpu.views.retain(|&(target, id), view| {
+                target != frame.temporal_target()
+                    || !frame.views().iter().any(|v| v.id == id)
+                    || view.finish(submitted.then(|| frame.presentation_stamp()))
             });
         }
     }
-
     fn retire_targets(&mut self, retired: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool) {
         if let Some(gpu) = &mut self.gpu {
-            gpu.views.retain(|&(_, target), targets| {
-                targets
-                    .committed
-                    .as_ref()
-                    .and_then(|resources| resources.last_sample)
+            gpu.views.retain(|&(target, _), view| {
+                view.last_sample
                     .is_none_or(|(stamp, _)| !retired(target, stamp))
             });
         }
     }
-
-    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+    fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.extraction.capture(world, frames);
         self.world = Some(world.id());
     }
+    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.inspect_demand(world, frames);
+        self.extract_inspected(world, frames);
+    }
+    fn extract_inspected(&mut self, _world: &World, _frames: &[&RenderFramePacket]) {}
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
         self.extraction.views.contains_key(&view.id)
@@ -223,22 +203,18 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             views,
             upload,
         } = state;
-        let key = (view.view.id, view.temporal.target);
+        let key = (view.temporal.target, view.view.id);
         let [width, height, slices] = fog.settings.grid_dimensions.0;
-        let targets = views.entry(key).or_default();
-        let resources = match &mut targets.committed {
-            Some(resources)
-                if resources.world == world
-                    && resources.camera == view.view.camera_entity
-                    && resources.dimensions == fog.settings.grid_dimensions.0 =>
-            {
-                resources
-            }
-            _ => targets
-                .replacement
-                .insert(FogTargets::new(gpu, pipelines, fog, view, world)),
-        };
-
+        let resources = views.prepare(
+            key,
+            gpu.frame_packet().presentation_stamp(),
+            |r| {
+                r.world == world
+                    && r.camera == view.view.camera_entity
+                    && r.dimensions == fog.settings.grid_dimensions.0
+            },
+            || FogTargets::new(gpu, pipelines, fog, view, world),
+        );
         let cloud = board.optional_read(crate::CLOUD_LIGHT_MASK)?;
         let atlas = TextureBinding::new(atlas, gpu.scratch_residency());
         let integrated = TextureBinding::new(integrated, Some(residency));
@@ -394,14 +370,14 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments();
-        let key = (view.view.id, view.temporal.target);
+        let key = (view.temporal.target, view.view.id);
         let (pipeline, group) = self
             .gpu
             .as_mut()
             .and_then(|gpu| {
                 Some((
                     gpu.pipelines.composites.get(&view.into())?,
-                    gpu.views.get_mut(&key)?.latest()?.composite.take()?,
+                    gpu.views.get_mut(&key)?.composite.take()?,
                 ))
             })
             .ok_or(WgpuRenderError::InvalidTarget(
@@ -547,7 +523,7 @@ struct HistorySample {
 
 struct FogGpu {
     pipelines: FogPipelines,
-    views: HashMap<ViewKey, ViewResources>,
+    views: ViewResourceMap<ViewKey, FogTargets>,
     upload: Vec<u8>,
 }
 
@@ -558,31 +534,15 @@ impl FogGpu {
     ) -> Result<Self, WgpuRenderError> {
         Ok(Self {
             pipelines: FogPipelines::new(gpu.device(), lighting, gpu.white_image()?),
-            views: HashMap::new(),
+            views: Default::default(),
             upload: Vec::new(),
         })
     }
 }
 
-#[derive(Default)]
-struct ViewResources {
-    committed: Option<FogTargets>,
-    replacement: Option<FogTargets>,
-}
-
-impl ViewResources {
-    fn latest(&mut self) -> Option<&mut FogTargets> {
-        self.replacement.as_mut().or(self.committed.as_mut())
-    }
-
+impl FogTargets {
     fn finish(&mut self, submitted: Option<RenderPresentationStamp>) -> bool {
-        let replacement = self.replacement.take();
-        if submitted.is_some() && replacement.is_some() {
-            self.committed = replacement;
-        }
-        let Some(resources) = &mut self.committed else {
-            return false;
-        };
+        let resources = self;
         let sample = resources.pending_sample.take();
         resources.composite = None;
         if let Some(stamp) = submitted {
@@ -605,9 +565,9 @@ struct FogTargets {
     history: [wgpu::TextureView; 2],
     history_write: usize,
     inject: wgpu::BindGroup,
-    light: Vec<CachedGroup<1>>,
-    integrate: Vec<CachedGroup<4>>,
-    apply: Vec<CachedGroup<2>>,
+    light: Groups<1>,
+    integrate: Groups<4>,
+    apply: Groups<2>,
     composite: Option<wgpu::BindGroup>,
     last_sample: Option<(RenderPresentationStamp, HistorySample)>,
     pending_sample: Option<HistorySample>,
@@ -653,9 +613,9 @@ impl FogTargets {
             history,
             history_write: 0,
             inject,
-            light: Vec::new(),
-            integrate: Vec::new(),
-            apply: Vec::new(),
+            light: Groups::new(8, 3),
+            integrate: Groups::new(8, 3),
+            apply: Groups::new(8, 3),
             composite: None,
             last_sample: None,
             pending_sample: None,
@@ -919,55 +879,19 @@ impl TextureBinding {
             residency,
         }
     }
-
-    fn matches(&self, other: &Self) -> bool {
-        self.view == other.view
-            && match (&self.residency, &other.residency) {
-                (Some(a), Some(b)) => a == b,
-                (None, None) => true,
-                _ => false,
-            }
-    }
 }
-
-struct CachedGroup<const N: usize> {
-    textures: [TextureBinding; N],
-    group: wgpu::BindGroup,
-}
-
+type Groups<const N: usize> = ResidencyBindGroupCache<[wgpu::TextureView; N]>;
 fn cached_group<const N: usize>(
-    cache: &mut Vec<CachedGroup<N>>,
+    cache: &mut Groups<N>,
     textures: [TextureBinding; N],
     create: impl FnOnce(&[TextureBinding; N]) -> wgpu::BindGroup,
 ) -> wgpu::BindGroup {
-    cache.retain(|entry| {
-        entry.textures.iter().all(|texture| {
-            texture
-                .residency
-                .as_ref()
-                .is_none_or(|token| token.is_live())
-        })
-    });
-    if let Some(entry) = cache.iter().find(|entry| {
-        entry
-            .textures
-            .iter()
-            .zip(&textures)
-            .all(|(a, b)| a.matches(b))
-    }) {
-        return entry.group.clone();
-    }
-    let group = create(&textures);
-    if cache.len() == 8 {
-        cache.remove(0);
-    }
-    cache.push(CachedGroup {
-        textures,
-        group: group.clone(),
-    });
-    group
+    cache.optional(
+        textures.each_ref().map(|t| t.view.clone()),
+        textures.each_ref().map(|t| t.residency),
+        || create(&textures),
+    )
 }
-
 fn volume_descriptor(width: u32, height: u32, slices: u32) -> PooledTextureDescriptor {
     PooledTextureDescriptor {
         size: wgpu::Extent3d {

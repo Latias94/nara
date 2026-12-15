@@ -14,6 +14,10 @@ pub mod builtin {
 mod import;
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 mod native_pipeline_job;
+#[cfg(feature = "wgpu")]
+mod validation;
+#[cfg(feature = "wgpu")]
+pub use validation::{PipelineScope, PipelineValidation};
 #[cfg(feature = "material")]
 mod post_process;
 #[cfg(feature = "runtime")]

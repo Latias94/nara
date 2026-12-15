@@ -24,6 +24,19 @@ use super::{RenderPass, RenderPassContext, RenderPresentationHook, RenderViewPas
 
 const MAX_PENDING_WINDOW_SUBMISSIONS: usize = 8;
 
+fn consumer_query<'a>(
+    frame: &'a RenderFramePacket,
+    consumers: &'a [Vec<&'static str>],
+) -> impl Fn(crate::RenderViewId, &'static str) -> bool + 'a {
+    move |id, label| {
+        frame
+            .views()
+            .iter()
+            .zip(consumers)
+            .any(|(view, labels)| view.id == id && labels.contains(&label))
+    }
+}
+
 macro_rules! frame_hook {
     ($registry:ident, $hook:ident) => {
         $registry.views.values_mut().for_each(|pass| pass.$hook());
@@ -397,13 +410,7 @@ impl RenderPassRegistry {
         shared_consumers: &[Vec<&'static str>],
     ) -> bool {
         let mut needs_hdr = false;
-        let has_consumer = |view, label| {
-            frame
-                .views()
-                .iter()
-                .zip(shared_consumers)
-                .any(|(candidate, labels)| candidate.id == view && labels.contains(&label))
-        };
+        let has_consumer = consumer_query(frame, shared_consumers);
         let inherits_effects = frame.post_process_mode() == crate::PostProcessMode::Inherit;
         for (pipeline, pass) in &mut self.views {
             let scoped = frame.for_pipeline(world, *pipeline);
@@ -420,17 +427,10 @@ impl RenderPassRegistry {
         world: &World,
         frame: &RenderFramePacket,
         gpu: &GpuContext,
+        shared_consumers: &[Vec<&'static str>],
         mut read: impl FnMut(Handle<RenderImage2d>),
     ) -> Result<(), WgpuRenderError> {
-        let extent = frame
-            .world_canvas()
-            .map_or(frame.target().extent(), |canvas| canvas.extent());
-        let shared_reads: Vec<_> =
-            crate::gpu::frame_graph::plan_effects(world, frame, extent, gpu, self)
-                .into_iter()
-                .flat_map(|effect| effect.labels)
-                .collect();
-        let has_consumer = |label| shared_reads.contains(&label);
+        let has_consumer = consumer_query(frame, shared_consumers);
         for (pipeline, pass) in &mut self.views {
             let scoped = frame.for_pipeline(world, *pipeline);
             if !scoped.views().is_empty() {

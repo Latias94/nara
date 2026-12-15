@@ -675,13 +675,20 @@ impl RenderFeature3d for TerrainFeature3d {
         }
     }
 
+    fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.extraction.capture(world, frames);
+    }
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.inspect_demand(world, frames);
+        self.extract_inspected(world, frames);
+    }
+    fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.clear_draws();
         self.clear_local_shadows();
         self.submission = frames
             .first()
             .and_then(|frame| frame.presentation_stamp().submission_id);
-        self.extraction.capture(world, frames);
+
         self.validate_extracted_splats(world);
         self.textures.clear();
         self.textures.extend(

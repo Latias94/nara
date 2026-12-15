@@ -244,30 +244,36 @@ impl SceneLights {
                 self.ambient.push((layers(&entity), radiance));
             }
         }
+        let mut capture = |entity: &EntityRef<'_>,
+                           transform: &GlobalTransform3d,
+                           shadows,
+                           mut data: LightData| {
+            data.shadowmask_key = light_shadowmask_key(entity);
+            data.shadow_filter = shadow_filter(entity, config);
+            CapturedLight {
+                entity: entity.id(),
+                layers: layers(entity),
+                shadows,
+                data,
+                cookie: None,
+            }
+            .with_cookie(entity, transform, world, warned.as_deref_mut())
+        };
         for (entity, light, transform) in self.directional_query.iter(world) {
             if visible(&entity)
                 && let Some(radiance) = radiance(light.color, light.intensity)
                 && let Some(direction) = direction(transform)
             {
-                let captured = CapturedLight {
-                    entity: entity.id(),
-                    layers: layers(&entity),
-                    shadows: light.shadows_enabled,
-                    data: LightData {
-                        shadowmask_key: light_shadowmask_key(&entity),
+                self.directional.push(capture(
+                    &entity,
+                    transform,
+                    light.shadows_enabled,
+                    LightData {
                         direction_outer: direction.extend(0.0).to_array(),
                         radiance: radiance.to_array(),
                         kind: LightData::DIRECTIONAL,
-                        shadow_filter: shadow_filter(&entity, config),
                         ..LightData::zeroed()
                     },
-                    cookie: None,
-                };
-                self.directional.push(captured.with_cookie(
-                    &entity,
-                    transform,
-                    world,
-                    warned.as_deref_mut(),
                 ));
             }
         }
@@ -280,25 +286,16 @@ impl SceneLights {
                 && valid_range(light.range)
                 && let Some(radiance) = radiance(light.color, light.intensity)
             {
-                let captured = CapturedLight {
-                    entity: entity.id(),
-                    layers: layers(&entity),
-                    shadows: light.shadows_enabled,
-                    data: LightData {
-                        shadowmask_key: light_shadowmask_key(&entity),
+                self.local.push(capture(
+                    &entity,
+                    transform,
+                    light.shadows_enabled,
+                    LightData {
                         position_range: position.extend(light.range).to_array(),
                         radiance: radiance.to_array(),
                         kind: LightData::POINT,
-                        shadow_filter: shadow_filter(&entity, config),
                         ..LightData::zeroed()
                     },
-                    cookie: None,
-                };
-                self.local.push(captured.with_cookie(
-                    &entity,
-                    transform,
-                    world,
-                    warned.as_deref_mut(),
                 ));
             }
         }
@@ -312,28 +309,19 @@ impl SceneLights {
                 && let Some(radiance) = radiance(light.color, light.intensity)
                 && let Some(direction) = direction(transform)
             {
-                let captured = CapturedLight {
-                    entity: entity.id(),
-                    layers: layers(&entity),
-                    shadows: light.shadows_enabled,
-                    data: LightData {
-                        shadowmask_key: light_shadowmask_key(&entity),
+                self.local.push(capture(
+                    &entity,
+                    transform,
+                    light.shadows_enabled,
+                    LightData {
                         position_range: position.extend(light.range).to_array(),
                         direction_outer: direction.extend(light.outer_angle.cos()).to_array(),
                         radiance: radiance.to_array(),
                         kind: LightData::SPOT,
                         inner: light.inner_angle.cos(),
                         shadow_outer_angle: light.outer_angle,
-                        shadow_filter: shadow_filter(&entity, config),
                         ..LightData::zeroed()
                     },
-                    cookie: None,
-                };
-                self.local.push(captured.with_cookie(
-                    &entity,
-                    transform,
-                    world,
-                    warned.as_deref_mut(),
                 ));
             }
         }

@@ -78,6 +78,7 @@ struct ExposureInputs {
 }
 
 pub(super) struct Exposure {
+    clock: nara_render_core::gpu::SubmissionSequence,
     groups: nara_render_core::gpu::post_process::BindingCache<ExposureInputs, wgpu::BindGroup>,
     layout: wgpu::BindGroupLayout,
     build: wgpu::ComputePipeline,
@@ -86,6 +87,9 @@ pub(super) struct Exposure {
 }
 
 impl Exposure {
+    pub(super) fn begin_frame(&mut self) {
+        self.groups.prune(self.clock.advance());
+    }
     pub(super) fn new(device: &wgpu::Device) -> Self {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
@@ -123,34 +127,19 @@ impl Exposure {
                 ),
             ],
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("nara_auto_exposure"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_auto_exposure"),
             source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::AUTO_EXPOSURE.into()),
         });
-        let pipeline = |entry| {
-            nara_render_core::gpu::create_compute_pipeline(
-                device,
-                &wgpu::ComputePipelineDescriptor {
-                    label: Some(entry),
-                    layout: Some(&pipeline_layout),
-                    module: &shader,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache: None,
-                },
-            )
-        };
+        let pipeline =
+            |entry| nara_render_core::gpu::compute_pipeline(device, &shader, &layout, entry);
         Self {
-            layout,
             build: pipeline("build_histogram"),
             adapt: pipeline("adapt_exposure"),
+            layout,
             histogram: None,
             groups: Default::default(),
+            clock: Default::default(),
         }
     }
 
@@ -183,9 +172,8 @@ impl Exposure {
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&params),
         )?;
-        let binding = |binding, resource| wgpu::BindGroupEntry { binding, resource };
-        let frame = context.frame.frame_index();
-        self.groups.prune(frame);
+        use nara_render_core::gpu::{bind_group, binding, buffer_binding, texture_binding};
+        let frame = self.clock.current();
         let inputs = ExposureInputs {
             uniform: uniform.clone(),
             hdr: hdr.clone(),
@@ -193,33 +181,26 @@ impl Exposure {
             current: current.clone(),
         };
         let group = self.groups.get_or_create(&inputs, frame, || {
-            nara_render_core::gpu::GpuContext::create_bind_group(
+            bind_group(
                 context.device,
-                &wgpu::BindGroupDescriptor {
-                    label: Some("nara_auto_exposure"),
-                    layout: &self.layout,
-                    entries: &[
-                        binding(
-                            0,
-                            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &uniform,
-                                offset: 0,
-                                size: wgpu::BufferSize::new(size_of::<Params>() as u64),
-                            }),
-                        ),
-                        binding(1, histogram.as_entire_binding()),
-                        binding(2, wgpu::BindingResource::TextureView(hdr)),
-                        binding(
-                            3,
-                            wgpu::BindingResource::TextureView(previous.as_ref().unwrap_or(hdr)),
-                        ),
-                        binding(4, wgpu::BindingResource::TextureView(&current)),
-                    ],
-                },
+                "nara_auto_exposure",
+                &self.layout,
+                &[
+                    buffer_binding(
+                        0,
+                        &uniform,
+                        0,
+                        wgpu::BufferSize::new(size_of::<Params>() as u64),
+                    ),
+                    binding(1, histogram.as_entire_binding()),
+                    texture_binding(2, hdr),
+                    texture_binding(3, previous.as_ref().unwrap_or(hdr)),
+                    texture_binding(4, &current),
+                ],
             )
         });
         context.encoder.clear_buffer(histogram, 0, None);
-        for (pipeline, [x, y, z]) in [
+        for (pipeline, groups) in [
             (
                 &self.build,
                 crate::shader::builtin::dispatch::dispatch_workgroups_2d(
@@ -235,10 +216,7 @@ impl Exposure {
                 ),
             ),
         ] {
-            let mut pass = context.encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(x, y, z);
+            nara_render_core::gpu::dispatch_compute(context.encoder, None, pipeline, group, groups);
         }
         context.mark_history_written(view.id, slot);
         context.publish_view_exposure(view.id, current);

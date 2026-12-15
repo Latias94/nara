@@ -1,3 +1,4 @@
+use nara_render_core::gpu::{ViewResourceMap, ViewTarget};
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
@@ -68,11 +69,9 @@ type ViewKey = (RenderTarget, RenderViewId);
 pub(super) struct DiffuseProbes {
     settings: HashMap<RenderViewId, (DdgiVolume3d, RenderLayers)>,
     influences: ExtractedInfluences,
-    committed: HashMap<ViewKey, Committed>,
-    pending: HashMap<ViewKey, [State; 2]>,
-    retired: Vec<(ViewKey, RenderPresentationStamp)>,
+    committed: ViewResourceMap<ViewKey, Committed>,
     gpu: Option<Pipelines>,
-    gpu_views: HashMap<ViewKey, ViewGpu>,
+    gpu_views: ViewResourceMap<ViewKey, ViewGpu>,
 }
 
 struct Committed {
@@ -155,28 +154,15 @@ impl RenderFeature3d for DiffuseProbes {
         frames: &[&RenderFramePacket],
         complete: bool,
     ) {
-        self.pending.clear();
-        self.retired.clear();
-        self.gpu_views.retain(|&(target, id), view| {
-            view.prune_bindings();
-            world.get_entity(view.camera).is_ok()
-                && (!complete
-                    || frames.iter().any(|frame| {
-                        frame.temporal_target() == target
-                            && frame.views().iter().any(|view| view.id == id)
-                    }))
-        });
-        self.retired
-            .extend(self.committed.iter().filter_map(|(&key, sample)| {
-                let (target, id) = key;
-                let missing = world.get_entity(sample.camera).is_err()
-                    || (complete
-                        && !frames.iter().any(|frame| {
-                            frame.temporal_target() == target
-                                && frame.views().iter().any(|view| view.id == id)
-                        }));
-                missing.then_some((key, sample.stamp))
-            }));
+        self.gpu_views
+            .begin(ViewTarget::Temporal, frames, complete, |view| {
+                view.prune_bindings();
+                world.get_entity(view.camera).is_ok()
+            });
+        self.committed
+            .begin(ViewTarget::Temporal, frames, complete, |sample| {
+                world.get_entity(sample.camera).is_ok()
+            });
     }
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
@@ -225,12 +211,12 @@ impl RenderFeature3d for DiffuseProbes {
         });
         let camera = view.view.camera_entity;
         let stamp = gpu.frame_packet().presentation_stamp();
-        let resources = self
-            .gpu_views
-            .entry(key)
-            .or_insert_with(|| ViewGpu::new(gpu, camera, stamp));
-        resources.camera = camera;
-        resources.stamp = stamp;
+        let resources = self.gpu_views.prepare(
+            key,
+            stamp,
+            |v| v.camera == camera,
+            || ViewGpu::new(gpu, camera, stamp),
+        );
         let requests = textures(volume)
             .map(|(slot, descriptor)| (slot, descriptor, view.temporal.reset_lighting));
         let neutral = (&pipelines.neutral.indirect, None);
@@ -335,59 +321,43 @@ impl RenderFeature3d for DiffuseProbes {
                 [volume.normal_bias, volume.view_bias, volume.intensity, 0.0],
             ),
         )?;
-        self.pending.insert(key, pairs.map(|(state, _)| state));
+        self.committed.prepare(
+            key,
+            stamp,
+            |_| false,
+            || Committed {
+                camera,
+                stamp,
+                states: pairs.map(|(state, _)| state),
+            },
+        );
         Ok(())
     }
 
     fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
-        let target = frame.temporal_target();
+        self.gpu_views
+            .finish_target(ViewTarget::Temporal, frame, submitted);
+        self.committed
+            .finish_target(ViewTarget::Temporal, frame, submitted);
         if submitted {
-            self.committed.retain(|&(other, id), _| {
-                other != target || frame.views().iter().any(|view| view.id == id)
+            let involved = |&(target, id): &ViewKey| {
+                target == frame.temporal_target() && frame.views().iter().any(|v| v.id == id)
+            };
+            self.committed
+                .retain(|key, sample| !involved(key) || sample.stamp == frame.presentation_stamp());
+            self.gpu_views.retain(|key, view| {
+                if !involved(key) {
+                    return true;
+                }
+                view.stamp = frame.presentation_stamp();
+                self.settings.contains_key(&key.1)
             });
-            self.gpu_views.retain(|&(other, id), _| {
-                other != target
-                    || (self.settings.contains_key(&id)
-                        && frame.views().iter().any(|view| view.id == id))
-            });
-        }
-        for view in frame.views() {
-            let key = (target, view.id);
-            if let Some(state) = self.pending.remove(&key)
-                && submitted
-            {
-                self.committed
-                    .retain(|&(other, id), _| id != view.id || other == target);
-                self.committed.insert(
-                    key,
-                    Committed {
-                        camera: view.camera_entity,
-                        stamp: frame.presentation_stamp(),
-                        states: state,
-                    },
-                );
-            } else if submitted {
-                self.committed.remove(&key);
-            }
         }
     }
 
     fn finish_frame_extraction(&mut self, submitted: bool) {
-        if submitted {
-            for &(key, stamp) in &self.retired {
-                if self
-                    .committed
-                    .get(&key)
-                    .is_some_and(|sample| sample.stamp == stamp)
-                {
-                    self.committed.remove(&key);
-                }
-            }
-        }
-        self.retired.clear();
-        if !submitted {
-            self.pending.clear();
-        }
+        self.gpu_views.finish_retirements(submitted);
+        self.committed.finish_retirements(submitted);
     }
 
     fn retire_targets(&mut self, retired: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool) {
@@ -400,9 +370,7 @@ impl RenderFeature3d for DiffuseProbes {
     fn clear_caches(&mut self) {
         self.gpu = None;
         self.gpu_views.clear();
-        self.pending.clear();
         self.committed.clear();
-        self.retired.clear();
     }
 }
 
@@ -477,13 +445,31 @@ fn committed_probes_prune_destroyed_cameras_across_image_targets() {
             .unwrap()
             .unwrap();
         feature.begin_frame_extraction(&world, &[&frame], false);
-        feature.pending.insert((target, id), states);
+        feature.committed.prepare(
+            (target, id),
+            frame.presentation_stamp(),
+            |_| false,
+            || Committed {
+                camera,
+                stamp: frame.presentation_stamp(),
+                states,
+            },
+        );
         feature.finish_frame_extraction(false);
-        assert!(feature.pending.is_empty());
+        assert!(feature.committed.recording(&(target, id)).is_none());
         assert_eq!(feature.committed.len(), usize::from(last_camera.is_some()));
 
         feature.begin_frame_extraction(&world, &[&frame], false);
-        feature.pending.insert((target, id), states);
+        feature.committed.prepare(
+            (target, id),
+            frame.presentation_stamp(),
+            |_| false,
+            || Committed {
+                camera,
+                stamp: frame.presentation_stamp(),
+                states,
+            },
+        );
         feature.finish_frame_extraction(true);
         feature.finish_target(&frame, true);
         assert_eq!(feature.committed.len(), 1);
@@ -594,7 +580,10 @@ fn resolve(
             maps[3],
             output,
         ],
-        [extent.width.div_ceil(8), extent.height.div_ceil(8), 1],
+        shader::dispatch::dispatch_workgroups_2d(
+            [extent.width, extent.height],
+            shader::DDGI_RESOLVE_MAIN_WORKGROUP_SIZE,
+        ),
     );
     Ok(())
 }

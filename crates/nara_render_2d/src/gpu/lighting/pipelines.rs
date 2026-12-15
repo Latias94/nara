@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use nara_render_core::gpu::ResidencyBindGroupCache;
 
 use crate::shader::builtin::{
     LIGHTING_2D, SHADOW_FIELD_2D, SHADOW_FIELD_2D_EVALUATE_WORKGROUP_SIZE,
@@ -42,18 +42,18 @@ impl Pipelines {
         }
     }
 
-    pub(super) fn prune(&mut self, frame: u64) {
+    pub(super) fn begin_frame(&mut self) {
         if let Some(kernel) = &mut self.binning {
-            kernel.groups.prune(frame);
+            kernel.groups.begin_frame();
         }
         if let Some(kernels) = &mut self.shadows {
             for kernel in [&mut kernels.seed, &mut kernels.flood, &mut kernels.evaluate] {
-                kernel.groups.prune(frame);
+                kernel.groups.begin_frame();
             }
         }
-        self.composite.rgb_groups.prune(frame);
-        self.composite.alpha_groups.prune(frame);
-        self.normal_groups.prune(frame);
+        self.composite.rgb_groups.begin_frame();
+        self.composite.alpha_groups.begin_frame();
+        self.normal_groups.begin_frame();
     }
 
     pub(super) fn bin(
@@ -89,7 +89,7 @@ impl Pipelines {
             [cols, rows, TILE_WORDS],
             TILED_LIGHTS_2D_BIN_LIGHTS_WORKGROUP_SIZE,
         );
-        kernel.dispatch(ctx, view.last_used, groups, &entries);
+        kernel.dispatch(ctx, [None; 2], groups, &entries);
         Ok(())
     }
 
@@ -105,7 +105,7 @@ impl Pipelines {
         let [a, b] = &field.seeds;
         kernels.seed.dispatch(
             ctx,
-            view.last_used,
+            field.residency,
             dispatch_workgroups_2d(pixels, SHADOW_FIELD_2D_SEED_WORKGROUP_SIZE),
             &[
                 view.seeds.binding(0)?,
@@ -118,7 +118,7 @@ impl Pipelines {
         for step in grid.jumps() {
             kernels.flood.dispatch(
                 ctx,
-                view.last_used,
+                field.residency,
                 flood_groups,
                 &[
                     view.uniform.binding(1)?,
@@ -138,7 +138,7 @@ impl Pipelines {
         }
         kernels.evaluate.dispatch(
             ctx,
-            view.last_used,
+            field.residency,
             dispatch_workgroups_2d(pixels, SHADOW_FIELD_2D_EVALUATE_WORKGROUP_SIZE),
             &[
                 view.uniform.binding(1)?,
@@ -169,7 +169,7 @@ impl Pipelines {
         let group = self.composite.rgb_groups.get(
             ctx.device,
             &self.composite.rgb_layout,
-            view.last_used,
+            layers.residency,
             &[
                 texture(0, layers.lit.view),
                 view.uniform.binding(1)?,
@@ -190,7 +190,7 @@ impl Pipelines {
             let group = self.composite.alpha_groups.get(
                 ctx.device,
                 &self.composite.alpha_layout,
-                view.last_used,
+                [layers.residency[1], None],
                 &[texture(6, alpha.view)],
             );
             composite_pass(ctx, viewport, wgpu::LoadOp::Load, &pipeline, &group);
@@ -209,7 +209,7 @@ impl Pipelines {
         Ok(self.normal_groups.get(
             device,
             layout,
-            view.last_used,
+            [None; 2],
             &[
                 view.uniform.binding(1)?,
                 view.lights.binding(3)?,
@@ -342,11 +342,13 @@ impl ComputeKernel {
     fn dispatch(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
-        frame: u64,
+        residency: [Option<super::GpuAllocationId>; 2],
         [x, y, z]: [u32; 3],
         entries: &[wgpu::BindGroupEntry<'_>],
     ) {
-        let group = self.groups.get(ctx.device, &self.layout, frame, entries);
+        let group = self
+            .groups
+            .get(ctx.device, &self.layout, residency, entries);
         let mut pass = ctx
             .encoder
             .begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -508,7 +510,7 @@ fn shader(device: &wgpu::Device, label: &'static str, source: &'static str) -> w
 
 const MAX_BIND_GROUPS: usize = 512;
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum BindingKey {
     Buffer(wgpu::Buffer, u64, Option<wgpu::BufferSize>),
     Texture(wgpu::TextureView),
@@ -516,48 +518,49 @@ enum BindingKey {
 
 // Each cache serves one layout. Bound the lifetime so cached views cannot retain evicted
 // graph textures indefinitely.
-#[derive(Default)]
+type GroupKey = (wgpu::BindGroupLayout, Vec<(u32, BindingKey)>);
 struct BindGroups {
-    groups: HashMap<Vec<BindingKey>, (wgpu::BindGroup, u64)>,
+    groups: ResidencyBindGroupCache<GroupKey>,
 }
-
-impl BindGroups {
-    fn prune(&mut self, frame: u64) {
-        self.groups
-            .retain(|_, (_, used)| frame.saturating_sub(*used) <= 2);
+impl Default for BindGroups {
+    fn default() -> Self {
+        Self {
+            groups: ResidencyBindGroupCache::new(MAX_BIND_GROUPS, 2),
+        }
     }
-
+}
+impl BindGroups {
+    fn begin_frame(&mut self) {
+        self.groups.begin_frame();
+    }
     fn get(
         &mut self,
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        frame: u64,
+        residency: [Option<super::GpuAllocationId>; 2],
         entries: &[wgpu::BindGroupEntry<'_>],
     ) -> wgpu::BindGroup {
         let key = entries
             .iter()
-            .map(|entry| match &entry.resource {
-                wgpu::BindingResource::Buffer(buffer) => Some(BindingKey::Buffer(
-                    buffer.buffer.clone(),
-                    buffer.offset,
-                    buffer.size,
-                )),
-                wgpu::BindingResource::TextureView(view) => {
-                    Some(BindingKey::Texture((*view).clone()))
+            .map(|entry| {
+                match &entry.resource {
+                    wgpu::BindingResource::Buffer(buffer) => Some(BindingKey::Buffer(
+                        buffer.buffer.clone(),
+                        buffer.offset,
+                        buffer.size,
+                    )),
+                    wgpu::BindingResource::TextureView(view) => {
+                        Some(BindingKey::Texture((*view).clone()))
+                    }
+                    _ => None,
                 }
-                _ => None,
+                .map(|key| (entry.binding, key))
             })
             .collect::<Option<Vec<_>>>();
         if let Some(key) = key {
-            if let Some((group, used)) = self.groups.get_mut(&key) {
-                *used = frame;
-                return group.clone();
-            }
-            let group = bind(device, layout, entries);
-            if self.groups.len() < MAX_BIND_GROUPS {
-                self.groups.insert(key, (group.clone(), frame));
-            }
-            group
+            self.groups.optional((layout.clone(), key), residency, || {
+                bind(device, layout, entries)
+            })
         } else {
             bind(device, layout, entries)
         }

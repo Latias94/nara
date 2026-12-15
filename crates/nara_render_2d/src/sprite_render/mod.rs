@@ -7,6 +7,7 @@
 #[cfg(feature = "wgpu")]
 pub(crate) mod clip;
 mod extract;
+pub use extract::ExtractSpritesWithoutViews;
 #[cfg(feature = "wgpu")]
 pub(crate) mod presentation;
 mod queue;

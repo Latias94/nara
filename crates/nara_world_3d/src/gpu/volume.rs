@@ -1,5 +1,5 @@
-use nara_render_core::gpu::GpuAllocationId;
-use std::collections::{HashMap, VecDeque};
+use nara_render_core::gpu::ResidencyBindGroupCache;
+use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat4, Vec2, Vec3};
@@ -243,9 +243,15 @@ pub(crate) struct VolumeInputs<'a> {
     pub(crate) wind_sampler: Option<&'a wgpu::Sampler>,
 }
 
+type VolumeKey = (
+    [wgpu::TextureView; 8],
+    Option<[wgpu::TextureView; 2]>,
+    wgpu::Sampler,
+    Option<wgpu::Sampler>,
+    bool,
+);
+#[derive(Clone)]
 struct VolumeBindings {
-    textures: [wgpu::TextureView; 8],
-    residency: [Option<GpuAllocationId>; 8],
     raymarch: wgpu::BindGroup,
     resolve: Option<wgpu::BindGroup>,
     composite: wgpu::BindGroup,
@@ -263,7 +269,8 @@ pub(crate) struct VolumePass {
     composite: SurfacePipeline,
     uniform: wgpu::Buffer,
     dummy_geometry: wgpu::TextureView,
-    bindings: VecDeque<VolumeBindings>,
+    bindings: ResidencyBindGroupCache<VolumeKey, VolumeBindings>,
+    active: Option<VolumeBindings>,
     draw: Option<wgpu::RenderPipeline>,
 }
 
@@ -396,7 +403,8 @@ impl VolumePass {
             ),
             uniform: uniform_buffer::<T>(gpu, label),
             dummy_geometry,
-            bindings: VecDeque::new(),
+            bindings: Default::default(),
+            active: None,
             draw: None,
         }
     }
@@ -407,26 +415,24 @@ impl VolumePass {
 
     pub(crate) fn clear_draw(&mut self) {
         self.draw = None;
+        self.active = None;
     }
 
     pub(crate) fn history_written(&self) -> bool {
         self.draw.is_some()
             && self
-                .bindings
-                .back()
+                .active
+                .as_ref()
                 .is_some_and(|bindings| bindings.resolve.is_some())
     }
 
     pub(crate) fn prune_bindings(&mut self, enabled: bool) {
         self.clear_draw();
-        self.bindings.retain(|entry| {
-            enabled
-                && entry
-                    .residency
-                    .iter()
-                    .flatten()
-                    .all(|token| token.is_live())
-        });
+        if enabled {
+            self.bindings.begin_frame();
+        } else {
+            self.bindings.clear();
+        }
     }
 
     pub(crate) fn prepare<T: Pod>(
@@ -509,80 +515,73 @@ impl VolumePass {
             prev_geometry_token,
             Some(input.wind_field.noise_residency),
         ];
-        self.prune_bindings(true);
-        let bindings = self
-            .bindings
-            .iter()
-            .position(|entry| {
-                entry.textures.iter().eq(textures)
-                    && entry
-                        .residency
-                        .iter()
-                        .zip(&residency)
-                        .all(|(a, b)| match (a, b) {
-                            (Some(a), Some(b)) => a == b,
-                            (None, None) => true,
-                            _ => false,
-                        })
+        let weather = input.weather.as_ref().map(|entries| {
+            entries.each_ref().map(|e| match e.resource {
+                wgpu::BindingResource::TextureView(v) => v.clone(),
+                _ => unreachable!("weather texture"),
             })
-            .and_then(|index| self.bindings.remove(index))
-            .unwrap_or_else(|| {
-                let group = |layout: &wgpu::BindGroupLayout,
-                             entries: &[wgpu::BindGroupEntry<'_>]| {
-                    nara_render_core::gpu::GpuContext::create_bind_group(
-                        device,
-                        &wgpu::BindGroupDescriptor {
-                            label: Some(self.label),
-                            layout,
-                            entries,
-                        },
-                    )
-                };
-                let mut raymarch = vec![
-                    uniform_entry::<T>(&self.uniform, 0),
-                    texture_entry(1, input.depth),
-                    texture_entry(3, raw),
-                    texture_entry(4, input.source),
-                    sampler_entry(5, input.sampler),
-                    texture_entry(6, &geometry),
-                    texture_entry(12, &input.wind_field.noise),
-                ];
-                if let Some(entries) = input.weather {
-                    raymarch.extend(entries);
-                }
-                if let Some(sampler) = input.wind_sampler {
-                    raymarch.push(sampler_entry(13, sampler));
-                }
-                VolumeBindings {
-                    textures: textures.map(Clone::clone),
-                    residency,
-                    raymarch: group(&self.raymarch_layout, &raymarch),
-                    resolve: if temporal_active {
-                        Some(group(
-                            &self.resolve_layout,
-                            &[
-                                uniform_entry::<T>(&self.uniform, 0),
-                                texture_entry(1, input.depth),
-                                texture_entry(2, raw),
-                                texture_entry(3, &current),
-                                texture_entry(7, &geometry),
-                                texture_entry(8, textures[4]),
-                                texture_entry(9, textures[6]),
-                            ],
-                        ))
-                    } else {
-                        None
+        });
+        let key = (
+            textures.map(Clone::clone),
+            weather,
+            input.sampler.clone(),
+            input.wind_sampler.cloned(),
+            temporal_active,
+        );
+        let bindings = self.bindings.optional(key, residency, || {
+            let group = |layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry<'_>]| {
+                nara_render_core::gpu::GpuContext::create_bind_group(
+                    device,
+                    &wgpu::BindGroupDescriptor {
+                        label: Some(self.label),
+                        layout,
+                        entries,
                     },
-                    composite: group(
-                        &self.composite.bindings,
+                )
+            };
+            let mut raymarch = vec![
+                uniform_entry::<T>(&self.uniform, 0),
+                texture_entry(1, input.depth),
+                texture_entry(3, raw),
+                texture_entry(4, input.source),
+                sampler_entry(5, input.sampler),
+                texture_entry(6, &geometry),
+                texture_entry(12, &input.wind_field.noise),
+            ];
+            if let Some(entries) = input.weather {
+                raymarch.extend(entries);
+            }
+            if let Some(sampler) = input.wind_sampler {
+                raymarch.push(sampler_entry(13, sampler));
+            }
+            VolumeBindings {
+                raymarch: group(&self.raymarch_layout, &raymarch),
+                resolve: if temporal_active {
+                    Some(group(
+                        &self.resolve_layout,
                         &[
                             uniform_entry::<T>(&self.uniform, 0),
                             texture_entry(1, input.depth),
-                            texture_entry(2, &current),
+                            texture_entry(2, raw),
+                            texture_entry(3, &current),
+                            texture_entry(7, &geometry),
+                            texture_entry(8, textures[4]),
+                            texture_entry(9, textures[6]),
                         ],
-                    ),
-                }
-            });
+                    ))
+                } else {
+                    None
+                },
+                composite: group(
+                    &self.composite.bindings,
+                    &[
+                        uniform_entry::<T>(&self.uniform, 0),
+                        texture_entry(1, input.depth),
+                        texture_entry(2, &current),
+                    ],
+                ),
+            }
+        });
         copy_uniform(gpu, self.label, &self.uniform, &uniform(history_valid))?;
         let dispatch = |gpu: &mut RenderFeature3dPrepare<'_, '_>,
                         pipeline: &wgpu::ComputePipeline,
@@ -606,18 +605,14 @@ impl VolumePass {
             gpu.mark_history_written(id, self.history_slot);
             gpu.mark_history_written(id, self.geometry_slot);
         }
-        const MAX_BINDINGS: usize = 64;
-        if self.bindings.len() == MAX_BINDINGS {
-            self.bindings.pop_front();
-        }
-        self.bindings.push_back(bindings);
+        self.active = Some(bindings);
         self.draw = Some(self.composite.pipeline(device, self.label, view.into()));
         gpu.record_draw_calls(1);
         Ok(())
     }
 
     pub(crate) fn record(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if let (Some(pipeline), Some(bindings)) = (&self.draw, self.bindings.back()) {
+        if let (Some(pipeline), Some(bindings)) = (&self.draw, self.active.as_ref()) {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bindings.composite, &[]);
             pass.draw(0..3, 0..1);

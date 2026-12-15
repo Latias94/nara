@@ -140,7 +140,7 @@ pub fn spawn_atmosphere_and_gi(world: &mut World, climate: &SeasonClimate) -> De
             .id()
     });
     let shadow_res =
-        ((2048.0 * quality.tier.shadow_resolution_scale()).round() as u32).clamp(512, 2048);
+        ((2048.0 * quality.tier.shadow_resolution_scale()).round() as u32).clamp(512, 4096);
     world.insert_resource(ShadowConfig3d {
         cascade_resolution: shadow_res,
         shadow_distance: 140.0 * quality.tier.shadow_distance_scale(),
@@ -166,7 +166,6 @@ pub fn install_camera_effects(world: &mut World, camera: Entity) {
     let quality = *world.resource::<ShowcaseQuality>();
     let gi_active = quality.tier.gi_enabled() && !quality.skip_gi;
     world.entity_mut(camera).insert((
-        quality.tier,
         HdrSettings::agx(),
         TaaSettings {
             enabled: true,

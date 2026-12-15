@@ -258,7 +258,7 @@ impl RenderViewPass for SpriteTilePass {
         world: &World,
         frame: &RenderFramePacket,
         _: &wgpu::Device,
-        _: &dyn Fn(&'static str) -> bool,
+        _: &dyn Fn(nara_render_core::RenderViewId, &'static str) -> bool,
         read: &mut dyn FnMut(Handle<RenderImage2d>),
     ) -> Result<(), WgpuRenderError> {
         let batches = world
@@ -458,11 +458,13 @@ impl RenderViewPass for SpriteTilePass {
                 ))?;
             let unlit = lighting
                 .is_mixed()
-                .then(|| pass.read(texture::UNLIT).map(|read| read.target))
+                .then(|| pass.read(texture::UNLIT))
                 .transpose()?;
+            let lit = pass.read(texture::LIT)?;
             let mut layers = LightingLayers {
-                lit: pass.read(texture::LIT)?.target,
-                unlit,
+                residency: [lit.allocation_id, unlit.and_then(|read| read.allocation_id)],
+                lit: lit.target,
+                unlit: unlit.map(|read| read.target),
                 separate_alpha: lighting.has_additive,
                 shadow: None,
             };
@@ -730,17 +732,17 @@ impl RenderPresentationHook for SpriteTilePass {
     }
 }
 
-fn shadow_views(
+fn shadow_views<'a>(
     lighting: &ViewLighting,
     view: &ExtractedView,
-    pass: ViewPassResources<'_>,
-) -> Result<Option<[wgpu::TextureView; 2]>, WgpuRenderError> {
+    pass: ViewPassResources<'a>,
+) -> Result<Option<[nara_render_core::gpu::GraphTexture<'a>; 2]>, WgpuRenderError> {
     if lighting.shadow_grid(view).is_none() {
         return Ok(None);
     }
     Ok(Some([
-        pass.write(texture::SHADOWS[0])?.target.view.clone(),
-        pass.write(texture::SHADOWS[1])?.target.view.clone(),
+        pass.write(texture::SHADOWS[0])?,
+        pass.write(texture::SHADOWS[1])?,
     ]))
 }
 

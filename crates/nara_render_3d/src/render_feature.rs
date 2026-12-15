@@ -953,6 +953,16 @@ pub trait RenderFeature3d: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Snapshot visibility, lighting demand and caster bounds before image ordering. This
+    /// may run for a redraw query alone. Leave simulation, GPU state and history untouched.
+    fn inspect_demand(&mut self, _world: &World, _frames: &[&RenderFramePacket]) {}
+
+    /// Finish extraction after dependency ordering. Features that cache inspection results
+    /// can override this to reuse them. Standalone callers can still call `extract` directly.
+    fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.extract(world, frames);
+    }
+
     /// Captures ECS data once for the submission's views, before graph planning.
     fn extract(&mut self, _world: &World, _frames: &[&RenderFramePacket]) {}
 

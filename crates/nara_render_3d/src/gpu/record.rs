@@ -14,13 +14,13 @@ use crate::{
 
 use super::{
     FeatureViewBase, FrameData, Gpu3dPass, GtaoPipelines, ViewRecord, auto_exposure,
-    begin_depth_pass, begin_depth_pass_with_load, color_load, feature_csm_requested,
+    begin_depth_pass, begin_depth_pass_with_load, color_load,
     gtao::SsilHistoryAdmission,
     motion,
     raster::{self, DepthPhase},
     reflectance::SurfaceReplay,
     schedule::{self, texture},
-    set_viewport, shadows,
+    set_viewport,
 };
 
 impl Gpu3dPass {
@@ -222,13 +222,7 @@ impl Gpu3dPass {
         let settings = self.scene.target.views.get(&view.id);
         let samples = settings.map_or(MsaaSamples::Off, |view| view.samples);
         let transparent = self.has_transparency(batches);
-        let csm_consumer =
-            self.csm_views.contains(&view.id) || feature_csm_requested(self.feature_stages(), view);
-        let active_cascades = batches.cascades_for(
-            &self.scene,
-            shadows::resolution(self.scene.shadow_config, context.device),
-            csm_consumer,
-        );
+        let active_cascades = batches.shadows.cascades.as_ref();
         let shared_plans = self.shared_plans.get_mut();
         let shared_plan = shared_plans
             .get(&view.id)
@@ -269,18 +263,11 @@ impl Gpu3dPass {
                 self.wind.at_time(temporal.time_seconds),
             );
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
-            return gpu.record_motion_background(
-                context,
-                view,
-                pass,
-                inputs,
-                &mut self.motion,
-                self.frame,
-            );
+            return gpu.record_motion_background(context, view, pass, inputs, &mut self.motion);
         }
         if step == schedule::MOTION_RESOLVE {
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
-            return gpu.motion.resolve(context, view, pass, self.frame);
+            return gpu.motion.resolve(context, view, pass);
         }
         if step == schedule::DECALS {
             let resolve = pass
@@ -671,9 +658,7 @@ impl Gpu3dPass {
                 return Ok(());
             }
             schedule::NORMAL | schedule::NORMAL_LOAD => {
-                return gpu
-                    .normal
-                    .record(context, (view, jitter), pass, step, self.frame);
+                return gpu.normal.record(context, (view, jitter), pass, step);
             }
             schedule::SSR_RESOLVE | schedule::SHADING_NORMALS_RESOLVE => {
                 let output = if step == schedule::SSR_RESOLVE {
@@ -746,13 +731,6 @@ impl Gpu3dPass {
                     instances,
                     &mut gpu.geometry,
                     wind_noise.view(self.wind.at_time(temporal.time_seconds)),
-                    |view: &ExtractedView| {
-                        self.csm_views.contains(&view.id)
-                            || feature_csm_requested(
-                                self.features.each_ref().map(Vec::as_slice),
-                                view,
-                            )
-                    },
                     |view| shared_plans.get(&view.id).map(|plan| &plan.metadata),
                 ),
             )?);

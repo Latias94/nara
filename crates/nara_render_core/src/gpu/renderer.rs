@@ -17,7 +17,7 @@ pub enum GpuTimingState {
 }
 
 use nara_asset::{Handle, RuntimeAssetSource};
-use nara_ecs::{Resource, World};
+use nara_ecs::World;
 use nara_window::WindowId;
 
 use crate::{
@@ -37,7 +37,7 @@ use super::{
     RenderTargetView, SubmissionPassContext, TextureCache, TextureCacheStats, WgpuImageOutput,
     WgpuNativeWorkStats, WgpuRenderError,
     canvas::CanvasPipelines,
-    frame_graph::{FrameDeclaration, FrameNode, FramePlan, GraphBindings},
+    frame_graph::{FrameDeclaration, FrameNode, FramePlan, FrameRequirements, GraphBindings},
     post_process::{CameraPostProcess, SceneComposite},
     submission::{SubmissionBindings, SubmissionPlan},
 };
@@ -66,7 +66,13 @@ impl RenderInput {
             packet
                 .views()
                 .iter()
-                .map(|view| CameraPostProcess::capture(world, view))
+                .map(|view| {
+                    CameraPostProcess::capture(
+                        world,
+                        view.camera_entity,
+                        view.dimension() == crate::ViewDimension::ThreeD,
+                    )
+                })
                 .collect()
         } else {
             Vec::new()
@@ -270,28 +276,7 @@ pub struct RenderFrameOutput {
     pub images: Vec<(RenderImagePacket, WgpuImageOutput)>,
 }
 
-/// Idle GPU attachment memory available for texture reuse across frames.
-/// An active window surface can raise this budget to cover its attachment footprint.
-#[derive(Clone, Copy, Debug, Resource)]
-pub struct RenderMemoryBudget {
-    pub idle_texture_budget_bytes: u64,
-}
-
-impl Default for RenderMemoryBudget {
-    fn default() -> Self {
-        Self {
-            idle_texture_budget_bytes: TextureCache::DEFAULT_IDLE_BUDGET_BYTES,
-        }
-    }
-}
-
-impl RenderMemoryBudget {
-    fn for_surfaces(self, max_pixels: u64) -> u64 {
-        self.idle_texture_budget_bytes
-            .max(max_pixels.saturating_mul(128))
-    }
-}
-
+pub use nara_render_settings::RenderMemoryBudget;
 /// Executes ordered scene views, compositing, and overlays into window or image targets.
 pub struct Renderer {
     context: GpuContext,
@@ -654,7 +639,12 @@ impl Renderer {
         let frames: Vec<_> = frame.packets().iter().collect();
         self.passes
             .begin_frame_extraction(&context, world, &frames, true);
-        let result = self.resolve_frame_image_order(world, frames.iter().copied());
+        let inputs: Vec<_> = frames
+            .iter()
+            .map(|f| RenderInput::capture(world, (*f).clone()))
+            .collect();
+        let requirements = self.inspect_requirements(world, inputs.iter());
+        let result = self.resolve_frame_image_order(world, frames.iter().copied(), &requirements);
         self.passes.finish_frame_extraction(false);
         Ok(result?.map(|ordered| {
             ordered
@@ -746,7 +736,13 @@ impl Renderer {
         frame: &RenderInput,
         format: wgpu::TextureFormat,
     ) -> Result<TargetPlan, WgpuRenderError> {
-        self.compile_target_plan(world, frame, format, None)
+        self.compile_target_plan(
+            world,
+            frame,
+            format,
+            None,
+            FrameRequirements::inspect(world, frame, &self.context, &self.passes),
+        )
     }
 
     fn compile_target_plan(
@@ -755,6 +751,7 @@ impl Renderer {
         frame: &RenderInput,
         format: wgpu::TextureFormat,
         submission: Option<&SubmissionPlan>,
+        requirements: FrameRequirements,
     ) -> Result<TargetPlan, WgpuRenderError> {
         let declaration = FrameDeclaration::new(
             world,
@@ -763,6 +760,7 @@ impl Renderer {
             format,
             &mut self.passes,
             submission,
+            requirements,
         )?;
         if let Some(plan) = self
             .plans
@@ -1032,8 +1030,13 @@ impl Renderer {
         submission_id: NonZeroU64,
         (context, owner): (&GpuContext, &super::work::GpuBoundary<'_>),
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
-        let order =
-            self.resolve_frame_image_order(world, jobs.iter().map(|(input, _)| input.packet()))?;
+        let mut requirements =
+            self.inspect_requirements(world, jobs.iter().map(|(input, _)| *input));
+        let order = self.resolve_frame_image_order(
+            world,
+            jobs.iter().map(|(input, _)| input.packet()),
+            &requirements,
+        )?;
         let ordered_inputs = order.map(|order| {
             order
                 .into_iter()
@@ -1091,7 +1094,15 @@ impl Renderer {
                     },
                     |target| target.format,
                 );
-                let plan = self.compile_target_plan(world, frame, format, Some(&submission))?;
+                let plan = self.compile_target_plan(
+                    world,
+                    frame,
+                    format,
+                    Some(&submission),
+                    requirements
+                        .remove(&frame.packet().target().logical_id())
+                        .ok_or(WgpuRenderError::InvalidTarget("missing frame requirements"))?,
+                )?;
                 leases.include_target(plan.frame.graph.slot_descriptors());
                 if leases.count > TextureCache::MAX_ACTIVE {
                     return Err(WgpuRenderError::Capacity("render frame texture leases"));
@@ -1423,21 +1434,41 @@ impl Renderer {
         })
     }
 
+    fn inspect_requirements<'a>(
+        &self,
+        world: &World,
+        inputs: impl Iterator<Item = &'a RenderInput>,
+    ) -> HashMap<RenderTarget, FrameRequirements> {
+        inputs
+            .map(|input| {
+                (
+                    input.packet().target().logical_id(),
+                    FrameRequirements::inspect(world, input, &self.context, &self.passes),
+                )
+            })
+            .collect()
+    }
     fn resolve_frame_image_order<'a>(
         &mut self,
         world: &World,
         packets: impl Iterator<Item = &'a RenderFramePacket> + Clone,
+        requirements: &HashMap<RenderTarget, FrameRequirements>,
     ) -> Result<Option<FrameImageOrder>, WgpuRenderError> {
         let mut reads = Vec::new();
         for frame in packets.clone() {
             let consumer = frame.target().logical_id();
-            self.passes
-                .frame_image_reads(world, frame, &self.context, |producer| {
+            self.passes.frame_image_reads(
+                world,
+                frame,
+                &self.context,
+                &requirements[&consumer].shared_consumers,
+                |producer| {
                     let dependency = RenderTargetDependency { producer, consumer };
                     if !reads.contains(&dependency) {
                         reads.push(dependency);
                     }
-                })?;
+                },
+            )?;
         }
         if reads.is_empty() {
             return Ok(None);

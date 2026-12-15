@@ -170,10 +170,9 @@ mod native {
     fn nested_timing(features: wgpu::Features) {
         let mut renderer = Renderer::new(gpu(features));
         let mut world = World::new();
-        world.insert_resource(GpuProfilerConfig {
-            scope_profiling: true,
-            ..Default::default()
-        });
+        let mut config = GpuProfilerConfig::default();
+        config.scope_profiling = true;
+        world.insert_resource(config);
         let source = RenderFrameSourceGeneration::try_acquire().unwrap();
         let rejected = image();
         let accepted = image();

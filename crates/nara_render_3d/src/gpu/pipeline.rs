@@ -276,7 +276,7 @@ mod requests {
             scene: &Scene,
             view: &ViewBatches,
             (format, samples): (wgpu::TextureFormat, MsaaSamples),
-            flags: (bool, bool, bool),
+            flags: (bool, bool),
             instances: &[u32],
         ) {
             self.0

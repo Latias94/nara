@@ -32,6 +32,13 @@ impl DeviceData {
         self.prepare_shadow_commands(context, record, cameras)?;
         let views = self.shadow_view_groups(context.device, record)?;
         let mut draws = 0;
+        let casts = |feature: &dyn crate::RenderFeature3d| {
+            feature
+                .descriptor()
+                .flags
+                .contains(crate::FeatureFlags::CAST_SHADOWS)
+                && feature.is_active_for_view(record.view)
+        };
         for (layer, camera) in cameras.iter().enumerate() {
             #[cfg(feature = "debug-draw")]
             context.record_shadow_frustum(
@@ -68,12 +75,7 @@ impl DeviceData {
             for (index, feature) in features
                 .iter_mut()
                 .flat_map(|stage| stage.iter_mut().enumerate())
-                .filter(|(_, f)| {
-                    f.descriptor()
-                        .flags
-                        .contains(crate::FeatureFlags::CAST_SHADOWS)
-                        && f.is_active_for_view(record.view)
-                })
+                .filter(|(_, f)| casts(f.as_ref()))
             {
                 let mut board = crate::ViewBlackboard::new(
                     metadata,
@@ -99,12 +101,7 @@ impl DeviceData {
             for (index, feature) in features
                 .iter_mut()
                 .flat_map(|stage| stage.iter_mut().enumerate())
-                .filter(|(_, f)| {
-                    f.descriptor()
-                        .flags
-                        .contains(crate::FeatureFlags::CAST_SHADOWS)
-                        && f.is_active_for_view(record.view)
-                })
+                .filter(|(_, f)| casts(f.as_ref()))
             {
                 let size = cascade.resolution;
                 pass.set_viewport(0.0, 0.0, size as f32, size as f32, 0.0, 1.0);
@@ -262,14 +259,6 @@ impl DeviceData {
     ) -> Result<(), WgpuRenderError> {
         self.commands.clear();
         self.shadow_commands.clear();
-        // Use the same camera metric for the atlas so a caster can share one command across tiles.
-        let eye = record.batches.camera.relative_origin(
-            record
-                .scene
-                .views
-                .get(&record.view.id)
-                .and_then(|view| view.camera_position),
-        );
         let mut host = HostCommands::default();
         for &index in &record.scene.instances.order {
             let draw = &record.scene.instances.draws[index];
@@ -280,20 +269,7 @@ impl DeviceData {
             }
             let visible_in = shadow_mask(cameras, draw.bounds);
             if visible_in != 0 {
-                let base_lod = if draw.multi.is_some() {
-                    distance_lod(
-                        draw.bounds,
-                        eye,
-                        record.scene.shadow_config.lod_distance_scale,
-                        record
-                            .scene
-                            .instances
-                            .multi_lods(draw.entity)
-                            .map(|lod| lod.transition[0]),
-                    )
-                } else {
-                    0
-                };
+                let base_lod = record.batches.shadows.lod(record.scene, draw);
                 let slot = u32::try_from(index)
                     .ok()
                     .and_then(|slot| slot.checked_add(1).map(|end| slot..end))
@@ -447,7 +423,7 @@ fn shadow_mask(cameras: &[ShadowCamera], bounds: Option<Aabb3d>) -> u64 {
     })
 }
 
-fn distance_lod(
+pub(super) fn distance_lod(
     bounds: Option<Aabb3d>,
     eye: nara_core::Vec3,
     scale: f32,

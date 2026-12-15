@@ -503,7 +503,11 @@ impl HydrologyScope {
             let mut compute = pass.encoder.begin_compute_pass(&Default::default());
             compute.set_pipeline(&state.pipeline);
             compute.set_bind_group(0, &*group, &[]);
-            compute.dispatch_workgroups(SIDE.div_ceil(8), SIDE.div_ceil(8), 1);
+            let [x, y, z] = crate::shader::builtin::dispatch::dispatch_workgroups_2d(
+                [SIDE, SIDE],
+                crate::shader::builtin::HYDROLOGY_CS_MAIN_WORKGROUP_SIZE,
+            );
+            compute.dispatch_workgroups(x, y, z);
         }
         Ok(())
     }
@@ -632,11 +636,7 @@ impl Producer {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let shader = crate::gpu::shader_module(
-            device,
-            LABEL,
-            include_str!("../../shaders/world3d/hydrology.wesl"),
-        );
+        let shader = crate::gpu::shader_module(device, LABEL, crate::shader::builtin::HYDROLOGY);
         let pipeline = create_compute_pipeline(
             device,
             &wgpu::ComputePipelineDescriptor {

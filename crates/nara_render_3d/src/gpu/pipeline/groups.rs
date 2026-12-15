@@ -12,7 +12,7 @@ use nara_ecs::{Entity, World};
 use nara_pbr_shader::{Material3dBindingKind, Material3dOptions};
 use nara_render_core::gpu::RenderPassContext;
 #[cfg(not(target_family = "wasm"))]
-use nara_render_core::{gpu::validate_custom_pipeline, shader::NativePipelineJob};
+use nara_render_core::gpu::validate_custom_pipeline;
 
 use crate::Material3d;
 
@@ -568,21 +568,16 @@ impl Pipelines {
             GroupShader::Custom(shader) if native_replacement => Some(Arc::new(shader.clone())),
             _ => None,
         } {
-            let job = match self.compile_replacement(group, shader, missing, frame) {
-                Ok(job) => job,
-                Err(WgpuRenderError::TargetsBusy) => {
-                    self.wake_redraw();
-                    return Poll::Pending;
-                }
-                Err(error) => return Poll::Ready(Err(error)),
+            let Some(validation) = self.compile_replacement(group, shader, missing, frame) else {
+                return Poll::Pending;
             };
+            if let ValidationState::Ready(Err(err)) = validation {
+                return Poll::Ready(Err(err));
+            }
             self.groups.insert(
                 key,
                 TrackedGroup {
-                    validation: ValidationState::Compiling {
-                        job,
-                        last_poll: frame,
-                    },
+                    validation,
                     native_replacement: true,
                     used: frame,
                     prewarm,
@@ -602,13 +597,14 @@ impl Pipelines {
         let state = match state {
             ValidationState::Ready(Ok(group)) if shader.is_some() => {
                 match self.test_validation.take() {
-                    Some(validation) => ValidationState::Pending(group, validation),
+                    Some(validation) => ValidationState::pending(group, validation),
                     None => ValidationState::Ready(Ok(group)),
                 }
             }
             state => state,
         };
-        let validation = state.poll(self.redraw_waker.as_ref());
+        let mut validation = state;
+        let _ = validation.poll(frame, self.redraw_waker.as_ref());
         let result = validation.result();
         if let Poll::Ready(Ok(group)) = &result {
             self.publish_group(group, frame);
@@ -642,13 +638,7 @@ impl Pipelines {
             let Some(mut group) = self.groups.remove(&key) else {
                 continue;
             };
-            #[cfg(not(target_family = "wasm"))]
-            let validation = group
-                .validation
-                .poll_frame(frame, self.redraw_waker.as_ref());
-            #[cfg(target_family = "wasm")]
-            let validation = group.validation.poll(self.redraw_waker.as_ref());
-            group.validation = validation;
+            let _ = group.validation.poll(frame, self.redraw_waker.as_ref());
             #[cfg(not(target_family = "wasm"))]
             if group.native_replacement && !group.validation.is_pending() {
                 group.prewarm = false;
@@ -722,11 +712,11 @@ impl Pipelines {
         shader: Arc<CompiledMaterial3d>,
         missing: Vec<PassPipeline>,
         frame: u64,
-    ) -> Result<NativePipelineJob<Arc<PipelineGroup>>, WgpuRenderError> {
+    ) -> Option<ValidationState<Arc<PipelineGroup>>> {
         let views = self.custom_views(&missing, &shader);
         let compiler = self.pipeline_compiler(group.material.tier);
         let cached_layout = self.cached_custom_layout(shader.resource_layout(), frame);
-        let job = NativePipelineJob::start(move || {
+        ValidationState::queue(frame, self.redraw_waker.as_ref(), move || {
             validate_custom_pipeline(&compiler.device, || {
                 let layout = match cached_layout {
                     Some(layout) => Some(layout),
@@ -735,12 +725,8 @@ impl Pipelines {
                 compiler.compile_custom(&mut group, &shader, views, layout)?;
                 Ok(Arc::new(group))
             })?
-        })?;
-        // If the worker already finished, schedule the frame that will publish its result.
-        job.set_waker(self.redraw_waker.as_ref());
-        Ok(job)
+        })
     }
-
     fn publish_group(&mut self, group: &PipelineGroup, frame: u64) {
         for (&pass, prepared) in &group.passes {
             if !matches!(pass, PassPipeline::Motion(..))

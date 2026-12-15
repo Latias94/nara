@@ -57,6 +57,39 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     );
 }
 
+fn cull_frame(
+    target: RenderTarget,
+    id: RenderViewId,
+    stamp: RenderPresentationStamp,
+) -> RenderFramePacket {
+    use nara_render_core::{
+        ExtractedViews, RenderImagePacket, ViewLoadOp, ViewMapping3d,
+        build_image_render_frame_packet,
+    };
+    let RenderTarget::Image(image) = target else {
+        unreachable!()
+    };
+    let extent = Extent2d::new(7, 9).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        id,
+        camera_entity: Entity::PLACEHOLDER,
+        target,
+        order: 0,
+        viewport: ViewportRect::from_extent(extent).unwrap(),
+        mapping: ViewMapping3d::new(Mat4::IDENTITY).unwrap().into(),
+        load: ViewLoadOp::Clear(nara_core::Color::BLACK),
+    });
+    build_image_render_frame_packet(
+        stamp.source_generation,
+        stamp.frame_index,
+        &views,
+        RenderImagePacket::new(image, extent).unwrap(),
+    )
+    .unwrap()
+    .unwrap()
+}
+
 #[test]
 fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
     let source = RenderFrameSourceGeneration::try_acquire().unwrap();
@@ -90,7 +123,9 @@ fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
     let id = RenderViewId::try_acquire().unwrap();
     let mut renderer = GpuDriven::default();
     for target in [first, second] {
-        let entry = renderer.views.entry((target, id)).or_default();
+        let entry = renderer
+            .views
+            .prepare((target, id), stamp, |_| true, CullView::default);
         entry.history.pending = pending;
         assert_eq!(entry.history.previous_clip(key, [0.0; 3]), None);
         entry.history.publish(stamp);
@@ -148,6 +183,9 @@ fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
             ),
             None
         );
+        renderer
+            .views
+            .finish_target(ViewTarget::Output, &cull_frame(target, id, stamp), true);
     }
     renderer.reset_history(first, id);
     assert_eq!(
@@ -186,14 +224,19 @@ fn image_invalidation_preserves_newer_cull_submissions() {
     };
     let mut driven = GpuDriven::default();
     let stats = driven.empty_stats();
-    driven.views.insert(
+    driven.views.prepare(
         (target, id),
-        CullView {
+        old,
+        |_| true,
+        || CullView {
             published: Some(old),
             recorded: Some((new, stats)),
             ..Default::default()
         },
     );
+    driven
+        .views
+        .finish_target(ViewTarget::Output, &cull_frame(target, id, old), true);
     assert!(!driven.retire_target(target, Some(old)));
     let entry = driven.views.get_mut(&(target, id)).unwrap();
     entry.published = Some(new);

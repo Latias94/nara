@@ -425,3 +425,20 @@ fn idle_byte_budget_evicts_oldest_and_skips_oversized_leases() {
     assert_eq!(cache.stats().idle, 0);
     context.check_signal(&mut 0).unwrap();
 }
+
+#[test]
+#[cfg(panic = "unwind")]
+fn poisoned_pool_reconciles_counters_before_reuse() {
+    let cache = TextureCache::with_max_active(2);
+    assert!(
+        std::panic::catch_unwind(|| {
+            let mut pool = cache.0.lock().unwrap();
+            pool.active = usize::MAX;
+            panic!("interrupted accounting");
+        })
+        .is_err()
+    );
+    assert!(cache.0.is_poisoned());
+    assert_eq!(cache.residency(), (0, 2));
+    assert_eq!(cache.0.lock().unwrap().created, 2);
+}

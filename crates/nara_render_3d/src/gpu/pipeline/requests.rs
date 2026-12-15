@@ -44,7 +44,7 @@ impl MaterialRequests {
         scene: &Scene,
         view: &ViewBatches,
         (format, samples): (wgpu::TextureFormat, crate::MsaaSamples),
-        (shadows, outlines, cloud): (bool, bool, bool),
+        (outlines, cloud): (bool, bool),
         instances: &[u32],
     ) {
         let wireframe = view.shading == CameraShading3d::Wireframe;
@@ -77,7 +77,7 @@ impl MaterialRequests {
                 }
             }
         }
-        if shadows {
+        if view.shadows.cascades.is_some() || view.shadows.local.is_some() {
             for &index in &scene.instances.order {
                 let draw = &scene.instances.draws[index];
                 if view.visibility.includes(draw) && shadows::casts_shadow(scene, draw) {

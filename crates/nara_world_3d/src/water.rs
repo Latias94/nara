@@ -267,7 +267,7 @@ impl RenderFeature3d for WaterFeature3d {
         }
     }
 
-    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+    fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.extraction.capture(world, frames);
         self.surfaces.clear();
         self.surfaces.extend(
@@ -286,8 +286,6 @@ impl RenderFeature3d for WaterFeature3d {
         if self.world_id != Some(world.id()) {
             self.river_query = None;
             self.rivers.clear();
-            self.phase = WaterPhase3d::default();
-            self.elapsed = 0.0;
         }
         if self.river_query.is_none() {
             self.river_query = QueryState::try_new(world);
@@ -327,32 +325,13 @@ impl RenderFeature3d for WaterFeature3d {
                     })
                 }));
         }
-        self.foam_poses.clear();
-        self.foam_poses.extend(
-            self.surfaces
-                .iter()
-                .map(|entry| self.foam_pose_path.capture(world, &entry.surface, origin)),
-        );
-        let elapsed = water_elapsed_from_time(
-            world,
-            frames.first().and_then(|frame| frame.captured_time()),
-        );
-        self.draws.clear();
         self.interactors.clear();
         if !self.surfaces.is_empty() {
             self.interactors.extend(world_interactor_samples(world));
         }
         self.environment = EnvironmentSnapshot3d::capture(world);
-        if let Some(phase) = world.get_resource::<WaterPhase3d>() {
-            self.phase = *phase;
-        } else {
-            self.phase
-                .advance_environment(elapsed - self.elapsed, self.environment.current(elapsed));
-        }
-        self.elapsed = elapsed;
         self.visible.clear();
         let wakes = wake_count(self.interactors.iter().copied());
-        let mut foam_remaining = gpu::FOAM_LAYERS_PER_SUBMISSION;
         for view in frames.iter().flat_map(|frame| frame.views()) {
             let Some(mask) = self.extraction.view_layers.get(&view.id) else {
                 continue;
@@ -416,12 +395,10 @@ impl RenderFeature3d for WaterFeature3d {
                         .iter()
                         .take_while(|(_, surface)| !surface.is_river)
                         .count()
-                        .min(gpu::FOAM_LAYERS_PER_VIEW.min(foam_remaining) as usize)
-                        as u32
+                        .min(gpu::FOAM_LAYERS_PER_VIEW as usize) as u32
                 } else {
                     0
                 };
-                foam_remaining -= foam_layers;
                 self.visible.insert(
                     view.id,
                     VisibleWater {
@@ -431,6 +408,46 @@ impl RenderFeature3d for WaterFeature3d {
                 );
             }
         }
+    }
+    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.inspect_demand(world, frames);
+        self.extract_inspected(world, frames);
+    }
+    fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        // Allocate the shared history budget only to submitted views, in dependency order.
+        let mut remaining = gpu::FOAM_LAYERS_PER_SUBMISSION;
+        for view in frames.iter().flat_map(|frame| frame.views()) {
+            if let Some(water) = self.visible.get_mut(&view.id) {
+                water.foam_layers = water.foam_layers.min(remaining);
+                remaining -= water.foam_layers;
+            }
+        }
+        let origin = world
+            .get_resource::<WorldOriginOffset3d>()
+            .copied()
+            .unwrap_or_default();
+        self.foam_poses.clear();
+        self.foam_poses.extend(
+            self.surfaces
+                .iter()
+                .map(|entry| self.foam_pose_path.capture(world, &entry.surface, origin)),
+        );
+        let elapsed = water_elapsed_from_time(
+            world,
+            frames.first().and_then(|frame| frame.captured_time()),
+        );
+        self.draws.clear();
+        if self.world_id != Some(world.id()) {
+            self.phase = WaterPhase3d::default();
+            self.elapsed = 0.0;
+        }
+        if let Some(phase) = world.get_resource::<WaterPhase3d>() {
+            self.phase = *phase;
+        } else {
+            self.phase
+                .advance_environment(elapsed - self.elapsed, self.environment.current(elapsed));
+        }
+        self.elapsed = elapsed;
         if let Some(gpu) = &mut self.gpu {
             if self.world_id == Some(world.id()) {
                 gpu.begin_frame(world);
