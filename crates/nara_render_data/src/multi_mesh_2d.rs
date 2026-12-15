@@ -332,6 +332,48 @@ impl Default for MultiMesh2d {
 }
 
 impl MultiMesh2d {
+    render_setters!(
+        with_size(size: Vec2),
+        with_normal_scale(normal_scale: f32),
+        with_layer(layer: i32),
+        with_z_order(z_order: f32),
+        with_alpha_mode(alpha_mode: AlphaMode),
+        with_lit(lit: bool),
+    );
+
+    #[must_use]
+    pub fn with_instances(mut self, instances: MultiMesh2dInstances) -> Self {
+        self.instances = instances;
+        self
+    }
+
+    #[must_use]
+    pub fn with_texture(mut self, texture: impl Into<TextureRef>) -> Self {
+        self.texture = Some(texture.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_normal_map(mut self, normal_map: impl Into<AssetSlot<ImageAsset>>) -> Self {
+        self.normal_map = Some(normal_map.into());
+        self
+    }
+
+    /// Finishes the builder with a render-layer component for spawning the entity.
+    #[must_use]
+    pub fn with_layers(
+        self,
+        layers: impl Into<crate::RenderLayers>,
+    ) -> (Self, crate::RenderLayers) {
+        (self, layers.into())
+    }
+
+    #[must_use]
+    pub fn with_visible_count(mut self, count: impl Into<Option<u32>>) -> Self {
+        self.visible_count = count.into();
+        self
+    }
+
     #[must_use]
     pub fn visible_instances(&self) -> &[MultiMesh2dInstance] {
         let all = self.instances.as_slice();

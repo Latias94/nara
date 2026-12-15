@@ -147,6 +147,15 @@ pub struct SsrSettings {
 }
 
 impl SsrSettings {
+    render_setters!(
+        with_enabled(enabled: bool),
+        with_max_steps(max_steps: u32),
+        with_thickness(thickness: f32),
+        with_max_distance(max_distance: f32),
+        with_roughness_cutoff(roughness_cutoff: f32),
+        with_intensity(intensity: f32),
+    );
+
     /// Whether this camera can contribute a screen-space reflection.
     #[must_use]
     pub fn is_active(&self) -> bool {
@@ -289,6 +298,24 @@ impl Default for PainterlySettings3d {
 }
 
 impl PainterlySettings3d {
+    render_setters!(
+        with_enabled(enabled: bool),
+        with_strength(strength: f32),
+        with_brush_radius(brush_radius: f32),
+        with_anisotropy(anisotropy: f32),
+        with_sharpness(sharpness: f32),
+        with_highlight_protection(highlight_protection: f32),
+        with_highlight_threshold(highlight_threshold: f32),
+    );
+
+    /// Sets the start and end distances for attenuation in world units.
+    #[must_use]
+    pub const fn with_distance_fade(mut self, start: f32, end: f32) -> Self {
+        self.distance_fade_start = start;
+        self.distance_fade_end = end;
+        self
+    }
+
     pub fn validate(&self) -> Result<(), ComponentCodecError> {
         validate_ranges([
             ("strength", self.strength, 0.0..=1.0),
@@ -349,6 +376,25 @@ impl Default for InkCreaseSettings3d {
 }
 
 impl InkCreaseSettings3d {
+    render_setters!(
+        with_enabled(enabled: bool),
+        with_ink_color(ink_color: Color),
+        with_opacity(opacity: f32),
+        with_thickness(thickness: f32),
+        with_depth_threshold(depth_threshold: f32),
+        with_normal_threshold(normal_threshold: f32),
+        with_depth_weight(depth_weight: f32),
+        with_crease_weight(crease_weight: f32),
+    );
+
+    /// Sets the start and end distances for attenuation in world units.
+    #[must_use]
+    pub const fn with_distance_fade(mut self, start: f32, end: f32) -> Self {
+        self.distance_fade_start = start;
+        self.distance_fade_end = end;
+        self
+    }
+
     pub fn validate(&self) -> Result<(), ComponentCodecError> {
         validate_ranges([
             ("opacity", self.opacity, 0.0..=1.0),
@@ -401,4 +447,33 @@ fn validate_distance_fade(start: f32, end: f32) -> Result<(), ComponentCodecErro
             "expected finite distances with 0 <= start < end",
         ))
     }
+}
+
+impl TaaSettings {
+    render_setters!(
+        with_enabled(enabled: bool),
+        with_blend_factor(blend_factor: f32),
+        with_variance_gamma(variance_gamma: f32),
+        with_sharpen_strength(sharpen_strength: f32),
+    );
+}
+
+impl DepthOfFieldSettings {
+    render_setters!(
+        with_enabled(enabled: bool),
+        with_focus_distance(focus_distance: f32),
+        with_aperture_f_stop(aperture_f_stop: f32),
+        with_focal_length_mm(focal_length_mm: f32),
+        with_max_blur_px(max_blur_px: f32),
+    );
+}
+
+impl MotionBlurSettings {
+    render_setters!(
+        with_enabled(enabled: bool),
+        with_shutter_scale(shutter_scale: f32),
+        with_max_blur_px(max_blur_px: f32),
+        with_sample_count(sample_count: u32),
+        with_velocity_threshold(velocity_threshold: f32),
+    );
 }

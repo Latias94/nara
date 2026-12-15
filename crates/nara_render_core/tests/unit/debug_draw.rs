@@ -17,6 +17,80 @@ use crate::{
 };
 
 use super::*;
+
+#[test]
+fn grids_are_centered_or_corner_anchored_and_bounded() {
+    let mut flat = DebugDraw2d::default();
+    flat.grid(Vec2::ONE, 2., 3, 2, Color::WHITE);
+    assert_eq!(flat.lines().len(), 7);
+    assert_eq!(
+        flat.lines()[3].points,
+        [Vec2::new(7., 1.), Vec2::new(7., 5.)]
+    );
+    let mut space = DebugDraw3d::with_max_lines(6);
+    space.grid_xz(Vec3::Y, 2., 1, Color::WHITE);
+    assert_eq!(space.lines().len(), 6);
+    assert_eq!(
+        space.lines()[2].points,
+        [Vec3::Y - 2. * Vec3::Z, Vec3::Y + 2. * Vec3::Z]
+    );
+    space.clear();
+    space.grid_xz(Vec3::ZERO, 1., u32::MAX, Color::TRANSPARENT);
+    space.grid_xz(Vec3::ZERO, f32::NAN, 3, Color::WHITE);
+    assert!(space.lines().is_empty());
+    flat.clear();
+    flat.set_max_lines(1);
+    flat.grid(Vec2::ZERO, 1., u32::MAX, u32::MAX, Color::WHITE);
+    assert_eq!(flat.lines().len(), 1);
+}
+
+#[test]
+fn arrows_cross_axes_and_polylines_keep_valid_segments() {
+    let mut flat = DebugDraw2d::default();
+    flat.cross(Vec2::ZERO, 2., Color::WHITE);
+    flat.arrow(Vec2::ZERO, Vec2::X, 2., Color::WHITE);
+    flat.polyline([Vec2::X, Vec2::NAN, Vec2::ZERO, Vec2::Y], Color::WHITE);
+    assert_eq!(flat.lines().len(), 6);
+    assert_eq!(flat.lines()[0].points, [-Vec2::X, Vec2::X]);
+    assert_eq!(flat.lines()[3].points, [0.5 * Vec2::Y, Vec2::X]);
+    let mut space = DebugDraw3d::default();
+    space.axes(Mat4::from_translation(Vec3::ONE), 2.);
+    for (index, axis) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate() {
+        assert_eq!(
+            space.lines()[index].points,
+            [Vec3::ONE, Vec3::ONE + axis * 2.]
+        );
+        assert_eq!(space.lines()[index].color, axis.extend(1.).to_array());
+    }
+    space.arrow(Vec3::ZERO, Vec3::Y, 0.25, Color::WHITE);
+    space.arrow(Vec3::ZERO, Vec3::ZERO, 0.25, Color::WHITE);
+    space.polyline([Vec3::X, Vec3::Y, Vec3::Z], Color::WHITE);
+    assert_eq!(space.lines().len(), 10);
+    assert!(
+        space.lines()[4..8]
+            .iter()
+            .all(|line| line.points[1].y == 0.75)
+    );
+}
+
+#[test]
+fn wire_geometry_uses_the_existing_box_and_reverse_z_conventions() {
+    let mut space = DebugDraw3d::default();
+    space.wire_sphere(Vec3::ONE, 2., Color::WHITE);
+    assert_eq!(space.lines().len(), 72);
+    for point in space.lines().iter().flat_map(|line| line.points) {
+        assert!((point.distance(Vec3::ONE) - 2.).abs() < 1e-5);
+    }
+    space.clear();
+    space.wire_box(Aabb3d::new(Vec3::ZERO, Vec3::ONE).unwrap(), Color::WHITE);
+    assert_eq!(space.lines().len(), 12);
+    space.clear();
+    let mapping = ViewMapping3d::new(directx::orthographic(-1., 1., -2., 2., 6., 2.)).unwrap();
+    space.frustum_from_inverse(mapping.clip_to_world_matrix(), Color::WHITE);
+    let mut reference = DebugDraw3d::default();
+    reference.frustum(mapping, 128., Color::WHITE);
+    assert_eq!(space.lines(), reference.lines());
+}
 #[cfg(feature = "wgpu")]
 use super::{
     pass::ViewDraw,

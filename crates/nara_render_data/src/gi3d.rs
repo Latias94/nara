@@ -38,6 +38,18 @@ impl Default for SsilSettings {
 }
 
 impl SsilSettings {
+    #[must_use]
+    pub fn for_quality_tier(tier: crate::RenderQualityTier) -> Self {
+        Self::default().with_quality_tier(tier)
+    }
+
+    /// Sets only the `enabled` flag, retaining the authored effect parameters.
+    #[must_use]
+    pub const fn with_quality_tier(mut self, tier: crate::RenderQualityTier) -> Self {
+        self.enabled = tier.gi_enabled();
+        self
+    }
+
     pub fn sanitized(self) -> Self {
         Self {
             enabled: self.enabled,
@@ -91,6 +103,18 @@ impl Default for SscsSettings {
 }
 
 impl SscsSettings {
+    #[must_use]
+    pub fn for_quality_tier(tier: crate::RenderQualityTier) -> Self {
+        Self::default().with_quality_tier(tier)
+    }
+
+    /// Sets only the `enabled` flag, retaining the authored effect parameters.
+    #[must_use]
+    pub const fn with_quality_tier(mut self, tier: crate::RenderQualityTier) -> Self {
+        self.enabled = tier.sscs_enabled();
+        self
+    }
+
     pub fn sanitized(self) -> Self {
         Self {
             enabled: self.enabled,
@@ -386,6 +410,18 @@ impl Default for DdgiVolume3d {
 }
 
 impl DdgiVolume3d {
+    #[must_use]
+    pub fn for_quality_tier(tier: crate::RenderQualityTier) -> Self {
+        Self::default().with_quality_tier(tier)
+    }
+
+    /// Sets only the `enabled` flag, retaining the authored effect parameters.
+    #[must_use]
+    pub const fn with_quality_tier(mut self, tier: crate::RenderQualityTier) -> Self {
+        self.enabled = tier.gi_enabled();
+        self
+    }
+
     fn validate_schema(&self) -> Result<(), ComponentCodecError> {
         validate_interval(
             "adaptive_hysteresis_strength",

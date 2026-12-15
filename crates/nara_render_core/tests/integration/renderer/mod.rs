@@ -106,6 +106,95 @@ fn gpu() -> Renderer {
 #[cfg(feature = "debug-draw")]
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn debug_draw_helpers_render_in_their_own_viewports() {
+    use nara_core::{Aabb3d, Mat4, Vec2, Vec3, ViewMapping3d, camera::rh::proj::directx};
+    use nara_render_core::{
+        DebugDraw2d, DebugDraw3d, DebugDrawPlugin, RenderFrameSourceGeneration,
+        build_image_render_frame_packet,
+        gpu::{readback_rgba8, write_rgba8_png},
+    };
+    let extent = Extent2d::new(768, 384).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let target = RenderTarget::Image(image.image());
+    let mut views = ExtractedViews::default();
+    let left = ViewportRect::new(0, 0, 384, 384).unwrap();
+    let right = ViewportRect::new(384, 0, 384, 384).unwrap();
+    views.push(ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        Entity::PLACEHOLDER,
+        target,
+        left,
+        ViewMapping2d::orthographic(Mat3::IDENTITY, 10., left).unwrap(),
+        0,
+        Some(Color::BLACK),
+    ));
+    let eye = Vec3::new(5., 4., 8.);
+    let view = nara_core::camera::rh::view::look_to_mat4(eye, -eye.normalize(), Vec3::Y);
+    let projection = directx::orthographic(-5., 5., -5., 5., 30., 0.1);
+    views.push(ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        Entity::PLACEHOLDER,
+        target,
+        right,
+        ViewMapping3d::new(projection * view).unwrap(),
+        1,
+        None,
+    ));
+    let frame = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    let mut app = App::new();
+    app.add_plugin(DebugDrawPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let grid = Color::rgb(0.08, 0.12, 0.2);
+    let mut flat = world.resource_mut::<DebugDraw2d>();
+    flat.grid(Vec2::splat(-4.), 1., 8, 8, grid);
+    flat.cross(Vec2::ZERO, 1., Color::WHITE);
+    flat.arrow(Vec2::splat(-3.), Vec2::splat(3.), 0.7, Color::ORANGE);
+    let mut space = world.resource_mut::<DebugDraw3d>();
+    space.grid_xz(Vec3::NEG_Y, 1., 3, grid);
+    space.wire_sphere(Vec3::ZERO, 1.5, Color::WHITE);
+    space.wire_box(
+        Aabb3d::new(Vec3::splat(-1.5), Vec3::splat(1.5)).unwrap(),
+        Color::ORANGE,
+    );
+    space.axes(Mat4::IDENTITY, 3.);
+    let mut renderer = gpu();
+    *renderer.passes_mut() = world.remove_non_send::<RenderPassRegistry>().unwrap();
+    renderer.passes_mut().prepare(world, &frame);
+    let (output, _) = renderer
+        .render_to_image(world, &RenderInput::capture(world, frame))
+        .unwrap();
+    let pixels = readback_rgba8(renderer.context(), output.native_texture().unwrap()).unwrap();
+    let (rgba, remainder) = pixels.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    assert_eq!(rgba.len(), (extent.width * extent.height) as usize);
+    for primary in [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]] {
+        let mut positions = rgba
+            .iter()
+            .enumerate()
+            .filter_map(|(index, pixel)| (*pixel == primary).then_some(index % 768));
+        assert!(positions.next().is_some_and(|column| column >= 384));
+        assert!(positions.all(|column| column >= 384));
+    }
+    assert!(
+        rgba.iter()
+            .enumerate()
+            .any(|(index, pixel)| index % 768 < 384 && *pixel == [255; 4])
+    );
+    if let Some(path) = std::env::var_os("NARA_DEBUG_DRAW_CAPTURE") {
+        write_rgba8_png(path, extent.width, extent.height, &pixels).unwrap();
+    }
+}
+
+#[cfg(feature = "debug-draw")]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn debug_draw_plugin_records_its_lines_in_manual_window_and_image_submissions() {
     let extent = Extent2d::new(16, 16).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();

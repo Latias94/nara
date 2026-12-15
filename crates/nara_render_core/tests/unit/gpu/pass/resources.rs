@@ -1,3 +1,4 @@
+use crate::{Extent2d, ViewportRect};
 use std::time::Duration;
 
 use super::*;

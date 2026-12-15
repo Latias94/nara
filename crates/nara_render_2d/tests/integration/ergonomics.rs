@@ -1,0 +1,67 @@
+use nara_core::{Affine2, Color, Vec2, ViewportRect};
+use nara_ecs::World;
+use nara_render_2d::{camera::CameraShot2d, prelude::*};
+use nara_render_core::RenderTarget;
+
+#[test]
+fn layered_bundles_keep_painter_order_and_entity_filters_separate() {
+    let mut world = World::new();
+    let layers = RenderLayers::layer(3);
+    let viewport = ViewportRect::new(10, 20, 640, 360).unwrap();
+    let camera = Camera2d::default()
+        .with_target(RenderTarget::PrimaryWindow)
+        .with_order(7)
+        .with_clear_color(Color::WHITE)
+        .without_clear_color()
+        .with_viewport(viewport);
+    let shot = CameraShot2d::new(Affine2::IDENTITY, &camera);
+    assert_eq!(shot, CameraShot2d::new(Affine2::IDENTITY, &camera));
+    assert_ne!(
+        shot,
+        CameraShot2d::new(Affine2::IDENTITY, &camera.with_zoom(2.))
+    );
+    assert_eq!(camera.clear_color, None);
+    assert_eq!(camera.viewport, Some(viewport));
+    let view = world.spawn(camera.with_layers(layers)).id();
+    let sprite = world
+        .spawn(
+            Sprite::default()
+                .with_size(Vec2::splat(4.))
+                .with_layer(9)
+                .with_layers(layers),
+        )
+        .id();
+    let coord = TileCoord::new(2, -1);
+    let map = world
+        .spawn(
+            Tilemap::new(Vec2::ONE)
+                .with_cell(coord, TileCell::new(TileIndex(5)))
+                .with_layers(layers),
+        )
+        .id();
+    let batch = world
+        .spawn(
+            MultiMesh2d::default()
+                .with_layer(8)
+                .with_visible_count(0)
+                .with_lit(false)
+                .with_layers(layers),
+        )
+        .id();
+    for id in [view, sprite, map, batch] {
+        assert_eq!(world.get::<RenderLayers>(id), Some(&layers));
+    }
+    assert_eq!(world.get::<Sprite>(sprite).unwrap().layer, 9);
+    assert_eq!(
+        world
+            .get::<Tilemap>(map)
+            .unwrap()
+            .get_cell(coord)
+            .unwrap()
+            .tile,
+        TileIndex(5)
+    );
+    let batch = world.get::<MultiMesh2d>(batch).unwrap();
+    assert_eq!(batch.layer, 8);
+    assert!(!batch.lit);
+}

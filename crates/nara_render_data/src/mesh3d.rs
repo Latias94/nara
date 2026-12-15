@@ -10,7 +10,72 @@ use {
     nara_ecs::World,
 };
 
-use crate::ProceduralSky;
+use crate::{Mesh3d, NotShadowCaster, NotShadowReceiver, ProceduralSky, RenderLayers};
+
+/// Spawn options for a scene mesh. Shadow exclusions are separate marker components.
+#[derive(Clone, Debug)]
+#[must_use]
+pub struct Mesh3dSpawn {
+    mesh: Mesh3d,
+    layers: Option<RenderLayers>,
+    cast_shadows: bool,
+    receive_shadows: bool,
+}
+
+impl From<Mesh3d> for Mesh3dSpawn {
+    fn from(mesh: Mesh3d) -> Self {
+        Self {
+            mesh,
+            layers: None,
+            cast_shadows: true,
+            receive_shadows: true,
+        }
+    }
+}
+
+/// Configures mesh visibility before calling [`Mesh3dSpawn::spawn`].
+pub trait Mesh3dExt: Sized + Into<Mesh3dSpawn> {
+    fn with_cast_shadows(self, enabled: bool) -> Mesh3dSpawn {
+        Mesh3dSpawn {
+            cast_shadows: enabled,
+            ..self.into()
+        }
+    }
+
+    fn with_receive_shadows(self, enabled: bool) -> Mesh3dSpawn {
+        Mesh3dSpawn {
+            receive_shadows: enabled,
+            ..self.into()
+        }
+    }
+
+    fn with_layers(self, layers: impl Into<RenderLayers>) -> Mesh3dSpawn {
+        Mesh3dSpawn {
+            layers: Some(layers.into()),
+            ..self.into()
+        }
+    }
+}
+
+impl Mesh3dExt for Mesh3d {}
+impl Mesh3dExt for Mesh3dSpawn {}
+
+impl Mesh3dSpawn {
+    /// Returns the entity for further material or transform insertion.
+    pub fn spawn(self, world: &mut nara_ecs::World) -> nara_ecs::EntityWorldMut<'_> {
+        let mut entity = world.spawn(self.mesh);
+        if let Some(layers) = self.layers {
+            entity.insert(layers);
+        }
+        if !self.cast_shadows {
+            entity.insert(NotShadowCaster);
+        }
+        if !self.receive_shadows {
+            entity.insert(NotShadowReceiver);
+        }
+        entity
+    }
+}
 
 /// Optional names for morph targets on a mesh entity or its model node, in weight index order.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Component)]

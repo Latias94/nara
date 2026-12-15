@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use nara_ecs::{Component, Entity};
-use nara_render_data::{FoliageField3dSource, FoliageSettings3d};
+use nara_render_data::{FoliageField3dSource, FoliageSettings3d, RenderQualityTier};
 use nara_scene::spatial::Transform3d;
 
 use crate::Heightfield3dAsset;
@@ -35,6 +35,57 @@ impl FoliageField3d {
     #[must_use]
     pub const fn with_terrain(mut self, terrain: Entity) -> Self {
         self.terrain = Some(terrain);
+        self
+    }
+
+    /// Scales the current High-quality baseline once. Blade density varies inversely with
+    /// the square of spacing. An explicit zero blade budget stays zero.
+    #[must_use]
+    pub fn with_quality_tier(mut self, tier: RenderQualityTier) -> Self {
+        let distance = tier.foliage_distance_scale();
+        let density = tier.foliage_density_scale();
+        self.settings.view_distance *= distance;
+        self.settings.lod_distance *= distance;
+        self.settings.shadow_distance = self.settings.shadow_distance.map(|d| d * distance);
+        self.settings.spacing /= density.sqrt();
+        self.settings.max_blades =
+            (f64::from(self.settings.max_blades) * f64::from(density)).round() as u32;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_settings(mut self, settings: FoliageSettings3d) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_max_blades(mut self, max_blades: u32) -> Self {
+        self.settings.max_blades = max_blades;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_spacing(mut self, spacing: f32) -> Self {
+        self.settings.spacing = spacing;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_view_distance(mut self, distance: f32) -> Self {
+        self.settings.view_distance = distance;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_lod_distance(mut self, distance: f32) -> Self {
+        self.settings.lod_distance = distance;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_cast_shadows(mut self, enabled: bool) -> Self {
+        self.settings.cast_shadows = enabled;
         self
     }
 

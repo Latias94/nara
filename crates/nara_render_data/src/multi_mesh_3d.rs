@@ -265,6 +265,31 @@ pub struct MultiMesh3d {
 }
 
 impl MultiMesh3d {
+    #[must_use]
+    pub fn with_visible_count(mut self, count: impl Into<Option<u32>>) -> Self {
+        self.visible_count = count.into();
+        self
+    }
+
+    render_setters!(
+        with_cast_shadows(cast_shadows: bool),
+        with_receive_shadows(receive_shadows: bool),
+        with_displacement_margin(displacement_margin: f32),
+    );
+
+    #[must_use]
+    pub fn with_layers(mut self, layers: impl Into<RenderLayerMask>) -> Self {
+        self.layers = layers.into();
+        self
+    }
+
+    /// Replaces the transitions. Call [`Self::validate`] to check authored thresholds.
+    #[must_use]
+    pub fn with_lods(mut self, lods: impl Into<Vec<MultiMeshLod3d>>) -> Self {
+        self.lods = lods.into();
+        self
+    }
+
     pub fn validate(&self) -> Result<(), ComponentCodecError> {
         if !MultiMeshLod3d::valid_levels(&self.lods) {
             return Err(ComponentCodecError::invalid_field(

@@ -12,7 +12,10 @@ use nara_ecs::{
 use nara_render_core::{ExtractedView, ViewMapping2d};
 #[cfg(feature = "wgpu")]
 use nara_render_core::{RenderTarget, RenderViewId};
-pub use nara_render_data::{LightOccluder2d, Lighting2d, PointLight2d, SpotLight2d, Unlit2d};
+pub use nara_render_data::{
+    InvalidOccluderPolygon, LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d,
+    PointLight2d, SpotLight2d, Unlit2d,
+};
 use nara_render_data::{ParallaxLayer2d, RenderLayers};
 #[cfg(test)]
 use nara_scene::spatial::Transform2d;
@@ -23,53 +26,10 @@ use crate::camera::{CameraLayers2d, parallax};
 /// Point and spot lights share this budget in each view.
 pub const MAX_LIGHTS_2D: usize = 512;
 pub(crate) const MAX_LIGHT_OCCLUDERS: usize = 128;
-const MAX_OCCLUDER_VERTICES: usize = 64;
+#[cfg(test)]
+const MAX_OCCLUDER_VERTICES: usize = LightOccluderShape2d::MAX_VERTICES;
 pub(crate) const SHADOW_OVERSCAN: f32 = 0.2;
 const MAX_HDR_CHANNEL: f32 = 65_504.0;
-
-/// Shadow settings shared by the point and spot lights on an entity.
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
-pub struct LightShadow2d {
-    pub casts_shadows: bool,
-    /// Radius of the emitter in world units. Zero produces hard shadows.
-    pub source_radius: f32,
-}
-
-impl Default for LightShadow2d {
-    fn default() -> Self {
-        Self {
-            casts_shadows: true,
-            source_radius: 0.0,
-        }
-    }
-}
-
-/// Geometry for a [`LightOccluder2d`]. Rectangles use the authored half extents.
-/// Polygon vertices are local to the entity, and the final edge closes the polygon.
-#[derive(Debug, Default, Clone, PartialEq, Component)]
-#[require(LightOccluder2d)]
-pub enum LightOccluderShape2d {
-    #[default]
-    Rect,
-    Polygon(Vec<Vec2>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("a 2D occluder polygon must be simple, finite, and have 3 to 64 vertices")]
-pub struct InvalidOccluderPolygon;
-
-impl LightOccluderShape2d {
-    /// Accepts a simple concave or convex polygon in either winding order.
-    pub fn polygon(mut vertices: Vec<Vec2>) -> Result<Self, InvalidOccluderPolygon> {
-        if vertices.len() >= 4 && vertices.first() == vertices.last() {
-            vertices.pop();
-        }
-        if !valid_polygon(&vertices) {
-            return Err(InvalidOccluderPolygon);
-        }
-        Ok(Self::Polygon(vertices))
-    }
-}
 
 /// Global fallback when a view has no authored [`Lighting2d`].
 #[derive(Debug, Default, Clone, Copy, Resource)]
@@ -214,7 +174,9 @@ fn capture_occluder(
         } else {
             vertices.as_slice()
         };
-        if !valid_polygon(vertices) || transform.affine().matrix2.determinant() == 0.0 {
+        if !LightOccluderShape2d::valid_polygon(vertices)
+            || transform.affine().matrix2.determinant() == 0.0
+        {
             return None;
         }
         let points: Arc<[Vec2]> = vertices
@@ -246,38 +208,6 @@ fn capture_occluder(
     let max = center + half_extents;
     (min.is_finite() && max.is_finite() && min.cmplt(max).all())
         .then_some(ExtractedLightOccluder2d::rect(min, max))
-}
-
-fn valid_polygon(points: &[Vec2]) -> bool {
-    if !(3..=MAX_OCCLUDER_VERTICES).contains(&points.len())
-        || points.iter().any(|point| !point.is_finite())
-    {
-        return false;
-    }
-    let origin = points[0].as_dvec2();
-    let point = |index: usize| points[index % points.len()].as_dvec2() - origin;
-    let mut area = 0.0;
-    for i in 0..points.len() {
-        let (a, b) = (point(i), point(i + 1));
-        if a == b {
-            return false;
-        }
-        area += a.perp_dot(b);
-        for j in i + 2..points.len() {
-            if i == 0 && j + 1 == points.len() {
-                continue;
-            }
-            let (c, d) = (point(j), point(j + 1));
-            if a.min(b).cmple(c.max(d)).all()
-                && c.min(d).cmple(a.max(b)).all()
-                && (b - a).perp_dot(c - a) * (b - a).perp_dot(d - a) <= 0.0
-                && (d - c).perp_dot(a - c) * (d - c).perp_dot(b - c) <= 0.0
-            {
-                return false;
-            }
-        }
-    }
-    area != 0.0
 }
 
 /// A point light captured in world space.

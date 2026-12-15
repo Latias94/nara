@@ -349,6 +349,21 @@ impl PartialEq for Tilemap {
 }
 
 impl Tilemap {
+    /// Finishes the builder with a render-layer component for spawning the entity.
+    #[must_use]
+    pub fn with_layers(
+        self,
+        layers: impl Into<crate::RenderLayers>,
+    ) -> (Self, crate::RenderLayers) {
+        (self, layers.into())
+    }
+    /// Adds or replaces a cell using the usual chunk invalidation path.
+    #[must_use]
+    pub fn with_cell(mut self, coord: TileCoord, cell: TileCell) -> Self {
+        self.set_cell(coord, cell);
+        self
+    }
+
     #[must_use]
     pub fn new(tile_size: Vec2) -> Self {
         Self {

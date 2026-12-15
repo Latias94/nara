@@ -2,6 +2,8 @@
 mod camera_extraction;
 #[cfg(feature = "animation")]
 mod clip;
+#[cfg(feature = "sprite-render")]
+mod ergonomics;
 #[cfg(feature = "material")]
 mod generation_workflow;
 #[cfg(feature = "material")]

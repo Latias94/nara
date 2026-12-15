@@ -22,6 +22,21 @@ use nara_scene::{
 #[derive(Debug, Default)]
 pub struct Render3dCorePlugin;
 
+/// Standalone 3D stack for an app without asset, spatial or shared renderer plugins.
+/// Hosts that already supply these dependencies can install [`Render3dCorePlugin`] directly.
+#[derive(Debug, Default)]
+pub struct Render3dPlugins;
+
+impl nara_app::PluginGroup for Render3dPlugins {
+    fn build(self) -> nara_app::PluginGroupBuilder {
+        nara_app::PluginGroupBuilder::new()
+            .add(nara_asset::AssetPlugin)
+            .add(nara_scene::spatial::Spatial3dPlugin)
+            .add_default::<nara_render_core::RenderPlugin>()
+            .add(Render3dCorePlugin)
+    }
+}
+
 use crate::RENDER_3D_CORE_PLUGIN_ID;
 
 /// The stock `Outline3d` composite, configured by [`OutlineSettings3d`].

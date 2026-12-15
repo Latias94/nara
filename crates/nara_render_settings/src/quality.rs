@@ -1,8 +1,10 @@
+use crate::GpuDrivenConfig;
+use nara_ecs::Resource;
 use std::{fmt, str::FromStr};
 
 /// Preset for applications to scale their render settings explicitly, relative to High.
 /// Parsing a preset does not change a camera or install any effects.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Resource)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RenderQualityTier {
     Low,
@@ -17,7 +19,7 @@ pub enum RenderQualityTier {
 pub struct ParseRenderQualityError;
 impl fmt::Display for RenderQualityTier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.label())
+        f.write_str(self.as_str())
     }
 }
 impl FromStr for RenderQualityTier {
@@ -27,62 +29,102 @@ impl FromStr for RenderQualityTier {
     }
 }
 impl RenderQualityTier {
-    pub fn parse(s: &str) -> Option<Self> {
-        [Self::Low, Self::Medium, Self::High, Self::Ultra]
-            .into_iter()
-            .find(|tier| tier.label().eq_ignore_ascii_case(s.trim()))
+    /// Presets ordered by increasing rendering cost.
+    pub const ALL: [Self; 4] = [Self::Low, Self::Medium, Self::High, Self::Ultra];
+
+    /// Replaces the two culling thresholds, preserving the requested submission mode and shadow path.
+    #[must_use]
+    pub const fn apply_to_gpu_driven(self, config: GpuDrivenConfig) -> GpuDrivenConfig {
+        config
+            .with_min_screen_pixels(self.min_screen_pixels())
+            .with_shadow_min_texels(self.shadow_min_texels())
     }
-    const fn label(self) -> &'static str {
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|tier| tier.as_str().eq_ignore_ascii_case(s.trim()))
+    }
+    /// Lowercase spelling accepted by `FromStr`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         ["low", "medium", "high", "ultra"][self as usize]
     }
+
+    /// Multiplier for each side of a shadow cascade or local atlas tile.
     #[must_use]
     pub const fn shadow_resolution_scale(self) -> f32 {
         [0.5, 0.75, 1., 2.][self as usize]
     }
+
+    /// Multiplier for the directional shadow range in world units.
     #[must_use]
     pub const fn shadow_distance_scale(self) -> f32 {
         [0.5, 0.75, 1., 1.5][self as usize]
     }
+
+    /// Multiplier for each dimension of the cloud and godray render targets.
     #[must_use]
     pub const fn cloud_resolution_scale(self) -> f32 {
         [0.5, 0.75, 1., 1.5][self as usize]
     }
+
+    /// Multiplier for the cloud and godray marching step counts.
     #[must_use]
     pub const fn cloud_step_scale(self) -> f32 {
         [0.5, 0.75, 1., 1.5][self as usize]
     }
+
+    /// Multiplier for foliage visibility and LOD distances.
     #[must_use]
     pub const fn foliage_distance_scale(self) -> f32 {
         [0.5, 0.75, 1., 1.25][self as usize]
     }
+
+    /// Blades per unit area relative to High. Divide spacing by the square root of this value.
     #[must_use]
     pub const fn foliage_density_scale(self) -> f32 {
         [0.35, 0.65, 1., 1.25][self as usize]
     }
+
+    /// Multiplier for each dimension of a reflection target.
     #[must_use]
     pub const fn reflection_resolution_scale(self) -> f32 {
         [0.5, 0.75, 1., 1.5][self as usize]
     }
+
+    /// Multiplier for each axis of the volumetric fog grid.
     #[must_use]
     pub const fn fog_grid_scale(self) -> f32 {
         [0.5, 0.75, 1., 1.25][self as usize]
     }
+
+    /// Use half-sized ambient occlusion buffers on Low and Medium.
     #[must_use]
     pub const fn gtao_half_resolution(self) -> bool {
         matches!(self, Self::Low | Self::Medium)
     }
+
+    /// Enable indirect lighting on High and Ultra.
     #[must_use]
     pub const fn gi_enabled(self) -> bool {
         matches!(self, Self::High | Self::Ultra)
     }
+
+    /// Enable screen-space contact shadows on Medium and above.
     #[must_use]
     pub const fn sscs_enabled(self) -> bool {
         !matches!(self, Self::Low)
     }
+
+    /// Minimum projected diameter in physical pixels. Zero disables size culling.
     #[must_use]
     pub const fn min_screen_pixels(self) -> f32 {
         [2.0, 1.25, 0.75, 0.0][self as usize]
     }
+
+    /// Minimum shadow diameter in texels. Zero disables size culling.
     #[must_use]
     pub const fn shadow_min_texels(self) -> f32 {
         [3.0, 2.0, 1.25, 0.0][self as usize]
@@ -97,4 +139,23 @@ fn tier_round_trip() {
     }
     assert_eq!(RenderQualityTier::parse(" MEDIUM "), Some(Medium));
     assert!(Low.gtao_half_resolution() && !High.gtao_half_resolution());
+}
+
+#[test]
+fn tiers_are_resources_and_preserve_submission_choices() {
+    use crate::GpuDrivenMode;
+    fn resource<T: Resource>() {}
+    resource::<RenderQualityTier>();
+    assert_eq!(
+        RenderQualityTier::ALL.map(RenderQualityTier::as_str),
+        ["low", "medium", "high", "ultra"]
+    );
+    let config = GpuDrivenConfig::new(GpuDrivenMode::CpuDirect).with_shadow_indirect(false);
+    for tier in RenderQualityTier::ALL {
+        let scaled = tier.apply_to_gpu_driven(config);
+        assert_eq!(scaled.mode, config.mode);
+        assert!(!scaled.shadow_indirect);
+        assert_eq!(scaled.min_screen_pixels, tier.min_screen_pixels());
+        assert_eq!(scaled.shadow_min_texels, tier.shadow_min_texels());
+    }
 }

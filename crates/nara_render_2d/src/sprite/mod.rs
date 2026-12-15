@@ -74,6 +74,19 @@ impl Default for Sprite {
 }
 
 impl Sprite {
+    /// Finishes the builder with a render-layer component for spawning the entity.
+    #[must_use]
+    pub fn with_layers(
+        self,
+        layers: impl Into<crate::RenderLayers>,
+    ) -> (Self, crate::RenderLayers) {
+        (self, layers.into())
+    }
+    #[must_use]
+    pub const fn with_size(self, size: Vec2) -> Self {
+        self.rect(size)
+    }
+
     /// Sets the full sprite size in local scene units.
     #[must_use]
     pub const fn rect(mut self, size: Vec2) -> Self {

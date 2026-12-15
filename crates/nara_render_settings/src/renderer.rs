@@ -165,12 +165,7 @@ impl GpuDrivenConfig {
 
     #[must_use]
     pub const fn for_quality_tier(tier: crate::RenderQualityTier) -> Self {
-        Self {
-            mode: GpuDrivenMode::Auto,
-            min_screen_pixels: tier.min_screen_pixels(),
-            shadow_min_texels: tier.shadow_min_texels(),
-            shadow_indirect: true,
-        }
+        tier.apply_to_gpu_driven(Self::new(GpuDrivenMode::Auto))
     }
 
     #[must_use]

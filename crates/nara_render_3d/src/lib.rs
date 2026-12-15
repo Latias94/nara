@@ -90,7 +90,9 @@ pub use nara_ibl_3d::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d
 #[cfg(feature = "runtime")]
 pub use nara_render_core::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes, ViewDraws};
 #[cfg(feature = "runtime")]
-pub use nara_render_data::{AlphaMode, BlendMode, StandardMaterial, TextureRef};
+pub use nara_render_data::{
+    AlphaMode, BlendMode, Mesh3dExt, Mesh3dSpawn, RenderQualityTier, StandardMaterial, TextureRef,
+};
 #[cfg(feature = "runtime")]
 pub const RENDER_3D_CORE_PLUGIN_ID: nara_app::PluginId =
     nara_app::PluginId::new("nara.render.3d.core");
@@ -140,7 +142,9 @@ pub use nara_render_data::{
 #[cfg(feature = "wgpu")]
 pub use nara_scene::components::MeshColliderMode;
 #[cfg(feature = "wgpu")]
-pub use plugin::{Render3dCorePlugin, SELECTION_OUTLINE_3D_PASS_ID, selection_outline_3d};
+pub use plugin::{
+    Render3dCorePlugin, Render3dPlugins, SELECTION_OUTLINE_3D_PASS_ID, selection_outline_3d,
+};
 #[cfg(feature = "wgpu")]
 pub use reflection_probe::ReflectionProbe3d;
 #[cfg(feature = "wgpu")]
@@ -176,17 +180,18 @@ pub mod prelude {
         GtaoSettings, IrradianceProbe3d, IrradianceSh3d, LightCookie3d, Lightmap3d,
         Lightmap3dSource, LightmapAtlas3d, LightmapPageLayout, LightmapUvRect, LightmapUvSet,
         LodGroup3d, LodLevel3d, LodSettings3d, LodState, Material3d, Material3dOptions,
-        Material3dShaderAsset, MaterialInstanceData3d, MaterialLayoutTier, Mesh3d,
-        MeshColliderMode, ModelAnimations, ModelNode3d, ModelScene3d, ModelSceneOverrides,
-        MorphTargetNames3d, MotionVectors3d, MultiMesh3d, MultiMesh3dInstance,
+        Material3dShaderAsset, MaterialInstanceData3d, MaterialLayoutTier, Mesh3d, Mesh3dExt,
+        Mesh3dSpawn, MeshColliderMode, ModelAnimations, ModelNode3d, ModelScene3d,
+        ModelSceneOverrides, MorphTargetNames3d, MotionVectors3d, MultiMesh3d, MultiMesh3dInstance,
         MultiMesh3dInstances, MultiMeshLod3d, NotShadowCaster, NotShadowReceiver, Outline3d,
         PointLight, ProceduralSky, ProjectedLightMask, ReflectionCapture3d, ReflectionCaptureMode,
-        ReflectionProbe3d, Render3dCorePlugin, Render3dShared, RenderFeature3d,
+        ReflectionProbe3d, Render3dCorePlugin, Render3dPlugins, Render3dShared, RenderFeature3d,
         RenderFeature3dAppExt, RenderFeature3dCascades, RenderFeature3dLighting,
         RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView, RenderLayers,
-        SELECTION_OUTLINE_3D_PASS_ID, ShadowBias3d, ShadowConfig3d, ShadowLodPolicy, SkinnedMesh,
-        Skybox, SpotLight, TemporalJitter3d, TextureRef, ViewBlackboard, ViewFrameContext3d,
-        ViewMetadata, ViewTemporalContext, WindField3d, geometry, set_weight_by_name,
+        RenderQualityTier, SELECTION_OUTLINE_3D_PASS_ID, ShadowBias3d, ShadowConfig3d,
+        ShadowLodPolicy, SkinnedMesh, Skybox, SpotLight, TemporalJitter3d, TextureRef,
+        ViewBlackboard, ViewFrameContext3d, ViewMetadata, ViewTemporalContext, WindField3d,
+        geometry, set_weight_by_name,
     };
     #[cfg(feature = "runtime")]
     pub use crate::{

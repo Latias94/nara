@@ -5,6 +5,12 @@ use nara_asset::{
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFlags, ImageFormat},
 };
 
+mod metrics;
+mod shadow;
+mod temporal;
+pub use metrics::{OffscreenDurationSummary, WgpuNativeWorkStats};
+pub use shadow::{ShadowBias3d, ShadowConfig3d};
+pub use temporal::{ViewTemporalCamera, ViewTemporalCuts};
 mod quality;
 mod renderer;
 pub use renderer::*;

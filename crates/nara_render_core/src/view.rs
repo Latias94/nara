@@ -594,8 +594,7 @@ impl ExtractedView {
     /// Projects a 3D point to physical pixels and reverse-Z depth.
     #[must_use]
     pub fn world_to_viewport_3d(&self, point: Vec3) -> Option<Vec3> {
-        let clip = self.mapping_3d()?.project(point)?;
-        Some(viewport_clip_to_physical(self.viewport, clip.truncate()).extend(clip.z))
+        world_to_viewport_3d(self.mapping_3d()?, self.viewport, point)
     }
 
     #[must_use]
@@ -603,6 +602,17 @@ impl ExtractedView {
         self.mapping_3d()?
             .ray(viewport_physical_to_clip(self.viewport, point)?)
     }
+}
+
+/// Projects through a resolved camera mapping into physical pixels and reverse-Z depth.
+#[must_use]
+pub fn world_to_viewport_3d(
+    mapping: ViewMapping3d,
+    viewport: ViewportRect,
+    point: Vec3,
+) -> Option<Vec3> {
+    let clip = mapping.project(point)?;
+    Some(viewport_clip_to_physical(viewport, clip.truncate()).extend(clip.z))
 }
 
 /// Converts target physical pixels to clip space without clamping points outside the viewport.

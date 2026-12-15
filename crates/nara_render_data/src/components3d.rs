@@ -142,6 +142,24 @@ impl Default for GtaoSettings {
 
 impl GtaoSettings {
     #[must_use]
+    pub fn for_quality_tier(tier: crate::RenderQualityTier) -> Self {
+        Self::default().with_quality_tier(tier)
+    }
+
+    /// Sets only the `half_resolution` flag, retaining the authored effect parameters.
+    #[must_use]
+    pub const fn with_quality_tier(mut self, tier: crate::RenderQualityTier) -> Self {
+        self.half_resolution = tier.gtao_half_resolution();
+        self
+    }
+    render_setters!(
+        with_half_resolution(half_resolution: bool),
+        with_enabled(enabled: bool),
+        with_radius(radius: f32),
+        with_intensity(intensity: f32),
+    );
+
+    #[must_use]
     pub const fn is_active(self) -> bool {
         self.enabled
             && self.radius.is_finite()
