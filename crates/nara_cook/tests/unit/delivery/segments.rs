@@ -744,7 +744,7 @@ fn cook_snapshot_shares_readers_and_excludes_writers() {
 fn web_files_follow_static_file_permissions_and_cook_stays_private() {
     use std::os::unix::fs::PermissionsExt;
     let project = tempfile::tempdir().unwrap();
-    let output = super::super::web::staging_directory(project.path()).unwrap();
+    let output = crate::process::private_tempdir_in(project.path(), ".nara-export-").unwrap();
     let path = output.path();
     fs::write(path.join("index.html"), b"html").unwrap();
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;

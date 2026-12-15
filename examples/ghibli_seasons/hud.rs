@@ -333,6 +333,7 @@ mod tests {
             target,
             Extent2d::new(640, 360).unwrap(),
             SeasonController::default(),
+            crate::ShowcaseQuality::default(),
             false,
         )?;
         install_hud(builder.app_mut())?;

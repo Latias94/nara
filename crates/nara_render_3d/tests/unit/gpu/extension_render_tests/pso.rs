@@ -273,11 +273,14 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
     };
     let mut pass = Gpu3dPass::default();
     let ready = Rc::new(Cell::new(false));
+    let waker: Rc<std::cell::RefCell<Option<std::task::Waker>>> = Rc::default();
     let completion = Rc::clone(&ready);
-    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(poll_fn(move |_| {
+    let completion_waker = Rc::clone(&waker);
+    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(poll_fn(move |cx| {
         if completion.get() {
             Poll::Ready(Ok(()))
         } else {
+            *completion_waker.borrow_mut() = Some(cx.waker().clone());
             Poll::Pending
         }
     })));
@@ -301,6 +304,11 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
         "{expanded:?}"
     );
     ready.set(true);
+    waker
+        .borrow_mut()
+        .take()
+        .expect("validation registered a waker")
+        .wake();
     let complete = pass
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
         .unwrap();
@@ -336,13 +344,16 @@ fn startup_prewarm_keeps_polling_an_expanded_target_until_validation_settles() {
     pass.set_pso_manifest(manifest, &source);
     let ready = Rc::new(Cell::new(false));
     let settled = Rc::new(Cell::new(false));
+    let waker: Rc<std::cell::RefCell<Option<std::task::Waker>>> = Rc::default();
     let release = Rc::clone(&ready);
     let observed = Rc::clone(&settled);
-    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(poll_fn(move |_| {
+    let release_waker = Rc::clone(&waker);
+    pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(poll_fn(move |cx| {
         if release.get() {
             observed.set(true);
             Poll::Ready(Ok(()))
         } else {
+            *release_waker.borrow_mut() = Some(cx.waker().clone());
             Poll::Pending
         }
     })));
@@ -354,6 +365,11 @@ fn startup_prewarm_keeps_polling_an_expanded_target_until_validation_settles() {
         pass.prewarm_startup(&gpu).unwrap();
     }
     ready.set(true);
+    waker
+        .borrow_mut()
+        .take()
+        .expect("validation registered a waker")
+        .wake();
     pass.prewarm_startup(&gpu).unwrap();
     assert!(settled.get());
 }

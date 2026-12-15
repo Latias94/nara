@@ -169,7 +169,12 @@ impl Campaign {
         }
     }
 
-    #[cfg(all(not(target_arch = "wasm32"), test))]
+    #[cfg(all(
+        test,
+        feature = "simulation",
+        feature = "source",
+        not(target_arch = "wasm32")
+    ))]
     pub(crate) fn flush_save_blocking(&mut self) {
         if let Some(save) = &mut self.save {
             let _ = save.flush_blocking();
@@ -524,10 +529,8 @@ mod tests {
                 },
             )
             .unwrap();
-        let mut slot = ManagedSaveSlot::with_store_blocking(
-            config.clone(),
-            SaveStore::with_backend(backend),
-        );
+        let mut slot =
+            ManagedSaveSlot::with_store_blocking(config.clone(), SaveStore::with_backend(backend));
         let invalid = WrongSchema {
             label: "invalid".into(),
         };
@@ -574,10 +577,8 @@ mod tests {
             sector_two_best_ms: Some(9_000),
         };
         store.save(key, &baseline).unwrap();
-        let mut slot = ManagedSaveSlot::with_store_blocking(
-            config.clone(),
-            SaveStore::with_backend(backend),
-        );
+        let mut slot =
+            ManagedSaveSlot::with_store_blocking(config.clone(), SaveStore::with_backend(backend));
         let better = SaveSnapshot {
             sector_one_best_ms: Some(4_000),
             sector_two_best_ms: Some(7_000),

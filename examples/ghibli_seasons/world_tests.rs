@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 fn build(world: &mut World) -> DemoResult<()> {
     let start = Instant::now();
     let c = SeasonController::default().climate();
+    world.insert_resource(crate::ShowcaseQuality::default());
     world.insert_resource(EnvironmentHistory3d::new(c.to_environment_frame()));
     materials::build_material_palette(world, &c)?;
     eprintln!("palette {:?}", start.elapsed());
     let mut rig =
         WaterPlanarReflectionRig3d::create(world, Vec3::ZERO, Y, Extent2d::new(480, 270).unwrap())?;
-    terrain_river::spawn_terrain_and_river(world, &mut rig, &c)?;
+    terrain_river::spawn_terrain_and_river(world, Some(&mut rig), &c)?;
     world.spawn(rig);
     eprintln!("terrain {:?}", start.elapsed());
     spawn_architecture(world, &c)?;
