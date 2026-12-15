@@ -7,7 +7,7 @@ use nara_render_core::material::{validate_id, validate_name};
 use super::{
     Material3d, Material3dOptions, MaterialBindingError, MaterialBindings, MaterialBuildError,
 };
-use nara_render_data::StandardMaterial;
+use crate::StandardMaterial;
 
 const FIRST_TEXTURE_BINDING: u32 = 4;
 

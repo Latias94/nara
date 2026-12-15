@@ -2781,6 +2781,7 @@ dependencies = [
  "nara_project",
  "nara_reflect",
  "nara_scene",
+ "nara_ui",
  "serde",
  "serde_json",
  "tempfile",
@@ -3311,7 +3312,6 @@ dependencies = [
  "thiserror 2.0.21",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wesl",
  "wgpu",
 ]
 
@@ -3320,6 +3320,7 @@ name = "nara_render_data"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "nara_animation",
  "nara_app",
  "nara_asset",
  "nara_core",
@@ -3403,7 +3404,9 @@ dependencies = [
 name = "nara_shader_build"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "naga",
+ "thiserror 2.0.21",
  "wesl",
 ]
 
@@ -3452,6 +3455,7 @@ dependencies = [
  "swash",
  "tempfile",
  "thiserror 2.0.21",
+ "tracing",
  "ttf-parser",
  "wgpu",
 ]

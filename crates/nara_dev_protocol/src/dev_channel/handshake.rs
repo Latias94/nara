@@ -80,9 +80,7 @@ fn advance(
                     })
                     .min_by_key(|(_, existing)| existing.received)
                     .map(|(index, _)| index);
-                let Some(index) = evict_index else {
-                    return None;
-                };
+                let index = evict_index?;
                 pending.remove(index);
             }
             pending.push_back(peer);
@@ -158,7 +156,9 @@ pub(super) fn authenticate_host(
             Err(error)
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
                 ) => {}
             Err(error) => return Err(error),
         }
@@ -188,8 +188,8 @@ fn matches_proof(handshake: &[u8; HANDSHAKE_BYTES], expected: &[u8; PROOF_BYTES]
     let mut expected_padded = [0u8; blake3::OUT_LEN];
     expected_padded[..MAGIC.len()].copy_from_slice(MAGIC);
     expected_padded[MAGIC.len()..HANDSHAKE_BYTES].copy_from_slice(expected);
-    let matches = blake3::Hash::from_bytes(presented_padded)
-        == blake3::Hash::from_bytes(expected_padded);
+    let matches =
+        blake3::Hash::from_bytes(presented_padded) == blake3::Hash::from_bytes(expected_padded);
     zeroize_bytes(&mut presented_padded);
     zeroize_bytes(&mut expected_padded);
     matches

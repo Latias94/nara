@@ -152,13 +152,7 @@ fn cooked_material_accepts_raw_matrix_bytes_without_a_typed_layout() {
     let shader = Material3dShaderAsset::from_cooked(&bytes).unwrap();
     let mut material = Material3d::from_cooked(&shader);
     assert_eq!(material.digest(), shader.compiled().digest());
-    #[rustfmt::skip]
-    let matrix = [
-        1.0_f32, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
-    ];
+    let matrix = nara_core::Mat4::IDENTITY.to_cols_array();
     material.set_uniform(&matrix).unwrap();
     let initial = material.material_gen();
     material

@@ -365,8 +365,7 @@ impl FileSaveBackend {
     ) -> Result<Option<LoadedSaveSlot>, SaveError> {
         let path = self.path(key, SLOT_SUFFIX);
         let record = self.read_existing(&path)?;
-        Ok(record
-            .map(|record| record.into_loaded(self.capabilities(), SaveLocation::File(path))))
+        Ok(record.map(|record| record.into_loaded(self.capabilities(), SaveLocation::File(path))))
     }
 
     pub(super) fn commit_sync(

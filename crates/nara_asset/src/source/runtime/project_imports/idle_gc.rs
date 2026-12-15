@@ -1,7 +1,6 @@
 use std::{
     sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        Mutex, PoisonError,
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -14,7 +13,6 @@ const IDLE_INTERVAL: Duration = Duration::from_secs(1);
 
 struct Worker {
     sender: SyncSender<()>,
-    shutdown: Arc<AtomicBool>,
     handle: JoinHandle<()>,
 }
 
@@ -29,26 +27,19 @@ impl IdleCacheGc {
                 Ok(()) | Err(TrySendError::Full(())) => return,
                 Err(TrySendError::Disconnected(())) => {
                     if let Some(dead) = worker.take() {
-                        dead.shutdown.store(true, Ordering::Release);
                         let _ = dead.handle.join();
                     }
                 }
             }
         }
         let (sender, receiver) = mpsc::sync_channel(1);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let worker_shutdown = Arc::clone(&shutdown);
         let cache = cache.clone();
         if let Ok(handle) = thread::Builder::new()
             .name("nara-import-cache-gc".into())
-            .spawn(move || sweep_when_idle(&cache, receiver, &worker_shutdown, IDLE_INTERVAL))
+            .spawn(move || sweep_when_idle(&cache, receiver, IDLE_INTERVAL))
         {
             let _ = sender.try_send(());
-            *worker = Some(Worker {
-                sender,
-                shutdown,
-                handle,
-            });
+            *worker = Some(Worker { sender, handle });
         }
     }
 }
@@ -61,32 +52,25 @@ impl Drop for IdleCacheGc {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
         {
-            worker.shutdown.store(true, Ordering::Release);
             drop(worker.sender);
             let _ = worker.handle.join();
         }
     }
 }
 
-fn sweep_when_idle(
-    cache: &ImportCache,
-    requests: Receiver<()>,
-    shutdown: &AtomicBool,
-    idle: Duration,
-) {
+fn sweep_when_idle(cache: &ImportCache, requests: Receiver<()>, idle: Duration) {
     let policy = ImportCacheGcPolicy::default();
-    while !shutdown.load(Ordering::Acquire) && requests.recv().is_ok() {
+    while requests.recv().is_ok() {
         loop {
-            if shutdown.load(Ordering::Acquire) {
-                return;
-            }
             match requests.recv_timeout(idle) {
                 Ok(()) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => {
+                    // Flush one non-blocking sweep on shutdown so uncontended caches prune
+                    // expired entries without ever stalling drop on a contended lock.
+                    let _ = cache.try_prune(policy);
+                    return;
+                }
                 Err(RecvTimeoutError::Timeout) => {
-                    if shutdown.load(Ordering::Acquire) {
-                        return;
-                    }
                     if !matches!(cache.try_prune(policy), Ok(None)) {
                         break;
                     }

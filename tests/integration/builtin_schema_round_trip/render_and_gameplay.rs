@@ -559,12 +559,20 @@ schema_test!(
             layers: vec![
                 TerrainLayer3d {
                     roughness: 0.3,
-                    base_color_texture: Some(
-                        AssetProductRef::named(heightfield(), "base-color").unwrap()
+                    albedo_texture: Some(
+                        AssetProductRef::named(heightfield(), "base-color")
+                            .unwrap()
+                            .into(),
                     ),
-                    normal_texture: Some(AssetProductRef::named(heightfield(), "normal").unwrap()),
-                    roughness_ao_texture: Some(
-                        AssetProductRef::named(heightfield(), "roughness-ao").unwrap()
+                    normal_texture: Some(
+                        AssetProductRef::named(heightfield(), "normal")
+                            .unwrap()
+                            .into(),
+                    ),
+                    ao_roughness_height_texture: Some(
+                        AssetProductRef::named(heightfield(), "roughness-ao")
+                            .unwrap()
+                            .into(),
                     ),
                     uv_scale: 0.4,
                     triplanar_blend_sharpness: 6.0,

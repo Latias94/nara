@@ -2246,3 +2246,280 @@ export component Hud() {
     assert_eq!(texts, [Some("STATIC"), Some("PRODUCTION PBR")]);
     assert!(document.draw_list().glyphs().len() >= 18);
 }
+
+#[test]
+fn live_cancel_and_rejected_commit_preserve_newer_ecs_mutations() {
+    #[derive(Resource, UiBindable)]
+    struct Knob {
+        level: u8,
+    }
+
+    for (external, reject_commit, expected_level, expected_outcome) in [
+        (false, false, 10, Ok(true)),
+        (true, false, 70, Err(UiCommitError::ConflictingLiveEdit)),
+        (true, true, 70, Err(UiCommitError::ConflictingLiveEdit)),
+    ] {
+        let mut app = App::new();
+        let ui = mount(&mut app);
+        declare_path(&mut app, ui, "level", PathOrigin::Host);
+        app.insert_resource(Knob { level: 10 })
+            .unwrap()
+            .bind_ui_resource_with_mode::<Knob>(ui, "", UiLivePreviewMode::Live)
+            .unwrap();
+        let tx = TransactionId::allocate();
+        let send = |app: &mut App, phase, level| {
+            send_edit(
+                app,
+                ui,
+                "level",
+                tx,
+                phase,
+                EditMode::Absolute(UiValue::I64(level)),
+            )
+        };
+        send(&mut app, EditPhase::Begin, 10);
+        send(&mut app, EditPhase::Live, 20);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(app.world().resource::<Knob>().level, 20);
+
+        if external {
+            app.world_mut().unwrap().resource_mut::<Knob>().level = 70;
+            app.update_with_delta(Duration::ZERO).unwrap();
+            assert_eq!(app.world().resource::<Knob>().level, 70);
+        }
+
+        let mut outcomes = app
+            .world()
+            .resource::<Messages<UiTransactionOutcome>>()
+            .get_cursor_current();
+        if reject_commit {
+            send(&mut app, EditPhase::Commit, 300);
+        } else {
+            send(&mut app, EditPhase::Cancel, 10);
+        }
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(app.world().resource::<Knob>().level, expected_level);
+        assert_eq!(
+            value(&app, ui, "level"),
+            Some(UiValue::I64(i64::from(expected_level)))
+        );
+        let terminal = outcomes
+            .read(app.world().resource::<Messages<UiTransactionOutcome>>())
+            .map(|entry| (entry.transaction, entry.phase, entry.outcome.clone()))
+            .collect::<Vec<_>>();
+        let phase = if reject_commit {
+            UiEditPhase::Commit
+        } else {
+            UiEditPhase::Cancel
+        };
+        assert_eq!(terminal, [(tx, phase, expected_outcome)]);
+    }
+}
+
+#[test]
+fn live_vector_channel_cancel_guards_own_channel_while_allowing_sibling_edits() {
+    let mut app = App::new();
+    let ui = mount(&mut app);
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn(BoundPoint([2.0, 3.0, 4.0]))
+        .id();
+    app.bind_ui_component_with_mode::<BoundPoint>(ui, entity, "hud", UiLivePreviewMode::Live)
+        .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let (surface, path) = {
+        let document = app.world().non_send::<Ui>().document(ui).unwrap();
+        let path = document.data().find_path("hud.point").unwrap();
+        (document.tree().surface_origin(document.root()), path)
+    };
+    let send = |app: &mut App, tx, phase, mode| {
+        app.world_mut()
+            .unwrap()
+            .write_message(UiActionEvent {
+                ui,
+                name: None,
+                action: channel_edit(surface, path, tx, phase, mode),
+            })
+            .unwrap();
+    };
+
+    // Editing Y externally does not conflict with an active X-channel preview.
+    let tx_ok = TransactionId::allocate();
+    send(
+        &mut app,
+        tx_ok,
+        EditPhase::Begin,
+        EditMode::RelativeDelta(0.0),
+    );
+    send(
+        &mut app,
+        tx_ok,
+        EditPhase::Live,
+        EditMode::Absolute(UiValue::F64(10.0)),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().get::<BoundPoint>(entity).unwrap().0,
+        [10.0, 3.0, 4.0]
+    );
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<BoundPoint>(entity)
+        .unwrap()
+        .0[1] = 99.0;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    send(
+        &mut app,
+        tx_ok,
+        EditPhase::Cancel,
+        EditMode::Absolute(UiValue::F64(2.0)),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().get::<BoundPoint>(entity).unwrap().0,
+        [2.0, 99.0, 4.0]
+    );
+
+    // Editing X externally conflicts with an active X-channel preview and preserves the ECS value.
+    let tx_conflict = TransactionId::allocate();
+    send(
+        &mut app,
+        tx_conflict,
+        EditPhase::Begin,
+        EditMode::RelativeDelta(0.0),
+    );
+    send(
+        &mut app,
+        tx_conflict,
+        EditPhase::Live,
+        EditMode::Absolute(UiValue::F64(15.0)),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<BoundPoint>(entity)
+        .unwrap()
+        .0[0] = 55.0;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    send(
+        &mut app,
+        tx_conflict,
+        EditPhase::Cancel,
+        EditMode::Absolute(UiValue::F64(2.0)),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().get::<BoundPoint>(entity).unwrap().0,
+        [55.0, 99.0, 4.0]
+    );
+}
+
+#[test]
+fn live_disabled_entity_cancel_preserves_external_change_and_superseding_begin_recovers() {
+    let mut app = App::new();
+    let ui = mount_scalar_slider(&mut app);
+    let entity = app.world_mut().unwrap().spawn(ScalarSlider(0.25)).id();
+    app.bind_ui_component_with_mode::<ScalarSlider>(ui, entity, "", UiLivePreviewMode::Live)
+        .unwrap();
+    let tx1 = TransactionId::allocate();
+    let send = |app: &mut App, tx, phase, gain| {
+        send_edit(
+            app,
+            ui,
+            "gain",
+            tx,
+            phase,
+            EditMode::Absolute(UiValue::F64(gain)),
+        )
+    };
+    send(&mut app, tx1, EditPhase::Begin, 0.25);
+    send(&mut app, tx1, EditPhase::Live, 0.8);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().get::<ScalarSlider>(entity).unwrap().0, 0.8);
+
+    // Disable entity and externally mutate it while disabled: Cancel must preserve 0.5.
+    {
+        let world = app.world_mut().unwrap();
+        world.entity_mut(entity).insert(Disabled);
+        world.get_mut::<ScalarSlider>(entity).unwrap().0 = 0.5;
+    }
+    send(&mut app, tx1, EditPhase::Cancel, 0.25);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().get::<ScalarSlider>(entity).unwrap().0, 0.5);
+
+    // Re-enable and start a preview, mutate externally, then supersede with a fresh Begin.
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .remove::<Disabled>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let tx2 = TransactionId::allocate();
+    send(&mut app, tx2, EditPhase::Begin, 0.5);
+    send(&mut app, tx2, EditPhase::Live, 0.7);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<ScalarSlider>(entity)
+        .unwrap()
+        .0 = 0.9;
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let tx3 = TransactionId::allocate();
+    send(&mut app, tx3, EditPhase::Begin, 0.9);
+    send(&mut app, tx3, EditPhase::Live, 0.4);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().get::<ScalarSlider>(entity).unwrap().0, 0.4);
+    send(&mut app, tx3, EditPhase::Cancel, 0.9);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().get::<ScalarSlider>(entity).unwrap().0, 0.9);
+}
+
+#[test]
+fn live_retired_transactions_stay_bounded_after_ten_thousand_commits() {
+    #[derive(Resource, UiBindable)]
+    struct Knob {
+        level: u8,
+    }
+
+    let mut app = App::new();
+    let ui = mount(&mut app);
+    declare_path(&mut app, ui, "level", PathOrigin::Host);
+    app.insert_resource(Knob { level: 10 })
+        .unwrap()
+        .bind_ui_resource_with_mode::<Knob>(ui, "", UiLivePreviewMode::Live)
+        .unwrap();
+    for step in 0..10_000_i64 {
+        let tx = TransactionId::allocate();
+        let value = 10 + (step % 2);
+        send_edit(
+            &mut app,
+            ui,
+            "level",
+            tx,
+            EditPhase::Begin,
+            EditMode::Absolute(UiValue::I64(value)),
+        );
+        send_edit(
+            &mut app,
+            ui,
+            "level",
+            tx,
+            EditPhase::Commit,
+            EditMode::Absolute(UiValue::I64(value)),
+        );
+        if (step + 1) % 100 == 0 {
+            app.update_with_delta(Duration::ZERO).unwrap();
+        }
+    }
+    assert_eq!(app.world().resource::<Knob>().level, 11);
+    let retired = app
+        .world()
+        .resource::<super::live::LiveEdits>()
+        .retired_entry_count(ui);
+    assert!(
+        retired <= 256,
+        "retired transaction table grew unbounded: {retired}"
+    );
+}

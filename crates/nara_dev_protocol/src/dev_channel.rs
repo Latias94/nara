@@ -32,6 +32,7 @@ pub const DEV_CHANNEL_ADDR_ENV: &str = "NARA_DEV_CHANNEL_ADDR";
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const READ_CANCEL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Generates a nonzero native Play epoch independent of the authentication token.
 pub fn new_session_epoch() -> io::Result<u64> {
@@ -267,7 +268,7 @@ impl DevChannelClient {
 
     fn from_stream(stream: TcpStream) -> io::Result<Self> {
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(POLL_INTERVAL))?;
+        stream.set_read_timeout(Some(READ_CANCEL_INTERVAL))?;
         stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
         let mut input = stream.try_clone()?;
         let mut output = stream.try_clone()?;

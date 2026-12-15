@@ -163,6 +163,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
                 $(<$component>::COMPONENT_ID,)+
                 Mesh2dSource::COMPONENT_ID,
                 MultiMesh3d::COMPONENT_ID,
+                AudioClipSource::COMPONENT_ID,
                 SpringCollider3d::COMPONENT_ID,
                 VehicleWheelState3d::COMPONENT_ID,
             ]));
@@ -181,6 +182,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         NotShadowReceiver,
         Unlit2d,
         Pickable2d,
+        Pickable3d,
         PointLight2d,
         SpotLight2d,
         Lighting2d,
@@ -223,6 +225,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         VolumetricFog3d,
         FogVolume3d,
         EnvironmentSettings3d,
+        FlyCamera3d,
         OrbitCamera3d,
         SpringArm3d,
         WorldUi3d,
@@ -294,7 +297,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         VehicleInput3d,
         Tags,
     );
-    assert_eq!(ids.len(), 128);
+    assert_eq!(ids.len(), 131);
 
     let scene_schemas = builtin_component_schemas().unwrap();
     for schema in catalog.components().iter().chain(&scene_schemas) {
@@ -356,6 +359,20 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         assert_eq!(field.capabilities, inspect, "{}", field.path());
     }
     check_postcard(&wheel_state, VehicleWheelState3d::default());
+
+    let audio_clip = check_schema::<AudioClipSource>(&catalog, runtime);
+    assert!(audio_clip.authoring_initial_value().is_none());
+    check_postcard(
+        &audio_clip,
+        AudioClipSource {
+            clip: MUSIC.parse().unwrap(),
+            bus: AudioBusId::SFX.as_str().to_owned(),
+            volume: 0.75,
+            looping: true,
+            autoplay: false,
+            spatial: true,
+        },
+    );
 }
 
 fn project(root: &Path) -> std::path::PathBuf {
@@ -1582,17 +1599,6 @@ fn deferred_long_vorbis_streams_in_cooked_scene_and_prefab_without_static_clip_l
         prefab_doc.to_ron_with(schemas).unwrap(),
     );
 
-    let mut all_schemas = schemas.to_vec();
-    all_schemas.push(AudioClipSource::type_schema().unwrap());
-    let schema_cache =
-        ComponentSchemaCatalog::from_components([AudioClipSource::type_schema().unwrap()]).unwrap();
-    fs::create_dir_all(temp.path().join(".nara")).unwrap();
-    fs::write(
-        temp.path().join(".nara/schema_cache.json"),
-        schema_cache.to_json_string().unwrap(),
-    )
-    .unwrap();
-
     let mut shared_doc = SceneDocument::new(SHARED_SCENE.parse().unwrap());
     let mut shared_entity = SceneEntity::new(LEFT.parse().unwrap(), "Immediate + Deferred Audio");
     shared_entity
@@ -1617,7 +1623,7 @@ fn deferred_long_vorbis_streams_in_cooked_scene_and_prefab_without_static_clip_l
         "shared.scene.ron",
         SHARED_SCENE,
         "nara.scene",
-        shared_doc.to_ron_with(&all_schemas).unwrap(),
+        shared_doc.to_ron_with(schemas).unwrap(),
     );
 
     let report = cook_project(temp.path(), ProjectTrust::Untrusted, || false, |_| {}).unwrap();
@@ -1764,7 +1770,7 @@ fn deferred_long_vorbis_streams_in_cooked_scene_and_prefab_without_static_clip_l
         "shared.scene.ron",
         SHARED_SCENE,
         "nara.scene",
-        bad_shared.to_ron_with(&all_schemas).unwrap(),
+        bad_shared.to_ron_with(schemas).unwrap(),
     );
     let err = cook_project(temp.path(), ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
     assert!(

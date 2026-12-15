@@ -3,7 +3,7 @@ use nara_asset::{
     model::{AlphaMode, Indices, Material3dAsset, MeshAsset, MeshTopology},
 };
 use nara_core::{Aabb3d, Affine3A, Mat3, Ray3d, Vec3};
-use nara_ecs::{Component, Entity, Has, Query, Res, SystemParam, bevy_ecs::entity::Entities};
+use nara_ecs::{Entity, Has, Query, Res, SystemParam, bevy_ecs::entity::Entities};
 use nara_render_core::{PresentedMeshDraw, PresentedMeshes3d, PresentedRay3d};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
@@ -11,20 +11,7 @@ use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 use super::RayPickHit3d;
 use nara_render_data::{LodGroup3d, Mesh3d, MultiMesh3d, StandardMaterial};
 
-/// Opts a visible mesh into ray picking. Submitted views use their recorded draw geometry.
-/// Direct world rays use the authored mesh and its propagated world transform.
-/// Visible `MultiMesh3d` instances report their host entity.
-/// Both modes use bind-pose positions without skinning or morph deformation.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Pickable3d {
-    /// Intersects the mesh's local AABB. Normals point outward, and rays starting inside
-    /// report the exit surface.
-    #[default]
-    Bounds,
-    /// Intersects indexed triangles from either side, with geometric normals opposing the ray
-    /// direction. Non-triangle topologies are skipped.
-    Triangles,
-}
+pub use nara_render_data::Pickable3d;
 
 type MeshInstance = (
     Entity,

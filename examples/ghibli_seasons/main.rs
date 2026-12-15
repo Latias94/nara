@@ -136,10 +136,7 @@ fn sync_world_step(world: &mut World, dt_seconds: f32, snap: bool) {
         if !snap {
             history.advance_with(frame, f64::from(dt_seconds));
         } else {
-            let phase = history.current().wind_phase;
-            let mut snapped = frame;
-            snapped.wind_phase = phase;
-            *history = EnvironmentHistory3d::new(snapped);
+            history.snap_preserving_wind_phase(frame);
         }
     }
     materials::sync_material_palette(world, &ctrl, &climate);

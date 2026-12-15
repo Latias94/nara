@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 bevy_ecs.workspace = true
-kira = { version = "0.12.6", default-features = false }
+kira = { workspace = true, default-features = false }
 nara_app = { workspace = true, features = ["tasks"] }
 nara_asset = { workspace = true, features = ["runtime"] }
 nara_core.workspace = true
@@ -32,7 +32,7 @@ nara_scene = { workspace = true, features = ["cook"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 # Extend the common Kira dependency only for native device builds.
-kira = { version = "0.12.6", default-features = false, features = ["cpal"], optional = true }
+kira = { workspace = true, default-features = false, features = ["cpal"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Enable PipeWire on the CPAL instance used by Kira. CPAL falls back to ALSA.
@@ -41,7 +41,7 @@ cpal = { version = "=0.18.2", default-features = false, features = ["pipewire"],
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 send_wrapper = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
-web-sys = { version = "0.3.107", optional = true, features = [
+web-sys = { workspace = true, optional = true, features = [
     "AudioContext",
     "AudioContextOptions",
     "AudioDestinationNode",

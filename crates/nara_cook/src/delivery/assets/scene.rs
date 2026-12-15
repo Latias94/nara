@@ -202,12 +202,13 @@ pub(super) fn record_component_links(
         if let Some(terrain) = terrain {
             for layer in &terrain.settings.layers {
                 for texture in [
-                    layer.base_color_texture,
-                    layer.normal_texture,
-                    layer.roughness_ao_texture,
+                    layer.albedo_texture.as_ref(),
+                    layer.normal_texture.as_ref(),
+                    layer.ao_roughness_height_texture.as_ref(),
                 ]
                 .into_iter()
                 .flatten()
+                .filter_map(nara_asset::AssetSlot::product_ref)
                 {
                     links
                         .product_kinds

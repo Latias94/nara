@@ -10,16 +10,16 @@ mod spatial;
 #[path = "../../tests/unit/inspect.rs"]
 mod tests;
 
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+#[cfg(feature = "replay")]
+use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeMap, path::Path};
 
 #[cfg(feature = "replay")]
 use nara_asset::ImporterRegistry;
 use nara_asset::{AssetProductRef, MODEL_IMPORTER, NpakEntryKind};
-use nara_cook::baked_scene::{DeliveryScene, SceneFreshness};
+use nara_cook::baked_scene::DeliveryScene;
+#[cfg(feature = "replay")]
+use nara_cook::baked_scene::SceneFreshness;
 #[cfg(feature = "replay")]
 use nara_cook::check::{check_inventory, inspection_importers};
 use nara_cook::schema::SCHEMA_CACHE_PATH;

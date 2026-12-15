@@ -176,7 +176,9 @@ impl DevChannelFrame {
             let chunk_end = payload_len.min(read + IO_CHUNK_BYTES);
             payload
                 .try_reserve(chunk_end - payload.len())
-                .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "frame allocation failed"))?;
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::OutOfMemory, "frame allocation failed")
+                })?;
             payload.resize(chunk_end, 0);
             read_exact_cancelable(stream, &mut payload[read..chunk_end], closed)?;
             read = chunk_end;

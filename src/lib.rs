@@ -203,7 +203,7 @@ pub mod prelude {
     #[cfg(feature = "audio")]
     pub use nara_audio::{builtin_audio_schemas, prelude::*};
     #[cfg(any(feature = "camera-rig-2d", feature = "camera-rig-3d"))]
-    pub use nara_camera_rig::*;
+    pub use nara_camera_rig::prelude::*;
     #[cfg(feature = "content")]
     pub use nara_content::prelude::*;
     #[cfg(all(feature = "content", feature = "scene-authoring"))]
@@ -232,7 +232,7 @@ pub mod prelude {
     #[cfg(feature = "physics-3d")]
     pub use nara_physics3d::{builtin_physics3d_schemas, prelude::*};
     #[cfg(any(feature = "picking-2d", feature = "picking-3d"))]
-    pub use nara_picking::*;
+    pub use nara_picking::prelude::*;
     pub use nara_reflect::{RegisterSchema, Schema, SchemaValue, prelude::*};
     #[cfg(feature = "runtime-2d")]
     pub use nara_render_2d::prelude::*;
@@ -283,9 +283,7 @@ pub mod prelude {
         feature = "presentation-ui",
         feature = "render-wgpu"
     ))]
-    pub use nara_render_data::{
-        AlphaMode, RenderLayers, builtin_render_data_schemas, prelude::*,
-    };
+    pub use nara_render_data::{AlphaMode, RenderLayers, builtin_render_data_schemas, prelude::*};
     #[cfg(any(
         feature = "runtime-2d",
         feature = "camera-rig-3d",
@@ -330,16 +328,15 @@ pub mod prelude {
         WorldPartitionPlugin, WorldPartitionState,
     };
     #[cfg(feature = "debug-hud")]
-    pub use nara_ui::UiDebugHudPlugin;
-    #[cfg(feature = "ui-source")]
-    pub use nara_ui::parse_blueprint;
+    pub use nara_ui::{DebugHudConfig, DebugHudModifiers, DebugHudShortcut, UiDebugHudPlugin};
     #[cfg(feature = "runtime-ui")]
     pub use nara_ui::{
         FontFace, FretAction, FretHostBindings, Ui, UiActionEvent, UiDocument, UiDocumentAsset,
-        UiId, UiOverlay, UiSafeAreaMode, UiSurfaceMode, UiValue, WorldUi3d, WorldUiBillboard,
-        WorldUiMount, WorldUiResolution, WorldUiSource,
+        UiId, UiOverlay, UiOverlayError, UiOverlayStatus, UiPlugin, UiSafeAreaMode, UiSurfaceMode,
+        UiValue, WorldUi3d, WorldUiBillboard, WorldUiMount, WorldUiResolution, WorldUiSource,
         binding::{
-            UiBindable, UiBindingAppExt, UiEditPhase, UiLivePreviewMode, UiTransactionOutcome,
+            UiBindable, UiBindingAppExt, UiBindingResult, UiCommitError, UiEditPhase,
+            UiLivePreviewMode, UiTransactionOutcome, cancel_all_live_edits,
         },
         mount_ui_asset,
     };
@@ -347,6 +344,8 @@ pub mod prelude {
     pub use nara_ui::{
         UiInputSeat, UiInputSeats, UiNavigationRepeatSettings, UiPointerState, UiSounds,
     };
+    #[cfg(feature = "ui-source")]
+    pub use nara_ui::{compile_fretb, parse_blueprint};
     #[cfg(feature = "render-3d")]
     pub use nara_vfx_3d::prelude::*;
     #[cfg(feature = "runtime-window")]

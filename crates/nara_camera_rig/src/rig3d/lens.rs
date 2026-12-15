@@ -173,7 +173,10 @@ impl LensTracks<'_, '_> {
             && determinant != 0.0
         {
             let inverse = pose.inverse();
-            let distance = -inverse.transform_point3(target.translation()).z;
+            // Subtract before rotating so an exact relative offset is not rounded again by a large
+            // world-to-camera translation.
+            let delta = target.translation() - nara_core::Vec3::from(pose.translation);
+            let distance = -inverse.transform_vector3(delta).z;
             if inverse.is_finite() && distance.is_finite() && distance > 0.0 {
                 lens.focus_distance = distance.clamp(lens.focal_length_mm * 0.001 + 0.001, 1e8);
             }

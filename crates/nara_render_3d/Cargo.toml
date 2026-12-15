@@ -16,7 +16,7 @@ nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true }
 nara_core = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
-nara_pbr_shader = { workspace = true, optional = true, features = ["runtime"] }
+nara_pbr_shader = { workspace = true, optional = true }
 nara_render_core = { workspace = true, optional = true }
 nara_render_data = { workspace = true, optional = true, features = ["runtime"] }
 nara_scene = { workspace = true, optional = true, features = ["runtime"] }

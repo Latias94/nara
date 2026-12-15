@@ -37,33 +37,33 @@ fn cook_rejects_heightfield_subproducts_in_every_terrain_texture_slot() {
     let heightfield = subproduct(HEIGHTFIELD);
     let cases = [
         (
-            "base_color_texture",
+            "albedo_texture",
             TerrainLayer3d {
-                base_color_texture: Some(heightfield),
+                albedo_texture: Some(heightfield.into()),
                 ..Default::default()
             },
         ),
         (
             "normal_texture",
             TerrainLayer3d {
-                normal_texture: Some(heightfield),
+                normal_texture: Some(heightfield.into()),
                 ..Default::default()
             },
         ),
         (
-            "roughness_ao_texture",
+            "ao_roughness_height_texture",
             TerrainLayer3d {
-                roughness_ao_texture: Some(heightfield),
+                ao_roughness_height_texture: Some(heightfield.into()),
                 ..Default::default()
             },
         ),
     ];
     for prefab in [false, true] {
         let project = tempfile::tempdir().unwrap();
-        for (field, layer) in cases {
+        for (field, layer) in &cases {
             for index in 0..4 {
                 let mut terrain = Terrain3dSource::default();
-                terrain.settings.layers[index] = layer;
+                terrain.settings.layers[index] = layer.clone();
                 let result = cook_fixture(project.path(), prefab, |entity| {
                     entity.set(&terrain).unwrap()
                 });
@@ -129,9 +129,9 @@ fn cook_packs_exact_terrain_sprite_and_multimesh_image_subproducts() {
     for (layer, [color, normal, roughness_ao]) in
         terrain.settings.layers.iter_mut().zip(LAYER_IMAGES)
     {
-        layer.base_color_texture = Some(subproduct(color));
-        layer.normal_texture = Some(subproduct(normal));
-        layer.roughness_ao_texture = Some(subproduct(roughness_ao));
+        layer.albedo_texture = Some(subproduct(color).into());
+        layer.normal_texture = Some(subproduct(normal).into());
+        layer.ao_roughness_height_texture = Some(subproduct(roughness_ao).into());
     }
     let sprite = SpriteSource {
         normal_map: Some(subproduct(SPRITE_NORMAL)),

@@ -24,7 +24,7 @@ pub use nara_cook::{
 };
 
 const TERMINATE_GRACE: Duration = Duration::from_millis(750);
-const CHANNEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
+const CHANNEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Interactive controls for games that opt into supervised Play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

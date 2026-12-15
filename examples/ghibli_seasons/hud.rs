@@ -111,6 +111,16 @@ pub fn install_hud(app: &mut App) -> DemoResult<()> {
     model.refresh(app.world().resource::<SeasonController>(), false);
     app.insert_resource(model)?
         .insert_resource(HudState { id, baseline: None })?
+        .insert_resource(DebugHudConfig {
+            metrics: Some(DebugHudShortcut {
+                key: KeyCode::F3,
+                modifiers: DebugHudModifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            }),
+            ..Default::default()
+        })?
         .bind_ui_resource_with_mode::<GhibliHudModel>(id, "ghibli", UiLivePreviewMode::Live)?
         .add_systems(
             CoreStage::First,

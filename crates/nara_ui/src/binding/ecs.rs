@@ -104,6 +104,7 @@ impl UiBindingAppExt for App {
                     )
                 },
                 read: |world, _, field| world.get_resource::<R>()?.ui_field(field),
+                read_captured: |world, _, field| world.get_resource::<R>()?.ui_field(field),
             },
         )
     }
@@ -136,6 +137,7 @@ impl UiBindingAppExt for App {
                         baseline,
                     )
                 },
+                read_captured: |world, target, field| world.get::<C>(target?)?.ui_field(field),
                 read: |world, target, field| {
                     world
                         .get::<C>(active_entity(world, target)?)?
@@ -204,6 +206,8 @@ pub(super) struct BoundSource {
     pub(super) target: BindingSource,
     edit: Edit,
     pub(super) read: fn(&World, Option<Entity>, &str) -> Option<UiValue>,
+    // Rollback must compare the captured entity even if it was disabled.
+    pub(super) read_captured: fn(&World, Option<Entity>, &str) -> Option<UiValue>,
 }
 
 #[derive(Clone)]

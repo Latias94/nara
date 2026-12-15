@@ -3,7 +3,9 @@ use std::{
     sync::Arc,
 };
 
-use fret_core::{EditMode, EditPhase, OccupantId, PathId, UiAction, value::VectorChannel};
+use fret_core::{
+    EditMode, EditPhase, OccupantId, PathId, UiAction, layout::Length, value::VectorChannel,
+};
 use nara_ecs::{
     Entity, Resource, World,
     bevy_ecs::{self, message::Message},
@@ -90,14 +92,37 @@ struct LiveBaseline {
     target: UiEditTarget,
     channel: Option<VectorChannel>,
     value: UiValue,
-    changed: bool,
+    last_preview: Option<UiValue>,
 }
 
 impl LiveBaseline {
+    fn verify(&self, world: &World) -> Result<(), UiCommitError> {
+        let value = (self.binding.source.read_captured)(world, self.entity, &self.binding.relative)
+            .ok_or(UiCommitError::MissingSource)?;
+        let current = select_leaf(value, &self.target)?;
+        let expected = self.last_preview.as_ref().unwrap_or(&self.value);
+        let unchanged = match self.channel {
+            Some(channel) => {
+                let actual = channel
+                    .project(&current)
+                    .ok_or(UiCommitError::InvalidVectorChannel)?;
+                let expected = channel
+                    .project(expected)
+                    .ok_or(UiCommitError::InvalidVectorChannel)?;
+                ui_values_match(&actual, &expected)
+            }
+            None => ui_values_match(&current, expected),
+        };
+        unchanged
+            .then_some(())
+            .ok_or(UiCommitError::ConflictingLiveEdit)
+    }
+
     fn restore(self, world: &mut World) -> Result<bool, UiCommitError> {
-        if !self.changed {
+        if self.last_preview.is_none() {
             return Ok(false);
         }
+        self.verify(world)?;
         let value = match self.channel {
             Some(channel) => channel
                 .project(&self.value)
@@ -249,7 +274,11 @@ impl LiveEdits {
                 return Err(UiCommitError::ConflictingLiveEdit);
             }
             let previous = self.active.remove(&key).expect("active transaction");
-            self.cancel(world, key, previous)?;
+            if let Err(error) = self.cancel(world, key, previous)
+                && error != UiCommitError::ConflictingLiveEdit
+            {
+                return Err(error);
+            }
         }
         if self
             .active
@@ -271,7 +300,7 @@ impl LiveEdits {
                 target: target.clone(),
                 channel: action.channel,
                 value,
-                changed: false,
+                last_preview: None,
             },
         );
         Ok(())
@@ -297,6 +326,7 @@ impl LiveEdits {
             {
                 return Err(UiCommitError::MissingSource);
             }
+            baseline.verify(world)?;
         } else if action.phase != EditPhase::Commit {
             return Err(UiCommitError::MissingEditBaseline);
         } else if self
@@ -324,8 +354,10 @@ impl LiveEdits {
         );
         if action.phase == EditPhase::Live
             && let Some(baseline) = baseline
+            && matches!(result, Ok(true))
         {
-            baseline.changed |= matches!(result, Ok(true));
+            // Read back the canonical field after conversion or clamping, not the input event.
+            baseline.last_preview = Some(read_leaf(world, action, target)?);
         }
         result
     }
@@ -356,6 +388,10 @@ fn read_leaf(
 ) -> Result<UiValue, UiCommitError> {
     let value = (action.binding.source.read)(world, action.entity, &action.binding.relative)
         .ok_or(UiCommitError::MissingSource)?;
+    select_leaf(value, target)
+}
+
+fn select_leaf(value: UiValue, target: &UiEditTarget) -> Result<UiValue, UiCommitError> {
     let mut leaf = &value;
     if let UiEditTarget::Row { hops, .. } = target {
         for hop in hops {
@@ -365,6 +401,52 @@ fn read_leaf(
         }
     }
     Ok(leaf.clone())
+}
+
+fn f32_match(a: f32, b: f32) -> bool {
+    a == b || (a.is_nan() && b.is_nan())
+}
+
+fn f64_match(a: f64, b: f64) -> bool {
+    a == b || (a.is_nan() && b.is_nan())
+}
+
+fn length_match(a: &Length, b: &Length) -> bool {
+    match (a, b) {
+        (Length::Px(a), Length::Px(b))
+        | (Length::Percent(a), Length::Percent(b))
+        | (Length::Vw(a), Length::Vw(b))
+        | (Length::Vh(a), Length::Vh(b))
+        | (Length::Vmin(a), Length::Vmin(b))
+        | (Length::Vmax(a), Length::Vmax(b))
+        | (Length::Rem(a), Length::Rem(b)) => f32_match(*a, *b),
+        (Length::SafeInset(edge_a, a), Length::SafeInset(edge_b, b)) => {
+            edge_a == edge_b && f32_match(*a, *b)
+        }
+        _ => a == b,
+    }
+}
+
+fn ui_values_match(a: &UiValue, b: &UiValue) -> bool {
+    match (a, b) {
+        (UiValue::F64(a), UiValue::F64(b)) => f64_match(*a, *b),
+        (UiValue::Vec2(a), UiValue::Vec2(b)) => a.iter().zip(b).all(|(a, b)| f32_match(*a, *b)),
+        (UiValue::Vec3(a), UiValue::Vec3(b)) => a.iter().zip(b).all(|(a, b)| f32_match(*a, *b)),
+        (UiValue::Vec4(a), UiValue::Vec4(b)) => a.iter().zip(b).all(|(a, b)| f32_match(*a, *b)),
+        (UiValue::Color(a), UiValue::Color(b)) => {
+            f32_match(a.r, b.r) && f32_match(a.g, b.g) && f32_match(a.b, b.b) && f32_match(a.a, b.a)
+        }
+        (UiValue::Length(a), UiValue::Length(b)) => length_match(a, b),
+        (UiValue::List(a), UiValue::List(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| ui_values_match(a, b))
+        }
+        (UiValue::Object(a), UiValue::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|other| ui_values_match(v, other)))
+        }
+        _ => a == b,
+    }
 }
 
 /// Restores all active live previews and clears edits queued for application.
@@ -486,4 +568,13 @@ pub(super) fn flush_live_edits(world: &mut World) {
             .values_mut()
             .for_each(RetiredTransactions::compact);
     });
+}
+
+#[cfg(all(test, feature = "fret-source"))]
+impl LiveEdits {
+    pub(super) fn retired_entry_count(&self, ui: UiId) -> usize {
+        self.retired
+            .get(&ui)
+            .map_or(0, |table| table.recent.values().map(HashMap::len).sum())
+    }
 }

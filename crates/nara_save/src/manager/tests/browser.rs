@@ -18,11 +18,9 @@ pub async fn run_save_session_wasm_tests() {
     recover_uncertain_and_aborted_writes().await;
     recover_newer_revision_and_skip_redundant_write().await;
     let backend = ResilientWebSaveBackend::memory_fallback(SaveError::PermissionDenied);
-    let mut slot = ManagedSaveSlot::with_backend(
-        config().with_startup_timeout(Some(Duration::ZERO)),
-        backend,
-    )
-    .unwrap();
+    let mut slot =
+        ManagedSaveSlot::with_backend(config().with_startup_timeout(Some(Duration::ZERO)), backend)
+            .unwrap();
     slot.poll(Duration::ZERO);
     assert!(matches!(slot.status(), SaveSlotStatus::ReadOnly(_)));
     slot.checkpoint(Progress::new(1, 0)).unwrap();

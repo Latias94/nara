@@ -9,8 +9,6 @@ pub mod builtin {
 
 #[doc(hidden)]
 pub mod binding_budget;
-#[cfg(feature = "runtime")]
-pub mod material;
 mod material3d;
 pub mod pso_manifest;
 

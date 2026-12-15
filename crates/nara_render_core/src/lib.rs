@@ -53,6 +53,7 @@ pub mod prelude {
     pub use crate::gpu::{GpuTelemetry, RenderMemoryBudget, RenderShaderErrors};
     #[cfg(feature = "runtime")]
     pub use crate::{ClearColor, RenderPlugin, WorldPointer};
+    #[cfg(feature = "wgpu")]
     pub use nara_render_settings::{
         BloomMode, BloomSettings, ColorGradingLut, ColorGradingSettings, FxaaSettings, HdrSettings,
         LutDomain, ScreenFadeSettings, SharpenSettings, ToneMapping, VignetteSettings,

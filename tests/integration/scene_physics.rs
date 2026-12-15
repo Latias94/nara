@@ -17,23 +17,20 @@ use {
     std::time::{Duration, Instant},
 };
 
-use nara::prelude::*;
 #[cfg(all(
     feature = "scene-cooked",
     feature = "physics-2d",
     feature = "runtime-2d"
 ))]
-use nara::{
-    asset::{
-        AssetError, AssetLoadError, AssetStates, LoadState, NpakEntryKind, RuntimeAssetBackend,
-        RuntimeAssetMode, image::SamplerDescriptor,
-    },
-    physics2d::{CompoundCollider2d, TilemapColliders2d},
-    render2d::tilemap::TileChunkCoord,
+use nara::asset::{
+    AssetError, AssetLoadError, AssetStates, LoadState, NpakEntryKind, RuntimeAssetBackend,
+    RuntimeAssetMode, image::SamplerDescriptor,
 };
+use nara::prelude::*;
 #[cfg(all(feature = "runtime-2d", feature = "scene-cook", feature = "physics-2d"))]
 use nara::{
     reflect::ComponentSchemaCatalog,
+    render2d::tilemap::TileChunkCoord,
     scene::{
         authoring::{SceneDocument, SceneEntity},
         cook::cook_flattened_scene,

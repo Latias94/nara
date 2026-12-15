@@ -182,7 +182,7 @@ mod native {
             heightfield: Some(AssetProductRef::primary(heightfield)),
             ..Default::default()
         };
-        terrain.settings.layers[0].base_color_texture = Some(AssetProductRef::primary(image));
+        terrain.settings.layers[0].albedo_texture = Some(AssetProductRef::primary(image).into());
         row.set(&terrain).unwrap();
         document.entities.push(row);
         let schemas =
@@ -498,6 +498,38 @@ mod native {
         let pos = app.world().get::<Transform3d>(buoy).unwrap().translation;
         assert!(pos.is_finite());
         assert!(pos.y > -0.5, "buoyancy should lift submerged body: {pos:?}");
+    }
+
+    #[cfg(feature = "full-3d")]
+    #[test]
+    fn deterministic_rollback_profile_omits_ragdoll_and_enables_deterministic_nav_bakes() {
+        use nara::{
+            app::Plugin,
+            nav::{TiledNavMesh3dPlugin, TiledNavMeshBakeSettings},
+            physics3d::ragdoll::Ragdoll3dPlugin,
+        };
+
+        let mut app = App::new();
+        app.add_plugins(DefaultPlugins::headless().with_deterministic_rollback())
+            .unwrap();
+        assert!(!app.has_plugin(Ragdoll3dPlugin::declaration().id));
+        assert!(app.has_plugin(TiledNavMesh3dPlugin::declaration().id));
+        assert!(
+            app.world()
+                .resource::<TiledNavMeshBakeSettings>()
+                .deterministic
+        );
+        #[cfg(feature = "net-rollback")]
+        {
+            let runner = nara::net::prelude::RollbackWorldRunner::new(app).unwrap();
+            assert!(
+                runner
+                    .app()
+                    .world()
+                    .resource::<TiledNavMeshBakeSettings>()
+                    .deterministic
+            );
+        }
     }
 }
 

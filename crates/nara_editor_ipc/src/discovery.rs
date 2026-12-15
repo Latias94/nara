@@ -202,7 +202,7 @@ impl Drop for Discovery {
     }
 }
 
-fn zeroize_string(secret: &mut String) {
+fn zeroize_string(secret: &mut str) {
     // SAFETY: Overwriting every byte with ASCII NUL preserves UTF-8 validity before dropping.
     let bytes = unsafe { secret.as_bytes_mut() };
     for byte in bytes {

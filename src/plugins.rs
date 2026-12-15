@@ -48,6 +48,7 @@ pub struct DefaultPlugins {
     #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
     window_requested: bool,
     render_offscreen: bool,
+    deterministic_rollback: bool,
     #[cfg(feature = "physics-2d")]
     physics_2d_ppm: Option<f32>,
     gamepad: gamepad_slot::Slot,
@@ -72,6 +73,7 @@ impl DefaultPlugins {
             #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
             window_requested: true,
             render_offscreen: false,
+            deterministic_rollback: false,
             #[cfg(feature = "physics-2d")]
             physics_2d_ppm: None,
             gamepad: gamepad_slot::Slot::default_window(),
@@ -87,6 +89,7 @@ impl DefaultPlugins {
             #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
             window_requested: false,
             render_offscreen: false,
+            deterministic_rollback: false,
             #[cfg(feature = "physics-2d")]
             physics_2d_ppm: None,
             gamepad: gamepad_slot::Slot::none(),
@@ -102,10 +105,19 @@ impl DefaultPlugins {
             #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
             window_requested: false,
             render_offscreen: true,
+            deterministic_rollback: false,
             #[cfg(feature = "physics-2d")]
             physics_2d_ppm: None,
             gamepad: gamepad_slot::Slot::none(),
         }
+    }
+
+    /// Configures the default plugin stack for deterministic rollback netcode by omitting
+    /// non-deterministic runtime plugins (`Ragdoll3dPlugin`) and switching `TiledNavMesh3dPlugin`
+    /// to inline deterministic tile bakes.
+    pub const fn with_deterministic_rollback(mut self) -> Self {
+        self.deterministic_rollback = true;
+        self
     }
 
     /// Builds the default group with the selected plugin type disabled.
@@ -215,8 +227,11 @@ impl PluginGroup for DefaultPlugins {
             .add_default::<nara_animation::PosePostProcessPlugin>()
             .add_default::<nara_animation::AnimationRetargetPlugin>();
         #[cfg(feature = "ragdoll")]
-        let plugins =
-            plugins.add_definition(optional_default::<nara_physics3d::ragdoll::Ragdoll3dPlugin>());
+        let plugins = if self.deterministic_rollback {
+            plugins
+        } else {
+            plugins.add_definition(optional_default::<nara_physics3d::ragdoll::Ragdoll3dPlugin>())
+        };
         #[cfg(feature = "audio-occlusion-3d")]
         let plugins =
             plugins.add_definition(optional_default::<nara_audio::AudioOcclusion3dPlugin>());
@@ -245,9 +260,14 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(feature = "nav-2d")]
         let plugins = plugins.add_default::<nara_nav::Nav2dPlugin>();
         #[cfg(feature = "nav-3d")]
-        let plugins = plugins
-            .add_default::<nara_nav::Nav3dPlugin>()
-            .add_default::<nara_nav::TiledNavMesh3dPlugin>();
+        let plugins = plugins.add_default::<nara_nav::Nav3dPlugin>();
+        #[cfg(feature = "nav-3d")]
+        let plugins = if self.deterministic_rollback {
+            plugins.add(nara_nav::TiledNavMesh3dPlugin::default().with_deterministic_bakes(true))
+        } else {
+            plugins.add_default::<nara_nav::TiledNavMesh3dPlugin>()
+        };
+        let _ = self.deterministic_rollback;
 
         cfg_desktop_os! { [all(target_arch = "wasm32", target_os = "unknown")]
             #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]

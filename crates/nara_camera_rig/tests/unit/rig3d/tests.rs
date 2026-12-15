@@ -1544,3 +1544,42 @@ fn spring_arm_max_lag_distance_bounds_pivot_separation() {
     // Target jumped to x=20; with max_lag_distance=1.5, pivot must stay within 1.5 units of x=20.
     assert!(pose.translation.x >= 18.49 && pose.translation.x <= 20.0);
 }
+
+#[test]
+fn lens_focus_is_translation_invariant_at_large_world_coordinates() {
+    use super::LensTrack3d;
+    use nara_render_data::DepthOfFieldSettings;
+
+    let focus = |offset: Vec3| {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let target = world
+            .spawn(Transform3d::from_translation(
+                offset + Vec3::new(-1.0, 0.0, -1.0),
+            ))
+            .id();
+        let camera = world
+            .spawn((
+                Camera3d::default(),
+                LensTrack3d {
+                    focus_target: Some(target),
+                },
+                Transform3d {
+                    translation: offset,
+                    rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_4),
+                    ..Transform3d::IDENTITY
+                },
+                DepthOfFieldSettings::default(),
+            ))
+            .id();
+        app.update_with_delta(STEP).unwrap();
+        app.world()
+            .get::<DepthOfFieldSettings>(camera)
+            .unwrap()
+            .focus_distance
+    };
+    let origin = focus(Vec3::ZERO);
+    let far = focus(Vec3::splat(1_000_000.0));
+    assert!((origin - 2.0_f32.sqrt()).abs() < 1e-5, "origin={origin}");
+    assert!((origin - far).abs() < 1e-5, "origin={origin}, far={far}");
+}
