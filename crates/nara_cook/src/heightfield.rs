@@ -17,6 +17,7 @@ pub(crate) fn check_sources(
     asset_root: &AssetSourcePath,
     database: &ProjectAssetDatabase,
     importers: &ImporterRegistry,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<Diagnostic>, AssetScanError> {
     let mut assets = database
         .records()
@@ -34,6 +35,9 @@ pub(crate) fn check_sources(
     let source = ProjectAssetSource::new(&directory, database);
     let mut diagnostics = Vec::new();
     for asset in assets {
+        if stop() {
+            break;
+        }
         if let Err(error) = import_with_registry(importers, &source, asset_root, asset) {
             diagnostics.extend_from_slice(error.diagnostics());
         }

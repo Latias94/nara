@@ -669,3 +669,34 @@ fn batch_reports_scan_failures_and_does_not_publish_a_duplicate_baked_uuid() {
     );
     assert!(!root.join("assets/baked-lighting").exists());
 }
+
+#[test]
+fn parallel_tiles_match_serial_cooked_bytes() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture(root);
+    let options = BakeLightingOptions {
+        samples: 8,
+        atlas_size: 64,
+        directional_lightmaps: true,
+        mode: BakeLightingMode::MixedShadowmask,
+        ..Default::default()
+    };
+    let bake = |threads| {
+        let report =
+            nara_bake_lighting::bake_project_lighting_with_threads(root, &options, threads, || {
+                false
+            });
+        assert!(report.ok, "{:?}", report.diagnostics);
+        let scene = &report.scenes[0];
+        assert!(scene.probe_count > 0 && scene.atlas_texel_coverage > 0);
+        (
+            scene.content_hash.clone().unwrap(),
+            fs::read(root.join(&scene.output)).unwrap(),
+        )
+    };
+    let serial = bake(1);
+    let parallel = bake(4);
+    assert_eq!(serial.0, parallel.0);
+    assert_eq!(serial.1, parallel.1);
+}

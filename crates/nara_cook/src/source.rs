@@ -3,12 +3,12 @@
 use std::{borrow::Cow, collections::BTreeMap, fmt::Display, io, path::Path};
 
 use nara_asset::{
-    AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetScanError, AssetScanReport,
-    AssetSourcePath, BAKED_SCENE_IMPORTER, PREFAB_IMPORTER, ProjectAssetDatabase, SCENE_IMPORTER,
+    AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetScanReport, AssetSourcePath,
+    BAKED_SCENE_IMPORTER, PREFAB_IMPORTER, ProjectAssetDatabase, SCENE_IMPORTER,
     source::ProjectAssetSource,
 };
 #[cfg(feature = "baozi-importer")]
-use nara_asset::{ImportContext, ImportDependencyIo, MODEL_IMPORTER};
+use nara_asset::{AssetScanError, ImportContext, ImportDependencyIo, MODEL_IMPORTER};
 use nara_core::{AssetId, vfs::DirAssetSource};
 #[cfg(feature = "baozi-importer")]
 use nara_import_baozi::{BaoziImportSettings, ModelImportReport, ModelImportWarning};
@@ -21,8 +21,7 @@ use crate::{
     baked_scene::{DeliveryScene, SceneFiles, SceneFreshness},
     diagnostics::Diagnostic,
     project::{
-        AssetSelection, ProjectCheckError, read_manifest_config, resolve_delivery_asset,
-        select_asset,
+        AssetSelection, AuthoringSession, ProjectCheckError, resolve_delivery_asset, select_asset,
     },
     schema::{SCHEMA_CACHE_PATH, builtin_scene_catalog, read_schema_cache, scene_schema_refs},
 };
@@ -32,16 +31,21 @@ pub use crate::heightfield::import_heightfield;
 #[derive(Clone, Debug, Error)]
 #[error("{}", .diagnostics[0].message)]
 pub struct InspectError {
+    cancelled: bool,
     diagnostics: Vec<Diagnostic>,
 }
 
 impl InspectError {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
     }
 
     pub fn at_asset(self, asset: IndexedAsset<'_>) -> Self {
         Self {
+            cancelled: self.cancelled,
             diagnostics: self
                 .diagnostics
                 .into_iter()
@@ -59,12 +63,39 @@ impl InspectError {
 impl From<Diagnostic> for InspectError {
     fn from(diagnostic: Diagnostic) -> Self {
         Self {
+            cancelled: false,
             diagnostics: vec![diagnostic],
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("delivery inspection cancelled")]
+pub struct Cancelled;
+
+/// Browsing can skip binary leaf codecs. Checks and static verification must validate products.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InspectionMode {
+    MetadataOnly,
+    Validate,
+}
+
+impl From<Cancelled> for InspectError {
+    fn from(_: Cancelled) -> Self {
+        Self {
+            cancelled: true,
+            diagnostics: vec![Diagnostic::error(
+                "nara.inspect.cancelled",
+                "assets",
+                "Inspection was cancelled",
+            )],
+        }
+    }
+}
+
 pub struct Inspection {
+    #[cfg(feature = "delivery")]
+    pub(crate) importers: std::sync::Arc<nara_asset::ImporterRegistry>,
     directory: DirAssetSource,
     scan: AssetScanReport,
     asset_root: AssetSourcePath,
@@ -100,15 +131,13 @@ impl DeliveryDependencyReport {
 }
 
 impl Inspection {
-    pub(crate) fn from_scan(
-        directory: DirAssetSource,
-        scan: AssetScanReport,
-        asset_root: AssetSourcePath,
-    ) -> Self {
+    pub(crate) fn from_scan(session: &AuthoringSession, scan: AssetScanReport) -> Self {
         Self {
-            directory,
+            directory: session.directory().clone(),
+            asset_root: session.asset_root().clone(),
+            #[cfg(feature = "delivery")]
+            importers: session.importers.clone(),
             scan,
-            asset_root,
             document_hashes: BTreeMap::new(),
         }
     }
@@ -132,35 +161,27 @@ impl Inspection {
     }
 
     pub fn open(project_dir: &Path) -> Result<Self, InspectError> {
-        let manifest =
-            read_manifest_config(project_dir).map_err(|error| Diagnostic::from(&error))?;
-        Self::scan(project_dir, &manifest)
+        AuthoringSession::open(project_dir)
+            .map_err(|error| Diagnostic::from(&error))?
+            .inspect()
     }
 
     pub fn scan(project_dir: &Path, manifest: &ProjectManifest) -> Result<Self, InspectError> {
-        let asset_root = AssetSourcePath::new(manifest.paths.assets.as_str()).map_err(|_| {
-            Diagnostic::from(&ProjectCheckError::AssetDirectory(
-                manifest.paths.assets.clone(),
-            ))
-        })?;
-        let directory = DirAssetSource::new(project_dir).map_err(|source| {
-            Diagnostic::from(&AssetScanError::Io {
-                operation: "open project directory",
-                path: project_dir.to_owned(),
-                source,
-            })
-        })?;
-        let scan = ProjectAssetDatabase::scan_read_only_with_options(
-            &directory,
-            std::slice::from_ref(&asset_root),
-            &(&manifest.paths).into(),
-        )
-        .map_err(|error| Diagnostic::from(&error))?;
-        Ok(Self::from_scan(directory, scan, asset_root))
+        AuthoringSession::from_manifest(project_dir, manifest.clone())
+            .map_err(|error| Diagnostic::from(&error))?
+            .inspect()
     }
 
     /// Pins scene and prefab contents to the inventory's byte counts for a Verify run.
     pub fn pin_scene_documents(&mut self) {
+        self.pin_scene_documents_interruptible(&mut || false)
+            .expect("no cancellation signal");
+    }
+
+    pub fn pin_scene_documents_interruptible(
+        &mut self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Cancelled> {
         self.document_hashes = self
             .scan
             .database
@@ -168,13 +189,16 @@ impl Inspection {
             .filter_map(IndexedAsset::new)
             .filter(|asset| matches!(asset.meta().importer(), SCENE_IMPORTER | PREFAB_IMPORTER))
             .map(|asset| {
-                (
-                    asset.id(),
-                    self.read_counted_document(asset)
-                        .map(|bytes| blake3::hash(&bytes)),
-                )
+                let hash = self
+                    .read_counted_document(asset)
+                    .map(|bytes| blake3::hash(&bytes));
+                if stop() {
+                    return Err(Cancelled);
+                }
+                Ok((asset.id(), hash))
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
+        Ok(())
     }
 
     fn read_counted_document(&self, asset: IndexedAsset<'_>) -> Result<Vec<u8>, InspectError> {
@@ -321,14 +345,23 @@ impl Inspection {
         pinned_baked_scenes: &[AssetId],
         catalog: Option<&ComponentSchemaCatalog>,
     ) -> Result<DeliveryScene, InspectError> {
+        self.delivery_scene_interruptible(asset, pinned_baked_scenes, catalog, &mut || false)
+    }
+
+    pub fn delivery_scene_interruptible(
+        &self,
+        asset: IndexedAsset<'_>,
+        pinned_baked_scenes: &[AssetId],
+        catalog: Option<&ComponentSchemaCatalog>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<DeliveryScene, InspectError> {
         #[cfg(feature = "delivery")]
         let live = {
             use std::sync::OnceLock;
 
             static TARGET: OnceLock<String> = OnceLock::new();
             crate::baked_scene::BakeValidation {
-                importers: crate::delivery::stock_importers()
-                    .map_err(|error| Diagnostic::from(&error))?,
+                importers: &self.importers,
                 target: TARGET.get_or_init(nara_asset::cook::host_import_target),
                 inspecting: true,
             }
@@ -337,19 +370,59 @@ impl Inspection {
             asset,
             pinned_baked_scenes.contains(&asset.id()),
             catalog,
+            stop,
             #[cfg(feature = "delivery")]
             live,
         )
     }
 
     /// Follows the same exact product dependencies as Cook, including deferred scene links.
-    /// The stock importers run in memory using the indexed sources and active inspection catalog.
+    /// Metadata-only enumeration skips decoding stock leaf payloads. Use
+    /// `inspect_dependencies` with `InspectionMode::Validate` for full imports.
     pub fn delivery_dependencies(
         &self,
         profile: Option<&nara_manifest::ProjectDelivery>,
         additional: &[IndexedAsset<'_>],
         catalog: Option<&ComponentSchemaCatalog>,
     ) -> DeliveryDependencyReport {
+        self.delivery_dependencies_cancellable(profile, additional, catalog, None)
+            .expect("no cancellation signal")
+    }
+
+    pub fn delivery_dependencies_cancellable(
+        &self,
+        profile: Option<&nara_manifest::ProjectDelivery>,
+        additional: &[IndexedAsset<'_>],
+        catalog: Option<&ComponentSchemaCatalog>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<DeliveryDependencyReport, Cancelled> {
+        self.inspect_dependencies(
+            profile,
+            additional,
+            catalog,
+            InspectionMode::MetadataOnly,
+            &mut || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)),
+        )
+    }
+
+    pub fn inspect_dependencies(
+        &self,
+        profile: Option<&nara_manifest::ProjectDelivery>,
+        additional: &[IndexedAsset<'_>],
+        catalog: Option<&ComponentSchemaCatalog>,
+        mode: InspectionMode,
+        requested: &mut dyn FnMut() -> bool,
+    ) -> Result<DeliveryDependencyReport, Cancelled> {
+        let mut cancelled = false;
+        let mut stop = || {
+            cancelled = cancelled || requested();
+            cancelled
+        };
+        #[cfg(not(feature = "delivery"))]
+        let _ = mode;
+        if stop() {
+            return Err(Cancelled);
+        }
         let mut report = DeliveryDependencyReport::default();
         #[cfg(feature = "delivery")]
         if let Some(catalog) = catalog {
@@ -359,11 +432,13 @@ impl Inspection {
                 additional,
                 catalog,
                 &mut report.diagnostics,
+                (mode, &mut stop),
             ) {
+                Err(crate::delivery::DeliveryError::Interrupted) => return Err(Cancelled),
                 Ok(scenes) => report.scenes = scenes,
                 Err(error) => report.diagnostics.push(Diagnostic::from(&error)),
             }
-            return report;
+            return if stop() { Err(Cancelled) } else { Ok(report) };
         }
 
         let pinned = profile.map_or(&[][..], |profile| profile.pinned_baked_scenes.as_slice());
@@ -372,6 +447,9 @@ impl Inspection {
             .into_iter()
             .flat_map(crate::project::delivery_entries)
         {
+            if stop() {
+                return Err(Cancelled);
+            }
             match self.resolve_delivery(field.as_str(), entry) {
                 Ok(asset) if field.checks_scene_freshness(asset.meta().importer()) => {
                     assets.push(asset)
@@ -380,15 +458,21 @@ impl Inspection {
                 Err(error) => report.diagnostics.extend_from_slice(error.diagnostics()),
             }
         }
-        assets.extend(
-            additional
-                .iter()
-                .copied()
-                .filter(|asset| asset.meta().importer() == BAKED_SCENE_IMPORTER),
-        );
+        for &asset in additional {
+            if stop() {
+                return Err(Cancelled);
+            }
+            if asset.meta().importer() == BAKED_SCENE_IMPORTER {
+                assets.push(asset);
+            }
+        }
         let mut seen = std::collections::BTreeSet::new();
         for asset in assets.into_iter().filter(|asset| seen.insert(asset.id())) {
-            match self.delivery_scene(asset, pinned, catalog) {
+            if stop() {
+                return Err(Cancelled);
+            }
+            match self.delivery_scene_interruptible(asset, pinned, catalog, &mut stop) {
+                Err(error) if error.is_cancelled() => return Err(Cancelled),
                 Ok(scene) => {
                     report.diagnostics.extend(scene.diagnostic());
                     report.scenes.push(scene);
@@ -396,7 +480,7 @@ impl Inspection {
                 Err(error) => report.diagnostics.extend_from_slice(error.diagnostics()),
             }
         }
-        report
+        if stop() { Err(Cancelled) } else { Ok(report) }
     }
 
     pub fn diagnostics(&self) -> Vec<Diagnostic> {
@@ -801,6 +885,7 @@ pub(crate) fn check_model_settings(
     project: &Path,
     asset_root: &AssetSourcePath,
     database: &ProjectAssetDatabase,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<Diagnostic>, AssetScanError> {
     let directory = DirAssetSource::new(project).map_err(|source| AssetScanError::Io {
         operation: "open project directory",
@@ -815,6 +900,9 @@ pub(crate) fn check_model_settings(
         .filter_map(IndexedAsset::new)
         .filter(|asset| asset.meta().importer() == MODEL_IMPORTER)
     {
+        if stop() {
+            break;
+        }
         let context = ImportContext::new(asset.meta(), &platform);
         match BaoziImportSettings::read(&context) {
             Ok(settings)

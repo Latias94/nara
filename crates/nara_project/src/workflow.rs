@@ -17,7 +17,8 @@ pub use nara_cook::{
     diagnostics,
     process::ProjectTrust,
     project::{
-        CargoPackage, GAME_BINARY, ProjectCheckError, read_project_manifest, read_project_paths,
+        AuthoringSession, CargoPackage, GAME_BINARY, ProjectCheckError, read_project_manifest,
+        read_project_paths,
     },
     schema::{
         SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError, builtin_subsystem_schemas,

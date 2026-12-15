@@ -130,16 +130,19 @@ fn host_web_host_delivery_keeps_release_catalogs_and_cached_bundles_separate() {
             *expected_catalog
         );
         let mut cooker = prepare(
-            project,
-            &manifest,
+            &crate::project::AuthoringSession::with_importers(
+                project,
+                manifest.clone(),
+                importers.clone(),
+            )
+            .unwrap(),
             target,
             trust.into(),
-            importers.clone(),
             &mut || false,
             &mut emit,
         )
         .unwrap();
-        let roots = cooker.resolve_roots(profile).unwrap();
+        let roots = cooker.resolve_roots(profile, &mut || false).unwrap();
         let pack = cooker
             .build_pack(&roots.scenes, &roots.assets, &mut || false)
             .unwrap();

@@ -107,7 +107,8 @@ pub(super) fn run(
         if stop() {
             return;
         }
-        match inspect_scene_with_context(context, scene) {
+        match inspect_scene_with_context(context, scene, stop) {
+            Err(error) if error.is_cancelled() => return,
             Ok(result) => {
                 report.diagnostics.extend(result.diagnostics);
                 if let Some(count) = result.prefab_expansion.expanded_entity_count {

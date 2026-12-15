@@ -2,6 +2,7 @@
 
 mod assets;
 mod freshness;
+mod inspection;
 mod segments;
 mod static_files;
 #[cfg(all(test, feature = "2d", feature = "3d"))]
@@ -13,6 +14,7 @@ mod web;
 pub use crate::project::{GAME_ARCHIVE, project_archive};
 #[cfg(feature = "baozi-importer")]
 pub use freshness::import_bake_model;
+pub use inspection::{PackInspectionError, inspect_manifest_metadata, inspect_pack_metadata};
 pub use segments::with_cook_snapshot;
 
 use std::{
@@ -46,7 +48,9 @@ use crate::{
         cargo_executable, rustc_version, workspace_metadata,
     },
     process::ProjectTrust,
-    project::{CargoPackage, PROJECT_STATE, ProjectCheckError, read_manifest_config},
+    project::{
+        AuthoringSession, CargoPackage, PROJECT_STATE, ProjectCheckError, read_manifest_config,
+    },
     schema::{
         SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError, produce_schema, read_at,
         read_schema_cache, scene_schemas,
@@ -534,14 +538,15 @@ pub(crate) fn inspect_delivery_closure(
     additional: &[crate::source::IndexedAsset<'_>],
     catalog: &ComponentSchemaCatalog,
     diagnostics: &mut Vec<crate::diagnostics::Diagnostic>,
+    (mode, stop): (crate::source::InspectionMode, &mut impl FnMut() -> bool),
 ) -> Result<Vec<DeliveryScene>, DeliveryError> {
     let pinned = profile.map_or(&[][..], |profile| profile.pinned_baked_scenes.as_slice());
-    Ok(
-        Cooker::for_inspection(index, catalog, pinned)?.inspect_closure(
-            profile,
-            additional,
-            diagnostics,
-        ),
+    Cooker::for_inspection(index, catalog, pinned).inspect_closure(
+        profile,
+        additional,
+        diagnostics,
+        mode,
+        stop,
     )
 }
 
@@ -642,9 +647,10 @@ pub fn cook_capture_archive(
         .delivery
         .get_or_insert_with(ProjectDelivery::default);
     profile.scenes = vec![DeliveryAsset::Id(scene)];
+    let session = AuthoringSession::from_manifest(&project, manifest)?;
+    let manifest = session.manifest();
     let mut cooker = prepare(
-        &project,
-        &manifest,
+        &session,
         ExportTarget::Host,
         CookPolicy {
             trust,
@@ -652,7 +658,6 @@ pub fn cook_capture_archive(
             use_import_cache: false,
             schema_publication: SchemaPublication::None,
         },
-        default_importers()?,
         &mut stop,
         &mut emit,
     )?;
@@ -660,7 +665,7 @@ pub fn cook_capture_archive(
         .delivery
         .as_ref()
         .ok_or(DeliveryError::MissingDeliveryProfile)?;
-    let roots = cooker.resolve_roots(profile)?;
+    let roots = cooker.resolve_roots(profile, &mut stop)?;
     let pack = cooker.build_pack(&roots.scenes, &roots.assets, &mut stop)?;
     check_stop(&mut stop)?;
     let archive = tempfile::Builder::new()
@@ -685,21 +690,15 @@ fn cook_with_policy(
 ) -> Result<DeliveryReport, DeliveryError> {
     let project = project.canonicalize()?;
     check_stop(&mut stop)?;
-    let manifest = read_manifest_config(&project)?;
+    let session =
+        AuthoringSession::with_importers(&project, read_manifest_config(&project)?, importers)?;
+    let manifest = session.manifest();
     let profile = manifest
         .delivery
         .as_ref()
         .ok_or(DeliveryError::MissingDeliveryProfile)?;
-    let mut cooker = prepare(
-        &project,
-        &manifest,
-        ExportTarget::Host,
-        policy,
-        importers,
-        &mut stop,
-        &mut emit,
-    )?;
-    let roots = cooker.resolve_roots(profile)?;
+    let mut cooker = prepare(&session, ExportTarget::Host, policy, &mut stop, &mut emit)?;
+    let roots = cooker.resolve_roots(profile, &mut stop)?;
     let mut inputs = CookInputs::default();
     let pack = cooker.build_pack_with_inputs(
         &roots.scenes,
@@ -775,7 +774,9 @@ pub fn export_project_for_target_with_importers(
     let output = parent.join(name);
     let project = project.canonicalize()?;
     check_export_stop(&mut stop)?;
-    let manifest = read_manifest_config(&project)?;
+    let session =
+        AuthoringSession::with_importers(&project, read_manifest_config(&project)?, importers)?;
+    let manifest = session.manifest();
     let profile = manifest
         .delivery
         .as_ref()
@@ -822,8 +823,7 @@ pub fn export_project_for_target_with_importers(
         .then(|| web::preflight(&request, &mut stop, &mut emit))
         .transpose()?;
     let mut cooker = prepare(
-        &project,
-        &manifest,
+        &session,
         target,
         CookPolicy {
             lockfile,
@@ -831,11 +831,10 @@ pub fn export_project_for_target_with_importers(
             schema_publication: SchemaPublication::Delivery,
             ..trust.into()
         },
-        importers,
         &mut stop,
         &mut emit,
     )?;
-    let roots = cooker.resolve_roots(profile)?;
+    let roots = cooker.resolve_roots(profile, &mut stop)?;
     let pack = cooker.build_pack(&roots.scenes, &roots.assets, &mut stop)?;
     #[cfg(feature = "web-export")]
     let web_packs = if target == ExportTarget::Web {
@@ -967,14 +966,14 @@ fn lockfile_hash(path: &Path) -> Result<blake3::Hash, DeliveryError> {
 }
 
 fn prepare(
-    project: &Path,
-    manifest: &ProjectManifest,
+    session: &AuthoringSession,
     target: ExportTarget,
     policy: CookPolicy,
-    importers: ImporterRegistry,
     stop: &mut impl FnMut() -> bool,
     emit: &mut impl FnMut(BuildEvent),
 ) -> Result<Cooker, DeliveryError> {
+    let manifest = session.manifest();
+    let project = session.project();
     check_stop(stop)?;
     let profile = manifest
         .delivery
@@ -990,14 +989,7 @@ fn prepare(
     if !manifest.bitmasks.is_empty() {
         manifest.validate_bitmasks(&scene_schemas(&project_schemas)?)?;
     }
-    Cooker::open(
-        project,
-        &manifest.paths,
-        target,
-        policy,
-        project_schemas,
-        importers,
-    )
+    Cooker::open(session, target, policy, project_schemas)
 }
 
 fn load_schemas(
@@ -1116,7 +1108,7 @@ fn ensure_new_destination(output: &Path) -> Result<(), DeliveryError> {
     }
 }
 
-fn check_stop(stop: &mut impl FnMut() -> bool) -> Result<(), DeliveryError> {
+fn check_stop(stop: &mut dyn FnMut() -> bool) -> Result<(), DeliveryError> {
     if stop() {
         Err(DeliveryError::Interrupted)
     } else {

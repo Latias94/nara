@@ -396,3 +396,24 @@ fn bake_mode_conflicts_are_rejected_by_the_tool_before_project_io() {
         );
     }
 }
+
+#[test]
+fn finish_polls_for_late_cancellation_and_timeout() {
+    for (cancelled, timeout, code) in [
+        (true, TOOL_TIMEOUT, "nara.mcp.cancelled"),
+        (false, Duration::ZERO, "nara.mcp.timeout"),
+    ] {
+        let flag = AtomicBool::new(false);
+        let control = ToolControl::new(&flag, timeout);
+        flag.store(cancelled, Ordering::Relaxed);
+        let output = control.finish(
+            Tool::InspectProject,
+            ToolOutput {
+                ok: true,
+                value: json!({"ok":true,"diagnostics":[]}),
+            },
+        );
+        assert!(!output.ok);
+        assert_eq!(output.value["diagnostics"][0]["code"], code);
+    }
+}

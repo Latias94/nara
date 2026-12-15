@@ -219,6 +219,8 @@ impl Diagnostic {
             | "nara.delivery.invalid_wasm_artifact"
             | "nara.delivery.incomplete_web_bundle"
             | "nara.delivery.invalid_web_bundle"
+            | "nara.inspect.cancelled"
+            | "nara.bake_lighting.worker"
             | "nara.bake_lighting.interrupted"
             | "nara.bake_lighting.io"
             | "nara.replay.interrupted"
@@ -262,6 +264,11 @@ impl From<&ProjectCheckError> for Diagnostic {
     fn from(error: &ProjectCheckError) -> Self {
         let message = error.to_string();
         match error {
+            ProjectCheckError::Cancelled(_) => Self::error(
+                "nara.inspect.cancelled",
+                "assets",
+                "Inspection was cancelled",
+            ),
             ProjectCheckError::Read { path, .. } => {
                 Self::error("nara.manifest.read", "manifest", message).at_path(path_text(path))
             }

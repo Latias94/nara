@@ -114,6 +114,8 @@ pub(super) struct ShotArgs {
     default_light: bool,
     #[serde(default)]
     require_gi: bool,
+    #[serde(default)]
+    strict: bool,
     color_conversion: Option<String>,
     backend: Option<String>,
     compare: Option<PathBuf>,
@@ -125,10 +127,7 @@ pub(super) struct ShotArgs {
 
 impl ShotArgs {
     fn options(self, project: &Path) -> Result<ShotOptions, String> {
-        let timeout = self.timeout_secs.unwrap_or(120);
-        if !(1..=3600).contains(&timeout) {
-            return Err("timeout_secs must be an integer in 1..=3600".to_owned());
-        }
+        let timeout = Duration::from_secs(self.timeout_secs.unwrap_or(120));
         let archive = match (self.archive, self.cook) {
             (Some(_), true) => return Err("archive and cook are mutually exclusive".to_owned()),
             (Some(archive), false) => ArchiveSelection::Explicit(project.join(archive)),
@@ -138,6 +137,7 @@ impl ShotArgs {
         let mut settings = CaptureSettings::default();
         settings.default_light = self.default_light;
         settings.require_gi = self.require_gi;
+        settings.strict = self.strict;
         settings.compare = self.compare.map(|path| project.join(path));
         for (flag, value) in [
             ("--width", text(self.width)),
@@ -167,14 +167,16 @@ impl ShotArgs {
                 settings.parse_option(flag, &mut std::iter::once(value.into()))?;
             }
         }
-        settings.validate()?;
+        settings
+            .validate_request(Some(timeout), Some(&self.out), false)
+            .map_err(|error| error.to_string())?;
         Ok(ShotOptions {
             scene: self.scene,
             out: project.join(self.out),
             archive,
             helper: self.helper.map(|path| project.join(path)),
             settings,
-            timeout: Duration::from_secs(timeout),
+            timeout,
         })
     }
 }

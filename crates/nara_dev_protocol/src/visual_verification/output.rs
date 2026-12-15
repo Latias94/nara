@@ -7,12 +7,14 @@ use std::{
 pub use nara_core::vfs::open_regular;
 use nara_core::vfs::{canonical_path, is_link, same_path};
 
+pub(super) fn is_png_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.as_encoded_bytes().eq_ignore_ascii_case(b"png"))
+}
+
 /// Resolves the destination parent and permits replacement of existing PNGs only.
 pub fn validate_png_output(out: &Path, protected: &[&Path]) -> io::Result<PathBuf> {
-    if !out
-        .extension()
-        .is_some_and(|ext| ext.as_encoded_bytes().eq_ignore_ascii_case(b"png"))
-    {
+    if !is_png_path(out) {
         return Err(invalid("capture output must have a .png extension"));
     }
     let name = out

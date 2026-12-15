@@ -1,4 +1,6 @@
 pub(super) mod fields;
+mod geometry;
+pub(super) use geometry::GeometryCache;
 use nara_ecs::{DetectChangesMut, World};
 
 use crate::NetError;
@@ -22,6 +24,7 @@ pub(super) fn digest(
     world: &World,
     scope: &EntityScope,
     digest: &mut CanonicalDigest,
+    cache: &mut GeometryCache,
 ) -> Result<(), NetError> {
     let settings = world.get_resource::<nara_physics::PhysicsInterpolationSettings>();
     if let Some(s) = settings {
@@ -29,9 +32,9 @@ pub(super) fn digest(
         digest.push_u8(s.default_mode as u8);
     }
     #[cfg(feature = "physics-2d")]
-    two_d::digest(world, scope, digest)?;
+    two_d::digest(world, scope, digest, cache)?;
     #[cfg(feature = "physics-3d")]
-    three_d::digest(world, scope, digest)?;
+    three_d::digest(world, scope, digest, cache)?;
     Ok(())
 }
 
@@ -163,6 +166,7 @@ mod two_d {
         world: &World,
         scope: &EntityScope,
         digest: &mut CanonicalDigest,
+        cache: &mut GeometryCache,
     ) -> Result<(), NetError> {
         let Some(physics) = world.get_resource::<PhysicsWorld2d>() else {
             return Ok(());
@@ -178,31 +182,36 @@ mod two_d {
         use fields::Field;
         use nara_physics2d::CommittedCollider2d;
         let ordinal = |e| scope.ordinal(e);
-        let mut out = nara_app::FixedBytes::new(&ordinal);
-        physics.encode_solver_state(scope.entities(), &mut out);
+        let mut stream = geometry::Stream::new(&ordinal);
+        let out = &mut stream.out;
+        physics.encode_solver_state(scope.entities(), out);
         for &e in scope.entities() {
-            physics.body_error(e).write(&mut out);
-            physics.joint_error(e).write(&mut out);
-            physics.committed_joint(e).write(&mut out);
-            out.option(physics.committed_collider_spec(e), |o, (spec, mass)| {
+            let out = &mut stream.out;
+            physics.body_error(e).write(out);
+            physics.joint_error(e).write(out);
+            physics.committed_joint(e).write(out);
+            let collider = physics.committed_collider_spec(e);
+            out.flag(collider.is_some());
+            if let Some((spec, mass)) = collider {
+                let o = out;
                 mass.write(o);
                 match spec {
                     CommittedCollider2d::Primitive(shape) => {
                         o.tag(0);
-                        shape.write(o);
+                        stream.field(cache, e, shape)?;
                     }
                     CommittedCollider2d::Compound(shape) => {
                         o.tag(1);
-                        shape.write(o);
+                        stream.field(cache, e, shape)?;
                     }
                     CommittedCollider2d::Extended(shape) => {
                         o.tag(2);
-                        shape.write(o);
+                        stream.field(cache, e, shape)?;
                     }
                 }
-            });
+            }
         }
-        digest.push_bytes(&out.try_finish()?);
+        digest.push_bytes(&stream.finish()?);
         let mut bodies = physics.committed_bodies();
         bodies.retain(|body| scope.ordinal(body.entity).is_some());
         let order = |entity| physics.body_order_key(entity);
@@ -384,6 +393,7 @@ mod three_d {
         world: &World,
         scope: &EntityScope,
         digest: &mut CanonicalDigest,
+        cache: &mut GeometryCache,
     ) -> Result<(), NetError> {
         let Some(physics) = world.get_resource::<PhysicsWorld3d>() else {
             return Ok(());
@@ -393,30 +403,35 @@ mod three_d {
         use fields::Field;
         use nara_physics3d::CommittedCollider3d;
         let ordinal = |e| scope.ordinal(e);
-        let mut out = nara_app::FixedBytes::new(&ordinal);
-        physics.encode_solver_state(scope.entities(), &mut out);
+        let mut stream = geometry::Stream::new(&ordinal);
+        let out = &mut stream.out;
+        physics.encode_solver_state(scope.entities(), out);
         for &e in scope.entities() {
-            physics.body_error(e).write(&mut out);
-            physics.joint_error(e).write(&mut out);
+            let out = &mut stream.out;
+            physics.body_error(e).write(out);
+            physics.joint_error(e).write(out);
             out.option(physics.committed_joint(e), |o, (spec, motor)| {
                 spec.write(o);
                 motor.write(o);
             });
-            out.option(physics.committed_collider_spec(e), |o, (spec, mass)| {
+            let collider = physics.committed_collider_spec(e);
+            out.flag(collider.is_some());
+            if let Some((spec, mass)) = collider {
+                let o = out;
                 mass.write(o);
                 match spec {
                     CommittedCollider3d::Primitive(shape) => {
                         o.tag(0);
-                        shape.write(o);
+                        stream.field(cache, e, shape)?;
                     }
                     CommittedCollider3d::Compound(shape) => {
                         o.tag(1);
-                        shape.write(o);
+                        stream.field(cache, e, shape)?;
                     }
                 }
-            });
+            }
         }
-        digest.push_bytes(&out.try_finish()?);
+        digest.push_bytes(&stream.finish()?);
         let mut bodies = physics.committed_bodies();
         bodies.retain(|body| scope.ordinal(body.entity).is_some());
         check_unique_keys(bodies.iter().map(|body| entity_order(world, body.entity)))?;

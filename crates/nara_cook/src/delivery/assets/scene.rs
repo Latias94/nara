@@ -35,16 +35,30 @@ impl Cooker {
         let source = self.read(asset, MAX_SOURCE_DOCUMENT_BYTES, inputs.as_deref_mut())?;
         let scene = self.parse_document(asset, &source)?;
         let mut prefab_inputs = BTreeMap::new();
-        let load = |id| self.read_prefab(id, &mut prefab_inputs, inputs.as_deref_mut());
+        let mut interrupted = false;
+        let load = |id| {
+            if (options.stop)() {
+                interrupted = true;
+                return Err(DeliveryError::Interrupted);
+            }
+            self.read_prefab(id, &mut prefab_inputs, inputs.as_deref_mut())
+        };
         let inspection = self.inspection_unknowns.is_some();
         let mut expanded = if inspection {
             expand_prefabs_for_editor(&scene, &self.catalog, load)
         } else {
             expand_prefabs(&scene, &self.catalog, load)
         }
-        .map_err(|error| asset.prefab_error(error))?;
+        .map_err(|error| {
+            if interrupted {
+                DeliveryError::Interrupted
+            } else {
+                asset.prefab_error(error)
+            }
+        })?;
         if inspection {
             for entity in &mut expanded.document.entities {
+                crate::delivery::check_stop(options.stop)?;
                 entity
                     .components
                     .retain(|_, component| component.value().is_some());
@@ -74,13 +88,26 @@ impl Cooker {
         let source = self.read(asset, MAX_SOURCE_DOCUMENT_BYTES, inputs.as_deref_mut())?;
         let prefab = self.parse_document(asset, &source)?;
         let mut prefab_inputs = BTreeMap::new();
-        let load = |id| self.read_prefab(id, &mut prefab_inputs, inputs.as_deref_mut());
+        let mut interrupted = false;
+        let load = |id| {
+            if (options.stop)() {
+                interrupted = true;
+                return Err(DeliveryError::Interrupted);
+            }
+            self.read_prefab(id, &mut prefab_inputs, inputs.as_deref_mut())
+        };
         let prepared = if self.inspection_unknowns.is_some() {
             PrefabCook::prepare_for_inspection(asset.id, &prefab, &self.catalog, load)
         } else {
             PrefabCook::prepare(asset.id, &prefab, &self.catalog, load)
         }
-        .map_err(|error| asset.cook_error(error))?;
+        .map_err(|error| {
+            if interrupted {
+                DeliveryError::Interrupted
+            } else {
+                asset.cook_error(error)
+            }
+        })?;
         let version = self.document_cache_version("nara.prefab.nprf.v1", prefab_inputs);
         self.cached(
             asset,
@@ -157,8 +184,10 @@ pub(super) fn record_component_links(
     owner: AssetProductRef,
     prepared: &PreparedScene<'_>,
     links: &mut ProductLinks,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<(), DeliveryError> {
     for row in prepared.rows() {
+        crate::delivery::check_stop(stop)?;
         document_links::visit_component_links(&row, |reference, kind, demand| {
             links.product_kinds.push((
                 owner,

@@ -32,7 +32,14 @@ pub enum InterestFilter<'a> {
 
 impl InterestFilter<'_> {
     pub fn includes(&self, entity: &ReplicationEntity) -> bool {
-        match (*self, entity.position) {
+        if let Self::Custom(predicate) = self {
+            return predicate(entity);
+        }
+        self.includes_position(entity.position)
+    }
+
+    pub(super) fn includes_position(&self, position: Option<ReplicationPosition>) -> bool {
+        match (*self, position) {
             (Self::Always, _) => true,
             (
                 Self::Radius2d { origin, radius },
@@ -50,7 +57,6 @@ impl InterestFilter<'_> {
                     && radius >= 0.0
                     && origin.as_dvec3().distance(position.as_dvec3()) <= f64::from(radius)
             }
-            (Self::Custom(predicate), _) => predicate(entity),
             _ => false,
         }
     }

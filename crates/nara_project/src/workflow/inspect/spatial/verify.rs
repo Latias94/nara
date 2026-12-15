@@ -43,14 +43,15 @@ pub fn verify_static_spatial(
     scene: Option<&str>,
 ) -> Result<StaticSpatialVerification, InspectError> {
     let context = InspectionContext::open(project_dir)?;
-    verify_static_spatial_with_context(&context, scene)
+    verify_static_spatial_with_context(&context, scene, &mut || false)
 }
 
 pub(in crate::workflow) fn verify_static_spatial_with_context(
     context: &InspectionContext,
     scene: Option<&str>,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<StaticSpatialVerification, InspectError> {
-    let Some(mut scene) = SpatialScene::open(context, scene)? else {
+    let Some(mut scene) = SpatialScene::open(context, scene, stop)? else {
         return Ok(StaticSpatialVerification {
             schema_version: INSPECT_SCHEMA_VERSION,
             ok: true,

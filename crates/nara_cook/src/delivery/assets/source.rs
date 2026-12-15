@@ -19,6 +19,59 @@ use super::{Cooker, DeliveryError};
 use crate::delivery::freshness::CookInputs;
 
 impl Cooker {
+    /// Stock single-product binary leaves cannot introduce any dependency edges.
+    /// Verify the sidecar, confinement and size without running their codecs.
+    pub(super) fn inspect_leaf(
+        &self,
+        source: Source<'_>,
+    ) -> Result<Option<(NpakEntryKind, usize)>, DeliveryError> {
+        let importer = source.meta.importer();
+        if !matches!(
+            importer,
+            nara_asset::IMAGE_IMPORTER
+                | nara_asset::AUDIO_IMPORTER
+                | nara_asset::FONT_IMPORTER
+                | RAW_IMPORTER
+        ) {
+            return Ok(None);
+        }
+        if importer == RAW_IMPORTER && requires_cooked_importer(source.record.path()) {
+            return Err(source.error("authoring files require a cooked importer"));
+        }
+        let adapter = self
+            .importers
+            .resolve(source.meta)
+            .map_err(|error| source.error(error))?;
+        // A host can supply a different adapter under the same ID.
+        if !crate::delivery::stock_importers()?
+            .get(importer)
+            .is_some_and(|stock| std::ptr::addr_eq(adapter, stock))
+        {
+            return Ok(None);
+        }
+        if importer == nara_asset::IMAGE_IMPORTER {
+            nara_asset::image::ImageImportSettings::from_meta(source.meta)
+                .map_err(|error| source.error(error))?;
+        }
+        let file = self.open_source(source)?;
+        let limit = adapter.source_limit();
+        let len = file
+            .metadata()
+            .map_err(|error| source.io_error(error))?
+            .len();
+        if len > limit as u64 {
+            return Err(source.error(format!("source exceeds {limit} bytes")));
+        }
+        // Only byte-preserving adapters have a known cooked length before import.
+        Ok(Some(match importer {
+            RAW_IMPORTER => (NpakEntryKind::Raw, len as usize),
+            nara_asset::FONT_IMPORTER => (NpakEntryKind::Font, len as usize),
+            nara_asset::IMAGE_IMPORTER => (NpakEntryKind::Image, 0),
+            nara_asset::AUDIO_IMPORTER => (NpakEntryKind::Audio, 0),
+            _ => unreachable!(),
+        }))
+    }
+
     pub(super) fn cook_asset(
         &self,
         asset: Source<'_>,
@@ -133,13 +186,8 @@ impl Cooker {
         Ok(source)
     }
 
-    pub(super) fn read(
-        &self,
-        source: Source<'_>,
-        limit: usize,
-        cook_inputs: Option<&mut CookInputs>,
-    ) -> Result<Vec<u8>, DeliveryError> {
-        let mut file = ProjectAssetSource::new(&self.source, &self.database)
+    fn open_source(&self, source: Source<'_>) -> Result<std::fs::File, DeliveryError> {
+        ProjectAssetSource::new(&self.source, &self.database)
             .open_verified_asset(source.id)
             .map_err(|error| {
                 if crate::diagnostics::is_import_io_failure(&error) {
@@ -147,7 +195,15 @@ impl Cooker {
                 } else {
                     source.error(error)
                 }
-            })?;
+            })
+    }
+    pub(super) fn read(
+        &self,
+        source: Source<'_>,
+        limit: usize,
+        cook_inputs: Option<&mut CookInputs>,
+    ) -> Result<Vec<u8>, DeliveryError> {
+        let mut file = self.open_source(source)?;
         let bytes = nara_core::vfs::read_bounded(&mut file, limit).map_err(|error| {
             if error.kind() == io::ErrorKind::FileTooLarge {
                 source.error(format!("source exceeds {limit} bytes"))

@@ -93,6 +93,32 @@ impl ProductLinks {
 }
 
 impl ProductLinks {
+    pub(super) fn check_inspected_kinds(
+        &self,
+        inspected: &BTreeMap<AssetProductRef, NpakEntryKind>,
+        stop: &mut dyn FnMut() -> bool,
+        mut report: impl FnMut(DeliveryError, AssetProductRef),
+    ) -> Result<(), DeliveryError> {
+        for &(owner, reference, expected, _) in &self.product_kinds {
+            check_stop(stop)?;
+            // Missing products already carry a diagnostic from the dependency walk.
+            if let Some(&actual) = inspected.get(&reference)
+                && actual != expected
+            {
+                report(
+                    DeliveryError::WrongProductKind {
+                        owner,
+                        reference,
+                        expected,
+                        actual,
+                    },
+                    reference,
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn finish(
         mut self,
         cooker: &Cooker,
@@ -240,6 +266,7 @@ impl ProductLinks {
                 })?;
         }
         for map in self.tilemaps {
+            check_stop(stop)?;
             let tileset = AssetProductRef::primary(map.tileset);
             let tiles = *self
                 .tile_counts
@@ -261,6 +288,7 @@ impl ProductLinks {
                 .transpose()
                 .map_err(|error| asset.error(error))?;
             for reference in references {
+                check_stop(stop)?;
                 if let Err(error) = validate_sprite_animation_clip(
                     reference.entity,
                     id,
@@ -290,6 +318,7 @@ impl ProductLinks {
         for (&owner, payload) in &pack {
             check_stop(stop)?;
             for &dependency in &payload.dependencies {
+                check_stop(stop)?;
                 if let Some(&(_, false)) = self.audio_products.get(&dependency) {
                     return Err(cooker.asset(owner.source_id())?.error(format!(
                         "product {owner} requires audio {dependency} as an immediate static clip, exceeding the static PCM limit"

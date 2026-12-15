@@ -33,6 +33,7 @@ impl Cooker {
         asset: Source<'_>,
         product: ImportedProduct,
         links: &mut ProductLinks,
+        stop: &mut dyn FnMut() -> bool,
     ) -> Result<Payload, DeliveryError> {
         let ImportedProduct {
             reference,
@@ -52,7 +53,7 @@ impl Cooker {
                 let prepared = scene
                     .prepare_with_policy(link_registry(asset)?, UnknownComponentPolicy::Skip)
                     .map_err(|error| asset.error(error))?;
-                record_component_links(asset, reference, &prepared, links)?;
+                record_component_links(asset, reference, &prepared, links, stop)?;
             }
             NpakEntryKind::Prefab => {
                 let prefab = CookedPrefab::parse(&bytes).map_err(|error| asset.error(error))?;
@@ -61,7 +62,7 @@ impl Cooker {
                 let prepared = prefab
                     .prepare_template(link_registry(asset)?, UnknownComponentPolicy::Skip)
                     .map_err(|error| asset.error(error))?;
-                record_component_links(asset, reference, &prepared, links)?;
+                record_component_links(asset, reference, &prepared, links, stop)?;
             }
             NpakEntryKind::Image => {
                 let image = ImageAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
@@ -201,7 +202,9 @@ impl Cooker {
             NpakEntryKind::Model => {
                 let model = ModelAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
                 for node in model.nodes() {
+                    crate::delivery::check_stop(stop)?;
                     for primitive in &node.primitives {
+                        crate::delivery::check_stop(stop)?;
                         links
                             .models
                             .entry(reference)
@@ -263,6 +266,7 @@ impl Cooker {
                 let table = nara_content::table::DataTableAsset::from_cooked(&bytes)
                     .map_err(|error| asset.error(error))?;
                 for &target in table.asset_dependencies() {
+                    crate::delivery::check_stop(stop)?;
                     if target == reference {
                         return Err(asset.error(format!("product {reference} links to itself")));
                     }
@@ -291,6 +295,7 @@ impl Cooker {
             }
         }
         for (target, expected) in linked {
+            crate::delivery::check_stop(stop)?;
             if target == reference {
                 return Err(asset.error(format!("product {reference} links to itself")));
             }

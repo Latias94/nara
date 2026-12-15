@@ -328,23 +328,26 @@ impl BakedSceneFreshness {
         files: &SceneFiles<'_>,
         authored: Option<&AssetRecord>,
         authored_digest: Option<&str>,
+        stop: &mut dyn FnMut() -> bool,
         #[cfg(feature = "delivery")] live: BakeValidation<'_>,
-    ) -> InputFreshness {
-        if let Some(change) = self.changed_input(files, authored, authored_digest) {
-            return InputFreshness::Changed(change);
+    ) -> Result<InputFreshness, crate::source::Cancelled> {
+        if let Some(change) = self.changed_input(files, authored, authored_digest, stop)? {
+            return Ok(InputFreshness::Changed(change));
         }
         #[cfg(feature = "delivery")]
-        return self.verify_importers(files, live);
+        return self.verify_importers(files, live, stop);
         #[cfg(not(feature = "delivery"))]
-        if self
-            .dependencies
-            .iter()
-            .any(|dependency| matches!(&dependency.input, BakeInput::Imported { .. }))
-        {
-            InputFreshness::Unverified("Cook importers are unavailable".into())
-        } else {
-            InputFreshness::Fresh
-        }
+        Ok(
+            if self
+                .dependencies
+                .iter()
+                .any(|dependency| matches!(&dependency.input, BakeInput::Imported { .. }))
+            {
+                InputFreshness::Unverified("Cook importers are unavailable".into())
+            } else {
+                InputFreshness::Fresh
+            },
+        )
     }
 
     pub(super) fn changed_component_schema(
@@ -361,62 +364,77 @@ impl BakedSceneFreshness {
         files: &SceneFiles<'_>,
         authored: Option<&AssetRecord>,
         authored_digest: Option<&str>,
-    ) -> Option<FreshnessChange> {
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<FreshnessChange>, crate::source::Cancelled> {
         let path = &self.authored_scene_path;
         if authored.is_none_or(|record| record.path() != path) {
-            return Some(FreshnessChange::new(
+            return Ok(Some(FreshnessChange::new(
                 path,
                 "authored scene is missing, moved, or has a different identity",
-            ));
+            )));
         }
         if let Some(change) = files.changed_sidecar(
             path,
             self.authored_scene_id,
             &self.authored_scene_sidecar_digest,
         ) {
-            return Some(change);
+            return Ok(Some(change));
         }
         if authored_digest != Some(&self.authored_scene_digest) {
-            return Some(FreshnessChange::new(
+            return Ok(Some(FreshnessChange::new(
                 path,
                 "authored scene bytes changed or could not be read",
-            ));
+            )));
         }
         for dependency in &self.dependencies {
+            if stop() {
+                return Err(crate::source::Cancelled);
+            }
             let path = &dependency.path;
             if let Some(change) =
                 files.changed_sidecar(path, dependency.asset_id, &dependency.sidecar_digest)
             {
-                return Some(change);
+                return Ok(Some(change));
             }
             if let Some(expected) = &dependency.digest {
                 match files.digest(dependency.asset_id) {
                     Ok(digest) if digest == *expected => {}
-                    Ok(_) => return Some(FreshnessChange::new(path, "source bytes changed")),
-                    Err(error) => return Some(FreshnessChange::new(path, error.to_string())),
+                    Ok(_) => return Ok(Some(FreshnessChange::new(path, "source bytes changed"))),
+                    Err(error) => return Ok(Some(FreshnessChange::new(path, error.to_string()))),
                 }
             } else if let Err(error) = files.source.open_verified_asset(dependency.asset_id) {
-                return Some(FreshnessChange::new(path, error.to_string()));
+                return Ok(Some(FreshnessChange::new(path, error.to_string())));
             }
         }
-        self.stem_resolutions
-            .iter()
-            .find(|lookup| !lookup.matches(files.database))
-            .map(|lookup| {
-                FreshnessChange::new(
+        for lookup in &self.stem_resolutions {
+            if stop() {
+                return Err(crate::source::Cancelled);
+            }
+            if !lookup.matches(files.database) {
+                return Ok(Some(FreshnessChange::new(
                     &lookup.resolved,
                     format!("companion lookup changed for '{}'", lookup.stem),
-                )
-            })
+                )));
+            }
+        }
+        Ok(None)
     }
 
     #[cfg(feature = "delivery")]
-    fn verify_importers(&self, files: &SceneFiles<'_>, live: BakeValidation<'_>) -> InputFreshness {
+    fn verify_importers(
+        &self,
+        files: &SceneFiles<'_>,
+        live: BakeValidation<'_>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<InputFreshness, crate::source::Cancelled> {
         let changed = |path: &AssetSourcePath, reason| {
-            InputFreshness::Changed(FreshnessChange::new(path, reason))
+            Ok(InputFreshness::Changed(FreshnessChange::new(path, reason)))
         };
         let mut unverified = None;
         for dependency in &self.dependencies {
+            if stop() {
+                return Err(crate::source::Cancelled);
+            }
             let BakeInput::Imported {
                 importer_version,
                 import_target,
@@ -456,7 +474,7 @@ impl BakedSceneFreshness {
                 );
             }
         }
-        unverified.map_or(InputFreshness::Fresh, InputFreshness::Unverified)
+        Ok(unverified.map_or(InputFreshness::Fresh, InputFreshness::Unverified))
     }
 }
 

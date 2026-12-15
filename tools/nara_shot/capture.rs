@@ -93,6 +93,8 @@ pub enum CaptureError {
     InvalidCamera(String),
     #[error(transparent)]
     Reference(PixelError),
+    #[error("strict PNG validation failed: {0}")]
+    Strict(PixelError),
     #[error("could not publish output PNG: {0}")]
     Output(PixelError),
     #[error(transparent)]
@@ -141,6 +143,7 @@ impl CaptureError {
             Self::NoCamera(_) => "nara.shot.no_camera",
             Self::InvalidCamera(_) => "nara.shot.invalid_camera",
             Self::Reference(_) => "nara.shot.invalid_reference",
+            Self::Strict(_) => "nara.shot.strict_png_failed",
             Self::Output(_) => "nara.shot.output_failed",
             Self::Archive(_) | Self::ArchiveIo(_) => "nara.shot.invalid_archive",
             Self::SceneBudget(_) => "nara.shot.scene_budget_exceeded",
@@ -229,6 +232,7 @@ pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError>
         pass.finish(app.world());
     }
     let mut writer = ViewWriter {
+        batch: options.strict.then(pixels::PngBatch::default),
         options,
         protected: &protected,
         reference: reference.as_ref(),
@@ -267,6 +271,7 @@ pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError>
             },
         )?);
     }
+    writer.finish()?;
     let light_atlas = views
         .iter()
         .any(|view| matches!(view.image.camera.pose, CaptureCameraPose::ThreeD { .. }))

@@ -11,7 +11,7 @@ use std::{
 };
 
 use nara_asset::{AssetId, SCENE_IMPORTER};
-use nara_cook::baked_scene::DeliveryScene;
+use nara_cook::{baked_scene::DeliveryScene, source::InspectionMode};
 use nara_dev_protocol::editor_ipc::VerifyBadgesWire;
 use nara_manifest::ProjectManifest;
 use serde::{Deserialize, Serialize};
@@ -220,8 +220,14 @@ pub fn verify_project(
     {
         let inspection =
             InspectionContext::from_manifest(project, manifest.clone()).and_then(|mut context| {
-                context.pin_scene_documents();
-                let inventory = context.inventory(project, options.scene.as_deref())?;
+                context.pin_scene_documents(&mut stop)?;
+                let mode = if run_static {
+                    InspectionMode::Validate
+                } else {
+                    InspectionMode::MetadataOnly
+                };
+                let inventory =
+                    context.inventory(project, options.scene.as_deref(), mode, &mut stop)?;
                 Ok((context, inventory))
             });
         match inspection {
@@ -230,7 +236,8 @@ pub fn verify_project(
                     .delivery_scenes
                     .clone_from(&inventory.delivery_scenes);
                 if run_static {
-                    match context.check(project) {
+                    match context.check(project, &mut stop) {
+                        Err(ProjectCheckError::Cancelled(_)) => {}
                         Ok(mut diagnostics) => {
                             nara_cook::source::DeliveryDependencyReport::retain_inventory_diagnostics(&inventory.delivery_scenes, &mut diagnostics);
                             report.diagnostics.extend(diagnostics);
@@ -242,7 +249,7 @@ pub fn verify_project(
                 report
                     .diagnostics
                     .extend(inventory.diagnostics.iter().cloned());
-                if !check_failed {
+                if !check_failed && !stop() {
                     let scenes = scene_selectors(&context, &inventory, options.scene.as_deref());
                     if run_static {
                         static_suite(&context, &scenes, &mut report, &mut stop);
@@ -263,6 +270,7 @@ pub fn verify_project(
                     }
                 }
             }
+            Err(error) if error.is_cancelled() => {}
             Err(error) => {
                 report.diagnostics.extend_from_slice(error.diagnostics());
             }
@@ -276,9 +284,14 @@ pub fn verify_project(
     {
         match InspectionContext::from_manifest(project, manifest.clone()) {
             Ok(context) => {
-                let closure = context.delivery_dependencies(options.scene.as_deref());
-                report.delivery_scenes = closure.scenes;
-                report.diagnostics.extend(closure.diagnostics);
+                if let Ok(closure) = context.delivery_dependencies(
+                    options.scene.as_deref(),
+                    InspectionMode::MetadataOnly,
+                    &mut stop,
+                ) {
+                    report.delivery_scenes = closure.scenes;
+                    report.diagnostics.extend(closure.diagnostics);
+                }
             }
             Err(error) => report.diagnostics.extend_from_slice(error.diagnostics()),
         }
@@ -398,7 +411,8 @@ fn static_suite(
                 .push(super::inspect::authored_scene_unavailable(pinned));
             continue;
         }
-        match verify_static_spatial_with_context(context, Some(scene)) {
+        match verify_static_spatial_with_context(context, Some(scene), stop) {
+            Err(error) if error.is_cancelled() => return,
             Ok(result) => {
                 report.diagnostics.extend_from_slice(&result.diagnostics);
                 results.push(result);

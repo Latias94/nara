@@ -378,9 +378,18 @@ pub fn inspect_spatial_query(
     scene: Option<&str>,
     spec: &SpatialQuerySpec,
 ) -> Result<SpatialQueryInspection, InspectError> {
+    query_interruptible(project_dir, scene, spec, &mut || false)
+}
+
+pub(in crate::workflow) fn query_interruptible(
+    project_dir: &Path,
+    scene: Option<&str>,
+    spec: &SpatialQuerySpec,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<SpatialQueryInspection, InspectError> {
     spec.validate(None)?;
     let context = super::InspectionContext::open(project_dir)?;
-    let mut scene = SpatialScene::required(&context, scene)?;
+    let mut scene = SpatialScene::required(&context, scene, stop)?;
     let mut diagnostics = std::mem::take(&mut scene.diagnostics);
     let mut meshes = collision::MeshSources::new(scene.index);
     let mut external_asset_digests = BTreeMap::new();

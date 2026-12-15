@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::{
     diagnostics::{Diagnostic, DiagnosticSeverity},
-    project::{CargoPackage, ProjectCheckError, read_manifest_config, resolve_delivery_asset},
+    project::{AuthoringSession, CargoPackage, ProjectCheckError, resolve_delivery_asset},
     source::{IndexedAsset, Inspection},
 };
 use nara_asset::source::ProjectAssetSource;
@@ -32,26 +32,33 @@ pub fn check_project_with_options(
     project_dir: &Path,
     options: CheckOptions,
 ) -> Result<Vec<Diagnostic>, ProjectCheckError> {
-    let manifest = read_manifest_config(project_dir)?;
+    check_project_interruptible(project_dir, options, &mut || false)
+}
+
+pub fn check_project_interruptible(
+    project_dir: &Path,
+    options: CheckOptions,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<Vec<Diagnostic>, ProjectCheckError> {
+    if stop() {
+        return Err(crate::source::Cancelled.into());
+    }
+    let session = AuthoringSession::open(project_dir)?;
+    let manifest = session.manifest();
     CargoPackage::read(project_dir)?;
-    let root = AssetSourcePath::new(manifest.paths.assets.as_str())
-        .map_err(|_| ProjectCheckError::AssetDirectory(manifest.paths.assets.clone()))?;
-    let roots = std::slice::from_ref(&root);
-    let scan_options = (&manifest.paths).into();
-    let source = DirAssetSource::new(project_dir).map_err(|source| AssetScanError::Io {
-        operation: "open project directory",
-        path: project_dir.to_owned(),
-        source,
-    })?;
-    let before = ProjectAssetDatabase::scan_read_only_with_options(&source, roots, &scan_options)?;
+    let root = session.asset_root();
+    let before = session.scan()?;
     let mut diagnostics = Vec::new();
+    if stop() {
+        return Err(crate::source::Cancelled.into());
+    }
     let scan = if options.fix_sidecars {
-        #[cfg(feature = "delivery")]
-        let importers = crate::delivery::default_importers()?;
-        #[cfg(not(feature = "delivery"))]
-        let importers = nara_asset::ImporterRegistry::default();
-        let scan =
-            ProjectAssetDatabase::discover_sidecars(project_dir, roots, &scan_options, &importers)?;
+        let scan = ProjectAssetDatabase::discover_sidecars(
+            project_dir,
+            std::slice::from_ref(root),
+            session.scan_options(),
+            session.importers(),
+        )?;
         diagnostics.extend(scan.database.records().filter_map(|record| {
             let path = record.path();
             if before.database.record_for_path(path).is_some() {
@@ -75,18 +82,25 @@ pub fn check_project_with_options(
     };
     diagnostics.extend(check_assets(
         project_dir,
-        &manifest,
-        &root,
+        manifest,
+        root,
         &scan,
-        &inspection_importers()?,
+        session.importers(),
+        stop,
     )?);
     if let Some(profile) = &manifest.delivery {
-        let index = Inspection::from_scan(source, scan, root);
+        let index = Inspection::from_scan(&session, scan);
         let catalog = crate::source::inspection_catalog(project_dir, &mut diagnostics);
         if let Err(error) = &catalog {
             diagnostics.extend_from_slice(error.diagnostics());
         }
-        let closure = index.delivery_dependencies(Some(profile), &[], catalog.as_deref().ok());
+        let closure = index.inspect_dependencies(
+            Some(profile),
+            &[],
+            catalog.as_deref().ok(),
+            crate::source::InspectionMode::Validate,
+            stop,
+        )?;
         crate::source::DeliveryDependencyReport::retain_inventory_diagnostics(
             &closure.scenes,
             &mut diagnostics,
@@ -94,6 +108,9 @@ pub fn check_project_with_options(
         append_delivery_diagnostics(&mut diagnostics, closure.diagnostics);
         let mut seen = std::collections::BTreeSet::new();
         diagnostics.retain(|entry| seen.insert(entry.clone()));
+    }
+    if stop() {
+        return Err(crate::source::Cancelled.into());
     }
     Ok(diagnostics)
 }
@@ -145,12 +162,23 @@ pub fn check_inventory(
     index: &Inspection,
     importers: &ImporterRegistry,
 ) -> Result<Vec<Diagnostic>, ProjectCheckError> {
+    check_inventory_interruptible(project, manifest, index, importers, &mut || false)
+}
+
+pub fn check_inventory_interruptible(
+    project: &Path,
+    manifest: &ProjectManifest,
+    index: &Inspection,
+    importers: &ImporterRegistry,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<Vec<Diagnostic>, ProjectCheckError> {
     check_assets(
         project,
         manifest,
         index.asset_root(),
         index.scan_report(),
         importers,
+        stop,
     )
 }
 
@@ -160,7 +188,13 @@ fn check_assets(
     root: &AssetSourcePath,
     scan: &AssetScanReport,
     importers: &ImporterRegistry,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<Diagnostic>, ProjectCheckError> {
+    let mut cancelled = false;
+    let mut stop = || {
+        cancelled = cancelled || stop();
+        cancelled
+    };
     let database = &scan.database;
     let mut diagnostics = scan.errors.iter().map(Diagnostic::from).collect::<Vec<_>>();
     #[cfg(not(feature = "baozi-importer"))]
@@ -170,6 +204,9 @@ fn check_assets(
             meta.importer() == nara_asset::MODEL_IMPORTER && meta.settings::<[(); 0]>().is_err()
         })
     }) {
+        if stop() {
+            return Err(crate::source::Cancelled.into());
+        }
         let path = record.path();
         let mut diagnostic = Diagnostic::error(
             "nara.import.baozi_unavailable", "import",
@@ -183,14 +220,16 @@ fn check_assets(
         project_dir,
         root,
         database,
+        &mut stop,
     )?);
     diagnostics.extend(crate::heightfield::check_sources(
         project_dir,
         root,
         database,
         importers,
+        &mut stop,
     )?);
-    diagnostics.extend(check_tabular_sources(project_dir, database)?);
+    diagnostics.extend(check_tabular_sources(project_dir, database, &mut stop)?);
     if let Some(profile) = &manifest.delivery {
         let scope = AssetPathScope::under(root.clone());
         for (field, assets) in [
@@ -198,7 +237,7 @@ fn check_assets(
             ("assets", &profile.assets),
             ("boot_assets", &profile.boot_assets),
         ] {
-            diagnostics.extend(assets.iter().filter_map(|asset| {
+            diagnostics.extend(assets.iter().take_while(|_| !stop()).filter_map(|asset| {
                 let id = match resolve_delivery_asset(database, &scope, field, asset) {
                     Ok(id) => id,
                     Err(error) => return Some(Diagnostic::from(&error)),
@@ -223,12 +262,16 @@ fn check_assets(
             }));
         }
     }
+    if stop() {
+        return Err(crate::source::Cancelled.into());
+    }
     Ok(diagnostics)
 }
 
 fn check_tabular_sources(
     project: &Path,
     database: &ProjectAssetDatabase,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<Diagnostic>, ProjectCheckError> {
     use crate::tabular::TabularFormat;
 
@@ -247,6 +290,7 @@ fn check_tabular_sources(
     })?;
     let source = ProjectAssetSource::new(&directory, database);
     Ok(assets
+        .take_while(|_| !stop())
         .filter_map(|(asset, format)| {
             let result = asset
                 .read(&source, format.source_limit() as u64)

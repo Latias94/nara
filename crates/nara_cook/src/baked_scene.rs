@@ -213,8 +213,12 @@ impl<'a> SceneFiles<'a> {
         asset: IndexedAsset<'_>,
         pinned: bool,
         catalog: Option<&ComponentSchemaCatalog>,
+        stop: &mut dyn FnMut() -> bool,
         #[cfg(feature = "delivery")] live: BakeValidation<'_>,
     ) -> Result<DeliveryScene, InspectError> {
+        if stop() {
+            return Err(crate::source::Cancelled.into());
+        }
         if asset.meta().importer() != BAKED_SCENE_IMPORTER {
             let digest = self.digest(asset.id()).map_err(|error| {
                 asset.locate(Diagnostic::error(
@@ -297,9 +301,10 @@ impl<'a> SceneFiles<'a> {
                             self,
                             authored,
                             report.source_digest.as_deref(),
+                            stop,
                             #[cfg(feature = "delivery")]
                             live,
-                        )
+                        )?
                         .into(),
                 }
             }
@@ -318,6 +323,9 @@ impl<'a> SceneFiles<'a> {
                 )
             }
         };
+        if stop() {
+            return Err(crate::source::Cancelled.into());
+        }
         Ok(report)
     }
 

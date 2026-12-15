@@ -16,11 +16,12 @@ use nara_manifest::BudgetLimits;
 use crate::{
     play::{BuildEvent, BuildRequest, OutputLine, ProjectTrust},
     workflow::{
-        CargoPackage, CheckOptions, SCHEMA_BINARY, SCHEMA_CACHE_PATH, check_project_with_options,
+        CargoPackage, CheckOptions, SCHEMA_BINARY, SCHEMA_CACHE_PATH,
         diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, diagnostics_ok},
         inspect::{
-            InspectError, inspect_asset, inspect_project, inspect_scene, inspect_schema_example,
-            inspect_schema_list, inspect_spatial_digest, inspect_spatial_query,
+            InspectError, InspectionContext, digest_interruptible, inspect_asset_interruptible,
+            inspect_scene_with_context, inspect_schema_example, inspect_schema_list,
+            query_interruptible,
         },
         refresh_schema_interruptible,
         verify::{BudgetOptions, PerfBudgets, VerifyOptions, VerifySuite, verify_project},
@@ -186,16 +187,23 @@ impl Tool {
             return interrupted;
         }
         let result = match self {
-            Self::InspectProject => with_args(args, |args| inspect_inventory(project, args)),
+            Self::InspectProject => {
+                with_args(args, |args| inspect_inventory(project, args, control))
+            }
             Self::InspectAsset => with_args(args, |args: AssetArgs| {
-                inspected(inspect_asset(project, &args.asset), |report| {
-                    &report.diagnostics
-                })
+                inspected(
+                    inspect_asset_interruptible(project, &args.asset, &mut || control.stop()),
+                    |report| &report.diagnostics,
+                )
             }),
-            Self::InspectScene => with_args(args, |args| inspect_selected_scene(project, args)),
+            Self::InspectScene => {
+                with_args(args, |args| inspect_selected_scene(project, args, control))
+            }
             Self::SpatialQuery => with_args(args, |args: QueryArgs| {
                 inspected(
-                    inspect_spatial_query(project, args.scene.as_deref(), &args.query),
+                    query_interruptible(project, args.scene.as_deref(), &args.query, &mut || {
+                        control.stop()
+                    }),
                     |report| &report.diagnostics,
                 )
             }),
@@ -219,12 +227,16 @@ impl Tool {
                 if control.stop() {
                     return ToolOutput::from_diagnostics(&[]);
                 }
-                match check_project_with_options(
+                match nara_cook::check::check_project_interruptible(
                     project,
                     CheckOptions {
                         fix_sidecars: args.fix_sidecars,
                     },
+                    &mut || control.stop(),
                 ) {
+                    Err(nara_cook::project::ProjectCheckError::Cancelled(_)) => {
+                        ToolOutput::from_diagnostics(&[])
+                    }
                     Ok(diagnostics) => ToolOutput::from_diagnostics(&diagnostics),
                     Err(error) => ToolOutput::failed(Diagnostic::from(&error)),
                 }
@@ -336,32 +348,51 @@ fn inspected<T: Serialize>(
     diagnostics: impl FnOnce(&T) -> &[Diagnostic],
 ) -> ToolOutput {
     match report {
+        Err(error) if error.is_cancelled() => ToolOutput::from_diagnostics(&[]),
         Ok(report) => ToolOutput::report(&report, diagnostics(&report)),
         Err(error) => ToolOutput::from_diagnostics(error.diagnostics()),
     }
 }
 
-fn inspect_inventory(project: &Path, args: ProjectArgs) -> ToolOutput {
-    let report = inspect_project(project).map(|mut report| {
-        if let Some(prefix) = args.asset_prefix {
+fn inspect_inventory(project: &Path, args: ProjectArgs, control: &ToolControl<'_>) -> ToolOutput {
+    let report = InspectionContext::open(project)
+        .and_then(|context| {
+            context.inventory(
+                project,
+                None,
+                nara_cook::source::InspectionMode::MetadataOnly,
+                &mut || control.stop(),
+            )
+        })
+        .map(|mut report| {
+            if let Some(prefix) = args.asset_prefix {
+                report
+                    .assets
+                    .retain(|asset| asset.path.starts_with(&prefix));
+            }
             report
-                .assets
-                .retain(|asset| asset.path.starts_with(&prefix));
-        }
-        report
-    });
+        });
     inspected(report, |report| &report.diagnostics)
 }
 
-fn inspect_selected_scene(project: &Path, args: SceneArgs) -> ToolOutput {
+fn inspect_selected_scene(
+    project: &Path,
+    args: SceneArgs,
+    control: &ToolControl<'_>,
+) -> ToolOutput {
     if args.spatial_digest {
         return inspected(
-            inspect_spatial_digest(project, args.scene.as_deref()),
+            digest_interruptible(project, args.scene.as_deref(), &mut || control.stop()),
             |report| &report.diagnostics,
         );
     }
     match args.scene {
-        Some(scene) => inspected(inspect_scene(project, &scene), |report| &report.diagnostics),
+        Some(scene) => inspected(
+            InspectionContext::open(project).and_then(|context| {
+                inspect_scene_with_context(&context, &scene, &mut || control.stop())
+            }),
+            |report| &report.diagnostics,
+        ),
         None => ToolOutput::invalid("Set scene to a scene path or UUID, or request spatial_digest"),
     }
 }

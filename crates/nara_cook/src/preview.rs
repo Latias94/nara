@@ -34,9 +34,15 @@ pub(super) mod document_links;
 pub fn project_preview_importers(
     project_schemas: &ComponentSchemaCatalog,
 ) -> Result<ImporterRegistry, ImportError> {
+    preview_importers(super::delivery::default_importers()?, project_schemas)
+}
+
+fn preview_importers(
+    mut importers: ImporterRegistry,
+    project_schemas: &ComponentSchemaCatalog,
+) -> Result<ImporterRegistry, ImportError> {
     let schemas = Arc::new(project_scene_schemas(project_schemas).map_err(ImportError::adapter)?);
     let fingerprint = schemas.fingerprint();
-    let mut importers = super::delivery::default_importers()?;
     for (importer, kind, version) in [
         (
             SCENE_IMPORTER,

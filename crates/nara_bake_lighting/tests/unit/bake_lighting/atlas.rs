@@ -93,3 +93,23 @@ fn dilation_keeps_separate_chart_colors_and_a_neutral_boundary() {
     let dilated = dilate(&faces, 5, &texels, pixels, &|| false).unwrap();
     assert_eq!(&dilated[10..15], &[red, red, [0.0; 4], blue, blue]);
 }
+
+#[test]
+fn dry_run_rasterizes_without_a_tracer_or_bvh() {
+    let face = UvTriangle {
+        triangle: usize::MAX,
+        uv: [Vec2::ZERO, Vec2::X, Vec2::Y],
+        chart: 0,
+    };
+    let result = bake(
+        None,
+        &[face],
+        &HashMap::new(),
+        64,
+        LightmapPageLayout::default(),
+        &|| false,
+    )
+    .unwrap();
+    assert!(result.covered > 0);
+    assert!(result.atlas.is_none());
+}

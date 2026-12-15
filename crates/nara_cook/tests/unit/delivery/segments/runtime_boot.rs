@@ -122,7 +122,7 @@ fn web_boot_fixture_matches_cook_and_second_scene_is_only_fetched_on_request() {
 #[test]
 fn renamed_and_reordered_delivery_scenes_boot_on_desktop_and_web() {
     use crate::{
-        delivery::{CookPolicy, ExportTarget, cook_project, default_importers, prepare},
+        delivery::{CookPolicy, ExportTarget, cook_project, prepare},
         process::ProjectTrust,
         project::read_manifest_config,
     };
@@ -167,17 +167,15 @@ fn renamed_and_reordered_delivery_scenes_boot_on_desktop_and_web() {
         let host = boot::open_scene_archive(report.archive).unwrap();
         let manifest = read_manifest_config(project).unwrap();
         let mut cooker = prepare(
-            project,
-            &manifest,
+            &crate::project::AuthoringSession::from_manifest(project, manifest.clone()).unwrap(),
             ExportTarget::Web,
             CookPolicy::from(trust),
-            default_importers().unwrap(),
             &mut || false,
             &mut |_| {},
         )
         .unwrap();
         let roots = cooker
-            .resolve_roots(manifest.delivery.as_ref().unwrap())
+            .resolve_roots(manifest.delivery.as_ref().unwrap(), &mut || false)
             .unwrap();
         let pack = cooker
             .build_pack(&roots.scenes, &roots.assets, &mut || false)

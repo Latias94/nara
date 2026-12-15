@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
 
 use nara_ecs::{
-    Component, Entity, World,
+    ChildOf, Children, Component, Entity, World,
     bevy_ecs::world::{EntityWorldMut, WorldId},
 };
 use nara_reflect::Schema;
@@ -20,7 +20,9 @@ use super::{
 type Edit = Box<dyn FnOnce(&mut EntityWorldMut<'_>)>;
 
 pub(super) struct ComponentOps {
+    pub(super) encode: super::ecs_server::Encode,
     stage: fn(&[u8]) -> Result<Edit, NetError>,
+    component: fn(&World) -> Option<nara_ecs::bevy_ecs::component::ComponentId>,
     remove: fn(&mut EntityWorldMut<'_>),
 }
 
@@ -32,12 +34,14 @@ impl ReplicationRegistry {
         self.set_ecs(
             id,
             ComponentOps {
+                encode: super::ecs_server::encode::<T>,
                 stage: |bytes| {
                     let value = T::decode_postcard(bytes)?;
                     Ok(Box::new(move |entity| {
                         entity.insert(value);
                     }))
                 },
+                component: World::component_id::<T>,
                 remove: |entity| {
                     if entity.contains::<T>() {
                         entity.remove::<T>();
@@ -148,6 +152,20 @@ impl EcsClientReplicator {
     ) -> Result<ReplicationApplyOutcome, NetError> {
         let prepared = self.client.prepare(packet)?;
         let edits = self.stage(world, &prepared)?;
+        // Bevy cascades despawn through ChildOf. Detach first so a retired parent
+        // cannot destroy host presentation or a surviving replica.
+        for child in edits.detach {
+            let mut child = world.entity_mut(child);
+            #[cfg(feature = "rollback")]
+            if !self
+                .entities
+                .key(child.id())
+                .is_some_and(|key| edits.retire.binary_search(&key.id).is_ok())
+            {
+                promote_world_transform(&mut child);
+            }
+            child.remove::<ChildOf>();
+        }
         for id in edits.retire {
             world.despawn(self.entities.remove(id));
         }
@@ -165,7 +183,8 @@ impl EcsClientReplicator {
         }
         // Required components can be inserted by writes even when they were never in the
         // previous replica. Prune against the actual world after all writes have run.
-        for (&id, row) in &prepared.state {
+        for id in edits.prune {
+            let row = &prepared.state[&id];
             let (entity, _) = self.entities.get(id).expect("applied replica entity");
             let mut entity = world.entity_mut(entity);
             for (component, ops) in self.client.registry.ecs_entries() {
@@ -195,6 +214,9 @@ impl EcsClientReplicator {
                 .is_some_and(|row| row.generation == generation)
             {
                 edits.retire.push(id);
+                if let Some(children) = world.get::<Children>(entity) {
+                    edits.detach.extend_from_slice(children);
+                }
             }
         }
         for (&id, after) in &prepared.state {
@@ -204,9 +226,39 @@ impl EcsClientReplicator {
                 .and_then(|state| state.get(&id))
                 .filter(|row| row.generation == after.generation);
             if before != Some(after) {
+                edits.prune.push(id);
                 edits
                     .apply
                     .push((after.key(id), self.stage_entity(before, after)?));
+            } else {
+                // Required components can be reinserted locally even on an empty
+                // delta. Only those implicit dependencies belong to that repair.
+                let entity = self.entities.get(id).unwrap().0;
+                let mut repairs = Vec::new();
+                for component in after.components.keys() {
+                    let Some(ops) = &self.client.registry.entry(*component)?.ecs else {
+                        continue;
+                    };
+                    let Some(info) =
+                        (ops.component)(world).and_then(|id| world.components().get_info(id))
+                    else {
+                        continue;
+                    };
+                    for required in info.required_components().iter_ids() {
+                        if world.entity(entity).contains_id(required)
+                            && let Some((_, ops)) =
+                                self.client.registry.ecs_entries().find(|(key, ops)| {
+                                    !after.components.contains_key(key)
+                                        && (ops.component)(world) == Some(required)
+                                })
+                        {
+                            repairs.push(Box::new(ops.remove) as Edit);
+                        }
+                    }
+                }
+                if !repairs.is_empty() {
+                    edits.apply.push((after.key(id), repairs));
+                }
             }
         }
         Ok(edits)
@@ -229,8 +281,32 @@ impl EcsClientReplicator {
     }
 }
 
+// The scene data dependency is available in the rollback profile.
+#[cfg(feature = "rollback")]
+fn promote_world_transform(child: &mut EntityWorldMut<'_>) {
+    use nara_scene_data::spatial::{
+        GlobalTransform2d, GlobalTransform3d, Transform2d, Transform3d,
+    };
+    if let Some(global) = child.get::<GlobalTransform3d>().copied()
+        && let Some(mut local) = child.get_mut::<Transform3d>()
+    {
+        *local = global.to_transform().unwrap_or_else(|| Transform3d {
+            translation: global.translation(),
+            rotation: global.rotation(),
+            scale: global.scale(),
+        });
+    }
+    if let Some(global) = child.get::<GlobalTransform2d>().copied()
+        && let Some(mut local) = child.get_mut::<Transform2d>()
+    {
+        *local = global.to_transform();
+    }
+}
+
 #[derive(Default)]
 struct StagedEdits {
+    detach: Vec<Entity>,
     retire: Vec<NetEntityId>,
+    prune: Vec<NetEntityId>,
     apply: Vec<(NetEntityKey, Vec<Edit>)>,
 }

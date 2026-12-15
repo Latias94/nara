@@ -1,21 +1,28 @@
 //! Every physics capture registers its field writer at the same call site. Destructuring
 //! exhaustive structs and matching variants makes omissions visible at compile time.
-use super::RollbackWorldRunner;
+use super::{
+    RollbackWorldRunner,
+    geometry::{GeometryCache, Stream},
+};
+
 use nara_app::FixedBytes;
 use nara_ecs::{Component, Entity};
 
 pub(in crate::rollback) fn register<T: Component + Field>(runner: &mut RollbackWorldRunner) {
     let key = std::any::type_name::<T>();
+    let cache = std::cell::RefCell::new(GeometryCache::default());
     runner.physics_fields.insert(
         key,
         Box::new(move |app, scope, digest| {
             let ordinal = |e| scope.ordinal(e);
-            let mut out = FixedBytes::new(&ordinal);
-            for (e, v) in scope.rows::<T>(app.world()) {
-                out.entity(e);
-                v.write(&mut out);
-            }
-            let bytes = out.try_finish()?;
+            let mut stream = Stream::new(&ordinal);
+            let bytes = cache.borrow_mut().pass(|cache| {
+                for (e, v) in scope.rows::<T>(app.world()) {
+                    stream.out.entity(e);
+                    stream.field(cache, e, v)?;
+                }
+                stream.finish()
+            })?;
             if !bytes.is_empty() {
                 digest.push_str(key);
                 digest.push_bytes(&bytes);
@@ -25,12 +32,20 @@ pub(in crate::rollback) fn register<T: Component + Field>(runner: &mut RollbackW
     );
 }
 
+type Cached = Option<Result<std::sync::Arc<[u8]>, nara_app::FixedDigestError>>;
 pub(in crate::rollback) trait Field {
+    fn cached(&self, _cache: &mut GeometryCache, _entity: Entity) -> Cached {
+        None
+    }
     fn write(&self, out: &mut FixedBytes<'_>);
 }
 macro_rules! field {
-    ($ty:ty,$v:ident,$o:ident,$body:expr) => {
+    ($ty:ty,$v:ident,$o:ident,$body:expr $(, cache_if $condition:expr, $eq:expr)?) => {
         impl Field for $ty {
+            $(fn cached(&self, cache:&mut GeometryCache, entity:Entity)->Cached {
+                let $v=self;
+                ($condition).then(||cache.get(entity,self,$eq))
+            })?
             fn write(&self, $o: &mut FixedBytes<'_>) {
                 let $v = self;
                 $body
@@ -292,7 +307,7 @@ mod planar {
                 o.tag(3);
                 points.write(o);
             }
-        }
+        }, cache_if matches!(v, ColliderShape2d::Polyline{..} | ColliderShape2d::ConvexPolygon{..}), PartialEq::eq
     );
     field!(
         CharacterMotorMode2d,
@@ -573,7 +588,7 @@ mod spatial {
                 heights.write(o);
                 scale.write(o);
             }
-        }
+        }, cache_if matches!(v, Collider3d::TriMesh{..}|Collider3d::ConvexHull{..}|Collider3d::Heightfield{..}), PartialEq::eq
     );
     field!(CharacterController3d, v, o, {
         let (shape, config) = v.definition();
@@ -591,7 +606,7 @@ mod spatial {
             pose.write(o);
             shape.write(o);
         }
-    });
+    }, cache_if !v.parts().is_empty(), PartialEq::eq);
     field!(AuthoredCollider, v, o, v.encode_checkpoint(o));
     field!(MeshCollider3d, v, o, {
         o.tag(v.mode as u8);
@@ -601,7 +616,7 @@ mod spatial {
         for index in v.mesh.indices().iter() {
             index.write(o);
         }
-    });
+    }, cache_if !v.mesh.positions().is_empty(), |a,b|a.mode==b.mode && std::sync::Arc::ptr_eq(&a.mesh,&b.mesh));
     field!(String, v, o, o.text(v));
     field!(nara_reflect::PackedF32, v, o, v.0.write(o));
     field!(nara_reflect::PackedU32, v, o, v.0.write(o));
@@ -630,7 +645,7 @@ mod spatial {
         heightfield_columns.write(o);
         heights.write(o);
         o.option(mesh.as_ref(), |o, m| o.bytes(&m.to_bytes()));
-    });
+    }, cache_if !v.vertices.is_empty() || !v.heights.0.is_empty(), PartialEq::eq);
     field!(ModelScene3dSource, v, o, {
         let ModelScene3dSource {
             model,

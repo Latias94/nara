@@ -118,6 +118,8 @@ pub struct RollbackWorldRunner {
     captures: Vec<Capture>,
     spatial_captures: Vec<Capture>,
     #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
+    geometry: std::cell::RefCell<super::physics::GeometryCache>,
+    #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
     pub(super) physics_fields: BTreeMap<&'static str, WriteDigest>,
     digests: BTreeMap<(&'static str, &'static str), WriteDigest>,
     components: HashSet<TypeId>,
@@ -155,6 +157,8 @@ impl RollbackWorldRunner {
             app,
             captures: Vec::new(),
             spatial_captures: Vec::new(),
+            #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
+            geometry: Default::default(),
             #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
             physics_fields: BTreeMap::new(),
             digests: BTreeMap::new(),
@@ -506,7 +510,9 @@ impl RollbackWorldRunner {
         }
         #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
         {
-            super::physics::digest(world, &scope, &mut digest)?;
+            self.geometry
+                .borrow_mut()
+                .pass(|cache| super::physics::digest(world, &scope, &mut digest, cache))?;
             for encode in self.physics_fields.values() {
                 encode(&self.app, &scope, &mut digest)?;
             }
