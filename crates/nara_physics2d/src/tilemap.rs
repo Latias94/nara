@@ -73,6 +73,12 @@ pub struct TilemapColliderGrid2d {
 }
 
 impl TilemapColliderGrid2d {
+    pub fn tile_size(&self) -> Vec2 {
+        self.tile_size
+    }
+    pub fn cells(&self) -> &[(i32, i32, TileCollision2d)] {
+        &self.cells
+    }
     /// Collects occupied `(column, row, collision)` cells. Cell `(0, 0)` starts at the map's
     /// local origin. Use positive dimensions in scene units and omit empty cells.
     #[must_use]
@@ -112,6 +118,17 @@ pub(super) struct TilemapColliderOrder(pub EntityOrderKey, pub usize);
 pub(super) struct RetiredTilemapCollider(Weak<[Entity]>);
 
 impl TilemapColliders2d {
+    pub fn checkpoint_source(&self) -> (Vec2, bool, Option<&TilemapColliderGrid2d>) {
+        (
+            self.scale,
+            self.grid_changed,
+            match &self.source {
+                GridSource::Live(grid) => Some(grid),
+                #[cfg(feature = "scene-runtime")]
+                GridSource::Cooked(..) => None,
+            },
+        )
+    }
     #[must_use]
     pub fn entities(&self) -> &[Entity] {
         &self.entities

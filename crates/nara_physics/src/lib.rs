@@ -1,6 +1,8 @@
 //! Fixed-step and stateless query contracts shared by the 2D and 3D physics crates.
 
 mod area;
+mod contacts;
+pub use contacts::ContactLifecycle;
 mod body;
 mod collision_filter;
 mod jumping;

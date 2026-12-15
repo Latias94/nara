@@ -112,6 +112,8 @@ pub struct RollbackWorldRunner {
     app: App,
     captures: Vec<Capture>,
     spatial_captures: Vec<Capture>,
+    #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
+    pub(super) physics_fields: BTreeMap<&'static str, WriteDigest>,
     digests: BTreeMap<(&'static str, &'static str), WriteDigest>,
     components: HashSet<TypeId>,
     tracked_components: HashMap<TypeId, ResolveComponent>,
@@ -147,6 +149,8 @@ impl RollbackWorldRunner {
             app,
             captures: Vec::new(),
             spatial_captures: Vec::new(),
+            #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
+            physics_fields: BTreeMap::new(),
             digests: BTreeMap::new(),
             components: HashSet::new(),
             tracked_components: HashMap::new(),
@@ -402,7 +406,19 @@ impl RollbackWorldRunner {
         delta: Duration,
         actions: RecordedActions,
     ) -> Result<AppFrameOutcome, NetError> {
-        self.step_with_replay_buffer_clear(delta, actions, None)
+        let clear = self.replay_buffer_clear_pending();
+        let result = self.step_with_replay_buffer_clear(delta, actions, Some(clear))?;
+        if clear {
+            self.commit_buffer_clear()?;
+        }
+        Ok(result)
+    }
+
+    pub(super) fn commit_buffer_clear(&mut self) -> Result<(), NetError> {
+        if let Some(mut replay) = self.app.world_mut()?.get_resource_mut::<FixedInputReplay>() {
+            replay.commit_buffer_clear();
+        }
+        Ok(())
     }
 
     pub(super) fn replay_buffer_clear_pending(&self) -> bool {
@@ -483,8 +499,22 @@ impl RollbackWorldRunner {
             push_duration(&mut digest, remaining);
         }
         #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
-        super::physics::digest(world, &scope, &mut digest)?;
+        {
+            super::physics::digest(world, &scope, &mut digest)?;
+            for encode in self.physics_fields.values() {
+                encode(&self.app, &scope, &mut digest)?;
+            }
+        }
         scope.write_digest(world, &mut digest)?;
+        let ordinal = |e| scope.ordinal(e);
+        let mut fixed = nara_app::FixedBytes::new(&ordinal);
+        self.app
+            .encode_fixed_checkpoints(scope.entities(), &mut fixed);
+        let fixed = fixed.try_finish().ok_or(NetError::NonFinite)?;
+        if !fixed.is_empty() {
+            digest.push_str("fixed-plugins");
+            digest.push_bytes(&fixed);
+        }
         spatial::write_digest(world, &scope, &mut digest)?;
         let tracked: Vec<_> = scope.rows::<RollbackTracked>(world).collect();
         if !tracked.is_empty() {
@@ -519,6 +549,7 @@ impl RollbackWorldRunner {
         )
         .collect();
         let mut related = Vec::new();
+        self.app.fixed_checkpoint_entities(&mut related);
         for source in &self.scope_sources {
             source(world, &mut related);
         }
@@ -529,7 +560,12 @@ impl RollbackWorldRunner {
         entities
     }
 
-    #[cfg(any(feature = "physics-3d", feature = "nav-2d", feature = "nav-3d"))]
+    #[cfg(any(
+        feature = "physics-2d",
+        feature = "physics-3d",
+        feature = "nav-2d",
+        feature = "nav-3d"
+    ))]
     pub(super) fn add_scope_source(&mut self, source: impl Fn(&World, &mut Vec<Entity>) + 'static) {
         self.scope_sources.push(Box::new(source));
     }
@@ -590,12 +626,18 @@ impl RollbackWorldRunner {
     }
 
     #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
-    pub(super) fn register_physics_component<T: Component + Clone + PartialEq>(&mut self) {
+    pub(super) fn register_physics_component<
+        T: Component + Clone + PartialEq + super::physics::fields::Field,
+    >(
+        &mut self,
+    ) {
+        super::physics::fields::register::<T>(self);
         self.register_component_capture::<T>(PartialEq::eq);
     }
 
     #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
-    pub(super) fn register_marker<T: Component + Clone>(&mut self) {
+    pub(super) fn register_marker<T: Component + Clone + super::physics::fields::Field>(&mut self) {
+        super::physics::fields::register::<T>(self);
         self.register_component_capture::<T>(|_, _| true);
     }
 
@@ -639,6 +681,18 @@ impl RollbackWorldRunner {
         super::navigation::validate_local(world)?;
         #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
         super::physics::validate_local(world)?;
+        if world.component_id::<RollbackLocal>().is_some() {
+            let mut fixed = Vec::new();
+            self.app.fixed_checkpoint_entities(&mut fixed);
+            if fixed
+                .into_iter()
+                .any(|e| world.get::<RollbackLocal>(e).is_some())
+            {
+                return Err(NetError::InvalidConfig(
+                    "a fixed checkpoint participant cannot be RollbackLocal",
+                ));
+            }
+        }
         spatial::validate_local(world)?;
         Ok(())
     }

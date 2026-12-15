@@ -14,9 +14,7 @@ use rapier2d::{
     prelude::{Collider, ColliderHandle, RigidBodyType, Shape},
 };
 
-use crate::{
-    PhysicsError2d, PhysicsQueryFilter2d, PhysicsWorld2d, native_vector, nonnegative_finite,
-};
+use crate::{PhysicsError2d, PhysicsWorld2d, native_vector, nonnegative_finite};
 
 mod solver;
 
@@ -349,18 +347,20 @@ impl PhysicsWorld2d {
         &mut self,
         shape: &dyn Shape,
         path: &CharacterPath,
-        filter: PhysicsQueryFilter2d,
+        filter: crate::query::SweepFilter,
         pass: Option<&OneWayPassThrough2d>,
     ) {
-        let (Some(entity), Some(start), Some(end)) =
-            (filter.exclude, path.0.first(), path.0.last())
+        let (Some(entity), Some(start), Some(end)) = (filter.owner, path.0.first(), path.0.last())
         else {
             return;
         };
-        let queries = self.queries(filter);
+        let queries = self.queries(filter.query);
         let mut active = BTreeMap::new();
         let mut exited = BTreeSet::new();
         for (handle, platform) in queries.intersect_shape(*end, shape) {
+            if !filter.includes(platform) {
+                continue;
+            }
             let Some(surface) = self.one_way.surface(handle) else {
                 continue;
             };
@@ -480,6 +480,91 @@ fn crosses(start: &Pose, end: &Pose, shape: &dyn Shape, platform: &Collider) -> 
     .is_ok_and(|hit| hit.is_some())
 }
 
+impl OneWayState {
+    pub(super) fn encode(
+        &self,
+        colliders: &rapier2d::prelude::ColliderSet,
+        out: &mut nara_app::FixedBytes<'_>,
+    ) {
+        let id = |key| {
+            colliders
+                .get(handle(key))
+                .map(owner)
+                .unwrap_or(Entity::PLACEHOLDER)
+        };
+        let mut surfaces: Vec<_> = self
+            .surfaces
+            .iter()
+            .map(|(&key, v)| (out.order(id(key)), v))
+            .collect();
+        surfaces.sort_unstable_by_key(|p| p.0);
+        out.len_prefix(surfaces.len());
+        for (e, s) in surfaces {
+            out.u64(e);
+            out.floats(s.normal.to_array());
+            out.f32(s.tolerance);
+        }
+        let solver = self
+            .solver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for set in [&solver.natural, &solver.pending_natural] {
+            let mut pairs: Vec<_> = set
+                .iter()
+                .map(|s| {
+                    (
+                        out.order(id(s.colliders.0)),
+                        out.order(id(s.colliders.1)),
+                        s.body,
+                        s.platform,
+                    )
+                })
+                .collect();
+            pairs.sort_unstable();
+            out.len_prefix(pairs.len());
+            for (a, b, x, y) in pairs {
+                out.u64(a);
+                out.u64(b);
+                out.u64(x.into());
+                out.u64(y.into());
+            }
+        }
+        let mut pairs = |entries: Vec<EntityPair>| {
+            let mut rows: Vec<_> = entries
+                .into_iter()
+                .map(|(a, b)| (out.order(a), out.order(b)))
+                .collect();
+            rows.sort_unstable();
+            out.len_prefix(rows.len());
+            for (a, b) in rows {
+                out.u64(a);
+                out.u64(b);
+            }
+        };
+        pairs(solver.explicit.values().copied().collect());
+        pairs(solver.pending_explicit.values().copied().collect());
+        pairs(solver.exits.iter().copied().collect());
+        pairs(self.sweep_exits.iter().copied().collect());
+        let mut passages = Vec::new();
+        for (&e, map) in &self.sweep_pairs {
+            for p in map.values() {
+                passages.push((out.order(e), out.order(p.platform), p.explicit, &p.natural));
+            }
+        }
+        passages.sort_unstable();
+        out.len_prefix(passages.len());
+        for (a, b, explicit, parts) in passages {
+            out.u64(a);
+            out.u64(b);
+            out.flag(explicit);
+            out.len_prefix(parts.len());
+            for &part in parts {
+                out.u64(part.into());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -507,7 +592,7 @@ mod tests {
         app.step_fixed(step).unwrap();
 
         let controller = TopDownCharacter::new(Collider2d::Circle { radius: 0.25 }, 0.01).unwrap();
-        let filter = PhysicsQueryFilter2d {
+        let filter = crate::PhysicsQueryFilter2d {
             exclude: Some(character),
             ..Default::default()
         };

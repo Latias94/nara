@@ -83,6 +83,11 @@ fn authored_sources_hydrate_and_use_the_existing_transport() {
             ..authored
         })
         .id();
+    let spatial = SpatialAudio2d {
+        min_distance: 2.0,
+        max_distance: 30.0,
+    };
+    world.entity_mut(manual).insert(spatial);
     assert_eq!(state(world, manual), PlaybackState::Idle);
 
     app.step_fixed(STEP).unwrap();
@@ -91,7 +96,7 @@ fn authored_sources_hydrate_and_use_the_existing_transport() {
     assert_eq!(player.volume, 0.75);
     assert!(player.looping);
     assert!(app.world().get::<SpatialAudio2d>(autoplay).is_some());
-    assert!(app.world().get::<SpatialAudio2d>(manual).is_none());
+    assert_eq!(app.world().get::<SpatialAudio2d>(manual), Some(&spatial));
     assert_eq!(state(app.world(), autoplay), PlaybackState::WaitingForClip);
     assert_eq!(state(app.world(), manual), PlaybackState::Idle);
 
@@ -2070,4 +2075,34 @@ fn authored_clip_waiters_resume_when_the_same_mount_becomes_resident() {
         assert_eq!(app.world().get::<AudioPlayer>(entity).unwrap().clip, clip);
     }
     assert_eq!(state(app.world(), idle), PlaybackState::Idle);
+}
+
+#[test]
+fn simulation_ticks_cannot_start_advance_or_despawn_live_audio() {
+    let mut app = App::new();
+    app.add_plugin(AudioPlugin::mock()).unwrap();
+    let world = app.world_mut().unwrap();
+    let clip = add_tone(world, 40);
+    let e = world
+        .spawn(AudioPlayer {
+            despawn_on_finish: true,
+            ..AudioPlayer::new(clip)
+        })
+        .id();
+    app.step_fixed_simulation(STEP).unwrap();
+    assert_eq!(state(app.world(), e), PlaybackState::Idle);
+    app.step_fixed(STEP).unwrap();
+    let position = app.world().get::<AudioPlayback>(e).unwrap().position();
+    let checkpoint = app.capture_fixed_timeline().unwrap();
+    for _ in 0..3 {
+        app.restore_fixed_timeline(&checkpoint).unwrap();
+        app.step_fixed_simulation(Duration::from_secs(1)).unwrap();
+        assert_eq!(state(app.world(), e), PlaybackState::Playing);
+        assert_eq!(
+            app.world().get::<AudioPlayback>(e).unwrap().position(),
+            position
+        );
+    }
+    app.step_fixed(Duration::from_secs(1)).unwrap();
+    assert!(app.world().get_entity(e).is_err());
 }

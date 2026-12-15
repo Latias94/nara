@@ -90,6 +90,7 @@ impl PlatformerConfig {
 /// check placement when starting inside geometry is possible.
 #[derive(Component, Clone, Debug)]
 pub struct PlatformerCharacter {
+    source: ColliderShape2d,
     pub(super) shape: SharedShape,
     pub(super) config: PlatformerConfig,
 }
@@ -101,6 +102,10 @@ impl PartialEq for PlatformerCharacter {
 }
 
 impl PlatformerCharacter {
+    /// Validated shape and sweep parameters from which the native controller was built.
+    pub fn definition(&self) -> (&ColliderShape2d, PlatformerConfig) {
+        (&self.source, self.config)
+    }
     /// Validates the character shape and settings. Slope angles are in `[0, π/2]`.
     pub fn new(
         shape: impl Into<ColliderShape2d>,
@@ -126,11 +131,16 @@ impl PlatformerCharacter {
         {
             return Err(PhysicsError2d::InvalidCharacterDistance);
         }
-        let shape = shape.into().native_shape()?;
+        let source = shape.into();
+        let shape = source.native_shape()?;
         if !shape.is_convex() {
             return Err(PhysicsError2d::ConcaveQueryShape);
         }
-        Ok(Self { shape, config })
+        Ok(Self {
+            source,
+            shape,
+            config,
+        })
     }
 }
 
@@ -191,7 +201,7 @@ impl PhysicsWorld2d {
             &character.shape,
             character.config,
             &pose,
-            filter,
+            filter.into(),
             None,
             |sweep| {
                 sweep.move_shape(
@@ -218,8 +228,19 @@ impl PhysicsWorld2d {
         filter: PhysicsQueryFilter2d,
         pass: Option<&OneWayPassThrough2d>,
     ) -> Result<PlatformerMovement, PhysicsError2d> {
+        self.sweep_platformer_with_pass(character, pose, displacement, delta, filter.into(), pass)
+    }
+    pub(super) fn sweep_platformer_with_pass(
+        &mut self,
+        character: &PlatformerCharacter,
+        pose: PhysicsPose2d,
+        displacement: Vec2,
+        delta: Duration,
+        filter: crate::query::SweepFilter,
+        pass: Option<&OneWayPassThrough2d>,
+    ) -> Result<PlatformerMovement, PhysicsError2d> {
         let pose = validate_sweep(&character.shape, pose, displacement)?;
-        let mut path = if self.one_way.has_surfaces() && filter.exclude.is_some() {
+        let mut path = if self.one_way.has_surfaces() && filter.owner.is_some() {
             CharacterPath::from_start(pose)
         } else {
             CharacterPath::default()
@@ -249,7 +270,7 @@ impl PhysicsWorld2d {
         pose: Pose,
         displacement: Vec2,
         seconds: f32,
-        filter: PhysicsQueryFilter2d,
+        filter: crate::query::SweepFilter,
         pass: Option<&OneWayPassThrough2d>,
     ) -> (CharacterMovement, CharacterPath) {
         let config = PlatformerConfig {
@@ -310,16 +331,19 @@ impl PhysicsWorld2d {
         shape: &SharedShape,
         config: PlatformerConfig,
         pose: &Pose,
-        filter: PhysicsQueryFilter2d,
+        filter: crate::query::SweepFilter,
         pass: Option<&OneWayPassThrough2d>,
         run: impl FnOnce(PlatformerSweep<'_>) -> R,
     ) -> R {
-        let queries = self.queries(filter);
-        let is_solid = |handle, _: &Collider| self.one_way.surface(handle).is_none();
+        let queries = self.queries(filter.query);
+        let is_solid = |handle, collider: &Collider| {
+            filter.includes(collider) && self.one_way.surface(handle).is_none()
+        };
         let is_one_way = |handle, collider: &Collider| {
-            !is_solid(handle, collider)
+            filter.includes(collider)
+                && self.one_way.surface(handle).is_some()
                 && !self.one_way.ignores_sweep(
-                    filter.exclude,
+                    filter.owner,
                     pass,
                     handle,
                     collider,
@@ -333,7 +357,10 @@ impl PhysicsWorld2d {
                 Some(queries.with_filter(queries.filter.predicate(&is_one_way))),
             )
         } else {
-            (queries, None)
+            (
+                queries.with_filter(queries.filter.predicate(&is_solid)),
+                None,
+            )
         };
         run(PlatformerSweep {
             shape,
@@ -342,7 +369,7 @@ impl PhysicsWorld2d {
             solids,
             one_way,
             surfaces: &self.one_way,
-            entity: filter.exclude,
+            entity: filter.owner,
         })
     }
 }

@@ -528,3 +528,59 @@ fn custom_required_resource_registers_its_checkpoint_before_startup_validation()
     runner.step(STEP, RecordedActions::default()).unwrap();
     assert_eq!(runner.canonical_digest().unwrap(), expected);
 }
+
+#[test]
+fn rejected_digest_does_not_commit_playback_stop() {
+    let mut app = app_with_input();
+    app.add_plugins(FixedInputReplayPlugin).unwrap();
+    app.world_mut().unwrap().resource_scope(
+        |world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
+            let mut log = ReplayLog::default();
+            log.push_tick(
+                1,
+                STEP,
+                press("jump"),
+                ReplayObservation::digest_only([0; 32]),
+            )
+            .unwrap();
+            replay
+                .start_playback(log, |_| Ok(ReplayObservation::digest_only([0; 32])))
+                .unwrap();
+            replay.stop(&mut world.resource_mut::<FixedActionState>());
+        },
+    );
+    let mut runner = RollbackWorldRunner::new(app).unwrap();
+    #[derive(Resource)]
+    struct Reject;
+    runner.app_mut().insert_resource(Reject).unwrap();
+    runner
+        .register_digest("reject-once", move |world, _| {
+            if world.resource::<FixedTime>().tick() > 0 && world.contains_resource::<Reject>() {
+                return Err(NetError::NonFinite);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut session = RollbackSession::new(config(), runner).unwrap();
+    assert!(matches!(session.advance(), Err(NetError::NonFinite)));
+    assert!(
+        session
+            .app()
+            .world()
+            .resource::<FixedInputReplay>()
+            .buffer_clear_pending()
+    );
+    session
+        .app_mut()
+        .world_mut()
+        .unwrap()
+        .remove_resource::<Reject>();
+    session.advance().unwrap();
+    assert!(
+        !session
+            .app()
+            .world()
+            .resource::<FixedInputReplay>()
+            .buffer_clear_pending()
+    );
+}

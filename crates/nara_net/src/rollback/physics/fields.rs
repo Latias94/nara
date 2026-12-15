@@ -1,0 +1,645 @@
+//! Every physics capture registers its field writer at the same call site. Destructuring
+//! exhaustive structs and matching variants makes omissions visible at compile time.
+use super::RollbackWorldRunner;
+use nara_app::FixedBytes;
+use nara_ecs::{Component, Entity};
+
+pub(in crate::rollback) fn register<T: Component + Field>(runner: &mut RollbackWorldRunner) {
+    let key = std::any::type_name::<T>();
+    runner.physics_fields.insert(
+        key,
+        Box::new(move |app, scope, digest| {
+            let ordinal = |e| scope.ordinal(e);
+            let mut out = FixedBytes::new(&ordinal);
+            for (e, v) in scope.rows::<T>(app.world()) {
+                out.entity(e);
+                v.write(&mut out);
+            }
+            let bytes = out.try_finish().ok_or(crate::NetError::NonFinite)?;
+            if !bytes.is_empty() {
+                digest.push_str(key);
+                digest.push_bytes(&bytes);
+            }
+            Ok(())
+        }),
+    );
+}
+
+pub(in crate::rollback) trait Field {
+    fn write(&self, out: &mut FixedBytes<'_>);
+}
+macro_rules! field {
+    ($ty:ty,$v:ident,$o:ident,$body:expr) => {
+        impl Field for $ty {
+            fn write(&self, $o: &mut FixedBytes<'_>) {
+                let $v = self;
+                $body
+            }
+        }
+    };
+}
+macro_rules! fields {
+    ($ty:ident, $($key:ident),+) => {
+        field!($ty, v, out, {
+            let $ty { $($key),+ } = v;
+            $($key.write(out);)+
+        });
+    };
+}
+macro_rules! tag {($($ty:ty),+)=>{$(field!($ty,v,out,out.tag(*v as u8));)+};}
+tag!(
+    nara_physics::PhysicsInterpolation,
+    nara_physics::PhysicsAreaOverrideMode,
+    nara_physics::RigidBodyMode,
+    i8
+);
+field!(nara_physics::CollisionLayerMask, v, o, o.u64(v.0.into()));
+field!(bool, v, o, o.flag(*v));
+field!(Entity, v, o, o.entity(*v));
+field!(f32, v, o, o.f32(*v));
+field!(u32, v, o, o.u64((*v).into()));
+field!(i32, v, o, o.u64(*v as u64));
+field!(usize, v, o, o.len_prefix(*v));
+field!(
+    nara_core::Vec2,
+    v,
+    o,
+    for x in v.to_array() {
+        o.f32(x);
+    }
+);
+field!(
+    nara_core::Vec3,
+    v,
+    o,
+    for x in v.to_array() {
+        o.f32(x);
+    }
+);
+field!(
+    nara_core::Quat,
+    v,
+    o,
+    for x in v.to_array() {
+        o.f32(x);
+    }
+);
+impl<T: Field> Field for Option<T> {
+    fn write(&self, out: &mut FixedBytes<'_>) {
+        out.option(self.as_ref(), |o, v| v.write(o));
+    }
+}
+impl<T: Field, E: Field> Field for Result<T, E> {
+    fn write(&self, out: &mut FixedBytes<'_>) {
+        out.flag(self.is_ok());
+        match self {
+            Ok(v) => v.write(out),
+            Err(e) => e.write(out),
+        }
+    }
+}
+impl<T: Field> Field for [T] {
+    fn write(&self, out: &mut FixedBytes<'_>) {
+        out.len_prefix(self.len());
+        for v in self {
+            v.write(out);
+        }
+    }
+}
+impl<T: Field, const N: usize> Field for [T; N] {
+    fn write(&self, out: &mut FixedBytes<'_>) {
+        self.as_slice().write(out);
+    }
+}
+macro_rules! common {
+    ($mass:ident, $joint:ident, $error:ident, [$($marker:ident),+] $(, $extra:ident)?) => {
+        $(field!($marker, _v, _o, ());)+
+        field!($mass, v, o, match v {
+            $mass::Mass(m) => { o.tag(0); o.f32(*m); }
+            $mass::Density(d) => { o.tag(1); o.f32(*d); }
+        });
+        field!($joint, v, o, match v {
+            $joint::Fixed => o.tag(0),
+            $joint::Revolute { limits } => { o.tag(1); limits.write(o); }
+            $joint::Prismatic { limits } => { o.tag(2); limits.write(o); }
+            $joint::Spring { rest_length, stiffness, damping } => {
+                o.tag(3);
+                o.floats([*rest_length, *stiffness, *damping]);
+            }
+            $( $joint::$extra => o.tag(4), )?
+        });
+        field!($error, v, o, match v {
+            $error::JointBodyUnavailable(e) => { o.tag(0); o.entity(*e); }
+            _ => { o.tag(1); o.text(&v.to_string()); }
+        });
+    };
+}
+
+#[cfg(feature = "physics-2d")]
+mod planar {
+    use super::*;
+    use nara_physics2d::*;
+    common!(
+        ColliderMass2d,
+        JointKind2d,
+        PhysicsError2d,
+        [Sensor2d, Ccd2d, Teleport2d]
+    );
+    fields!(RigidBody2d, mode);
+    fields!(CollisionGroups2d, memberships, filters);
+    fields!(PhysicsPose2d, translation, rotation);
+    fields!(PhysicsQueryFilter2d, exclude, include_sensors, groups);
+    fields!(
+        PointGravity2d,
+        center_offset,
+        strength,
+        unit_distance,
+        min_distance
+    );
+    fields!(
+        Buoyancy2d,
+        fluid_density,
+        surface_y,
+        linear_drag,
+        angular_drag
+    );
+    fields!(
+        PhysicsArea2d,
+        priority,
+        affected_layers,
+        gravity_mode,
+        gravity,
+        point_gravity,
+        linear_damping_mode,
+        linear_damping,
+        angular_damping_mode,
+        angular_damping,
+        wind_acceleration,
+        buoyancy,
+        enabled
+    );
+    fields!(Velocity2d, linear, angular);
+    fields!(ExternalForce2d, force, torque);
+    fields!(ExternalImpulse2d, impulse, torque_impulse);
+    fields!(PhysicsMaterial2d, friction, restitution);
+    fields!(Damping2d, linear, angular);
+    fields!(
+        LockedAxes2d,
+        lock_translation_x,
+        lock_translation_y,
+        lock_rotation
+    );
+    fields!(ExternalForceAtPoint2d, force, point);
+    fields!(ExternalImpulseAtPoint2d, impulse, point);
+    fields!(MassProperties2d, mass, center_of_mass);
+    fields!(
+        Joint2d,
+        first,
+        second,
+        first_frame,
+        second_frame,
+        kind,
+        contacts_enabled
+    );
+    fields!(CharacterMotor2d, velocity, filter, mode);
+    fields!(CharacterMovement, translation, collision_count);
+    fields!(CompoundBox2d, center, half_extents);
+    fields!(OneWayCollider2d, normal, surface_tolerance);
+    fields!(OneWayPassThrough2d, remaining_seconds, ignored_platforms);
+    fields!(
+        PlatformerAutostep,
+        max_height,
+        min_width,
+        include_dynamic_bodies
+    );
+    fields!(
+        PlatformerConfig,
+        up,
+        margin,
+        max_slope_climb_angle,
+        min_slope_slide_angle,
+        snap_to_ground,
+        autostep
+    );
+    fields!(
+        PlatformerMovement,
+        translation,
+        grounded,
+        hit_ceiling,
+        wall_normal,
+        slope_angle,
+        collision_count
+    );
+    fields!(TileCollision2d, memberships, one_way);
+    field!(GravityScale2d, v, o, v.0.write(o));
+    field!(Dominance2d, v, o, v.0.write(o));
+    field!(
+        Collider2d,
+        v,
+        o,
+        match v {
+            Collider2d::Box { half_extents } => {
+                o.tag(0);
+                half_extents.write(o);
+            }
+            Collider2d::Circle { radius } => {
+                o.tag(1);
+                radius.write(o);
+            }
+            Collider2d::CapsuleY {
+                half_height,
+                radius,
+            } => {
+                o.tag(2);
+                half_height.write(o);
+                radius.write(o);
+            }
+            Collider2d::CapsuleX {
+                half_height,
+                radius,
+            } => {
+                o.tag(3);
+                half_height.write(o);
+                radius.write(o);
+            }
+        }
+    );
+    field!(
+        ColliderShape2d,
+        v,
+        o,
+        match v {
+            ColliderShape2d::Primitive(value) => {
+                o.tag(0);
+                value.write(o);
+            }
+            ColliderShape2d::Segment { a, b } => {
+                o.tag(1);
+                a.write(o);
+                b.write(o);
+            }
+            ColliderShape2d::Polyline { vertices } => {
+                o.tag(2);
+                vertices.write(o);
+            }
+            ColliderShape2d::ConvexPolygon { points } => {
+                o.tag(3);
+                points.write(o);
+            }
+        }
+    );
+    field!(
+        CharacterMotorMode2d,
+        v,
+        o,
+        match v {
+            CharacterMotorMode2d::TopDown { margin } => {
+                o.tag(0);
+                margin.write(o);
+            }
+            CharacterMotorMode2d::Platformer(value) => {
+                o.tag(1);
+                value.write(o);
+            }
+        }
+    );
+    field!(
+        CharacterMovement2d,
+        v,
+        o,
+        match v {
+            CharacterMovement2d::Platformer(value) => {
+                o.tag(0);
+                value.write(o);
+            }
+            CharacterMovement2d::TopDown(value) => {
+                o.tag(1);
+                value.write(o);
+            }
+        }
+    );
+    field!(PlatformerCharacter, v, o, {
+        let (shape, config) = v.definition();
+        shape.write(o);
+        config.write(o);
+    });
+    field!(TopDownCharacter, v, o, {
+        let (shape, config) = v.definition();
+        shape.write(o);
+        config.write(o);
+    });
+    field!(CharacterState2d, v, o, {
+        v.velocity().write(o);
+        v.movement.write(o);
+    });
+    field!(CompoundCollider2d, v, o, v.boxes().write(o));
+    field!(TilemapColliderGrid2d, v, o, {
+        v.tile_size().write(o);
+        o.len_prefix(v.cells().len());
+        for (x, y, c) in v.cells() {
+            x.write(o);
+            y.write(o);
+            c.write(o);
+        }
+    });
+    field!(TilemapColliders2d, v, o, {
+        v.entities().write(o);
+        let (scale, changed, grid) = v.checkpoint_source();
+        scale.write(o);
+        o.flag(changed);
+        o.option(grid, |out, g| g.write(out));
+    });
+}
+
+#[cfg(feature = "physics-3d")]
+mod spatial {
+    use super::*;
+    use nara_physics3d::*;
+    common!(
+        ColliderMass3d,
+        JointKind3d,
+        PhysicsError3d,
+        [Sensor3d, Ccd3d, Teleport3d],
+        Spherical
+    );
+    fields!(RigidBody3d, mode);
+    fields!(CollisionGroups3d, memberships, filters);
+    fields!(PhysicsPose3d, translation, rotation);
+    fields!(
+        PhysicsQueryFilter3d,
+        exclude,
+        include_sensors,
+        groups,
+        exclude_entities
+    );
+    fields!(
+        PointGravity3d,
+        center_offset,
+        strength,
+        unit_distance,
+        min_distance
+    );
+    fields!(
+        Buoyancy3d,
+        fluid_density,
+        surface_y,
+        linear_drag,
+        angular_drag
+    );
+    fields!(
+        PhysicsArea3d,
+        priority,
+        affected_layers,
+        gravity_mode,
+        gravity,
+        point_gravity,
+        linear_damping_mode,
+        linear_damping,
+        angular_damping_mode,
+        angular_damping,
+        wind_acceleration,
+        buoyancy,
+        enabled
+    );
+    fields!(Velocity3d, linear, angular);
+    fields!(ExternalForce3d, force, torque);
+    fields!(ExternalImpulse3d, impulse, torque_impulse);
+    fields!(PhysicsMaterial3d, friction, restitution);
+    fields!(Damping3d, linear, angular);
+    fields!(
+        LockedAxes3d,
+        lock_translation_x,
+        lock_translation_y,
+        lock_translation_z,
+        lock_rotation_x,
+        lock_rotation_y,
+        lock_rotation_z
+    );
+    fields!(ExternalForceAtPoint3d, force, point);
+    fields!(ExternalImpulseAtPoint3d, impulse, point);
+    fields!(MassProperties3d, mass, center_of_mass);
+    fields!(
+        Joint3d,
+        first,
+        second,
+        first_frame,
+        second_frame,
+        kind,
+        local_axis,
+        cone_limit,
+        contacts_enabled
+    );
+    fields!(CharacterMotor3d, velocity, filter, config, gravity_scale);
+    fields!(StepForce3d, force, torque);
+    fields!(Sleeping3d, sleeping, can_sleep);
+    fields!(
+        JointMotor3d,
+        target_pos,
+        target_vel,
+        stiffness,
+        damping,
+        max_force
+    );
+    fields!(
+        CharacterAutostep3d,
+        max_height,
+        min_width,
+        include_dynamic_bodies
+    );
+    fields!(
+        CharacterConfig3d,
+        up,
+        margin,
+        max_slope_climb_angle,
+        min_slope_slide_angle,
+        snap_to_ground,
+        autostep,
+        push_dynamic_bodies,
+        character_mass
+    );
+    fields!(
+        CharacterMovement3d,
+        translation,
+        grounded,
+        sliding,
+        collision_count,
+        ground_normal,
+        ground_entity,
+        ground_carry,
+        wall_normal,
+        wall_entity,
+        hit_ceiling,
+        ceiling_normal,
+        ceiling_entity,
+        slope_angle
+    );
+    fields!(RayHit3d, entity, distance, point, normal);
+    fields!(
+        RaycastVehicle3d,
+        enabled,
+        max_steering_angle,
+        anti_roll_stiffness,
+        ground_layers
+    );
+    fields!(
+        VehicleWheel3d,
+        mount,
+        axle,
+        steerable,
+        radius,
+        rest_length,
+        max_compression,
+        max_droop,
+        spring_stiffness,
+        compression_damping,
+        rebound_damping,
+        max_suspension_force,
+        drive_force,
+        brake_force,
+        handbrake_force,
+        longitudinal_grip,
+        lateral_grip,
+        peak_slip_angle,
+        sliding_grip
+    );
+    fields!(VehicleInput3d, throttle, steering, brake, handbrake);
+    fields!(
+        VehicleWheelState3d,
+        active,
+        suspension_length,
+        normal_load,
+        steering_angle,
+        spin_angle,
+        angular_speed,
+        contact
+    );
+    field!(GravityScale3d, v, o, v.0.write(o));
+    field!(Dominance3d, v, o, v.0.write(o));
+    field!(ColliderOffset3d, v, o, v.0.write(o));
+    field!(PhysicsBodyOwner3d, v, o, v.0.write(o));
+    field!(
+        Collider3d,
+        v,
+        o,
+        match v {
+            Collider3d::Cuboid { half_extents } => {
+                o.tag(0);
+                half_extents.write(o);
+            }
+            Collider3d::Sphere { radius } => {
+                o.tag(1);
+                radius.write(o);
+            }
+            Collider3d::CapsuleY {
+                half_height,
+                radius,
+            } => {
+                o.tag(2);
+                half_height.write(o);
+                radius.write(o);
+            }
+            Collider3d::CylinderY {
+                half_height,
+                radius,
+            } => {
+                o.tag(3);
+                half_height.write(o);
+                radius.write(o);
+            }
+            Collider3d::ConvexHull { points } => {
+                o.tag(4);
+                points.write(o);
+            }
+            Collider3d::TriMesh { vertices, indices } => {
+                o.tag(5);
+                vertices.write(o);
+                indices.write(o);
+            }
+            Collider3d::Heightfield {
+                rows,
+                columns,
+                heights,
+                scale,
+            } => {
+                o.tag(6);
+                rows.write(o);
+                columns.write(o);
+                heights.write(o);
+                scale.write(o);
+            }
+        }
+    );
+    field!(CharacterController3d, v, o, {
+        let (shape, config) = v.definition();
+        shape.write(o);
+        config.write(o);
+    });
+    field!(CharacterState3d, v, o, {
+        v.gravity_velocity().write(o);
+        v.movement.write(o);
+    });
+    use nara_scene_data::components::{Collider3dSource, MeshCollider3d, ModelScene3dSource};
+    field!(CompoundCollider3d, v, o, {
+        o.len_prefix(v.parts().len());
+        for (pose, shape) in v.parts() {
+            pose.write(o);
+            shape.write(o);
+        }
+    });
+    field!(AuthoredCollider, v, o, v.encode_checkpoint(o));
+    field!(MeshCollider3d, v, o, {
+        o.tag(v.mode as u8);
+        o.tag(v.mesh.topology() as u8);
+        v.mesh.positions().write(o);
+        o.len_prefix(v.mesh.indices().len());
+        for index in v.mesh.indices().iter() {
+            index.write(o);
+        }
+    });
+    field!(String, v, o, o.text(v));
+    field!(nara_reflect::PackedF32, v, o, v.0.write(o));
+    field!(nara_reflect::PackedU32, v, o, v.0.write(o));
+    field!(Collider3dSource, v, o, {
+        let Collider3dSource {
+            shape,
+            half_extents,
+            radius,
+            half_height,
+            vertices,
+            indices,
+            heightfield_scale,
+            heightfield_rows,
+            heightfield_columns,
+            heights,
+            mesh,
+        } = v;
+        shape.write(o);
+        half_extents.write(o);
+        radius.write(o);
+        half_height.write(o);
+        vertices.write(o);
+        indices.write(o);
+        heightfield_scale.write(o);
+        heightfield_rows.write(o);
+        heightfield_columns.write(o);
+        heights.write(o);
+        o.option(mesh.as_ref(), |o, m| o.bytes(&m.to_bytes()));
+    });
+    field!(ModelScene3dSource, v, o, {
+        let ModelScene3dSource {
+            model,
+            material,
+            enable_cameras,
+            enable_shadows,
+            animation_root,
+            collider,
+        } = v;
+        o.bytes(&model.to_bytes());
+        o.option(material.as_ref(), |o, m| o.bytes(&m.to_bytes()));
+        enable_cameras.write(o);
+        enable_shadows.write(o);
+        animation_root.write(o);
+        collider.write(o);
+    });
+}
+field!(u16, v, o, o.u64((*v).into()));

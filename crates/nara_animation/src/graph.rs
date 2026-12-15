@@ -100,6 +100,7 @@ pub enum AnimationStateEventKind {
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
+#[derive(Clone)]
 pub enum AnimationGraphError {
     #[error("invalid animation graph: {0}")]
     InvalidGraph(&'static str),

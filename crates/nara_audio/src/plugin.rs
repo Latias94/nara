@@ -112,6 +112,9 @@ impl Plugin for AudioPlugin {
                     .in_set(AudioSpatialSet),
             )
                 .chain()
+                .run_if(bevy_ecs::schedule::common_conditions::not(
+                    resource_exists::<nara_app::FixedSimulation>,
+                ))
                 .after(SpatialSet::AfterFixed)
                 .after(WorldOriginRebaseSet)
                 .in_set(FixedUpdateSet::Finalize),

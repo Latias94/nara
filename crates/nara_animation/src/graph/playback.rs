@@ -45,7 +45,7 @@ const STATE_EVENTS_PER_TICK: usize = 1024;
 
 /// Advances an independent instance of a shared animation graph.
 /// On the same entity, this player owns sampling while a property player is suspended.
-#[derive(Component)]
+#[derive(Component, Clone)]
 pub struct AnimationGraphPlayer {
     graph: Handle<AnimationGraph>,
     pub clock: SimClock,
@@ -238,6 +238,7 @@ impl AnimationGraphPlayer {
     }
 }
 
+#[derive(Clone)]
 struct Playback {
     asset: ResolvedGraph,
     nodes: Vec<NodeState>,
@@ -963,4 +964,169 @@ fn stage_pose(
             .map(|&index| (index, pose.fields[&index].value.clone())),
     );
     Ok(writes)
+}
+
+impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
+    const KEY: &'static str = "nara.graph.v1";
+    fn fixed(&self) -> bool {
+        self.clock == SimClock::Fixed
+    }
+    fn related(&self, w: &World, e: Entity, out: &mut Vec<Entity>) {
+        crate::checkpoint::targets(w, e, out);
+        out.extend(self.bindings.targets());
+        if let Some(graph) = w.resource::<Assets<AnimationGraph>>().get(self.graph) {
+            for entry in &graph.0.nodes {
+                if let Node::Clip(clip) = &entry.kind
+                    && let super::loader::ClipLink::Direct(handle) = clip.clip
+                {
+                    crate::checkpoint::clip_targets(w, e, handle, out);
+                }
+            }
+        }
+        if let Some(runtime) = &self.runtime {
+            for &handle in runtime.asset.clips.iter() {
+                crate::checkpoint::clip_targets(w, e, handle, out);
+            }
+        }
+    }
+    fn capture_related(w: &World, owners: &[Entity]) -> nara_app::FixedRestore {
+        let targets =
+            crate::checkpoint::save_components::<crate::AnimationTargetEntities>(w, owners);
+        let roots = crate::checkpoint::save_components::<RootMotion3d>(w, owners);
+        let id = w.resource::<AnimationIds>().graph[SimClock::Fixed as usize];
+        Box::new(move |world| {
+            targets(world);
+            roots(world);
+            world.resource_mut::<AnimationIds>().graph[SimClock::Fixed as usize] = id;
+        })
+    }
+    fn encode_shared(w: &World, out: &mut nara_app::FixedBytes<'_>) {
+        out.u64(w.resource::<AnimationIds>().graph[SimClock::Fixed as usize]);
+    }
+    fn encode(&self, w: &World, e: Entity, out: &mut nara_app::FixedBytes<'_>) {
+        crate::checkpoint::encode_targets(w, e, out);
+        out.option(w.get::<RootMotion3d>(e), |out, r| {
+            out.tag(r.mode() as u8);
+            out.option(r.root(), |out, id| out.bytes(id.as_uuid().as_bytes()));
+            for x in r
+                .delta()
+                .translation
+                .to_array()
+                .into_iter()
+                .chain(r.delta().rotation.to_array())
+            {
+                out.f32(x);
+            }
+        });
+        crate::checkpoint::asset(w, self.graph, out);
+        out.option(
+            w.resource::<Assets<AnimationGraph>>().get(self.graph),
+            |out, g| super::cooked::encode_runtime(g, w, out),
+        );
+        out.flag(self.playing);
+        out.flag(self.sampling);
+        out.f32(self.marker_threshold);
+        out.duration(self.hot_reload_blend_duration);
+        out.option(self.error.as_ref(), |out, error| match error {
+            AnimationGraphError::FailedClip(handle) => {
+                out.tag(0);
+                crate::checkpoint::clip(w, *handle, out);
+            }
+            e => {
+                out.tag(1);
+                out.text(&e.to_string());
+            }
+        });
+        out.len_prefix(self.parameters.len());
+        for (name, p) in &self.parameters {
+            out.text(name);
+            match p {
+                AnimParam::Bool(v) => {
+                    out.tag(0);
+                    out.flag(*v);
+                }
+                AnimParam::Int(v) => {
+                    out.tag(1);
+                    out.u64(*v as u64);
+                }
+                AnimParam::Float(v) => {
+                    out.tag(2);
+                    out.f32(*v);
+                }
+                AnimParam::Trigger => out.tag(3),
+            }
+        }
+        let mut overlays: Vec<_> = self
+            .marker_overlays
+            .iter()
+            .map(|(h, markers)| {
+                let mut entry = nara_app::FixedBytes::new(&|_| None);
+                crate::checkpoint::clip(w, *h, &mut entry);
+                for m in markers {
+                    entry.duration(m.time);
+                    entry.text(&m.name);
+                }
+                entry.finish()
+            })
+            .collect();
+        overlays.sort_unstable();
+        out.len_prefix(overlays.len());
+        for entry in overlays {
+            out.bytes(&entry);
+        }
+        self.bindings.encode(out);
+        self.snapshot.encode(out);
+        out.option(self.dead_blend.as_ref(), |out, d| d.encode(out));
+        out.len_prefix(self.layer_only.len());
+        for &i in &self.layer_only {
+            out.len_prefix(i);
+        }
+        out.option(self.runtime.as_ref(), |out, r| {
+            out.len_prefix(r.nodes.len());
+            for node in &r.nodes {
+                match node {
+                    NodeState::New => out.tag(0),
+                    NodeState::Clip {
+                        handle,
+                        play_id,
+                        elapsed,
+                        ..
+                    } => {
+                        out.tag(1);
+                        crate::checkpoint::clip(w, *handle, out);
+                        out.tag(play_id.0 as u8);
+                        out.u64(play_id.1);
+                        out.duration(*elapsed);
+                    }
+                    NodeState::Blend { cycles } => {
+                        out.tag(2);
+                        out.f64(*cycles);
+                    }
+                    NodeState::Blend2D {
+                        cycles,
+                        face,
+                        hull_edge,
+                    } => {
+                        out.tag(3);
+                        out.f64(*cycles);
+                        out.option(*face, |o, x| o.len_prefix(x));
+                        out.option(*hull_edge, |o, x| o.len_prefix(x));
+                    }
+                    NodeState::Machine(m) => {
+                        out.tag(4);
+                        out.len_prefix(m.current);
+                        out.duration(m.age);
+                        out.f64(m.cycles);
+                        out.duration(m.fade.duration);
+                        out.duration(m.fade.elapsed);
+                        out.len_prefix(m.fade.sources.len());
+                        for &(i, v) in &m.fade.sources {
+                            out.len_prefix(i);
+                            out.f64(v);
+                        }
+                    }
+                }
+            }
+        });
+    }
 }

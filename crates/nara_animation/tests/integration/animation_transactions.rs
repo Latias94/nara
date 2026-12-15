@@ -1851,3 +1851,79 @@ fn a_mid_commit_hook_leaves_the_graph_on_its_committed_revision_clock_and_events
         ["exit old", "enter new"]
     );
 }
+
+#[test]
+fn fixed_checkpoint_restores_all_players_and_replays_only_tick_messages() {
+    use nara_animation::timeline::{
+        SignalMarker, TimelineAsset, TimelinePlayer, TimelinePlugin, TimelineSignalEvent,
+        TimelineTrack,
+    };
+    use nara_app::{FixedBytes, FixedEventLog};
+    let mut app = app();
+    app.add_plugin(TimelinePlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let clip = add_asset(world, marked_clip(vec![])).unwrap();
+    let graph = add_asset(
+        world,
+        AnimationGraph::new(ClipNode::new(clip).into(), []).unwrap(),
+    )
+    .unwrap();
+    let timeline = add_asset(
+        world,
+        TimelineAsset::new(
+            0.1,
+            vec![TimelineTrack::Signal {
+                name: "steps".into(),
+                markers: vec![SignalMarker {
+                    time_secs: 0.015,
+                    name: "step".into(),
+                    payload: None,
+                }],
+            }],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut timeline = TimelinePlayer::new(timeline);
+    timeline.clock = SimClock::Fixed;
+    world.spawn(timeline);
+    world.spawn(AnimationGraphPlayer::new(graph));
+    world.spawn(AnimationPlayer::new(clip));
+    world.spawn(Tween2d::new(STEP * 2, Easing::Linear));
+    let bytes = |app: &App| {
+        let mut entities = Vec::new();
+        app.fixed_checkpoint_entities(&mut entities);
+        entities.sort_unstable();
+        assert_eq!(entities.len(), 4);
+        let mut out = FixedBytes::new(&|e| Some(e.to_bits()));
+        app.encode_fixed_checkpoints(&entities, &mut out);
+        out.finish()
+    };
+    app.step_fixed_simulation(STEP).unwrap();
+    let before = app.capture_fixed_timeline().unwrap();
+    let initial = bytes(&app);
+    let mut expected = None;
+    for _ in 0..3 {
+        app.restore_fixed_timeline(&before).unwrap();
+        assert_eq!(bytes(&app), initial);
+        app.step_fixed_simulation(STEP).unwrap();
+        let state = bytes(&app);
+        assert_ne!(initial, state);
+        assert_eq!(expected.get_or_insert(state.clone()), &state);
+        macro_rules! isolated {
+            ($m:ty) => {{
+                assert!(app.world().resource::<Messages<$m>>().is_empty());
+                assert!(
+                    !app.world()
+                        .resource::<FixedEventLog<FixedMessage<$m>>>()
+                        .at(2)
+                        .is_empty()
+                );
+            }};
+        }
+        isolated!(AnimationEvent);
+        isolated!(PropertyAnimationEvent);
+        isolated!(TweenEvent);
+        isolated!(TimelineSignalEvent);
+    }
+}

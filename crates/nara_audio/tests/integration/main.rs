@@ -2,7 +2,7 @@
 mod audio_occlusion;
 mod doppler_clocks;
 mod dsp_and_mix;
-#[cfg(feature = "occlusion-3d")]
+#[cfg(feature = "integration-tests")]
 mod headless_simulation;
 mod mix_assets;
 mod mock_audio;

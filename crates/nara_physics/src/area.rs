@@ -76,6 +76,10 @@ impl<T: Add<Output = T> + Copy> AreaProperty<T> {
 pub struct AreaOverlaps(BTreeSet<(Entity, Entity)>);
 
 impl AreaOverlaps {
+    pub fn pairs(&self) -> impl Iterator<Item = (Entity, Entity)> + '_ {
+        self.0.iter().copied()
+    }
+
     pub fn update<K: Ord>(
         &mut self,
         next: BTreeSet<(Entity, Entity)>,

@@ -93,3 +93,31 @@ fn independent_contact_stacks_match_every_tick() {
         assert_eq!(baseline, simulate(4, 5));
     }
 }
+
+#[test]
+fn motor_excludes_both_self_and_requested_collider() {
+    use crate::{CharacterMotor3d, PhysicsQueryFilter3d};
+    let mut app = App::new();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let shape = Collider3d::sphere(0.4);
+    let wall = world
+        .spawn((shape.clone(), Transform3d::from_translation(Vec3::X * 1.5)))
+        .id();
+    let actor = world.spawn((shape, CharacterMotor3d::default())).id();
+    let dt = std::time::Duration::from_millis(100);
+    app.step_fixed(dt).unwrap();
+    app.world_mut()
+        .unwrap()
+        .entity_mut(actor)
+        .insert(CharacterMotor3d {
+            velocity: Vec3::X * 30.,
+            filter: PhysicsQueryFilter3d {
+                exclude: Some(wall),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    app.step_fixed(dt).unwrap();
+    assert!((app.world().get::<Transform3d>(actor).unwrap().translation.x - 3.).abs() < 1e-4);
+}

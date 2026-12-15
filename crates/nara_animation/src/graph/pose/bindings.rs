@@ -20,7 +20,7 @@ use super::AnimationGraphError;
 type Paths = BTreeMap<Vec<ComponentFieldPathSegment>, usize>;
 type Components = BTreeMap<ComponentTypeId, Paths>;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(in crate::graph) struct Bindings {
     keys: BTreeMap<Entity, Components>,
     fields: Vec<Field>,
@@ -28,6 +28,7 @@ pub(in crate::graph) struct Bindings {
     transforms_3d: BTreeMap<Entity, Transform3d>,
 }
 
+#[derive(Clone)]
 pub(in crate::graph) struct Field {
     pub target: Entity,
     pub component: ComponentTypeId,
@@ -341,6 +342,39 @@ impl Bindings {
             pending.keys.clear();
             self.transforms_2d.append(&mut pending.transforms_2d);
             self.transforms_3d.append(&mut pending.transforms_3d);
+        }
+    }
+}
+
+impl Bindings {
+    pub(in crate::graph) fn targets(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.fields.iter().map(|field| field.target)
+    }
+    pub(in crate::graph) fn encode(&self, out: &mut nara_app::FixedBytes<'_>) {
+        let mut two: Vec<_> = self.transforms_2d.iter().collect();
+        two.sort_by_key(|(e, _)| out.order(**e));
+        out.len_prefix(two.len());
+        for (&e, t) in two {
+            out.entity(e);
+            out.floats(t.translation.to_array());
+            out.f32(t.rotation);
+            out.floats(t.scale.to_array());
+        }
+        let mut three: Vec<_> = self.transforms_3d.iter().collect();
+        three.sort_by_key(|(e, _)| out.order(**e));
+        out.len_prefix(three.len());
+        for (&e, t) in three {
+            out.entity(e);
+            out.floats(t.translation.to_array());
+            out.floats(t.rotation.to_array());
+            out.floats(t.scale.to_array());
+        }
+        out.len_prefix(self.fields.len());
+        for f in &self.fields {
+            out.entity(f.target);
+            out.text(f.component.as_str());
+            out.text(&f.path.to_string());
+            out.option(f.rest.as_ref(), crate::checkpoint::value);
         }
     }
 }

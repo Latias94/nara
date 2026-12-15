@@ -52,6 +52,33 @@ pub(super) fn register_asset_loaders(app: &mut App) -> Result<(), PluginError> {
 /// generated collider components when taking a simulation checkpoint.
 #[derive(Component, Clone, PartialEq)]
 pub struct AuthoredCollider(ColliderStamp);
+impl AuthoredCollider {
+    /// Asset revision identities and Bevy ticks are local. Compare the kind, geometry and residual basis.
+    pub fn encode_checkpoint(&self, out: &mut nara_app::FixedBytes<'_>) {
+        let residual = match &self.0 {
+            ColliderStamp::Inline(_) => {
+                out.tag(0);
+                return;
+            }
+            ColliderStamp::Mesh(_) => {
+                out.tag(1);
+                return;
+            }
+            ColliderStamp::HullSet(_, basis) => {
+                out.tag(2);
+                basis
+            }
+            ColliderStamp::Model(stamp) => {
+                out.tag(3);
+                out.len_prefix(stamp.hulls.len());
+                &stamp.residual
+            }
+        };
+        for x in residual.to_cols_array() {
+            out.f32(x);
+        }
+    }
+}
 
 #[derive(Clone, PartialEq)]
 enum ColliderStamp {

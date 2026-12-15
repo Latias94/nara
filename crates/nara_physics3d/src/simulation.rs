@@ -61,7 +61,7 @@ pub struct PhysicsWorld3d {
     bodies: EntityHashMap<BodyEntry>,
     retired_order: EntityHashMap<EntityOrderKey>,
     collider_entities: HashMap<ColliderHandle, Entity>,
-    active_contacts: HashMap<(Entity, Entity, bool), ContactPair<Vec3>>,
+    active_contacts: nara_physics::ContactLifecycle<Vec3>,
     pending_rebase_contacts: Vec<(ContactPair<Vec3>, bool)>,
     pub(super) vehicle_supports: EntityHashMap<crate::vehicle::Support>,
     removed_colliders: Vec<ColliderHandle>,
@@ -310,7 +310,8 @@ struct BodyCollider {
 }
 
 #[derive(Clone)]
-enum ColliderSpec {
+/// Collider definition in the committed solver, which can lag a pending ECS edit.
+pub enum ColliderSpec {
     Primitive(Collider3d),
     Compound(CompoundCollider3d),
 }

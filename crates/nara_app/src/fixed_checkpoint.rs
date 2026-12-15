@@ -126,7 +126,16 @@ pub struct FixedTimelineSnapshot {
     resources: Vec<RestoreResource>,
 }
 
+/// Present only during simulation-only drives. Host effects must stay outside these ticks.
+#[derive(Resource)]
+pub struct FixedSimulation(());
+
 impl App {
+    /// Runs after a successful fixed schedule and message commit, including each tick in a batch.
+    pub fn on_fixed_commit(&mut self, commit: fn(&mut World)) {
+        self.fixed_commits.push(commit);
+    }
+
     /// Finishes startup and initial state entry independently of driving a frame or tick.
     pub fn initialize_simulation(&mut self) -> Result<(), AppRunError> {
         self.start().map(|_| ())
@@ -270,7 +279,9 @@ impl App {
             return Err(FixedTimeError::ZeroStep.into());
         }
         self.start()?;
+        self.world.insert_resource(FixedSimulation(()));
         let result = self.drive_simulation_ticks(delta, steps);
+        self.world.remove_resource::<FixedSimulation>();
         result.map_err(|error| {
             AppRunError::managed_runtime_fault(&self.reporter.record(RuntimeFault::app(error)))
         })

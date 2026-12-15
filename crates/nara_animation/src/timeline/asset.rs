@@ -8,6 +8,7 @@ use nara_reflect::{
 
 use crate::{KeyframeValue, MAX_PROPERTY_ANIMATION_TRACKS, PropertyTangents};
 
+#[cfg(any(feature = "cooked", feature = "authoring"))]
 pub(super) const VERSION: u16 = 1;
 pub const MAX_TIMELINE_TRACKS: usize = MAX_PROPERTY_ANIMATION_TRACKS;
 pub const MAX_TIMELINE_KEYS_PER_TRACK: usize = 16_384;

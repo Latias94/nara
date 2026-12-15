@@ -32,6 +32,28 @@ pub struct PhysicsQueryFilter2d {
     pub groups: Option<CollisionGroups2d>,
 }
 
+/// Keep the motor body separate from caller filtering so one-way passage bookkeeping
+/// always uses the moving entity and a support recast cannot replace the caller exclusion.
+#[derive(Clone, Copy)]
+pub(super) struct SweepFilter {
+    pub query: PhysicsQueryFilter2d,
+    pub owner: Option<Entity>,
+}
+impl From<PhysicsQueryFilter2d> for SweepFilter {
+    fn from(query: PhysicsQueryFilter2d) -> Self {
+        Self {
+            owner: query.exclude,
+            query,
+        }
+    }
+}
+impl SweepFilter {
+    pub fn includes(&self, collider: &rapier2d::prelude::Collider) -> bool {
+        self.owner
+            .is_none_or(|entity| entity.to_bits() != collider.user_data as u64)
+    }
+}
+
 /// The nearest point where a ray hits a collider.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RayHit2d {
@@ -67,6 +89,7 @@ pub struct ShapeHit2d {
 /// before moving if the character could start in penetration.
 #[derive(Component, Clone, Debug)]
 pub struct TopDownCharacter {
+    source: ColliderShape2d,
     pub(super) shape: SharedShape,
     pub(super) controller: KinematicCharacterController,
     pub(super) margin: f32,
@@ -80,16 +103,22 @@ impl PartialEq for TopDownCharacter {
 }
 
 impl TopDownCharacter {
+    /// Validated shape and sweep parameters from which the native controller was built.
+    pub fn definition(&self) -> (&ColliderShape2d, f32) {
+        (&self.source, self.margin)
+    }
     /// Builds the shape and validates its separation margin once.
     pub fn new(shape: impl Into<ColliderShape2d>, margin: f32) -> Result<Self, PhysicsError2d> {
         if !positive_finite(margin) {
             return Err(PhysicsError2d::InvalidMargin);
         }
-        let shape = shape.into().native_shape()?;
+        let source = shape.into();
+        let shape = source.native_shape()?;
         if !shape.is_convex() {
             return Err(PhysicsError2d::ConcaveQueryShape);
         }
         Ok(Self {
+            source,
             shape,
             controller: top_down_controller(margin),
             margin,
@@ -376,7 +405,7 @@ impl PhysicsWorld2d {
         delta: Duration,
         filter: PhysicsQueryFilter2d,
     ) -> Result<CharacterMovement, PhysicsError2d> {
-        self.sweep_top_down(character, pose, displacement, delta, filter, None)
+        self.sweep_top_down(character, pose, displacement, delta, filter.into(), None)
             .map(|(movement, _)| movement)
     }
 
@@ -393,6 +422,17 @@ impl PhysicsWorld2d {
         filter: PhysicsQueryFilter2d,
         pass: Option<&OneWayPassThrough2d>,
     ) -> Result<CharacterMovement, PhysicsError2d> {
+        self.sweep_top_down_with_pass(character, pose, displacement, delta, filter.into(), pass)
+    }
+    pub(super) fn sweep_top_down_with_pass(
+        &mut self,
+        character: &TopDownCharacter,
+        pose: PhysicsPose2d,
+        displacement: Vec2,
+        delta: Duration,
+        filter: SweepFilter,
+        pass: Option<&OneWayPassThrough2d>,
+    ) -> Result<CharacterMovement, PhysicsError2d> {
         let (movement, path) =
             self.sweep_top_down(character, pose, displacement, delta, filter, pass)?;
         self.track_character_passages(character.shape.as_ref(), &path, filter, pass);
@@ -405,7 +445,7 @@ impl PhysicsWorld2d {
         pose: PhysicsPose2d,
         displacement: Vec2,
         delta: Duration,
-        filter: PhysicsQueryFilter2d,
+        filter: SweepFilter,
         pass: Option<&OneWayPassThrough2d>,
     ) -> Result<(CharacterMovement, CharacterPath), PhysicsError2d> {
         let pose = validate_sweep(&character.shape, pose, displacement)?;
@@ -419,7 +459,9 @@ impl PhysicsWorld2d {
                 pass,
             ));
         }
-        let queries = self.queries(filter);
+        let queries = self.queries(filter.query);
+        let include = |_, collider: &rapier2d::prelude::Collider| filter.includes(collider);
+        let queries = queries.with_filter(queries.filter.predicate(&include));
         Ok((
             sweep_character(
                 &character.controller,

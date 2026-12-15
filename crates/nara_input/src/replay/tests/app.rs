@@ -436,3 +436,87 @@ fn invalid_observations_report_an_attempted_tick_in_both_app_drivers() {
         })
     );
 }
+
+#[test]
+fn pulses_survive_zero_steps_and_replay_only_on_the_first_catchup_tick() {
+    use crate::{
+        ActionContext, ActionState, ActionValue, AxisValue, InputSeatId, VirtualActionPulse,
+    };
+    let mut app = fixture();
+    edit(&mut app).start_recording(digest);
+    let seat = InputSeatId::new(1);
+    let context = ActionContext::new("menu").unwrap();
+    let mut live = app.world_mut().unwrap().resource_mut::<ActionState>();
+    assert!(live.pulse(VirtualActionPulse::new(
+        InputSeatId::PRIMARY,
+        ActionId::new("fire").unwrap()
+    )));
+    assert!(
+        live.pulse(
+            VirtualActionPulse::new(seat, ActionId::new("scroll").unwrap())
+                .with_context(context.clone())
+                .with_value(ActionValue::Axis(AxisValue::new(-0.5).unwrap()))
+        )
+    );
+    for _ in 0..4 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(app.world().resource::<Score>().0, 0);
+    }
+    let dt = FixedTime::DEFAULT_TIMESTEP;
+    app.update_with_delta(dt).unwrap();
+    let fixed = app.world().resource::<FixedActionState>();
+    assert_eq!(fixed.for_seat(seat).axis_in(&context, "scroll"), -0.5);
+    assert_eq!(fixed.edges().len(), 2);
+    assert!(fixed.snapshot().continuous().is_empty());
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<ActionState>()
+        .pulse(VirtualActionPulse::new(
+            InputSeatId::PRIMARY,
+            ActionId::new("fire").unwrap(),
+        ));
+    app.update_with_delta(dt * 3).unwrap();
+    assert_eq!(app.world().resource::<Score>().0, 22);
+    assert!(
+        app.world()
+            .resource::<FixedActionState>()
+            .edges()
+            .is_empty()
+    );
+    let log = edit(&mut app).finish_recording().unwrap();
+    let mut replay = fixture();
+    run_app_replay(&mut replay, log, ReplayMetadata::default(), digest).unwrap();
+    assert_eq!(replay.world().resource::<Score>().0, 22);
+}
+
+#[test]
+fn failed_capture_preserves_stop_clear_and_recovers_without_stale_pulses() {
+    use crate::{ActionState, InputSeatId, VirtualActionPulse};
+    let mut app = fixture();
+    edit(&mut app)
+        .start_playback(recording_with_buffered_press(), digest)
+        .unwrap();
+    app.world_mut().unwrap().resource_scope(
+        |world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
+            replay.stop(&mut world.resource_mut::<FixedActionState>())
+        },
+    );
+    let mut live = app.world_mut().unwrap().resource_mut::<ActionState>();
+    let pulse = VirtualActionPulse::new(InputSeatId::PRIMARY, ActionId::new("fire").unwrap());
+    for _ in 0..=crate::fixed::MAX_FIXED_EDGES {
+        live.pulse(pulse.clone());
+    }
+    assert!(app.step_fixed(FixedTime::DEFAULT_TIMESTEP).is_err());
+    assert!(edit(&mut app).buffer_clear_pending());
+    let mut recovered = fixture();
+    let world = app.world_mut().unwrap();
+    recovered
+        .insert_resource(world.remove_resource::<ActionState>().unwrap())
+        .unwrap();
+    recovered
+        .insert_resource(world.remove_resource::<FixedInputReplay>().unwrap())
+        .unwrap();
+    recovered.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(!edit(&mut recovered).buffer_clear_pending());
+    assert_eq!(recovered.world().resource::<Score>().0, 0);
+}

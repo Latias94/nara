@@ -551,3 +551,5 @@ fn delayed_inputs_start_neutral_and_queue_memory_advances_with_the_window() {
         matches!(queue.input(REMOTE, NetTick(25)), Some(RollbackInput::Predicted(input)) if input == &held(REMOTE, "move"))
     );
 }
+#[path = "rollback/wire.rs"]
+mod wire;

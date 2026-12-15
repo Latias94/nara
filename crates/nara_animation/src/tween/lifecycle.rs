@@ -7,7 +7,7 @@ use crate::{AnimationIds, ClockDeltas, PropertyAnimationError};
 
 /// Identity of one tween run. Restarting a tween assigns a new ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TweenId(SimClock, u64);
+pub struct TweenId(pub(super) SimClock, pub(super) u64);
 
 impl TweenId {
     pub(super) fn allocate(ids: &mut AnimationIds, clock: SimClock) -> Self {
@@ -41,8 +41,9 @@ pub enum TweenEvent {
 pub(super) type Cancellation = (TweenId, SimClock);
 
 #[derive(Resource, Clone, Default)]
-pub(super) struct DiscardedTweens(Vec<(Entity, Cancellation)>);
+pub(super) struct DiscardedTweens(pub(super) Vec<(Entity, Cancellation)>);
 
+#[derive(Clone)]
 pub(super) struct TweenLife {
     pub id: Option<TweenId>,
     pub ended: bool,

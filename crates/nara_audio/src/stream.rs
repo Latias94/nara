@@ -460,7 +460,9 @@ impl AudioMixer {
         let settings = settings.resolve(stream.info)?.with_options(options)?;
         let output = self.output();
         let route = self.sound_bus(bus)?;
-        start_stream(stream, bus, settings, output, |data| route.play(data))
+        start_stream(open_decoder(stream)?, bus, settings, output, |data| {
+            route.play(data)
+        })
     }
 
     /// Starts a mixer-owned stream on the BGM bus and fades out the previous mixer-owned stream.
@@ -476,7 +478,9 @@ impl AudioMixer {
         let id = &AudioBusId::BGM;
         let output = self.output();
         let route = self.sound_bus(id)?;
-        let incoming = start_stream(stream, id, settings, output, |data| route.play(data))?;
+        let incoming = start_stream(open_decoder(stream)?, id, settings, output, |data| {
+            route.play(data)
+        })?;
         if let Some(mut outgoing) = self.bgm.replace(incoming) {
             outgoing.stop_with(Tween {
                 easing: kira::Easing::InPowi(4),
@@ -528,8 +532,23 @@ impl SoundData for StreamSoundData {
     }
 }
 
+fn open_decoder(stream: &AudioStream) -> Result<StreamDecoder, AudioError> {
+    probe_decoder(&stream.source, Some(stream.info))
+}
+
+fn probe_decoder(
+    source: &StreamSource,
+    expected: Option<StreamInfo>,
+) -> Result<StreamDecoder, AudioError> {
+    let decoder = StreamDecoder::open(source.open().map_err(AudioStreamError::from)?)?;
+    if expected.is_some_and(|info| decoder.info() != info) {
+        return Err(AudioStreamError::SourceChanged.into());
+    }
+    Ok(decoder)
+}
+
 fn start_stream(
-    stream: &AudioStream,
+    decoder: StreamDecoder,
     id: &AudioBusId,
     settings: StreamSettings,
     output: AudioOutput,
@@ -537,10 +556,7 @@ fn start_stream(
         StreamSoundData,
     ) -> Result<RoutedVoice<StreamSoundHandle>, PlaySoundError<AudioStreamError>>,
 ) -> Result<StreamPlayback, AudioError> {
-    let decoder = StreamDecoder::open(stream.source.open().map_err(AudioStreamError::from)?)?;
-    if decoder.info() != stream.info {
-        return Err(AudioStreamError::SourceChanged.into());
-    }
+    let info = decoder.info();
     let loop_region = settings.loop_region.clone();
     let (volume, pitch, paused) = (settings.volume, settings.pitch, settings.paused);
     let voice =
@@ -550,8 +566,8 @@ fn start_stream(
         })?;
     Ok(StreamPlayback {
         voice,
-        sample_rate: stream.info.sample_rate,
-        frames: stream.info.frames,
+        sample_rate: info.sample_rate,
+        frames: info.frames,
         loop_region,
         volume,
         pitch,

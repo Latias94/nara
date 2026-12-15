@@ -1,0 +1,169 @@
+use super::*;
+use nara_app::{FixedBytes, FixedCheckpoint, FixedRestore};
+fn repeat(out: &mut FixedBytes<'_>, repeat: TweenRepeat) {
+    match repeat {
+        TweenRepeat::Once => out.tag(0),
+        TweenRepeat::Loop(n) | TweenRepeat::PingPong(n) => {
+            out.tag(if matches!(repeat, TweenRepeat::Loop(_)) {
+                1
+            } else {
+                2
+            });
+            out.option(n, |out, n| out.u64(n.into()));
+        }
+    }
+}
+fn cancellation(out: &mut FixedBytes<'_>, (id, clock): Cancellation) {
+    out.tag(id.0 as u8);
+    out.u64(id.1);
+    out.tag(clock as u8);
+}
+fn life(out: &mut FixedBytes<'_>, life: &TweenLife) {
+    out.option(life.id, |out, id| {
+        out.tag(id.0 as u8);
+        out.u64(id.1);
+    });
+    out.flag(life.ended);
+    out.len_prefix(life.cancellations.len());
+    for &v in &life.cancellations {
+        cancellation(out, v);
+    }
+}
+impl TweenCore {
+    fn encode(&self, out: &mut FixedBytes<'_>) {
+        life(out, &self.life);
+        out.duration(self.duration);
+        out.duration(self.delay);
+        out.duration(self.elapsed);
+        out.tag(self.easing as u8);
+        repeat(out, self.repeat);
+        out.f32(self.speed);
+        out.tag(self.clock as u8);
+        for v in [self.paused, self.finished, self.valid] {
+            out.flag(v);
+        }
+        out.option(self.error.as_ref(), |o, e| o.text(&e.to_string()));
+        for v in self.tracks.translation_offset {
+            out.f64(v);
+        }
+        out.option(self.tracks.fields.as_deref(), |out, fields| {
+            out.len_prefix(fields.len());
+            for f in fields {
+                out.text(f.component.as_str());
+                out.text(&f.path.to_string());
+                crate::checkpoint::value(out, &f.from);
+                crate::checkpoint::value(out, &f.to);
+            }
+        });
+    }
+}
+macro_rules! single {
+    ($t:ty,$key:literal) => {
+        impl FixedCheckpoint for $t {
+            const KEY: &'static str = $key;
+            fn fixed(&self) -> bool {
+                self.clock == SimClock::Fixed
+            }
+            fn encode(&self, _: &World, _: Entity, out: &mut FixedBytes<'_>) {
+                self.core.encode(out);
+            }
+        }
+    };
+}
+single!(Tween2d, "nara.tween2d.v1");
+single!(Tween3d, "nara.tween3d.v1");
+impl FixedCheckpoint for TweenSequence {
+    const KEY: &'static str = "nara.tween-sequence.v1";
+    fn fixed(&self) -> bool {
+        self.clock == SimClock::Fixed
+    }
+    fn encode(&self, _: &World, _: Entity, out: &mut FixedBytes<'_>) {
+        life(out, &self.life);
+        out.len_prefix(self.current);
+        out.flag(self.reverse);
+        repeat(out, self.repeat);
+        out.bytes(&self.completed_cycles.to_le_bytes());
+        out.duration(self.pending_delta);
+        out.flag(self.paused);
+        out.flag(self.finished);
+        out.option(self.error.as_ref(), |o, e| o.text(&e.to_string()));
+        out.len_prefix(self.steps.len());
+        for step in &self.steps {
+            step.encode(out);
+        }
+    }
+}
+impl FixedCheckpoint for Tweens {
+    const KEY: &'static str = "nara.tweens.v1";
+    fn prune(&mut self) -> bool {
+        self.slots.retain(|s| s.core.clock != SimClock::Fixed);
+        self.cancellations.retain(|c| c.1 != SimClock::Fixed);
+        !self.slots.is_empty() || !self.cancellations.is_empty()
+    }
+    fn restore(&mut self, saved: &Self) {
+        self.prune();
+        for (index, slot) in saved
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.core.clock == SimClock::Fixed)
+        {
+            self.slots.insert(index.min(self.slots.len()), slot.clone());
+        }
+        self.cancellations.extend(
+            saved
+                .cancellations
+                .iter()
+                .filter(|c| c.1 == SimClock::Fixed)
+                .copied(),
+        );
+    }
+    fn fixed(&self) -> bool {
+        self.slots.iter().any(|s| s.core.clock == SimClock::Fixed)
+            || self.cancellations.iter().any(|c| c.1 == SimClock::Fixed)
+    }
+    fn encode(&self, _: &World, _: Entity, out: &mut FixedBytes<'_>) {
+        for slot in self
+            .slots
+            .iter()
+            .filter(|s| s.core.clock == SimClock::Fixed)
+        {
+            out.flag(true);
+            out.option(slot.name.as_deref(), |o, s| o.text(s));
+            slot.core.encode(out);
+        }
+        out.flag(false);
+        for &v in self.cancellations.iter().filter(|c| c.1 == SimClock::Fixed) {
+            out.flag(true);
+            cancellation(out, v);
+        }
+        out.flag(false);
+    }
+    fn capture_related(w: &World, _: &[Entity]) -> FixedRestore {
+        let next = w.resource::<crate::AnimationIds>().tween[SimClock::Fixed as usize];
+        let discarded = w.resource::<DiscardedTweens>().clone();
+        Box::new(move |world| {
+            world.resource_mut::<crate::AnimationIds>().tween[SimClock::Fixed as usize] = next;
+            let mut live = world.resource_mut::<DiscardedTweens>();
+            live.0.retain(|(_, (_, clock))| *clock != SimClock::Fixed);
+            live.0.extend(
+                discarded
+                    .0
+                    .iter()
+                    .filter(|(_, (_, clock))| *clock == SimClock::Fixed)
+                    .copied(),
+            );
+        })
+    }
+    fn encode_shared(w: &World, out: &mut FixedBytes<'_>) {
+        out.u64(w.resource::<crate::AnimationIds>().tween[SimClock::Fixed as usize]);
+        for &(e, c) in &w.resource::<DiscardedTweens>().0 {
+            if c.1 == SimClock::Fixed {
+                out.flag(true);
+                out.entity(e);
+                cancellation(out, c);
+            }
+        }
+        out.flag(false);
+    }
+}

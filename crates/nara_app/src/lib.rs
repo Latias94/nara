@@ -35,6 +35,8 @@ mod drive;
 mod execution;
 mod failure_metadata;
 mod fixed_checkpoint;
+mod fixed_hooks;
+pub use fixed_hooks::{FixedBytes, FixedCheckpoint, FixedRestore};
 mod plugin;
 pub mod profiling;
 mod runtime;
@@ -46,8 +48,8 @@ mod time;
 
 pub use execution::{ExecutionProfile, ExecutionProfileError, IntoAppObserver};
 pub use fixed_checkpoint::{
-    FixedCheckpointError, FixedCheckpointRequirement, FixedEventLog, FixedStateSnapshot,
-    FixedTimelineSnapshot,
+    FixedCheckpointError, FixedCheckpointRequirement, FixedEventLog, FixedSimulation,
+    FixedStateSnapshot, FixedTimelineSnapshot,
 };
 pub use plugin::{
     AddPluginsError, Plugin, PluginCategory, PluginCommitError, PluginDeclaration,
@@ -426,6 +428,8 @@ pub struct App {
     schedule_execution: HashMap<InternedScheduleLabel, execution::ScheduleExecution>,
     message_types: HashSet<TypeId>,
     fixed_message_types: HashSet<TypeId>,
+    fixed_hooks: std::collections::BTreeMap<&'static str, fixed_hooks::Hooks>,
+    fixed_commits: Vec<fn(&mut World)>,
     fixed_resource_checkpoints: Vec<fixed_checkpoint::CaptureResource>,
     validate_rollback_message_buffers: Vec<fixed_checkpoint::ValidateMessageBuffer>,
     clear_fixed_messages: Vec<fn(&mut World)>,
@@ -563,6 +567,8 @@ impl App {
             schedule_execution,
             message_types: HashSet::new(),
             fixed_message_types: HashSet::new(),
+            fixed_hooks: Default::default(),
+            fixed_commits: Vec::new(),
             fixed_resource_checkpoints: Vec::new(),
             validate_rollback_message_buffers: Vec::new(),
             clear_fixed_messages: Vec::new(),

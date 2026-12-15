@@ -7,6 +7,7 @@ use nara_ecs::{DetectChangesMut, Entity, World};
 use super::{AnimationGraph, AnimationGraphError, AnimationGraphPlayer, EvalError, ResolvedGraph};
 use crate::PropertyAnimationClip;
 
+#[derive(Clone)]
 pub(super) struct Candidate {
     revision: AssetSlotRevision,
     mount: u64,

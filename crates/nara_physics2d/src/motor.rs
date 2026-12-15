@@ -173,16 +173,18 @@ pub(super) fn drive_characters(
             continue;
         };
         let base = PhysicsPose2d::from_transform(&input.transform);
-        let filter = PhysicsQueryFilter2d {
-            exclude: Some(entity),
-            groups: input.motor.filter.groups.or(input.groups.copied()),
-            ..input.motor.filter
+        let filter = crate::query::SweepFilter {
+            owner: Some(entity),
+            query: PhysicsQueryFilter2d {
+                groups: input.motor.filter.groups.or(input.groups.copied()),
+                ..input.motor.filter
+            },
         };
         let displacement = input.motor.velocity * time.delta().as_secs_f32();
         let movement =
             controller(&input, &mut derived, entity).and_then(|controller| match controller {
                 Sweep::Platformer(controller) => physics
-                    .move_platformer_with_pass(
+                    .sweep_platformer_with_pass(
                         controller,
                         base,
                         displacement,
@@ -192,7 +194,7 @@ pub(super) fn drive_characters(
                     )
                     .map(CharacterMovement2d::Platformer),
                 Sweep::TopDown(controller) => physics
-                    .move_top_down_character_with_pass(
+                    .sweep_top_down_with_pass(
                         controller,
                         base,
                         displacement,

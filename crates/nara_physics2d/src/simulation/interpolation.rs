@@ -11,12 +11,12 @@ use crate::{PhysicsPose2d, Teleport2d};
 
 #[derive(Clone)]
 pub(super) struct PreviousPhysicsPose2d {
-    previous: PhysicsPose2d,
+    pub(super) previous: PhysicsPose2d,
     pub(super) current: PhysicsPose2d,
     visual: Option<PhysicsPose2d>,
     pub(super) character_target: Option<PhysicsPose2d>,
     pub(super) snap: bool,
-    tick: u64,
+    pub(super) tick: u64,
 }
 
 impl PreviousPhysicsPose2d {
