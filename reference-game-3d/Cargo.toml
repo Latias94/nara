@@ -27,6 +27,7 @@ source = [
 replay-probe = ["desktop", "nara/serde"]
 editor-play = [
     "desktop",
+    "dep:nara_cook",
     "dep:nara_asset",
     "nara_asset/hot-reload",
     "dep:nara_import_baozi",

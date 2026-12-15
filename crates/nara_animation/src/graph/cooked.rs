@@ -619,6 +619,19 @@ mod tests;
 
 #[cfg(feature = "runtime")]
 pub(super) fn encode_runtime(
+    handle: nara_asset::Handle<super::AnimationGraph>,
+    graph: &super::AnimationGraph,
+    world: &nara_ecs::World,
+    out: &mut nara_app::FixedBytes<'_>,
+) {
+    // Direct clips precede the length-framed graph. Cache both in their original order.
+    out.cached_asset_bytes(crate::checkpoint::key(world, handle), |out| {
+        write_runtime(graph, world, out)
+    });
+}
+
+#[cfg(feature = "runtime")]
+fn write_runtime(
     graph: &super::AnimationGraph,
     world: &nara_ecs::World,
     out: &mut nara_app::FixedBytes<'_>,

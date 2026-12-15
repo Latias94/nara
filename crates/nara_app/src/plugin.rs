@@ -145,6 +145,8 @@ pub enum PluginHook {
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum PluginError {
     #[error(transparent)]
+    CheckpointRegistration(#[from] crate::CheckpointRegistrationError),
+    #[error(transparent)]
     Domain(#[from] PluginDomainError),
     #[error(transparent)]
     ExecutionProfile(#[from] crate::ExecutionProfileError),

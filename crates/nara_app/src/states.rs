@@ -87,6 +87,7 @@ trait PendingTransition {
 struct StateChange<S>(S);
 
 pub(crate) struct StateDriver {
+    pub(super) checkpoint: Option<fn(&World) -> crate::FixedRestore>,
     state_type: TypeId,
     cadence: StateCadence,
     schedule_types: [TypeId; 2],
@@ -160,6 +161,8 @@ impl App {
             }
         } else {
             let driver = StateDriver {
+                checkpoint: (cadence == StateCadence::Fixed)
+                    .then_some(crate::fixed_checkpoint::capture_state::<S>),
                 state_type,
                 cadence,
                 schedule_types: [TypeId::of::<OnEnter<S>>(), TypeId::of::<OnExit<S>>()],
@@ -172,13 +175,6 @@ impl App {
                 }
             }
             self.state_drivers.push(driver);
-            if cadence == StateCadence::Fixed {
-                self.fixed_resource_checkpoints.extend([
-                    crate::fixed_checkpoint::capture_resource::<State<S>>
-                        as crate::fixed_checkpoint::CaptureResource,
-                    crate::fixed_checkpoint::capture_resource::<NextState<S>>,
-                ]);
-            }
         }
         self.world.insert_resource(State(initial));
         self.world.insert_resource(NextState::<S>::default());

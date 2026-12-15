@@ -1,7 +1,11 @@
 //! Plugin-owned checkpoints for fixed systems whose concrete types cannot be linked by a driver.
 use crate::App;
 use nara_ecs::{Component, Entity, World, bevy_ecs::component::Mutable};
-use std::time::Duration;
+use std::{
+    any::TypeId,
+    collections::{HashMap, btree_map::Entry},
+    time::Duration,
+};
 
 pub type FixedRestore = Box<dyn Fn(&mut World) + Send + Sync>;
 
@@ -16,6 +20,10 @@ pub trait FixedCheckpoint: Component<Mutability = Mutable> + Clone {
     fn restore(&mut self, saved: &Self) {
         self.clone_from(saved);
     }
+    /// Rebuild a removed component without bringing back deleted presentation state.
+    fn restore_missing(&self) -> Option<Self> {
+        Some(self.clone())
+    }
     /// Return true to retain a host-owned remainder on a component added after capture.
     fn prune(&mut self) -> bool {
         false
@@ -26,10 +34,29 @@ pub trait FixedCheckpoint: Component<Mutability = Mutable> + Clone {
     fn encode_shared(_world: &World, _out: &mut FixedBytes<'_>) {}
 }
 
+/// Process-local identity for one immutable asset revision. Never serialized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AssetDigestKey {
+    kind: TypeId,
+    id: u64,
+    revision: u64,
+}
+
+impl AssetDigestKey {
+    pub fn new<T: 'static>(id: u64, revision: u64) -> Self {
+        Self {
+            kind: TypeId::of::<T>(),
+            id,
+            revision,
+        }
+    }
+}
+
 /// Length-framed little-endian input to the driver's simulation digest. Entity references
 /// use the driver's stable simulation ordinals rather than allocator slots.
 pub struct FixedBytes<'a> {
     bytes: Vec<u8>,
+    assets: HashMap<AssetDigestKey, Vec<u8>>,
     finite: bool,
     ordinal: &'a dyn Fn(Entity) -> Option<u64>,
 }
@@ -37,6 +64,7 @@ impl<'a> FixedBytes<'a> {
     pub fn new(ordinal: &'a dyn Fn(Entity) -> Option<u64>) -> Self {
         Self {
             bytes: Vec::new(),
+            assets: HashMap::new(),
             finite: true,
             ordinal,
         }
@@ -50,6 +78,24 @@ impl<'a> FixedBytes<'a> {
     pub fn bytes(&mut self, b: &[u8]) {
         self.len_prefix(b.len());
         self.bytes.extend_from_slice(b);
+    }
+    /// Reuse the exact framed output within this digest, including nested asset references.
+    /// The encoder must depend only on the asset and the immutable world for this digest.
+    pub fn cached_asset_bytes(&mut self, key: AssetDigestKey, encode: impl FnOnce(&mut Self)) {
+        if let Some(bytes) = self.assets.get(&key) {
+            self.bytes.extend_from_slice(bytes);
+            return;
+        }
+        let start = self.bytes.len();
+        encode(self);
+        self.assets.insert(key, self.bytes[start..].to_vec());
+    }
+
+    /// Encode a sortable entry using this digest's ordinal map and asset cache.
+    pub fn entry_bytes(&mut self, encode: impl FnOnce(&mut Self)) -> Vec<u8> {
+        let start = self.bytes.len();
+        encode(self);
+        self.bytes.split_off(start)
     }
     pub fn text(&mut self, s: &str) {
         self.bytes(s.as_bytes());
@@ -97,7 +143,20 @@ impl<'a> FixedBytes<'a> {
     }
 }
 
-pub(crate) struct Hooks {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CheckpointRegistrationError {
+    #[error("fixed checkpoint key {key} already belongs to {existing:?}, attempted {attempted:?}")]
+    KeyConflict {
+        key: &'static str,
+        existing: TypeId,
+        attempted: TypeId,
+    },
+}
+
+pub(crate) struct FixedCheckpointDescriptor {
+    type_id: TypeId,
+    key: &'static str,
+    pub(super) capture: fn(&World) -> FixedRestore,
     entities: fn(&World, &mut Vec<Entity>),
     encode: fn(&World, &[Entity], &mut FixedBytes<'_>),
 }
@@ -129,50 +188,73 @@ fn capture<T: FixedCheckpoint>(world: &World) -> FixedRestore {
         for (&e, value) in &rows {
             if let Some(mut current) = world.get_mut::<T>(e) {
                 current.restore(value);
-            } else if let Ok(mut row) = world.get_entity_mut(e) {
-                row.insert(value.clone());
+            } else if let Ok(mut row) = world.get_entity_mut(e)
+                && let Some(restored) = value.restore_missing()
+            {
+                row.insert(restored);
             }
         }
         related(world);
     })
 }
 impl App {
-    pub fn register_fixed_checkpoint<T: FixedCheckpoint>(&mut self) {
-        if !self.fixed_hooks.contains_key(T::KEY) {
-            self.fixed_resource_checkpoints.push(capture::<T>);
-        }
-        self.fixed_hooks.insert(
-            T::KEY,
-            Hooks {
-                entities: |world, out| {
-                    for (e, v) in owners::<T>(world) {
-                        out.push(e);
-                        v.related(world, e, out);
-                    }
-                },
-                encode: |world, entities, out| {
-                    for &e in entities {
-                        if let Some(v) = world.get::<T>(e).filter(|v| v.fixed()) {
-                            out.flag(true);
-                            out.entity(e);
-                            v.encode(world, e, out);
-                        }
-                    }
-                    out.flag(false);
-                    T::encode_shared(world, out);
-                },
+    /// Install capture, scope and digest hooks together. Repeating the same type is a no-op.
+    /// A key conflict leaves all previously registered hooks intact.
+    pub fn register_fixed_checkpoint<T: FixedCheckpoint>(
+        &mut self,
+    ) -> Result<&mut Self, CheckpointRegistrationError> {
+        let type_id = TypeId::of::<T>();
+        let slot = match self.fixed_checkpoints.entry(T::KEY) {
+            Entry::Occupied(entry) => {
+                let existing = entry.get().type_id;
+                if existing != type_id {
+                    return Err(CheckpointRegistrationError::KeyConflict {
+                        key: T::KEY,
+                        existing,
+                        attempted: type_id,
+                    });
+                }
+                return Ok(self);
+            }
+            Entry::Vacant(slot) => slot,
+        };
+        slot.insert(FixedCheckpointDescriptor {
+            type_id,
+            key: T::KEY,
+            capture: capture::<T>,
+            entities: |world, out| {
+                for (e, v) in owners::<T>(world) {
+                    out.push(e);
+                    v.related(world, e, out);
+                }
             },
-        );
+            encode: |world, entities, out| {
+                for &e in entities {
+                    if let Some(v) = world.get::<T>(e).filter(|v| v.fixed()) {
+                        out.flag(true);
+                        out.entity(e);
+                        v.encode(world, e, out);
+                    }
+                }
+                out.flag(false);
+                T::encode_shared(world, out);
+            },
+        });
+        Ok(self)
     }
     pub fn fixed_checkpoint_entities(&self, entities: &mut Vec<Entity>) {
-        for hooks in self.fixed_hooks.values() {
+        for hooks in self.fixed_checkpoints.values() {
             (hooks.entities)(&self.world, entities);
         }
     }
     pub fn encode_fixed_checkpoints(&self, ordered: &[Entity], out: &mut FixedBytes<'_>) {
-        for (key, hooks) in &self.fixed_hooks {
-            out.text(key);
+        for hooks in self.fixed_checkpoints.values() {
+            out.text(hooks.key);
             (hooks.encode)(&self.world, ordered, out);
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/fixed_hooks.rs"]
+mod tests;

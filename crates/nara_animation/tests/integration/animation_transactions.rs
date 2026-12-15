@@ -1927,3 +1927,33 @@ fn fixed_checkpoint_restores_all_players_and_replays_only_tick_messages() {
         isolated!(TimelineSignalEvent);
     }
 }
+
+#[test]
+fn restoring_removed_mixed_tweens_only_recreates_fixed_slots() {
+    let mut app = app();
+    let mut tweens = nara_animation::Tweens::new();
+    for (name, clock) in [
+        ("host", SimClock::Real),
+        ("game", SimClock::Fixed),
+        ("frame", SimClock::Virtual),
+    ] {
+        let mut tween = Tween2d::new(STEP * 4, Easing::Linear);
+        tween.clock = clock;
+        tweens.set_named_2d(name, tween);
+    }
+    let owner = app.world_mut().unwrap().spawn(tweens).id();
+    let saved = app.capture_fixed_timeline().unwrap();
+    app.world_mut()
+        .unwrap()
+        .entity_mut(owner)
+        .remove::<nara_animation::Tweens>();
+    app.restore_fixed_timeline(&saved).unwrap();
+    let mut restored = app
+        .world_mut()
+        .unwrap()
+        .get_mut::<nara_animation::Tweens>(owner)
+        .unwrap();
+    assert!(restored.remove_named("game"));
+    assert!(!restored.remove_named("frame"));
+    assert!(!restored.remove_named("host"));
+}

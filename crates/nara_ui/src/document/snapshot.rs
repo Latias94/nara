@@ -135,14 +135,19 @@ impl UiDocument {
             DocumentMount::Source(mount) => controls.flush(tree, data, mount)?,
         }
         candidate.inner.clock = self.inner.clock;
-        candidate.inner.registered_fonts = self.inner.registered_fonts.clone();
         candidate.inner.input_handler = self.inner.input_handler;
         #[cfg(feature = "wgpu")]
         {
             candidate.inner.consumed_extraction = self.inner.consumed_extraction;
             candidate.inner.atlas_regions = self.inner.atlas_regions.clone();
         }
-        candidate.install_fonts(resources);
+        if !self.inner.registered_fonts.is_empty() {
+            candidate
+                .inner
+                .registered_fonts
+                .clone_from(&self.inner.registered_fonts);
+            candidate.install_fonts(resources);
+        }
         Ok(candidate)
     }
 

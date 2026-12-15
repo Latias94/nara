@@ -81,6 +81,101 @@ impl AnimationRetarget3d {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Component)]
 pub struct AnimationRetargetClock(pub SimClock);
 
+// Playing clips use an explicit fixed clock. The clock owns the adjacent driver so a
+// virtual or real driver on another entity is never rewound by the fixed timeline.
+impl nara_app::FixedCheckpoint for AnimationRetargetClock {
+    const KEY: &'static str = "nara.retarget-clock.v1";
+
+    fn fixed(&self) -> bool {
+        self.0 == SimClock::Fixed
+    }
+
+    fn capture_related(world: &World, owners: &[Entity]) -> nara_app::FixedRestore {
+        let drivers = crate::checkpoint::save_components::<AnimationRetarget3d>(world, owners);
+        let maps = crate::checkpoint::save_components::<AnimationRetargetMap>(world, owners);
+        Box::new(move |world| {
+            drivers(world);
+            maps(world);
+        })
+    }
+
+    fn related(&self, world: &World, owner: Entity, entities: &mut Vec<Entity>) {
+        let Some(driver) = world.get::<AnimationRetarget3d>(owner) else {
+            return;
+        };
+        let mut include = |entity| {
+            entities.push(entity);
+            let mut rigs = ModelRigs::default();
+            rigs.prepare(world, entity);
+            if let Some(rig) = Rig::resolve(world, &rigs, entity) {
+                entities.extend_from_slice(rig.skin.joints());
+            }
+        };
+        if let Some(target) = driver.target {
+            if let Some(entity) = target.resolve(world, owner) {
+                include(entity);
+            }
+        } else {
+            include(owner);
+        }
+        if let AnimationRetargetSource::Live(source) = driver.source
+            && let Some(entity) = source.resolve(world, owner)
+        {
+            include(entity);
+        }
+    }
+
+    fn encode(&self, world: &World, owner: Entity, out: &mut nara_app::FixedBytes<'_>) {
+        use nara_reflect::Schema;
+        out.option(world.get::<AnimationRetarget3d>(owner), |out, driver| {
+            out.option(driver.target, |out, target| {
+                out.option(target.resolve(world, owner), |out, entity| {
+                    out.entity(entity)
+                });
+            });
+            let map = match driver.map_asset {
+                Some(handle) => world.resource::<Assets<AnimationRetargetMap>>().get(handle),
+                None => world.get::<AnimationRetargetMap>(owner),
+            };
+            out.option(map, |out, map| {
+                out.bytes(&map.encode_postcard().expect("retarget map"))
+            });
+            let (clip, time) = match driver.source {
+                AnimationRetargetSource::Live(source) => {
+                    out.tag(0);
+                    out.option(source.resolve(world, owner), |out, entity| {
+                        out.entity(entity)
+                    });
+                    return;
+                }
+                AnimationRetargetSource::Clip { clip, time } => {
+                    out.tag(1);
+                    (clip, time)
+                }
+                AnimationRetargetSource::PlayingClip { clip, elapsed } => {
+                    out.tag(2);
+                    (clip, elapsed)
+                }
+            };
+            out.duration(time);
+            crate::checkpoint::asset(world, clip, out);
+            out.option(
+                world.resource::<Assets<SkeletalAnimationClip>>().get(clip),
+                |out, asset| {
+                    out.cached_asset_bytes(crate::checkpoint::key(world, clip), |out| {
+                        out.bytes(
+                            &asset
+                                .clip()
+                                .encode_cooked()
+                                .expect("validated skeletal clip"),
+                        );
+                    });
+                },
+            );
+        });
+    }
+}
+
 /// Reported once per driver and input version when the map cannot bind to the two skeletons.
 #[derive(Debug, Message)]
 pub struct AnimationRetargetBindFailed {
@@ -111,7 +206,8 @@ impl Plugin for AnimationRetargetPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.init_resource::<Assets<AnimationRetargetMap>>()?
+        app.register_fixed_checkpoint::<AnimationRetargetClock>()?
+            .init_resource::<Assets<AnimationRetargetMap>>()?
             .init_resource::<Assets<SkeletalAnimationClip>>()?
             .init_resource::<FrameJobs>()?
             .add_message::<AnimationRetargetBindFailed>()?

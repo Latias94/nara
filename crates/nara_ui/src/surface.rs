@@ -178,6 +178,7 @@ impl Ui {
         &self.fallback_fonts
     }
 
+    /// Mounting again preserves the document's font order and adds only missing fallbacks.
     pub fn mount(&mut self, document: UiDocument, mode: UiSurfaceMode) -> UiId {
         let id = UiId::allocate();
         self.mount_at(id, document, mode);

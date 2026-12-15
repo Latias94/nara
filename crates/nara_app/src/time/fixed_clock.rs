@@ -1,6 +1,9 @@
 use super::*;
 
 /// The authoritative fixed clock at a completed tick boundary, including elapsed-step debt.
+/// Restoring this clock alone leaves gameplay unchanged. Rollback drivers must also restore
+/// registered state at the same boundary and replay through [`crate::App::step_fixed_simulation`].
+/// [`crate::App::step_fixed`] includes host work such as task updates and is for forward drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FixedClockSnapshot(FixedTime);
 

@@ -17,14 +17,17 @@ use fret_render::{FontResolver, FontSource};
 #[cfg(feature = "wgpu")]
 use super::atlas::{ViewportAtlasRestore, map_atlas_nodes};
 use super::{DocumentMount, UiDocument};
-use crate::mounted_asset::UiResources;
+use crate::{FontFaceId, mounted_asset::UiResources};
+
+static FIRA_ID: std::sync::LazyLock<FontFaceId> =
+    std::sync::LazyLock::new(|| FontFaceId::for_face(FIRA_SANS, 0));
 
 pub(super) const FIRA_SANS: &[u8] = include_bytes!("../../assets/FiraSans-Regular.ttf");
 
 impl UiDocument {
     /// Registers a validated game font as a sans-serif fallback or named family.
     pub fn register_font_face(&mut self, font: &crate::FontFace) {
-        self.register_font(Blob::new(font.shared_bytes()));
+        self.register_face(font.id(), || Blob::new(font.shared_bytes()));
     }
 
     pub(crate) fn replace_resources(&mut self, resources: Arc<UiResources>) {
@@ -46,9 +49,13 @@ impl UiDocument {
             resources
                 .fonts
                 .values()
-                .map(|font| Blob::new(font.shared_bytes())),
+                .map(|font| (font.id(), Blob::new(font.shared_bytes()))),
         );
-        for font in extra {
+        let mut seen = std::collections::BTreeSet::new();
+        for (id, font) in extra {
+            if id == *FIRA_ID || !seen.insert(id) {
+                continue;
+            }
             let families = fonts.register_fonts(font, None);
             fonts.append_generic_families(
                 GenericFamily::SansSerif,
@@ -71,8 +78,32 @@ impl UiDocument {
 
     /// Registers font faces by name and appends their families to the sans-serif fallbacks.
     pub fn register_font(&mut self, font: Blob<u8>) {
+        self.register_face(FontFaceId::for_face(font.data(), 0), || font);
+    }
+
+    fn register_face(&mut self, id: FontFaceId, blob: impl FnOnce() -> Blob<u8>) {
+        if self
+            .inner
+            .registered_fonts
+            .iter()
+            .any(|(known, _)| *known == id)
+        {
+            return;
+        }
+        let font = blob();
+        self.inner.registered_fonts.push((id, font.clone()));
+        // Keep the explicit registration if a reload later drops the document resource.
+        if id == *FIRA_ID
+            || self
+                .inner
+                .resources
+                .fonts
+                .values()
+                .any(|face| face.id() == id)
+        {
+            return;
+        }
         let fonts = self.inner.text.font_collection_mut();
-        self.inner.registered_fonts.push(font.clone());
         let families = fonts.register_fonts(font, None);
         fonts.append_generic_families(
             GenericFamily::SansSerif,

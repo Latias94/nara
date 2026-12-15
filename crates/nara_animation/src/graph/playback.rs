@@ -1033,7 +1033,7 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
         crate::checkpoint::asset(w, self.graph, out);
         out.option(
             w.resource::<Assets<AnimationGraph>>().get(self.graph),
-            |out, g| super::cooked::encode_runtime(g, w, out),
+            |out, g| super::cooked::encode_runtime(self.graph, g, w, out),
         );
         out.flag(self.playing);
         out.flag(self.sampling);
@@ -1072,13 +1072,13 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
             .marker_overlays
             .iter()
             .map(|(h, markers)| {
-                let mut entry = nara_app::FixedBytes::new(&|_| None);
-                crate::checkpoint::clip(w, *h, &mut entry);
-                for m in markers {
-                    entry.duration(m.time);
-                    entry.text(&m.name);
-                }
-                entry.finish()
+                out.entry_bytes(|entry| {
+                    crate::checkpoint::clip(w, *h, entry);
+                    for m in markers {
+                        entry.duration(m.time);
+                        entry.text(&m.name);
+                    }
+                })
             })
             .collect();
         overlays.sort_unstable();
