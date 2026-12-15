@@ -1,115 +1,76 @@
-use std::collections::HashSet;
-
-use nara_core::{Affine2, EntityUuid, Vec2};
-use nara_reflect::{ComponentCodecError, ComponentSchemaVersion, ComponentTypeId, Schema};
-use nara_scene::{
-    authoring::{SceneComponent, SceneComponentError},
-    spatial::Transform2d,
-};
-
 use super::{Gizmo2D, GizmoDelta2D};
-use crate::{EditorCommand, EditorSession};
+use crate::{
+    EditorSession,
+    viewport_common::{GizmoSession, GizmoTransformError},
+};
+use nara_core::{Affine2, EntityUuid, Vec2};
+use nara_scene::spatial::Transform2d;
 
-/// The authored transforms and parent mappings captured when a gizmo drag starts.
+/// The selection and authored transforms held by one active editor gesture.
+#[derive(Debug)]
+#[must_use = "commit or cancel the selection gesture"]
 pub struct GizmoSelection2D {
     gizmo: Gizmo2D,
-    targets: Vec<TransformTarget>,
-    version: ComponentSchemaVersion,
-}
-
-struct TransformTarget {
-    entity: EntityUuid,
-    original: Option<Transform2d>,
-    parent_from_world: Affine2,
-    world_axes: [Vec2; 2],
-    offset: Vec2,
+    gesture: GizmoSession<Transform2d, Affine2>,
 }
 
 impl GizmoSelection2D {
-    /// Captures selected roots so children of another edited entity follow their parent once.
-    /// A missing or singular parent mapping prevents the group from starting.
-    pub fn capture(
-        session: &EditorSession,
+    /// Starts a gesture on the selected hierarchy roots. Selected descendants follow their
+    /// edited ancestor once. `parent_world` looks up the captured world affine of each root's
+    /// immediate parent by that parent's UUID, including transform pass-through nodes.
+    /// Parent affines from a runtime scene can be read with `GlobalTransform2d::affine`.
+    /// An empty selection returns `None` and leaves the session idle.
+    pub fn begin(
+        session: &mut EditorSession,
         gizmo: Gizmo2D,
-        parent_affine: impl Fn(EntityUuid) -> Option<Affine2>,
-    ) -> Result<Option<Self>, SceneComponentError> {
-        let scene = session.preview_scene();
-        let selection = session.selection().entities();
-        let selected: HashSet<_> = selection.iter().copied().collect();
-        let find = |id| {
-            scene
-                .entities
-                .binary_search_by_key(&id, |row| row.id)
-                .ok()
-                .map(|index| &scene.entities[index])
-        };
-        let mut targets = Vec::with_capacity(selection.len());
-        for &entity in selection {
-            let Some(row) = find(entity) else {
-                return Ok(None);
-            };
-            let ancestors = std::iter::successors(row.parent, |id| find(*id)?.parent);
-            if ancestors.into_iter().any(|id| selected.contains(&id)) {
-                continue;
-            }
-            let Some(parent) = parent_affine(entity) else {
-                return Ok(None);
-            };
-            let determinant = parent.matrix2.determinant();
-            if !determinant.is_finite() || determinant == 0.0 {
-                return Ok(None);
-            }
-            let parent_from_world = parent.inverse();
-            if !parent_from_world.is_finite() {
-                return Ok(None);
-            }
-            let authored = row.typed::<Transform2d>()?;
-            let original = authored.unwrap_or_default();
-            let axis = Vec2::from_angle(original.rotation);
-            let world_axes = [axis, axis.perp()].map(|v| parent.transform_vector2(v));
-            let offset = parent.transform_point2(original.translation) - gizmo.pivot().0;
-            if world_axes.iter().any(|axis| !axis.is_finite()) || !offset.is_finite() {
-                return Ok(None);
-            }
-            targets.push(TransformTarget {
-                entity,
-                original: authored,
-                parent_from_world,
-                world_axes,
-                offset,
-            });
-        }
-        let version = Transform2d::type_schema()?.version();
-        Ok((!targets.is_empty()).then_some(Self {
-            gizmo,
-            targets,
-            version,
-        }))
+        parent_world: impl Fn(EntityUuid) -> Option<Affine2>,
+    ) -> Result<Option<Self>, GizmoTransformError> {
+        Ok(
+            GizmoSession::begin(session, parent_world, finite_transform, invertible_parent)?
+                .map(|gesture| Self { gizmo, gesture }),
+        )
+    }
+
+    #[must_use]
+    pub const fn gizmo(&self) -> Gizmo2D {
+        self.gizmo
     }
 
     /// Applies a world-space delta about the captured pivot. Rotation and scale also transform
     /// each entity basis. If the result contains local shear, keep the transformed X axis and
     /// the signed perpendicular component of the Y axis, which fit the authored TRS format.
-    pub fn command(&self, delta: GizmoDelta2D) -> Result<EditorCommand, ComponentCodecError> {
-        let component = ComponentTypeId::new(Transform2d::COMPONENT_ID);
+    pub fn apply(
+        &mut self,
+        session: &mut EditorSession,
+        delta: GizmoDelta2D,
+    ) -> Result<bool, GizmoTransformError> {
+        match delta {
+            GizmoDelta2D::Translation(v) if v.is_finite() => {}
+            GizmoDelta2D::Rotation(a) if a.is_finite() => {}
+            GizmoDelta2D::Scale(v) if v.is_finite() && v.cmpgt(Vec2::ZERO).all() => {}
+            _ => return Err(GizmoTransformError::InvalidDelta),
+        }
         let axes_change = match delta {
-            GizmoDelta2D::Rotation(angle) if angle != 0.0 => Some(Affine2::from_angle(angle)),
+            GizmoDelta2D::Rotation(angle) if angle % std::f32::consts::TAU != 0.0 => {
+                Some(Affine2::from_angle(angle))
+            }
             GizmoDelta2D::Scale(factors) if factors != Vec2::ONE => {
                 let basis = Affine2::from_angle(self.gizmo.angle());
                 Some(basis * Affine2::from_scale(factors) * basis.inverse())
             }
             _ => None,
         };
-        let mut edits = Vec::with_capacity(self.targets.len());
-        for target in &self.targets {
-            let original = target.original.unwrap_or_default();
+        self.gesture.apply(session, |entity, original, parent| {
+            let local = parent.inverse();
             let mut transform = original;
-            let local = target.parent_from_world;
             if let GizmoDelta2D::Translation(movement) = delta {
                 transform.translation += local.transform_vector2(movement);
             }
             if let Some(axes_change) = axes_change {
-                let [x, y] = target.world_axes.map(|axis| {
+                let axis = Vec2::from_angle(original.rotation);
+                let offset = parent.transform_point2(original.translation) - self.gizmo.pivot().0;
+                let [x, y] = [axis, axis.perp()].map(|axis| {
+                    let axis = parent.transform_vector2(axis);
                     local
                         .transform_vector2(axes_change.transform_vector2(axis))
                         .as_dvec2()
@@ -121,23 +82,35 @@ impl GizmoSelection2D {
                     (f64::from(original.scale.x) * x_length) as f32,
                     (f64::from(original.scale.y) * x_axis.perp_dot(y)) as f32,
                 );
-                let movement = axes_change.transform_vector2(target.offset) - target.offset;
+                let movement = axes_change.transform_vector2(offset) - offset;
                 transform.translation += local.transform_vector2(movement);
             }
-            let entities = vec![target.entity];
-            edits.push(if target.original.is_none() && transform == original {
-                EditorCommand::RemoveComponent {
-                    entities,
-                    component: component.clone(),
-                }
-            } else {
-                EditorCommand::SetComponent {
-                    entities,
-                    component: component.clone(),
-                    value: SceneComponent::known(self.version, transform.encode_component()?),
-                }
-            });
-        }
-        Ok(EditorCommand::Batch(edits))
+            if !finite_transform(transform)
+                || (original.scale.cmpne(Vec2::ZERO) & transform.scale.cmpeq(Vec2::ZERO)).any()
+            {
+                return Err(GizmoTransformError::InvalidTransform(entity));
+            }
+            Ok(transform)
+        })
     }
+
+    /// Publish at most one undo entry, restoring original records on a net-zero drag.
+    pub fn commit(self, session: &mut EditorSession) -> bool {
+        self.gesture.commit(session)
+    }
+
+    pub fn cancel(self, session: &mut EditorSession) -> bool {
+        self.gesture.cancel(session)
+    }
+}
+
+fn finite_transform(t: Transform2d) -> bool {
+    t.translation.is_finite() && t.rotation.is_finite() && t.scale.is_finite() && t.z.is_finite()
+}
+
+fn invertible_parent(a: Affine2) -> bool {
+    a.is_finite()
+        && a.matrix2.determinant().is_finite()
+        && a.matrix2.determinant() != 0.0
+        && a.inverse().is_finite()
 }

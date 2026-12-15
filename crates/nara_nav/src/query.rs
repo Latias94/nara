@@ -7,8 +7,7 @@ use nara_scene::WorldOriginOffset3d;
 use rstar::{AABB, PointDistance, RTree, RTreeObject};
 
 use crate::{
-    NavAreaId, NavAreaMask, NavMesh3dAsset, NavMeshError, NavReachability,
-    asset::AssetBinding,
+    NavAreaId, NavAreaMask, NavBinding, NavMesh3dAsset, NavMeshError, NavReachability,
     asset::LinkKey,
     filter::{NavQueryError, NavQueryFilter, OffMeshLink3d, OffMeshLinkId},
     search::ArrivalId,
@@ -118,7 +117,7 @@ pub struct NavPath3dResult {
 #[component(on_insert = crate::origin::sync_inserted_query)]
 pub struct NavMesh3dQuery {
     surface: Option<SurfaceQuery>,
-    binding: Option<AssetBinding>,
+    binding: Option<NavBinding<NavMesh3dAsset>>,
     source_to_local: DVec3,
     filter: NavQueryFilter,
     revision: Arc<()>,
@@ -161,6 +160,9 @@ impl NavMesh3dQuery {
     }
 
     pub fn new(asset: Arc<NavMesh3dAsset>) -> Result<Self, NavMeshError> {
+        if asset.triangle_areas().len() != asset.triangles().len() {
+            return Err(NavMeshError::InvalidAreaCount);
+        }
         let source_to_local = asset.source_to_local();
         Ok(Self {
             surface: Some(SurfaceQuery::new(asset)?),

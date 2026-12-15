@@ -20,6 +20,7 @@ mod origin;
 mod query;
 #[cfg(feature = "2d")]
 mod query2d;
+mod repath;
 #[cfg(feature = "rollback")]
 pub mod rollback;
 mod search;
@@ -32,9 +33,12 @@ mod tiled;
 
 #[cfg(feature = "3d")]
 pub use asset::NavMesh3dAsset;
-pub use asset::NavMeshError;
 #[cfg(feature = "2d")]
 pub use asset::{NavMesh2dAsset, OffMeshLink2d};
+pub use asset::{
+    NavMeshError,
+    binding::{NavBinding, NavBindingTarget},
+};
 #[cfg(feature = "bake-3d")]
 pub use bake::RerecastTileBaker;
 #[cfg(feature = "3d")]
@@ -93,6 +97,8 @@ pub mod prelude {
         bake::{NavBake3dGeometry, NavBake3dSettings, NavBakeError, NavBakeRegion},
     };
 }
+
+use repath::RepathBudget;
 
 use nara_app::{
     App, CoreStage, FixedSimSet, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
@@ -294,29 +300,6 @@ pub enum MotionMode {
     Velocity,
     /// Fixed-step steering applies the solved motion to the entity's transform.
     Transform,
-}
-
-#[derive(Clone, Default, PartialEq)]
-struct RepathBudget {
-    tick: Option<u64>,
-    remaining: usize,
-}
-
-impl RepathBudget {
-    fn begin_tick(&mut self, tick: u64) {
-        if self.tick != Some(tick) {
-            self.tick = Some(tick);
-            self.remaining = 32;
-        }
-    }
-
-    fn take(&mut self) -> bool {
-        let Some(remaining) = self.remaining.checked_sub(1) else {
-            return false;
-        };
-        self.remaining = remaining;
-        true
-    }
 }
 
 pub(crate) fn nonnegative(value: f32) -> f64 {

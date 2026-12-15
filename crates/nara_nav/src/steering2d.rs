@@ -6,7 +6,8 @@ use nara_ecs::{Component, SystemSet};
 use nara_scene::spatial::Transform2d;
 
 use crate::{
-    MotionMode, NavAreaMask, NavMesh2dQuery, NavPath2d, NavQueryFilter, RepathBudget, nonnegative,
+    MotionMode, NavAreaMask, NavMesh2dQuery, NavPath2d, NavQueryFilter, nonnegative,
+    repath::{Invalidation, RepathPolicy, RepathRequest},
 };
 
 #[cfg(feature = "rollback")]
@@ -63,6 +64,8 @@ pub struct NavAgent2d {
     pub radius: f32,
     pub area_mask: NavAreaMask,
     pub max_snap_distance: f32,
+    /// Explicit destinations, repath requests and changes to area mask or snap distance
+    /// always request a search. Disable this to stop on invalidation without automatic repair.
     pub auto_repath: bool,
     pub motion_mode: MotionMode,
     pub enabled: bool,
@@ -83,9 +86,7 @@ pub struct NavAgent2d {
 #[cfg_attr(feature = "rollback", derive(PartialEq))]
 struct Plan {
     generation: Arc<()>,
-    area_mask: NavAreaMask,
-    snap: f32,
-    auto_repath: bool,
+    policy: RepathPolicy,
     waiting_for_surface: bool,
 }
 
@@ -319,21 +320,28 @@ impl NavAgent2d {
         filter: &NavQueryFilter,
         position: Vec2,
         target: Vec2,
-        budget: &mut RepathBudget,
+        budget: &mut RepathRequest<'_>,
     ) {
         let snap = nonnegative(self.max_snap_distance) as f32;
-        let changed = self.plan.as_ref().is_none_or(|plan| {
-            !Arc::ptr_eq(&plan.generation, nav.generation())
-                || plan.area_mask != self.area_mask
-                || plan.snap != snap
-                || (!plan.auto_repath && self.auto_repath)
-        });
-        let waiting = self
-            .plan
-            .as_ref()
-            .is_some_and(|plan| plan.waiting_for_surface);
-        if changed || waiting {
-            let replan = waiting || self.plan.is_none() || self.auto_repath;
+        let plan = self.plan.as_ref();
+        let revised = plan.is_some_and(|p| !Arc::ptr_eq(&p.generation, nav.generation()));
+        let policy = RepathPolicy {
+            area_mask: self.area_mask,
+            max_snap_distance: self.max_snap_distance,
+            auto_repath: self.auto_repath,
+        };
+        let replan = budget
+            .reason(
+                policy,
+                Invalidation {
+                    previous: plan.map(|p| p.policy),
+                    surface_changed: revised,
+                    invalid: revised && self.path.is_some(),
+                    waiting: plan.is_some_and(|p| p.waiting_for_surface),
+                },
+            )
+            .is_some();
+        if replan || revised {
             let waiting_for_surface = replan && !nav.can_project_start(position, snap, filter);
             self.reset_route();
             if replan && !waiting_for_surface {
@@ -348,17 +356,13 @@ impl NavAgent2d {
                     self.partial = result.is_partial;
                 }
             }
-            // Stay unstamped until the first mesh arrives, even when auto_repath is disabled.
-            self.plan = nav.mesh().map(|_| Plan {
+            self.plan = Some(Plan {
                 generation: Arc::clone(nav.generation()),
-                area_mask: self.area_mask,
-                snap,
-                auto_repath: self.auto_repath,
+                policy,
                 waiting_for_surface,
             });
-        }
-        if let Some(plan) = self.plan.as_mut() {
-            plan.auto_repath = self.auto_repath;
+        } else if let Some(plan) = self.plan.as_mut() {
+            plan.policy = policy;
         }
     }
 
@@ -368,7 +372,7 @@ impl NavAgent2d {
         filter: &NavQueryFilter,
         position: Vec2,
         dt: f64,
-        budget: &mut RepathBudget,
+        budget: &mut RepathRequest<'_>,
     ) -> Option<Travel> {
         if let Some(target) = self.target {
             self.refresh_plan(nav, filter, position, target, budget);

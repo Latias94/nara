@@ -18,6 +18,9 @@ const WAIT: Duration = Duration::from_secs(5);
 struct PassProbe(Rc<RefCell<EditorOverlayPass>>);
 
 impl RenderPass for PassProbe {
+    fn begin_frame(&mut self) {
+        self.0.borrow_mut().begin_frame();
+    }
     fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
         self.0.borrow_mut().execute(context)
     }
@@ -196,7 +199,7 @@ fn overlay_composites_antialiased_world_shapes_on_srgb_targets() {
         pixel.swap(0, 2);
     }
     assert_eq!(direct, pixels);
-    assert_eq!(pass.borrow().pipelines.len(), 2);
+    assert_eq!(pass.borrow().pipelines.as_ref().unwrap().variants.len(), 2);
     drop(image);
 
     overlay.view = None;
@@ -273,11 +276,13 @@ fn static_overlay_reuses_resident_geometry_and_rebuilds_after_device_loss() {
     let (output, first) = initial_renderer
         .render_to_image(&World::new(), &input)
         .unwrap();
+    assert_eq!(first.draw_calls(input.packet().target()), 1);
     assert_eq!(first.work.created_buffer_calls, 2);
     assert_eq!(first.work.created_texture_calls, 1);
     assert_eq!(first.work.issued_buffer_write_calls, 1);
     assert_eq!(first.work.issued_texture_write_calls, 0);
-    let pipeline = pass.borrow().pipelines[&WgpuImageOutput::FORMAT].clone();
+    let pipeline =
+        pass.borrow().pipelines.as_ref().unwrap().variants[&WgpuImageOutput::FORMAT].clone();
     let texture = output.native_texture().unwrap().clone();
     let expected = read(&context, &texture, extent);
     assert_eq!(pixel(&expected, extent, 20, 48), [255, 0, 0, 255]);
@@ -304,7 +309,10 @@ fn static_overlay_reuses_resident_geometry_and_rebuilds_after_device_loss() {
     assert_eq!(stable.work.created_texture_calls, 0);
     assert_eq!(stable.work.issued_buffer_write_calls, 0);
     assert_eq!(output.native_texture(), Some(&texture));
-    assert_eq!(pass.borrow().pipelines[&WgpuImageOutput::FORMAT], pipeline);
+    assert_eq!(
+        pass.borrow().pipelines.as_ref().unwrap().variants[&WgpuImageOutput::FORMAT],
+        pipeline
+    );
     assert_eq!(read(&context, &texture, extent), expected);
     drop((texture, pipeline));
 
@@ -313,8 +321,8 @@ fn static_overlay_reuses_resident_geometry_and_rebuilds_after_device_loss() {
         initial_renderer.check_errors(),
         Err(WgpuRenderError::DeviceLost)
     ));
-    assert!(pass.borrow().pipelines.is_empty());
-    assert!(pass.borrow().device.is_none());
+    assert!(pass.borrow().pipelines.is_none());
+    assert!(pass.borrow().geometry.is_none());
     assert!(output.native_texture().is_none());
     drop((initial_renderer, output, context));
 
@@ -324,10 +332,10 @@ fn static_overlay_reuses_resident_geometry_and_rebuilds_after_device_loss() {
         .register_overlay(EditorOverlayPass::ID, PassProbe(pass.clone()))
         .unwrap();
     let (output, rebuilt) = recovered.render_to_image(&World::new(), &input).unwrap();
-    assert_eq!(pass.borrow().pipelines.len(), 1);
+    assert_eq!(pass.borrow().pipelines.as_ref().unwrap().variants.len(), 1);
     assert_eq!(
-        pass.borrow().device.as_ref(),
-        Some(recovered.context().device())
+        &pass.borrow().pipelines.as_ref().unwrap().device,
+        recovered.context().device()
     );
     assert_eq!(rebuilt.work.created_buffer_calls, 2);
     assert_eq!(
@@ -343,6 +351,8 @@ fn static_overlay_reuses_resident_geometry_and_rebuilds_after_device_loss() {
     state.update(OverlayFrame::default());
     let (empty, report) = recovered.render_to_image(&World::new(), &input).unwrap();
     assert_eq!(report.work.issued_buffer_write_calls, 0);
+    assert_eq!(report.draw_calls(input.packet().target()), 0);
+    assert!(pass.borrow().geometry.is_none());
     let pixels = read(recovered.context(), empty.native_texture().unwrap(), extent);
     assert!(pixels.into_iter().all(|pixel| pixel == [0, 0, 0, 255]));
     recovered.check_errors().unwrap();

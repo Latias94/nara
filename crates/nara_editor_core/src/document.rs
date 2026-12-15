@@ -22,7 +22,7 @@ use thiserror::Error;
 
 use crate::{
     EditorRegistry, InspectorPatch, SelectionState,
-    spatial_ai::{GizmoLease, GizmoLeaseInfo},
+    viewport_common::{GizmoLease, GizmoLeaseInfo},
 };
 
 #[cfg(any(unix, windows))]

@@ -13,7 +13,7 @@ use nara_scene::{
 };
 use thiserror::Error;
 
-use super::{GridSnap3d, PanelPoint, ViewportCamera3D, dot, narrow_vec3};
+use super::{GridSnap, PanelPoint, ViewportCamera3D, dot, narrow_vec3};
 #[cfg(any(unix, windows))]
 use crate::EditorProject;
 use crate::{EditorCommand, EditorError, EditorSession};
@@ -47,7 +47,7 @@ impl PlacementPreview3D {
         camera: ViewportCamera3D,
         cursor: PanelPoint,
         surface: Option<PlacementSurface3D>,
-        snap: Option<GridSnap3d>,
+        snap: Option<GridSnap>,
     ) -> Option<Self> {
         if !camera.contains(cursor) {
             return None;
@@ -79,7 +79,10 @@ impl PlacementPreview3D {
         // A hit supplied by the scene must also be visible in this camera's depth range.
         camera.project_f64(point)?;
         let position = if let Some(snap) = snap {
-            let snapped = snap.snap_point(narrow_vec3(point))?.as_dvec3().to_array();
+            let snapped = snap
+                .snap_point_3d(narrow_vec3(point))?
+                .as_dvec3()
+                .to_array();
             let shift = std::array::from_fn(|axis| snapped[axis] - point[axis]);
             let distance = dot(shift, normal);
             std::array::from_fn(|axis| snapped[axis] - normal[axis] * distance)

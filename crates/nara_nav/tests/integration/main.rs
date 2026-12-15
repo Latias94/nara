@@ -1,5 +1,7 @@
 #[cfg(feature = "bake-3d")]
 mod heightfield_bake;
+#[cfg(all(feature = "2d", feature = "3d"))]
+mod repath;
 #[cfg(feature = "3d")]
 mod runtime_navigation;
 #[cfg(feature = "2d")]

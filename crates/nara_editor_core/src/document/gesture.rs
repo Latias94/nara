@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use nara_scene::authoring::{SceneDocument, SceneEntity};
 
 use super::{EditorGesture, RowSlot, ScenePatch, SceneProjection};
-use crate::spatial_ai::GizmoReservation;
+use crate::viewport_common::GizmoReservation;
 
 #[derive(Clone)]
 pub(super) struct ActiveGesture {

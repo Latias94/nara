@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     EditorGesture,
     document::prefabs,
-    spatial_ai::{GizmoLease, GizmoLeaseInfo},
+    viewport_common::{GizmoLease, GizmoLeaseInfo},
 };
 
 impl PrefabApplyWorkspace {

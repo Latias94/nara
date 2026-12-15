@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 #[cfg(feature = "3d")]
 use glam::DVec3;
-use nara_asset::{AssetProductRef, AssetSlotRevision};
+use nara_asset::AssetProductRef;
 #[cfg(feature = "3d")]
 use nara_core::Vec3;
 
@@ -29,12 +29,7 @@ pub(crate) use two_d::{LinkAnchor2d, ResolvedLink2d};
 #[cfg(feature = "2d")]
 pub use two_d::{NavMesh2dAsset, OffMeshLink2d};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AssetBinding {
-    pub(crate) product: AssetProductRef,
-    pub(crate) revision: AssetSlotRevision,
-}
-
+pub(crate) mod binding;
 pub(crate) const MAX_ROWS: usize = 1 << 18;
 pub(crate) const MAX_COORDINATE: f32 = 1e8;
 pub(crate) const MAX_LINKS_PER_FACE: usize = 64;
@@ -76,7 +71,7 @@ struct Topology {
     components: Vec<usize>,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum NavMeshError {
     #[error("invalid NNAV header or payload length")]

@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::{mem::size_of, time::Duration};
 
 use nara_app::App;
@@ -95,9 +96,9 @@ fn runtime_reload_preserves_last_good_link_and_invalidates_handles_on_commit() {
     let initial = islands(10);
     let (mut app, handle) = bound_app(product, &initial);
     let query = app.world().resource::<NavMesh3dQuery>();
-    let (bound_product, old_revision) = query.asset_binding().unwrap();
-    assert_eq!(bound_product, product);
-    let old_revision = old_revision.clone();
+    let binding = query.asset_binding().unwrap();
+    assert_eq!(binding.target, NavBindingTarget::Product(product));
+    let old_revision = binding.last_accepted_revision.clone().unwrap();
     let old_path = query.find_path(TAKEOFF, GOAL, 0.0).unwrap();
     let old_link = old_path.links()[0];
     assert_eq!(old_link.tag, 10);
@@ -119,7 +120,14 @@ fn runtime_reload_preserves_last_good_link_and_invalidates_handles_on_commit() {
     assert!(error.to_string().contains("off-mesh link 0"), "{error}");
     app.update_with_delta(Duration::ZERO).unwrap();
     let query = app.world().resource::<NavMesh3dQuery>();
-    assert_eq!(query.asset_binding(), Some((product, &old_revision)));
+    assert_eq!(
+        query
+            .asset_binding()
+            .unwrap()
+            .last_accepted_revision
+            .as_ref(),
+        Some(&old_revision)
+    );
     assert!(query.is_path_current(&old_path));
 
     let walker = app
@@ -155,7 +163,14 @@ fn runtime_reload_preserves_last_good_link_and_invalidates_handles_on_commit() {
 
     let world = app.world_mut().unwrap();
     let mut query = world.resource_mut::<NavMesh3dQuery>();
-    assert_eq!(query.asset_binding(), Some((product, &new_revision)));
+    assert_eq!(
+        query
+            .asset_binding()
+            .unwrap()
+            .last_accepted_revision
+            .as_ref(),
+        Some(&new_revision)
+    );
     assert!(!query.is_path_current(&old_path));
     assert!(!query.remove_off_mesh_link(old_link.id));
     let current = query.find_path(TAKEOFF, GOAL, 0.0).unwrap();
@@ -177,7 +192,13 @@ fn reinserted_slot_reapplies_carves_and_preserves_filter_overrides() {
     filter.set_area_cost(NavAreaId(4), 2.0).unwrap();
     query.set_filter(filter.clone());
     let old_path = query.find_path(TAKEOFF, GOAL, 0.0).unwrap();
-    let old_revision = query.asset_binding().unwrap().1.clone();
+    let old_revision = query
+        .asset_binding()
+        .unwrap()
+        .last_accepted_revision
+        .as_ref()
+        .unwrap()
+        .clone();
     assert!(query.set_carves(vec![Carve {
         base: LANDING.as_dvec3(),
         radius: 0.2,
@@ -194,14 +215,26 @@ fn reinserted_slot_reapplies_carves_and_preserves_filter_overrides() {
             query.refresh_from_assets(product, server, assets),
             Err(NavMeshError::NotResident(reference)) if reference == product
         ));
-        assert_eq!(query.asset_binding(), Some((product, &old_revision)));
+        assert_eq!(
+            query
+                .asset_binding()
+                .unwrap()
+                .last_accepted_revision
+                .as_ref(),
+            Some(&old_revision)
+        );
     });
     world
         .resource_mut::<Assets<NavMesh3dAsset>>()
         .insert(handle, removed);
     app.update_with_delta(Duration::ZERO).unwrap();
     let query = app.world().resource::<NavMesh3dQuery>();
-    let new_revision = query.asset_binding().unwrap().1;
+    let new_revision = query
+        .asset_binding()
+        .unwrap()
+        .last_accepted_revision
+        .as_ref()
+        .unwrap();
     assert!(!old_revision.same_generation(new_revision));
     assert!(!query.is_path_current(&old_path));
     assert_eq!(query.filter(), &filter);

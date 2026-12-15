@@ -20,8 +20,9 @@ use nara_render_core::{
     graph::{GraphError, PassId},
 };
 
-use crate::OverlayStroke;
+use crate::{OverlayStroke, upload};
 
+use crate::pipeline::PipelineCache;
 pub use debug::{
     BoneOverlay3d, ColliderOverlay3d, LightOverlay3d, NavMeshOverlay3d,
     camera_frustum_3d_primitives, collider_3d_primitives, light_3d_primitives,
@@ -29,7 +30,7 @@ pub use debug::{
 };
 use geometry::Vertex;
 pub use gizmo::{GizmoVisual3d, gizmo_3d_primitives};
-use pipeline::{PipelineCache, Stage};
+use pipeline::{PipelineKey, Stage};
 
 /// Visibility of an overlay primitive against the current view's read-only reverse-Z depth.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -264,16 +265,24 @@ pub struct EditorOverlay3dPass {
     state: OverlayState3d,
     snapshot: OverlaySnapshot3d,
     vertices: Vec<Vertex>,
-    pipelines: Option<PipelineCache>,
+    pipelines: Option<PipelineCache<PipelineKey>>,
+    geometry: Option<PreparedGeometry>,
     retained_diffs: HashMap<RenderViewId, RetainedDiff>,
 }
 
-const MAX_POOLED_UPLOAD: usize = 32 * 1024 * 1024;
+struct PreparedGeometry {
+    frame: Arc<OverlayFrame3d>,
+    viewport: ViewportRect,
+    mapping: nara_render_core::ViewMapping3d,
+    batches: [std::ops::Range<usize>; 3],
+    grid: Option<wgpu::Buffer>,
+    vertices: Option<wgpu::Buffer>,
+}
 
 struct RetainedDiff {
     world_to_clip: Mat4,
     viewport: ViewportRect,
-    buffer: wgpu::Buffer,
+    buffer: Option<wgpu::Buffer>,
     count: u32,
 }
 
@@ -289,12 +298,15 @@ fn spatial_upload(
     if diffs.is_empty() {
         return Ok(None);
     }
-    if let Some(cached) = retained.get(&view)
-        && cached.world_to_clip == world_to_clip
-        && cached.viewport == viewport
+    let same_projection = retained
+        .get(&view)
+        .filter(|cached| cached.world_to_clip == world_to_clip && cached.viewport == viewport);
+    if let Some(cached) = same_projection
+        && let Some(buffer) = &cached.buffer
     {
-        return Ok(Some((cached.buffer.clone(), cached.count)));
+        return Ok(Some((buffer.clone(), cached.count)));
     }
+    let repeated = same_projection.is_some();
     geometry::collect(diffs.iter(), world_to_clip, viewport, vertices);
     let count = u32::try_from(vertices.len())
         .map_err(|_| WgpuRenderError::Capacity("editor spatial diff vertices"))?;
@@ -302,32 +314,20 @@ fn spatial_upload(
         retained.remove(&view);
         return Ok(None);
     }
-    let bytes = bytemuck::cast_slice(vertices);
-    let label = "nara_editor_spatial_diff_vertices";
-    if bytes.len() <= MAX_POOLED_UPLOAD {
-        retained.remove(&view);
-        return Ok(Some((
-            context.upload_buffer(label, wgpu::BufferUsages::VERTEX, bytes)?,
-            count,
-        )));
-    }
-    let size = bytes.len() as u64;
-    if size > context.device.limits().max_buffer_size {
-        return Err(WgpuRenderError::Capacity("editor spatial diff buffer"));
-    }
-    let buffer = context.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    context.write_buffer(&buffer, 0, bytes);
+    let mut resident = None;
+    let buffer = upload(
+        context,
+        "nara_editor_spatial_diff_vertices",
+        bytemuck::cast_slice(vertices),
+        repeated,
+        &mut resident,
+    )?;
     retained.insert(
         view,
         RetainedDiff {
             world_to_clip,
             viewport,
-            buffer: buffer.clone(),
+            buffer: resident,
             count,
         },
     );
@@ -356,6 +356,7 @@ impl EditorOverlay3dPass {
             state,
             vertices: Vec::new(),
             pipelines: None,
+            geometry: None,
             retained_diffs: HashMap::new(),
         }
     }
@@ -369,10 +370,21 @@ impl RenderPass for EditorOverlay3dPass {
                 snapshot.spatial_diffs_for(view) == self.snapshot.spatial_diffs_for(view)
             });
         }
+        if snapshot.frame.grid.is_none() && snapshot.frame.primitives.is_empty() {
+            self.geometry = None;
+            self.vertices.clear();
+        }
         self.snapshot = snapshot;
     }
 
     fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+        if self
+            .pipelines
+            .as_ref()
+            .is_some_and(|cache| cache.device != *context.device)
+        {
+            self.clear_caches();
+        }
         let Some(view) = context.active_view().copied() else {
             return Ok(());
         };
@@ -418,50 +430,67 @@ impl RenderPass for EditorOverlay3dPass {
         let depth = depth.map(|depth| depth.format);
         let color = context.target.format;
 
-        let (grid, primitives) = if draws_frame {
-            (frame.grid, frame.primitives.as_slice())
-        } else {
-            (None, &[][..])
-        };
-        let grid = grid.and_then(|grid| geometry::grid_vertices(mapping, viewport, grid));
-        if self
+        let pipelines = self
             .pipelines
-            .as_ref()
-            .is_some_and(|cache| cache.device != *context.device)
-        {
-            self.pipelines = None;
-            self.retained_diffs.clear();
-        }
+            .get_or_insert_with(|| pipeline::cache(context.device));
         let world_to_clip = mapping.world_to_clip_matrix();
-        let [tested, dimmed, on_top] = geometry::collect(
-            primitives.iter(),
-            world_to_clip,
-            viewport,
-            &mut self.vertices,
-        );
-        let count = u32::try_from(self.vertices.len())
-            .map_err(|_| WgpuRenderError::Capacity("editor overlay 3D vertices"))?;
-        if grid.is_none() && count == 0 && diffs.is_empty() {
-            return Ok(());
-        }
-        let grid = grid
-            .map(|vertices| {
-                context.upload_buffer(
+        let (grid, vertices, [tested, dimmed, on_top]) = if draws_frame {
+            let repeated = self.geometry.as_ref().is_some_and(|cached| {
+                cached.frame == *frame && cached.viewport == viewport && cached.mapping == mapping
+            });
+            if !repeated {
+                self.geometry = None;
+            }
+            let cached = self.geometry.get_or_insert_with(|| PreparedGeometry {
+                frame: Arc::clone(frame),
+                viewport,
+                mapping,
+                batches: Default::default(),
+                grid: None,
+                vertices: None,
+            });
+            let grid = if cached.grid.is_none()
+                && let Some(data) = frame
+                    .grid
+                    .and_then(|grid| geometry::grid_vertices(mapping, viewport, grid))
+            {
+                Some(upload(
+                    context,
                     "nara_editor_grid_3d",
-                    wgpu::BufferUsages::VERTEX,
-                    bytemuck::cast_slice(&vertices),
-                )
-            })
-            .transpose()?;
-        let vertices = (count != 0)
-            .then(|| {
-                context.upload_buffer(
-                    "nara_editor_overlay_3d_vertices",
-                    wgpu::BufferUsages::VERTEX,
-                    bytemuck::cast_slice(&self.vertices),
-                )
-            })
-            .transpose()?;
+                    bytemuck::cast_slice(&data),
+                    repeated,
+                    &mut cached.grid,
+                )?)
+            } else {
+                cached.grid.clone()
+            };
+            let vertices = if let Some(buffer) = &cached.vertices {
+                Some(buffer.clone())
+            } else {
+                cached.batches = geometry::collect(
+                    frame.primitives.iter(),
+                    world_to_clip,
+                    viewport,
+                    &mut self.vertices,
+                );
+                u32::try_from(self.vertices.len())
+                    .map_err(|_| WgpuRenderError::Capacity("editor overlay 3D vertices"))?;
+                (!self.vertices.is_empty())
+                    .then(|| {
+                        upload(
+                            context,
+                            "nara_editor_overlay_3d_vertices",
+                            bytemuck::cast_slice(&self.vertices),
+                            repeated,
+                            &mut cached.vertices,
+                        )
+                    })
+                    .transpose()?
+            };
+            (grid, vertices, cached.batches.clone())
+        } else {
+            (None, None, Default::default())
+        };
         let spatial = spatial_upload(
             context,
             &mut self.retained_diffs,
@@ -471,9 +500,9 @@ impl RenderPass for EditorOverlay3dPass {
             viewport,
             &mut self.vertices,
         )?;
-        let pipelines = self
-            .pipelines
-            .get_or_insert_with(|| PipelineCache::new(context.device));
+        if grid.is_none() && vertices.is_none() && spatial.is_none() {
+            return Ok(());
+        }
         let label = "nara.editor.gizmo3d";
         let mut pass = if depth.is_some() {
             context
@@ -523,6 +552,8 @@ impl RenderPass for EditorOverlay3dPass {
 
     fn clear_caches(&mut self) {
         self.pipelines = None;
+        self.geometry = None;
+        self.vertices.clear();
         self.retained_diffs.clear();
     }
 }
@@ -541,6 +572,48 @@ fn set_viewport(pass: &mut wgpu::RenderPass<'_>, viewport: ViewportRect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_passes_freeze_publications_and_preserve_them_across_cache_resets() {
+        use crate::{EditorOverlayPass, OverlayFrame, OverlayGrid};
+        let (mut flat, flat_state) = EditorOverlayPass::new();
+        let (mut spatial, spatial_state) = EditorOverlay3dPass::new();
+        flat_state.update(OverlayFrame {
+            grid: Some(OverlayGrid::default()),
+            ..Default::default()
+        });
+        spatial_state.update(OverlayFrame3d {
+            grid: Some(OverlayGrid3d::default()),
+            ..Default::default()
+        });
+        flat.begin_frame();
+        spatial.begin_frame();
+        flat_state.update(Default::default());
+        spatial_state.update(Default::default());
+        flat.clear_caches();
+        spatial.clear_caches();
+        assert!(flat.snapshot.grid.is_some() && spatial.snapshot.frame.grid.is_some());
+        flat.begin_frame();
+        spatial.begin_frame();
+        assert!(flat.snapshot.grid.is_none() && spatial.snapshot.frame.grid.is_none());
+        let mut registry = RenderPassRegistry::default();
+        flat.register(&mut registry).unwrap();
+        spatial.register(&mut registry).unwrap();
+        assert!(matches!(
+            EditorOverlayPass::new().0.register(&mut registry),
+            Err(GraphError::DuplicatePass(EditorOverlayPass::ID))
+        ));
+        assert!(matches!(
+            EditorOverlay3dPass::new().0.register(&mut registry),
+            Err(GraphError::DuplicatePass(EditorOverlay3dPass::ID))
+        ));
+        assert!(registry.remove_overlay(EditorOverlayPass::ID).is_some());
+        assert!(
+            registry
+                .remove_view_overlay(EditorOverlay3dPass::ID)
+                .is_some()
+        );
+    }
 
     #[test]
     fn steady_state_publication_recycles_two_line_buffers_and_skips_empty_frames() {

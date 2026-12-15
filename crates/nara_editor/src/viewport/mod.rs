@@ -13,10 +13,10 @@ use nara_app::{AddPluginsError, AppRunError, PluginError, RuntimeDriveError, Run
 use nara_asset::{AssetError, AssetSourceKind, AssetStateError, image::ImageImportError};
 use nara_core::{AssetId, Color, EntityUuid, Vec2, Vec3};
 use nara_editor_core::{
-    EditorGesture, EditorSession,
+    EditorSession,
     viewport::{
-        Gizmo2D, GizmoDrag2D, GizmoGeometry2D, GizmoSelection2D, GridSnap2D, PanelPoint, PanelSize,
-        PickCandidate2D, ToolMode, ViewportCamera2D, WorldPoint,
+        Gizmo2D, GizmoDrag2D, GizmoGeometry2D, GizmoSelection2D, GizmoSnap, GridSnap, PanelPoint,
+        PanelSize, PickCandidate2D, ToolMode, ViewportCamera2D, WorldPoint,
     },
     viewport3d::{ViewportCamera3D, ViewportProjection3D},
 };
@@ -161,7 +161,6 @@ enum DragAction {
     Gizmo {
         drag: GizmoDrag2D,
         selection: GizmoSelection2D,
-        gesture: EditorGesture,
     },
 }
 
@@ -605,16 +604,11 @@ impl EditorViewport {
                     if let Some(gizmo) = self.active_gizmo(session)
                         && let Some(drag) = gizmo.begin_drag(&self.camera_2d, self.tool, panel_pt)
                         && let Ok(Some(selection)) =
-                            GizmoSelection2D::capture(session, gizmo, |entity| {
-                                self.scene.parent_affine(entity)
+                            GizmoSelection2D::begin(session, gizmo, |parent| {
+                                self.scene.world_affine(parent)
                             })
-                        && let Ok(gesture) = session.begin_gesture()
                     {
-                        self.drag = Some(DragAction::Gizmo {
-                            drag,
-                            selection,
-                            gesture,
-                        });
+                        self.drag = Some(DragAction::Gizmo { drag, selection });
                         let _ = tree.capture_pointer_for_device(
                             response.pointer_device,
                             PointerCapture {
@@ -675,23 +669,16 @@ impl EditorViewport {
                         response.consumed = true;
                         changed = true;
                     }
-                    Some(DragAction::Gizmo {
-                        drag,
-                        selection,
-                        gesture,
-                    }) => {
+                    Some(DragAction::Gizmo { drag, selection }) => {
                         if let Some(bounds) = tree.bounds(viewport_node) {
                             let local =
                                 PanelPoint(Vec2::new(point[0] - bounds.x, point[1] - bounds.y));
-                            let delta = if modifiers.shift {
-                                GridSnap2D::new(16.0)
-                                    .and_then(|grid| drag.update_snapped(local, grid))
-                            } else {
-                                drag.update(local)
+                            let snap = GizmoSnap {
+                                grid: GridSnap::new(16.0).filter(|_| modifiers.shift),
+                                ..Default::default()
                             };
-                            if let Some(delta) = delta
-                                && let Ok(cmd) = selection.command(delta)
-                                && session.apply_gesture(gesture, cmd).is_ok()
+                            if let Some(delta) = drag.update(local, snap)
+                                && let Ok(true) = selection.apply(session, delta)
                             {
                                 self.dirty = true;
                                 changed = true;
@@ -709,11 +696,11 @@ impl EditorViewport {
                         *id,
                         viewport_node,
                     );
-                    if let DragAction::Gizmo { gesture, .. } = action {
+                    if let DragAction::Gizmo { selection, .. } = action {
                         if matches!(event, InputEvent::PointerCancel { .. }) {
-                            let _ = session.cancel_gesture(&gesture);
+                            let _ = selection.cancel(session);
                         } else {
-                            let _ = session.end_gesture(&gesture);
+                            let _ = selection.commit(session);
                         }
                         self.dirty = true;
                         changed = true;
@@ -724,8 +711,8 @@ impl EditorViewport {
             InputEvent::KeyDown { stroke, .. }
                 if stroke.key == KeyCode::Escape && self.drag.is_some() =>
             {
-                if let Some(DragAction::Gizmo { gesture, .. }) = self.drag.take() {
-                    let _ = session.cancel_gesture(&gesture);
+                if let Some(DragAction::Gizmo { selection, .. }) = self.drag.take() {
+                    let _ = selection.cancel(session);
                     self.dirty = true;
                     changed = true;
                 }

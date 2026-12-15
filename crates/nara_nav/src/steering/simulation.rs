@@ -180,7 +180,12 @@ pub(crate) fn update(
 
         entities.clear();
         entities.extend(agents.iter().map(|(entity, _)| entity));
-        entities.sort_unstable_by_key(|&entity| order(entity));
+        budget.history.retain(|&entity, _| {
+            agents
+                .get(entity)
+                .is_ok_and(|(_, agent)| agent.enabled && agent.destination().is_some())
+        });
+        entities.sort_unstable_by_key(|&entity| (budget.priority(entity), order(entity)));
         let mut ordered = agents.iter_many_mut(entities.iter().copied());
         while let Some(Ok((entity, mut agent))) = ordered.fetch_next() {
             let placement = agent
@@ -208,7 +213,14 @@ pub(crate) fn update(
                         .and_then(|parent| pose::inverse(parent.affine))
                         .is_some());
             let steering = if can_move {
-                agent.prepare(&nav, tiled, &filter, position, dt, budget)
+                agent.prepare(
+                    &nav,
+                    tiled,
+                    &filter,
+                    position,
+                    dt,
+                    &mut budget.request(entity),
+                )
             } else {
                 None
             };
@@ -252,6 +264,9 @@ pub(crate) fn update(
             }
         }
     }
+    budget
+        .history
+        .retain(|entity, _| current.contains_key(entity));
     std::mem::swap(previous, current);
     if moving.is_empty() {
         return;

@@ -4,12 +4,9 @@ use nara_core::{Aabb3d, Color, EntityUuid, Quat, Ray3d, Vec3};
 
 use crate::DocumentRevision;
 
-mod lease;
 mod proposal;
 mod query;
 
-pub(crate) use lease::GizmoReservation;
-pub use lease::{GizmoLease, GizmoLeaseInfo};
 pub(crate) use proposal::check_references;
 pub use proposal::{
     ProposalDecisionResult, ProposalDiff, ProposalError, ProposalStatus, ProposalStore,

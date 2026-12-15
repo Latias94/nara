@@ -7,6 +7,7 @@ use nara_dev_protocol::gizmo::{
 };
 
 use super::{PanelPoint, ViewportCamera3D, ViewportProjection3D, intersect_view_depth};
+use crate::viewport_common::{GizmoSnap, scale_factor};
 
 #[cfg(test)]
 mod tests;
@@ -23,94 +24,6 @@ const PLANE_HIDE_COS: f64 = 0.17;
 const AXIS_HIDE_SIN: f64 = 0.08;
 const RING_HIDE_COS: f64 = 0.08;
 const MIN_DRAG_SINE: f64 = 0.02;
-const MIN_SCALE_FACTOR: f64 = 0.01;
-
-/// A positive, finite grid spacing in world units.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GridSnap3d(f32);
-
-impl GridSnap3d {
-    #[must_use]
-    pub fn new(step: f32) -> Option<Self> {
-        (step.is_finite() && step > 0.0).then_some(Self(step))
-    }
-
-    #[must_use]
-    pub const fn step(self) -> f32 {
-        self.0
-    }
-
-    /// Snaps all three world coordinates, with halfway cases rounded away from zero.
-    #[must_use]
-    pub fn snap_point(self, point: Vec3) -> Option<Vec3> {
-        let point = point
-            .as_dvec3()
-            .map(|value| self.snap_distance(value))
-            .as_vec3();
-        point.is_finite().then_some(point)
-    }
-
-    fn snap_distance(self, distance: f64) -> f64 {
-        snap_to_step(distance, f64::from(self.0))
-    }
-}
-
-/// A positive, finite angular step stored in radians.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AngleSnap3d(f64);
-
-impl AngleSnap3d {
-    #[must_use]
-    pub fn from_radians(step: f32) -> Option<Self> {
-        (step.is_finite() && step > 0.0).then_some(Self(f64::from(step)))
-    }
-
-    #[must_use]
-    pub fn from_degrees(step: f32) -> Option<Self> {
-        (step.is_finite() && step > 0.0).then_some(Self(f64::from(step).to_radians()))
-    }
-
-    #[must_use]
-    pub const fn step_radians(self) -> f64 {
-        self.0
-    }
-}
-
-/// A positive, finite step between multiplicative scale factors. A step of 0.1 gives 10% steps.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ScaleSnap3d(f32);
-
-impl ScaleSnap3d {
-    #[must_use]
-    pub fn new(step: f32) -> Option<Self> {
-        (step.is_finite() && step > 0.0).then_some(Self(step))
-    }
-
-    #[must_use]
-    pub const fn step(self) -> f32 {
-        self.0
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub struct GizmoSnap3d {
-    pub grid: Option<GridSnap3d>,
-    pub angle: Option<AngleSnap3d>,
-    pub scale: Option<ScaleSnap3d>,
-}
-
-fn snap_to_step(value: f64, step: f64) -> f64 {
-    (value / step).round() * step
-}
-
-fn scale_factor(ratio: f64, snap: Option<ScaleSnap3d>) -> Option<f32> {
-    let ratio = snap.map_or(ratio, |snap| snap_to_step(ratio, f64::from(snap.step())));
-    if !ratio.is_finite() {
-        return None;
-    }
-    let factor = (1.0 + ratio).max(MIN_SCALE_FACTOR) as f32;
-    factor.is_finite().then_some(factor)
-}
 
 /// A world-space pivot and the orthonormal basis of the current tool.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -690,7 +603,7 @@ impl GizmoDrag3d {
     /// Samples pane-local pixels, including off-pane positions during capture. Translation snaps
     /// relative to the press along the constraint axes. Rotation keeps its unsnapped accumulated
     /// angle. Scale snaps relative to one and clamps to positive factors of at least 0.01.
-    pub fn update(&mut self, cursor: PanelPoint, snap: GizmoSnap3d) -> Option<GizmoDelta3d> {
+    pub fn update(&mut self, cursor: PanelPoint, snap: GizmoSnap) -> Option<GizmoDelta3d> {
         let ray = RelativeRay::new(&self.camera, cursor, self.gizmo.pivot)?;
         let delta = self.operation.sample(cursor, ray, snap)?;
         self.delta = delta;
@@ -803,7 +716,7 @@ impl DragOperation {
         &mut self,
         cursor: PanelPoint,
         ray: RelativeRay,
-        snap: GizmoSnap3d,
+        snap: GizmoSnap,
     ) -> Option<GizmoDelta3d> {
         let snap_distance = |distance| {
             snap.grid
@@ -850,9 +763,7 @@ impl DragOperation {
                         .atan2(from.dot(to))
                 });
                 let total = *radians + step;
-                let angle = snap
-                    .angle
-                    .map_or(total, |snap| snap_to_step(total, snap.step_radians()));
+                let angle = snap.angle.map_or(total, |snap| snap.snap(total));
                 if !angle.is_finite() {
                     return None;
                 }

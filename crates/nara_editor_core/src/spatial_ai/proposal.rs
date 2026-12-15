@@ -14,9 +14,10 @@ use nara_scene::authoring::{
 };
 
 use super::{
-    GizmoLease, NoopSpatialQueryProvider, PlacementChecks, PlacementQuery, SpatialQueryProvider,
+    NoopSpatialQueryProvider, PlacementChecks, PlacementQuery, SpatialQueryProvider,
     SpatialQueryResult,
 };
+use crate::viewport_common::GizmoLease;
 use crate::{DocumentRevision, EditorCommand, EditorError, EditorSession};
 
 mod budget;
