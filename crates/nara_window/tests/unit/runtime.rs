@@ -283,6 +283,92 @@ fn fast_resume_preserves_exclusivity_and_rejects_old_presentations() {
 }
 
 #[test]
+fn rapid_reattachments_publish_each_resolution_in_transition_order() {
+    let mut runtime = observe_events(App::new());
+    let window_id = WindowId::PRIMARY;
+    let handles = runtime.world().resource::<backend::BackendWindowHandles>();
+    handles.insert(window_id, provider()).unwrap();
+    let first = WindowResolution::new(600, 900).with_scale_factor(1.5);
+    let second = WindowResolution::new(1200, 800).with_scale_factor(2.0);
+    for resolution in [first, second] {
+        handles.detach_surface(window_id).unwrap();
+        handles
+            .reattach_surface(window_id, provider(), resolution)
+            .unwrap();
+    }
+    runtime.drive(Duration::ZERO).unwrap();
+    let expected = [
+        WindowEvent::SurfaceDetached { window_id },
+        WindowEvent::Resized {
+            window_id,
+            resolution: first,
+        },
+        WindowEvent::SurfaceReattached { window_id },
+        WindowEvent::SurfaceDetached { window_id },
+        WindowEvent::Resized {
+            window_id,
+            resolution: second,
+        },
+        WindowEvent::SurfaceReattached { window_id },
+    ];
+    assert_eq!(runtime.world().resource::<Seen>().0, expected);
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                let mut windows = world.query::<&Window>();
+                assert_eq!(windows.single(world).unwrap().resolution, second);
+            })
+        })
+        .unwrap();
+    runtime.drive(Duration::ZERO).unwrap();
+    assert_eq!(runtime.world().resource::<Seen>().0, expected);
+}
+
+#[test]
+fn reattach_requires_room_for_both_notifications_before_mutating_the_binding() {
+    let handles = backend::BackendWindowHandles::default();
+    let window_id = WindowId::PRIMARY;
+    let other = WindowId::new(2);
+    handles.insert(window_id, provider()).unwrap();
+    handles.insert(other, provider()).unwrap();
+    handles.detach_surface(window_id).unwrap();
+    let before = handles.surface_lifecycle(window_id).unwrap();
+    assert_eq!(
+        handles.take_surface_events(),
+        [WindowEvent::SurfaceDetached { window_id }]
+    );
+    let resolution = WindowResolution::new(640, 480);
+    for _ in 0..MAX_PENDING_WINDOW_EVENTS / 3 {
+        handles.detach_surface(other).unwrap();
+        handles
+            .reattach_surface(other, provider(), resolution)
+            .unwrap();
+    }
+    assert_eq!(
+        handles.reattach_surface(window_id, provider(), resolution),
+        Err(backend::WindowTargetError::LifecycleQueueFull { window_id })
+    );
+    assert_eq!(handles.surface_lifecycle(window_id), Some(before));
+    assert!(!handles.snapshot(window_id).unwrap().provider_present);
+    let events = handles.take_surface_events();
+    assert_eq!(events.len(), MAX_PENDING_WINDOW_EVENTS - 1);
+    assert!(events.iter().all(|event| event.window_id() == other));
+    handles
+        .reattach_surface(window_id, provider(), resolution)
+        .unwrap();
+    assert_eq!(
+        handles.take_surface_events(),
+        [
+            WindowEvent::Resized {
+                window_id,
+                resolution
+            },
+            WindowEvent::SurfaceReattached { window_id },
+        ]
+    );
+}
+
+#[test]
 fn lifecycle_notifications_preserve_window_identity_and_ime_intent() {
     let mut app = App::new();
     let id = WindowId::PRIMARY;
@@ -342,6 +428,88 @@ fn lifecycle_notifications_preserve_window_identity_and_ime_intent() {
 }
 
 #[test]
+fn pending_keyboard_inset_survives_two_exact_ticks_until_frame_ingress() {
+    #[derive(Resource, Default)]
+    struct SeenInsets(Vec<SoftKeyboardInsetEvent>);
+
+    let mut app = App::new();
+    app.add_plugin(WindowPlugin::default()).unwrap();
+    app.init_resource::<SeenInsets>().unwrap();
+    app.add_systems(
+        CoreStage::Update,
+        |mut reader: MessageReader<SoftKeyboardInsetEvent>, mut seen: ResMut<SeenInsets>| {
+            seen.0.extend(reader.read().copied());
+        },
+    )
+    .unwrap();
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    assert!(matches!(
+        runtime.request_control(RuntimeControl::Pause),
+        RuntimeControlRequestResult::Accepted(_)
+    ));
+    runtime.drive(Duration::ZERO).unwrap();
+    let window_id = WindowId::PRIMARY;
+    let inset = SoftKeyboardInset::new(true, 180., None).unwrap();
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                assert!(set_soft_keyboard_inset(world, window_id, inset).unwrap());
+                let mut insets = world.query::<&SoftKeyboardInset>();
+                assert_eq!(*insets.single(world).unwrap(), inset);
+            })
+        })
+        .unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            runtime.request_control(RuntimeControl::StepFixedTick),
+            RuntimeControlRequestResult::Accepted(_)
+        ));
+        let outcome = runtime.drive(Duration::ZERO).unwrap();
+        assert_eq!(outcome.frame_kind(), Some(RuntimeFrameKind::ExactFixedTick));
+        assert!(runtime.world().resource::<SeenInsets>().0.is_empty());
+        assert!(
+            runtime
+                .world()
+                .resource::<Messages<SoftKeyboardInsetEvent>>()
+                .is_empty()
+        );
+    }
+    assert!(matches!(
+        runtime.request_control(RuntimeControl::Resume),
+        RuntimeControlRequestResult::Accepted(_)
+    ));
+    let outcome = runtime.drive(Duration::ZERO).unwrap();
+    assert_eq!(outcome.frame_kind(), Some(RuntimeFrameKind::FullFrame));
+    let expected = [SoftKeyboardInsetEvent { window_id, inset }];
+    assert_eq!(runtime.world().resource::<SeenInsets>().0, expected);
+    runtime.drive(Duration::ZERO).unwrap();
+    assert_eq!(runtime.world().resource::<SeenInsets>().0, expected);
+}
+
+#[test]
+fn full_keyboard_queue_rejects_changes_without_mutating_the_component() {
+    let mut world = World::new();
+    let entity = world.spawn(Window::default()).id();
+    let window_id = WindowId::PRIMARY;
+    let inset = SoftKeyboardInset::new(true, 200., None).unwrap();
+    let hidden = SoftKeyboardInset::default();
+    for index in 0..MAX_PENDING_WINDOW_EVENTS {
+        let next = if index % 2 == 0 { inset } else { hidden };
+        assert!(set_soft_keyboard_inset(&mut world, window_id, next).unwrap());
+    }
+    assert!(!set_soft_keyboard_inset(&mut world, window_id, hidden).unwrap());
+    assert_eq!(
+        set_soft_keyboard_inset(&mut world, window_id, inset),
+        Err(backend::WindowTargetError::KeyboardInsetQueueFull { window_id })
+    );
+    assert_eq!(world.get::<SoftKeyboardInset>(entity), Some(&hidden));
+    assert_eq!(
+        world.resource::<PendingSoftKeyboardInsetEvents>().0.len(),
+        MAX_PENDING_WINDOW_EVENTS
+    );
+}
+
+#[test]
 fn keyboard_validates_host_reports_and_only_notifies_changed_window() {
     use crate::WindowImeRect;
     for bad in [-1., f32::INFINITY, f32::NAN] {
@@ -391,7 +559,16 @@ fn keyboard_validates_host_reports_and_only_notifies_changed_window() {
             .any(|(w, i)| w.id == WindowId::PRIMARY && *i == SoftKeyboardInset::default())
     );
     assert!(set_soft_keyboard_inset(world, id, SoftKeyboardInset::default()).unwrap());
-    let events = world.resource::<Messages<SoftKeyboardInsetEvent>>();
+    assert!(
+        world
+            .resource::<Messages<SoftKeyboardInsetEvent>>()
+            .is_empty()
+    );
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    runtime.drive(Duration::ZERO).unwrap();
+    let events = runtime
+        .world()
+        .resource::<Messages<SoftKeyboardInsetEvent>>();
     assert_eq!(
         events
             .get_cursor()

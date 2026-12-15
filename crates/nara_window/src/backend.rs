@@ -304,6 +304,8 @@ pub struct WindowTargetSnapshot {
 pub enum WindowTargetError {
     #[error("window target {window_id:?} has invalid keyboard occlusion")]
     InvalidKeyboardInset { window_id: WindowId },
+    #[error("window target {window_id:?} keyboard inset event queue is full")]
+    KeyboardInsetQueueFull { window_id: WindowId },
     #[error("window target {window_id:?} has an invalid scale factor")]
     InvalidScaleFactor { window_id: WindowId },
     #[error("window target {window_id:?} lifecycle event queue is full")]
@@ -693,7 +695,7 @@ impl BackendWindowHandles {
         if entry.provider.is_some() {
             return Err(WindowTargetError::SurfaceAlreadyActive { window_id });
         }
-        if events.len() >= crate::runtime::MAX_PENDING_WINDOW_EVENTS {
+        if events.len() + 2 > crate::runtime::MAX_PENDING_WINDOW_EVENTS {
             return Err(WindowTargetError::LifecycleQueueFull { window_id });
         }
         if entry.binding.0 >= u64::MAX - 1 {
@@ -710,6 +712,10 @@ impl BackendWindowHandles {
         entry.resolution = resolution;
         entry.occluded = false;
         entry.native_available = true;
+        events.push(WindowEvent::Resized {
+            window_id,
+            resolution,
+        });
         events.push(WindowEvent::SurfaceReattached { window_id });
         Ok(WindowTargetTransition::Applied)
     }

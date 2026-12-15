@@ -26,6 +26,9 @@ pub(crate) const MAX_PENDING_WINDOW_EVENTS: usize = 4_096;
 #[derive(Debug, Default, Resource)]
 struct PendingWindowEvents(Vec<WindowEvent>);
 
+#[derive(Debug, Default, Resource)]
+struct PendingSoftKeyboardInsetEvents(Vec<SoftKeyboardInsetEvent>);
+
 /// Tracks the extent last published to ECS for the Winit-owned window. The backend registry
 /// separately tracks the latest reported geometry, even before the frame applies its events.
 #[derive(Debug, Resource)]
@@ -112,8 +115,9 @@ pub enum WindowDriverEventError {
     Target(#[from] backend::WindowTargetError),
 }
 
-/// Updates the matching window and publishes only changes. Hidden keyboards use
-/// the default inset, independently of the window's persistent safe area.
+/// Updates the component immediately and publishes changes at the next `First`.
+/// A full queue leaves the component unchanged. Hidden keyboards use the default
+/// inset, independently of the window's persistent safe area.
 pub fn set_soft_keyboard_inset(
     world: &mut World,
     window_id: WindowId,
@@ -122,6 +126,9 @@ pub fn set_soft_keyboard_inset(
     if !inset.is_valid() {
         return Err(backend::WindowTargetError::InvalidKeyboardInset { window_id });
     }
+    let full = world
+        .get_resource::<PendingSoftKeyboardInsetEvents>()
+        .is_some_and(|pending| pending.0.len() >= MAX_PENDING_WINDOW_EVENTS);
     let mut query = world.query::<(&Window, &mut SoftKeyboardInset)>();
     let (_, mut current) = query
         .iter_mut(world)
@@ -130,11 +137,14 @@ pub fn set_soft_keyboard_inset(
     if *current == inset {
         return Ok(false);
     }
+    if full {
+        return Err(backend::WindowTargetError::KeyboardInsetQueueFull { window_id });
+    }
     *current = inset;
-    world.init_resource::<Messages<SoftKeyboardInsetEvent>>();
     world
-        .resource_mut::<Messages<SoftKeyboardInsetEvent>>()
-        .write(SoftKeyboardInsetEvent { window_id, inset });
+        .get_resource_or_init::<PendingSoftKeyboardInsetEvents>()
+        .0
+        .push(SoftKeyboardInsetEvent { window_id, inset });
     Ok(true)
 }
 
@@ -394,6 +404,7 @@ impl Plugin for WindowPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.init_resource::<WindowEvents>()?;
         app.init_resource::<PendingWindowEvents>()?;
+        app.init_resource::<PendingSoftKeyboardInsetEvents>()?;
         app.init_resource::<WindowCloseRequests>()?;
         app.init_resource::<Monitors>()?;
         app.add_message::<WindowEvent>()?;
@@ -413,7 +424,8 @@ impl Plugin for WindowPlugin {
         )?;
         app.add_systems(
             CoreStage::First,
-            apply_pending_window_events.in_set(WindowSet::ApplyEvents),
+            (apply_pending_window_events, publish_soft_keyboard_insets)
+                .in_set(WindowSet::ApplyEvents),
         )?;
         app.add_systems(
             CoreStage::Last,
@@ -427,6 +439,13 @@ impl Plugin for WindowPlugin {
     }
 }
 
+fn publish_soft_keyboard_insets(
+    mut pending: ResMut<PendingSoftKeyboardInsetEvents>,
+    mut messages: ResMut<Messages<SoftKeyboardInsetEvent>>,
+) {
+    messages.write_batch(pending.0.drain(..));
+}
+
 fn apply_pending_window_events(
     handles: nara_ecs::Res<backend::BackendWindowHandles>,
     mut events: ResMut<WindowEvents>,
@@ -436,21 +455,11 @@ fn apply_pending_window_events(
     mut resize_sync: Option<ResMut<WindowResizeSync>>,
     mut windows: Query<&mut Window>,
 ) {
-    for event in handles.take_surface_events() {
-        if let WindowEvent::SurfaceReattached { window_id } = event
-            && let Some(current) = handles.surface_lifecycle(window_id)
-        {
-            let resize = WindowEvent::Resized {
-                window_id,
-                resolution: current.resolution,
-            };
-            events.record(resize.clone());
-            pending.0.push(resize);
-        }
+    let surface_events = handles.take_surface_events();
+    for event in &surface_events {
         events.record(event.clone());
-        pending.0.push(event);
     }
-    for event in pending.0.drain(..) {
+    for event in pending.0.drain(..).chain(surface_events) {
         if matches!(event, WindowEvent::CloseRequested { .. }) {
             close_requests.request(event.window_id());
         }

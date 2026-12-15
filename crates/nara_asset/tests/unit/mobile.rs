@@ -18,6 +18,41 @@ const VOID: [u8; 16] = [
 ];
 
 #[test]
+fn mobile_block_decoder_handles_arbitrary_bits_without_panicking() {
+    let void = u128::from_le_bytes(VOID);
+    let dual_plane = 0x3ba7f542c65073361e1590540de0a5be_u128;
+    let edges = [
+        0,
+        u128::MAX,
+        void,
+        void ^ (1 << 9),
+        void ^ (1 << 10),
+        void ^ (1 << 63),
+        dual_plane | (2 << 11),
+        dual_plane | (3 << 11),
+    ];
+    let mut seed = 0x90befffa23a56f72d93017fc2c513847_u128;
+    let random = (0..4096).map(|_| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    });
+    for bits in edges.into_iter().chain(random) {
+        let block = bits.to_le_bytes();
+        for format in MOBILE {
+            let bytes = &block[..format.bytes_per_block() as usize];
+            if let Err(error) = decode_mobile_block_rgba8(format, bytes, &mut [0; 256]) {
+                assert!(
+                    matches!(error, Error::InvalidBlock { format: reported } if reported == format),
+                    "{format:?} {bits:032x}: {error:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn mobile_edges_are_padded_on_disk_and_cropped_for_cpu_sampling() {
     for (i, format) in MOBILE.into_iter().enumerate() {
         let side = [4, 4, 4, 6, 8][i / 2];

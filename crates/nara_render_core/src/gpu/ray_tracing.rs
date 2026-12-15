@@ -23,13 +23,14 @@ impl RayTracingCapabilities {
         {
             return Self::default();
         }
+        let supported = limits.max_blas_geometry_count > 0
+            && limits.max_tlas_instance_count > 0
+            && limits.max_blas_primitive_count > 0;
         Self {
-            supported: limits.max_blas_geometry_count > 0
-                && limits.max_tlas_instance_count > 0
-                && limits.max_blas_primitive_count > 0,
-            ray_query: true,
-            ray_tracing_pipeline: features
-                .contains(wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES),
+            supported,
+            ray_query: supported,
+            ray_tracing_pipeline: supported
+                && features.contains(wgpu::Features::EXPERIMENTAL_RAY_TRACING_PIPELINES),
             max_blas_geometry_count: limits.max_blas_geometry_count,
             max_tlas_instance_count: limits.max_tlas_instance_count,
         }

@@ -47,6 +47,27 @@ fn optional_rt_requires_a_native_query_adapter_and_usable_limits() {
 }
 
 #[test]
+fn zero_rt_limits_disable_both_capability_flags() {
+    let features = F::EXPERIMENTAL_RAY_QUERY | F::EXPERIMENTAL_RAY_TRACING_PIPELINES;
+    for (geometries, instances, primitives) in [(0, 1, 1), (1, 0, 1), (1, 1, 0)] {
+        let limits = wgpu::Limits {
+            max_blas_geometry_count: geometries,
+            max_tlas_instance_count: instances,
+            max_blas_primitive_count: primitives,
+            ..Default::default()
+        };
+        assert_eq!(
+            RayTracingCapabilities::from_adapter(B::Vulkan, features, &limits),
+            RayTracingCapabilities {
+                max_blas_geometry_count: geometries,
+                max_tlas_instance_count: instances,
+                ..Default::default()
+            }
+        );
+    }
+}
+
+#[test]
 fn blas_and_tlas_validate_triangle_bounds_transform_mask_and_flags() {
     let geometry = BlasGeometryDesc::new(4, &[0, 1, 2, 1, 3, 2], BlasGeometryDesc::OPAQUE).unwrap();
     assert_eq!(
