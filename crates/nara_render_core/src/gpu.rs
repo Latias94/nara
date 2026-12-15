@@ -83,7 +83,7 @@ pub use descriptor::{
 };
 pub use device::{
     GpuContext, GpuDeviceErrors, GpuDeviceRequirements, GpuMapBuffer, SharedGpuErrorObserver,
-    validate_custom_pipeline,
+    supports_safe_multi_draw_indirect_count, validate_custom_pipeline,
 };
 #[cfg(feature = "render-diagnostics")]
 pub use diagnostics::{RenderDiagnostics, RenderFrameDiagnostics};

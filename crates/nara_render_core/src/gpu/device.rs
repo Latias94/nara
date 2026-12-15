@@ -273,10 +273,11 @@ impl GpuContext {
         let supported_limits = adapter.limits();
         #[cfg(not(target_family = "wasm"))]
         {
-            requirements.required_features |= supported_features
-                & (optional_features
-                    | wgpu::Features::PIPELINE_CACHE
-                    | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+            let mut native_optional = optional_features | wgpu::Features::PIPELINE_CACHE;
+            if supports_safe_multi_draw_indirect_count(&info) {
+                native_optional |= wgpu::Features::MULTI_DRAW_INDIRECT_COUNT;
+            }
+            requirements.required_features |= supported_features & native_optional;
             let optional_immediate_size = requirements.optional_immediate_size;
             if optional_immediate_size > requirements.required_limits.max_immediate_size
                 && supported_features.contains(wgpu::Features::IMMEDIATES)
@@ -730,6 +731,22 @@ pub(super) fn render_stats_enabled() -> bool {
     cfg!(all(feature = "winit", not(target_family = "wasm")))
         && std::env::var_os("NARA_RENDER_STATS").is_some_and(|v| v == "1")
 }
+/// Returns whether `MULTI_DRAW_INDIRECT_COUNT` is safe to enable on this adapter.
+///
+/// Mesa Lavapipe's `handle_draw_indirect` does not reset
+/// `state->indirect_info.indirect_draw_count`, so a zero-count
+/// `vkCmdDrawIndexedIndirectCount` leaks into subsequent `vkCmdDrawIndirect`
+/// and `vkCmdDrawIndexedIndirect` calls in the same command buffer.
+pub fn supports_safe_multi_draw_indirect_count(info: &wgpu::AdapterInfo) -> bool {
+    let is_lavapipe = info.backend == wgpu::Backend::Vulkan
+        && info.device_type == wgpu::DeviceType::Cpu
+        && (info.driver.eq_ignore_ascii_case("llvmpipe")
+            || info.driver.eq_ignore_ascii_case("lavapipe")
+            || info.name.to_ascii_lowercase().contains("llvmpipe")
+            || info.name.to_ascii_lowercase().contains("lavapipe"));
+    !is_lavapipe
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn power_preference(force_fallback_adapter: bool) -> wgpu::PowerPreference {
     if force_fallback_adapter {

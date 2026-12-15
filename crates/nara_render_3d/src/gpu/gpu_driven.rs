@@ -378,6 +378,7 @@ struct CullView {
 pub(super) struct GpuDriven {
     epoch: Option<GpuEpoch>,
     limits: Option<CullLimits>,
+    multi_draw: bool,
     pub(super) requested: GpuDrivenMode,
     views: ViewResourceMap<ViewKey, CullView>,
     pipelines: Option<(CullPipeline, HizPipelines)>,
@@ -397,6 +398,13 @@ impl GpuDriven {
                         .get_texture_format_features(wgpu::TextureFormat::R32Float)
                         .allowed_usages,
                 ),
+                multi_draw: gpu
+                    .device()
+                    .features()
+                    .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+                    && nara_render_core::gpu::supports_safe_multi_draw_indirect_count(
+                        &gpu.adapter().get_info(),
+                    ),
                 ..Self::default()
             };
         }
@@ -748,10 +756,7 @@ impl GpuDriven {
             instances: entry.instance_count,
             clear_custom_group: context.device.limits().max_bind_groups > 3,
             lod_commands: &entry.lod_commands,
-            multi_draw: context
-                .device
-                .features()
-                .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT),
+            multi_draw: self.multi_draw,
         })
     }
 }

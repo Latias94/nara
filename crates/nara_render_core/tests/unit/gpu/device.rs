@@ -120,3 +120,52 @@ fn adapter_preference_respects_wgpu_power_pref_and_fallback() {
         assert!(cmd.status().unwrap().success());
     }
 }
+
+#[test]
+fn multi_draw_indirect_count_guard_disables_mesa_lavapipe_only() {
+    let adapter = |backend, device_type, driver: &str, name: &str| wgpu::AdapterInfo {
+        name: name.into(),
+        vendor: 0,
+        device: 0,
+        device_type,
+        device_pci_bus_id: String::new(),
+        driver: driver.into(),
+        driver_info: String::new(),
+        backend,
+        subgroup_min_size: 0,
+        subgroup_max_size: 0,
+        transient_saves_memory: None,
+        limit_bucket: None,
+    };
+
+    assert!(!supports_safe_multi_draw_indirect_count(&adapter(
+        wgpu::Backend::Vulkan,
+        wgpu::DeviceType::Cpu,
+        "llvmpipe",
+        "llvmpipe (LLVM 19.1.1, 256 bits)",
+    )));
+    assert!(!supports_safe_multi_draw_indirect_count(&adapter(
+        wgpu::Backend::Vulkan,
+        wgpu::DeviceType::Cpu,
+        "lavapipe",
+        "Mesa CPU",
+    )));
+    assert!(supports_safe_multi_draw_indirect_count(&adapter(
+        wgpu::Backend::Vulkan,
+        wgpu::DeviceType::DiscreteGpu,
+        "NVIDIA",
+        "NVIDIA GeForce RTX 4090",
+    )));
+    assert!(supports_safe_multi_draw_indirect_count(&adapter(
+        wgpu::Backend::Dx12,
+        wgpu::DeviceType::Cpu,
+        "",
+        "Microsoft Basic Render Driver",
+    )));
+    assert!(supports_safe_multi_draw_indirect_count(&adapter(
+        wgpu::Backend::Vulkan,
+        wgpu::DeviceType::Cpu,
+        "SwiftShader driver",
+        "SwiftShader Device",
+    )));
+}

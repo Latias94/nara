@@ -695,12 +695,67 @@ fn gpu_driven_compacts_shared_instances_and_preserves_coplanar_batch_order() {
         .gpu
         .device()
         .features()
-        .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+        .contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+        && nara_render_core::gpu::supports_safe_multi_draw_indirect_count(
+            &probe.gpu.adapter().get_info(),
+        );
     assert_eq!(
         output.report.draw_calls(RenderFrameTarget::Image(image)),
         // This target disables post-processing. Count the depth and color draws.
         if native { 4 } else { 6 }
     );
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn gpu_driven_zero_count_multi_submesh_does_not_suppress_subsequent_indirect_draws() {
+    let mut probe = Probe::new();
+    let image = image_target(64, 64);
+    let readback = ImageReadback::new(&probe.gpu, image.extent());
+    let mut world = World::new();
+    let view = spawn_view(&mut world, image);
+    let quad = geometry::quad(Vec2::splat(0.2)).unwrap();
+    let multi_submesh = Mesh3d::from_mesh(Arc::new(
+        MeshAsset::from_streams(
+            quad.positions().to_vec(),
+            Indices::U16(quad.indices().iter().map(|index| index as u16).collect()),
+            quad.attributes().clone(),
+            MeshTopology::TriangleList,
+            vec![
+                SubMeshRange {
+                    first_index: 0,
+                    index_count: 3,
+                },
+                SubMeshRange {
+                    first_index: 3,
+                    index_count: 3,
+                },
+            ],
+        )
+        .unwrap(),
+    ));
+    // Off-frustum 2-submesh batch spawns before the visible quad and compacts to 0 instances.
+    world.spawn((
+        multi_submesh,
+        Transform3d::from_translation(Vec3::new(5.0, 0.0, -3.0)),
+        unlit(RED),
+    ));
+    spawn_quad(&mut world, Vec2::splat(2.0), Vec3::NEG_Z * 5.0, GREEN);
+    propagate_scene(&mut world);
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::CpuDirect));
+    let direct = probe.render_pixels(&world, image, view, &readback);
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Auto));
+    let indirect = probe.render_pixels(&world, image, view, &readback);
+    assert!(
+        indirect.iter().any(|&px| px[1] > 200 && px[0] < 20),
+        "visible subsequent indirect batch must not be suppressed by an earlier zero-count draw"
+    );
+    assert_pixel_parity(
+        &direct,
+        &indirect,
+        "zero-count multi-submesh indirect batch preceding a visible indirect batch",
+    );
+    probe.assert_cull_counts(view, 1, 0, 0);
 }
 
 #[test]
