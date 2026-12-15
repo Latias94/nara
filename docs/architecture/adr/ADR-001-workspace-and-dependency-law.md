@@ -119,9 +119,10 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
   all features and targets. `nara_animation` excludes `nara_render_data` in every configuration.
   `nara_render_data` stays free of renderer and native-device crates. Editor core and gizmo stay
   free of native UI frameworks and Dockspace. The script also rejects retired Rust patterns,
-  raw `.wgsl` files under `crates/`, machine-local paths in release docs, missing MIT or Apache
-  licenses, starter WGPU patches, and Linux audio graphs that lose ALSA or the full profiles'
-  PipeWire support. The tooling monolith cap is 15,000 Rust lines under `crates/nara_project/src`.
+  raw `.wgsl` files under `crates/`, cross-crate `cargo package` `include_*!`/`#[path]` escapes,
+  machine-local paths in release docs, missing MIT or Apache licenses, starter WGPU patches, and
+  Linux audio graphs that lose ALSA or the full profiles' PipeWire support. The tooling monolith cap
+  is 15,000 Rust lines under `crates/nara_project/src`.
 - **Measured** thresholds emit warnings above 1,500 Rust lines in root `src/`, 100 lines in
   `examples/first_game.rs`, 25 active release documents, 150 lines per ADR, and 30,000 Rust lines
   per crate. Rust source warnings include estimated production and test lines in `src/` and

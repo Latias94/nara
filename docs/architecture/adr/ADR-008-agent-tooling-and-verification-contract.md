@@ -33,7 +33,7 @@ to both fixed-step simulation and GPU rendering.
 - Use explicit `--trusted` or the editor's trust grant for operations that build or run project
   code, publish a refreshed Schema catalog, launch Play, or execute a game-owned probe, including
   a prebuilt probe. `nara mcp serve` uses `nara_project` workflows. The `--editor-ipc` option
-  enables editor tools via the private `nara_editor_ipc` transport and requires `--trusted`.
+  enables editor tools via the private `nara_dev_protocol` Editor Control IPC transport and requires `--trusted`.
   See [the project trust boundary](ADR-006-project-workflow-and-supervised-play.md).
 
 ### Offscreen capture

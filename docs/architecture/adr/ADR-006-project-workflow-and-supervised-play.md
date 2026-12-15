@@ -90,8 +90,8 @@ cache so host and WebGPU products use distinct target keys where required.
 - The game exits on disconnect. Process containment enforces Stop if graceful retirement fails.
   Child `stdout` and `stderr` remain independent console streams. Keep `NDC1` strictly 1:1 between
   a supervised Play child and its owning supervisor. External tooling such as `nara mcp serve`
-  interacts with an active editor over the user-private `nara_editor_ipc` transport using
-  `nara_dev_protocol::editor_ipc` DTOs.
+  interacts with an active editor over the user-private `nara_dev_protocol` Editor Control IPC
+  transport (`nara_dev_protocol::editor_ipc`).
 
 ## Consequences & Trade-offs
 
