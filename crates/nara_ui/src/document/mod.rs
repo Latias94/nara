@@ -73,6 +73,7 @@ pub struct UiDocument {
 
 #[derive(Debug)]
 struct UiDocumentInner {
+    contract_revision: u64,
     tree: Box<UiTree>,
     data: Box<DataStore>,
     controls: Box<BaseRuntime>,

@@ -51,3 +51,32 @@ fn frame_bounds_fits_each_corner_in_a_portrait_pane() {
         );
     }
 }
+
+#[test]
+fn near_plane_crossing_bounds_remain_pickable() {
+    let id = "fc46193e-2e80-4a44-934a-000000000001".parse().unwrap();
+    let point = PanelPoint(Vec2::splat(100.));
+    for projection in [
+        ViewportProjection3D::default(),
+        ViewportProjection3D::Orthographic {
+            vertical_size: 4.,
+            near: 0.1,
+            far: 5.,
+        },
+    ] {
+        let camera =
+            ViewportCamera3D::new(size(200., 200.), Vec3::Z * 8., Vec3::ZERO, projection).unwrap();
+        let candidate = |z| {
+            PickCandidate3D::from_world_aabb(
+                id,
+                Aabb3d::from_center_half_extents(Vec3::Z * z, Vec3::splat(0.025)).unwrap(),
+            )
+        };
+        assert_eq!(camera.pick(point, &[candidate(7.9)]).unwrap().distance, 0.);
+        assert!(camera.pick(point, &[candidate(7.99)]).is_none());
+        assert_eq!(
+            camera.pick(point, &[candidate(1.)]).is_some(),
+            matches!(projection, ViewportProjection3D::Perspective { .. })
+        );
+    }
+}

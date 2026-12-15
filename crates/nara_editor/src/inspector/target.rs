@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use nara_core::{DocumentId, EntityUuid};
-use nara_editor_core::{EditorCommand, EditorSession, InspectorValue, value_draft};
+use nara_editor_core::{EditorCommand, EditorSession, value_draft};
 use nara_reflect::{
     ComponentCapability, ComponentFieldPath, ComponentFieldSchema, ComponentSchemaVersion,
     ComponentTypeId, ComponentValue, ComponentValueShape,
@@ -173,14 +173,6 @@ pub(super) fn project<'value>(
     member: &ComponentFieldPath,
 ) -> Option<&'value ComponentValue> {
     value.and_then(|root| root.get_path(member).ok())
-}
-
-pub(super) fn agreement(values: &[Option<ComponentValue>]) -> InspectorValue {
-    match values.split_first() {
-        Some((value, rest)) if rest.iter().any(|other| other != value) => InspectorValue::Mixed,
-        Some((Some(value), _)) => InspectorValue::Shared(value.clone()),
-        _ => InspectorValue::Missing,
-    }
 }
 
 pub(super) struct ComponentRemoval {

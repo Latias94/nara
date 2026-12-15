@@ -522,3 +522,79 @@ fn temporarily_disabling_world_ui_entity_preserves_mounted_document() {
     assert_eq!(app.world().non_send::<Ui>().world_ui_id(entity), Some(id));
     assert!(app.world().non_send::<Ui>().document(id).is_some());
 }
+
+#[test]
+fn steady_world_panels_skip_sync_and_invalidate_on_geometry_visibility_and_data() {
+    let mut app = app();
+    let (id, panel) = mount(&mut app);
+    let entity = app.world_mut().unwrap().spawn(panel).id();
+    let tick = |app: &mut App, expected| {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(
+            app.world().non_send::<Ui>().world_mounts[&entity].sync_count,
+            expected
+        );
+    };
+    tick(&mut app, 1);
+    tick(&mut app, 1);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(entity)
+        .unwrap()
+        .translation = Vec3::Z;
+    tick(&mut app, 2);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<WorldUi3d>(entity)
+        .unwrap()
+        .size_meters = Vec2::splat(3.0);
+    tick(&mut app, 3);
+    assert!(
+        matches!(app.world().non_send::<Ui>().surface_mode(id),Some(UiSurfaceMode::WorldSpace3d{size_meters,transform,..}) if size_meters==Vec2::splat(3.0) && transform==Mat4::from_translation(Vec3::Z))
+    );
+    app.world_mut()
+        .unwrap()
+        .get_mut::<WorldUi3d>(entity)
+        .unwrap()
+        .visible = false;
+    tick(&mut app, 4);
+    tick(&mut app, 4);
+    {
+        let mut ui = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut doc = ui.document_mut(id).unwrap();
+        let path = doc.data_mut().path("points");
+        assert!(doc.data_mut().set(path, crate::UiValue::I64(42)));
+    }
+    tick(&mut app, 5);
+    tick(&mut app, 5);
+}
+
+#[test]
+fn world_mount_starts_disabled_and_recovers() {
+    for disabled in [true, false] {
+        let mut app = app();
+        let (id, (mut panel, mount)) = mount(&mut app);
+        if !disabled {
+            panel.resolution.width = 0;
+        }
+        let mut entity = app.world_mut().unwrap().spawn((panel, mount));
+        if disabled {
+            entity.insert(Disabled);
+        }
+        let entity = entity.id();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let ui = app.world().non_send::<Ui>();
+        assert_eq!(ui.world_ui_id(entity), Some(id));
+        assert!(!ui.surfaces.borrow()[&id].world.visible);
+        #[cfg(feature = "wgpu")]
+        assert!(!ui.surfaces.borrow()[&id].world.interactive);
+        let mut panel = app.world_mut().unwrap().entity_mut(entity);
+        panel.remove::<Disabled>();
+        panel.get_mut::<WorldUi3d>().unwrap().resolution.width = 100;
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let ui = app.world().non_send::<Ui>();
+        assert!(ui.surfaces.borrow()[&id].world.visible);
+        #[cfg(feature = "wgpu")]
+        assert!(ui.surfaces.borrow()[&id].world.interactive);
+    }
+}

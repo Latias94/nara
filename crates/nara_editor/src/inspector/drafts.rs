@@ -174,15 +174,10 @@ impl InspectorPanel {
             })
             .ok_or(target::CHANGED)?;
         let value = match bound.kind {
-            FieldWidgetKind::Color => {
-                let shared = match agreement(&bound.expected) {
-                    InspectorValue::Shared(v) => Some(v),
-                    _ => None,
-                };
-                ColorSeed::admit(&bound.expected, shared.as_ref())
-                    .ok_or("Color field unavailable")?
-                    .parse_hex_or_rgba(&draft.text)?
-            }
+            FieldWidgetKind::Color => bound
+                .color_seed
+                .ok_or("Color field unavailable")?
+                .parse_hex_or_rgba(&draft.text)?,
             _ => parse_field_text(bound.target.field.shape(), &draft.text)?,
         };
         bound.target.command(session, &draft.expected, value)

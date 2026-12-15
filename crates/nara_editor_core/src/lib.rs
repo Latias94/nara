@@ -23,7 +23,7 @@ pub use document::{CloseRequirements, SavePlan};
 pub use document::{
     DocumentRevision, DocumentStamp, DocumentWorkspace, EditorCommand, EditorDocument, EditorError,
     EditorGesture, EditorSession, PairedHistoryBlockReason, PairedTransactionId, PrefabApplyPlan,
-    PrefabFieldOverride,
+    PrefabFieldOverride, SceneChangeSet, UndoActionStatus,
 };
 pub use inspector::{
     AccessState, AggregateState, BaselineDiff, EditorRegistry, EditorRegistryError, EffectiveValue,

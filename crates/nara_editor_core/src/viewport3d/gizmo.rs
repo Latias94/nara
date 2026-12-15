@@ -25,11 +25,12 @@ const AXIS_HIDE_SIN: f64 = 0.08;
 const RING_HIDE_COS: f64 = 0.08;
 const MIN_DRAG_SINE: f64 = 0.02;
 
-/// A world-space pivot and the orthonormal basis of the current tool.
+/// A world-space pivot and the display axes of the current tool.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Gizmo3d {
     pivot: Vec3,
     rotation: Quat,
+    scale_axes: Option<[Vec3; 3]>,
     space: GizmoSpace,
     mode: GizmoMode3d,
 }
@@ -52,9 +53,28 @@ impl Gizmo3d {
         Some(Self {
             pivot,
             rotation,
+            scale_axes: None,
             space,
             mode,
         })
+    }
+
+    /// A scaled parent can shear the frame. Keep all three independent authored axes
+    /// for the shafts and constraints, with an orthogonal orientation for handle cubes.
+    pub fn local_scale(pivot: Vec3, parent: nara_core::Affine3A, local: Quat) -> Option<Self> {
+        let [x, y, z] =
+            [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| parent.transform_vector3(local * axis));
+        let x = x.try_normalize()?;
+        let y = y.try_normalize()?;
+        let z = z.try_normalize()?;
+        let normal = x.cross(y).try_normalize()?;
+        if normal.dot(z).abs() < 1e-6 {
+            return None;
+        }
+        let orientation = Quat::from_mat3(&nara_core::Mat3::from_cols(x, normal.cross(x), normal));
+        let mut gizmo = Self::new(pivot, orientation, GizmoSpace::Local, GizmoMode3d::Scale)?;
+        gizmo.scale_axes = Some([x, y, z]);
+        Some(gizmo)
     }
 
     #[must_use]
@@ -227,6 +247,19 @@ impl Gizmo3d {
             return None;
         }
         let geometry = self.geometry(camera, None, None)?;
+        self.hit_geometry(camera, cursor, &geometry)
+    }
+
+    /// Hit test the immutable geometry retained by a presented frame.
+    pub fn hit_geometry(
+        self,
+        camera: &ViewportCamera3D,
+        cursor: PanelPoint,
+        geometry: &GizmoGeometry3d,
+    ) -> Option<GizmoHandle3d> {
+        if !camera.contains(cursor) {
+            return None;
+        }
         let projection = HitProjection {
             camera,
             cursor: cursor.0.as_dvec2().to_array(),
@@ -236,7 +269,7 @@ impl Gizmo3d {
             ),
         };
         let mut best: Option<(GizmoHandle3d, ScreenHit)> = None;
-        for item in geometry.handles {
+        for item in &geometry.handles {
             let Some(hit) = projection.shape(item.shape) else {
                 continue;
             };
@@ -262,7 +295,8 @@ impl Gizmo3d {
     }
 
     fn axes(self) -> [Vec3; 3] {
-        GizmoAxis3d::ALL.map(|axis| self.rotation * axis.unit_vector())
+        self.scale_axes
+            .unwrap_or_else(|| GizmoAxis3d::ALL.map(|axis| self.rotation * axis.unit_vector()))
     }
 }
 

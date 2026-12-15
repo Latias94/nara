@@ -466,9 +466,23 @@ fn external_game_helper() {
 fn snapshot_game_helper() {
     use nara_dev_protocol::dev_channel::DevTelemetrySample;
 
-    let channel = DevChannelClient::connect_from_env().unwrap().unwrap();
-    let sender = channel.sender();
     let path = Path::new("play.scene.ron");
+    let Some(channel) = DevChannelClient::connect_from_env().unwrap() else {
+        // A direct `--run-ignored` invocation has no supervisor. Exercise the real
+        // subprocess handshake and teardown. A staged child must always have a channel.
+        assert!(
+            !path.try_exists().unwrap(),
+            "snapshot child missing its Play channel"
+        );
+        let source = SceneDocument::new("97270f99-fd97-483f-a605-a1e7acaea745".parse().unwrap());
+        let (mut play, snapshot) = launch_snapshot_helper(&source);
+        allow_authenticated_ready(&mut play, &snapshot);
+        assert_eq!(SceneDocument::read(&snapshot).unwrap(), source);
+        assert!(play.stop(|_| {}).unwrap().success());
+        assert!(!snapshot.exists());
+        return;
+    };
+    let sender = channel.sender();
     let mut simulated = SceneDocument::read(path).unwrap();
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "NARA_EDITOR ready").unwrap();

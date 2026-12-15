@@ -183,7 +183,7 @@ impl Workspace {
         let registry = EditorRegistry::new(builtin_component_schemas()?, cached)?;
 
         let assets = project.assets();
-        let entry_path = project.entry_scene().cloned();
+        let entry_path = project.startup_scene();
         let (session, opened_asset, title) = if let Some(path) = entry_path.as_ref() {
             let schemas = registry.catalog().components();
             let document = project.open_document_with(path, schemas)?;
@@ -390,7 +390,9 @@ impl Workspace {
             return false;
         }
         let target: Vec<_> = entities.into_iter().collect();
-        if self.session().selection().entities() == target.as_slice() {
+        if self.session().selection().entities() == target.as_slice()
+            && self.session().selection().anchor() == target.last().copied()
+        {
             return false;
         }
         let id = self.active_tab().id;
@@ -405,13 +407,65 @@ impl Workspace {
         if self.session().gesture_active() {
             return false;
         }
-        let mut selected = self.session().selection().entities().to_vec();
-        if let Some(pos) = selected.iter().position(|id| *id == entity) {
-            selected.remove(pos);
-        } else {
-            selected.push(entity);
+        let Ok(selection) = self.documents.selection_mut(self.active_tab().id) else {
+            return false;
+        };
+        selection.select(entity, nara_editor_core::SelectionMode::Toggle, &[]);
+        true
+    }
+
+    pub fn place_3d(
+        &mut self,
+        path: &VfsPath,
+        preview: nara_editor_core::viewport3d::PlacementPreview3D,
+    ) -> Result<()> {
+        use nara_scene::authoring::{PrefabInstance, SceneDocument};
+        let asset = self
+            .project
+            .asset_reference(path)
+            .context("Asset is not indexed")?;
+        let entity =
+            EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).context("Invalid entity ID")?;
+        let document = self.active_tab().id;
+        if self.project.asset_importer(asset.id) == Some(nara_asset::PREFAB_IMPORTER)
+            && !self.session().prefab_sources().contains_key(&asset.id)
+        {
+            let mut probe = SceneDocument::new(document);
+            let mut row = SceneEntity::new(entity, "Placement");
+            row.prefab = Some(PrefabInstance::new(asset.id));
+            probe.entities.push(row);
+            let prefabs = self.project.reload_workspace_prefabs(
+                [&probe],
+                self.session().registry().catalog().components(),
+                &self.documents.open_sources().collect(),
+            )?;
+            self.documents.reload_sources(document, None, prefabs)?;
         }
-        self.select(selected)
+        let command = nara_editor_core::viewport3d::project_asset_drop_command_3d(
+            &self.project,
+            self.session(),
+            entity,
+            asset.id,
+            preview,
+        )?;
+        anyhow::ensure!(self.apply(command), "Could not place asset");
+        self.select([entity]);
+        Ok(())
+    }
+
+    pub fn create_3d(&mut self, position: nara_core::Vec3) -> Option<EntityUuid> {
+        let id = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).ok()?;
+        let mut row = SceneEntity::new(id, "New 3D Entity");
+        if let Err(error) = row.set(&nara_scene::spatial::Transform3d::from_translation(
+            position,
+        )) {
+            self.warn(error.to_string());
+            return None;
+        }
+        self.apply(EditorCommand::Create(row)).then(|| {
+            self.select([id]);
+            id
+        })
     }
 
     pub fn create(

@@ -176,6 +176,11 @@ fn both_cursors_gate_atomic_steps_without_mutating_siblings() {
     let plan = workspace.prepare_prefab_apply(first, &edit).unwrap();
     assert_eq!(projected(&workspace, source), slots(&[1, 2]));
     let transaction = workspace.confirm_prefab_apply(plan).unwrap();
+    let undo = workspace.undo_status(first);
+    assert!(undo.available);
+    assert_eq!(undo.depth, 2);
+    assert_eq!(undo.label.as_deref(), Some("Apply Prefab Override"));
+    assert_eq!(workspace.redo_status(first), UndoActionStatus::default());
     assert_eq!(projected(&workspace, source), slots(&[10, 11]));
     assert_eq!(projected(&workspace, first), slots(&[10, 11]));
     assert!(
@@ -202,6 +207,8 @@ fn both_cursors_gate_atomic_steps_without_mutating_siblings() {
             },
         )
         .unwrap();
+    assert!(!workspace.undo_status(first).available);
+    assert!(workspace.undo_status(source).available);
     let source_revision = workspace.session(source).unwrap().revision();
     let scene_revision = workspace.session(first).unwrap().revision();
     assert!(matches!(workspace.undo(first),
@@ -214,11 +221,14 @@ fn both_cursors_gate_atomic_steps_without_mutating_siblings() {
     );
     assert_eq!(workspace.session(first).unwrap().revision(), scene_revision);
     workspace.undo(source).unwrap();
+    assert!(workspace.undo_status(first).available);
     workspace.undo(first).unwrap();
+    assert!(workspace.redo_status(source).available);
     assert_eq!(projected(&workspace, source), slots(&[1, 2]));
     assert_eq!(projected(&workspace, first), slots(&[10, 11]));
     assert_eq!(projected(&workspace, sibling), slots(&[1, 90]));
     workspace.undo(first).unwrap();
+    assert!(!workspace.redo_status(source).available);
     assert!(
         matches!(workspace.redo(source), Err(EditorError::PairedHistoryBlocked {
         blocking_doc, reason: PairedHistoryBlockReason::CursorNotAtBoundary, ..
@@ -1098,4 +1108,57 @@ fn failed_schema_refresh_keeps_every_open_session_and_revision() {
                 .is_some()
         );
     }
+}
+
+#[test]
+fn paired_history_status_tracks_known_disk_conflicts() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new(Some(folder.path()));
+    apply_override(&mut fixture, &[10, 11]);
+    let Fixture {
+        mut workspace,
+        first,
+        source,
+        sibling,
+        ..
+    } = fixture;
+    for forward in [false, true] {
+        let tab = workspace.session(sibling).unwrap();
+        let path = tab.document.path().unwrap().to_owned();
+        let mut replacement = tab.document.scene.clone();
+        replacement.entities[0].name.push('x');
+        replacement.write(&path).unwrap();
+        assert!(workspace.history_status(first, forward).available);
+        assert!(matches!(
+            workspace.step_history(source, forward),
+            Err(EditorError::ExternalModification(_))
+        ));
+        assert!(!workspace.history_status(first, forward).available);
+        assert!(!workspace.history_status(source, forward).available);
+        assert!(workspace.reload_document(sibling).unwrap());
+        assert!(workspace.history_status(first, forward).available);
+        assert!(workspace.step_history(first, forward).unwrap());
+    }
+}
+
+#[test]
+fn reload_removes_deleted_range_anchor() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("anchor.scene.ron");
+    let mut scene = doc(8);
+    scene.entities = vec![SceneEntity::new(id(1), "A"), SceneEntity::new(id(2), "B")];
+    let mut workspace = DocumentWorkspace::new();
+    let tab = workspace
+        .open_scene(session(scene.clone(), Some(&path)))
+        .unwrap();
+    let selection = workspace.selection_mut(tab).unwrap();
+    selection.replace([id(1)]);
+    selection.select(id(2), crate::SelectionMode::Range, &[id(2)]);
+    assert_eq!(selection.anchor(), Some(id(1)));
+    scene.entities.remove(0);
+    scene.write(&path).unwrap();
+    assert!(workspace.reload_document(tab).unwrap());
+    let selection = workspace.session(tab).unwrap().selection();
+    assert_eq!(selection.entities(), [id(2)]);
+    assert_eq!(selection.anchor(), Some(id(2)));
 }

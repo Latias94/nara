@@ -66,22 +66,23 @@ impl HierarchyPanel {
         self.row_to_entity.get(&row_key).copied()
     }
 
+    pub(crate) fn visible_order(&self) -> &[EntityUuid] {
+        &self.ordered_entities
+    }
+
     pub fn range_selection(
         &self,
         anchor: Option<EntityUuid>,
         clicked: EntityUuid,
     ) -> Vec<EntityUuid> {
-        let Some(anchor) = anchor else {
-            return vec![clicked];
-        };
-        let Some(a) = self.ordered_entities.iter().position(|e| *e == anchor) else {
-            return vec![clicked];
-        };
-        let Some(b) = self.ordered_entities.iter().position(|e| *e == clicked) else {
-            return vec![clicked];
-        };
-        let (start, end) = if a <= b { (a, b) } else { (b, a) };
-        self.ordered_entities[start..=end].to_vec()
+        let mut selection = nara_editor_core::SelectionState::default();
+        selection.replace(anchor);
+        selection.select(
+            clicked,
+            nara_editor_core::SelectionMode::Range,
+            self.visible_order(),
+        );
+        selection.entities().to_vec()
     }
 
     pub fn turn_page(&mut self, forward: bool) -> bool {

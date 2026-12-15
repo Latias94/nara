@@ -1,6 +1,10 @@
 pub mod assets;
 pub mod gpu;
 pub mod scene;
+mod spatial;
+use nara_editor_core::viewport3d::GizmoSelection3d;
+use spatial::{Layout, Snapshot, SpatialDrag};
+use std::rc::Rc;
 
 use std::{io, path::Path};
 
@@ -154,7 +158,22 @@ pub struct ViewportStats {
     pub extraction: SpriteRenderStats,
 }
 
+enum Start {
+    Miss,
+    Started(DragAction),
+    Rejected,
+}
+
 enum DragAction {
+    Marquee {
+        frame: Rc<Snapshot>,
+        start: PanelPoint,
+    },
+    Fly {
+        last: Vec2,
+        keys: [bool; 4],
+    },
+    Spatial(Box<SpatialDrag>),
     Pan {
         last: Vec2,
     },
@@ -165,6 +184,27 @@ enum DragAction {
         drag: GizmoDrag2D,
         selection: GizmoSelection2D,
     },
+}
+
+impl DragAction {
+    fn finish(self, workspace: &mut Workspace, commit: bool) -> bool {
+        let id = workspace.active_tab().id;
+        let result = match self {
+            Self::Gizmo { selection, .. } => {
+                selection.finish_in_workspace(&mut workspace.documents, id, commit)
+            }
+            Self::Spatial(spatial) => {
+                spatial
+                    .selection
+                    .finish_in_workspace(&mut workspace.documents, id, commit)
+            }
+            _ => return false,
+        };
+        if let Err(error) = result {
+            workspace.warn(error.to_string());
+        }
+        true
+    }
 }
 
 struct ActiveDrag {
@@ -182,6 +222,13 @@ pub struct EditorViewport {
     pub camera_2d: ViewportCamera2D,
     pub camera_3d: ViewportCamera3D,
     pub mode: ViewportMode,
+    manual_mode: bool,
+    manual_space: Option<nara_editor_core::viewport3d::GizmoSpace>,
+    pending_frame: bool,
+    layout: Option<Layout>,
+    pending_snapshot: Option<Rc<Snapshot>>,
+    presented_snapshot: Option<Rc<Snapshot>>,
+    visible_spatial_count: usize,
     pub tool: ToolMode,
     pub show_grid: bool,
     pub show_colliders: bool,
@@ -190,7 +237,6 @@ pub struct EditorViewport {
     last_revision: Option<PreviewStamp>,
     last_extent: Option<Extent2d>,
     last_selection: Vec<EntityUuid>,
-    presented_selection: Vec<EntityUuid>,
     picks: Vec<PickCandidate2D>,
     drag: Option<ActiveDrag>,
     stats: ViewportStats,
@@ -215,6 +261,13 @@ impl EditorViewport {
             camera_2d,
             camera_3d,
             mode: ViewportMode::TwoD,
+            manual_mode: false,
+            manual_space: None,
+            pending_frame: false,
+            layout: None,
+            pending_snapshot: None,
+            presented_snapshot: None,
+            visible_spatial_count: 0,
             tool: ToolMode::Move,
             show_grid: true,
             show_colliders: true,
@@ -223,7 +276,6 @@ impl EditorViewport {
             last_revision: None,
             last_extent: None,
             last_selection: Vec::new(),
-            presented_selection: Vec::new(),
             picks: Vec::new(),
             drag: None,
             stats: ViewportStats::default(),
@@ -236,7 +288,9 @@ impl EditorViewport {
     }
 
     pub fn presented_selection(&self) -> &[EntityUuid] {
-        &self.presented_selection
+        self.presented_snapshot
+            .as_ref()
+            .map_or(&[], |s| s.selection.as_slice())
     }
 
     pub fn request_frames(&mut self, count: u32) {
@@ -254,20 +308,90 @@ impl EditorViewport {
 
     /// Releases all device-bound GPU objects while preserving document, camera, and selection.
     pub fn purge_gpu_resources(&mut self) {
+        self.pending_snapshot = None;
+        self.presented_snapshot = None;
         self.gpu = None;
         self.dirty = true;
     }
 
     pub fn on_gpu_recovered(&mut self) {
+        self.pending_snapshot = None;
+        self.presented_snapshot = None;
         self.gpu = None;
         self.stats.gpu_recoveries += 1;
         self.dirty = true;
     }
 
-    pub fn detect_scene_mode(&mut self, _document: &SceneDocument) {
-        // Only a 2D render pass is installed until M15C.
-        self.mode = ViewportMode::TwoD;
+    pub fn detect_scene_mode(&mut self, document: &SceneDocument) {
+        if self.manual_mode
+            && self
+                .last_revision
+                .is_some_and(|last| last.document.id == document.id)
+        {
+            return;
+        }
+        let previous = self.mode;
+        self.mode = if document.entities.iter().any(scene::is_3d) {
+            ViewportMode::ThreeD
+        } else {
+            ViewportMode::TwoD
+        };
+        if previous != self.mode {
+            self.pending_frame = self.mode == ViewportMode::ThreeD;
+        }
         self.dirty = true;
+    }
+
+    pub fn sync_workspace(&mut self, ws: &Workspace) {
+        let revision = ws.preview_revision();
+        let session = ws.session();
+        if let Some(previous) = self.last_revision
+            && previous != revision
+            && previous.document.id == revision.document.id
+            && previous.assets == revision.assets
+        {
+            let changes = session.changes_since(Some(previous.document.revision));
+            if let Err(error) =
+                self.scene
+                    .install_changes(session.preview_scene(), ws.preview_assets(), &changes)
+            {
+                self.last_error = Some(error.to_string());
+                return;
+            }
+            self.finish_sync(revision);
+        }
+        self.sync_scene(
+            session.preview_scene(),
+            ws.preview_assets(),
+            revision,
+            session.selection().entities(),
+        );
+    }
+
+    fn finish_sync(&mut self, revision: PreviewStamp) {
+        let new_document = self
+            .last_revision
+            .is_none_or(|old| old.document.id != revision.document.id);
+        if new_document {
+            self.manual_mode = false;
+        }
+        let mode = self.mode;
+        if !self.manual_mode {
+            self.mode = if self.scene.has_3d() {
+                ViewportMode::ThreeD
+            } else {
+                ViewportMode::TwoD
+            };
+        }
+        self.last_revision = Some(revision);
+        self.last_error = None;
+        self.dirty = true;
+        if new_document || mode != self.mode {
+            self.pending_frame = self.mode == ViewportMode::ThreeD;
+            if !self.pending_frame {
+                self.frame_selection(&[]);
+            }
+        }
     }
 
     pub fn sync_scene(
@@ -279,15 +403,7 @@ impl EditorViewport {
     ) {
         if self.last_revision != Some(revision) {
             match self.scene.install_document(document, Some(assets)) {
-                Ok(()) => {
-                    let first_sync = self.last_revision.is_none();
-                    self.last_revision = Some(revision);
-                    self.last_error = None;
-                    self.dirty = true;
-                    if first_sync {
-                        self.frame_selection(&[]);
-                    }
-                }
+                Ok(()) => self.finish_sync(revision),
                 Err(error) => {
                     self.last_error = Some(error.to_string());
                 }
@@ -300,6 +416,11 @@ impl EditorViewport {
     }
 
     pub fn frame_selection(&mut self, selection: &[EntityUuid]) {
+        if self.mode == ViewportMode::ThreeD {
+            self.pending_frame = false;
+            self.frame_3d(selection);
+            return;
+        }
         if let Some([min, max]) = self.scene.scene_bounds(selection) {
             let center = (min + max) * 0.5;
             let span = (max - min).max(Vec2::splat(64.0));
@@ -325,18 +446,10 @@ impl EditorViewport {
         scale: f32,
         session: &EditorSession,
     ) -> bool {
-        let Some(bounds) = tree.bounds(viewport_node) else {
+        let Some(layout) = Layout::read(tree, viewport_node, scale) else {
             return false;
         };
-        let logical_w = bounds.width.max(64.0);
-        let logical_h = bounds.height.max(64.0);
-        if let Some(panel_size) = PanelSize::new(logical_w, logical_h)
-            && self.camera_2d.panel_size() != panel_size
-        {
-            self.camera_2d.resize(panel_size);
-            let _ = self.camera_3d.resize(panel_size);
-            self.dirty = true;
-        }
+        self.apply_layout(layout);
         let Ok(extent) = physical_extent(&self.camera_2d, scale) else {
             return false;
         };
@@ -361,7 +474,13 @@ impl EditorViewport {
             }
         }
 
-        let input = match self.scene.render_input(self.camera_2d, extent) {
+        let spatial = self.mode == ViewportMode::ThreeD;
+        let input = if spatial {
+            self.scene.render_input_3d(self.camera_3d, extent)
+        } else {
+            self.scene.render_input(self.camera_2d, extent)
+        };
+        let input = match input {
             Ok(input) => input,
             Err(error) => {
                 eprintln!("Nara viewport render_input error: {error:#}");
@@ -369,14 +488,25 @@ impl EditorViewport {
                 return false;
             }
         };
-        self.scene.collect_picks(&mut self.picks);
-        let overlay = self.build_overlay(session);
+        let Some(snapshot) = self.snapshot(session, layout) else {
+            return false;
+        };
+        let spatial_frame = spatial.then(|| self.overlay_3d(&snapshot));
+        let overlay = if spatial {
+            OverlayFrame::default()
+        } else {
+            self.scene.collect_picks(&mut self.picks);
+            self.build_overlay(session)
+        };
         let sprites = self.scene.sprite_batches();
         let extraction = self.scene.extraction();
 
         let Some(gpu) = self.gpu.as_mut() else {
             return false;
         };
+        if let Some(frame) = spatial_frame {
+            gpu.overlay_3d.update(frame);
+        }
         match gpu.render_and_publish(&input, sprites, overlay, extraction, &mut shared.renderer) {
             Ok((rendered, imported)) => {
                 self.stats.rendered_frames += 1;
@@ -391,7 +521,7 @@ impl EditorViewport {
                     self.stats.image_updates += 1;
                     self.stats.retained_presentations += 1;
                 }
-                self.presented_selection = session.selection().entities().to_vec();
+                self.pending_snapshot = Some(Rc::new(snapshot));
                 self.dirty = false;
                 self.last_error = None;
                 if self.requested_frames > 0 {
@@ -414,7 +544,7 @@ impl EditorViewport {
                 true
             }
             Err(ViewportError::TargetsBusy) => {
-                self.stats.targets_busy += 1;
+                self.targets_busy();
                 true
             }
             Err(error) => {
@@ -452,11 +582,8 @@ impl EditorViewport {
             ViewportMode::ThreeD => {
                 let p = self.camera_3d.position();
                 format!(
-                    "3D ({:.1}, {:.1}, {:.1}) · {} entities",
-                    p.x,
-                    p.y,
-                    p.z,
-                    self.picks.len()
+                    "3D ({:.1}, {:.1}, {:.1}) · {} visible",
+                    p.x, p.y, p.z, self.visible_spatial_count
                 )
             }
         }
@@ -497,6 +624,106 @@ impl EditorViewport {
         Gizmo2D::new(WorldPoint(affine.translation), angle)
     }
 
+    fn targets_busy(&mut self) {
+        self.stats.targets_busy += 1;
+        self.requested_frames = self.requested_frames.max(1);
+        self.dirty = true;
+    }
+
+    fn apply_layout(&mut self, layout: Layout) {
+        if self.layout != Some(layout) {
+            self.camera_2d.resize(layout.size);
+            let _ = self.camera_3d.resize(layout.size);
+            self.layout = Some(layout);
+            self.dirty = true;
+        }
+        if self.pending_frame && self.mode == ViewportMode::ThreeD {
+            self.frame_selection(&[]);
+        }
+    }
+
+    pub fn cancel_if_resized(
+        &mut self,
+        tree: &mut UiTree,
+        node: NodeId,
+        scale: f32,
+        ws: &mut Workspace,
+    ) -> bool {
+        let captured = match self.drag.as_ref().map(|d| &d.action) {
+            Some(DragAction::Spatial(drag)) => drag.layout,
+            Some(DragAction::Marquee { frame, .. }) => frame.layout,
+            _ => return false,
+        };
+        if Layout::read(tree, node, scale) == Some(captured) {
+            return false;
+        }
+        let active = self.drag.take().expect("captured drag");
+        let _ = tree.release_pointer_capture_for_device(active.device, active.pointer, node);
+        active.action.finish(ws, false);
+        self.dirty = true;
+        true
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub fn flying(&self) -> bool {
+        matches!(self.drag.as_ref().map(|d| &d.action), Some(DragAction::Fly { keys, .. }) if keys.contains(&true))
+    }
+
+    pub fn tick_fly(&mut self, seconds: f32) {
+        if let Some(DragAction::Fly {
+            keys: [w, a, s, d], ..
+        }) = self.drag.as_ref().map(|d| &d.action)
+        {
+            let velocity = Vec3::new(
+                f32::from(*d) - f32::from(*a),
+                0.,
+                f32::from(*s) - f32::from(*w),
+            );
+            if velocity != Vec3::ZERO
+                && self
+                    .camera_3d
+                    .fly_move(velocity.normalize() * 6., seconds.min(0.1))
+                    .is_some()
+            {
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn begin_transform(&mut self, workspace: &mut Workspace, point: PanelPoint) -> Start {
+        if self
+            .presented_snapshot
+            .as_ref()
+            .is_some_and(|frame| frame.mode != self.mode)
+        {
+            self.request_frames(1);
+            return Start::Rejected;
+        }
+        if self.mode == ViewportMode::ThreeD {
+            return self.spatial_start(workspace, point);
+        }
+        let Some(gizmo) = self.active_gizmo(workspace.session()) else {
+            return Start::Miss;
+        };
+        let Some(drag) = gizmo.begin_drag(&self.camera_2d, self.tool, point) else {
+            return Start::Miss;
+        };
+        let id = workspace.active_tab().id;
+        match GizmoSelection2D::begin_in_workspace(&mut workspace.documents, id, gizmo, |p| {
+            self.scene.world_affine(p)
+        }) {
+            Ok(Some(selection)) => Start::Started(DragAction::Gizmo { drag, selection }),
+            Ok(None) => Start::Miss,
+            Err(error) => {
+                workspace.warn(error.to_string());
+                Start::Rejected
+            }
+        }
+    }
+
     /// Handles pointer and keyboard interactions targeting the scene viewport node.
     /// Returns `(changed, optional_selection)`.
     pub fn handle_input(
@@ -509,6 +736,34 @@ impl EditorViewport {
     ) -> (bool, Option<Vec<EntityUuid>>) {
         let document = workspace.active_tab().id;
         let device = response.pointer_device;
+        let scale = self.layout.map_or(1., |l| l.scale);
+        if self.cancel_if_resized(tree, viewport_node, scale, workspace) {
+            response.consumed = true;
+            return (true, None);
+        }
+        if let Some(DragAction::Fly { keys, .. }) = self.drag.as_mut().map(|d| &mut d.action)
+            && let InputEvent::KeyDown { stroke, .. } | InputEvent::KeyUp { stroke } = event
+            && let KeyCode::Character(c) = &stroke.key
+            && let Some(index) = ["w", "a", "s", "d"]
+                .iter()
+                .position(|key| c.eq_ignore_ascii_case(key))
+        {
+            let down = matches!(event, InputEvent::KeyDown { .. });
+            if down
+                && (response.consumed
+                    || response.suppressed
+                    || response.accepts_text
+                    || response.ime_owned
+                    || stroke.modifiers.ctrl
+                    || stroke.modifiers.meta
+                    || stroke.modifiers.alt)
+            {
+                return (false, None);
+            }
+            keys[index] = down;
+            response.consumed = true;
+            return (true, None);
+        }
         if let Some(active) = &self.drag {
             match event {
                 InputEvent::PointerDown { .. } => return (false, None),
@@ -533,6 +788,15 @@ impl EditorViewport {
 
         match event {
             InputEvent::Wheel { .. } | InputEvent::TrackpadScroll { .. } => {
+                if self.drag.as_ref().is_some_and(|d| {
+                    matches!(
+                        d.action,
+                        DragAction::Spatial(_) | DragAction::Marquee { .. }
+                    )
+                }) {
+                    response.consumed = true;
+                    return (false, None);
+                }
                 if let Some([lx, ly]) = hit
                     && let Some([_, dy]) = event.scroll_delta()
                     && dy != 0.0
@@ -553,11 +817,14 @@ impl EditorViewport {
                     changed = true;
                 }
             }
-            InputEvent::PointerDown {
-                id,
-                button: button @ (PointerButton::Middle | PointerButton::Secondary),
-                point,
-            } if hit.is_some() && !response.suppressed => {
+            InputEvent::PointerDown { id, button, point }
+                if hit.is_some()
+                    && !response.suppressed
+                    && (matches!(button, PointerButton::Middle | PointerButton::Secondary)
+                        || (*button == PointerButton::Primary
+                            && self.mode == ViewportMode::ThreeD
+                            && tree.input_modifiers().alt)) =>
+            {
                 if tree.capture_pointer_for_device(
                     device,
                     PointerCapture {
@@ -572,6 +839,11 @@ impl EditorViewport {
                     let action = if *button == PointerButton::Secondary
                         && self.mode == ViewportMode::ThreeD
                     {
+                        DragAction::Fly {
+                            last,
+                            keys: [false; 4],
+                        }
+                    } else if *button == PointerButton::Primary {
                         DragAction::Orbit3D { last }
                     } else {
                         DragAction::Pan { last }
@@ -588,21 +860,43 @@ impl EditorViewport {
             InputEvent::PointerDown {
                 id,
                 button: PointerButton::Primary,
-                ..
+                point,
             } if !response.suppressed => {
                 if let Some([lx, ly]) = hit {
-                    let panel_pt = PanelPoint(Vec2::new(lx, ly));
+                    let panel_pt =
+                        if self.mode == ViewportMode::ThreeD {
+                            let Some(frame) = self.presented_snapshot.as_ref().filter(|s| {
+                                Some(s.layout) == Layout::read(tree, viewport_node, scale)
+                            }) else {
+                                self.request_frames(1);
+                                response.consumed = true;
+                                return (true, None);
+                            };
+                            frame.layout.local(*point)
+                        } else {
+                            PanelPoint(Vec2::new(lx, ly))
+                        };
                     let modifiers = tree.input_modifiers();
-                    // Check gizmo hit first if selection exists
-                    if let Some(gizmo) = self.active_gizmo(workspace.session())
-                        && let Some(drag) = gizmo.begin_drag(&self.camera_2d, self.tool, panel_pt)
-                        && let Ok(Some(selection)) = GizmoSelection2D::begin_in_workspace(
-                            &mut workspace.documents,
-                            document,
-                            gizmo,
-                            |parent| self.scene.world_affine(parent),
-                        )
-                    {
+                    let action = match self.begin_transform(workspace, panel_pt) {
+                        Start::Rejected => {
+                            response.consumed = true;
+                            return (true, None);
+                        }
+                        Start::Started(action) => Some(action),
+                        Start::Miss
+                            if self.mode == ViewportMode::ThreeD
+                                && self.tool == ToolMode::Select =>
+                        {
+                            self.presented_snapshot
+                                .clone()
+                                .map(|frame| DragAction::Marquee {
+                                    frame,
+                                    start: panel_pt,
+                                })
+                        }
+                        Start::Miss => None,
+                    };
+                    if let Some(action) = action {
                         if tree.capture_pointer_for_device(
                             response.pointer_device,
                             PointerCapture {
@@ -617,17 +911,17 @@ impl EditorViewport {
                                 device,
                                 pointer: *id,
                                 button: PointerButton::Primary,
-                                action: DragAction::Gizmo { drag, selection },
+                                action,
                             });
-                        } else if let Err(error) =
-                            selection.finish_in_workspace(&mut workspace.documents, document, false)
-                        {
-                            workspace.warn(error.to_string());
+                        } else {
+                            action.finish(workspace, false);
                         }
                         response.consumed = true;
                     } else {
-                        // CPU picking in 2D scene
-                        let picked = self.camera_2d.pick(panel_pt, &self.picks);
+                        let picked = match self.mode {
+                            ViewportMode::TwoD => self.camera_2d.pick(panel_pt, &self.picks),
+                            ViewportMode::ThreeD => self.pick_3d(panel_pt),
+                        };
                         let next = if modifiers.shift {
                             let mut list = workspace.session().selection().entities().to_vec();
                             if let Some(entity) = picked {
@@ -666,6 +960,16 @@ impl EditorViewport {
                         response.consumed = true;
                         changed = true;
                     }
+                    Some(DragAction::Fly { last, .. }) => {
+                        let _ = self.camera_3d.fly_look(current - *last);
+                        *last = current;
+                        self.dirty = true;
+                        changed = true;
+                        response.consumed = true;
+                    }
+                    Some(DragAction::Marquee { .. }) => {
+                        response.consumed = true;
+                    }
                     Some(DragAction::Orbit3D { last }) => {
                         let delta = current - *last;
                         *last = current;
@@ -673,6 +977,12 @@ impl EditorViewport {
                         self.dirty = true;
                         response.consumed = true;
                         changed = true;
+                    }
+                    Some(DragAction::Spatial(drag)) => {
+                        changed =
+                            drag.sample(workspace, drag.layout.local(*point), modifiers.shift);
+                        self.dirty |= changed;
+                        response.consumed = true;
                     }
                     Some(DragAction::Gizmo { drag, selection }) => {
                         if let Some(bounds) = tree.bounds(viewport_node) {
@@ -705,19 +1015,32 @@ impl EditorViewport {
                 if self.drag.is_some()
                     && !matches!(event, InputEvent::KeyDown{stroke,..} if stroke.key != KeyCode::Escape) =>
             {
-                let active = self.drag.take().expect("active pointer");
+                let mut active = self.drag.take().expect("active pointer");
+                if let InputEvent::PointerUp { point, .. } = event {
+                    let shift = tree.input_modifiers().shift;
+                    match &mut active.action {
+                        DragAction::Spatial(drag) => {
+                            drag.sample(workspace, drag.layout.local(*point), shift);
+                        }
+                        DragAction::Marquee { frame, start }
+                            if frame.stamp == workspace.preview_revision() =>
+                        {
+                            new_selection =
+                                Some(frame.select(*start, frame.layout.local(*point), shift));
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                }
                 let _ = tree.release_pointer_capture_for_device(
                     active.device,
                     active.pointer,
                     viewport_node,
                 );
-                if let DragAction::Gizmo { selection, .. } = active.action {
-                    let commit = matches!(event, InputEvent::PointerUp { .. });
-                    if let Err(error) =
-                        selection.finish_in_workspace(&mut workspace.documents, document, commit)
-                    {
-                        workspace.warn(error.to_string());
-                    }
+                if active
+                    .action
+                    .finish(workspace, matches!(event, InputEvent::PointerUp { .. }))
+                {
                     self.dirty = true;
                     changed = true;
                 }
@@ -728,8 +1051,11 @@ impl EditorViewport {
 
         if let Ok(mut node) = tree.node_mut(viewport_node) {
             let cursor = match self.drag.as_ref().map(|drag| &drag.action) {
-                Some(DragAction::Pan { .. } | DragAction::Orbit3D { .. }) => CursorIcon::Grabbing,
-                Some(DragAction::Gizmo { .. }) => CursorIcon::Move,
+                Some(
+                    DragAction::Pan { .. } | DragAction::Fly { .. } | DragAction::Orbit3D { .. },
+                ) => CursorIcon::Grabbing,
+                Some(DragAction::Gizmo { .. } | DragAction::Spatial(_)) => CursorIcon::Move,
+                Some(DragAction::Marquee { .. }) => CursorIcon::Crosshair,
                 None if hit.is_some() => CursorIcon::Crosshair,
                 None => CursorIcon::Default,
             };

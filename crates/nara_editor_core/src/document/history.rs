@@ -44,7 +44,7 @@ impl HistoryEntry {
         &self.intent
     }
 
-    fn is_step(&self) -> bool {
+    pub(super) fn is_step(&self) -> bool {
         self.pair.is_some() || !self.patch().is_empty()
     }
 }
@@ -234,6 +234,31 @@ struct AssetPatch {
 }
 
 impl ScenePatch {
+    pub(super) fn label(&self) -> &'static str {
+        match self.before.len().cmp(&self.after.len()) {
+            std::cmp::Ordering::Less => "Create Entities",
+            std::cmp::Ordering::Greater => "Delete Entities",
+            _ if self.before.is_empty() => "Edit Assets",
+            _ if self
+                .before
+                .iter()
+                .zip(&self.after)
+                .any(|(a, b)| a.parent != b.parent) =>
+            {
+                "Reparent Entities"
+            }
+            _ if self
+                .before
+                .iter()
+                .zip(&self.after)
+                .any(|(a, b)| a.name != b.name) =>
+            {
+                "Rename Entity"
+            }
+            _ => "Edit Components",
+        }
+    }
+
     pub(super) fn local_rows_only(&self) -> bool {
         self.assets.is_none()
             && self.before.len() == self.after.len()

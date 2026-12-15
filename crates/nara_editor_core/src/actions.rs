@@ -100,3 +100,62 @@ impl EditorKeymap {
             })
     }
 }
+
+/// Cached command indices in registry order. Registry revisions cover labels and ordering,
+/// while enablement is evaluated separately by the host on every presentation.
+#[derive(Default)]
+pub struct CommandPaletteIndex {
+    revision: Option<u64>,
+    labels: Vec<String>,
+    query: String,
+    matches: Vec<usize>,
+    searches: u64,
+}
+
+impl CommandPaletteIndex {
+    pub fn search(
+        &mut self,
+        revision: u64,
+        labels: impl FnOnce() -> Vec<String>,
+        query: &str,
+    ) -> &[usize] {
+        let rebuild = self.revision != Some(revision);
+        if rebuild {
+            self.labels = labels()
+                .into_iter()
+                .map(|label| label.to_lowercase())
+                .collect();
+            self.revision = Some(revision);
+        }
+        if rebuild || self.query != query {
+            query.clone_into(&mut self.query);
+            let needle = query.trim().to_lowercase();
+            self.matches.clear();
+            self.matches.extend(
+                self.labels
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, label)| label.contains(&needle).then_some(i)),
+            );
+            self.searches += 1;
+        }
+        &self.matches
+    }
+    pub fn search_count(&self) -> u64 {
+        self.searches
+    }
+}
+
+#[test]
+fn palette_reuses_results_until_registry_or_query_changes() {
+    let mut index = CommandPaletteIndex::default();
+    assert_eq!(
+        index.search(1, || vec!["Undo".into(), "Redo".into()], " UNDO "),
+        &[0]
+    );
+    assert_eq!(index.search(1, || panic!(), " UNDO "), &[0]);
+    assert_eq!(index.search_count(), 1);
+    assert_eq!(index.search(1, || panic!(), "re"), &[1]);
+    assert_eq!(index.search(2, || vec!["RELOAD".into()], "re"), &[0]);
+    assert_eq!(index.search_count(), 3);
+}

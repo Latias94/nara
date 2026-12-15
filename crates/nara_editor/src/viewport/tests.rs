@@ -9,11 +9,6 @@ fn releasing_secondary_keeps_the_primary_gizmo_drag_open() {
 }
 
 fn exercise_interleaved_buttons() {
-    use crate::{
-        blueprints::{compile_editor_blueprint, editor_text_cache, find_key, mount_pane_surface},
-        panels::seed_shared,
-    };
-
     let (_copy, mut ws) = crate::workspace::fixture();
     let entity = ws.create(Vec2::ZERO, None, None).unwrap();
     assert!(ws.save());
@@ -33,27 +28,7 @@ fn exercise_interleaved_buttons() {
     );
     assert!(viewport.last_error.is_none(), "{:?}", viewport.last_error);
 
-    let mut store = fret_data::DataStore::new();
-    seed_shared(&mut store, "Drag test", true, false);
-    crate::app::seed_scene_store(&mut store);
-    let mut text = editor_text_cache(false);
-    let (mut ui, _mount) = mount_pane_surface(
-        compile_editor_blueprint().unwrap(),
-        "ScenePane",
-        store,
-        &mut text,
-    )
-    .unwrap();
-    ui.layout(
-        UiSurface::ScreenOverlay {
-            width: 800.0,
-            height: 600.0,
-            scale_factor: 1.0,
-        },
-        &mut text,
-    )
-    .unwrap();
-    let node = find_key(&ui, "viewport").unwrap();
+    let (mut ui, _mount, node) = scene_pane();
     let bounds = ui.tree.bounds(node).unwrap();
     viewport.camera_2d = ViewportCamera2D::new(
         PanelSize::new(bounds.width, bounds.height).unwrap(),
@@ -126,4 +101,740 @@ fn exercise_interleaved_buttons() {
     assert!(ws.undo());
     assert_eq!(translation(&ws), Vec2::ZERO);
     assert!(!ws.session().is_dirty());
+}
+
+#[test]
+fn spatial_workspace_camera_pick_transform_snap_and_history_round_trip() {
+    use nara_core::Quat;
+    use nara_editor_core::{EditorCommand, viewport3d::GizmoHandle3d};
+    use nara_scene::{authoring::SceneEntity, spatial::Transform3d};
+    let (_copy, mut ws) = crate::workspace::fixture();
+    let id = open_spatial_tab(&mut ws);
+    let mut viewport = EditorViewport::new().unwrap();
+    viewport.sync_workspace(&ws);
+    assert_eq!(viewport.mode, ViewportMode::TwoD);
+    let target = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
+    let mut row = SceneEntity::new(target, "Target");
+    row.set(&Transform3d::IDENTITY).unwrap();
+    assert!(ws.apply(EditorCommand::Create(row)));
+    viewport.sync_workspace(&ws);
+    assert_eq!(
+        viewport.mode,
+        ViewportMode::ThreeD,
+        "{:?}",
+        viewport.last_error
+    );
+    viewport.toggle_mode();
+    assert!(ws.apply(EditorCommand::Rename {
+        entity: target,
+        name: "Box".into()
+    }));
+    viewport.sync_workspace(&ws);
+    assert_eq!(viewport.mode, ViewportMode::TwoD);
+    viewport.toggle_mode();
+    assert!(ws.select([target]));
+    let camera = &mut viewport.camera_3d;
+    let start = camera.position();
+    camera.orbit(Vec2::new(55., 12.)).unwrap();
+    assert_ne!(camera.position(), start);
+    let focus = camera.focus();
+    camera.pan(Vec2::new(15., -20.)).unwrap();
+    assert_ne!(camera.focus(), focus);
+    let distance = camera.position().distance(camera.focus());
+    camera.zoom(1.25).unwrap();
+    assert!(camera.position().distance(camera.focus()) < distance);
+    let center = camera.world_to_panel(Vec3::ZERO).unwrap().0;
+    present(&mut viewport, &ws, Vec2::ZERO);
+    assert_eq!(viewport.pick_3d(center), Some(target));
+    let extent = Extent2d::new(800, 520).unwrap();
+    viewport
+        .scene
+        .render_input_3d(viewport.camera_3d, extent)
+        .unwrap();
+    viewport.camera_3d = ViewportCamera3D::new(
+        PanelSize::new(800., 520.).unwrap(),
+        Vec3::Z * 8.,
+        Vec3::ZERO,
+        Default::default(),
+    )
+    .unwrap();
+    let camera = viewport.camera_3d;
+    let read = |ws: &Workspace| {
+        ws.session().preview_scene().entities[0]
+            .typed::<Transform3d>()
+            .unwrap()
+            .unwrap()
+    };
+    let mut expected = Transform3d::IDENTITY;
+    for (tool, handle) in [
+        (ToolMode::Move, GizmoHandle3d::TranslateX),
+        (ToolMode::Move, GizmoHandle3d::TranslateXY),
+        (ToolMode::Rotate, GizmoHandle3d::RotateZ),
+        (ToolMode::Scale, GizmoHandle3d::ScaleX),
+    ] {
+        viewport.tool = tool;
+        let gizmo = viewport.gizmo_3d(ws.session()).unwrap();
+        let radius = gizmo.world_radius(&camera).unwrap();
+        let before = expected;
+        let (from, to) = match handle {
+            GizmoHandle3d::TranslateX => {
+                expected.translation.x += 1.;
+                (Vec3::X * radius, Vec3::X * (radius + 1.2))
+            }
+            GizmoHandle3d::TranslateXY => {
+                let shape = gizmo
+                    .geometry(&camera, None, None)
+                    .unwrap()
+                    .handles
+                    .into_iter()
+                    .find(|g| g.handle == handle)
+                    .unwrap()
+                    .shape;
+                let nara_editor_core::viewport3d::GizmoShape3d::Quad { corners } = shape else {
+                    panic!("expected planar handle")
+                };
+                let start = corners[0].midpoint(corners[2]) - gizmo.pivot();
+                expected.translation += Vec3::new(1., 1., 0.);
+                (start, start + Vec3::new(1.1, 0.8, 0.))
+            }
+            GizmoHandle3d::RotateZ => {
+                expected.rotation = Quat::from_rotation_z(45f32.to_radians());
+                // The X endpoint is shared by the Y and Z rings. Start inside the arc.
+                let start = Vec3::new(1., 1., 0.).normalize() * radius;
+                (start, Quat::from_rotation_z(42f32.to_radians()) * start)
+            }
+            _ => {
+                expected.scale.x = 1.5;
+                let axis = expected.rotation * Vec3::X;
+                assert!((gizmo.rotation() * Vec3::X).abs_diff_eq(axis, 1e-5));
+                (axis * radius, axis * radius * 1.53)
+            }
+        };
+        let point = |offset| camera.world_to_panel(gizmo.pivot() + offset).unwrap().0;
+        present(&mut viewport, &ws, Vec2::ZERO);
+        let Start::Started(mut action) = viewport.begin_transform(&mut ws, point(from)) else {
+            panic!("expected handle");
+        };
+        let DragAction::Spatial(drag) = &mut action else {
+            panic!("expected spatial gesture")
+        };
+        assert_eq!(drag.drag.handle(), handle);
+        let cursor = ws.session().revision();
+        let depth = ws.documents.undo_status(id).depth;
+        assert!(!ws.documents.undo_status(id).available);
+        assert!(drag.sample(&mut ws, point(from.midpoint(to)), false));
+        assert!(drag.sample(&mut ws, point(to), true));
+        let changes = ws.session().changes_since(Some(cursor));
+        assert_eq!(changes.updated, [target]);
+        assert!(!changes.structural_reset);
+        viewport.sync_workspace(&ws);
+        assert_eq!(
+            Vec3::from(viewport.scene.world_3d(target).unwrap().translation),
+            expected.translation
+        );
+        let frame = viewport
+            .snapshot(ws.session(), viewport.layout.unwrap())
+            .unwrap();
+        assert!(!viewport.overlay_3d(&frame).primitives.is_empty());
+        assert!(action.finish(&mut ws, true));
+        assert_eq!(ws.documents.undo_status(id).depth, depth + 1);
+        let after = read(&ws);
+        assert_eq!(after.translation, expected.translation);
+        assert!(after.rotation.abs_diff_eq(expected.rotation, 1e-5));
+        assert!(after.scale.abs_diff_eq(expected.scale, 1e-5));
+        assert!(ws.undo());
+        viewport.sync_workspace(&ws);
+        assert!(read(&ws).rotation.abs_diff_eq(before.rotation, 1e-5));
+        assert_eq!(read(&ws).translation, before.translation);
+        assert_eq!(read(&ws).scale, before.scale);
+        assert!(ws.redo());
+        viewport.sync_workspace(&ws);
+        assert_eq!(read(&ws), after);
+    }
+}
+
+fn scene_pane() -> (
+    fret_host::session::HostedSurface,
+    fret_data::patch::MountedBlueprint,
+    NodeId,
+) {
+    use crate::{
+        blueprints::{compile_editor_blueprint, editor_text_cache, find_key, mount_pane_surface},
+        panels::seed_shared,
+    };
+
+    let mut store = fret_data::DataStore::new();
+    seed_shared(&mut store, "Drag test", true, false);
+    crate::app::seed_scene_store(&mut store);
+    let mut text = editor_text_cache(false);
+    let (mut ui, mount) = mount_pane_surface(
+        compile_editor_blueprint().unwrap(),
+        "ScenePane",
+        store,
+        &mut text,
+    )
+    .unwrap();
+    ui.layout(
+        UiSurface::ScreenOverlay {
+            width: 800.0,
+            height: 600.0,
+            scale_factor: 1.0,
+        },
+        &mut text,
+    )
+    .unwrap();
+    let node = find_key(&ui, "viewport").unwrap();
+    (ui, mount, node)
+}
+
+#[test]
+fn spatial_pointer_capture_rolls_back_on_focus_loss_and_commits_once_on_release() {
+    crate::blueprints::with_workbench_stack(|| {
+        let (_copy, mut ws) = crate::workspace::fixture();
+        open_spatial_tab(&mut ws);
+        let target = ws.create_3d(Vec3::ZERO).unwrap();
+        let mut viewport = EditorViewport::new().unwrap();
+        viewport.sync_workspace(&ws);
+        assert_eq!(viewport.mode, ViewportMode::ThreeD);
+        let (mut ui, _mount, node) = scene_pane();
+        let bounds = ui.tree.bounds(node).unwrap();
+        viewport.camera_3d = ViewportCamera3D::new(
+            PanelSize::new(bounds.width, bounds.height).unwrap(),
+            Vec3::Z * 8.,
+            Vec3::ZERO,
+            Default::default(),
+        )
+        .unwrap();
+        let center = viewport.camera_3d.world_to_panel(Vec3::ZERO).unwrap().0.0
+            + Vec2::new(bounds.x, bounds.y);
+        let moved = center + Vec2::new(38., -23.);
+        let mut dispatch = |ws: &mut Workspace, event: InputEvent| {
+            let mut response = ui.controls.dispatch(
+                &mut ui.tree,
+                &mut ui.store,
+                ui.root,
+                event.clone(),
+                Default::default(),
+            );
+            present(&mut viewport, ws, Vec2::new(bounds.x, bounds.y));
+            viewport.handle_input(&mut ui.tree, node, &event, &mut response, ws);
+            viewport.sync_workspace(ws);
+            Vec3::from(viewport.scene.world_3d(target).unwrap().translation)
+        };
+        let doc = ws.active_tab().id;
+        let depth = ws.documents.undo_status(doc).depth;
+        for commit in [false, true] {
+            let id = PointerId::Mouse;
+            let button = PointerButton::Primary;
+            dispatch(
+                &mut ws,
+                InputEvent::PointerDown {
+                    id,
+                    button,
+                    point: center.to_array(),
+                },
+            );
+            assert!(ws.session().gesture_active());
+            let pose = dispatch(
+                &mut ws,
+                InputEvent::PointerMove {
+                    id,
+                    point: moved.to_array(),
+                    delta: (moved - center).to_array(),
+                },
+            );
+            assert!(pose.x > 0. && pose.y > 0. && pose.z.abs() < 1e-5);
+            let release = if commit {
+                InputEvent::PointerUp {
+                    id,
+                    button,
+                    point: moved.to_array(),
+                }
+            } else {
+                InputEvent::WindowFocus(false)
+            };
+            assert_eq!(
+                dispatch(&mut ws, release),
+                if commit { pose } else { Vec3::ZERO }
+            );
+            assert!(!ws.session().gesture_active());
+            assert_eq!(
+                ws.documents.undo_status(doc).depth,
+                depth + usize::from(commit)
+            );
+            if !commit {
+                dispatch(&mut ws, InputEvent::WindowFocus(true));
+            }
+        }
+        assert!(ws.undo());
+        viewport.sync_workspace(&ws);
+        assert_eq!(
+            Vec3::from(viewport.scene.world_3d(target).unwrap().translation),
+            Vec3::ZERO
+        );
+    })
+    .unwrap();
+}
+
+fn present(viewport: &mut EditorViewport, ws: &Workspace, origin: Vec2) {
+    let layout = Layout {
+        origin,
+        size: viewport.camera_3d.panel_size(),
+        scale: 1.,
+    };
+    viewport.layout = Some(layout);
+    viewport.pending_frame = false;
+    viewport.pending_snapshot = viewport.snapshot(ws.session(), layout).map(Rc::new);
+    viewport.presented();
+}
+
+fn open_spatial_tab(ws: &mut Workspace) -> nara_core::DocumentId {
+    use nara_core::DocumentId;
+    let id = DocumentId::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
+    let session = EditorSession::new_untitled(id, ws.session().registry().clone()).unwrap();
+    ws.documents.open_scene(session).unwrap();
+    ws.active_tab = ws.tabs.len();
+    ws.tabs.push(crate::workspace::DocumentTab {
+        id,
+        title: "Spatial".into(),
+        opened_asset: None,
+    });
+    id
+}
+
+#[test]
+fn picking_uses_last_successfully_presented_spatial_frame() {
+    let (_copy, mut ws) = crate::workspace::fixture();
+    open_spatial_tab(&mut ws);
+    let target = ws.create_3d(Vec3::ZERO).unwrap();
+    let mut viewport = EditorViewport::new().unwrap();
+    viewport.sync_workspace(&ws);
+    let center = PanelPoint(viewport.camera_3d.panel_size().as_vec2() * 0.5);
+    assert!(viewport.pick_3d(center).is_none());
+    present(&mut viewport, &ws, Vec2::ZERO);
+    let layout = viewport.layout.unwrap();
+    let original = viewport.camera_3d;
+    viewport.camera_3d.pan(Vec2::new(160., 0.)).unwrap();
+    viewport.targets_busy();
+    viewport.presented();
+    assert_eq!(viewport.stats().targets_busy, 1);
+    assert_eq!(viewport.pick_3d(center), Some(target));
+    let Start::Started(action) = viewport.begin_transform(&mut ws, center) else {
+        panic!("presented handle should be active")
+    };
+    assert_eq!(viewport.camera_3d, original);
+    action.finish(&mut ws, false);
+    assert!(ws.apply(nara_editor_core::EditorCommand::Rename {
+        entity: target,
+        name: "Changed".into()
+    }));
+    viewport.sync_workspace(&ws);
+    assert_eq!(viewport.mode, ViewportMode::ThreeD);
+    assert_eq!(viewport.pick_3d(center), Some(target));
+    assert!(matches!(
+        viewport.begin_transform(&mut ws, center),
+        Start::Rejected
+    ));
+    assert!(!ws.session().gesture_active());
+    assert!(ws.delete_selection());
+    viewport.sync_workspace(&ws);
+    viewport.camera_3d.pan(Vec2::new(160., 0.)).unwrap();
+    viewport.pending_snapshot = viewport.snapshot(ws.session(), layout).map(Rc::new);
+    assert_eq!(viewport.pick_3d(center), Some(target));
+    assert!(matches!(
+        viewport.begin_transform(&mut ws, center),
+        Start::Rejected
+    ));
+    assert!(!ws.session().gesture_active());
+    assert!(viewport.has_requested_frames());
+    viewport.presented();
+    assert!(viewport.pick_3d(center).is_none());
+}
+
+#[test]
+fn first_layout_frames_once_and_manual_mode_survives_same_document_refresh() {
+    let (_copy, mut ws) = crate::workspace::fixture();
+    open_spatial_tab(&mut ws);
+    ws.create_3d(Vec3::X * 10.).unwrap();
+    let mut viewport = EditorViewport::new().unwrap();
+    let initial = viewport.camera_3d;
+    viewport.sync_workspace(&ws);
+    assert_eq!(initial, viewport.camera_3d);
+    assert!(viewport.pending_frame);
+    let mut layout = Layout {
+        origin: Vec2::ZERO,
+        size: PanelSize::new(180., 900.).unwrap(),
+        scale: 1.,
+    };
+    viewport.apply_layout(layout);
+    assert!(!viewport.pending_frame);
+    assert!(viewport.camera_3d.focus().abs_diff_eq(Vec3::X * 10., 1e-4));
+    viewport.camera_3d.pan(Vec2::new(42., 5.)).unwrap();
+    let focus = viewport.camera_3d.focus();
+    layout.size = PanelSize::new(1000., 400.).unwrap();
+    viewport.apply_layout(layout);
+    assert_eq!(viewport.camera_3d.focus(), focus);
+    viewport.toggle_mode();
+    viewport.detect_scene_mode(ws.session().preview_scene());
+    viewport.sync_workspace(&ws);
+    assert_eq!(viewport.mode, ViewportMode::TwoD);
+    open_spatial_tab(&mut ws);
+    ws.create_3d(Vec3::ONE).unwrap();
+    viewport.sync_workspace(&ws);
+    assert_eq!(viewport.mode, ViewportMode::ThreeD);
+}
+
+struct SpatialPane {
+    viewport: EditorViewport,
+    ui: fret_host::session::HostedSurface,
+    _mount: fret_data::patch::MountedBlueprint,
+    node: NodeId,
+    center: Vec2,
+}
+impl SpatialPane {
+    fn new(ws: &Workspace, tool: ToolMode) -> Self {
+        let (ui, mount, node) = scene_pane();
+        let b = ui.tree.bounds(node).unwrap();
+        let size = PanelSize::new(b.width, b.height).unwrap();
+        let mut viewport = EditorViewport::new().unwrap();
+        viewport.tool = tool;
+        viewport.sync_workspace(ws);
+        viewport.camera_3d =
+            ViewportCamera3D::new(size, Vec3::Z * 8., Vec3::ZERO, Default::default()).unwrap();
+        let origin = Vec2::new(b.x, b.y);
+        present(&mut viewport, ws, origin);
+        Self {
+            viewport,
+            ui,
+            _mount: mount,
+            node,
+            center: origin + size.as_vec2() * 0.5,
+        }
+    }
+    fn send(&mut self, ws: &mut Workspace, event: InputEvent) -> InputResponse {
+        let ui = &mut self.ui;
+        let mut response = ui.controls.dispatch(
+            &mut ui.tree,
+            &mut ui.store,
+            ui.root,
+            event.clone(),
+            Default::default(),
+        );
+        let (_, next) =
+            self.viewport
+                .handle_input(&mut ui.tree, self.node, &event, &mut response, ws);
+        if let Some(selection) = next {
+            ws.select(selection);
+        }
+        self.viewport.sync_workspace(ws);
+        response
+    }
+    fn press(&mut self, ws: &mut Workspace, button: PointerButton, offset: Vec2) -> InputResponse {
+        self.send(
+            ws,
+            InputEvent::PointerDown {
+                id: PointerId::Mouse,
+                button,
+                point: (self.center + offset).to_array(),
+            },
+        )
+    }
+    fn release(&mut self, ws: &mut Workspace, button: PointerButton, offset: Vec2) {
+        self.send(
+            ws,
+            InputEvent::PointerUp {
+                id: PointerId::Mouse,
+                button,
+                point: (self.center + offset).to_array(),
+            },
+        );
+    }
+    fn move_by(&mut self, ws: &mut Workspace, offset: Vec2) {
+        self.send(
+            ws,
+            InputEvent::PointerMove {
+                id: PointerId::Mouse,
+                point: (self.center + offset).to_array(),
+                delta: offset.to_array(),
+            },
+        );
+    }
+}
+
+#[test]
+fn spatial_drag_handles_zoom_resize_and_dpi_changes() {
+    crate::blueprints::with_workbench_stack(|| {
+        for dpi in [false, true] {
+            let (_copy, mut ws) = crate::workspace::fixture();
+            let doc = open_spatial_tab(&mut ws);
+            ws.create_3d(Vec3::ZERO).unwrap();
+            let before = ws.session().preview_scene().clone();
+            let depth = ws.documents.undo_status(doc).depth;
+            let mut pane = SpatialPane::new(&ws, ToolMode::Move);
+            pane.press(&mut ws, PointerButton::Primary, Vec2::ZERO);
+            pane.move_by(&mut ws, Vec2::X * 40.);
+            assert_ne!(ws.session().preview_scene(), &before);
+            let camera = pane.viewport.camera_3d;
+            let wheel = InputEvent::Wheel {
+                id: PointerId::Mouse,
+                point: pane.center.to_array(),
+                delta: [0., 120.],
+                modifiers: Default::default(),
+            };
+            assert!(pane.send(&mut ws, wheel).consumed);
+            assert_eq!(camera, pane.viewport.camera_3d);
+            if !dpi {
+                let mut text = crate::blueprints::editor_text_cache(false);
+                pane.ui
+                    .layout(
+                        UiSurface::ScreenOverlay {
+                            width: 650.,
+                            height: 600.,
+                            scale_factor: 1.,
+                        },
+                        &mut text,
+                    )
+                    .unwrap();
+            }
+            assert!(pane.viewport.cancel_if_resized(
+                &mut pane.ui.tree,
+                pane.node,
+                if dpi { 2. } else { 1. },
+                &mut ws
+            ));
+            assert_eq!(ws.session().preview_scene(), &before);
+            assert_eq!(ws.documents.undo_status(doc).depth, depth);
+            assert!(!ws.session().gesture_active());
+        }
+    })
+    .unwrap();
+}
+
+#[test]
+fn spatial_drag_release_samples_final_pointer_and_shift() {
+    crate::blueprints::with_workbench_stack(|| {
+        let (_copy, mut ws) = crate::workspace::fixture();
+        let doc = open_spatial_tab(&mut ws);
+        let entity = ws.create_3d(Vec3::ZERO).unwrap();
+        let depth = ws.documents.undo_status(doc).depth;
+        let mut pane = SpatialPane::new(&ws, ToolMode::Move);
+        pane.press(&mut ws, PointerButton::Primary, Vec2::ZERO);
+        pane.move_by(&mut ws, Vec2::X * 8.);
+        let camera = pane.viewport.camera_3d;
+        let offset = camera.world_to_panel(Vec3::X * 1.22).unwrap().0.0
+            - camera.panel_size().as_vec2() * 0.5;
+        pane.ui.tree.set_input_modifiers(fret_core::Modifiers {
+            shift: true,
+            ..Default::default()
+        });
+        pane.release(&mut ws, PointerButton::Primary, offset);
+        assert_eq!(
+            Vec3::from(pane.viewport.scene.world_3d(entity).unwrap().translation),
+            Vec3::X
+        );
+        assert_eq!(ws.documents.undo_status(doc).depth, depth + 1);
+        assert!(ws.undo());
+        assert_eq!(
+            ws.session().preview_scene().entities[0]
+                .typed::<nara_scene::spatial::Transform3d>()
+                .unwrap()
+                .unwrap()
+                .translation,
+            Vec3::ZERO
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn rejected_spatial_gizmo_consumes_press_without_clobbering_selection() {
+    crate::blueprints::with_workbench_stack(|| {
+        use nara_editor_core::EditorCommand;
+        use nara_scene::{authoring::SceneEntity, spatial::Transform3d};
+        let (_copy, mut ws) = crate::workspace::fixture();
+        open_spatial_tab(&mut ws);
+        let parent = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
+        let child = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
+        let mut root = SceneEntity::new(parent, "Collapsed");
+        root.set(&Transform3d {
+            scale: Vec3::new(0., 1., 1.),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut row = SceneEntity::new(child, "Child");
+        row.parent = Some(parent);
+        row.set(&Transform3d::IDENTITY).unwrap();
+        assert!(ws.apply(EditorCommand::Batch(vec![
+            EditorCommand::Create(root),
+            EditorCommand::Create(row)
+        ])));
+        ws.select([child]);
+        let mut pane = SpatialPane::new(&ws, ToolMode::Move);
+        assert!(
+            pane.press(&mut ws, PointerButton::Primary, Vec2::ZERO)
+                .consumed
+        );
+        assert_eq!(ws.session().selection().entities(), [child]);
+        assert!(!pane.viewport.dragging());
+        assert!(!ws.session().gesture_active());
+    })
+    .unwrap();
+}
+
+#[test]
+fn orbit_fly_and_projection_and_gizmo_space_respect_capture() {
+    crate::blueprints::with_workbench_stack(|| {
+        use fret_core::{KeyStroke, Modifiers};
+        let (_copy, mut ws) = crate::workspace::fixture();
+        open_spatial_tab(&mut ws);
+        ws.create_3d(Vec3::ZERO).unwrap();
+        let mut pane = SpatialPane::new(&ws, ToolMode::Move);
+        assert!(pane.viewport.toggle_space());
+        assert_eq!(
+            pane.viewport.gizmo_3d(ws.session()).unwrap().space(),
+            nara_editor_core::viewport3d::GizmoSpace::Local
+        );
+        assert!(pane.viewport.toggle_projection());
+        assert!(matches!(
+            pane.viewport.camera_3d.projection(),
+            ViewportProjection3D::Orthographic { .. }
+        ));
+        assert!(pane.viewport.toggle_projection());
+        let origin = pane.viewport.camera_3d.position();
+        pane.ui.tree.set_input_modifiers(Modifiers {
+            alt: true,
+            ..Default::default()
+        });
+        pane.press(&mut ws, PointerButton::Primary, Vec2::ZERO);
+        assert!(!ws.session().gesture_active());
+        assert!(!pane.viewport.toggle_projection());
+        pane.move_by(&mut ws, Vec2::new(31., 8.));
+        pane.release(&mut ws, PointerButton::Primary, Vec2::new(31., 8.));
+        let orbited = pane.viewport.camera_3d.position();
+        assert_ne!(origin, orbited);
+        assert!(pane.viewport.camera_3d.focus().length() < 1e-5);
+        pane.ui.tree.set_input_modifiers(Modifiers::default());
+        pane.press(&mut ws, PointerButton::Secondary, Vec2::ZERO);
+        pane.move_by(&mut ws, Vec2::new(17., 8.));
+        assert_eq!(pane.viewport.camera_3d.position(), orbited);
+        assert!(pane.viewport.camera_3d.focus().length() > 0.1);
+        let stroke = KeyStroke::logical(KeyCode::Character("w".into()), Modifiers::default());
+        let down = InputEvent::KeyDown {
+            stroke: stroke.clone(),
+            repeat: false,
+        };
+        let mut text = InputResponse::default();
+        text.accepts_text = true;
+        pane.viewport
+            .handle_input(&mut pane.ui.tree, pane.node, &down, &mut text, &mut ws);
+        assert!(!pane.viewport.flying());
+        assert!(pane.send(&mut ws, down).consumed);
+        assert!(pane.viewport.flying());
+        let forward = pane.viewport.camera_3d.forward();
+        pane.viewport.tick_fly(0.1);
+        assert!((pane.viewport.camera_3d.position() - orbited).abs_diff_eq(forward * 0.6, 1e-5));
+        pane.send(&mut ws, InputEvent::KeyUp { stroke });
+        assert!(!pane.viewport.flying());
+        pane.release(&mut ws, PointerButton::Secondary, Vec2::ZERO);
+        assert!(pane.viewport.toggle_space());
+    })
+    .unwrap();
+}
+
+#[test]
+fn spatial_select_marquee_uses_the_presented_camera_and_reverse_range() {
+    crate::blueprints::with_workbench_stack(|| {
+        let (_copy, mut ws) = crate::workspace::fixture();
+        open_spatial_tab(&mut ws);
+        let a = ws.create_3d(Vec3::X).unwrap();
+        let b = ws.create_3d(-Vec3::X).unwrap();
+        ws.create_3d(Vec3::X * 5.).unwrap();
+        let mut pane = SpatialPane::new(&ws, ToolMode::Select);
+        pane.press(&mut ws, PointerButton::Primary, Vec2::splat(105.));
+        pane.move_by(&mut ws, Vec2::splat(-105.));
+        pane.release(&mut ws, PointerButton::Primary, Vec2::splat(-105.));
+        let mut expected = [a, b];
+        expected.sort();
+        assert_eq!(ws.session().selection().entities(), expected);
+        assert!(!pane.viewport.dragging());
+    })
+    .unwrap();
+}
+
+#[test]
+fn spatial_placement_rejects_images_and_batches_model_and_prefab() {
+    use nara_core::vfs::VfsPath;
+    use nara_scene::{
+        authoring::SceneEntity, components::ModelScene3dSource, spatial::Transform3d,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let assets = root.path().join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    std::fs::write(
+        root.path().join("nara.toml"),
+        "[project]\nname = 'Test'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    for name in ["Model.glb", "Sprite.png"] {
+        std::fs::write(assets.join(name), []).unwrap();
+    }
+    let mut prefab = SceneDocument::new("77777777-7777-4777-8777-777777777777".parse().unwrap());
+    let mut row = SceneEntity::new(
+        EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap(),
+        "Root",
+    );
+    row.set(&Transform3d::IDENTITY).unwrap();
+    prefab.entities.push(row);
+    prefab.write(assets.join("Actor.prefab.ron")).unwrap();
+    let mut ws = Workspace::open(
+        root.path(),
+        nara_project::workflow::ProjectTrust::Untrusted,
+        None,
+    )
+    .unwrap();
+    ws.project.rescan_assets().unwrap();
+    let doc = ws.active_tab().id;
+    let mut viewport = EditorViewport::new().unwrap();
+    viewport.sync_workspace(&ws);
+    viewport.toggle_mode();
+    present(&mut viewport, &ws, Vec2::ZERO);
+    assert!(!viewport.place_asset(&mut ws, VfsPath::new("Sprite.png").unwrap(), None, false));
+    assert!(ws.session().preview_scene().entities.is_empty());
+    for name in ["Model.glb", "Actor.prefab.ron"] {
+        viewport.sync_workspace(&ws);
+        present(&mut viewport, &ws, Vec2::ZERO);
+        let before = ws.session().document().scene().clone();
+        let depth = ws.documents.undo_status(doc).depth;
+        let cursor = viewport
+            .camera_3d
+            .world_to_panel(Vec3::new(1.2, 0., 0.))
+            .unwrap()
+            .0;
+        assert!(
+            viewport.place_asset(&mut ws, VfsPath::new(name).unwrap(), Some(cursor), true),
+            "{name}"
+        );
+        assert_eq!(ws.documents.undo_status(doc).depth, depth + 1);
+        let entity = ws.session().selection().active().unwrap();
+        let placed = ws
+            .session()
+            .preview_scene()
+            .entities
+            .iter()
+            .find(|r| r.id == entity)
+            .unwrap();
+        assert_eq!(
+            placed.typed::<Transform3d>().unwrap().unwrap().translation,
+            Vec3::X
+        );
+        assert_eq!(
+            placed.typed::<ModelScene3dSource>().unwrap().is_some(),
+            name == "Model.glb"
+        );
+        let after = ws.session().document().scene().clone();
+        assert!(ws.undo());
+        assert_eq!(ws.session().document().scene(), &before);
+        assert!(ws.redo());
+        assert_eq!(ws.session().document().scene(), &after);
+    }
 }

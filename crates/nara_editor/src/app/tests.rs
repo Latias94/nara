@@ -420,3 +420,137 @@ fn ipc_calls(workspace: &mut Workspace, runtime_dir: &Path, calls: &[String]) ->
     assert_eq!(reply.lines().count(), calls.len() + 1);
     reply
 }
+
+fn copy_vault_project() -> tempfile::TempDir {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reference-game-3d");
+    let project = tempfile::tempdir().unwrap();
+    std::fs::copy(root.join("nara.toml"), project.path().join("nara.toml")).unwrap();
+    let assets = project.path().join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    for file in std::fs::read_dir(root.join("assets")).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            std::fs::copy(file.path(), assets.join(file.file_name())).unwrap();
+        }
+    }
+    project
+}
+
+#[test]
+fn delivery_scene_without_local_settings_opens_in_spatial_mode() {
+    with_workbench_stack(|| {
+        let project = copy_vault_project();
+        let mut editor = Workbench::new(project.path());
+        assert_eq!(
+            editor.app.viewport.mode,
+            crate::viewport::ViewportMode::ThreeD
+        );
+        assert_eq!(
+            editor.workspace().active_tab().title,
+            "vault-lighting.scene.ron"
+        );
+        assert!(
+            !editor
+                .workspace()
+                .session()
+                .preview_scene()
+                .entities
+                .is_empty()
+        );
+        assert!(editor.app.viewport.last_error.is_none());
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter for offscreen rendering"]
+fn offscreen_reference_viewports_publish_and_reuse_gpu_textures() {
+    use crate::viewport::ViewportMode;
+    with_workbench_stack(|| {
+        let (config, instance) = create_shared_gpu().unwrap();
+        let mut gpu = SharedGpuContext::from_shared(&config).unwrap().unwrap();
+        let (relay, ws) = fixture();
+        drop(ws);
+        let vault = copy_vault_project();
+        for (project, mode) in [(relay, ViewportMode::TwoD), (vault, ViewportMode::ThreeD)] {
+            let mut text = editor_text_cache(false);
+            let (mut app, mut panes) = EditorApp::build(
+                compile_editor_blueprint().unwrap(),
+                &mut text,
+                instance.clone(),
+                config.errors.clone(),
+                Some(project.path()),
+                ProjectTrust::Untrusted,
+                None,
+            )
+            .unwrap();
+            let scene = &mut panes.scene;
+            let input =
+                SurfaceFrameInput::new(scene.root, ViewportMetrics::new([1440., 900.]), 1., 0.);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut render = |app: &mut EditorApp| {
+                app.viewport.request_frames(1);
+                let before = app.viewport.stats().rendered_frames;
+                while before == app.viewport.stats().rendered_frames {
+                    assert!(Instant::now() < deadline, "{:?}", app.viewport.last_error);
+                    app.prepare_frame(SCENE, scene, &mut gpu, input, &mut text);
+                    scene.step_with_app(SCENE, input, &mut text, app).unwrap();
+                }
+                app.viewport.presented();
+            };
+            render(&mut app);
+            if mode == ViewportMode::ThreeD {
+                let ws = app.workspace.as_mut().unwrap();
+                let target = ws
+                    .session()
+                    .preview_scene()
+                    .entities
+                    .iter()
+                    .find(|row| row.name == "Maintenance station")
+                    .unwrap();
+                let position = target
+                    .typed::<nara_scene::spatial::Transform3d>()
+                    .unwrap()
+                    .unwrap()
+                    .translation;
+                let point = app.viewport.camera_3d.world_to_panel(position).unwrap().0;
+                assert_eq!(app.viewport.pick_3d(point), Some(target.id));
+                assert!(ws.select([target.id]));
+            }
+            while mode == ViewportMode::TwoD
+                && app.viewport.stats().extraction.extracted_sprites <= 16
+            {
+                render(&mut app);
+            }
+            for _ in 0..12 {
+                render(&mut app);
+            }
+            assert_eq!(app.viewport.mode, mode);
+            let baseline = app.viewport.stats();
+            for _ in 0..60 {
+                render(&mut app);
+            }
+            let after = app.viewport.stats();
+            assert_eq!(after.created_buffer_calls, baseline.created_buffer_calls);
+            assert_eq!(after.created_texture_calls, baseline.created_texture_calls);
+            assert_eq!(after.image_imports, 1);
+            assert_eq!(
+                after.retained_presentations,
+                baseline.retained_presentations + 60
+            );
+            if mode == ViewportMode::TwoD {
+                assert!(after.extraction.extracted_sprites > 16);
+            }
+            assert!(app.viewport.last_error.is_none());
+            if let Some(root) = std::env::var_os("NARA_EDITOR_CAPTURE_DIR") {
+                let dir = PathBuf::from(root).join(mode.label());
+                app.viewport
+                    .save_viewport_png(&dir.join("viewport.png"))
+                    .unwrap();
+                app.capture_scene_surface_png(scene, &mut gpu, &text, &dir.join("workbench.png"))
+                    .unwrap();
+            }
+        }
+    })
+    .unwrap();
+}

@@ -4,7 +4,25 @@ impl EditorApp {
         let Some(action) = action(cmd_id) else {
             return false;
         };
-        if !action.enabled(self.workspace.as_ref()) {
+        if !action.enabled(self.workspace.as_ref())
+            || (self.viewport.dragging()
+                && matches!(
+                    action.command,
+                    Command::Frame
+                        | Command::Select
+                        | Command::Move
+                        | Command::Rotate
+                        | Command::Scale
+                        | Command::Brush
+                        | Command::ToggleMode
+                        | Command::ToggleProjection
+                        | Command::ToggleSpace
+                        | Command::CreateEntity
+                        | Command::DeleteSelection
+                        | Command::Undo
+                        | Command::Redo
+                ))
+        {
             return false;
         }
         let mut changed = false;
@@ -41,8 +59,15 @@ impl EditorApp {
             }
             Command::CreateEntity => {
                 if let Some(ws) = &mut self.workspace {
-                    let center = self.viewport.camera_2d.center().0;
-                    changed = ws.create(center, None, None).is_some();
+                    changed = match self.viewport.mode {
+                        crate::viewport::ViewportMode::TwoD => {
+                            ws.create(self.viewport.camera_2d.center().0, None, None)
+                        }
+                        crate::viewport::ViewportMode::ThreeD => {
+                            ws.create_3d(self.viewport.camera_3d.focus())
+                        }
+                    }
+                    .is_some();
                 }
             }
             Command::DeleteSelection => {
@@ -57,6 +82,12 @@ impl EditorApp {
                     changed = true;
                 }
             }
+            Command::ToggleMode => {
+                self.viewport.toggle_mode();
+                changed = true;
+            }
+            Command::ToggleProjection => changed = self.viewport.toggle_projection(),
+            Command::ToggleSpace => changed = self.viewport.toggle_space(),
             Command::ToggleGrid => {
                 self.viewport.show_grid = !self.viewport.show_grid;
                 self.viewport.mark_dirty();

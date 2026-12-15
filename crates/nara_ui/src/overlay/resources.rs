@@ -221,6 +221,7 @@ impl SurfaceGpu {
                         .pending_patch
                         .take()
                         .expect("staged the pending patch");
+                    let previous = surface.document.contract_revision();
                     let result = patch
                         .validate(&surface.document, validation, |candidate| {
                             self.validate_candidate(context, admission, candidate, staged.as_mut())
@@ -228,6 +229,9 @@ impl SurfaceGpu {
                         .and_then(|validated| {
                             self.publish_resources(&mut surface.document, staged, Some(validated))
                         });
+                    // The render pass cannot borrow the ECS world. Wake the projection and
+                    // diagnostic systems at this same frame's cleanup after a committed reload.
+                    surface.notify_gpu_contract(previous);
                     surface.reload_error = result.err().map(|error| error.to_string());
                 }
                 Err(WgpuRenderError::TargetsBusy) => {}

@@ -6,7 +6,7 @@ use nara_core::vfs::VfsPath;
 use nara_editor_core::AssetKind;
 
 use super::{get_str, list, obj, set_bool, set_i64, set_str, set_value};
-use crate::workspace::Workspace;
+use crate::{viewport::ViewportMode, workspace::Workspace};
 
 pub const ASSET_DRAG_KIND: i64 = 0x4E41_5241;
 
@@ -16,6 +16,7 @@ pub struct AssetsPanel {
     current_folder: String,
     last_scan_revision: u64,
     last_query: String,
+    last_mode: Option<ViewportMode>,
     last_selected: Option<VfsPath>,
 }
 
@@ -55,18 +56,29 @@ impl AssetsPanel {
     }
 
     pub fn sync(&mut self, store: &mut DataStore, workspace: &Workspace, force: bool) {
+        self.sync_mode(store, workspace, force, ViewportMode::TwoD);
+    }
+    pub fn sync_mode(
+        &mut self,
+        store: &mut DataStore,
+        workspace: &Workspace,
+        force: bool,
+        mode: ViewportMode,
+    ) {
         let query = get_str(store, "nara.assets.query")
             .unwrap_or("")
             .trim()
             .to_lowercase();
         let scan_rev = workspace.asset_scan_revision;
         if !force
+            && self.last_mode == Some(mode)
             && self.last_scan_revision == scan_rev
             && self.last_query == query
             && self.last_selected == workspace.selected_asset
         {
             return;
         }
+        self.last_mode = Some(mode);
         self.last_scan_revision = scan_rev;
         self.last_query = query.clone();
         self.last_selected = workspace.selected_asset.clone();
@@ -119,16 +131,31 @@ impl AssetsPanel {
                 AssetKind::File => file_label(path_str),
             };
             let can_open = matches!(kind, AssetKind::Scene | AssetKind::Prefab);
-            let can_place = matches!(kind, AssetKind::Image)
-                && crate::viewport::assets::supports_image(path_str);
+            let can_place = match mode {
+                ViewportMode::TwoD => {
+                    kind == AssetKind::Image && crate::viewport::assets::supports_image(path_str)
+                }
+                ViewportMode::ThreeD => {
+                    workspace
+                        .project
+                        .asset_reference(&entry.path)
+                        .is_some_and(|asset| {
+                            matches!(
+                                workspace.project.asset_importer(asset.id),
+                                Some(nara_asset::MODEL_IMPORTER | nara_asset::PREFAB_IMPORTER)
+                            )
+                        })
+                }
+            };
             let file_label = path_str.rsplit('/').next().unwrap_or(path_str);
             if selected {
                 selected_key = key;
-                selected_label = if kind == AssetKind::Image && !can_place {
-                    format!("{path_str} · KTX2 preview unavailable. Place PNG images only.")
-                } else {
-                    path_str.to_owned()
-                };
+                selected_label =
+                    if mode == ViewportMode::TwoD && kind == AssetKind::Image && !can_place {
+                        format!("{path_str} · KTX2 preview unavailable. Place PNG images only.")
+                    } else {
+                        path_str.to_owned()
+                    };
                 can_open_selected = can_open;
                 can_place_selected = can_place;
             }

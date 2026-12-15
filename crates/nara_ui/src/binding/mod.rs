@@ -3,6 +3,9 @@
 use std::borrow::Cow;
 
 mod commit;
+mod diagnostics;
+pub(crate) use diagnostics::install as install_diagnostics;
+pub use diagnostics::{UiBindingDiagnostic, UiBindingDiagnostics, UiBindingIssue, UiDataSource};
 mod dispatch;
 mod ecs;
 mod field;
@@ -13,8 +16,8 @@ pub use commit::{
 };
 pub(crate) use dispatch::CommitOrigins;
 pub use dispatch::UiBindingResult;
-pub(crate) use ecs::is_exact_step;
 pub use ecs::{UiBindingAppExt, UiBindingSet, UiProjectionRejection};
+pub(crate) use ecs::{is_exact_step, validate_mount};
 #[doc(hidden)]
 pub use field::UiField;
 pub use fret_core::TransactionId;

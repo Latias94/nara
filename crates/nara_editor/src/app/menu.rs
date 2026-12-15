@@ -36,6 +36,9 @@ actions! {
     TOOL_SCALE: Scale = 104, "View", "Scale", "Scale", ["R"], "";
     TOOL_BRUSH: Brush = 105, "View", "Brush", "Brush", ["B"], "";
     CMD_FRAME: Frame = 6, "View", "Frame Selection", "Frame", ["F"], "";
+    CMD_TOGGLE_MODE: ToggleMode = 28, "View", "Toggle 2D / 3D", "2D / 3D", [], "";
+    CMD_PROJECTION: ToggleProjection = 29, "View", "Perspective / Orthographic", "", ["P"], "";
+    CMD_GIZMO_SPACE: ToggleSpace = 30, "View", "World / Local Gizmo", "", ["L"], "";
     CMD_TOGGLE_GRID: ToggleGrid = 7, "View", "Toggle Grid", "Grid", [], "";
     CMD_TOGGLE_COLLIDERS: ToggleColliders = 8, "View", "Toggle Colliders", "Colliders", [], "";
     CMD_FLOAT_INSPECTOR: FloatInspector = 18, "View", "Float / Dock Inspector", "", [], "";
@@ -78,8 +81,8 @@ impl ActionDescriptor {
         match self.id {
             CMD_SAVE => idle && ws.has_dirty_documents(),
             CMD_SAVE_UNTITLED | CMD_DISCARD_UNTITLED => idle && ws.untitled_tab().is_some(),
-            CMD_UNDO => session.can_undo(),
-            CMD_REDO => session.can_redo(),
+            CMD_UNDO => ws.documents.undo_status(ws.active_tab().id).available,
+            CMD_REDO => ws.documents.redo_status(ws.active_tab().id).available,
             CMD_DELETE_SELECTION | CMD_FRAME => idle && !session.selection().entities().is_empty(),
             CMD_TRUST => ws.trust != ProjectTrust::Trusted,
             CMD_PLAY | CMD_REFRESH_SCHEMA => {
@@ -172,17 +175,30 @@ pub(super) fn toolbar_items(ws: Option<&Workspace>, grid: bool, colliders: bool)
     }))
 }
 
-pub(super) fn palette_items(query: &str, ws: Option<&Workspace>) -> UiValue {
-    list(ACTIONS.iter().filter_map(|a| {
-        let label = format!("{} · {}", a.group, a.label);
-        label.to_lowercase().contains(query).then(|| {
-            obj([
-                ("id", UiValue::U64(a.id)),
-                ("label", label.into()),
-                ("disabled", UiValue::Bool(!a.enabled(ws))),
-                ("shortcut", a.shortcut().map_or(UiValue::Null, Into::into)),
-            ])
-        })
+pub(super) fn palette_items(
+    index: &mut nara_editor_core::actions::CommandPaletteIndex,
+    query: &str,
+    ws: Option<&Workspace>,
+) -> UiValue {
+    // ACTIONS is a static registry for the lifetime of the shell.
+    let matches = index.search(
+        0,
+        || {
+            ACTIONS
+                .iter()
+                .map(|a| format!("{} · {}", a.group, a.label))
+                .collect()
+        },
+        query,
+    );
+    list(matches.iter().map(|&i| {
+        let a = &ACTIONS[i];
+        obj([
+            ("id", UiValue::U64(a.id)),
+            ("label", format!("{} · {}", a.group, a.label).into()),
+            ("disabled", UiValue::Bool(!a.enabled(ws))),
+            ("shortcut", a.shortcut().map_or(UiValue::Null, Into::into)),
+        ])
     }))
 }
 pub(super) fn tool_to_id(tool: ToolMode) -> u64 {
@@ -274,7 +290,7 @@ mod tests {
             .flat_map(|group| ids(group.as_object().unwrap().get("items").unwrap()))
             .collect();
         assert_eq!(all, menu_ids);
-        assert_eq!(all, ids(&palette_items("", None)));
+        assert_eq!(all, ids(&palette_items(&mut Default::default(), "", None)));
         assert_eq!(
             ids(&toolbar_items(None, true, false)),
             ACTIONS
@@ -311,7 +327,9 @@ mod tests {
         );
         let (_copy, mut ws) = crate::workspace::fixture();
         let undo_disabled = |ws: &Workspace| {
-            palette_items("undo", Some(ws)).as_list().unwrap()[0]
+            palette_items(&mut Default::default(), "undo", Some(ws))
+                .as_list()
+                .unwrap()[0]
                 .as_object()
                 .unwrap()
                 .get("disabled")

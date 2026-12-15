@@ -65,6 +65,7 @@ pub(crate) struct FretOverlay {
     order: Vec<PanelOrder>,
     prepared_frame: Option<RenderFramePacket>,
     cameras: BTreeMap<RenderViewId, ViewCamera>,
+    projected: BTreeMap<UiId, WorldProjection>,
 }
 
 struct RecordedSurface {
@@ -185,6 +186,7 @@ impl FretOverlay {
             order: Vec::new(),
             prepared_frame: None,
             cameras: BTreeMap::new(),
+            projected: BTreeMap::new(),
         }
     }
 }
@@ -217,6 +219,7 @@ impl RenderPass for FretOverlay {
         self.recorded.clear();
         self.touched.clear();
         let surfaces = self.surfaces.borrow();
+        self.projected.retain(|id, _| surfaces.contains_key(id));
         self.gpu.retain(|id, _| {
             surfaces
                 .get(id)
@@ -271,17 +274,32 @@ impl RenderPass for FretOverlay {
             let Some(surface) = surfaces.get_mut(&id) else {
                 continue;
             };
-            let mut mode = surface.mode;
-            if let UiSurfaceMode::WorldSpace3d { transform, .. } = &mut mode {
-                *transform = billboard_transform(
-                    *transform,
-                    surface.world.billboard,
-                    camera.and_then(|camera| camera.billboard),
-                );
-            }
-            let Some(draw) = self.kind.project(mode, context)? else {
-                continue;
+            let (mode, draw) = if let Some(view) = view
+                && matches!(surface.mode, UiSurfaceMode::WorldSpace3d { .. })
+            {
+                let key = WorldProjectionKey {
+                    mode: surface.mode,
+                    view,
+                    billboard: surface.world.billboard,
+                    camera: camera.and_then(|c| c.billboard),
+                    depth: context.view_depth().is_some(),
+                };
+                if let Some(cached) = self.projected.get(&id).filter(|c| c.key == key) {
+                    (cached.mode, cached.draw)
+                } else {
+                    let mut mode = key.mode;
+                    if let UiSurfaceMode::WorldSpace3d { transform, .. } = &mut mode {
+                        *transform = billboard_transform(*transform, key.billboard, key.camera);
+                    }
+                    let draw = self.kind.project(mode, context)?;
+                    self.projected
+                        .insert(id, WorldProjection { key, mode, draw });
+                    (mode, draw)
+                }
+            } else {
+                (surface.mode, self.kind.project(surface.mode, context)?)
             };
+            let Some(draw) = draw else { continue };
             self.touched.push(id);
             let before = native_counts(context.device);
             let gpu = match self.gpu.entry(id) {
@@ -461,6 +479,7 @@ impl RenderPass for FretOverlay {
 
     fn clear_caches(&mut self) {
         self.gpu.clear();
+        self.projected.clear();
         self.pending.clear();
         self.abort_frame();
         if matches!(self.kind, OverlayKind::World) {
@@ -491,6 +510,23 @@ impl FretOverlay {
     }
 }
 
+// Keep one projection per panel. Recheck overlapping cameras and depth attachments
+// independently. Layout, input, uploads and presentation continue to use live state.
+#[derive(PartialEq)]
+struct WorldProjectionKey {
+    mode: UiSurfaceMode,
+    view: ExtractedView,
+    billboard: crate::WorldUiBillboard,
+    camera: Option<BillboardCamera>,
+    depth: bool,
+}
+struct WorldProjection {
+    key: WorldProjectionKey,
+    mode: UiSurfaceMode,
+    draw: Option<DrawSurface>,
+}
+
+#[derive(Clone, Copy)]
 struct DrawSurface {
     surface: UiSurface,
     safe_area: WindowSafeAreaInsets,

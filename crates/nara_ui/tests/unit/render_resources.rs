@@ -200,6 +200,7 @@ fn texture_transaction_keeps_the_warm_pass_and_metadata_on_failure() {
         program: crate::test_bundle(include_bytes!("../fixtures/material_reloaded.fretb")),
         resources: Arc::clone(&staged.snapshot),
     };
+    let old_contract = doc.contract_revision();
     let rejected_patch = replacement(&rejected)
         .validate(&doc, validation, |_| Ok(()))
         .unwrap();
@@ -234,12 +235,14 @@ fn texture_transaction_keeps_the_warm_pass_and_metadata_on_failure() {
     assert_eq!(pixels[0..4], red);
     assert_eq!(pixels[material_pixel..material_pixel + 4], [0, 0, 255, 255]);
 
+    assert_eq!(old_contract, doc.contract_revision());
     let accepted = stage(&gpu, REPLACEMENT_SHADER, vec![image_view(green)], 0.25);
     let accepted_patch = replacement(&accepted)
         .validate(&doc, validation, |_| Ok(()))
         .unwrap();
     gpu.publish_resources(&mut doc, Some(accepted), Some(accepted_patch))
         .unwrap();
+    assert_ne!(old_contract, doc.contract_revision());
     assert_eq!(gpu.renderer.external_texture_count(), 1);
     assert!(gpu.renderer.material_id(ORIGINAL_SHADER).is_none());
     assert!(gpu.renderer.material_id(REPLACEMENT_SHADER).is_some());
@@ -262,4 +265,70 @@ fn texture_transaction_keeps_the_warm_pass_and_metadata_on_failure() {
         pixels[material_pixel..material_pixel + 4],
         [255, 255, 0, 255]
     );
+}
+
+#[test]
+fn deferred_contract_commit_refreshes_projection_and_diagnostics_before_cleanup_returns() {
+    use crate::binding::UiBindable;
+    use crate::{Ui, UiBinding, UiBindingDiagnostics, UiBindingIssue, UiMount, UiPlugin};
+    use nara_app::{App, CoreStage};
+    use nara_ecs::{NonSend, Resource};
+    #[derive(Resource, UiBindable)]
+    struct Label {
+        label: String,
+    }
+    let mut app = App::new();
+    app.add_plugins((nara_asset::AssetPlugin, nara_input::InputPlugin, UiPlugin))
+        .unwrap();
+    app.insert_resource(Label {
+        label: "projected".into(),
+    })
+    .unwrap();
+    let bytes = include_bytes!("../fixtures/control_reload.fretb");
+    let document = UiDocument::from_fretb(bytes, "Hud").unwrap();
+    let id = UiMount::screen(document)
+        .with_binding(UiBinding::resource::<Label>(""))
+        .mount(&mut app)
+        .unwrap();
+    // Simulate renderer publication between Extract and FrameCleanup with no ECS change.
+    app.add_systems(CoreStage::Render, move |host: NonSend<Ui>| {
+        let mut surfaces = host.surfaces.borrow_mut();
+        let surface = surfaces.get_mut(&id).unwrap();
+        let previous = surface.document.contract_revision();
+        let mut program = crate::test_bundle(bytes);
+        Arc::make_mut(&mut program.bindings)
+            .externs
+            .push("label".into());
+        let patch = UiBundlePatch {
+            program,
+            resources: Default::default(),
+        };
+        let validated = patch
+            .validate(&surface.document, validation, |_| Ok(()))
+            .unwrap();
+        validated.commit(&mut surface.document).unwrap();
+        let data = surface.document.data_mut();
+        let path = data.find_path("label").unwrap();
+        assert!(data.set(path, "pending".into()));
+        surface.notify_gpu_contract(previous);
+    })
+    .unwrap();
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let host = app.world().non_send::<Ui>();
+    let document = host.document(id).unwrap();
+    let data = document.data();
+    assert_eq!(
+        data.get(data.find_path("label").unwrap())
+            .and_then(UiValue::as_str),
+        Some("projected")
+    );
+    let diagnostics = app.world().resource::<UiBindingDiagnostics>();
+    assert!(diagnostics.revision >= 2);
+    assert!(
+        !diagnostics
+            .entries
+            .iter()
+            .any(|e| e.issue == UiBindingIssue::MissingAction || e.path == "rows")
+    );
+    assert!(!host.gpu_contract_changed.get());
 }

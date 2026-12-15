@@ -50,15 +50,12 @@ impl EditorApp {
             "nara.scene.menus",
             menu_bar_items(self.workspace.as_ref()),
         );
-        let query = get_str(store, "nara.palette.query")
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
-        set_value(
-            store,
-            "nara.palette.rows",
-            palette_items(&query, self.workspace.as_ref()),
+        let rows = palette_items(
+            &mut self.palette_index,
+            get_str(store, "nara.palette.query").unwrap_or(""),
+            self.workspace.as_ref(),
         );
+        set_value(store, "nara.palette.rows", rows);
 
         if let Some(ws) = &self.workspace {
             let tabs: Vec<_> = ws
@@ -120,13 +117,25 @@ impl EditorApp {
             }
             set_str(store, "nara.status.text", status);
             let sel_len = ws.session().selection().entities().len();
+            let metric = match self.viewport.mode {
+                crate::viewport::ViewportMode::TwoD => format!(
+                    "{} sprites",
+                    self.viewport.stats().extraction.extracted_sprites
+                ),
+                crate::viewport::ViewportMode::ThreeD => {
+                    format!("{} entities", ws.session().preview_scene().entities.len())
+                }
+            };
             set_str(
                 store,
                 "nara.status.metric",
                 format!(
-                    "{sel_len} selected · {} sprites · Undo:{}",
-                    self.viewport.stats().extraction.extracted_sprites,
-                    if ws.session().can_undo() { "yes" } else { "no" }
+                    "{sel_len} selected · {metric} · Undo:{}",
+                    if ws.documents.undo_status(ws.active_tab().id).available {
+                        "yes"
+                    } else {
+                        "no"
+                    }
                 ),
             );
             set_value(
@@ -172,12 +181,7 @@ impl EditorApp {
                     self.dirty_panes = PANE_BITS_ALL;
                     siblings = Self::all_siblings();
                 }
-                self.viewport.sync_scene(
-                    ws.session().preview_scene(),
-                    ws.preview_assets(),
-                    ws.preview_revision(),
-                    ws.session().selection().entities(),
-                );
+                self.viewport.sync_workspace(ws);
             }
             if ui
                 .tree
@@ -186,8 +190,16 @@ impl EditorApp {
             {
                 let _ = ui.layout_with_app(SCENE, input, text, self);
             }
-            if let Some(ws) = &self.workspace {
+            if let Some(ws) = &mut self.workspace {
                 let scale = input.render_surface().scale_factor();
+                if self
+                    .viewport
+                    .cancel_if_resized(&mut ui.tree, self.viewport_node, scale, ws)
+                {
+                    self.viewport.sync_workspace(ws);
+                    self.dirty_panes = PANE_BITS_ALL;
+                }
+                self.viewport.tick_fly(input.delta_seconds);
                 let rendered = self.viewport.render_if_needed(
                     &self.instance,
                     gpu,
@@ -249,7 +261,9 @@ impl EditorApp {
                     self.inspector_panel
                         .sync(&mut ui.store, ws, self.inspector_floating, force)
                 }
-                ASSETS => self.assets_panel.sync(&mut ui.store, ws, force),
+                ASSETS => self
+                    .assets_panel
+                    .sync_mode(&mut ui.store, ws, force, self.viewport.mode),
                 CONSOLE => self
                     .console_panel
                     .sync(&mut ui.store, ws, self.console_floating, force),
@@ -259,6 +273,7 @@ impl EditorApp {
 
         let redraw = if id == SCENE
             && (self.viewport.has_requested_frames()
+                || self.viewport.flying()
                 || self.verify.as_ref().is_some_and(|v| !v.finished()))
         {
             RedrawPolicy::Continuous

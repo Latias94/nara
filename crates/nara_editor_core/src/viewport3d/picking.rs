@@ -118,8 +118,25 @@ pub fn pick_ray_3d<'a>(
     ray: Ray3d,
     candidates: impl IntoIterator<Item = &'a PickCandidate3D>,
 ) -> Option<PickHit3D> {
-    let origin = ray.origin().as_dvec3();
-    let direction = ray.direction().as_dvec3().normalize();
+    pick_wide(
+        ray.origin().as_dvec3().to_array(),
+        ray.direction().as_dvec3().normalize().to_array(),
+        None,
+        candidates,
+    )
+}
+
+pub(super) fn pick_wide<'a>(
+    origin: [f64; 3],
+    direction: [f64; 3],
+    limit: Option<f64>,
+    candidates: impl IntoIterator<Item = &'a PickCandidate3D>,
+) -> Option<PickHit3D> {
+    let [origin, direction] = [origin, direction].map(|xyz| {
+        let mut v = Vec3::ZERO.as_dvec3();
+        [v.x, v.y, v.z] = xyz;
+        v
+    });
     let (distance, entity) = candidates
         .into_iter()
         .filter_map(|candidate| {
@@ -133,6 +150,9 @@ pub fn pick_ray_3d<'a>(
             Some((distance, candidate.entity))
         })
         .min_by(|(a, id_a), (b, id_b)| a.total_cmp(b).then_with(|| id_a.cmp(id_b)))?;
+    if limit.is_some_and(|max| distance > max) {
+        return None;
+    }
     let position = (origin + direction * distance).as_vec3();
     let distance = distance as f32;
     (position.is_finite() && distance.is_finite()).then_some(PickHit3D {

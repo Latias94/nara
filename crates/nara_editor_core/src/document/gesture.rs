@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 use nara_scene::authoring::{SceneDocument, SceneEntity};
 
-use super::{EditorGesture, RowSlot, ScenePatch, SceneProjection};
+use super::{EditorGesture, RowSlot, SceneChangeSet, ScenePatch, SceneProjection};
 use crate::viewport_common::GizmoReservation;
 
 #[derive(Clone)]
@@ -85,12 +85,23 @@ impl ActiveGesture {
         }
     }
 
-    pub(super) fn restore(self, current: &mut SceneDocument, preview: &mut SceneProjection) {
+    pub(super) fn restore(
+        self,
+        current: &mut SceneDocument,
+        preview: &mut SceneProjection,
+    ) -> SceneChangeSet {
         match self.baseline {
-            GestureBaseline::Rows(rows) => preview.replace_rows(current, rows),
+            GestureBaseline::Rows(rows) => {
+                let changes = SceneChangeSet::updates(rows.values().map(|row| row.id));
+                preview.replace_rows(current, rows);
+                changes
+            }
             GestureBaseline::Document { scene, projection } => {
+                let changes =
+                    SceneChangeSet::between(preview.scene(current), projection.scene(&scene));
                 *current = scene;
                 *preview = projection;
+                changes
             }
         }
     }

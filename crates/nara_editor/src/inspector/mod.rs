@@ -22,9 +22,7 @@ use nara_reflect::{
 
 use self::{
     color::ColorSeed,
-    target::{
-        AddComponent, ComponentRemoval, FieldKey, FieldTarget, Selection, agreement, field_value,
-    },
+    target::{AddComponent, ComponentRemoval, FieldKey, FieldTarget, Selection, field_value},
 };
 use crate::{
     panels::{list, obj, set_bool, set_i64, set_str, set_value},
@@ -34,6 +32,8 @@ use crate::{
 #[derive(Clone)]
 struct BoundField {
     target: FieldTarget,
+    shared: Option<ComponentValue>,
+    color_seed: Option<ColorSeed>,
     expected: Vec<Option<ComponentValue>>,
     override_edit: Option<PrefabFieldOverride>,
     kind: FieldWidgetKind,
@@ -189,15 +189,7 @@ impl InspectorPanel {
             set_str(store, "nara.inspector.notice", "");
         }
         self.selection_snapshot = Some(Rc::clone(&selection));
-        let model = if self.pinned && !self.pinned_selection.is_empty() {
-            InspectorModel::new(
-                session.preview_scene(),
-                active_selection,
-                session.registry(),
-            )
-        } else {
-            InspectorModel::for_session(session)
-        };
+        let model = InspectorModel::for_session_targets(session, active_selection);
         let rows_ref = selection.rows(session).unwrap_or_default();
         let single_overrides: Vec<PrefabFieldOverride> = match rows_ref.as_slice() {
             [single] => session.prefab_overrides(single.id),
@@ -312,14 +304,21 @@ impl InspectorPanel {
                             .and_then(|rec| field_value(rec, &field.schema).cloned())
                     })
                     .collect();
-                let agreed = agreement(&expected);
-                let mixed = matches!(agreed, InspectorValue::Mixed);
-                let shared = match &agreed {
-                    InspectorValue::Shared(v) => Some(v),
+                let mixed = field.state.aggregate == nara_editor_core::AggregateState::Mixed;
+                let shared = match &field.value {
+                    InspectorValue::Shared(v) if !mixed => Some(v),
                     _ => None,
                 };
+                let color_seed = ColorSeed::admit(
+                    field
+                        .state
+                        .targets
+                        .iter()
+                        .filter_map(|target| target.persistent_value.as_ref()),
+                    shared,
+                );
                 let (widget_kind, value_text, bool_value, swatch_color, enum_options) =
-                    classify_field(field.schema.shape(), &expected, shared, workspace);
+                    classify_field(field.schema.shape(), color_seed, shared, workspace);
 
                 let field_path = field.schema.path().to_string();
                 let override_edit = single_overrides
@@ -383,6 +382,8 @@ impl InspectorPanel {
                         row_id.clone(),
                         BoundField {
                             target,
+                            shared: shared.cloned(),
+                            color_seed,
                             expected,
                             override_edit,
                             kind: widget_kind,
@@ -476,8 +477,8 @@ impl InspectorPanel {
         let Some(bound) = self.fields.get(row_id).cloned() else {
             return false;
         };
-        let current = match agreement(&bound.expected) {
-            InspectorValue::Shared(ref v) => numeric::displayed(v).unwrap_or(0.0),
+        let current = match &bound.shared {
+            Some(v) => numeric::displayed(v).unwrap_or(0.0),
             _ => 0.0,
         };
         let next_f64 = numeric::range(&bound.target.shape, current)
@@ -619,11 +620,11 @@ impl InspectorPanel {
 
 fn classify_field(
     shape: &ComponentValueShape,
-    expected: &[Option<ComponentValue>],
+    color_seed: Option<ColorSeed>,
     shared: Option<&ComponentValue>,
     workspace: &Workspace,
 ) -> (FieldWidgetKind, String, bool, Color, Vec<String>) {
-    if let Some(seed) = ColorSeed::admit(expected, shared) {
+    if let Some(seed) = color_seed {
         return (
             FieldWidgetKind::Color,
             seed.format_hex_srgb(),
@@ -716,6 +717,12 @@ fn format_field_text(shape: &ComponentValueShape, value: &ComponentValue) -> Str
         ComponentValue::I64(v) => v.to_string(),
         ComponentValue::U64(v) => v.to_string(),
         ComponentValue::F64(v) => v.get().to_string(),
+        ComponentValue::List(values) if matches!(shape, ComponentValueShape::Set { .. }) => {
+            let mut labels: Vec<_> = values.iter().map(format_compact).collect();
+            labels.sort_unstable();
+            format!("[{}]", labels.join(", "))
+        }
+        _ if !value_draft::supported(shape) => format_compact(value),
         _ => value_draft::ValueDraft::from_value(shape, Some(value)).copy_text(),
     }
 }
@@ -811,4 +818,52 @@ fn drafts_are_scoped_and_stale_values_cannot_be_committed() {
     panel.record_text(&mut store, Some(&bound), Some("1.5"));
     assert!(!panel.submit_field(&mut store, &mut ws, &row));
     assert_eq!(panel.draft_count(), 1);
+}
+
+#[test]
+fn inspector_preserves_uniform_tag_sets_in_different_orders() {
+    use nara_reflect::ComponentSchemaVersion;
+    use nara_scene::authoring::SceneEntity;
+    let (_copy, mut ws) = crate::workspace::fixture();
+    let ids = [["z", "a"], ["a", "z"]].map(|tags| {
+        let id = EntityUuid::try_from_uuid(uuid::Uuid::new_v4()).unwrap();
+        let mut row = SceneEntity::new(id, "Tagged");
+        row.components.insert(
+            ComponentTypeId::new("nara.Tags"),
+            nara_scene::authoring::SceneComponent::known(
+                ComponentSchemaVersion::ONE,
+                ComponentValue::List(
+                    tags.into_iter()
+                        .map(|tag| ComponentValue::String(tag.into()))
+                        .collect(),
+                ),
+            ),
+        );
+        assert!(ws.apply(EditorCommand::Create(row)));
+        id
+    });
+    ws.select(ids);
+    let mut store = DataStore::new();
+    let mut panel = InspectorPanel::default();
+    InspectorPanel::seed(&mut store);
+    panel.sync(&mut store, &ws, false, true);
+    let rows = store
+        .get(store.find_path("nara.inspector.rows").unwrap())
+        .unwrap()
+        .as_list()
+        .unwrap();
+    let tags = rows
+        .iter()
+        .filter_map(UiValue::as_object)
+        .find(|row| {
+            row.get("id")
+                .and_then(UiValue::as_str)
+                .is_some_and(|id| id.starts_with("nara.Tags::"))
+        })
+        .unwrap();
+    assert_eq!(tags.get("mixed"), Some(&UiValue::Bool(false)));
+    assert_eq!(
+        tags.get("value_text").and_then(UiValue::as_str),
+        Some(r#"["a", "z"]"#)
+    );
 }

@@ -468,3 +468,144 @@ fn extracted_camera_matches_logical_picking_after_dpi_rounding() {
         }
     }
 }
+
+#[test]
+fn incremental_preview_only_reads_delta_rows_and_preserves_surviving_children() {
+    let [parent, child, other, new] = [1, 2, 3, 4].map(entity_id);
+    let spatial = |id, position| {
+        let mut row = SceneEntity::new(id, "Spatial");
+        row.set(&Transform3d {
+            translation: position,
+            ..Transform3d::IDENTITY
+        })
+        .unwrap();
+        row
+    };
+    let mut nested = spatial(child, Vec3::Y);
+    nested.parent = Some(parent);
+    let mut doc = document(vec![
+        spatial(parent, Vec3::X),
+        nested,
+        spatial(other, Vec3::Z),
+    ]);
+    let mut scene = PreviewScene::new().unwrap();
+    let assets = PreviewAssets::default();
+    scene.install_document(&doc, Some(&assets)).unwrap();
+    let child_entity = scene.entities[&child];
+    let position = |scene: &PreviewScene, id| Vec3::from(scene.world_3d(id).unwrap().translation);
+    assert_eq!(position(&scene, child), Vec3::X + Vec3::Y);
+    // A sentinel change outside the delta must not be decoded or applied.
+    doc.entities[2] = spatial(other, Vec3::Z * 10.);
+    doc.entities[0] = spatial(parent, Vec3::X * 2.);
+    scene
+        .install_changes(
+            &doc,
+            &assets,
+            &SceneChangeSet {
+                updated: vec![parent],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(position(&scene, child), Vec3::X * 2. + Vec3::Y);
+    assert_eq!(position(&scene, other), Vec3::Z);
+    doc.entities.remove(0);
+    doc.entities[0].parent = Some(new);
+    doc.entities.push(spatial(new, Vec3::NEG_X));
+    scene
+        .install_changes(
+            &doc,
+            &assets,
+            &SceneChangeSet {
+                added: vec![new],
+                updated: vec![child],
+                removed: vec![parent],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(scene.entities[&child], child_entity);
+    assert_eq!(position(&scene, child), Vec3::NEG_X + Vec3::Y);
+    assert!(scene.world_3d(parent).is_none());
+    assert_eq!(scene.visible_3d().count(), 3);
+    let frame = scene.runtime.world().resource::<RealTime>().frame;
+    scene
+        .install_changes(&doc, &assets, &SceneChangeSet::default())
+        .unwrap();
+    assert_eq!(scene.runtime.world().resource::<RealTime>().frame, frame);
+    scene
+        .install_changes(
+            &doc,
+            &assets,
+            &SceneChangeSet {
+                structural_reset: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(position(&scene, other), Vec3::Z * 10.);
+}
+
+#[test]
+fn authored_complex_collider_bounds_include_offsets_and_scaled_heights() {
+    let bounds = |source: Collider3dSource| {
+        let mut row = SceneEntity::new(entity_id(1), "geometry");
+        row.set(&source).unwrap();
+        SpatialMarker::read(&row).unwrap().bounds
+    };
+    for shape in ["trimesh", "convex_hull"] {
+        let mut c = Collider3dSource {
+            shape: shape.into(),
+            vertices: vec![
+                Vec3::new(4., 2., 3.),
+                Vec3::new(6., 2., 3.),
+                Vec3::new(4., 5., 3.),
+                Vec3::new(4., 2., 7.),
+            ],
+            ..Default::default()
+        };
+        c.indices.0 = vec![0, 1, 2, 0, 2, 3];
+        let b = bounds(c);
+        assert_eq!(b.min(), Vec3::new(4., 2., 3.));
+        assert_eq!(b.max(), Vec3::new(6., 5., 7.));
+    }
+    let mut c = Collider3dSource {
+        shape: "heightfield".into(),
+        heightfield_rows: 2,
+        heightfield_columns: 2,
+        heightfield_scale: Vec3::new(4., 3., 6.),
+        ..Default::default()
+    };
+    c.heights.0 = vec![2., 3., -1., 4.];
+    let b = bounds(c);
+    assert_eq!(b.min(), Vec3::new(-2., -3., -3.));
+    assert_eq!(b.max(), Vec3::new(2., 12., 3.));
+}
+
+#[test]
+fn spatial_only_components_select_3d_mode() {
+    use nara_reflect::{ComponentSchemaVersion, ComponentTypeId, ComponentValue};
+    for component in [
+        "nara.RigidBody3d",
+        "nara.Billboard3dSource",
+        "nara.WorldUi3d",
+        "nara.Light3d",
+        "nara.SpotLight",
+        "nara.Decal3dSource",
+        "nara.PointLight2d",
+        "nara.SpriteSource",
+    ] {
+        let mut row = SceneEntity::new(entity_id(1), "marker");
+        row.components.insert(
+            ComponentTypeId::new(component),
+            nara_scene::authoring::SceneComponent::known(
+                ComponentSchemaVersion::ONE,
+                ComponentValue::Bool(true),
+            ),
+        );
+        assert_eq!(
+            is_3d(&row),
+            !matches!(component, "nara.PointLight2d" | "nara.SpriteSource")
+        );
+    }
+}

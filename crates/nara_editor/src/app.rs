@@ -99,6 +99,7 @@ pub struct EditorApp {
     inspector_floating: bool,
     console_floating: bool,
     palette_open: bool,
+    palette_index: nara_editor_core::actions::CommandPaletteIndex,
     pending_close: Option<close::PendingClose>,
     file_dialog: Option<files::FileDialog>,
     proposal_review: Option<proposals::ProposalReview>,
@@ -126,7 +127,7 @@ impl EditorApp {
         };
         let mut viewport = EditorViewport::new()?;
         if let Some(ws) = &workspace {
-            viewport.detect_scene_mode(ws.session().document().scene());
+            viewport.detect_scene_mode(ws.session().preview_scene());
             viewport.sync_scene(
                 ws.session().preview_scene(),
                 ws.preview_assets(),
@@ -152,6 +153,11 @@ impl EditorApp {
         let (mut scene, scene_mount) =
             mount_pane_surface(blueprint.clone(), "ScenePane", scene_store, text)?;
         let viewport_node = find_key(&scene, "viewport")?;
+        let mut target = fret_core::input::DropTarget::default();
+        target.accepts.push(fret_core::input::DragKindId(
+            crate::panels::assets::ASSET_DRAG_KIND as u32,
+        ));
+        scene.tree.set_drop_target(viewport_node, Some(target));
 
         // 2. Hierarchy pane
         let mut hierarchy_store = DataStore::new();
@@ -205,7 +211,7 @@ impl EditorApp {
         if let Some(ws) = &mut workspace {
             hierarchy_panel.sync(&mut hierarchy.store, ws, true);
             inspector_panel.sync(&mut inspector.store, ws, false, true);
-            assets_panel.sync(&mut assets.store, ws, true);
+            assets_panel.sync_mode(&mut assets.store, ws, true, viewport.mode);
             console_panel.sync(&mut console.store, ws, false, true);
         }
 
@@ -229,6 +235,7 @@ impl EditorApp {
             inspector_floating: false,
             console_floating: false,
             palette_open: false,
+            palette_index: Default::default(),
             pending_close: None,
             file_dialog: None,
             proposal_review: None,
@@ -432,10 +439,13 @@ impl HostApp for EditorApp {
 
     fn presented(
         &mut self,
-        _surface: SurfaceId,
+        surface: SurfaceId,
         _window: HostWindowId,
         _stats: FrameStats,
     ) -> Vec<HostCommand> {
+        if surface == SCENE {
+            self.viewport.presented();
+        }
         Vec::new()
     }
 
@@ -447,6 +457,14 @@ impl HostApp for EditorApp {
         let Some(items) = self.dock_items else {
             return;
         };
+        // A dock frame can be presented while a different pane has keyboard focus.
+        if surface
+            .layout()
+            .all_panes()
+            .any(|pane| pane.item == items.scene)
+        {
+            self.viewport.presented();
+        }
         let mut commands = Vec::new();
         let next_inspector = docking::is_pane_floating(surface, items.inspector);
         if std::mem::replace(&mut self.inspector_floating, next_inspector) != next_inspector {
@@ -514,7 +532,11 @@ pub(crate) fn seed_scene_store(store: &mut DataStore) {
     set_value(store, "nara.status.frame", UiValue::F64(0.0));
     set_bool(store, "nara.palette.open", false);
     set_str(store, "nara.palette.query", "");
-    set_value(store, "nara.palette.rows", palette_items("", None));
+    set_value(
+        store,
+        "nara.palette.rows",
+        palette_items(&mut Default::default(), "", None),
+    );
     set_bool(store, "nara.close.open", false);
     set_str(store, "nara.close.title", "");
     set_str(store, "nara.close.detail", "");

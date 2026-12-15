@@ -7,13 +7,11 @@ const CHANNELS: [&str; 4] = ["r", "g", "b", "a"];
 pub(crate) struct ColorSeed(Option<[f64; 4]>);
 
 impl ColorSeed {
-    pub fn admit(
-        values: &[Option<ComponentValue>],
+    pub fn admit<'a>(
+        mut values: impl Iterator<Item = &'a ComponentValue>,
         shared: Option<&ComponentValue>,
     ) -> Option<Self> {
         values
-            .iter()
-            .flatten()
             .all(|value| unit_channels(value).is_some())
             .then(|| Self(shared.and_then(unit_channels)))
     }

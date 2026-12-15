@@ -1,0 +1,404 @@
+use super::*;
+use nara_core::{Aabb3d, Mat4, Quat};
+use nara_editor_core::viewport3d::{
+    AngleSnap, Gizmo3d, GizmoDrag3d, GizmoGeometry3d, GizmoMode3d, GizmoSpace, PickCandidate3D,
+    PlacementPreview3D, ScaleSnap, pick_box_3d,
+};
+use nara_editor_gizmo::{
+    DepthMode3d, GizmoVisual3d, OverlayFrame3d, OverlayGrid3d, OverlayPrimitive3d,
+    collider_3d_primitives, gizmo_3d_primitives, light_3d_primitives,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Layout {
+    pub origin: Vec2,
+    pub size: PanelSize,
+    pub scale: f32,
+}
+impl Layout {
+    pub fn read(tree: &UiTree, node: NodeId, scale: f32) -> Option<Self> {
+        let b = tree.bounds(node)?;
+        Some(Self {
+            origin: Vec2::new(b.x, b.y),
+            size: PanelSize::new(b.width, b.height)?,
+            scale,
+        })
+    }
+    pub fn local(self, point: [f32; 2]) -> PanelPoint {
+        PanelPoint(Vec2::from_array(point) - self.origin)
+    }
+}
+
+/// Only promoted by the host after the scene surface actually reached the screen.
+pub(super) struct Snapshot {
+    pub stamp: PreviewStamp,
+    pub camera: ViewportCamera3D,
+    pub mode: ViewportMode,
+    pub layout: Layout,
+    pub selection: Vec<EntityUuid>,
+    pub tool: ToolMode,
+    pub candidates: Vec<PickCandidate3D>,
+    pub gizmo: Option<(Gizmo3d, GizmoGeometry3d)>,
+}
+
+impl Snapshot {
+    pub fn select(&self, start: PanelPoint, end: PanelPoint, additive: bool) -> Vec<EntityUuid> {
+        let hits = if start.0.distance_squared(end.0) < 9. {
+            self.camera
+                .pick(end, &self.candidates)
+                .map(|hit| hit.entity)
+                .into_iter()
+                .collect()
+        } else {
+            pick_box_3d(self.camera, start, end, &self.candidates)
+        };
+        if !additive {
+            return hits;
+        }
+        let mut selection = self.selection.clone();
+        for hit in hits {
+            if let Some(index) = selection.iter().position(|id| *id == hit) {
+                selection.remove(index);
+            } else {
+                selection.push(hit);
+            }
+        }
+        selection
+    }
+}
+
+impl EditorViewport {
+    pub(super) fn snapshot(&self, session: &EditorSession, layout: Layout) -> Option<Snapshot> {
+        let spatial = self.mode == ViewportMode::ThreeD;
+        let active = match self.drag.as_ref().map(|d| &d.action) {
+            Some(DragAction::Spatial(drag)) => Some(drag.drag.handle()),
+            _ => None,
+        };
+        let gizmo = spatial
+            .then(|| self.gizmo_3d(session))
+            .flatten()
+            .and_then(|g| Some((g, g.geometry(&self.camera_3d, None, active)?)));
+        let candidates = if spatial {
+            self.scene
+                .visible_3d()
+                .filter_map(|(id, marker, world)| PickCandidate3D::new(id, marker.bounds, world))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(Snapshot {
+            stamp: self.last_revision?,
+            camera: self.camera_3d,
+            mode: self.mode,
+            layout,
+            selection: session.selection().entities().to_vec(),
+            tool: self.tool,
+            candidates,
+            gizmo,
+        })
+    }
+
+    pub fn presented(&mut self) {
+        if let Some(snapshot) = self.pending_snapshot.take() {
+            self.presented_snapshot = Some(snapshot);
+        }
+    }
+
+    pub fn toggle_projection(&mut self) -> bool {
+        if self.mode != ViewportMode::ThreeD || self.drag.is_some() {
+            return false;
+        }
+        let next = match self.camera_3d.projection() {
+            ViewportProjection3D::Perspective { near, .. } => ViewportProjection3D::Orthographic {
+                near,
+                far: 100000.,
+                vertical_size: 1.,
+            },
+            ViewportProjection3D::Orthographic { .. } => ViewportProjection3D::default(),
+        };
+        if self.camera_3d.set_projection(next).is_none() {
+            return false;
+        }
+        self.dirty = true;
+        true
+    }
+
+    pub fn toggle_space(&mut self) -> bool {
+        if self.mode != ViewportMode::ThreeD || self.drag.is_some() {
+            return false;
+        }
+        let space = self.space();
+        self.manual_space = Some(match space {
+            GizmoSpace::Local => GizmoSpace::World,
+            GizmoSpace::World => GizmoSpace::Local,
+        });
+        self.dirty = true;
+        true
+    }
+    fn space(&self) -> GizmoSpace {
+        self.manual_space
+            .unwrap_or(if self.tool == ToolMode::Scale {
+                GizmoSpace::Local
+            } else {
+                GizmoSpace::World
+            })
+    }
+
+    pub(super) fn spatial_start(&mut self, ws: &mut Workspace, point: PanelPoint) -> Start {
+        let Some(frame) = self.presented_snapshot.as_ref() else {
+            self.request_frames(1);
+            return Start::Rejected;
+        };
+        if frame.mode != self.mode
+            || frame.stamp != ws.preview_revision()
+            || Some(frame.stamp) != self.last_revision
+            || frame.tool != self.tool
+            || frame.selection != ws.session().selection().entities()
+            || frame
+                .gizmo
+                .as_ref()
+                .is_some_and(|(g, _)| g.space() != self.space())
+        {
+            self.request_frames(1);
+            return Start::Rejected;
+        }
+        let Some((gizmo, geometry)) = &frame.gizmo else {
+            return Start::Miss;
+        };
+        let Some(handle) = gizmo.hit_geometry(&frame.camera, point, geometry) else {
+            return Start::Miss;
+        };
+        let Some(drag) = GizmoDrag3d::begin(*gizmo, &frame.camera, handle, point) else {
+            return Start::Rejected;
+        };
+        let id = ws.active_tab().id;
+        match GizmoSelection3d::begin_in_workspace(&mut ws.documents, id, *gizmo, |p| {
+            self.scene.world_3d(p)
+        }) {
+            Ok(Some(selection)) => {
+                self.camera_3d = frame.camera;
+                Start::Started(DragAction::Spatial(Box::new(SpatialDrag {
+                    drag,
+                    selection,
+                    layout: frame.layout,
+                })))
+            }
+            Ok(None) => Start::Rejected,
+            Err(error) => {
+                ws.warn(error.to_string());
+                Start::Rejected
+            }
+        }
+    }
+
+    pub fn place_asset(
+        &mut self,
+        ws: &mut Workspace,
+        path: nara_core::vfs::VfsPath,
+        point: Option<PanelPoint>,
+        snap: bool,
+    ) -> bool {
+        if self.drag.is_some() {
+            return false;
+        }
+        if self.mode == ViewportMode::TwoD {
+            let center = point
+                .and_then(|p| self.camera_2d.panel_to_world(p))
+                .unwrap_or(self.camera_2d.center());
+            return ws.create(center.0, Some(path), None).is_some();
+        }
+        let Some(frame) = self.presented_snapshot.as_ref().filter(|s| {
+            s.stamp == ws.preview_revision() && s.mode == self.mode && Some(s.layout) == self.layout
+        }) else {
+            self.request_frames(1);
+            return false;
+        };
+        let cursor = point.unwrap_or(PanelPoint(frame.camera.panel_size().as_vec2() * 0.5));
+        let Some(preview) = PlacementPreview3D::project(
+            frame.camera,
+            cursor,
+            None,
+            GridSnap::new(1.).filter(|_| snap),
+        ) else {
+            ws.warn("Point the camera at the ground to place a 3D asset.");
+            return false;
+        };
+        match ws.place_3d(&path, preview) {
+            Ok(()) => true,
+            Err(error) => {
+                ws.warn(error.to_string());
+                false
+            }
+        }
+    }
+
+    pub fn toggle_mode(&mut self) {
+        if self.drag.is_some() {
+            return;
+        }
+        self.mode = match self.mode {
+            ViewportMode::TwoD => ViewportMode::ThreeD,
+            ViewportMode::ThreeD => ViewportMode::TwoD,
+        };
+        self.manual_mode = true;
+        self.dirty = true;
+    }
+
+    pub(super) fn frame_3d(&mut self, selection: &[EntityUuid]) {
+        let points = self
+            .scene
+            .visible_3d()
+            .filter(|(id, _, _)| selection.is_empty() || selection.contains(id))
+            .filter_map(|(_, marker, world)| marker.bounds.transformed(world))
+            .flat_map(|bounds| [bounds.min(), bounds.max()]);
+        if let Some(bounds) = Aabb3d::from_points(points)
+            && self.camera_3d.frame_bounds(bounds).is_some()
+        {
+            self.dirty = true;
+        }
+    }
+
+    pub fn pick_3d(&self, point: PanelPoint) -> Option<EntityUuid> {
+        let frame = self
+            .presented_snapshot
+            .as_ref()
+            .filter(|s| s.mode == ViewportMode::ThreeD)?;
+        frame
+            .camera
+            .pick(point, &frame.candidates)
+            .map(|hit| hit.entity)
+    }
+
+    pub(super) fn gizmo_3d(&self, session: &EditorSession) -> Option<Gizmo3d> {
+        let mode = match self.tool {
+            ToolMode::Move => GizmoMode3d::Translate,
+            ToolMode::Rotate => GizmoMode3d::Rotate,
+            ToolMode::Scale => GizmoMode3d::Scale,
+            _ => return None,
+        };
+        let active = session.selection().active()?;
+        self.scene.marker(active)?;
+        let world = self.scene.visible_pose(active)?;
+        let space = self.space();
+        let rotation = if space == GizmoSpace::Local {
+            let rows = &session.preview_scene().entities;
+            let row = &rows[rows.binary_search_by_key(&active, |row| row.id).ok()?];
+            let local = row
+                .typed::<nara_scene::spatial::Transform3d>()
+                .ok()?
+                .unwrap_or_default();
+            let parent = match row.parent {
+                Some(p) => self.scene.world_3d(p)?,
+                None => nara_core::Affine3A::IDENTITY,
+            };
+            if mode == GizmoMode3d::Scale {
+                return Gizmo3d::local_scale(world.translation.into(), parent, local.orientation());
+            }
+            nara_scene::spatial::Transform3d::try_from_affine(parent)?.orientation()
+                * local.orientation()
+        } else {
+            Quat::IDENTITY
+        };
+        Gizmo3d::new(world.translation.into(), rotation, space, mode)
+    }
+
+    pub(super) fn overlay_3d(&mut self, snapshot: &Snapshot) -> OverlayFrame3d {
+        let mut frame = OverlayFrame3d {
+            grid: self.show_grid.then(OverlayGrid3d::default),
+            ..Default::default()
+        };
+        let selected: std::collections::HashSet<_> = snapshot.selection.iter().copied().collect();
+        self.visible_spatial_count = 0;
+        for (id, marker, world) in self.scene.visible_3d() {
+            self.visible_spatial_count += 1;
+            let bounds = marker.bounds;
+            let is_selected = selected.contains(&id);
+            let stroke = if is_selected {
+                OverlayStroke::new(Color::rgb(1.0, 0.65, 0.12), 2.5)
+            } else {
+                OverlayStroke::new(Color::rgb(0.37, 0.66, 0.89), 1.5)
+            };
+            if let Some(light) = marker.light(world, is_selected) {
+                frame
+                    .primitives
+                    .extend(light_3d_primitives(light, DepthMode3d::DepthTested));
+                if !is_selected {
+                    continue;
+                }
+            }
+            if self.show_colliders
+                && let Some(collider) = marker.collider
+            {
+                let stroke = if is_selected {
+                    stroke
+                } else {
+                    OverlayStroke::new(Color::rgb(0.22, 0.84, 0.53), 1.75)
+                };
+                frame.primitives.extend(collider_3d_primitives(
+                    world,
+                    collider,
+                    stroke,
+                    DepthMode3d::DepthTested,
+                ));
+                continue;
+            }
+            frame.primitives.push(OverlayPrimitive3d::BoxWire {
+                min: bounds.min(),
+                max: bounds.max(),
+                transform: Mat4::from(world),
+                stroke,
+                depth: DepthMode3d::DepthTested,
+            });
+        }
+        if let Some((_, geometry)) = &snapshot.gizmo {
+            frame.primitives.extend(gizmo_3d_primitives(
+                geometry
+                    .handles
+                    .iter()
+                    .copied()
+                    .map(GizmoVisual3d::axis_colored),
+                0.25,
+            ));
+        }
+        frame
+    }
+}
+
+pub(super) struct SpatialDrag {
+    pub(super) layout: Layout,
+    pub(super) drag: nara_editor_core::viewport3d::GizmoDrag3d,
+    pub(super) selection: nara_editor_core::viewport3d::GizmoSelection3d,
+}
+
+impl SpatialDrag {
+    pub(super) fn sample(
+        &mut self,
+        workspace: &mut Workspace,
+        point: PanelPoint,
+        snapping: bool,
+    ) -> bool {
+        let snap = if snapping {
+            GizmoSnap {
+                grid: GridSnap::new(1.0),
+                angle: AngleSnap::from_degrees(15.0),
+                scale: ScaleSnap::new(0.1),
+            }
+        } else {
+            GizmoSnap::default()
+        };
+        let Some(delta) = self.drag.update(point, snap) else {
+            return false;
+        };
+        let document = workspace.active_tab().id;
+        match self
+            .selection
+            .apply_in_workspace(&mut workspace.documents, document, delta)
+        {
+            Ok(changed) => changed,
+            Err(error) => {
+                workspace.warn(error.to_string());
+                false
+            }
+        }
+    }
+}
