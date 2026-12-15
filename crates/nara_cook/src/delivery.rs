@@ -647,7 +647,7 @@ pub fn cook_capture_archive(
         .delivery
         .get_or_insert_with(ProjectDelivery::default);
     profile.scenes = vec![DeliveryAsset::Id(scene)];
-    let session = AuthoringSession::from_manifest(&project, manifest)?;
+    let session = AuthoringSession::with_policy(&project, manifest, default_importers()?, trust)?;
     let manifest = session.manifest();
     let mut cooker = prepare(
         &session,
@@ -690,8 +690,12 @@ fn cook_with_policy(
 ) -> Result<DeliveryReport, DeliveryError> {
     let project = project.canonicalize()?;
     check_stop(&mut stop)?;
-    let session =
-        AuthoringSession::with_importers(&project, read_manifest_config(&project)?, importers)?;
+    let session = AuthoringSession::with_policy(
+        &project,
+        read_manifest_config(&project)?,
+        importers,
+        policy.trust,
+    )?;
     let manifest = session.manifest();
     let profile = manifest
         .delivery
@@ -775,7 +779,7 @@ pub fn export_project_for_target_with_importers(
     let project = project.canonicalize()?;
     check_export_stop(&mut stop)?;
     let session =
-        AuthoringSession::with_importers(&project, read_manifest_config(&project)?, importers)?;
+        AuthoringSession::with_policy(&project, read_manifest_config(&project)?, importers, trust)?;
     let manifest = session.manifest();
     let profile = manifest
         .delivery

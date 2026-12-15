@@ -21,6 +21,7 @@ use super::{LiveEntityAddress, SceneInstanceId, SceneManager};
 pub mod live;
 #[cfg(any(feature = "serde", feature = "postcard"))]
 mod request_decode;
+pub mod script_host;
 mod transforms;
 
 use crate::spatial::{Transform2d, Transform3d};
@@ -35,6 +36,9 @@ pub struct RuntimeBridgeLimits {
     pub max_batch_ops: u32,
     pub max_page_size: u32,
     pub max_bulk_transforms: u32,
+    /// Local scheduling policy. It is never negotiated by a remote client.
+    #[cfg_attr(any(feature = "serde", feature = "postcard"), serde(skip))]
+    pub script: script_host::ScriptStepLimits,
 }
 
 impl Default for RuntimeBridgeLimits {
@@ -43,6 +47,7 @@ impl Default for RuntimeBridgeLimits {
             max_batch_ops: 256,
             max_page_size: 256,
             max_bulk_transforms: MAX_BULK_TRANSFORMS,
+            script: Default::default(),
         }
     }
 }
@@ -316,22 +321,29 @@ pub fn execute_runtime_batch(
     world: &mut World,
     request: RuntimeBatchRequest,
 ) -> RuntimeBatchResponse {
-    execute_bounded(world, request, |_| true)
+    execute_metered(
+        world,
+        request,
+        &mut ResponseBudget(MAX_RUNTIME_BRIDGE_RESPONSE_BYTES),
+        None,
+        |_| true,
+    )
 }
 
-fn execute_bounded(
+fn execute_metered(
     world: &mut World,
     request: RuntimeBatchRequest,
+    budget: &mut ResponseBudget,
+    grants: Option<&script_host::ScriptGrantRequirements>,
     mut measure: impl FnMut(&RuntimeOpResult) -> bool,
 ) -> RuntimeBatchResponse {
     let mut error = check_request(world, &request).err();
     let mut results = Vec::new();
-    let mut budget = ResponseBudget(MAX_RUNTIME_BRIDGE_RESPONSE_BYTES);
     if error.is_none() {
         for operation in request.operations {
             let measured = budget.reserve::<RuntimeOpResult>(1).and_then(|()| {
                 check_stamp(world, request.session, request.expected_revision)
-                    .and_then(|limits| execute_operation(world, limits, operation, &mut budget))
+                    .and_then(|limits| execute_operation(world, limits, operation, budget, grants))
             });
             let result = match measured {
                 Err(RuntimeBridgeError::ResponseBudgetExceeded) => {
@@ -523,6 +535,7 @@ fn execute_operation(
     limits: RuntimeBridgeLimits,
     operation: RuntimeOp,
     budget: &mut ResponseBudget,
+    grants: Option<&script_host::ScriptGrantRequirements>,
 ) -> Result<RuntimeOpResult, RuntimeBridgeError> {
     let capabilities = world
         .get_resource::<RuntimeCapabilities>()
@@ -558,7 +571,24 @@ fn execute_operation(
             budget,
         )?,
         RuntimeOp::ReadComponent { target, component } => {
-            let value = capabilities.read_component(world, resolve(world, target)?, &component)?;
+            let entity = resolve(world, target)?;
+            let value = match grants
+                .and_then(|g| g.components.get(&component))
+                .map(|p| &p.read)
+            {
+                Some(FieldScope::AllowList(paths)) => ComponentValue::Map(
+                    paths
+                        .iter()
+                        .map(|path| {
+                            Ok((
+                                path.to_string(),
+                                capabilities.read_field(world, entity, &component, path)?,
+                            ))
+                        })
+                        .collect::<Result<_, RuntimeAccessError>>()?,
+                ),
+                _ => capabilities.read_component(world, entity, &component)?,
+            };
             budget.reserve_value(&value)?;
             RuntimeOpResult::Value(value)
         }
@@ -735,14 +765,34 @@ pub fn execute_runtime_batch_json(
     world: &mut World,
     request_json: &[u8],
 ) -> Result<Vec<u8>, RuntimeBridgeCodecError> {
+    execute_json_metered(
+        world,
+        request_json,
+        &mut ResponseBudget(MAX_RUNTIME_BRIDGE_RESPONSE_BYTES),
+        None,
+        MAX_RUNTIME_BRIDGE_RESPONSE_BYTES,
+    )
+}
+
+#[cfg(feature = "serde")]
+fn execute_json_metered(
+    world: &mut World,
+    request_json: &[u8],
+    memory: &mut ResponseBudget,
+    grants: Option<&script_host::ScriptGrantRequirements>,
+    maximum: usize,
+) -> Result<Vec<u8>, RuntimeBridgeCodecError> {
     use nara_reflect::runtime_wire::{decode_json_seed, encode_json_to_writer};
 
     check_request_size(request_json)?;
     let request = decode_json_seed(request_json, request_decode::RequestSeed::new(world))
         .map_err(|error| RuntimeBridgeCodecError::Decode(error.to_string()))?;
-    let mut budget = wire::EncodedBudget::new();
+    let mut budget = wire::EncodedBudget::new(maximum);
+    if budget.exhausted {
+        return Err(RuntimeBridgeCodecError::ResponseTooLarge);
+    }
     let mut encode_error = None;
-    let response = execute_bounded(world, request, |result| {
+    let response = execute_metered(world, request, memory, grants, |result| {
         budget.reserve_separator();
         if !budget.exhausted
             && let Err(error) = encode_json_to_writer(&mut budget, result)
@@ -759,7 +809,7 @@ pub fn execute_runtime_batch_json(
     if response.error == Some(RuntimeBridgeError::ResponseBudgetExceeded) {
         return Err(RuntimeBridgeCodecError::ResponseTooLarge);
     }
-    let mut output = wire::ResponseWriter::default();
+    let mut output = wire::FrameWriter::new(maximum);
     let result = encode_json_to_writer(&mut output, &response);
     output.finish(result)
 }
@@ -769,6 +819,23 @@ pub fn execute_runtime_batch_json(
 pub fn execute_runtime_batch_postcard(
     world: &mut World,
     request_bytes: &[u8],
+) -> Result<Vec<u8>, RuntimeBridgeCodecError> {
+    execute_postcard_metered(
+        world,
+        request_bytes,
+        &mut ResponseBudget(MAX_RUNTIME_BRIDGE_RESPONSE_BYTES),
+        None,
+        MAX_RUNTIME_BRIDGE_RESPONSE_BYTES,
+    )
+}
+
+#[cfg(feature = "postcard")]
+fn execute_postcard_metered(
+    world: &mut World,
+    request_bytes: &[u8],
+    memory: &mut ResponseBudget,
+    grants: Option<&script_host::ScriptGrantRequirements>,
+    maximum: usize,
 ) -> Result<Vec<u8>, RuntimeBridgeCodecError> {
     use nara_reflect::runtime_wire::{decode_postcard_seed, encode_postcard_to_writer};
 
@@ -781,9 +848,12 @@ pub fn execute_runtime_batch_postcard(
             "trailing bytes after the batch".into(),
         ));
     }
-    let mut budget = wire::EncodedBudget::new();
+    let mut budget = wire::EncodedBudget::new(maximum);
+    if budget.exhausted {
+        return Err(RuntimeBridgeCodecError::ResponseTooLarge);
+    }
     let mut encode_error = None;
-    let response = execute_bounded(world, request, |result| {
+    let response = execute_metered(world, request, memory, grants, |result| {
         budget.reserve_separator();
         if !budget.exhausted
             && let Err(error) = encode_postcard_to_writer(result, &mut budget)
@@ -800,7 +870,7 @@ pub fn execute_runtime_batch_postcard(
     if response.error == Some(RuntimeBridgeError::ResponseBudgetExceeded) {
         return Err(RuntimeBridgeCodecError::ResponseTooLarge);
     }
-    let mut output = wire::ResponseWriter::default();
+    let mut output = wire::FrameWriter::new(maximum);
     let result = encode_postcard_to_writer(&response, &mut output).map(|_| ());
     output.finish(result)
 }
@@ -816,8 +886,7 @@ mod wire {
 
     use super::{
         BTreeMap, ComponentTypeId, ComponentValue, ComponentValueDecodeBudget, LiveEntityAddress,
-        MAX_BULK_TRANSFORMS, MAX_REQUIRED_COMPONENTS, MAX_RUNTIME_BRIDGE_RESPONSE_BYTES,
-        RuntimeBridgeCodecError, RuntimeOp,
+        MAX_BULK_TRANSFORMS, MAX_REQUIRED_COMPONENTS, RuntimeBridgeCodecError, RuntimeOp,
     };
 
     pub(super) const MAX_WIRE_OPERATIONS: usize = 4_096;
@@ -1087,6 +1156,7 @@ mod wire {
     }
 
     pub(super) struct EncodedBudget {
+        maximum: usize,
         bytes: usize,
         pub(super) exhausted: bool,
     }
@@ -1095,15 +1165,16 @@ mod wire {
         const ENVELOPE_OVERHEAD: usize = 512;
         const ITEM_OVERHEAD: usize = 1;
 
-        pub(super) const fn new() -> Self {
+        pub(super) const fn new(maximum: usize) -> Self {
             Self {
+                maximum,
                 bytes: Self::ENVELOPE_OVERHEAD,
-                exhausted: false,
+                exhausted: maximum < Self::ENVELOPE_OVERHEAD,
             }
         }
 
         pub(super) fn reserve_separator(&mut self) {
-            if self.bytes.saturating_add(Self::ITEM_OVERHEAD) > MAX_RUNTIME_BRIDGE_RESPONSE_BYTES {
+            if self.bytes.saturating_add(Self::ITEM_OVERHEAD) > self.maximum {
                 self.exhausted = true;
             } else {
                 self.bytes += Self::ITEM_OVERHEAD;
@@ -1113,9 +1184,9 @@ mod wire {
 
     impl io::Write for EncodedBudget {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > MAX_RUNTIME_BRIDGE_RESPONSE_BYTES - self.bytes {
+            if bytes.len() > self.maximum - self.bytes {
                 self.exhausted = true;
-                return Err(io::Error::other("response byte limit exceeded"));
+                return Err(io::Error::other("frame byte limit exceeded"));
             }
             self.bytes += bytes.len();
             Ok(bytes.len())
@@ -1126,13 +1197,25 @@ mod wire {
         }
     }
 
-    #[derive(Default)]
-    pub(super) struct ResponseWriter {
+    pub(super) struct FrameWriter {
+        maximum: usize,
         bytes: Vec<u8>,
         too_large: bool,
     }
 
-    impl ResponseWriter {
+    impl FrameWriter {
+        pub(super) fn new(maximum: usize) -> Self {
+            Self {
+                maximum,
+                bytes: Vec::new(),
+                too_large: false,
+            }
+        }
+
+        pub(super) fn as_bytes(&self) -> &[u8] {
+            &self.bytes
+        }
+
         pub(super) fn finish(
             self,
             result: Result<(), impl fmt::Display>,
@@ -1145,11 +1228,11 @@ mod wire {
         }
     }
 
-    impl io::Write for ResponseWriter {
+    impl io::Write for FrameWriter {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > MAX_RUNTIME_BRIDGE_RESPONSE_BYTES - self.bytes.len() {
+            if bytes.len() > self.maximum - self.bytes.len() {
                 self.too_large = true;
-                return Err(io::Error::other("response byte limit exceeded"));
+                return Err(io::Error::other("frame byte limit exceeded"));
             }
             self.bytes.extend_from_slice(bytes);
             Ok(bytes.len())

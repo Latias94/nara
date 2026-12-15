@@ -28,6 +28,9 @@ pub fn project_archive(project: &Path) -> PathBuf {
 
 #[derive(Debug, Error)]
 pub enum ProjectCheckError {
+    #[cfg(feature = "delivery")]
+    #[error(transparent)]
+    ExternalTool(#[from] crate::external_importer::ExternalToolError),
     #[error(transparent)]
     Cancelled(#[from] crate::source::Cancelled),
     #[error("could not read {}: {source}", .path.display())]
@@ -165,6 +168,8 @@ pub fn delivery_entries(
 /// Validated configuration shared by read-only inspection, development mounts and delivery.
 /// Reopen after editing the manifest. Each scan observes current sources and `.naraignore`.
 pub struct AuthoringSession {
+    #[cfg(feature = "delivery")]
+    pub(crate) tools: crate::external_importer::ToolRun,
     directory: DirAssetSource,
     manifest: ProjectManifest,
     asset_root: AssetSourcePath,
@@ -193,6 +198,51 @@ impl AuthoringSession {
         manifest: ProjectManifest,
         importers: nara_asset::ImporterRegistry,
     ) -> Result<Self, ProjectCheckError> {
+        Self::with_policy(
+            project,
+            manifest,
+            importers,
+            crate::process::ProjectTrust::Untrusted,
+        )
+    }
+
+    #[cfg(feature = "delivery")]
+    pub fn open_with_trust(
+        project: &Path,
+        trust: crate::process::ProjectTrust,
+    ) -> Result<Self, ProjectCheckError> {
+        Self::with_policy(
+            project,
+            read_manifest_config(project)?,
+            crate::delivery::default_importers()?,
+            trust,
+        )
+    }
+
+    pub(crate) fn with_policy(
+        project: &Path,
+        manifest: ProjectManifest,
+        importers: nara_asset::ImporterRegistry,
+        trust: crate::process::ProjectTrust,
+    ) -> Result<Self, ProjectCheckError> {
+        #[cfg(feature = "delivery")]
+        let (importers, tools) = {
+            let mut registry = importers;
+            let tools = match manifest.plugins.get("external_importers") {
+                Some(config) => {
+                    crate::external_importer::register(project, config, trust, &mut registry)?
+                }
+                None => Default::default(),
+            };
+            (registry, tools)
+        };
+        #[cfg(not(feature = "delivery"))]
+        if manifest.plugins.contains_key("external_importers") {
+            return Err(nara_asset::ImportError::adapter(format!(
+                "external importers require delivery and --trusted (policy {trust:?})"
+            ))
+            .into());
+        }
         let asset_root = AssetSourcePath::new(manifest.paths.assets.as_str())
             .map_err(|_| ProjectCheckError::AssetDirectory(manifest.paths.assets.clone()))?;
         let directory = DirAssetSource::new(project).map_err(|source| AssetScanError::Io {
@@ -207,6 +257,8 @@ impl AuthoringSession {
             asset_root,
             scan_options,
             importers: importers.into(),
+            #[cfg(feature = "delivery")]
+            tools,
         })
     }
 

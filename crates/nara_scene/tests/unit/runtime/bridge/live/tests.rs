@@ -322,6 +322,7 @@ fn reopening_live_does_not_replace_the_batch_session_or_limits() {
         max_batch_ops: 1,
         max_bulk_transforms: 2,
         max_page_size: 3,
+        ..Default::default()
     };
     let session = RuntimeBridgeSession::open(world, limits).unwrap();
     RuntimeBridgeSession::open_live(

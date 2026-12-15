@@ -8,6 +8,8 @@ pub mod check;
 #[cfg(feature = "delivery")]
 pub mod delivery;
 pub mod diagnostics;
+#[cfg(feature = "delivery")]
+pub mod external_importer;
 mod heightfield;
 #[cfg(feature = "delivery")]
 pub mod preview;

@@ -758,7 +758,7 @@ fn apply_write(
         world.change_tick()
     });
     let mut budget = ResponseBudget(MAX_RUNTIME_BRIDGE_RESPONSE_BYTES);
-    let result = execute_operation(world, limits, write.operation, &mut budget)?;
+    let result = execute_operation(world, limits, write.operation, &mut budget, None)?;
     Ok(match result {
         RuntimeOpResult::Removed(removed) => removed,
         RuntimeOpResult::Written => written_entity.zip(tick).is_some_and(|(entity, tick)| {
@@ -830,7 +830,7 @@ pub fn execute_live_bridge_json_observed(
         ),
     };
     let encode = |response: &LiveBridgeResponse| {
-        let mut writer = wire::ResponseWriter::default();
+        let mut writer = wire::FrameWriter::new(MAX_RUNTIME_BRIDGE_RESPONSE_BYTES);
         let result = encode_json_to_writer(&mut writer, response);
         writer.finish(result)
     };
@@ -870,7 +870,7 @@ pub fn execute_live_bridge_postcard_observed(
         ),
     };
     let encode = |response: &LiveBridgeResponse| {
-        let mut writer = wire::ResponseWriter::default();
+        let mut writer = wire::FrameWriter::new(MAX_RUNTIME_BRIDGE_RESPONSE_BYTES);
         let result = encode_postcard_to_writer(response, &mut writer).map(|_| ());
         writer.finish(result)
     };

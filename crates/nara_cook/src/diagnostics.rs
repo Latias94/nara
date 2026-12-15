@@ -296,6 +296,16 @@ impl From<&ProjectCheckError> for Diagnostic {
             }
             ProjectCheckError::Assets(error) => Self::from(error),
             ProjectCheckError::Import(error) => Self::from(error),
+            #[cfg(feature = "delivery")]
+            ProjectCheckError::ExternalTool(error) => {
+                let code = match error {
+                    crate::external_importer::ExternalToolError::UntrustedExternalTool => {
+                        "nara.manifest.untrusted_external_tool"
+                    }
+                    _ => "nara.manifest.external_importers",
+                };
+                Self::error(code, "manifest", message).at_path("nara.toml")
+            }
         }
     }
 }

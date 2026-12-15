@@ -1,5 +1,7 @@
 //! Project creation, data checks, Schema discovery, and standalone delivery.
 
+mod external_tools;
+pub use external_tools::external_importers;
 pub mod inspect;
 #[cfg(feature = "replay")]
 pub mod mcp;
