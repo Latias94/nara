@@ -174,15 +174,8 @@ pub fn create_shared_gpu() -> Result<(SharedGpuConfig, wgpu::Instance)> {
         });
     }
 
-    let config = SharedGpuConfig {
-        instance: instance.clone(),
-        adapter,
-        device,
-        queue,
-        required_features,
-        required_limits,
-        errors,
-    };
+    let config = SharedGpuConfig::new(instance.clone(), adapter, device, queue, errors)
+        .with_requirements(required_features, required_limits);
     Ok((config, instance))
 }
 

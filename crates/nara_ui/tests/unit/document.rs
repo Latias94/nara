@@ -292,13 +292,12 @@ export component Hud() {
     frame(w: 100vw)
 }"#;
     let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
-    let environment = SurfaceEnvironment {
-        keyboard_inset_bottom: 24.0,
-        pointer_coarse: true,
-        high_contrast: true,
-        sdr_white_scale: 0.75,
-        ..SurfaceEnvironment::new(metrics(), 2.0, 2.0)
-    };
+    let environment = SurfaceEnvironment::new(metrics(), 2.0, 2.0).with(|env| {
+        env.keyboard_inset_bottom = 24.0;
+        env.pointer_coarse = true;
+        env.high_contrast = true;
+        env.sdr_white_scale = 0.75;
+    });
     document
         .inner
         .data

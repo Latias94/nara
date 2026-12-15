@@ -50,11 +50,10 @@ impl UiDocument {
             .inner
             .tree
             .tab_focus_for_seat(self.root(), seat, backwards);
-        InputResponse {
-            consumed,
-            target: self.inner.tree.focused_for_seat(seat).filter(|_| consumed),
-            ..Default::default()
-        }
+        InputResponse::default().with(|response| {
+            response.consumed = consumed;
+            response.target = self.inner.tree.focused_for_seat(seat).filter(|_| consumed);
+        })
     }
 
     /// Returns IME geometry in the document's logical coordinates after layout.

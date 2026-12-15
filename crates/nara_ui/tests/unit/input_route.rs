@@ -251,11 +251,10 @@ fn paired_text_uses_the_press_decision_within_its_batch() {
     assert!(route_events(&mut route, &text).is_empty());
 
     assert!(route.route_edge(&press, false, None, |_, _| (
-        InputResponse {
-            accepts_text: true,
-            consumed: true,
-            ..Default::default()
-        },
+        InputResponse::default().with(|response| {
+            response.accepts_text = true;
+            response.consumed = true;
+        }),
         FretCursor::Default,
     )));
     assert_eq!(
@@ -428,10 +427,9 @@ fn gamepad_press_carries_its_device_for_targeted_haptics() {
                     })
                 );
                 (
-                    InputResponse {
-                        consumed: true,
-                        ..Default::default()
-                    },
+                    InputResponse::default().with(|response| {
+                        response.consumed = true;
+                    }),
                     FretCursor::Default,
                 )
             }

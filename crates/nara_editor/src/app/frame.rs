@@ -266,6 +266,6 @@ impl EditorApp {
             RedrawPolicy::OnDemand
         };
 
-        FrameRequests { redraw, siblings }
+        FrameRequests::new(redraw, siblings)
     }
 }

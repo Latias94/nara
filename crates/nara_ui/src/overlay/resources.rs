@@ -513,13 +513,9 @@ impl StagedMaterial {
     fn register(&self, renderer: &mut WgpuUiRenderer) -> MaterialId {
         renderer.register_material(
             &self.name,
-            MaterialDesc {
-                target: self.target,
-                pipeline: self.pipeline.clone(),
-                shader_clipped: true,
-                batchable: true,
-                extra_layouts: [None; 3],
-            },
+            MaterialDesc::new(self.target, self.pipeline.clone())
+                .with_shader_clipping(true)
+                .with_batching(true),
         )
     }
 }

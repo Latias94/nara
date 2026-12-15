@@ -122,17 +122,16 @@ impl BundleProgram {
         let materials = material_bindings(data, resources)?;
         apply(
             data,
-            BundleMountOptions {
-                extern_paths: &extern_paths,
-                actions: &actions,
-                tags: CONTROL_TAGS,
-                record_fields: &record_fields,
-                environment,
-                icons: &resources.icons,
-                materials: &materials,
-                capture_properties: true,
-                ..Default::default()
-            },
+            BundleMountOptions::default().with(|options| {
+                options.extern_paths = &extern_paths;
+                options.actions = &actions;
+                options.tags = CONTROL_TAGS;
+                options.record_fields = &record_fields;
+                options.environment = environment;
+                options.icons = &resources.icons;
+                options.materials = &materials;
+                options.capture_properties = true;
+            }),
         )
     }
 }

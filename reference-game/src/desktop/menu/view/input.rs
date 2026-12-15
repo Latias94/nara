@@ -51,11 +51,10 @@ pub(super) fn dispatch(
     let adjusting = adjustable.is_some() && tree.gamepad_engaged_for_seat(seat);
     if adjusting && cancel {
         tree.set_gamepad_engaged_for_seat(seat, false);
-        return InputResponse {
-            consumed: true,
-            target: focused,
-            ..Default::default()
-        };
+        return InputResponse::default().with(|response| {
+            response.consumed = true;
+            response.target = focused;
+        });
     }
     if matches!(
         event,
