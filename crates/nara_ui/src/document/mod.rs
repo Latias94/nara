@@ -90,7 +90,7 @@ struct UiDocumentInner {
     prepared_revision: u64,
     layout_revision: u64,
     resources: Arc<UiResources>,
-    registered_fonts: Vec<Blob<u8>>,
+    registered_fonts: Vec<(crate::FontFaceId, Blob<u8>)>,
     input_handler: Option<DocumentInputHandler>,
     #[cfg(feature = "debug-hud")]
     inspection: Option<crate::debug_hud::InspectionObservation>,
@@ -153,3 +153,7 @@ impl UiDocument {
 #[cfg(all(test, feature = "fret-source"))]
 #[path = "../../tests/unit/document.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/document_fonts.rs"]
+mod font_tests;

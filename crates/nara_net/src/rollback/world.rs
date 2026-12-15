@@ -103,6 +103,11 @@ impl RollbackCheckpoint {
 /// pooled entities. Local system state should be derived scratch data, with rollback message
 /// consumers reading `nara_app::FixedEventLog` by tick.
 ///
+/// Forward and replay ticks both use [`App::step_fixed_simulation`]. Fixed `DespawnAfter`
+/// timers expire without despawning. Recycle their entities after the checkpoint window.
+/// Keep presentation clocks and irreversible host effects outside simulation. A fixed system
+/// that affects future ticks must register its mutable state for both capture and digest.
+///
 /// Restore preserves Bevy change ticks for equal registered values and fixed states. Inserting a
 /// missing value, removing an extra one, or replacing a different value is an ordinary ECS edit.
 /// Component hooks must let the managed values and component presence converge to the checkpoint.
@@ -135,7 +140,8 @@ impl RollbackWorldRunner {
         mut app: App,
         configure: impl FnOnce(&mut Self) -> Result<(), NetError>,
     ) -> Result<Self, NetError> {
-        app.init_resource::<RollbackRng>()?;
+        app.init_resource::<RollbackRng>()?
+            .init_resource::<nara_scene_data::RetainExpiredFixedEntities>()?;
         app.initialize_simulation().map_err(Box::new)?;
         if !app.has_plugin(INPUT_PLUGIN_ID)
             || !app.world().contains_resource::<ActionMaps>()

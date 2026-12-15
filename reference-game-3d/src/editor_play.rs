@@ -12,10 +12,9 @@ use nara::{
     ecs::World,
     nav::bake::{MAX_NAV_RECIPE_SOURCE_BYTES, bake_recipe_with_scene_overrides},
     reflect::{ComponentSchemaCatalog, RegisterRuntimeAccess, RuntimeComponentPermissions},
-    render_data::builtin_render_data_schemas,
     render_wgpu::desktop::{DesktopPresentation, DesktopPresentationDriver},
     scene::{
-        authoring::{SceneDocument, builtin_component_schemas, prefab::expand_prefabs},
+        authoring::{SceneDocument, prefab::expand_prefabs},
         bridge::live::LiveStartupScene,
         cook::cook_flattened_scene,
         spatial::Transform3d,
@@ -107,11 +106,9 @@ pub(super) fn mount_snapshot_with_identity(
     archive: Option<&Path>,
 ) -> GameResult<(RuntimeAssetSource, DocumentId)> {
     let scene_id: AssetId = VAULT_SCENE.parse()?;
-    let schemas = ComponentSchemaCatalog::from_components(
-        builtin_component_schemas()?
-            .into_iter()
-            .chain(builtin_render_data_schemas()?),
-    )?;
+    let schemas = ComponentSchemaCatalog::from_components(nara_cook::schema::scene_schemas(
+        &ComponentSchemaCatalog::default(),
+    )?)?;
     let scene = SceneDocument::read_with(snapshot, schemas.components())?;
     let document = scene.id;
     let nav_id: AssetId = VAULT_NAV.parse()?;
@@ -207,6 +204,29 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn snapshot_play_cooks_physics_audio_camera_and_pose_components() -> GameResult<()> {
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let temporary = tempfile::tempdir()?;
+        let snapshot = temporary.path().join("preview.scene.ron");
+        let scene = fs::read_to_string(project.join("assets").join(ROOM))?;
+        let (prefix, rest) = scene.split_once("components: {").expect("vault entity");
+        fs::write(
+            &snapshot,
+            format!(
+                r#"{prefix}components: {{
+            "nara.Damping3d": (linear: 0.25, angular: 0.5),
+            "nara.AudioOcclusion": (factor: 0.3),
+            "nara.CameraShake3d": (),
+            "nara.AnimationRetargetMap": (),
+            {rest}"#
+            ),
+        )?;
+        mount_snapshot(project, &snapshot, None)?;
+        Ok(())
+    }
+
     #[test]
     fn snapshot_project_discovery_prefers_configured_and_local_sources() -> GameResult<()> {
         let temporary = tempfile::tempdir()?;

@@ -310,8 +310,8 @@ impl Plugin for AnimationPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.register_fixed_checkpoint::<AnimationPlayer>();
-        app.register_fixed_checkpoint::<crate::graph::AnimationGraphPlayer>();
+        app.register_fixed_checkpoint::<AnimationPlayer>()?;
+        app.register_fixed_checkpoint::<crate::graph::AnimationGraphPlayer>()?;
         PropertyAnimationLoader::register(app)?;
         register_scene_dependency_kinds(app, AnimationSource::visit_asset_links)?;
         crate::events::register::<PropertyAnimationEvent>(app)?;

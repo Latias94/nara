@@ -26,7 +26,7 @@ pub use animation_targets::AnimationTargetBindings;
 pub use animation_targets::AnimationTargetScope;
 pub use easing::Easing;
 pub use entity_identity::{EntityIdentity, EntityOrderKey};
-pub use lifecycle::{DespawnAfter, Tags};
+pub use lifecycle::{DespawnAfter, RetainExpiredFixedEntities, Tags};
 pub use name::Name;
 pub use nara_app::SpatialDiscontinuity;
 pub use spatial::{SPATIAL_PLUGIN_ID, SpatialPlugin, SpatialSet, Visibility};

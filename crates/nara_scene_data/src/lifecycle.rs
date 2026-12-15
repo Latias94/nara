@@ -8,7 +8,14 @@ use nara_ecs::{
 
 use crate::spatial::SpatialSet;
 
+/// Rollback drivers install this policy to preserve entity identities across restores.
+/// Fixed timers still advance and publish completion. Recycle expired entities only once
+/// they are outside the retained checkpoint window.
+#[derive(Resource, Default)]
+pub struct RetainExpiredFixedEntities;
+
 /// Despawns the entity automatically once its countdown expires.
+/// With [`RetainExpiredFixedEntities`], fixed expiry only marks the timer finished.
 ///
 /// Uses [`VirtualTime`] by default so gameplay lifetimes pause with the simulation clock.
 /// Call [`Self::with_fixed_time`] for lifetimes driven by fixed simulation ticks.
@@ -86,6 +93,21 @@ impl DespawnAfter {
     }
 }
 
+impl nara_app::FixedCheckpoint for DespawnAfter {
+    const KEY: &'static str = "nara.despawn-after.v1";
+    fn fixed(&self) -> bool {
+        self.uses_fixed_time()
+    }
+    fn encode(&self, _: &nara_ecs::World, _: Entity, out: &mut nara_app::FixedBytes<'_>) {
+        out.duration(self.timer.duration());
+        out.duration(self.timer.elapsed());
+        out.flag(self.timer.mode() == TimerMode::Repeating);
+        out.flag(self.timer.paused());
+        out.flag(self.timer.finished());
+        out.u64(self.timer.times_finished_this_tick().into());
+    }
+}
+
 #[derive(Resource, Default)]
 struct DespawnSystems;
 
@@ -93,7 +115,8 @@ pub(crate) fn install_despawn_systems(app: &mut App) -> Result<(), PluginError> 
     if app.world().contains_resource::<DespawnSystems>() {
         return Ok(());
     }
-    app.add_systems(CoreStage::First, despawn_real)?
+    app.register_fixed_checkpoint::<DespawnAfter>()?
+        .add_systems(CoreStage::First, despawn_real)?
         .add_systems(
             CoreStage::FixedUpdate,
             despawn_fixed
@@ -110,6 +133,7 @@ pub(crate) fn install_despawn_systems(app: &mut App) -> Result<(), PluginError> 
 
 #[derive(SystemParam)]
 struct Lifetimes<'w, 's> {
+    retain: Option<Res<'w, RetainExpiredFixedEntities>>,
     commands: Commands<'w, 's>,
     query: Query<'w, 's, (Entity, &'static mut DespawnAfter)>,
 }
@@ -117,7 +141,10 @@ struct Lifetimes<'w, 's> {
 impl Lifetimes<'_, '_> {
     fn tick(&mut self, delta: Duration, uses_clock: impl Fn(&DespawnAfter) -> bool) {
         for (entity, mut lifetime) in &mut self.query {
-            if uses_clock(&lifetime) && lifetime.timer.tick(delta).finished() {
+            if uses_clock(&lifetime)
+                && lifetime.timer.tick(delta).finished()
+                && !(lifetime.uses_fixed_time() && self.retain.is_some())
+            {
                 self.commands.entity(entity).despawn();
             }
         }

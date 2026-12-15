@@ -262,7 +262,7 @@ impl Plugin for SpriteAnimationPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.register_fixed_checkpoint::<SpriteAnimator>();
+        app.register_fixed_checkpoint::<SpriteAnimator>()?;
         app.register_asset_loader(SpriteAnimationLoader)?
             .add_rollback_message::<nara_app::FixedMessage<SpriteAnimationEvent>>()?
             .init_resource::<Messages<SpriteAnimationEvent>>()?
@@ -417,7 +417,17 @@ impl nara_app::FixedCheckpoint for SpriteAnimator {
         );
         out.option(
             w.resource::<Assets<SpriteAnimationSet>>().get(self.set),
-            |o, set| o.bytes(&set.encode_cooked().expect("validated sprite set")),
+            |o, set| {
+                let id = self.set.id();
+                let revision = w
+                    .get_resource::<nara_asset::AssetStates>()
+                    .and_then(|states| states.version(id))
+                    .map_or(0, |v| v.raw());
+                let key = nara_app::AssetDigestKey::new::<SpriteAnimationSet>(id.raw(), revision);
+                o.cached_asset_bytes(key, |o| {
+                    o.bytes(&set.encode_cooked().expect("validated sprite set"))
+                });
+            },
         );
         out.text(&self.clip);
         out.option(self.elapsed, |o, v| o.duration(v));

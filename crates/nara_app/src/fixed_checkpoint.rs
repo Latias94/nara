@@ -11,8 +11,8 @@ use thiserror::Error;
 
 use crate::{
     App, AppExitRequests, AppFrameOutcome, AppRunError, FixedClockSnapshot, FixedMessageCleanup,
-    FixedMessageCommit, FixedTime, FixedTimeError, NextState, PluginError, RealTime, RuntimeFault,
-    State, States, time,
+    FixedMessageCommit, FixedRestore, FixedTime, FixedTimeError, NextState, PluginError, RealTime,
+    RuntimeFault, State, States, time,
 };
 use nara_ecs::IntoScheduleConfigs;
 
@@ -69,13 +69,18 @@ impl<M: Message> FixedEventLog<M> {
     }
 }
 
-type RestoreResource = Box<dyn Fn(&mut World) + Send + Sync>;
-pub(super) type CaptureResource = fn(&World) -> RestoreResource;
-pub(super) type ValidateMessageBuffer = fn(&World) -> Result<(), FixedCheckpointError>;
+pub(super) struct RollbackMessage {
+    capture: fn(&World) -> FixedRestore,
+    validate: fn(&World) -> Result<(), FixedCheckpointError>,
+}
 
-pub(super) fn capture_resource<R: Resource + Clone + PartialEq>(world: &World) -> RestoreResource {
-    let saved = world.get_resource::<R>().cloned();
-    Box::new(move |world| restore_resource(world, saved.as_ref()))
+pub(super) fn capture_state<S: States>(world: &World) -> FixedRestore {
+    let current = world.get_resource::<State<S>>().cloned();
+    let pending = world.get_resource::<NextState<S>>().cloned();
+    Box::new(move |world| {
+        restore_resource(world, current.as_ref());
+        restore_resource(world, pending.as_ref());
+    })
 }
 
 fn restore_resource<R: Resource + Clone + PartialEq>(world: &mut World, saved: Option<&R>) {
@@ -89,7 +94,7 @@ fn restore_resource<R: Resource + Clone + PartialEq>(world: &mut World, saved: O
     }
 }
 
-fn capture_rollback_messages<M: Message + Clone>(world: &World) -> RestoreResource {
+fn capture_rollback_messages<M: Message + Clone>(world: &World) -> FixedRestore {
     let log = world.get_resource::<FixedEventLog<M>>().cloned();
     let pending: Vec<_> = world
         .get_resource::<Messages<M>>()
@@ -118,12 +123,13 @@ fn capture_rollback_messages<M: Message + Clone>(world: &World) -> RestoreResour
     })
 }
 
-/// Same-world checkpoint of the fixed clock, all installed fixed states, and registered
+/// Same-world checkpoint of the fixed clock, installed fixed states, registered components,
 /// tick-keyed event logs and pending messages. Capture it at a completed fixed boundary.
+/// The driver must preserve entity lifetimes and checkpoint any other gameplay state.
 pub struct FixedTimelineSnapshot {
     world: WorldId,
     clock: FixedClockSnapshot,
-    resources: Vec<RestoreResource>,
+    resources: Vec<FixedRestore>,
 }
 
 /// Present only during simulation-only drives. Host effects must stay outside these ticks.
@@ -192,15 +198,16 @@ impl App {
                 tick: None,
                 events: Arc::default(),
             });
-            self.fixed_resource_checkpoints
-                .push(capture_rollback_messages::<M>);
-            self.validate_rollback_message_buffers.push(|world| {
-                world
-                    .contains_resource::<Messages<M>>()
-                    .then_some(())
-                    .ok_or(FixedCheckpointError::MissingMessageBuffer {
-                        message: type_name::<M>(),
-                    })
+            self.rollback_messages.push(RollbackMessage {
+                capture: capture_rollback_messages::<M>,
+                validate: |world| {
+                    world
+                        .contains_resource::<Messages<M>>()
+                        .then_some(())
+                        .ok_or(FixedCheckpointError::MissingMessageBuffer {
+                            message: type_name::<M>(),
+                        })
+                },
             });
             self.add_systems(
                 FixedMessageCleanup,
@@ -222,8 +229,15 @@ impl App {
             world: self.world.id(),
             clock: self.capture_fixed_clock()?,
             resources: self
-                .fixed_resource_checkpoints
+                .state_drivers
                 .iter()
+                .filter_map(|driver| driver.checkpoint)
+                .chain(self.rollback_messages.iter().map(|log| log.capture))
+                .chain(
+                    self.fixed_checkpoints
+                        .values()
+                        .map(|descriptor| descriptor.capture),
+                )
                 .map(|capture| capture(&self.world))
                 .collect(),
         })
@@ -254,9 +268,9 @@ impl App {
     }
 
     fn check_rollback_message_buffers(&self) -> Result<(), FixedCheckpointError> {
-        self.validate_rollback_message_buffers
+        self.rollback_messages
             .iter()
-            .try_for_each(|validate| validate(&self.world))
+            .try_for_each(|log| (log.validate)(&self.world))
     }
 
     /// Drives one tick through fixed input, fixed state transitions, simulation, and message

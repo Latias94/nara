@@ -100,6 +100,11 @@ impl FixedCheckpoint for Tweens {
         self.cancellations.retain(|c| c.1 != SimClock::Fixed);
         !self.slots.is_empty() || !self.cancellations.is_empty()
     }
+    fn restore_missing(&self) -> Option<Self> {
+        let mut fixed = Self::default();
+        fixed.restore(self);
+        Some(fixed)
+    }
     fn restore(&mut self, saved: &Self) {
         self.prune();
         for (index, slot) in saved

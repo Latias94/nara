@@ -10,6 +10,13 @@ pub const MAX_FONT_CONTAINER_BYTES: usize = 32 * 1024 * 1024;
 pub struct FontFaceId([u8; 32]);
 
 impl FontFaceId {
+    pub(crate) fn for_face(bytes: &[u8], face_index: u32) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(bytes);
+        hasher.update(&face_index.to_le_bytes());
+        Self(*hasher.finalize().as_bytes())
+    }
+
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
@@ -47,10 +54,7 @@ impl FontFace {
     }
 
     fn from_validated_bytes(bytes: Arc<Vec<u8>>, face_index: u32, family_name: String) -> Self {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&bytes);
-        hasher.update(&face_index.to_le_bytes());
-        let id = FontFaceId(*hasher.finalize().as_bytes());
+        let id = FontFaceId::for_face(&bytes, face_index);
 
         Self {
             bytes,

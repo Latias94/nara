@@ -459,3 +459,56 @@ fn host_fixed_message_requires_a_rollback_message_log() {
             .is_empty()
     );
 }
+
+#[test]
+fn fixed_lifetime_replays_through_expiry_without_despawn_or_host_clock_drift() {
+    use nara_scene_data::{DespawnAfter, SpatialPlugin};
+    let mut app = app_with_input();
+    app.add_plugin(SpatialPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let fixed = world
+        .spawn(DespawnAfter::new(STEP * 2).with_fixed_time(true))
+        .id();
+    let host = world
+        .spawn(DespawnAfter::new(STEP * 2).with_real_time(true))
+        .id();
+    let mut runner = RollbackWorldRunner::new(app).unwrap();
+    let saved = runner.capture_checkpoint().unwrap();
+    let initial = runner.canonical_digest().unwrap();
+    let timer = |runner: &mut RollbackWorldRunner, entity| {
+        runner
+            .app_mut()
+            .world_mut()
+            .unwrap()
+            .get_mut::<DespawnAfter>(entity)
+            .unwrap()
+            .timer_mut()
+            .tick(STEP);
+    };
+    timer(&mut runner, host);
+    assert_eq!(runner.canonical_digest().unwrap(), initial);
+    timer(&mut runner, fixed);
+    assert_ne!(runner.canonical_digest().unwrap(), initial);
+    let mut expected = Vec::new();
+    for pass in 0..2 {
+        runner.restore_checkpoint(&saved).unwrap();
+        assert_eq!(runner.canonical_digest().unwrap(), initial);
+        for (index, remaining) in [STEP, Duration::ZERO, Duration::ZERO]
+            .into_iter()
+            .enumerate()
+        {
+            runner.step(STEP, RecordedActions::default()).unwrap();
+            let world = runner.app().world();
+            let lifetime = world.get::<DespawnAfter>(fixed).unwrap();
+            assert_eq!(lifetime.remaining(), remaining);
+            assert_eq!(lifetime.timer().just_finished(), index == 1);
+            assert_eq!(world.get::<DespawnAfter>(host).unwrap().remaining(), STEP);
+            let digest = runner.canonical_digest().unwrap();
+            if pass == 0 {
+                expected.push(digest);
+            } else {
+                assert_eq!(digest, expected[index]);
+            }
+        }
+    }
+}

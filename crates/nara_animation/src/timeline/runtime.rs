@@ -335,7 +335,7 @@ impl Plugin for TimelinePlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.register_fixed_checkpoint::<TimelinePlayer>();
+        app.register_fixed_checkpoint::<TimelinePlayer>()?;
         crate::events::register::<TimelineSignalEvent>(app)?;
         crate::events::register::<TimelineAudioCueEvent>(app)?;
         crate::events::register::<TimelineCameraCutEvent>(app)?;
@@ -941,7 +941,11 @@ impl nara_app::FixedCheckpoint for TimelinePlayer {
         crate::checkpoint::asset(w, self.timeline, out);
         out.option(
             w.resource::<Assets<TimelineAsset>>().get(self.timeline),
-            |o, a| o.bytes(&a.encode_cooked().expect("validated timeline")),
+            |o, a| {
+                o.cached_asset_bytes(crate::checkpoint::key(w, self.timeline), |o| {
+                    o.bytes(&a.encode_cooked().expect("validated timeline"));
+                })
+            },
         );
         out.tag(self.state as u8);
         out.f32(self.time_secs);

@@ -868,60 +868,106 @@ fn multi_skin_retarget_retries_repaired_hierarchies_and_preserves_local_rest_pre
     );
 }
 
+fn playing_clip(clock: SimClock) -> (App, Entity, Entity) {
+    let mut app = App::new();
+    app.add_plugins((Spatial3dPlugin, AnimationRetargetPlugin))
+        .unwrap();
+    let duration = STEP * 4;
+    let clip = PropertyAnimationClip::new(
+        duration,
+        PropertyPlaybackMode::Loop,
+        vec![
+            PropertyTrack::new(
+                None,
+                ComponentTypeId::new(Transform3d::COMPONENT_ID),
+                "rotation".parse().unwrap(),
+                vec![
+                    PropertyKeyframe::new(
+                        Duration::ZERO,
+                        KeyframeValue::Quat(Quat::IDENTITY),
+                        Easing::Linear,
+                    ),
+                    PropertyKeyframe::new(
+                        duration,
+                        KeyframeValue::Quat(Quat::from_rotation_y(1.0)),
+                        Easing::Linear,
+                    ),
+                ],
+            )
+            .unwrap(),
+        ],
+        vec![],
+    )
+    .unwrap();
+    let clip = SkeletalAnimationClip::new(
+        clip,
+        single_joint("root", Transform3d::IDENTITY),
+        &[(None, 0)].into(),
+    )
+    .unwrap();
+    let handle = allocate_anonymous_handle().unwrap();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<Assets<SkeletalAnimationClip>>()
+        .insert(handle, clip);
+    let (target, bone) = spawn_skin(world, "root", Transform3d::IDENTITY);
+    world.entity_mut(target).insert((
+        AnimationRetarget3d::play_clip(handle),
+        AnimationRetargetMap {
+            rules: vec![BoneRetargetRule::named("root", "root")],
+            ..Default::default()
+        },
+        AnimationRetargetClock(clock),
+    ));
+
+    (app, target, bone)
+}
+
+#[test]
+fn fixed_retarget_replays_elapsed_pose_and_digest_exactly() {
+    let (mut app, owner, bone) = playing_clip(SimClock::Fixed);
+    let state = |app: &App| {
+        let driver = app.world().get::<AnimationRetarget3d>(owner).unwrap();
+        let AnimationRetargetSource::PlayingClip { elapsed, .. } = driver.source else {
+            panic!()
+        };
+        let mut out = nara_app::FixedBytes::new(&|e| Some(e.to_bits()));
+        app.encode_fixed_checkpoints(&[owner], &mut out);
+        (elapsed, out.finish())
+    };
+    app.step_fixed_simulation(STEP).unwrap();
+    let snapshot = app.capture_fixed_timeline().unwrap();
+    let initial = state(&app);
+    app.step_fixed_simulation(STEP * 2).unwrap();
+    let expected = state(&app);
+    let pose = app
+        .world()
+        .get::<Transform3d>(bone)
+        .unwrap()
+        .rotation
+        .to_array()
+        .map(f32::to_bits);
+    assert_eq!(expected.0, STEP * 3);
+    assert_ne!(initial.1, expected.1);
+    app.restore_fixed_timeline(&snapshot).unwrap();
+    assert_eq!(state(&app), initial);
+    app.step_fixed_simulation(STEP * 2).unwrap();
+    assert_eq!(state(&app), expected);
+    assert_eq!(
+        app.world()
+            .get::<Transform3d>(bone)
+            .unwrap()
+            .rotation
+            .to_array()
+            .map(f32::to_bits),
+        pose
+    );
+}
+
 #[test]
 fn playing_clip_advances_and_loops_on_the_selected_clock() {
     for clock in [SimClock::Fixed, SimClock::Virtual, SimClock::Real] {
-        let mut app = App::new();
-        app.add_plugins((Spatial3dPlugin, AnimationRetargetPlugin))
-            .unwrap();
-        let duration = STEP * 4;
-        let clip = PropertyAnimationClip::new(
-            duration,
-            PropertyPlaybackMode::Loop,
-            vec![
-                PropertyTrack::new(
-                    None,
-                    ComponentTypeId::new(Transform3d::COMPONENT_ID),
-                    "rotation".parse().unwrap(),
-                    vec![
-                        PropertyKeyframe::new(
-                            Duration::ZERO,
-                            KeyframeValue::Quat(Quat::IDENTITY),
-                            Easing::Linear,
-                        ),
-                        PropertyKeyframe::new(
-                            duration,
-                            KeyframeValue::Quat(Quat::from_rotation_y(1.0)),
-                            Easing::Linear,
-                        ),
-                    ],
-                )
-                .unwrap(),
-            ],
-            vec![],
-        )
-        .unwrap();
-        let clip = SkeletalAnimationClip::new(
-            clip,
-            single_joint("root", Transform3d::IDENTITY),
-            &[(None, 0)].into(),
-        )
-        .unwrap();
-        let handle = allocate_anonymous_handle().unwrap();
-        let world = app.world_mut().unwrap();
-        world
-            .resource_mut::<Assets<SkeletalAnimationClip>>()
-            .insert(handle, clip);
-        let (target, bone) = spawn_skin(world, "root", Transform3d::IDENTITY);
-        world.entity_mut(target).insert((
-            AnimationRetarget3d::play_clip(handle),
-            AnimationRetargetMap {
-                rules: vec![BoneRetargetRule::named("root", "root")],
-                ..Default::default()
-            },
-            AnimationRetargetClock(clock),
-        ));
-
+        let (mut app, _, bone) = playing_clip(clock);
         if clock != SimClock::Fixed {
             app.step_fixed(STEP).unwrap();
             assert_rotation(

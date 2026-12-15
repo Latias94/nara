@@ -429,10 +429,10 @@ impl Plugin for TweenPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.register_fixed_checkpoint::<Tween2d>();
-        app.register_fixed_checkpoint::<Tween3d>();
-        app.register_fixed_checkpoint::<Tweens>();
-        app.register_fixed_checkpoint::<TweenSequence>();
+        app.register_fixed_checkpoint::<Tween2d>()?;
+        app.register_fixed_checkpoint::<Tween3d>()?;
+        app.register_fixed_checkpoint::<Tweens>()?;
+        app.register_fixed_checkpoint::<TweenSequence>()?;
         crate::events::register::<TweenEvent>(app)?;
         app.init_resource::<PropertyAppliers>()?
             .init_resource::<crate::AnimationIds>()?
