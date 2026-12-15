@@ -67,21 +67,24 @@ pub(in crate::gpu) struct SharedPlan {
 }
 
 impl SharedPlan {
+    #[cfg(test)]
     pub(in crate::gpu) fn new(
         stages: [&[Box<dyn RenderFeature3d>]; 4],
         view: &ExtractedView,
         has_csm: bool,
     ) -> Result<Self, WgpuRenderError> {
-        Self::with_submission_textures(stages, view, has_csm, |_| false)
+        Self::with_submission_textures(stages, view, has_csm, Default::default(), |_| false)
     }
 
     pub(super) fn with_submission_textures(
         stages: [&[Box<dyn RenderFeature3d>]; 4],
         view: &ExtractedView,
         has_csm: bool,
+        metadata: crate::ViewMetadata,
         published: impl Fn(GraphResourceKey) -> bool,
     ) -> Result<Self, WgpuRenderError> {
         let mut plan = Self {
+            metadata,
             stages: stages.map(|features| StageNeeds::new(features, view, has_csm)),
             ..Self::default()
         };
@@ -142,7 +145,11 @@ impl SharedPlan {
                     .iter()
                     .filter(|input| hook_enabled(input.hook, declared.flags, has_csm))
                 {
-                    inputs.push((*input, location(input.hook)));
+                    inputs.push((
+                        *input,
+                        location(input.hook),
+                        declared.flags.contains(FeatureFlags::SHARED_SIMULATION),
+                    ));
                     runs_compute |= input.hook == FeatureHook::Compute;
                 }
                 if runs_compute {
@@ -152,13 +159,24 @@ impl SharedPlan {
             }
         }
         let mut compute_dependencies = Vec::new();
-        for (input, consumer) in inputs {
+        for (input, consumer, simulation) in inputs {
             let Some(&producer) = plan.metadata.producers.get(&input.key) else {
-                if published(input.key) {
-                    if !plan.submission_textures.contains(&input.key) {
-                        plan.submission_textures.push(input.key);
+                let local = [plan.metadata.field_key(input.key)];
+                let keys = plan
+                    .metadata
+                    .scopes
+                    .get(&input.key)
+                    .filter(|_| simulation)
+                    .map_or(local.as_slice(), Vec::as_slice);
+                let mut found = false;
+                for &key in keys.iter().filter(|&&key| published(key)) {
+                    if !plan.submission_textures.contains(&key) {
+                        plan.submission_textures.push(key);
                     }
-                    plan.reads.push((consumer.step(), input.key));
+                    plan.reads.push((consumer.step(), key));
+                    found = true;
+                }
+                if found {
                     continue;
                 }
                 if input.optional {

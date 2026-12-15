@@ -83,15 +83,35 @@ impl WorldPointer<'_, '_> {
             .window_to_world(logical_position, |view| view.id == view_id)
     }
 
+    /// Returns the current presentation and eligible views in front-to-back draw order.
+    /// Use `next()` for exclusive ownership, `find()` for explicit passthrough, or iterate
+    /// for multiple hits. Capture restricts the result to the named view, even outside its
+    /// viewport. An erased or detached capture never falls through to another camera.
+    pub fn arbitrate(
+        &self,
+        window: WindowId,
+        logical_position: Vec2,
+        capture: Option<RenderViewId>,
+    ) -> Option<(
+        RenderPresentationStamp,
+        impl Iterator<Item = &ExtractedView>,
+    )> {
+        let frame = self.presented_in(window)?;
+        let point = frame.raster_point_impl(logical_position, capture.is_none())?;
+        Some((
+            frame.presentation,
+            frame.pickable_views().rev().filter(move |view| {
+                capture.map_or_else(|| contains_raster(view, point), |id| view.id == id)
+            }),
+        ))
+    }
+
     /// The topmost presented view covering a logical window position, across dimensions.
     #[must_use]
     pub fn view_at(&self, window: WindowId, logical_position: Vec2) -> Option<RenderViewId> {
-        let frame = self.presented_in(window)?;
-        let point = frame.raster_point(logical_position)?;
-        frame
-            .pickable_views()
-            .rev()
-            .find(|view| contains_raster(view, point))
+        self.arbitrate(window, logical_position, None)?
+            .1
+            .next()
             .map(|view| view.id)
     }
 
@@ -125,10 +145,10 @@ impl WorldPointer<'_, '_> {
     pub fn point_2d(&self, window: WindowId, logical_position: Vec2) -> Option<PresentedPoint2d> {
         let frame = self.presented_in(window)?;
         let screen_position = frame.raster_point(logical_position)?;
-        let view = frame
-            .pickable_views()
-            .rev()
-            .find(|view| view.mapping_2d().is_some() && contains_raster(view, screen_position))?;
+        let view = self
+            .arbitrate(window, logical_position, None)?
+            .1
+            .find(|view| view.mapping_2d().is_some())?;
         let world_position = view
             .viewport_to_world(screen_position)
             .filter(|point| point.is_finite())?;
@@ -150,10 +170,10 @@ impl WorldPointer<'_, '_> {
     pub fn ray_3d(&self, window: WindowId, logical_position: Vec2) -> Option<PresentedRay3d> {
         let frame = self.presented_in(window)?;
         let point = frame.raster_point(logical_position)?;
-        let view = frame
-            .pickable_views()
-            .rev()
-            .find(|view| view.mapping_3d().is_some() && contains_raster(view, point))?;
+        let view = self
+            .arbitrate(window, logical_position, None)?
+            .1
+            .find(|view| view.mapping_3d().is_some())?;
         frame.ray(view, point)
     }
 

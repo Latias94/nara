@@ -179,18 +179,54 @@ pub(super) struct ViewSettings {
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(super) struct ViewVisibility {
+pub struct ViewVisibility {
     pub(super) layers: RenderLayers,
     excluded_entities: Option<Arc<HashSet<Entity>>>,
 }
 
 impl ViewVisibility {
-    pub(super) fn includes(&self, draw: &Draw) -> bool {
-        self.layers.intersects(draw.layers)
+    pub fn capture(world: &World, camera: Entity) -> Self {
+        Self {
+            layers: world
+                .get::<RenderLayers>(camera)
+                .copied()
+                .unwrap_or_default(),
+            excluded_entities: world
+                .get::<CameraEntityExclusions3d>(camera)
+                .filter(|entities| !entities.0.is_empty())
+                .map(|entities| Arc::new(entities.0.clone())),
+        }
+    }
+    pub fn layers(&self) -> RenderLayers {
+        self.layers
+    }
+    pub fn sees(&self, entity: Entity, layers: RenderLayers) -> bool {
+        self.layers.intersects(layers)
             && self
                 .excluded_entities
                 .as_ref()
-                .is_none_or(|entities| !entities.contains(&draw.entity))
+                .is_none_or(|set| !set.contains(&entity))
+    }
+    pub fn sees_sphere(
+        &self,
+        entity: Entity,
+        layers: RenderLayers,
+        bounds: Option<(&nara_scene::spatial::Frustum, nara_core::BoundingSphere)>,
+    ) -> bool {
+        self.sees(entity, layers)
+            && bounds.is_none_or(|(frustum, sphere)| frustum.intersects_sphere(sphere))
+    }
+    pub(super) fn includes(&self, draw: &Draw) -> bool {
+        self.sees(draw.entity, draw.layers)
+    }
+}
+
+impl From<RenderLayers> for ViewVisibility {
+    fn from(layers: RenderLayers) -> Self {
+        Self {
+            layers,
+            excluded_entities: None,
+        }
     }
 }
 
@@ -321,16 +357,7 @@ impl Scene {
                             .get::<Fog3d>(crate::sky::scene_environment(world)?)
                             .copied()
                     }),
-                    visibility: ViewVisibility {
-                        layers: world
-                            .get::<RenderLayers>(view.camera_entity)
-                            .copied()
-                            .unwrap_or_default(),
-                        excluded_entities: world
-                            .get::<CameraEntityExclusions3d>(view.camera_entity)
-                            .filter(|entities| !entities.0.is_empty())
-                            .map(|entities| Arc::new(entities.0.clone())),
-                    },
+                    visibility: ViewVisibility::capture(world, view.camera_entity),
                     cut: camera
                         .and_then(|camera| camera.history_cut)
                         .into_iter()

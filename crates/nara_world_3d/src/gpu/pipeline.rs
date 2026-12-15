@@ -43,48 +43,51 @@ impl PipelineKey {
             blend,
             write_mask: wgpu::ColorWrites::ALL,
         });
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(bindings),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: self.depth,
-                depth_write_enabled: Some(blend.is_none()),
-                depth_compare: Some(if blend.is_some() {
-                    wgpu::CompareFunction::Always
-                } else {
-                    wgpu::CompareFunction::GreaterEqual
-                }),
-                stencil: Default::default(),
-                bias: if self.shadow {
-                    wgpu::DepthBiasState {
-                        constant: -2,
-                        slope_scale: -1.5,
-                        clamp: 0.0,
-                    }
-                } else {
-                    Default::default()
+        nara_render_core::gpu::GpuContext::create_render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(bindings),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
                 },
-            }),
-            multisample: wgpu::MultisampleState {
-                count: self.samples,
-                ..Default::default()
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: self.depth,
+                    depth_write_enabled: Some(blend.is_none()),
+                    depth_compare: Some(if blend.is_some() {
+                        wgpu::CompareFunction::Always
+                    } else {
+                        wgpu::CompareFunction::GreaterEqual
+                    }),
+                    stencil: Default::default(),
+                    bias: if self.shadow {
+                        wgpu::DepthBiasState {
+                            constant: -2,
+                            slope_scale: -1.5,
+                            clamp: 0.0,
+                        }
+                    } else {
+                        Default::default()
+                    },
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: self.samples,
+                    ..Default::default()
+                },
+                fragment: self.color.map(|_| wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: std::slice::from_ref(&targets),
+                }),
+                multiview_mask: None,
+                cache: None,
             },
-            fragment: self.color.map(|_| wgpu::FragmentState {
-                module: shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: std::slice::from_ref(&targets),
-            }),
-            multiview_mask: None,
-            cache: None,
-        })
+        )
     }
 }
 
@@ -220,12 +223,15 @@ pub(crate) fn compute_pipeline(
     layout: Option<&wgpu::PipelineLayout>,
     entry: &'static str,
 ) -> wgpu::ComputePipeline {
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(entry),
-        layout,
-        module: shader,
-        entry_point: Some(entry),
-        compilation_options: Default::default(),
-        cache: None,
-    })
+    nara_render_core::gpu::create_compute_pipeline(
+        device,
+        &wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout,
+            module: shader,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        },
+    )
 }

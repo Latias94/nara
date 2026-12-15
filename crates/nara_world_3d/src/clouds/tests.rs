@@ -17,7 +17,7 @@ fn temporal(frame: &RenderFramePacket, sequence: u64) -> ViewTemporalContext {
         reset_geometry: false,
         reset_lighting: false,
         target: frame.temporal_target(),
-        submission_sequence: sequence,
+        target_sequence: sequence,
     }
 }
 

@@ -16,24 +16,13 @@ pub(super) struct Fields<'a> {
 impl<'a> Fields<'a> {
     pub fn read(
         board: &ViewBlackboard<'a, '_>,
-        view: RenderLayers,
+        entity: nara_ecs::Entity,
+        layers: RenderLayers,
     ) -> Result<Self, WgpuRenderError> {
-        let terrain = board.optional_read(WorldFieldShared::TERRAIN_HEIGHT)?.zip(
-            board
-                .get::<WorldTerrainHeightFieldMetadata>()
-                .copied()
-                .filter(|field| view.intersects(field.render_layers)),
-        );
-        let hydrology = board.optional_read(WorldFieldShared::HYDROLOGY)?.zip(
-            board
-                .get::<WorldHydrologyFieldMetadata>()
-                .copied()
-                .filter(|field| view.intersects(field.render_layers)),
-        );
-        let accumulation = board
-            .optional_read(WorldFieldShared::ACCUMULATION)?
-            .zip(board.get::<WorldAccumulationFieldMetadata>().copied())
-            .filter(|(_, field)| view.intersects(field.render_layers));
+        let terrain = board.simulation_field(WorldFieldShared::TERRAIN_HEIGHT, entity, layers)?;
+        let hydrology = board.simulation_field(WorldFieldShared::HYDROLOGY, entity, layers)?;
+        let accumulation =
+            board.simulation_field(WorldFieldShared::ACCUMULATION, entity, layers)?;
         Ok(Self {
             terrain,
             hydrology,

@@ -9,6 +9,21 @@
 //! 4. `toon.inverted_hull`  — Welded-smooth-normal backface extrusion with colored ink outlines
 //! 5. `toon.ink_crease` (L2)— Shared `"3d.depth"` + `"3d.normal"` crease lines + halftone dots
 
+use nara::{
+    post_process3d::{MultiPassEffect, MultiPassInput::GraphRead, MultiPassStage},
+    render_wgpu::PostProcessViewScope,
+};
+const FLOAT: wgpu::TextureSampleType = wgpu::TextureSampleType::Float { filterable: false };
+const INPUTS: &[nara::post_process3d::MultiPassInput] = &[
+    GraphRead(0, FLOAT),
+    GraphRead(1, wgpu::TextureSampleType::Depth),
+    GraphRead(2, FLOAT),
+];
+use nara::render_wgpu::{
+    GpuMesh, GpuMeshCache, GpuMeshUpload,
+    mesh_asset::{MeshKey, index_ranges},
+    post_process::BindingCache,
+};
 use std::{collections::HashMap, sync::Arc};
 
 use nara::{
@@ -751,12 +766,6 @@ fn compute_welded_smooth_normals(
         .collect()
 }
 
-struct CachedMesh {
-    vb: wgpu::Buffer,
-    ib: wgpu::Buffer,
-    index_count: u32,
-}
-
 struct CapturedDraw {
     mesh: Arc<MeshAsset>,
     record: ToonDrawRecord,
@@ -842,36 +851,39 @@ impl PipelineCache {
             bind_group_layouts: &[Some(&scene_bgl)],
             immediate_size: 0,
         });
-        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("toon_shrine.shadow_pipeline"),
-            layout: Some(&shadow_pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_shadow"),
-                compilation_options: Default::default(),
-                buffers: &[Some(vertex_layout())],
-            },
-            fragment: None,
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: wgpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 1.5,
-                    clamp: 0.0,
+        let shadow_pipeline = nara::render_wgpu::GpuContext::create_render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("toon_shrine.shadow_pipeline"),
+                layout: Some(&shadow_pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_shadow"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(vertex_layout())],
                 },
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+                fragment: None,
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: wgpu::DepthBiasState {
+                        constant: 2,
+                        slope_scale: 1.5,
+                        clamp: 0.0,
+                    },
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            },
+        );
 
         Self {
             scene_bgl,
@@ -896,31 +908,34 @@ impl PipelineCache {
                 bind_group_layouts: &[Some(&self.scene_bgl)],
                 immediate_size: 0,
             });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("toon_shrine.sky_pipeline"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &self.shader,
-                    entry_point: Some("vs_sky"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
+            nara::render_wgpu::GpuContext::create_render_pipeline(
+                device,
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some("toon_shrine.sky_pipeline"),
+                    layout: Some(&pl),
+                    vertex: wgpu::VertexState {
+                        module: &self.shader,
+                        entry_point: Some("vs_sky"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.shader,
+                        entry_point: Some("fs_sky"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
                 },
-                fragment: Some(wgpu::FragmentState {
-                    module: &self.shader,
-                    entry_point: Some("fs_sky"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
+            )
         })
     }
 
@@ -950,41 +965,44 @@ impl PipelineCache {
                         write_mask: wgpu::ColorWrites::ALL,
                     }));
                 }
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("toon_shrine.cel_pipeline"),
-                    layout: Some(&pl),
-                    vertex: wgpu::VertexState {
-                        module: &self.shader,
-                        entry_point: Some("vs_cel"),
-                        compilation_options: Default::default(),
-                        buffers: &[Some(vertex_layout())],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &self.shader,
-                        entry_point: Some(if with_normals {
-                            "fs_cel_mrt"
-                        } else {
-                            "fs_cel_only"
+                nara::render_wgpu::GpuContext::create_render_pipeline(
+                    device,
+                    &wgpu::RenderPipelineDescriptor {
+                        label: Some("toon_shrine.cel_pipeline"),
+                        layout: Some(&pl),
+                        vertex: wgpu::VertexState {
+                            module: &self.shader,
+                            entry_point: Some("vs_cel"),
+                            compilation_options: Default::default(),
+                            buffers: &[Some(vertex_layout())],
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &self.shader,
+                            entry_point: Some(if with_normals {
+                                "fs_cel_mrt"
+                            } else {
+                                "fs_cel_only"
+                            }),
+                            compilation_options: Default::default(),
+                            targets: &targets,
                         }),
-                        compilation_options: Default::default(),
-                        targets: &targets,
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        cull_mode: Some(wgpu::Face::Back),
-                        ..Default::default()
+                        primitive: wgpu::PrimitiveState {
+                            topology: wgpu::PrimitiveTopology::TriangleList,
+                            cull_mode: Some(wgpu::Face::Back),
+                            ..Default::default()
+                        },
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format: wgpu::TextureFormat::Depth32Float,
+                            depth_write_enabled: Some(true),
+                            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                            stencil: Default::default(),
+                            bias: Default::default(),
+                        }),
+                        multisample: Default::default(),
+                        multiview_mask: None,
+                        cache: None,
                     },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: wgpu::TextureFormat::Depth32Float,
-                        depth_write_enabled: Some(true),
-                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                        stencil: Default::default(),
-                        bias: Default::default(),
-                    }),
-                    multisample: Default::default(),
-                    multiview_mask: None,
-                    cache: None,
-                })
+                )
             })
     }
 
@@ -999,42 +1017,45 @@ impl PipelineCache {
                 bind_group_layouts: &[Some(&self.scene_bgl)],
                 immediate_size: 0,
             });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("toon_shrine.outline_pipeline"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &self.shader,
-                    entry_point: Some("vs_outline"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(vertex_layout())],
+            nara::render_wgpu::GpuContext::create_render_pipeline(
+                device,
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some("toon_shrine.outline_pipeline"),
+                    layout: Some(&pl),
+                    vertex: wgpu::VertexState {
+                        module: &self.shader,
+                        entry_point: Some("vs_outline"),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(vertex_layout())],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.shader,
+                        entry_point: Some("fs_outline"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        // Inverted-hull technique: draw extruded backfaces behind the front silhouette!
+                        cull_mode: Some(wgpu::Face::Front),
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
                 },
-                fragment: Some(wgpu::FragmentState {
-                    module: &self.shader,
-                    entry_point: Some("fs_outline"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    // Inverted-hull technique: draw extruded backfaces behind the front silhouette!
-                    cull_mode: Some(wgpu::Face::Front),
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
+            )
         })
     }
 }
@@ -1069,56 +1090,57 @@ pub struct ToonShrinePipeline {
     draws: Vec<CapturedDraw>,
     point_lights: Vec<GpuPointLight>,
     settings: Option<ToonSettings>,
-    meshes: HashMap<usize, CachedMesh>,
+    meshes: Option<GpuMeshCache<MeshKey>>,
+    frame: u64,
+    scene_groups: BindingCache<(wgpu::Buffer, wgpu::Buffer), wgpu::BindGroup>,
+    shadow_groups: BindingCache<wgpu::TextureView, wgpu::BindGroup>,
+    cuts: HashMap<Entity, Option<u64>>,
     cache: Option<PipelineCache>,
-    cached_view_bindings: Option<(wgpu::BindGroup, Vec<usize>)>,
+    cached_view_bindings: Option<(wgpu::BindGroup, Vec<GpuMesh>)>,
 }
 
 impl ToonShrinePipeline {
-    fn ensure_mesh(&mut self, context: &mut RenderPassContext<'_>, mesh: &Arc<MeshAsset>) -> usize {
-        let key = Arc::as_ptr(mesh) as usize;
-        self.meshes.entry(key).or_insert_with(|| {
-            let positions = mesh.positions();
-            let raw_normals = mesh.attributes().normals.as_deref();
-            let smooth = compute_welded_smooth_normals(positions, raw_normals);
-            let vertices: Vec<ToonVertex> = positions
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let n = raw_normals
-                        .and_then(|ns| ns.get(i).copied())
-                        .unwrap_or(Vec3::Y);
-                    ToonVertex {
-                        position: p.to_array(),
-                        normal: n.to_array(),
-                        smooth_normal: smooth[i],
-                    }
-                })
-                .collect();
-            let indices: Vec<u32> = mesh.indices().iter().collect();
-            let vb_bytes = raw_bytes(&vertices);
-            let ib_bytes = raw_bytes(&indices);
-            let vb = context.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("toon_shrine.vb"),
-                size: vb_bytes.len() as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            context.write_buffer(&vb, 0, vb_bytes);
-            let ib = context.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("toon_shrine.ib"),
-                size: ib_bytes.len() as u64,
-                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            context.write_buffer(&ib, 0, ib_bytes);
-            CachedMesh {
-                vb,
-                ib,
-                index_count: indices.len() as u32,
-            }
-        });
-        key
+    fn ensure_mesh(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        mesh: &Arc<MeshAsset>,
+    ) -> Result<GpuMesh, WgpuRenderError> {
+        let key = MeshKey(Arc::clone(mesh));
+        let cache = self
+            .meshes
+            .get_or_insert_with(|| GpuMeshCache::new(context.device, 512));
+        if let Some(mesh) = cache.resident(&key, self.frame) {
+            return Ok(mesh);
+        }
+        let positions = mesh.positions();
+        let raw_normals = mesh.attributes().normals.as_deref();
+        let smooth = compute_welded_smooth_normals(positions, raw_normals);
+        let vertices: Vec<ToonVertex> = positions
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let n = raw_normals
+                    .and_then(|ns| ns.get(i).copied())
+                    .unwrap_or(Vec3::Y);
+                ToonVertex {
+                    position: p.to_array(),
+                    normal: n.to_array(),
+                    smooth_normal: smooth[i],
+                }
+            })
+            .collect();
+        let indices: Vec<u32> = mesh.indices().iter().collect();
+        cache.get_or_upload(
+            context,
+            key,
+            GpuMeshUpload {
+                vertices: raw_bytes(&vertices),
+                vertex_stride: size_of::<ToonVertex>() as u64,
+                indices: Some((raw_bytes(&indices), wgpu::IndexFormat::Uint32)),
+                aux: None,
+            },
+            self.frame,
+        )
     }
 
     fn build_shadow_matrix(sun_dir: Vec3) -> Mat4 {
@@ -1158,14 +1180,14 @@ impl ToonShrinePipeline {
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
     ) -> Result<ViewFrameContext3d, WgpuRenderError> {
-        let mesh_keys: Vec<usize> = self
+        let meshes: Vec<GpuMesh> = self
             .draws
             .iter()
             .map(|d| Arc::clone(&d.mesh))
             .collect::<Vec<_>>()
             .into_iter()
             .map(|mesh| self.ensure_mesh(context, &mesh))
-            .collect();
+            .collect::<Result<_, _>>()?;
 
         let records: Vec<ToonDrawRecord> = if self.draws.is_empty() {
             vec![ToonDrawRecord {
@@ -1302,23 +1324,29 @@ impl ToonShrinePipeline {
         let cache = self
             .cache
             .get_or_insert_with(|| PipelineCache::new(context.device));
-        let scene_bg = context
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("toon_shrine.scene_bg"),
-                layout: &cache.scene_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: scene_ub.as_entire_binding(),
+        let scene_bg = self
+            .scene_groups
+            .get_or_create(&(scene_ub.clone(), draws_sb.clone()), self.frame, || {
+                nara::render_wgpu::GpuContext::create_bind_group(
+                    context.device,
+                    &wgpu::BindGroupDescriptor {
+                        label: Some("toon_shrine.scene_bg"),
+                        layout: &cache.scene_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: scene_ub.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: draws_sb.as_entire_binding(),
+                            },
+                        ],
                     },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: draws_sb.as_entire_binding(),
-                    },
-                ],
-            });
-        self.cached_view_bindings = Some((scene_bg, mesh_keys));
+                )
+            })
+            .clone();
+        self.cached_view_bindings = Some((scene_bg, meshes));
         let viewport = view.viewport;
         let attachment_extent = context.target.extent;
         let size = Vec2::new(
@@ -1332,13 +1360,36 @@ impl ToonShrinePipeline {
         );
         let min = (origin + 0.5) / size;
         let max = (origin + viewport_size - 0.5) / size;
+        let relative = view_proj * Mat4::from_translation(eye);
+        let temporal = context.prepare_view_temporal(
+            view,
+            nara::core::RenderLayerMask::DEFAULT,
+            nara::render_wgpu::ViewTemporalCamera {
+                world_to_clip: view_proj,
+                relative_world_to_clip: relative,
+                projection: Some(relative * view_rot.transpose()),
+                position: eye,
+                forward: mapping3d
+                    .ray(Vec2::ZERO)
+                    .map_or(Vec3::NEG_Z, |ray| ray.direction()),
+                right: normal_m3.row(0),
+                extent: attachment_extent,
+                viewport,
+            },
+            nara::render_wgpu::ViewTemporalCuts {
+                geometry: self.cuts.get(&view.camera_entity).copied().flatten(),
+                lighting: None,
+            },
+        );
         Ok(ViewFrameContext3d {
             view_proj,
             inv_view_proj,
             projection: view_proj * Mat4::from_translation(eye) * view_rot.transpose(),
             jitter_pixels: Vec2::ZERO,
             previous_jitter_pixels: Vec2::ZERO,
-            view_to_prev_clip: view_proj * Mat4::from_translation(eye) * view_rot.transpose(),
+            view_to_prev_clip: temporal.prev_relative_world_to_clip
+                * Mat4::from_translation(eye - temporal.prev_origin)
+                * view_rot.transpose(),
             camera_position: eye,
             viewport,
             attachment_extent,
@@ -1351,22 +1402,7 @@ impl ToonShrinePipeline {
             fog_color: preset.fog_color.into(),
             fog_params: Vec4::new(0.0, 0.0, preset.fog_density, FOG_START),
             fog_mode: 2,
-            temporal: nara::render_wgpu::ViewTemporalContext {
-                prev_world_to_clip: view_proj,
-                prev_relative_world_to_clip: view_proj,
-                prev_origin: eye,
-                prev_forward: mapping3d
-                    .ray(Vec2::ZERO)
-                    .map_or(Vec3::NEG_Z, |ray| ray.direction()),
-                time_seconds: 0.0,
-                delta_seconds: 0.0,
-                frame_index: 0,
-                reset_geometry: true,
-                reset_lighting: true,
-                target: view.target,
-                submission_sequence: 0,
-                world_origin_offset: [0.0; 3],
-            },
+            temporal,
         })
     }
 }
@@ -1380,7 +1416,25 @@ impl RenderViewPass for ToonShrinePipeline {
         true
     }
 
-    fn begin_frame(&mut self, world: &World, _: &[&RenderFramePacket]) {
+    fn begin_frame(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.frame += 1;
+        if let Some(cache) = &mut self.meshes {
+            cache.prune(self.frame, 2);
+        }
+        self.scene_groups.prune(self.frame);
+        self.shadow_groups.prune(self.frame);
+        self.cuts.clear();
+        for view in frames.iter().flat_map(|f| f.views()) {
+            let camera = view.camera_entity;
+            let cut = world
+                .get::<Camera3d>(camera)
+                .and_then(|c| c.history_cut)
+                .into_iter()
+                .chain(world.get::<nara::render3d::CameraCut3d>(camera).copied())
+                .map(nara::render3d::CameraCut3d::revision)
+                .max();
+            self.cuts.insert(camera, cut);
+        }
         self.cached_view_bindings = None;
         self.draws.clear();
         self.point_lights.clear();
@@ -1534,7 +1588,7 @@ impl RenderViewPass for ToonShrinePipeline {
         }
         if step == STEP_SHADOW {
             let shadow_target = pass.write(SHADOW)?.target;
-            let (scene_bg, mesh_keys) = self
+            let (scene_bg, meshes) = self
                 .cached_view_bindings
                 .as_ref()
                 .expect("view GPU data prepared");
@@ -1559,19 +1613,17 @@ impl RenderViewPass for ToonShrinePipeline {
             if shadows_on {
                 rpass.set_pipeline(&cache.shadow_pipeline);
                 rpass.set_bind_group(0, scene_bg, &[]);
-                for (draw_index, (key, captured)) in mesh_keys.iter().zip(&self.draws).enumerate() {
+                for (draw_index, (key, captured)) in meshes.iter().zip(&self.draws).enumerate() {
                     if !captured.cast_shadow {
                         continue;
                     }
-                    if let Some(cached) = self.meshes.get(key) {
-                        rpass.set_vertex_buffer(0, cached.vb.slice(..));
-                        rpass.set_index_buffer(cached.ib.slice(..), wgpu::IndexFormat::Uint32);
-                        rpass.draw_indexed(
-                            0..cached.index_count,
-                            0,
-                            draw_index as u32..draw_index as u32 + 1,
-                        );
-                        draws += 1;
+                    if let Some(indices) = &key.indices {
+                        rpass.set_vertex_buffer(0, key.vertex_buffer.slice(..));
+                        rpass.set_index_buffer(indices.buffer.slice(..), indices.format);
+                        for range in index_ranges(&self.draws[draw_index].mesh) {
+                            rpass.draw_indexed(range, 0, draw_index as u32..draw_index as u32 + 1);
+                            draws += 1;
+                        }
                     }
                 }
             }
@@ -1608,20 +1660,7 @@ impl RenderViewPass for ToonShrinePipeline {
                         })],
                         ..Default::default()
                     });
-                rpass.set_viewport(
-                    view.viewport.physical_x as f32,
-                    view.viewport.physical_y as f32,
-                    view.viewport.physical_width as f32,
-                    view.viewport.physical_height as f32,
-                    0.0,
-                    1.0,
-                );
-                rpass.set_scissor_rect(
-                    view.viewport.physical_x,
-                    view.viewport.physical_y,
-                    view.viewport.physical_width,
-                    view.viewport.physical_height,
-                );
+                nara::render_wgpu::set_viewport(&mut rpass, view.viewport);
                 rpass.set_pipeline(pipeline);
                 rpass.set_bind_group(0, scene_bg, &[]);
                 rpass.draw(0..3, 0..1);
@@ -1637,27 +1676,34 @@ impl RenderViewPass for ToonShrinePipeline {
 
                 let cache = self.cache.as_mut().expect("pipeline cache initialized");
                 let _ = cache.cel_pipeline(context.device, color_target.format, with_normals);
-                let shadow_bg = context
-                    .device
-                    .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("toon_shrine.shadow_bg"),
-                        layout: &cache.shadow_bgl,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(shadow_view),
+                let shadow_bg = self
+                    .shadow_groups
+                    .get_or_create(shadow_view, self.frame, || {
+                        nara::render_wgpu::GpuContext::create_bind_group(
+                            context.device,
+                            &wgpu::BindGroupDescriptor {
+                                label: Some("toon_shrine.shadow_bg"),
+                                layout: &cache.shadow_bgl,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: wgpu::BindingResource::TextureView(shadow_view),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: wgpu::BindingResource::Sampler(
+                                            &cache.shadow_sampler,
+                                        ),
+                                    },
+                                ],
                             },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&cache.shadow_sampler),
-                            },
-                        ],
+                        )
                     });
                 let pipeline = cache
                     .cel_pipelines
                     .get(&(color_target.format, with_normals))
                     .expect("cel pipeline cached");
-                let (scene_bg, mesh_keys) = self
+                let (scene_bg, meshes) = self
                     .cached_view_bindings
                     .as_ref()
                     .expect("view GPU data prepared");
@@ -1698,37 +1744,24 @@ impl RenderViewPass for ToonShrinePipeline {
                         }),
                         ..Default::default()
                     });
-                rpass.set_viewport(
-                    view.viewport.physical_x as f32,
-                    view.viewport.physical_y as f32,
-                    view.viewport.physical_width as f32,
-                    view.viewport.physical_height as f32,
-                    0.0,
-                    1.0,
-                );
-                rpass.set_scissor_rect(
-                    view.viewport.physical_x,
-                    view.viewport.physical_y,
-                    view.viewport.physical_width,
-                    view.viewport.physical_height,
-                );
+                nara::render_wgpu::set_viewport(&mut rpass, view.viewport);
                 rpass.set_pipeline(pipeline);
                 rpass.set_bind_group(0, scene_bg, &[]);
-                rpass.set_bind_group(1, &shadow_bg, &[]);
-                for (draw_index, key) in mesh_keys.iter().enumerate() {
-                    if let Some(cached) = self.meshes.get(key) {
-                        rpass.set_vertex_buffer(0, cached.vb.slice(..));
-                        rpass.set_index_buffer(cached.ib.slice(..), wgpu::IndexFormat::Uint32);
-                        rpass.draw_indexed(
-                            0..cached.index_count,
-                            0,
-                            draw_index as u32..draw_index as u32 + 1,
-                        );
+                rpass.set_bind_group(1, shadow_bg, &[]);
+                let mut draws = 0;
+                for (draw_index, key) in meshes.iter().enumerate() {
+                    if let Some(indices) = &key.indices {
+                        rpass.set_vertex_buffer(0, key.vertex_buffer.slice(..));
+                        rpass.set_index_buffer(indices.buffer.slice(..), indices.format);
+                        for range in index_ranges(&self.draws[draw_index].mesh) {
+                            rpass.draw_indexed(range, 0, draw_index as u32..draw_index as u32 + 1);
+                            draws += 1;
+                        }
                     }
                 }
                 drop(rpass);
-                context.record_world_instances(mesh_keys.len());
-                context.record_draw_calls(mesh_keys.len());
+                context.record_world_instances(meshes.len());
+                context.record_draw_calls(draws);
             }
             STEP_OUTLINE => {
                 let color_target = pass.write(GraphResourceKey::SCENE_COLOR)?.target;
@@ -1739,7 +1772,7 @@ impl RenderViewPass for ToonShrinePipeline {
                     .outline_pipelines
                     .get(&color_target.format)
                     .expect("outline pipeline cached");
-                let (scene_bg, mesh_keys) = self
+                let (scene_bg, meshes) = self
                     .cached_view_bindings
                     .as_ref()
                     .expect("view GPU data prepared");
@@ -1767,36 +1800,21 @@ impl RenderViewPass for ToonShrinePipeline {
                         }),
                         ..Default::default()
                     });
-                rpass.set_viewport(
-                    view.viewport.physical_x as f32,
-                    view.viewport.physical_y as f32,
-                    view.viewport.physical_width as f32,
-                    view.viewport.physical_height as f32,
-                    0.0,
-                    1.0,
-                );
-                rpass.set_scissor_rect(
-                    view.viewport.physical_x,
-                    view.viewport.physical_y,
-                    view.viewport.physical_width,
-                    view.viewport.physical_height,
-                );
+                nara::render_wgpu::set_viewport(&mut rpass, view.viewport);
                 rpass.set_pipeline(pipeline);
                 rpass.set_bind_group(0, scene_bg, &[]);
                 let mut draws = 0usize;
-                for (draw_index, (key, captured)) in mesh_keys.iter().zip(&self.draws).enumerate() {
+                for (draw_index, (key, captured)) in meshes.iter().zip(&self.draws).enumerate() {
                     if !captured.has_outline {
                         continue;
                     }
-                    if let Some(cached) = self.meshes.get(key) {
-                        rpass.set_vertex_buffer(0, cached.vb.slice(..));
-                        rpass.set_index_buffer(cached.ib.slice(..), wgpu::IndexFormat::Uint32);
-                        rpass.draw_indexed(
-                            0..cached.index_count,
-                            0,
-                            draw_index as u32..draw_index as u32 + 1,
-                        );
-                        draws += 1;
+                    if let Some(indices) = &key.indices {
+                        rpass.set_vertex_buffer(0, key.vertex_buffer.slice(..));
+                        rpass.set_index_buffer(indices.buffer.slice(..), indices.format);
+                        for range in index_ranges(&self.draws[draw_index].mesh) {
+                            rpass.draw_indexed(range, 0, draw_index as u32..draw_index as u32 + 1);
+                            draws += 1;
+                        }
                     }
                 }
                 drop(rpass);
@@ -1808,7 +1826,9 @@ impl RenderViewPass for ToonShrinePipeline {
     }
 
     fn clear_caches(&mut self) {
-        self.meshes.clear();
+        self.meshes = None;
+        self.scene_groups.clear();
+        self.shadow_groups.clear();
         self.cache = None;
         self.cached_view_bindings = None;
     }
@@ -1822,19 +1842,21 @@ impl RenderViewPass for ToonShrinePipeline {
 #[derive(Clone, Copy)]
 struct InkUniform {
     ink_color_strength: [f32; 4], // xyz=ink color, w=crease strength
-    params: [f32; 4],             // x=halftone_strength, y=width, z=height, w=unused
+    origin: [f32; 4],
+    params: [f32; 4], // x=halftone_strength, y=width, z=height, w=unused
 }
 
 const INK_POST_WGSL: &str = r#"
 struct InkUniform {
     ink_color_strength: vec4<f32>,
+    origin: vec4<f32>,
     params: vec4<f32>,
 };
 
-@group(0) @binding(0) var scene_tex: texture_2d<f32>;
-@group(0) @binding(1) var depth_tex: texture_depth_2d;
-@group(0) @binding(2) var normal_tex: texture_2d<f32>;
-@group(0) @binding(3) var<uniform> ink: InkUniform;
+@group(0) @binding(2) var scene_tex: texture_2d<f32>;
+@group(0) @binding(3) var depth_tex: texture_depth_2d;
+@group(0) @binding(4) var normal_tex: texture_2d<f32>;
+@group(0) @binding(0) var<uniform> ink: InkUniform;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -1854,8 +1876,9 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 
 @fragment
 fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
-    let dims = vec2<i32>(ink.params.yz);
-    let coord = clamp(vec2<i32>(input.clip.xy), vec2<i32>(0), dims - vec2<i32>(1));
+    let lo = vec2<i32>(ink.origin.xy);
+    let dims = lo + vec2<i32>(ink.params.yz);
+    let coord = clamp(vec2<i32>(input.clip.xy), lo, dims - vec2<i32>(1));
     let c0 = textureLoad(scene_tex, coord, 0);
 
     let d_c = textureLoad(depth_tex, coord, 0);
@@ -1872,7 +1895,7 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
         let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
         let shadow_mask = smoothstep(0.36, 0.06, luma);
         if shadow_mask > 0.01 {
-            let p = input.clip.xy;
+            let p = input.clip.xy - ink.origin.xy;
             // Rotate 45 degrees and repeat every 6.0 pixels.
             let rot = vec2<f32>(p.x + p.y, p.y - p.x) * 0.70710678 / 6.0;
             let cell = fract(rot) - vec2<f32>(0.5);
@@ -1886,10 +1909,10 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
     // 2. Interior architectural crease detection from shared `"3d.depth"` & `"3d.normal"`.
     let crease_strength = ink.ink_color_strength.w;
     if crease_strength > 0.01 {
-        let p_tl = clamp(coord + vec2<i32>(-1, -1), vec2<i32>(0), dims - vec2<i32>(1));
-        let p_tr = clamp(coord + vec2<i32>( 1, -1), vec2<i32>(0), dims - vec2<i32>(1));
-        let p_bl = clamp(coord + vec2<i32>(-1,  1), vec2<i32>(0), dims - vec2<i32>(1));
-        let p_br = clamp(coord + vec2<i32>( 1,  1), vec2<i32>(0), dims - vec2<i32>(1));
+        let p_tl = clamp(coord + vec2<i32>(-1, -1), lo, dims - vec2<i32>(1));
+        let p_tr = clamp(coord + vec2<i32>( 1, -1), lo, dims - vec2<i32>(1));
+        let p_bl = clamp(coord + vec2<i32>(-1,  1), lo, dims - vec2<i32>(1));
+        let p_br = clamp(coord + vec2<i32>( 1,  1), lo, dims - vec2<i32>(1));
 
         let d_tl = textureLoad(depth_tex, p_tl, 0);
         let d_tr = textureLoad(depth_tex, p_tr, 0);
@@ -1919,111 +1942,43 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
 pub struct InkCreasePostProcess {
     target: RenderTarget,
     settings: ToonSettings,
-    pipelines: HashMap<wgpu::TextureFormat, (wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
+    effect: MultiPassEffect,
 }
-
 impl InkCreasePostProcess {
     pub const PASS_ID: PassId = PassId("toon.ink_crease");
-
     pub fn new(target: RenderTarget) -> Self {
         Self {
             target,
             settings: ToonSettings::new(ToonStyle::AnimeCel, TimeOfDay::Noon),
-            pipelines: HashMap::new(),
+            effect: MultiPassEffect::new(
+                "toon.ink",
+                INK_POST_WGSL,
+                size_of::<InkUniform>() as u64,
+                &[],
+                &[MultiPassStage {
+                    fragment_entry: "fs_main",
+                    inputs: INPUTS,
+                    output: None,
+                }],
+            )
+            .expect("valid ink stage"),
         }
     }
-
-    fn pipeline_for(
-        &mut self,
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-    ) -> &(wgpu::RenderPipeline, wgpu::BindGroupLayout) {
-        self.pipelines.entry(format).or_insert_with(|| {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("toon_shrine.ink_post.shader"),
-                source: wgpu::ShaderSource::Wgsl(INK_POST_WGSL.into()),
-            });
-            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("toon_shrine.ink_post.bgl"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Depth,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("toon_shrine.ink_post.pl"),
-                bind_group_layouts: &[Some(&bgl)],
-                immediate_size: 0,
-            });
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("toon_shrine.ink_post.pipeline"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            });
-            (pipeline, bgl)
-        })
-    }
 }
-
 impl PostProcessPass for InkCreasePostProcess {
+    fn view_scope(&self, _world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
+        PostProcessViewScope::Views(
+            frame
+                .views()
+                .iter()
+                .filter(|v| v.mapping_3d().is_some())
+                .map(|v| v.id)
+                .collect(),
+        )
+    }
+    fn begin_frame(&mut self) {
+        self.effect.begin_frame();
+    }
     fn required_view_transients(&self) -> &[&'static str] {
         &[Render3dShared::DEPTH_LABEL, Render3dShared::NORMAL_LABEL]
     }
@@ -2055,26 +2010,13 @@ impl PostProcessPass for InkCreasePostProcess {
         context: &mut RenderPassContext<'_>,
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let color_in = pass.read(0)?.target;
-        let depth_in = pass.read(1)?.target;
-        let normal_in = pass.read(2)?.target;
-        let color_out = pass.write(0)?.target;
         let metadata = context
-            .frame
-            .views()
-            .iter()
-            .rev()
-            .find_map(|view| context.view_frame_context_3d(view.id))
+            .active_view_id()
+            .and_then(|id| context.view_frame_context_3d(id))
             .ok_or(WgpuRenderError::InvalidTarget(
-                "missing Toon Shrine 3D view metadata",
+                "missing active 3D view metadata",
             ))?;
-        let extent = metadata.attachment_extent;
-        if extent != color_out.extent {
-            return Err(WgpuRenderError::InvalidTarget(
-                "Toon Shrine 3D view metadata extent mismatch",
-            ));
-        }
-
+        let viewport = metadata.viewport;
         let preset = self.settings.time_of_day.lighting();
         let crease_strength = if !self.settings.outlines_enabled {
             0.0
@@ -2095,69 +2037,23 @@ impl PostProcessPass for InkCreasePostProcess {
                 preset.ink_color.z,
                 crease_strength,
             ],
-            params: [halftone, extent.width as f32, extent.height as f32, 0.0],
+            origin: [
+                viewport.physical_x as f32,
+                viewport.physical_y as f32,
+                0.0,
+                0.0,
+            ],
+            params: [
+                halftone,
+                viewport.physical_width as f32,
+                viewport.physical_height as f32,
+                0.0,
+            ],
         };
-        let ub = context.upload_buffer(
-            "toon_shrine.ink_post.ub",
-            wgpu::BufferUsages::UNIFORM,
-            raw_bytes(std::slice::from_ref(&uniform)),
-        )?;
-
-        let format = color_out.format;
-        let _ = self.pipeline_for(context.device, format);
-        let (pipeline, bgl) = self
-            .pipelines
-            .get(&format)
-            .expect("ink post pipeline cached");
-        let bg = context
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("toon_shrine.ink_post.bg"),
-                layout: bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(color_in.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(depth_in.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(normal_in.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: ub.as_entire_binding(),
-                    },
-                ],
-            });
-
-        let mut rpass = context
-            .encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("toon.ink_crease"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: color_out.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-        rpass.set_pipeline(pipeline);
-        rpass.set_bind_group(0, &bg, &[]);
-        rpass.draw(0..3, 0..1);
-        drop(rpass);
-        context.record_draw_calls(1);
-        Ok(())
+        self.effect
+            .record(context, pass, raw_bytes(std::slice::from_ref(&uniform)))
     }
-
     fn clear_caches(&mut self) {
-        self.pipelines.clear();
+        self.effect.clear_caches();
     }
 }

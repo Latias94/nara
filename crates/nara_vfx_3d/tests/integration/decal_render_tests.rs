@@ -528,3 +528,54 @@ fn rect(min: Vec2, max: Vec2, z: f32) -> Mesh3d {
         .unwrap(),
     ))
 }
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn view_visibility_decals_follow_camera_exclusions_on_same_layer() {
+    let mut world = World::new();
+    let decal = world
+        .spawn(Decal3d {
+            half_extents: Vec3::splat(0.5),
+            color: Color::rgb(1.0, 0.0, 0.0),
+            ..Default::default()
+        })
+        .id();
+    world.spawn((rect(Vec2::splat(-1.0), Vec2::ONE, 0.0), unlit(Color::WHITE)));
+    let [first, second] = [(); 2].map(|_| {
+        world
+            .spawn((Camera3d::default(), HdrSettings::linear()))
+            .id()
+    });
+    world
+        .entity_mut(second)
+        .insert(nara_render_3d::CameraEntityExclusions3d([decal].into()));
+    prepare_world(&mut world);
+    let mut probe = Probe::new(
+        first,
+        Mat4::from_translation(Vec3::Z * 2.0),
+        Projection3d::Orthographic {
+            viewport_height: 2.0,
+            near: 0.1,
+            far: 10.0,
+        },
+    );
+    probe.views = ExtractedViews::default();
+    for (i, camera_entity) in [first, second].into_iter().enumerate() {
+        probe.views.push(ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity,
+            order: i as i32,
+            viewport: ViewportRect::new(i as u32 * 44, 0, 44, 44).unwrap(),
+            load: if i == 0 {
+                ViewLoadOp::Clear(Color::BLACK)
+            } else {
+                ViewLoadOp::Load
+            },
+            ..probe.view
+        });
+    }
+    let (output, _) = probe.render(&world, 1);
+    let pixels = read_image(&probe.gpu, &output);
+    assert_eq!(pixels[22 * 88 + 22], [255, 0, 0, 255]);
+    assert_eq!(pixels[22 * 88 + 66], [255; 4]);
+}

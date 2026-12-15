@@ -7,12 +7,26 @@ use nara::{
     ecs::{Resource, World},
     render_core::{Extent2d, RenderFramePacket, RenderTarget, graph::PassId},
     render_wgpu::{
-        GpuEpoch, GraphPass, PooledTextureDescriptor, PostProcessPass, RenderPassContext,
-        ViewFrameContext3d, WgpuRenderError, wgpu,
+        GpuContext, GraphPass, PooledTextureDescriptor, PostProcessInvocation, PostProcessPass,
+        RenderPassContext, ViewFrameContext3d, WgpuRenderError, wgpu,
     },
     render3d::Render3dShared,
 };
 
+use nara::{
+    post_process3d::{
+        MultiPassEffect,
+        MultiPassInput::{GraphRead, Scratch},
+        MultiPassScratchSpec, MultiPassStage,
+    },
+    render_wgpu::PostProcessViewScope,
+};
+const FLOAT: wgpu::TextureSampleType = wgpu::TextureSampleType::Float { filterable: false };
+const INPUTS: &[nara::post_process3d::MultiPassInput] = &[
+    GraphRead(0, FLOAT),
+    GraphRead(1, wgpu::TextureSampleType::Depth),
+    GraphRead(2, FLOAT),
+];
 use crate::scene::TimePreset;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,7 +96,7 @@ pub struct PainterlyPostProcess {
     target: RenderTarget,
     lanterns: [Vec3; 3],
     settings: PainterlySettings,
-    cached: Option<Pipelines>,
+    effect: MultiPassEffect,
 }
 
 impl PainterlyPostProcess {
@@ -93,7 +107,38 @@ impl PainterlyPostProcess {
             target,
             lanterns,
             settings: PainterlySettings::default(),
-            cached: None,
+            effect: MultiPassEffect::new(
+                "painterly",
+                include_str!("painterly_passes.wgsl"),
+                size_of::<Uniform>() as u64,
+                &[MultiPassScratchSpec {
+                    half_resolution: false,
+                    format: HDR_FORMAT,
+                }; 2],
+                &[
+                    MultiPassStage {
+                        fragment_entry: "structure_tensor",
+                        inputs: INPUTS,
+                        output: Some(0),
+                    },
+                    MultiPassStage {
+                        fragment_entry: "tensor_smooth",
+                        inputs: &[Scratch(0)],
+                        output: Some(1),
+                    },
+                    MultiPassStage {
+                        fragment_entry: "stylize",
+                        inputs: &[
+                            GraphRead(0, FLOAT),
+                            GraphRead(1, wgpu::TextureSampleType::Depth),
+                            GraphRead(2, FLOAT),
+                            Scratch(1),
+                        ],
+                        output: None,
+                    },
+                ],
+            )
+            .expect("valid painterly stages"),
         }
     }
 }
@@ -103,20 +148,40 @@ impl PostProcessPass for PainterlyPostProcess {
         &[Render3dShared::DEPTH_LABEL, Render3dShared::NORMAL_LABEL]
     }
 
-    fn plan(
-        &self,
-        _world: &World,
-        frame: &RenderFramePacket,
-        extent: Extent2d,
-        _device: &wgpu::Device,
-    ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
-        let scratch = PooledTextureDescriptor {
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            ..PooledTextureDescriptor::target(extent, HDR_FORMAT)
-        };
-        Ok((frame.logical_target() == self.target).then(|| vec![scratch; 2]))
+    fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
+        let settings = world.resource::<PainterlySettings>();
+        if frame.logical_target() != self.target
+            || (settings.style == PainterlyStyle::Pbr && !settings.split_screen)
+        {
+            return PostProcessViewScope::Views(Vec::new());
+        }
+        PostProcessViewScope::Views(
+            frame
+                .views()
+                .iter()
+                .filter(|v| v.mapping_3d().is_some())
+                .map(|v| v.id)
+                .collect(),
+        )
     }
-
+    fn begin_frame(&mut self) {
+        self.effect.begin_frame();
+    }
+    fn plan_view_with_gpu(
+        &self,
+        _: &World,
+        _: &RenderFramePacket,
+        _: PooledTextureDescriptor,
+        _: &GpuContext,
+        invocation: PostProcessInvocation<'_>,
+    ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        Ok(invocation.view.map(|v| {
+            self.effect.plan(Extent2d {
+                width: v.viewport.physical_width,
+                height: v.viewport.physical_height,
+            })
+        }))
+    }
     fn prepare(&mut self, world: &World, _frame: &RenderFramePacket) {
         self.settings = world.resource::<PainterlySettings>().to_owned();
     }
@@ -126,76 +191,17 @@ impl PostProcessPass for PainterlyPostProcess {
         context: &mut RenderPassContext<'_>,
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let color = pass.read(0)?.target.view;
-        let depth = pass.read(1)?.target.view;
-        let normal = pass.read(2)?.target.view;
-        let tensor = pass.write(1)?.target.view;
-        let smoothed = pass.write(2)?.target.view;
-        let output = pass.write(0)?.target;
         let metadata = context
-            .frame
-            .views()
-            .iter()
-            .rev()
-            .find_map(|view| context.view_frame_context_3d(view.id))
+            .active_view_id()
+            .and_then(|id| context.view_frame_context_3d(id))
             .ok_or(WgpuRenderError::InvalidTarget(
-                "Painterly World requires 3D view metadata",
+                "missing active 3D view metadata",
             ))?;
-        if metadata.attachment_extent != output.extent {
-            return Err(WgpuRenderError::InvalidTarget(
-                "Painterly World view and raster extents differ",
-            ));
-        }
         let settings = Uniform::new(metadata, self.settings, self.lanterns);
-        let settings = context.upload_buffer(
-            "painterly.settings",
-            wgpu::BufferUsages::UNIFORM,
-            &settings.to_bytes(),
-        )?;
-        let device = context.device;
-        if self
-            .cached
-            .as_ref()
-            .is_some_and(|cached| cached.epoch != context.epoch)
-        {
-            self.cached = None;
-        }
-        let pipelines = self
-            .cached
-            .get_or_insert_with(|| Pipelines::new(device, context.epoch));
-        if self.settings.style != PainterlyStyle::Pbr {
-            pipelines.structure.draw(
-                context,
-                tensor,
-                &[
-                    texture(0, color),
-                    texture(1, depth),
-                    texture(2, normal),
-                    uniform(&settings),
-                ],
-            );
-            pipelines
-                .smooth
-                .draw(context, smoothed, &[texture(3, tensor)]);
-            context.record_draw_calls(2);
-        }
-        pipelines.stylize.draw(
-            context,
-            output.view,
-            &[
-                texture(0, color),
-                texture(1, depth),
-                texture(2, normal),
-                uniform(&settings),
-                texture(5, smoothed),
-            ],
-        );
-        context.record_draw_calls(1);
-        Ok(())
+        self.effect.record(context, pass, &settings.to_bytes())
     }
-
     fn clear_caches(&mut self) {
-        self.cached = None;
+        self.effect.clear_caches();
     }
 }
 
@@ -208,11 +214,15 @@ struct Uniform {
     sun_direction: [f32; 4],
     lanterns: [[f32; 4]; 3],
     options: [u32; 4],
+    origin: [u32; 4],
 }
 
 impl Uniform {
     fn new(view: &ViewFrameContext3d, settings: PainterlySettings, lanterns: [Vec3; 3]) -> Self {
-        let extent = view.attachment_extent;
+        let extent = Extent2d {
+            width: view.viewport.physical_width,
+            height: view.viewport.physical_height,
+        };
         let lanterns = lanterns.map(|position| {
             let clip = view.view_proj * position.extend(1.0);
             if clip.w <= 0.0 {
@@ -235,6 +245,7 @@ impl Uniform {
             eye_time: view.camera_position.extend(shimmer_time as f32).to_array(),
             sun_direction: view.sun_direction.extend(0.0).to_array(),
             lanterns,
+            origin: [view.viewport.physical_x, view.viewport.physical_y, 0, 0],
             options: [
                 settings.style as u32,
                 u32::from(settings.split_screen),
@@ -254,178 +265,11 @@ impl Uniform {
             .chain(self.sun_direction)
             .chain(self.lanterns.into_iter().flatten())
             .map(f32::to_bits)
-            .chain(self.options);
+            .chain(self.options)
+            .chain(self.origin);
         for (bytes, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             bytes.copy_from_slice(&word.to_le_bytes());
         }
         bytes
-    }
-}
-
-fn texture(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry {
-        binding,
-        resource: wgpu::BindingResource::TextureView(view),
-    }
-}
-
-fn uniform(buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry {
-        binding: 4,
-        resource: buffer.as_entire_binding(),
-    }
-}
-
-struct Pipelines {
-    epoch: GpuEpoch,
-    structure: Stage,
-    smooth: Stage,
-    stylize: Stage,
-}
-
-impl Pipelines {
-    fn new(device: &wgpu::Device, epoch: GpuEpoch) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("painterly.shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("painterly_passes.wgsl").into()),
-        });
-        Self {
-            epoch,
-            structure: Stage::new(
-                device,
-                &shader,
-                "painterly.structure_tensor",
-                "structure_tensor",
-                &[0, 1, 2, 4],
-            ),
-            smooth: Stage::new(
-                device,
-                &shader,
-                "painterly.tensor_smooth",
-                "tensor_smooth",
-                &[3],
-            ),
-            stylize: Stage::new(
-                device,
-                &shader,
-                "painterly.stylize",
-                "stylize",
-                &[0, 1, 2, 4, 5],
-            ),
-        }
-    }
-}
-
-struct Stage {
-    label: &'static str,
-    layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
-}
-
-impl Stage {
-    fn new(
-        device: &wgpu::Device,
-        shader: &wgpu::ShaderModule,
-        label: &'static str,
-        entry: &str,
-        bindings: &[u32],
-    ) -> Self {
-        let entries: Vec<_> = bindings
-            .iter()
-            .map(|&binding| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: if binding == 4 {
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(size_of::<Uniform>() as u64),
-                    }
-                } else {
-                    wgpu::BindingType::Texture {
-                        sample_type: if binding == 1 {
-                            wgpu::TextureSampleType::Depth
-                        } else {
-                            wgpu::TextureSampleType::Float { filterable: false }
-                        },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    }
-                },
-                count: None,
-            })
-            .collect();
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(label),
-            entries: &entries,
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(label),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some("fullscreen"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        Self {
-            label,
-            layout,
-            pipeline,
-        }
-    }
-
-    fn draw(
-        &self,
-        context: &mut RenderPassContext<'_>,
-        output: &wgpu::TextureView,
-        entries: &[wgpu::BindGroupEntry<'_>],
-    ) {
-        let bind_group = context
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(self.label),
-                layout: &self.layout,
-                entries,
-            });
-        let mut pass = context
-            .encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(self.label),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: output,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..3, 0..1);
     }
 }

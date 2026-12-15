@@ -1,4 +1,6 @@
-use nara_asset::image::{ImageColorSpace, ImageExtent};
+#[cfg(not(target_family = "wasm"))]
+use super::super::bc;
+use nara_asset::image::{ImageColorSpace, ImageExtent, ImageFormat};
 
 use super::*;
 
@@ -210,6 +212,48 @@ mod native {
         }
         assert!(pollster::block_on(scope_native.pop()).is_none());
         assert!(pollster::block_on(scope_fallback.pop()).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn layer_two_mid_mip_contention_preserves_active_and_background_progress() {
+        use crate::gpu::cache::image_tests::staging_backend;
+        let gpu = no_bc_gpu();
+        let values = [[40, 80, 120], [180, 200, 220]];
+        let layers = Arc::from(values.map(|levels| {
+            rgba(EXTENT, ImageColorSpace::Linear, &levels)
+                .compress(ImageFormat::Bc4)
+                .unwrap()
+        }));
+        let row = bc::ROW_ALIGNMENT;
+        let backend = staging_backend(row);
+        let source = nara_asset::RuntimeAssetSource::new(backend.clone());
+        let mut cache =
+            GpuImageCache::new(&gpu, "mid-mip retry", 2).with_staging_bytes_per_frame(9 * row);
+        cache.set_asset_source(Some(&source));
+        let mut work = WgpuNativeWorkStats::default();
+        let request = |cache: &mut GpuImageCache, work: &mut WgpuNativeWorkStats, frame| {
+            cache.array_view(&gpu, work, &layers, frame)
+        };
+        assert!(matches!(
+            request(&mut cache, &mut work, 1),
+            Err(WgpuRenderError::TargetsBusy)
+        ));
+        let cursor = &cache.pending_arrays.values().next().unwrap().progress;
+        assert_eq!((cursor.layer, cursor.level, cursor.row), (1, 0, 2));
+        let occupied = backend.reserve_gpu_staging(row).unwrap();
+        cache.advance_previous_frame(&mut work);
+        assert!(matches!(
+            request(&mut cache, &mut work, 2),
+            Err(WgpuRenderError::TargetsBusy)
+        ));
+        assert_eq!(work.total_uploaded_bytes, (9 * row) as u64);
+        drop(occupied);
+        cache.advance_previous_frame(&mut work);
+        let view = request(&mut cache, &mut work, 3).unwrap();
+        assert_eq!(work.total_uploaded_bytes, (14 * row) as u64);
+        assert_eq!(work.created_texture_calls, 1);
+        assert_eq!(sample(&gpu, &view), values.concat());
     }
 
     fn sample(gpu: &GpuContext, view: &wgpu::TextureView) -> Vec<u8> {

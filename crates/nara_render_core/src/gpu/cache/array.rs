@@ -1,9 +1,8 @@
 use std::sync::{Arc, atomic::Ordering};
 
 use super::{
-    GpuContext, GpuImageCache, ImageAsset, ImageContentHash, ImageFormat, StagedImage,
-    StripProgress, WgpuNativeWorkStats, WgpuRenderError, bc, create_image_texture, image_format,
-    make_pending_space, upload_image_layer,
+    GpuContext, GpuImageCache, ImageAsset, ImageContentHash, StagedImage, StripProgress,
+    WgpuNativeWorkStats, WgpuRenderError, create_image_texture, image_format, make_pending_space,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -54,57 +53,41 @@ impl GpuImageCache {
             .features()
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
         let format = image_format(first.format(), first.color_space(), bc);
-        let texture = if bc || first.format() == ImageFormat::Rgba8 {
-            let texture =
-                create_image_texture(context, work, self.label, first, format, layer_count)?;
-            for (index, image) in layers.iter().enumerate() {
-                upload_image_layer(
-                    context,
-                    work,
-                    &texture,
-                    image,
-                    index as u32,
-                    self.asset_source.as_ref(),
-                )?;
-            }
-            texture
+        let pitch = self.start_strip_upload(first, format, frame)?;
+        let mut staged = if let Some(staged) = self.pending_arrays.remove(&key) {
+            staged
         } else {
-            let pitch = self.start_strip_upload(first, format, frame)?;
-            let mut staged = if let Some(staged) = self.pending_arrays.remove(&key) {
-                staged
-            } else {
-                if self.remaining < pitch {
-                    return Err(WgpuRenderError::TargetsBusy);
-                }
-                make_pending_space(
-                    &mut self.pending_arrays,
-                    self.arrays.capacity,
-                    frame,
-                    |key| key.digest,
-                )?;
-                StagedImage {
-                    image: Arc::clone(layers),
-                    texture: create_image_texture(
-                        context,
-                        work,
-                        self.label,
-                        first,
-                        format,
-                        layer_count,
-                    )?,
-                    progress: StripProgress::default(),
-                    used_at: frame,
-                }
-            };
-            staged.used_at = frame;
-            let advanced =
-                self.advance_strips(&staged.texture, &staged.image, &mut staged.progress, work);
-            if !advanced? {
-                self.pending_arrays.insert(key, staged);
+            if self.remaining < pitch {
                 return Err(WgpuRenderError::TargetsBusy);
             }
-            staged.texture
+            make_pending_space(
+                &mut self.pending_arrays,
+                self.arrays.capacity,
+                frame,
+                |key| key.digest,
+            )?;
+            StagedImage {
+                image: Arc::clone(layers),
+                texture: create_image_texture(
+                    context,
+                    work,
+                    self.label,
+                    first,
+                    format,
+                    layer_count,
+                )?,
+                progress: StripProgress::default(),
+                used_at: frame,
+            }
         };
+        staged.used_at = frame;
+        let advanced =
+            self.advance_strips(&staged.texture, &staged.image, &mut staged.progress, work);
+        if !advanced? {
+            self.pending_arrays.insert(key, staged);
+            return Err(WgpuRenderError::TargetsBusy);
+        }
+        let texture = staged.texture;
         self.check_upload_epoch(context)?;
         self.arrays
             .get_or_try_create(key, frame, || Ok(array_texture_view(&texture)))
@@ -125,9 +108,6 @@ impl GpuImageCache {
             .collect();
         requested.sort_unstable_by_key(|key| key.digest);
         for key in requested {
-            if self.remaining < bc::ROW_ALIGNMENT {
-                break;
-            }
             let Some(mut staged) = self.pending_arrays.remove(&key) else {
                 continue;
             };

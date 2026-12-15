@@ -163,6 +163,9 @@ impl SubmissionPlan {
     ) -> Result<(), WgpuRenderError> {
         resources
             .submission_fields
+            .prune_scopes(|key| self.fields.contains_key(&key));
+        resources
+            .submission_fields
             .reserve_updates(
                 self.fields
                     .iter()

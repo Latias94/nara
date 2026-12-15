@@ -7,7 +7,7 @@ use nara_ecs::{
     bevy_ecs::{query::QueryState, world::WorldId},
 };
 use nara_render_core::{ExtractedView, RenderFramePacket, ViewDimension};
-use nara_render_data::RenderLayers;
+
 use nara_scene::spatial::{Frustum, GlobalTransform3d, InheritedVisibility};
 
 pub(crate) struct Surface<T> {
@@ -49,7 +49,7 @@ type SurfaceQuery<T> = (
 pub(crate) struct SurfaceExtraction<T: Component> {
     query: Option<(WorldId, QueryState<SurfaceQuery<T>>)>,
     pub(crate) surfaces: Vec<Surface<T>>,
-    pub(crate) view_layers: HashMap<nara_render_core::RenderViewId, RenderLayers>,
+    pub(crate) view_layers: HashMap<nara_render_core::RenderViewId, nara_render_3d::ViewVisibility>,
 }
 
 impl<T: Component> Default for SurfaceExtraction<T> {
@@ -73,10 +73,7 @@ impl<T: Component + Clone> SurfaceExtraction<T> {
                 .map(|view| {
                     (
                         view.id,
-                        world
-                            .get::<RenderLayers>(view.camera_entity)
-                            .copied()
-                            .unwrap_or_default(),
+                        nara_render_3d::ViewVisibility::capture(world, view.camera_entity),
                     )
                 }),
         );

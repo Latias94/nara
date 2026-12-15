@@ -133,6 +133,11 @@ impl SubmissionFields {
         self.fields.remove(&key).is_some()
     }
 
+    pub(in crate::gpu) fn prune_scopes(&mut self, active: impl Fn(GraphResourceKey) -> bool) {
+        self.fields
+            .retain(|&key, field| !key.is_scoped() || active(key) || field.pending.is_some());
+    }
+
     pub(in crate::gpu) fn reserve_updates(
         &self,
         updates: impl Iterator<Item = (GraphResourceKey, PooledTextureDescriptor)>,

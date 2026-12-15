@@ -57,8 +57,10 @@ fn ocean_field_covers_matrix_only_cameras_independently_of_view_order() {
 }
 
 #[test]
-fn shared_field_degrades_views_missing_any_contributing_source() {
+fn world_field_scope_preserves_disjoint_and_excluded_hydrology_in_either_order() {
     use nara_core::{Mat4, ViewMapping3d};
+    use nara_render_3d::CameraEntityExclusions3d;
+    use std::collections::HashSet;
 
     let mut world = World::new();
     let river_layers = RenderLayers::layer(3);
@@ -99,19 +101,35 @@ fn shared_field_degrades_views_missing_any_contributing_source() {
             metadata
                 .get::<WorldHydrologyFieldMetadata>()
                 .map(|field| field.render_layers),
-            (view.camera_entity == combined_camera.0).then_some(both),
+            Some(if view.camera_entity == combined_camera.0 {
+                both
+            } else if view.camera_entity == water_camera.0 {
+                water_layers
+            } else {
+                river_layers
+            }),
         );
     }
 
-    let disjoint = crate::gpu::test_frame([river_camera, water_camera]);
-    feature.extract(&world, &[&disjoint]);
-    assert!(feature.content.is_none());
-    for view in disjoint.views() {
-        let mut metadata = ViewMetadata::default();
-        feature.publish_view_metadata(view, &mut metadata);
-        assert!(metadata.get::<WorldHydrologyFieldMetadata>().is_none());
+    let mut expected = None;
+    for cameras in [[river_camera, water_camera], [water_camera, river_camera]] {
+        let disjoint = crate::gpu::test_frame(cameras);
+        feature.extract(&world, &[&disjoint]);
+        let keys: Vec<_> = feature.scopes.keys().copied().collect();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(expected.get_or_insert(keys.clone()), &keys);
+        for view in disjoint.views() {
+            let mut metadata = ViewMetadata::default();
+            feature.publish_view_metadata(view, &mut metadata);
+            assert_eq!(
+                metadata
+                    .get::<WorldHydrologyFieldMetadata>()
+                    .unwrap()
+                    .render_layers,
+                *world.get::<RenderLayers>(view.camera_entity).unwrap()
+            );
+        }
     }
-
     let river_only = crate::gpu::test_frame([river_camera]);
     feature.extract(&world, &[&river_only]);
     let mut metadata = ViewMetadata::default();

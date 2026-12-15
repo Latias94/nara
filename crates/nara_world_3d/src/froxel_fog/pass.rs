@@ -247,7 +247,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             .map(|(_, sample)| sample)
             .filter(|sample| {
                 !view.temporal.reset_lighting
-                    && sample.sequence.checked_add(1) == Some(view.temporal.submission_sequence)
+                    && sample.sequence.checked_add(1) == Some(view.temporal.target_sequence)
                     && sample.settings == fog.settings
                     && sample.layers == fog.layers
             });
@@ -382,7 +382,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         resources.pending_sample = Some(HistorySample {
             settings: fog.settings,
             layers: fog.layers,
-            sequence: view.temporal.submission_sequence,
+            sequence: view.temporal.target_sequence,
             jitter: parameters.temporal[0],
         });
         Ok(())
@@ -844,34 +844,37 @@ impl FogPipelines {
             &integrate_layout,
         );
         let light_shader = shader_module(device, "froxel lighting", FROXEL_LIGHT);
-        let light = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("froxel lighting"),
-            layout: Some(&pipeline_layout(
-                "froxel lighting",
-                &[Some(lighting), Some(&light_layout)],
-            )),
-            vertex: wgpu::VertexState {
-                module: &light_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
+        let light = nara_render_core::gpu::GpuContext::create_render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("froxel lighting"),
+                layout: Some(&pipeline_layout(
+                    "froxel lighting",
+                    &[Some(lighting), Some(&light_layout)],
+                )),
+                vertex: wgpu::VertexState {
+                    module: &light_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &light_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
             },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &light_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        );
         let apply =
             [(false, FROXEL_APPLY), (true, FROXEL_APPLY_MSAA)].map(|(multisampled, source)| {
                 let group = layout("froxel composite", &composite_entries(multisampled));
@@ -1014,11 +1017,14 @@ fn make_group(
     layout: &wgpu::BindGroupLayout,
     entries: &[wgpu::BindGroupEntry<'_>],
 ) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(label),
-        layout,
-        entries,
-    })
+    nara_render_core::gpu::GpuContext::create_bind_group(
+        device,
+        &wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries,
+        },
+    )
 }
 
 fn bound_buffer(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {

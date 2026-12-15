@@ -469,7 +469,7 @@ fn trails_filter_near_samples_and_split_disconnected_strips() {
     trail.settings.emitting = false;
     trail.advance(Vec3::X * 3.5, 1.0);
     scene.capture(&world, RenderLayers::DEFAULT);
-    assert!(!scene.has_layers(RenderLayers::ALL));
+    assert!(!scene.has_visible(&RenderLayers::ALL.into()));
 }
 
 #[test]
@@ -507,7 +507,7 @@ fn app_updates_matching_transforms_once_and_capture_preserves_visibility() {
         .entity_mut(entity)
         .remove::<ParticleEmitter3d>();
     scene.capture(app.world(), RenderLayers::DEFAULT);
-    assert!(!scene.has_layers(RenderLayers::ALL));
+    assert!(!scene.has_visible(&RenderLayers::ALL.into()));
 }
 
 #[test]
@@ -616,9 +616,9 @@ fn capture_admits_live_effects_only_on_active_layers() {
     let mut scene = VfxScene::default();
     scene.capture(&world, particles.union(ribbons).union(empty));
     assert_eq!(scene.items.len(), 2);
-    assert!(scene.has_layers(particles));
-    assert!(scene.has_layers(ribbons));
-    assert!(!scene.has_layers(empty.union(RenderLayers::DEFAULT)));
+    assert!(scene.has_visible(&particles.into()));
+    assert!(scene.has_visible(&ribbons.into()));
+    assert!(!scene.has_visible(&empty.union(RenderLayers::DEFAULT).into()));
     assert!(
         scene
             .styles
@@ -632,7 +632,7 @@ fn capture_admits_live_effects_only_on_active_layers() {
     assert_eq!(scene.styles[0].blend, VfxBlendMode::Alpha);
 
     scene.capture(&world, RenderLayers::NONE);
-    assert!(!scene.has_layers(RenderLayers::ALL));
+    assert!(!scene.has_visible(&RenderLayers::ALL.into()));
 }
 
 #[test]

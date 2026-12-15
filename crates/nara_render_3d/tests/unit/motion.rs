@@ -70,7 +70,7 @@ fn temporal(target: RenderTarget, index: u32) -> ViewTemporalContext {
         reset_geometry: index == 0,
         reset_lighting: index == 0,
         target,
-        submission_sequence: u64::from(index) + 1,
+        target_sequence: u64::from(index) + 1,
     }
 }
 

@@ -1,8 +1,8 @@
 mod gpu;
 
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, Once, PoisonError},
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Once},
 };
 
 use nara_app::{VirtualTime, diagnostics::emit_diagnostic_to_tracing};
@@ -10,8 +10,8 @@ use nara_core::{Aabb3d, Diagnostic, DiagnosticSeverity, Mat3, Mat4, Vec3};
 use nara_ecs::{ChildOf, Entity, World, bevy_ecs::world::WorldId};
 use nara_render_3d::{
     FeatureDescriptor, FeatureFlags, Gpu3dPass, RenderFeature3d, RenderFeature3dStage,
-    ViewMetadata, WorldAccumulationFieldMetadata, WorldFieldBounds3d, WorldFieldShared,
-    WorldTerrainHeightFieldMetadata,
+    ViewMetadata, ViewVisibility, WorldAccumulationFieldMetadata, WorldFieldBounds3d,
+    WorldFieldScope, WorldFieldShared, WorldTerrainHeightFieldMetadata,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, RenderViewId,
@@ -35,13 +35,6 @@ use crate::{
 use self::gpu::{AccumulationGpu, HeightParams, Source};
 
 const FALLBACK_HEIGHT: f64 = 0.0;
-
-#[derive(Default)]
-struct Published {
-    view_layers: HashMap<RenderViewId, RenderLayers>,
-    accumulation: Option<(WorldAccumulationFieldMetadata, SurfaceAccumulation3d)>,
-    height: Option<WorldTerrainHeightFieldMetadata>,
-}
 
 #[derive(Clone, Copy)]
 struct AccumulationFrame {
@@ -69,7 +62,12 @@ pub struct SurfaceAccumulationFeature3d {
     config: ComponentQuery<SurfaceAccumulation3d>,
     history: CoverageHistory,
     surfaces: SurfaceExtraction<Terrain3d>,
-    published: Arc<Mutex<Published>>,
+    scopes: BTreeMap<WorldFieldScope, SurfaceScope>,
+}
+
+#[derive(Default)]
+struct SurfaceScope {
+    consumers: Vec<(RenderViewId, ViewVisibility)>,
     accumulation: Option<AccumulationFrame>,
     height: Option<HeightFrame>,
     sources: Vec<Source>,
@@ -77,9 +75,8 @@ pub struct SurfaceAccumulationFeature3d {
 }
 
 impl SurfaceAccumulationFeature3d {
-    /// Installs the submission producer and its view metadata publisher together.
+    /// Installs the submission producer, including camera-local metadata.
     pub fn register(self, pass: &mut Gpu3dPass) {
-        pass.register_feature(MetadataPublisher(self.published.clone()));
         pass.register_feature(self);
     }
 }
@@ -108,43 +105,6 @@ impl CoverageHistory {
     }
 }
 
-struct MetadataPublisher(Arc<Mutex<Published>>);
-
-impl RenderFeature3d for MetadataPublisher {
-    fn descriptor(&self) -> FeatureDescriptor {
-        FeatureDescriptor {
-            flags: FeatureFlags::COMPUTE_ONLY,
-            ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
-        }
-    }
-
-    fn publish_view_metadata(&self, view: &ExtractedView, metadata: &mut ViewMetadata) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .publish(view, metadata);
-    }
-}
-
-impl Published {
-    fn publish(&self, view: &ExtractedView, metadata: &mut ViewMetadata) {
-        let Some(layers) = self.view_layers.get(&view.id) else {
-            return;
-        };
-        if let Some((bounds, settings)) = self.accumulation
-            && layers.intersects(bounds.render_layers)
-        {
-            metadata.insert(bounds);
-            metadata.insert(settings);
-        }
-        if let Some(height) = self.height
-            && layers.intersects(height.render_layers)
-        {
-            metadata.insert(height);
-        }
-    }
-}
-
 impl RenderFeature3d for SurfaceAccumulationFeature3d {
     fn descriptor(&self) -> FeatureDescriptor {
         FeatureDescriptor {
@@ -156,18 +116,38 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.history.prune(world.id());
         self.surfaces.capture(world, frames);
-        self.sources.clear();
-        self.height = None;
-        self.accumulation = None;
-
-        if let Some((frame, view)) = frames.iter().find_map(|frame| {
-            frame
-                .views()
+        let mut previous = std::mem::take(&mut self.scopes);
+        let mut views: Vec<_> = frames
+            .iter()
+            .flat_map(|f| f.views().iter().map(move |v| (*f, v)))
+            .filter(|(_, v)| v.mapping_3d().is_some())
+            .collect();
+        views.sort_by_key(|(_, v)| (v.camera_entity, v.id));
+        let config = self.config.first_enabled(world, valid_accumulation);
+        for (frame, view) in views {
+            let visibility = &self.surfaces.view_layers[&view.id];
+            let visible = |surface: &&Surface<Terrain3d>| {
+                visibility.sees(surface.entity, surface.component.settings.render_layers)
+            };
+            let sources = self
+                .surfaces
+                .surfaces
                 .iter()
-                .find(|view| view.mapping_3d().is_some())
-                .map(|view| (*frame, view))
-        }) {
-            let config = self.config.first_enabled(world, valid_accumulation);
+                .filter(visible)
+                .map(|s| s.entity)
+                .chain(config.map(|(e, _)| e));
+            let scope = WorldFieldScope::new(sources, visibility.layers());
+            let field = self.scopes.entry(scope).or_insert_with(|| {
+                let mut field = previous.remove(&scope).unwrap_or_default();
+                field.consumers.clear();
+                field.sources.clear();
+                field.accumulation = None;
+                field
+            });
+            field.consumers.push((view.id, visibility.clone()));
+            if field.consumers.len() > 1 {
+                continue;
+            }
             let explicit_anchor = config.and_then(|(entity, _)| position(world, entity));
             let origin = world
                 .get_resource::<WorldOriginOffset3d>()
@@ -181,21 +161,17 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
                 },
                 |anchor| origin.local_to_world_f64(anchor),
             );
-            self.height =
-                self.surfaces
-                    .surfaces
-                    .iter()
-                    .filter(|surface| {
-                        self.surfaces.view_layers.values().any(|layers| {
-                            layers.intersects(surface.component.settings.render_layers)
-                        })
-                    })
-                    .filter_map(|surface| HeightFrame::new(surface, origin))
-                    .min_by(|a, b| {
-                        distance_to_bounds(a.metadata.bounds, absolute_anchor)
-                            .total_cmp(&distance_to_bounds(b.metadata.bounds, absolute_anchor))
-                            .then_with(|| a.entity.cmp(&b.entity))
-                    });
+            field.height = self
+                .surfaces
+                .surfaces
+                .iter()
+                .filter(visible)
+                .filter_map(|surface| HeightFrame::new(surface, origin))
+                .min_by(|a, b| {
+                    distance_to_bounds(a.metadata.bounds, absolute_anchor)
+                        .total_cmp(&distance_to_bounds(b.metadata.bounds, absolute_anchor))
+                        .then_with(|| a.entity.cmp(&b.entity))
+                });
             if let Some((entity, settings)) = config {
                 let clock = frame
                     .captured_time()
@@ -203,7 +179,7 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
                     .or_else(|| world.get_resource::<VirtualTime>().copied())
                     .unwrap_or_default();
                 let mut basis = absolute_anchor;
-                basis[1] = self.height.as_ref().map_or(FALLBACK_HEIGHT, |height| {
+                basis[1] = field.height.as_ref().map_or(FALLBACK_HEIGHT, |height| {
                     height.metadata.bounds.height_origin_y
                 });
                 let environment =
@@ -214,24 +190,23 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
                         .copied()
                         .unwrap_or_default()
                 } else {
-                    self.surfaces
-                        .view_layers
-                        .get(&view.id)
-                        .copied()
-                        .unwrap_or_default()
+                    visibility.layers()
                 };
-                let layers = self.height.as_ref().map_or(anchor_layers, |height| {
+                let layers = field.height.as_ref().map_or(anchor_layers, |height| {
                     anchor_layers.union(height.metadata.render_layers)
                 });
+                if !visibility.layers().intersects(layers) {
+                    continue;
+                }
                 let metadata = cascade_bounds(settings, basis, layers);
                 capture_sources(
                     world,
                     std::array::from_fn(|i| basis[i] - origin.accumulated_offset[i]),
                     layers,
                     clock.delta_seconds(),
-                    &mut self.sources,
+                    &mut field.sources,
                 );
-                self.accumulation = Some(AccumulationFrame {
+                field.accumulation = Some(AccumulationFrame {
                     entity,
                     settings,
                     metadata,
@@ -241,42 +216,54 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
                 });
             }
         }
-
-        let mut published = self
-            .published
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        published.view_layers.clone_from(&self.surfaces.view_layers);
-        published.accumulation = self
-            .accumulation
-            .map(|frame| (frame.metadata, frame.settings));
-        published.height = self.height.as_ref().map(|height| height.metadata);
     }
-
     fn publish_view_metadata(&self, view: &ExtractedView, metadata: &mut ViewMetadata) {
-        self.published
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .publish(view, metadata);
+        for (&scope, field) in &self.scopes {
+            let local = field.consumers.iter().any(|(id, _)| *id == view.id);
+            let consumers = || field.consumers.iter().map(|(_, v)| v.clone()).collect();
+            if let Some(frame) = field.accumulation {
+                metadata.world_field(
+                    WorldFieldShared::ACCUMULATION,
+                    scope,
+                    frame.metadata,
+                    local,
+                    consumers(),
+                );
+                if local {
+                    metadata.insert(frame.settings);
+                }
+            }
+            if let Some(height) = &field.height {
+                metadata.world_field(
+                    WorldFieldShared::TERRAIN_HEIGHT,
+                    scope,
+                    height.metadata,
+                    local,
+                    consumers(),
+                );
+            }
+        }
     }
 
     fn plan_pre_visibility(
         &self,
         plan: &mut SubmissionPassPlan<'_>,
     ) -> Result<(), WgpuRenderError> {
-        if let Some(height) = &self.height {
-            plan.write_texture(
-                WorldFieldShared::TERRAIN_HEIGHT,
-                field_descriptor(height.extent, None),
-            )?;
-        }
-        if let Some(frame) = &self.accumulation {
-            let extent =
-                Extent2d::new(frame.settings.resolution, frame.settings.resolution).unwrap();
-            plan.write_texture(
-                WorldFieldShared::ACCUMULATION,
-                field_descriptor(extent, Some(frame.metadata.cascade_count)),
-            )?;
+        for (&scope, field) in &self.scopes {
+            if let Some(height) = &field.height {
+                plan.write_texture(
+                    scope.key(WorldFieldShared::TERRAIN_HEIGHT),
+                    field_descriptor(height.extent, None),
+                )?;
+            }
+            if let Some(frame) = &field.accumulation {
+                let extent =
+                    Extent2d::new(frame.settings.resolution, frame.settings.resolution).unwrap();
+                plan.write_texture(
+                    scope.key(WorldFieldShared::ACCUMULATION),
+                    field_descriptor(extent, Some(frame.metadata.cascade_count)),
+                )?;
+            }
         }
         Ok(())
     }
@@ -285,25 +272,29 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
         &mut self,
         gpu: &mut SubmissionPassContext<'_>,
     ) -> Result<(), WgpuRenderError> {
-        if self.height.is_none() && self.accumulation.is_none() {
-            return Ok(());
-        }
         let epoch = gpu.gpu_context().epoch();
         self.history.prepare(epoch);
-        if self.gpu.as_ref().is_none_or(|state| state.epoch != epoch) {
-            self.gpu = Some(AccumulationGpu::new(gpu));
+        for (&scope, field) in &mut self.scopes {
+            if field.height.is_none() && field.accumulation.is_none() {
+                continue;
+            }
+            if field.gpu.as_ref().is_none_or(|state| state.epoch != epoch) {
+                field.gpu = Some(AccumulationGpu::new(gpu, scope));
+            }
+            field.gpu.as_mut().unwrap().record(
+                gpu,
+                field.height.as_ref(),
+                field.accumulation,
+                &field.sources,
+                &mut self.history.snapshots,
+            )?;
         }
-        self.gpu.as_mut().unwrap().record(
-            gpu,
-            self.height.as_ref(),
-            self.accumulation,
-            &self.sources,
-            &mut self.history.snapshots,
-        )
+        Ok(())
     }
-
     fn clear_caches(&mut self) {
-        self.gpu = None;
+        for field in self.scopes.values_mut() {
+            field.gpu = None;
+        }
     }
 }
 
@@ -600,7 +591,10 @@ mod tests {
         ]);
         let mut producer = SurfaceAccumulationFeature3d::default();
         producer.extract(&world, &[&frame]);
-        assert_eq!(producer.accumulation.unwrap().basis, [24.0, 0.25, -48.0]);
+        assert!(producer.scopes.values().any(|s| {
+            s.accumulation
+                .is_some_and(|a| a.basis == [24.0, 0.25, -48.0])
+        }));
         for view in frame.views() {
             let mut metadata = ViewMetadata::default();
             producer.publish_view_metadata(view, &mut metadata);
@@ -612,7 +606,11 @@ mod tests {
             let coverage = metadata.get::<WorldAccumulationFieldMetadata>();
             assert_eq!(
                 coverage.map(|field| field.render_layers),
-                (view.camera_entity != unrelated).then_some(terrain_layers.union(anchor_layers))
+                (view.camera_entity != unrelated).then_some(if view.camera_entity == camera {
+                    terrain_layers.union(anchor_layers)
+                } else {
+                    anchor_layers
+                })
             );
         }
     }
@@ -694,8 +692,14 @@ mod tests {
         let frame = crate::gpu::test_frame([(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())]);
         let mut producer = SurfaceAccumulationFeature3d::default();
         producer.extract(&world, &[&frame]);
-        let before = producer.accumulation.unwrap();
-        let source = producer.sources[0].shape;
+        let before = producer
+            .scopes
+            .values()
+            .next()
+            .unwrap()
+            .accumulation
+            .unwrap();
+        let source = producer.scopes.values().next().unwrap().sources[0].shape;
         assert_eq!(source[1], 0.25);
 
         world.insert_resource(WorldOriginOffset3d {
@@ -705,10 +709,19 @@ mod tests {
         world.get_mut::<Transform3d>(anchor).unwrap().translation.y = -4096.0;
         world.entity_mut(heat).insert(heat_pose(-4095.75));
         producer.extract(&world, &[&frame]);
-        let after = producer.accumulation.unwrap();
+        let after = producer
+            .scopes
+            .values()
+            .next()
+            .unwrap()
+            .accumulation
+            .unwrap();
         assert_eq!(before.basis, after.basis);
         assert_eq!(after.basis[1], 0.0);
-        assert_eq!(producer.sources[0].shape, source);
+        assert_eq!(
+            producer.scopes.values().next().unwrap().sources[0].shape,
+            source
+        );
     }
 
     #[test]
@@ -719,7 +732,13 @@ mod tests {
         let frame = crate::gpu::test_frame([(camera, ViewMapping3d::new(Mat4::IDENTITY).unwrap())]);
         let mut producer = SurfaceAccumulationFeature3d::default();
         producer.extract(&world, &[&frame]);
-        let captured = producer.accumulation.unwrap();
+        let captured = producer
+            .scopes
+            .values()
+            .next()
+            .unwrap()
+            .accumulation
+            .unwrap();
         let allocation = GpuAllocation::default();
         let id = allocation.id();
         producer.history.snapshots.insert(id, captured);

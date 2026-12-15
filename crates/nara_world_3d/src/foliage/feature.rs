@@ -89,7 +89,7 @@ pub struct FoliageFeature3d {
     uniforms: Vec<FoliageUniform>,
     upload_bytes: Vec<u8>,
     pending: Vec<usize>,
-    views: HashMap<RenderViewId, RenderLayers>,
+    views: HashMap<RenderViewId, nara_render_3d::ViewVisibility>,
     elapsed: f64,
     footprints: FootprintTrail,
     stamp: Option<RenderPresentationStamp>,
@@ -161,10 +161,7 @@ impl RenderFeature3d for FoliageFeature3d {
                 .map(|view| {
                     (
                         view.id,
-                        world
-                            .get::<RenderLayers>(view.camera_entity)
-                            .copied()
-                            .unwrap_or_default(),
+                        nara_render_3d::ViewVisibility::capture(world, view.camera_entity),
                     )
                 }),
         );
@@ -219,24 +216,24 @@ impl RenderFeature3d for FoliageFeature3d {
     }
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
-        self.views.get(&view.id).is_some_and(|&mask| {
+        self.views.get(&view.id).is_some_and(|mask| {
             self.fields
                 .iter()
-                .any(|field| mask.intersects(field.layers))
+                .any(|field| mask.sees(field.surface.entity, field.layers))
         })
     }
 
     fn shadow_caster_bounds(&self, view: &ExtractedView, visit: &mut dyn FnMut(Aabb3d)) {
-        let Some(&mask) = self.views.get(&view.id) else {
+        let Some(mask) = self.views.get(&view.id) else {
             return;
         };
         for field in self
             .fields
             .iter()
-            .filter(|field| mask.intersects(field.layers))
+            .filter(|field| mask.sees(field.surface.entity, field.layers))
         {
             let terrain = field
-                .clipmap(mask)
+                .clipmap(mask.layers())
                 .map_or(&field.surface.component.heightfield, |clipmap| {
                     &clipmap.heightfield
                 });
@@ -369,7 +366,7 @@ impl FoliageFeature3d {
         self.pipeline = None;
         self.lighting = None;
         self.draws = self.next_slot..self.next_slot;
-        let Some(&mask) = self.views.get(&view.view.id) else {
+        let Some(mask) = self.views.get(&view.view.id) else {
             return Ok(());
         };
         self.uniforms.clear();
@@ -380,12 +377,12 @@ impl FoliageFeature3d {
             .expect("view wind field");
         let light_mask = board.get::<nara_render_3d::ProjectedLightMask>().copied();
         for (index, field) in self.fields.iter().enumerate() {
-            if !mask.intersects(field.layers) {
+            if !mask.sees(field.surface.entity, field.layers) {
                 continue;
             }
             if let Some(uniform) = FoliageUniform::new(
                 &field.surface,
-                field.clipmap(mask),
+                field.clipmap(mask.layers()),
                 view,
                 self.elapsed,
                 (device_capacity, wind, light_mask),
@@ -404,7 +401,7 @@ impl FoliageFeature3d {
             .fold(0.0, f32::max);
         let selection = self.footprints.select(
             view.view,
-            mask,
+            mask.layers(),
             shadow.then_some((view.raster_relative_world_to_clip, view.raster_origin())),
             margin,
         );
@@ -443,7 +440,7 @@ impl FoliageFeature3d {
             let field = &self.fields[index];
             let splats = &field.surface.component.heightfield;
             let heights = field
-                .clipmap(mask)
+                .clipmap(mask.layers())
                 .map_or(splats, |terrain| &terrain.heightfield);
             state.prepare_draw(
                 gpu,

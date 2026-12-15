@@ -215,17 +215,20 @@ impl OceanMaps {
         };
         let spectrum = storage("nara_ocean_h0", 16);
         let coefficients = storage("nara_ocean_coefficients", 32);
-        let bindings = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(OCEAN_LABEL),
-            layout: &compute.layout,
-            entries: &[
-                uniform_entry::<OceanUniform>(&uniform, 0),
-                storage_entry(1, &spectrum),
-                storage_entry(2, &coefficients),
-                texture_entry(3, &displacement),
-                texture_entry(4, &normal),
-            ],
-        });
+        let bindings = nara_render_core::gpu::GpuContext::create_bind_group(
+            gpu.device(),
+            &wgpu::BindGroupDescriptor {
+                label: Some(OCEAN_LABEL),
+                layout: &compute.layout,
+                entries: &[
+                    uniform_entry::<OceanUniform>(&uniform, 0),
+                    storage_entry(1, &spectrum),
+                    storage_entry(2, &coefficients),
+                    texture_entry(3, &displacement),
+                    texture_entry(4, &normal),
+                ],
+            },
+        );
         Self {
             resolution,
             displacement,

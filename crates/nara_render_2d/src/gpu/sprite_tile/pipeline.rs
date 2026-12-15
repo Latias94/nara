@@ -629,56 +629,59 @@ fn create_pipeline(
         vertex_layout()
     })];
     let trail_buffer = [Some(trail_vertex_layout())];
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("nara_sprite_tile"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: vertex.unwrap_or(shader),
-            entry_point: Some(match key.projection {
-                Projection::Clip
-                | Projection::Trail
-                | Projection::Mesh
-                | Projection::SkinnedMesh => "vs_main",
-                Projection::TileImmediate | Projection::TileUniform => "vs_tile",
-                Projection::MultiMesh => "vs_multi_mesh",
-                Projection::Particles => "vs_particle",
-            }),
-            compilation_options: Default::default(),
-            buffers: match key.projection {
-                Projection::Mesh => &super::meshes::VERTEX_BUFFERS,
-                Projection::SkinnedMesh => &super::skin::VERTEX_BUFFERS,
-                Projection::Particles => &[],
-                Projection::MultiMesh => &MULTI_MESH_VERTEX_BUFFERS,
-                Projection::Trail => &trail_buffer,
-                _ => &quad_buffer,
-            },
-        },
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: key.stencil.then(|| super::canvas::stencil_state(false)),
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some(
-                match (key.normal_mapped && key.target.coverage_only, key.alpha) {
-                    (true, AlphaMode::Opaque) => "fs_coverage_opaque",
-                    (true, _) => "fs_coverage_main",
-                    (false, AlphaMode::Opaque) => "fs_opaque",
-                    (false, _) => "fs_main",
+    nara_render_core::gpu::GpuContext::create_render_pipeline(
+        device,
+        &wgpu::RenderPipelineDescriptor {
+            label: Some("nara_sprite_tile"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: vertex.unwrap_or(shader),
+                entry_point: Some(match key.projection {
+                    Projection::Clip
+                    | Projection::Trail
+                    | Projection::Mesh
+                    | Projection::SkinnedMesh => "vs_main",
+                    Projection::TileImmediate | Projection::TileUniform => "vs_tile",
+                    Projection::MultiMesh => "vs_multi_mesh",
+                    Projection::Particles => "vs_particle",
+                }),
+                compilation_options: Default::default(),
+                buffers: match key.projection {
+                    Projection::Mesh => &super::meshes::VERTEX_BUFFERS,
+                    Projection::SkinnedMesh => &super::skin::VERTEX_BUFFERS,
+                    Projection::Particles => &[],
+                    Projection::MultiMesh => &MULTI_MESH_VERTEX_BUFFERS,
+                    Projection::Trail => &trail_buffer,
+                    _ => &quad_buffer,
                 },
-            ),
-            compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &constants[..constant_count],
-                ..Default::default()
             },
-            targets: &[Some(wgpu::ColorTargetState {
-                format: key.target.format,
-                blend: blend_state(key.alpha, key.target, key.premultiplied_texture),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: key.stencil.then(|| super::canvas::stencil_state(false)),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some(
+                    match (key.normal_mapped && key.target.coverage_only, key.alpha) {
+                        (true, AlphaMode::Opaque) => "fs_coverage_opaque",
+                        (true, _) => "fs_coverage_main",
+                        (false, AlphaMode::Opaque) => "fs_opaque",
+                        (false, _) => "fs_main",
+                    },
+                ),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &constants[..constant_count],
+                    ..Default::default()
+                },
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: key.target.format,
+                    blend: blend_state(key.alpha, key.target, key.premultiplied_texture),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        },
+    )
 }
 
 fn blend_state(

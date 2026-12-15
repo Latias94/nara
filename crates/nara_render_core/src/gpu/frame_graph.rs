@@ -903,6 +903,7 @@ pub struct GraphResourceKey {
     pub domain: &'static str,
     pub name: &'static str,
     index: usize,
+    scope: Option<std::num::NonZeroU64>,
 }
 
 impl GraphResourceKey {
@@ -913,7 +914,19 @@ impl GraphResourceKey {
             domain,
             name,
             index: 0,
+            scope: None,
         }
+    }
+
+    /// Partitions a submission texture by the stable identity of its source set.
+    pub const fn scoped(self, identity: std::num::NonZeroU64) -> Self {
+        Self {
+            scope: Some(identity),
+            ..self
+        }
+    }
+    pub(super) fn is_scoped(self) -> bool {
+        self.scope.is_some()
     }
 
     /// Names an element of a repeated resource such as a canvas layer or a probe face.

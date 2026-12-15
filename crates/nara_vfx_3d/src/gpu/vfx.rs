@@ -70,13 +70,13 @@ impl GpuVfx {
         self.abort_frame();
         let EffectView3d {
             view,
-            layers,
+            visibility,
             jitter,
             fog,
             frame,
         } = view;
         let samples = validate_target(view, color, depth)?;
-        let uniform = self.view.prepare(scene, (view, layers, jitter), fog)?;
+        let uniform = self.view.prepare(scene, (view, visibility, jitter), fog)?;
         if self.view.items.is_empty() {
             return Ok(None);
         }

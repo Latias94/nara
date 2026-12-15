@@ -67,7 +67,7 @@ pub(crate) struct GpuParticles {
     world: Option<WorldId>,
     query: CachedQuery<EmitterQuery>,
     emitters: Vec<Emitter>,
-    layers: HashMap<RenderViewId, RenderLayers>,
+    layers: HashMap<RenderViewId, nara_render_3d::ViewVisibility>,
     simulations: HashMap<Entity, RenderTarget>,
     collision: CollisionCameras,
     time: VirtualTime,
@@ -142,7 +142,8 @@ impl RenderFeature3d for GpuParticles {
             optional_input(WorldFieldShared::ACCUMULATION),
         ];
         nara_render_3d::FeatureDescriptor {
-            flags: nara_render_3d::FeatureFlags::OPAQUE_DEPTH
+            flags: nara_render_3d::FeatureFlags::SHARED_SIMULATION
+                | nara_render_3d::FeatureFlags::OPAQUE_DEPTH
                 | nara_render_3d::FeatureFlags::LATE_DRAW,
             shared_reads: READS,
             ..nara_render_3d::FeatureDescriptor::new(
@@ -186,7 +187,12 @@ impl RenderFeature3d for GpuParticles {
                 .iter()
                 .flat_map(|frame| frame.views())
                 .filter(|view| view.dimension() == ViewDimension::ThreeD)
-                .map(|view| (view.id, camera_layers(world, view))),
+                .map(|view| {
+                    (
+                        view.id,
+                        nara_render_3d::ViewVisibility::capture(world, view.camera_entity),
+                    )
+                }),
         );
         self.emitters.clear();
         self.emitters.extend(self.query.iter(world).filter_map(
@@ -267,7 +273,7 @@ impl RenderFeature3d for GpuParticles {
         self.layers.get(&view.id).is_some_and(|layers| {
             self.emitters
                 .iter()
-                .any(|emitter| emitter.layers.intersects(*layers))
+                .any(|emitter| layers.sees(emitter.entity, emitter.layers))
         })
     }
 
@@ -278,7 +284,7 @@ impl RenderFeature3d for GpuParticles {
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments();
         self.draws.clear();
-        let Some(&layers) = self.layers.get(&view.view.id) else {
+        let Some(layers) = self.layers.get(&view.view.id) else {
             return Ok(());
         };
         let depth = view.opaque_depth.ok_or(WgpuRenderError::InvalidTarget(
@@ -292,7 +298,7 @@ impl RenderFeature3d for GpuParticles {
             .gpu
             .get_or_insert_with(|| DeviceParticles::new(context));
         let fog = board.optional_read(nara_render_3d::AtmosphereLut::TEXTURE)?;
-        let fields = Fields::read(board, layers)?;
+
         let wind = board.get::<WindField3d>();
         let range = board
             .get::<nara_render_3d::AtmosphereLut>()
@@ -304,7 +310,7 @@ impl RenderFeature3d for GpuParticles {
         for emitter in self
             .emitters
             .iter()
-            .filter(|emitter| emitter.layers.intersects(layers))
+            .filter(|emitter| layers.sees(emitter.entity, emitter.layers))
         {
             let capacity = emitter.settings.capacity();
             let groups = dispatch::dispatch_workgroups_1d(
@@ -361,6 +367,7 @@ impl RenderFeature3d for GpuParticles {
                 ParticleGeometry::Atlas(Some(image)) => Some(context.sampled_image(image)?),
                 _ => None,
             };
+            let fields = Fields::read(board, emitter.entity, emitter.layers)?;
             let world = emitter.settings.world_interaction;
             let terrain = fields
                 .terrain
@@ -582,13 +589,6 @@ const fn optional_input(key: nara_render_core::gpu::GraphResourceKey) -> Feature
         hook: FeatureHook::Prepare,
         optional: true,
     }
-}
-
-fn camera_layers(world: &World, view: &ExtractedView) -> RenderLayers {
-    world
-        .get::<RenderLayers>(view.camera_entity)
-        .copied()
-        .unwrap_or_default()
 }
 
 struct Draw {

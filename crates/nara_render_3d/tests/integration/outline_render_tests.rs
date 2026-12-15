@@ -957,3 +957,61 @@ fn unlit(
         .unwrap(),
     ))
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn selection_mask_3d_pass_tracks_skin_and_charges_native_work() {
+    let gpu = request_gpu();
+    let mut world = World::new();
+    let (_, selected, _) = populate_scene(&mut world);
+    world.entity_mut(selected).insert(Outline3d::VISIBLE);
+    let camera = world
+        .spawn((
+            Camera3d {
+                projection: Projection3d::Orthographic {
+                    viewport_height: 4.0,
+                    near: 0.1,
+                    far: 20.0,
+                },
+                ..Default::default()
+            },
+            Transform3d::from_xyz(0.0, 0.0, 3.0),
+        ))
+        .id();
+    propagate_scene(&mut world);
+    let image = image_target(Extent2d::new(64, 64).unwrap())
+        .with_post_process_mode(PostProcessMode::Disabled);
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_overlay(
+            OUTLINE,
+            nara_render_3d::SelectionMask3dPass::new(image.image(), camera, |world, e| {
+                Some(world.get::<Outline3d>(e).is_some())
+            }),
+        )
+        .unwrap();
+    let views = ExtractedViews::default();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut draw = |world: &World, index| {
+        let mut frame = RenderFrameBuilder::new(source, index, &views);
+        frame.add_image(image);
+        let rendered = renderer
+            .render_frame(world, &frame.build().unwrap(), &[])
+            .unwrap();
+        let pixels = read_image(&gpu, &rendered.images[0].1);
+        renderer.check_errors().unwrap();
+        (pixels, rendered.report.work)
+    };
+    let (posed, work) = draw(&world, 1);
+    assert!(work.created_pipeline_calls >= 1 && work.total_bind_group_calls() >= 1);
+    assert!(posed[32 * 64 + 54][0] > 240);
+    world.entity_mut(selected).remove::<SkinnedMesh>();
+    let (rest, _) = draw(&world, 2);
+    assert_eq!(rest[32 * 64 + 54][0], 0);
+    assert!(rest[32 * 64 + 32][0] > 240);
+    world
+        .entity_mut(camera)
+        .insert(nara_render_3d::CameraEntityExclusions3d([selected].into()));
+    assert!(draw(&world, 3).0.iter().all(|p| p[0] == 0));
+}

@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
 };
 
@@ -9,8 +9,8 @@ use nara_ecs::{
     bevy_ecs::{query::QueryState, world::WorldId},
 };
 use nara_render_3d::{
-    CameraEntityExclusions3d, FeatureDescriptor, FeatureFlags, RenderFeature3d,
-    RenderFeature3dStage, ViewMetadata, WorldFieldBounds3d, WorldFieldShared,
+    FeatureDescriptor, FeatureFlags, RenderFeature3d, RenderFeature3dStage, ViewMetadata,
+    ViewVisibility, WorldFieldBounds3d, WorldFieldScope, WorldFieldShared,
     WorldHydrologyFieldMetadata,
 };
 use nara_render_core::{
@@ -54,30 +54,25 @@ struct FieldVersion {
     allocation: GpuAllocationId,
 }
 
-struct HydrologyView<'a> {
+struct HydrologyView {
     id: RenderViewId,
-    layers: RenderLayers,
-    exclusions: Option<&'a CameraEntityExclusions3d>,
+    visibility: ViewVisibility,
     position: [f64; 3],
 }
 
-impl HydrologyView<'_> {
-    fn sees(&self, entity: Entity, layers: RenderLayers) -> bool {
-        self.layers.intersects(layers)
-            && self
-                .exclusions
-                .is_none_or(|excluded| !excluded.0.contains(&entity))
-    }
-}
-
-/// Publishes the calm water column before view visibility and shading.
-/// Views with differing contributing sources fall back when they cannot share the field.
+/// Publishes a calm water column for each distinct set of visible sources.
 #[derive(Default)]
 pub struct HydrologyFeature3d {
     world: Option<WorldId>,
     rivers: Option<QueryState<(Entity, &'static River3d)>>,
     waters: Option<QueryState<Bodies>>,
-    consumers: HashSet<RenderViewId>,
+    scopes: BTreeMap<WorldFieldScope, HydrologyScope>,
+}
+
+#[derive(Default)]
+struct HydrologyScope {
+    scope: WorldFieldScope,
+    consumers: Vec<HydrologyView>,
     field: HydrologyField3d,
     content: Option<FieldContent>,
     confirmed: Option<FieldVersion>,
@@ -87,7 +82,7 @@ pub struct HydrologyFeature3d {
     gpu: Option<Producer>,
 }
 
-impl HydrologyFeature3d {
+impl HydrologyScope {
     fn reuses_committed(&self, fingerprint: u64) -> bool {
         self.confirmed.is_some_and(|version| {
             version.fingerprint == fingerprint && version.allocation.is_live()
@@ -106,34 +101,30 @@ impl RenderFeature3d for HydrologyFeature3d {
     }
 
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
-        let last_content = self.content.take();
         if self.world != Some(world.id()) {
             self.rivers = None;
             self.waters = None;
-            self.confirmed = None;
-            self.submitted = None;
+            self.scopes.clear();
             self.world = Some(world.id());
         }
-        self.consumers.clear();
+        let mut previous = std::mem::take(&mut self.scopes);
         let cameras: Vec<_> = frames
             .iter()
             .flat_map(|frame| frame.views().iter().map(|view| (*frame, view)))
             .filter_map(|(frame, view)| {
                 let position = camera_position(world, view)?;
-                let layers = world
-                    .get::<RenderLayers>(view.camera_entity)
-                    .copied()
-                    .unwrap_or_default();
                 let origin = frame.world_origin_offset();
                 Some(HydrologyView {
                     id: view.id,
-                    layers,
-                    exclusions: world.get::<CameraEntityExclusions3d>(view.camera_entity),
+                    visibility: ViewVisibility::capture(world, view.camera_entity),
                     position: std::array::from_fn(|i| origin[i] + f64::from(position[i])),
                 })
             })
             .collect();
-        if cameras.iter().all(|view| view.layers.is_empty()) {
+        if cameras
+            .iter()
+            .all(|view| view.visibility.layers().is_empty())
+        {
             return;
         }
         self.rivers = self.rivers.take().or_else(|| QueryState::try_new(world));
@@ -156,7 +147,7 @@ impl RenderFeature3d for HydrologyFeature3d {
             .filter(|(entity, river)| {
                 cameras
                     .iter()
-                    .any(|view| view.sees(*entity, river.render_layers))
+                    .any(|view| view.visibility.sees(*entity, river.render_layers))
             })
             .collect();
         rivers.sort_unstable_by_key(|(entity, _)| *entity);
@@ -169,20 +160,98 @@ impl RenderFeature3d for HydrologyFeature3d {
                     && water.has_surface()
                     && cameras
                         .iter()
-                        .any(|view| view.sees(*entity, water.render_layers))
+                        .any(|view| view.visibility.sees(*entity, water.render_layers))
             })
             .collect();
         waters.sort_unstable_by_key(|(entity, ..)| *entity);
 
-        // A submission has one texture. A view can use it only if it sees every source.
-        let mut compatible: Vec<_> = cameras
-            .iter()
-            .filter(|view| {
-                rivers
-                    .iter()
-                    .all(|(entity, river)| view.sees(*entity, river.render_layers))
-            })
-            .collect();
+        for camera in cameras {
+            let sees = |entity, layers| camera.visibility.sees(entity, layers);
+            let sources = rivers
+                .iter()
+                .filter(|(e, r)| sees(*e, r.render_layers))
+                .map(|(e, _)| *e)
+                .chain(
+                    waters
+                        .iter()
+                        .filter(|(e, w, ..)| sees(*e, w.render_layers))
+                        .map(|(e, ..)| *e),
+                );
+            let scope = WorldFieldScope::new(sources, RenderLayers::NONE);
+            let field = self.scopes.entry(scope).or_insert_with(|| {
+                let mut field = previous.remove(&scope).unwrap_or_default();
+                field.scope = scope;
+                field.consumers.clear();
+                field
+            });
+            field.consumers.push(camera);
+        }
+        for field in self.scopes.values_mut() {
+            let visibility = &field.consumers[0].visibility;
+            let rivers = rivers
+                .iter()
+                .copied()
+                .filter(|(e, r)| visibility.sees(*e, r.render_layers))
+                .collect();
+            let waters = waters
+                .iter()
+                .copied()
+                .filter(|(e, w, ..)| visibility.sees(*e, w.render_layers))
+                .map(|(e, w, t, _)| (e, w, t))
+                .collect();
+            field.rebuild(rivers, waters, environment, origin);
+        }
+    }
+    fn publish_view_metadata(&self, view: &ExtractedView, metadata: &mut ViewMetadata) {
+        for field in self.scopes.values() {
+            if let Some(content) = field.content {
+                metadata.world_field(
+                    KEY,
+                    field.scope,
+                    content.metadata,
+                    field.consumers.iter().any(|c| c.id == view.id),
+                    field
+                        .consumers
+                        .iter()
+                        .map(|c| c.visibility.clone())
+                        .collect(),
+                );
+            }
+        }
+    }
+    fn plan_pre_visibility(
+        &self,
+        pass: &mut SubmissionPassPlan<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.scopes.values().try_for_each(|field| field.plan(pass))
+    }
+    fn record_pre_visibility(
+        &mut self,
+        pass: &mut SubmissionPassContext<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.scopes
+            .values_mut()
+            .try_for_each(|field| field.record(pass))
+    }
+    fn finish_frame_extraction(&mut self, submitted: bool) {
+        for field in self.scopes.values_mut() {
+            field.finish(submitted);
+        }
+    }
+    fn clear_caches(&mut self) {
+        self.scopes.clear();
+    }
+}
+
+impl HydrologyScope {
+    fn rebuild(
+        &mut self,
+        rivers: Vec<(Entity, &River3d)>,
+        waters: Vec<(Entity, &Water3d, &GlobalTransform3d)>,
+        environment: EnvironmentFrame3d,
+        origin: WorldOriginOffset3d,
+    ) {
+        let last_content = self.content.take();
         let mut hash = DefaultHasher::new();
         hash_environment(&mut hash, environment, origin);
         rivers.len().hash(&mut hash);
@@ -210,7 +279,7 @@ impl RenderFeature3d for HydrologyFeature3d {
         let mut contributing_layers = RenderLayers::NONE;
         let mut ocean_height = f64::INFINITY;
         let mut bodies = Vec::with_capacity(waters.len());
-        for (entity, water, transform, _) in waters {
+        for (_, water, transform) in waters {
             let affine = transform.affine();
             let determinant = affine.matrix3.determinant();
             let x = affine.matrix3.x_axis;
@@ -224,7 +293,7 @@ impl RenderFeature3d for HydrologyFeature3d {
             {
                 continue;
             }
-            compatible.retain(|view| view.sees(entity, water.render_layers));
+
             if water.infinite_ocean {
                 ocean_height = ocean_height
                     .min(origin.accumulated_offset[1] + f64::from(transform.translation().y));
@@ -254,12 +323,8 @@ impl RenderFeature3d for HydrologyFeature3d {
                 .calm(),
             );
         }
-        if compatible.is_empty() {
-            return;
-        }
-        self.consumers.extend(compatible.iter().map(|view| view.id));
         if ocean_height.is_finite() {
-            let [min, max] = ocean_bounds(compatible.iter().map(|view| view.position));
+            let [min, max] = ocean_bounds(self.consumers.iter().map(|view| view.position));
             bounds.include([min[0], ocean_height, min[1]]);
             bounds.include([max[0], ocean_height, max[1]]);
         }
@@ -299,24 +364,13 @@ impl RenderFeature3d for HydrologyFeature3d {
         }
     }
 
-    fn publish_view_metadata(&self, view: &ExtractedView, metadata: &mut ViewMetadata) {
-        if let Some(content) = self.content
-            && self.consumers.contains(&view.id)
-        {
-            metadata.insert(content.metadata);
-        }
-    }
-
-    fn plan_pre_visibility(
-        &self,
-        pass: &mut SubmissionPassPlan<'_>,
-    ) -> Result<(), WgpuRenderError> {
+    fn plan(&self, pass: &mut SubmissionPassPlan<'_>) -> Result<(), WgpuRenderError> {
         if let Some(content) = self.content {
             if self.reuses_committed(content.fingerprint) {
-                return pass.publish_committed(KEY);
+                return pass.publish_committed(self.scope.key(KEY));
             }
             pass.write_texture(
-                KEY,
+                self.scope.key(KEY),
                 PooledTextureDescriptor {
                     usage: wgpu::TextureUsages::STORAGE_BINDING
                         | wgpu::TextureUsages::TEXTURE_BINDING
@@ -333,10 +387,7 @@ impl RenderFeature3d for HydrologyFeature3d {
         Ok(())
     }
 
-    fn record_pre_visibility(
-        &mut self,
-        pass: &mut SubmissionPassContext<'_>,
-    ) -> Result<(), WgpuRenderError> {
+    fn record(&mut self, pass: &mut SubmissionPassContext<'_>) -> Result<(), WgpuRenderError> {
         let Some(content) = self.content else {
             return Ok(());
         };
@@ -344,13 +395,13 @@ impl RenderFeature3d for HydrologyFeature3d {
             return Ok(());
         }
         let bounds = content.metadata.bounds;
-        let previous = pass.previous(KEY)?;
+        let previous = pass.previous(self.scope.key(KEY))?;
         let previous_id = previous.and_then(|field| field.texture.allocation_id);
         self.confirmed = [self.submitted.take(), self.confirmed]
             .into_iter()
             .flatten()
             .find(|version| Some(version.allocation) == previous_id);
-        let dst = pass.write(KEY)?;
+        let dst = pass.write(self.scope.key(KEY))?;
         let allocation = dst.allocation_id.ok_or(WgpuRenderError::DeviceLost)?;
         let copy = self
             .confirmed
@@ -371,7 +422,7 @@ impl RenderFeature3d for HydrologyFeature3d {
         } else {
             self.update_texture(pass, bounds)?;
         }
-        pass.publish_write(KEY, &[0])?;
+        pass.publish_write(self.scope.key(KEY), &[0])?;
         self.recorded = Some(FieldVersion {
             fingerprint: content.fingerprint,
             allocation,
@@ -379,21 +430,12 @@ impl RenderFeature3d for HydrologyFeature3d {
         Ok(())
     }
 
-    fn finish_frame_extraction(&mut self, submitted: bool) {
+    fn finish(&mut self, submitted: bool) {
         if let Some(recorded) = self.recorded.take().filter(|_| submitted) {
             self.submitted = Some(recorded);
         }
     }
 
-    fn clear_caches(&mut self) {
-        self.gpu = None;
-        self.confirmed = None;
-        self.submitted = None;
-        self.recorded = None;
-    }
-}
-
-impl HydrologyFeature3d {
     fn update_texture(
         &mut self,
         pass: &mut SubmissionPassContext<'_>,
@@ -441,7 +483,7 @@ impl HydrologyFeature3d {
         )?;
         pass.encoder
             .copy_buffer_to_buffer(&source, 0, &state.data, 0, state.data.size());
-        let dst = pass.write(KEY)?;
+        let dst = pass.write(self.scope.key(KEY))?;
         state.groups.retain(|token, _| token.is_live());
         let group = state
             .groups

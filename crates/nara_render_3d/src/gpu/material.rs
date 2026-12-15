@@ -834,14 +834,17 @@ impl ScalarPacker {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("nara_pbr_pack_layer"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("pack"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let pipeline = nara_render_core::gpu::create_compute_pipeline(
+            device,
+            &wgpu::ComputePipelineDescriptor {
+                label: Some("nara_pbr_pack_layer"),
+                layout: Some(&pipeline_layout),
+                module: &shader,
+                entry_point: Some("pack"),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+        );
         Self { pipeline, layout }
     }
 

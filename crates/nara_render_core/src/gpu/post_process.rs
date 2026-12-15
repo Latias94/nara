@@ -1,5 +1,8 @@
 //! Post-processing, HDR compositing, and stock effects.
 
+#[cfg(not(target_family = "wasm"))]
+pub use super::readback::FrameReadback;
+
 pub(super) mod bloom;
 mod custom;
 pub(super) mod effects;

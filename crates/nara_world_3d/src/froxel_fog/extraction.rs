@@ -59,7 +59,7 @@ impl FogExtraction {
             .retain(|id, _| self.surfaces.view_layers.contains_key(id));
 
         for view in frames.iter().flat_map(|frame| frame.views()) {
-            let Some(&layers) = self.surfaces.view_layers.get(&view.id) else {
+            let Some(layers) = self.surfaces.view_layers.get(&view.id).map(|v| v.layers()) else {
                 continue;
             };
             let atmosphere = self.settings.as_ref().and_then(|(_, query)| {

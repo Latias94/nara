@@ -236,6 +236,8 @@ bitflags::bitflags! {
         /// Draw depth into each active local-light shadow tile.
         const CAST_LOCAL_SHADOWS = 1 << 13;
         const WRITE_SURFACE_OUTPUTS = 1 << 14;
+        /// Request all source scopes for a simulation shared by multiple cameras.
+        const SHARED_SIMULATION = 1 << 15;
     }
 }
 
@@ -310,11 +312,53 @@ impl AtmosphereLut {
 /// Per-view metadata published during planning and carried through recording.
 #[derive(Default)]
 pub struct ViewMetadata {
+    pub(crate) scopes: HashMap<GraphResourceKey, Vec<GraphResourceKey>>,
+    local: HashMap<GraphResourceKey, GraphResourceKey>,
     values: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     pub(crate) producers: HashMap<GraphResourceKey, FeatureLocation>,
 }
 
+type SimulationField<'a, T> = ((&'a wgpu::TextureView, GpuAllocationId), T);
+
+struct ScopedField<T> {
+    key: GraphResourceKey,
+    value: T,
+    visibility: Vec<crate::ViewVisibility>,
+}
+
 impl ViewMetadata {
+    /// Publish each source set once. Ordinary consumers see the local field only.
+    pub fn world_field<T: Copy + Send + Sync + 'static>(
+        &mut self,
+        field: GraphResourceKey,
+        scope: crate::WorldFieldScope,
+        value: T,
+        local: bool,
+        visibility: Vec<crate::ViewVisibility>,
+    ) {
+        let key = scope.key(field);
+        if local {
+            self.local.insert(field, key);
+            self.insert(value);
+        }
+        self.scopes.entry(field).or_default().push(key);
+        let entries = self
+            .values
+            .entry(TypeId::of::<Vec<ScopedField<T>>>())
+            .or_insert_with(|| Box::new(Vec::<ScopedField<T>>::new()));
+        entries
+            .downcast_mut::<Vec<ScopedField<T>>>()
+            .unwrap()
+            .push(ScopedField {
+                key,
+                value,
+                visibility,
+            });
+    }
+    pub(crate) fn field_key(&self, field: GraphResourceKey) -> GraphResourceKey {
+        self.local.get(&field).copied().unwrap_or(field)
+    }
+
     pub fn insert<T: Any + Send + Sync>(&mut self, value: T) {
         self.values.insert(TypeId::of::<T>(), Box::new(value));
     }
@@ -388,6 +432,44 @@ impl<'a, 'scope> ViewBlackboard<'a, 'scope> {
         self.insert(crate::gpu::gi_status::DdgiHistoryBudget(probes_available));
     }
 
+    /// Pick the narrowest matching camera layer set deterministically for shared simulation.
+    pub fn simulation_field<T: Copy + 'static>(
+        &self,
+        field: GraphResourceKey,
+        entity: nara_ecs::Entity,
+        layers: nara_render_data::RenderLayers,
+    ) -> Result<Option<SimulationField<'a, T>>, FeatureTextureError> {
+        if !self
+            .descriptor
+            .flags
+            .contains(FeatureFlags::SHARED_SIMULATION)
+            || !self.declares_read(field, true)
+        {
+            return Err(self.error(field, FeatureTextureErrorKind::UndeclaredAccess));
+        }
+        let Some(entries) = self.get::<Vec<ScopedField<T>>>() else {
+            return Ok(self.optional_read(field)?.zip(self.get::<T>().copied()));
+        };
+        let chosen = entries
+            .iter()
+            .filter_map(|entry| {
+                let rank = entry
+                    .visibility
+                    .iter()
+                    .filter(|v| v.sees(entity, layers))
+                    .map(|v| (v.layers().bits() ^ layers.bits()).count_ones())
+                    .min()?;
+                Some((rank, entry))
+            })
+            .min_by_key(|(rank, _)| *rank);
+        chosen
+            .map(|(_, entry)| {
+                self.binding(field, self.graph.read(entry.key))
+                    .map(|texture| (texture, entry.value))
+            })
+            .transpose()
+    }
+
     /// Borrows a required input whose producer has already written it.
     pub fn read(
         &self,
@@ -404,9 +486,13 @@ impl<'a, 'scope> ViewBlackboard<'a, 'scope> {
         if !self.declares_read(key, true) {
             return Err(self.error(key, FeatureTextureErrorKind::UndeclaredAccess));
         }
-        (self.metadata.producers.contains_key(&key) || self.graph.submission_field(key).is_some())
-            .then(|| self.read_input(key, true))
-            .transpose()
+        (self.metadata.producers.contains_key(&key)
+            || self
+                .graph
+                .submission_field(self.metadata.field_key(key))
+                .is_some())
+        .then(|| self.read_input(key, true))
+        .transpose()
     }
 
     /// Returns the generation and dirty tiles of a world field declared as a hook input.
@@ -417,7 +503,7 @@ impl<'a, 'scope> ViewBlackboard<'a, 'scope> {
         if !self.declares_read(key, false) && !self.declares_read(key, true) {
             return Err(self.error(key, FeatureTextureErrorKind::UndeclaredAccess));
         }
-        Ok(self.graph.submission_field(key))
+        Ok(self.graph.submission_field(self.metadata.field_key(key)))
     }
 
     /// Borrows the allocation to be initialized by the current producer hook.
@@ -450,7 +536,7 @@ impl<'a, 'scope> ViewBlackboard<'a, 'scope> {
         let texture = if self.graph.has_write(key) {
             self.graph.write(key)
         } else {
-            self.graph.read(key)
+            self.graph.read(self.metadata.field_key(key))
         };
         self.binding(key, texture)
     }

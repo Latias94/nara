@@ -118,14 +118,17 @@ impl PaletteBuffers {
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
-                let binding = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("nara_skin_2d_palette"),
-                    layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: buffer.as_entire_binding(),
-                    }],
-                });
+                let binding = nara_render_core::gpu::GpuContext::create_bind_group(
+                    ctx.device,
+                    &wgpu::BindGroupDescriptor {
+                        label: Some("nara_skin_2d_palette"),
+                        layout,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: buffer.as_entire_binding(),
+                        }],
+                    },
+                );
                 entry
                     .insert_entry(PaletteBuffer {
                         buffer,

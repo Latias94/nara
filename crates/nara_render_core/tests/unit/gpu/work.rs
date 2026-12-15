@@ -520,3 +520,34 @@ fn retirement_worker_reuses_its_thread_after_a_panicking_drop() {
     assert_ne!(first, thread::current().id());
     assert_eq!(first, receive.recv_timeout(Duration::from_secs(5)).unwrap());
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn native_work_stats_charge_intentional_descriptor_creation() {
+    let gpu = crate::prepare_tests::gpu::shared_gpu(None);
+    let device = gpu.device();
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}".into()),
+    });
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[],
+    });
+    let mut work = WgpuNativeWorkStats::default();
+    let scope = FrameWorkScope::begin(device);
+    let _pipeline = crate::gpu::compute_pipeline(device, &shader, &layout, "main");
+    let _group = crate::gpu::GpuContext::create_bind_group(
+        device,
+        &wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &layout,
+            entries: &[],
+        },
+    );
+    scope.collect(&mut work);
+    assert_eq!(
+        (work.created_pipeline_calls, work.total_bind_group_calls()),
+        (1, 1)
+    );
+}

@@ -146,42 +146,7 @@ impl GpuImageCache {
             .features()
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
         let format = image_format(image.format(), image.color_space(), bc);
-        let view = if bc || image.format() == ImageFormat::Rgba8 {
-            upload_image(
-                context,
-                work,
-                self.label,
-                image,
-                format,
-                self.asset_source.as_ref(),
-            )?
-        } else {
-            self.upload_fallback(context, work, image, format, frame)?
-        };
-        self.check_upload_epoch(context)?;
-        self.images.get_or_try_create(hash, frame, || Ok(view))
-    }
-
-    fn check_upload_epoch(&mut self, context: &GpuContext) -> Result<(), WgpuRenderError> {
-        self.check_device(context).inspect_err(|_| {
-            self.pending.clear();
-            self.pending_arrays.clear();
-            if self.unavailable.load(Ordering::Acquire) {
-                self.clear();
-            }
-        })
-    }
-
-    fn upload_fallback(
-        &mut self,
-        context: &GpuContext,
-        work: &mut WgpuNativeWorkStats,
-        image: &ImageAsset,
-        format: wgpu::TextureFormat,
-        frame: u64,
-    ) -> Result<wgpu::TextureView, WgpuRenderError> {
         let pitch = self.start_strip_upload(image, format, frame)?;
-        let hash = image.content_hash();
         let mut staged = if let Some(staged) = self.pending.remove(&hash) {
             staged
         } else {
@@ -205,12 +170,24 @@ impl GpuImageCache {
             &mut staged.progress,
             work,
         );
-        if advanced? {
-            Ok(staged.texture.create_view(&Default::default()))
-        } else {
+        if !advanced? {
             self.pending.insert(hash, staged);
-            Err(WgpuRenderError::TargetsBusy)
+            return Err(WgpuRenderError::TargetsBusy);
         }
+        self.check_upload_epoch(context)?;
+        self.images.get_or_try_create(hash, frame, || {
+            Ok(staged.texture.create_view(&Default::default()))
+        })
+    }
+
+    fn check_upload_epoch(&mut self, context: &GpuContext) -> Result<(), WgpuRenderError> {
+        self.check_device(context).inspect_err(|_| {
+            self.pending.clear();
+            self.pending_arrays.clear();
+            if self.unavailable.load(Ordering::Acquire) {
+                self.clear();
+            }
+        })
     }
 
     fn start_strip_upload(
@@ -222,6 +199,9 @@ impl GpuImageCache {
         if self.staging_frame.is_none_or(|previous| frame > previous) {
             self.staging_frame = Some(frame);
             self.remaining = self.staging_bytes_per_frame;
+        }
+        if format.is_compressed() || image.format() == ImageFormat::Rgba8 {
+            return Ok(0);
         }
         let channels = format.block_copy_size(None).expect("sampled color format") as usize;
         let pitch = bc::aligned_pitch(image.extent().width as usize, channels)?;
@@ -240,17 +220,47 @@ impl GpuImageCache {
     ) -> Result<bool, WgpuRenderError> {
         for image in layers.iter().skip(progress.layer as usize) {
             for mip in image.mips().skip(progress.level as usize) {
-                while progress.row < mip.extent.height {
+                let format = texture.format();
+                let decode = !format.is_compressed() && image.format() != ImageFormat::Rgba8;
+                let size = copy_extent(mip.extent, format);
+                let (bw, bh) = format.block_dimensions();
+                let pitch = size.width / bw * format.block_copy_size(None).expect("color format");
+                let mut limit = if decode { bc::STRIP_BUDGET } else { usize::MAX };
+                while progress.row < size.height {
                     if self.unavailable.load(Ordering::Acquire) {
                         return Err(WgpuRenderError::DeviceUnavailable);
                     }
-                    let Some(strip) =
-                        self.strip
-                            .decode(image.format(), mip, progress.row, self.remaining)?
-                    else {
-                        return Ok(false);
+                    let strip = if decode {
+                        let Some(strip) = self.strip.decode(
+                            image.format(),
+                            mip,
+                            progress.row,
+                            self.remaining.min(limit),
+                        )?
+                        else {
+                            return Ok(false);
+                        };
+                        strip
+                    } else {
+                        let start = (progress.row / bh) as usize * pitch as usize;
+                        let rows = ((size.height - progress.row) / bh) as usize;
+                        let rows = rows.min(limit / pitch as usize);
+                        bc::Strip {
+                            bytes: &mip.bytes[start..start + rows * pitch as usize],
+                            pitch,
+                            rows: rows as u32,
+                        }
                     };
-                    let _staging = reserve_upload(self.asset_source.as_ref(), strip.bytes.len())?;
+                    let _staging =
+                        match reserve_upload(self.asset_source.as_ref(), strip.bytes.len()) {
+                            Err(WgpuRenderError::Capacity(_)) if strip.rows > 1 => {
+                                limit = (strip.rows / 2) as usize * strip.pitch as usize;
+                                continue;
+                            }
+                            // Return the same incomplete state for contention and frame exhaustion.
+                            Err(WgpuRenderError::TargetsBusy) => return Ok(false),
+                            result => result?,
+                        };
                     self.queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
                             mip_level: progress.level,
@@ -268,15 +278,16 @@ impl GpuImageCache {
                             rows_per_image: Some(strip.rows),
                         },
                         wgpu::Extent3d {
-                            width: mip.extent.width,
-                            height: strip.rows,
-                            depth_or_array_layers: 1,
+                            height: strip.rows * bh,
+                            ..size
                         },
                     );
                     work.issued_texture_write_calls += 1;
                     work.record_upload(strip.bytes.len());
-                    self.remaining -= strip.bytes.len();
-                    progress.row += strip.rows;
+                    if decode {
+                        self.remaining -= strip.bytes.len();
+                    }
+                    progress.row += strip.rows * bh;
                 }
                 progress.level += 1;
                 progress.row = 0;
@@ -311,9 +322,6 @@ impl GpuImageCache {
             .collect();
         requested.sort_unstable_by_key(|hash| hash.as_bytes());
         for hash in requested {
-            if self.remaining < bc::ROW_ALIGNMENT {
-                break;
-            }
             let mut staged = self.pending.remove(&hash).expect("pending image");
             match self.advance_strips(
                 &staged.texture,
@@ -368,14 +376,18 @@ impl GpuImageCache {
             vec![255; 4],
         )
         .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
-        let white = upload_image(
+        let texture = create_image_texture(
             context,
             work,
             self.label,
             &image,
             wgpu::TextureFormat::Rgba8Unorm,
-            self.asset_source.as_ref(),
+            1,
         )?;
+        if !self.advance_strips(&texture, &[image], &mut StripProgress::default(), work)? {
+            return Err(WgpuRenderError::TargetsBusy);
+        }
+        let white = texture.create_view(&Default::default());
         self.white = Some(white.clone());
         Ok(white)
     }
@@ -473,79 +485,6 @@ fn copy_extent(extent: ImageExtent, format: wgpu::TextureFormat) -> wgpu::Extent
         depth_or_array_layers: 1,
     }
     .physical_size(format)
-}
-
-fn upload_image(
-    context: &GpuContext,
-    work: &mut WgpuNativeWorkStats,
-    label: &'static str,
-    image: &ImageAsset,
-    format: wgpu::TextureFormat,
-    source: Option<&RuntimeAssetSource>,
-) -> Result<wgpu::TextureView, WgpuRenderError> {
-    let texture = create_image_texture(context, work, label, image, format, 1)?;
-    upload_image_layer(context, work, &texture, image, 0, source)?;
-    Ok(texture.create_view(&wgpu::TextureViewDescriptor::default()))
-}
-
-fn upload_image_layer(
-    context: &GpuContext,
-    work: &mut WgpuNativeWorkStats,
-    texture: &wgpu::Texture,
-    image: &ImageAsset,
-    layer: u32,
-    source: Option<&RuntimeAssetSource>,
-) -> Result<(), WgpuRenderError> {
-    let format = texture.format();
-    let block_bytes = format.block_copy_size(None).expect("sampled color format");
-    let (block_width, block_height) = format.block_dimensions();
-    for (level, mip) in image.mips().enumerate() {
-        let size = copy_extent(mip.extent, format);
-        let pitch = size.width / block_width * block_bytes;
-        let rows = size.height / block_height;
-        let mut row = 0;
-        let mut stripe_rows = rows;
-        while row < rows {
-            let count = stripe_rows.min(rows - row);
-            let start = row as usize * pitch as usize;
-            let bytes = &mip.bytes[start..start + count as usize * pitch as usize];
-            let _staging = match reserve_upload(source, bytes.len()) {
-                Err(WgpuRenderError::Capacity(_))
-                    if image.format() == ImageFormat::Rgba8 && count > 1 =>
-                {
-                    // Each queue write copies its source bytes before returning.
-                    stripe_rows = count / 2;
-                    continue;
-                }
-                result => result?,
-            };
-            context.queue().write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    mip_level: level as u32,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: row * block_height,
-                        z: layer,
-                    },
-                    ..texture.as_image_copy()
-                },
-                bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(pitch),
-                    rows_per_image: Some(count),
-                },
-                wgpu::Extent3d {
-                    height: count * block_height,
-                    ..size
-                },
-            );
-            work.issued_texture_write_calls += 1;
-            work.record_upload(bytes.len());
-            row += count;
-        }
-    }
-    Ok(())
 }
 
 fn reserve_upload(
