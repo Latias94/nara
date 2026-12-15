@@ -183,7 +183,11 @@ impl Default for NavAgent3d {
 
 impl NavAgent3d {
     pub(crate) fn translate_origin(&mut self, delta: Vec3) {
-        self.motion_remainder = None;
+        if let Some((applied, remainder)) = &mut self.motion_remainder {
+            let precise = applied.as_dvec3() + *remainder + delta.as_dvec3();
+            *applied += delta;
+            *remainder = precise - applied.as_dvec3();
+        }
         if let Some(target) = &mut self.target {
             *target += delta.as_dvec3();
         }
@@ -270,10 +274,10 @@ impl NavAgent3d {
                 Some(PlanStamp::Standalone(plan)) if plan.waiting_for_surface => {
                     return WaitingForSurface;
                 }
+                Some(PlanStamp::Tiled(plan)) if plan.needs_search => return Pending,
                 Some(PlanStamp::Tiled(plan)) if plan.waiting_for_surface => {
                     return WaitingForSurface;
                 }
-                Some(PlanStamp::Tiled(plan)) if plan.needs_search => return Pending,
                 _ => {}
             }
         }
@@ -306,7 +310,7 @@ impl NavAgent3d {
     /// Distance along the remaining waypoints from a world-space position.
     #[must_use]
     pub fn remaining_distance(&self, position: Vec3) -> f32 {
-        self.route_distance(position.as_dvec3()) as f32
+        self.route_distance(self.precise_position(position)) as f32
     }
 
     /// Last fixed step's solved world-space velocity.
@@ -337,7 +341,12 @@ impl NavAgent3d {
         position.as_dvec3()
             + self
                 .motion_remainder
+                .filter(|(applied, _)| *applied == position)
                 .map_or(DVec3::ZERO, |(_, remainder)| remainder)
+    }
+
+    fn next_waypoint(&self) -> Option<DVec3> {
+        self.path.as_ref()?.waypoint(self.next)
     }
 
     fn route_distance(&self, position: DVec3) -> f64 {
@@ -371,36 +380,38 @@ impl NavAgent3d {
         self.follow(position, distance, Some(vertical_tolerance))
     }
 
-    fn follow(
-        &mut self,
-        mut position: Vec3,
-        distance: f32,
-        vertical_tolerance: Option<f32>,
-    ) -> Vec3 {
+    fn follow(&mut self, position: Vec3, distance: f32, vertical_tolerance: Option<f32>) -> Vec3 {
         if !position.is_finite() || !distance.is_finite() || distance <= 0.0 {
             return position;
         }
         let mut distance = f64::from(distance);
-        while let Some(&target) = self.remaining().first() {
+        let mut position = self.precise_position(position);
+        while let Some(target) = self.next_waypoint() {
             let waypoint = if vertical_tolerance.is_some() {
                 target.with_y(position.y)
             } else {
                 target
             };
-            let offset = waypoint.as_dvec3() - position.as_dvec3();
+            let offset = waypoint - position;
             let remaining = offset.length();
             if distance < remaining {
-                return (position.as_dvec3() + offset * (distance / remaining)).as_vec3();
+                position += offset * (distance / remaining);
+                break;
             }
             position = waypoint;
-            if vertical_tolerance.is_some_and(|tolerance| (target.y - position.y).abs() > tolerance)
+            if vertical_tolerance
+                .is_some_and(|tolerance| (target.y - position.y).abs() > f64::from(tolerance))
             {
                 break;
             }
             self.next += 1;
             distance -= remaining;
         }
-        position
+        let applied = position.as_vec3();
+        self.motion_remainder = self
+            .has_path()
+            .then_some((applied, position - applied.as_dvec3()));
+        applied
     }
 }
 

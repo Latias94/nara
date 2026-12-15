@@ -644,3 +644,95 @@ fn an_explicit_self_transition_restarts_the_clip_once_per_trigger() {
         assert_eq!(pose(&app, entity).translation.x, elapsed as f32 / 100.0);
     }
 }
+
+#[test]
+fn parent_exit_time_uses_pending_child_travel_before_first_sample() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let short = once(world, 10, [translation(None, [(0, Vec3::ZERO)])]);
+    let long = once(
+        world,
+        1000,
+        [translation(
+            None,
+            [(0, Vec3::ZERO), (1000, Vec3::X * 1000.0)],
+        )],
+    );
+    let child = machine([("short", short.clone()), ("long", long)], vec![]);
+    let root = machine(
+        [("child", child), ("done", short)],
+        vec![StateTransition {
+            exit_time: Some(1.0),
+            ..transition(0, 1)
+        }],
+    );
+    let mut instance = AnimationGraphPlayer::new(graph(world, root, []));
+    instance.travel_state("child", "long").unwrap();
+    let entity = world.spawn((Transform3d::IDENTITY, instance)).id();
+    app.step_fixed(ms(20)).unwrap();
+    assert_state(&app, entity, "child", 20);
+    let child = player(&app, entity).machine("child").unwrap();
+    assert_eq!(child.current_state(), Some("long"));
+    assert_eq!(child.state_elapsed(), Some(ms(20)));
+    assert!(
+        pose(&app, entity)
+            .translation
+            .abs_diff_eq(Vec3::X * 20.0, EPSILON)
+    );
+}
+
+#[test]
+fn literal_machine_segments_survive_reload_and_distinguish_nested_paths() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let clip = once(world, 100, [translation(None, [(0, Vec3::ZERO)])]);
+    let child = machine([("idle", clip.clone()), ("attack", clip)], vec![]);
+    let nested = machine([("Melee", child.clone())], vec![]);
+    let root = machine(
+        [("Combat/Melee", child.clone()), ("Combat", nested.clone())],
+        vec![],
+    );
+    let handle = graph(world, root, []);
+    let mut instance = AnimationGraphPlayer::new(handle);
+    let literal = &["Combat/Melee"];
+    instance.travel_state_segments(literal, "attack").unwrap();
+    instance.travel_state("root/Combat/Melee", "idle").unwrap();
+    let entity = world.spawn((Transform3d::IDENTITY, instance)).id();
+    app.step_fixed(ms(10)).unwrap();
+    let instance = player(&app, entity);
+    assert_eq!(
+        instance.machine_segments(&[]).unwrap().current_state(),
+        Some("Combat/Melee")
+    );
+    assert_eq!(
+        instance.machine_segments(literal).unwrap().current_state(),
+        Some("attack")
+    );
+    assert_eq!(
+        instance.machine("Combat/Melee").unwrap().current_state(),
+        None
+    );
+    let world = app.world_mut().unwrap();
+    world
+        .get_mut::<AnimationGraphPlayer>(entity)
+        .unwrap()
+        .cross_fade_state_segments(literal, "idle", ms(40))
+        .unwrap();
+    let replacement = machine([("Combat", nested), ("Combat/Melee", child)], vec![]);
+    world
+        .resource_mut::<Assets<AnimationGraph>>()
+        .insert(handle, AnimationGraph::new(replacement, []).unwrap());
+    app.step_fixed(ms(10)).unwrap();
+    let instance = player(&app, entity);
+    assert_eq!(
+        instance.machine_segments(literal).unwrap().current_state(),
+        Some("idle")
+    );
+    assert_eq!(
+        instance
+            .machine_segments(&["Combat", "Melee"])
+            .unwrap()
+            .current_state(),
+        None
+    );
+}

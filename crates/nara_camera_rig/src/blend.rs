@@ -136,15 +136,12 @@ impl<T: Copy> CameraBlendState<T> {
         true
     }
 
-    pub fn advance(&mut self, delta: f64, to: T, mix: impl FnOnce(T, T, f32) -> T) -> T
-    where
-        T: PartialEq,
-    {
+    pub fn advance(&mut self, delta: f64, to: T, mix: impl FnOnce(T, T, f32) -> T) -> T {
         #[cfg(feature = "3d")]
-        let before = (self.current, self.progress());
+        let before = self.blend.map(|blend| blend.elapsed);
         let current = self.sample(delta, to, mix);
         #[cfg(feature = "3d")]
-        if before != (self.current, self.progress()) {
+        if before != self.blend.map(|blend| blend.elapsed) {
             self.directed = false;
         }
         current

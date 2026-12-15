@@ -198,7 +198,8 @@ pub(crate) fn update(
                 {
                     let position = Vec3::from(pose.affine.translation);
                     current.insert(entity, position);
-                    if let Some((applied, _)) = agent.motion_remainder
+                    if agent.motion_mode != MotionMode::Manual
+                        && let Some((applied, _)) = agent.motion_remainder
                         && (agent.motion_mode != MotionMode::Transform
                             || applied != position
                             || !previous.contains_key(&entity))
@@ -230,7 +231,8 @@ pub(crate) fn update(
             let position = Vec3::from(world.affine.translation);
             current.insert(entity, position);
             let move_transform = agent.motion_mode == MotionMode::Transform;
-            if let Some((applied, _)) = agent.motion_remainder
+            if agent.motion_mode != MotionMode::Manual
+                && let Some((applied, _)) = agent.motion_remainder
                 && (!move_transform || applied != position || !previous.contains_key(&entity))
             {
                 agent.motion_remainder = None;
@@ -467,7 +469,7 @@ fn measured_velocity(
 }
 
 fn zero_velocity(agent: &mut nara_ecs::Mut<'_, NavAgent3d>) {
-    if agent.motion_remainder.is_some() {
+    if agent.motion_mode != MotionMode::Manual && agent.motion_remainder.is_some() {
         agent.motion_remainder = None;
     }
     if agent.velocity != Vec3::ZERO || agent.desired_velocity != Vec3::ZERO {

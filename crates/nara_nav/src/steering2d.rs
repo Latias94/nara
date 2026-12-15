@@ -346,6 +346,14 @@ impl NavAgent2d {
         }
     }
 
+    fn policy(&self) -> RepathPolicy {
+        RepathPolicy {
+            area_mask: self.area_mask,
+            max_snap_distance: self.max_snap_distance,
+            auto_repath: self.auto_repath,
+        }
+    }
+
     fn refresh_plan(
         &mut self,
         nav: &NavMesh2dQuery,
@@ -372,11 +380,7 @@ impl NavAgent2d {
                         )
                 })
         });
-        let policy = RepathPolicy {
-            area_mask: self.area_mask,
-            max_snap_distance: self.max_snap_distance,
-            auto_repath: self.auto_repath,
-        };
+        let policy = self.policy();
         let replan = budget
             .reason(
                 policy,
@@ -437,10 +441,28 @@ impl NavAgent2d {
                     && path.points()[0].as_dvec2().distance(position)
                         > nonnegative(self.max_snap_distance)
             {
+                self.plan = None;
                 self.invalidated = true;
                 return None;
             }
-            self.invalidated = false;
+            // An explicit path has no search to refresh its filter stamp. Validate the
+            // remaining segments once per filter, including the first use of the path.
+            if self.plan.as_ref().is_none_or(|plan| {
+                plan.effective_mask != filter.area_mask
+                    || !Arc::ptr_eq(&plan.filter_revision, nav.filter_revision())
+            }) {
+                self.invalidated = !nav.remaining_is_open(path, self.next, position, filter);
+                self.plan = Some(Plan {
+                    generation: Arc::clone(nav.generation()),
+                    filter_revision: Arc::clone(nav.filter_revision()),
+                    effective_mask: filter.area_mask,
+                    policy: self.policy(),
+                    waiting_for_surface: false,
+                });
+            }
+            if self.invalidated {
+                return None;
+            }
         }
         self.consume_waypoints(position);
         let waypoint = self.remaining().first()?.as_dvec2();

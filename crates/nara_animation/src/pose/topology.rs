@@ -1,6 +1,5 @@
 use nara_ecs::{
-    Allow, Changed, DetectChanges, Disabled, Entity, Local, Or, Query, Res, ResMut, Resource,
-    World,
+    Allow, Changed, Disabled, Entity, Local, Or, Query, Res, ResMut, Resource, World,
     bevy_ecs::{
         entity::EntityHashSet,
         entity_disabling::DefaultQueryFilters,
@@ -9,7 +8,7 @@ use nara_ecs::{
     },
 };
 use nara_scene::{
-    EntityIdentity, SceneManager,
+    EntityIdentity, SceneManager, SceneMember,
     spatial::{ChildOf, GlobalTransform3d, Transform3d},
 };
 
@@ -31,6 +30,7 @@ pub(super) fn observe(world: &mut World) {
         world.register_component::<MeshSkin3d>(),
         world.register_component::<ModelInstance3d>(),
         world.register_component::<EntityIdentity>(),
+        world.register_component::<SceneMember>(),
     ];
     components.extend(
         world
@@ -61,6 +61,7 @@ type ChangedInputs = (
         Changed<MeshSkin3d>,
         Changed<ModelInstance3d>,
         Changed<EntityIdentity>,
+        Changed<SceneMember>,
     )>,
 );
 
@@ -77,6 +78,7 @@ pub(super) fn changed(
     mut structure: ResMut<StructureChanged>,
     inputs: Query<(), ChangedInputs>,
     manager: Option<Res<SceneManager>>,
+    mut last_revision: Local<Option<u64>>,
     (local, global): (LocalPoses, GlobalPoses),
     (mut removed_local, mut removed_global): (
         RemovedComponents<Transform3d>,
@@ -103,9 +105,12 @@ pub(super) fn changed(
             .iter()
             .map(|(entity, pose)| (entity, pose.affine().is_finite())),
     );
+    // ScenePlugin also borrows the manager mutably to drain empty queues.
+    let revision = manager.as_deref().map(SceneManager::revision);
+    let scene_changed = std::mem::replace(&mut *last_revision, revision) != revision;
     std::mem::take(&mut structure.0)
         || !inputs.is_empty()
-        || manager.is_some_and(|manager| manager.is_changed())
+        || scene_changed
         || local_changed
         || global_changed
 }

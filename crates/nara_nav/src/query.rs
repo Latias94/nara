@@ -54,6 +54,12 @@ impl NavPath3d {
         &self.points
     }
 
+    pub(crate) fn waypoint(&self, index: usize) -> Option<DVec3> {
+        self.source_points
+            .get(index)
+            .map(|&point| point + self.source_to_local)
+    }
+
     pub(crate) fn route_distance(&self, next: usize, position: DVec3) -> f64 {
         self.source_points.get(next).map_or(0.0, |&point| {
             (position - self.source_to_local).distance(point) + self.suffix_lengths[next]

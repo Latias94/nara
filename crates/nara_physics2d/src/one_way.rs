@@ -426,6 +426,7 @@ impl PhysicsWorld2d {
                     let collider = &queries.colliders[handle];
                     if self.one_way.surface(handle).is_some()
                         && !active.contains_key(&handle.into_raw_parts())
+                        && filter.includes(collider)
                         && queries.filter.test(queries.bodies, handle, collider)
                         && (intersects(start, shape, collider)
                             || path

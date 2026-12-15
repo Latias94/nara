@@ -41,6 +41,14 @@ use assets::{Candidate, request_clips, resolve_graph};
 use evaluate::{Evaluation, Influence};
 use reload::{DeadBlend, Snapshot};
 
+fn machine_path(path: &str) -> impl Iterator<Item = &str> {
+    let mut segments = path.split('/');
+    if path == "root" || path.starts_with("root/") {
+        segments.next();
+    }
+    segments
+}
+
 const STATE_EVENTS_PER_TICK: usize = 1024;
 
 /// Advances an independent instance of a shared animation graph.
@@ -50,7 +58,7 @@ pub struct AnimationGraphPlayer {
     graph: Handle<AnimationGraph>,
     pub clock: SimClock,
     parameters: BTreeMap<String, AnimParam>,
-    navigation: BTreeMap<String, StateRequest>,
+    navigation: BTreeMap<Vec<String>, StateRequest>,
     next_request: u64,
     marker_threshold: f32,
     marker_overlays: HashMap<Handle<PropertyAnimationClip>, Vec<PropertyMarker>>,
@@ -156,8 +164,21 @@ impl AnimationGraphPlayer {
     /// `Combat/Melee` for machines nested in those states. Layer nodes expose their base input.
     #[must_use]
     pub fn machine(&self, name: &str) -> Option<AnimationMachine<'_>> {
+        self.inspect_machine(machine_path(name))
+    }
+
+    /// Each segment is a literal state name, including any `/` or `root`. `&[]` selects the root.
+    #[must_use]
+    pub fn machine_segments(&self, path: &[&str]) -> Option<AnimationMachine<'_>> {
+        self.inspect_machine(path.iter().copied())
+    }
+
+    fn inspect_machine<'a>(
+        &self,
+        path: impl Iterator<Item = &'a str>,
+    ) -> Option<AnimationMachine<'_>> {
         let runtime = self.runtime.as_ref()?;
-        let (slot, machine) = runtime.asset.graph.0.machine_at(name)?;
+        let (slot, machine) = runtime.asset.graph.0.machine_at(path)?;
         let state = match &runtime.nodes[slot] {
             NodeState::Machine(state) => Some(state),
             _ => None,
@@ -178,22 +199,49 @@ impl AnimationGraphPlayer {
         state: &str,
         duration: Duration,
     ) -> Result<(), AnimationGraphError> {
-        if machine.is_empty() || machine.len() > (MAX_NAME_BYTES + 1) * MAX_NODES {
-            return Err(AnimationGraphError::InvalidGraph(
-                "invalid state machine path",
-            ));
+        self.request_state(machine_path(machine), state, duration)
+    }
+
+    /// Requests a cut using literal state names as in [`Self::machine_segments`].
+    pub fn travel_state_segments(
+        &mut self,
+        path: &[&str],
+        state: &str,
+    ) -> Result<(), AnimationGraphError> {
+        self.cross_fade_state_segments(path, state, Duration::ZERO)
+    }
+
+    /// Requests a blend using literal state names as in [`Self::machine_segments`].
+    pub fn cross_fade_state_segments(
+        &mut self,
+        path: &[&str],
+        state: &str,
+        duration: Duration,
+    ) -> Result<(), AnimationGraphError> {
+        self.request_state(path.iter().copied(), state, duration)
+    }
+
+    fn request_state<'a>(
+        &mut self,
+        path: impl Iterator<Item = &'a str>,
+        state: &str,
+        duration: Duration,
+    ) -> Result<(), AnimationGraphError> {
+        let mut machine = Vec::new();
+        for segment in path {
+            if segment.is_empty() || segment.len() > MAX_NAME_BYTES || machine.len() == MAX_NODES {
+                return Err(AnimationGraphError::InvalidGraph(
+                    "invalid state machine path",
+                ));
+            }
+            machine.push(segment.to_owned());
         }
         if state.is_empty() || state.len() > MAX_NAME_BYTES {
             return Err(AnimationGraphError::InvalidStateName(state.to_owned()));
         }
         if let Some(runtime) = &self.runtime {
-            runtime.asset.graph.0.navigation_target(machine, state)?;
+            runtime.asset.graph.0.navigation_target(&machine, state)?;
         }
-        let machine = if machine == "root" || machine.starts_with("root/") {
-            machine.to_owned()
-        } else {
-            format!("root/{machine}")
-        };
         if self.navigation.len() == MAX_NODES && !self.navigation.contains_key(&machine) {
             return Err(AnimationGraphError::TransitionLimit);
         }
@@ -344,16 +392,13 @@ impl super::loader::RuntimeGraph {
         slot
     }
 
-    fn machine_at(&self, path: &str) -> Option<(usize, &Machine)> {
+    fn machine_at<'a>(&self, path: impl Iterator<Item = &'a str>) -> Option<(usize, &Machine)> {
         let mut slot = self.base_slot(self.root());
-        if path != "root" {
-            let path = path.strip_prefix("root/").unwrap_or(path);
-            for name in path.split('/') {
-                let Node::Machine(machine) = &self.nodes[slot].kind else {
-                    return None;
-                };
-                slot = self.base_slot(machine.states.iter().find(|state| state.name == name)?.node);
-            }
+        for name in path {
+            let Node::Machine(machine) = &self.nodes[slot].kind else {
+                return None;
+            };
+            slot = self.base_slot(machine.states.iter().find(|state| state.name == name)?.node);
         }
         let Node::Machine(machine) = &self.nodes[slot].kind else {
             return None;
@@ -363,12 +408,18 @@ impl super::loader::RuntimeGraph {
 
     fn navigation_target(
         &self,
-        machine: &str,
+        machine: &[String],
         state: &str,
     ) -> Result<(usize, usize), AnimationGraphError> {
         let (slot, machine) = self
-            .machine_at(machine)
-            .ok_or_else(|| AnimationGraphError::UnknownMachine(machine.to_owned()))?;
+            .machine_at(machine.iter().map(String::as_str))
+            .ok_or_else(|| {
+                AnimationGraphError::UnknownMachine(if machine.is_empty() {
+                    "root".into()
+                } else {
+                    machine.join("/")
+                })
+            })?;
         let state = machine
             .states
             .iter()
@@ -1209,7 +1260,10 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
         }
         out.len_prefix(self.navigation.len());
         for (machine, request) in &self.navigation {
-            out.text(machine);
+            out.len_prefix(machine.len());
+            for segment in machine {
+                out.text(segment);
+            }
             out.text(&request.state);
             out.duration(request.duration);
         }

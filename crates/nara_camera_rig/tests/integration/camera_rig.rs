@@ -15,6 +15,15 @@ use nara_render_core::{
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, SpatialPlugin, Transform2d};
 use nara_window::{Window, WindowPlugin, WindowResolution};
 
+#[test]
+fn public_blend_supports_2d_shots() {
+    use nara_camera_rig::prelude::{CameraBlendState, CameraShot2d};
+    let shot = CameraShot2d::new(Default::default(), &image_camera(20.0));
+    let mut state = CameraBlendState::<CameraShot2d>::default();
+    let result = state.advance(0.1, shot, |_, to, _| to);
+    assert_eq!(result.viewport_height, 20.0);
+}
+
 fn app(window: bool) -> App {
     let mut app = App::new();
     app.add_plugins((

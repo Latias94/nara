@@ -243,6 +243,11 @@ impl PointDistance for Triangle {
     }
 }
 
+// A waypoint published as Vec2 can round just outside its incident triangle.
+fn publish_tolerance(point: Vec2) -> f32 {
+    point.abs().max_element().max(f32::MIN_POSITIVE) * f32::EPSILON
+}
+
 impl NavMesh2dQuery {
     /// Returns the first wall hit. Use [`Self::raycast_outcome`] to distinguish a clear trace
     /// from a trace whose start has no walkable surface.
@@ -301,17 +306,41 @@ impl NavMesh2dQuery {
         filter: &NavQueryFilter,
     ) -> Option<(DVec2, bool)> {
         let mesh = self.mesh()?;
-        // A waypoint published as Vec2 can round just outside its incident triangle.
-        let tolerance = start.as_vec2().abs().max_element().max(f32::MIN_POSITIVE) * f32::EPSILON;
-        let triangle = mesh.surface_index().nearest(start, tolerance, |id| {
-            walkable(mesh, id, filter).then_some(true)
-        })?;
-        let start = Projection {
-            position: triangle.closest(start),
-            triangle: triangle.id,
-        };
+        let start = published_projection(mesh, start, filter)?;
         Some(trace(mesh, start, end, filter).map_or((end, false), |(_, hit)| (hit.position, true)))
     }
+}
+
+pub(super) fn published_projection(
+    mesh: &NavMesh2dAsset,
+    point: DVec2,
+    filter: &NavQueryFilter,
+) -> Option<Projection> {
+    let tolerance = publish_tolerance(point.as_vec2());
+    let triangle = mesh.surface_index().nearest(point, tolerance, |id| {
+        walkable(mesh, id, filter).then_some(true)
+    })?;
+    Some(Projection {
+        position: triangle.closest(point),
+        triangle: triangle.id,
+    })
+}
+
+pub(super) fn segment_is_open(
+    mesh: &NavMesh2dAsset,
+    start: DVec2,
+    end: DVec2,
+    filter: &NavQueryFilter,
+) -> bool {
+    let Some(start) = published_projection(mesh, start, filter) else {
+        return false;
+    };
+    trace(mesh, start, end, filter).is_none_or(|(_, hit)| {
+        // At grazing angles the ray can exit far from an endpoint that only rounded
+        // one ULP outside the last reachable triangle. Measure against the face.
+        let closest = Triangle::new(mesh, hit.triangle).closest(end);
+        closest.distance(end) <= f64::from(publish_tolerance(end.as_vec2()))
+    })
 }
 
 pub(super) fn walkable(mesh: &NavMesh2dAsset, id: u32, filter: &NavQueryFilter) -> bool {

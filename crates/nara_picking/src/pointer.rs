@@ -197,7 +197,15 @@ impl<H: PickHit> PointerRoutes<H> {
     ) {
         self.0.retain(|(window, _, _), track| {
             track.presses.retain(|&button, press| {
+                if let Some(receiver) = press.receiver {
+                    if !entities.contains_spawned(receiver.hit.entity()) {
+                        press.receiver = None;
+                    } else if !is_present(*window, receiver) {
+                        press.set_receiver(button, press.at(press.previous), None, events);
+                    }
+                }
                 if !entities.contains_spawned(press.last_hit.hit.entity()) {
+                    press.set_receiver(button, press.at(press.previous), None, events);
                     return false;
                 }
                 if is_present(*window, press.last_hit) {
@@ -226,7 +234,15 @@ impl<H: PickHit> PointerRoutes<H> {
                 && !track.blocked
                 && let Some(position) = track.position
             {
-                track.set_hover(resolve_hit(key, position), events);
+                let hit = resolve_hit(key, position);
+                track.set_hover(hit, events);
+                for (&button, press) in &mut track.presses {
+                    if let Some(receiver) = press.receiver
+                        && hit.is_none_or(|pick| !same_target(receiver, pick))
+                    {
+                        press.set_receiver(button, press.at(position), None, events);
+                    }
+                }
             }
         }
     }
@@ -250,12 +266,9 @@ impl<H: PickHit> PointerRoutes<H> {
                             return true;
                         }
                         track.cancel(None, events);
+                        // A scale change retires the logical position along with the view.
                         matches!(source, PickPointer::Pointer(_))
-                            && matches!(
-                                event,
-                                InputWindowEvent::Resized { .. }
-                                    | InputWindowEvent::ScaleFactorChanged { .. }
-                            )
+                            && matches!(event, InputWindowEvent::Resized { .. })
                             && track.position.is_some()
                     });
                 }

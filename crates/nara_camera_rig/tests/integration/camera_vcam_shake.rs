@@ -681,7 +681,7 @@ fn replacing_or_manually_advancing_a_disabled_brain_invalidates_its_blend_timing
     let mut app = app();
     let world = app.world_mut().unwrap();
     world.register_disabling_component::<SuspendedCamera>();
-    let [replaced, edited] = std::array::from_fn(|_| {
+    let [replaced, edited, tiny] = std::array::from_fn(|_| {
         world
             .spawn((
                 camera(),
@@ -712,6 +712,12 @@ fn replacing_or_manually_advancing_a_disabled_brain_invalidates_its_blend_timing
         .entity_mut(replaced)
         .insert((replacement, SuspendedCamera));
     world.get_mut::<Camera3d>(edited).unwrap().enabled = false;
+    world.get_mut::<Camera3d>(tiny).unwrap().enabled = false;
+    let mut tiny_brain = world.get_mut::<CameraBrain3d>(tiny).unwrap();
+    tiny_brain
+        .blend_state_mut()
+        .advance(1e-9, shot, CameraShot3d::mix);
+    assert_eq!(tiny_brain.blend_progress(), 0.25);
     let mut manual = world.get_mut::<CameraBrain3d>(edited).unwrap();
     manual
         .blend_state_mut()
@@ -725,7 +731,7 @@ fn replacing_or_manually_advancing_a_disabled_brain_invalidates_its_blend_timing
         .unwrap()
         .spawn((FloatingOrigin3d, Transform3d::from_xyz(4096.0, 0.0, 0.0)));
     app.step_fixed(Duration::from_millis(16)).unwrap();
-    for camera in [replaced, edited] {
+    for camera in [replaced, edited, tiny] {
         let rebased = brain(&app, camera);
         assert_eq!(rebased.active(), Some(target));
         assert_eq!(rebased.blend_progress(), 1.0);

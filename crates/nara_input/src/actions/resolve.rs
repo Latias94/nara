@@ -191,7 +191,7 @@ impl ActionState {
                 .unwrap_or_default();
             let Some(map) = map.filter(|_| !times.paused || policy != PausePolicy::Discard) else {
                 let neutral = ActionValue::neutral(held.value.kind());
-                record(&mut self.edges.frame, key, held.value, neutral, None);
+                self.edges.record(key, held.value, neutral, None);
                 if let Some(pending) = &mut self.edges.pending {
                     pending.record(
                         key,

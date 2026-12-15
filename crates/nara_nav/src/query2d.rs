@@ -376,7 +376,9 @@ impl NavMesh2dQuery {
         if next >= path.points.len() {
             return true;
         }
-        if next == 0 && !self.can_project_start(path.points[0], 0.0, filter) {
+        if next == 0
+            && surface::published_projection(mesh, path.points[0].as_dvec2(), filter).is_none()
+        {
             return false;
         }
         let mut position = if next == 0 {
@@ -400,9 +402,7 @@ impl NavMesh2dQuery {
                                 .any(|&face| walkable(mesh, face, filter))
                         })
                 }
-                Err(_) => self
-                    .constrain_step(position, waypoint, filter)
-                    .is_some_and(|(_, clamped)| !clamped),
+                Err(_) => surface::segment_is_open(mesh, position, waypoint, filter),
             };
             if !open {
                 return false;

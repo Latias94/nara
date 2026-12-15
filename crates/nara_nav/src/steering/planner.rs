@@ -42,7 +42,7 @@ impl NavAgent3d {
         budget: &mut RepathRequest<'_>,
     ) -> Option<Steering> {
         if let Some((expected, cursor)) = self.external_step.take()
-            && waypoint_reached(expected, position.as_dvec3())
+            && waypoint_reached(expected.as_dvec3(), position.as_dvec3())
         {
             self.corridor = cursor;
         }
@@ -67,7 +67,7 @@ impl NavAgent3d {
         }
         let position = self.precise_position(position);
         self.consume_waypoints(position);
-        let target = self.remaining().first()?.as_dvec3();
+        let target = self.next_waypoint()?;
         let speed = nonnegative(self.speed);
         if speed == 0.0 {
             return None;
@@ -143,8 +143,8 @@ impl NavAgent3d {
     }
 
     fn consume_waypoints(&mut self, position: DVec3) {
-        while self.remaining().first().is_some_and(|point| {
-            waypoint_reached(*point, position)
+        while self.next_waypoint().is_some_and(|point| {
+            waypoint_reached(point, position)
                 && (self.remaining().len() > 1
                     || self
                         .path
@@ -307,6 +307,7 @@ impl NavAgent3d {
             )
             .is_some();
         if plan.needs_search {
+            plan.waiting_for_surface = false;
             self.reset_route();
         }
         if plan.needs_search && budget.take() {
@@ -345,8 +346,8 @@ impl NavAgent3d {
     }
 }
 
-fn waypoint_reached(waypoint: Vec3, position: DVec3) -> bool {
-    waypoint.as_dvec3().distance_squared(position) <= WAYPOINT_TOLERANCE.powi(2)
+fn waypoint_reached(waypoint: DVec3, position: DVec3) -> bool {
+    waypoint.distance_squared(position) <= WAYPOINT_TOLERANCE.powi(2)
 }
 
 #[cfg(test)]
@@ -373,6 +374,55 @@ mod tests {
         )
         .unwrap();
         nav.insert_tile(coord, NavMeshTile3d::new(mesh)).unwrap();
+    }
+
+    #[test]
+    fn deferred_tiled_search_replaces_waiting_for_surface() {
+        use crate::NavPathStatus;
+        let mut nav = TiledNavMesh3d::default();
+        let start = Vec3::new(1.0, 0.0, 2.0);
+        let goal = Vec3::new(5.0, 0.0, 3.0);
+        let mut agent = NavAgent3d::autonomous(goal);
+        let mut budget = RepathBudget::default();
+        let plan = |agent: &mut NavAgent3d, nav: &TiledNavMesh3d, budget: &mut RepathBudget| {
+            agent.update_tiled_plan(
+                nav,
+                &NavQueryFilter::default(),
+                start,
+                goal,
+                &mut budget.request(Entity::PLACEHOLDER),
+            );
+        };
+        budget.begin_tick(1);
+        plan(&mut agent, &nav, &mut budget);
+        assert_eq!(agent.path_status(), NavPathStatus::WaitingForSurface);
+        insert_flat_tile(&mut nav, NavTileCoord::new(0, 0));
+        budget.begin_tick(2);
+        while budget.request(Entity::PLACEHOLDER).take() {}
+        plan(&mut agent, &nav, &mut budget);
+        assert_eq!(agent.path_status(), NavPathStatus::Pending);
+        budget.begin_tick(3);
+        plan(&mut agent, &nav, &mut budget);
+        assert_eq!(agent.path_status(), NavPathStatus::Following);
+    }
+
+    #[test]
+    fn rebased_waypoints_retain_sub_vec3_progress() {
+        let mesh =
+            NavMesh3dAsset::new(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 1, 2]]).unwrap();
+        let nav = NavMesh3dQuery::new(Arc::new(mesh)).unwrap();
+        let mut agent = NavAgent3d::default();
+        agent.follow_path(nav.find_path(Vec3::ZERO, Vec3::X, 0.0).unwrap());
+        let delta = Vec3::splat(100_000_000.0);
+        agent.translate_origin(delta);
+        agent.consume_waypoints(delta.as_dvec3());
+        assert_eq!(agent.remaining(), &[delta]);
+        assert_eq!(agent.advance(delta, 0.25), delta);
+        assert_eq!(agent.remaining_distance(delta), 0.75);
+        assert_eq!(agent.advance_xz(delta, 0.25, 0.0), delta);
+        assert_eq!(agent.remaining_distance(delta), 0.5);
+        assert_eq!(agent.advance(delta, 0.5), delta);
+        assert!(agent.is_finished());
     }
 
     #[test]

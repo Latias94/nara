@@ -1,7 +1,8 @@
 use std::{
     borrow::Borrow,
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    hash::{Hash, Hasher},
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -54,8 +55,35 @@ pub struct ActionState {
 #[derive(Debug, Default)]
 struct ActionEdges {
     frame: Vec<ActionEdge>,
+    by_phase: HashMap<ActionPhase, HashSet<ActionKey>>,
     pending: Option<PendingFixedInput>,
     steady: Option<Arc<RecordedActions>>,
+}
+
+impl ActionEdges {
+    fn push(&mut self, edge: ActionEdge) {
+        self.by_phase
+            .entry(edge.phase)
+            .or_default()
+            .insert(ActionKey {
+                seat: edge.seat,
+                context: edge.context.clone(),
+                action: edge.action.clone(),
+            });
+        self.frame.push(edge);
+    }
+
+    fn record(
+        &mut self,
+        key: &ActionKey,
+        before: ActionValue,
+        value: ActionValue,
+        binding: Option<InputBinding>,
+    ) {
+        if let Some(edge) = action_edge(key, before, value, binding) {
+            self.push(edge);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -289,7 +317,10 @@ impl ActionState {
                 })
                 .progress = *progress;
         }
-        self.edges.frame.clone_from(&actions.edges);
+        self.clear_edges();
+        for edge in &actions.edges {
+            self.edges.push(edge.clone());
+        }
         #[cfg(feature = "replay")]
         if let Some(pending) = &mut self.edges.pending {
             *pending = PendingFixedInput::default();
@@ -536,6 +567,19 @@ impl PartialEq for dyn ActionAddress + '_ {
     }
 }
 
+// Use the same borrowed representation for hashing owned keys and seat lookups.
+impl Hash for ActionKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl Hash for dyn ActionAddress + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
 impl Eq for dyn ActionAddress + '_ {}
 
 impl PartialOrd for dyn ActionAddress + '_ {
@@ -617,7 +661,7 @@ impl HeldAction {
             totals.add(contribution.value, contribution.progress);
         }
         let next = totals.value(kind);
-        record(&mut edges.frame, key, self.value, next, binding);
+        edges.record(key, self.value, next, binding);
         self.value = next;
         self.visible = totals.is_visible();
         self.progress = totals.progress;

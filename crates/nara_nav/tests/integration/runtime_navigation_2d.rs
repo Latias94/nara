@@ -557,3 +557,99 @@ fn explicit_auto_paths_reject_stale_queries_and_distant_entry_points() {
         .unwrap();
     assert!(agent.advance(start, 0.1).x > start.x);
 }
+
+#[test]
+fn explicit_link_checks_first_filter_and_stops_on_mask_changes() {
+    use nara_nav::NavPathStatus;
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+    let start = Vec2::splat(0.5);
+    let end = Vec2::new(2.5, 0.5);
+    let link = OffMeshLink2d {
+        start,
+        end,
+        area: NavAreaId(4),
+        tag: 8,
+        bidirectional: false,
+        cost_multiplier: 1.0,
+        max_snap_distance: 0.0,
+    };
+    let mut nav = query(
+        grid(3, 1, |x, _| x != 1)
+            .with_navigation(vec![NavAreaId(0); 4], [1.0; 64], vec![link])
+            .unwrap(),
+    );
+    let mut agent = NavAgent2d::default()
+        .with_motion_mode(MotionMode::Transform)
+        .with_radius(0.0);
+    agent.follow_path(
+        nav.find_path(start, end, &NavQueryFilter::default())
+            .unwrap(),
+    );
+    let mut closed = NavQueryFilter::default();
+    closed.area_mask = NavAreaMask::from_area(NavAreaId(0));
+    nav.set_filter(closed.clone());
+    let world = app.world_mut().unwrap();
+    world.insert_resource(nav);
+    let entity = world
+        .spawn((agent, Transform2d::from_translation(start)))
+        .id();
+    let tick = Duration::from_millis(16);
+    let status = |app: &App| app.world().get::<NavAgent2d>(entity).unwrap().path_status();
+    app.step_fixed(tick).unwrap();
+    assert_eq!(status(&app), NavPathStatus::Invalidated);
+    assert_eq!(position(&app, entity), start);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<NavMesh2dQuery>()
+        .set_filter(NavQueryFilter::default());
+    app.step_fixed(tick).unwrap();
+    let crossing = position(&app, entity);
+    assert!(crossing.x > start.x && crossing.x < end.x);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<NavAgent2d>(entity)
+        .unwrap()
+        .area_mask = closed.area_mask;
+    for _ in 0..2 {
+        app.step_fixed(tick).unwrap();
+        assert_eq!(status(&app), NavPathStatus::Invalidated);
+        assert_eq!(position(&app, entity), crossing);
+    }
+}
+
+#[test]
+fn unrelated_area_closure_accepts_a_rounded_projected_endpoint() {
+    for start in [Vec2::splat(0.1), Vec2::new(0.01, 0.99)] {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+        let nav = query(
+            NavMesh2dAsset::new(vec![Vec2::ZERO, 2.0 * Vec2::X, Vec2::Y], vec![[0, 1, 2]]).unwrap(),
+        );
+        let path = nav
+            .find_path(start, Vec2::ONE, &NavQueryFilter::default())
+            .unwrap();
+        assert_eq!(path.points().last(), Some(&Vec2::new(0.8, 0.6)));
+        let mut agent = NavAgent2d::default()
+            .with_motion_mode(MotionMode::Transform)
+            .with_speed(1.0)
+            .with_radius(0.0);
+        agent.follow_path(path);
+        let world = app.world_mut().unwrap();
+        world.insert_resource(nav);
+        let entity = world
+            .spawn((agent, Transform2d::from_translation(start)))
+            .id();
+        app.step_fixed(Duration::from_millis(16)).unwrap();
+        let before = position(&app, entity);
+        assert!(before.x > start.x);
+        let mut filter = NavQueryFilter::default();
+        filter.area_mask = NavAreaMask::from_area(NavAreaId(0));
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<NavMesh2dQuery>()
+            .set_filter(filter);
+        app.step_fixed(Duration::from_millis(16)).unwrap();
+        assert!(position(&app, entity).x > before.x);
+    }
+}

@@ -110,6 +110,9 @@ impl ActionState {
 
     pub(crate) fn clear_edges(&mut self) {
         self.edges.frame.clear();
+        for keys in self.edges.by_phase.values_mut() {
+            keys.clear();
+        }
     }
 }
 
@@ -233,11 +236,12 @@ impl<'a> ActionSeat<'a> {
     }
 
     fn has_edge(&self, context: &str, action: &str, phase: ActionPhase) -> bool {
-        self.edges().any(|edge| {
-            edge.phase == phase
-                && edge.action.as_str() == action
-                && edge.context.as_str() == context
-        })
+        let address = (self.seat, context, action);
+        self.state
+            .edges
+            .by_phase
+            .get(&phase)
+            .is_some_and(|keys| keys.contains(&address as &dyn ActionAddress))
     }
 
     fn is_pressed(&self, context: &str, action: &str) -> bool {
@@ -281,5 +285,56 @@ impl<'a> ActionSeat<'a> {
         self.state
             .held
             .get(&(self.seat, context, action) as &dyn ActionAddress)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_index_tracks_context_seat_and_phase_across_restore() {
+        let mut state = ActionState::default();
+        let other = InputSeatId::new(2);
+        let menu = ActionContext::new("menu").unwrap();
+        let action = ActionId::new("jump").unwrap();
+        for (seat, context, phase) in [
+            (other, menu.clone(), ActionPhase::Started),
+            (
+                InputSeatId::PRIMARY,
+                ActionContext::gameplay(),
+                ActionPhase::Released,
+            ),
+            (other, menu.clone(), ActionPhase::Started),
+        ] {
+            state.edges.push(ActionEdge {
+                seat,
+                context,
+                action: action.clone(),
+                phase,
+                value: if phase == ActionPhase::Started {
+                    ActionValue::pressed()
+                } else {
+                    ActionValue::released()
+                },
+                binding: None,
+            });
+        }
+        let saved = state.recorded();
+        assert_eq!(saved.edges.len(), 3);
+        for _ in 0..2 {
+            assert_eq!(state.edges(), saved.edges);
+            assert!(state.for_seat(other).just_pressed_in(&menu, "jump"));
+            assert!(!state.for_seat(other).just_pressed("jump"));
+            assert!(!state.just_pressed_in(&menu, "jump"));
+            assert!(!state.just_pressed("jump"));
+            assert!(state.just_released("jump"));
+            state.clear_edges();
+            assert!(!state.for_seat(other).just_pressed_in(&menu, "jump"));
+            assert!(!state.just_released("jump"));
+            state.load_recorded(&saved);
+        }
+        state.load_recorded(&RecordedActions::default());
+        assert!(!state.just_released("jump"));
     }
 }
