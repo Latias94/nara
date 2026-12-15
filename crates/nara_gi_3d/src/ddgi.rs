@@ -27,6 +27,9 @@ mod lattice;
 #[path = "../tests/unit/probe_history.rs"]
 mod probe_history;
 mod resources;
+#[cfg(test)]
+#[path = "../tests/unit/ddgi_views.rs"]
+mod view_tests;
 use influences::{ExtractedInfluences, Influences};
 use lattice::{FORMAT, LatticeUniform, Layout, State};
 use resources::{TextureBinding, ViewGpu};
@@ -337,20 +340,20 @@ impl RenderFeature3d for DiffuseProbes {
     fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
         self.gpu_views
             .finish_target(ViewTarget::Temporal, frame, submitted);
-        self.committed
-            .finish_target(ViewTarget::Temporal, frame, submitted);
-        if submitted {
-            let involved = |&(target, id): &ViewKey| {
-                target == frame.temporal_target() && frame.views().iter().any(|v| v.id == id)
-            };
+        if self
+            .committed
+            .finish_target(ViewTarget::Temporal, frame, submitted)
+        {
+            let target = frame.temporal_target();
+            let stamp = frame.presentation_stamp();
             self.committed
-                .retain(|key, sample| !involved(key) || sample.stamp == frame.presentation_stamp());
-            self.gpu_views.retain(|key, view| {
-                if !involved(key) {
+                .retain(|&(resident, _), sample| resident != target || sample.stamp == stamp);
+            self.gpu_views.retain(|&(resident, id), view| {
+                if resident != target {
                     return true;
                 }
-                view.stamp = frame.presentation_stamp();
-                self.settings.contains_key(&key.1)
+                view.stamp = stamp;
+                self.settings.contains_key(&id) && frame.views().iter().any(|v| v.id == id)
             });
         }
     }

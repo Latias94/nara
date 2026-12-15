@@ -112,6 +112,8 @@ impl ViewTarget {
     }
 }
 impl<T> ViewResourceMap<(RenderTarget, RenderViewId), T> {
+    /// Stages retirement for dead resources and destinations missing from a complete extraction.
+    /// The caller reconciles the views of a surviving destination once it submits.
     pub fn begin(
         &mut self,
         scope: ViewTarget,
@@ -122,30 +124,33 @@ impl<T> ViewResourceMap<(RenderTarget, RenderViewId), T> {
         self.abort();
         self.retired
             .extend(self.live.iter_mut().filter_map(|(&key, value)| {
-                (!alive(value)
-                    || complete
-                        && !frames.iter().any(|f| {
-                            scope.of(f) == key.0 && f.views().iter().any(|v| v.id == key.1)
-                        }))
-                .then_some(key)
+                (!alive(value) || complete && !frames.iter().any(|f| scope.of(f) == key.0))
+                    .then_some(key)
             }));
     }
-    pub fn finish_target(&mut self, scope: ViewTarget, frame: &RenderFramePacket, submitted: bool) {
+    /// Settles this recording and returns whether it can publish view resources.
+    pub fn finish_target(
+        &mut self,
+        scope: ViewTarget,
+        frame: &RenderFramePacket,
+        submitted: bool,
+    ) -> bool {
         let target = scope.of(frame);
         let stamp = frame.presentation_stamp();
-        let retired = frame
-            .image_registration()
-            .is_some_and(|image| !image.is_live());
-        // Only complete extraction decides whether an absent view has disappeared.
-        if submitted && retired {
-            self.live.retain(|&(t, _), _| t != target);
-        } else if submitted && matches!(scope, ViewTarget::Temporal) {
+        // A packet for an expired registration can still settle after its image was replaced.
+        // The presentation registry invalidates committed resources by their exact stamp.
+        let publish = submitted
+            && frame
+                .image_registration()
+                .is_none_or(|image| image.is_live());
+        if publish && matches!(scope, ViewTarget::Temporal) {
             self.live
                 .retain(|&(t, id), _| t == target || !frame.views().iter().any(|v| v.id == id));
         }
         for view in frame.views() {
-            self.finish((target, view.id), stamp, submitted && !retired);
+            self.finish((target, view.id), stamp, publish);
         }
+        publish
     }
 }
 #[cfg(test)]

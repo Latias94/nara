@@ -23,8 +23,9 @@ use nara_scene::{
 use wgpu::util::DrawIndexedIndirectArgs;
 
 use crate::{
-    Camera3d, Gpu3dPass, Mesh3d, MsaaSamples, MultiMesh3d, MultiMesh3dInstance,
-    MultiMesh3dInstances, Projection3d, RenderLayers, SpotLight, StandardMaterial, geometry,
+    Camera3d, FeatureDescriptor, FeatureFlags, Gpu3dPass, Mesh3d, MsaaSamples, MultiMesh3d,
+    MultiMesh3dInstance, MultiMesh3dInstances, Projection3d, RenderFeature3d, RenderFeature3dStage,
+    RenderLayers, SpotLight, StandardMaterial, geometry,
     gpu::readback::{ImageReadback, capture_pixels, wait_for_submission},
 };
 
@@ -423,24 +424,131 @@ fn gpu_driven_one_shot_rtt_leases_bound_view_residency() {
         } else {
             image_target(8, 8)
         };
-        let mut views = ExtractedViews::default();
-        views.push(ExtractedView {
-            target: RenderTarget::Image(image.image()),
-            ..view
-        });
-        let packet = build_image_render_frame_packet(probe.generation, index as u64, &views, image)
+        let mut lease = None;
+        for (offset, id) in [view.id, RenderViewId::try_acquire().unwrap()]
+            .into_iter()
+            .enumerate()
+        {
+            let mut views = ExtractedViews::default();
+            views.push(ExtractedView {
+                id,
+                target: RenderTarget::Image(image.image()),
+                ..view
+            });
+            let packet = build_image_render_frame_packet(
+                probe.generation,
+                (2 * index + offset) as u64,
+                &views,
+                image,
+            )
             .unwrap()
             .unwrap();
-        let (lease, report) = probe
-            .renderer
-            .render_to_image(&world, &RenderInput::capture(&world, packet))
-            .unwrap();
-        drop(lease);
-        wait_for_submission(&probe.gpu, report.submission);
+            let (output, report) = probe
+                .renderer
+                .render_to_image(&world, &RenderInput::capture(&world, packet))
+                .unwrap();
+            wait_for_submission(&probe.gpu, report.submission);
+            assert!(
+                probe
+                    .driven()
+                    .test_buffers(RenderTarget::Image(image.image()), id)
+                    .is_some()
+            );
+            drop(lease.replace(output));
+        }
     }
     assert_eq!(probe.driven().views.len(), TextureCache::MAX_ACTIVE);
     assert!(!probe.driven().views.contains_key(&(view.target, view.id)));
     probe.renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn gpu_driven_dynamic_lighting_updates_shadow_plan_and_image_order_in_both_directions() {
+    #[derive(nara_ecs::Resource)]
+    struct LightingEnabled(bool);
+
+    #[derive(Default)]
+    struct Receiver(bool);
+
+    impl RenderFeature3d for Receiver {
+        fn descriptor(&self) -> FeatureDescriptor {
+            FeatureDescriptor {
+                flags: FeatureFlags::SCENE_LIGHTING,
+                ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+            }
+        }
+
+        fn extract(&mut self, world: &World, _: &[&nara_render_core::RenderFramePacket]) {
+            self.0 = world.resource::<LightingEnabled>().0;
+        }
+
+        fn is_active_for_view(&self, _: &ExtractedView) -> bool {
+            self.0
+        }
+    }
+
+    let mut probe = Probe::new();
+    probe
+        .renderer
+        .passes_mut()
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap()
+        .register_feature(Receiver::default());
+    let mut world = World::new();
+    let image = image_target(32, 32);
+    let mask = image_target(8, 8);
+    let mut views = ExtractedViews::default();
+    views.push(spawn_view(&mut world, image));
+    world.spawn((
+        Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
+        Transform3d::from_translation(Vec3::new(5., 0., -4.)),
+        unlit([255; 3])
+            .with_alpha_mode(AlphaMode::Mask { cutoff: 0.5 })
+            .unwrap()
+            .base_color_texture(nara_asset::TextureRef::render_target(mask.image())),
+    ));
+    world.spawn((
+        SpotLight {
+            shadows_enabled: true,
+            range: 12.,
+            ..Default::default()
+        },
+        Transform3d::from_translation(Vec3::X * 5.),
+    ));
+    propagate_scene(&mut world);
+    let target = RenderFrameTarget::Image(image);
+    let mut observed = Vec::new();
+    for (index, enabled) in [false, true, false].into_iter().enumerate() {
+        world.insert_resource(LightingEnabled(enabled));
+        let mut builder = RenderFrameBuilder::new(probe.generation, index as u64, &views);
+        builder.add_image(image);
+        builder.add_image(mask);
+        let output = probe
+            .renderer
+            .render_frame(&world, &builder.build().unwrap(), &[])
+            .unwrap();
+        let packet = output.report.presented_packet(target).unwrap();
+        let shadowed = output
+            .report
+            .pass_ids(target)
+            .iter()
+            .any(|pass| pass.0 == "3d.shadow_atlas");
+        observed.push((
+            shadowed,
+            packet.image_inputs().to_vec(),
+            output.images[0].0.image(),
+        ));
+        probe.finish(output);
+    }
+    assert_eq!(
+        observed,
+        [
+            (false, vec![], image.image()),
+            (true, vec![mask.image()], mask.image()),
+            (false, vec![], image.image()),
+        ]
+    );
 }
 
 #[test]
