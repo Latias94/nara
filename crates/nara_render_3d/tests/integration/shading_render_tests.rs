@@ -698,6 +698,15 @@ fn visibility_readback_reacts_to_portals_and_software_depth() {
             Camera3d::default().with_shading(CameraShading3d::Unlit),
         ))
         .id();
+    let auxiliary = world
+        .spawn((
+            HdrSettings::linear(),
+            Camera3d::default().with_shading(CameraShading3d::Unlit),
+        ))
+        .id();
+    world
+        .entity_mut(camera)
+        .insert(nara_render_3d::PortalVisibilityCamera3d);
     propagate_scene(&mut world);
     let extent = Extent2d::new(128, 96).unwrap();
     let mut probe = Probe::new(extent);
@@ -707,6 +716,15 @@ fn visibility_readback_reacts_to_portals_and_software_depth() {
         Mat4::IDENTITY,
         Projection3d::default(),
     );
+    // Same location in the closed room, independent auxiliary camera.
+    let aux_view = probe.view(
+        auxiliary,
+        ViewportRect::new(0, 0, 128, 96).unwrap(),
+        Mat4::IDENTITY,
+        Projection3d::default(),
+    );
+    let (pixels, _) = probe.read(&world, [aux_view]);
+    assert!(probe.pixel(&pixels, 64, 48)[0] > 128);
     for (name, open, enabled) in [
         ("closed", false, false),
         ("open", true, false),

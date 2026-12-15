@@ -101,7 +101,7 @@ fn cyclic_graph_merges_distinct_paths_without_propagating_gap() {
     );
 }
 #[test]
-fn closed_invalid_and_one_way_links_are_not_traversed() {
+fn closed_offscreen_and_one_way_links_are_not_traversed() {
     let base = door(0, 1, -2., -1., 1.);
     for link in [
         PortalLink3d {
@@ -114,8 +114,6 @@ fn closed_invalid_and_one_way_links_are_not_traversed() {
             to: base.from,
             ..base
         },
-        door(0, 1, -2., 0., 0.),
-        door(0, 1, -2., f32::NAN, 0.),
         door(0, 1, 2., -1., 1.),
         door(0, 1, -2., 3., 4.),
     ] {
@@ -281,4 +279,96 @@ fn subpixel_holes_and_clipped_folded_quads_cannot_claim_full_coverage() {
     .into();
     depth.rasterize(&wall, Mat4::IDENTITY);
     assert!(!depth.is_aabb_occluded(&bounds(Vec3::Z * 0.55, 0.05), Mat4::IDENTITY));
+}
+
+#[test]
+fn malformed_open_links_inherit_parent_but_closed_links_stay_closed() {
+    let parent = door(0, 1, -2., 0., 1.);
+    for mut link in [door(1, 2, -6., 0., 0.), door(1, 2, -6., f32::NAN, 0.)] {
+        assert_eq!(
+            PortalVisibilityGraph::try_new(&rooms(), &[parent, link]).unwrap_err(),
+            InvalidPortal(1)
+        );
+        let result =
+            PortalVisibilityGraph::new(&rooms(), &[parent, link]).traverse(Vec3::ZERO, clip());
+        assert_eq!(
+            result.visible_rooms[&link.to],
+            result.visible_rooms[&link.from]
+        );
+        link.open = false;
+        let result =
+            PortalVisibilityGraph::new(&rooms(), &[parent, link]).traverse(Vec3::ZERO, clip());
+        assert!(!result.visible_rooms.contains_key(&link.to));
+    }
+}
+#[test]
+fn off_axis_near_slab_preserves_adjacent_sightlines() {
+    let mut link = door(0, 1, -0.05, 0.01, 0.03);
+    for p in &mut link.corners {
+        p.y *= 0.02;
+    }
+    for z in [-0.05, -0.1, -0.2, 0.05] {
+        link.corners[1].z = z;
+        link.corners[2].z = z;
+        let result = PortalVisibilityGraph::try_new(&rooms(), &[link])
+            .unwrap()
+            .traverse(Vec3::ZERO, clip());
+        assert_eq!(result.visible_rooms[&link.to], PortalScissorRect::FULL);
+        assert!(result.is_aabb_visible(link.to, &bounds(Vec3::new(0.8, 0., -2.), 0.01), clip()));
+    }
+}
+#[test]
+fn orthographic_near_rectangle_can_see_disconnected_rooms() {
+    let rooms = [-0.25, 0.75].map(|x| PortalRoom3d {
+        id: PortalRoomId(u32::from(x > 0.)),
+        bounds: bounds(Vec3::X * x, 0.5),
+    });
+    let result = PortalVisibilityGraph::new(&rooms, &[]).traverse(Vec3::ZERO, Mat4::IDENTITY);
+    for room in rooms {
+        assert!(result.is_aabb_visible(room.id, &room.bounds, Mat4::IDENTITY));
+    }
+}
+#[test]
+fn active_portals_and_software_depth_reuse_capture_and_traversal_storage() {
+    use nara_ecs::World;
+    use nara_scene::spatial::{Frustum, GlobalTransform3d, Transform3d};
+    let mut world = World::new();
+    world.insert_resource(PortalVisibilityConfig);
+    world.insert_resource(SoftwareOccluderConfig::default());
+    for room in rooms() {
+        world.spawn(room);
+    }
+    world.spawn(door(0, 1, -2., -1., 1.));
+    world.spawn((
+        SoftwareOccluder3d::quad_occluder(Vec2::ONE),
+        PortalRoomId(1),
+        GlobalTransform3d::from_transform(Transform3d::from_xyz(0., 0., -3.)),
+    ));
+    let hidden = world.spawn(PortalRoomId(2)).id();
+    let behind = world.spawn(PortalRoomId(1)).id();
+    let view = MeshletView {
+        clip: clip(),
+        eye: Vec3::ZERO,
+        frustum: Frustum::from_clip_matrix(clip()).unwrap(),
+        viewport: [128., 128.],
+        min_pixels: 0.,
+    };
+    let mut scene = VisibilityScene3d::default();
+    let mut scratch = VisibilityScratch3d::default();
+    let mut frame = || {
+        scene.capture(&world);
+        let cull = scene.prepare(view, &mut scratch, |_, _| true).unwrap();
+        assert!(!cull.is_visible(hidden, &bounds(Vec3::new(1., 0., -8.), 0.1)));
+        assert!(!cull.is_visible(behind, &bounds(Vec3::NEG_Z * 4., 0.1)));
+        assert!(cull.is_visible(behind, &bounds(Vec3::NEG_Z * 2.5, 0.1)));
+    };
+    frame();
+    let count = super::mesh2d::DECODE_ALLOCATIONS.with(|n| {
+        n.set(Some(0));
+        for _ in 0..10 {
+            frame();
+        }
+        n.take().unwrap()
+    });
+    assert_eq!(count, 0);
 }

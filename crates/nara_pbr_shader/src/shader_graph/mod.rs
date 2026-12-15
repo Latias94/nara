@@ -5,6 +5,7 @@
 use nara_core::{Vec2, Vec3, Vec4};
 use nara_render_core::material::MAX_MATERIAL_PARAMETERS;
 use std::collections::BTreeMap;
+mod constants;
 mod emit;
 
 pub const MAX_SHADER_NODES: usize = 256;
@@ -40,6 +41,9 @@ pub enum ShaderNodeOp {
     Uv,
     WorldPos,
     WorldNormal,
+    /// ABI v1 exposes world position but no camera-relative varying in the
+    /// surface hook. Perspective subtraction can lose precision far from the
+    /// origin. A vanishing direction falls back to the camera axis.
     ViewDir,
     Time,
     WindPhase,
@@ -115,6 +119,8 @@ pub enum ShaderGraphError {
     TypeMismatch(ShaderNodeId),
     #[error("non-finite constant at {0:?}")]
     NonFinite(ShaderNodeId),
+    #[error("invalid constant math domain at {0:?}")]
+    InvalidDomain(ShaderNodeId),
     #[error("invalid texture or parameter slot at {0:?}")]
     InvalidSlot(ShaderNodeId),
     #[error("invalid swizzle at {0:?}")]
@@ -309,6 +315,7 @@ impl ShaderGraphIr {
         {
             return Err(Error::VertexViewDirection(id));
         }
+        self.validate_constants(&plan)?;
         Ok(plan)
     }
     fn live(&self, root: ShaderNodeId) -> std::collections::BTreeSet<ShaderNodeId> {

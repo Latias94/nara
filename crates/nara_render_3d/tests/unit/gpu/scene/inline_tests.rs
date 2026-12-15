@@ -17,6 +17,7 @@ fn orthographic_post_projection_measures_depth_from_the_camera_origin() {
     let world_to_clip = projection * Mat4::from_translation(-origin);
     let camera = Camera::new(ViewMapping3d::new(world_to_clip).unwrap()).unwrap();
     let settings = ViewSettings {
+        portals: false,
         samples: MsaaSamples::Off,
         shading: CameraShading3d::Lit,
         background: None,

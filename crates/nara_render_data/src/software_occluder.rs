@@ -83,6 +83,23 @@ impl Default for SoftwareDepthBuffer {
         Self::new(128, 72)
     }
 }
+/// Shared projection for occluders and queries. Convert both transforms before
+/// composing, retaining sub-ULP local detail at large translations.
+#[derive(Clone, Copy)]
+pub(crate) struct DepthProjection {
+    pub clip: Mat4,
+    pub eye: Vec3,
+}
+impl DepthProjection {
+    fn projector(self, model: Mat4) -> impl Fn(Vec3) -> [f64; 4] {
+        let eye = self.eye.as_dvec3();
+        let mut relative = self.clip.as_dmat4();
+        relative.w_axis = relative * eye.extend(1.);
+        let mut local = model.as_dmat4();
+        local.w_axis -= eye.extend(0.);
+        move |p| (relative * (local * p.as_dvec3().extend(1.))).to_array()
+    }
+}
 impl SoftwareDepthBuffer {
     pub fn new(width: u32, height: u32) -> Self {
         let [width, height] = [width, height].map(|v| v.clamp(1, 2048) as usize);
@@ -102,10 +119,32 @@ impl SoftwareDepthBuffer {
     }
     /// `clip` maps local vertices directly to homogeneous WebGPU clip coordinates.
     pub fn rasterize(&mut self, mesh: &SoftwareOccluder3d, clip: Mat4) {
+        self.rasterize_with(mesh, false, |p| project(clip, p));
+    }
+    pub(crate) fn rasterize_model(
+        &mut self,
+        mesh: &SoftwareOccluder3d,
+        projection: DepthProjection,
+        model: Mat4,
+        reflected: bool,
+    ) {
+        self.rasterize_with(mesh, reflected, projection.projector(model));
+    }
+    fn rasterize_with(
+        &mut self,
+        mesh: &SoftwareOccluder3d,
+        reflected: bool,
+        project_point: impl Fn(Vec3) -> [f64; 4],
+    ) {
         if !mesh.enabled {
             return;
         }
-        let point = |index: u32| mesh.vertices.get(index as usize).map(|&p| project(clip, p));
+        let point = |index: u32| {
+            mesh.vertices
+                .get(index as usize)
+                .copied()
+                .map(&project_point)
+        };
         let mut triangles = mesh.indices.iter().peekable();
         let mut dirty = [self.width, self.height, 0, 0];
         while let Some(&[a, b, c]) = triangles.next() {
@@ -121,9 +160,9 @@ impl SoftwareDepthBuffer {
                 && convex_quad([pa, pb, pc, pd])
             {
                 triangles.next();
-                self.raster_face(&[pa, pb, pc, pd], mesh.double_sided, &mut dirty);
+                self.raster_face(&[pa, pb, pc, pd], mesh.double_sided, reflected, &mut dirty);
             } else {
-                self.raster_face(&[pa, pb, pc], mesh.double_sided, &mut dirty);
+                self.raster_face(&[pa, pb, pc], mesh.double_sided, reflected, &mut dirty);
             }
         }
         let [left, bottom, right, top] = dirty;
@@ -145,7 +184,13 @@ impl SoftwareDepthBuffer {
             (y / w + 1.) * 0.5 * self.height as f64,
         ]
     }
-    fn raster_face(&mut self, points: &[[f64; 4]], two_sided: bool, dirty: &mut [usize; 4]) {
+    fn raster_face(
+        &mut self,
+        points: &[[f64; 4]],
+        two_sided: bool,
+        reflected: bool,
+        dirty: &mut [usize; 4],
+    ) {
         let Some(poly) = Polygon::clip(points, PortalScissorRect::FULL) else {
             return;
         };
@@ -174,7 +219,11 @@ impl SoftwareDepthBuffer {
             area += x * v - y * u;
             edges[i] = [y - v, u - x, x * v - y * u];
         }
-        if !area.is_finite() || area.abs() <= BIAS || (!two_sided && area < 0.) || depth <= BIAS {
+        if !area.is_finite()
+            || area.abs() <= BIAS
+            || (!two_sided && (area < 0.) != reflected)
+            || depth <= BIAS
+        {
             return;
         }
         let edges = &mut edges[..points.len()];
@@ -206,11 +255,21 @@ impl SoftwareDepthBuffer {
         }
     }
     pub fn is_aabb_occluded(&self, world_aabb: &Aabb3d, view_proj: Mat4) -> bool {
+        self.occluded(
+            world_aabb,
+            DepthProjection {
+                clip: view_proj,
+                eye: Vec3::ZERO,
+            },
+        )
+    }
+    pub(crate) fn occluded(&self, world_aabb: &Aabb3d, projection: DepthProjection) -> bool {
+        let project_point = projection.projector(Mat4::IDENTITY);
         let mut lo = [f64::INFINITY; 2];
         let mut hi = [f64::NEG_INFINITY; 2];
         let mut nearest = 0.0f64;
         for p in corners(*world_aabb) {
-            let q = project(view_proj, p);
+            let q = project_point(p);
             if !q.iter().all(|v| v.is_finite())
                 || q[3] <= 1e-6
                 || q[2] < 0.

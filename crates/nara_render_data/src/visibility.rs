@@ -1,8 +1,9 @@
-//! Optional baked visibility. Rooms and ordered, convex portal corners use world coordinates.
+//! Optional baked visibility. Rooms and ordered, convex portal corners use absolute world coordinates.
+//! ECS capture subtracts the current floating origin once, before traversal.
 use nara_core::{Aabb3d, Mat4, Vec2, Vec3};
 use nara_ecs::{Component, Resource};
 use nara_reflect::{ComponentCodecError, ComponentValue, ComponentValueRef, Schema};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Also serves as an explicit membership tag on a draw entity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Component, Schema)]
@@ -131,9 +132,13 @@ pub fn register_visibility_schemas(
     Ok(())
 }
 
-/// Insert this resource to enable room membership culling.
+/// Enables room extraction. Mark each participating renderer camera with
+/// [`PortalVisibilityCamera3d`] so auxiliary views never inherit the main PVS.
 #[derive(Default, Resource)]
 pub struct PortalVisibilityConfig;
+
+#[derive(Default, Component)]
+pub struct PortalVisibilityCamera3d;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PortalScissorRect {
@@ -162,19 +167,21 @@ impl PortalVisibilityResult {
         let Some(rect) = self.visible_rooms.get(&room) else {
             return false;
         };
+        rect.overlaps(aabb, view_proj)
+    }
+}
+impl PortalScissorRect {
+    fn overlaps(self, aabb: &Aabb3d, view_proj: Mat4) -> bool {
         // Homogeneous support tests also work for boxes crossing the eye plane.
         let mut outside = 0x3f;
         for p in corners(*aabb) {
-            let q = view_proj * p.extend(1.0);
+            let q = view_proj.as_dmat4() * p.as_dvec3().extend(1.0);
             if !q.is_finite() {
                 return true;
             }
             let mut mask = 0;
-            for (i, d) in distances(q.as_dvec4().to_array(), *rect)
-                .into_iter()
-                .enumerate()
-            {
-                if d < -1e-6 * f64::from(q.w.abs().max(1.0)) {
+            for (i, d) in distances(q.to_array(), self).into_iter().enumerate() {
+                if d < -1e-6 * q.w.abs().max(1.0) {
                     mask |= 1 << i;
                 }
             }
@@ -187,12 +194,44 @@ impl PortalVisibilityResult {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("invalid portal quad at link {0}")]
+pub struct InvalidPortal(pub usize);
+
+#[derive(Debug)]
+struct Edge {
+    to: PortalRoomId,
+    // A malformed open link carries its entire parent scissor.
+    quad: Option<[Vec3; 4]>,
+}
+fn valid_quad(quad: [Vec3; 4]) -> bool {
+    let [a, b, c, d] = quad.map(|p| p.as_dvec3());
+    let Some(normal) = (b - a).cross(c - a).try_normalize() else {
+        return false;
+    };
+    (d - a).dot(normal).abs() <= 1e-5 * (d - a).length()
+        && [(a, b, c), (b, c, d), (c, d, a), (d, a, b)]
+            .into_iter()
+            .all(|(x, y, z)| {
+                let turn = (y - x).cross(z - y).dot(normal);
+                turn.is_finite() && turn > 0.
+            })
+}
+
 #[derive(Default, Debug)]
 pub struct PortalVisibilityGraph {
     rooms: BTreeMap<PortalRoomId, Aabb3d>,
-    links: BTreeMap<PortalRoomId, Vec<(PortalRoomId, [Vec3; 4])>>,
+    links: BTreeMap<PortalRoomId, Vec<Edge>>,
 }
 impl PortalVisibilityGraph {
+    /// Strict bake-time validation, including doors that may open later.
+    pub fn try_new(rooms: &[PortalRoom3d], links: &[PortalLink3d]) -> Result<Self, InvalidPortal> {
+        if let Some(index) = links.iter().position(|link| !valid_quad(link.corners)) {
+            return Err(InvalidPortal(index));
+        }
+        Ok(Self::new(rooms, links))
+    }
+    /// Runtime construction keeps malformed open links traversable.
     pub fn new(rooms: &[PortalRoom3d], links: &[PortalLink3d]) -> Self {
         let mut graph = Self::default();
         for room in rooms {
@@ -209,17 +248,17 @@ impl PortalVisibilityGraph {
             {
                 continue;
             }
+            let quad = valid_quad(link.corners).then_some(link.corners);
             graph
                 .links
                 .entry(link.from)
                 .or_default()
-                .push((link.to, link.corners));
+                .push(Edge { to: link.to, quad });
             if link.two_way {
-                graph
-                    .links
-                    .entry(link.to)
-                    .or_default()
-                    .push((link.from, link.corners));
+                graph.links.entry(link.to).or_default().push(Edge {
+                    to: link.from,
+                    quad,
+                });
             }
         }
         graph
@@ -228,57 +267,107 @@ impl PortalVisibilityGraph {
         self.rooms.contains_key(&id)
     }
     pub fn traverse(&self, eye: Vec3, view_proj: Mat4) -> PortalVisibilityResult {
+        let mut scratch = PortalScratch::default();
+        self.traverse_into(eye, view_proj, &mut scratch);
+        PortalVisibilityResult {
+            visible_rooms: scratch.visible.into_iter().collect(),
+        }
+    }
+    pub(crate) fn traverse_into(&self, eye: Vec3, view_proj: Mat4, scratch: &mut PortalScratch) {
+        scratch.visible.clear();
+        scratch.stack.clear();
         let mut walk = Traversal {
             graph: self,
             eye,
             view_proj,
-            result: Default::default(),
-            stack: Vec::new(),
+            scratch,
             remaining: 65536,
         };
-        if view_proj.is_finite() && view_proj.as_dmat4().determinant() != 0.0 {
+        // An orthographic near rectangle may span disconnected rooms.
+        if view_proj.is_finite()
+            && view_proj.row(3).truncate().length_squared() > 1e-12
+            && view_proj.as_dmat4().determinant() != 0.0
+        {
             for (&id, room) in &self.rooms {
                 if room.contains(eye) && !walk.visit(id, PortalScissorRect::FULL) {
                     break;
                 }
             }
         }
-        // Fail open for unknown camera regions and pathological graphs.
-        if walk.result.visible_rooms.is_empty() || walk.remaining == 0 {
-            walk.result.visible_rooms = self
-                .rooms
-                .keys()
-                .map(|&id| (id, PortalScissorRect::FULL))
-                .collect();
+        if walk.scratch.visible.is_empty() || walk.remaining == 0 {
+            scratch
+                .visible
+                .extend(self.rooms.keys().map(|&id| (id, PortalScissorRect::FULL)));
         }
-        walk.result
     }
+    pub(crate) fn classify(
+        &self,
+        scratch: &PortalScratch,
+        id: PortalRoomId,
+        bounds: &Aabb3d,
+        clip: Mat4,
+    ) -> RoomVisibility {
+        if scratch
+            .visible
+            .get(&id)
+            .is_some_and(|rect| rect.overlaps(bounds, clip))
+        {
+            return RoomVisibility::Visible;
+        }
+        let Some(room) = self.rooms.get(&id) else {
+            return RoomVisibility::Uncertain;
+        };
+        if !room.contains(bounds.min())
+            || !room.contains(bounds.max())
+            || scratch.visible.keys().any(|other| {
+                let b = self.rooms[other];
+                *other != id
+                    && b.min().cmple(bounds.max()).all()
+                    && bounds.min().cmple(b.max()).all()
+            })
+        {
+            RoomVisibility::Uncertain
+        } else {
+            RoomVisibility::Hidden
+        }
+    }
+}
+/// An ambiguous tag can neither suppress a draw nor establish opaque coverage.
+#[derive(PartialEq, Eq)]
+pub(crate) enum RoomVisibility {
+    Visible,
+    Hidden,
+    Uncertain,
+}
+#[derive(Default)]
+pub(crate) struct PortalScratch {
+    visible: HashMap<PortalRoomId, PortalScissorRect>,
+    stack: Vec<PortalRoomId>,
 }
 struct Traversal<'a> {
     graph: &'a PortalVisibilityGraph,
     eye: Vec3,
     view_proj: Mat4,
-    result: PortalVisibilityResult,
-    stack: Vec<PortalRoomId>,
+    scratch: &'a mut PortalScratch,
     remaining: usize,
 }
 impl Traversal<'_> {
     fn visit(&mut self, id: PortalRoomId, rect: PortalScissorRect) -> bool {
-        if self.stack.len() >= 64 || self.remaining == 0 {
+        if self.scratch.stack.len() >= 64 || self.remaining == 0 {
             self.remaining = 0;
             return false;
         }
         self.remaining -= 1;
-        self.result
-            .visible_rooms
+        self.scratch
+            .visible
             .entry(id)
             .and_modify(|r| *r = r.union(rect))
             .or_insert(rect);
-        self.stack.push(id);
+        self.scratch.stack.push(id);
         // Propagate each path separately. A union can include gaps between doors.
         if let Some(edges) = self.graph.links.get(&id) {
-            for &(next, quad) in edges {
-                if !self.stack.contains(&next)
+            for &Edge { to: next, quad } in edges {
+                if !self.scratch.stack.contains(&next)
                     && let Some(child) = portal_clip(quad, self.eye, self.view_proj, rect)
                     && !self.visit(next, child)
                 {
@@ -286,35 +375,31 @@ impl Traversal<'_> {
                 }
             }
         }
-        self.stack.pop();
+        self.scratch.stack.pop();
         true
     }
 }
 
 fn portal_clip(
-    quad: [Vec3; 4],
+    quad: Option<[Vec3; 4]>,
     eye: Vec3,
     clip: Mat4,
     parent: PortalScissorRect,
 ) -> Option<PortalScissorRect> {
-    let [a, b, c, d] = quad.map(|p| p.as_dvec3());
-    let normal = (b - a).cross(c - a).try_normalize()?;
-    let mut inside = true;
-    for (x, y, z) in [(a, b, c), (b, c, d), (c, d, a), (d, a, b)] {
-        let turn = (y - x).cross(z - y).dot(normal);
-        if !turn.is_finite() || turn <= 0.0 {
-            return None;
-        }
-        inside &= (y - x).cross(eye.as_dvec3() - x).dot(normal) >= -1e-6;
-    }
+    let Some(quad) = quad else {
+        return Some(parent);
+    };
+    let [a, b, c, _] = quad.map(|p| p.as_dvec3());
+    let normal = (b - a).cross(c - a).normalize();
     let points = quad.map(|p| project(clip, p));
-    if inside
-        && ((eye.as_dvec3() - a).dot(normal).abs() <= 1e-5
-            || points.iter().all(|p| p[3] >= 0.0 && p[2] >= p[3]))
+    // A doorway is an aperture, not opaque geometry. Any edge crossing
+    // from behind the eye through the near slab can admit valid rays.
+    if (eye.as_dvec3() - a).dot(normal).abs() <= 1e-5
+        || (points.iter().any(|p| p[3] > 0.) && points.iter().any(|p| p[2] >= p[3] || p[3] <= 0.))
     {
         return Some(parent);
     }
-    let polygon = Polygon::clip(&points, parent)?;
+    let polygon = Polygon::clip_planes(&points, parent, 5)?;
     let mut lo = parent.max;
     let mut hi = parent.min;
     for &[x, y, _, w] in polygon.points() {
@@ -371,6 +456,9 @@ impl Polygon {
         Some(())
     }
     pub(crate) fn clip(points: &[[f64; 4]], rect: PortalScissorRect) -> Option<Self> {
+        Self::clip_planes(points, rect, 6)
+    }
+    fn clip_planes(points: &[[f64; 4]], rect: PortalScissorRect, planes: usize) -> Option<Self> {
         let mut input = Self::default();
         for &p in points {
             if !p.iter().all(|v| v.is_finite()) {
@@ -378,7 +466,7 @@ impl Polygon {
             }
             input.push(p)?;
         }
-        for plane in 0..6 {
+        for plane in 0..planes {
             let mut output = Self::default();
             let mut a = *input.points().last()?;
             let mut da = distances(a, rect)[plane];

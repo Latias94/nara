@@ -235,3 +235,197 @@ fn graph_rejects_invalid_ports_types_cycles_stages_and_limits() {
     g.nodes.insert(ShaderNodeId(100), Sin(p(100)));
     assert_eq!(g.validate(), Err(Cycle(ShaderNodeId(100))));
 }
+
+#[test]
+fn constant_domains_are_checked_per_lane_in_topological_order() {
+    use ShaderGraphError::{InvalidDomain, NonFinite};
+    for (mut ops, error) in [
+        (
+            vec![Div(p(1), p(2)), Time, Sub(p(3), p(3)), ConstFloat(2.)],
+            InvalidDomain(ShaderNodeId(0)),
+        ),
+        (
+            vec![
+                Time,
+                ConstFloat(-0.),
+                ComposeVec3(p(0), p(1), p(0)),
+                Div(p(2), p(2)),
+            ],
+            InvalidDomain(ShaderNodeId(3)),
+        ),
+        (
+            vec![ConstFloat(-2.), ConstFloat(0.5), Pow(p(0), p(1))],
+            InvalidDomain(ShaderNodeId(2)),
+        ),
+        (
+            vec![ConstFloat(-2.), ConstFloat(-0.), Pow(p(0), p(1))],
+            InvalidDomain(ShaderNodeId(2)),
+        ),
+        (
+            vec![ConstFloat(0.), ConstFloat(-1.), Pow(p(0), p(1))],
+            InvalidDomain(ShaderNodeId(2)),
+        ),
+        (
+            vec![ConstFloat(0.), Pow(p(0), p(0))],
+            InvalidDomain(ShaderNodeId(1)),
+        ),
+        (
+            vec![ConstVec3(Vec3::X), Cross(p(0), p(0)), Normalize(p(1))],
+            InvalidDomain(ShaderNodeId(2)),
+        ),
+        (
+            vec![
+                ConstVec2(Vec2::Y),
+                ConstVec2(Vec2::ONE),
+                Uv,
+                Smoothstep(p(0), p(1), p(2)),
+            ],
+            InvalidDomain(ShaderNodeId(3)),
+        ),
+        (
+            vec![
+                ConstFloat(2.),
+                ConstFloat(1.),
+                Time,
+                Smoothstep(p(0), p(1), p(2)),
+            ],
+            InvalidDomain(ShaderNodeId(3)),
+        ),
+        (
+            vec![ConstFloat(f32::MAX), Add(p(0), p(0))],
+            NonFinite(ShaderNodeId(1)),
+        ),
+    ] {
+        let world_offset = p(ops.len() as u32);
+        ops.extend([WorldPos, VertexDisplaceOutput { world_offset }]);
+        let g = graph(ops);
+        assert_eq!(g.validate(), Err(error.clone()));
+        assert_eq!(g.emit_wesl(), Err(error));
+    }
+    let valid = graph([
+        ConstVec3(Vec3::splat(-2.)),
+        ConstVec3(Vec3::splat(3.)),
+        Pow(p(0), p(1)),
+        VertexDisplaceOutput { world_offset: p(2) },
+    ]);
+    compile(&valid.emit_wesl().unwrap());
+}
+fn dynamic_math() -> ShaderGraphIr {
+    graph([
+        WorldNormal,
+        ViewDir,
+        Div(p(0), p(1)),
+        Pow(p(2), p(0)),
+        Normalize(p(3)),
+        Time,
+        ConstFloat(0.5),
+        SurfaceOutput {
+            base_color: p(4),
+            roughness: p(5),
+            metallic: p(5),
+            emissive: p(1),
+            normal_strength: p(6),
+            alpha: p(6),
+        },
+    ])
+}
+#[test]
+fn webgpu_core_dynamic_domains_and_opposite_normal_fallback() {
+    let text = dynamic_math().emit_wesl().unwrap();
+    assert!(text.contains("select(n1, vec3<f32>(1.0), n1 == vec3<f32>(0.0))"));
+    assert!(text.contains("pow(base, y)") && text.contains("trunc(y) == y"));
+    assert!(text.contains("inverseSqrt(max(len2, 1e-12))"));
+    assert!(text.contains("graph_normalize3(mix(input.geometric_normal, input.world_normal, n6), input.geometric_normal)"));
+    assert!(text.contains("view.eye.w != 0.0), -view.forward.xyz)"));
+    compile(&text);
+}
+
+#[cfg(feature = "shader-wesl")]
+fn lower_and_compile(g: ShaderGraphIr) -> String {
+    use nara_render_core::shader::{WeslSource, lower_wesl};
+    let text = g.emit_wesl().unwrap();
+    let source = || WeslSource::new("materials/audit.3d.wesl", &text);
+    let lowered = lower_wesl(source(), |_, _| unreachable!()).unwrap();
+    let compiled = nara_pbr_shader::compile_material_3d_wesl(
+        source(),
+        None,
+        Material3dOptions {
+            vertex_bounds_padding: 1.,
+            ..Default::default()
+        },
+        |_, _| unreachable!(),
+    )
+    .unwrap();
+    for cloud in [false, true] {
+        assert_webgpu_core("audit", &compiled.gpu_source(cloud), true);
+    }
+    lowered.wgsl().to_owned()
+}
+#[cfg(feature = "shader-wesl")]
+#[test]
+fn webgpu_core_lowered_extremes_avoid_out_of_range_tint_literals() {
+    let g = graph([
+        ConstFloat(f32::MAX),
+        ConstVec4(Vec4::splat(f32::MAX)),
+        swizzle(1, "rgb"),
+        ConstFloat(f32::MIN),
+        SurfaceOutput {
+            base_color: p(2),
+            roughness: p(0),
+            metallic: p(3),
+            emissive: p(2),
+            normal_strength: p(0),
+            alpha: p(0),
+        },
+    ]);
+    let raw = g.emit_wesl().unwrap();
+    assert_eq!(raw.matches("bitcast<f32>(0x7f7fffffu)").count(), 2);
+    assert!(raw.contains("bitcast<f32>(0xff7fffffu)"));
+    let lowered = lower_and_compile(g);
+    assert!(
+        lowered.contains("bitcast<f32>")
+            && !lowered.contains("3.4028235e38")
+            && !lowered.contains("34028235")
+    );
+    let dynamic = lower_and_compile(dynamic_math());
+    assert!(dynamic.contains("graph_normalize3") && dynamic.contains("graph_pow3"));
+}
+#[cfg(feature = "shader-wesl")]
+#[test]
+fn webgpu_core_full_dual_stage_graph_stays_under_lowered_source_limit() {
+    let mut ops: Vec<_> = (0..167)
+        .map(|i| {
+            ConstVec4(Vec4::from_array(std::array::from_fn(|j| {
+                f32::from_bits(1e-37f32.to_bits() + 4 * i + j as u32)
+            })))
+        })
+        .collect();
+    // Each ternary consumes two more distinct constants. Both stages use the entire chain.
+    let mut last = p(0);
+    for i in 0..83 {
+        ops.push(Mix(last, p(2 * i + 1), p(2 * i + 2)));
+        last = p(ops.len() as u32 - 1);
+    }
+    ops.extend([
+        swizzle(249, "rgb"),
+        swizzle(249, "a"),
+        swizzle(249, "bgr"),
+        swizzle(249, "x"),
+        VertexDisplaceOutput {
+            world_offset: p(250),
+        },
+        SurfaceOutput {
+            base_color: p(250),
+            roughness: p(251),
+            metallic: p(253),
+            emissive: p(252),
+            normal_strength: p(251),
+            alpha: p(253),
+        },
+    ]);
+    assert_eq!(ops.len(), MAX_SHADER_NODES);
+    let lowered = lower_and_compile(graph(ops));
+    assert!(lowered.contains("vertex_displace") && lowered.contains("surface_override"));
+    eprintln!("Lowered dual-stage hooks occupy {} bytes", lowered.len());
+    assert!(lowered.len() < 56 * 1024, "{} bytes", lowered.len());
+}

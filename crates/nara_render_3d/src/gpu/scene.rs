@@ -157,6 +157,7 @@ impl Deref for Scene {
 }
 
 pub(super) struct ViewSettings {
+    pub(super) portals: bool,
     pub(super) samples: MsaaSamples,
     pub(super) shading: CameraShading3d,
     pub(super) background: Option<Background>,
@@ -336,6 +337,9 @@ impl Scene {
             self.target.views.insert(
                 view.id,
                 ViewSettings {
+                    portals: world
+                        .get::<crate::PortalVisibilityCamera3d>(view.camera_entity)
+                        .is_some(),
                     samples,
                     shading,
                     background,

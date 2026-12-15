@@ -200,9 +200,9 @@ impl ViewDraws {
                 } else {
                     let cpu = scene
                         .cpu_visibility
-                        .prepare(
+                        .prepare_for_view(
                             nara_render_data::MeshletView {
-                                clip,
+                                clip: camera.mapping.world_to_clip_matrix(),
                                 eye: camera
                                     .relative_origin(settings.and_then(|s| s.camera_position)),
                                 frustum,
@@ -212,6 +212,8 @@ impl ViewDraws {
                                 ],
                                 min_pixels: min_screen_pixels,
                             },
+                            clip,
+                            settings.is_some_and(|s| s.portals),
                             &mut self.cpu_visibility,
                             |id, layers| batches.visibility.sees(id, layers),
                         )

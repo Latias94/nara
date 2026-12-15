@@ -1,7 +1,7 @@
 //! Spatial triangle clusters. Index intervals address `MeshletTable::indices`,
 //! which retains original vertex IDs and triangle winding after spatial sorting.
 use nara_asset::model::{MeshAsset, MeshTopology};
-use nara_core::{Aabb3d, Affine3A, BoundingSphere, Mat4, Vec3};
+use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
 use nara_ecs::{Component, Resource};
 use nara_scene::spatial::Frustum;
 use std::sync::Arc;
@@ -26,6 +26,8 @@ pub struct MeshletTable {
 pub enum MeshletError {
     #[error("expected finite indexed triangles and a positive triangle limit")]
     InvalidMesh,
+    #[error("meshlet buffer exceeds address space or allocation failed")]
+    Capacity,
     #[error("invalid meshlet bounds or index interval at cluster {0}")]
     InvalidCluster(usize),
 }
@@ -71,30 +73,55 @@ pub fn try_build_meshlets(
     indices: &[u32],
     max_triangles: usize,
 ) -> Result<MeshletTable, MeshletError> {
-    if max_triangles == 0
-        || !indices.len().is_multiple_of(3)
-        || indices.len() > u32::MAX as usize
-        || indices
-            .iter()
-            .any(|&i| positions.get(i as usize).is_none_or(|p| !p.is_finite()))
-    {
+    build_indexed(
+        positions,
+        indices.len(),
+        indices.iter().copied(),
+        max_triangles,
+    )
+}
+
+fn buffer<T>(count: usize) -> Result<Vec<T>, MeshletError> {
+    // Include header space for the final shared slices on narrow targets.
+    count
+        .checked_mul(size_of::<T>())
+        .and_then(|bytes| bytes.checked_add(2 * size_of::<usize>()))
+        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .ok_or(MeshletError::Capacity)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(count)
+        .map_err(|_| MeshletError::Capacity)?;
+    Ok(data)
+}
+fn build_indexed(
+    positions: &[Vec3],
+    count: usize,
+    mut input: impl Iterator<Item = u32>,
+    max_triangles: usize,
+) -> Result<MeshletTable, MeshletError> {
+    if max_triangles == 0 || !count.is_multiple_of(3) || count > u32::MAX as usize {
         return Err(MeshletError::InvalidMesh);
     }
-    let mut faces: Vec<_> = indices
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|t| {
-            let ids = [t[0], t[1], t[2]];
-            let [a, b, c] = ids.map(|i| positions[i as usize].as_dvec3());
-            (ids, ((a + b + c) / 3.).as_vec3())
-        })
-        .collect();
+    let mut faces = buffer(count / 3)?;
+    for _ in 0..count / 3 {
+        let mut ids = [0; 3];
+        for id in &mut ids {
+            *id = input.next().ok_or(MeshletError::InvalidMesh)?;
+            if positions.get(*id as usize).is_none_or(|p| !p.is_finite()) {
+                return Err(MeshletError::InvalidMesh);
+            }
+        }
+        let [a, b, c] = ids.map(|i| positions[i as usize].as_dvec3());
+        faces.push((ids, ((a + b + c) / 3.).as_vec3()));
+    }
     let limit = max_triangles.min(124);
     spatial_sort(&mut faces, limit);
-    let indices: Arc<[u32]> = faces.iter().flat_map(|t| t.0).collect();
-    let mut meshlets = Vec::with_capacity(faces.len().div_ceil(limit));
-    let mut points = Vec::with_capacity(3 * limit);
+    let mut indices = buffer(count)?;
+    for (ids, _) in faces {
+        indices.extend_from_slice(&ids);
+    }
+    let mut meshlets = buffer((count / 3).div_ceil(limit))?;
+    let mut points = buffer(3 * limit)?;
     for (i, chunk) in indices.chunks(3 * limit).enumerate() {
         points.clear();
         points.extend(chunk.iter().map(|&id| positions[id as usize]));
@@ -112,7 +139,7 @@ pub fn try_build_meshlets(
     }
     let table = MeshletTable {
         meshlets: meshlets.into(),
-        indices,
+        indices: indices.into(),
     };
     table.validate(positions.len())?;
     Ok(table)
@@ -299,12 +326,30 @@ impl MeshletView {
             && x.dot(y).abs() <= eps
             && y.dot(z).abs() <= eps
             && z.dot(x).abs() <= eps;
-        let ortho = self.clip.row(3).truncate().length_squared() <= 1e-12;
-        let local_eye = (cones && uniform).then(|| {
+        let w = self.clip.row(3).truncate();
+        let ortho = w == Vec3::ZERO;
+        // Oblique near clipping changes the depth row, never the screen axes.
+        // Use depth only to verify handedness in a reverse-Z orthographic view.
+        let toward_eye = self
+            .clip
+            .row(0)
+            .truncate()
+            .cross(self.clip.row(1).truncate());
+        let reference = if ortho {
+            self.clip.row(2).truncate()
+        } else {
+            -w
+        };
+        let orientation = toward_eye
+            .normalize_or_zero()
+            .dot(reference.normalize_or_zero());
+        let reliable = self.clip.is_finite()
+            && self.clip.as_dmat4().determinant() > 0.
+            && orientation > 1e-5
+            && (!ortho || self.clip.w_axis.w > 0.);
+        let local_eye = (cones && uniform && reliable).then(|| {
             if ortho {
-                world
-                    .inverse()
-                    .transform_vector3(self.clip.row(2).truncate())
+                world.inverse().transform_vector3(toward_eye)
             } else {
                 world.inverse().transform_point3(self.eye)
             }
@@ -315,14 +360,9 @@ impl MeshletView {
             else {
                 return Status::Visible;
             };
-            if !self.frustum.intersects_aabb(bounds)
-                || (uniform
-                    && BoundingSphere::new(
-                        world.transform_point3(m.center),
-                        m.radius * s.sqrt() * (1. + 2e-6),
-                    )
-                    .is_some_and(|b| !self.frustum.intersects_sphere(b)))
-            {
+            // The transformed AABB rounds outward. A second f32 sphere test
+            // would lose the center's rounding error at large translations.
+            if !self.frustum.intersects_aabb(bounds) {
                 return Status::Outside;
             }
             if too_small_projected(bounds, self.clip, self.viewport, self.min_pixels) {
@@ -369,9 +409,10 @@ impl MeshletData3d {
         {
             return Err(MeshletError::InvalidMesh);
         }
-        let table = try_build_meshlets(
+        let table = build_indexed(
             source.positions(),
-            &source.indices().iter().collect::<Vec<_>>(),
+            source.indices().len(),
+            source.indices().iter(),
             max_triangles,
         )?;
         Ok(Self { source, table })

@@ -155,3 +155,60 @@ fn frustum_and_projected_feature_threshold_agree_with_scene() {
         1
     );
 }
+
+#[test]
+fn oblique_orthographic_depth_and_mirrored_views_do_not_invert_cones() {
+    let table = build_meshlets(&[Vec3::ZERO, Vec3::X + Vec3::Z, Vec3::Y], &[0, 1, 2], 1);
+    let mut projection = Mat4::from_scale(Vec3::new(1., 1., 0.1));
+    projection.x_axis.z = 0.2;
+    let cull = |table, clip| {
+        cull_meshlets(
+            table,
+            Affine3A::IDENTITY,
+            Vec3::ZERO,
+            &Frustum::from_clip_matrix(clip).unwrap(),
+            0.,
+            clip,
+            128.,
+        )
+    };
+    assert_eq!(cull(&table, projection).visible_meshlets, [0]);
+    let back = triangle(&[0, 2, 1]);
+    assert_eq!(cull(&back, projection).cone_culled, 1);
+    projection.x_axis.x = -1.;
+    assert_eq!(cull(&back, projection).visible_meshlets, [0]);
+}
+#[test]
+fn large_world_frustum_edge_keeps_partially_visible_triangle() {
+    let table = build_meshlets(
+        &[
+            Vec3::new(1.0011, 0., -1.002),
+            Vec3::new(1.0031, 0., -1.002),
+            Vec3::new(1.0021, 0.001, -1.002),
+        ],
+        &[0, 1, 2],
+        1,
+    );
+    let eye = Vec3::X * 50000.;
+    let vp = clip() * Mat4::from_translation(-eye);
+    let result = cull_meshlets(
+        &table,
+        Affine3A::from_translation(eye),
+        eye,
+        &Frustum::from_clip_matrix(vp).unwrap(),
+        0.,
+        vp,
+        128.,
+    );
+    assert_eq!(result.visible_meshlets, [0]);
+}
+
+#[test]
+fn failed_face_reservation_returns_typed_capacity_error() {
+    super::mesh2d::FAIL_NEXT_RESERVATION.with(|fail| {
+        fail.set(true);
+        let result = try_build_meshlets(&[Vec3::ZERO, Vec3::X, Vec3::Y], &[0, 1, 2], 1);
+        assert!(!fail.replace(false));
+        assert_eq!(result, Err(MeshletError::Capacity));
+    });
+}

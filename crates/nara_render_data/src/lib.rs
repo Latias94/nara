@@ -128,8 +128,9 @@ pub use software_occluder::{SoftwareDepthBuffer, SoftwareOccluder3d, SoftwareOcc
 #[cfg(feature = "runtime")]
 pub use visibility::register_visibility_schemas;
 pub use visibility::{
-    PortalLink3d, PortalRoom3d, PortalRoomId, PortalScissorRect, PortalVisibilityConfig,
-    PortalVisibilityGraph, PortalVisibilityResult,
+    InvalidPortal, PortalLink3d, PortalRoom3d, PortalRoomId, PortalScissorRect,
+    PortalVisibilityCamera3d, PortalVisibilityConfig, PortalVisibilityGraph,
+    PortalVisibilityResult,
 };
 pub use visibility_scene::{VisibilityScene3d, VisibilityScratch3d, VisibilityView3d};
 pub mod prelude {
