@@ -1,0 +1,836 @@
+mod color;
+mod numeric;
+mod target;
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    rc::Rc,
+};
+
+use fret_core::UiValue;
+use fret_data::DataStore;
+use fret_render::Color;
+use nara_core::EntityUuid;
+use nara_editor_core::{
+    EditorCommand, EditorSession, InspectorModel, InspectorValue, PrefabFieldOverride, value_draft,
+};
+use nara_reflect::{
+    ComponentFieldPath, ComponentTypeId, ComponentValue, ComponentValueKind, ComponentValueShape,
+};
+
+use self::{
+    color::ColorSeed,
+    target::{
+        AddComponent, ComponentRemoval, FieldKey, FieldTarget, Selection, agreement, field_value,
+    },
+};
+use crate::{
+    panels::{get_str, list, obj, set_bool, set_i64, set_str, set_value},
+    workspace::Workspace,
+};
+
+#[derive(Clone)]
+struct BoundField {
+    target: FieldTarget,
+    expected: Vec<Option<ComponentValue>>,
+    override_edit: Option<PrefabFieldOverride>,
+    kind: FieldWidgetKind,
+    initial_text: String,
+    bool_value: bool,
+    enum_options: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldWidgetKind {
+    Bool,
+    Number,
+    Color,
+    Enum,
+    Asset,
+    Text,
+}
+
+#[derive(Default)]
+pub struct InspectorPanel {
+    collapsed_sections: BTreeSet<ComponentTypeId>,
+    fields: HashMap<String, BoundField>,
+    removals: HashMap<String, ComponentRemoval>,
+    add_options: HashMap<String, AddComponent>,
+    pending_drafts: BTreeMap<String, String>,
+    pub pending_prefab_apply: Option<PrefabFieldOverride>,
+    pub pinned: bool,
+    pinned_selection: Vec<EntityUuid>,
+    last_revision: u64,
+    last_selection: Vec<EntityUuid>,
+    last_floating: bool,
+    last_live_count: usize,
+    selection_snapshot: Option<Rc<Selection>>,
+}
+
+impl InspectorPanel {
+    pub fn seed(store: &mut DataStore) {
+        set_str(store, "nara.inspector.title", "Inspector");
+        set_str(store, "nara.inspector.subtitle", "");
+        set_str(store, "nara.inspector.entity_name", "");
+        set_bool(store, "nara.inspector.single_selected", false);
+        set_bool(store, "nara.inspector.pinned", false);
+        set_str(store, "nara.inspector.floating_label", "Float");
+        set_i64(store, "nara.inspector.draft_count", 0);
+        set_str(store, "nara.inspector.notice", "");
+        set_value(store, "nara.inspector.rows", list([]));
+        set_value(store, "nara.inspector.add_options", list([]));
+    }
+
+    pub fn has_drafts(&self) -> bool {
+        !self.pending_drafts.is_empty()
+    }
+
+    pub fn cancel_drafts(&mut self, store: &mut DataStore) -> bool {
+        if self.pending_drafts.is_empty() {
+            return false;
+        }
+        self.pending_drafts.clear();
+        set_i64(store, "nara.inspector.draft_count", 0);
+        true
+    }
+
+    pub fn toggle_pin(&mut self, session: &EditorSession) {
+        self.pinned = !self.pinned;
+        if self.pinned {
+            self.pinned_selection = session.selection().entities().to_vec();
+        } else {
+            self.pinned_selection.clear();
+        }
+    }
+
+    pub fn toggle_section(&mut self, section_id: &str) -> bool {
+        let id = ComponentTypeId::new(section_id);
+        if !self.collapsed_sections.remove(&id) {
+            self.collapsed_sections.insert(id);
+        }
+        true
+    }
+
+    pub fn sync(
+        &mut self,
+        store: &mut DataStore,
+        workspace: &Workspace,
+        floating: bool,
+        force: bool,
+    ) {
+        let session = workspace.session();
+        let revision = workspace.revision();
+        let active_selection = if self.pinned && !self.pinned_selection.is_empty() {
+            self.pinned_selection.as_slice()
+        } else {
+            session.selection().entities()
+        };
+        let live_count = workspace.live_deltas.len();
+
+        if !force
+            && self.last_revision == revision
+            && self.last_selection == active_selection
+            && self.last_floating == floating
+            && self.last_live_count == live_count
+        {
+            return;
+        }
+        self.last_revision = revision;
+        self.last_selection = active_selection.to_vec();
+        self.last_floating = floating;
+        self.last_live_count = live_count;
+
+        set_bool(store, "nara.inspector.pinned", self.pinned);
+        set_str(
+            store,
+            "nara.inspector.floating_label",
+            if floating { "Dock" } else { "Float" },
+        );
+
+        let selection = Rc::new(Selection::for_entities(session, active_selection));
+        self.selection_snapshot = Some(Rc::clone(&selection));
+        let model = if self.pinned && !self.pinned_selection.is_empty() {
+            InspectorModel::new(
+                session.preview_scene(),
+                active_selection,
+                session.registry(),
+            )
+        } else {
+            InspectorModel::for_session(session)
+        };
+        let rows_ref = selection.rows(session).unwrap_or_default();
+        let single_overrides: Vec<PrefabFieldOverride> = match rows_ref.as_slice() {
+            [single] => session.prefab_overrides(single.id),
+            _ => Vec::new(),
+        };
+
+        match rows_ref.as_slice() {
+            [] => {
+                set_str(store, "nara.inspector.title", "Inspector");
+                set_str(store, "nara.inspector.subtitle", "");
+                set_bool(store, "nara.inspector.single_selected", false);
+                set_str(store, "nara.inspector.entity_name", "");
+            }
+            [single] => {
+                set_str(
+                    store,
+                    "nara.inspector.title",
+                    format!("Inspector · {}", single.name),
+                );
+                let subtitle = if session.is_inherited_entity(single.id) {
+                    "Prefab instance (edits create overrides; Revert restores prefab value)"
+                } else {
+                    "Authored entity · Redo policy: explicit redo wins; undo restores disk value"
+                };
+                set_str(store, "nara.inspector.subtitle", subtitle);
+                set_bool(store, "nara.inspector.single_selected", true);
+                set_str(store, "nara.inspector.entity_name", &single.name);
+            }
+            many => {
+                set_str(
+                    store,
+                    "nara.inspector.title",
+                    format!("Inspector · {} selected", many.len()),
+                );
+                set_str(
+                    store,
+                    "nara.inspector.subtitle",
+                    "Multi-selection: differing fields show Mixed; edits apply in 1 Undo step",
+                );
+                set_bool(store, "nara.inspector.single_selected", false);
+                set_str(store, "nara.inspector.entity_name", "");
+            }
+        }
+
+        self.fields.clear();
+        self.removals.clear();
+        self.add_options.clear();
+
+        let mut ui_rows = Vec::new();
+        for component in &model.components {
+            let section_key = component.id.as_str().to_owned();
+            let expanded = !self.collapsed_sections.contains(&component.id);
+            let present: Vec<_> = rows_ref
+                .iter()
+                .filter(|row| !session.is_inherited_entity(row.id))
+                .filter_map(|row| Some((row.id, row.components.get(&component.id)?.version())))
+                .collect();
+            let can_remove = !present.is_empty();
+            if can_remove {
+                self.removals.insert(
+                    section_key.clone(),
+                    ComponentRemoval::new(component.id.clone(), present),
+                );
+            }
+            let comp_label = component
+                .id
+                .as_str()
+                .rsplit("::")
+                .next()
+                .unwrap_or(component.id.as_str());
+            ui_rows.push(obj([
+                ("id", section_key.as_str().into()),
+                ("role", "section".into()),
+                ("label", comp_label.into()),
+                ("subtitle", component.id.as_str().into()),
+                ("kind", "".into()),
+                ("value_text", "".into()),
+                ("bool_value", UiValue::Bool(false)),
+                ("mixed", UiValue::Bool(false)),
+                ("overridden", UiValue::Bool(false)),
+                ("read_only", UiValue::Bool(false)),
+                ("reason", "".into()),
+                ("expanded", UiValue::Bool(expanded)),
+                ("can_remove", UiValue::Bool(can_remove)),
+                ("can_apply_prefab", UiValue::Bool(false)),
+                ("has_live_diff", UiValue::Bool(false)),
+                ("live_diff_text", "".into()),
+                ("swatch_color", UiValue::Color(Color::TRANSPARENT)),
+            ]));
+
+            if !expanded {
+                continue;
+            }
+
+            let schema_version = session
+                .registry()
+                .schema(&component.id)
+                .map(|s| s.version());
+
+            for field in &component.fields {
+                let row_id = format!("{}::{}", component.id.as_str(), field.schema.path());
+                let expected: Vec<Option<ComponentValue>> = rows_ref
+                    .iter()
+                    .map(|row| {
+                        row.components
+                            .get(&component.id)
+                            .and_then(|rec| field_value(rec, &field.schema).cloned())
+                    })
+                    .collect();
+                let agreed = agreement(&expected);
+                let mixed = matches!(agreed, InspectorValue::Mixed);
+                let shared = match &agreed {
+                    InspectorValue::Shared(v) => Some(v),
+                    _ => None,
+                };
+                let (widget_kind, value_text, bool_value, swatch_color, enum_options) =
+                    classify_field(field.schema.shape(), &expected, shared, workspace);
+
+                let field_path = field.schema.path().to_string();
+                let override_edit = single_overrides
+                    .iter()
+                    .find(|ov| {
+                        ov.address
+                            .ends_with(&format!("{}::{field_path}", component.id.as_str()))
+                            || ov.address == format!("{}.{field_path}", component.id.as_str())
+                    })
+                    .cloned();
+                let overridden = override_edit.is_some()
+                    || field.state.targets.iter().any(|t| {
+                        matches!(
+                            t.persistent_source,
+                            Some(nara_editor_core::PersistentSource::PrefabOverride { .. })
+                        )
+                    });
+                let can_apply_prefab = override_edit
+                    .as_ref()
+                    .is_some_and(|ov| session.can_apply_to_prefab(ov));
+                let read_only = !field.editable;
+                let reason = if read_only {
+                    "Read-only schema field"
+                } else {
+                    ""
+                };
+
+                // Check for live Play diff on single-selected entity
+                let (has_live_diff, live_diff_text) = if let [single] = rows_ref.as_slice() {
+                    let key = (single.id, component.id.clone(), field.schema.path().clone());
+                    if let Some(delta) = workspace.live_deltas.get(&key) {
+                        (
+                            true,
+                            format!(
+                                "Baseline {} -> Live {}",
+                                format_compact(&delta.baseline),
+                                format_compact(&delta.live)
+                            ),
+                        )
+                    } else {
+                        (false, String::new())
+                    }
+                } else {
+                    (false, String::new())
+                };
+
+                if let Some(version) = schema_version {
+                    let target = FieldTarget {
+                        selection: Rc::clone(&selection),
+                        key: FieldKey {
+                            component: component.id.clone(),
+                            path: field.schema.path().clone(),
+                            member: ComponentFieldPath::default(),
+                        },
+                        version,
+                        field: Rc::new(field.schema.clone()),
+                        shape: field.schema.shape().clone(),
+                    };
+                    self.fields.insert(
+                        row_id.clone(),
+                        BoundField {
+                            target,
+                            expected,
+                            override_edit,
+                            kind: widget_kind,
+                            initial_text: value_text.clone(),
+                            bool_value,
+                            enum_options,
+                        },
+                    );
+                }
+
+                let displayed_text = self
+                    .pending_drafts
+                    .get(&row_id)
+                    .cloned()
+                    .unwrap_or(value_text);
+                let kind_str = match widget_kind {
+                    FieldWidgetKind::Bool => "bool",
+                    FieldWidgetKind::Number => "number",
+                    FieldWidgetKind::Color => "color",
+                    FieldWidgetKind::Enum => "enum",
+                    FieldWidgetKind::Asset => "asset",
+                    FieldWidgetKind::Text => "text",
+                };
+
+                ui_rows.push(obj([
+                    ("id", row_id.as_str().into()),
+                    ("role", "field".into()),
+                    ("label", field_path.as_str().into()),
+                    ("subtitle", "".into()),
+                    ("kind", kind_str.into()),
+                    ("value_text", displayed_text.into()),
+                    ("bool_value", UiValue::Bool(bool_value)),
+                    ("mixed", UiValue::Bool(mixed)),
+                    ("overridden", UiValue::Bool(overridden)),
+                    ("read_only", UiValue::Bool(read_only)),
+                    ("reason", reason.into()),
+                    ("expanded", UiValue::Bool(true)),
+                    ("can_remove", UiValue::Bool(false)),
+                    ("can_apply_prefab", UiValue::Bool(can_apply_prefab)),
+                    ("has_live_diff", UiValue::Bool(has_live_diff)),
+                    ("live_diff_text", live_diff_text.into()),
+                    ("swatch_color", UiValue::Color(swatch_color)),
+                ]));
+            }
+        }
+
+        set_value(store, "nara.inspector.rows", list(ui_rows));
+
+        let add_opts = AddComponent::options(session, &rows_ref);
+        let mut add_ui = Vec::new();
+        for option in add_opts {
+            let key = option.id.as_str().to_owned();
+            add_ui.push(obj([
+                ("id", key.as_str().into()),
+                ("label", option.label.as_str().into()),
+            ]));
+            self.add_options.insert(key, option);
+        }
+        set_value(store, "nara.inspector.add_options", list(add_ui));
+        set_i64(
+            store,
+            "nara.inspector.draft_count",
+            self.pending_drafts.len() as i64,
+        );
+    }
+
+    /// Commits a field edit when the user presses Enter inside an Inspector `text_input`.
+    pub fn commit_row_text(
+        &mut self,
+        store: &mut DataStore,
+        row_index: usize,
+        text: String,
+        workspace: &mut Workspace,
+    ) -> bool {
+        let Some(row_id) = store
+            .find_path("nara.inspector.rows")
+            .and_then(|p| store.get(p))
+            .and_then(UiValue::as_list)
+            .and_then(|rows| rows.get(row_index))
+            .and_then(UiValue::as_object)
+            .and_then(|m| m.get("id"))
+            .and_then(UiValue::as_str)
+            .map(ToOwned::to_owned)
+        else {
+            return false;
+        };
+        let Some(bound) = self.fields.get(&row_id).cloned() else {
+            return false;
+        };
+        let parsed = match bound.kind {
+            FieldWidgetKind::Color => {
+                let shared = match agreement(&bound.expected) {
+                    InspectorValue::Shared(v) => Some(v),
+                    _ => None,
+                };
+                ColorSeed::admit(&bound.expected, shared.as_ref())
+                    .ok_or_else(|| "Color field unavailable".to_owned())
+                    .and_then(|seed| seed.parse_hex_or_rgba(&text))
+            }
+            _ => parse_field_text(bound.target.field.shape(), &text),
+        };
+        match parsed {
+            Ok(value) => match bound
+                .target
+                .command(workspace.session(), &bound.expected, value)
+            {
+                Ok(Some(cmd)) => {
+                    self.pending_drafts.remove(&row_id);
+                    set_str(store, "nara.inspector.notice", "");
+                    workspace.apply(cmd)
+                }
+                Ok(None) => {
+                    self.pending_drafts.remove(&row_id);
+                    set_str(store, "nara.inspector.notice", "");
+                    true
+                }
+                Err(error) => {
+                    set_str(store, "nara.inspector.notice", error);
+                    false
+                }
+            },
+            Err(error) => {
+                self.pending_drafts.insert(row_id, text);
+                set_i64(
+                    store,
+                    "nara.inspector.draft_count",
+                    self.pending_drafts.len() as i64,
+                );
+                set_str(store, "nara.inspector.notice", error);
+                false
+            }
+        }
+    }
+
+    pub fn commit_entity_name(&mut self, store: &mut DataStore, workspace: &mut Workspace) -> bool {
+        let Some(selection) = self.selection_snapshot.as_ref() else {
+            return false;
+        };
+        let Some(rows) = selection.rows(workspace.session()) else {
+            return false;
+        };
+        let [single] = rows.as_slice() else {
+            return false;
+        };
+        let expected = single.name.clone();
+        let next = get_str(store, "nara.inspector.entity_name")
+            .unwrap_or("")
+            .to_owned();
+        match selection.rename_command(workspace.session(), &expected, next) {
+            Ok(Some(cmd)) => {
+                set_str(store, "nara.inspector.notice", "");
+                workspace.apply(cmd)
+            }
+            Ok(None) => false,
+            Err(error) => {
+                set_str(store, "nara.inspector.notice", error);
+                false
+            }
+        }
+    }
+
+    pub fn toggle_bool(&mut self, row_id: &str, workspace: &mut Workspace) -> bool {
+        let Some(bound) = self.fields.get(row_id).cloned() else {
+            return false;
+        };
+        let next = ComponentValue::Bool(!bound.bool_value);
+        match bound
+            .target
+            .command(workspace.session(), &bound.expected, next)
+        {
+            Ok(Some(cmd)) => workspace.apply(cmd),
+            Ok(None) => false,
+            Err(error) => {
+                workspace.warn(error);
+                false
+            }
+        }
+    }
+
+    pub fn nudge_number(
+        &mut self,
+        row_id: &str,
+        direction: f64,
+        workspace: &mut Workspace,
+    ) -> bool {
+        let Some(bound) = self.fields.get(row_id).cloned() else {
+            return false;
+        };
+        let current = match agreement(&bound.expected) {
+            InspectorValue::Shared(ref v) => numeric::displayed(v).unwrap_or(0.0),
+            _ => 0.0,
+        };
+        let next_f64 = numeric::range(&bound.target.shape, current)
+            .map_or(current + direction, |r| r.nudge(current, direction));
+        let text = numeric::draft_text(&bound.target.shape, next_f64);
+        match parse_field_text(&bound.target.shape, &text) {
+            Ok(value) => match bound
+                .target
+                .command(workspace.session(), &bound.expected, value)
+            {
+                Ok(Some(cmd)) => workspace.apply(cmd),
+                Ok(None) => false,
+                Err(error) => {
+                    workspace.warn(error);
+                    false
+                }
+            },
+            Err(error) => {
+                workspace.warn(error);
+                false
+            }
+        }
+    }
+
+    pub fn cycle_enum(&mut self, row_id: &str, workspace: &mut Workspace) -> bool {
+        let Some(bound) = self.fields.get(row_id).cloned() else {
+            return false;
+        };
+        if bound.enum_options.is_empty() {
+            return false;
+        }
+        let next_idx = bound
+            .enum_options
+            .iter()
+            .position(|opt| opt == &bound.initial_text)
+            .map_or(0, |idx| (idx + 1) % bound.enum_options.len());
+        let chosen = &bound.enum_options[next_idx];
+        match parse_field_text(&bound.target.shape, chosen) {
+            Ok(value) => match bound
+                .target
+                .command(workspace.session(), &bound.expected, value)
+            {
+                Ok(Some(cmd)) => workspace.apply(cmd),
+                Ok(None) => false,
+                Err(error) => {
+                    workspace.warn(error);
+                    false
+                }
+            },
+            Err(error) => {
+                workspace.warn(error);
+                false
+            }
+        }
+    }
+
+    pub fn assign_selected_asset(&mut self, row_id: &str, workspace: &mut Workspace) -> bool {
+        let Some(bound) = self.fields.get(row_id).cloned() else {
+            return false;
+        };
+        let Some(selected) = workspace.selected_asset.clone() else {
+            workspace.warn("Select an asset in Assets first");
+            return false;
+        };
+        let Some(asset) = workspace.project.asset_reference(&selected) else {
+            workspace.warn("Selected asset is missing from the asset index");
+            return false;
+        };
+        let value = ComponentValue::AssetReference(asset.id);
+        match bound
+            .target
+            .command(workspace.session(), &bound.expected, value)
+        {
+            Ok(Some(cmd)) => {
+                let decl = EditorCommand::DeclareAsset(asset);
+                workspace.apply(EditorCommand::Batch(vec![decl, cmd]))
+            }
+            Ok(None) => false,
+            Err(error) => {
+                workspace.warn(error);
+                false
+            }
+        }
+    }
+
+    pub fn revert_field(&mut self, row_id: &str, workspace: &mut Workspace) -> bool {
+        let Some(bound) = self.fields.get(row_id).cloned() else {
+            return false;
+        };
+        let Some(override_edit) = bound.override_edit else {
+            return false;
+        };
+        workspace.apply(EditorCommand::RevertPrefabOverride(override_edit))
+    }
+
+    pub fn request_apply_prefab(&mut self, row_id: &str) -> Option<PrefabFieldOverride> {
+        let bound = self.fields.get(row_id)?;
+        let edit = bound.override_edit.clone()?;
+        self.pending_prefab_apply = Some(edit.clone());
+        Some(edit)
+    }
+
+    pub fn remove_component(&mut self, section_id: &str, workspace: &mut Workspace) -> bool {
+        let Some(selection) = self.selection_snapshot.as_ref() else {
+            return false;
+        };
+        let Some(removal) = self.removals.get(section_id) else {
+            return false;
+        };
+        let Some(cmd) = removal.command(workspace.session(), selection) else {
+            return false;
+        };
+        workspace.apply(cmd)
+    }
+
+    pub fn add_component(&mut self, component_id: &str, workspace: &mut Workspace) -> bool {
+        let Some(selection) = self.selection_snapshot.as_ref() else {
+            return false;
+        };
+        let Some(option) = self.add_options.get(component_id) else {
+            return false;
+        };
+        let Some(cmd) = option.command(workspace.session(), selection) else {
+            return false;
+        };
+        workspace.apply(cmd)
+    }
+
+    pub fn keep_live_row(&mut self, row_id: &str, workspace: &mut Workspace) -> bool {
+        let Some(bound) = self.fields.get(row_id).cloned() else {
+            return false;
+        };
+        let Some(&entity) = bound.target.selection.targets.first() else {
+            return false;
+        };
+        workspace.keep_live_field(entity, bound.target.key.component, bound.target.key.path)
+    }
+
+    pub fn apply_pending_drafts(
+        &mut self,
+        store: &mut DataStore,
+        workspace: &mut Workspace,
+    ) -> bool {
+        let drafts: Vec<_> = self
+            .pending_drafts
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut any = false;
+        for (row_id, text) in drafts {
+            if let Some(bound) = self.fields.get(&row_id).cloned() {
+                let parsed = match bound.kind {
+                    FieldWidgetKind::Color => {
+                        let shared = match agreement(&bound.expected) {
+                            InspectorValue::Shared(v) => Some(v),
+                            _ => None,
+                        };
+                        ColorSeed::admit(&bound.expected, shared.as_ref())
+                            .ok_or_else(|| "Color field unavailable".to_owned())
+                            .and_then(|seed| seed.parse_hex_or_rgba(&text))
+                    }
+                    _ => parse_field_text(&bound.target.shape, &text),
+                };
+                if let Ok(value) = parsed
+                    && let Ok(Some(cmd)) =
+                        bound
+                            .target
+                            .command(workspace.session(), &bound.expected, value)
+                    && workspace.apply(cmd)
+                {
+                    self.pending_drafts.remove(&row_id);
+                    any = true;
+                }
+            }
+        }
+        set_i64(
+            store,
+            "nara.inspector.draft_count",
+            self.pending_drafts.len() as i64,
+        );
+        any
+    }
+}
+
+fn classify_field(
+    shape: &ComponentValueShape,
+    expected: &[Option<ComponentValue>],
+    shared: Option<&ComponentValue>,
+    workspace: &Workspace,
+) -> (FieldWidgetKind, String, bool, Color, Vec<String>) {
+    if let Some(seed) = ColorSeed::admit(expected, shared) {
+        return (
+            FieldWidgetKind::Color,
+            seed.format_hex_srgb(),
+            false,
+            seed.display_color(),
+            Vec::new(),
+        );
+    }
+    match shape {
+        ComponentValueShape::Scalar {
+            kind: ComponentValueKind::Bool,
+            ..
+        } => {
+            let b = shared.and_then(ComponentValue::as_bool).unwrap_or(false);
+            (
+                FieldWidgetKind::Bool,
+                if b { "true".into() } else { "false".into() },
+                b,
+                Color::TRANSPARENT,
+                Vec::new(),
+            )
+        }
+        ComponentValueShape::Scalar {
+            kind: ComponentValueKind::I64 | ComponentValueKind::U64 | ComponentValueKind::F64,
+            ..
+        } => {
+            let text = shared
+                .map(|v| format_field_text(shape, v))
+                .unwrap_or_default();
+            (
+                FieldWidgetKind::Number,
+                text,
+                false,
+                Color::TRANSPARENT,
+                Vec::new(),
+            )
+        }
+        ComponentValueShape::AssetRef { .. }
+        | ComponentValueShape::AssetProductRef { .. }
+        | ComponentValueShape::StableAssetRef { .. } => {
+            let text = match shared {
+                Some(ComponentValue::AssetReference(id)) => workspace
+                    .project
+                    .asset_hint(*id)
+                    .map(|p| p.as_str().to_owned())
+                    .unwrap_or_else(|| id.to_string()),
+                Some(other) => format_field_text(shape, other),
+                None => "None".to_owned(),
+            };
+            (
+                FieldWidgetKind::Asset,
+                text,
+                false,
+                Color::TRANSPARENT,
+                Vec::new(),
+            )
+        }
+        ComponentValueShape::Enum { variants } => {
+            let options: Vec<String> = variants.iter().map(|v| v.name.clone()).collect();
+            let text = shared
+                .map(|v| format_field_text(shape, v))
+                .unwrap_or_default();
+            (
+                FieldWidgetKind::Enum,
+                text,
+                false,
+                Color::TRANSPARENT,
+                options,
+            )
+        }
+        _ => {
+            let text = shared
+                .map(|v| format_field_text(shape, v))
+                .unwrap_or_default();
+            (
+                FieldWidgetKind::Text,
+                text,
+                false,
+                Color::TRANSPARENT,
+                Vec::new(),
+            )
+        }
+    }
+}
+
+fn format_field_text(shape: &ComponentValueShape, value: &ComponentValue) -> String {
+    match value {
+        ComponentValue::String(s) => s.clone(),
+        ComponentValue::Bool(b) => b.to_string(),
+        ComponentValue::I64(v) => v.to_string(),
+        ComponentValue::U64(v) => v.to_string(),
+        ComponentValue::F64(v) => v.get().to_string(),
+        _ => value_draft::ValueDraft::from_value(shape, Some(value)).copy_text(),
+    }
+}
+
+fn parse_field_text(shape: &ComponentValueShape, text: &str) -> Result<ComponentValue, String> {
+    if let ComponentValueShape::Enum { variants } = shape {
+        if let Some(variant) = variants.iter().find(|v| v.name == text.trim()) {
+            return Ok(ComponentValue::String(variant.name.clone()));
+        }
+        return Err(format!("Unknown enum variant '{text}'"));
+    }
+    value_draft::parse_scalar(shape, text)
+}
+
+fn format_compact(value: &ComponentValue) -> String {
+    match value {
+        ComponentValue::Bool(v) => v.to_string(),
+        ComponentValue::I64(v) => v.to_string(),
+        ComponentValue::U64(v) => v.to_string(),
+        ComponentValue::F64(v) => format!("{:.3}", v.get()),
+        ComponentValue::String(s) => format!("\"{s}\""),
+        other => format!("{other:?}"),
+    }
+}

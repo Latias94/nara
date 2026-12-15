@@ -166,7 +166,7 @@ fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
             dynamic,
             capture_settings,
             Transform3d::from_translation(base + Vec3::Z * 0.75),
-            CAPTURE_LAYER,
+            CAPTURE_LAYER.with(0),
             Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.8)).unwrap()),
             emissive(Vec3::Y).double_sided(true),
             // Capture radiance must bypass camera effects even if the probe carries them.

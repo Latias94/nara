@@ -16,7 +16,7 @@ use nara_scene::authoring::{
     },
 };
 
-use super::{EditorError, EditorSession, ScenePatch, SceneProjection, row_index, row_mut};
+use super::{EditorError, EditorSession, row_index, row_mut};
 use crate::EditorRegistry;
 
 type Library = BTreeMap<AssetId, SceneDocument>;
@@ -97,49 +97,6 @@ impl EditorSession {
         check_editable_field(self.registry.editable(path.component())?, path.field())?;
         expanded.resolve_override(edit.instance, &path)?;
         Ok(path)
-    }
-
-    /// Applies an override to the immediate upstream prefab and clears it from this scene.
-    ///
-    /// Call after explicit user confirmation. The publisher runs only after both edited
-    /// documents and the resulting scene expansion have been validated. Local Undo restores
-    /// the override in this scene. The upstream file is a separate saved edit.
-    #[deprecated(note = "use PrefabApplyWorkspace for paired reversible Prefab Apply")]
-    pub fn apply_to_prefab<E: std::fmt::Display>(
-        &mut self,
-        edit: &PrefabFieldOverride,
-        publish: impl FnOnce(AssetId, &SceneDocument, &SceneDocument) -> Result<(), E>,
-    ) -> Result<bool, EditorError> {
-        if self.document.workspace_managed {
-            return Err(EditorError::WorkspaceManagedDocument);
-        }
-        self.require_idle_for_edit()?;
-        let PreparedOverride {
-            upstream,
-            scene: after,
-            library,
-            projection,
-            ..
-        } = self.prepare_override(edit)?;
-        let mut previous = self.document.scene.clone();
-        for entry in self.history.entries[..self.history.cursor].iter().rev() {
-            entry.patch().apply(&mut previous, false);
-            expand(&previous, &library, &self.registry)
-                .map_err(|error| EditorError::PrefabHistoryWouldBreak(Box::new(error)))?;
-        }
-        let original = &self.prefabs[&edit.asset];
-        publish(edit.asset, original, &upstream).map_err(|error| EditorError::PublishPrefab {
-            asset: edit.asset,
-            message: error.to_string(),
-        })?;
-        self.history
-            .push(ScenePatch::between(&self.document.scene, &after));
-        self.document.scene = after;
-        self.prefabs = library;
-        self.projection = SceneProjection::admitted(projection);
-        self.advance_revision();
-        self.prune_selection();
-        Ok(true)
     }
 
     pub(super) fn prepare_override(
@@ -267,8 +224,6 @@ impl EditorSession {
         Ok(PreparedOverride {
             upstream,
             scene: after,
-            library,
-            projection: preview,
             path,
         })
     }
@@ -277,8 +232,6 @@ impl EditorSession {
 pub(super) struct PreparedOverride {
     pub(super) upstream: SceneDocument,
     pub(super) scene: SceneDocument,
-    library: Library,
-    projection: Option<Arc<ExpandedScene>>,
     pub(super) path: PrefabOverridePath,
 }
 

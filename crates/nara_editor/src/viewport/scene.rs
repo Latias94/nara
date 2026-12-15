@@ -5,11 +5,14 @@ use std::{
 };
 
 use nara_app::{App, RealTime, RuntimeInstance};
+#[cfg(test)]
+use nara_asset::ProjectAssetDatabase;
 use nara_asset::{
-    AssetEvents, AssetPlugin, AssetStates, Assets, Handle, ProjectAssetDatabase,
-    allocate_anonymous_handle,
+    AssetEvents, AssetPlugin, AssetStates, Assets, Handle, allocate_anonymous_handle,
 };
-use nara_core::{Affine2, AssetId, Color, EntityUuid, Vec2, vfs::DirAssetSource};
+#[cfg(test)]
+use nara_core::vfs::DirAssetSource;
+use nara_core::{Affine2, AssetId, Color, EntityUuid, Vec2};
 use nara_ecs::{Component, Entity, EntityWorldMut, Mut, World};
 use nara_editor_core::viewport::{LocalBounds2D, PickCandidate2D, ViewportCamera2D};
 use nara_editor_gizmo::{OverlayFrame, OverlayPrimitive, OverlayStroke};
@@ -36,7 +39,7 @@ use nara_scene::{
     },
 };
 
-use crate::{PreviewAssets, ViewportError};
+use super::{PreviewAssets, ViewportError};
 
 #[cfg(test)]
 mod tests;
@@ -54,6 +57,7 @@ pub(crate) struct PreviewScene {
     entities: HashMap<EntityUuid, Entity>,
     images: HashMap<AssetId, PreviewImage>,
     materials: HashMap<AssetId, Material2dBinding>,
+    #[cfg(test)]
     source_assets: PreviewAssets,
 }
 
@@ -94,10 +98,12 @@ impl PreviewScene {
             entities: HashMap::new(),
             images: HashMap::new(),
             materials: HashMap::new(),
+            #[cfg(test)]
             source_assets: PreviewAssets::default(),
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn set_document(
         &mut self,
         document: &SceneDocument,
@@ -337,9 +343,7 @@ impl SceneRow {
             image
                 .map_or_else(
                     || Sprite::from_color(source.size, source.tint()),
-                    |image| {
-                        Sprite::from_texture(image.handle, source.size).with_tint(source.tint())
-                    },
+                    |image| Sprite::from_image(image.handle, source.size).with_tint(source.tint()),
                 )
                 .with_layer(source.layer),
         )

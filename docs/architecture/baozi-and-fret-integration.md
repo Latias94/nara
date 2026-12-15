@@ -166,8 +166,8 @@ Pass `--write` to rebuild them after editing the matching `.fret` sources.
 
 `nara_ui` records into Nara's final render pass using the same device, queue, and encoder.
 Cargo identifies a package by its source as well as its name and version. The old WGPU Git
-pin also lacked the `TextureFormat::is_srgb()` method Fret calls. Nara and the companion
-Open-GPUI integration resolve the crates.io `wgpu 30.0.2` release. The active Fret v1 revision
+pin also lacked the `TextureFormat::is_srgb()` method Fret calls. Nara, `nara_editor`, and Fret
+resolve the crates.io `wgpu 30.0.2` release. The active Fret v1 revision
 `56bd932db0e80865a70105b5b4e741db141e17be` pins the compiler, hostless runtime, atlas parser,
 and shared quad ABI used by Cook.
 [Dependency contract](adr/ADR-001-workspace-and-dependency-law.md)

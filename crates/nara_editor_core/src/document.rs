@@ -159,8 +159,6 @@ pub enum EditorError {
     NonCompactAssetReference(ComponentFieldPath),
     #[error("saving these documents would create a dependency cycle: {0:?}")]
     SaveDependencyCycle(Vec<DocumentId>),
-    #[error("could not publish prefab {asset}: {message}")]
-    PublishPrefab { asset: AssetId, message: String },
     #[error(transparent)]
     Codec(#[from] ComponentCodecError),
     #[error(transparent)]

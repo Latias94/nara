@@ -1,10 +1,10 @@
 # Edit Night Relay in the native editor
 
-Place the Nara and Open-GPUI v2 checkouts next to each other, with the Open-GPUI directory named
-`open-gpui`. From Nara, build and open the reference project with Rust 1.100.0.
+Build and open the reference project directly from the Nara workspace with Rust 1.100.0 (zero
+sibling checkouts required; `nara_editor` runs on `fret-host`, `dockspace`, and `@fret_ui/studio`).
 
 ```powershell
-cargo +1.100.0 run --locked --manifest-path crates/nara_editor/Cargo.toml --target-dir target -- --project reference-game
+cargo +1.100.0 run --locked -p nara_editor -- --project reference-game
 ```
 
 Start without `--project` to open Project Manager. The project folder contains `nara.toml`. The
@@ -70,26 +70,20 @@ in its development desktop build. The Console streams ordinary game output.
 
 ## Verify the native workflow
 
-On a native desktop with WGPU, build the editor with `--features native-smoke` and run it with
-`--project reference-game --trusted --verify`. It uses a temporary copy for scene saves, checks the
-shared viewport before and after resize, verifies retained presentation and one idle refresh, floats the Inspector, and round-trips
-the layout. Night Relay reports the edited shield count and acknowledges Pause, Step, and Resume.
-The editor waits for Stop to reap the game process tree and checks that the source and edited
-documents still match their pre-Play values. Success prints `Night Relay editor verification passed`.
+On a native desktop with WGPU, run `nara_editor` with `--project reference-game --trusted --verify`
+(optionally adding `--capture-screenshot <dir>` to save `viewport.png` and `workbench.png`):
 
-The Open-GPUI dockspace editor also provides `--smoke-native` and `--smoke-recovery`. Both run to a
-result on a Windows desktop without pointer or keyboard interaction. The separate mixed-DPI native
-placement test requires two displays with distinct scaling.
+```powershell
+cargo +1.100.0 run --locked -p nara_editor -- --project reference-game --trusted --verify
+```
 
-For a GPU capture, launch the built editor with `--project reference-game --capture-frames 180`.
-It opens one window, warms the shared viewport, presents the requested frames, prints the texture
-and buffer creation counts, and exits. PIX on Windows can launch the DX12 editor directly in this
-mode. Allow enough frames for the capture tool to reach the warmed-up portion of the run.
+It uses a temporary copy for scene saves, checks the zero-copy shared viewport, runs Schema edit /
+multi-select / Undo / Redo / Save / reload / Prefab / sprite placement checks, verifies 60 retained
+frames with 0 new GPU textures or buffers and one idle refresh, floats the Inspector and round-trips
+`.nara/editor-layout.json`, triggers GPU device-loss recovery while preserving document/selection/camera/Undo,
+and launches Night Relay with 4 edited shields acknowledging Pause, single Step, Resume, and contained
+Stop. Success prints `Night Relay editor verification passed`.
 
-To measure the editor frame path, build in release mode with the same feature and use
-`--project reference-game --measure-editor-performance 240`. The probe opens a temporary project
-copy and measures the viewport with static panels and with the Console status updated on each
-produced frame. Its output includes the display rate, Nara and GPUI submission rates, and the
-median and 95th percentile of the GPUI draw and presentation work. The submission rates measure
-completed host submissions. Repeat with
-`GPUI_VIEW_RETENTION=0` for the same workload with automatic GPUI reuse disabled.
+For a GPU capture, launch the editor with `--project reference-game --capture-frames 180`. It opens
+one window, warms the shared viewport, presents the requested frames, prints texture and buffer
+creation counts, and exits. PIX on Windows can launch the DX12 editor directly in this mode.

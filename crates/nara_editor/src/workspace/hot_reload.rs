@@ -1,9 +1,11 @@
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        mpsc::{self, Receiver, Sender},
     },
+    thread::{self, JoinHandle},
     time::Duration,
 };
 
@@ -11,278 +13,301 @@ use anyhow::{Context as _, Result};
 use nara_asset::watch::{AssetWatcher, RELOAD_RETRY_DELAYS, is_transient_reload_error};
 use nara_core::{AssetId, vfs::DirAssetSource};
 use nara_editor_core::{EditorProject, EditorSession, ProjectError};
-use nara_editor_viewport::PreviewAssets;
-use open_gpui::{App, BackgroundExecutor, Context, Task, WeakEntity};
 
-use super::Workspace;
-use crate::inspector::InspectorPanel;
+use crate::viewport::PreviewAssets;
 
 const PREVIEW: u8 = 1;
 const EXTERNAL: u8 = 2;
 const DISCOVER: u8 = 4;
-const WATCH_INTERVAL: Duration = Duration::from_millis(20);
-const ACTIVE_EDIT_INTERVAL: Duration = Duration::from_millis(75);
+const WATCH_INTERVAL: Duration = Duration::from_millis(25);
 
-#[derive(Default)]
-pub(super) struct HotReload {
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReloadGuard {
+    pub scene: u64,
+    pub index: u64,
+    pub active_asset: Option<AssetId>,
+    pub dirty: bool,
+    pub path: Option<PathBuf>,
+}
+
+pub struct ReloadRequest {
+    pub guard: ReloadGuard,
+    pub project: EditorProject,
+    pub session: EditorSession,
+    pub assets: Arc<PreviewAssets>,
+    pub flags: u8,
+}
+
+pub struct PreparedReload {
+    pub guard: ReloadGuard,
+    pub project: EditorProject,
+    pub session: EditorSession,
+    pub scene_changed: bool,
+    pub assets: PreviewAssets,
+}
+
+pub enum HotReloadMessage {
+    ChangesDetected(u8),
+    Prepared(Result<Box<PreparedReload>, String>),
+    Warning(String),
+}
+
+type WakeSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
+fn fire_wake(slot: &WakeSlot) {
+    let cb = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(wake) = cb {
+        wake();
+    }
+}
+
+pub struct HotReload {
     assets: Arc<PreviewAssets>,
     requests: Arc<AtomicU8>,
-    worker: Option<Task<()>>,
+    stop: Arc<AtomicBool>,
+    wake: WakeSlot,
+    pub messages: Receiver<HotReloadMessage>,
+    prepare_tx: Option<Sender<ReloadRequest>>,
     last_error: Option<String>,
+    watcher_thread: Option<JoinHandle<()>>,
+    loader_thread: Option<JoinHandle<()>>,
+    in_flight: bool,
 }
 
 impl HotReload {
-    pub(super) fn request_discovery(&self) -> bool {
-        self.requests.fetch_or(DISCOVER, Ordering::Relaxed);
-        self.worker.is_some()
-    }
-}
+    pub fn start(
+        project_root: PathBuf,
+        asset_directory: PathBuf,
+        initially_empty: bool,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        let requests = Arc::new(AtomicU8::new(
+            PREVIEW | if initially_empty { EXTERNAL } else { 0 },
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake_slot: WakeSlot = Arc::new(Mutex::new(wake));
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let (prepare_tx, prepare_rx) = mpsc::channel::<ReloadRequest>();
 
-impl Workspace {
-    pub(crate) fn watch_assets(
-        &mut self,
-        inspector: WeakEntity<InspectorPanel>,
-        cx: &mut Context<Self>,
-    ) {
-        let directory = self.project.asset_directory().to_path_buf();
-        let project_root = self.project.directory().to_path_buf();
-        let initially_empty = self.project.asset_database().records().next().is_none();
-        let requests = Arc::clone(&self.hot_reload.requests);
-        self.request_preview_assets();
-        self.hot_reload.worker = Some(cx.spawn(async move |workspace, cx| {
-            let executor = cx.background_executor().clone();
-            let watcher = executor
-                .spawn(async move {
-                    AssetWatcher::under(&project_root, &directory)
-                        .with_context(|| format!("Could not watch '{}'", directory.display()))
-                })
-                .await;
-            let mut watcher = match watcher {
-                Ok(watcher) => {
-                    if initially_empty {
-                        requests.fetch_or(EXTERNAL, Ordering::Relaxed);
-                    }
-                    Some(watcher)
-                }
-                Err(error) => {
-                    if workspace
-                        .update(cx, |workspace, cx| workspace.warn(format!("{error:#}"), cx))
-                        .is_err()
-                    {
-                        return;
-                    }
-                    None
-                }
-            };
-            loop {
-                let poll = executor.clone();
-                let signal = Arc::clone(&requests);
-                let changes;
-                (watcher, changes) = executor
-                    .spawn(async move {
-                        let changes = wait_for_changes(watcher.as_ref(), &signal, &poll).await;
-                        (watcher, changes)
-                    })
-                    .await;
-                let flags = match changes {
-                    Ok(flags) => flags,
+        let w_requests = Arc::clone(&requests);
+        let w_stop = Arc::clone(&stop);
+        let w_tx = msg_tx.clone();
+        let w_wake = Arc::clone(&wake_slot);
+        let watcher_thread = thread::Builder::new()
+            .name("nara-editor-watch".into())
+            .spawn(move || {
+                let watcher = match AssetWatcher::under(&project_root, &asset_directory)
+                    .with_context(|| format!("Could not watch '{}'", asset_directory.display()))
+                {
+                    Ok(watcher) => Some(watcher),
                     Err(error) => {
-                        if workspace
-                            .update(cx, |workspace, cx| workspace.warn(format!("{error:#}"), cx))
-                            .is_err()
-                        {
-                            return;
-                        }
-                        continue;
+                        let _ = w_tx.send(HotReloadMessage::Warning(format!("{error:#}")));
+                        fire_wake(&w_wake);
+                        None
                     }
                 };
-                let mut delays = RELOAD_RETRY_DELAYS.into_iter().peekable();
-                loop {
-                    let input = loop {
-                        match workspace.update(cx, |workspace, cx| {
-                            if workspace.reload_blocked(&inspector, cx) {
-                                return None;
+                while !w_stop.load(Ordering::Relaxed) {
+                    let external =
+                        match watcher.as_ref().map(AssetWatcher::take_changed).transpose() {
+                            Ok(Some(changed)) => changed,
+                            Ok(None) => false,
+                            Err(error) => {
+                                let _ = w_tx.send(HotReloadMessage::Warning(format!(
+                                    "Could not refresh the asset watch: {error:#}"
+                                )));
+                                false
                             }
-                            workspace.reload_input().ok()
-                        }) {
-                            Ok(Some(input)) => break input,
-                            Ok(None) => executor.timer(ACTIVE_EDIT_INTERVAL).await,
-                            Err(_) => return,
+                        };
+                    let flags =
+                        w_requests.swap(0, Ordering::Relaxed) | if external { EXTERNAL } else { 0 };
+                    if flags != 0 {
+                        if w_tx.send(HotReloadMessage::ChangesDetected(flags)).is_err() {
+                            break;
                         }
-                    };
-                    let guard = input.guard.clone();
-                    let prepared = executor.spawn(async move { input.prepare(flags) }).await;
-                    let retry = prepared
-                        .as_ref()
-                        .err()
-                        .filter(|error| is_transient_reload_error(error.as_ref()))
-                        .and_then(|_| delays.peek().copied());
-                    match workspace.update(cx, |workspace, cx| {
-                        if workspace.reload_guard() != guard
-                            || workspace.reload_blocked(&inspector, cx)
-                        {
-                            return false;
-                        }
-                        if retry.is_none() {
-                            workspace.publish_reload(prepared, cx);
-                        }
-                        true
-                    }) {
-                        Err(_) => return,
-                        Ok(false) => continue,
-                        Ok(true) => {}
+                        fire_wake(&w_wake);
                     }
-                    let Some(delay) = retry else { break };
-                    delays.next();
-                    executor.timer(delay).await;
+                    thread::sleep(WATCH_INTERVAL);
                 }
-            }
-        }));
-    }
+            })
+            .ok();
 
-    pub(crate) fn preview_assets(&self) -> &PreviewAssets {
-        &self.hot_reload.assets
-    }
-
-    pub(crate) fn request_preview_assets(&self) {
-        self.hot_reload
-            .requests
-            .fetch_or(PREVIEW, Ordering::Relaxed);
-    }
-
-    fn reload_blocked(&self, inspector: &WeakEntity<InspectorPanel>, cx: &App) -> bool {
-        self.session.gesture_active()
-            || inspector
-                .read_with(cx, |panel, cx| !panel.drafts(cx).is_empty())
-                .unwrap_or(false)
-    }
-
-    fn reload_guard(&self) -> ReloadGuard {
-        ReloadGuard {
-            scene: self.revision,
-            index: self.asset_scan_revision,
-            active_asset: self.opened_asset,
-            dirty: self.session.is_dirty(),
-            path: self.session.document().path().map(PathBuf::from),
-        }
-    }
-
-    fn reload_input(&self) -> Result<ReloadInput, nara_editor_core::EditorError> {
-        Ok(ReloadInput {
-            guard: self.reload_guard(),
-            project: self.project.clone(),
-            session: self.session.snapshot_for_background()?,
-            assets: Arc::clone(&self.hot_reload.assets),
-        })
-    }
-
-    fn publish_reload(&mut self, prepared: Result<PreparedReload>, cx: &mut Context<Self>) {
-        let mut prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                let error = format!("Asset reload kept the current preview: {error:#}");
-                if self.hot_reload.last_error.as_ref() != Some(&error) {
-                    self.hot_reload.last_error = Some(error.clone());
-                    self.warn(error, cx);
+        let l_stop = Arc::clone(&stop);
+        let l_tx = msg_tx;
+        let l_wake = Arc::clone(&wake_slot);
+        let loader_thread = thread::Builder::new()
+            .name("nara-editor-assets".into())
+            .spawn(move || {
+                while let Ok(request) = prepare_rx.recv() {
+                    if l_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let result = prepare_with_retries(request, &l_stop);
+                    if l_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let _ = l_tx.send(HotReloadMessage::Prepared(
+                        result.map(Box::new).map_err(|error| format!("{error:#}")),
+                    ));
+                    fire_wake(&l_wake);
                 }
-                return;
-            }
-        };
-        self.hot_reload.last_error = None;
-        let index_changed = prepared.project.asset_database() != self.project.asset_database();
-        let assets_changed = !self.preview_assets().same_content(&prepared.assets);
-        let path_changed = prepared.session.document().path() != self.session.document().path();
-        if index_changed {
-            let selected = self.selected_asset_id();
-            self.project = prepared.project;
-            self.update_asset_browser(selected);
+            })
+            .ok();
+
+        Self {
+            assets: Arc::new(PreviewAssets::default()),
+            requests,
+            stop,
+            wake: wake_slot,
+            messages: msg_rx,
+            prepare_tx: Some(prepare_tx),
+            last_error: None,
+            watcher_thread,
+            loader_thread,
+            in_flight: false,
         }
-        if prepared.scene_changed || path_changed {
-            prepared.session.keep_selection_from(&self.session);
-            self.session = prepared.session;
+    }
+
+    pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
+    }
+
+    pub fn preview_assets(&self) -> &PreviewAssets {
+        &self.assets
+    }
+
+    pub fn preview_assets_arc(&self) -> Arc<PreviewAssets> {
+        Arc::clone(&self.assets)
+    }
+
+    pub fn request_preview(&self) {
+        self.requests.fetch_or(PREVIEW, Ordering::Relaxed);
+    }
+
+    pub fn request_discovery(&self) {
+        self.requests.fetch_or(DISCOVER, Ordering::Relaxed);
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    pub fn submit_prepare(&mut self, request: ReloadRequest) -> bool {
+        if self
+            .prepare_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(request).is_ok())
+        {
+            self.in_flight = true;
+            true
+        } else {
+            false
         }
-        self.hot_reload.assets = Arc::new(prepared.assets);
-        if prepared.scene_changed {
-            self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn finish_in_flight(&mut self) {
+        self.in_flight = false;
+    }
+
+    pub fn set_assets(&mut self, assets: PreviewAssets) {
+        self.assets = Arc::new(assets);
+        self.last_error = None;
+    }
+
+    pub fn record_error(&mut self, error: String) -> bool {
+        if self.last_error.as_ref() == Some(&error) {
+            return false;
         }
-        if assets_changed {
-            self.preview_assets_revision = self.preview_assets_revision.wrapping_add(1);
+        self.last_error = Some(error);
+        true
+    }
+}
+
+impl Drop for HotReload {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        drop(self.prepare_tx.take());
+        if let Some(handle) = self.watcher_thread.take() {
+            let _ = handle.join();
         }
-        if index_changed || assets_changed || prepared.scene_changed || path_changed {
-            cx.notify();
+        if let Some(handle) = self.loader_thread.take() {
+            let _ = handle.join();
         }
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct ReloadGuard {
-    scene: u64,
-    index: u64,
-    active_asset: Option<AssetId>,
-    dirty: bool,
-    path: Option<PathBuf>,
+fn prepare_with_retries(request: ReloadRequest, stop: &AtomicBool) -> Result<PreparedReload> {
+    let mut delays = RELOAD_RETRY_DELAYS.into_iter();
+    loop {
+        let attempt = prepare_once(
+            request.guard.clone(),
+            request.project.clone(),
+            request.session.snapshot_for_background()?,
+            Arc::clone(&request.assets),
+            request.flags,
+        );
+        match attempt {
+            Ok(prepared) => return Ok(prepared),
+            Err(error) if is_transient_reload_error(error.as_ref()) => {
+                let Some(delay) = delays.next() else {
+                    return Err(error);
+                };
+                if stop.load(Ordering::Relaxed) {
+                    return Err(error);
+                }
+                thread::sleep(delay);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
-struct ReloadInput {
+fn prepare_once(
     guard: ReloadGuard,
-    project: EditorProject,
-    session: EditorSession,
-    assets: Arc<PreviewAssets>,
-}
-
-struct PreparedReload {
-    project: EditorProject,
-    session: EditorSession,
-    scene_changed: bool,
-    assets: PreviewAssets,
-}
-
-impl ReloadInput {
-    fn prepare(mut self, flags: u8) -> Result<PreparedReload> {
-        let mut scene_changed = false;
-        if flags & (EXTERNAL | DISCOVER) != 0 {
-            if flags & DISCOVER != 0 {
-                self.project
-                    .refresh_assets()
-                    .map_err(project_reload_error)?;
-            } else {
-                self.project.rescan_assets().map_err(project_reload_error)?;
-            }
-            let schemas = self.session.registry().catalog().components();
-            let disk = self
-                .guard
-                .active_asset
-                .map(|id| {
-                    self.project
-                        .reload_document(id, schemas)
-                        .map_err(project_reload_error)
-                        .with_context(|| format!("Could not reload scene asset {id}"))
-                })
-                .transpose()?;
-            let source = disk
-                .as_ref()
-                .filter(|_| !self.guard.dirty)
-                .map_or(self.session.document().scene(), |disk| disk.scene());
-            let prefabs = self
-                .project
-                .reload_prefabs(source, schemas)
-                .map_err(project_reload_error)?;
-            scene_changed = self.session.reload_sources(disk, prefabs)?;
+    mut project: EditorProject,
+    mut session: EditorSession,
+    previous_assets: Arc<PreviewAssets>,
+    flags: u8,
+) -> Result<PreparedReload> {
+    let mut scene_changed = false;
+    if flags & (EXTERNAL | DISCOVER) != 0 {
+        if flags & DISCOVER != 0 {
+            project.refresh_assets().map_err(project_reload_error)?;
+        } else {
+            project.rescan_assets().map_err(project_reload_error)?;
         }
-        let source = DirAssetSource::new(self.project.directory())?;
-        let assets = PreviewAssets::load(
-            self.session.preview_scene(),
-            &source,
-            self.project.asset_database(),
-            &self.assets,
-        )?;
-        Ok(PreparedReload {
-            project: self.project,
-            session: self.session,
-            scene_changed,
-            assets,
-        })
+        let schemas = session.registry().catalog().components();
+        let disk = guard
+            .active_asset
+            .map(|id| {
+                project
+                    .reload_document(id, schemas)
+                    .map_err(project_reload_error)
+                    .with_context(|| format!("Could not reload scene asset {id}"))
+            })
+            .transpose()?;
+        let source = disk
+            .as_ref()
+            .filter(|_| !guard.dirty)
+            .map_or(session.document().scene(), |disk| disk.scene());
+        let prefabs = project
+            .reload_prefabs(source, schemas)
+            .map_err(project_reload_error)?;
+        scene_changed = session.reload_sources(disk, prefabs)?;
     }
+    let source = DirAssetSource::new(project.directory())?;
+    let assets = PreviewAssets::load(
+        session.preview_scene(),
+        &source,
+        project.asset_database(),
+        &previous_assets,
+    )?;
+    Ok(PreparedReload {
+        guard,
+        project,
+        session,
+        scene_changed,
+        assets,
+    })
 }
 
 fn project_reload_error(error: ProjectError) -> anyhow::Error {
@@ -292,25 +317,3 @@ fn project_reload_error(error: ProjectError) -> anyhow::Error {
         error => error.into(),
     }
 }
-
-async fn wait_for_changes(
-    watcher: Option<&AssetWatcher>,
-    requests: &AtomicU8,
-    executor: &BackgroundExecutor,
-) -> Result<u8> {
-    loop {
-        let external = watcher
-            .map(AssetWatcher::take_changed)
-            .transpose()
-            .context("Could not refresh the asset watch")?
-            .unwrap_or(false);
-        let flags = requests.swap(0, Ordering::Relaxed) | if external { EXTERNAL } else { 0 };
-        if flags != 0 {
-            return Ok(flags);
-        }
-        executor.timer(WATCH_INTERVAL).await;
-    }
-}
-
-#[cfg(all(test, windows))]
-mod tests;

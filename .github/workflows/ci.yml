@@ -45,10 +45,6 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo fmt --manifest-path reference-game/Cargo.toml --all -- --check
       - run: cargo fmt --manifest-path reference-game-3d/Cargo.toml -- --check
-      - run: >-
-          rustfmt --check --edition 2024
-          crates/nara_editor/build.rs crates/nara_editor/src/main.rs
-          crates/nara_editor_viewport/src/lib.rs examples/shared-viewport/src/main.rs
 
   repository-checks:
     name: Dependency policy and Python checks
@@ -69,13 +65,6 @@ jobs:
       - uses: &python actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
         with:
           python-version: 3.13.17
-      - &fetch-open-gpui
-        name: Fetch the shared viewport's Open-GPUI dependency
-        shell: bash
-        run: |
-          git init --quiet ../open-gpui
-          git -C ../open-gpui fetch --quiet --depth=1 https://github.com/Latias94/open-gpui.git 13deaa38e412b1a33ca82f5b9ddea1e843e3144f
-          git -C ../open-gpui -c core.longpaths=true checkout --quiet --detach FETCH_HEAD
       - name: Check the gallery and documented Cargo commands
         run: |
           python -m unittest tools.gallery.test_gallery tools.ci.test_ci_tools
@@ -110,8 +99,7 @@ jobs:
         run: >-
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
-          libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev pkg-config
-      - *fetch-open-gpui
+          libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev libxkbcommon-dev pkg-config
       - name: Check dependency and source boundaries
         run: python ci/check_boundaries.py
       - name: Test dependency boundary checks
@@ -208,7 +196,14 @@ jobs:
           # The pinned Baozi tree contains long documentation paths. Cargo checks out the whole tree.
           $cargoHome = Join-Path (Split-Path -Parent $env:RUNNER_TEMP) c
           "CARGO_HOME=$cargoHome" >> $env:GITHUB_ENV
-      - run: rustup toolchain install 1.100.0 --profile minimal
+      - name: Install Rust 1.100.0 toolchain
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            rustup toolchain install 1.100.0 --profile minimal && break
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep 5
+          done
       # Rust Cache prunes a target directory for each workspace. Configure one workspace per
       # job so the same target is not pruned repeatedly against different dependency sets.
       - uses: *rust-cache
@@ -226,10 +221,7 @@ jobs:
         run: >-
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
-          libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev pkg-config
-      - *fetch-open-gpui
-      - name: Check the standalone shared viewport
-        run: cargo check --locked --manifest-path examples/shared-viewport/Cargo.toml --all-targets
+          libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev libxkbcommon-dev pkg-config
       - name: Check host dependency and source boundaries
         if: runner.os != 'Linux'
         run: python ci/check_boundaries.py --skip-webgpu-tests
@@ -357,7 +349,7 @@ jobs:
         run: >-
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
-          libasound2-dev libudev-dev libxkbcommon-x11-0 mesa-vulkan-drivers pkg-config xauth xvfb
+          libasound2-dev libfontconfig1-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-0 mesa-vulkan-drivers pkg-config xauth xvfb
       - name: Test core engine crates
         if: matrix.suite == 'core'
         # The render and overlay suites cover the 3D renderer, editor gizmos, and GPU-only targets.
@@ -691,20 +683,10 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - *prune-rust-cache
 
-  showcases-gpu:
-    name: Showcase capture (${{ matrix.showcase }}, software Vulkan)
-    if: >-
-      github.event_name != 'pull_request' &&
-      (github.event_name != 'push' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+  showcases-cli:
+    name: Showcase argument validation
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        showcase: [render_foundry, toon_shrine, archipelago_stress, painterly_world, ghibli_seasons, character_physics_showcase]
-    env:
-      WGPU_BACKEND: vulkan
-      NARA_WGPU_FORCE_FALLBACK: "1"
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -713,33 +695,20 @@ jobs:
       - uses: *rust-cache
         if: ${{ !inputs.cold }}
         with:
-          shared-key: gallery-showcases
+          key: showcases-cli
           workspaces: . -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-      - name: Install software Vulkan and device libraries
+      - name: Install Linux device libraries
         run: >-
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
-          libasound2-dev libudev-dev mesa-vulkan-drivers pkg-config
+          libasound2-dev libudev-dev pkg-config
       - name: Test showcase argument validation
-        env:
-          SHOWCASE: ${{ matrix.showcase }}
-        run: cargo test --locked --no-default-features --features dev-3d --example "$SHOWCASE" -- showcase_cli::tests
-      - name: Capture and compare the showcase
-        env:
-          SHOWCASE: ${{ matrix.showcase }}
         run: |
-          python tools/gallery/capture_showcases.py --showcase "$SHOWCASE" --out "$RUNNER_TEMP/gallery-captures"
-          python tools/gallery/check_screenshots.py --check-captures examples/gallery.toml "$RUNNER_TEMP/gallery-captures" \
-            --showcase "$SHOWCASE" --baseline tools/gallery/baseline.json
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
-        with:
-          name: showcase-captures-${{ matrix.showcase }}
-          path: ${{ runner.temp }}/gallery-captures
-          if-no-files-found: ignore
-          retention-days: 7
+          for showcase in render_foundry toon_shrine archipelago_stress painterly_world ghibli_seasons character_physics_showcase; do
+            cargo test --locked --no-default-features --features dev-3d --example "$showcase" -- showcase_cli::tests
+          done
       - *prune-rust-cache
 
   clippy:
@@ -775,7 +744,7 @@ jobs:
         run: >-
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
-          libasound2-dev libclang-dev libpipewire-0.3-dev libudev-dev pkg-config
+          libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev libxkbcommon-dev pkg-config
       - run: cargo clippy ${{ matrix.args }} --locked --all-targets -- -D warnings
       - *prune-rust-cache
 
@@ -809,7 +778,7 @@ jobs:
         run: >-
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
-          libasound2-dev libclang-dev libpipewire-0.3-dev libudev-dev pkg-config
+          libasound2-dev libclang-dev libfontconfig1-dev libpipewire-0.3-dev libudev-dev libxkbcommon-dev pkg-config
       - run: cargo test --doc --locked ${{ matrix.args }}
       - env:
           RUSTDOCFLAGS: -D rustdoc::broken_intra_doc_links

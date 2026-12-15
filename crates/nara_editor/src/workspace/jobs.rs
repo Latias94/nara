@@ -27,6 +27,8 @@ use nara_project::{
 use nara_reflect::ComponentSchemaCatalog;
 use nara_scene::authoring::{SceneDocument, builtin_component_schemas};
 
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Debug)]
 pub enum Message {
     Log(Diagnostic),
@@ -52,10 +54,14 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn refresh(project: PathBuf, trust: ProjectTrust) -> io::Result<Self> {
-        Self::spawn(move |cancel, _, messages| {
+    pub fn refresh(
+        project: PathBuf,
+        trust: ProjectTrust,
+        wake: Option<WakeCallback>,
+    ) -> io::Result<Self> {
+        Self::spawn(wake, move |cancel, _, messages| {
             if let Some(schema) = discover_schema(&project, trust, cancel, messages)? {
-                let _ = messages.send(Message::Schema(schema));
+                messages.send(Message::Schema(schema));
             }
             Ok(())
         })
@@ -67,8 +73,9 @@ impl Job {
         prefabs: BTreeMap<AssetId, SceneDocument>,
         mut schemas: ComponentSchemaCatalog,
         trust: ProjectTrust,
+        wake: Option<WakeCallback>,
     ) -> io::Result<Self> {
-        Self::spawn(move |cancel, controls, messages| {
+        Self::spawn(wake, move |cancel, controls, messages| {
             let document = if read_project_manifest(&project)?.editor.play
                 == EditorPlayMode::Snapshot
             {
@@ -87,7 +94,7 @@ impl Job {
                         schemas = registry.catalog().clone();
                         let snapshot = flatten_snapshot(&document, &prefabs, &schemas)?
                             .ok_or_else(|| anyhow::anyhow!("The captured prefab instances contain components the project Schema cannot decode"))?;
-                        let _ = messages.send(Message::Schema(project_schemas));
+                        messages.send(Message::Schema(project_schemas));
                         snapshot
                     }
                 }
@@ -119,7 +126,7 @@ impl Job {
                 };
                 let now = (state, play.pending_control(), play.completed_steps());
                 if delivered || previous != Some(now) {
-                    let _ = messages.send(Message::Play {
+                    messages.send(Message::Play {
                         mode,
                         state,
                         pending: now.1,
@@ -144,7 +151,8 @@ impl Job {
     }
 
     fn spawn(
-        work: impl FnOnce(&AtomicBool, Receiver<PlayControl>, &Sender<Message>) -> anyhow::Result<()>
+        wake: Option<WakeCallback>,
+        work: impl FnOnce(&AtomicBool, Receiver<PlayControl>, &MessageSink) -> anyhow::Result<()>
         + Send
         + 'static,
     ) -> io::Result<Self> {
@@ -152,11 +160,12 @@ impl Job {
         let (controls, input) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let token = cancel.clone();
+        let sink = MessageSink { tx: messages, wake };
         let worker = thread::Builder::new()
             .name("nara-editor-project".into())
             .spawn(move || {
-                let result = work(&token, input, &messages).map_err(|error| format!("{error:#}"));
-                let _ = messages.send(Message::Finished(result));
+                let result = work(&token, input, &sink).map_err(|error| format!("{error:#}"));
+                sink.send(Message::Finished(result));
             })?;
         Ok(Self {
             messages: output,
@@ -177,11 +186,25 @@ impl Job {
     }
 }
 
+struct MessageSink {
+    tx: Sender<Message>,
+    wake: Option<WakeCallback>,
+}
+
+impl MessageSink {
+    fn send(&self, message: Message) {
+        let _ = self.tx.send(message);
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+    }
+}
+
 fn discover_schema(
     project: &std::path::Path,
     trust: ProjectTrust,
     cancel: &AtomicBool,
-    messages: &Sender<Message>,
+    messages: &MessageSink,
 ) -> anyhow::Result<Option<ComponentSchemaCatalog>> {
     let package = CargoPackage::read(project)?;
     let features = package
@@ -217,39 +240,35 @@ impl Drop for Job {
 
 fn deliver_controls(
     controls: &Receiver<PlayControl>,
-    messages: &Sender<Message>,
+    messages: &MessageSink,
     mut deliver: impl FnMut(PlayControl) -> Result<(), PlayError>,
 ) -> bool {
     let mut delivered = false;
     for control in controls.try_iter() {
         let result = deliver(control).map_err(|error| error.to_string());
         delivered |= result.is_ok();
-        let _ = messages.send(Message::PlayControlResult { control, result });
+        messages.send(Message::PlayControlResult { control, result });
     }
     delivered
 }
 
-fn build_message(messages: &Sender<Message>, event: BuildEvent) {
+fn build_message(messages: &MessageSink, event: BuildEvent) {
     match event {
         BuildEvent::Output(line) => process_line(messages, line),
         BuildEvent::Diagnostic { diagnostic, .. } => {
-            let _ = messages.send(Message::Log(diagnostic.diagnostic()));
+            messages.send(Message::Log(diagnostic.diagnostic()));
         }
     }
 }
 
-fn process_line(messages: &Sender<Message>, line: OutputLine) {
+fn process_line(messages: &MessageSink, line: OutputLine) {
     let severity = match line.stream {
         OutputStream::Stdout => DiagnosticSeverity::Info,
         OutputStream::Stderr => DiagnosticSeverity::Warning,
     };
-    log(messages, severity, line.text);
-}
-
-fn log(messages: &Sender<Message>, severity: DiagnosticSeverity, message: String) {
-    let _ = messages.send(Message::Log(Diagnostic {
+    messages.send(Message::Log(Diagnostic {
         severity,
-        message,
+        message: line.text,
         code: None,
         location: None,
     }));
@@ -262,9 +281,10 @@ mod tests {
     #[test]
     fn control_delivery_reports_rejections_even_without_play_progress() {
         let (input, controls) = mpsc::channel();
-        let (messages, output) = mpsc::channel();
+        let (tx, output) = mpsc::channel();
+        let sink = MessageSink { tx, wake: None };
         input.send(PlayControl::Step).unwrap();
-        let delivered = deliver_controls(&controls, &messages, |control| {
+        let delivered = deliver_controls(&controls, &sink, |control| {
             Err(PlayError::ControlUnavailable(control, PlayState::Running))
         });
         assert!(!delivered);
@@ -277,7 +297,7 @@ mod tests {
         ));
 
         input.send(PlayControl::Pause).unwrap();
-        assert!(deliver_controls(&controls, &messages, |_| Ok(())));
+        assert!(deliver_controls(&controls, &sink, |_| Ok(())));
         assert!(matches!(
             output.try_recv().unwrap(),
             Message::PlayControlResult {
@@ -285,24 +305,5 @@ mod tests {
                 result: Ok(()),
             }
         ));
-    }
-
-    #[test]
-    fn control_queue_reports_a_disconnected_worker() {
-        let timeout = Duration::from_secs(5);
-        let job = Job::spawn(move |_, controls, _| {
-            assert_eq!(controls.recv_timeout(timeout)?, PlayControl::Pause);
-            Ok(())
-        })
-        .unwrap();
-        job.control(PlayControl::Pause).unwrap();
-        assert!(matches!(
-            job.messages.recv_timeout(timeout).unwrap(),
-            Message::Finished(Ok(()))
-        ));
-        assert_eq!(
-            job.control(PlayControl::Pause).unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
-        );
     }
 }

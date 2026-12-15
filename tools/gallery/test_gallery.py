@@ -305,15 +305,13 @@ required-features = ["required"]
         baseline = load_baseline(GALLERY_BASELINE)
         self.assertEqual(set(baseline.images), {f"{entry.slug}/{name}" for entry in entries for name in entry.captures()})
         expected = sorted(entry.slug for entry in entries)
-        for workflow, job in (("ci.yml", "showcases-gpu"), ("gallery.yml", "capture-showcases")):
-            with self.subTest(workflow=workflow, job=job):
-                text = (REPO / ".github/workflows" / workflow).read_text(encoding="utf-8")
-                block = re.search(rf"(?ms)^  {job}:\n(.*?)(?=^  [\w-]+:|\Z)", text)
-                self.assertIsNotNone(block, f"missing {job} in {workflow}")
-                matrix = re.search(r"(?m)^    strategy:\n(?:^      [^\n]*\n)*?^      matrix:\n"
-                                   r"^        showcase: \[([^\]\n]+)\]$", block[1])
-                self.assertIsNotNone(matrix, f"missing {job}.strategy.matrix.showcase in {workflow}")
-                self.assertEqual(sorted(name.strip() for name in matrix[1].split(",")), expected)
+        text = (REPO / ".github/workflows/gallery.yml").read_text(encoding="utf-8")
+        block = re.search(r"(?ms)^  capture-showcases:\n(.*?)(?=^  [\w-]+:|\Z)", text)
+        self.assertIsNotNone(block, "missing capture-showcases in gallery.yml")
+        matrix = re.search(r"(?m)^    strategy:\n(?:^      [^\n]*\n)*?^      matrix:\n"
+                           r"^        showcase: \[([^\]\n]+)\]$", block[1])
+        self.assertIsNotNone(matrix, "missing capture-showcases.strategy.matrix.showcase in gallery.yml")
+        self.assertEqual(sorted(name.strip() for name in matrix[1].split(",")), expected)
 
     def test_png_decodes_rgb_rgba_split_idat_and_every_filter(self):
         rgb, rgba = self.root / "rgb.png", self.root / "rgba.png"

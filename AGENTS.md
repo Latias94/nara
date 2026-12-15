@@ -5,8 +5,7 @@
 Run from the repository root. Run one Cargo command at a time per `CARGO_TARGET_DIR` and reuse your
 configured, isolated target directory. Use Rust 1.100.0 with Cargo's default multi-core build
 parallelism for local verification (do not throttle builds with `CARGO_BUILD_JOBS=1`).
-`python ci/check_boundaries.py` and the `shared-viewport` check require the sibling Open-GPUI
-checkout until M15B retires it; the other Cargo commands run on a standalone Nara checkout.
+All verification commands below run on a standalone Nara checkout with zero sibling checkouts.
 
 ```powershell
 $env:RUSTUP_TOOLCHAIN = '1.100.0'
@@ -28,7 +27,6 @@ consumers against the same target directory:
 ```powershell
 cargo +1.100.0 check --locked --manifest-path reference-game/Cargo.toml --no-default-features --features desktop
 cargo +1.100.0 check --locked --manifest-path reference-game-3d/Cargo.toml --no-default-features --features desktop
-cargo +1.100.0 check --locked --manifest-path examples/shared-viewport/Cargo.toml --all-targets
 ```
 
 Check the active milestone's exit gates and record observed results and platform limits.
@@ -37,10 +35,10 @@ Check the active milestone's exit gates and record observed results and platform
 
 - Read the strategy, architecture overview, active milestone, and governing ADRs before changing a
   boundary.
-- Keep `crates/nara_editor/` and `crates/nara_editor_viewport/` frozen until M15B. Build reusable
-  changes in the owning crates and keep `nara_project/workflow` and `nara_asset/hot-reload`
-  independent of the editor shell. Keep `nara_render_data`, `nara_project`, and `nara_import_baozi`
-  free of `wgpu` and `winit`.
+- Build reusable workflow and authoring changes in the owning crates and keep
+  `nara_project/workflow` and `nara_asset/hot-reload` independent of the native `nara_editor`
+  shell. Keep `nara_render_data`, `nara_project`, and `nara_import_baozi` free of `wgpu` and
+  `winit`.
 - Route all authoring filename suffix rules through `crates/nara_asset/src/classification.rs`
   (explicit `.2d`/`.3d`/`.post`/`.ui` shader roles, bare `.wesl`/`.wgsl` library modules via
   `nara.shader-lib`, `.flipbook.ron`, `.mat2d.ron`, and explicit `.meta` required for unclaimed

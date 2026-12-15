@@ -17,8 +17,8 @@ dependencies. Shared textures require Cargo to resolve the same WGPU package ide
 | --- | --- |
 | `nara` | Own the engine, reference games, and workflows. Use Rust Edition 2024 and MSRV `1.100.0`. |
 | `baozi` | Import GLB, glTF, OBJ, PLY, and STL through the authoring-only `nara_import_baozi`. Use crates.io `baozi = "0.2"`, currently locked to `0.2.2`. |
-| `dockspace` | Use the crates.io `0.1.0` release as the docking session engine. `fret-host` integrates it directly for M15B. |
-| `fret` | Pin every `fret-*` package, including hostless `fret-base`, to `56bd932db0e80865a70105b5b4e741db141e17be` from `https://github.com/fret-ui/fret` across the active lockfiles. |
+| `dockspace` | Use the crates.io `0.4` release (currently `0.4.2`) as the docking session engine integrated directly by `fret-host` in `nara_editor`. |
+| `fret` | Pin every `fret-*` package, including hostless `fret-base` and native `fret-host`, to `56bd932db0e80865a70105b5b4e741db141e17be` from `https://github.com/fret-ui/fret` across the active lockfiles. |
 
 Dependencies point inward toward a dimension-independent, GPU- and window-free core. Runtime
 crates own game services. `nara_scene_data` owns scene authoring documents, built-in component
@@ -41,8 +41,8 @@ those values directly and owns native Schema field access independently of `nara
 feature selects Spade for blend-space baking.
 
 The root facade exposes `DefaultPlugins` and `prelude` and is the sole Cargo default member.
-The frozen editor crates build in a standalone workspace. `nara_manifest` owns project
-configuration. `nara_cook` owns Schema discovery,
+`nara_editor` is a regular workspace member built on `fret-host`, `dockspace`, and `fret-ui-assets`
+with zero sibling checkouts. `nara_manifest` owns project configuration. `nara_cook` owns Schema discovery,
 Cook, preview, and Export. `nara_bake_lighting` owns CPU lighting bake. `nara_project` coordinates
 project workflows. `nara_cli` builds `nara` and dispatches capture to the version-matched `nara-shot`
 executable from the `nara_shot` workspace member. See [the workspace map](../overview.md).
@@ -57,8 +57,9 @@ executable from the `nara_shot` workspace member. See [the workspace map](../ove
 | `full-2d` | 2D plus Winit, hostless UI, replay, audio, gamepads, cooked content, scene loading, cooked 2D navigation, and `save`. |
 | `full-3d` | 3D plus the same presentation, delivery, and save services, `world-3d` (`nara_world_3d`), and cooked 3D navigation. |
 
-Keep editor, project tooling, Open-GPUI, `dockspace`, `fret-host`, `bevy_reflect`, model parsers,
+Keep editor, project tooling, `dockspace`, `fret-host`, `fret-ui-assets`, `bevy_reflect`, model parsers,
 authoring codecs and watchers, `nara_dev_protocol`, and `tempfile` outside all five shipping profiles.
+Open-GPUI, `gpui`, `dear-imgui`, and `nara_editor_viewport` are retired and banned across all active lockfiles.
 Fret's runtime PNG decoder is limited to bitmap font rasterization through `fret-render`.
 `full-2d`, `full-3d`, `nara_ui/runtime`, and both reference-game shipping `desktop` profiles
 mount `.fretb` and cooked UI with zero `fret-compiler` or `fret-syntax` dependencies.
@@ -81,8 +82,8 @@ Compile stock WESL in each owning renderer with GPU-free `nara_shader_build` and
 WGSL. `nara_render_core` publishes shared core shaders. `nara_pbr_shader` owns the PBR material
 contract and publishes its shader modules. `nara_post_process_3d` supplies stock 3D post-process passes.
 Cook and development source mounts enable `shader-wesl` for runtime compilation.
-Resolve one crates.io `wgpu = "=30.0.2"` identity per active lockfile across Nara, the frozen
-Open-GPUI integration, and Fret. Check the all-feature workspace consumers with
+Resolve one crates.io `wgpu = "=30.0.2"` identity per active lockfile across Nara, `nara_editor`,
+and Fret. Check the all-feature workspace consumers with
 `cargo tree --locked --workspace --all-features --invert wgpu --depth 1`. Keep engine and reference
 package versions aligned in standalone manifests and local lockfile entries.
 

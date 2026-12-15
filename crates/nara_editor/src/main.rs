@@ -1,254 +1,178 @@
-mod docking;
-mod inspector;
-mod jobs;
-mod panels;
-#[cfg(feature = "native-smoke")]
-mod smoke;
-mod theme;
-mod viewport;
-mod workspace;
-
-use std::{cell::RefCell, path::PathBuf, rc::Rc};
-
-use anyhow::{Context as _, Result, bail, ensure};
-use nara_project::workflow::ProjectTrust;
-use open_gpui::{
-    App, Bounds, Context, IntoElement, PathPromptOptions, Render, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
 };
-use open_gpui_wgpu::SharedWgpuContext;
+
+use anyhow::{Context as _, Result, bail};
+use fret_core::behaviors::KeepLifecycle;
+use fret_host::{HostConfig, HostSession};
+use nara_editor::{
+    app::{DEFAULT_WINDOW_SIZE, EditorApp, EditorSurfaces},
+    blueprints::{compile_editor_blueprint, editor_text_cache, with_workbench_stack},
+    docking::{self, ASSETS, CONSOLE, HIERARCHY, INSPECTOR},
+    verify::{SharedVerifyOutcome, VerifyConfig},
+    viewport::create_shared_gpu,
+};
+use nara_project::workflow::ProjectTrust;
+
+struct CliOptions {
+    project: Option<PathBuf>,
+    trusted: bool,
+    verify: bool,
+    capture_screenshot: Option<PathBuf>,
+    capture_frames: Option<u32>,
+}
+
+fn parse_args() -> Result<CliOptions> {
+    let mut project = None;
+    let mut trusted = false;
+    let mut verify = false;
+    let mut capture_screenshot = None;
+    let mut capture_frames = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--project" => {
+                let path = args.next().context("--project requires a directory path")?;
+                project = Some(PathBuf::from(path));
+            }
+            "--trusted" => trusted = true,
+            "--verify" => verify = true,
+            "--capture-screenshot" => {
+                let path = args
+                    .next()
+                    .context("--capture-screenshot requires an output directory")?;
+                capture_screenshot = Some(PathBuf::from(path));
+            }
+            "--capture-frames" => {
+                let raw = args
+                    .next()
+                    .context("--capture-frames requires a positive frame count")?;
+                let count: u32 = raw
+                    .parse()
+                    .with_context(|| format!("Invalid --capture-frames value '{raw}'"))?;
+                if count == 0 {
+                    bail!("--capture-frames must be at least 1");
+                }
+                capture_frames = Some(count);
+            }
+            "--help" | "-h" => {
+                println!(
+                    "Usage: nara_editor [--project <dir>] [--trusted] [--verify] [--capture-screenshot <dir>] [--capture-frames <n>]"
+                );
+                std::process::exit(0);
+            }
+            other => bail!("Unknown argument '{other}'"),
+        }
+    }
+    if (verify || capture_frames.is_some()) && project.is_none() {
+        bail!("--verify and --capture-frames require --project <dir>");
+    }
+    Ok(CliOptions {
+        project,
+        trusted,
+        verify,
+        capture_screenshot,
+        capture_frames,
+    })
+}
 
 fn main() -> Result<()> {
-    let mut project: Option<PathBuf> = None;
-    let mut trust = ProjectTrust::Untrusted;
-    #[cfg(feature = "native-smoke")]
-    let mut probe = None;
-    let mut arguments = std::env::args_os().skip(1);
-    while let Some(argument) = arguments.next() {
-        if argument == "--trusted" {
-            trust = ProjectTrust::Trusted;
-        } else if argument == "--help" || argument == "-h" {
-            const USAGE: &str = "Usage: nara_editor [--project DIRECTORY] [--trusted]";
-            #[cfg(feature = "native-smoke")]
-            println!("{USAGE} {}", smoke::Probe::USAGE);
-            #[cfg(not(feature = "native-smoke"))]
-            println!("{USAGE}");
-            return Ok(());
-        } else if argument == "--project" && project.is_none() {
-            project = Some(
-                arguments
-                    .next()
-                    .context("--project requires a directory")?
-                    .into(),
-            );
-        } else {
-            #[cfg(feature = "native-smoke")]
-            if let Some(parsed) = smoke::Probe::parse(&argument, &mut arguments)? {
-                ensure!(
-                    probe.replace(parsed).is_none(),
-                    "Choose one native smoke probe"
-                );
-                continue;
-            }
-            bail!("Unknown argument: {argument:?}. Use --help for usage.");
-        }
-    }
-    #[cfg(feature = "native-smoke")]
-    let _measurement_copy = match probe {
-        Some(probe) => probe.prepare(&mut project, trust)?,
-        None => None,
-    };
-    #[cfg(feature = "native-smoke")]
-    let persist = probe.is_none();
-    #[cfg(not(feature = "native-smoke"))]
-    let persist = true;
-    let shared = pollster::block_on(create_shared_gpu())?;
-    let failure = Rc::new(RefCell::new(None));
-    let on_open_failure = failure.clone();
-    let application = open_gpui_platform::application_with_shared_wgpu(shared.clone())?;
-    #[cfg(feature = "native-smoke")]
-    let application = if probe.is_some_and(smoke::Probe::without_accessibility) {
-        application.without_accessibility()
+    let cli = parse_args()?;
+    // Run HostSession::run on the OS main thread (required on macOS AppKit / winit).
+    run_editor(cli)
+}
+
+fn run_editor(cli: CliOptions) -> Result<()> {
+    let trust = if cli.trusted {
+        ProjectTrust::Trusted
     } else {
-        application
+        ProjectTrust::Untrusted
     };
-    application.run(move |cx| {
-        let result = if let Some(directory) = project {
-            workspace::Workspace::open(&directory, trust).and_then(|workspace| {
-                let editor = docking::open(workspace, &shared, persist, cx)?;
-                #[cfg(feature = "native-smoke")]
-                if let Some(probe) = probe {
-                    probe.start(editor, on_open_failure.clone(), cx);
-                }
-                #[cfg(not(feature = "native-smoke"))]
-                let _ = editor;
-                Ok(())
-            })
-        } else {
-            open_project_manager(shared, cx)
-        };
-        if let Err(error) = result {
-            eprintln!("Could not open the editor: {error:#}");
-            *on_open_failure.borrow_mut() = Some(error);
-            cx.quit();
-        }
+    let verify_config = (cli.verify
+        || cli.capture_screenshot.is_some()
+        || cli.capture_frames.is_some())
+    .then(|| VerifyConfig {
+        run_full_verify: cli.verify,
+        capture_screenshot_dir: cli.capture_screenshot.clone(),
+        capture_frames: cli.capture_frames,
     });
-    failure.borrow_mut().take().map_or(Ok(()), Err)
-}
 
-async fn create_shared_gpu() -> Result<SharedWgpuContext> {
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    descriptor.backends &= if cfg!(windows) {
-        wgpu::Backends::DX12 | wgpu::Backends::VULKAN
-    } else if cfg!(target_os = "macos") {
-        wgpu::Backends::METAL
-    } else {
-        wgpu::Backends::VULKAN
-    };
-    #[cfg(windows)]
-    {
-        descriptor.backend_options.dx12.latency_waitable_object =
-            wgpu::Dx12UseFrameLatencyWaitableObject::DontWait.with_env();
-    }
-    ensure!(
-        !descriptor.backends.is_empty(),
-        "WGPU_BACKEND excludes the native editor backends"
-    );
-    let backends = descriptor.backends;
-    let instance = wgpu::Instance::new(descriptor);
-    let adapter_name = std::env::var("WGPU_ADAPTER_NAME")
-        .ok()
-        .map(|name| name.to_lowercase());
-    let adapter = instance
-        .enumerate_adapters(backends)
-        .await
-        .into_iter()
-        .filter(|adapter| {
-            adapter_name
-                .as_ref()
-                .is_none_or(|name| adapter.get_info().name.to_lowercase().contains(name))
-        })
-        .min_by_key(|adapter| {
-            let info = adapter.get_info();
-            let kind = match info.device_type {
-                wgpu::DeviceType::DiscreteGpu => 0,
-                wgpu::DeviceType::IntegratedGpu => 1,
-                wgpu::DeviceType::VirtualGpu => 2,
-                wgpu::DeviceType::Other => 3,
-                wgpu::DeviceType::Cpu => 4,
-            };
-            (kind, info.backend != wgpu::Backend::Dx12)
-        })
-        .context("No WGPU adapter matched the native editor backends")?;
-    SharedWgpuContext::request_device(
+    let blueprint = with_workbench_stack(compile_editor_blueprint)??;
+    let mut text = editor_text_cache(true);
+    let (gpu_config, instance) = create_shared_gpu()?;
+    let gpu_errors = Arc::clone(&gpu_config.errors);
+    let verify_outcome: SharedVerifyOutcome = Arc::new(Mutex::new(None));
+    let expecting_verify = verify_config.is_some();
+
+    let (mut app, surfaces) = EditorApp::build(
+        blueprint,
+        &mut text,
         instance,
-        adapter,
-        wgpu::DeviceDescriptor {
-            label: Some("Nara Editor"),
-            ..Default::default()
-        },
-    )
-    .await
-}
-
-struct ProjectManager {
-    shared: SharedWgpuContext,
-    error: Option<String>,
-}
-
-fn open_project_manager(shared: SharedWgpuContext, cx: &mut App) -> Result<()> {
-    let bounds = Bounds::centered(None, size(px(540.0), px(300.0)), cx);
-    cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Nara · Project Manager".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        |_, cx| {
-            cx.new(|_| ProjectManager {
-                shared,
-                error: None,
-            })
-        },
+        gpu_errors,
+        cli.project.as_deref(),
+        trust,
+        verify_config.map(|cfg| (cfg, Arc::clone(&verify_outcome))),
     )?;
-    cx.activate(true);
-    Ok(())
-}
 
-impl Render for ProjectManager {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        theme::panel()
-            .p_6()
-            .gap_3()
-            .justify_center()
-            .child(
-                div()
-                    .text_size(px(28.0))
-                    .text_color(rgb(theme::ACCENT))
-                    .child("Nara"),
-            )
-            .child(
-                div()
-                    .text_color(rgb(theme::MUTED))
-                    .child("Open a project folder containing nara.toml."),
-            )
-            .child(
-                div()
-                    .flex()
-                    .child(
-                        theme::button("open-project", "Open Project…").on_click(cx.listener(
-                            |manager, _, window, cx| {
-                                let prompt = cx.prompt_for_paths(PathPromptOptions {
-                                    files: false,
-                                    directories: true,
-                                    multiple: false,
-                                    prompt: Some("Open Nara project".into()),
-                                });
-                                let window = window.window_handle();
-                                let shared = manager.shared.clone();
-                                cx.spawn(async move |manager, cx| {
-                                    let Ok(result) = prompt.await else {
-                                        return;
-                                    };
-                                    let _ = manager.update(cx, move |manager, cx| {
-                                        let result = result.and_then(|paths| {
-                                            let Some(directory) =
-                                                paths.and_then(|paths| paths.into_iter().next())
-                                            else {
-                                                return Ok(None);
-                                            };
-                                            let workspace = workspace::Workspace::open(
-                                                &directory,
-                                                ProjectTrust::Untrusted,
-                                            )?;
-                                            docking::open(workspace, &shared, true, cx).map(Some)
-                                        });
-                                        match result {
-                                            Ok(Some(_)) => {
-                                                let _ = window.update(cx, |_, window, cx| {
-                                                    window.remove_window(cx)
-                                                });
-                                            }
-                                            Ok(None) => {}
-                                            Err(error) => {
-                                                manager.error = Some(error.to_string());
-                                                cx.notify();
-                                            }
-                                        }
-                                    });
-                                })
-                                .detach();
-                            },
-                        )),
-                    ),
-            )
-            .when_some(self.error.clone(), |div, error| div.child(div_label(error)))
+    let EditorSurfaces {
+        scene,
+        hierarchy,
+        inspector,
+        assets,
+        console,
+    } = surfaces;
+
+    let mut host_config = HostConfig::new(
+        "Nara Editor",
+        DEFAULT_WINDOW_SIZE[0],
+        DEFAULT_WINDOW_SIZE[1],
+    );
+    host_config.min_size = Some([960, 620]);
+
+    let mut host = HostSession::with_gpu(host_config, scene, gpu_config)
+        .map_err(|error| anyhow::anyhow!("Could not initialize Fret HostSession: {error}"))?;
+    *host.text_cache_mut() = text;
+
+    for (pane_id, surface, name) in [
+        (HIERARCHY, hierarchy, "Hierarchy"),
+        (INSPECTOR, inspector, "Inspector"),
+        (ASSETS, assets, "Assets"),
+        (CONSOLE, console, "Console"),
+    ] {
+        if !host.add_tab(pane_id, surface, KeepLifecycle::Keep) {
+            bail!("Could not register the {name} dock pane");
+        }
     }
-}
 
-fn div_label(error: String) -> impl IntoElement {
-    div().text_color(rgb(theme::ERROR)).child(error)
+    let saved_layout = if !cli.verify {
+        cli.project.as_deref().and_then(|dir| {
+            docking::load_layout_bytes(&docking::layout_path(dir))
+                .ok()
+                .flatten()
+        })
+    } else {
+        None
+    };
+
+    let (items, warning) = docking::install_workspace(&mut host, saved_layout.as_deref())?;
+    app.dock_items = Some(items);
+    if let Some(warning) = warning {
+        app.log_startup_warning(warning);
+    }
+
+    host.run(app)
+        .map_err(|error| anyhow::anyhow!("Nara Editor host exited with error: {error}"))?;
+    if expecting_verify {
+        let outcome = verify_outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        match outcome {
+            Some(Ok(())) => {}
+            Some(Err(message)) => bail!("{message}"),
+            None => bail!("Verification exited without recording an outcome"),
+        }
+    }
+    Ok(())
 }

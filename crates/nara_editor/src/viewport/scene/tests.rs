@@ -1,10 +1,10 @@
 use std::{error::Error as _, fs};
 
 use nara_asset::{AssetScanMode, AssetSourcePath, image::ImageImportError};
-use nara_core::vfs::AssetPath;
+use nara_core::vfs::VfsPath;
 use nara_editor_core::viewport::{PanelPoint, PanelSize, WorldPoint};
 use nara_render_2d::material::SpriteMaterialAssetError;
-use nara_scene::authoring::SceneAsset;
+use nara_scene::authoring::SceneAssetRecord;
 
 use super::*;
 
@@ -114,7 +114,12 @@ fn picks_follow_the_renderer_and_reparenting_preserves_surviving_entities() {
             ..ColliderSource::default()
         })
         .unwrap();
-    let back = sprite_entity(back_id, 1, None);
+    let mut back = sprite_entity(back_id, 0, None);
+    back.set(&Transform2d {
+        z: 1.0,
+        ..Transform2d::IDENTITY
+    })
+    .unwrap();
     let mut hidden = sprite_entity(hidden_id, 10, None);
     hidden.parent = Some(parent_id);
     hidden.set(&ColliderSource::default()).unwrap();
@@ -194,9 +199,9 @@ fn image_ids_share_residency_and_bad_edits_leave_the_preview_intact() {
     ]);
     document.assets.insert(
         "unregistered".into(),
-        SceneAsset {
+        SceneAssetRecord {
             id: missing_image,
-            hint: AssetPath::new("sprite.png").unwrap(),
+            hint: VfsPath::new("sprite.png").unwrap(),
         },
     );
     let mut scene = PreviewScene::new().unwrap();
@@ -206,7 +211,12 @@ fn image_ids_share_residency_and_bad_edits_leave_the_preview_intact() {
     let world = scene.runtime.world();
     for id in [first_id, second_id] {
         let sprite = world.get::<Sprite>(scene.entities[&id]).unwrap();
-        assert_eq!(sprite.material.image, Some(handle));
+        assert_eq!(
+            sprite.material.texture,
+            Some(nara_asset::TextureRef::Image(
+                nara_asset::AssetSlot::Handle(handle)
+            ))
+        );
     }
     let initial_frame = world.resource::<RealTime>().frame;
 
@@ -380,9 +390,9 @@ fn an_unchanged_scene_tracks_a_moved_image_without_losing_the_last_good_preview(
     let mut document = document(vec![sprite_entity(entity_id(1), 0, Some(id))]);
     document.assets.insert(
         "sprite".into(),
-        SceneAsset {
+        SceneAssetRecord {
             id,
-            hint: AssetPath::new("original.png").unwrap(),
+            hint: VfsPath::new("original.png").unwrap(),
         },
     );
     let source = DirAssetSource::new(root).unwrap();
@@ -402,11 +412,7 @@ fn an_unchanged_scene_tracks_a_moved_image_without_losing_the_last_good_preview(
     .unwrap();
     let moved = scan(root);
     assert_eq!(
-        moved
-            .record_for_stable_id(id.into())
-            .unwrap()
-            .path()
-            .as_str(),
+        moved.record_for_stable_id(id).unwrap().path().as_str(),
         new_path
     );
     fs::write(root.join(new_path), b"broken at its new location").unwrap();
@@ -446,7 +452,7 @@ fn extracted_camera_matches_logical_picking_after_dpi_rounding() {
     .unwrap();
     let mut scene = PreviewScene::new().unwrap();
     for scale in [1.0, 1.25, 1.5, 2.0] {
-        let extent = crate::physical_extent(&camera, scale).unwrap();
+        let extent = crate::viewport::physical_extent(&camera, scale).unwrap();
         let input = scene.render_input(camera, extent).unwrap();
         let view = &input.packet().views()[0];
         let physical = Vec2::new(extent.width as f32, extent.height as f32);

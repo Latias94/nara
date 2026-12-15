@@ -1,0 +1,80 @@
+@fret(1)
+import { StudioTokens } from "@fret_ui/studio/themes"
+
+// Nara obsidian-slate Studio token skin layered directly on @fret_ui/studio.
+export theme nara_dark for StudioTokens {
+    surface {
+        viewport = #0E1015
+        track = #12151C
+        input = #161A22
+        frame = #181C24
+        panel = #1E222C
+        section = #242936
+        control = #2B3140
+        hover = #343C4F
+        pressed = #262C3A
+        overlay = #282E3D
+        selected_secondary = #1B3644
+    }
+    text {
+        primary = #EDF0F6
+        secondary = #B0B7C6
+        muted = #8891A5
+        disabled = #5B6375
+    }
+    accent {
+        primary = #2D8CFF
+        hover = #479BFF
+        active = #1D72E0
+        text = #7CC0FF
+        subtle = #1B2C42
+    }
+    border {
+        hairline = #262C38
+        subtle = #2E3545
+        separator = #373F52
+        default = #404A60
+        control = #55617B
+        strong = #7886A6
+        focus = #63B3FF
+    }
+    override {
+        bar = #5CE1D8
+    }
+}
+
+// Play-mode shell tint over @fret_ui/studio (clear visual separation during live Play).
+export theme nara_play for StudioTokens {
+    surface {
+        viewport = #0E1412
+        track = #111A16
+        input = #15201B
+        frame = #16241E
+        panel = #1B2B24
+        section = #21342C
+        control = #273E34
+        hover = #2F4B3F
+        pressed = #20352C
+        overlay = #243930
+        selected_secondary = #1E4438
+    }
+    accent {
+        primary = #2FB872
+        hover = #3CCB82
+        active = #259A5E
+        text = #7BE6AE
+        subtle = #193829
+    }
+    border {
+        hairline = #243C31
+        subtle = #2B483B
+        separator = #345647
+        default = #3D6654
+        control = #52846E
+        strong = #6FA88F
+        focus = #64E6A2
+    }
+    override {
+        bar = #F5C361
+    }
+}

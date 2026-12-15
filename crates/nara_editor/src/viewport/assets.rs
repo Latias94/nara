@@ -10,12 +10,12 @@ use nara_asset::{
 };
 use nara_core::{
     AssetId,
-    vfs::{AssetPath, DirAssetSource},
+    vfs::{DirAssetSource, VfsPath},
 };
 use nara_render_2d::material::{Material2dBinding, SpriteMaterialAsset};
 use nara_scene::authoring::{SceneDocument, SpriteSource};
 
-use crate::{ViewportError, ViewportImageDecodeError, ViewportMaterialError, scene::typed};
+use super::{ViewportError, ViewportImageDecodeError, ViewportMaterialError, scene::typed};
 
 const MAX_PNG_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MATERIAL_BYTES: u64 = 64 * 1024;
@@ -131,7 +131,7 @@ fn image_record(
     id: AssetId,
 ) -> Result<&AssetRecord, ViewportError> {
     let record = database
-        .record_for_stable_id(id.into())
+        .record_for_stable_id(id)
         .ok_or(ViewportError::MissingImageAsset { id })?;
     if record.source_kind() != &AssetSourceKind::Image {
         return Err(ViewportError::InvalidImageAssetKind {
@@ -148,7 +148,8 @@ fn material_path<'a>(
     id: AssetId,
     importer: &'static str,
 ) -> Result<&'a AssetSourcePath, ViewportError> {
-    database.record_for_stable_id(id.into())
+    database
+        .record_for_stable_id(id)
         .filter(|record| matches!(record.source_kind(), AssetSourceKind::Other(kind) if kind == importer))
         .map(AssetRecord::path)
         .ok_or(ViewportError::MaterialSource { id, importer })
@@ -194,7 +195,7 @@ fn read_bytes(
     read_error: impl FnOnce(io::Error) -> ViewportError,
 ) -> Result<Vec<u8>, ViewportError> {
     let mut bytes = Vec::new();
-    AssetPath::new(path.as_str())
+    VfsPath::new(path.as_str())
         .and_then(|path| source.open(&path))
         .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
         .map_err(read_error)?;

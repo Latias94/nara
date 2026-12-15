@@ -64,10 +64,13 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update &&
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install --yes --no-install-recommends
           libasound2-dev libudev-dev mesa-vulkan-drivers pkg-config
-      - name: Capture the showcase
+      - name: Capture and compare the showcase
         env:
           SHOWCASE: ${{ matrix.showcase }}
-        run: python tools/gallery/capture_showcases.py --showcase "$SHOWCASE" --out "$RUNNER_TEMP/gallery-captures"
+        run: |
+          python tools/gallery/capture_showcases.py --showcase "$SHOWCASE" --out "$RUNNER_TEMP/gallery-captures"
+          python tools/gallery/check_screenshots.py --check-captures examples/gallery.toml "$RUNNER_TEMP/gallery-captures" \
+            --showcase "$SHOWCASE" --baseline tools/gallery/baseline.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gallery-captures-${{ matrix.showcase }}

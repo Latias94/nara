@@ -55,49 +55,24 @@ the games need to stay usable independently of the editor shell.
   tokens, and interaction models shell-independent. Future Dialogue Graph edits use the same
   document and Undo path.
 
-### M15B shell and viewport contract
+### Native `fret-host` + `dockspace` editor shell (M15B)
 
-- Use `fret-host` for native windows and `fret-ui-studio` for editor controls. `fret-host`
-  integrates `dockspace` `0.1.0` directly for splits, tabs, drag previews, drop targets, tear-off
-  floating windows, close confirmation, and JSON layout persistence at `.nara/editor-layout.json`.
-- Nara owns cross-platform GPU epoch creation, callback arbitration, and device recovery;
-  `fret-host` exposes its required features/limits, delivers window/DPI/occlusion/focus/capture
-  events, atomically reconfigures surviving window surfaces on recovery, and reports the sampled
-  `ExternalTexture` revision on presentation so picking never pairs new geometry with stale frames.
-  Register zero-copy viewport textures with `ExternalTextureDesc::with_owner` backed by
-  `Arc<WgpuImageOutput>`. Submit the producer before sampling on the shared queue; hold leases
-  through verified consumer retirement.
+- `nara_editor` is a workspace member using `fret-host` for native windows, `fret-ui-assets`
+  (`@fret_ui/studio`) for editor controls, and direct `dockspace` `0.4.2` integration for splits,
+  tabs, drag previews, drop targets, tear-off floating windows, close confirmation, and atomic JSON
+  layout persistence at `.nara/editor-layout.json`. Open-GPUI and `nara_editor_viewport` are retired.
+- Nara owns cross-platform GPU epoch creation, callback arbitration (`NaraDeviceErrors` bridging
+  `DeviceErrorState` to `GpuDeviceErrors`), and device recovery; `fret-host` negotiates shared
+  adapter/device limits, delivers window/DPI/occlusion/focus/capture events, and atomically
+  reconfigures surviving window surfaces on recovery. Register zero-copy `Rgba8UnormSrgb` viewport
+  textures via `ExternalTextureDesc::from_texture(..., ColorTransfer::Linear, AlphaMode::Premultiplied)`
+  with `.with_owner(Arc<WgpuImageOutput>)`, holding leases through verified consumer retirement.
 - Reuse the last usable image when the pool is busy. Tick live viewports independently of idle
   chrome. Reuse retained UI geometry when only its image changes. Tie picking and camera state to
   the image registration, window geometry, and successful presentation that made the view visible.
   Rebuild device-bound resources after device loss while preserving the document, camera,
   selection, and Undo history. Supervised Play runs separately through [ADR-006](ADR-006-project-workflow-and-supervised-play.md).
-- Keep the M15 native qualification gates for multilingual bidirectional and CJK editing with
-  IME preedit, 10,000-row virtual lists at 120 FPS with stable scroll and focus, viewport-aware
-  nested menus and popups with nested focus management and focus restoration on close, incremental
-  AccessKit sync, and floating windows with mixed-DPI behavior at least as capable as the current
-  shell. The [roadmap](../../plans/v0.1.0-unified-engine-master-plan.md) tracks the upstream Plan
-  13 and direct docking prerequisites.
-
-### Frozen Open-GPUI integration
-
-- Open-GPUI Mode A owns peer top-level windows, native events, IME, AccessKit, clipboard, drag and
-  drop, and floating panes. The frozen `nara_editor` and `nara_editor_viewport` live in a
-  standalone workspace tied to a sibling Open-GPUI checkout. Their frozen lockfile captures the
-  earlier v2 baseline (Bevy ECS `0.20.0`, WESL `0.3.2`, and Git-sourced `dockspace`) and is not
-  re-resolved against current main-workspace pins; both crates stay frozen until M15B retires
-  them. `gpui_base` supplies unstyled controls and `gpui_docking` adapts the retained docking
-  session. `gpui_wgpu` serves Windows, macOS, and Linux, with DirectWrite on Windows and CoreText
-  on macOS. Design Kit v0.4 supplies shell styling.
-- `SharedWgpuContext` carries the shared device, queue, and `Arc<DeviceErrorState>`. The viewport
-  worker submits immutable sprite and overlay packets. `WgpuAtlas::import_image` retains the
-  `WgpuImageOutput` owner through sampling. The texture uses `Rgba8UnormSrgb` and
-  `RENDER_ATTACHMENT | TEXTURE_BINDING`. The atlas declares sRGB transfer and premultiplied
-  alpha for translucent content. An opaque viewport can use straight alpha of one. Chrome uses
-  `WgpuSceneColorSpace::SrgbEncoded`. Qualify import and presentation as one color path.
-- Keep both crates frozen until M15B. Once Plan 13 and direct docking pass M15A, replace the
-  Open-GPUI shell in `nara_editor` and retire all Open-GPUI dependencies and `nara_editor_viewport`.
-  The standalone game runner stays on Winit. Retain the [vendored Winit patch](../../../vendor/winit/NARA-PATCH.md)
+- The standalone game runner stays on Winit. Retain the [vendored Winit patch](../../../vendor/winit/NARA-PATCH.md)
   until a compatible upstream release passes Windows and macOS native checks, including IME and
   wheel events on both, Windows 11 mixed-DPI drag with size overrides, and macOS ISO physical keys.
 

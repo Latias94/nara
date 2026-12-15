@@ -604,8 +604,9 @@ fn inherited_root_and_nested_field_edits_revert_and_undo_as_sparse_overrides() {
 }
 
 #[test]
-#[allow(deprecated)]
 fn applying_an_override_validates_every_instance_before_publishing() {
+    use nara_editor_core::PrefabApplyWorkspace;
+
     let component = ComponentTypeId::new("example.Inventory");
     let field = ComponentFieldPath::from_fields(["slots"]);
     let capabilities = ComponentCapability::SCENE_AUTHORING;
@@ -648,9 +649,24 @@ fn applying_an_override_validates_every_instance_before_publishing() {
     let mut scene = document();
     scene.entities = vec![prefab_mount(1, asset.id), other];
     scene.assets.insert("inventory".into(), asset.clone());
-    let mut session = EditorSession::new(EditorDocument::new(scene).unwrap(), registry);
-    session
-        .set_prefabs([(asset.id, source.clone())].into())
+    let source_doc = source.id;
+    let scene_doc = scene.id;
+
+    let mut workspace = PrefabApplyWorkspace::new();
+    workspace
+        .open_prefab(
+            asset.id,
+            EditorSession::new(
+                EditorDocument::new(source.clone()).unwrap(),
+                registry.clone(),
+            ),
+        )
+        .unwrap();
+    workspace
+        .open_scene(EditorSession::new(
+            EditorDocument::new(scene).unwrap(),
+            registry,
+        ))
         .unwrap();
 
     let replace_first = |values: &[u64]| EditorCommand::SetField {
@@ -667,59 +683,103 @@ fn applying_an_override_validates_every_instance_before_publishing() {
             .unwrap()
             .clone()
     };
-    assert!(session.apply(replace_first(&[10])).unwrap());
-    let too_short = session.document().scene().clone();
-    let projection = session.preview_scene().clone();
-    let [edit]: [PrefabFieldOverride; 1] = session.prefab_overrides(id(1)).try_into().unwrap();
+    assert!(workspace.apply(scene_doc, replace_first(&[10])).unwrap());
+    let too_short = workspace
+        .session(scene_doc)
+        .unwrap()
+        .document()
+        .scene()
+        .clone();
+    let projection = workspace
+        .session(scene_doc)
+        .unwrap()
+        .preview_scene()
+        .clone();
+    let [edit]: [PrefabFieldOverride; 1] = workspace
+        .session(scene_doc)
+        .unwrap()
+        .prefab_overrides(id(1))
+        .try_into()
+        .unwrap();
     assert!(matches!(
-        session.apply_to_prefab(&edit, |_, _, _| -> Result<(), &str> { panic!("invalid projection reached publisher") }),
+        workspace.prepare_prefab_apply(scene_doc, &edit),
         Err(EditorError::Prefab(PrefabError::Override { instance, address, .. }))
             if instance == id(2) && address == other_address
     ));
-    assert_eq!(session.document().scene(), &too_short);
-    assert_eq!(session.preview_scene(), &projection);
-
-    assert!(session.apply(replace_first(&[10, 11])).unwrap());
-    let before = session.document().scene().clone();
-    let projection = session.preview_scene().clone();
-    let [edit]: [PrefabFieldOverride; 1] = session.prefab_overrides(id(1)).try_into().unwrap();
-    let check_publication = |published, expected: &SceneDocument, updated: &SceneDocument| {
-        assert_eq!(published, asset.id);
-        assert_eq!(expected, &source);
-        assert_eq!(read_slots(updated, id(11)), slots(&[10, 11]));
-    };
-    assert!(matches!(
-        session.apply_to_prefab(&edit, |id, expected, updated| {
-            check_publication(id, expected, updated);
-            Err("fixture write failed")
-        }),
-        Err(EditorError::PublishPrefab { asset: failed, .. }) if failed == asset.id
-    ));
-    assert_eq!(session.document().scene(), &before);
-    assert_eq!(session.preview_scene(), &projection);
+    assert_eq!(
+        workspace.session(scene_doc).unwrap().document().scene(),
+        &too_short
+    );
+    assert_eq!(
+        workspace.session(scene_doc).unwrap().preview_scene(),
+        &projection
+    );
 
     assert!(
-        session
-            .apply_to_prefab(&edit, |id, expected, updated| {
-                check_publication(id, expected, updated);
-                Ok::<_, &str>(())
-            })
+        workspace
+            .apply(scene_doc, replace_first(&[10, 11]))
             .unwrap()
     );
-    assert!(session.prefab_overrides(id(1)).is_empty());
-    assert_eq!(session.prefab_overrides(id(2))[0].address, other_address);
-    assert_eq!(read_slots(session.preview_scene(), id(1)), slots(&[10, 11]));
-    assert_eq!(read_slots(session.preview_scene(), id(2)), slots(&[10, 20]));
-    assert!(session.undo().unwrap());
-    assert_eq!(session.document().scene(), &before);
-    assert!(session.undo().unwrap());
-    assert_eq!(session.document().scene(), &too_short);
+    let before = workspace
+        .session(scene_doc)
+        .unwrap()
+        .document()
+        .scene()
+        .clone();
+    let [edit]: [PrefabFieldOverride; 1] = workspace
+        .session(scene_doc)
+        .unwrap()
+        .prefab_overrides(id(1))
+        .try_into()
+        .unwrap();
+    let plan = workspace.prepare_prefab_apply(scene_doc, &edit).unwrap();
+    workspace.confirm_prefab_apply(plan).unwrap();
+
+    let updated_source = workspace.session(source_doc).unwrap().document().scene();
+    assert_eq!(read_slots(updated_source, id(11)), slots(&[10, 11]));
+    assert!(
+        workspace
+            .session(scene_doc)
+            .unwrap()
+            .prefab_overrides(id(1))
+            .is_empty()
+    );
+    assert_eq!(
+        workspace
+            .session(scene_doc)
+            .unwrap()
+            .prefab_overrides(id(2))[0]
+            .address,
+        other_address
+    );
+    assert_eq!(
+        read_slots(workspace.session(scene_doc).unwrap().preview_scene(), id(1)),
+        slots(&[10, 11])
+    );
+    assert_eq!(
+        read_slots(workspace.session(scene_doc).unwrap().preview_scene(), id(2)),
+        slots(&[10, 20])
+    );
+    assert!(workspace.undo(scene_doc).unwrap());
+    assert_eq!(
+        workspace.session(scene_doc).unwrap().document().scene(),
+        &before
+    );
+    assert_eq!(
+        workspace.session(source_doc).unwrap().document().scene(),
+        &source
+    );
+    assert!(workspace.undo(scene_doc).unwrap());
+    assert_eq!(
+        workspace.session(scene_doc).unwrap().document().scene(),
+        &too_short
+    );
 }
 
 #[test]
-#[allow(deprecated)]
 fn dynamic_locator_maps_do_not_create_or_copy_asset_hints_when_applying_overrides() {
     use nara_asset::{AssetProductRef, AssetRef};
+    use nara_editor_core::PrefabApplyWorkspace;
     use nara_reflect::encode_asset_reference_value;
 
     let component = ComponentTypeId::new("example.Parameters");
@@ -794,26 +854,38 @@ fn dynamic_locator_maps_do_not_create_or_copy_asset_hints_when_applying_override
         .assets
         .insert("already_declared".into(), false_hint.clone());
     let registry = session.registry().clone();
-    let mut session = EditorSession::new(EditorDocument::new(scene).unwrap(), registry);
-    session
-        .set_prefabs([(prefab.id, source.clone())].into())
+    let source_doc = source.id;
+    let scene_doc = scene.id;
+    let mut workspace = PrefabApplyWorkspace::new();
+    workspace
+        .open_prefab(
+            prefab.id,
+            EditorSession::new(EditorDocument::new(source).unwrap(), registry.clone()),
+        )
         .unwrap();
-    let edit = session.prefab_overrides(id(1)).pop().unwrap();
-    assert!(
-        session
-            .apply_to_prefab(&edit, |_, _, updated| {
-                assert_eq!(updated.assets.values().collect::<Vec<_>>(), [&real_hint]);
-                assert_eq!(
-                    scene_row(updated, id(11)).components[&component]
-                        .value()
-                        .unwrap()
-                        .get_path(&path)
-                        .unwrap(),
-                    &replacement
-                );
-                Ok::<(), &str>(())
-            })
+    workspace
+        .open_scene(EditorSession::new(
+            EditorDocument::new(scene).unwrap(),
+            registry,
+        ))
+        .unwrap();
+    let edit = workspace
+        .session(scene_doc)
+        .unwrap()
+        .prefab_overrides(id(1))
+        .pop()
+        .unwrap();
+    let plan = workspace.prepare_prefab_apply(scene_doc, &edit).unwrap();
+    workspace.confirm_prefab_apply(plan).unwrap();
+    let updated = workspace.session(source_doc).unwrap().document().scene();
+    assert_eq!(updated.assets.values().collect::<Vec<_>>(), [&real_hint]);
+    assert_eq!(
+        scene_row(updated, id(11)).components[&component]
+            .value()
             .unwrap()
+            .get_path(&path)
+            .unwrap(),
+        &replacement
     );
 }
 

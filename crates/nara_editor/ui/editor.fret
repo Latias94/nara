@@ -1,0 +1,1105 @@
+@fret(1)
+import "@fret_ui/studio" as studio
+
+import { Icons, Icon } from "@fret_ui/icons"
+
+import { StudioTokens as Studio, StudioDensityTokens as Density } from "@fret_ui/studio/themes"
+
+import { nara_dark, nara_play } from "./theme.fret"
+
+export { nara_dark as dark, nara_play as play } from "./theme.fret"
+
+export {
+    studio_light as light,
+    studio_high_contrast as high_contrast,
+} from "@fret_ui/studio"
+
+// ---- Shared Actions ----
+action editor_menu_command(RowKey) = "nara.menu.command"
+action editor_toolbar_command(RowKey) = "nara.toolbar.command"
+action editor_palette_open() = "nara.palette.open"
+action editor_palette_close() = "nara.palette.close"
+action editor_palette_select(RowKey) = "nara.palette.select"
+action editor_palette_submit() = "nara.palette.submit"
+action editor_play() = "nara.play.start"
+action editor_pause() = "nara.play.pause"
+action editor_step() = "nara.play.step"
+action editor_stop() = "nara.play.stop"
+action editor_trust() = "nara.project.trust"
+action editor_refresh_schema() = "nara.project.refresh_schema"
+action editor_save() = "nara.scene.save"
+action editor_undo() = "nara.scene.undo"
+action editor_redo() = "nara.scene.redo"
+action editor_keep_live_all() = "nara.live.keep_all"
+action editor_keep_live_field(String) = "nara.live.keep_field"
+action editor_post_play_action(String) = "nara.live.post_play"
+action editor_close_action(String) = "nara.close.resolve"
+action editor_prefab_apply_confirm(String) = "nara.prefab.confirm_apply"
+action editor_open_project() = "nara.project.open"
+action editor_open_preset(String) = "nara.project.open_preset"
+action editor_switch_tab(RowKey) = "nara.tab.switch"
+
+// ---- Hierarchy Actions ----
+action hierarchy_select(RowKey) = "nara.hierarchy.select"
+action hierarchy_toggle_fold(RowKey) = "nara.hierarchy.fold"
+action hierarchy_create() = "nara.hierarchy.create"
+action hierarchy_delete() = "nara.hierarchy.delete"
+action hierarchy_lens(String) = "nara.hierarchy.lens"
+
+// ---- Inspector Actions ----
+action inspector_toggle_section(String) = "nara.inspector.fold"
+action inspector_toggle_bool(String) = "nara.inspector.toggle_bool"
+action inspector_nudge_dec(String) = "nara.inspector.nudge_dec"
+action inspector_nudge_inc(String) = "nara.inspector.nudge_inc"
+action inspector_revert_field(String) = "nara.inspector.revert"
+action inspector_apply_prefab(String) = "nara.inspector.apply_prefab"
+action inspector_remove_component(String) = "nara.inspector.remove_component"
+action inspector_add_component(String) = "nara.inspector.add_component"
+action inspector_commit_name() = "nara.inspector.commit_name"
+action inspector_apply_drafts() = "nara.inspector.apply_drafts"
+action inspector_cancel_drafts() = "nara.inspector.cancel_drafts"
+action inspector_assign_asset(String) = "nara.inspector.assign_asset"
+action inspector_cycle_option(String) = "nara.inspector.cycle_option"
+action inspector_float_toggle() = "nara.inspector.float_toggle"
+action inspector_pin_toggle() = "nara.inspector.pin_toggle"
+
+// ---- Asset Browser Actions ----
+action assets_select(RowKey) = "nara.assets.select"
+action assets_open(RowKey) = "nara.assets.open"
+action assets_place(RowKey) = "nara.assets.place"
+action assets_refresh() = "nara.assets.refresh"
+action assets_folder(RowKey) = "nara.assets.folder"
+
+// ---- Console Actions ----
+action console_clear() = "nara.console.clear"
+action console_float_toggle() = "nara.console.float_toggle"
+
+// ---- Data Structs ----
+struct DocumentTabItem {
+    id: RowKey
+    title: String
+    active: Bool
+    dirty: Bool
+}
+
+struct HierarchyRowItem {
+    id: RowKey
+    label: String
+    badge: String
+    indent_px: Number
+    has_children: Bool
+    collapsed: Bool
+    selected: Bool
+    inherited: Bool
+}
+
+struct InspectorRowItem {
+    id: String
+    role: String
+    label: String
+    subtitle: String
+    kind: String
+    value_text: String
+    bool_value: Bool
+    mixed: Bool
+    overridden: Bool
+    read_only: Bool
+    reason: String
+    expanded: Bool
+    can_remove: Bool
+    can_apply_prefab: Bool
+    has_live_diff: Bool
+    live_diff_text: String
+    swatch_color: Color
+}
+
+struct AddComponentOption {
+    id: String
+    label: String
+}
+
+struct AssetTileItem {
+    id: RowKey
+    label: String
+    kind: String
+    path: String
+    selected: Bool
+    can_open: Bool
+    can_place: Bool
+}
+
+// ---- Shared Extern Bindings ----
+extern readonly play_active: Bool = "nara.play.active"
+extern readonly play_status_label: String = "nara.play.status_label"
+extern readonly play_can_start: Bool = "nara.play.can_start"
+extern readonly play_can_pause: Bool = "nara.play.can_pause"
+extern readonly play_can_step: Bool = "nara.play.can_step"
+extern readonly play_can_stop: Bool = "nara.play.can_stop"
+extern readonly play_steps_label: String = "nara.play.steps_label"
+extern readonly project_trusted: Bool = "nara.project.trusted"
+extern readonly project_name: String = "nara.project.name"
+extern readonly project_open: Bool = "nara.project.open"
+extern project_path_input: String = "nara.project.path_input"
+extern readonly live_changes_count: Int = "nara.live.count"
+extern readonly post_play_open: Bool = "nara.live.post_play_open"
+extern readonly post_play_summary: String = "nara.live.post_play_summary"
+
+// ---- Scene Pane Bindings ----
+extern readonly editor_menus: List<studio::MenuItem> = "nara.scene.menus"
+extern readonly editor_tools: List<studio::ToolItem> = "nara.scene.tools"
+extern readonly editor_active_tool: RowKey? = "nara.scene.active_tool"
+extern readonly editor_tabs: List<DocumentTabItem> = "nara.scene.tabs"
+extern readonly scene_hud_badge: String = "nara.scene.hud_badge"
+extern readonly scene_hud_camera: String = "nara.scene.hud_camera"
+extern readonly status_text: String = "nara.status.text"
+extern readonly status_metric: String = "nara.status.metric"
+extern readonly status_frame: Number? = "nara.status.frame"
+extern readonly palette_open: Bool = "nara.palette.open"
+extern palette_query: String = "nara.palette.query"
+extern readonly palette_rows: List<studio::CommandItem> = "nara.palette.rows"
+extern readonly close_modal_open: Bool = "nara.close.open"
+extern readonly close_modal_title: String = "nara.close.title"
+extern readonly close_modal_detail: String = "nara.close.detail"
+extern readonly close_modal_has_drafts: Bool = "nara.close.has_drafts"
+extern readonly close_modal_has_dirty: Bool = "nara.close.has_dirty"
+extern readonly prefab_modal_open: Bool = "nara.prefab.open"
+extern readonly prefab_modal_detail: String = "nara.prefab.detail"
+extern readonly prefab_modal_blocked: Bool = "nara.prefab.blocked"
+
+// ---- Hierarchy Bindings ----
+extern hierarchy_query: String = "nara.hierarchy.query"
+extern readonly hierarchy_lens_name: String = "nara.hierarchy.lens"
+extern readonly hierarchy_summary: String = "nara.hierarchy.summary"
+extern readonly hierarchy_rows: List<HierarchyRowItem> = "nara.hierarchy.rows"
+
+// ---- Inspector Bindings ----
+extern readonly inspector_title: String = "nara.inspector.title"
+extern readonly inspector_subtitle: String = "nara.inspector.subtitle"
+extern inspector_entity_name: String = "nara.inspector.entity_name"
+extern readonly inspector_single_selected: Bool = "nara.inspector.single_selected"
+extern readonly inspector_pinned: Bool = "nara.inspector.pinned"
+extern readonly inspector_floating_label: String = "nara.inspector.floating_label"
+extern readonly inspector_draft_count: Int = "nara.inspector.draft_count"
+extern readonly inspector_notice: String = "nara.inspector.notice"
+extern inspector_rows: List<InspectorRowItem> = "nara.inspector.rows"
+extern readonly inspector_add_options: List<AddComponentOption> = "nara.inspector.add_options"
+
+// ---- Assets Bindings ----
+extern assets_query: String = "nara.assets.query"
+extern readonly assets_breadcrumbs: List<studio::BreadcrumbItem> = "nara.assets.breadcrumbs"
+extern readonly assets_delivery_summary: String = "nara.assets.delivery_summary"
+extern readonly assets_drag_kind: Int = "nara.assets.drag_kind"
+extern readonly assets_tiles: List<AssetTileItem> = "nara.assets.tiles"
+extern readonly assets_selected_label: String = "nara.assets.selected_label"
+extern readonly assets_can_open_selected: Bool = "nara.assets.can_open_selected"
+extern readonly assets_can_place_selected: Bool = "nara.assets.can_place_selected"
+extern readonly assets_selected_key: RowKey = "nara.assets.selected_key"
+
+// ---- Console Bindings ----
+extern readonly console_count: String = "nara.console.count"
+extern readonly console_rows: List<studio::LogEntry> = "nara.console.rows"
+extern readonly console_severity_counts: studio::LogSeverityCounts = "nara.console.severity_counts"
+extern console_search: String = "nara.console.search"
+extern console_info: Bool = "nara.console.info"
+extern console_warning: Bool = "nara.console.warning"
+extern console_error: Bool = "nara.console.error"
+extern console_success: Bool = "nara.console.success"
+extern console_collapse: Bool = "nara.console.collapse"
+extern readonly console_floating_label: String = "nara.console.floating_label"
+
+keymap {
+    @shortcut("Primary+S", editor_save)
+    @shortcut("Primary+Z", editor_undo)
+    @shortcut("Primary+Shift+Z", editor_redo)
+    @shortcut("Primary+Y", editor_redo)
+    @shortcut("Primary+Shift+P", editor_palette_open, allow_in_text_input: true)
+    @shortcut("K", editor_keep_live_all)
+}
+
+// ---- Reusable Studio Skins ----
+skin PaneRootSkin {
+    w: 100vw
+    h: 100vh
+    bg: $Studio.surface.panel
+    color: $Studio.text.primary
+    text_style: $Studio.font.body
+}
+
+skin BarSkin {
+    w: .fill
+    h: clamp($Density.density.chrome, .fit, 48dp)
+    align_y: .center
+    gap: $Studio.space.xs
+    pad_x: $Studio.space.sm
+    bg: $Studio.surface.frame
+    border_bottom_width: 1px
+    border_bottom_color: $Studio.border.subtle
+}
+
+skin SubBarSkin {
+    w: .fill
+    h: clamp(26dp, .fit, 44dp)
+    align_y: .center
+    gap: $Studio.space.xs
+    pad_x: $Studio.space.sm
+    bg: $Studio.surface.section
+    border_bottom_width: 1px
+    border_bottom_color: $Studio.border.hairline
+}
+
+skin ActionButtonSkin(accent: Bool = false, danger: Bool = false) {
+    w: .fit
+    h: clamp(22dp, .fit, 34dp)
+    align_x: .center
+    align_y: .center
+    pad_x: $Studio.space.sm
+    gap: $Studio.space.xs
+    radius: $Studio.radius.xs
+    bg: $Studio.surface.control
+    color: $Studio.text.primary
+    border: { width: 1px, color: $Studio.border.default }
+    font_size: $Studio.font.size_sm
+    when accent {
+        bg: $Studio.accent.primary
+        color: $Studio.text.on_accent
+        border_color: $Studio.accent.hover
+    }
+    when danger {
+        bg: $Studio.status.danger_tint
+        color: $Studio.status.danger
+        border_color: $Studio.status.danger
+    }
+    when .hover && !.disabled {
+        bg: accent ? $Studio.accent.hover : $Studio.surface.hover
+    }
+    when .pressed && !.disabled {
+        bg: accent ? $Studio.accent.active : $Studio.surface.pressed
+    }
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $Studio.border.focus } }
+    when .disabled {
+        color: $Studio.text.disabled
+        border_color: $Studio.border.hairline
+    }
+}
+
+skin SmallInputSkin {
+    w: 1fr
+    h: clamp(22dp, .fit, 36dp)
+    pad_x: $Studio.space.sm
+    bg: $Studio.surface.input
+    color: $Studio.text.primary
+    border: { width: 1px, color: $Studio.border.control }
+    radius: $Studio.radius.xs
+    font_size: $Studio.font.size_sm
+    when .focus_visible { outline: { width: 2px, offset: -2px, color: $Studio.border.focus } }
+    when .disabled { color: $Studio.text.disabled }
+}
+
+skin TabChipSkin(active: Bool = false) {
+    h: 22dp
+    pad_x: $Studio.space.sm
+    gap: $Studio.space.xs
+    align_y: .center
+    radius: $Studio.radius.xs
+    bg: $Studio.surface.frame
+    color: $Studio.text.secondary
+    border: { width: 1px, color: $Studio.border.hairline }
+    when active {
+        bg: $Studio.accent.subtle
+        color: $Studio.accent.text
+        border_color: $Studio.accent.primary
+    }
+    when .hover && !active { bg: $Studio.surface.hover }
+}
+
+skin ListRowSkin(selected: Bool = false) {
+    w: .fill
+    h: clamp(22dp, .fit, 34dp)
+    align_y: .center
+    gap: $Studio.space.xs
+    pad_x: $Studio.space.sm
+    radius: $Studio.radius.xs
+    color: $Studio.text.primary
+    when selected {
+        bg: $Studio.accent.subtle
+        color: $Studio.accent.text
+    }
+    when .hover && !selected { bg: $Studio.surface.hover }
+}
+
+skin ModalCardSkin {
+    w: clamp(320dp, 46%, 520dp)
+    h: .fit
+    pad: $Studio.space.xl
+    gap: $Studio.space.md
+    bg: $Studio.surface.overlay
+    color: $Studio.text.primary
+    border: { width: 1px, color: $Studio.border.strong }
+    radius: $Studio.radius.md
+    box_shadow: { blur: 20dp, offset_y: 8dp, color: $Studio.shadow.overlay }
+}
+
+// ---- 1. Scene View & Workbench Shell Pane ----
+export component ScenePane() {
+    stack(w: 100vw, h: 100vh)
+        @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
+        col(skin: PaneRootSkin) {
+            // Top menu & Play transport bar
+            row(skin: BarSkin) {
+                studio::MenuBar(menus: editor_menus, key: "menu_bar", w: .fit) {
+                    on select(key) => emit editor_menu_command(key)
+                }
+                row(
+                    pad_x: $Studio.space.sm,
+                    h: 20dp,
+                    align_y: .center,
+                    radius: $Studio.radius.pill,
+                    bg: play_active ? $Studio.accent.subtle : $Studio.surface.section,
+                    border: { width: 1px, color: play_active ? $Studio.accent.primary : $Studio.border.subtle },
+                ) {
+                    text(
+                        project_name,
+                        font_size: $Studio.font.size_sm,
+                        font_weight: 600,
+                        color: play_active ? $Studio.accent.text : $Studio.text.secondary,
+                        selectable: false,
+                    )
+                }
+                spacer(1fr)
+                if !project_trusted {
+                    button(key: "trust-btn", skin: ActionButtonSkin(accent: true), a11y_label: "Trust Project") {
+                        on click => emit editor_trust()
+                        text("Trust Project", selectable: false)
+                    }
+                }
+                row(gap: $Studio.space.xs, align_y: .center) {
+                    button(
+                        key: "play-btn",
+                        skin: ActionButtonSkin(accent: !play_active && play_can_start),
+                        disabled: !play_can_start,
+                        a11y_label: "Play",
+                    ) {
+                        on click => emit editor_play()
+                        row(gap: $Studio.space.xs, align_y: .center, hit: .none) {
+                            Icon(glyph: $Icons.play, size: 12dp, color: null, a11y: .decorative)
+                            text("Play", selectable: false)
+                        }
+                    }
+                    button(
+                        key: "pause-btn",
+                        skin: ActionButtonSkin(),
+                        disabled: !play_can_pause,
+                        a11y_label: "Pause or Resume",
+                    ) {
+                        on click => emit editor_pause()
+                        Icon(glyph: $Icons.pause, size: 12dp, color: null, a11y: .decorative)
+                    }
+                    button(
+                        key: "step-btn",
+                        skin: ActionButtonSkin(),
+                        disabled: !play_can_step,
+                        a11y_label: "Step one fixed tick",
+                    ) {
+                        on click => emit editor_step()
+                        text("Step", selectable: false)
+                    }
+                    button(
+                        key: "stop-btn",
+                        skin: ActionButtonSkin(danger: play_can_stop),
+                        disabled: !play_can_stop,
+                        a11y_label: "Stop",
+                    ) {
+                        on click => emit editor_stop()
+                        Icon(glyph: $Icons.stop, size: 12dp, color: null, a11y: .decorative)
+                    }
+                    if live_changes_count > 0 {
+                        button(
+                            key: "keep-live-btn",
+                            skin: ActionButtonSkin(accent: true),
+                            a11y_label: "Keep Live Changes",
+                        ) {
+                            on click => emit editor_keep_live_all()
+                            text(f"Keep Live ({live_changes_count}) [K]", selectable: false)
+                        }
+                    }
+                }
+                if play_status_label != "Idle" {
+                    text(
+                        play_status_label,
+                        w: .fit,
+                        font_size: $Studio.font.size_sm,
+                        color: play_active ? $Studio.accent.text : $Studio.text.muted,
+                        selectable: false,
+                    )
+                }
+                if play_steps_label != "" {
+                    text(
+                        play_steps_label,
+                        font_family: $Studio.font.mono,
+                        font_numeric: .tabular,
+                        font_size: $Studio.font.size_sm,
+                        color: $Studio.text.secondary,
+                        selectable: false,
+                    )
+                }
+                studio::CommandPalette(
+                    open: palette_open,
+                    query <=> palette_query,
+                    commands: palette_rows,
+                ) {
+                    on open => emit editor_palette_open()
+                    on close => emit editor_palette_close()
+                    on select(key) => emit editor_palette_select(key)
+                    on submit => emit editor_palette_submit()
+                    fill trigger {
+                        row(key: "palette-open", skin: ActionButtonSkin(), a11y_label: "Command Palette") as part trigger {
+                            on click => emit editor_palette_open()
+                            Icon(glyph: $Icons.search, size: 12dp, color: null, a11y: .decorative)
+                            text("Commands", selectable: false)
+                        }
+                    }
+                }
+            }
+
+            // Document tabs & viewport tool strip
+            row(skin: SubBarSkin) {
+                row(gap: $Studio.space.xs, align_y: .center, w: .fit) {
+                    for tab in editor_tabs key tab.id {
+                        button(skin: TabChipSkin(active: tab.active), a11y_label: tab.title) {
+                            on click => emit editor_switch_tab(tab.id)
+                            text(tab.dirty ? f"{tab.title} *" : tab.title, font_size: $Studio.font.size_sm, selectable: false)
+                        }
+                    }
+                }
+                spacer(1fr)
+                studio::ToolStrip(
+                    label: "Scene tools",
+                    tools: editor_tools,
+                    active_key: editor_active_tool,
+                    w: .fit,
+                ) {
+                    on activate(key) => emit editor_toolbar_command(key)
+                }
+            }
+
+            // Live zero-copy Scene Viewport + corner telemetry pill
+            stack(w: .fill, h: 1fr, bg: $Studio.surface.viewport) {
+                viewport &viewport(
+                    key: "viewport",
+                    interactive: true,
+                    w: .fill,
+                    h: .fill,
+                    bg: $Studio.surface.viewport,
+                    hit: .opaque,
+                    a11y_label: "Scene viewport",
+                )
+                row(
+                    anchor: .top_start,
+                    offset_x: 10dp,
+                    offset_y: 8dp,
+                    pad_x: $Studio.space.md,
+                    pad_y: $Studio.space.xs,
+                    gap: $Studio.space.md,
+                    radius: $Studio.radius.sm,
+                    bg: #0E121ACC,
+                    border: { width: 1px, color: play_active ? $Studio.accent.primary : $Studio.border.subtle },
+                    hit: .none,
+                ) {
+                    text(
+                        scene_hud_badge,
+                        font_size: $Studio.font.size_sm,
+                        font_weight: 600,
+                        color: play_active ? $Studio.accent.text : $Studio.text.primary,
+                        selectable: false,
+                    )
+                    text(
+                        scene_hud_camera,
+                        font_family: $Studio.font.mono,
+                        font_numeric: .tabular,
+                        font_size: $Studio.font.size_sm,
+                        color: $Studio.text.secondary,
+                        selectable: false,
+                    )
+                }
+            }
+
+            // Bottom status bar
+            studio::StatusBar(
+                label: status_text,
+                metric: status_metric,
+                frame: status_frame,
+                tone: play_active ? .Success : .Info,
+            )
+        }
+
+        // Project Manager overlay when no project is open
+        if !project_open {
+            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal) {
+                col(anchor: .center, skin: ModalCardSkin) {
+                    text("Nara Editor — Project Manager", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
+                    text(
+                        "Enter a project directory containing nara.toml, or open one of the reference projects.",
+                        color: $Studio.text.secondary,
+                        selectable: false,
+                    )
+                    row(w: .fill, gap: $Studio.space.sm) {
+                        text_input(
+                            key: "project-path-input",
+                            skin: SmallInputSkin,
+                            value <=> project_path_input using .change,
+                            placeholder: "reference-game",
+                            a11y_label: "Project path",
+                        )
+                        button(skin: ActionButtonSkin(accent: true), a11y_label: "Open project") {
+                            on click => emit editor_open_project()
+                            text("Open", selectable: false)
+                        }
+                    }
+                    row(w: .fill, gap: $Studio.space.sm) {
+                        button(skin: ActionButtonSkin(), a11y_label: "Open Night Relay 2D") {
+                            on click => emit editor_open_preset("reference-game")
+                            text("Open reference-game (2D)", selectable: false)
+                        }
+                        button(skin: ActionButtonSkin(), a11y_label: "Open Relay Vault 3D") {
+                            on click => emit editor_open_preset("reference-game-3d")
+                            text("Open reference-game-3d (3D)", selectable: false)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Close confirmation modal
+        if close_modal_open {
+            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal) {
+                col(key: "close-modal", anchor: .center, skin: ModalCardSkin) {
+                    text(close_modal_title, font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
+                    text(close_modal_detail, color: $Studio.text.secondary, selectable: false)
+                    row(w: .fill, gap: $Studio.space.sm) {
+                        spacer(1fr)
+                        button(skin: ActionButtonSkin(), a11y_label: "Cancel close") {
+                            on click => emit editor_close_action("cancel")
+                            text("Cancel", selectable: false)
+                        }
+                        if close_modal_has_drafts {
+                            button(skin: ActionButtonSkin(accent: true), a11y_label: "Review in Inspector") {
+                                on click => emit editor_close_action("review_drafts")
+                                text("Review Drafts", selectable: false)
+                            }
+                        }
+                        if close_modal_has_dirty {
+                            button(skin: ActionButtonSkin(accent: true), a11y_label: "Save and Close") {
+                                on click => emit editor_close_action("save")
+                                text("Save & Close", selectable: false)
+                            }
+                        }
+                        button(skin: ActionButtonSkin(danger: true), a11y_label: "Discard and Close") {
+                            on click => emit editor_close_action("discard")
+                            text("Discard", selectable: false)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Prefab Apply confirmation modal
+        if prefab_modal_open {
+            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal) {
+                col(key: "prefab-modal", anchor: .center, skin: ModalCardSkin) {
+                    text("Apply Override to Shared Prefab", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
+                    text(prefab_modal_detail, color: $Studio.text.secondary, selectable: false)
+                    row(w: .fill, gap: $Studio.space.sm) {
+                        spacer(1fr)
+                        button(skin: ActionButtonSkin(), a11y_label: "Cancel prefab apply") {
+                            on click => emit editor_prefab_apply_confirm("cancel")
+                            text("Cancel", selectable: false)
+                        }
+                        if !prefab_modal_blocked {
+                            button(skin: ActionButtonSkin(accent: true), a11y_label: "Confirm apply to prefab") {
+                                on click => emit editor_prefab_apply_confirm("apply")
+                                text("Apply to Prefab", selectable: false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // PostPlayReview modal
+        if post_play_open {
+            stack(w: .fill, h: .fill, bg: $Studio.scrim.modal) {
+                col(key: "post-play-modal", anchor: .center, skin: ModalCardSkin) {
+                    text("Post-Play Live Changes Review", font_size: $Studio.font.size_lg, font_weight: 600, selectable: false)
+                    text(post_play_summary, color: $Studio.text.secondary, selectable: false)
+                    row(w: .fill, gap: $Studio.space.sm) {
+                        spacer(1fr)
+                        button(skin: ActionButtonSkin(), a11y_label: "Dismiss live changes") {
+                            on click => emit editor_post_play_action("dismiss")
+                            text("Dismiss", selectable: false)
+                        }
+                        button(skin: ActionButtonSkin(), a11y_label: "Review in Inspector") {
+                            on click => emit editor_post_play_action("review")
+                            text("Review in Inspector", selectable: false)
+                        }
+                        button(skin: ActionButtonSkin(accent: true), a11y_label: "Keep All Live Changes") {
+                            on click => emit editor_post_play_action("keep_all")
+                            text("Keep All Live", selectable: false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- 2. Hierarchy Outliner Pane ----
+export component HierarchyPane() {
+    col(skin: PaneRootSkin)
+        @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
+        row(skin: BarSkin) {
+            Icon(glyph: $Icons.layers, size: 14dp, color: $Studio.text.secondary, a11y: .decorative)
+            text("Hierarchy", font_weight: 600, selectable: false)
+            spacer(1fr)
+            text(hierarchy_summary, font_size: $Studio.font.size_sm, color: $Studio.text.muted, selectable: false)
+            button(key: "hierarchy-create", skin: ActionButtonSkin(), a11y_label: "Create Entity") {
+                on click => emit hierarchy_create()
+                Icon(glyph: $Icons.plus, size: 12dp, color: null, a11y: .decorative)
+            }
+            button(key: "hierarchy-delete", skin: ActionButtonSkin(), a11y_label: "Delete Selected") {
+                on click => emit hierarchy_delete()
+                Icon(glyph: $Icons.trash, size: 12dp, color: null, a11y: .decorative)
+            }
+        }
+        row(skin: SubBarSkin) {
+            text_input(
+                key: "hierarchy-search",
+                skin: SmallInputSkin,
+                value <=> hierarchy_query using .change,
+                placeholder: "Filter entities or components…",
+                a11y_label: "Search hierarchy",
+            )
+            button(
+                skin: TabChipSkin(active: hierarchy_lens_name == "spatial"),
+                a11y_label: "Spatial tree lens",
+            ) {
+                on click => emit hierarchy_lens("spatial")
+                text("Tree", font_size: $Studio.font.size_sm, selectable: false)
+            }
+            button(
+                skin: TabChipSkin(active: hierarchy_lens_name == "prefab"),
+                a11y_label: "Prefab source lens",
+            ) {
+                on click => emit hierarchy_lens("prefab")
+                text("Prefabs", font_size: $Studio.font.size_sm, selectable: false)
+            }
+        }
+        scroll_view(key: "hierarchy-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
+            col(w: .fill, pad: $Studio.space.xs, gap: 1px) {
+                for row_item in hierarchy_rows key row_item.id {
+                    row(
+                        skin: ListRowSkin(selected: row_item.selected),
+                        pad_start: 6dp + 1px * row_item.indent_px,
+                        a11y_label: row_item.label,
+                    ) {
+                        on click => emit hierarchy_select(row_item.id)
+                        if row_item.has_children {
+                            button(w: 18dp, h: 18dp, align_x: .center, align_y: .center, a11y_label: "Toggle fold") {
+                                on click => emit hierarchy_toggle_fold(row_item.id)
+                                Icon(
+                                    glyph: row_item.collapsed ? $Icons.chevron_right : $Icons.chevron_down,
+                                    size: 11dp,
+                                    color: $Studio.text.secondary,
+                                    a11y: .decorative,
+                                )
+                            }
+                        } else {
+                            spacer(18dp)
+                        }
+                        text(
+                            row_item.label,
+                            w: 1fr,
+                            truncate: true,
+                            color: row_item.inherited ? $Studio.override.bar : $Studio.text.primary,
+                            selectable: false,
+                        )
+                        if row_item.badge != "" {
+                            text(
+                                row_item.badge,
+                                font_size: $Studio.font.size_2xs,
+                                color: $Studio.text.muted,
+                                selectable: false,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- 3. Schema-Driven Inspector Pane ----
+export component InspectorPane() {
+    col(skin: PaneRootSkin)
+        @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
+        row(skin: BarSkin) {
+            Icon(glyph: $Icons.sliders, size: 14dp, color: $Studio.text.secondary, a11y: .decorative)
+            text(inspector_title, w: 1fr, font_weight: 600, truncate: true, selectable: false)
+            button(
+                key: "inspector-pin",
+                skin: TabChipSkin(active: inspector_pinned),
+                a11y_label: "Pin Inspector selection",
+            ) {
+                on click => emit inspector_pin_toggle()
+                Icon(glyph: $Icons.pin, size: 12dp, color: null, a11y: .decorative)
+            }
+            button(
+                key: "inspector-float",
+                skin: ActionButtonSkin(),
+                a11y_label: "Float or Dock Inspector",
+            ) {
+                on click => emit inspector_float_toggle()
+                row(gap: $Studio.space.xs, align_y: .center, hit: .none) {
+                    Icon(glyph: $Icons.dock_float, size: 12dp, color: null, a11y: .decorative)
+                    text(inspector_floating_label, selectable: false)
+                }
+            }
+        }
+        if inspector_single_selected {
+            row(skin: SubBarSkin) {
+                text("Name", color: $Studio.text.secondary, font_size: $Studio.font.size_sm, selectable: false)
+                text_input(
+                    key: "inspector-entity-name",
+                    skin: SmallInputSkin,
+                    value <=> inspector_entity_name using .enter,
+                    a11y_label: "Entity name",
+                ) {
+                    on submit => emit inspector_commit_name()
+                }
+            }
+        }
+        if inspector_subtitle != "" {
+            row(
+                w: .fill,
+                pad_x: $Studio.space.sm,
+                pad_y: $Studio.space.xs,
+                bg: $Studio.surface.section,
+                border_bottom_width: 1px,
+                border_bottom_color: $Studio.border.hairline,
+            ) {
+                text(inspector_subtitle, font_size: $Studio.font.size_sm, color: $Studio.text.secondary, truncate: true, selectable: false)
+            }
+        }
+        if inspector_draft_count > 0 {
+            row(
+                w: .fill,
+                pad_x: $Studio.space.sm,
+                pad_y: $Studio.space.xs,
+                gap: $Studio.space.xs,
+                align_y: .center,
+                bg: $Studio.status.info_tint,
+            ) {
+                text(
+                    f"{inspector_draft_count} pending draft(s)",
+                    w: 1fr,
+                    font_size: $Studio.font.size_sm,
+                    color: $Studio.status.info,
+                    selectable: false,
+                )
+                button(skin: ActionButtonSkin(accent: true), a11y_label: "Apply Inspector drafts") {
+                    on click => emit inspector_apply_drafts()
+                    text("Apply", selectable: false)
+                }
+                button(skin: ActionButtonSkin(), a11y_label: "Cancel Inspector drafts") {
+                    on click => emit inspector_cancel_drafts()
+                    text("Esc", selectable: false)
+                }
+            }
+        }
+        if inspector_notice != "" {
+            row(
+                w: .fill,
+                pad_x: $Studio.space.sm,
+                pad_y: $Studio.space.xs,
+                bg: $Studio.status.warning_tint,
+            ) {
+                text(inspector_notice, font_size: $Studio.font.size_sm, color: $Studio.status.warning, selectable: true)
+            }
+        }
+        scroll_view(key: "inspector-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
+            col(w: .fill, pad: $Studio.space.xs, gap: $Studio.space.xs) {
+                if len(inspector_rows) == 0 {
+                    text("Select an entity in Hierarchy or Scene View.", pad: $Studio.space.md, color: $Studio.text.muted, selectable: false)
+                }
+                for item, index in inspector_rows key item.id {
+                    if item.role == "section" {
+                        row(
+                            w: .fill,
+                            h: 26dp,
+                            pad_x: $Studio.space.sm,
+                            gap: $Studio.space.xs,
+                            align_y: .center,
+                            bg: $Studio.surface.section,
+                            radius: $Studio.radius.xs,
+                        ) {
+                            button(w: 1fr, h: .fill, align_x: .start, align_y: .center, gap: $Studio.space.xs, a11y_label: item.label) {
+                                on click => emit inspector_toggle_section(item.id)
+                                Icon(
+                                    glyph: item.expanded ? $Icons.chevron_down : $Icons.chevron_right,
+                                    size: 12dp,
+                                    color: $Studio.text.secondary,
+                                    a11y: .decorative,
+                                )
+                                text(item.label, font_weight: 600, truncate: true, selectable: false)
+                            }
+                            if item.subtitle != "" {
+                                text(item.subtitle, font_size: $Studio.font.size_2xs, color: $Studio.text.muted, selectable: false)
+                            }
+                            if item.can_remove {
+                                button(skin: ActionButtonSkin(), a11y_label: f"Remove {item.label}") {
+                                    on click => emit inspector_remove_component(item.id)
+                                    Icon(glyph: $Icons.trash, size: 11dp, color: null, a11y: .decorative)
+                                }
+                            }
+                        }
+                    } else {
+                        col(w: .fill, gap: 2px) {
+                            studio::PropertyRow(
+                                label: item.label,
+                                overridden: item.overridden,
+                                modified: item.overridden || item.has_live_diff,
+                                read_only: item.read_only,
+                                reason: item.reason,
+                                mixed: item.mixed,
+                                can_reset: item.overridden,
+                            ) {
+                                on reset => emit inspector_revert_field(item.id)
+                                fill control {
+                                    row(w: .fill, align_y: .center, gap: $Studio.space.xs) {
+                                        if item.kind == "bool" {
+                                            button(
+                                                skin: ActionButtonSkin(accent: item.bool_value && !item.mixed),
+                                                disabled: item.read_only,
+                                                a11y_label: item.label,
+                                            ) {
+                                                on click => emit inspector_toggle_bool(item.id)
+                                                text(item.mixed ? "Mixed" : (item.bool_value ? "True" : "False"), selectable: false)
+                                            }
+                                        } else if item.kind == "number" {
+                                            button(skin: ActionButtonSkin(), disabled: item.read_only, a11y_label: "Decrease") {
+                                                on click => emit inspector_nudge_dec(item.id)
+                                                text("−", selectable: false)
+                                            }
+                                            text_input(
+                                                skin: SmallInputSkin,
+                                                font_family: $Studio.font.mono,
+                                                font_numeric: .tabular,
+                                                value <=> inspector_rows[index].value_text using .enter,
+                                                placeholder: item.mixed ? "Mixed" : "",
+                                                readonly: item.read_only,
+                                                a11y_label: item.label,
+                                            )
+                                            button(skin: ActionButtonSkin(), disabled: item.read_only, a11y_label: "Increase") {
+                                                on click => emit inspector_nudge_inc(item.id)
+                                                text("+", selectable: false)
+                                            }
+                                        } else if item.kind == "color" {
+                                            frame(
+                                                w: 22dp,
+                                                h: 22dp,
+                                                bg: item.swatch_color,
+                                                border: { width: 1px, color: $Studio.border.strong },
+                                                radius: $Studio.radius.xs,
+                                            )
+                                            text_input(
+                                                skin: SmallInputSkin,
+                                                font_family: $Studio.font.mono,
+                                                font_numeric: .tabular,
+                                                value <=> inspector_rows[index].value_text using .enter,
+                                                placeholder: item.mixed ? "Mixed" : "#RRGGBBAA",
+                                                readonly: item.read_only,
+                                                a11y_label: item.label,
+                                            )
+                                        } else if item.kind == "enum" {
+                                            button(skin: ActionButtonSkin(), disabled: item.read_only, w: 1fr, a11y_label: item.label) {
+                                                on click => emit inspector_cycle_option(item.id)
+                                                text(item.mixed ? "Mixed" : item.value_text, truncate: true, selectable: false)
+                                            }
+                                        } else if item.kind == "asset" {
+                                            text(
+                                                item.mixed ? "Mixed" : item.value_text,
+                                                w: 1fr,
+                                                truncate: true,
+                                                font_family: $Studio.font.mono,
+                                                font_size: $Studio.font.size_sm,
+                                                color: $Studio.text.secondary,
+                                                selectable: false,
+                                            )
+                                            button(skin: ActionButtonSkin(), disabled: item.read_only, a11y_label: "Use selected asset") {
+                                                on click => emit inspector_assign_asset(item.id)
+                                                text("Use", selectable: false)
+                                            }
+                                        } else {
+                                            text_input(
+                                                skin: SmallInputSkin,
+                                                value <=> inspector_rows[index].value_text using .enter,
+                                                placeholder: item.mixed ? "Mixed" : "",
+                                                readonly: item.read_only,
+                                                a11y_label: item.label,
+                                            )
+                                        }
+                                        if item.can_apply_prefab {
+                                            button(skin: ActionButtonSkin(), a11y_label: "Apply to Prefab") {
+                                                on click => emit inspector_apply_prefab(item.id)
+                                                text("Apply", selectable: false)
+                                            }
+                                        }
+                                        if item.has_live_diff {
+                                            button(skin: ActionButtonSkin(accent: true), a11y_label: "Keep Live Value") {
+                                                on click => emit editor_keep_live_field(item.id)
+                                                text("K", selectable: false)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if item.has_live_diff && item.live_diff_text != "" {
+                                text(
+                                    item.live_diff_text,
+                                    pad_start: 12dp,
+                                    font_family: $Studio.font.mono,
+                                    font_size: $Studio.font.size_2xs,
+                                    color: $Studio.accent.text,
+                                    selectable: false,
+                                )
+                            }
+                        }
+                    }
+                }
+                if len(inspector_add_options) > 0 {
+                    col(
+                        w: .fill,
+                        pad_top: $Studio.space.md,
+                        gap: $Studio.space.xs,
+                        border_top_width: 1px,
+                        border_top_color: $Studio.border.subtle,
+                    ) {
+                        text("Add Component", font_size: $Studio.font.size_sm, font_weight: 600, color: $Studio.text.secondary, selectable: false)
+                        flow(w: .fill, wrap: true, gap: $Studio.space.xs) {
+                            for option in inspector_add_options key option.id {
+                                button(skin: ActionButtonSkin(), a11y_label: f"Add {option.label}") {
+                                    on click => emit inspector_add_component(option.id)
+                                    text(f"+ {option.label}", selectable: false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- 4. Asset Browser Pane ----
+export component AssetsPane() {
+    col(skin: PaneRootSkin)
+        @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
+        row(skin: BarSkin) {
+            Icon(glyph: $Icons.folder, size: 14dp, color: $Studio.text.secondary, a11y: .decorative)
+            text("Assets", font_weight: 600, selectable: false)
+            studio::Breadcrumb(items: assets_breadcrumbs, w: .fit) {
+                on select(key) => emit assets_folder(key)
+            }
+            spacer(1fr)
+            text_input(
+                key: "assets-search",
+                w: clamp(110dp, 24%, 220dp),
+                skin: SmallInputSkin,
+                value <=> assets_query using .change,
+                placeholder: "Filter assets…",
+                a11y_label: "Filter assets",
+            )
+            if assets_can_open_selected {
+                button(skin: ActionButtonSkin(accent: true), a11y_label: "Open selected asset") {
+                    on click => emit assets_open(assets_selected_key)
+                    text("Open", selectable: false)
+                }
+            }
+            if assets_can_place_selected {
+                button(skin: ActionButtonSkin(), a11y_label: "Place selected asset in Scene") {
+                    on click => emit assets_place(assets_selected_key)
+                    text("Place", selectable: false)
+                }
+            }
+            button(key: "assets-refresh", skin: ActionButtonSkin(), a11y_label: "Refresh Assets") {
+                on click => emit assets_refresh()
+                Icon(glyph: $Icons.refresh, size: 12dp, color: null, a11y: .decorative)
+            }
+        }
+        if assets_delivery_summary != "" {
+            row(skin: SubBarSkin) {
+                text(
+                    assets_delivery_summary,
+                    w: 1fr,
+                    font_family: $Studio.font.mono,
+                    font_size: $Studio.font.size_2xs,
+                    color: $Studio.text.muted,
+                    truncate: true,
+                    selectable: true,
+                )
+                text(assets_selected_label, font_size: $Studio.font.size_2xs, color: $Studio.text.secondary, selectable: false)
+            }
+        }
+        scroll_view(key: "assets-scroll", w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
+            flow(w: .fill, wrap: true, pad: $Studio.space.sm, gap: $Studio.space.sm) {
+                for asset in assets_tiles key asset.id {
+                    studio::AssetTile(
+                        asset_key: asset.id,
+                        label: asset.label,
+                        kind_label: asset.kind,
+                        selected: asset.selected,
+                        draggable: true,
+                        drag_kind: assets_drag_kind,
+                        drag_handle: asset.id,
+                        drag_preview: "self",
+                    ) {
+                        on select(key) => emit assets_select(key)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- 5. Virtualized Console & Diagnostics Pane ----
+export component ConsolePane() {
+    col(skin: PaneRootSkin)
+        @theme(apply: $env.prefers_high_contrast ? studio::studio_high_contrast : (play_active ? nara_play : nara_dark)) {
+        studio::LogConsole(
+            label: "Console",
+            count: console_count,
+            rows: console_rows,
+            severity_counts: console_severity_counts,
+            search <=> console_search,
+            info <=> console_info,
+            warning <=> console_warning,
+            error <=> console_error,
+            success <=> console_success,
+            collapse <=> console_collapse,
+            collapsible: true,
+            view_height: 1fr,
+            w: .fill,
+            h: 1fr,
+        ) {
+            on clear => emit console_clear()
+            fill tools {
+                button(key: "console-float", skin: ActionButtonSkin(), a11y_label: "Float or Dock Console") {
+                    on click => emit console_float_toggle()
+                    row(gap: $Studio.space.xs, align_y: .center, hit: .none) {
+                        Icon(glyph: $Icons.dock_float, size: 12dp, color: null, a11y: .decorative)
+                        text(console_floating_label, selectable: false)
+                    }
+                }
+            }
+        }
+    }
+}

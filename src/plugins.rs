@@ -81,7 +81,7 @@ impl DefaultPlugins {
     }
 
     /// Drives the game without opening a window, installing GPU render plugins, or opening a
-    /// physical audio device. Use [`Self::offscreen`] when driving [`OffscreenRunner`].
+    /// physical audio device. Use [`Self::offscreen`] when driving `OffscreenRunner`.
     pub const fn headless() -> Self {
         Self {
             #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]

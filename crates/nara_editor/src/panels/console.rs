@@ -1,0 +1,168 @@
+use fret_core::UiValue;
+use fret_data::DataStore;
+use nara_core::DiagnosticSeverity;
+
+use super::{get_bool, get_str, list, obj, set_bool, set_str, set_value};
+use crate::workspace::Workspace;
+
+const MAX_CONSOLE_ROWS: usize = 250;
+
+#[derive(Default)]
+pub struct ConsolePanel {
+    last_revision: u64,
+    last_search: String,
+    last_filters: [bool; 4],
+    last_floating: bool,
+}
+
+impl ConsolePanel {
+    pub fn seed(store: &mut DataStore) {
+        set_str(store, "nara.console.count", "0 entries");
+        set_value(store, "nara.console.rows", list([]));
+        set_value(
+            store,
+            "nara.console.severity_counts",
+            severity_counts(0, 0, 0, 0),
+        );
+        set_str(store, "nara.console.search", "");
+        set_bool(store, "nara.console.info", true);
+        set_bool(store, "nara.console.warning", true);
+        set_bool(store, "nara.console.error", true);
+        set_bool(store, "nara.console.success", true);
+        set_bool(store, "nara.console.collapse", false);
+        set_str(store, "nara.console.floating_label", "Float");
+    }
+
+    pub fn sync(
+        &mut self,
+        store: &mut DataStore,
+        workspace: &Workspace,
+        floating: bool,
+        force: bool,
+    ) {
+        let revision = workspace.console.revision();
+        let entries = workspace.console.entries();
+        let search = get_str(store, "nara.console.search")
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let show_info = get_bool(store, "nara.console.info").unwrap_or(true);
+        let show_warn = get_bool(store, "nara.console.warning").unwrap_or(true);
+        let show_err = get_bool(store, "nara.console.error").unwrap_or(true);
+        let collapse = get_bool(store, "nara.console.collapse").unwrap_or(false);
+        let filters = [show_info, show_warn, show_err, collapse];
+        if !force
+            && self.last_revision == revision
+            && self.last_search == search
+            && self.last_filters == filters
+            && self.last_floating == floating
+        {
+            return;
+        }
+        self.last_revision = revision;
+        self.last_search = search.clone();
+        self.last_filters = filters;
+        self.last_floating = floating;
+
+        set_str(
+            store,
+            "nara.console.floating_label",
+            if floating { "Dock" } else { "Float" },
+        );
+
+        let mut info = 0i64;
+        let mut warn = 0i64;
+        let mut err = 0i64;
+        let mut filtered: Vec<(u64, u64, &str, String, i64)> = Vec::new();
+
+        for (offset, entry) in entries.iter().enumerate() {
+            let detail = entry
+                .location
+                .as_ref()
+                .map(|loc| match loc.line_column {
+                    Some((line, column)) => format!("{}:{line}:{column}", loc.path.display()),
+                    None => loc.path.display().to_string(),
+                })
+                .unwrap_or_default();
+            if !search.is_empty()
+                && !entry.message.to_lowercase().contains(&search)
+                && !detail.to_lowercase().contains(&search)
+            {
+                continue;
+            }
+            // LogSeverity enum ordinals in @fret_ui/studio/components/log_console.fret:
+            // Info = 0, Warning = 1, Error = 2, Success = 3.
+            let (level, enabled) = match entry.severity {
+                DiagnosticSeverity::Info => {
+                    info += 1;
+                    (0u64, show_info)
+                }
+                DiagnosticSeverity::Warning => {
+                    warn += 1;
+                    (1u64, show_warn)
+                }
+                DiagnosticSeverity::Error => {
+                    err += 1;
+                    (2u64, show_err)
+                }
+            };
+            if !enabled {
+                continue;
+            }
+            if collapse
+                && let Some(prev) = filtered.last_mut()
+                && prev.1 == level
+                && prev.2 == entry.message.as_str()
+                && prev.3 == detail
+            {
+                prev.4 += 1;
+                continue;
+            }
+            filtered.push((
+                (offset + 1) as u64,
+                level,
+                entry.message.as_str(),
+                detail,
+                1,
+            ));
+        }
+
+        let start = filtered.len().saturating_sub(MAX_CONSOLE_ROWS);
+        let rows: Vec<UiValue> = filtered[start..]
+            .iter()
+            .map(|(id, level, message, detail, repeats)| {
+                obj([
+                    ("id", UiValue::U64(*id)),
+                    ("time", format!("#{id:04}").into()),
+                    ("level", UiValue::U64(*level)),
+                    ("level_label", UiValue::Null),
+                    ("message", (*message).into()),
+                    ("repeats", UiValue::I64(*repeats)),
+                    ("detail", detail.as_str().into()),
+                ])
+            })
+            .collect();
+
+        set_str(
+            store,
+            "nara.console.count",
+            format!("{} entries", entries.len()),
+        );
+        set_value(
+            store,
+            "nara.console.severity_counts",
+            severity_counts(info, warn, err, 0),
+        );
+        set_value(store, "nara.console.rows", list(rows));
+    }
+}
+
+fn severity_counts(info: i64, warning: i64, error: i64, success: i64) -> UiValue {
+    let bucket = |n: i64| obj([("raw", UiValue::I64(n)), ("groups", UiValue::I64(n))]);
+    obj([
+        ("info", bucket(info)),
+        ("warning", bucket(warning)),
+        ("error", bucket(error)),
+        ("success", bucket(success)),
+    ])
+}

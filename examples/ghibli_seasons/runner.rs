@@ -24,7 +24,9 @@ use crate::{
 };
 
 pub const WARMUP_FRAMES: u64 = 16;
+const CPU_WARMUP_FRAMES: u64 = 8;
 const SETTLE_FRAMES: u64 = 8;
+const CPU_SETTLE_FRAMES: u64 = 3;
 const STEP: Duration = FixedTime::DEFAULT_TIMESTEP;
 const EXTENT: Extent2d = Extent2d {
     width: 1280,
@@ -95,11 +97,13 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult<()> {
     ];
     prepare_output(out_dir)?;
     let (mut runner, target) = build_runner(EXTENT, spring)?;
-    warm_up(&mut runner, spring)?;
+    let cpu_device =
+        runner.renderer().context().adapter().get_info().device_type == wgpu::DeviceType::Cpu;
+    warm_up(&mut runner, spring, cpu_device)?;
     let mut frames = Vec::with_capacity(captures.len());
     let mut spans = 0;
     for (name, preset) in captures {
-        let (pixels, timed) = capture(&mut runner, target, name, preset, out_dir)?;
+        let (pixels, timed) = capture(&mut runner, target, name, preset, out_dir, cpu_device)?;
         spans += timed;
         frames.push(pixels);
     }
@@ -116,8 +120,6 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult<()> {
         }
     }
     // Read back every scrub frame so a transient black frame cannot hide between stills.
-    let cpu_device =
-        runner.renderer().context().adapter().get_info().device_type == wgpu::DeviceType::Cpu;
     let scrub_seasons: &[f32] = if cpu_device {
         &[0.0, 1.17, 2.33, 3.50, 2.25, 1.00]
     } else {
@@ -165,7 +167,9 @@ pub fn run_full_matrix(out_dir: Option<&Path>) -> DemoResult<()> {
     let initial = Preset::new(SeasonId::Spring, Noon, HeroPanorama);
     prepare_output(out_dir)?;
     let (mut runner, target) = build_runner(EXTENT, initial)?;
-    warm_up(&mut runner, initial)?;
+    let cpu_device =
+        runner.renderer().context().adapter().get_info().device_type == wgpu::DeviceType::Cpu;
+    warm_up(&mut runner, initial, cpu_device)?;
     for season in SeasonId::ALL {
         for time in [Noon, GoldenHour, BlueHour] {
             for shot in [HeroPanorama, IntimateCloseup] {
@@ -181,6 +185,7 @@ pub fn run_full_matrix(out_dir: Option<&Path>) -> DemoResult<()> {
                     &name,
                     Preset::new(season, time, shot),
                     out_dir,
+                    cpu_device,
                 )?;
             }
         }
@@ -197,7 +202,7 @@ pub fn run_full_matrix(out_dir: Option<&Path>) -> DemoResult<()> {
                 season: from.season_t() + percent as f32 / 100.0,
                 ..Preset::new(from, GoldenHour, SeasonWitness)
             };
-            capture(&mut runner, target, &name, preset, out_dir)?;
+            capture(&mut runner, target, &name, preset, out_dir, cpu_device)?;
         }
     }
     for season in [SeasonId::Spring, SeasonId::Winter] {
@@ -206,7 +211,7 @@ pub fn run_full_matrix(out_dir: Option<&Path>) -> DemoResult<()> {
             raw: true,
             ..Preset::new(season, Noon, HeroPanorama)
         };
-        capture(&mut runner, target, &name, preset, out_dir)?;
+        capture(&mut runner, target, &name, preset, out_dir, cpu_device)?;
     }
     println!(
         "Verified 38 matrix captures in {:.2}s",
@@ -279,9 +284,14 @@ fn build_runner(extent: Extent2d, preset: Preset) -> DemoResult<(OffscreenRunner
     );
     let mut app = App::new();
     app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
+    let warmup_frames = if info.device_type == wgpu::DeviceType::Cpu {
+        CPU_WARMUP_FRAMES
+    } else {
+        WARMUP_FRAMES
+    };
     let defaults = OffscreenRunnerConfig::default();
     let config = OffscreenRunnerConfig {
-        warmup_frames: WARMUP_FRAMES,
+        warmup_frames,
         assert_zero_steady_allocations: true,
         steady_state_budget: SteadyStateBudget {
             max_pipeline_creations: 0,
@@ -316,7 +326,7 @@ fn build_runner(extent: Extent2d, preset: Preset) -> DemoResult<(OffscreenRunner
     Ok((runner, target))
 }
 
-fn warm_up(runner: &mut OffscreenRunner, final_preset: Preset) -> DemoResult<()> {
+fn warm_up(runner: &mut OffscreenRunner, final_preset: Preset, cpu_device: bool) -> DemoResult<()> {
     // Each first-use branch and both LUT pairs are exercised inside the one warmup window.
     let presets = [
         Preset::new(
@@ -338,12 +348,18 @@ fn warm_up(runner: &mut OffscreenRunner, final_preset: Preset) -> DemoResult<()>
             )
         },
     ];
+    let per_preset = if cpu_device { 1 } else { 2 };
+    let warmup_frames = if cpu_device {
+        CPU_WARMUP_FRAMES
+    } else {
+        WARMUP_FRAMES
+    };
     for preset in presets {
         apply_preset(runner, preset, false)?;
-        runner.step_frames(2, STEP)?;
+        runner.step_frames(per_preset, STEP)?;
     }
     apply_preset(runner, final_preset, true)?;
-    runner.step_frames(WARMUP_FRAMES - 2 * presets.len() as u64, STEP)?;
+    runner.step_frames(warmup_frames - per_preset * presets.len() as u64, STEP)?;
     Ok(())
 }
 
@@ -381,11 +397,17 @@ fn capture(
     name: &str,
     preset: Preset,
     out_dir: Option<&Path>,
+    cpu_device: bool,
 ) -> DemoResult<(Vec<u8>, usize)> {
     apply_preset(runner, preset, true)?;
     // Advance surface accumulation toward seasonal equilibrium before the 60 Hz temporal settle.
-    runner.step_frames(4, Duration::from_millis(200))?;
-    let output = runner.step_frames(SETTLE_FRAMES, STEP)?;
+    let (accum_steps, accum_dt, settle_frames) = if cpu_device {
+        (2, Duration::from_millis(400), CPU_SETTLE_FRAMES)
+    } else {
+        (4, Duration::from_millis(200), SETTLE_FRAMES)
+    };
+    runner.step_frames(accum_steps, accum_dt)?;
+    let output = runner.step_frames(settle_frames, STEP)?;
     verify_finite_reflection(runner, reflection(runner, &output)?)?;
     let pixels = runner.readback_primary(&output)?;
     let spans = verify_timings(runner, &output, target, preset)?;

@@ -118,8 +118,9 @@ cargo run --locked --example platformer_demo --no-default-features --features 2d
   `shot`, `replay`, `ui compile`, and `mcp serve`.
 - `nara_ui` mounts hostless Fret `.fretb` documents (`UiDocument::from_fretb`, `UiOverlay`,
   `UiLivePreviewMode::Live`) as screen HUDs, offscreen images, and interactive ECS `WorldUi3d`
-  panels sharing the game's input routing and WGPU device. The native Open-GPUI editor provides a
-  WGPU scene view, dockable panels, schema editing, and supervised Play.
+  panels sharing the game's input routing and WGPU device. The native `fret-host` + `dockspace`
+  editor provides a zero-copy WGPU scene view, dockable/floating panels, schema editing, and
+  supervised Play directly from the main workspace.
 
 ## Platform Support Matrix
 
@@ -300,7 +301,7 @@ cargo run --locked --example game_ui --features desktop-winit,debug-hud,audio-de
 ```
 
 Follow the [native editor guide](docs/guides/native-editor.md) to edit Night Relay and play the
-current edit using a sibling Open-GPUI checkout.
+current edit directly from the workspace (`cargo run --locked -p nara_editor -- --project reference-game`).
 
 ### Cook features
 
@@ -449,7 +450,7 @@ cargo run --locked --example game_ui --features desktop-winit,debug-hud,audio --
 - `crates/` contains engine modules and native adapters.
 - `src/` contains the game facade.
 - `reference-game/` and `reference-game-3d/` contain Night Relay and Relay Vault.
-- `examples/game_ui/` demonstrates Fret game UI. `examples/shared-viewport/` demonstrates shared GPU hosting.
+- `examples/game_ui/` demonstrates Fret game UI. `crates/nara_editor/` hosts the native `fret-host` + `dockspace` editor.
 - [`docs/guides/`](docs/guides/) contains game and editor guides.
 - [`docs/architecture/`](docs/architecture/overview.md) contains the architecture overview and accepted ADRs.
 - The [unified engine roadmap](docs/plans/v0.1.0-unified-engine-master-plan.md) contains the active milestone gates.

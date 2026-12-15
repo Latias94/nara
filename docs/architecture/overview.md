@@ -15,9 +15,8 @@ preserves earlier results.
   `reference-game-3d` (Relay Vault) exercises skinned PBR models, navigation, fixed-step physics,
   spatial audio, Snapshot Play, and standalone export.
 - **Native editor** owns visual authoring and launches Play as a supervised standalone game process.
-  The current Open-GPUI Mode A shell shares one WGPU device with Nara's viewport and stays frozen
-  until M15B. The accepted replacement is `fret-host` with direct `dockspace` integration and
-  `fret-ui-studio`, gated by upstream Fret Plan 13 and M15A qualification.
+  `nara_editor` runs directly on `fret-host` + `dockspace` `0.4.2` + `fret-ui-assets` (`@fret_ui/studio`),
+  sharing one WGPU device with Nara's live zero-copy viewport with zero sibling checkouts.
 
 ## Four-Repo Ecosystem
 
@@ -25,8 +24,8 @@ preserves earlier results.
 | --- | --- |
 | `nara` | Engine, CLI, editor workflow, and both reference games. Rust Edition 2024 with MSRV `1.100.0`. |
 | `baozi` | Authoring-only GLB, glTF, OBJ, PLY, and STL import through `nara_import_baozi`. The crates.io `0.2` dependency resolves to `0.2.2`. |
-| `dockspace` | Crates.io `0.1.0` docking model and session engine. The M15B shell uses it directly through `fret-host`. |
-| `fret` | Retained game UI through hostless `fret-base` and its companion crates, pinned together at `56bd932db0e80865a70105b5b4e741db141e17be`. M15B uses a native host after upstream qualification. |
+| `dockspace` | Crates.io `0.4.2` docking model and session engine integrated directly by `fret-host` in `nara_editor`. |
+| `fret` | Retained game UI (`fret-base`) and native editor host (`fret-host` + `fret-ui-assets`), pinned together at `56bd932db0e80865a70105b5b4e741db141e17be`. |
 
 ## Workspace Ownership
 
@@ -39,15 +38,13 @@ preserves earlier results.
 | Rendering and UI | `nara_render_core` owns the device, graphs, caches, captured frames, HDR, and leases. `nara_render_2d` and `nara_render_3d` own their cameras, materials, and draw passes. `nara_camera_rig` owns 2D and 3D tracking, virtual cameras, and viewport-scoped controls. Each renderer consumes camera shot overrides. `nara_picking` owns both dimensions' scene queries and uses CPU snapshots of submitted sprites and meshes from `nara_render_core`. Both crates exclude GPU and native-window backends. `nara_material_derive` supplies typed material layouts. `nara_ui` connects retained Fret UI to ECS, assets, input, and render targets. |
 | Game facade | Root `nara` exposes `DefaultPlugins` and `prelude`. The boundary check measures `src/` against a 1,500-line target. |
 | Workflow and verification | `nara_manifest` owns `nara.toml`, project paths, and bitmask labels. `nara_cook` owns Schema discovery, source preview, Cook, and Export. `nara_bake_lighting` owns CPU lightmap and irradiance probe baking. `nara_project` coordinates project creation, inspection, supervised Play, MCP, capture, and replay. `nara_cli` builds the `nara` binary. `nara_shot` builds the `nara-shot` GPU helper from `tools/nara_shot`. `nara_editor_ipc` owns the editor control transport, and `nara_dev_protocol` owns the development channel and verification DTOs. `nara_import_baozi` adapts Baozi. |
-| Editor | `nara_editor_core` owns editing, selection, gestures, Undo, drafts, and registry. `nara_editor_gizmo` draws world-space overlays. The frozen `nara_editor` hosts the shell and `nara_editor_viewport` supplies leased viewport textures. |
+| Editor | `nara_editor_core` owns editing, selection, gestures, Undo, drafts, and registry. `nara_editor_gizmo` draws world-space overlays. `nara_editor` hosts the `fret-host` + `dockspace` workbench and zero-copy shared-GPU viewport directly inside the main workspace. |
 
-Dependencies point inward toward the headless core. The current editor's two crates build in a
-standalone workspace. `nara_render_data` sits above `nara_scene` and stays excluded from
-`headless`. `nara_scene_data` owns the shared prefab target bindings. `nara_camera_rig` reads
-timeline cuts from `nara_animation`. Cook can use Spade to bake animation blend spaces, and
-`nara_animation/runtime` loads them without Spade or RON.
-See the [Open-GPUI package table](../plans/v2-refactor-master-plan.md#open-gpui-packages) for the
-six framework packages and the [integration notes](baozi-and-fret-integration.md) for Baozi and Fret.
+Dependencies point inward toward the headless core. `nara_render_data` sits above `nara_scene` and
+stays excluded from `headless`. `nara_scene_data` owns the shared prefab target bindings.
+`nara_camera_rig` reads timeline cuts from `nara_animation`. Cook can use Spade to bake animation
+blend spaces, and `nara_animation/runtime` loads them without Spade or RON.
+See the [integration notes](baozi-and-fret-integration.md) for Baozi and Fret.
 
 `headless,physics-2d` and `headless,physics-3d` run fixed-step Rapier without input, windows, or
 rendering. Add `replay` for fixed input recording and playback. `DefaultPlugins` builds its bridges

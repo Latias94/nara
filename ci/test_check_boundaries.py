@@ -780,7 +780,7 @@ class Dev3dGraphTests(unittest.TestCase):
 
     def test_rejects_authoring_packages_in_the_dev_graph(self):
         for package in (
-            "nara_editor", "nara_editor_core", "nara_editor_viewport", "nara_project",
+            "nara_editor", "nara_editor_core", "nara_project",
             "dockspace", "baozi", "nara_import_baozi", "fret-host",
         ):
             with self.subTest(package=package):

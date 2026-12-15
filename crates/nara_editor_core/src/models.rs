@@ -146,6 +146,7 @@ impl HierarchyModel {
 pub struct ConsoleModel {
     entries: VecDeque<Diagnostic>,
     capacity: usize,
+    revision: u64,
 }
 
 impl Default for ConsoleModel {
@@ -159,11 +160,16 @@ impl ConsoleModel {
         Self {
             entries: VecDeque::new(),
             capacity,
+            revision: 0,
         }
     }
 
     pub fn entries(&self) -> &VecDeque<Diagnostic> {
         &self.entries
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn push(&mut self, entry: Diagnostic) {
@@ -174,6 +180,7 @@ impl ConsoleModel {
             self.entries.pop_front();
         }
         self.entries.push_back(entry);
+        self.revision = self.revision.saturating_add(1);
     }
 
     pub fn line(&mut self, severity: DiagnosticSeverity, message: impl Into<String>) {
@@ -186,6 +193,9 @@ impl ConsoleModel {
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        if !self.entries.is_empty() {
+            self.entries.clear();
+            self.revision = self.revision.saturating_add(1);
+        }
     }
 }

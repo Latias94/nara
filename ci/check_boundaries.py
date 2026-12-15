@@ -13,10 +13,8 @@ import tomllib
 
 LOCKFILES = (
     "Cargo.lock",
-    "crates/nara_editor/Cargo.lock",
     "reference-game/Cargo.lock",
     "reference-game-3d/Cargo.lock",
-    "examples/shared-viewport/Cargo.lock",
 )
 FRET_REVISION = "56bd932db0e80865a70105b5b4e741db141e17be"
 FRET_SOURCE = f"git+https://github.com/fret-ui/fret?rev={FRET_REVISION}#{FRET_REVISION}"
@@ -566,6 +564,10 @@ def check_locked_versions():
         with Path(path).open("rb") as locked:
             entries = tomllib.load(locked)["package"]
         for entry in entries:
+            if re.match(r"^(?:open[-_]gpui|gpui|dear[-_]imgui)(?:[-_]|$)", entry["name"]):
+                raise SystemExit(
+                    f"{path} resolves retired UI toolkit package {entry['name']}"
+                )
             if entry["name"].startswith("fret-") and entry.get("source") != FRET_SOURCE:
                 raise SystemExit(
                     f"{path} resolves {entry['name']} from {entry.get('source')!r}, expected {FRET_SOURCE}"
@@ -693,12 +695,15 @@ def check_source_size(root=Path(".")):
         if total <= limit:
             continue
         unit_tests = rust_test_lines(sources)
+        production = total - unit_tests
+        if production <= limit:
+            continue
         integration_tests = sum(
             len(source.splitlines()) for source in read_rust_sources(root / package / "tests").values()
         )
         location = source.as_posix() if package.name else "root src"
-        print(f"Warning: {location} has {total:,} Rust lines, above the {limit:,}-line target")
-        print(f"  Estimated {total - unit_tests:,} production and {unit_tests:,} test lines in src/.")
+        print(f"Warning: {location} has {production:,} estimated production Rust lines ({total:,} total), above the {limit:,}-line target")
+        print(f"  Estimated {production:,} production and {unit_tests:,} test lines in src/.")
         print(f"  The tests/ directory has {integration_tests:,} additional Rust lines.")
 
 
@@ -830,9 +835,6 @@ def main(argv=None):
             check_play_features("-p", package, *desktop, *target)
             check_runtime_wesl(package, *desktop, *target)
         check_play_features(*manifest, "--features", "editor-play", development=True)
-    check_runtime_wesl(
-        "nara-shared-viewport", "--manifest-path", "examples/shared-viewport/Cargo.toml", "--all-features",
-    )
     check_dependencies(
         "nara", re.compile(rf"{SHIPPING_BANS.pattern}|{RUNTIME_WESL.pattern}"),
         "--no-default-features", "--features", "desktop-winit,debug-hud,audio-device,gamepad", edges="normal",
@@ -879,13 +881,19 @@ def main(argv=None):
     check_renderer_boundaries()
     check_dependencies(
         "nara_editor_core",
-        re.compile(rf"{EDITOR_PACKAGE_PATTERN}|(?:wgpu|winit|dockspace)(?:[-_]|$)"),
+        re.compile(rf"{EDITOR_PACKAGE_PATTERN}|(?:wgpu|winit|dockspace|fret[-_]host|fret[-_]ui[-_]assets)(?:[-_]|$)"),
         "--all-features", allowed=("nara_editor_ipc",),
     )
     check_dependencies(
         "nara_editor_gizmo",
-        re.compile(rf"{EDITOR_PACKAGE_PATTERN}|(?:winit|dockspace)(?:[-_]|$)"),
+        re.compile(rf"{EDITOR_PACKAGE_PATTERN}|(?:winit|dockspace|fret[-_]host|fret[-_]ui[-_]assets)(?:[-_]|$)"),
         "--all-features",
+    )
+    check_dependencies(
+        "nara_editor",
+        re.compile(r"(?:open[-_]gpui|gpui|dear[-_]imgui)(?:[-_]|$)"),
+        "--all-features",
+        required=("fret-host", "fret-dockspace", "fret-ui-assets", "dockspace"),
     )
     editor_packages = re.compile(EDITOR_PACKAGE_PATTERN)
     for manifest in sorted(Path("crates").glob("nara_*/Cargo.toml")):

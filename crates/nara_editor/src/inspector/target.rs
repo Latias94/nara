@@ -18,23 +18,14 @@ pub(super) struct Selection {
 }
 
 impl Selection {
-    pub fn new(session: &EditorSession) -> Self {
+    pub fn for_entities(session: &EditorSession, entities: &[EntityUuid]) -> Self {
         Self {
             document: session.document().scene().id,
-            targets: session.selection().entities().to_vec(),
+            targets: entities.to_vec(),
         }
     }
 
-    pub fn matches(&self, session: &EditorSession) -> bool {
-        self.document == session.document().scene().id
-            && self.targets == session.selection().entities()
-    }
-
-    pub fn exists_in(&self, session: &EditorSession) -> bool {
-        self.present_rows(session).is_some()
-    }
-
-    fn present_rows<'session>(
+    pub fn present_rows<'session>(
         &self,
         session: &'session EditorSession,
     ) -> Option<Vec<&'session SceneEntity>> {
@@ -55,9 +46,6 @@ impl Selection {
         &self,
         session: &'session EditorSession,
     ) -> Option<Vec<&'session SceneEntity>> {
-        if !self.matches(session) {
-            return None;
-        }
         self.present_rows(session)
     }
 
@@ -124,14 +112,6 @@ impl FieldTarget {
         row.components
             .get(&self.key.component)
             .filter(|record| record.version() == self.version && record.value().is_some())
-    }
-
-    pub fn is_eligible(&self, session: &EditorSession) -> bool {
-        self.live_field(session).is_some()
-            && self
-                .selection
-                .present_rows(session)
-                .is_some_and(|rows| rows.into_iter().all(|row| self.live_record(row).is_some()))
     }
 
     pub fn command(

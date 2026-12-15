@@ -14,9 +14,6 @@ categories = ["game-engines", "rendering"]
 resolver = "3"
 default-members = ["."]
 exclude = [
-    "crates/nara_editor",
-    "crates/nara_editor_viewport",
-    "examples/shared-viewport",
     "reference-game",
     "reference-game-3d",
     "vendor/winit",
@@ -35,6 +32,7 @@ members = [
     "crates/nara_dev_protocol",
     "crates/nara_ecs",
     "crates/nara_ecs_derive",
+    "crates/nara_editor",
     "crates/nara_editor_core",
     "crates/nara_editor_gizmo",
     "crates/nara_editor_ipc",
@@ -91,6 +89,7 @@ nara_dev_protocol = { version = "0.1.0", path = "crates/nara_dev_protocol" }
 nara_ecs = { version = "0.1.0", path = "crates/nara_ecs" }
 nara_ecs_derive = { version = "0.1.0", path = "crates/nara_ecs_derive" }
 nara_editor_core = { version = "0.1.0", path = "crates/nara_editor_core" }
+nara_editor_gizmo = { version = "0.1.0", path = "crates/nara_editor_gizmo" }
 nara_editor_ipc = { version = "0.1.0", path = "crates/nara_editor_ipc" }
 nara_import_baozi = { version = "0.1.0", path = "crates/nara_import_baozi" }
 nara_input = { version = "0.1.0", path = "crates/nara_input" }
@@ -124,6 +123,7 @@ nara_vfx_3d = { version = "0.1.0", path = "crates/nara_vfx_3d", default-features
 nara_window = { version = "0.1.0", path = "crates/nara_window" }
 nara_world_3d = { version = "0.1.0", path = "crates/nara_world_3d", default-features = false }
 
+anyhow = "1"
 bevy_ecs = { version = "=0.20.1", default-features = false, features = ["std"] }
 bevy_platform = { version = "=0.20.1", default-features = false }
 bevy_tasks = { version = "=0.20.1", default-features = false }
@@ -131,6 +131,7 @@ bevy_ecs_macro_logic = "=0.20.1"
 bevy_macro_utils = "=0.20.1"
 blake3 = "1"
 bytemuck = { version = "1", features = ["derive"] }
+dockspace = "0.4.1"
 encase = "=0.13.0"
 fret-a11y = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "56bd932db0e80865a70105b5b4e741db141e17be" }
 fret-base = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "56bd932db0e80865a70105b5b4e741db141e17be" }
@@ -138,8 +139,11 @@ fret-compiler = { version = "0.1.0", git = "https://github.com/fret-ui/fret", re
 fret-core = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "56bd932db0e80865a70105b5b4e741db141e17be", features = ["complex-scripts"] }
 fret-data = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "56bd932db0e80865a70105b5b4e741db141e17be" }
 fret-devtools = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "56bd932db0e80865a70105b5b4e741db141e17be" }
+fret-dockspace = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "56bd932db0e80865a70105b5b4e741db141e17be" }
+fret-host = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "56bd932db0e80865a70105b5b4e741db141e17be" }
 fret-render = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "56bd932db0e80865a70105b5b4e741db141e17be" }
 fret-syntax = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "56bd932db0e80865a70105b5b4e741db141e17be" }
+fret-ui-assets = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "56bd932db0e80865a70105b5b4e741db141e17be" }
 fret-wgpu = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "56bd932db0e80865a70105b5b4e741db141e17be" }
 glam = { version = "0.34", features = ["serde"] }
 bitflags = "2"

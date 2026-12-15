@@ -813,8 +813,7 @@ fn saving_a_source_requires_a_nested_prefab_repair_for_an_unchanged_saved_consum
 }
 
 #[test]
-#[allow(deprecated)]
-fn background_snapshot_cannot_save_or_apply_to_prefab_outside_the_workspace() {
+fn background_snapshot_cannot_save_outside_the_workspace() {
     let folder = tempfile::tempdir().unwrap();
     let mut fixture = Fixture::new(Some(folder.path()));
     let edit = fixture.override_first(&[10, 11]);
@@ -829,18 +828,6 @@ fn background_snapshot_cannot_save_or_apply_to_prefab_outside_the_workspace() {
             .to_owned()
     });
     let before = files.each_ref().map(|path| fs::read(path).unwrap());
-    let mut snapshot = fixture
-        .workspace
-        .session(fixture.first)
-        .unwrap()
-        .snapshot_for_background()
-        .unwrap();
-    assert!(matches!(
-        snapshot.apply_to_prefab(&edit, |_, _, _| -> Result<(), &str> {
-            panic!("publisher reached")
-        }),
-        Err(EditorError::WorkspaceManagedDocument)
-    ));
     let plan = fixture
         .workspace
         .prepare_prefab_apply(fixture.first, &edit)

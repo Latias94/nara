@@ -7,6 +7,10 @@ unmaintained = "all"
 ignore = [
     # Winit's Wayland decorations pull in ab_glyph / owned_ttf_parser.
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser is transitive through Winit's Wayland decorations and has no maintained compatible release" },
+    # Linux D-Bus/AT-SPI crates (atspi 0.29 / zbus 5 via fret-host/accesskit_unix) still depend on standalone zvariant/zbus_names before zbus 6 adoption.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant 5 is transitive through Linux zbus 5 / accesskit_unix in fret-host with no compatible release yet" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names 4 is transitive through Linux zbus 5 / accesskit_unix in fret-host with no compatible release yet" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5 is transitive through Linux zbus 5 / accesskit_unix in fret-host with no compatible release yet" },
 ]
 
 [licenses]
@@ -30,8 +34,8 @@ multiple-versions = "warn"
 wildcards = "deny"
 # Allow unversioned local paths for private packages and dev-dependencies.
 allow-wildcard-paths = true
-# Runtime-profile-only dependency bans are enforced by ci/check_boundaries.py.
-deny = [{ crate = "dockspace" }]
+# Runtime-profile-only dependency bans (including dockspace and fret-host) are enforced by ci/check_boundaries.py.
+deny = []
 
 [sources]
 unknown-registry = "deny"
