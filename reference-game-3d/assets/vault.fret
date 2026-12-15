@@ -36,8 +36,6 @@ computed pulse: String = open ? "Sent" : (phase == "charge" ? (pulse_in_flight =
 
 computed gate: String = open ? "OPEN" : (phase == "charge" ? "CHARGE" : "LOCKED")
 
-computed signal: Color = open ? $Palette.green : (phase == "charge" ? $Palette.cyan : $Palette.amber)
-
 action resume() = "vault.resume"
 
 action restart() = "vault.restart"
@@ -269,6 +267,7 @@ export component VaultHud() {
 }
 
 export component GateTerminal() {
+    computed signal: Color = open ? $Palette.green : (phase == "charge" ? $Palette.cyan : $Palette.amber)
     col(skin: TerminalSkin, key: "terminal") {
         frame(skin: TerminalAccentSkin, bg: signal)
         text("RELAY GATE", skin: TerminalTitleSkin)

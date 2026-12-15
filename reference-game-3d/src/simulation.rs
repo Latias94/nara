@@ -93,9 +93,9 @@ const LEFT: &str = "move-left";
 const RIGHT: &str = "move-right";
 const JUMP: &str = "jump";
 const FIRE: &str = "fire";
-const TERMINAL: &str = "terminal";
-const PAUSE: &str = "pause";
-const RESTART: &str = "restart";
+pub(crate) const TERMINAL: &str = "terminal";
+pub(crate) const PAUSE: &str = "pause";
+pub(crate) const RESTART: &str = "restart";
 const PRESS_ACTIONS: [&str; 5] = [JUMP, FIRE, TERMINAL, PAUSE, RESTART];
 
 const SOLID: u32 = 1 << 0;

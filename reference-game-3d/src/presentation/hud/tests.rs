@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use nara::{
-    ecs::bevy_ecs::message::{MessageCursor, Messages},
-    input::ButtonInput,
+    ecs::bevy_ecs::message::Messages,
+    input::{ButtonInput, FixedActionState},
     ui::core::{InputEvent, PointerButton, PointerId, layout::ViewportMetrics},
 };
 
@@ -14,19 +14,6 @@ fn mounted() -> App {
     install(&mut app, RenderTarget::PrimaryWindow).unwrap();
     app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
     app
-}
-
-fn read_keys(
-    app: &App,
-    cursor: &mut MessageCursor<InputEdge>,
-) -> Vec<(KeyCode, ButtonTransitionPhase)> {
-    cursor
-        .read(app.world().resource::<Messages<InputEdge>>())
-        .filter_map(|edge| match edge.kind {
-            InputEdgeKind::Key { key, phase } => Some((key, phase)),
-            _ => None,
-        })
-        .collect()
 }
 
 fn click_terminal(app: &mut App) {
@@ -59,9 +46,7 @@ fn click_terminal(app: &mut App) {
 }
 
 #[test]
-fn terminal_button_only_queues_key_f_while_charged_and_unpaused() {
-    use ButtonTransitionPhase::{Pressed, Released};
-
+fn terminal_button_only_pulses_terminal_action_while_charged_and_unpaused() {
     for (phase, paused) in [
         (Phase::FindCell, false),
         (Phase::ChargeGate, true),
@@ -77,15 +62,23 @@ fn terminal_button_only_queues_key_f_while_charged_and_unpaused() {
         click_terminal(&mut app);
         app.update_with_delta(Duration::ZERO).unwrap();
 
-        let mut keys = app.world().resource::<Messages<InputEdge>>().get_cursor();
+        assert!(
+            !app.world()
+                .resource::<ButtonInput<KeyCode>>()
+                .pressed(KeyCode::KeyF),
+            "UI virtual action pulses must not synthesize physical keyboard keys"
+        );
         if phase != Phase::ChargeGate || paused {
+            app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
             assert!(
-                read_keys(&app, &mut keys).is_empty(),
+                !app.world()
+                    .resource::<FixedActionState>()
+                    .just_pressed(TERMINAL),
                 "{phase:?}, paused={paused}"
             );
+            assert_eq!(app.world().resource::<Run>().phase, phase);
             continue;
         }
-        assert_eq!(read_keys(&app, &mut keys), [(KeyCode::KeyF, Pressed)]);
 
         let mut trigger = app
             .world()
@@ -95,22 +88,15 @@ fn terminal_button_only_queues_key_f_while_charged_and_unpaused() {
             .find(|event| event.name.as_deref() == Some(TERMINAL_ACTION))
             .unwrap()
             .clone();
+        // Survives zero-delta frames without advancing fixed time.
         app.update_with_delta(Duration::ZERO).unwrap();
-        assert!(
-            app.world()
-                .resource::<ButtonInput<KeyCode>>()
-                .pressed(KeyCode::KeyF)
-        );
-        assert!(read_keys(&app, &mut keys).is_empty());
+        assert_eq!(app.world().resource::<Run>().phase, Phase::ChargeGate);
+
+        // Consumed cleanly on the next fixed tick without holding any physical key.
         app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
-        assert_eq!(read_keys(&app, &mut keys), [(KeyCode::KeyF, Released)]);
         assert_eq!(app.world().resource::<Run>().phase, Phase::Escape);
-        app.update_with_delta(Duration::ZERO).unwrap();
-        assert!(
-            !app.world()
-                .resource::<ButtonInput<KeyCode>>()
-                .pressed(KeyCode::KeyF)
-        );
+        app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        assert!(!app.world().resource::<FixedActionState>().pressed(TERMINAL));
 
         for (phase, paused, wrong_mount) in [
             (Phase::ChargeGate, true, false),
@@ -125,8 +111,12 @@ fn terminal_button_only_queues_key_f_while_charged_and_unpaused() {
                 trigger.ui = world.resource::<VaultUi>().hud.unwrap();
             }
             world.write_message(trigger.clone());
-            app.update_with_delta(Duration::ZERO).unwrap();
-            assert!(read_keys(&app, &mut keys).is_empty());
+            app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
+            assert!(
+                !app.world()
+                    .resource::<FixedActionState>()
+                    .just_pressed(TERMINAL)
+            );
         }
     }
 }

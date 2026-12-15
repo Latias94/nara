@@ -5,16 +5,13 @@ use nara::ui::core::{NodeId, UiTree};
 use nara::{
     asset::AssetProductRef,
     core::Mat4,
-    ecs::{
-        Local, NonSendMut, With,
-        bevy_ecs::message::{MessageReader, MessageWriter},
-    },
-    input::{ButtonTransitionPhase, InputEdge, InputEdgeKind},
+    ecs::{Local, NonSendMut, With, bevy_ecs::message::MessageReader},
+    input::{ActionId, ActionState, InputSeatId, VirtualActionPulse},
     prelude::*,
     ui::{FretAction, Ui, UiActionEvent, UiId, UiSurfaceMode, UiValue, mount_ui_asset},
 };
 
-use crate::simulation::{Phase, Pulse, Run};
+use crate::simulation::{PAUSE, Phase, Pulse, RESTART, Run, TERMINAL};
 
 use super::{TERMINAL_POSITION, TERMINAL_SIZE};
 
@@ -122,48 +119,33 @@ fn update_status(
 
 fn route_menu_actions(
     run: Res<Run>,
-    fixed: Res<FixedTime>,
     surfaces: Res<VaultUi>,
     mut actions: MessageReader<UiActionEvent>,
-    mut input: MessageWriter<InputEdge>,
-    mut pressed: Local<Option<(KeyCode, u64)>>,
+    mut action_state: ResMut<ActionState>,
 ) {
-    let tick = fixed.tick();
-    if let Some((key, started)) = *pressed
-        && tick != started
-    {
-        input.write(InputEdge::primary(InputEdgeKind::Key {
-            key,
-            phase: ButtonTransitionPhase::Released,
-        }));
-        *pressed = None;
-    }
     for event in actions.read() {
-        if pressed.is_some() || !matches!(event.action, FretAction::Trigger { .. }) {
+        if !matches!(event.action, FretAction::Trigger { .. }) {
             continue;
         }
-        let key = match event.name.as_deref() {
+        let action = match event.name.as_deref() {
             Some(TERMINAL_ACTION)
                 if event.ui == surfaces.terminal
                     && run.phase == Phase::ChargeGate
                     && !run.paused =>
             {
-                KeyCode::KeyF
+                TERMINAL
             }
-            Some("vault.resume") if Some(event.ui) == surfaces.hud && run.paused => KeyCode::Escape,
+            Some("vault.resume") if Some(event.ui) == surfaces.hud && run.paused => PAUSE,
             Some("vault.restart")
                 if Some(event.ui) == surfaces.hud && (run.paused || run.phase == Phase::Won) =>
             {
-                KeyCode::KeyR
+                RESTART
             }
             _ => continue,
         };
-        // Keep the synthetic key held across frames that do not advance the simulation.
-        input.write(InputEdge::primary(InputEdgeKind::Key {
-            key,
-            phase: ButtonTransitionPhase::Pressed,
-        }));
-        *pressed = Some((key, tick));
+        if let Ok(action_id) = ActionId::new(action) {
+            action_state.pulse(VirtualActionPulse::new(InputSeatId::PRIMARY, action_id));
+        }
     }
 }
 
