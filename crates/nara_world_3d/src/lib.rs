@@ -78,15 +78,23 @@ pub use trees::{
 };
 #[cfg(feature = "render")]
 pub use water::{
-    PlanarReflectionEnvironmentOverrides, PlanarReflectionError, PlanarReflectionGuard,
-    PlanarReflectionView3d, WaterFeature3d, WaterPlanarReflection, WaterPlanarReflectionRig3d,
-    WaterPlanarReflections, plan_planar_reflection_view,
+    AlwaysRenderPlanarReflection, PlanarReflectionEnvironmentOverrides, PlanarReflectionError,
+    PlanarReflectionGuard, PlanarReflectionView3d, WaterFeature3d, WaterPlanarReflection,
+    WaterPlanarReflectionRig3d, WaterPlanarReflections, plan_planar_reflection_view,
 };
 
 /// Terrain, foliage, water, and volumetric components for authoring 3D worlds.
 pub mod prelude {
     #[cfg(feature = "physics")]
     pub use crate::TerrainCollider3d;
+    #[cfg(feature = "render")]
+    pub use crate::{
+        AlwaysRenderPlanarReflection, PlanarReflectionEnvironmentOverrides, PlanarReflectionError,
+        PlanarReflectionGuard, PlanarReflectionView3d, PreparedTreeAssets,
+        ProceduralTreeInstance3d, TreeSpawnError, TreeSpawnOptions, WaterPlanarReflection,
+        WaterPlanarReflectionRig3d, WaterPlanarReflections, World3dPlugin, World3dRenderPlugin,
+        plan_planar_reflection_view, spawn_procedural_tree,
+    };
     pub use crate::{
         BranchSkeleton, CanopyCluster, FogGridDimensions, FogVolume3d, FogVolumeBlend3d,
         FogVolumeShape3d, FoliageField3d, FoliageField3dSource, FoliageSettings3d,
@@ -102,14 +110,6 @@ pub mod prelude {
         World3dSimulationPlugin, WorldInteractor3d, WorldInteractorState3d,
     };
     pub use crate::{CloudIblLobe3d, CloudIblSummary3d, CloudWeatherMap3d, HeroCloudVolume3d};
-    #[cfg(feature = "render")]
-    pub use crate::{
-        PlanarReflectionEnvironmentOverrides, PlanarReflectionError, PlanarReflectionGuard,
-        PlanarReflectionView3d, PreparedTreeAssets, ProceduralTreeInstance3d, TreeSpawnError,
-        TreeSpawnOptions, WaterPlanarReflection, WaterPlanarReflectionRig3d,
-        WaterPlanarReflections, World3dPlugin, World3dRenderPlugin, plan_planar_reflection_view,
-        spawn_procedural_tree,
-    };
 }
 
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};

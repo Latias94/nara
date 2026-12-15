@@ -25,12 +25,16 @@ use nara_scene::{
 };
 use thiserror::Error;
 
-use super::Water3d;
+use super::{EnvironmentSnapshot3d, Surface, SurfaceFrustum, Water3d, water_visible};
 
 /// Runtime binding to a mirrored camera's image target.
 #[derive(Clone, Copy, Debug, Component)]
 #[require(Water3d)]
 pub struct WaterPlanarReflection(pub Handle<RenderImage2d>);
+
+/// Attach to a managed rig when another consumer needs its image even without visible water.
+#[derive(Clone, Copy, Debug, Default, Component)]
+pub struct AlwaysRenderPlanarReflection;
 
 /// Marks an auxiliary camera at reflection depth one.
 #[derive(Clone, Copy, Debug, Default, Component)]
@@ -450,7 +454,7 @@ struct ManagedPlanarReflections {
     active_consumers: HashMap<Handle<RenderImage2d>, RenderTarget>,
     owned_cameras: HashMap<Handle<RenderImage2d>, Entity>,
     rigs_scratch: Vec<(Entity, WaterPlanarReflectionRig3d)>,
-    water_layers: HashMap<Handle<RenderImage2d>, RenderLayers>,
+    receivers: Vec<(Handle<RenderImage2d>, Surface<Water3d>)>,
     seen_images: HashSet<Handle<RenderImage2d>>,
     seen_views: HashSet<RenderViewId>,
     extra_views: Vec<ExtractedView>,
@@ -553,22 +557,24 @@ fn extract_planar_reflections(world: &mut World) {
     };
     three_d_views.sort_unstable_by_key(|view| (view.order, view.camera_entity, view.id));
 
-    managed.water_layers.clear();
+    let environment = EnvironmentSnapshot3d::capture(world);
+    let wakes = super::wake_count(super::world_interactor_samples(world));
+    managed.receivers.clear();
     if let Some(query) = QueryState::<(
+        Entity,
         &Water3d,
         &WaterPlanarReflection,
+        &nara_scene::spatial::GlobalTransform3d,
         Option<&InheritedVisibility>,
     )>::try_new(world)
     {
-        for (water, binding, visibility) in query.iter_manual(world) {
+        for (entity, water, binding, pose, visibility) in query.iter_manual(world) {
             if visibility.is_some_and(|v| !v.get()) || !water.has_surface() {
                 continue;
             }
-            managed
-                .water_layers
-                .entry(binding.0)
-                .and_modify(|layers| *layers = layers.union(water.render_layers))
-                .or_insert(water.render_layers);
+            if let Some(surface) = Surface::new(entity, *water, pose.affine()) {
+                managed.receivers.push((binding.0, surface));
+            }
         }
     }
 
@@ -577,16 +583,12 @@ fn extract_planar_reflections(world: &mut World) {
     managed.extra_views.clear();
     let rigs_len = managed.rigs_scratch.len();
     for idx in 0..rigs_len {
-        let (_, rig) = managed.rigs_scratch[idx];
+        let (owner, rig) = managed.rigs_scratch[idx];
         let image = rig.target.image();
         if !managed.seen_images.insert(image) || !managed.seen_views.insert(rig.view_id) {
             continue;
         }
-        let Some(&required_layers) = managed.water_layers.get(&image) else {
-            retire_managed_reflection(world, &mut managed, image, false);
-            continue;
-        };
-
+        let forced = world.get::<AlwaysRenderPlanarReflection>(owner).is_some();
         let mut planned = None;
         for view in &three_d_views {
             if world
@@ -598,11 +600,17 @@ fn extract_planar_reflections(world: &mut World) {
             {
                 continue;
             }
-            let cam_layers = world
-                .get::<RenderLayers>(view.camera_entity)
-                .copied()
-                .unwrap_or_default();
-            if (cam_layers.bits() & required_layers.bits()) == 0 {
+            let visibility = nara_render_3d::ViewVisibility::capture(world, view.camera_entity);
+            let frustum = SurfaceFrustum::new(view);
+            if !forced
+                && !managed.receivers.iter().any(|(target, surface)| {
+                    *target == image
+                        && visibility.sees(surface.entity, surface.component.render_layers)
+                        && frustum
+                            .as_ref()
+                            .is_none_or(|f| water_visible(f, surface, environment, wakes))
+                })
+            {
                 continue;
             }
             if let Ok(plan) = rig.prepare_extracted_reflection_view(world, view) {

@@ -327,6 +327,17 @@ pub struct FoliageSettings3d {
     /// Maximum visible blades per view, clamped to `1..=524_288`.
     pub max_blades: u32,
     pub view_distance: f32,
+    #[schema(default = true)]
+    pub cast_shadows: bool,
+    /// Last directional shadow cascade to populate, counting from zero.
+    #[schema(default = 0)]
+    pub shadow_max_cascade: u32,
+    /// Defaults to 24 meters, capped by the field's view distance.
+    #[schema(default)]
+    pub shadow_distance: Option<f32>,
+    /// Nonpositive scales omit the field from planar reflections.
+    #[schema(default = 0.45)]
+    pub reflection_distance_scale: f32,
     pub lod_distance: f32,
     pub spacing: f32,
     pub blade_width: f32,
@@ -361,6 +372,10 @@ impl Default for FoliageSettings3d {
         Self {
             max_blades: 262_144,
             view_distance: 85.0,
+            cast_shadows: true,
+            shadow_max_cascade: 0,
+            shadow_distance: None,
+            reflection_distance_scale: 0.45,
             lod_distance: 35.0,
             spacing: 0.30,
             blade_width: 0.07,
@@ -383,4 +398,29 @@ impl Default for FoliageSettings3d {
             enabled: true,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn foliage_settings_decode_scenes_without_shadow_or_reflection_controls() {
+    use nara_reflect::ComponentValue;
+    let mut source = FoliageField3dSource::default();
+    source.settings.seed = 42;
+    let ComponentValue::Map(mut fields) = source.encode_component().unwrap() else {
+        panic!("expected a foliage record")
+    };
+    let Some(ComponentValue::Map(settings)) = fields.get_mut("settings") else {
+        panic!("expected nested foliage settings")
+    };
+    for name in [
+        "cast_shadows",
+        "shadow_max_cascade",
+        "shadow_distance",
+        "reflection_distance_scale",
+    ] {
+        assert!(settings.remove(name).is_some());
+    }
+    let decoded =
+        FoliageField3dSource::decode_component((&ComponentValue::Map(fields)).into()).unwrap();
+    assert_eq!(decoded, source);
 }

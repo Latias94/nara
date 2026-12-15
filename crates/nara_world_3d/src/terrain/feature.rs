@@ -7,7 +7,7 @@ use std::{
 use crate::shader::builtin::TERRAIN_3D;
 use bytemuck::{Pod, Zeroable};
 use nara_app::diagnostics::emit_diagnostic_to_tracing;
-use nara_core::{Aabb3d, Diagnostic, DiagnosticSeverity, Mat3, Mat4, Vec3};
+use nara_core::{Aabb3d, Diagnostic, DiagnosticSeverity, Mat3, Mat4, Vec2, Vec3};
 use nara_ecs::{Entity, World, bevy_ecs::world::WorldId};
 use nara_render_3d::{
     FeatureHook, FeatureTextureRead, RenderFeature3d, RenderFeature3dPrepare,
@@ -23,9 +23,9 @@ use nara_render_data::{RenderLayers, TerrainMaterialSet3d, TerrainMaterialSplat3
 use crate::{
     clipmap::{MAX_RINGS, RingIndices, effective_ring_count, ring_resolution, ring_transforms},
     gpu::{
-        PipelineKey, SurfaceExtraction, SurfacePipeline, ViewUniform, WorldLighting, buffer_layout,
-        finite, immutable_buffer, padded_mat3, rgb, sampler_entry, shadow_view, texture_entry,
-        texture_layout, uniform_entry,
+        PipelineKey, SurfaceExtraction, SurfaceFrustum, SurfacePipeline, ViewUniform,
+        WorldLighting, buffer_layout, finite, immutable_buffer, padded_mat3, rgb, sampler_entry,
+        shadow_view, texture_entry, texture_layout, uniform_entry,
     },
     heightfield::SharedHeightfieldBuffers,
 };
@@ -95,17 +95,17 @@ impl TerrainUniform {
         view: &RenderFeature3dView<'_>,
         view_uniform: ViewUniform,
         surface: &crate::gpu::Surface<Terrain3d>,
-        local_eye: [f64; 3],
+        tiles: &VisibleTiles,
         texture_masks: [u32; MAX_LAYERS],
         origin: [f64; 3],
         accumulation: Option<&WorldAccumulationFieldMetadata>,
         settings: SurfaceAccumulation3d,
         overrides: SurfaceAccumulationOverrides3d,
-    ) -> (Self, u32) {
+    ) -> Self {
         let terrain = &surface.component;
         let field = &terrain.heightfield;
         let resolution = ring_resolution(terrain.settings.ring_grid_resolution);
-        let count = effective_ring_count(field, resolution, terrain.settings.lod_rings);
+        let count = tiles.count;
         let layers = terrain.material_layers();
         let material_grid = terrain
             .settings
@@ -124,7 +124,7 @@ impl TerrainUniform {
         let absolute = std::array::from_fn(|i| origin[i] + f64::from(world_from_local.w_axis[i]));
         let mut relative = world_from_local;
         relative.w_axis -= view.raster_origin().extend(0.0);
-        let uniform = Self {
+        Self {
             view: view_uniform,
             world_from_local: world_from_local.to_cols_array_2d(),
             clip_from_local: (view.raster_relative_world_to_clip * relative).to_cols_array_2d(),
@@ -149,7 +149,7 @@ impl TerrainUniform {
                 end,
                 f32::from(field.splat_weights().is_some()),
             ],
-            rings: ring_transforms(field, local_eye, count),
+            rings: tiles.transforms,
             layers: std::array::from_fn(|i| {
                 LayerUniform::new(layers.get(i).unwrap_or(&fallback_layer))
             }),
@@ -169,8 +169,7 @@ impl TerrainUniform {
             accumulation: accumulation.map_or_else(AccumulationUniform::zeroed, |field| {
                 AccumulationUniform::new(field, settings, overrides, absolute)
             }),
-        };
-        (uniform, count as u32)
+        }
     }
 }
 
@@ -266,7 +265,7 @@ struct Grid {
 struct TerrainGpu {
     pipeline: SurfacePipeline,
     lighting: WorldLighting,
-    grids: HashMap<u32, Grid>,
+    grids: HashMap<(u32, bool), Grid>,
     textures: TerrainTextureCache,
     uniforms: Option<wgpu::Buffer>,
     local_shadow_uniforms: Option<wgpu::Buffer>,
@@ -503,13 +502,14 @@ impl TerrainGpu {
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         resolution: u32,
+        skirts: bool,
     ) -> Result<&Grid, WgpuRenderError> {
         use std::collections::hash_map::Entry;
 
-        Ok(match self.grids.entry(resolution) {
+        Ok(match self.grids.entry((resolution, skirts)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let mesh = RingIndices::new(resolution);
+                let mesh = RingIndices::new(resolution, skirts);
                 let indices = immutable_buffer(
                     gpu,
                     "nara_terrain3d_indices",
@@ -532,13 +532,13 @@ struct TerrainDraw {
     index: wgpu::Buffer,
     total_indices: u32,
     center_indices: u32,
-    rings: u32,
+    quadrants: [u8; MAX_RINGS],
 }
 
 struct PendingDraw {
     surface_index: usize,
     uniform_offset: u32,
-    rings: u32,
+    quadrants: [u8; MAX_RINGS],
     textures: [wgpu::TextureView; 3],
 }
 
@@ -733,20 +733,8 @@ impl RenderFeature3d for TerrainFeature3d {
                 mask.sees(surface.entity, surface.component.settings.render_layers)
             })
         {
-            let terrain = &surface.component;
-            let field = &terrain.heightfield;
-            let half = field.size() * 0.5;
-            let (low, high) = field.height_range();
-            let max_snow_lift = 0.04 / surface.world_from_local.matrix3.y_axis.length().max(0.0001);
-            if let Some(bounds) = Aabb3d::new(
-                Vec3::new(
-                    -half.x,
-                    low - finite(terrain.settings.skirt_depth, 1.0).max(0.0),
-                    -half.y,
-                ),
-                Vec3::new(half.x, high + max_snow_lift, half.y),
-            )
-            .and_then(|bounds| bounds.transformed(surface.world_from_local))
+            if let Some(bounds) = terrain_bounds(surface)
+                .and_then(|bounds| bounds.transformed(surface.world_from_local))
             {
                 visit(bounds);
             }
@@ -818,10 +806,7 @@ impl RenderFeature3d for TerrainFeature3d {
             for draw in &self.local_shadow_draws[range] {
                 pass.set_bind_group(0, &draw.bindings, &[draw.uniform_offset]);
                 pass.set_index_buffer(draw.index.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..draw.total_indices, 0, 0..1);
-                if draw.rings > 1 {
-                    pass.draw_indexed(draw.center_indices..draw.total_indices, 0, 1..draw.rings);
-                }
+                draw.ranges(|indices, levels| pass.draw_indexed(indices, 0, levels));
             }
         }
         Ok(())
@@ -862,10 +847,7 @@ impl TerrainFeature3d {
             for draw in &self.draws {
                 pass.set_bind_group(0, &draw.bindings, &[draw.uniform_offset]);
                 pass.set_index_buffer(draw.index.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..draw.total_indices, 0, 0..1);
-                if draw.rings > 1 {
-                    pass.draw_indexed(draw.center_indices..draw.total_indices, 0, 1..draw.rings);
-                }
+                draw.ranges(|indices, levels| pass.draw_indexed(indices, 0, levels));
             }
         }
         Ok(())
@@ -891,6 +873,8 @@ impl TerrainFeature3d {
         let Some(mask) = self.extraction.view_layers.get(&view.view.id) else {
             return Ok(());
         };
+        let frustum =
+            SurfaceFrustum::relative(view.raster_relative_world_to_clip, view.raster_origin());
         let mut surfaces = self
             .extraction
             .surfaces
@@ -901,10 +885,11 @@ impl TerrainFeature3d {
                     return None;
                 }
                 let local_eye = surface.local_eye(view.raster_origin());
-                local_eye
-                    .iter()
-                    .all(|axis| axis.is_finite())
-                    .then_some((index, surface, local_eye))
+                if !local_eye.into_iter().all(f64::is_finite) {
+                    return None;
+                }
+                let tiles = visible_tiles(surface, local_eye, frustum.as_ref())?;
+                Some((index, surface, tiles))
             })
             .peekable();
         if surfaces.peek().is_none() {
@@ -930,15 +915,15 @@ impl TerrainFeature3d {
             view.view_proj,
             board.get::<nara_render_3d::ProjectedLightMask>().copied(),
         );
-        for (index, surface, local_eye) in surfaces {
+        for (index, surface, tiles) in surfaces {
             let (textures, texture_masks) = state
                 .textures
                 .views(gpu, shade.then_some(&self.textures[index]))?;
-            let (uniform, rings) = TerrainUniform::build(
+            let uniform = TerrainUniform::build(
                 view,
                 view_uniform,
                 surface,
-                local_eye,
+                &tiles,
                 texture_masks,
                 origin,
                 accumulation,
@@ -952,7 +937,7 @@ impl TerrainFeature3d {
                 surface_index: index,
                 uniform_offset: u32::try_from(offset)
                     .map_err(|_| WgpuRenderError::Capacity("terrain uniforms"))?,
-                rings,
+                quadrants: tiles.quadrants,
                 textures,
             });
         }
@@ -977,13 +962,13 @@ impl TerrainFeature3d {
         for draw in self.pending.drain(..) {
             let surface = &self.extraction.surfaces[draw.surface_index];
             let terrain = &surface.component;
-            let grid = state.grid(gpu, ring_resolution(terrain.settings.ring_grid_resolution))?;
+            let grid = state.grid(
+                gpu,
+                ring_resolution(terrain.settings.ring_grid_resolution),
+                terrain.settings.skirt_depth > 0.0,
+            )?;
             let index_buffer = grid.indices.clone();
-            let total_indices = if terrain.settings.skirt_depth > 0.0 {
-                grid.total_indices
-            } else {
-                grid.total_indices - ring_resolution(terrain.settings.ring_grid_resolution) * 24
-            };
+            let total_indices = grid.total_indices;
             let center_indices = grid.center_indices;
             let (heights, mut splats) = self.heightfield_buffers.get(gpu, &terrain.heightfield)?;
             if let Some(source) = &terrain.settings.material_splat {
@@ -1006,15 +991,10 @@ impl TerrainFeature3d {
                 index: index_buffer,
                 total_indices,
                 center_indices,
-                rings: draw.rings,
+                quadrants: draw.quadrants,
             });
         }
-        gpu.record_draw_calls(
-            self.draws
-                .iter()
-                .map(|draw| 1 + usize::from(draw.rings > 1))
-                .sum(),
-        );
+        gpu.record_draw_calls(self.draws.iter().map(|draw| draw.ranges(|_, _| {})).sum());
         Ok(())
     }
 
@@ -1030,6 +1010,8 @@ impl TerrainFeature3d {
             self.local_shadow_tiles.push(draw_start..draw_start);
             return Ok(());
         };
+        let frustum =
+            SurfaceFrustum::relative(view.raster_relative_world_to_clip, view.raster_origin());
         let mut surfaces = self
             .extraction
             .surfaces
@@ -1040,10 +1022,11 @@ impl TerrainFeature3d {
                     return None;
                 }
                 let local_eye = surface.local_eye(view.raster_origin());
-                local_eye
-                    .iter()
-                    .all(|axis| axis.is_finite())
-                    .then_some((index, surface, local_eye))
+                if !local_eye.into_iter().all(f64::is_finite) {
+                    return None;
+                }
+                let tiles = visible_tiles(surface, local_eye, frustum.as_ref())?;
+                Some((index, surface, tiles))
             })
             .peekable();
         if surfaces.peek().is_none() {
@@ -1072,13 +1055,13 @@ impl TerrainFeature3d {
         );
         let append_from = self.local_shadow_bytes.len();
         self.pending.clear();
-        for (index, surface, local_eye) in surfaces {
+        for (index, surface, tiles) in surfaces {
             let (textures, texture_masks) = state.textures.views(gpu, None)?;
-            let (uniform, rings) = TerrainUniform::build(
+            let uniform = TerrainUniform::build(
                 view,
                 view_uniform,
                 surface,
-                local_eye,
+                &tiles,
                 texture_masks,
                 origin,
                 accumulation,
@@ -1093,7 +1076,7 @@ impl TerrainFeature3d {
                 surface_index: index,
                 uniform_offset: u32::try_from(offset)
                     .map_err(|_| WgpuRenderError::Capacity("terrain local shadow uniforms"))?,
-                rings,
+                quadrants: tiles.quadrants,
                 textures,
             });
         }
@@ -1114,13 +1097,13 @@ impl TerrainFeature3d {
         for draw in self.pending.drain(..) {
             let surface = &self.extraction.surfaces[draw.surface_index];
             let terrain = &surface.component;
-            let grid = state.grid(gpu, ring_resolution(terrain.settings.ring_grid_resolution))?;
+            let grid = state.grid(
+                gpu,
+                ring_resolution(terrain.settings.ring_grid_resolution),
+                terrain.settings.skirt_depth > 0.0,
+            )?;
             let index_buffer = grid.indices.clone();
-            let total_indices = if terrain.settings.skirt_depth > 0.0 {
-                grid.total_indices
-            } else {
-                grid.total_indices - ring_resolution(terrain.settings.ring_grid_resolution) * 24
-            };
+            let total_indices = grid.total_indices;
             let center_indices = grid.center_indices;
             let (heights, mut splats) = self.heightfield_buffers.get(gpu, &terrain.heightfield)?;
             if let Some(source) = &terrain.settings.material_splat {
@@ -1142,14 +1125,14 @@ impl TerrainFeature3d {
                 index: index_buffer,
                 total_indices,
                 center_indices,
-                rings: draw.rings,
+                quadrants: draw.quadrants,
             });
         }
         let draw_end = self.local_shadow_draws.len();
         gpu.record_draw_calls(
             self.local_shadow_draws[draw_start..draw_end]
                 .iter()
-                .map(|draw| 1 + usize::from(draw.rings > 1))
+                .map(|draw| draw.ranges(|_, _| {}))
                 .sum(),
         );
         self.local_shadow_tiles.push(draw_start..draw_end);
@@ -1160,3 +1143,144 @@ impl TerrainFeature3d {
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/surface_terrain_seam.rs"]
 mod surface_terrain_seam;
+
+fn terrain_bounds(surface: &crate::gpu::Surface<Terrain3d>) -> Option<Aabb3d> {
+    let terrain = &surface.component;
+    let field = &terrain.heightfield;
+    let half = field.size() * 0.5;
+    let (low, high) = field.height_range();
+    let snow = 0.04 / surface.world_from_local.matrix3.y_axis.length().max(0.0001);
+    let skirt = finite(terrain.settings.skirt_depth, 1.0).max(0.0);
+    Aabb3d::new(
+        Vec3::new(-half.x, low - skirt, -half.y),
+        Vec3::new(half.x, high + snow, half.y),
+    )
+}
+
+struct VisibleTiles {
+    count: usize,
+    transforms: [[f32; 4]; MAX_RINGS],
+    quadrants: [u8; MAX_RINGS],
+}
+
+fn visible_tiles(
+    surface: &crate::gpu::Surface<Terrain3d>,
+    eye: [f64; 3],
+    frustum: Option<&SurfaceFrustum>,
+) -> Option<VisibleTiles> {
+    let terrain = &surface.component;
+    let field = &terrain.heightfield;
+    let resolution = ring_resolution(terrain.settings.ring_grid_resolution);
+    let count = effective_ring_count(field, resolution, terrain.settings.lod_rings);
+    let transform = surface.world_from_local;
+    let visible = |bounds| frustum.is_none_or(|f| f.intersects(bounds, transform, 0.01));
+    let bounds = terrain_bounds(surface);
+    if bounds.is_some_and(|bounds| !visible(bounds)) {
+        return None;
+    }
+    let transforms = ring_transforms(field, eye, count);
+    let mut quadrants = [0; MAX_RINGS];
+    let last = Vec2::new((field.columns() - 1) as f32, (field.rows() - 1) as f32);
+    let local = |p: Vec2| ((p / last).clamp(Vec2::ZERO, Vec2::ONE) - 0.5) * field.size();
+    for level in 0..count {
+        let [x, z, step, _] = transforms[level];
+        let center = Vec2::new(x, z);
+        let radius = resolution as f32 * 0.5 * step;
+        // The inner edge moves toward the previous ring's anchor by at most half a step.
+        let shift = if level == 0 { 0.0 } else { step * 0.5 };
+        for q in 0..4 {
+            let start = center
+                - Vec2::new(
+                    if q & 1 == 0 { radius } else { 0.0 },
+                    if q & 2 == 0 { radius } else { 0.0 },
+                );
+            let lo = local(start);
+            let hi = local(start + (radius + shift));
+            let tile = bounds.and_then(|b| {
+                Aabb3d::new(
+                    Vec3::new(lo.x, b.min().y, lo.y),
+                    Vec3::new(hi.x, b.max().y, hi.y),
+                )
+            });
+            if tile.is_none_or(visible) {
+                quadrants[level] |= 1 << q;
+            }
+        }
+    }
+    quadrants.iter().any(|&q| q != 0).then_some(VisibleTiles {
+        count,
+        transforms,
+        quadrants,
+    })
+}
+
+impl TerrainDraw {
+    // Keep the common fully visible case at two calls. Equal adjacent ring masks
+    // can share an instanced draw, including when only part of the ring is visible.
+    fn ranges(&self, mut emit: impl FnMut(Range<u32>, Range<u32>)) -> usize {
+        let mut calls = 0;
+        let mut level = 0;
+        while level < MAX_RINGS {
+            let start = level;
+            let mask = self.quadrants[start];
+            level += 1;
+            if start > 0 {
+                while level < MAX_RINGS && self.quadrants[level] == mask {
+                    level += 1;
+                }
+            }
+            if mask == 0 {
+                continue;
+            }
+            let mut draw = |indices| {
+                calls += 1;
+                emit(indices, start as u32..level as u32);
+            };
+            if mask == 15 {
+                let first = if start == 0 { 0 } else { self.center_indices };
+                draw(first..self.total_indices);
+                continue;
+            }
+            let mut remaining = mask;
+            while remaining != 0 {
+                let first = remaining.trailing_zeros();
+                let end = first + (remaining >> first).trailing_ones();
+                remaining &= !((1 << end) - 1);
+                if start == 0 {
+                    let stride = self.center_indices / 4;
+                    draw(first * stride..end * stride);
+                }
+                let stride = (self.total_indices - self.center_indices) / 4;
+                draw(self.center_indices + first * stride..self.center_indices + end * stride);
+            }
+        }
+        calls
+    }
+}
+
+#[test]
+fn terrain_tiles_use_the_pass_frustum_and_include_skirts() {
+    use nara_core::{Affine3A, Vec2, camera::rh::proj::directx};
+    let mut terrain =
+        Terrain3d::new(crate::Heightfield3dAsset::flat(129, 129, Vec2::splat(128.0), 0.0).unwrap());
+    terrain.settings.skirt_depth = 2.0;
+    terrain.settings.ring_grid_resolution = 32;
+    let origin = Vec3::new(50000.0, 0.0, 0.0);
+    let surface = crate::gpu::Surface::new(
+        Entity::PLACEHOLDER,
+        terrain,
+        Affine3A::from_translation(origin),
+    )
+    .unwrap();
+    let tiles = |x, y, z| {
+        let clip = directx::orthographic(x, x + 3.0, y, y + 0.2, z + 3.0, z);
+        let frustum = SurfaceFrustum::relative(clip, origin).unwrap();
+        visible_tiles(&surface, [0.0; 3], Some(&frustum))
+    };
+    assert!(tiles(80.0, 0.0, 1.0).is_none());
+    let visible = tiles(5.0, -1.0, 4.0).unwrap();
+    assert_eq!(visible.quadrants[0], 0b0010);
+    let far = tiles(40.0, 0.02, 30.0).unwrap();
+    assert_eq!(far.quadrants[0], 0);
+    assert!(far.quadrants.iter().any(|&q| q != 0));
+}

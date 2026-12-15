@@ -180,6 +180,10 @@ impl SurfaceFrustum {
             .relative_world_to_clip_matrix()
             .zip(mapping.camera_world_position())
             .unwrap_or_else(|| (mapping.world_to_clip_matrix(), Vec3::ZERO));
+        Self::relative(matrix, origin)
+    }
+
+    pub(crate) fn relative(matrix: nara_core::Mat4, origin: Vec3) -> Option<Self> {
         Some(Self {
             clip: Frustum::from_clip_matrix(matrix)?,
             origin,

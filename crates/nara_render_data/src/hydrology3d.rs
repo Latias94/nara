@@ -229,6 +229,25 @@ impl WaterSurfaceQuery for HydrologyWaterBody3d {
 }
 
 impl HydrologyWaterBody3d {
+    fn mean_bounds(&self) -> [[f64; 2]; 2] {
+        if self.water.infinite_ocean {
+            return [[f64::NEG_INFINITY; 2], [f64::INFINITY; 2]];
+        }
+        let transform = self.world_from_local;
+        let half = self.water.size.abs() * 0.5;
+        let center = horizontal(transform.translation.into());
+        let radius = horizontal(transform.transform_vector3(Vec3::X)).abs() * half.x
+            + horizontal(transform.transform_vector3(Vec3::Z)).abs() * half.y;
+        // Cover rounding when evaluate_wave converts the rebased query to f32.
+        let radius = radius + (center.abs() + radius) * (8.0 * f32::EPSILON);
+        [center - radius, center + radius].map(|p| {
+            [
+                self.origin_offset[0] + f64::from(p.x),
+                self.origin_offset[2] + f64::from(p.y),
+            ]
+        })
+    }
+
     /// Uses the authored water column without displacement or orbital velocity.
     pub fn calm(self) -> Self {
         Self {
@@ -325,6 +344,7 @@ pub struct HydrologyField3d {
     anchors: Vec<[f64; 3]>,
     river_layers: crate::RenderLayers,
     bodies: Vec<HydrologyWaterBody3d>,
+    mean_bounds: Vec<[[f64; 2]; 2]>,
     cells: Vec<Vec<usize>>,
     min: [f64; 2],
     max: [f64; 2],
@@ -344,6 +364,9 @@ impl HydrologyField3d {
         self.river_layers = crate::RenderLayers::NONE;
         self.bodies.clear();
         self.bodies.extend(bodies);
+        self.mean_bounds.clear();
+        self.mean_bounds
+            .extend(self.bodies.iter().map(HydrologyWaterBody3d::mean_bounds));
         self.potential = freeze_potential(frame);
         self.min = [f64::INFINITY; 2];
         self.max = [f64::NEG_INFINITY; 2];
@@ -464,7 +487,12 @@ impl HydrologyField3d {
         }
         self.bodies
             .iter()
-            .filter_map(|body| {
+            .zip(&self.mean_bounds)
+            .filter_map(|(body, &[min, max])| {
+                if world[0] < min[0] || world[0] > max[0] || world[2] < min[1] || world[2] > max[1]
+                {
+                    return None;
+                }
                 let mut sample = body.calm().sample_water(world)?;
                 sample.apply_freeze(self.potential, 0.5);
                 Some(sample)

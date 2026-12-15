@@ -23,6 +23,17 @@ type HeroQuery = (
     &'static GlobalTransform3d,
 );
 
+/// Both the density and projected shadow passes use the same fallback and binding order.
+pub(super) fn weather_bindings<'a>(
+    authored: Option<&'a wgpu::TextureView>,
+    procedural: &'a wgpu::TextureView,
+) -> [wgpu::BindGroupEntry<'a>; 2] {
+    [
+        crate::gpu::texture_entry(11, authored.unwrap_or(procedural)),
+        crate::gpu::texture_entry(14, procedural),
+    ]
+}
+
 pub(super) struct Weather {
     pub(super) image: ImageAsset,
     identity: WeatherIdentity,
