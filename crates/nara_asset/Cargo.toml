@@ -32,7 +32,6 @@ js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
 
 [target.'cfg(any(unix, windows))'.dependencies]
-getrandom = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -52,7 +51,7 @@ windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [features]
 default = []
-authoring = ["serde", "dep:getrandom", "dep:ron", "nara_core/native-fs"]
+authoring = ["serde", "dep:ron", "nara_core/native-fs"]
 cook = ["cooked", "heightfield-import", "mip-bake"]
 cooked = ["dep:js-sys", "dep:lz4_flex", "dep:ruzstd", "dep:wasm-bindgen", "dep:zstd"]
 heightfield-import = ["authoring", "dep:image"]

@@ -114,6 +114,7 @@ fn read_product(input: &mut PayloadReader, remaining: &mut usize) -> io::Result<
     {
         return Err(invalid("invalid import product length"));
     }
+    super::reserve_dependencies(remaining, dependency_count as usize)?;
     reserve_payload(remaining, byte_count as usize)?;
     let mut dependencies = Vec::new();
     dependencies

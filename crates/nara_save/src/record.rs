@@ -1,3 +1,4 @@
+use nara_core::wire::{ByteReader, WireError};
 use std::collections::VecDeque;
 
 use nara_reflect::Schema;
@@ -354,17 +355,17 @@ impl SaveSlotRecord {
             path: location.clone(),
             reason,
         };
-        let mut cursor = bytes;
-        let magic = take(&mut cursor).ok_or_else(|| corrupt("truncated save container"))?;
-        if &magic != MAGIC {
-            return Err(corrupt("invalid save container magic"));
-        }
-        let version = take(&mut cursor)
-            .map(u16::from_le_bytes)
-            .ok_or_else(|| corrupt("truncated save container version"))?;
-        if version != VERSION {
-            return Err(SaveError::UnsupportedContainerVersion(version));
-        }
+        let mut cursor = ByteReader::new(bytes);
+        cursor
+            .expect_header(MAGIC, VERSION)
+            .map_err(|error| match error {
+                WireError::InvalidMagic => corrupt("invalid save container magic"),
+                WireError::UnsupportedVersion(version) => {
+                    SaveError::UnsupportedContainerVersion(version)
+                }
+                _ if bytes.len() < MAGIC.len() => corrupt("truncated save container"),
+                _ => corrupt("truncated save container version"),
+            })?;
         let (revision, tombstone, count, primary_len, backup_len) =
             decode_prefix(&mut cursor).ok_or_else(|| corrupt("invalid save container header"))?;
         let metadata_len = PREFIX_BYTES + count * RECEIPT_BYTES;
@@ -373,8 +374,11 @@ impl SaveSlotRecord {
         {
             return Err(corrupt("save container lengths do not match its size"));
         }
-        let (metadata, body) = bytes.split_at(metadata_len);
-        let (digest, copies) = body.split_at(DIGEST_BYTES);
+        let mut container = ByteReader::new(bytes);
+        let truncated = |_| corrupt("truncated save metadata");
+        let metadata = container.take(metadata_len).map_err(truncated)?;
+        let digest = container.take(DIGEST_BYTES).map_err(truncated)?;
+        let copies = container.as_slice();
         if blake3::hash(metadata).as_bytes() != digest {
             return Err(corrupt("save container metadata checksum mismatch"));
         }
@@ -403,21 +407,15 @@ impl SaveSlotRecord {
     }
 }
 
-fn take<const SIZE: usize>(cursor: &mut &[u8]) -> Option<[u8; SIZE]> {
-    let (field, rest) = cursor.split_first_chunk()?;
-    *cursor = rest;
-    Some(*field)
-}
-
-fn decode_prefix(cursor: &mut &[u8]) -> Option<(SaveRevision, bool, usize, usize, usize)> {
-    let [flags, count] = take(cursor)?;
+fn decode_prefix(cursor: &mut ByteReader<'_>) -> Option<(SaveRevision, bool, usize, usize, usize)> {
+    let [flags, count] = cursor.array().ok()?;
     let count = usize::from(count);
     let revision = SaveRevision {
-        incarnation: u64::from_le_bytes(take(cursor)?),
-        revision: u64::from_le_bytes(take(cursor)?),
+        incarnation: cursor.u64().ok()?,
+        revision: cursor.u64().ok()?,
     };
-    let primary = u32::from_le_bytes(take(cursor)?) as usize;
-    let backup = u32::from_le_bytes(take(cursor)?) as usize;
+    let primary = cursor.u32().ok()? as usize;
+    let backup = cursor.u32().ok()? as usize;
     if !(1..=RECEIPT_LIMIT).contains(&count) || count as u64 > revision.revision {
         return None;
     }
@@ -429,14 +427,14 @@ fn decode_prefix(cursor: &mut &[u8]) -> Option<(SaveRevision, bool, usize, usize
     Some((revision, tombstone, count, primary, backup))
 }
 
-fn decode_receipt(cursor: &mut &[u8], incarnation: u64) -> Option<SaveCommitReceipt> {
-    let operation_id = SaveOperationId(u128::from_le_bytes(take(cursor)?));
-    let revision = u64::from_le_bytes(take(cursor)?);
-    let durability = match take(cursor)? {
-        [0] => SaveDurability::Strict,
-        [1] => SaveDurability::Relaxed,
-        [2] => SaveDurability::Unknown,
-        [3] => SaveDurability::Volatile,
+fn decode_receipt(cursor: &mut ByteReader<'_>, incarnation: u64) -> Option<SaveCommitReceipt> {
+    let operation_id = SaveOperationId(u128::from_le_bytes(cursor.array().ok()?));
+    let revision = cursor.u64().ok()?;
+    let durability = match cursor.u8().ok()? {
+        0 => SaveDurability::Strict,
+        1 => SaveDurability::Relaxed,
+        2 => SaveDurability::Unknown,
+        3 => SaveDurability::Volatile,
         _ => return None,
     };
     Some(SaveCommitReceipt {

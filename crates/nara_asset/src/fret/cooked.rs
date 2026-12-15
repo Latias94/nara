@@ -171,6 +171,8 @@ pub(super) fn put_string(
 
 pub(super) fn map_wire_err(error: WireError) -> FretAssetError {
     match error {
+        WireError::InvalidMagic => FretAssetError::Invalid("incorrect magic"),
+        WireError::UnsupportedVersion(version) => FretAssetError::UnsupportedVersion(version),
         WireError::Truncated => FretAssetError::Invalid("truncated payload"),
         WireError::TrailingBytes(_) => FretAssetError::Invalid("trailing payload"),
         WireError::InvalidUtf8(err) => err.into(),
@@ -194,13 +196,10 @@ impl<'a> Reader<'a> {
     ) -> Result<Self, FretAssetError> {
         check_limit(bytes.len(), MAX_FRET_PRODUCT_BYTES, "product bytes")?;
         let mut reader = Self(ByteReader::new(bytes));
-        if &reader.array::<4>()? != magic {
-            return Err(FretAssetError::Invalid("incorrect magic"));
-        }
-        let version = reader.u16()?;
-        if version != expected_version {
-            return Err(FretAssetError::UnsupportedVersion(version));
-        }
+        reader
+            .0
+            .expect_header(magic, expected_version)
+            .map_err(map_wire_err)?;
         Ok(reader)
     }
 

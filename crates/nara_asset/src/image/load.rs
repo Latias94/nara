@@ -1,7 +1,4 @@
-use std::{
-    io::{self, Read},
-    path::Path,
-};
+use std::{io, path::Path};
 
 use nara_core::vfs::{DirAssetSource, VfsPath};
 use nara_ecs::{Resource, World};
@@ -37,16 +34,16 @@ impl ImageSourceDirectory {
         color_space: ImageColorSpace,
     ) -> Result<ImageAsset, ImageLoadError> {
         let path = VfsPath::new(path.as_str())?;
-        let file = self.source.open(&path)?;
-        if file.metadata()?.len() > MAX_PNG_BYTES as u64 {
-            return Err(ImageDecodeError::EncodedTooLarge {
-                limit: MAX_PNG_BYTES,
-            }
-            .into());
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_PNG_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
+        let bytes = nara_core::vfs::read_bounded(&mut self.source.open(&path)?, MAX_PNG_BYTES)
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::FileTooLarge {
+                    ImageLoadError::Decode(ImageDecodeError::EncodedTooLarge {
+                        limit: MAX_PNG_BYTES,
+                    })
+                } else {
+                    ImageLoadError::Io(error)
+                }
+            })?;
         Ok(ImageAsset::from_png(&bytes, color_space)?)
     }
 }

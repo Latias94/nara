@@ -136,6 +136,7 @@ impl<'a> ImportCacheOptions<'a> {
         check_entry_budget(bundle.subproducts().len() + 1, self.max_entries)?;
         let mut remaining = self.max_bytes;
         for product in bundle.products() {
+            reserve_dependencies(&mut remaining, product.dependencies.len())?;
             reserve_payload(&mut remaining, product.bytes.len())?;
         }
         Ok(())
@@ -150,6 +151,13 @@ fn check_entry_budget(count: usize, limit: usize) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+fn reserve_dependencies(remaining: &mut usize, count: usize) -> io::Result<()> {
+    let bytes = count
+        .checked_mul(size_of::<crate::AssetProductRef>())
+        .ok_or(io::ErrorKind::FileTooLarge)?;
+    reserve_payload(remaining, bytes)
 }
 
 fn reserve_payload(remaining: &mut usize, len: usize) -> io::Result<()> {

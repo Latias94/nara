@@ -2,11 +2,12 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use nara_core::{Aabb3d, Vec3};
+use nara_core::{Aabb3d, Vec3, wire::ByteReader};
 
 use crate::{AssetProductRef, NpakEntryKind};
 
-const HEADER: &[u8] = b"NCVX\x01\x00";
+const MAGIC: &[u8; 4] = b"NCVX";
+const VERSION: u16 = 1;
 const MAX_HULLS: usize = 32;
 const MAX_VERTICES: usize = 64;
 
@@ -91,7 +92,8 @@ impl ConvexHullSetAsset {
     /// of three `u8` indices each.
     #[must_use]
     pub fn encode_cooked(&self) -> Vec<u8> {
-        let mut bytes = HEADER.to_vec();
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(&VERSION.to_le_bytes());
         bytes.push(self.0.len() as u8);
         for hull in &self.0 {
             bytes.push(hull.vertices.len() as u8);
@@ -109,55 +111,33 @@ impl ConvexHullSetAsset {
 }
 
 /// Decodes the ordered local-space hulls in an NCVX v1 product.
-pub fn decode_convex_hulls(mut bytes: &[u8]) -> Result<Vec<ConvexHull3d>, ConvexHullError> {
-    fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], ConvexHullError> {
-        let (data, rest) = bytes
-            .split_first_chunk()
-            .ok_or(ConvexHullError::InvalidEncoding)?;
-        *bytes = rest;
-        Ok(*data)
-    }
-
-    bytes = bytes
-        .strip_prefix(HEADER)
-        .ok_or(ConvexHullError::InvalidEncoding)?;
-    let [count] = take(&mut bytes)?;
-    let count = usize::from(count);
+pub fn decode_convex_hulls(bytes: &[u8]) -> Result<Vec<ConvexHull3d>, ConvexHullError> {
+    let mut reader = ByteReader::new(bytes);
+    let invalid = |_| ConvexHullError::InvalidEncoding;
+    reader.expect_header(MAGIC, VERSION).map_err(invalid)?;
+    let count = usize::from(reader.u8().map_err(invalid)?);
     const MIN_HULL_BYTES: usize = 1 + 4 * 12 + (4 - 2) * 6;
     if count > MAX_HULLS {
         return Err(ConvexHullError::TooManyHulls);
     }
-    if count > bytes.len() / MIN_HULL_BYTES {
-        return Err(ConvexHullError::InvalidEncoding);
-    }
-    let mut hulls = Vec::new();
-    hulls
-        .try_reserve_exact(count)
-        .map_err(|_| ConvexHullError::InvalidEncoding)?;
+    let mut hulls = reader
+        .reserve_vec(count, MAX_HULLS, MIN_HULL_BYTES)
+        .map_err(invalid)?;
     for _ in 0..count {
-        let [count] = take(&mut bytes)?;
-        let count = usize::from(count);
+        let count = usize::from(reader.u8().map_err(invalid)?);
         if !(4..=MAX_VERTICES).contains(&count) {
             return Err(ConvexHullError::InvalidHull);
         }
-        if count * 12 + (count - 2) * 6 > bytes.len() {
+        if count * 12 + (count - 2) * 6 > reader.remaining() {
             return Err(ConvexHullError::InvalidEncoding);
         }
-        let mut vertices = Vec::new();
-        vertices
-            .try_reserve_exact(count)
-            .map_err(|_| ConvexHullError::InvalidEncoding)?;
+        let mut vertices = reader
+            .reserve_vec(count, MAX_VERTICES, 12)
+            .map_err(invalid)?;
         for _ in 0..count {
-            vertices.push(Vec3::new(
-                f32::from_le_bytes(take(&mut bytes)?),
-                f32::from_le_bytes(take(&mut bytes)?),
-                f32::from_le_bytes(take(&mut bytes)?),
-            ));
+            vertices.push(Vec3::from_array(reader.floats().map_err(invalid)?));
         }
-        let (indices, remaining) = bytes
-            .split_at_checked((count - 2) * 6)
-            .ok_or(ConvexHullError::InvalidEncoding)?;
-        bytes = remaining;
+        let indices = reader.take((count - 2) * 6).map_err(invalid)?;
         let mut decoded_indices = Vec::new();
         decoded_indices
             .try_reserve_exact(indices.len())
@@ -165,9 +145,7 @@ pub fn decode_convex_hulls(mut bytes: &[u8]) -> Result<Vec<ConvexHull3d>, Convex
         decoded_indices.extend(indices.iter().copied().map(u32::from));
         hulls.push(ConvexHull3d::new(vertices, decoded_indices)?);
     }
-    if !bytes.is_empty() {
-        return Err(ConvexHullError::InvalidEncoding);
-    }
+    reader.finish().map_err(invalid)?;
     Ok(hulls)
 }
 

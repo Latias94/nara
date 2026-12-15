@@ -258,7 +258,7 @@ fn cargo_manifest(
     }
 
     let winit_path =
-        nara_asset::source::join_native_path(&checkout, field("patch.crates-io.winit.path")?);
+        nara_core::vfs::join_native_path(&checkout, field("patch.crates-io.winit.path")?);
     fs::metadata(winit_path.join("Cargo.toml")).map_err(StarterError::CheckoutIo)?;
     let canonical_checkout = checkout.canonicalize().map_err(StarterError::CheckoutIo)?;
     let destination = path::absolute(destination).map_err(|source| StarterError::Create {
@@ -322,7 +322,7 @@ fn relative_from(base: &Path, target: &Path) -> Option<PathBuf> {
 }
 
 fn toml_path(path: &Path) -> Result<String, StarterError> {
-    let path = nara_asset::source::strip_verbatim_prefix(path);
+    let path = nara_core::vfs::strip_verbatim_prefix(path);
     path.to_str()
         .map(|value| toml_string(&value.replace(std::path::MAIN_SEPARATOR, "/")))
         .ok_or_else(|| StarterError::NonUtf8Checkout(path.to_path_buf()))
@@ -346,7 +346,7 @@ fn write_project(
     let mut written = Vec::new();
     let result = (|| {
         for directory in ["assets", "src", "src/bin"] {
-            let path = nara_asset::source::join_native_path(destination, directory);
+            let path = nara_core::vfs::join_native_path(destination, directory);
             fs::create_dir(&path)?;
             directories.push(path);
         }
@@ -355,7 +355,7 @@ fn write_project(
             ("Cargo.toml", cargo.as_bytes()),
         ];
         for (name, contents) in files.iter().copied().chain(common) {
-            let path = nara_asset::source::join_native_path(destination, name);
+            let path = nara_core::vfs::join_native_path(destination, name);
             let mut file = File::create_new(&path)?;
             written.push(path);
             file.write_all(contents)?;

@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    io::{self, BufReader, Read as _},
+    io,
     path::Path,
 };
 
@@ -247,15 +247,9 @@ impl BakedSceneFreshness {
                 directory = directory.open_dir(name)?;
             }
         }
-        let file = directory.open_file(&freshness_filename(baked))?;
-        if file.metadata()?.len() > MAX_MANIFEST_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                "baked scene freshness manifest exceeds the byte limit",
-            ));
-        }
-        let manifest: Self =
-            serde_json::from_reader(BufReader::new(file.take(MAX_MANIFEST_BYTES)))?;
+        let mut file = directory.open_file(&freshness_filename(baked))?;
+        let bytes = nara_core::vfs::read_bounded(&mut file, MAX_MANIFEST_BYTES as usize)?;
+        let manifest: Self = serde_json::from_slice(&bytes)?;
         manifest.validate(baked)?;
         Ok(manifest)
     }
@@ -521,6 +515,19 @@ pub(super) fn manifest_path(path: &AssetSourcePath, baked: AssetId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_manifest_fails_before_json_parsing() {
+        let root = tempfile::tempdir().unwrap();
+        let baked = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+        let path = AssetSourcePath::new("level.scene.ron").unwrap();
+        std::fs::File::create(root.path().join(freshness_filename(baked)))
+            .unwrap()
+            .set_len(MAX_MANIFEST_BYTES + 1)
+            .unwrap();
+        let result = BakedSceneFreshness::read(root.path(), &path, baked);
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::FileTooLarge));
+    }
 
     #[test]
     fn dropping_a_recorded_content_digest_invalidates_the_manifest() {

@@ -54,10 +54,15 @@ impl SafeDir {
     /// Creates a uniquely named temporary file to be published into this same directory.
     /// Public files use the platform's ordinary creation permissions, subject to umask on Unix.
     pub fn stage_file(&self, public: bool) -> io::Result<StagedFile<'_>> {
+        self.stage_file_with_prefix(".stage-", public)
+    }
+
+    /// Creates a staging file identifiable by the caller's cleanup policy.
+    pub fn stage_file_with_prefix(&self, prefix: &str, public: bool) -> io::Result<StagedFile<'_>> {
         for _ in 0..8 {
             let mut random = [0; 16];
             getrandom::fill(&mut random).map_err(io::Error::other)?;
-            let name = format!(".stage-{:032x}", u128::from_ne_bytes(random));
+            let name = format!("{prefix}{:032x}", u128::from_ne_bytes(random));
             let access = if public {
                 FileAccess::PublicStage
             } else {
@@ -154,6 +159,11 @@ pub struct StagedFile<'a> {
 impl StagedFile<'_> {
     pub fn file(&mut self) -> &mut File {
         &mut self.file
+    }
+
+    /// Holds an exclusive lock until the file is unlocked or dropped.
+    pub fn try_lock(&self) -> io::Result<()> {
+        self.file.try_lock().map_err(Into::into)
     }
 
     /// Publishes the already-opened staging file with an atomic rename or creation.

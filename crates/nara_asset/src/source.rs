@@ -1,7 +1,7 @@
 //! Stable asset IDs in a flat virtual byte source.
 
-mod native_path;
-pub use native_path::{join_native_path, strip_verbatim_prefix};
+#[cfg(any(unix, windows))]
+pub use nara_core::vfs::{join_native_path, strip_verbatim_prefix};
 
 use std::io;
 
@@ -81,7 +81,7 @@ mod project;
 #[cfg(any(unix, windows))]
 pub use project::ProjectAssetSource;
 #[cfg(all(feature = "authoring", any(unix, windows)))]
-pub(crate) use project::{ReadMetaError, open_indexed_source, read_bounded, read_meta};
+pub(crate) use project::{ReadMetaError, open_indexed_source, read_meta};
 
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 pub(crate) mod directory;

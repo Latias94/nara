@@ -170,7 +170,7 @@ export component Hud() {
             "stream.ogg",
             OGG,
             "nara.audio",
-            include_bytes!("../../../../../reference-game-3d/assets/music-idle.ogg"),
+            include_bytes!("../../fixtures/long-stream.ogg"),
         );
         put("sfx.wav", WAV, "nara.audio", &minimal_pcm_wav());
 

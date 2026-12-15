@@ -12,7 +12,7 @@ use nara_core::{
 
 use crate::{
     AssetPath, AssetPathScope, AssetRecord, AssetSourcePath, ProjectAssetDatabase,
-    source::{ProjectAssetSource, open_indexed_source, read_bounded},
+    source::{ProjectAssetSource, open_indexed_source},
 };
 
 use super::DEFAULT_SOURCE_LIMIT;
@@ -264,8 +264,8 @@ impl ImportDependencyIo {
         AssetSourcePath,
         DependencyFingerprint,
     )> {
-        let (file, meta, mut fingerprint) = self.source.inspect_with_meta(record)?;
-        let bytes = read_bounded(file, limit as u64)?;
+        let (mut file, meta, mut fingerprint) = self.source.inspect_with_meta(record)?;
+        let bytes = nara_core::vfs::read_bounded(&mut file, limit)?;
         fingerprint.content = Some(ContentFingerprint {
             len: bytes.len() as u64,
             hash: blake3::hash(&bytes),

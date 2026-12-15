@@ -119,6 +119,78 @@ mod native {
     use super::*;
 
     #[test]
+    fn bounded_reads_reject_oversized_metadata_and_stream_growth() {
+        use nara_core::vfs::{open_and_read_bounded, read_stream_bounded};
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("payload");
+        fs::write(&file, b"abcd").unwrap();
+        assert_eq!(open_and_read_bounded(&file, 4).unwrap(), b"abcd");
+        assert_eq!(open_and_read_bounded(&file, usize::MAX).unwrap(), b"abcd");
+        assert_eq!(
+            open_and_read_bounded(&file, 3).unwrap_err().kind(),
+            ErrorKind::FileTooLarge
+        );
+        let mut stream = &b"abcdef"[..];
+        assert_eq!(
+            read_stream_bounded(&mut stream, 3).unwrap_err().kind(),
+            ErrorKind::FileTooLarge
+        );
+        assert_eq!(stream, b"ef");
+        fs::write(&file, []).unwrap();
+        assert!(open_and_read_bounded(&file, 0).unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_windows_device_and_pipe_spellings_before_open() {
+        use nara_core::vfs::open_regular;
+        for path in [
+            r"\\.\pipe\x",
+            r"\\server\pIpE\x",
+            r"\\?\UNC\host\IPC$\x",
+            r"\\?\GLOBALROOT\Device\x",
+            "NUL",
+            "CON.txt",
+            "aux .log",
+            "Prn... ",
+            "nested/Com1/entry",
+            "x/LPT9.dat",
+            "x/COM9 .file",
+            "lpt1",
+        ] {
+            assert_eq!(
+                open_regular(Path::new(path)).unwrap_err().kind(),
+                ErrorKind::InvalidInput,
+                "{path}"
+            );
+        }
+    }
+
+    #[cfg(feature = "native-fs")]
+    #[test]
+    fn prefixed_stage_is_confined_locked_and_removed_on_drop() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut dir = nara_core::fs::SafeDir::open_root(folder.path()).unwrap();
+        assert!(dir.stage_file_with_prefix("../outside", false).is_err());
+        {
+            let staged = dir.stage_file_with_prefix(".test-", false).unwrap();
+            staged.try_lock().unwrap();
+            let entry = fs::read_dir(folder.path())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            assert!(entry.file_name().to_str().unwrap().starts_with(".test-"));
+            let second = fs::File::open(entry.path()).unwrap();
+            assert!(matches!(
+                second.try_lock_shared(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+        }
+        assert!(dir.read_dir().unwrap().is_empty());
+    }
+
+    #[test]
     fn directory_source_has_the_same_read_and_listing_contract() {
         let root = tempfile::tempdir().unwrap();
         for (name, bytes) in FILES {

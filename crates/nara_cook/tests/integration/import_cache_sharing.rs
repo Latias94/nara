@@ -52,17 +52,17 @@ fn fixture() -> tempfile::TempDir {
     )).unwrap();
     fs::write(
         assets.join("relay-robot.glb"),
-        include_bytes!("../../../../reference-game-3d/assets/relay-robot.glb"),
+        include_bytes!("../fixtures/baozi_extended/RiggedSimple/RiggedSimple.glb"),
     )
     .unwrap();
     fs::write(
         assets.join("relay-robot.glb.meta"),
-        include_bytes!("../../../../reference-game-3d/assets/relay-robot.glb.meta"),
+        format!(r#"AssetMeta(id: "{PILOT}", importer: "nara.baozi", settings: ())"#),
     )
     .unwrap();
     fs::write(
         assets.join("power-cell.png"),
-        include_bytes!("../../../../reference-game/assets/power-cell.png"),
+        include_bytes!("../fixtures/power-cell.png"),
     )
     .unwrap();
     fs::write(assets.join("effect.post.wesl"), EFFECT).unwrap();
@@ -72,7 +72,12 @@ fn fixture() -> tempfile::TempDir {
     )
     .unwrap();
     for (path, id, importer, settings) in [
-        ("power-cell.png", PNG, "nara.image", "(mipmaps: true)"),
+        (
+            "power-cell.png",
+            PNG,
+            "nara.image",
+            "(mipmaps: true, compression: Bc7)",
+        ),
         ("effect.post.wesl", SHADER, "nara.post-process-shader", "()"),
         ("tuning.wesl", MODULE, nara_asset::SHADER_LIB_IMPORTER, "()"),
     ] {

@@ -23,7 +23,7 @@ fn builtin_audio_clip_source_cooks_and_spawns_from_the_archive() {
     )).unwrap();
     fs::write(
         assets.join("cue.wav"),
-        include_bytes!("../../../../../examples/assets/pickup.wav"),
+        include_bytes!("../../fixtures/cue.wav"),
     )
     .unwrap();
     fs::write(
@@ -105,7 +105,7 @@ fn wave6_loc_table_audiomix_and_nimg_v1_cook_and_pack_end_to_end() {
 
     fs::write(
         assets.join("icon.png"),
-        include_bytes!("../../../../../reference-game/assets/power-cell.png"),
+        include_bytes!("../../fixtures/power-cell.png"),
     )
     .unwrap();
     fs::write(
@@ -298,7 +298,7 @@ fn wave7_tileset_rules_mesh2d_nav2d_and_timeline_cook_and_pack_end_to_end() {
 
     fs::write(
         assets.join("atlas.png"),
-        include_bytes!("../../../../../reference-game/assets/power-cell.png"),
+        include_bytes!("../../fixtures/power-cell.png"),
     )
     .unwrap();
     fs::write(
@@ -309,7 +309,7 @@ fn wave7_tileset_rules_mesh2d_nav2d_and_timeline_cook_and_pack_end_to_end() {
 
     fs::write(
         assets.join("cue.wav"),
-        include_bytes!("../../../../../examples/assets/pickup.wav"),
+        include_bytes!("../../fixtures/cue.wav"),
     )
     .unwrap();
     fs::write(

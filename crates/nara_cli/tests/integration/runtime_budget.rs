@@ -1252,7 +1252,7 @@ fn cli_runs_perf_capture_and_live_budget_with_the_same_helper() {
     let archive = fs::read(archive).unwrap();
     let archive_hash = blake3::hash(&archive).to_hex().to_string();
     fs::write(root.join("expected-capture.npak"), archive).unwrap();
-    let image = include_bytes!("../../../../reference-game/assets/power-cell.png");
+    let image = include_bytes!("../fixtures/power-cell.png");
     fs::write(root.join("capture-fixture.png"), image).unwrap();
     let mut view = json!({
         "out":"__capture_out__", "image_blake3":blake3::hash(image).to_hex().to_string(),

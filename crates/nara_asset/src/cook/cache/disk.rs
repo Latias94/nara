@@ -1,5 +1,5 @@
 use std::{
-    fs::{File, Metadata, TryLockError},
+    fs::{File, Metadata},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     time::{Duration, SystemTime},
 };
@@ -26,44 +26,19 @@ const MAX_PAYLOAD_BYTES: u64 = bundle::MAX_BUNDLE_BYTES + manifest::MAX_MANIFEST
 
 pub(super) struct Staging<'a> {
     directory: &'a SourceDirectory,
-    name: String,
-    file: File,
-    published: bool,
+    staged: nara_core::fs::StagedFile<'a>,
 }
 
 impl<'a> Staging<'a> {
-    fn create(directory: &'a SourceDirectory) -> io::Result<Self> {
-        for _ in 0..8 {
-            let mut random = [0; 16];
-            getrandom::fill(&mut random).map_err(io::Error::other)?;
-            let name = format!("{STAGING_PREFIX}{:032x}", u128::from_ne_bytes(random));
-            let file = match directory.open_file_with(&name, CacheFileAccess::Stage) {
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                result => result?,
-            };
-            let staging = Self {
-                directory,
-                name,
-                file,
-                published: false,
-            };
-            staging.file.try_lock().map_err(|error| match error {
-                TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
-                TryLockError::Error(error) => error,
-            })?;
-            return Ok(staging);
-        }
-        Err(io::ErrorKind::AlreadyExists.into())
-    }
-
     pub(super) fn write(
         directory: &'a SourceDirectory,
         key: ImportCacheKey,
         dependencies: &DependencyManifest,
         bundle: &ImportedBundle,
     ) -> io::Result<Self> {
-        let mut staging = Self::create(directory)?;
-        let file = &mut staging.file;
+        let mut staged = directory.stage_file_with_prefix(STAGING_PREFIX, false)?;
+        staged.try_lock()?;
+        let file = staged.file();
         file.write_all(&[0; HEADER_BYTES])?;
         let checksum = {
             let mut output = Checksummed {
@@ -79,17 +54,15 @@ impl<'a> Staging<'a> {
         file.write_all(MAGIC)?;
         file.write_all(checksum.as_bytes())?;
         file.sync_all()?;
-        Ok(staging)
+        Ok(Self { directory, staged })
     }
 
     pub(super) fn publish(&mut self, name: &str, replace: bool) -> io::Result<()> {
         if replace {
             missing_as_none(self.directory.file_entry(name))?;
         }
-        self.directory
-            .publish_staging(&self.file, &self.name, name, replace)?;
-        self.published = true;
-        let _ = self.file.unlock();
+        self.staged.publish(name, replace)?;
+        let _ = self.staged.file().unlock();
         self.directory.sync_entries()
     }
 
@@ -98,14 +71,6 @@ impl<'a> Staging<'a> {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
             Err(error) => Err(error),
-        }
-    }
-}
-
-impl Drop for Staging<'_> {
-    fn drop(&mut self) {
-        if !self.published {
-            let _ = self.directory.remove_staging(&self.file, &self.name);
         }
     }
 }

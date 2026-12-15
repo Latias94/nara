@@ -403,7 +403,7 @@ fn verify(
 ) -> ToolOutput {
     let budget_file = args
         .budget_file
-        .map(|path| nara_asset::source::join_native_path(project, path));
+        .map(|path| nara_core::vfs::join_native_path(project, path));
     let budget = BudgetOptions {
         limits: args.budget_limits,
         report_file: args.budget_report.map(|path| project.join(path)),

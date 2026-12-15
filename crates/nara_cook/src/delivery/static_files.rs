@@ -27,17 +27,6 @@ pub(super) enum StaticFiles {
     Desktop,
 }
 
-pub(super) fn desktop_staging_directory(parent: &Path) -> io::Result<tempfile::TempDir> {
-    #[cfg(unix)]
-    {
-        tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(parent)
-    }
-    #[cfg(not(unix))]
-    tempfile::tempdir_in(parent)
-}
-
 pub(super) fn stage_extra_files(
     project: &Path,
     staging: &Path,
@@ -329,7 +318,7 @@ impl StaticFiles {
                     .map_err(|error| self.io(input, error))?;
             }
         }
-        Ok(())
+        output.sync_all().map_err(|error| self.io(input, error))
     }
 
     pub(super) fn io(self, path: &Path, source: io::Error) -> DeliveryError {

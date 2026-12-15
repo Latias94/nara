@@ -30,8 +30,7 @@ const HUD_FILE: &str = "hud.fret";
 const STATUS_FILE: &str = "panels/status.fret";
 const HUD_ID: &str = "0193a100-1111-7000-8000-000000000031";
 const STATUS_ID: &str = "0193a100-1111-7000-8000-000000000032";
-const FONT: &[u8] =
-    include_bytes!("../../../../reference-game/assets/fonts/NotoSansSC-Callsign.otf");
+const FONT: &[u8] = include_bytes!("../../assets/FiraSans-Regular.ttf");
 
 fn hud(title: &str) -> String {
     format!(

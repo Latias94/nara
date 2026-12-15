@@ -85,13 +85,21 @@ pub(super) enum Rgba8Filter {
     AlphaWeightedColor,
 }
 
+pub(super) fn pixel_buffer(bytes: usize) -> Result<Vec<u8>, ImageAssetCreateError> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(bytes)
+        .map_err(|_| ImageAssetCreateError::AllocationFailed { bytes })?;
+    Ok(buffer)
+}
+
 /// Resamples a validated RGBA8 level to its floor-halved successor with a box filter.
 pub(super) fn downsample_rgba8(
     extent: ImageExtent,
     pixels: &[u8],
     color_space: ImageColorSpace,
     filter: Rgba8Filter,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ImageAssetCreateError> {
     let width = (extent.width / 2).max(1);
     let height = (extent.height / 2).max(1);
     let source_width = extent.width as usize;
@@ -101,7 +109,7 @@ pub(super) fn downsample_rgba8(
         .then(|| std::array::from_fn(|code| srgb_to_linear(code as f64 / 255.0)));
     let alpha_weighted = filter == Rgba8Filter::AlphaWeightedColor;
     let area = f64::from(extent.width) * f64::from(extent.height);
-    let mut result = Vec::with_capacity(width as usize * height as usize * 4);
+    let mut result = pixel_buffer(width as usize * height as usize * 4)?;
 
     for dst_y in 0..height {
         for dst_x in 0..width {
@@ -139,7 +147,7 @@ pub(super) fn downsample_rgba8(
             result.extend_from_slice(&[red, green, blue, (alpha / area).round() as u8]);
         }
     }
-    result
+    Ok(result)
 }
 
 const ALPHA_SCALE_ONE: u64 = 1 << 24;

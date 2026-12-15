@@ -15,10 +15,9 @@ use nara_render_core::{
     graph::PassId,
 };
 
-#[allow(dead_code)]
-#[path = "../../crates/nara_world_3d/tests/clouds_reflection/support.rs"]
+#[path = "builtin_schema_round_trip_planar_support.rs"]
 mod support;
-#[path = "../../crates/nara_world_3d/tests/clouds_reflection/temporal.rs"]
+#[path = "builtin_schema_round_trip_planar_temporal.rs"]
 mod temporal;
 
 struct ObservedTaa(TaaPass, Arc<AtomicUsize>);

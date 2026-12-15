@@ -1,12 +1,6 @@
 //! Read-only project asset inventory, bounded source reads, and Schema lookup.
 
-use std::{
-    borrow::Cow,
-    collections::BTreeMap,
-    fmt::Display,
-    io::{self, Read as _},
-    path::Path,
-};
+use std::{borrow::Cow, collections::BTreeMap, fmt::Display, io, path::Path};
 
 use nara_asset::{
     AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetScanError, AssetScanReport,
@@ -484,22 +478,10 @@ impl<'a> IndexedAsset<'a> {
     }
 
     pub fn read(&self, source: &ProjectAssetSource<'_>, limit: u64) -> io::Result<Vec<u8>> {
-        let file = source.open_verified_asset(self.id)?;
-        let too_large = || {
-            io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                format!("asset exceeds {limit} bytes"),
-            )
-        };
-        if file.metadata()?.len() > limit {
-            return Err(too_large());
-        }
-        let mut bytes = Vec::new();
-        file.take(limit + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit {
-            return Err(too_large());
-        }
-        Ok(bytes)
+        nara_core::vfs::read_bounded(
+            &mut source.open_verified_asset(self.id)?,
+            usize::try_from(limit).unwrap_or(usize::MAX),
+        )
     }
 }
 

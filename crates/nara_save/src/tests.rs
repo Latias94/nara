@@ -770,45 +770,13 @@ fn reader_reopens_a_regular_file_replaced_during_identity_check() {
         &Progress { checkpoint: 2 },
     )
     .unwrap();
-    let path = slot_path(&store, "slot", ".slot.nsav");
     let (second, loaded) =
-        read_during_replacement(&store, &key, || replace_open_slot(&store, &path, request));
+        read_during_replacement(&store, &key, || store.backend().commit_blocking(request));
     let second = second.unwrap();
     let loaded = loaded.unwrap();
     assert_eq!(loaded.revision, Some(second.revision));
     assert_eq!(loaded.value, Some(Progress { checkpoint: 2 }));
     assert!(!loaded.recovered);
-}
-
-#[cfg(unix)]
-fn replace_open_slot(
-    store: &Store,
-    _path: &Path,
-    request: SaveCommitRequest,
-) -> Result<SaveCommitReceipt, SaveError> {
-    store.backend().commit_blocking(request)
-}
-
-#[cfg(windows)]
-fn replace_open_slot(
-    store: &Store,
-    path: &Path,
-    request: SaveCommitRequest,
-) -> Result<SaveCommitReceipt, SaveError> {
-    let staging = path.with_extension("staging");
-    let old = path.with_extension(format!("old-{}", request.operation_id.0));
-    let bytes = fs::read(path).unwrap();
-    let mut record = Some(SaveSlotRecord::decode(&bytes, request.key.location())?);
-    let receipt = SaveSlotRecord::apply(
-        &mut record,
-        0,
-        request.prepare()?,
-        store.backend().capabilities().durability,
-    )?;
-    fs::write(&staging, record.unwrap().encode()).unwrap();
-    fs::rename(path, old).unwrap();
-    fs::rename(staging, path).unwrap();
-    Ok(receipt)
 }
 
 #[test]
@@ -834,7 +802,7 @@ fn reader_stops_after_bounded_regular_replacements() {
             )
             .unwrap();
             pause.wait_until_paused();
-            let replacement = replace_open_slot(&store, &path, request);
+            let replacement = store.backend().commit_blocking(request);
             pause.resume();
             revision = replacement.unwrap().revision;
         }

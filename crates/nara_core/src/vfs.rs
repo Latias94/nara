@@ -9,9 +9,49 @@ use std::{
 #[cfg(any(unix, windows))]
 mod native;
 #[cfg(any(unix, windows))]
+mod native_path;
+#[cfg(all(windows, feature = "native-fs"))]
+pub(crate) use native::is_disk_file;
+#[cfg(windows)]
+pub use native::verify_filesystem_path;
+#[cfg(any(unix, windows))]
 pub use native::{
-    DirAssetSource, open_regular, sync_parent_directory, write_atomic, write_atomic_ephemeral,
+    DirAssetSource, open_and_read_bounded, open_regular, read_bounded, sync_parent_directory,
+    write_atomic, write_atomic_ephemeral,
 };
+#[cfg(any(unix, windows))]
+pub use native_path::{
+    canonical_path, is_link, join_native_path, same_path, strip_verbatim_prefix,
+};
+
+/// Bounds readers without filesystem metadata, including in-memory manifests.
+pub fn read_stream_bounded(reader: impl io::Read, limit: usize) -> io::Result<Vec<u8>> {
+    read_sized_stream(reader, limit, 0)
+}
+
+fn read_sized_stream(reader: impl io::Read, limit: usize, size: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("file exceeds {limit} bytes"),
+        )
+    };
+    if size > limit as u64 {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size as usize)
+        .map_err(io::Error::other)?;
+    reader
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
 
 /// A source-relative UTF-8 path with `/` separators and portable filenames.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

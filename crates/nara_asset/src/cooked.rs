@@ -31,6 +31,7 @@ use std::{fs::File, io::BufReader, path::Path, sync::Mutex};
 use nara_core::{
     AssetId,
     vfs::{AssetSource, VfsPath},
+    wire::{ByteReader, WireError},
 };
 
 use crate::{AssetProductRef, AssetSourcePath, ImportedProductId, source::asset_product_path};
@@ -233,7 +234,7 @@ impl NpakArchive {
         }
         file.seek(SeekFrom::Start(0))?;
         let mut reader = BufReader::new(&mut file);
-        let (entries, path_bytes) = read_toc(&mut reader, metadata.len())?;
+        let (entries, path_bytes) = read_toc(&mut reader, metadata.len(), None)?;
         let paths = paths::read(&mut reader, path_bytes, &entries, true)?;
         Ok(Self {
             entries,
@@ -246,7 +247,7 @@ impl NpakArchive {
     pub fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Result<Self, NpakError> {
         let bytes = bytes.into();
         let mut reader = Cursor::new(bytes.as_ref());
-        let (entries, path_bytes) = read_toc(&mut reader, bytes.len() as u64)?;
+        let (entries, path_bytes) = read_toc(&mut reader, bytes.len() as u64, None)?;
         let paths = paths::read(&mut reader, path_bytes, &entries, true)?;
         Ok(Self {
             entries,
@@ -392,16 +393,8 @@ fn decode_entry(encoded: Cow<'_, [u8]>, entry: &NpakEntry) -> Result<Vec<u8>, Np
 
 #[cfg(feature = "runtime")]
 pub(crate) fn staged_entries(bytes: &[u8], count: usize) -> Result<Vec<NpakEntry>, NpakError> {
-    let header = bytes
-        .get(..HEADER_BYTES)
-        .ok_or(NpakError::InvalidHeader("truncated header"))?;
-    if u32::from_le_bytes(field(header, 6)) as usize != count {
-        return Err(NpakError::InvalidHeader(
-            "entry count differs from the build manifest",
-        ));
-    }
     let mut reader = Cursor::new(bytes);
-    let (entries, path_bytes) = read_toc(&mut reader, bytes.len() as u64)?;
+    let (entries, path_bytes) = read_toc(&mut reader, bytes.len() as u64, Some(count))?;
     paths::read(&mut reader, path_bytes, &entries, false)?;
     Ok(entries)
 }
@@ -491,21 +484,32 @@ impl NpakArchive {
     }
 }
 
-fn read_toc(reader: &mut (impl Read + Seek), len: u64) -> Result<(Vec<NpakEntry>, u64), NpakError> {
+fn read_toc(
+    reader: &mut (impl Read + Seek),
+    len: u64,
+    expected_count: Option<usize>,
+) -> Result<(Vec<NpakEntry>, u64), NpakError> {
     let header = read_array::<HEADER_BYTES>(reader)?;
-    if &header[..4] != MAGIC {
-        return Err(NpakError::InvalidHeader("incorrect magic"));
+    let mut header = ByteReader::new(&header);
+    let truncated = |_| NpakError::InvalidHeader("truncated header");
+    header
+        .expect_header(MAGIC, NPAK_VERSION)
+        .map_err(|error| match error {
+            WireError::UnsupportedVersion(version) => NpakError::UnsupportedVersion(version),
+            WireError::InvalidMagic => NpakError::InvalidHeader("incorrect magic"),
+            error => truncated(error),
+        })?;
+    let count = header.u32().map_err(truncated)? as usize;
+    if expected_count.is_some_and(|expected| expected != count) {
+        return Err(NpakError::InvalidHeader(
+            "entry count differs from the build manifest",
+        ));
     }
-    let version = u16::from_le_bytes(field(&header, 4));
-    if version != NPAK_VERSION {
-        return Err(NpakError::UnsupportedVersion(version));
-    }
-    let count = u32::from_le_bytes(field(&header, 6)) as usize;
     if count > MAX_NPAK_ENTRIES {
         return Err(NpakError::TooManyEntries { count });
     }
-    let toc_offset = u64::from_le_bytes(field(&header, 10));
-    let toc_len = u64::from_le_bytes(field(&header, 18));
+    let toc_offset = header.u64().map_err(truncated)?;
+    let toc_len = header.u64().map_err(truncated)?;
     let row_bytes = (count * TOC_ROW_BYTES) as u64;
     if toc_offset >= HEADER_BYTES as u64
         && toc_len == row_bytes
@@ -529,23 +533,25 @@ fn read_toc(reader: &mut (impl Read + Seek), len: u64) -> Result<(Vec<NpakEntry>
     for index in 0..count {
         let row = read_array::<TOC_ROW_BYTES>(reader)?;
         let invalid = |reason| NpakError::InvalidEntry { index, reason };
-        let key = field(&row, 0);
+        let mut row = ByteReader::new(&row);
+        let truncated = |_| invalid("truncated entry");
+        let key = row.array().map_err(truncated)?;
         let reference =
             AssetProductRef::from_bytes(key).map_err(|_| invalid("invalid product key"))?;
         if previous_key.is_some_and(|previous| previous >= key) {
             return Err(invalid("product keys must be strictly increasing"));
         }
-        let kind = NpakEntryKind::from_wire(u64::from_le_bytes(field(&row, 32)))
+        let kind = NpakEntryKind::from_wire(row.u64().map_err(truncated)?)
             .ok_or_else(|| invalid("unknown entry kind"))?;
-        let offset = u64::from_le_bytes(field(&row, 40));
-        let stored_len = u64::from_le_bytes(field(&row, 48));
-        let uncompressed_len = u64::from_le_bytes(field(&row, 56));
+        let offset = row.u64().map_err(truncated)?;
+        let stored_len = row.u64().map_err(truncated)?;
+        let uncompressed_len = row.u64().map_err(truncated)?;
         if stored_len > MAX_NPAK_ENTRY_BYTES as u64
             || uncompressed_len > MAX_NPAK_ENTRY_BYTES as u64
         {
             return Err(NpakError::EntryTooLarge { reference });
         }
-        let compression = NpakCompression::from_wire(u32::from_le_bytes(field(&row, 64)))
+        let compression = NpakCompression::from_wire(row.u32().map_err(truncated)?)
             .ok_or_else(|| invalid("unknown compression"))?;
         if !compression.valid_lengths(stored_len, uncompressed_len) {
             return Err(invalid("incorrect entry lengths for compression"));
@@ -577,12 +583,6 @@ fn read_array<const LEN: usize>(reader: &mut impl Read) -> io::Result<[u8; LEN]>
     let mut field = [0; LEN];
     reader.read_exact(&mut field)?;
     Ok(field)
-}
-
-fn field<const LEN: usize>(bytes: &[u8], offset: usize) -> [u8; LEN] {
-    bytes[offset..offset + LEN]
-        .try_into()
-        .expect("fixed wire field")
 }
 
 fn resize_bytes(bytes: &mut Vec<u8>, len: usize) -> Result<(), TryReserveError> {

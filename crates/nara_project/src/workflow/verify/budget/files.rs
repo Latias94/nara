@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{self, Read as _},
+    io,
     path::{self, Path, PathBuf},
 };
 
@@ -8,36 +8,9 @@ use nara_core::fs::{SafeDir, same_file};
 
 use super::BudgetError;
 
-pub(super) fn read_limited(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
-    let file = open_regular(path)?;
-    let too_large = || {
-        io::Error::new(
-            io::ErrorKind::FileTooLarge,
-            format!("file exceeds {limit} bytes"),
-        )
-    };
-    if file.metadata()?.len() > limit as u64 {
-        return Err(too_large());
-    }
-    let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(too_large());
-    }
-    Ok(bytes)
-}
-
-#[cfg(unix)]
-fn open_regular(path: &Path) -> io::Result<File> {
-    nara_core::vfs::open_regular(path)
-}
-
+pub(super) use nara_core::vfs::open_and_read_bounded as read_limited;
 #[cfg(windows)]
-fn open_regular(path: &Path) -> io::Result<File> {
-    let path = path::absolute(path)?;
-    verify_filesystem_path(&path)?;
-    open_parent(&path)?.open_file(file_name(&path)?)
-}
+use nara_core::vfs::verify_filesystem_path;
 
 pub(in crate::workflow::verify) struct TraceDestination {
     path: PathBuf,
@@ -192,24 +165,6 @@ fn open_parent(path: &Path) -> io::Result<SafeDir> {
     verify_filesystem_path(path)?;
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     SafeDir::open_root(&parent.canonicalize()?)
-}
-
-#[cfg(windows)]
-fn verify_filesystem_path(path: &Path) -> io::Result<()> {
-    use std::path::{Component, Prefix};
-
-    if let Some(Component::Prefix(prefix)) = path.components().next() {
-        match prefix.kind() {
-            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => return Ok(()),
-            Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share)
-                if !share.eq_ignore_ascii_case("pipe") && !share.eq_ignore_ascii_case("IPC$") =>
-            {
-                return Ok(());
-            }
-            _ => {}
-        }
-    }
-    Err(invalid("expected a regular filesystem path"))
 }
 
 fn file_name(path: &Path) -> io::Result<&str> {

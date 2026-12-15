@@ -53,7 +53,7 @@ fn main() -> ExampleResult<()> {
         },
     )?;
     document.register_font_face(&FontFace::from_bytes(
-        include_bytes!("../../reference-game/assets/fonts/NotoSansSC-Callsign.otf").to_vec(),
+        include!("../../tests/integration/builtin_schema_round_trip_font.rs").to_vec(),
         0,
     )?);
     let world = app.world_mut()?;

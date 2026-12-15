@@ -10,7 +10,7 @@ use crate::{
     ImportContext, ImportedBundle, ImporterRegistry, ProjectAssetDatabase,
     importer::project_dependencies::DependencyManifest,
     runtime::catch_asset_load,
-    source::{ProjectAssetSource, open_indexed_source, read_bounded},
+    source::{ProjectAssetSource, open_indexed_source},
 };
 
 #[cfg(feature = "cook")]
@@ -146,7 +146,7 @@ impl ProjectBackend {
     ) -> Option<ProjectAssetDatabase> {
         use std::{fs, io};
 
-        use crate::source::join_native_path;
+        use nara_core::vfs::join_native_path;
 
         for path in paths {
             if conflicts.contains(path)
@@ -215,14 +215,14 @@ impl ProjectBackend {
         catch_asset_load(reference, || {
             let slot = imports.slot(id);
             let mut cached = slot.lock().unwrap_or_else(PoisonError::into_inner);
-            let (file, meta) = open_indexed_source(&self.directory, record)
+            let (mut file, meta) = open_indexed_source(&self.directory, record)
                 .map_err(|source| AssetLoadError::Read { id, source })?;
             let importer = imports
                 .registry
                 .resolve(&meta)
                 .map_err(|source| AssetLoadError::ImportProduct { reference, source })?;
             let cache_outputs = importer.caches_outputs();
-            let bytes = read_bounded(file, importer.source_limit() as u64)
+            let bytes = nara_core::vfs::read_bounded(&mut file, importer.source_limit())
                 .map_err(|source| AssetLoadError::Read { id, source })?;
             let content = blake3::hash(&bytes);
             let sidecar = blake3::hash(meta.as_ron().as_bytes());

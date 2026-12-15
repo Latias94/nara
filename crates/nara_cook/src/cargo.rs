@@ -7,7 +7,7 @@ use std::{
     process::ExitStatus,
 };
 
-use nara_asset::source::{join_native_path, strip_verbatim_prefix};
+use nara_core::vfs::{join_native_path, strip_verbatim_prefix};
 use nara_core::{Diagnostic, DiagnosticSeverity, SourceLoc};
 use serde::{Deserialize, Deserializer};
 use thiserror::Error;

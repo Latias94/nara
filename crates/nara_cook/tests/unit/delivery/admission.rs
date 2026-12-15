@@ -117,8 +117,8 @@ fn cook_validates_and_caches_referenced_audio_and_font() {
         ComponentValueShape,
     };
 
-    const WAV: &[u8] = include_bytes!("../../../../../examples/assets/pickup.wav");
-    const FONT: &[u8] = include_bytes!("../../../../nara_ui/assets/FiraSans-Regular.ttf");
+    const WAV: &[u8] = include_bytes!("../../fixtures/cue.wav");
+    const FONT: &[u8] = include_bytes!("../../fixtures/NotoSansSC-Callsign.otf");
     let clip = "0193a100-1111-7000-8000-000000000011".parse().unwrap();
     let font = "0193a100-1111-7000-8000-000000000012".parse().unwrap();
     let temp = tempfile::tempdir().unwrap();
@@ -229,7 +229,7 @@ fn cook_validates_and_caches_referenced_audio_and_font() {
 
 #[test]
 fn cook_includes_additional_asset_roots_and_caches_them() {
-    const FONT: &[u8] = include_bytes!("../../../../nara_ui/assets/FiraSans-Regular.ttf");
+    const FONT: &[u8] = include_bytes!("../../fixtures/NotoSansSC-Callsign.otf");
     const FONT_ID: &str = "0193a100-1111-7000-8000-000000000031";
     const LICENSE: &[u8] = b"Fixture font license\n";
     const LICENSE_ID: &str = "0193a100-1111-7000-8000-000000000032";

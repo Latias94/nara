@@ -37,7 +37,7 @@ const BRANCH: &str = "0193a100-1111-7000-8000-000000000003";
 const ENTITY: &str = "0193a100-1111-7000-8000-000000000101";
 const DORMANT: &str = "0193a100-1111-7000-8000-000000000004";
 const CHILD: &str = "0193a100-1111-7000-8000-000000000102";
-const CLIP: &str = include_str!("../../../../reference-game/assets/cell-breathe.anim.ron");
+const CLIP: &str = include_str!("../fixtures/cell-breathe.anim.ron");
 
 struct Project(tempfile::TempDir);
 
@@ -313,10 +313,7 @@ fn scene_keeps_the_prior_revision_on_invalid_schema_and_missing_products() {
     assert_eq!(name_in_bytes(resident(&app, handle).bytes()), "alpha");
 
     let image = project.0.path().join("assets/actor.png");
-    atomic_save(
-        &image,
-        include_bytes!("../../../../reference-game/assets/courier.png"),
-    );
+    atomic_save(&image, include_bytes!("../fixtures/courier.png"));
     atomic_save(
         &image.with_extension("png.meta"),
         sidecar(DEPENDENCY, IMAGE_IMPORTER),

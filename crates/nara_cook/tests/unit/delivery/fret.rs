@@ -215,7 +215,7 @@ fn cook_rechecks_fret_atlas_extent_and_keeps_the_last_archive() {
     let published = fs::read(&archive).unwrap();
     fs::write(
         assets.join("pixel.png"),
-        include_bytes!("../../../../../reference-game/assets/relay-deck.png"),
+        include_bytes!("../../fixtures/relay-deck.png"),
     )
     .unwrap();
 

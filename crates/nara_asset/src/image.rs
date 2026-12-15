@@ -547,18 +547,18 @@ impl ImageAsset {
         if count == 1 {
             return Ok(self);
         }
-        let mut bytes = Vec::with_capacity(payload_byte_len(
+        let mut bytes = mipmap::pixel_buffer(payload_byte_len(
             self.extent,
             self.format,
             self.color_space,
             count,
-        )?);
+        )?)?;
         bytes.extend_from_slice(self.pixels());
         let mut previous = 0;
         for level in 0..count - 1 {
             let extent = self.extent.mip_extent(level).expect("validated mip count");
             let mip =
-                mipmap::downsample_rgba8(extent, &bytes[previous..], self.color_space, filter);
+                mipmap::downsample_rgba8(extent, &bytes[previous..], self.color_space, filter)?;
             previous = bytes.len();
             bytes.extend_from_slice(&mip);
         }
@@ -583,7 +583,7 @@ impl ImageAsset {
         self.validate_bake_extent()?;
         let capacity =
             payload_byte_len(self.extent, format, self.color_space, self.mip_level_count)?;
-        let mut bytes = Vec::with_capacity(capacity);
+        let mut bytes = mipmap::pixel_buffer(capacity)?;
         for mip in self.mips() {
             bytes.extend_from_slice(&mipmap::encode_blocks(mip.extent, mip.bytes, format));
         }
@@ -685,6 +685,8 @@ impl fmt::Debug for ImageAsset {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ImageAssetCreateError {
+    #[error("could not allocate {bytes} bytes for baked image data")]
+    AllocationFailed { bytes: usize },
     #[error("image extent must be non-zero, got {extent:?}")]
     ZeroExtent { extent: ImageExtent },
     #[error("image extent {extent:?} overflows the packed byte length")]

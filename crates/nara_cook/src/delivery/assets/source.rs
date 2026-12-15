@@ -1,4 +1,4 @@
-use std::io::{self, Read as _};
+use std::io;
 
 use nara_asset::{
     AssetMeta, AssetProductRef, AssetRecord, BAKED_SCENE_IMPORTER, ImportContext, ImportError,
@@ -139,7 +139,7 @@ impl Cooker {
         limit: usize,
         cook_inputs: Option<&mut CookInputs>,
     ) -> Result<Vec<u8>, DeliveryError> {
-        let file = ProjectAssetSource::new(&self.source, &self.database)
+        let mut file = ProjectAssetSource::new(&self.source, &self.database)
             .open_verified_asset(source.id)
             .map_err(|error| {
                 if crate::diagnostics::is_import_io_failure(&error) {
@@ -148,13 +148,13 @@ impl Cooker {
                     source.error(error)
                 }
             })?;
-        let mut bytes = Vec::new();
-        file.take((limit as u64).saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|error| source.io_error(error))?;
-        if bytes.len() > limit {
-            return Err(source.error(format!("source exceeds {limit} bytes")));
-        }
+        let bytes = nara_core::vfs::read_bounded(&mut file, limit).map_err(|error| {
+            if error.kind() == io::ErrorKind::FileTooLarge {
+                source.error(format!("source exceeds {limit} bytes"))
+            } else {
+                source.io_error(error)
+            }
+        })?;
         if let Some(expected) = self.document_hashes.get(&source.id) {
             let expected = expected.as_ref().map_err(|error| source.error(error))?;
             if blake3::hash(&bytes) != *expected {
@@ -254,7 +254,9 @@ impl Source<'_> {
     }
 
     pub(super) fn import_error(self, source: ImportError) -> DeliveryError {
-        if crate::diagnostics::import_tool_error(&source) {
+        if self.meta.importer() == nara_asset::HEIGHTFIELD_IMPORTER
+            || crate::diagnostics::import_tool_error(&source)
+        {
             DeliveryError::AssetImport {
                 id: self.id,
                 path: self.record.path().to_string(),

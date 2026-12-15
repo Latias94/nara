@@ -331,3 +331,38 @@ fn best_effort_cache_keeps_budget_errors_from_cached_and_fresh_bundles() {
         matches!(error, ImportCacheError::Io(error) if error.kind() == io::ErrorKind::FileTooLarge)
     );
 }
+
+#[test]
+fn dependency_only_products_are_charged_before_allocation() {
+    let mut encoded = Vec::new();
+    bundle::write(&mut encoded, &bundle(&[])).unwrap();
+    let count = 4096_u32;
+    let start = encoded.len() - 8;
+    encoded[start..start + 4].copy_from_slice(&count.to_le_bytes());
+    // Advertise the dependencies but supply only the header. The budget must fail before I/O.
+    let mut header = encoded.as_slice();
+    let mut input = PayloadReader::new(&mut header, encoded.len() as u64 + u64::from(count) * 32);
+    let mut options = ImportCacheOptions {
+        max_bytes: 4096,
+        max_entries: 1,
+        stop: &mut || false,
+    };
+    assert_eq!(
+        bundle::read(&mut input, &mut options).unwrap_err().kind(),
+        io::ErrorKind::FileTooLarge
+    );
+    let id = "0193a100-1111-7000-8000-000000000002".parse().unwrap();
+    let product = ImportedBundle::primary_only(
+        id,
+        NpakEntryKind::Raw,
+        Vec::new(),
+        vec![bundle(&[]).primary().reference],
+    );
+    options.max_bytes = size_of::<crate::AssetProductRef>() - 1;
+    assert_eq!(
+        options.check_bundle(&product).unwrap_err().kind(),
+        io::ErrorKind::FileTooLarge
+    );
+    options.max_bytes += 1;
+    options.check_bundle(&product).unwrap();
+}
